@@ -375,7 +375,7 @@ func TestWindowsFocusGuardErrorsAreDistinctFromOrdinaryActionErrors(t *testing.T
 func TestWindowsRuntimeFocusGuardCoversActionAndSnapshotFailures(t *testing.T) {
 	for _, required := range []string{
 		"GetForegroundWindow", "GetWindowThreadProcessId", "GetLastInputInfo",
-		"$script:focusBefore = Read-FocusState", "Assert-SafeBeforeAction $script:focusBefore $process.Id $hwnd",
+		"$script:focusBefore = Read-ActionFocus", "Assert-SafeBeforeAction $script:focusBefore $process.Id $hwnd",
 		"Assert-SafeAfterAction $script:focusBefore $process.Id $hwnd", "focusGuardYield = $script:focusGuardYield",
 	} {
 		if !strings.Contains(windowsRuntimeScript, required) {

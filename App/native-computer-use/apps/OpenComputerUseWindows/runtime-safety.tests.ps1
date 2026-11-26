@@ -78,6 +78,33 @@ $WM_MOUSEMOVE = 0x0200
 $WM_KEYDOWN = 0x0100
 $WM_KEYUP = 0x0101
 
+Case "Unknown foreground permits observation but requires explicit foreground input for dispatch" {
+    function Read-ForegroundClickState { [pscustomobject]@{ hwnd = [IntPtr]::Zero; processId = 0; inputTick = 100 } }
+    $focus = Read-FocusState -AllowUnknown
+    Assert ($focus.hwnd -eq [IntPtr]::Zero -and $focus.inputTick -eq 100) "Observation lost the unknown focus state"
+    foreach ($explicit in @($false, $true)) {
+        foreach ($tool in @('click', 'type_text', 'press_key', 'scroll', 'drag', 'set_value', 'perform_secondary_action')) {
+            $operation = [pscustomobject]@{ tool = $tool; foreground = $explicit }
+            $allowed = $true
+            try { [void](Read-ActionFocus) } catch { $allowed = $false }
+            Assert ($allowed -eq ($explicit -and @('click','type_text','press_key').Contains($tool))) "Unexpected permission for $tool (foreground=$explicit)"
+        }
+    }
+}
+Case "Locked or disconnected desktop blocks observation and foreground recovery" {
+    function Test-InteractiveDesktop { $false }
+    function Resolve-App { throw 'Unexpected app lookup' }
+    $operation = [pscustomobject]@{ tool = 'press_key'; foreground = $true }
+    foreach ($mode in @('snapshot', 'foreground')) {
+        $errorText = ''
+        try {
+            if ($mode -eq 'snapshot') { [void](Build-Snapshot 'Editor') }
+            else { [void](Read-ActionFocus) }
+        } catch { $errorText = $_.Exception.Message }
+        Assert ($errorText.Contains('unlocked input desktop')) "Unavailable desktop did not block $mode"
+    }
+}
+
 Case "Embedded C# compiles without invoking Win32" {
     Assert ($null -ne ("OCUWin32" -as [type])) "C# native declarations did not compile"
 }
@@ -967,6 +994,39 @@ Case "A key chord is pressed with its modifiers in one real input and an active 
     $rejected = $false
     try { [void](Get-ForegroundKeyChord "hyper+a") } catch { $rejected = $true }
     Assert $rejected "An unknown modifier was accepted"
+}
+
+Case "Explicit foreground recovery from no active window sends one key and does not restore HWND zero" {
+    Reset-ForegroundDesktop
+    $script:desk.foreground = [IntPtr]::Zero; $script:desk.foregroundPid = 0
+    $script:operation | Add-Member NoteProperty tool 'press_key'
+    $script:operation | Add-Member NoteProperty foreground $true
+    $initial = Read-ActionFocus
+    Assert ($initial.hwnd -eq [IntPtr]::Zero) "Explicit recovery failed before the foreground session"
+    $failure = Invoke-ForegroundTestTyping '' 'ESC'
+    Assert ($null -eq $failure -and $script:desk.typed.Count -eq 1) "Recovery did not send exactly one key: $failure"
+    Assert (($script:desk.activations -join ',') -eq '101' -and $script:desk.foreground -eq [IntPtr]101) "Recovery tried to activate HWND zero"
+    Assert ($script:foregroundClick -eq 'notNeeded') "Recovery claimed to restore a nonexistent foreground"
+}
+Case "Recovery from no active window still waits for ongoing user input" {
+    Reset-ForegroundDesktop
+    $script:desk.foreground = [IntPtr]::Zero; $script:desk.foregroundPid = 0
+    Invoke-UserInput; $script:desk.onStep = @({ Invoke-UserInput })
+    $failure = Invoke-ForegroundTestTyping '' 'ESC'
+    Assert ($null -ne $failure -and $script:focusGuardYield -and -not $script:dispatched) "Zero foreground bypassed user input protection"
+    Assert ($script:desk.activations.Count -eq 0 -and $script:desk.typed.Count -eq 0) "Recovery interrupted the user's input"
+}
+Case "An input or foreground change after the idle check cancels recovery from HWND zero" {
+    foreach ($change in @('input', 'window')) {
+        Reset-ForegroundDesktop
+        $script:desk.foreground = [IntPtr]::Zero; $script:desk.foregroundPid = 0
+        $session = Start-ForegroundSession ([IntPtr]101)
+        if ($change -eq 'input') { Invoke-UserInput } else { Show-DeskWindow ([IntPtr]800) }
+        $blocked = $false
+        try { Enter-ForegroundSession $session ([IntPtr]101) } catch { $blocked = $true }
+        Assert ($blocked -and $script:focusGuardYield) "Recovery ignored a change before activation: $change"
+        Assert ($script:desk.claims -eq 0 -and $script:desk.activations.Count -eq 0) "Recovery took foreground after $change"
+    }
 }
 
 $failed = @($results | Where-Object { -not $_.passed })
