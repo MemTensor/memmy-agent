@@ -1029,6 +1029,25 @@ Case "An input or foreground change after the idle check cancels recovery from H
     }
 }
 
+foreach ($newForeground in @(800, 101, 0)) {
+    Case "Recovery from HWND zero yields after the claim (new HWND=$newForeground, held input if zero)" {
+        Reset-ForegroundDesktop
+        $script:desk.foreground = [IntPtr]::Zero; $script:desk.foregroundPid = 0
+        function Send-ForegroundClaim {
+            $script:desk.claims++
+            $script:desk.tick++
+            if ($newForeground -eq 0) { $script:desk.held = $true }
+            else { Show-DeskWindow ([IntPtr]$newForeground) }
+            Invoke-UserInput
+            return $true
+        }
+        $failure = Invoke-ForegroundTestTyping '' 'ESC'
+        Assert ($null -ne $failure -and $script:focusGuardYield -and -not $script:dispatched) "Recovery did not yield before sending the key"
+        Assert ($script:desk.claims -eq 1 -and $script:desk.activations.Count -eq 0 -and $script:desk.typed.Count -eq 0) "Recovery activated a window or sent a key"
+        Assert ($script:desk.foreground -eq [IntPtr]$newForeground) "Recovery changed the foreground"
+    }
+}
+
 $failed = @($results | Where-Object { -not $_.passed })
 [pscustomobject]@{ passed = $results.Count - $failed.Count; failed = $failed.Count; tests = $results.ToArray() } | ConvertTo-Json -Depth 6
 if ($failed.Count) { exit 1 }

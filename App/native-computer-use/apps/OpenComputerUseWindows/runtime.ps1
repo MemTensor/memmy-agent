@@ -1095,7 +1095,12 @@ function Enter-ForegroundSession($session, [IntPtr]$hwnd) {
             Yield-UserInput "Input or foreground changed before recovery. Nothing was sent. Observe the target again."
         }
         if (-not (Send-ForegroundClaim)) { throw "Windows did not accept input from Computer Use. Nothing was sent." }
-        $session.inputTick = (Wait-OwnInputSettled $beforeClaim).inputTick
+        $afterClaim = Wait-OwnInputSettled $beforeClaim
+        if ($session.previous.hwnd -eq [IntPtr]::Zero -and
+            ($afterClaim.hwnd -ne [IntPtr]::Zero -or (Test-ForegroundInputHeld))) {
+            Yield-UserInput "Input or foreground changed during recovery. No target action was sent. Observe the target again."
+        }
+        $session.inputTick = $afterClaim.inputTick
         $session.activated = $true
         Set-ForegroundWindowTo $hwnd
         $deadline = (Get-EpochMilliseconds) + 800
