@@ -126,6 +126,33 @@ describe("project hook runtime", () => {
     expect(renderProjectKnowledge({ enabled: true, evidence: [{ id: "a", title: "标题", content: "内容" }] }))
       .toContain('"title":"标题"');
   });
+
+  it("fits the knowledge block to a host limit only when the block is over it", () => {
+    // Claude Code replaces a hook context string over 10,000 characters with a file path and a short preview.
+    const record = (index: number, length: number) => ({
+      id: `source-${index}`, title: `制度 ${index}`, content: "规".repeat(length)
+    });
+    const large = { enabled: true, evidence: Array.from({ length: 8 }, (_, index) => record(index + 1, 3000)) };
+    const unlimited = renderProjectKnowledge(large);
+    expect(unlimited.length).toBeGreaterThan(10_000);
+
+    const fitted = renderProjectKnowledge(large, { maxChars: 10_000 });
+    expect(fitted.length).toBeLessThanOrEqual(10_000);
+    expect(fitted.startsWith('<memmy_knowledge_context source="project">\n')).toBe(true);
+    expect(fitted.endsWith("\n</memmy_knowledge_context>")).toBe(true);
+    // Every line is still one JSON record, in the backend's ranking order, and the first three are whole.
+    const records = fitted.split("\n").slice(2, -1).map((line) => JSON.parse(line) as { id: string; content: string });
+    expect(records.map((item) => item.id)).toEqual(large.evidence.slice(0, records.length).map((item) => item.id));
+    expect(records.slice(0, 3).map((item) => item.content.length)).toEqual([3000, 3000, 3000]);
+
+    // A block already within the limit is returned exactly as without one.
+    const small = { enabled: true, evidence: [record(1, 3000), record(2, 3000), record(3, 600), record(4, 2700)] };
+    expect(renderProjectKnowledge(small).length).toBeLessThanOrEqual(10_000);
+    expect(renderProjectKnowledge(small, { maxChars: 10_000 })).toBe(renderProjectKnowledge(small));
+    // So is any block when the limit is above the block's own budget, or is not a usable number.
+    expect(renderProjectKnowledge(large, { maxChars: 50_000 })).toBe(unlimited);
+    expect(renderProjectKnowledge(large, { maxChars: Number.NaN })).toBe(unlimited);
+  });
 });
 
 async function requestBody(request: IncomingMessage): Promise<Record<string, unknown>> {

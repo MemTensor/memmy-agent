@@ -29,6 +29,10 @@ const MODE = ${JSON.stringify(options.mode)};
 const CONFIG_URL = new URL("./memmy-project-config.json", import.meta.url);
 // 知识库检索只在带提问的事件上用；提问最多取这么长，与运行时的上限一致。
 const KNOWLEDGE_QUERY_MAX_CHARS = 8000;
+// Claude Code swaps a hook context string longer than this for a file path and a 2,000-character
+// preview, and does not ask the model to open the file. Its prompt-submit context is the knowledge
+// block alone, so the block is asked for at that size. Other hosts are given no limit.
+const KNOWLEDGE_CONTEXT_MAX_CHARS = MODE === "claude-code" ? 10000 : undefined;
 
 async function main() {
   const payload = parseJson(await readStdin()) || {};
@@ -149,7 +153,8 @@ async function projectKnowledgeContext(payload, prompt) {
     return normalizeText(await recallProjectKnowledge({
       configUrl: CONFIG_URL,
       query,
-      workspace: workspacePath(payload) || null
+      workspace: workspacePath(payload) || null,
+      maxChars: KNOWLEDGE_CONTEXT_MAX_CHARS
     }));
   } catch {
     return "";
