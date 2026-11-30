@@ -346,6 +346,36 @@ describe("memory LLM thinking configuration", () => {
   );
 
   it.each(["sglang", "vllm"] as const)(
+    "replaces malformed chat_template_kwargs for the %s provider",
+    async (provider) => {
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const client = createLlmClient(llmConfig({
+        provider,
+        vendor: "qwen",
+        endpoint: `https://${provider}.example/v1`,
+        model: "qwen3.8-27b",
+        enableThinking: true,
+        extraBody: {
+          chat_template_kwargs: "invalid",
+          tokenizer_option: "preserved"
+        }
+      }));
+
+      await client.complete([{ role: "user", content: "filter" }], {
+        operation: "retrieval.filter",
+        thinkingMode: "disabled"
+      });
+
+      expect(requestBody(fetchMock)).toMatchObject({
+        chat_template_kwargs: { enable_thinking: false },
+        tokenizer_option: "preserved"
+      });
+      expect(requestBody(fetchMock)).not.toHaveProperty("enable_thinking");
+    }
+  );
+
+  it.each(["sglang", "vllm"] as const)(
     "routes inferred thinking styles through chat_template_kwargs for the %s provider",
     async (provider) => {
       const fetchMock = openAiFetch();

@@ -1,7 +1,11 @@
 import { get_encoding } from "tiktoken";
 import { randomUUID } from "node:crypto";
 import { openCodeGoLlmHeaders } from "./opencode-go.js";
-import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
+import {
+  isOpenAiCompatibleSelfHostedProvider,
+  MEMORY_SUMMARY_MAX_TOKENS,
+  type LlmConfig
+} from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { isRecord } from "../utils/json.js";
 import { resolveMemoryAgentRegion } from "./agent-region.js";
@@ -130,7 +134,7 @@ class HttpLlmClient implements LlmClient {
     if (this.config.provider === "host") {
       return Boolean(this.config.endpoint);
     }
-    if (this.config.provider === "bedrock" || this.config.provider === "sglang" || this.config.provider === "vllm") {
+    if (this.config.provider === "bedrock" || isOpenAiCompatibleSelfHostedProvider(this.config.provider)) {
       return Boolean(this.config.endpoint && this.config.model);
     }
     return Boolean(this.config.model && (this.config.apiKey || this.config.endpoint));
@@ -346,12 +350,6 @@ class HttpLlmClient implements LlmClient {
     switch (this.config.provider) {
       case "openai_compatible":
         return this.completeOpenAiCompatible(messages, options);
-      case "sglang":
-      case "vllm":
-        if (!this.config.endpoint) {
-          throw new Error(`${this.config.provider} provider requires endpoint`);
-        }
-        return this.completeOpenAiCompatible(messages, options);
       case "openai_responses":
         return this.completeOpenAiResponses(messages, options);
       case "gemini":
@@ -363,6 +361,9 @@ class HttpLlmClient implements LlmClient {
       case "host":
         return this.completeHost(messages, options);
       default:
+        if (isOpenAiCompatibleSelfHostedProvider(this.config.provider)) {
+          return this.completeOpenAiCompatible(messages, options);
+        }
         throw new Error(`unsupported LLM provider: ${this.config.provider}`);
     }
   }
@@ -734,14 +735,12 @@ function openAiCompatibleThinkingPayload(
   const configuredChatTemplateKwargs = extraBody.chat_template_kwargs;
   const { reasoning_split, ...chatTemplateThinking } = thinking.fields;
   if (
-    (provider !== "sglang" && provider !== "vllm") ||
-    Object.keys(chatTemplateThinking).length === 0 ||
-    (configuredChatTemplateKwargs !== undefined &&
-      !isRecord(configuredChatTemplateKwargs))
+    !isOpenAiCompatibleSelfHostedProvider(provider) ||
+    Object.keys(chatTemplateThinking).length === 0
   ) {
     return { fields: thinking.fields, extraBody };
   }
-  const chatTemplateKwargs = configuredChatTemplateKwargs ?? {};
+  const chatTemplateKwargs = isRecord(configuredChatTemplateKwargs) ? configuredChatTemplateKwargs : {};
 
   return {
     fields: reasoning_split === undefined ? {} : { reasoning_split },

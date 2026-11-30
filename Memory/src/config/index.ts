@@ -29,6 +29,16 @@ const LLM_PROVIDER_NAMES = [
 
 export type LlmProviderName = (typeof LLM_PROVIDER_NAMES)[number];
 
+const LLM_RUNTIME_PROVIDER_EXCLUSIONS = new Set<LlmProviderName>([
+  "",
+  "local_only",
+  "openai_responses"
+]);
+
+export function isOpenAiCompatibleSelfHostedProvider(provider: LlmProviderName): boolean {
+  return provider === "sglang" || provider === "vllm";
+}
+
 export type LlmVendorName =
   | ""
   | "openai_compatible"
@@ -967,17 +977,14 @@ function memoryRuntimeProvider(
   return memoryLlmProvider(provider);
 }
 
+function isLlmRuntimeProvider(provider: string): provider is LlmProviderName {
+  const normalized = provider as LlmProviderName;
+  return LLM_PROVIDER_NAMES.includes(normalized) && !LLM_RUNTIME_PROVIDER_EXCLUSIONS.has(normalized);
+}
+
 function memoryLlmProvider(provider: string): LlmProviderName {
   if (provider === "google") return "gemini";
-  const normalized = provider as LlmProviderName;
-  if (
-    normalized !== "" &&
-    normalized !== "local_only" &&
-    normalized !== "openai_responses" &&
-    LLM_PROVIDER_NAMES.includes(normalized)
-  ) {
-    return normalized;
-  }
+  if (isLlmRuntimeProvider(provider)) return provider;
   return "openai_compatible";
 }
 
@@ -1014,7 +1021,9 @@ function memoryLlmVendor(
       } as const)[provider as "dashscope" | "moonshot" | "qianfan" | "volcengine" | "xiaomi_mimo"]
         ?? provider as LlmVendorName;
     default:
-      return runtimeProvider === "openai_compatible" ? "openai_compatible" : "";
+      return runtimeProvider === "openai_compatible" || isOpenAiCompatibleSelfHostedProvider(runtimeProvider)
+        ? "openai_compatible"
+        : "";
   }
 }
 
