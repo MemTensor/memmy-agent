@@ -1,4 +1,8 @@
 import { isCreditModelError } from "../../model/http.js";
+import { isImportedSkill } from "../../storage/imported-skill.js";
+import type { EpisodeSelectionContext } from "../session/episode-selection.js";
+import { embeddingIdentity, vectorEmbeddingIdentity } from "../../model/embedding-identity.js";
+import { l2VectorCacheKey, readL2VectorCache } from "./l2-vector-cache.js";
 import { isRecord } from "../../utils/json.js";
 
 export class SummaryModelUnconfiguredError extends Error {
@@ -390,16 +394,26 @@ export class EmbeddingJobProcessor {
 
   enqueueEmbeddingRetryAfterFailure(item: PreparedEmbeddingJob, error: unknown): boolean {
     if (isCreditModelError(error)) return false;
-    if (this.deps.repos.processing.get(item.memory.id)) return false;
-    const retry = this.deps.enqueueEmbeddingRetry(
-      item.memory,
-      item.text,
-      this.deps.nowIso(),
-      item.vectorField
-    );
-    this.deps.appendEmbeddingRetryChange(retry, "queued", undefined, {
-      code: "embedding_error",
-      message: error instanceof Error ? error.message : String(error)
+    return this.deps.repos.transaction(() => {
+      let memory = item.memory;
+      let text = item.text;
+      if (isImportedSkill(memory)) {
+        const current = this.deps.repos.memories.get(memory.id);
+        if (!current || !this.deps.repos.isImportedSkillEligibleForEmbedding(current)) {
+          this.deps.repos.memories.deleteVector(memory.id, item.vectorField);
+          this.deps.repos.runtime.deleteEmbeddingRetriesForMemory(memory.id);
+          return true;
+        }
+        memory = current;
+        text = embeddingTextForMemory(current);
+      }
+      if (this.deps.repos.processing.get(memory.id)) return false;
+      const retry = this.deps.enqueueEmbeddingRetry(memory, text, this.deps.nowIso(), item.vectorField);
+      this.deps.appendEmbeddingRetryChange(retry, "queued", undefined, {
+        code: "embedding_error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+      return true;
     });
   }
 

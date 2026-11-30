@@ -5117,75 +5117,9 @@ export class RuntimeRepository {
     const leaseUntil = new Date(Date.now() + leaseSeconds * 1000).toISOString();
     const eligibility = mainQueueEligibility(at, { targetMemoryIds, allowedJobTypes, excludedJobTypes });
     const transaction = this.db.transaction(() => {
-      const candidates = this.db
-        .prepare(
-          `SELECT *, ${evolutionJobPrioritySql()} AS queue_priority
-           FROM evolution_jobs
-           WHERE (status = 'queued'
-              OR (status = 'leased' AND leased_until IS NOT NULL AND leased_until <= ?))
-             AND attempts < max_attempts
-             AND COALESCE(json_extract(payload_json, '$.creditState'), '') <> 'PAUSED_CREDIT'
-             AND NOT (
-               job_type = 'reward'
-               AND json_extract(payload_json, '$.l1MemoryId') IS NOT NULL
-               AND (
-                 json_extract(payload_json, '$.polarity') IS NULL
-                 OR json_extract(payload_json, '$.polarity') = 'positive'
-               )
-               AND EXISTS (
-                 SELECT 1
-                 FROM memory_processing_state
-                 JOIN memories ON memories.id = memory_processing_state.memory_id
-                 WHERE memory_processing_state.memory_id =
-                   CAST(json_extract(evolution_jobs.payload_json, '$.l1MemoryId') AS TEXT)
-                   AND NOT EXISTS (
-                     SELECT 1
-                     FROM memory_vector_entries
-                     WHERE memory_vector_entries.memory_id = memory_processing_state.memory_id
-                       AND memory_vector_entries.vector_field = 'vec_summary'
-                   )
-                   AND (
-                     memory_processing_state.state IN ('embedding_pending', 'embedding')
-                   OR memory_processing_state.state IN ('summary_pending', 'summarizing')
-                   )
-               )
-             )
-             AND (
-               json_extract(payload_json, '$.runAfter') IS NULL
-               OR CAST(json_extract(payload_json, '$.runAfter') AS TEXT) <= ?
-             )
-             AND (
-               job_type NOT IN ('l3_world_model_update', 'work_memory_extract')
-               OR (
-                 scope_key IS NOT NULL
-                 AND scope_seq IS NOT NULL
-                 AND NOT EXISTS (
-                   SELECT 1
-                   FROM evolution_jobs AS leased_l3_job
-                   WHERE leased_l3_job.job_type = evolution_jobs.job_type
-                     AND leased_l3_job.scope_key = evolution_jobs.scope_key
-                     AND leased_l3_job.status = 'leased'
-                     AND leased_l3_job.id <> evolution_jobs.id
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1
-                   FROM evolution_jobs AS earlier_l3_job
-                   WHERE earlier_l3_job.job_type = evolution_jobs.job_type
-                     AND earlier_l3_job.scope_key = evolution_jobs.scope_key
-                     AND earlier_l3_job.scope_seq < evolution_jobs.scope_seq
-                     AND earlier_l3_job.status IN ('queued', 'leased', 'failed')
-                 )
-               )
-             )
-             ${allowedJobTypes ? `AND job_type IN (${allowedJobTypes.map(() => "?").join(", ")})` : ""}
-             ${excludedJobTypes?.length ? `AND job_type NOT IN (${excludedJobTypes.map(() => "?").join(", ")})` : ""}
-             ${targetFilter}
-           ORDER BY ${evolutionJobOrderSql()}
-           LIMIT ?`
-        )
-        .all(at, at, ...(allowedJobTypes ?? []), ...(excludedJobTypes ?? []), ...(targetMemoryIds ?? []), limit) as Array<SqlJobRow & {
-          queue_priority: number;
-        }>;
+      const candidates = this.db.prepare(`SELECT *, ${evolutionJobPrioritySql()} AS queue_priority
+        FROM evolution_jobs WHERE ${eligibility.sql} ORDER BY ${evolutionJobOrderSql()} LIMIT ?`)
+        .all(...eligibility.params, limit) as Array<SqlJobRow & { queue_priority: number }>;
       const queuePriority = candidates[0]?.queue_priority;
       const rows = priorityCohortOnly && queuePriority !== undefined
         ? candidates.filter((row) => row.queue_priority === queuePriority)
@@ -5216,43 +5150,117 @@ export class RuntimeRepository {
     return transaction();
   }
 
-  completeJob(id: string, at = nowIso()): EvolutionJobRecord | undefined {
-    this.db
-      .prepare(
-        `UPDATE evolution_jobs
-         SET status = 'succeeded',
-             payload_json = json_remove(payload_json, '$.modelSteps'),
-             leased_until = NULL,
-             updated_at = ?
-         WHERE id = ?`
-      )
-      .run(at, id);
-    return this.getJob(id);
+  /** Claim the specific WRR-selected candidate; never substitute a legacy head. */
+  claimQueuedJob(id: string, input: QueueEligibilityOptions & {
+    at?: string; leaseSeconds?: number; owner?: string;
+  } = {}): EvolutionJobRecord | undefined {
+    const at = input.at ?? nowIso();
+    const leaseUntil = new Date(Date.parse(at) + (input.leaseSeconds ?? 60) * 1000).toISOString();
+    const eligibility = mainQueueEligibility(at, input);
+    return this.db.transaction(() => {
+      const row = this.db.prepare(`UPDATE evolution_jobs SET
+          attempts = attempts + CASE WHEN status = 'leased' THEN 0 ELSE 1 END,
+          lease_recovery_count = lease_recovery_count + CASE WHEN status = 'leased' THEN 1 ELSE 0 END,
+          status = 'leased', leased_until = ?, lease_owner = ?, lease_token = ?,
+          lease_count = lease_count + 1, available_at = NULL, updated_at = ?
+        WHERE id = ? AND (${eligibility.sql}) RETURNING *`)
+        .get(leaseUntil, input.owner ?? this.leaseOwner, newId("lease"), at, id, ...eligibility.params) as SqlJobRow | undefined;
+      return row ? jobFromSql(row) : undefined;
+    })();
   }
 
-  pauseForCredits(id: string, at = nowIso()): EvolutionJobRecord | undefined {
-    this.db.prepare(`UPDATE evolution_jobs SET status='queued', leased_until=NULL,
-      attempts=MAX(0, attempts-1), last_error='PAUSED_CREDIT', updated_at=?,
-      payload_json=json_set(payload_json, '$.creditState', 'PAUSED_CREDIT', '$.runAfter', '9999-12-31T00:00:00.000Z')
-      WHERE id=? AND status='leased'`).run(at,id);
-    return this.getJob(id);
+  /** A missing claim is reserved for unowned legacy/admin rows only. */
+  private jobClaimWhere(claim: EvolutionJobRecord | undefined, at: string): { sql: string; params: SqlValue[] } {
+    return claim ? {
+      sql: "status = 'leased' AND lease_owner = ? AND lease_token = ? AND leased_until > ?",
+      params: [claim.leaseOwner ?? "", claim.leaseToken ?? "", at]
+    } : { sql: "status IN ('queued', 'leased') AND lease_owner IS NULL AND lease_token IS NULL", params: [] };
   }
+
+  isJobLeaseHeld(job: EvolutionJobRecord, at = nowIso()): boolean {
+    if (!job.leaseOwner || !job.leaseToken) return false;
+    const claim = this.jobClaimWhere(job, at);
+    return Boolean(this.db.prepare(`SELECT 1 FROM evolution_jobs WHERE id = ? AND ${claim.sql}`)
+      .get(job.id, ...claim.params));
+  }
+
+  renewJobLease(job: EvolutionJobRecord, leaseSeconds = 60, at = nowIso()): EvolutionJobRecord | undefined {
+    if (!job.leaseOwner || !job.leaseToken) return undefined;
+    const claim = this.jobClaimWhere(job, at);
+    const until = new Date(Date.parse(at) + Math.max(1, leaseSeconds) * 1000).toISOString();
+    const result = this.db.prepare(`UPDATE evolution_jobs SET leased_until = MAX(leased_until, ?), updated_at = ?
+      WHERE id = ? AND ${claim.sql}`).run(until, at, job.id, ...claim.params);
+    return result.changes > 0 ? this.getJob(job.id) : undefined;
+  }
+
+  completeJob(id: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
+    const where = this.jobClaimWhere(claim, at);
+    const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'succeeded',
+      payload_json = json_remove(payload_json, '$.modelSteps'),
+      leased_until = NULL, lease_owner = NULL, lease_token = NULL,
+      available_at = NULL, blocked_reason = NULL, updated_at = ?
+      WHERE id = ? AND ${where.sql}`).run(at, id, ...where.params);
+    return result.changes > 0 ? this.getJob(id) : undefined;
+  }
+
+  /**
+   * Puts a failed job this run still holds back in the queue to run after `runAfter`. A refunded
+   * attempt means the run did not count as a failure (waiting for a configuration fix);
+   * `minMaxAttempts` raises the failure limit. Returns undefined when the run lost its lease.
+   */
+  rescheduleFailedJob(id: string, input: {
+    runAfter: string;
+    error: string;
+    refundAttempt?: boolean;
+    minMaxAttempts?: number;
+    at?: string;
+  }, claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
+    const at = input.at ?? nowIso();
+    const where = this.jobClaimWhere(claim, at);
+    const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'queued', leased_until = NULL,
+      lease_owner = NULL, lease_token = NULL, available_at = ?, blocked_reason = NULL, last_error = ?,
+      failure_count = failure_count + CASE WHEN ? THEN 0 ELSE 1 END,
+      attempts = CASE WHEN ? THEN MAX(0, attempts - 1) ELSE attempts END,
+      max_attempts = MAX(max_attempts, ?), updated_at = ?,
+      payload_json = json_set(payload_json, '$.runAfter', ?)
+      WHERE id = ? AND ${where.sql}`).run(
+      input.runAfter, input.error, input.refundAttempt ? 1 : 0, input.refundAttempt ? 1 : 0,
+      input.minMaxAttempts ?? 0, at, input.runAfter, id, ...where.params
+    );
+    return result.changes > 0 ? this.getJob(id) : undefined;
+  }
+
+  pauseForCredits(id: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
+    const where = this.jobClaimWhere(claim, at);
+    const runAfter = "9999-12-31T00:00:00.000Z";
+    const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'queued',
+      leased_until = NULL, lease_owner = NULL, lease_token = NULL, available_at = ?, blocked_reason = 'credits',
+      attempts = MAX(0, attempts - 1), last_error = 'PAUSED_CREDIT', updated_at = ?,
+      payload_json = json_set(payload_json, '$.creditState', 'PAUSED_CREDIT', '$.runAfter', ?)
+      WHERE id = ? AND status = 'leased' AND ${where.sql}`).run(runAfter, at, runAfter, id, ...where.params);
+    return result.changes ? this.getJob(id) : undefined;
+  }
+
   creditPausedJobs(limit = 100, afterId = ""): EvolutionJobRecord[] {
-    return (this.db.prepare(`SELECT * FROM evolution_jobs WHERE status='queued'
-      AND json_extract(payload_json, '$.creditState')='PAUSED_CREDIT' AND id > ?
+    return (this.db.prepare(`SELECT * FROM evolution_jobs WHERE status = 'queued'
+      AND json_extract(payload_json, '$.creditState') = 'PAUSED_CREDIT' AND id > ?
       ORDER BY id LIMIT ?`).all(afterId, limit) as SqlJobRow[]).map(jobFromSql);
   }
+
   resumeCreditJob(id: string, at = nowIso()): EvolutionJobRecord | undefined {
-    this.db.prepare(`UPDATE evolution_jobs SET last_error=NULL, updated_at=?,
-      payload_json=json_remove(payload_json, '$.creditState', '$.runAfter')
-      WHERE id=? AND status='queued' AND json_extract(payload_json, '$.creditState')='PAUSED_CREDIT'`).run(at,id);
-    return this.getJob(id);
+    const result = this.db.prepare(`UPDATE evolution_jobs SET last_error = NULL, updated_at = ?,
+      blocked_reason = NULL, available_at = NULL,
+      payload_json = json_remove(payload_json, '$.creditState', '$.runAfter')
+      WHERE id = ? AND status = 'queued' AND json_extract(payload_json, '$.creditState') = 'PAUSED_CREDIT'`).run(at, id);
+    return result.changes ? this.getJob(id) : undefined;
   }
-  saveModelStep(id: string, key: string, value: unknown, at = nowIso()): void {
+
+  saveModelStep(id: string, key: string, value: unknown, at = nowIso(), claim?: EvolutionJobRecord): void {
     if (!/^[a-f0-9]{64}_[0-9]+$/.test(key)) throw new Error("Invalid model step key");
-    const result=this.db.prepare(`UPDATE evolution_jobs SET updated_at=?,
-      payload_json=json_set(payload_json, ?, json(?)) WHERE id=? AND status='leased'`)
-      .run(at, `$.modelSteps.${key}`, toJson(value), id);
+    const where = this.jobClaimWhere(claim, at);
+    const result = this.db.prepare(`UPDATE evolution_jobs SET updated_at = ?,
+      payload_json = json_set(payload_json, ?, json(?)) WHERE id = ? AND status = 'leased' AND ${where.sql}`)
+      .run(at, `$.modelSteps.${key}`, toJson(value), id, ...where.params);
     if (result.changes !== 1) throw new Error("Model step lost its job lease");
   }
 
@@ -5592,12 +5600,25 @@ export class RuntimeRepository {
     return row ? embeddingRetryFromSql(row) : undefined;
   }
 
-  saveEmbeddingRetryModelStep(id: string, claim: { workerId: string; leaseUntil: number }, key: string, value: unknown, now: number): void {
+  getEmbeddingRetries(ids: readonly string[]): EmbeddingRetryRecord[] {
+    if (ids.length === 0) return [];
+    const statement = this.db.prepare(`
+      SELECT * FROM embedding_retry_queue
+      WHERE id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+    `);
+    const rows: SqlEmbeddingRetryRow[] = [];
+    for (let offset = 0; offset < ids.length; offset += 500) {
+      rows.push(...statement.all(toJson(ids.slice(offset, offset + 500))) as SqlEmbeddingRetryRow[]);
+    }
+    return rows.map(embeddingRetryFromSql);
+  }
+
+  saveEmbeddingRetryModelStep(id: string, claim: { workerId: string; leaseUntil: number; leaseToken: string }, key: string, value: unknown, now: number): void {
     if (!/^[a-f0-9]{64}_[0-9]+$/.test(key)) throw new Error("Invalid model step key");
     const result = this.db.prepare(`UPDATE embedding_retry_queue SET updated_at=?,
       model_steps_json=json_set(model_steps_json, ?, json(?))
-      WHERE id=? AND status='in_progress' AND claimed_by=? AND lease_until=?`)
-      .run(now, `$.${key}`, toJson(value), id, claim.workerId, claim.leaseUntil);
+      WHERE id=? AND status='in_progress' AND claimed_by=? AND lease_until=? AND lease_token=? AND lease_until>?`)
+      .run(now, `$.${key}`, toJson(value), id, claim.workerId, claim.leaseUntil, claim.leaseToken, now);
     if (result.changes !== 1) throw new Error("Model step lost its embedding retry lease");
   }
 
@@ -5903,22 +5924,10 @@ export class RuntimeRepository {
     const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 25)));
     const eligibility = retryQueueEligibility(input.now, input.targetMemoryIds);
     const transaction = this.db.transaction(() => {
-      const rows = this.db
-        .prepare(
-          `SELECT q.*
-           FROM embedding_retry_queue q
-           LEFT JOIN memories m ON m.id = q.target_id
-           WHERE (
-             q.status = 'pending'
-             OR (q.status = 'in_progress' AND q.lease_until IS NOT NULL AND q.lease_until <= ?)
-           )
-             AND q.next_attempt_at <= ?
-             AND COALESCE(q.last_error,'') <> 'PAUSED_CREDIT'
-             ${targetFilter}
-           ORDER BY ${embeddingRetryOrderSql()}
-           LIMIT ?`
-        )
-        .all(input.now, input.now, ...(input.targetMemoryIds ?? []), limit) as SqlEmbeddingRetryRow[];
+      const rows = this.db.prepare(`SELECT q.* FROM embedding_retry_queue q
+        LEFT JOIN memories m ON m.id = q.target_id WHERE ${eligibility.sql}
+        ORDER BY ${embeddingRetryOrderSql()} LIMIT ?`)
+        .all(...eligibility.params, limit) as SqlEmbeddingRetryRow[];
       const claimed: EmbeddingRetryRecord[] = [];
       for (const row of rows) {
         const leaseToken = newId("retry_lease");
@@ -6132,7 +6141,7 @@ export class RuntimeRepository {
     const result = this.db
       .prepare(
         `UPDATE embedding_retry_queue
-         SET status = 'succeeded',
+         SET status = 'succeeded', blocked_reason = NULL,
              model_steps_json = '{}',
              next_attempt_at = ?,
              claimed_by = NULL,

@@ -1,4 +1,9 @@
 import { isCreditModelError } from "../../model/http.js";
+import { importedSkillDescription, importedSkillSourceDir, isImportedSkill } from "../../storage/imported-skill.js";
+import { budgetInjection } from "./injection-budget.js";
+import { skillInjectionDescription } from "./skill-injection-description.js";
+import { setImmediate as yieldToIO } from "node:timers/promises";
+import type { SeededChannelScores } from "../../algorithm/plugin-algorithms.js";
 import type {
   RetrievalQueryExtract,
   RetrievalResult

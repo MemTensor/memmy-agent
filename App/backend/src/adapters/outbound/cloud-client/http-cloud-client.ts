@@ -81,6 +81,8 @@ const DEFAULT_TIMEOUT_MS = 5_000;
 const CLOUD_VERIFICATION_TIMEOUT_MS = 10_000;
 const CLOUD_SOCIAL_LOGIN_TIMEOUT_MS = 20_000;
 const CLOUD_COMPOSIO_ROUTER_TIMEOUT_MS = 60_000;
+/** Cloud polls the asynchronous ASR job for both plain and speaker-separated recordings. */
+const CLOUD_ASR_TIMEOUT_MS = 600_000;
 const CLOUD_CREDITS_EXPORT_TIMEOUT_MS = 120_000;
 const CLOUD_COMPOSIO_UNAVAILABLE_MESSAGE = "工具连接服务暂时不可用";
 const CLOUD_COMPOSIO_SERVICE_UNAVAILABLE_CODE = 60020;
@@ -203,7 +205,7 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
         },
         lang: "zh",
         deviceId,
-        toError: toCloudVerificationError
+        toError: input.email ? toCloudVerificationError : toCloudPhoneVerificationError
       });
 
       return toCloudLoginResult(data);
@@ -454,8 +456,12 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
       const form = new FormData();
       const audio = input.audioBase64.replace(/^data:[^,]+;base64,/, "");
       form.set("file", new Blob([new Uint8Array(Buffer.from(audio, "base64"))], { type: input.mimeType }), "recording");
-      form.set("model", "asr"); form.set("responseFormat", "json");
-      const data = await requestCloudData<unknown>(fetchImpl, baseUrl, timeoutMs, "/api/agentAsr/transcriptions", {
+      form.set("model", "asr");
+      form.set("responseFormat", "json");
+      if (input.durationMs !== undefined) form.set("durationMs", String(input.durationMs));
+      if (input.diarization) form.set("diarization", "true");
+      const asrTimeoutMs = Math.max(timeoutMs, CLOUD_ASR_TIMEOUT_MS);
+      const data = await requestCloudData<unknown>(fetchImpl, baseUrl, asrTimeoutMs, "/api/agentAsr/transcriptions", {
         body: form,
         toError: (status, envelope) => Object.assign(new Error(envelope.message || "ASR request failed"), {
           code: envelope.businessCode === "CREDIT_INSUFFICIENT" || envelope.code === 40308 ? "CREDIT_INSUFFICIENT"
@@ -634,7 +640,10 @@ async function requestCloudData<T>(
       "x-agent-region": normalizeAgentRegion(process.env.MEMMY_APP_EDITION)
     },
     body: options.body instanceof FormData ? options.body : options.body === undefined ? undefined : JSON.stringify(options.body),
-    signal: AbortSignal.timeout(timeoutMs)
+    signal
+  });
+  const envelope = await readCloudEnvelope(response).catch((error: unknown) => {
+    throw signal.aborted ? signal.reason : error;
   });
 
   if (!response.ok || envelope.code !== 0) {
@@ -1124,6 +1133,9 @@ function toCloudVerificationError(status: number, envelope: CloudEnvelope): Erro
 
 /** Keeps phone HTTP/business throttling recognizable by the local API. */
 function toCloudPhoneVerificationError(status: number, envelope: CloudEnvelope): Error {
+  if (envelope.businessCode === "VERIFY_CODE_INVALID" || envelope.businessCode === "INVITATION_CODE_INVALID") {
+    return toCloudVerificationError(status, envelope);
+  }
   return Object.assign(new Error(envelope.message || `Cloud phone verification request failed with HTTP ${status}`), {
     code: classifyCloudError(status, envelope.code), status
   });

@@ -7,7 +7,7 @@ import type { WorkerRunner, WorkerRunnerDeps } from "../../../src/service/worker
 import { accountRuntimeConfig, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
 
 const fixture = createMemoryServiceFixture();
-afterEach(() => { vi.unstubAllGlobals(); fixture.cleanup(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); fixture.cleanup(); });
 
 function setup(db?: MemoryDb, cache = false) {
   const config = accountRuntimeConfig();
@@ -38,17 +38,31 @@ function embeddingResponse(body: string) {
 }
 
 describe("durable paid embedding steps", () => {
-  it("migrates an existing v9 retry queue without losing pending work", () => {
+  it.each([[9, "009_token_usage_outbox"], [15, "015_isolated_panel_cache"]] as const)("migrates a v%i retry queue without losing pending work", (version, migration) => {
     const first = setup();
     first.runtime.enqueueEmbeddingRetry({ id: "old-retry", targetKind: "trace", targetId: "old-memory", vectorField: "vec_summary", sourceText: "saved input" });
-    first.db.db.exec(`ALTER TABLE embedding_retry_queue DROP COLUMN model_steps_json;
-      UPDATE schema_migrations SET id='009_token_usage_outbox', version=9 WHERE version=${SCHEMA_VERSION};`);
+    first.db.db.exec("ALTER TABLE embedding_retry_queue DROP COLUMN model_steps_json");
+    first.db.db.prepare("UPDATE schema_migrations SET id=?, version=? WHERE version=?").run(migration, version, SCHEMA_VERSION);
     const path = first.db.path;
     first.db.close();
     const restarted = setup(new MemoryDb({ path }));
     expect(restarted.db.schemaVersion().version).toBe(SCHEMA_VERSION);
     expect(restarted.runtime.getEmbeddingRetry("old-retry")).toMatchObject({ sourceText: "saved input", status: "pending" });
     expect(restarted.runtime.getEmbeddingRetryModelSteps("old-retry")).toBeUndefined();
+  });
+
+  it("preserves checkpoints written by the v10 credits branch on upgrade", () => {
+    const first = setup();
+    first.runtime.enqueueEmbeddingRetry({ id: "paid-retry", targetKind: "trace", targetId: "memory", vectorField: "vec_summary", sourceText: "paid input" });
+    const key = `${"a".repeat(64)}_0`;
+    first.db.db.prepare("UPDATE embedding_retry_queue SET model_steps_json = ? WHERE id = ?")
+      .run(JSON.stringify({ [key]: [0.3, 0.4] }), "paid-retry");
+    first.db.db.prepare("UPDATE schema_migrations SET id = '010_embedding_credit_checkpoints', version = 10 WHERE version = ?").run(SCHEMA_VERSION);
+    const path = first.db.path;
+    first.db.close();
+    const restarted = setup(new MemoryDb({ path }));
+    expect(restarted.db.schemaVersion().version).toBe(SCHEMA_VERSION);
+    expect(restarted.runtime.getEmbeddingRetryModelSteps("paid-retry")).toEqual({ [key]: [0.3, 0.4] });
   });
 
   it("keeps a successful vector through a local write failure and restart, isolated by job/user", async () => {
@@ -66,6 +80,8 @@ describe("durable paid embedding steps", () => {
     const path = first.db.path;
     first.db.close();
     const restarted = setup(new MemoryDb({ path }));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(restarted.runtime.getJob("job-a")!.availableAt!));
     restarted.runtime.requeueFailedJobs();
     const result = await restarted.runner.runLeasedEmbeddingJobs(restarted.runtime.leaseQueuedJobs(10));
     expect(result[0]?.succeeded).toBe(1);
@@ -102,6 +118,8 @@ describe("durable paid embedding steps", () => {
     const path = first.db.path;
     first.db.close();
     const restarted = setup(new MemoryDb({ path }));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(restarted.runtime.getJob("cached-b")!.availableAt!));
     restarted.runtime.requeueFailedJobs();
     await restarted.runner.runLeasedEmbeddingJobs(restarted.runtime.leaseQueuedJobs(10));
     expect(fetch).toHaveBeenCalledTimes(1);
@@ -169,10 +187,13 @@ describe("durable paid embedding steps", () => {
     const now = Date.now();
     const input = { id: "retry-a", targetKind: "trace" as const, targetId: "memory-a", vectorField: "vec_summary" as const, sourceText: "first", now };
     runtime.enqueueEmbeddingRetry(input);
-    const claim = { workerId: "worker", leaseUntil: now + 1000 };
-    runtime.claimDueEmbeddingRetries({ ...claim, now });
+    const [leased] = runtime.claimDueEmbeddingRetries({ workerId: "worker", leaseUntil: now + 1000, now });
+    if (!leased?.leaseToken) throw new Error("Expected a claimed retry");
+    const claim = { workerId: "worker", leaseUntil: now + 1000, leaseToken: leased.leaseToken };
     const key = `${"a".repeat(64)}_0`;
     expect(() => runtime.saveEmbeddingRetryModelStep("retry-a", { ...claim, workerId: "stale" }, key, { data: [] }, now)).toThrow(/lease/);
+    expect(() => runtime.saveEmbeddingRetryModelStep("retry-a", { ...claim, leaseToken: "prior" }, key, { data: [] }, now)).toThrow(/lease/);
+    expect(() => runtime.saveEmbeddingRetryModelStep("retry-a", claim, key, { data: [] }, claim.leaseUntil)).toThrow(/lease/);
     runtime.saveEmbeddingRetryModelStep("retry-a", claim, key, { data: [] }, now);
     expect(runtime.getEmbeddingRetryModelSteps("retry-a")?.[key]).toEqual({ data: [] });
     runtime.enqueueEmbeddingRetry({ ...input, sourceText: "different" });

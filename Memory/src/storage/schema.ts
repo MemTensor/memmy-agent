@@ -5,8 +5,8 @@ import type Database from "better-sqlite3";
 import { installQueueSchedulingSchema } from "./queue-scheduling-schema.js";
 import { memoryCaptureQaHash, normalizeMemoryCaptureSource } from "../utils/memory-capture-claim.js";
 
-export const SCHEMA_VERSION = 10;
-export const SCHEMA_MIGRATION_ID = "010_embedding_credit_checkpoints";
+export const SCHEMA_VERSION = 16;
+export const SCHEMA_MIGRATION_ID = "016_embedding_credit_checkpoints";
 const API_LOG_SOURCE_AGENT_MIGRATION_FROM_VERSION = 2;
 const PROCESSING_TAGS = new Set([
   "摘要排队中",
@@ -835,7 +835,7 @@ export function migrate(db: Database.Database): void {
   const hasMemories = tableExists(db, "memories");
   const version = currentSchemaVersion(db);
 
-  if (hasMemories && version !== SCHEMA_VERSION && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9) {
+  if (hasMemories && (version < 2 || version > SCHEMA_VERSION)) {
     throw new Error(
       `Unsupported memory database schema version ${version}; the database was left unchanged`
     );
@@ -876,6 +876,7 @@ export function migrate(db: Database.Database): void {
       }
       if (tableExists(db, "embedding_retry_queue")) {
         const needsLeaseCountBackfill = !columnExists(db, "embedding_retry_queue", "lease_count");
+        addColumnIfMissing(db, "embedding_retry_queue", "model_steps_json", "TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(model_steps_json))");
         addColumnIfMissing(db, "embedding_retry_queue", "blocked_reason", "TEXT");
         addColumnIfMissing(db, "embedding_retry_queue", "lease_token", "TEXT");
         addColumnIfMissing(db, "embedding_retry_queue", "lease_count", "INTEGER NOT NULL DEFAULT 0 CHECK (lease_count >= 0)");
@@ -908,9 +909,16 @@ export function migrate(db: Database.Database): void {
       for (const statement of statements) {
         db.prepare(statement).run();
       }
-      if (version > 0 && version < 10) {
-        addColumnIfMissing(db, "embedding_retry_queue", "model_steps_json", "TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(model_steps_json))");
-      }
+      // l3_items created by an earlier build of the new L3 lacks this column.
+      addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
+      installPanelSafetyTriggers(db);
+      // Remove derived data from the business file before installing the change journal.
+      for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'panel_cache_*'").all() as Array<{name:string}>)
+        db.exec(`DROP TRIGGER "${row.name.replaceAll('"', '""')}"`);
+      for (const table of ["panel_cache_meta","panel_memory_dirty","panel_log_dirty","panel_metric_dirty","panel_visibility_dirty","panel_memory_facts","panel_memory_visibility","panel_log_facts","panel_log_refs","panel_log_metrics"])
+        db.exec(`DROP TABLE IF EXISTS ${table}`);
+      installSourceChanges(db);
+      installFtsMappings(db);
       if (version > 0 && version < 5) {
         addColumnIfMissing(db, "recall_events", "query_id", "TEXT");
         addColumnIfMissing(db, "recall_events", "user_memory_candidate_ids_json", "TEXT NOT NULL DEFAULT '[]'");

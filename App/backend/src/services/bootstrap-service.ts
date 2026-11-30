@@ -5,6 +5,7 @@ import {
   type AppSettingsDto,
   type HealthStatus,
   type LegalAgreementUrls,
+  type LotteryStatus,
   type OnboardingStateDto,
   type PromotionFlags,
   type TokenUsageDto
@@ -38,7 +39,7 @@ export function createBootstrapService(options: CreateBootstrapServiceOptions): 
       const appSettings = bootstrap.getAppSettings();
       const onboarding = await reconcileImprovementProgram(options, appSettings, bootstrap.getOnboardingState());
       const [memoryHealth, cloudHealth, tokenUsage, legal, promotions, lotteryStatus, desktopContent] = await Promise.all([
-        getMemoryHealth(options.memoryClient),
+        getMemoryHealth(options.memoryClient, options.getMemoryUserId?.(), options.timeZone),
         getCloudHealth(options.cloudClient),
         refreshTokenUsage(options),
         getLegalUrls(options.cloudClient),
@@ -175,6 +176,14 @@ async function getPromotions(cloudClient: CloudClient): Promise<PromotionFlags> 
     return (await cloudClient.getPromotions()) ?? PROMOTIONS_FALLBACK;
   } catch {
     return PROMOTIONS_FALLBACK;
+  }
+}
+
+async function getLotteryStatus(cloudClient: CloudClient): Promise<LotteryStatus | undefined> {
+  try {
+    return await cloudClient.getLotteryStatus();
+  } catch {
+    return undefined;
   }
 }
 

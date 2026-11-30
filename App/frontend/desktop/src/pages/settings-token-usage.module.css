@@ -2,6 +2,7 @@
   --usage-ink: #111d1c;
   --usage-secondary: #3d514c;
   --usage-muted: #7f938d;
+  --usage-card-border: color-mix(in srgb, var(--color-border-stone) 56%, transparent);
   --usage-track: color-mix(in srgb, var(--color-border-stone) 52%, transparent);
   --usage-row-bg: color-mix(in srgb, var(--color-canvas-oat) 40%, transparent);
   --usage-row-hover: color-mix(in srgb, var(--color-canvas-oat) 75%, transparent);
@@ -594,6 +595,381 @@
   font-weight: 400;
 }
 
+.creditPlanRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border-stone) 30%, transparent);
+}
+
+.creditPlanRow strong {
+  font-size: var(--codex-text-sm);
+  font-weight: 600;
+}
+
+.creditTotal {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.creditTotal strong {
+  font-size: 32px;
+  line-height: 1.15;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.creditTotal span {
+  color: var(--usage-secondary);
+  font-size: var(--codex-text-sm);
+}
+
+.creditSources {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 24px;
+}
+
+.creditSource {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.creditSource span {
+  color: var(--usage-muted);
+  font-size: var(--codex-text-xs);
+}
+
+.creditSource strong {
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.flatPanel {
+  gap: 0;
+}
+
+.creditBucket {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px 0;
+}
+
+.creditBucket + .creditBucket {
+  border-top: 1px solid color-mix(in srgb, var(--color-border-stone) 30%, transparent);
+}
+
+.creditBucketHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.creditBucket h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.creditBucket p {
+  margin: 6px 0 0;
+  color: var(--usage-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.creditBucket aside {
+  flex: 0 0 auto;
+  color: var(--usage-ink);
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.creditMeter {
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--usage-track);
+}
+
+.creditMeter span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-action-sky);
+}
+
+.redeemNote {
+  grid-column: 2 / -1;
+  margin: 0;
+  color: var(--usage-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.redeemPending {
+  grid-column: 2 / -1;
+  margin: 0;
+  color: var(--usage-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.redeemInline {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 8px;
+  margin: 0 0 14px;
+  padding: 16px 20px;
+  border: 1px solid var(--usage-card-border);
+  border-radius: var(--radius-card, 16px);
+  background: var(--color-background-paper);
+}
+
+.redeemInline label { font-size:14px; font-weight:600; white-space:nowrap; }
+.redeemInline > input { min-width:0; width:100%; height:32px; box-sizing:border-box; padding:0 12px; border:1px solid var(--color-border-stone); border-radius:var(--radius-input,10px); background:var(--color-background-paper); color:var(--usage-ink); font:inherit; font-size:14px; }
+.redeemInline > input:focus-visible { outline:2px solid color-mix(in srgb, var(--color-action-sky) 35%, transparent); outline-offset:1px; }
+.redeemInline > button { height:32px; min-height:32px; padding:0 14px; font-size:12px; font-weight:600; box-shadow:none; }
+.redeemInline > button:hover:not(:disabled) { transform:none; }
+
+.ledgerToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+}
+
+.rangeSwitch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--usage-row-bg);
+}
+
+.rangeSwitch button {
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  padding: 4px 10px;
+  color: var(--usage-muted);
+  font-size: var(--codex-text-xs);
+  line-height: var(--codex-leading-xs);
+  cursor: pointer;
+}
+
+.rangeSwitch button[aria-pressed="true"] {
+  background: var(--color-background-paper);
+  color: var(--usage-ink);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-border-stone) 45%, transparent);
+}
+
+.rangeLabel,
+.ledgerNote,
+.ledgerEmpty {
+  color: var(--usage-muted);
+  font-size: var(--codex-text-xs);
+  line-height: var(--codex-leading-xs);
+}
+
+.ledgerNote,
+.ledgerEmpty {
+  margin: 0;
+}
+
+.ledgerNote {
+  padding-bottom: 12px;
+}
+
+.ledgerEmpty {
+  padding: 8px 0 4px;
+}
+
+.ledgerHead,
+.ledgerRow {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1.4fr) 64px minmax(72px, 108px);
+  gap: 12px;
+  align-items: start;
+}
+
+.ledgerHead {
+  padding-bottom: 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border-stone) 30%, transparent);
+  color: var(--usage-muted);
+  font-size: var(--codex-text-xs);
+}
+
+.ledgerHead span:nth-child(3),
+.ledgerRow strong {
+  text-align: right;
+}
+
+.ledgerRow {
+  padding: 12px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border-stone) 22%, transparent);
+  font-size: var(--codex-text-xs);
+}
+
+.ledgerRow:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.ledgerRow time,
+.ledgerRow span:last-child {
+  color: var(--usage-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ledgerRequest {
+  color: var(--usage-ink);
+  font-size: var(--codex-text-sm);
+  font-weight: 500;
+  line-height: var(--codex-leading-sm);
+}
+
+.ledgerRow strong {
+  color: var(--usage-ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+button.ledgerRow {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border-stone) 22%, transparent);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ledgerRequest em {
+  margin-right: 6px;
+  color: var(--usage-muted);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 500;
+}
+
+.ledgerRequest small {
+  display: block;
+  margin-top: 2px;
+  color: var(--usage-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.ledgerCalls {
+  padding: 0 0 8px 12px;
+}
+
+.ledgerCall {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1.4fr) 64px minmax(72px, 108px);
+  gap: 12px;
+  padding: 8px 0;
+  color: var(--usage-secondary);
+  font-size: var(--codex-text-xs);
+}
+
+.ledgerCall strong {
+  color: var(--usage-ink);
+  font-weight: 600;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ledgerChevronOpen {
+  transform: rotate(180deg);
+}
+
+.creditLowLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 0 12px;
+  color: var(--usage-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.creditLowLine button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--color-action-sky);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.creditsRefresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--color-action-sky);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.creditsRefresh:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.creditsRefreshSpin {
+  animation: credits-spin 0.8s linear infinite;
+}
+
+@keyframes credits-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+button.creditsAction {
+  width: fit-content;
+  max-width: 100%;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+button.creditsAction:hover:not(:disabled) {
+  transform: none;
+  box-shadow: none;
+}
+
 /* --- Responsive --- */
 
 @media (max-width: 640px) {
@@ -636,6 +1012,33 @@
 
   .byokSummaryMetrics {
     grid-template-columns: 1fr;
+  }
+
+  .creditSources {
+    grid-template-columns: 1fr;
+  }
+
+  .creditBucketHead,
+  .ledgerToolbar {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .creditBucket aside {
+    text-align: left;
+  }
+
+  .ledgerHead {
+    display: none;
+  }
+
+  .ledgerRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .ledgerRow time,
+  .ledgerRequest {
+    grid-column: 1 / -1;
   }
 }
 

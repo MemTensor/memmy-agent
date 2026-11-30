@@ -1,5 +1,6 @@
 /** Error envelope tests. */
 import Fastify from "fastify";
+import { ApiErrorBodySchema } from "@memmy/local-api-contracts";
 import { createHttpCloudClient } from "../../adapters/outbound/cloud-client/http-cloud-client.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryLayerError, MemoryLayerNetworkError } from "../../adapters/outbound/memory-client/index.js";

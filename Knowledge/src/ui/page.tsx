@@ -45,6 +45,13 @@ export interface KnowledgePageProps {
   connection: { baseUrl: string; localToken: string };
   language?: string;
   onSignIn?: () => void;
+  request?: (path: string, method?: string, body?: unknown, signal?: AbortSignal) => Promise<unknown>;
+  headerNotice?: ReactNode;
+  fileNotice?: ReactNode;
+  /** Optional presentation data until the service exposes per-base storage usage. */
+  storagePreview?: { byBase: Record<string, string>; totalUsed: string; totalLimit: string; exceeded: boolean };
+  /** Local presentation examples supplied by the host; omitted in the live page. */
+  limitPreview?: { kind: "sharing"; maxMembers?: number };
 }
 
 function sharedAccountLabel(member: KnowledgeMember, zh: boolean) {
@@ -347,6 +354,11 @@ export function KnowledgePage({
   connection,
   language = "zh",
   onSignIn,
+  request,
+  headerNotice,
+  fileNotice,
+  storagePreview,
+  limitPreview,
 }: KnowledgePageProps) {
   const zh = language.startsWith("zh");
   const t = (cn: string, en: string) => (zh ? cn : en);
@@ -370,7 +382,7 @@ export function KnowledgePage({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameName, setRenameName] = useState("");
-  const [shareOpen, setShareOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(limitPreview?.kind === "sharing");
   const [revokeTarget, setRevokeTarget] = useState<KnowledgeMember | null>(null);
   const [fileDeleteTarget, setFileDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [page, setPage] = useState(1);
@@ -441,6 +453,7 @@ export function KnowledgePage({
         body?: unknown,
         signal?: AbortSignal,
       ): Promise<T> => {
+        if (request) return await request(path, method, body, signal) as T;
         const encoded = encodeLocalBody(body);
         const started = Date.now();
         let response: Response;
@@ -500,7 +513,7 @@ export function KnowledgePage({
         }
         return data as T;
       },
-    [connection.baseUrl, connection.localToken],
+    [connection.baseUrl, connection.localToken, request],
   );
   const acceptSettings = useCallback(
     (value: KnowledgeSettings, fallback: "first" | "none" = "first") => {
@@ -1350,49 +1363,46 @@ export function KnowledgePage({
     <section className="memmy-knowledge">
       <style>{styles}</style>
 
-      {/* ============ 二级侧边栏 ============ */}
-      <aside className="mk-side" style={listWidth.sideStyle}>
-        <div className="mk-side-head">
-          <h2>{t("知识库", "Knowledge")}</h2>
-          <button
-            type="button"
-            className="mk-new-btn"
-            data-window-drag-exclusion="knowledge-create"
-            disabled={!settings || !settings.serviceAvailable}
-            aria-label={t("新建知识库", "New knowledge base")}
-            title={t("新建知识库", "New knowledge base")}
-            onClick={() => {
-              if (quotaReached) {
-                setLimitToast((value) => value + 1);
-                return;
-              }
-              setCreateOpen(true);
-            }}
-          >
-            <I d={IC.plus} size={16} />
-          </button>
-          {limitToast > 0 && quotaReached && (
-            <div className="mk-limit-toast" key={limitToast} role="alert">
-              {t(`知识库数量已达上限（${ownedBases.length}/${maxBases}）`, `Knowledge base limit reached (${ownedBases.length}/${maxBases})`)}
+      {/* ============ 二级侧边栏（仅知识库可用时出现） ============ */}
+      {listVisible && (
+        <>
+          <aside className="mk-side" style={listWidth.sideStyle}>
+            <div className="mk-side-head">
+              <h2>{t("知识库", "Knowledge")}</h2>
+              <button
+                type="button"
+                className="mk-new-btn"
+                data-window-drag-exclusion="knowledge-create"
+                aria-label={t("新建知识库", "New knowledge base")}
+                title={t("新建知识库", "New knowledge base")}
+                onClick={() => {
+                  if (quotaReached) {
+                    setLimitToast((value) => value + 1);
+                    return;
+                  }
+                  setCreateOpen(true);
+                }}
+              >
+                <I d={IC.plus} size={16} />
+              </button>
+              {limitToast > 0 && quotaReached && (
+                <div className="mk-limit-toast" key={limitToast} role="alert">
+                  {t(`知识库数量已达上限（${ownedBases.length}/${maxBases}）`, `Knowledge base limit reached (${ownedBases.length}/${maxBases})`)}
+                </div>
+              )}
             </div>
-          )}
-        </div>
-        {settings && settings.bases.length > 3 && (
-          <div className="mk-side-search">
-            <I d={IC.search} size={13} />
-            <input
-              value={kbQuery}
-              onChange={(event) => setKbQuery(event.target.value)}
-              placeholder={t("搜索知识库", "Search bases")}
-              aria-label={t("搜索知识库", "Search knowledge bases")}
-            />
-          </div>
-        )}
-        <div className="mk-side-scroll">
-          {!settings ? (
-            <p className="mk-side-loading" aria-live="polite">{t("加载中…", "Loading…")}</p>
-          ) : settings.serviceAvailable ? (
-            <>
+            {settings && settings.bases.length > 3 && (
+              <div className="mk-side-search">
+                <I d={IC.search} size={13} />
+                <input
+                  value={kbQuery}
+                  onChange={(event) => setKbQuery(event.target.value)}
+                  placeholder={t("搜索知识库", "Search bases")}
+                  aria-label={t("搜索知识库", "Search knowledge bases")}
+                />
+              </div>
+            )}
+            <div className="mk-side-scroll">
               <div className="mk-group">
                 <div className="mk-group-title">
                   {t(`个人 (${ownedBases.length})`, `Personal (${ownedBases.length})`)}
@@ -1410,18 +1420,16 @@ export function KnowledgePage({
                   {visibleShared.map(kbItem)}
                 </div>
               )}
-            </>
-          ) : null}
-        </div>
-        {settings && settings.serviceAvailable && (
-          <footer className="mk-side-foot">
-            <span className={`mk-quota${quotaReached ? " mk-quota--exceeded" : ""}`}>
-              {t(`可创建的知识库：${ownedBases.length}/${maxBases}`, `Knowledge bases: ${ownedBases.length}/${maxBases}`)}
-            </span>
-            {storageInfo && (
-              <span className={`mk-quota mk-storage-quota${storageInfo.exceeded ? " mk-storage-quota--exceeded" : ""}`}>
-                {t(`总容量：${storageInfo.totalUsed}/${storageInfo.totalLimit}`, `Storage: ${storageInfo.totalUsed}/${storageInfo.totalLimit}`)}
+            </div>
+            <footer className="mk-side-foot">
+              <span className={`mk-quota${quotaReached ? " mk-quota--exceeded" : ""}`}>
+                {t(`可创建的知识库：${ownedBases.length}/${maxBases}`, `Knowledge bases: ${ownedBases.length}/${maxBases}`)}
               </span>
+              {storageInfo && (
+                <span className={`mk-quota mk-storage-quota${storageInfo.exceeded ? " mk-storage-quota--exceeded" : ""}`}>
+                  {t(`总容量：${storageInfo.totalUsed}/${storageInfo.totalLimit}`, `Storage: ${storageInfo.totalUsed}/${storageInfo.totalLimit}`)}
+                </span>
+              )}
             </footer>
           </aside>
           <div
@@ -1592,6 +1600,7 @@ export function KnowledgePage({
                   </div>
                 )}
               </header>
+              {headerNotice}
               <input
                 ref={uploadInput}
                 type="file"
@@ -1898,6 +1907,7 @@ export function KnowledgePage({
                   );
                 }}
               >
+                {fileNotice}
                 {!searching && !listing ? (
                   <p className="mk-loading">{t("正在读取文件…", "Loading files…")}</p>
                 ) : !searching && !hasVisibleRows && !creatingFolder ? (
@@ -2468,6 +2478,9 @@ const styles = `
 .mk-recall-dot{width:5px;height:5px;border-radius:50%;background:var(--mk-accent);flex-shrink:0}
 .mk-side-foot{padding:10px 16px}
 .mk-quota{font-size:11.5px;color:var(--mk-ter)}
+.mk-quota--exceeded{color:var(--mk-err);font-weight:700}
+.mk-storage-quota{display:block;margin-top:4px}
+.mk-storage-quota--exceeded{color:var(--mk-err);font-weight:700}
 
 /* ---------- 主内容区 ---------- */
 .mk-main{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;overflow-y:auto;padding-top:var(--codex-toolbar-height,46px)}

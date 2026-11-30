@@ -26,6 +26,11 @@ const allowedSourceFiles = new Set([
   "pages/collab-agent-connect-prompt.ts",
   // 引导那句执行提示的开头标记（中英两种），用来在显示时把提示从正文里剔掉：是协议文本，不是界面文案。
   "lib/demo-guide-hint.ts",
+  // Credits preview fixtures carry paired Chinese and English example content.
+  "app/credit-usage-ledger.ts",
+  "app/credit-usage-mock-inputs.ts",
+  "app/credits-error-preview-bootstrap.ts",
+  "pages/credits-error-previews.tsx",
   // English ui coverage tests.
   "dev-agent-preview.tsx"
 ]);

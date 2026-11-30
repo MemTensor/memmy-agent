@@ -1,3 +1,5 @@
+import { agentSourceLogoUrl } from "./agent-source-logos.js";
+import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
 /** Settings page for account, model, token usage, and desktop preferences. */
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type Dispatch, type ReactNode } from "react";
 import { Brain, Palette, Rocket, Settings2, Shield, User, Zap, ArrowRight, Bell, ExternalLink, FolderOpen, Gift, Gauge, Info, KeyRound, LogOut, Wrench, Eye, EyeOff, ChevronDown, ChevronUp, Database, Loader2, CheckCircle2, XCircle, Check, AlertTriangle, Mic, Image as ImageIcon, Copy, Users} from "lucide-react";
@@ -358,6 +360,7 @@ export async function finalizeAccountLogout(input: {
  * @returns The settings page content node matching the prototype structure.
  */
 export function SettingsPageView(props: SettingsPageViewProps) {
+  const creditsPreview = isCreditsPreviewMode();
   const {
     state,
     dispatch,

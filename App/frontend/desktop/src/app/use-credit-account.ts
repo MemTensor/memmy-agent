@@ -10,16 +10,21 @@ export async function readCreditGrants(client: CreditsClient, cancelled = () => 
   const grants: CreditsGrant[] = [];
   const cursors = new Set<string>();
   let cursor: string | undefined;
+  let hasMore: boolean;
   // shortcut: original source UI needs totals/page counts; replace with server counts before grant histories become large.
   do {
     if (cancelled() || signal?.aborted) throw new Error("Credit request cancelled");
     const query = { limit: 100, ...(cursor ? { cursor } : {}) };
     const page = await (signal ? client.grants(query, signal) : client.grants(query));
     grants.push(...page.items);
-    if (!page.hasMore) return grants;
-    if (!page.nextCursor || cursors.has(page.nextCursor)) throw new Error("Invalid credit pagination");
-    cursor = page.nextCursor; cursors.add(cursor);
-  } while (true);
+    hasMore = page.hasMore;
+    if (hasMore) {
+      if (!page.nextCursor || cursors.has(page.nextCursor)) throw new Error("Invalid credit pagination");
+      cursor = page.nextCursor;
+      cursors.add(cursor);
+    }
+  } while (hasMore);
+  return grants;
 }
 
 const accountVersion = (data: { summary: CreditsSummary }) => data.summary.account.version;

@@ -204,10 +204,13 @@ electron_runtime_available() {
   ) >/dev/null 2>&1
 }
 
-ensure_electron_runtime() {
-  local electron_platform electron_platform_path electron_zip_path
-  local ELECTRON_PACKAGE_DIR
-  ELECTRON_PACKAGE_DIR="$(cd "$DESKTOP_DIR" && node --print 'require("node:path").dirname(require.resolve("electron/package.json"))')"
+resolve_electron_package_dir() {
+  node --eval '
+    const path = require("node:path");
+    const searchRoot = process.argv[1];
+    process.stdout.write(path.dirname(require.resolve("electron/package.json", { paths: [searchRoot] })));
+  ' "$DESKTOP_DIR"
+}
 
 ensure_electron_runtime() {
   local electron_package_dir electron_platform electron_platform_path electron_zip_path

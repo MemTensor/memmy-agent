@@ -5,7 +5,7 @@ import { Repositories } from "../../../src/storage/repositories.js";
 import { SpanPipeline } from "../../../src/service/evolution/span-pipeline.js";
 
 const fixture = createMemoryServiceFixture();
-afterEach(() => { vi.unstubAllGlobals(); fixture.cleanup(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); fixture.cleanup(); });
 
 describe("durable credit pauses", () => {
   it.each(["CREDIT_INSUFFICIENT", "CREDIT_BALANCE_RESERVED", "CREDIT_CALL_UNCERTAIN"])("propagates %s out of reflection retries without losing completed windows", async (code) => {
@@ -17,8 +17,15 @@ describe("durable credit pauses", () => {
     const pipeline = new SpanPipeline({ config: { ...config, algorithm: { ...config.algorithm,
       capture: { ...config.algorithm.capture, alphaScoring: true, reflectionBatchWindowSize: 1,
         reflectionBatchOverlap: 0, reflectionBatchPrimaryMaxRetries: 2, reflectionBatchDegradedMaxRetries: 2 } } },
-      repos: { runtime: { getEpisode: () => ({ status: "closed", l1MemoryIds: ["first", "second"] }) },
-        memories: { getMany: () => memories } } } as never);
+      traceMeta: (memory: typeof memories[number]) => memory.properties.internal_info.trace,
+      repos: {
+        transaction: (apply: () => void) => apply(),
+        runtime: {
+          getEpisode: () => ({ id: "episode", status: "closed", meta: {}, l1MemoryIds: ["first", "second"], feedbackIds: [] }),
+          listRawTurnsByEpisode: () => []
+        },
+        memories: { getMany: () => memories, get: (id: string) => memories.find(memory => memory.id === id) }
+      } } as never);
     let blocked = true;
     const calls: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: unknown, options?: RequestInit) => {
@@ -54,7 +61,10 @@ describe("durable credit pauses", () => {
       blocked = false;
       runner.deps.canResumeCredits = async () => true;
       runner.nextCreditCheckAt = 0;
-      if (code === "CREDIT_BALANCE_RESERVED") db.db.prepare(`UPDATE evolution_jobs SET payload_json=json_remove(payload_json,'$.runAfter') WHERE id='reflection-credit'`).run();
+      if (code === "CREDIT_BALANCE_RESERVED") {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date(runtime.getJob("reflection-credit")!.availableAt!));
+      }
       await service.runWorkerOnce(1);
       expect(calls).toEqual(["first", "second", "second"]);
       expect(applyScores).toHaveBeenCalledTimes(1);
@@ -107,7 +117,8 @@ describe("durable credit pauses", () => {
     expect(service.health().creditPaused).toBe(false);
     await service.runWorkerOnce(1); expect(calls).toEqual(["first","second"]);
     available=true;
-    db.db.prepare(`UPDATE evolution_jobs SET payload_json=json_remove(payload_json,'$.runAfter') WHERE id='reserved-job'`).run();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(deferred.availableAt!));
     await service.runWorkerOnce(1);
     expect(calls).toEqual(["first","second","second"]);
     expect(runtime.getJob("reserved-job")?.status).toBe("succeeded");
@@ -118,7 +129,7 @@ describe("durable credit pauses", () => {
     const now=Date.now();
     runtime.enqueueEmbeddingRetry({id:"reserved-embedding",targetKind:"trace",targetId:"fixture-memory",vectorField:"vec_summary",sourceText:"test",maxAttempts:1,now});
     const [retry] = runtime.claimDueEmbeddingRetries({now,workerId:"fixture",leaseUntil:now+1000});
-    (service as any).workerRunner.failClaimedEmbeddingRetry(retry,{workerId:"fixture",leaseUntil:now+1000},1,
+    (service as any).workerRunner.failClaimedEmbeddingRetry(retry,{workerId:"fixture",leaseUntil:now+1000,leaseToken:retry!.leaseToken!},1,
       new ModelHttpError("reserved","openai_compatible",409,"CREDIT_BALANCE_RESERVED","reserved"));
     expect(runtime.getEmbeddingRetry(retry!.id)?.attempts).toBe(0);
     expect(service.health().creditPaused).toBe(false);
@@ -150,20 +161,20 @@ describe("durable credit pauses", () => {
     const [retry] = runtime.claimDueEmbeddingRetries({ now, workerId: "fixture", leaseUntil: now + 1000 });
     if (!retry) throw new Error("Expected the fixture retry to be claimed");
     const runner = (service as any).workerRunner;
-    runner.failClaimedEmbeddingRetry(retry, { workerId: "fixture", leaseUntil: now + 1000 }, 1,
+    runner.failClaimedEmbeddingRetry(retry, { workerId: "fixture", leaseUntil: now + 1000, leaseToken: retry.leaseToken! }, 1,
       new ModelHttpError("insufficient", "openai_compatible", 422, "CREDIT_INSUFFICIENT", "insufficient"));
     expect(runtime.getEmbeddingRetry(retry.id)?.attempts).toBe(0);
     expect(runtime.creditPausedEmbeddingRetries()).toHaveLength(1);
     expect(service.health().creditPaused).toBe(true);
     expect(runtime.claimDueEmbeddingRetries({ now: now + 5000, workerId: "fixture", leaseUntil: now + 6000 })).toEqual([]);
     runner.deps.canResumeCredits = vi.fn().mockResolvedValue(false);
-    runner.runEmbeddingRetryOnce = vi.fn().mockResolvedValue({ succeeded: 0, failed: 0, items: [] });
-    await service.runWorkerOnce(1);
+    // Reconcile credits without consuming the resumed row in this scoped worker run.
+    await service.runWorkerOnce(1, { targetMemoryIds: ["unrelated-memory"] });
     expect(runtime.creditPausedEmbeddingRetries()).toHaveLength(1);
     expect(service.health().creditPaused).toBe(true);
     runner.deps.canResumeCredits.mockResolvedValue(true);
     runner.nextCreditCheckAt = 0;
-    await service.runWorkerOnce(1);
+    await service.runWorkerOnce(1, { targetMemoryIds: ["unrelated-memory"] });
     expect(runtime.creditPausedEmbeddingRetries()).toHaveLength(0);
     expect(service.health().creditPaused).toBe(false);
     expect(runtime.claimDueEmbeddingRetries({ now: Date.now(), workerId: "fixture", leaseUntil: now + 10000 })).toHaveLength(1);

@@ -214,7 +214,10 @@ function parseProviderFailure(text: string, businessEnvelope?: ProviderBusinessE
     const rawType = nestedError?.type ?? parsed.type;
     const errorType = typeof rawType === "string" && rawType.trim() ? rawType.trim() : undefined;
     const normalizedCode = errorCode?.trim().toLowerCase();
-    const isQuotaCode = ["40309", "40308", "credit_insufficient"].includes(normalizedCode ?? "");
+    const isMemmyBusinessCode = businessEnvelope === "memmy_account" && normalizedCode !== undefined &&
+      normalizedCode !== "0" && normalizedCode !== "success";
+    const isLegacyQuotaCode = ["40309", "40308", "credit_insufficient", "credit_balance_reserved", "credit_call_uncertain"].includes(normalizedCode ?? "");
+    const errorCategory = classifyProviderFailure(errorCode, errorType, businessEnvelope);
     if (typeof parsed.error === "string" && parsed.error.trim()) {
       return { detail: parsed.error, errorCode, errorType, errorCategory,
         isBusinessError: true, message: parsed.error.trim() };

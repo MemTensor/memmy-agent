@@ -73,7 +73,6 @@ import { TokenDetailPage } from "../pages/token-detail-page.js";
 import { WelcomePage } from "../pages/welcome-page.js";
 import { CreditsCheckinPage, CreditsSourceDetailPage } from "../pages/credits-in-app.js";
 import { CreditsPlansPage, CreditsRedeemPage } from "../pages/credits-commerce.js";
-import { CreditsLimitsPage, CreditsMemoryPausedPage, CreditsKnowledgeLimitPage } from "../pages/credits-error-previews.js";
 import { creditErrorScenario, isCreditsPreviewMode } from "./credits-preview-mode.js";
 import { useCreditsExhaustedPrompt, hasCreditsExhaustedPreview } from "./credits-exhausted-prompt.js";
 import { useCreditDemo } from "./use-credit-demo.js";
@@ -81,6 +80,9 @@ import { CreditsExhaustedModal } from "../components/credits-exhausted-modal.js"
 import { creditCycleWindow } from "./credits-preview-quota.js";
 
 // These pages are not needed to show the startup, sign-in, or chat screens.
+const CreditsLimitsPage = lazy(() => import("../pages/credits-error-previews.js").then(({ CreditsLimitsPage }) => ({ default: CreditsLimitsPage })));
+const CreditsMemoryPausedPage = lazy(() => import("../pages/credits-error-previews.js").then(({ CreditsMemoryPausedPage }) => ({ default: CreditsMemoryPausedPage })));
+const CreditsKnowledgeLimitPage = lazy(() => import("../pages/credits-error-previews.js").then(({ CreditsKnowledgeLimitPage }) => ({ default: CreditsKnowledgeLimitPage })));
 const MemoryPage = lazy(() => import("../pages/memory-page.js").then(({ MemoryPage }) => ({ default: MemoryPage })));
 const KnowledgePage = lazy(() => import("../pages/knowledge-page.js").then(({ KnowledgePage }) => ({ default: KnowledgePage })));
 const CollabPage = lazy(() => import("../pages/collab-page.js").then(({ CollabPage }) => ({ default: CollabPage })));
@@ -456,9 +458,9 @@ function renderRoute(path: AppRoutePath, creditsEnabled: boolean) {
     case "/tools":
       return <ToolsPage />;
     case "/memory":
-      return <MemoryPage />;
+      return creditErrorScenario() === "memory" ? <CreditsMemoryPausedPage /> : <MemoryPage />;
     case "/knowledge":
-      return <KnowledgePage />;
+      return creditErrorScenario() === "knowledge" ? <CreditsKnowledgeLimitPage /> : <KnowledgePage />;
     case "/collab":
       return <CollabPage />;
     case "/memory-sources":

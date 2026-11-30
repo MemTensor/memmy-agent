@@ -11,7 +11,8 @@ import { PRODUCT_TOUR_CHAT_CONTENT_ANCHOR, PRODUCT_TOUR_MEMORY_NAV_ANCHOR, PRODU
 import type { AppRoutePath } from "../app/routes.js";
 import { clearFocusedAgentTarget, clearProductTourStep, readGuidanceCompleted, routeTable, writeDeferredGuidanceStep } from "../app/routes.js";
 import { useGuidanceProgress } from "../app/use-guidance-progress.js";
-import { isCampaignPromptSessionReady, isCampaignPromptSurfaceReady } from "../app/campaign-prompt-state.js";
+import { isWorkspacePromptSessionReady, isWorkspacePromptSurfaceReady } from "../app/workspace-prompt-readiness.js";
+import { isDesktopPromptPreview } from "../app/desktop-prompt-preview.js";
 import { describeCreditPool } from "../app/credits-preview-quota.js";
 import { useCreditAccount } from "../app/use-credit-account.js";
 import { formatCreditAmount } from "../app/credit-display.js";
@@ -111,8 +112,8 @@ import {
   Wand2
 } from "./memory/memory-prototype-icons.js";
 import { AppContentTopbar } from "./app-content-topbar.js";
-import { SETTINGS_BROWSER_EXTENSION_EVENT, SETTINGS_EXCEL_CONNECTION_EVENT, SETTINGS_NAV_ITEMS, writeSettingsMemoryBudgetFocus, type SettingsTabId } from "./settings-nav.js";
-import { ArrowDown, Check, CheckCheck, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CloudOff, Folder, FolderOpen, FolderPlus, ListFilter, LogOut, Mic, MoreHorizontal, MousePointer2, Pencil, Play, Plus, RotateCcw, UserPlus, Users } from "lucide-react";
+import { SETTINGS_BROWSER_EXTENSION_EVENT, SETTINGS_EXCEL_CONNECTION_EVENT, SETTINGS_NAV_ITEMS, writeSettingsMemoryBudgetFocus, writeSettingsTabHash, type SettingsTabId } from "./settings-nav.js";
+import { ArrowDown, ArrowUpRight, Check, CheckCheck, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CloudOff, Folder, FolderOpen, FolderPlus, ListFilter, LogOut, Mic, MoreHorizontal, MousePointer2, Pencil, Play, Plus, RotateCcw, UserPlus, Users } from "lucide-react";
 
 export interface SettingsSidebarNav {
   activeTab: SettingsTabId;
@@ -752,6 +753,10 @@ export function AppFrame(props: AppFrameProps) {
   });
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const windowsChrome = isWindowsDesktopPlatform();
+  const [accountMenu, setAccountMenu] = useState<{ left: number; bottom: number } | null>(null);
+  const [creditRefreshedAt, setCreditRefreshedAt] = useState<Date | null>(null);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [logoutBusy, setLogoutBusy] = useState(false);
   const taskScrollRef = useRef<HTMLDivElement | null>(null);
   const [taskScrollFade, setTaskScrollFade] = useState(false);
   const sidebarResize = useCodexResizableSidebar("memmy.appFrame.sidebarWidth.codex.v3");
@@ -777,7 +782,7 @@ export function AppFrame(props: AppFrameProps) {
     ? (t(creditQuota.plan === "pro" ? "plan.pro.name" : "plan.free.name"))
     : accountSummary.meta;
   const accountNameLine = truncateAccountDisplayText(accountSummary.name, SIDEBAR_PROFILE_NAME_MAX_VISUAL_WIDTH);
-  const accountMetaLine = truncateAccountDisplayText(accountSummary.meta, SIDEBAR_PROFILE_META_MAX_VISUAL_WIDTH);
+  const accountMetaLine = truncateAccountDisplayText(profileMeta, SIDEBAR_PROFILE_META_MAX_VISUAL_WIDTH);
   const sidebarUpdateAction = resolveSidebarUpdateAction(update, t);
   const visibleTasks = state.agent.tasks;
   const projectTree = useMemo(
@@ -918,7 +923,7 @@ export function AppFrame(props: AppFrameProps) {
   useEffect(() => {
     if (
       typeof document === "undefined"
-      || (!taskListMenuAnchor && !taskContextMenu && !projectContextMenu && !archiveConfirmSessionKey)
+      || (!taskListMenuAnchor && !taskContextMenu && !projectContextMenu && !archiveConfirmSessionKey && !accountMenu)
     ) {
       return;
     }
@@ -929,6 +934,7 @@ export function AppFrame(props: AppFrameProps) {
       setTaskContextMenu(null);
       setProjectContextMenu(null);
       setArchiveConfirmSessionKey(null);
+      setAccountMenu(null);
     };
     const closeOnOutsidePointerDown = (event: PointerEvent) => {
       const target = event.target;
@@ -942,6 +948,7 @@ export function AppFrame(props: AppFrameProps) {
       // must not clear archiveConfirmSessionKey before its click handler runs.
       if (
         target.closest(".app-frame-sidebar-menu")
+        || target.closest("[data-account-menu-trigger]")
         || target.closest(".app-frame-task-row--confirming")
       ) {
         return;
@@ -960,7 +967,7 @@ export function AppFrame(props: AppFrameProps) {
       document.removeEventListener("pointerdown", closeOnOutsidePointerDown);
       document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [archiveConfirmSessionKey, projectContextMenu, taskContextMenu, taskListMenuAnchor]);
+  }, [accountMenu, archiveConfirmSessionKey, projectContextMenu, taskContextMenu, taskListMenuAnchor]);
 
   function refreshAgentTasks(): void {
     taskStateCoordinator.refreshTaskState({ reason: "manual" });
@@ -1005,6 +1012,64 @@ export function AppFrame(props: AppFrameProps) {
 
     dispatch(appActions.navigate("/settings"));
     handleFirstSidebarInteraction();
+  }
+
+  function toggleCreditAccountMenu(trigger: HTMLElement) {
+    setAccountMenu((current) => {
+      if (current) {
+        return null;
+      }
+      const rect = trigger.getBoundingClientRect();
+      const width = 248;
+      return {
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+        bottom: Math.max(8, window.innerHeight - rect.top + 8)
+      };
+    });
+  }
+
+  function openCreditBalance() {
+    setAccountMenu(null);
+    writeSettingsTabHash("tokens");
+    dispatch(appActions.navigate("/settings"));
+  }
+
+  function openCreditPlans() {
+    setAccountMenu(null);
+    dispatch(appActions.navigate("/plans"));
+  }
+
+  function openSettingsFromAccountMenu() {
+    setAccountMenu(null);
+    writeSettingsTabHash("account");
+    if (state.navigation.currentPath !== "/settings") {
+      dispatch(appActions.navigate("/settings"));
+    }
+  }
+
+  async function confirmAccountLogout() {
+    if (logoutBusy) {
+      return;
+    }
+    setLogoutBusy(true);
+    try {
+      await (clients?.account.logout() ?? Promise.resolve({ ok: true as const }));
+      track({ name: "account_logout", params: { page_path: state.navigation.currentPath }, consentTier: "basic" });
+      const { finalizeAccountLogout } = await import("./settings-page.js");
+      const nextUserMode = await finalizeAccountLogout({
+        modelConfig: state.modelConfig,
+        configClient: clients?.config,
+        dispatch
+      });
+      if (nextUserMode === "unset") {
+        dispatch(appActions.navigate("/welcome"));
+      }
+      setLogoutConfirmOpen(false);
+    } catch (error) {
+      console.warn("logout account failed", error);
+    } finally {
+      setLogoutBusy(false);
+    }
   }
 
   function handleFirstSidebarInteraction() {
@@ -2053,9 +2118,18 @@ export function AppFrame(props: AppFrameProps) {
           <div className="app-frame-sidebar-footer app-frame-sidebar-footer--compound">
             <button
               type="button"
-              onClick={openSettingsFromSidebar}
-              title={t("settings.title")}
-              aria-label={t("settings.title")}
+              data-account-menu-trigger={creditAccountMenu ? "true" : undefined}
+              onClick={(event) => {
+                if (creditAccountMenu) {
+                  toggleCreditAccountMenu(event.currentTarget);
+                  return;
+                }
+                openSettingsFromSidebar();
+              }}
+              title={creditAccountMenu ? accountSummary.name : t("settings.title")}
+              aria-label={creditAccountMenu ? accountSummary.name : t("settings.title")}
+              aria-expanded={creditAccountMenu ? accountMenu != null : undefined}
+              aria-haspopup={creditAccountMenu ? "menu" : undefined}
               className="app-frame-sidebar-footer--button app-frame-sidebar-footer-account"
             >
               <span className="flex w-full min-w-0 items-center gap-2.5 px-2 py-1.5">
@@ -2070,7 +2144,7 @@ export function AppFrame(props: AppFrameProps) {
                   />
                   <SidebarProfileTextLine
                     className="app-frame-profile-meta text-text-ink/45 truncate"
-                    fullText={accountSummary.meta}
+                    fullText={profileMeta}
                     line={accountMetaLine}
                   />
                 </span>
@@ -2108,9 +2182,18 @@ export function AppFrame(props: AppFrameProps) {
         ) : (
           <button
             type="button"
-            onClick={openSettingsFromSidebar}
-            title={t("settings.title")}
-            aria-label={t("settings.title")}
+            data-account-menu-trigger={creditAccountMenu ? "true" : undefined}
+            onClick={(event) => {
+              if (creditAccountMenu) {
+                toggleCreditAccountMenu(event.currentTarget);
+                return;
+              }
+              openSettingsFromSidebar();
+            }}
+            title={creditAccountMenu ? accountSummary.name : t("settings.title")}
+            aria-label={creditAccountMenu ? accountSummary.name : t("settings.title")}
+            aria-expanded={creditAccountMenu ? accountMenu != null : undefined}
+            aria-haspopup={creditAccountMenu ? "menu" : undefined}
             className="app-frame-sidebar-footer app-frame-sidebar-footer--button"
           >
             <span className="flex w-full items-center gap-2.5 px-2 py-1.5">
@@ -2125,7 +2208,7 @@ export function AppFrame(props: AppFrameProps) {
                 />
                 <SidebarProfileTextLine
                   className="app-frame-profile-meta text-text-ink/45 truncate"
-                  fullText={accountSummary.meta}
+                  fullText={profileMeta}
                   line={accountMetaLine}
                 />
               </span>
@@ -2281,6 +2364,21 @@ export function AppFrame(props: AppFrameProps) {
         </div>,
         document.body
       ) : null}
+      <ConfirmDialog
+        open={logoutConfirmOpen}
+        title={t("settings.account.logoutTitle")}
+        message={t("settings.account.logoutDesc")}
+        cancelLabel={t("dialog.cancel")}
+        closeLabel={t("common.close")}
+        confirmLabel={t("settings.account.logoutOk")}
+        confirmDisabled={logoutBusy}
+        onCancel={() => {
+          if (!logoutBusy) {
+            setLogoutConfirmOpen(false);
+          }
+        }}
+        onConfirm={() => void confirmAccountLogout()}
+      />
       <ConfirmDialog
         open={deleteOnlineProjectId != null}
         title={t("appFrame.project.stopSharingTitle")}

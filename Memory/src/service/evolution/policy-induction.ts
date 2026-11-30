@@ -1,4 +1,9 @@
 import { isCreditModelError } from "../../model/http.js";
+import { revisionInputHash } from "./episode-revision.js";
+import { initialPolicyContributions, readPolicyContributions, revisePolicySources, type PolicySourceValues } from "./episode-contributions.js";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
+import { l2SupportRelation } from "./l2-content-revision.js";
+import { l2SharesComparisonScope } from "./l2-comparison-scope.js";
 import {
   L2_INDUCTION_PROMPT,
   buildPolicyDraft,

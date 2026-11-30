@@ -879,69 +879,21 @@ describe("cloud client", () => {
           audioBase64: "UklGRg==",
           mimeType: "audio/wav",
           model: "asr",
-          responseFormat: "json"
+          responseFormat: "json",
+          durationMs: "1200",
+          diarization: null
         },
         authorization: "Bearer cloud.login.uuid"
       }
     ]);
   });
 
-  it("posts account-mode ASR transcription requests to Playground with bearer token", async () => {
-    const requests: Array<{ path: string; body: unknown; authorization: string | undefined }> = [];
-    server = createServer(async (request, response) => {
-      requests.push({
-        path: request.url ?? "",
-        body: await readAudioForm(request),
-        authorization: request.headers.authorization
-      });
-
-      sendJson(response, {
-        code: 0,
-        message: "ok",
-        data: {
-          text: "你好，Memmy",
-          modelId: "qwen3-asr-flash",
-          provider: "aliyun"
-        }
-      });
-    });
-    await listen(server);
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      throw new Error("Mock cloud server did not bind to a port");
-    }
-    const client = createHttpCloudClient({ baseUrl: `http://127.0.0.1:${address.port}`, timeoutMs: 1000 });
-
-    const result = await client.transcribeAudio({
-      uuid: "cloud.login.uuid",
-      audioBase64: "UklGRg==",
-      mimeType: "audio/wav",
-      durationMs: 1200
-    });
-
-    expect(result).toEqual({
-      text: "你好，Memmy",
-      modelId: "qwen3-asr-flash",
-      provider: "aliyun"
-    });
-    expect(requests).toEqual([
-      {
-        path: "/api/agentAsr/transcriptions",
-        body: {
-          audioBase64: "UklGRg==",
-          mimeType: "audio/wav",
-          model: "asr",
-          responseFormat: "json"
-        },
-        authorization: "Bearer cloud.login.uuid"
-      }
-    ]);
-  });
-
-  it("http client waits out a diarized transcription instead of applying the short default timeout", async () => {
+  it.each([true, false])("preserves multipart audio options and waits for a long transcription (diarization=%s)", async diarization => {
     // Speaker separation runs upstream as a batch job the cloud polls for us,
     // so this single request stays open far longer than any other endpoint.
-    server = createServer(async (_request, response) => {
+    let form: unknown;
+    server = createServer(async (request, response) => {
+      form = await readAudioForm(request);
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 150));
       sendJson(response, {
         code: 0,
@@ -950,6 +902,7 @@ describe("cloud client", () => {
           text: "甲说完乙说",
           modelId: "qwen-audio-3.0-asr-flash-filetrans",
           provider: "aliyun",
+          userId: "user-1", callId: "call-1", accountVersion: 7,
           segments: [
             { text: "甲说", speakerId: 0, startMs: 0, endMs: 500 },
             { text: "乙说", speakerId: 1, startMs: 500, endMs: 900 }
@@ -966,11 +919,17 @@ describe("cloud client", () => {
 
     const result = await client.transcribeAudio({
       uuid: "cloud.login.uuid",
-      audioBase64: "UklGRg==",
+      audioBase64: "data:audio/wav;base64,UklGRg==",
       mimeType: "audio/wav",
-      diarization: true
+      durationMs: 0,
+      diarization
     });
 
+    expect(form).toEqual({
+      audioBase64: "UklGRg==", mimeType: "audio/wav", model: "asr", responseFormat: "json",
+      durationMs: "0", diarization: diarization ? "true" : null
+    });
+    expect(result.creditSettlement).toEqual({ userId: "user-1", callId: "call-1", accountVersion: 7 });
     expect(result.segments).toEqual([
       { text: "甲说", speakerId: 0, startMs: 0, endMs: 500 },
       { text: "乙说", speakerId: 1, startMs: 500, endMs: 900 }
@@ -1400,5 +1359,12 @@ async function readAudioForm(request: IncomingMessage): Promise<unknown> {
   for await (const chunk of request) chunks.push(Buffer.from(chunk));
   const form = await new Response(new Uint8Array(Buffer.concat(chunks)), { headers: { "content-type": request.headers["content-type"]! } }).formData();
   const file = form.get("file") as File;
-  return { audioBase64: Buffer.from(await file.arrayBuffer()).toString("base64"), mimeType: file.type, model: form.get("model"), responseFormat: form.get("responseFormat") };
+  return {
+    audioBase64: Buffer.from(await file.arrayBuffer()).toString("base64"),
+    mimeType: file.type,
+    model: form.get("model"),
+    responseFormat: form.get("responseFormat"),
+    durationMs: form.get("durationMs"),
+    diarization: form.get("diarization")
+  };
 }

@@ -1,3 +1,9 @@
+import {readMemoryPanelDetail} from "../../api/memory-runtime-client.js";
+import { usePanelReadGuard, usePanelVisible, usePanelVisibilityLifecycle } from "./panel-visibility.js";
+import { canPreservePanelResult } from "./panel-view-status.js";
+import { usePanelViewStatus } from "./panel-view-status.js";
+import { usePanelLoad } from "./use-panel-load.js";
+import { usePanelPoll } from "./use-panel-poll.js";
 import { useAppState } from "../../state/app-state.js";
 import { useCreditRefresh } from "../../app/use-credit-refresh.js";
 import { MemoryCreditsPausedNotice } from "../credits-status-notice.js";
@@ -118,7 +124,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
   const { track } = useAnalytics();
   const { state: appState } = useAppState();
   const readHealth = useCallback((signal: AbortSignal) => props.client!.health(signal), [props.client, appState.account.userId]);
-  const health = useCreditRefresh(readHealth, !!props.client, appState.account.userId);
+  const health = useCreditRefresh(readHealth, visible && !!props.client, appState.account.userId);
   const memoriesFilterLayer = (sourceAgent = "") => buildMemoryUiFilterLayer("L1", sourceAgent || undefined);
   const [query, setQuery] = useState("");
   const [sourceAgent, setSourceAgent] = useState("");
@@ -472,7 +478,8 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
       onPageChange={changePage}
       onRefresh={async () => {
         health.refresh();
-        const data = await refresh(page, sourceAgent, { useCache: false });
+        props.client?.refreshPanelView?.("L1");
+        const data = await refresh(page, sourceAgent, { useCache: false, preserve: true });
         if (data) {
           track(buildMemoryUiPanelRefreshedEvent({
             subPage: "memories",
@@ -500,6 +507,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
 }
 
 export interface MemoriesSubPageViewProps {
+  notice?: ReactNode;
   state: RemoteData<PanelItemsOutput> | ({ status: "ready"; data: PanelItemsOutput; detail: DetailState });
   detail?: DetailState;
   query: string;
@@ -535,6 +543,7 @@ export function MemoriesSubPageView(props: MemoriesSubPageViewProps) {
         </div>
         <MemoryRefreshButton onClick={props.onRefresh} />
       </div>
+      {props.notice}
       <div className="memory-toolbar">
         <div className="memory-source-search-control">
           <label className="memory-search">
