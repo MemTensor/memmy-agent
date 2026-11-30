@@ -24,7 +24,7 @@ it.each(["turns/start", "memory/search"])("starts local and project recall in pa
   const remote = vi.spyOn(projects, "call").mockImplementation(async path => {
     if (path !== "search") return {};
     await running;
-    return { project_item_list: [{ project_id: "A", id: "msg_1", role: "tool", content: "restored-v1" }] };
+    return { project_evidence_list: [{ project_id: "A", window_key: "w1", content: "restored-v1" }] };
   });
   const { url, server } = await listenMemoryHttpServer({ service, projectMemory: projects, apiKey: "memory-test", port: 0, startAgentSourceAutomation: false });
   const post = (path: string, body: object) => fetch(`${url}/api/v1/${path}`, {
@@ -104,6 +104,15 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     await post("turns/start", turn);
     const stored = await post("turns/turn-1/complete", { ...turn, answer, toolCalls: [{ id: "call-1", name: "rollback", input: { version: "v1" } }], toolResults: [{ toolCallId: "call-1", output: "restored-v1" }] });
     expect(stored.projectMemory.submissions.map(x => x.project_id)).toEqual(["A","B"]);
+    const taskId = stored.projectMemory.submissions[0].task_id;
+    const status = await fetch(desktopUrl + "/api/project-memory/status/" + encodeURIComponent(taskId), {
+      headers: { "x-memmy-local-token": "local-test" },
+    });
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({
+      task_id: taskId, status: "completed",
+      memory_views: { project: { memory_ids: [expect.stringMatching(/^topic_/)], open_episode_messages: 0 } },
+    });
 
     const codex = await post("sessions/open", { source: "codex", sessionId: "codex-2", namespace: { source: "codex", profileId: "default", sessionKey: "codex-2" }, workspacePath: join(bound, "src") });
     const input = { source: "codex", sessionId: codex.sessionId, turnId: "hook-turn", query: "409" };
@@ -116,8 +125,19 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     expect(toolSearch.injectedContext).toContain("rollback");
     const ref = toolSearch.debug.projectMemory.selectedIds.find(id => id.startsWith("project:A:"));
     const detail = await post("project-memory/item", { ...input, project_id: "A", memory_id: ref.split(":")[2] });
-    expect(detail.content).toMatchObject({ role: "tool", tool_call_id: "call-1", content: "restored-v1",
-      tool_calls: [{ function: { name: "rollback", arguments: '{"version":"v1"}' } }] });
+    expect(detail.kind).toBe("window");
+    expect(detail.content.content).toContain("rollback");
+    expect(detail.content.content).toContain("restored-v1");
+    expect(detail.content.source_refs.map(ref => ref.source_path)).toEqual([
+      "/tool_calls/0/function/arguments", "/content"
+    ]);
+    const inputSource = detail.content.source_refs[0];
+    const inputPage = await post("project-memory/item", {
+      ...input, project_id: "A", memory_id: ref.split(":")[2],
+      source_read: { message_id: inputSource.message_id, source_path: inputSource.source_path, limit: 64 }
+    });
+    expect(inputPage.kind).toBe("source");
+    expect(inputPage.content.content).toBe('{"version":"v1"}');
 
     const startTurn = vi.spyOn(service, "startTurn").mockRejectedValueOnce(new Error("local recall unavailable"));
     try {
@@ -129,7 +149,7 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
       const recovered = await post("project-memory/item", {
         ...input, turnId: implicitTurn.turnId, project_id: "A", memory_id: selectedRef.split(":")[2]
       });
-      expect(recovered.content.content).toBe("restored-v1");
+      expect(recovered.content.content).toContain("restored-v1");
     } finally {
       startTurn.mockRestore();
     }

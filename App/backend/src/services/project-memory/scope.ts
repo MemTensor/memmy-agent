@@ -56,7 +56,6 @@ export class ProjectMemoryScope {
       }
       const insert = this.db.prepare("INSERT OR IGNORE INTO project_memory_bindings(account,project,kind,location) VALUES(?,?,?,?)");
       for (const [kind, values] of Object.entries(requested)) for (const value of values) insert.run(account, project, kind, value);
-      if (!workspaces.length && !folders.length) this.db.prepare("DELETE FROM project_memory_cache WHERE account=? AND project=?").run(account, project);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");

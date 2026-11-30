@@ -10,7 +10,7 @@ export function createMockProjectGateway() {
     const bearer = req.headers.authorization;
     if (!bearer?.startsWith("Bearer ")) return res.code(401).send({ code: 401, message: "Sign in" });
     const owner = createHash("sha256").update(bearer).digest("hex");
-    if (!accounts.has(owner)) accounts.set(owner, { submissions: new Map(), topics: [], messages: [], tasks: new Map() });
+    if (!accounts.has(owner)) accounts.set(owner, { submissions: new Map(), topics: [], windows: [], messages: [], tasks: new Map() });
     const state = accounts.get(owner);
     const [operation, id] = req.params["*"].split("/");
     const b = req.body ?? {}, q = req.query;
@@ -22,12 +22,38 @@ export function createMockProjectGateway() {
         const existing = state.submissions.get(b.submission_id);
         if (existing && existing.body !== JSON.stringify(b)) return res.code(409).send({ code: 409 });
         if (existing) { data = existing.data; break; }
-        const topic = { project_id: projects[0], id: "topic_" + b.submission_id, topic_name: b.messages[0].content,
-          topic_summary: b.messages.at(-1).content, topic_description: "", decisions: [], experiences: [], timeline: [] };
-        data = { task_id: "task_" + b.submission_id, status: "completed", updated_topic_ids: [topic.id] };
+        const first = b.messages[0], last = b.messages.at(-1);
+        const topic = {
+          project_id: projects[0], space_id: "space_" + projects[0], domain: b.domains?.[0] ?? "default",
+          id: "topic_" + b.submission_id, topic_name: Array.from(first.content).slice(0, 20).join(""),
+          topic_summary: Array.from(last.content).slice(0, 80).join(""), topic_description: "",
+          decisions: [], experiences: [], timeline: [], create_time: first.chat_time, update_time: last.chat_time,
+          sources: [{
+            conversation_id: b.conversation_id ?? null,
+            user_id: [...new Set(b.messages.filter(m => m.role === "user" && m.role_id).map(m => m.role_id))],
+            agent_id: b.agent_id ?? null,
+          }],
+        };
+        data = { task_id: "task_" + b.submission_id, status: "running" };
         state.topics.unshift(topic);
-        state.messages.push(...b.messages.map(m => ({ ...m, id: m.message_id, project_id: projects[0], conversation_id: b.conversation_id })));
-        state.tasks.set(data.task_id, data);
+        state.messages.push(...b.messages.map(m => ({ ...m, project_id: projects[0], conversation_key: b.conversation_id })));
+        const toolCalls = new Map(b.messages.flatMap(m => (m.tool_calls ?? []).map((call, index) => [call.id, { call, index, id: m.id }])));
+        for (const m of b.messages) {
+          if (!m.content || m.role === "system") continue;
+          const tool = toolCalls.get(m.tool_call_id);
+          state.windows.push({ project_id: projects[0], window_key: "w-" + m.id, conversation_key: b.conversation_id,
+            content: tool ? `${tool.call.function.name} ${tool.call.function.arguments}\n${m.content}` : m.content,
+            source_refs: [
+              ...(tool && tool.call.function.arguments.length ? [{ message_id: tool.id, source_path: `/tool_calls/${tool.index}/function/arguments`,
+                start: 0, end: Array.from(tool.call.function.arguments).length }] : []),
+              { message_id: m.id, source_path: "/content", start: 0, end: Array.from(m.content).length }
+            ], score: 1 });
+        }
+        state.tasks.set(data.task_id, {
+          task_id: data.task_id,
+          status: "completed",
+          memory_views: { added: 0, updated: 1, deleted: 0, project: { memory_ids: [topic.id], open_episode_messages: 0 } },
+        });
         state.submissions.set(b.submission_id, { body: JSON.stringify(b), data });
         break;
       }
@@ -35,8 +61,11 @@ export function createMockProjectGateway() {
       case "status": data = state.tasks.get(id); break;
       case "index": data = { projects: projects.map(project_id => ({ project_id, topics: visible.filter(t => t.project_id === project_id).slice(0,b.size) })) }; break;
       case "search": {
-        const messages = state.messages.filter(m => projects.includes(m.project_id) && m.content.includes(b.query));
-        data = { project_item_list: [...visible.filter(t => (t.topic_name + t.topic_summary).includes(b.query)), ...messages].slice(0,b.limit), degraded: [] };
+        data = {
+          topic_detail_list: visible.filter(t => (t.topic_name + t.topic_summary).includes(b.query)).slice(0,b.limit)
+            .map(({ create_time, sources, ...topic }) => ({ ...topic, relativity: 1 })),
+          project_evidence_list: state.windows.filter(w => projects.includes(w.project_id) && w.content.includes(b.query)).slice(0,b.limit),
+        };
         break;
       }
       case "topics": {
@@ -47,14 +76,24 @@ export function createMockProjectGateway() {
         }
         break;
       }
+      case "read-message": {
+        const message = state.messages.find(m => m.id === b.message_id && m.project_id === b.project_id && m.conversation_key === b.conversation_key);
+        const tool = /^\/tool_calls\/(\d+)\/function\/arguments$/.exec(b.source_path);
+        const value = b.source_path === "/content" ? message?.content : tool ? message?.tool_calls?.[Number(tool[1])]?.function?.arguments : undefined;
+        if (typeof value !== "string") break;
+        const chars = Array.from(value), end = Math.min(chars.length, b.start + b.limit);
+        data = { conversation_key: b.conversation_key, content: chars.slice(b.start, end).join(""),
+          source_ref: { message_id: b.message_id, source_path: b.source_path, start: b.start, end },
+          next_start: end < chars.length ? end : null };
+        break;
+      }
       case "items": {
         const topic = state.topics.find(t => t.id === id && t.project_id === q.project_id);
-        const messages = state.messages.filter(m => m.id === id && m.project_id === q.project_id &&
-          (!q.source_conversation_id || q.source_conversation_id === m.conversation_id));
-        if (messages.length > 1) return res.code(409).send({ code: 409, message: "Ambiguous memory" });
-        const item = topic ?? messages[0];
-        if (item) data = { project_id: q.project_id, memory_id: id, kind: topic ? "topic" : "message", cache_policy: "live",
-          ...(q.view !== "metadata" ? { content: item } : {}) };
+        const windows = state.windows.filter(w => w.window_key === id && w.project_id === q.project_id &&
+          (!q.source_conversation_id || q.source_conversation_id === w.conversation_key));
+        if (windows.length > 1) return res.code(409).send({ code: 409, message: "Ambiguous window" });
+        const item = q.kind === "window" ? windows[0] : topic ?? windows[0];
+        if (item) data = { project_id: q.project_id, memory_id: id, kind: item.window_key ? "window" : "topic", content: item };
         break;
       }
     }

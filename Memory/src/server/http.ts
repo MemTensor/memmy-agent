@@ -940,7 +940,7 @@ async function routeRequest(
     requireStringField(req, "turnId", "project-memory");
     const session = { ...projects.session(req, req.sessionId!), turn_id: req.turnId };
     const input = asObject(body, "project-memory.item");
-    return projects.call("read", { ...session, project_id: input.project_id, memory_id: input.memory_id }, true);
+    return projects.call("read", { ...session, project_id: input.project_id, memory_id: input.memory_id, source_read: input.source_read }, true);
   }
 
   if (method === "POST" && path === "/api/v1/models/embedding/infer") {

@@ -19,14 +19,9 @@ CREATE TABLE project_memory_submissions (
   PRIMARY KEY(account, submission, project)
 );
 CREATE INDEX project_memory_retry ON project_memory_submissions(account,retry_at) WHERE retry_at IS NOT NULL;
-CREATE TABLE project_memory_cache (
-  account TEXT NOT NULL, project TEXT NOT NULL, memory TEXT NOT NULL, data TEXT NOT NULL,
-  PRIMARY KEY(account, project, memory)
-);
 CREATE TRIGGER project_memory_account_changed AFTER UPDATE OF active_uuid ON app_settings
 WHEN OLD.active_uuid IS NOT NEW.active_uuid BEGIN
   UPDATE project_memory_submissions SET request=NULL,retry_at=NULL WHERE account=OLD.active_uuid;
-  DELETE FROM project_memory_cache WHERE account = OLD.active_uuid;
   DELETE FROM project_memory_turns WHERE account = OLD.active_uuid;
   DELETE FROM project_memory_sessions WHERE account = OLD.active_uuid;
 END;
