@@ -32,6 +32,15 @@ function fixture(options: { permissions?: () => Promise<{ supported: boolean; ac
     advance: (amount: number) => { time += amount; }, stopped: () => { running = false; } };
 }
 describe("conversation event fragments", () => {
+  it("records browsers through the desktop source and has no browser-only teaching window entry", async () => {
+    const f = fixture();
+    await expect(f.service.invoke("test.capture", "chat", { action: "browser-options" })).rejects.toThrow();
+    const session = await f.service.invoke("test.capture", "chat", { action: "start", goal: "Browser demo", consent: true,
+      browser: { name: "chrome" } }) as Record<string, unknown>;
+    expect(f.source.acquireEventCapture).toHaveBeenCalledOnce();
+    expect(session).not.toHaveProperty("browserCapture");
+    expect(session).toMatchObject({ state: "recording" });
+  });
   it("publishes byte-identical evidence with relative metadata, isolation and restricted file access", async () => {
     const f = fixture(), session = await f.service.start("test.capture", "original-chat", "Selection", true);
     f.advance(1); f.event("selected workflow content");
@@ -67,7 +76,7 @@ describe("conversation event fragments", () => {
     expect(() => f.service.publishEvidence("test.capture", "reading-chat", session.id, workspace)).toThrow("capture_evidence_hash_mismatch");
     expect(() => f.service.readEvents("test.capture", "reading-chat", session.id)).toThrow("capture_evidence_hash_mismatch");
   });
-  it("preserves time-limit termination and rejects oversized or changed proof evidence", async () => {
+  it("preserves time-limit termination and rejects oversized evidence", async () => {
     const f = fixture(), workspace = path.join(f.root, "workspace"); fs.mkdirSync(workspace);
     const session = await f.service.start("test.capture", "chat", "Timed recording", true);
     f.advance(1); f.event("action");
@@ -75,12 +84,6 @@ describe("conversation event fragments", () => {
     expect(f.service.publishEvidence("test.capture", "chat", session.id, workspace).endReason).toBe("max_duration");
     expect(await f.service.stop("test.capture", "chat", session.id)).toEqual(ended);
     const folder = path.join(f.dataRoot, "test.capture", "event-sessions", session.id);
-    const manifest = JSON.parse(fs.readFileSync(path.join(folder, "session.json"), "utf8"));
-    manifest.captureIntegrity = { protocolVersion: 2, coverageComplete: true, boundaryConfirmed: true, snapshotSaved: true, proofSha256: "a".repeat(64), gaps: [] };
-    fs.writeFileSync(path.join(folder, "session.json"), JSON.stringify(manifest));
-    fs.writeFileSync(path.join(folder, "capture-proof.jsonl"), "changed proof");
-    expect(() => f.service.publishEvidence("test.capture", "chat", session.id, workspace)).toThrow("capture_proof_hash_mismatch");
-    delete manifest.captureIntegrity; fs.writeFileSync(path.join(folder, "session.json"), JSON.stringify(manifest));
     fs.truncateSync(path.join(folder, "events.jsonl"), 64 * 1024 * 1024 + 1);
     expect(() => f.service.publishEvidence("test.capture", "chat", session.id, workspace)).toThrow("capture_evidence_invalid");
   });
@@ -152,12 +155,12 @@ describe("conversation event fragments", () => {
       f.advance(1); f.event("private demonstration");
       await vi.advanceTimersByTimeAsync(1_000);
       expect(fs.statSync(path.join(folder, "events.jsonl")).size).toBeGreaterThan(0);
-      fs.writeFileSync(path.join(folder, "capture-proof.jsonl"), "proof");
+      fs.writeFileSync(path.join(folder, "browser-enhancement.jsonl"), "page detail");
       const cancelled = await f.service.stop("test.capture", "chat-a", session.id, true);
       expect(cancelled).toMatchObject({ state: "cancelled", eventCount: 0, availability: "empty", eventsSha256: null,
         applications: [], eventTypes: {}, ranges: [], endReason: "recording_controls_cancelled" });
       expect(fs.statSync(path.join(folder, "events.jsonl")).size).toBe(0);
-      expect(fs.existsSync(path.join(folder, "capture-proof.jsonl"))).toBe(false);
+      expect(fs.existsSync(path.join(folder, "browser-enhancement.jsonl"))).toBe(false);
       expect(f.service.list("test.capture", "chat-a")[0]).toMatchObject({ state: "cancelled", eventCount: 0 });
     } finally { vi.useRealTimers(); }
   });

@@ -6,7 +6,6 @@ import type { EventCaptureSource, EventCaptureSubscription, CaptureCheckpoint } 
 import { compactEventEvidence } from "../computer-history/mac/summary-writer.js";
 import { redactSensitive } from "../computer-history/mac/redaction.js";
 import { writeJsonAtomic } from "../../utils/atomic-json.js";
-import { BrowserCaptureRequestSchema, type BrowserCaptureProvider, type BrowserCaptureRequest } from "../computer-history/browser-event-capture.js";
 import { readHistoryPermissions, type HistoryPermission, type HistoryPermissions } from "../computer-history/mac/permissions.js";
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -47,7 +46,7 @@ export class PluginEventSessions {
   private polling: Promise<void> | null = null;
   private readonly timer: ReturnType<typeof setInterval>;
   private closing = false;
-  constructor(private readonly options: { dataRoot: string; source: EventCaptureSource; browser?: BrowserCaptureProvider;
+  constructor(private readonly options: { dataRoot: string; source: EventCaptureSource;
     browserEnhancement?: { acquire(sessionId: string, directory: string): Promise<EventCaptureSubscription> };
     permissions?: () => Promise<HistoryPermissions>; now?: () => number }) {
     fs.mkdirSync(options.dataRoot, { recursive: true });
@@ -125,7 +124,6 @@ export class PluginEventSessions {
     session.eventCount = 0; session.eventTypes = {}; session.applications = [];
     session.ranges = []; session.eventsSha256 = null; session.availability = "empty";
     session.limitations = []; session.error = null;
-    delete session.captureIntegrity; delete session.browserCapture;
     this.save(session);
   }
   private authorized(owner: string, _conversationId: string, id: string) {
@@ -141,7 +139,7 @@ export class PluginEventSessions {
       try { return [this.read(owner, id)]; } catch { return []; }
     }).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }
-  start(owner: string, conversationId: string, goal: string, consent: boolean, browser?: BrowserCaptureRequest) {
+  start(owner: string, conversationId: string, goal: string, consent: boolean) {
     return this.serial(async () => {
       if (this.closing) throw new Error("capture_shutting_down");
       if (consent !== true || !goal.trim() || goal.length > 2_000) throw new Error("capture_goal_and_consent_required");
@@ -150,22 +148,18 @@ export class PluginEventSessions {
         if (existing.pluginId !== owner) throw new Error("capture_busy");
         return { ...structuredClone(existing), alreadyActive: true };
       }
-      if (browser) BrowserCaptureRequestSchema.parse(browser);
-      let subscription: (EventCaptureSubscription & { browserCapture?: EventCaptureSession["browserCapture"] }) | undefined;
+      let subscription: EventCaptureSubscription | undefined;
       let fd: number | undefined;
       let session: EventCaptureSession | undefined;
       const controller = new AbortController();
       try {
         session = { schemaVersion: 1, id: randomUUID(), pluginId: owner, conversationId,
           goal: goal.trim(), state: "starting", startedAt: this.now(), endedAt: null, eventCount: 0, eventTypes: {}, applications: [],
-          availability: "pending", eventsSha256: null, limitations: [], error: null, ranges: [],
-          ...(browser ? { browserCapture: { browser: browser.name, scope: "teaching-window-and-popups" as const } } : {}) };
+          availability: "pending", eventsSha256: null, limitations: [], error: null, ranges: [] };
         fs.mkdirSync(this.folder(owner, session.id), { recursive: true, mode: 0o700 });
         this.starting.set(session.id, { session, controller }); this.save(session);
-        if (browser && !this.options.browser) throw new Error("browser_capture_unavailable: update the desktop Host");
-        subscription = browser ? await this.options.browser!.acquire({ sessionId: session.id, directory: this.folder(owner, session.id), request: browser, signal: controller.signal })
-          : await this.options.source.acquireEventCapture();
-        if (!browser && this.options.browserEnhancement) {
+        subscription = await this.options.source.acquireEventCapture();
+        if (this.options.browserEnhancement) {
           try {
             const enhancement = await this.options.browserEnhancement.acquire(session.id, this.folder(owner, session.id));
             subscription = withBrowserEnhancement(subscription, enhancement);
@@ -179,8 +173,6 @@ export class PluginEventSessions {
         if (!initial.running) throw new Error("capture_not_running");
         session.state = "recording"; session.startedAt = this.now();
         this.permissionAlerts.delete(conversationId);
-        session.captureIntegrity = initial.captureIntegrity;
-        session.browserCapture = subscription.browserCapture;
         session.availability = !initial.rangeEvaluated && initial.complete === false ? "partial" : "pending";
         session.limitations = [...new Set([...session.limitations, ...(initial.rangeEvaluated
           ? initial.limitations.filter(value => !/coverage is incomplete|observer is still starting|checkpoint could not be confirmed/i.test(value))
@@ -219,7 +211,6 @@ export class PluginEventSessions {
   private async collect(active: Active, checkpoint?: CaptureCheckpoint) {
     const point = checkpoint ?? await active.subscription.checkpoint({ from: active.session.startedAt,
       ...(active.session.endedAt ? { through: active.session.endedAt } : {}) });
-    if (point.captureIntegrity) active.session.captureIntegrity = structuredClone(point.captureIntegrity);
     active.session.limitations = [...new Set([...active.session.limitations, ...point.limitations])];
     if (point.complete === false) active.session.availability = "partial";
     const start = Date.parse(active.session.startedAt), end = Date.parse(active.session.endedAt ?? this.now());
@@ -354,13 +345,10 @@ export class PluginEventSessions {
       }
       try {
         const point = await active.subscription.checkpoint({ from: active.session.startedAt, through: active.session.endedAt! });
-        if (point.captureIntegrity) active.session.captureIntegrity = structuredClone(point.captureIntegrity);
         active.session.limitations = [...new Set([...active.session.limitations, ...point.limitations])];
         if (point.complete !== true) {
           active.session.availability = "partial";
-          const limitation = point.captureIntegrity
-            ? point.boundaryConfirmed ? "Browser recording was saved with coverage gaps." : "Browser recording end boundary could not be confirmed."
-            : point.boundaryConfirmed ? "Capture coverage is incomplete for this fragment." : "Native-to-disk completion was not confirmed.";
+          const limitation = point.boundaryConfirmed ? "Capture coverage is incomplete for this fragment." : "Native-to-disk completion was not confirmed.";
           if (!active.session.limitations.includes(limitation)) active.session.limitations.push(limitation);
         }
         await this.collect(active, point);
@@ -369,7 +357,6 @@ export class PluginEventSessions {
         fs.fsyncSync(active.fd); fs.closeSync(active.fd); active.fd = -1;
         active.session.eventsSha256 = this.evidenceHash(active.session);
         active.session.state = cancel ? "cancelled" : "ready";
-        if (active.session.captureIntegrity) active.session.captureIntegrity.snapshotSaved = true;
         if (active.session.availability !== "partial") active.session.availability = active.session.eventCount ? "available" : "empty";
         this.save(active.session); return structuredClone(active.session);
       } catch (error) { await this.fail(active, error); return this.read(owner, id); }
@@ -387,11 +374,6 @@ export class PluginEventSessions {
     const session = this.authorized(owner, conversationId, id);
     if (session.state !== "ready" || !session.eventsSha256 || session.availability === "empty") throw new Error("capture_ready_events_required");
     if (this.evidenceHash(session) !== session.eventsSha256) throw new Error("capture_evidence_hash_mismatch");
-    if (session.captureIntegrity?.proofSha256) {
-      const proof = path.join(this.folder(owner, id), "capture-proof.jsonl"), stat = fs.lstatSync(proof);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024 * 1024
-        || createHash("sha256").update(fs.readFileSync(proof)).digest("hex") !== session.captureIntegrity.proofSha256) throw new Error("capture_proof_hash_mismatch");
-    }
     const records = fs.readFileSync(path.join(this.folder(owner, id), "events.jsonl"), "utf8").trim().split("\n");
     return { session, records };
   }
@@ -419,13 +401,8 @@ export class PluginEventSessions {
     const folder = fs.mkdtempSync(path.join(parent, `${id}-`));
     try {
       fs.writeFileSync(path.join(folder, "events.jsonl"), bytes, { flag: "wx", mode: 0o600 });
-      if (session.captureIntegrity?.proofSha256) {
-        const proof = fs.readFileSync(path.join(source, "capture-proof.jsonl"));
-        if (createHash("sha256").update(proof).digest("hex") !== session.captureIntegrity.proofSha256) throw new Error("capture_proof_hash_mismatch");
-        fs.writeFileSync(path.join(folder, "capture-proof.jsonl"), proof, { flag: "wx", mode: 0o600 });
-      }
       fs.writeFileSync(path.join(folder, "session.json"), JSON.stringify({ ...session,
-        evidenceFiles: { events: "events.jsonl", ...(session.captureIntegrity?.proofSha256 ? { proof: "capture-proof.jsonl" } : {}) }
+        evidenceFiles: { events: "events.jsonl" }
       }, null, 2), { flag: "wx", mode: 0o600 });
       return { schema: "memmy.teaching-evidence-files/v1", sessionId: session.id,
         state: session.state, availability: session.availability, eventCount: session.eventCount,
@@ -477,12 +454,7 @@ export class PluginEventSessions {
       this.permissionAlerts.set(conversationId, alert);
       return { pending: true, ...alert };
     }
-    if (input.action === "browser-options") {
-      if (!this.options.browser) throw new Error("browser_capture_unavailable: update the desktop Host");
-      return this.options.browser.profiles() as Record<string, unknown>;
-    }
-    if (input.action === "start") return this.start(owner, conversationId, String(input.goal ?? ""), input.consent === true,
-      input.browser === undefined ? undefined : BrowserCaptureRequestSchema.parse(input.browser));
+    if (input.action === "start") return this.start(owner, conversationId, String(input.goal ?? ""), input.consent === true);
     if (input.action === "status" || input.action === "list") return {
       sessions: this.list(owner, conversationId),
       active: input.action === "status" ? this.activeFor(owner) : null,
@@ -496,7 +468,6 @@ export class PluginEventSessions {
   }
   private async fail(active: Active, error: unknown, reason: CaptureEndReason = "capture_failed") {
     active.session.state = "failed"; active.session.availability = "partial"; active.session.endedAt ??= this.now();
-    if (active.session.captureIntegrity) active.session.captureIntegrity.snapshotSaved = false;
     active.session.error = error instanceof Error ? error.message : "capture_failed";
     active.session.endReason = reason;
     this.failed.set(active.session.id, structuredClone(active.session));

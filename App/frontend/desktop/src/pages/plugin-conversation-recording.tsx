@@ -126,8 +126,7 @@ export function PluginConversationRecording({ client, agentClient, config, plugi
   const availability = t(`plugins.recording.availability.${session.availability}`);
   const label = error ? t("plugins.recording.statusUnavailable") : busy ? t("plugins.recording.ending") : recording ? t("plugins.recording.active") :
     session.state === "ready" ? t("plugins.recording.ended") : session.state === "cancelled" ? t("plugins.recording.cancelled") :
-    session.state === "finalizing" ? t("plugins.recording.ending") : session.state === "starting" ? session.browserCapture
-      ? t("plugins.recording.preparingWindow") : t("plugins.recording.starting") : t("plugins.recording.failed");
+    session.state === "finalizing" ? t("plugins.recording.ending") : session.state === "starting" ? t("plugins.recording.starting") : t("plugins.recording.failed");
   return <section aria-label={t("plugins.recording.label")} data-recording-session={session.id}
     className={ongoing ? `recording-bar recording-bar--activity${recording && !busy && !error ? " recording-bar--live" : ""}` : "mx-4 my-2 rounded-card border border-border-stone/40 bg-background-paper p-3 text-sm"} aria-live="polite">
     {ongoing ? <>
@@ -141,21 +140,10 @@ export function PluginConversationRecording({ client, agentClient, config, plugi
         <button type="button" className="recording-bar__button" disabled={busy} onClick={() => void control("disable")}>{t("plugins.recording.disable")}</button>
       </div>
       {session.availability === "partial" && <p className="recording-bar__note recording-bar__note--warning">{t("plugins.recording.partialNotice")}</p>}
-      {session.limitations.includes("browser_capture_popup_unconfirmed") && <p className="recording-bar__note recording-bar__note--warning">{t("plugins.recording.popupUnconfirmed")}</p>}
-      {session.browserCapture && <p className="recording-bar__note">{session.state === "starting"
-        ? t("plugins.recording.bindingWindow")
-        : t("plugins.recording.windowScope")}</p>}
     </> : <div className="flex flex-wrap items-center gap-3"><strong>{label}</strong><time aria-live="off">{duration}</time><span>{session.goal}</span>
       <Button size="sm" variant="ghost" disabled={busy} onClick={() => void control("disable")}>{t("plugins.recording.disable")}</Button>
     </div>}
     {!recording && <p className="mt-2">{session.eventCount} {t("plugins.recording.events")}{session.applications.length ? ` · ${session.applications.join(", ")}` : ""} · {availability}</p>}
-    {session.state === "ready" && session.captureIntegrity && <p className="mt-2" role="status">{!session.captureIntegrity.snapshotSaved
-      ? t("plugins.recording.snapshotFailed")
-      : !session.captureIntegrity.boundaryConfirmed
-        ? t("plugins.recording.boundaryUnconfirmed")
-        : !session.captureIntegrity.coverageComplete
-          ? t("plugins.recording.savedWithGaps")
-          : t("plugins.recording.saved")}</p>}
     {presentation && <div className="mt-2 flex flex-wrap items-center gap-3"><span>{presentation.message}</span>
       {presentation.actions.map(action => <Button key={action.id} size="sm" disabled={busy} onClick={() => onPrompt(action.prompt)}>{action.label}</Button>)}</div>}
     {session.error && <p role="alert" className={ongoing ? "recording-bar__note recording-bar__note--warning" : undefined}>{session.error}</p>}{error && <p role="alert" className={ongoing ? "recording-bar__note recording-bar__note--warning" : undefined}>{error}</p>}

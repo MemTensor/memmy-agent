@@ -38,26 +38,14 @@ describe("conversation-owned recording", () => {
     expect(node.querySelector('[data-recording-session]')).toBeNull();
     expect(node.textContent).not.toContain('录制中');
   });
-  it("shows a saved coverage gap separately from an unconfirmed end boundary", async () => {
-    const f = fixture(); await f.render();
-    await f.refresh({state: "ready", availability: "partial", endedAt: new Date().toISOString(),
-      captureIntegrity: {protocolVersion: 2, coverageComplete: false, boundaryConfirmed: true, snapshotSaved: true, proofSha256: null, gaps: ["navigation_gap"]}});
-    expect(node.textContent).toContain("录制已结束并保存，部分操作未能确认完整");
-    expect(node.textContent).not.toContain("结束确认未完成");
-    await f.refresh({captureIntegrity: {protocolVersion: 2, coverageComplete: false, boundaryConfirmed: false, snapshotSaved: true, proofSha256: null, gaps: ["navigation_gap"]}});
-    expect(node.textContent).toContain("已保留已收到的事件，结束确认未完成");
-  });
-  it("keeps teaching-window preparation at zero and shows its browser-only scope after readiness", async () => {
+  it("keeps the timer at zero while the desktop recorder is starting", async () => {
     vi.useFakeTimers(); const f = fixture(); await f.render();
-    await f.refresh({ state: "starting", browserCapture: { browser: "chrome", scope: "teaching-window-and-popups" } });
-    expect(node.textContent).toContain("正在准备教学窗口");
-    expect(node.textContent).toContain("尚未开始录制");
+    await f.refresh({ state: "starting" });
+    expect(node.textContent).not.toContain("教学窗口");
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(node.querySelector('[role="timer"]')?.textContent).toBe("00:00");
     expect(node.querySelector('.recording-bar--live')).toBeNull();
-    await f.refresh({ state: "recording", startedAt: new Date().toISOString(),
-      browserCapture: { browser: "chrome", windowId: 20, scope: "teaching-window-and-popups" } });
-    expect(node.textContent).toContain("原有窗口不纳入");
+    await f.refresh({ state: "recording", startedAt: new Date().toISOString() });
     expect(node.querySelector('.recording-bar--live')).not.toBeNull();
   });
   it("shows an advancing video-style recording bar only for an actual active session and freezes its end time", async () => {

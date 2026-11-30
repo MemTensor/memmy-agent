@@ -22,7 +22,7 @@ it.skipIf(!process.env.TEACH_REAL_RECORDING)("uses an unchanged real recording C
   const originalMetadataHash = digest(path.join(source, "session.json"));
   const copy = path.join(dataRoot, "teach-mode", "event-sessions", sessionId);
   fs.mkdirSync(copy, { recursive: true });
-  for (const name of ["session.json", "events.jsonl", ...(metadata.captureIntegrity?.proofSha256 ? ["capture-proof.jsonl"] : [])]) fs.copyFileSync(path.join(source, name), path.join(copy, name));
+  for (const name of ["session.json", "events.jsonl"]) fs.copyFileSync(path.join(source, name), path.join(copy, name));
   const sessions = new SessionManager(path.join(root, "sessions"));
   const conversationId = metadata.conversationId;
   const session = sessions.getOrCreate(`websocket:${conversationId}`);

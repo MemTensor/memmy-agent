@@ -15,28 +15,18 @@ function fixture() {
 afterEach(() => { for (const directory of temporary.splice(0)) fs.rmSync(directory, { recursive: true, force: true }); });
 
 describe("packaged browser extension provenance", () => {
-  it("records the frozen version and hashes of History and Teach assets", () => {
+  it("records the frozen version and hashes of History assets", () => {
     const result = verifyBrowserExtension(source, fixture());
     expect(result.version).toBe(JSON.parse(fs.readFileSync(path.join(source, "manifest.json"), "utf8")).version);
-    for (const file of ["browser-history-background.js", "history-sensor.js", "history-content.js", "teaching-recorder.js", "teaching-page.js"])
+    for (const file of ["browser-history-background.js", "history-sensor.js", "history-content.js"])
       expect(result.files[file]).toMatch(/^[a-f0-9]{64}$/u);
   });
-  it.each(["teaching-recorder.js", "teaching-page.js"].flatMap(file => ["missing", "tampered"].map(condition => [file, condition])))
-    ("refuses %s when %s", (name, condition) => {
-      const destination = fixture(), file = path.join(destination, name);
-      if (condition === "missing") fs.unlinkSync(file); else fs.appendFileSync(file, "\n// changed\n");
-      expect(() => verifyBrowserExtension(source, destination)).toThrow();
-    });
-  it.each([
-    ["world", "MAIN"], ["all_frames", true], ["match_about_blank", true],
-    ["match_origin_as_fallback", true], ["matches", ["<all_urls>"]],
-    ["js", ["history-sensor.js"]], ["run_at", "document_idle"]
-  ])("refuses expanded Teach execution scope: %s", (key, value) => {
+  it("refuses a second content script such as the removed Teach page collector", () => {
     const destination = fixture(), file = path.join(destination, "manifest.json");
     const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
-    manifest.content_scripts[1][key] = value;
+    manifest.content_scripts.push({ matches: ["http://*/*", "https://*/*"], js: ["teaching-page.js"], run_at: "document_start", all_frames: false });
     fs.writeFileSync(file, JSON.stringify(manifest));
-    expect(() => verifyBrowserExtension(source, destination)).toThrow(/Teach scripts/u);
+    expect(() => verifyBrowserExtension(source, destination)).toThrow(/permission scope/u);
   });
   it.each(["missing", "outdated"])("refuses a %s History sensor", condition => {
     const destination = fixture(), file = path.join(destination, "history-sensor.js");
