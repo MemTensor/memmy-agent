@@ -42,12 +42,39 @@ it("shares one upstream producer while either independent writer is alive", asyn
     expect((await first).map(([line]) => String(line))).toEqual([event, event]);
     expect(launch).toHaveBeenCalledTimes(1);
 
+    const native = await launch.mock.results[0]!.value;
+    const now = Date.now();
+    const diagnostic = (code: string, age: number) => ({
+      type: "recorder.diagnostic", code, timestamp: new Date(now - age).toISOString(),
+    });
+    async function publish(signal: ReturnType<typeof diagnostic>) {
+      const delivered = once(history.stdout, "data");
+      native.stdin.write(JSON.stringify(signal) + "\n");
+      expect(JSON.parse(String((await delivered)[0]))).toEqual(signal);
+    }
+    const ready = diagnostic("observer_ready", 90_000);
+    const heartbeat = diagnostic("heartbeat", 2_000);
+    await publish(ready);
+    await publish(heartbeat);
+    await publish(diagnostic("observer_notifications_unavailable", 95_000));
+    const late = await attach();
+    const replayed: unknown[] = [];
+    let buffer = "";
+    late.stdout.on("data", chunk => {
+      buffer += chunk.toString();
+      const lines = buffer.split("\n");
+      buffer = lines.pop()!;
+      replayed.push(...lines.map(line => JSON.parse(line)));
+    });
+    await vi.waitFor(() => expect(replayed).toEqual(expect.arrayContaining([ready, heartbeat])));
+    expect(replayed).toHaveLength(2);
+    await stop(late);
+
     await stop(history);
     const after = once(teach.stdout, "data");
     teach.stdin.write(event);
     expect(String((await after)[0])).toBe(event);
     expect(launch).toHaveBeenCalledTimes(1);
-    const native = await launch.mock.results[0]!.value;
     const stopped = once(native, "close");
     await stop(teach);
     await stopped;

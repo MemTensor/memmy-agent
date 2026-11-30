@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
-import { nativeRecorderDiagnostic, type RecorderHealthCode } from "../computer-history/mac/recorder-health.js";
+import { nativeRecorderDiagnostic, type RecorderHealthSignal } from "../computer-history/mac/recorder-health.js";
 import { fileURLToPath } from "node:url";
 import { historyNativeCommand } from "../computer-history/mac/native-helper.js";
 import { defaultWeChatConsentFile } from "../computer-history/mac/wechat-consent.js";
@@ -20,7 +20,7 @@ async function launchObserver() {
 export class NativeObserver {
   private readonly writers = new Map<ChildProcessWithoutNullStreams, number>();
   // A late subscriber needs the current observer state, never earlier user events.
-  private readonly readiness = new Map<string, RecorderHealthCode>();
+  private readonly readiness = new Map<string, RecorderHealthSignal>();
   private lastHeartbeat = 0;
   private observer?: ChildProcessWithoutNullStreams;
   private transition: Promise<void> = Promise.resolve();
@@ -38,9 +38,10 @@ export class NativeObserver {
       if (message === "observe" && writer.connected && !this.writers.has(writer)) {
         this.writers.set(writer, 0);
         if (this.observer && Date.now() - this.lastHeartbeat < 60_000) {
-          for (const code of this.readiness.values()) {
-            writer.send({ type: "event", data: JSON.stringify({ type: "recorder.diagnostic", code,
-              timestamp: new Date().toISOString() }) }, () => {});
+          // State transitions can be much older than the most recent proof of liveness.
+          const heartbeat = { code: "heartbeat", timestamp: new Date(this.lastHeartbeat).toISOString() };
+          for (const { code, timestamp } of [...this.readiness.values(), heartbeat]) {
+            writer.send({ type: "event", data: JSON.stringify({ type: "recorder.diagnostic", code, timestamp }) }, () => {});
           }
         }
         this.reconcile();
@@ -81,12 +82,14 @@ export class NativeObserver {
           try {
             const signal = nativeRecorderDiagnostic(JSON.parse(line));
             if (signal) {
-              if (signal.code === "heartbeat" || signal.code === "observer_ready") this.lastHeartbeat = Date.parse(signal.timestamp);
+              if (signal.code === "heartbeat" || signal.code === "observer_ready") {
+                this.lastHeartbeat = Math.max(this.lastHeartbeat, Date.parse(signal.timestamp));
+              }
               if (["observer_ready", "observer_unavailable", "observer_notifications_unavailable"].includes(signal.code)) {
-                this.readiness.set("observer", signal.code);
+                this.rememberReadiness("observer", signal, "observer_ready");
               }
               if (signal.code === "input_monitoring_ready" || signal.code === "input_monitoring_unavailable") {
-                this.readiness.set("input", signal.code);
+                this.rememberReadiness("input", signal, "input_monitoring_ready");
               }
             }
           } catch { /* The consumer handles malformed envelopes. */ }
@@ -101,6 +104,15 @@ export class NativeObserver {
         this.endWriters(code ?? 1);
       });
     }).catch(() => this.endWriters(1));
+  }
+
+  private rememberReadiness(group: string, signal: RecorderHealthSignal, readyCode: RecorderHealthSignal["code"]) {
+    const previous = this.readiness.get(group);
+    // nativeRecorderDiagnostic returns canonical ISO timestamps. Recovery wins a tie.
+    if (!previous || signal.timestamp > previous.timestamp
+      || (signal.timestamp === previous.timestamp && signal.code === readyCode)) {
+      this.readiness.set(group, signal);
+    }
   }
 
   private endWriters(code: number) {

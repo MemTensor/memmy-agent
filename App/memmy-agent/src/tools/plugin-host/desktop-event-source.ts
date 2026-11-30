@@ -24,7 +24,6 @@ export const desktopEventSource: EventCaptureSource = {
     child.on("error", () => { alive = false; });
     child.stdin.on("error", () => { /* Pending checkpoints observe writer exit. */ });
     const gaps = new CaptureCoverageGaps();
-    const unavailable = new Map<string, number>();
     const recoveredBy: Record<string, string[]> = {
       observer_ready: ["observer_unavailable", "observer_notifications_unavailable"],
       input_monitoring_ready: ["input_monitoring_unavailable"],
@@ -37,17 +36,14 @@ export const desktopEventSource: EventCaptureSource = {
         const { code, timestamp } = JSON.parse(line.slice("[recorder-health] ".length));
         const at = Date.parse(timestamp);
         if (!Number.isFinite(at)) return;
-        if (code === "observer_ready" || code === "heartbeat") heartbeat = at;
+        if (code === "observer_ready" || code === "heartbeat") heartbeat = Math.max(heartbeat, at);
         if (code === "observer_ready") ready = true;
         if (["observer_unavailable", "observer_notifications_unavailable", "input_monitoring_unavailable", "ax_snapshot_failed"].includes(code)) {
-          if (!unavailable.has(code)) unavailable.set(code, at);
+          gaps.setUnavailable(code, at, true);
+        } else if (CAPTURE_ISSUE_CODES.has(code)) {
+          gaps.add(code, at);
         }
-        for (const recovered of recoveredBy[code] ?? []) {
-          const since = unavailable.get(recovered);
-          if (since !== undefined) gaps.add(recovered, since, at);
-          unavailable.delete(recovered);
-        }
-        if (CAPTURE_ISSUE_CODES.has(code)) gaps.add(code, at);
+        for (const recovered of recoveredBy[code] ?? []) gaps.setUnavailable(recovered, at, false);
       } catch { /* Unsupported diagnostics contain no evidence. */ }
     });
     let released = false;
@@ -55,14 +51,23 @@ export const desktopEventSource: EventCaptureSource = {
       async checkpoint(range) {
         const fence = await checkpointWriter(child, range);
         const running = alive && !released && child.exitCode === null && child.signalCode === null;
-        const issues = new Set([...(fence.issues ?? []), ...unavailable.keys()]);
-        for (const issue of gaps.within(range ? Date.parse(range.from) : 0, Date.parse(fence.through))) issues.add(issue);
+        const from = range ? Date.parse(range.from) : 0;
+        const durable = fence.watermark?.bytes;
+        const issues = new Set(fence.issues);
+        const boundaryConfirmed = fence.complete || (durable !== undefined && !issues.has("native_checkpoint_incomplete"));
+        // macOS flushes pending faults at the marker, even when their timestamps
+        // precede this range. A missing boundary or an unaccounted fault still counts.
+        if (process.platform === "darwin" && boundaryConfirmed) {
+          for (const code of issues) if (gaps.recoveredBefore(code, from)) issues.delete(code);
+        }
+        const historicalFaultsOnly = !!fence.issues?.length && issues.size === 0;
+        for (const code of gaps.within(from, Date.parse(fence.through))) issues.add(code);
         if (heartbeat && Date.parse(fence.through) - heartbeat > 60_000) issues.add("heartbeat_missing");
         const size = fs.existsSync(file) ? fs.statSync(file).size : 0;
-        const durable = fence.watermark?.bytes;
         if (durable !== undefined && durable > size) throw new Error("capture_invalid_watermark");
-        return { running: running && size > 0, complete: running && fence.complete && (fence.rangeEvaluated || ready) && !issues.size,
-          boundaryConfirmed: fence.complete || (durable !== undefined && !issues.has("native_checkpoint_incomplete")),
+        const complete = running && (fence.complete || historicalFaultsOnly) && (fence.rangeEvaluated || ready) && !issues.size;
+        return { running: running && size > 0, complete,
+          boundaryConfirmed,
           rangeEvaluated: fence.rangeEvaluated, streams: [{ id: "desktop", file, size: durable ?? size }],
           limitations: [process.platform === "win32" ? "foreground_events_and_accessibility_only" : "foreground_accessibility_only", "screenshots_and_audio_not_recorded",
             ...Array.from(issues, code => `Capture coverage is incomplete (${code}).`)] };
