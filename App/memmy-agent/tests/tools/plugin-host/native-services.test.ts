@@ -11,7 +11,7 @@ afterEach(async () => {
 });
 function fixture(options: Parameters<typeof createNativePluginServices>[0] = {}) {
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "native-plugin-")); roots.push(dataRoot);
-  const service = createNativePluginServices({ platform: "win32", dataRoot, ...options }); services.push(service);
+  const service = createNativePluginServices({ platform: "win32", osRelease: "10.0.22631", dataRoot, ...options }); services.push(service);
   const invoke = (pluginId: string, name: string, input: Record<string, unknown> = {}) => service.invoke({ pluginId, service: name, input });
   return { service, dataRoot, invoke };
 }
@@ -21,6 +21,7 @@ describe("identity-bound native plugin services", () => {
     const stream = path.join(root, "events.jsonl"); fs.writeFileSync(stream, "");
     let released = false;
     const f = fixture({ platform: "darwin", osRelease: "23.0.0", toolNames: () => ["read_file", "write_file"],
+      permissions: async () => ({ supported: true, accessibility: true, inputMonitoring: true }),
       source: { acquireEventCapture: async () => ({
         checkpoint: async () => ({ running: !released, complete: true, boundaryConfirmed: true,
           limitations: [], streams: [{ id: "mac-fixture", file: stream, size: fs.statSync(stream).size }] }),
@@ -43,11 +44,29 @@ describe("identity-bound native plugin services", () => {
     expect(fs.readFileSync(snapshot.eventsPath as string, "utf8")).toContain("mouse_click");
     await expect(f.invoke("teach-mode", "collector", { action: "acquire" })).rejects.toThrow();
   });
-  it("does not advertise event capture below the native macOS 14 runtime baseline", async () => {
-    const acquireEventCapture = vi.fn();
-    const f = fixture({ platform: "darwin", osRelease: "22.6.0", source: { acquireEventCapture } });
+  it.each([
+    ["darwin", "22.6.0", "requires macOS 14 or later"],
+    ["win32", "10.0.19045", "requires macOS or Windows 11"],
+    ["linux", "6.8.0", "requires macOS or Windows 11"],
+  ] as const)("rejects recording on %s %s before reading grants or creating a session", async (platform, osRelease, error) => {
+    const acquireEventCapture = vi.fn(), permissions = vi.fn();
+    const f = fixture({ platform, osRelease, permissions, source: { acquireEventCapture } });
     expect(await f.invoke("teach-mode", "event-sessions", { action: "configuration" })).toMatchObject({ supported: false });
+    await expect(f.invoke("teach-mode", "event-sessions", { action: "start", conversationId: "chat", consent: true, goal: "Demo" }))
+      .rejects.toThrow(error);
+    expect(permissions).not.toHaveBeenCalled();
     expect(acquireEventCapture).not.toHaveBeenCalled();
+    expect(fs.readdirSync(f.dataRoot)).toEqual([]);
+  });
+  it.each(["accessibility", "inputMonitoring"])("returns the baseline error before capture when %s is missing", async missing => {
+    const permissions = vi.fn(async () => ({ supported: true, accessibility: true, inputMonitoring: true, [missing]: false }));
+    const acquireEventCapture = vi.fn();
+    const f = fixture({ platform: "darwin", osRelease: "23.0.0", permissions, source: { acquireEventCapture } });
+    await expect(f.invoke("teach-mode", "event-sessions", { action: "start", conversationId: "chat", consent: true, goal: "Demo" }))
+      .rejects.toThrow(/^capture_permission_required$/);
+    expect(permissions.mock.calls).toEqual([[]]);
+    expect(acquireEventCapture).not.toHaveBeenCalled();
+    expect(fs.readdirSync(f.dataRoot, { recursive: true }).filter(name => String(name).endsWith(".jsonl"))).toEqual([]);
   });
   it.each([
     ["collector", "acquire"], ["collector", "status"], ["collector", "release"],
@@ -66,7 +85,7 @@ it("reclaims a capture owner after its backend heartbeat disappears and keeps an
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-owner-timeout-"));
   const stream = path.join(root, "events.jsonl"); fs.writeFileSync(stream, "");
   let now = 0, releases = 0;
-  const service = createNativePluginServices({ dataRoot: root, platform: "win32", now: () => now, leaseTimeoutMs: 30,
+  const service = createNativePluginServices({ dataRoot: root, platform: "win32", osRelease: "10.0.22631", now: () => now, leaseTimeoutMs: 30,
     source: { acquireEventCapture: async () => ({ checkpoint: async () => ({ running: true, complete: true, limitations: [], streams: [{ id: "test", file: stream, size: 0 }] }), release: async () => { releases++; } }) } });
   const start = (pluginId: string, conversationId: string) =>
     service.invoke({ pluginId, service: "event-sessions", input: { action: "start", conversationId, goal: "Capture", consent: true } });

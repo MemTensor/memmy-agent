@@ -6,7 +6,7 @@ import type { EventCaptureSource, EventCaptureSubscription, CaptureCheckpoint } 
 import { compactEventEvidence } from "../computer-history/mac/summary-writer.js";
 import { redactSensitive } from "../computer-history/mac/redaction.js";
 import { writeJsonAtomic } from "../../utils/atomic-json.js";
-import { readHistoryPermissions, type HistoryPermission, type HistoryPermissions } from "../computer-history/mac/permissions.js";
+import type { HistoryPermission, HistoryPermissions } from "../computer-history/mac/permissions.js";
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const controls = /^recording_(?:started|stopped|paused|resumed|checkpoint|gap)$/;
@@ -48,7 +48,7 @@ export class PluginEventSessions {
   private closing = false;
   constructor(private readonly options: { dataRoot: string; source: EventCaptureSource;
     browserEnhancement?: { acquire(sessionId: string, directory: string): Promise<EventCaptureSubscription> };
-    permissions?: () => Promise<HistoryPermissions>; now?: () => number }) {
+    permissions: () => Promise<HistoryPermissions>; now?: () => number }) {
     fs.mkdirSync(options.dataRoot, { recursive: true });
     // A Host crash never resumes acquisition. Keep the partial evidence.
     for (const owner of fs.readdirSync(options.dataRoot, { withFileTypes: true })) {
@@ -159,6 +159,10 @@ export class PluginEventSessions {
           availability: "pending", eventsSha256: null, limitations: [], error: null, ranges: [] };
         fs.mkdirSync(this.folder(owner, session.id), { recursive: true, mode: 0o700 });
         this.starting.set(session.id, { session, controller }); this.save(session);
+        const grants = await this.options.permissions();
+        controller.signal.throwIfAborted();
+        if (!grants.supported) throw new Error("Computer History recording requires macOS or Windows 11");
+        if (!grants.accessibility || !grants.inputMonitoring) throw new Error("capture_permission_required");
         subscription = await this.options.source.acquireEventCapture(this.folder(owner, session.id), owner);
         if (this.options.browserEnhancement) {
           try {
@@ -437,16 +441,11 @@ export class PluginEventSessions {
     const nextOffset = offset + events.length < records.length ? offset + events.length : null;
     return { session, events, nextOffset };
   }
-  /** Reads the same TCC grants the recorder needs; Windows needs no per-app grants. */
-  private permissions(): Promise<HistoryPermissions> {
-    if (process.platform === "win32") return Promise.resolve({ supported: true, accessibility: true, inputMonitoring: true });
-    return (this.options.permissions ?? readHistoryPermissions)();
-  }
   async invoke(owner: string, conversationId: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (input.action === "permissions") return { ...(await this.permissions()) };
+    if (input.action === "permissions") return { ...(await this.options.permissions()) };
     if (input.action === "permission-alert") {
       if (input.pending !== true) { this.permissionAlerts.delete(conversationId); return { pending: false }; }
-      const permissions = await this.permissions();
+      const permissions = await this.options.permissions();
       const required = (["accessibility", "inputMonitoring"] as const).filter(permission => !permissions[permission]);
       // force: start already failed for lack of a grant, so keep the prompt even when
       // the fresh check passes; the user then needs Quit & Reopen.

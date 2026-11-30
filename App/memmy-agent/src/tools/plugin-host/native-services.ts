@@ -7,8 +7,9 @@ import { z } from "zod";
 import { fileURLToPath } from "node:url";
 import { PluginEventSessions } from "./event-sessions.js";
 import type { EventCaptureSource } from "../computer-history/core/event-capture-source.js";
-import type { HistoryPermissions } from "../computer-history/mac/permissions.js";
+import { readHistoryPermissions, type HistoryPermissions } from "../computer-history/mac/permissions.js";
 import { PLUGIN_HOST_CAPABILITIES } from "@memmy/local-api-contracts";
+import { isWindows11 } from "../computer-history/win/win11.js";
 import { isMacNativeRuntimeSupported } from "../computer-use/mac-native-runtime-support.js";
 import { externalBrowserBridge } from "../../core/agent-runtime/tools/external-browser-bridge.js";
 import { createTeachingBrowserEnhancement } from "./teaching-browser-enhancement.js";
@@ -41,19 +42,28 @@ export function createNativePluginServices(options: {
     if (service === "event-sessions") {
       if (input.action === "owner-status") return { busy: events?.isBusy(pluginId) ?? false };
       const source = options.source ?? desktopEventSource;
+      const platform = options.platform ?? process.platform;
+      const release = options.osRelease ?? os.release();
+      const windowsSupported = isWindows11(platform, release);
+      const supported = windowsSupported || (platform === "darwin" && isMacNativeRuntimeSupported(platform, release));
       if (input.action === "configuration") {
         const file = options.skillCreatorFile ?? fileURLToPath(new URL("../../skills/skill-creator/SKILL.md", import.meta.url));
-        const platform = options.platform ?? process.platform;
-        return { version: 1, features: [...PLUGIN_HOST_CAPABILITIES], supported: ["win32", "darwin"].includes(platform)
-            && isMacNativeRuntimeSupported(platform, options.osRelease ?? os.release()),
+        return { version: 1, features: [...PLUGIN_HOST_CAPABILITIES], supported,
           toolNames: options.toolNames?.() ?? context?.toolNames ?? [],
           skills: options.skills?.() ?? context?.skills ?? [],
           skillCreator: { available: fs.existsSync(file), ...(fs.existsSync(file) ? { instructions: fs.readFileSync(file, "utf8") } : {}) } };
       }
       const conversationId = z.string().trim().min(1).max(500).parse(input.conversationId).replace(/^websocket:/, "");
+      if (input.action === "start" && !supported) {
+        throw new Error(platform === "darwin"
+          ? "Computer History recording requires macOS 14 or later. Existing History remains available."
+          : "Computer History recording requires macOS or Windows 11");
+      }
       if (!events) {
         events = new PluginEventSessions({ dataRoot: options.dataRoot ?? path.join(os.homedir(), ".memmy", "plugin-data"), source,
-          ...(options.permissions ? { permissions: options.permissions } : {}),
+          permissions: options.permissions ?? (windowsSupported
+            ? async () => ({ supported: true, accessibility: true, inputMonitoring: true })
+            : readHistoryPermissions),
           browserEnhancement: createTeachingBrowserEnhancement(externalBrowserBridge) });
       }
       if (input.action === "evidence-files") {

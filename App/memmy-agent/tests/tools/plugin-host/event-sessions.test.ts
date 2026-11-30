@@ -9,6 +9,7 @@ import type { CaptureCheckpoint, EventCaptureSource } from "../../../src/tools/c
 
 const roots: string[] = [], services: PluginEventSessions[] = [];
 afterEach(async () => { await Promise.all(services.splice(0).map(service => service.close())); roots.splice(0).forEach(root => fs.rmSync(root, { recursive: true, force: true })); });
+const granted = async () => ({ supported: true, accessibility: true, inputMonitoring: true });
 function fixture(options: { permissions?: () => Promise<{ supported: boolean; accessibility: boolean; inputMonitoring: boolean }>;
   browserEnhancement?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "event-fragment-")); roots.push(root);
@@ -26,7 +27,7 @@ function fixture(options: { permissions?: () => Promise<{ supported: boolean; ac
       checkpoint: browserCheckpoint,
       release: async () => undefined,
     }) } } : {}),
-    ...(options.permissions ? { permissions: options.permissions } : {}) }); services.push(service);
+    permissions: options.permissions ?? granted }); services.push(service);
   function event(value: string, at = time, file = stream) { fs.appendFileSync(file, JSON.stringify({ recordType: "human_event", sequence: 1,
     eventType: "text_changed", timestamp: new Date(at).toISOString(), application: { name: "Any authorized app" }, details: { value } }) + "\n"); }
   return { root, stream, browserStream, browserCheckpoint, streams, source, release, checkpoint, service, dataRoot, event,
@@ -248,7 +249,8 @@ describe("conversation event fragments", () => {
     expect((await f.service.invoke("test.capture", "chat-a", { action: "status" })).permissionAlert).toMatchObject({ required: [] });
   });
   it("clears the alert when recording actually starts", async () => {
-    const f = fixture({ permissions: async () => ({ supported: true, accessibility: false, inputMonitoring: true }) });
+    const permissions = vi.fn(granted).mockResolvedValueOnce({ supported: true, accessibility: false, inputMonitoring: true });
+    const f = fixture({ permissions });
     await f.service.invoke("test.capture", "chat-a", { action: "permission-alert", pending: true });
     await f.service.start("test.capture", "chat-a", "Save a note", true);
     expect((await f.service.invoke("test.capture", "chat-a", { action: "status" })).permissionAlert).toBeNull();
@@ -426,7 +428,7 @@ describe("conversation event fragments", () => {
     expect(f.release).toHaveBeenCalledOnce();
     const manifest = path.join(f.dataRoot, "test.capture", "event-sessions", session.id, "session.json");
     const interrupted = JSON.parse(fs.readFileSync(manifest, "utf8")); interrupted.state = "recording"; fs.writeFileSync(manifest, JSON.stringify(interrupted));
-    const recovered = new PluginEventSessions({ dataRoot: f.dataRoot, source: f.source }); services.push(recovered);
+    const recovered = new PluginEventSessions({ dataRoot: f.dataRoot, source: f.source, permissions: granted }); services.push(recovered);
     expect(recovered.list("test.capture", "chat-a")[0]).toMatchObject({ state: "failed", error: "capture_interrupted" });
     expect(f.source.acquireEventCapture).toHaveBeenCalledOnce();
   });

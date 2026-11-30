@@ -42,6 +42,7 @@ export function createPluginHostHarness(options: {
     platform: options.platform ?? process.platform, source: options.source,
     // A cross-platform fixture controls the OS version as well as its event source.
     ...(options.platform === "darwin" && process.platform !== "darwin" ? { osRelease: "23.0.0" } : {}),
+    ...(options.platform === "win32" && process.platform !== "win32" ? { osRelease: "10.0.22631" } : {}),
     // Match the real reader: platforms without a recorder report unsupported.
     permissions: options.permissions ?? (async () => ({ supported: ["win32", "darwin"].includes(options.platform ?? process.platform),
       accessibility: true, inputMonitoring: true })),
