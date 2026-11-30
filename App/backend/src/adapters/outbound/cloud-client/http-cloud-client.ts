@@ -75,8 +75,7 @@ import type {
 const DEFAULT_TIMEOUT_MS = 5_000;
 const CLOUD_SOCIAL_LOGIN_TIMEOUT_MS = 20_000;
 const CLOUD_COMPOSIO_ROUTER_TIMEOUT_MS = 60_000;
-const CLOUD_CREDITS_EXPORT_TIMEOUT_MS = 120_000;
-const CLOUD_MEMORY_CREDITS_EXPORT_TIMEOUT_MS = 20 * 60_000;
+const CLOUD_CREDITS_EXPORT_TIMEOUT_MS = 20 * 60_000;
 const CLOUD_COMPOSIO_UNAVAILABLE_MESSAGE = "工具连接服务暂时不可用";
 const CLOUD_COMPOSIO_SERVICE_UNAVAILABLE_CODE = 60020;
 const CLOUD_COMPOSIO_TOOLKIT_UNSUPPORTED_CODE = 60021;
@@ -102,13 +101,8 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const deviceId = options.deviceId;
 
-  async function downloadCredits(
-    path: string,
-    uuid: string,
-    streamSignal?: AbortSignal,
-    exportTimeoutMs = CLOUD_CREDITS_EXPORT_TIMEOUT_MS
-  ): Promise<Response> {
-    const timeout = AbortSignal.timeout(Math.max(timeoutMs, exportTimeoutMs));
+  async function downloadCredits(path: string, uuid: string, streamSignal?: AbortSignal): Promise<Response> {
+    const timeout = AbortSignal.timeout(CLOUD_CREDITS_EXPORT_TIMEOUT_MS);
     const response = await fetchImpl(`${baseUrl}${path}`, {
       method: "GET",
       headers: { authorization: `Bearer ${uuid}`, ...(streamSignal && { "X-Memmy-Credits-Export-Mode": "stream" }) },
@@ -139,9 +133,7 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
       });
     },
     async streamCreditsDownload({ uuid, query, signal }) {
-      const exportTimeoutMs = query.domain === "memory"
-        ? CLOUD_MEMORY_CREDITS_EXPORT_TIMEOUT_MS : CLOUD_CREDITS_EXPORT_TIMEOUT_MS;
-      return downloadCredits(`/api/credits/v1/usage/download?${new URLSearchParams(query)}`, uuid, signal, exportTimeoutMs);
+      return downloadCredits(`/api/credits/v1/usage/download?${new URLSearchParams(query)}`, uuid, signal);
     },
     async getCredits(input) {
       const query = new URLSearchParams(Object.entries(input.query ?? {}).map(([key, value]) => [key, String(value)]));

@@ -164,7 +164,7 @@ it("requests the streaming export limit and passes through file-size errors", as
     headers: { authorization: "Bearer test-credential", "X-Memmy-Credits-Export-Mode": "stream" }, redirect: "error"
   }));
 });
-it.each([5_000, 1_500_000])("allows more time for memory CSV streaming without changing other request timeouts (%i ms)", async timeoutMs => {
+it.each([5_000, 1_500_000])("applies a fixed 20 minute timeout to credits CSV downloads (%i ms client timeout)", async timeoutMs => {
   const timeout = vi.spyOn(AbortSignal, "timeout");
   try {
     const fetchImpl = vi.fn(async (url: string | URL | Request) => String(url).includes("usage/download")
@@ -172,12 +172,12 @@ it.each([5_000, 1_500_000])("allows more time for memory CSV streaming without c
       : new Response(JSON.stringify({ code: 0, data: {} })));
     const client = createHttpCloudClient({ baseUrl: "https://cloud.test", timeoutMs, fetchImpl: fetchImpl as typeof fetch });
     await client.getCredits({ uuid: "test-credential", resource: "usage/download", query: { domain: "memory", token: "signed" } });
-    expect(timeout).toHaveBeenLastCalledWith(Math.max(timeoutMs, 120_000));
+    expect(timeout).toHaveBeenLastCalledWith(1_200_000);
     const signal = new AbortController().signal;
     await client.streamCreditsDownload({ uuid: "test-credential", query: { domain: "agent", token: "signed" }, signal });
-    expect(timeout).toHaveBeenLastCalledWith(Math.max(timeoutMs, 120_000));
+    expect(timeout).toHaveBeenLastCalledWith(1_200_000);
     await client.streamCreditsDownload({ uuid: "test-credential", query: { domain: "memory", token: "signed" }, signal });
-    expect(timeout).toHaveBeenLastCalledWith(Math.max(timeoutMs, 1_200_000));
+    expect(timeout).toHaveBeenLastCalledWith(1_200_000);
     await client.getCredits({ uuid: "test-credential", resource: "summary" });
     expect(timeout).toHaveBeenLastCalledWith(timeoutMs);
   } finally { timeout.mockRestore(); }
