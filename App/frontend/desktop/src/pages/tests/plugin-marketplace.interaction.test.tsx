@@ -89,6 +89,33 @@ describe("live marketplace controller", () => {
     return container.querySelector('article[aria-label="文献综述"] [aria-label="将文献综述加入对话"]');
   }
 
+  it("prefers the plugin-declared description over an interface-only capability entry", () => {
+    const teach = InstalledPluginSchema.parse({
+      id: "teach-mode", version: "0.5.18-local.8", state: "active", config: {},
+      approvedPermissions: [], lastError: null, createdAt: "2026-11-30T00:00:00Z", updatedAt: "2026-11-30T00:00:00Z",
+      manifest: { apiVersion: "memmy/v1", id: "teach-mode", name: "Teach Mode", version: "0.5.18-local.8",
+        description: "在当前对话中录制你演示的电脑操作，并默认把这段操作整理成可复用技能。",
+        runtime: { adapter: "command" }, permissions: [],
+        capabilities: [
+          { id: "recording", name: "录制控制", description: "对话录制状态条与悬浮控制使用的内部入口，由界面调用。",
+            inputSchema: {}, outputSchema: {}, execution: "request", agentVisible: false },
+          { id: "recording_start", name: "开始录制", description: "开始录制用户接下来的电脑操作。",
+            inputSchema: {}, outputSchema: {}, execution: "request" }
+        ] }
+    });
+    const eligibility = { visible: true, canInstall: true, canUse: true, reason: null };
+    const expectedCopy = {
+      "zh-CN": "在当前对话中录制你演示的电脑操作，并默认把这段操作整理成可复用技能。",
+      "en-US": "Record the computer actions you demonstrate in this conversation and, by default, turn them into a reusable skill."
+    } as const;
+    for (const language of ["zh-CN", "en-US"] as const) {
+      const fromCatalog = marketplacePlugins([{ manifest: teach.manifest, eligibility }], [], language)[0]!;
+      const fromRecord = marketplacePlugins(null, [{ ...teach, eligibility }], language)[0]!;
+      expect(fromCatalog.description).toBe(expectedCopy[language]);
+      expect(fromRecord.description).toBe(fromCatalog.description);
+    }
+  });
+
   it.each(["catalog", "installed"])("localizes official names and descriptions from %s without changing host records", (source) => {
     const review = { ...pending, manifest: { ...pending.manifest, name: "Literature Review" } };
     const office = { ...pending, id: "office", manifest: { ...pending.manifest, id: "office", name: "Office" } };

@@ -207,6 +207,22 @@ describe("PluginMarketplaceSection", () => {
     expect(props.onInstall).not.toHaveBeenCalled();
   });
 
+  it("introduces Teach Mode with its own copy instead of the generic category placeholder", async () => {
+    const teach: MarketplacePlugin = {
+      id: "teach-mode", name: "Teach Mode", category: "other", installable: true,
+      description: "在当前对话中录制你演示的电脑操作，并默认把这段操作整理成可复用技能。"
+    };
+    await render({ plugins: [teach] });
+    expect(container.querySelector('.plugin-marketplace-description')?.textContent).toBe(teach.description);
+    await click("查看Teach Mode详情");
+    const dialog = document.querySelector("[role=dialog]")!;
+    expect(dialog.querySelector(".plugin-marketplace-detail-description")?.textContent)
+      .toBe("在当前对话中录制你演示的电脑操作，并默认把这段操作整理成可复用技能。");
+    expect(dialog.textContent).not.toContain("按照你的任务要求提供相应功能");
+    expect(dialog.textContent).toContain("录制我正在做的操作，整理成可复用的技能");
+    expect(dialog.textContent).not.toContain("整理这份材料，列出关键要点");
+  });
+
   it("shows literature review model guidance without blocking custom models", async () => {
     await render({ officialModelReady: false });
     const reviewCard = container.querySelector('article[aria-label="文献综述"]')!;
