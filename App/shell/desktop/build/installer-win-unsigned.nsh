@@ -244,6 +244,7 @@ Var pid
     WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "InstallLocation" "$INSTDIR"
     Call MemmyAddCliToUserPath
     Call MemmyInstallLaunchProxy
+    Call MemmyMigrateLoginLaunchProxy
     !insertmacro MemmyPointShortcutsToLaunchProxy
     Call MemmyClearRelayedUpgradeMarkers
     ; Release the direct-install barrier only after every install-time mutation is complete.
@@ -981,9 +982,9 @@ Function MemmyInstallLaunchProxy
   StrCpy $0 "$LOCALAPPDATA\Memmy\launcher"
   CreateDirectory "$0"
   SetOutPath "$0"
-  ; Upgrades from builds that used the VBS launch proxy leave a script that newer
-  ; Windows releases cannot run; the PowerShell launcher replaces it.
+  ; Remove the obsolete proxy for the optional VBScript engine.
   Delete "$0\MemmyLauncher.vbs"
+  File /oname=MemmyLauncher.js "${BUILD_RESOURCES_DIR}\MemmyLauncher.js"
   File /oname=Memmy.ico "${BUILD_RESOURCES_DIR}\icon.ico"
   File /oname=MemmyUpdatePrompt.ps1 "${BUILD_RESOURCES_DIR}\MemmyUpdatePrompt.ps1"
   File /oname=MemmyWindowsUpgradeRecovery.ps1 "${BUILD_RESOURCES_DIR}\MemmyWindowsUpgradeRecovery.ps1"
@@ -998,9 +999,7 @@ Function MemmyInstallLaunchProxy
   FileWriteUTF16LE $1 "$INSTDIR\${PRODUCT_FILENAME}.exe"
   FileClose $1
 
-  ; Windows 11 24H2 can ship without the optional VBScript engine, so the launch proxy
-  ; must be a PowerShell script. It is written as UTF-16LE with a BOM because Windows
-  ; PowerShell 5 otherwise decodes a BOM-less script with the active system code page.
+  ; Keep the upgrade/recovery script readable by Windows PowerShell 5.
   FileOpen $1 "$0\MemmyLauncher.ps1" w
   FileWriteByte $1 "255"
   FileWriteByte $1 "254"
@@ -1051,16 +1050,37 @@ Function MemmyInstallLaunchProxy
   SetOutPath "$INSTDIR"
 FunctionEnd
 
+Function MemmyMigrateLoginLaunchProxy
+  ; The first sign-in can precede the first app launch after an upgrade. Rewrite
+  ; only Electron's existing per-user Run command, preserving its approval state.
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_ID}"
+  StrCmp $0 "" memmy_login_proxy_done
+  StrCpy $1 "$LOCALAPPDATA\Memmy\launcher\MemmyLauncher"
+  IfFileExists "$1.js" 0 memmy_login_proxy_done
+  StrCpy $2 '"$WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File'
+  StrCpy $3 '"$WINDIR\System32\wscript.exe"'
+  ; Electron escaped the literal quotes supplied by older launcher versions.
+  StrCmp $0 '$2 "$1.ps1"' memmy_login_proxy_write
+  StrCmp $0 '$2 "\"$1.ps1\""' memmy_login_proxy_write
+  StrCmp $0 '$3 "$1.vbs"' memmy_login_proxy_write
+  StrCmp $0 '$3 "\"$1.vbs\""' memmy_login_proxy_write memmy_login_proxy_done
+
+  memmy_login_proxy_write:
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_ID}" '$3 "$1.js"'
+  memmy_login_proxy_done:
+    ClearErrors
+FunctionEnd
+
 !macro MemmyPointShortcutsToLaunchProxy
   StrCpy $0 "$LOCALAPPDATA\Memmy\launcher"
-  StrCpy $1 "$0\MemmyLauncher.ps1"
+  StrCpy $1 "$0\MemmyLauncher.js"
   StrCpy $2 "$0\Memmy.ico"
   StrCpy $4 "0"
   IfFileExists "$1" 0 memmy_point_shortcuts_done
 
   StrCpy $3 "$newStartMenuLink"
   IfFileExists "$3" 0 memmy_point_desktop_shortcut
-  CreateShortCut "$3" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$1$\"" "$2" 0 "" "" "${APP_DESCRIPTION}"
+  CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\"" "$2" 0 "" "" "${APP_DESCRIPTION}"
   ClearErrors
   StrCpy $4 "1"
 
@@ -1083,7 +1103,7 @@ FunctionEnd
 
   memmy_point_new_desktop_shortcut:
     StrCpy $3 "$newDesktopLink"
-    CreateShortCut "$3" "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$1$\"" "$2" 0 "" "" "${APP_DESCRIPTION}"
+    CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\"" "$2" 0 "" "" "${APP_DESCRIPTION}"
     ClearErrors
     StrCpy $4 "1"
 
