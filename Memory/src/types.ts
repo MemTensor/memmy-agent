@@ -549,8 +549,24 @@ export interface ExternalEvidenceSyncRequest extends RequestEnvelope {
   parentSourceRecordIds?: string[];
 }
 
+export interface ExternalEvidenceL1Summary {
+  revision: string;
+  title: string;
+  text: string;
+}
+
+export interface ExternalEvidenceStatusEntry {
+  sourceRecordId: string;
+  id?: string;
+  status: "activated" | "deleted" | "missing";
+  l1Summary?: ExternalEvidenceL1Summary;
+  skippedSummaryRevision?: string;
+}
+
 /** Read-only reconciliation for an optional external evidence producer. */
 export interface ExternalEvidenceStatusRequest extends RequestEnvelope {
+  /** Include processed L1 prose or the revision skipped by the observation worker. */
+  includeL1Summary?: boolean;
   source: string;
   sourceRecordIds: string[];
   skillIds?: string[];
