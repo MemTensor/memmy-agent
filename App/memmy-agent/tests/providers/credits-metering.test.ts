@@ -67,6 +67,18 @@ describe("credits transport", () => {
     expect(result.creditSettlement).toEqual({ userId: "7", accountVersion: 4, callId: "call_test" });
     expect(JSON.stringify(result)).not.toContain("private-resume");
   });
+  it("keeps visible output without replaying a paid stream that has no resume receipt", async () => {
+    const create = vi.fn(async () => (async function* () {
+      yield delta;
+      throw new Error("socket reset");
+    })());
+    const provider = new OpenAICompatProvider({ spec, apiBase: "http://127.0.0.1/v1", apiKey: "fake" });
+    provider.client = { chat: { completions: { create } } };
+    const result = await provider.chatStream({ messages: [{ role: "user", content: "test" }] });
+    expect(result.partialContent).toBe("partial answer");
+    expect(LLMProvider.isTransientResponse(result)).toBe(false);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
   it("replays the same call after a transport failure without duplicating visible deltas", async () => {
     const create = vi.fn().mockImplementationOnce(async () => (async function* () { yield started; yield delta; throw new Error("socket reset"); })())
       .mockImplementationOnce(async () => (async function* () { yield started; throw new Error("socket reset again"); })())

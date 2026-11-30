@@ -291,6 +291,8 @@ export abstract class LLMProvider {
   }
 
   abstract chat(args: {
+    /** Host task context, consumed only by the account gateway transport. */
+    taskType?: "literature-review";
     billingOperation?: "GENERATE_TITLE" | "SESSION_DAG";
     messages: Record<string, any>[];
     tools?: Record<string, any>[] | null;
