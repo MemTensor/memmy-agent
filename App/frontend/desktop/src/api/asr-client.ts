@@ -28,7 +28,15 @@ export interface AsrClient {
 
 export function createHttpAsrClient(config: RuntimeConfig): AsrClient {
   return {
-    async transcribe(input) {
+    prepare() {
+      return requestJson({ config, path: "/api/asr/sessions", schema: AsrSessionSchema,
+        init: { method: "POST", signal: AbortSignal.timeout(ASR_SESSION_REQUEST_TIMEOUT_MS) } });
+    },
+    async release(sessionId) {
+      await requestJson({ config, path: `/api/asr/sessions/${encodeURIComponent(sessionId)}`,
+        schema: AsrSessionHandleSchema, init: { method: "DELETE", signal: AbortSignal.timeout(ASR_SESSION_REQUEST_TIMEOUT_MS) } });
+    },
+    async transcribe(input, signal) {
       const result = await requestJson({
         config,
         path: "/api/asr/transcriptions",
@@ -40,6 +48,9 @@ export function createHttpAsrClient(config: RuntimeConfig): AsrClient {
         window.dispatchEvent(new CustomEvent("credits.changed", { detail: result.creditSettlement }));
       }
       return result;
+    },
+    openStream(sessionId) {
+      return new WebSocket(toStreamUrl(config, sessionId));
     }
   };
 }

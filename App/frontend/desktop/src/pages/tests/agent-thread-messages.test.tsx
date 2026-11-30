@@ -2926,7 +2926,7 @@ describe("PRD credit exhaustion notice", () => {
       {id:"error", role:"assistant", content:"Error calling LLM: CREDIT_INSUFFICIENT", modelError:{category:"quota_exhausted", source:"account", detail:"raw diagnostic"}}
     ]}/></I18nProvider>);
     expect(html).toContain("已经完成的部分");
-    expect(html).toContain("您已达到使用上限，升级套餐或购买积分后可恢复任务");
+    expect(html).toContain("积分不足，当前任务已暂停。已完成内容保留，积分恢复或切换自有模型后，请手动继续。");
     expect(html).not.toContain("Token 余额不足");
     expect(html).not.toContain("raw diagnostic");
     expect(html).not.toContain('class="agent-model-error-notice"');

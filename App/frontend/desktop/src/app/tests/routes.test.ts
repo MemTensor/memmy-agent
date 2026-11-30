@@ -102,6 +102,14 @@ describe("desktop route table", () => {
       "/collab",
       "/memory-sources",
       "/plugin",
+      "/credit-purchase-details",
+      "/credit-reward-details",
+      "/credit-packs",
+      "/redeem",
+      "/credit-checkout",
+      "/plans",
+      "/checkin",
+      "/limits",
       "/settings"
     ]);
   });

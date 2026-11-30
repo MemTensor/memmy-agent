@@ -48,7 +48,7 @@ export function CreditsPlansPage() {
       {planCode && <div className={styles.planStatus}>
         <p>{t("credits.plans.currentLabel", { plan: t(planCode === "pro" ? "plan.pro.name" : "plan.free.name") })}</p>
         <button type="button" className={styles.balanceRefresh} aria-label={t("credits.application.refresh")} title={t("credits.application.refresh")} onClick={() => { if (account.live) account.reload(); else reload(); setRefreshed(true); }}><RefreshCw size={15} aria-hidden="true" /></button>
-        <span className={styles.balanceLive} role="status">{applicationSuccess && applicationSuccess === state.account.userId ? (language === "zh-CN" ? "已成功升级进阶版" : "Your Pro plan is active") : refreshed ? t("credits.application.refreshed") : ""}</span>
+        <span className={styles.balanceLive} role="status">{applicationSuccess && applicationSuccess === state.account.userId ? t("credits.application.activated") : refreshed ? t("credits.application.refreshed") : ""}</span>
       </div>}
       {account.live && !summary && <div className={styles.planStatus}>
         <p role={account.error && !account.loading ? "alert" : "status"} title={account.error ? t(account.error === "auth" ? "credits.live.auth" : "credits.live.error") : undefined}>

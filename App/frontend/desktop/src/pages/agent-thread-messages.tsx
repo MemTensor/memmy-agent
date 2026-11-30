@@ -1,3 +1,5 @@
+import { PluginToolActivity, isPluginToolFailure, useHasCompletedPluginInteraction, usePluginCapabilityLabel } from "./plugin-tool-activity.js";
+import { AgentTaskPlanBar } from "./agent-task-plan-bar.js";
 import { isAgentCreditsError } from "../app/credits-exhausted-prompt.js";
 import { AgentCreditsLimitNotice } from "./credits-status-notice.js";
 /**

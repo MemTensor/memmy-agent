@@ -7,6 +7,7 @@ import { AppStateProvider, useAppState } from "../state/app-state.js";
 import { ThemeProvider } from "../theme/theme-provider.js";
 import { useWindowFullScreenSync } from "../utils/window-fullscreen.js";
 import { resolveDesktopDisplayLanguage } from "./account-channel.js";
+import { PluginUiProvider } from "./plugin-ui-context.js";
 import { isCreditsPreviewMode } from "./credits-preview-mode.js";
 import { CreditAccountContext, useCreditAccountState } from "./use-credit-account.js";
 
@@ -25,9 +26,11 @@ export function AppProviders(props: { children: ReactNode }) {
     <AppStateProvider>
       <ApiClientsProvider>
         <CreditAccountProvider>
-          <TaskBusProvider>
-            <VisualProviders>{props.children}</VisualProviders>
-          </TaskBusProvider>
+          <PluginUiProvider>
+            <TaskBusProvider>
+              <VisualProviders>{props.children}</VisualProviders>
+            </TaskBusProvider>
+          </PluginUiProvider>
         </CreditAccountProvider>
       </ApiClientsProvider>
     </AppStateProvider>
@@ -50,7 +53,9 @@ function ApiClientsProvider(props: { children: ReactNode }) {
 /** Handles visual providers. */
 function VisualProviders(props: { children: ReactNode }) {
   const { state } = useAppState();
-  const language = resolveDesktopDisplayLanguage(state.bootstrap?.app.language);
+  const language = typeof window !== "undefined" && isCreditsPreviewMode() && new URLSearchParams(window.location.search).get("preview-language") === "en-US"
+    ? "en-US"
+    : resolveDesktopDisplayLanguage(state.bootstrap?.app.language);
   const theme = state.bootstrap?.app.theme ?? "system";
   useWindowFullScreenSync();
 

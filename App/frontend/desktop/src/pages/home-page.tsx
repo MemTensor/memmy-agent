@@ -1,3 +1,6 @@
+import { HomeCheckinCard } from "./credits-in-app.js";
+import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
+import { requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
 import { ComposerHighlightedTextarea } from "./composer-highlighted-textarea.js";
 import { useQuestionDockLayout } from "./use-question-dock-layout.js";
 import { PluginCapabilityLabelsContext } from "./plugin-tool-activity.js";
@@ -3491,6 +3494,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           </div>
         </div>
       )}
+      topBarEnd={hasActiveConversation && showHomeCheckin ? <HomeCheckinCard compact /> : null}
       topBarBorder={hasConversationShell}
       topBarInset={hasConversationShell ? false : undefined}
       topBarClassName={`thread-topbar ${threadPanelMotionClass}`}
@@ -3559,6 +3563,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
             <HomeStarterActions scenarios={features.scenarios} disabled={recommendationSendDisabled} onSend={(prompt) => void sendMessage(prompt)} />
           </div>
           <div className="home-empty-column home-empty-input">
+            {showHomeCheckin ? <HomeCheckinCard dismissible /> : null}
             <AgentOperationErrorSlot message={agentError} />
             <div className="home-empty-composer-stack">
               <div

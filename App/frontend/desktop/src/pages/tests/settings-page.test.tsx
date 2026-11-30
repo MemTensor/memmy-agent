@@ -706,7 +706,15 @@ describe("SettingsPageView", () => {
     expect(source).toContain("dispatch(appActions.tokenUsageUpdated(tokenUsage))");
     expect(source).toContain("requestAccountInvitation(accountClient, accountKey)");
     expect(source).not.toContain("resolveDisplayInviteCode");
-    expect(source).toContain('t("settings.token.invite.title")');
+    const invitationState = createAccountModeState();
+    invitationState.bootstrap = {
+      ...invitationState.bootstrap!,
+      promotions: {
+        ...invitationState.bootstrap!.promotions,
+        invitation: { enabled: true, inviterRewardTokens: 2_000_000, inviteeRewardTokens: 2_000_000 }
+      }
+    };
+    expect(renderSettingsPageView(invitationState)).toContain(zhCNMessages["settings.token.invite.title"]);
     expect(source).toContain("usageStyles.invitationCard");
     expect(styles).toContain(".invitationCard");
     const compactStyles = styles.slice(styles.indexOf("@media (max-width: 640px)"));
