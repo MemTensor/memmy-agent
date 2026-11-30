@@ -12,8 +12,11 @@ const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 const controls = /^recording_(?:started|stopped|paused|resumed|checkpoint|gap)$/;
 const maxBytes = 64 * 1024 * 1024;
 const maxDurationMs = 30 * 60 * 1_000;
+const maxEvents = 100_000;
 type Active = { session: EventCaptureSession; subscription: EventCaptureSubscription;
   positions: Map<string, number>; skipLeading: Set<string>; fd: number; bytes: number;
+  /** Set once the evidence file is full; later events are not read and the recording ends normally. */
+  sizeLimited?: boolean;
   stopping?: Promise<EventCaptureSession> };
 type PermissionAlert = { required: HistoryPermission[]; permissions: HistoryPermissions; at: string };
 
@@ -77,7 +80,10 @@ export class PluginEventSessions {
           continue;
         }
         try { await this.collect(active); }
-        catch (error) { await this.fail(active, error); }
+        catch (error) { await this.fail(active, error); continue; }
+        if (active.sizeLimited) {
+          void this.stop(active.session.pluginId, active.session.conversationId, active.session.id, false, "max_size").catch(() => undefined);
+        }
       }
     }).catch(() => undefined);
     this.polling = pass;
@@ -209,6 +215,8 @@ export class PluginEventSessions {
     });
   }
   private async collect(active: Active, checkpoint?: CaptureCheckpoint) {
+    // A full recording keeps what it already wrote; the cutoff is final.
+    if (active.sizeLimited) return;
     const point = checkpoint ?? await active.subscription.checkpoint({ from: active.session.startedAt,
       ...(active.session.endedAt ? { through: active.session.endedAt } : {}) });
     active.session.limitations = [...new Set([...active.session.limitations, ...point.limitations])];
@@ -260,10 +268,22 @@ export class PluginEventSessions {
     // Desktop and browser evidence share one time line, regardless of the order
     // their checkpoint files were returned in.
     gathered.sort((left, right) => left.at - right.at || left.stream.localeCompare(right.stream) || left.byte - right.byte);
-    for (const { stream, event } of gathered) {
+    for (const [offset, { stream, event }] of gathered.entries()) {
       const envelope = { index: active.session.eventCount, source: { stream, sequence: event.sequence }, event };
       const output = Buffer.from(JSON.stringify(envelope) + "\n");
-      if (active.bytes + output.length > maxBytes || active.session.eventCount >= 100_000) throw new Error("capture_evidence_limit_reached");
+      if (active.bytes + output.length > maxBytes || active.session.eventCount >= maxEvents) {
+        // Reaching the size limit ends the recording like the time limit: keep every
+        // event written so far, and end each source range before its first unwritten event.
+        for (const rest of gathered.slice(offset)) {
+          const position = positions.find(item => item.stream === rest.stream);
+          if (position && rest.byte < position.end) position.end = rest.byte;
+        }
+        active.sizeLimited = true;
+        active.session.endedAt ??= new Date(gathered[offset]!.at).toISOString();
+        const limitation = "The recording reached its size limit; later actions were not recorded.";
+        if (!active.session.limitations.includes(limitation)) active.session.limitations.push(limitation);
+        break;
+      }
       let written = 0;
       while (written < output.length) {
         const count = fs.writeSync(active.fd, output, written, output.length - written);
@@ -280,7 +300,7 @@ export class PluginEventSessions {
       else active.session.ranges.push({ stream: position.stream, startByte: position.start, endByte: position.end });
       active.positions.set(position.stream, position.end);
     }
-    if (!point.running && active.session.state === "recording") throw new Error("capture_source_stopped");
+    if (!point.running && active.session.state === "recording" && !active.sizeLimited) throw new Error("capture_source_stopped");
     this.save(active.session);
   }
   private orderFinalEvidence(active: Active) {
@@ -352,7 +372,7 @@ export class PluginEventSessions {
           if (!active.session.limitations.includes(limitation)) active.session.limitations.push(limitation);
         }
         await this.collect(active, point);
-        if (!point.running) throw new Error("capture_source_stopped");
+        if (!point.running && !active.sizeLimited) throw new Error("capture_source_stopped");
         if (!cancel) this.orderFinalEvidence(active);
         fs.fsyncSync(active.fd); fs.closeSync(active.fd); active.fd = -1;
         active.session.eventsSha256 = this.evidenceHash(active.session);
