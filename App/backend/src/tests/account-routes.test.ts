@@ -1,12 +1,12 @@
 /** Account routes tests. */
 import { afterEach, describe, expect, it } from "vitest";
 import { ApiErrorBodySchema } from "@memmy/local-api-contracts";
-import { createHttpCloudClient } from "../../../outbound/cloud-client/http-cloud-client.js";
-import { createProgressBus } from "../../../../services/progress-bus.js";
-import { createLocalApiServer } from "../server.js";
+import { createHttpCloudClient } from "../adapters/outbound/cloud-client/http-cloud-client.js";
+import { createProgressBus } from "../services/progress-bus.js";
+import { createLocalApiServer } from "../adapters/inbound/local-api/server.js";
 import type { FastifyInstance } from "fastify";
-import type { PermissionManager } from "../../../../permission/index.js";
-import type { BackendServices } from "../../../../services/index.js";
+import type { PermissionManager } from "../permission/index.js";
+import type { BackendServices } from "../services/index.js";
 
 let app: FastifyInstance | undefined;
 

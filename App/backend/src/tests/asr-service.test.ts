@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
 import YAML from "yaml";
-import { registerAsrRoutes } from "../../adapters/inbound/local-api/routes/asr.js";
-import { createHttpCloudClient } from "../../adapters/outbound/cloud-client/index.js";
+import { registerAsrRoutes } from "../adapters/inbound/local-api/routes/asr.js";
+import { createHttpCloudClient } from "../adapters/outbound/cloud-client/index.js";
 import { describe, expect, it } from "vitest";
-import { createMemmyConfigWriter } from "../../infrastructure/memmy-config/index.js";
-import { createAsrService } from "../asr-service.js";
-import { HTTP_STATUS_BY_CODE } from "../error-envelope.js";
+import { createMemmyConfigWriter } from "../infrastructure/memmy-config/index.js";
+import { createAsrService } from "../services/asr-service.js";
+import { HTTP_STATUS_BY_CODE } from "../services/error-envelope.js";
 
 describe("asr service", () => {
   it.each(["prepare", "transcribe"])("uses the existing error contract for an unavailable model during %s", async operation => {
