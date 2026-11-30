@@ -10,6 +10,7 @@ import type { CollabService } from "../../../services/collab-service.js";
 import type { CollabAgentAccessService } from "../../../services/collab-agent-access-service.js";
 import type { ProjectDirectoryService } from "../../../services/project-directory-service.js";
 import { registerAccountRoutes } from "./routes/account.js";
+import { registerCollabRoutes } from "./routes/collab.js";
 import { registerCreditsRoutes } from "./routes/credits.js";
 import { registerTokenQuotaRoutes } from "./routes/token-quota.js";
 import { registerAppConfigRoutes } from "./routes/app-config.js";

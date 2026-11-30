@@ -5,57 +5,8 @@ import { VerificationRequestError } from "./verification-request-error.js";
 import { MemoryLayerError, MemoryLayerNetworkError } from "../adapters/outbound/memory-client/index.js";
 import type { FastifyReply, FastifyRequest, RouteHandlerMethod } from "fastify";
 
-export const API_ERROR_CODES = [
-  "invalid_argument",
-  "unauthorized",
-  "forbidden",
-  "not_found",
-  "conflict",
-  "rate_limited",
-  "internal",
-  "memory_layer_unavailable",
-  "missing_idempotency_key",
-  "idempotency_body_mismatch",
-  "scan_not_permitted",
-  "memory_recall_not_permitted",
-  "skill_write_not_permitted",
-  "agent_source_unavailable",
-  "composio_not_configured",
-  "toolkit_unsupported",
-  "model_config_changed",
-  "config_write_busy",
-  "account_model_preset_conflict",
-  "CREDIT_INSUFFICIENT",
-  "CREDIT_BALANCE_RESERVED",
-  "ALREADY_PRO",
-  "INVALID_APPLICATION",
-  "ACCOUNT_NOT_REGISTERED",
-  "BUSINESS_REQUEST_REUSED",
-  "LEGACY_QUOTA_RETIRED",
-  "PLAN_APPLICATION_NOT_ELIGIBLE",
-  "REWARD_NOT_CONFIGURED",
-  "CHECKIN_ALREADY_CLAIMED",
-  "VERIFY_CODE_INVALID",
-  "INVITATION_CODE_INVALID",
-  "EXPORT_FAILED",
-  "EXPORT_TOO_LARGE",
-  "EXPORT_RANGE_TOO_LARGE",
-  "USAGE_DATE_RANGE_TOO_LARGE",
-  "OAUTH_PROVIDER_UNSUPPORTED",
-  "REDIRECT_URI_NOT_ALLOWED",
-  "VOUCHER_INVALID",
-  "VOUCHER_ALREADY_REDEEMED",
-  "VOUCHER_EXPIRED",
-  "VOUCHER_EXHAUSTED",
-  "VOUCHER_INELIGIBLE",
-  "USAGE_FORBIDDEN",
-  "USAGE_NOT_FOUND",
-  "ASR_FORMAT_UNSUPPORTED",
-  "RATE_LIMITED",
-  "REWARD_RATE_LIMITED"
-] as const;
-
-export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
+export const API_ERROR_CODES = ApiErrorCodeSchema.options;
+export type { ApiErrorCode } from "@memmy/local-api-contracts";
 
 export const HTTP_STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = Object.freeze({
   invalid_argument: 400,
@@ -107,7 +58,18 @@ export const HTTP_STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = Objec
   USAGE_NOT_FOUND: 404,
   ASR_FORMAT_UNSUPPORTED: 400,
   RATE_LIMITED: 429,
-  REWARD_RATE_LIMITED: 429
+  REWARD_RATE_LIMITED: 429,
+  plugin_invalid: 400,
+  plugin_incompatible: 400,
+  plugin_adapter_unsupported: 400,
+  plugin_permission_denied: 403,
+  plugin_entitlement_required: 403,
+  plugin_activation_failed: 409,
+  plugin_runtime_error: 502,
+  plugin_timeout: 504,
+  plugin_unavailable: 409,
+  plugin_interaction_invalid: 409,
+  collab_quota_exceeded: 429
 });
 
 export interface ApiError extends Error {
@@ -132,7 +94,9 @@ export function withErrorEnvelope<Reply>(
       return await handler(request, reply);
     } catch (error) {
       const envelope = toErrorEnvelope(error);
-      if (envelope.status === 429 && error instanceof Error && "retryAfterSeconds" in error
+      if (envelope.retryAfterSec !== undefined) {
+        reply.header("Retry-After", String(envelope.retryAfterSec));
+      } else if (envelope.status === 429 && error instanceof Error && "retryAfterSeconds" in error
           && typeof error.retryAfterSeconds === "number" && Number.isFinite(error.retryAfterSeconds) && error.retryAfterSeconds > 0)
         reply.header("Retry-After", Math.ceil(error.retryAfterSeconds));
       return reply.code(envelope.status).send({

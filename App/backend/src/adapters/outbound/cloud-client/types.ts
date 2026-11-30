@@ -148,6 +148,14 @@ export interface AckLotteryRewardInput {
   drawId?: string;
 }
 
+export interface TaskTokenGiftInput {
+  uuid: string;
+}
+
+export interface AckTaskTokenGiftInput extends TaskTokenGiftInput {
+  grantId: string;
+}
+
 /** Supports the old reason form and the credits upgrade questionnaire redirect. */
 export type RequestTokenQuotaInput = LocalRequestTokenQuotaInput & { uuid: string };
 export type { TokenQuotaApplyResult, TokenQuotaEligibility } from "@memmy/local-api-contracts";

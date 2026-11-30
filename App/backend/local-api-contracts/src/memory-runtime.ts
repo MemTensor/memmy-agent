@@ -1164,7 +1164,24 @@ export const ApiErrorCodeSchema = z.enum([
   "USAGE_NOT_FOUND",
   "ASR_FORMAT_UNSUPPORTED",
   "RATE_LIMITED",
-  "REWARD_RATE_LIMITED"
+  "REWARD_RATE_LIMITED",
+  "plugin_invalid",
+  "plugin_incompatible",
+  "plugin_adapter_unsupported",
+  "plugin_permission_denied",
+  "plugin_entitlement_required",
+  "plugin_activation_failed",
+  "plugin_runtime_error",
+  "plugin_timeout",
+  "plugin_unavailable",
+  "plugin_interaction_invalid",
+  "collab_quota_exceeded",
+  "ALREADY_PRO",
+  "INVALID_APPLICATION",
+  "ACCOUNT_NOT_REGISTERED",
+  "LEGACY_QUOTA_RETIRED",
+  "PLAN_APPLICATION_NOT_ELIGIBLE",
+  "REWARD_NOT_CONFIGURED"
 ]);
 export type ApiErrorCode = z.infer<typeof ApiErrorCodeSchema>;
 

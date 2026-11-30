@@ -2,7 +2,10 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Fastify from "fastify";
 import YAML from "yaml";
+import { registerAsrRoutes } from "../../adapters/inbound/local-api/routes/asr.js";
+import { createHttpCloudClient } from "../../adapters/outbound/cloud-client/index.js";
 import { describe, expect, it } from "vitest";
 import { createMemmyConfigWriter } from "../../infrastructure/memmy-config/index.js";
 import { createAsrService } from "../asr-service.js";
@@ -171,44 +174,57 @@ describe("asr service", () => {
     fixture.dispose();
   });
 
-  it("transcribes account-mode audio through Playground cloud service without local ASR key", async () => {
+  it("transcribes an account recording through the local API and returns its cloud settlement and segments", async () => {
     const fixture = catalogFixture("account");
-    const service = createAsrService({
-      bootstrapRepository: {
-        getAppSettings: () => ({ userMode: "account" })
-      },
-      accountSessionRepository: {
-        get: () => ({ authenticated: true, profile: { userId: "owner-a" } }) as any,
-        getCloudUuid: () => "cloud-login-jwt"
-      },
-      memmyConfigWriter: createMemmyConfigWriter({ configPath: fixture.configPath }),
-      cloudClient: {
-        transcribeAudio: async (input) => ({
-          text: `${input.audioBase64}:云端识别`,
-          modelId: "qwen3-asr-flash",
-          provider: "aliyun"
-        })
-      },
-      fetch: async () => {
-        throw new Error("direct fetch should not be used");
-      },
-      now: () => "2026-06-15T10:05:00.000Z"
+    const app = Fastify();
+    const segments = [{ text: "云端识别", speakerId: 0, startMs: 0, endMs: 800 }];
+    const settlement = { userId: "owner-a", callId: "call-1", accountVersion: 7 };
+    let uploads = 0;
+    const cloudClient = createHttpCloudClient({
+      baseUrl: "https://cloud.test.invalid",
+      fetchImpl: async (url, init) => {
+        uploads += 1;
+        expect(String(url)).toBe("https://cloud.test.invalid/api/agentAsr/transcriptions");
+        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer cloud-login-jwt");
+        const form = init?.body;
+        if (!(form instanceof FormData)) throw new Error("Expected a multipart recording");
+        const file = form.get("file");
+        if (!(file instanceof Blob)) throw new Error("Expected an audio file");
+        expect(file.type).toBe("audio/webm");
+        expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array([1]));
+        expect(form.get("durationMs")).toBe("800");
+        expect(form.get("diarization")).toBe("true");
+        return Response.json({ code: 0, data: { text: "云端识别", segments, ...settlement } });
+      }
     });
-
-    await expect(
-      service.transcribe({
-        audioBase64: "BASE64",
-        mimeType: "audio/webm",
-        durationMs: 800
-      })
-    ).resolves.toEqual({
-      text: "BASE64:云端识别",
-      modelId: "account-asr",
-      provider: "memmy_account",
-      source: "account",
-      transcribedAt: "2026-06-15T10:05:00.000Z"
-    });
-    fixture.dispose();
+    try {
+      const asr = createAsrService({
+        bootstrapRepository: { getAppSettings: () => ({ userMode: "account" }) },
+        accountSessionRepository: {
+          get: () => ({ authenticated: true, profile: { userId: "owner-a" } }) as any,
+          getCloudUuid: () => "cloud-login-jwt"
+        },
+        memmyConfigWriter: createMemmyConfigWriter({ configPath: fixture.configPath }),
+        cloudClient,
+        fetch: async () => { throw new Error("Unexpected direct provider request"); },
+        now: () => "2026-06-15T10:05:00.000Z"
+      });
+      registerAsrRoutes(app, { asr, authenticateRuntimeToken: async () => undefined });
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/asr/transcriptions",
+        payload: { audioBase64: "AQ==", mimeType: "audio/webm", durationMs: 800, diarization: true }
+      });
+      expect(uploads).toBe(1);
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({
+        text: "云端识别", modelId: "account-asr", provider: "memmy_account", source: "account",
+        transcribedAt: "2026-06-15T10:05:00.000Z", segments, creditSettlement: settlement
+      });
+    } finally {
+      await app.close();
+      fixture.dispose();
+    }
   });
 
   it("attaches the exact resolved BYOK model context to provider errors", async () => {
