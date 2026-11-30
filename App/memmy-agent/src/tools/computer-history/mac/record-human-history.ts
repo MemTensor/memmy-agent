@@ -1,3 +1,4 @@
+import { subscribeNativeObserver, type ObserverInput } from "../../desktop-capture/native-observer-input.js";
 import { recorderCheckpoints } from "./recorder-checkpoints.js";
 import { persistMacCheckpoint } from "./persisted-checkpoint.js";
 import { createRecorderWriter } from "../core/recorder-writer.js";
@@ -59,6 +60,7 @@ export interface RecorderArgs {
   observationSettings?: string;
   /** Windows only: authoritative browser tab state from the extension bridge. */
   browserAuthority?: string;
+  sharedObserver?: boolean;
   help?: boolean;
 }
 
@@ -142,6 +144,7 @@ export function parseArgs(argv: string[]): RecorderArgs {
     else if (key === "--allow-app") args.allowApps.push(value());
     else if (key === "--only-app") args.onlyApps.push(value());
     else if (key === "--observation-settings") args.observationSettings = value();
+    else if (key === "--shared-observer") args.sharedObserver = true;
     else if (key === "--browser-authority") args.browserAuthority = value();
     else if (key === "--no-screenshots") args.screenshots = false;
     else if (key === "--help" || key === "-h") args.help = true;
@@ -527,6 +530,7 @@ async function captureScreenshot(file: string, width: number): Promise<string> {
 
 export async function run(
   argv: string[] = process.argv,
+  readPolicy = loadObservationSettings,
 ): Promise<{ output: string; recordingId: string; events: number } | null> {
   const args = parseArgs(argv);
   if (args.help) {
@@ -570,7 +574,7 @@ export async function run(
     captureSearchText: args.captureSearchText,
     allowedApplications: args.allowApps,
     captureScopeApplications: args.onlyApps,
-    ...(contextUrl && shouldObserve(loadObservationSettings(args.observationSettings), { browser: true, url: contextUrl })
+    ...(contextUrl && shouldObserve(readPolicy(args.observationSettings), { browser: true, url: contextUrl })
       ? { contextUrl } : {}),
     privacy: "Text is retained from observed applications when enabled, except in password fields. An explicit allow-app narrows text capture. Excluded applications and sites are skipped; credential patterns are redacted.",
   });
@@ -630,7 +634,7 @@ export async function run(
       invalidateObservation();
       return false;
     }
-    const settings = loadObservationSettings(args.observationSettings);
+    const settings = readPolicy(args.observationSettings);
     const version = JSON.stringify(settings);
     if (version !== observationPolicyVersion) {
       invalidateObservation();
@@ -965,7 +969,7 @@ export async function run(
   };
 
   if (windows) command.args.push("--wechat-consent", defaultWeChatConsentFile());
-  const helper = spawn(command.binary, command.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+  const helper: ObserverInput = args.sharedObserver ? subscribeNativeObserver() : spawn(command.binary, command.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
     ...(command.env ? { env: command.env } : {}) });
   helper.stdin?.on("error", () => { /* A closed stop pipe is covered by the child-exit handler. */ });
   if (!helper.stdout || !helper.stderr) throw new Error("history observer pipes are unavailable");

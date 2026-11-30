@@ -21,7 +21,7 @@ describe("identity-bound native plugin services", () => {
     const stream = path.join(root, "events.jsonl"); fs.writeFileSync(stream, "");
     let released = false;
     const f = fixture({ platform: "darwin", osRelease: "23.0.0", toolNames: () => ["read_file", "write_file"],
-      history: { acquireEventCapture: async () => ({
+      source: { acquireEventCapture: async () => ({
         checkpoint: async () => ({ running: !released, complete: true, boundaryConfirmed: true,
           limitations: [], streams: [{ id: "mac-fixture", file: stream, size: fs.statSync(stream).size }] }),
         release: async () => { released = true; },
@@ -38,14 +38,14 @@ describe("identity-bound native plugin services", () => {
     expect(ended).toMatchObject({ state: "ready", eventCount: 1 }); expect(released).toBe(true);
     const request = { pluginId: "teach-mode", service: "event-sessions", input: { action: "evidence-files", conversationId: "mac-chat", session_id: active.id, workspace: root } };
     await expect(f.service.invoke(request)).rejects.toThrow("capture_workspace_unavailable");
-    const snapshot = await f.service.invoke(request, { history: {} as any, toolNames: [], evidenceWorkspace: root });
+    const snapshot = await f.service.invoke(request, { toolNames: [], evidenceWorkspace: root });
     expect(snapshot).toMatchObject({ eventsSha256: ended.eventsSha256, eventCount: 1, eventsPath: expect.any(String) });
     expect(fs.readFileSync(snapshot.eventsPath as string, "utf8")).toContain("mouse_click");
     await expect(f.invoke("teach-mode", "collector", { action: "acquire" })).rejects.toThrow();
   });
   it("does not advertise event capture below the native macOS 14 runtime baseline", async () => {
     const acquireEventCapture = vi.fn();
-    const f = fixture({ platform: "darwin", osRelease: "22.6.0", history: { acquireEventCapture } });
+    const f = fixture({ platform: "darwin", osRelease: "22.6.0", source: { acquireEventCapture } });
     expect(await f.invoke("teach-mode", "event-sessions", { action: "configuration" })).toMatchObject({ supported: false });
     expect(acquireEventCapture).not.toHaveBeenCalled();
   });
@@ -54,7 +54,7 @@ describe("identity-bound native plugin services", () => {
     ["window-focus", "focus"],
     ...["start", "get", "stop", "pin", "delete", "media"].map(action => ["recording", action]),
   ])("rejects the retired %s service (%s) before allocating capture resources", async (name, action) => {
-    const acquireEventCapture = vi.fn(), f = fixture({ history: { acquireEventCapture } });
+    const acquireEventCapture = vi.fn(), f = fixture({ source: { acquireEventCapture } });
     await expect(f.invoke("teach-mode", name!, { action })).rejects.toThrow();
     expect(acquireEventCapture).not.toHaveBeenCalled();
     expect(fs.readdirSync(f.dataRoot)).toEqual([]);
@@ -67,7 +67,7 @@ it("reclaims a capture owner after its backend heartbeat disappears and keeps an
   const stream = path.join(root, "events.jsonl"); fs.writeFileSync(stream, "");
   let now = 0, releases = 0;
   const service = createNativePluginServices({ dataRoot: root, platform: "win32", now: () => now, leaseTimeoutMs: 30,
-    history: { acquireEventCapture: async () => ({ checkpoint: async () => ({ running: true, complete: true, limitations: [], streams: [{ id: "test", file: stream, size: 0 }] }), release: async () => { releases++; } }) } });
+    source: { acquireEventCapture: async () => ({ checkpoint: async () => ({ running: true, complete: true, limitations: [], streams: [{ id: "test", file: stream, size: 0 }] }), release: async () => { releases++; } }) } });
   const start = (pluginId: string, conversationId: string) =>
     service.invoke({ pluginId, service: "event-sessions", input: { action: "start", conversationId, goal: "Capture", consent: true } });
   const ownerStatus = (pluginId: string) => service.invoke({ pluginId, service: "event-sessions", input: { action: "owner-status" } });

@@ -3639,7 +3639,7 @@ export class WebSocketChannel extends BaseChannel {
           skills = new SkillsLoader(workspace).listSkills(false).map(({ name, path }) => ({ name, path }));
         }
         return httpJsonResponse(await invokeNativePluginService(raw,
-          { history: this.computerHistory, toolNames: this.runtimeToolNames?.() ?? [], skills, evidenceWorkspace }));
+          { toolNames: this.runtimeToolNames?.() ?? [], skills, evidenceWorkspace }));
       } catch (error) { return httpError(409, error instanceof Error ? error.message : "Plugin host service failed"); }
     }
     if (got === "/api/computer-history") return this.handleComputerHistory(request, "snapshot");

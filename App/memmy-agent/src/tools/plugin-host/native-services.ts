@@ -1,3 +1,4 @@
+import { desktopEventSource } from "./desktop-event-source.js";
 /** Shared event capture. Plugin services cannot start task video recordings. */
 import path from "node:path";
 import os from "node:os";
@@ -17,7 +18,7 @@ const Request = z.object({ pluginId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,12
 export function createNativePluginServices(options: {
   dataRoot?: string; platform?: NodeJS.Platform; osRelease?: string;
   now?: () => number; leaseTimeoutMs?: number;
-  history?: EventCaptureSource; skillCreatorFile?: string; toolNames?: () => string[];
+  source?: EventCaptureSource; skillCreatorFile?: string; toolNames?: () => string[];
   skills?: () => Array<{ name: string; path: string }>;
   /** Recorder permission reader; defaults to the real macOS TCC check. */
   permissions?: () => Promise<HistoryPermissions>;
@@ -33,14 +34,13 @@ export function createNativePluginServices(options: {
     }
   })().finally(() => { reconciling = undefined; });
   const leaseTimer = setInterval(() => { void reconcile().catch(() => undefined); }, 5_000); leaseTimer.unref();
-  async function invoke(raw: unknown, context?: { history: EventCaptureSource; evidenceWorkspace?: string; toolNames: string[]; skills?: Array<{ name: string; path: string }> }): Promise<Record<string, unknown>> {
+  async function invoke(raw: unknown, context?: { evidenceWorkspace?: string; toolNames: string[]; skills?: Array<{ name: string; path: string }> }): Promise<Record<string, unknown>> {
     const { pluginId, service, input } = Request.parse(raw);
     seen.set(pluginId, options.now?.() ?? Date.now());
     if (service === "release") { await release(pluginId); return { ok: true }; }
     if (service === "event-sessions") {
       if (input.action === "owner-status") return { busy: events?.isBusy(pluginId) ?? false };
-      const source = options.history ?? context?.history;
-      if (!source) throw new Error("Host event-sessions/v1 is unavailable; update the desktop Host");
+      const source = options.source ?? desktopEventSource;
       if (input.action === "configuration") {
         const file = options.skillCreatorFile ?? fileURLToPath(new URL("../../skills/skill-creator/SKILL.md", import.meta.url));
         const platform = options.platform ?? process.platform;

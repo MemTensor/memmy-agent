@@ -130,7 +130,10 @@ export class ExternalBrowserBridge {
   private readonly playwrightListeners = new Map<string, Set<(event: ExternalBrowserPlaywrightEvent) => void>>();
   private browserHistoryIntentProvider: (() => BrowserHistoryCaptureIntent) | null = null;
   private readonly browserHistoryListeners = new Set<(payload: unknown, context: BrowserHistoryTrustedContext) => void>();
-  private readonly teachingBrowserHistoryListeners = new Set<(payload: unknown, context: BrowserHistoryTrustedContext) => void>();
+  private readonly teachingBrowserHistoryListeners = new Set<{
+    onEvent: (payload: unknown, context: BrowserHistoryTrustedContext) => void;
+    onDisconnect?: (connectionId: string) => void;
+  }>();
   private teachingBrowserGeneration: string | null = null;
   private readonly browserHistoryInputs = new Map<string, { connectionId: string; tabId: number; sentAt: number }>();
   private nextId = 1;
@@ -351,7 +354,9 @@ export class ExternalBrowserBridge {
   }
 
   /** Teach Mode can observe the authenticated browser stream without changing History's policy. */
-  subscribeTeachingBrowserHistory(listener: (payload: unknown, context: BrowserHistoryTrustedContext) => void): () => void {
+  subscribeTeachingBrowserHistory(onEvent: (payload: unknown, context: BrowserHistoryTrustedContext) => void,
+    onDisconnect?: (connectionId: string) => void): () => void {
+    const listener = { onEvent, onDisconnect };
     if (!this.teachingBrowserHistoryListeners.size) this.teachingBrowserGeneration = `teach:${randomBytes(16).toString("hex")}`;
     this.teachingBrowserHistoryListeners.add(listener);
     this.refreshBrowserHistoryIntent();
@@ -552,7 +557,7 @@ export class ExternalBrowserBridge {
           try { listener(message.payload, context); } catch { /* Optional recording cannot interrupt page control. */ }
         }
         for (const listener of this.teachingBrowserHistoryListeners) {
-          try { listener(message.payload, context); } catch { /* An optional Teach channel cannot interrupt History. */ }
+          try { listener.onEvent(message.payload, context); } catch { /* An optional Teach channel cannot interrupt History. */ }
         }
       } else if (message.type === "playwright_event") {
         const tabId = message.tabId;
@@ -656,6 +661,9 @@ export class ExternalBrowserBridge {
       if (client.authorized && client.browser) this.recordConnection({ stage: 'disconnected',
         browser: client.browser, extensionVersion: client.extensionVersion, closeCode: code }, connectionPort);
       this.clients.delete(connectionId);
+      for (const listener of this.teachingBrowserHistoryListeners) {
+        try { listener.onDisconnect?.(connectionId); } catch { /* Isolate source failures. */ }
+      }
       for (const [id, input] of this.browserHistoryInputs) if (input.connectionId === connectionId) this.browserHistoryInputs.delete(id);
       for (const [id, pending] of this.pending) {
         if (!id.startsWith(`${connectionId}:`)) continue;
@@ -689,10 +697,10 @@ export class ExternalBrowserBridge {
     this.pending.clear();
     this.clients.clear();
     this.browserHistoryInputs.clear();
-    this.teachingBrowserHistoryListeners.clear();
     this.teachingBrowserGeneration = null;
     this.webSockets.close();
     if (this.server.listening) await new Promise<void>(resolve => this.server.close(() => resolve()));
+    this.teachingBrowserHistoryListeners.clear();
     this.port = 0;
   }
 }

@@ -5,7 +5,8 @@ import { prepareBrowserHistoryEvent, type BrowserHistoryCaptureIntent,
   type BrowserHistoryTrustedContext } from "../computer-history/browser-semantic-history.js";
 
 export interface TeachingBrowserBridge {
-  subscribeTeachingBrowserHistory(listener: (payload: unknown, context: BrowserHistoryTrustedContext) => void): () => void;
+  subscribeTeachingBrowserHistory(listener: (payload: unknown, context: BrowserHistoryTrustedContext) => void,
+    onDisconnect: (connectionId: string) => void): () => void;
   teachingBrowserCaptureIntent(): BrowserHistoryCaptureIntent;
   hasBrowserHistoryConnection(): boolean;
 }
@@ -18,11 +19,13 @@ export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) 
       const fd = fs.openSync(file, "wx", 0o600);
       const seen = new Set<string>();
       let sequence = 0, closed = false, failed = false;
-      let hadConnection = bridge.hasBrowserHistoryConnection(), disconnected = false;
+      const contributors = new Set<string>();
+      let disconnected = false;
       const unsubscribe = bridge.subscribeTeachingBrowserHistory((payload, context) => {
         if (closed || failed) return;
         const prepared = prepareBrowserHistoryEvent(payload, context, bridge.teachingBrowserCaptureIntent());
         if (!prepared || seen.has(prepared.deduplicationKey)) return;
+        contributors.add(context.connectionId);
         seen.add(prepared.deduplicationKey);
         if (seen.size > 4096) seen.delete(seen.values().next().value!);
         try {
@@ -33,12 +36,12 @@ export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) 
             written += count;
           }
         } catch { failed = true; }
+      }, connectionId => {
+        if (contributors.delete(connectionId)) disconnected = true;
       });
       return {
         async checkpoint() {
           const connected = bridge.hasBrowserHistoryConnection();
-          if (hadConnection && !connected) disconnected = true;
-          if (connected) hadConnection = true;
           try { fs.fsyncSync(fd); } catch { failed = true; }
           const limitations = [
             ...(!connected ? ["Browser extension is not connected; browser steps rely on desktop accessibility."] : []),

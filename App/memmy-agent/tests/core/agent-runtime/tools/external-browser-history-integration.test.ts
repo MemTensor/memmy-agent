@@ -165,6 +165,39 @@ async function awaitObservedBrowserInput(bridge: ExternalBrowserBridge, targetNa
 }
 
 describe("browser History bridge to canonical event stream", () => {
+  it.each(["reconnect", "idle second browser"])("retains a contributing connection's gap across %s", async scenario => {
+    const h = await harness();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-teach-gap-"));
+    resources.push(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("teach-session", directory);
+    resources.push(() => teaching.release());
+    h.emit(h.payload("before-disconnect"));
+    await vi.waitFor(async () => expect((await teaching.checkpoint()).streams[0]?.size).toBeGreaterThan(0));
+
+    async function connect(browser: "edge" | "chrome") {
+      const socket = new WebSocket(h.socket.url, { origin: `chrome-extension://${MEMMY_BROWSER_EXTENSION_ID}` });
+      resources.push(() => socket.terminate());
+      await new Promise<void>((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject); });
+      const ready = nextSocketMessage(socket, message => message.type === "ready");
+      socket.send(JSON.stringify({ type: "hello", browser, capabilities: ["browserHistory"] }));
+      await ready;
+      return socket;
+    }
+    if (scenario === "idle second browser") await connect("edge");
+    const closed = new Promise<void>(resolve => h.socket.once("close", () => resolve()));
+    h.socket.close();
+    await closed;
+    if (scenario === "reconnect") {
+      const next = await connect("chrome");
+      const event = h.payload("after-reconnect");
+      next.send(JSON.stringify({ type: "browser_history", ...h.context, actor: "human", generation: event.generation, payload: event }));
+      await vi.waitFor(() => expect(fs.readFileSync(path.join(directory, "browser-enhancement.jsonl"), "utf8").trim().split("\n")).toHaveLength(2));
+    }
+    expect(h.bridge.hasBrowserHistoryConnection()).toBe(true);
+    await vi.waitFor(async () => expect(await teaching.checkpoint()).toMatchObject({ complete: false,
+      limitations: [expect.stringContaining("disconnected during teaching")] }));
+  });
+
   it("sends an excluded page only to the optional Teach stream while History remains filtered", async () => {
     const h = await harness();
     const settings = JSON.parse(fs.readFileSync(h.settingsFile, "utf8"));

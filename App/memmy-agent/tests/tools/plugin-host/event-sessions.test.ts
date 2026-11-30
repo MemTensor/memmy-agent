@@ -19,16 +19,17 @@ function fixture(options: { permissions?: () => Promise<{ supported: boolean; ac
   const checkpoint = vi.fn(async (): Promise<CaptureCheckpoint> => ({ running, complete: true, limitations: ["Authorized UI events only"],
     streams: streams.map(source => ({ ...source, size: fs.statSync(source.file).size })) }));
   const release = vi.fn(async () => undefined), source: EventCaptureSource = { acquireEventCapture: vi.fn(async () => ({ checkpoint, release })) };
+  const browserCheckpoint = vi.fn(async () => ({ running: true, complete: true, limitations: [],
+    streams: [{ id: "browser:fixture", file: browserStream, size: fs.statSync(browserStream).size }] }));
   const dataRoot = path.join(root, "data"), service = new PluginEventSessions({ dataRoot, source, now: () => time,
     ...(options.browserEnhancement ? { browserEnhancement: { acquire: async () => ({
-      checkpoint: async () => ({ running: true, complete: true, limitations: [],
-        streams: [{ id: "browser:fixture", file: browserStream, size: fs.statSync(browserStream).size }] }),
+      checkpoint: browserCheckpoint,
       release: async () => undefined,
     }) } } : {}),
     ...(options.permissions ? { permissions: options.permissions } : {}) }); services.push(service);
   function event(value: string, at = time, file = stream) { fs.appendFileSync(file, JSON.stringify({ recordType: "human_event", sequence: 1,
     eventType: "text_changed", timestamp: new Date(at).toISOString(), application: { name: "Any authorized app" }, details: { value } }) + "\n"); }
-  return { root, stream, browserStream, streams, source, release, checkpoint, service, dataRoot, event,
+  return { root, stream, browserStream, browserCheckpoint, streams, source, release, checkpoint, service, dataRoot, event,
     advance: (amount: number) => { time += amount; }, stopped: () => { running = false; } };
 }
 describe("conversation event fragments", () => {
@@ -41,6 +42,23 @@ describe("conversation event fragments", () => {
     expect(session).not.toHaveProperty("browserCapture");
     expect(session).toMatchObject({ state: "recording" });
   });
+
+  it.each(["poll", "stop"])("keeps desktop evidence partial after a browser checkpoint fails at %s", async phase => {
+    const f = fixture({ browserEnhancement: true });
+    const session = await f.service.start("test.capture", "chat", "Test recording", true);
+    f.advance(1);
+    f.event("desktop action");
+    f.event("browser action", undefined, f.browserStream);
+    f.browserCheckpoint.mockRejectedValueOnce(new Error("fixture checkpoint failure"));
+    if (phase === "poll") {
+      await vi.waitFor(() => expect(f.service.activeFor("test.capture")?.availability).toBe("partial"), { timeout: 3000 });
+    }
+    const ended = await f.service.stop("test.capture", "chat", session.id);
+    expect(ended).toMatchObject({ state: "ready", availability: "partial", eventCount: phase === "poll" ? 2 : 1 });
+    expect(ended.limitations).toContainEqual(expect.stringContaining("Browser enhancement checkpoint failed"));
+    expect(JSON.stringify(f.service.readEvents("test.capture", "chat", session.id))).toContain("desktop action");
+  });
+
   it("publishes byte-identical evidence with relative metadata, isolation and restricted file access", async () => {
     const f = fixture(), session = await f.service.start("test.capture", "original-chat", "Selection", true);
     f.advance(1); f.event("selected workflow content");

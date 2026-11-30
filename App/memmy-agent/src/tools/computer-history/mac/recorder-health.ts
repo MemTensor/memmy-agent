@@ -117,3 +117,9 @@ export function recorderHealthReporter(
     },
   };
 }
+
+export const CAPTURE_ISSUE_CODES = new Set([
+  "observer_unavailable", "observer_notifications_unavailable", "ax_snapshot_budget_exceeded",
+  "ax_snapshot_failed",
+  "enrichment_backlog", "helper_parse_error", "event_processing_error", "input_monitoring_unavailable",
+]);

@@ -39,7 +39,7 @@ export function createPluginHostHarness(options: {
   const toolNames = () => options.availableTools ?? ["read_file", "write_file"];
   loader.availableTools = toolNames;
   const native = createNativePluginServices({ dataRoot: path.join(options.root, "plugin-data"),
-    platform: options.platform ?? process.platform, history: options.source,
+    platform: options.platform ?? process.platform, source: options.source,
     // A cross-platform fixture controls the OS version as well as its event source.
     ...(options.platform === "darwin" && process.platform !== "darwin" ? { osRelease: "23.0.0" } : {}),
     // Match the real reader: platforms without a recorder report unsupported.
@@ -65,7 +65,7 @@ export function createPluginHostHarness(options: {
       tryAcquirePluginUpdateLease: async () => async () => {},
       // The desktop Host binds evidence to the conversation's workspace; the fixture has one workspace.
       invokePluginHostService: (pluginId, service, input) => native.invoke({ pluginId, service, input },
-        { history: options.source, toolNames: toolNames(), evidenceWorkspace: workspace })
+        { toolNames: toolNames(), evidenceWorkspace: workspace })
     }
   });
   return {

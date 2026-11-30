@@ -23,7 +23,7 @@ function withBrowserEnhancement(desktop: EventCaptureSubscription, browser: Even
       const primary = await desktop.checkpoint(range);
       let additional: CaptureCheckpoint;
       try { additional = await browser.checkpoint(range); }
-      catch { return { ...primary, limitations: [...primary.limitations, "Browser enhancement checkpoint failed; desktop recording continues."] }; }
+      catch { return { ...primary, complete: false, limitations: [...primary.limitations, "Browser enhancement checkpoint failed; desktop recording continues."] }; }
       return { ...primary, streams: [...primary.streams, ...additional.streams],
         complete: primary.complete === false || additional.complete === false ? false : primary.complete,
         limitations: [...primary.limitations, ...additional.limitations] };
@@ -58,6 +58,7 @@ export class PluginEventSessions {
       for (const folder of fs.readdirSync(root)) {
         try {
           const session = this.read(owner.name, folder);
+          fs.rmSync(path.join(this.folder(owner.name, session.id), "desktop-input.jsonl"), { force: true });
           if (["starting", "recording", "finalizing"].includes(session.state)) {
             session.state = "failed"; session.availability = "partial"; session.error = "capture_interrupted";
             session.endedAt = this.now(); this.save(session);
@@ -158,7 +159,7 @@ export class PluginEventSessions {
           availability: "pending", eventsSha256: null, limitations: [], error: null, ranges: [] };
         fs.mkdirSync(this.folder(owner, session.id), { recursive: true, mode: 0o700 });
         this.starting.set(session.id, { session, controller }); this.save(session);
-        subscription = await this.options.source.acquireEventCapture();
+        subscription = await this.options.source.acquireEventCapture(this.folder(owner, session.id), owner);
         if (this.options.browserEnhancement) {
           try {
             const enhancement = await this.options.browserEnhancement.acquire(session.id, this.folder(owner, session.id));

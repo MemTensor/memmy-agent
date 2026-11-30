@@ -49,6 +49,7 @@ vi.mock("node:child_process", async () => {
   };
 });
 
+import { runDemonstration } from "../../../../src/tools/plugin-host/record-demonstration.js";
 import { run } from "../../../../src/tools/computer-history/mac/record-human-history.js";
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -68,6 +69,7 @@ afterEach(() => {
       if (!original.includes(listener)) process.removeListener(signal, listener);
     }
   }
+  vi.unstubAllEnvs();
   Object.defineProperty(process, "platform", platform);
   fs.rmSync(directory, { recursive: true, force: true });
 });
@@ -81,7 +83,7 @@ const third = { mode: "diffFromPrevious", windowKey: full.windowKey, text: "+ AX
 const firstTree = { ...full, text: `${full.text}\n${first.text.slice(2)}` };
 const secondTree = { ...full, text: `${firstTree.text}\n${second.text.slice(2)}` };
 const thirdTree = { ...full, text: `${secondTree.text}\n${third.text.slice(2)}` };
-async function record(policy?: unknown, { screenshots = false, flags = [] as string[] } = {}) {
+async function record(policy?: unknown, { screenshots = false, flags = [] as string[], recorder = run } = {}) {
   const output = path.join(directory, "events.jsonl");
   const args = ["node", "test", "--out", output, ...flags];
   if (!screenshots) args.push("--no-screenshots");
@@ -90,7 +92,7 @@ async function record(policy?: unknown, { screenshots = false, flags = [] as str
     fs.writeFileSync(settingsFile, JSON.stringify(policy));
     args.push("--observation-settings", settingsFile);
   }
-  await run(args);
+  await recorder(args);
   return fs.readFileSync(output, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 }
 
@@ -546,4 +548,28 @@ test.each([
   expect(rows(old)).toEqual([{ click: "before" }, { browser: "before reservation" }, { browser: "during repair" },
     { click: "after failure" }, expect.objectContaining({ eventType: "recording_stopped" })]);
   expect(rows(next)).toEqual([{ title: "next" }, expect.objectContaining({ eventType: "recording_started" }), { click: "after retry" }]);
+});
+
+test.each([false, true])("filters the two consumers before their first event write (demonstration=%s)", async demonstration => {
+  vi.stubEnv("MEMMY_HOME", directory);
+  helper.events = [
+    ["com.alibaba.DingTalkMac", "dingfixture"],
+    ["com.microsoft.VSCode", "editorfixture"],
+    ["test.explicitly-excluded", "excludedfixture"],
+    ["com.tencent.xinWeChat", "unconsentedfixture"],
+  ].map(([bundleIdentifier, marker]) => ({ kind: "mouse.click", app: { ...app, bundleIdentifier },
+    mouse: { target: { role: "AXButton", title: marker } } }));
+  helper.events.push({ kind: "mouse.click", app: { ...app, bundleIdentifier: "com.google.Chrome" },
+    window: { browser: true, url: "https://excluded.example/" }, mouse: { target: { role: "AXButton", title: "websitefixture" } } });
+  const policy = { observation: { defaultApplicationBehavior: "do_not_observe", defaultURLBehavior: "observe", rules: [
+    { scope: "app", bundleID: "com.alibaba.DingTalkMac", behavior: "observe" },
+    { scope: "app", bundleID: "test.explicitly-excluded", behavior: "do_not_observe" },
+    { scope: "app", bundleID: "com.google.Chrome", behavior: "observe" },
+    { scope: "url", urlDomain: "excluded.example", behavior: "do_not_observe" },
+  ] } };
+  const records = await record(policy, { recorder: demonstration ? runDemonstration : run });
+  const apps = records.filter(e => e.eventType === "mouse_click").map(e => e.application.bundleId);
+  expect(apps).toEqual(demonstration ? ["com.alibaba.DingTalkMac", "com.microsoft.VSCode", "test.explicitly-excluded", "com.google.Chrome"] : ["com.alibaba.DingTalkMac"]);
+  expect(JSON.stringify(records).includes("websitefixture")).toBe(demonstration);
+  expect(JSON.stringify(records)).not.toContain("unconsentedfixture");
 });
