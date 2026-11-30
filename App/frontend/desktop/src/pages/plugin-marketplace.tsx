@@ -1,6 +1,7 @@
 import { notifyPluginChange, PLUGIN_CHANGE_EVENT } from "../lib/plugin-change-event.js";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { InstalledPlugin, PluginCatalogEntry } from "@memmy/local-api-contracts";
+import type { InstalledPlugin, PluginCatalogEntry, PluginManifest } from "@memmy/local-api-contracts";
+import { TEACH_MODE_PLUGIN_ID } from "../lib/teach-mode-plugin.js";
 import { useApiClients } from "../app/providers.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { agentActions, appActions } from "../state/app-actions.js";
@@ -14,7 +15,7 @@ import {
 } from "./plugin-marketplace-section.js";
 import { writeSettingsTabHash } from "./settings-nav.js";
 import { isNewerPluginVersion } from "./plugin-version.js";
-import { resolveLanguage } from "../i18n/messages.js";
+import { messageCatalogs, resolveLanguage } from "../i18n/messages.js";
 import { officialPluginCatalog } from "./official-plugin-catalog.js";
 
 /** Live marketplace: installed state is always read back from the plugin host. */
@@ -279,7 +280,7 @@ export function marketplacePlugins(catalog: PluginCatalogEntry[] | null, install
     const local = installedById.get(entry.manifest.id);
     return {
       id: entry.manifest.id, name: entry.manifest.name, eligibility: entry.eligibility,
-      description: entry.manifest.capabilities[0]?.description ?? "",
+      description: pluginDescription(entry.manifest),
       category: pluginCategory(entry.manifest.id), version: entry.manifest.version,
       requiresLogin: entry.eligibility.reason === "login_required" || entry.manifest.rules?.requiresLogin,
       requiresOfficialModel: entry.manifest.rules?.recommendsOfficialModel,
@@ -291,7 +292,7 @@ export function marketplacePlugins(catalog: PluginCatalogEntry[] | null, install
     if (listed.has(local.id) || local.eligibility?.visible === false) continue;
     plugins.push({
       id: local.id, name: local.manifest.name,
-      description: local.manifest.capabilities[0]?.description ?? "",
+      description: pluginDescription(local.manifest),
       category: pluginCategory(local.id), version: local.version,
       requiresLogin: local.manifest.rules?.requiresLogin,
       requiresOfficialModel: local.manifest.rules?.recommendsOfficialModel,
@@ -299,16 +300,38 @@ export function marketplacePlugins(catalog: PluginCatalogEntry[] | null, install
       installable: false, eligibility: local.eligibility, installed: local
     });
   }
-  if (resolveLanguage(language) !== "zh-CN") return plugins;
   // Registry manifests describe runtime tools in English. Use the official UI
   // copy for these plugins, including when only the installed record is available.
-  const localized = new Map(officialPluginCatalog({ language, installed: [] })
-    .filter((plugin) => plugin.id === "literature-review" || plugin.id === "office")
-    .map((plugin) => [plugin.id, plugin]));
+  const localized = resolveLanguage(language) === "zh-CN"
+    ? new Map(officialPluginCatalog({ language, installed: [] })
+      .filter((plugin) => plugin.id === "literature-review" || plugin.id === "office")
+      .map((plugin) => [plugin.id, plugin]))
+    : new Map<string, MarketplacePlugin>();
+  // Teach Mode ships a Chinese runtime manifest, so its marketplace copy follows
+  // the interface language instead of the packaged description.
+  const officialCopy = new Map<string, string>([
+    [TEACH_MODE_PLUGIN_ID, messageCatalogs[resolveLanguage(language)]
+      ["plugins.catalog.recordWhatYouDemonstrateAndTurnItIntoAReusableSkill"]]
+  ]);
   return plugins.map((plugin) => {
     const presentation = localized.get(plugin.id);
-    return presentation ? { ...plugin, name: presentation.name, description: presentation.description } : plugin;
+    if (presentation) return { ...plugin, name: presentation.name, description: presentation.description };
+    const copy = officialCopy.get(plugin.id);
+    return copy ? { ...plugin, description: copy } : plugin;
   });
+}
+
+/**
+ * Marketplace summary for a plugin. The plugin-declared description is the
+ * product explanation the card and detail should show; capability descriptions
+ * only describe one runtime tool and can be an interface-internal entry, so they
+ * are the fallback for plugins that never declared a description.
+ */
+function pluginDescription(manifest: PluginManifest): string {
+  const declared = manifest.description?.trim();
+  if (declared) return declared;
+  const agentVisible = manifest.capabilities.find((capability) => capability.agentVisible !== false);
+  return agentVisible?.description ?? manifest.capabilities[0]?.description ?? "";
 }
 
 function pluginCategory(pluginId: string): MarketplacePlugin["category"] {

@@ -8,6 +8,7 @@ import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { Modal } from "../components/modal.js";
 import { Tooltip } from "../components/tooltip.js";
 import { useTranslation } from "../i18n/use-translation.js";
+import { TEACH_MODE_PLUGIN_ID } from "../lib/teach-mode-plugin.js";
 import { Memmy } from "../components/mascot/memmy.js";
 import { PluginDetailPreview } from "./plugin-detail-preview.js";
 import { isNewerPluginVersion } from "./plugin-version.js";
@@ -377,9 +378,9 @@ export function PluginMarketplaceSection(props: PluginMarketplaceSectionProps) {
           <div className="plugin-marketplace-detail-content">
             {props.actionErrorPluginId === detail.id && props.actionError ? <p role="alert" className="plugin-marketplace-detail-error">{props.actionError}</p> : null}
             {props.error ? <p role="alert" className="plugin-marketplace-detail-error">{props.error}</p> : null}
-            <PluginDetailPreview category={detail.category} name={detail.name} />
+            <PluginDetailPreview category={detail.category} name={detail.name} pluginId={detail.id} />
             <p className="plugin-marketplace-detail-description">
-              {capabilityDescription(detail.category, t)}{detail.id !== "literature-review" && detail.requiresOfficialModel ? ` ${t("plugins.ui.memmyOfficialModelsAreRecommendedForThisPlugin")}` : ""}
+              {detailDescription(detail, t)}{detail.id !== "literature-review" && detail.requiresOfficialModel ? ` ${t("plugins.ui.memmyOfficialModelsAreRecommendedForThisPlugin")}` : ""}
             </p>
             {detailNote ? <p className="plugin-marketplace-detail-note">{detailNote}</p> : null}
             {!detail.installed && !detail.installable && !detail.requiresLogin ? <p className="plugin-marketplace-detail-note">{t("plugins.ui.anInstallableReleaseIsNotAvailableYet")}</p> : null}
@@ -434,11 +435,17 @@ function PluginIcon(props: { category: MarketplacePlugin["category"] }) {
   return <span className={`plugin-marketplace-icon plugin-marketplace-icon--${props.category}`}><Icon size={20} strokeWidth={1.6} aria-hidden="true" /></span>;
 }
 
-function capabilityDescription(category: MarketplacePlugin["category"], t: ReturnType<typeof useTranslation>["t"]): string {
-  switch (category) {
+/**
+ * Detail intro copy. Plugins with dedicated marketplace copy (Teach Mode) show the
+ * product explanation declared in their manifest, so the detail and the card agree;
+ * every other plugin falls back to the category summary until it ships its own copy.
+ */
+function detailDescription(plugin: MarketplacePlugin, t: ReturnType<typeof useTranslation>["t"]): string {
+  if (plugin.id === TEACH_MODE_PLUGIN_ID) return t("plugins.catalog.recordWhatYouDemonstrateAndTurnItIntoAReusableSkill");
+  switch (plugin.category) {
     case "research": return t("plugins.ui.findPapersForYourResearchTopicOrganizeEvidence");
     case "office": return t("plugins.ui.createAndEditDocumentsSpreadsheetsAndPresentationsAnd");
     case "legal": return t("plugins.ui.helpOrganizeEmploymentResearchMaterialsVerifyInformationAnd");
-    case "other": return t("plugins.ui.provideThePluginSCapabilitiesAccordingToYour");
+    case "other": return plugin.description || t("plugins.ui.provideThePluginSCapabilitiesAccordingToYour");
   }
 }
