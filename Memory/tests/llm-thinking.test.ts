@@ -33,6 +33,25 @@ describe("memory LLM thinking configuration", () => {
     }
   );
 
+  it.each(["sglang", "vllm"] as const)(
+    "requires an explicit endpoint for the %s provider",
+    async (provider) => {
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const client = createLlmClient(llmConfig({
+        provider,
+        endpoint: undefined,
+        model: "qwen3-8b"
+      }));
+
+      expect(client.isConfigured()).toBe(false);
+      await expect(client.complete([{ role: "user", content: "filter" }], {
+        operation: "retrieval.filter"
+      })).rejects.toThrow(`LLM provider is not configured: ${provider}`);
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+  );
+
   it("sends every Bailian thinking switch to the Memmy account gateway", async () => {
     const fetchMock = openAiFetch();
     vi.stubGlobal("fetch", fetchMock);
@@ -323,6 +342,60 @@ describe("memory LLM thinking configuration", () => {
       expect(requestBody(fetchMock)).toMatchObject({
         chat_template_kwargs: { enable_thinking: true }
       });
+    }
+  );
+
+  it.each(["sglang", "vllm"] as const)(
+    "routes inferred thinking styles through chat_template_kwargs for the %s provider",
+    async (provider) => {
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+
+      for (const [vendor, model, disabled, enabled] of [
+        [
+          "deepseek",
+          "deepseek-v3.2",
+          { thinking: { type: "disabled" } },
+          { thinking: { type: "enabled" } }
+        ],
+        [
+          "openai_compatible",
+          "gpt-5.2",
+          { reasoning_effort: "none" },
+          { reasoning_effort: "medium" }
+        ]
+      ] as const) {
+        const client = createLlmClient(llmConfig({
+          provider,
+          vendor,
+          endpoint: `https://${provider}.example/v1`,
+          model,
+          enableThinking: true,
+          extraBody: { chat_template_kwargs: { tokenizer_option: "preserved" } }
+        }));
+
+        await client.complete([{ role: "user", content: "filter" }], {
+          operation: "retrieval.filter",
+          thinkingMode: "disabled"
+        });
+        expect(requestBody(fetchMock)).toMatchObject({
+          chat_template_kwargs: { ...disabled, tokenizer_option: "preserved" }
+        });
+        expect(requestBody(fetchMock)).not.toHaveProperty("thinking");
+        expect(requestBody(fetchMock)).not.toHaveProperty("reasoning_effort");
+
+        fetchMock.mockClear();
+        await client.complete([{ role: "user", content: "evolve" }], {
+          operation: "evolution.induction",
+          thinkingMode: "enabled"
+        });
+        expect(requestBody(fetchMock)).toMatchObject({
+          chat_template_kwargs: { ...enabled, tokenizer_option: "preserved" }
+        });
+        expect(requestBody(fetchMock)).not.toHaveProperty("thinking");
+        expect(requestBody(fetchMock)).not.toHaveProperty("reasoning_effort");
+        fetchMock.mockClear();
+      }
     }
   );
 

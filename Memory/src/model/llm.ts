@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { openCodeGoLlmHeaders } from "./opencode-go.js";
 import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
+import { isRecord } from "../utils/json.js";
 import { resolveMemoryAgentRegion } from "./agent-region.js";
 import { bearer, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
@@ -129,7 +130,7 @@ class HttpLlmClient implements LlmClient {
     if (this.config.provider === "host") {
       return Boolean(this.config.endpoint);
     }
-    if (this.config.provider === "bedrock") {
+    if (this.config.provider === "bedrock" || this.config.provider === "sglang" || this.config.provider === "vllm") {
       return Boolean(this.config.endpoint && this.config.model);
     }
     return Boolean(this.config.model && (this.config.apiKey || this.config.endpoint));
@@ -344,8 +345,12 @@ class HttpLlmClient implements LlmClient {
   private completeOnce(messages: LlmMessage[], options: Required<Pick<LlmCompletionOptions, "operation">> & LlmCompletionOptions): Promise<LlmCallResult> {
     switch (this.config.provider) {
       case "openai_compatible":
+        return this.completeOpenAiCompatible(messages, options);
       case "sglang":
       case "vllm":
+        if (!this.config.endpoint) {
+          throw new Error(`${this.config.provider} provider requires endpoint`);
+        }
         return this.completeOpenAiCompatible(messages, options);
       case "openai_responses":
         return this.completeOpenAiResponses(messages, options);
@@ -727,34 +732,27 @@ function openAiCompatibleThinkingPayload(
 ): { fields: Record<string, unknown>; extraBody: Record<string, unknown> } {
   const extraBody = configuredExtraBody ?? {};
   const configuredChatTemplateKwargs = extraBody.chat_template_kwargs;
+  const { reasoning_split, ...chatTemplateThinking } = thinking.fields;
   if (
     (provider !== "sglang" && provider !== "vllm") ||
-    !("enable_thinking" in thinking.fields) ||
+    Object.keys(chatTemplateThinking).length === 0 ||
     (configuredChatTemplateKwargs !== undefined &&
-      !isUnknownRecord(configuredChatTemplateKwargs))
+      !isRecord(configuredChatTemplateKwargs))
   ) {
     return { fields: thinking.fields, extraBody };
   }
   const chatTemplateKwargs = configuredChatTemplateKwargs ?? {};
 
-  const fields = { ...thinking.fields };
-  delete fields.enable_thinking;
   return {
-    fields,
+    fields: reasoning_split === undefined ? {} : { reasoning_split },
     extraBody: {
       ...extraBody,
       chat_template_kwargs: {
-        ...chatTemplateKwargs,
-        ...(!Object.hasOwn(chatTemplateKwargs, "enable_thinking")
-          ? { enable_thinking: thinking.enabled }
-          : {})
+        ...chatTemplateThinking,
+        ...chatTemplateKwargs
       }
     }
   };
-}
-
-function isUnknownRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function requiresTextResponseFormat(error: unknown): boolean {

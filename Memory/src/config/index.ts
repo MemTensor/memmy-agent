@@ -14,17 +14,20 @@ import {
 } from "../contracts/index.js";
 import { resolveTimeZone } from "../utils/time.js";
 
-export type LlmProviderName =
-  | ""
-  | "local_only"
-  | "openai_compatible"
-  | "openai_responses"
-  | "sglang"
-  | "vllm"
-  | "gemini"
-  | "anthropic"
-  | "bedrock"
-  | "host";
+const LLM_PROVIDER_NAMES = [
+  "",
+  "local_only",
+  "openai_compatible",
+  "openai_responses",
+  "sglang",
+  "vllm",
+  "gemini",
+  "anthropic",
+  "bedrock",
+  "host"
+] as const;
+
+export type LlmProviderName = (typeof LLM_PROVIDER_NAMES)[number];
 
 export type LlmVendorName =
   | ""
@@ -965,23 +968,17 @@ function memoryRuntimeProvider(
 }
 
 function memoryLlmProvider(provider: string): LlmProviderName {
-  switch (provider) {
-    case "sglang":
-      return "sglang";
-    case "vllm":
-      return "vllm";
-    case "anthropic":
-      return "anthropic";
-    case "google":
-    case "gemini":
-      return "gemini";
-    case "bedrock":
-      return "bedrock";
-    case "host":
-      return "host";
-    default:
-      return "openai_compatible";
+  if (provider === "google") return "gemini";
+  const normalized = provider as LlmProviderName;
+  if (
+    normalized !== "" &&
+    normalized !== "local_only" &&
+    normalized !== "openai_responses" &&
+    LLM_PROVIDER_NAMES.includes(normalized)
+  ) {
+    return normalized;
   }
+  return "openai_compatible";
 }
 
 function memoryLlmVendor(
@@ -1453,18 +1450,7 @@ function skillInjectionMode(value: unknown, fallback: "summary" | "full"): "summ
 
 function llmProvider(value: unknown, fallback: LlmProviderName): LlmProviderName {
   const provider = optionalString(value) as LlmProviderName | undefined;
-  if (
-    provider === "" ||
-    provider === "local_only" ||
-    provider === "openai_compatible" ||
-    provider === "openai_responses" ||
-    provider === "sglang" ||
-    provider === "vllm" ||
-    provider === "gemini" ||
-    provider === "anthropic" ||
-    provider === "bedrock" ||
-    provider === "host"
-  ) {
+  if (provider !== undefined && LLM_PROVIDER_NAMES.includes(provider)) {
     return provider;
   }
   return fallback;
