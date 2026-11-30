@@ -1,3 +1,10 @@
+import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
+import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
+import {localPanelRequest} from "../service/panel/local-read.js";
+import { assertLocalAgentSourceRequest, isAgentSourceScanPath, routeAgentSourceScan } from "./agent-source-api.js";
+import {PanelLogsInputSchema} from "../contracts/memory-runtime.js";
+import { PanelBrowseInputSchema } from "../contracts/memory-runtime.js";
+import { PanelTaskDetailInputSchema, PanelTaskFieldInputSchema } from "../contracts/memory-runtime.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
@@ -6,6 +13,10 @@ import {
   type AgentSourceExecutor
 } from "../agent-source/runtime.js";
 import {
+  EmbeddingInferenceInputSchema,
+  L3UserProjectsReplaceRequestSchema,
+  L3FailedBatchesRetryRequestSchema,
+  L3ScanSessionsFreezeRequestSchema,
   L3WorldModelBoundaryRequestSchema,
   L3WorldModelRequestEnvelopeSchema,
   OpenSessionInputSchema
@@ -30,8 +41,8 @@ import type {
 } from "../types.js";
 import { DEFAULT_NAMESPACE_SOURCE } from "../types.js";
 import { MemoryService } from "../service/memory-service.js";
+import { withoutWorkerSchedulerContext } from "../service/worker/worker-scheduler.js";
 import { MemoryServiceError, statusForCode } from "../utils/error.js";
-import { stableHash } from "../utils/id.js";
 import { resolveTimeZone } from "../utils/time.js";
 import { readDesktopAnalyticsIdentity } from "./desktop-analytics-identity.js";
 import {
@@ -64,6 +75,7 @@ const workerLogger = createMemoryLogger("worker");
 export const API_ROUTES = [
   "GET /health",
   "GET /api/v1/health",
+  "GET /api/v1/auth/check",
   "POST /api/v1/admin/reload-config",
   "GET /api/v1/admin/memory-token-budget",
   "POST /api/v1/admin/shutdown",
@@ -74,12 +86,17 @@ export const API_ROUTES = [
   "GET /api/v1/sessions/:sessionId/l3-world-model-trace-head",
   "POST /api/v1/sessions/:sessionId/l3-world-model-boundary",
   "GET /api/v1/l3-world-model/sessions/:sessionId/context",
+  "POST /api/v1/l3/user-projects",
+  "POST /api/v1/l3/failed-batches/retry",
+  "POST /api/v1/l3/scan-sessions/freeze",
   "POST /api/v1/turns/start",
   "POST /api/v1/turns/:turnId/complete",
   "POST /api/v1/source-turns/complete",
   "POST /api/v1/memory/search",
+  "POST /api/v1/models/embedding/infer",
   "GET /api/v1/memory/recalls/:queryId",
   "POST /api/v1/memory/add",
+  "POST /api/v1/agent-skills/reconcile",
   "POST /api/v1/evidence/sync",
   "POST /api/v1/evidence/status",
   "POST /api/v1/evidence/skills/suggest",
@@ -92,10 +109,20 @@ export const API_ROUTES = [
   "POST /api/v1/worker/run",
   "POST /api/v1/worker/import-summaries/enqueue",
   "GET /api/v1/memory/logs",
+  "GET /api/v1/panel/memory/:id",
   "GET /api/v1/panel/overview",
+  "GET /api/v1/panel/overview-stats",
   "GET /api/v1/panel/analysis",
   "GET /api/v1/panel/items",
   "GET /api/v1/panel/tasks",
+  "POST /api/v1/panel/logs",
+  "GET /api/v1/panel/logs/:id",
+  "GET /api/v1/panel/stats",
+  "POST /api/v1/panel/browse",
+  "GET /api/v1/panel/task-summaries",
+  "GET /api/v1/panel/task-details/:id",
+  "GET /api/v1/panel/task-details/:id/check",
+  "GET /api/v1/panel/task-details/:id/turns/:turnId/field",
   "DELETE /api/v1/panel/tasks/:id",
   ...VIEWER_API_ROUTES
 ] as const;
@@ -108,6 +135,8 @@ export interface MemoryHttpServerOptions {
   auth?: MemoryHttpAuthOptions;
   workerStartupFallbackMs?: number;
   workerPostHealthDelayMs?: number;
+  /** Maximum delay before an idle worker checks for orphaned or overdue work. */
+  workerIdlePollMs?: number;
   onShutdownRequested?: () => void;
   pluginRuntimeAnalytics?: PluginRuntimeAnalytics;
   memoryAddAnalytics?: Pick<
@@ -150,12 +179,14 @@ interface AutoWorkerDrain {
 
 const DEFAULT_WORKER_STARTUP_FALLBACK_MS = 5_000;
 const DEFAULT_WORKER_POST_HEALTH_DELAY_MS = 250;
+const DEFAULT_WORKER_IDLE_POLL_MS = 30_000;
 const serverCleanup = new WeakMap<Server, () => Promise<void>>();
 
 export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server {
   const autoWorker = createAutoWorkerDrain(options.service, {
     startupFallbackMs: options.workerStartupFallbackMs ?? DEFAULT_WORKER_STARTUP_FALLBACK_MS,
-    postHealthDelayMs: options.workerPostHealthDelayMs ?? DEFAULT_WORKER_POST_HEALTH_DELAY_MS
+    postHealthDelayMs: options.workerPostHealthDelayMs ?? DEFAULT_WORKER_POST_HEALTH_DELAY_MS,
+    idlePollMs: Math.max(10, options.workerIdlePollMs ?? DEFAULT_WORKER_IDLE_POLL_MS)
   });
   const desktopIdentity = () => readDesktopAnalyticsIdentity(options.configPath);
   const pluginRuntimeAnalytics = options.pluginRuntimeAnalytics ?? createPluginRuntimeAnalytics({
@@ -169,6 +200,7 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
   const agentSources = options.agentSourceExecutor ?? createAgentSourceExecutor({
     service: options.service,
     configPath: options.configPath,
+    legacyDatabasePath: process.env.MEMMY_APP_DATABASE,
     scheduleWorker: autoWorker.schedule,
     memoryAddAnalytics
   });
@@ -180,6 +212,8 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
   });
   async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const startedAt = Date.now();
+    const controller = new AbortController();
+    response.once("close",()=>controller.abort());
     const requestId = requestIdFromHeaders(request) ?? randomUUID();
     const requestPath = request.url?.split("?", 1)[0] ?? "<missing>";
     setSecurityHeaders(response);
@@ -200,7 +234,12 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         return;
       }
       const viewerRequest = isViewerApiRequest(request, url);
-      if (viewerRequest) assertLocalViewerRequest(request, url);
+      // Node fetch also sends Sec-Fetch-Mode: cors. That header alone does not
+      // identify a browser or require a loopback Host for authenticated clients.
+      const browserLogRead = request.method === "GET" && url.pathname === "/api/v1/memory/logs" &&
+        (request.headers.origin !== undefined || request.headers["sec-fetch-site"] !== undefined ||
+          request.headers["sec-fetch-dest"] !== undefined);
+      if (viewerRequest || browserLogRead) assertLocalViewerRequest(request, url);
       if (viewerRequest && request.method === "GET" && url.pathname === "/api/v1/events") {
         streamViewerEvents({
           service: options.service,
@@ -212,10 +251,13 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         }, request, response, url);
         return;
       }
-      const principal = {
-        ...(viewerRequest ? viewerPrincipal() : authenticate(request, url, options)),
-        timeZone: requestTimeZone(request, options.timeZone)
-      };
+      const timeZone = requestTimeZone(request, options.timeZone);
+      const authenticated = viewerRequest ? undefined : authenticate(request, url, options);
+      if (request.method === "GET" && url.pathname === "/api/v1/auth/check") {
+        if (authenticated?.kind !== "local") throw new MemoryServiceError("unauthorized", "local service token required");
+        writeJson(response, 200, { authenticated: true, authVersion: 1 });
+        return;
+      }
       const body = await readJson(request);
       if (viewerRequest) {
         const viewerResult = await routeViewerRequest({
@@ -223,7 +265,7 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
           configPath: options.configPath,
           routes: API_ROUTES,
           scheduleWorker: autoWorker.schedule,
-          timeZone: principal.timeZone,
+          timeZone,
           viewerCli: options.viewerCli,
           restartService: options.onRestartRequested,
           agentSources
@@ -243,6 +285,20 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
           return;
         }
       }
+      // Viewer-only routes returned above. Shared UI operations are explicit;
+      // all other service routes must authenticate the request's credentials.
+      const principal = {
+        ...(authenticated ?? (isSharedViewerRoute(request.method, url.pathname)
+          ? viewerPrincipal() : authenticate(request, url, options))),
+        timeZone
+      };
+      if (isAgentSourceScanPath(url.pathname)) {
+        assertLocalAgentSourceRequest(request, principal.kind);
+        const scanResult = await routeAgentSourceScan(agentSources, request.method, url, body);
+        if (!scanResult) throw new MemoryServiceError("not_found", "Unknown Agent source operation");
+        writeJson(response, scanResult.status ?? 200, scanResult.body);
+        return;
+      }
       const result = await routeRequest(
         options.service,
         autoWorker,
@@ -252,7 +308,9 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         principal,
         Boolean(options.onShutdownRequested),
         pluginRuntimeAnalytics,
-        requestId
+        agentSources,
+        requestId,
+        controller.signal
       );
       if (request.method === "POST" && url.pathname === "/api/v1/admin/shutdown") {
         response.once("finish", () => options.onShutdownRequested?.());
@@ -266,7 +324,7 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         durationMs: Date.now() - startedAt
       });
     } catch (error) {
-      const status = error instanceof MemoryServiceError ? statusForCode(error.code) : 500;
+      const status = error instanceof MemoryServiceError ? error.status : 500;
       const fields = {
         requestId,
         method: request.method,
@@ -343,6 +401,7 @@ function createAutoWorkerDrain(
   options: {
     startupFallbackMs: number;
     postHealthDelayMs: number;
+    idlePollMs: number;
   }
 ): AutoWorkerDrain {
   let running = false;
@@ -350,7 +409,8 @@ function createAutoWorkerDrain(
   let scheduled = false;
   let disposed = false;
   let startupReleased = false;
-  let startupReconciled = false;
+  let startup: Promise<void> | undefined;
+  let startupFailed = false;
   let workerStarted = false;
   let startupTimer: ReturnType<typeof setTimeout> | undefined;
   let delayedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -359,8 +419,29 @@ function createAutoWorkerDrain(
   let activeDrain: Promise<void> | undefined;
   const maxCycles = 40;
   const workerBatchSize = 4;
+  const admissionAbort = new AbortController();
 
-  async function drain(): Promise<void> {
+  // Manual runs, scan handoffs and the automatic worker must all see the same
+  // recovery result before any of them can claim a lease from this database.
+  function prepareWorker(): Promise<void> {
+    return startup ??= service.reconcileWorkerStartupInBackground(admissionAbort.signal).then(
+      () => undefined,
+      (error: unknown) => {
+        startupFailed = true;
+        throw error;
+      }
+    );
+  }
+
+  service.setWorkerStartupBarrier(prepareWorker);
+
+  function drain(): Promise<void> {
+    // A wake-up can originate from a running job's async descendants. It queues
+    // independent work rather than awaiting that job's own execution boundary.
+    return withoutWorkerSchedulerContext(drainUnscoped);
+  }
+
+  async function drainUnscoped(): Promise<void> {
     if (disposed) {
       return;
     }
@@ -373,20 +454,18 @@ function createAutoWorkerDrain(
     activeDrain = new Promise<void>((done) => { drainStopped = done; });
     let continueSoon = false;
     try {
-      if (!startupReconciled) {
-        startupReconciled = true;
-        try {
-          service.reconcileWorkerStartup();
-        } catch (error) {
-          workerLogger.error("startup.reconciliation_failed", memoryErrorFields(error));
-        }
-      }
+      await prepareWorker();
       do {
         requested = false;
         for (let cycle = 0; cycle < maxCycles && !disposed; cycle += 1) {
           const result = await service.runWorkerOnce(workerBatchSize, {
             priorityCohortOnly: true
-          });
+          }, { continuous: true, signal: admissionAbort.signal, onYieldToPendingRequests: () => {
+            // Keep an automatic continuation behind the accepted manual work.
+            // Awaiting the shared scheduler provides the wake-up; polling zero
+            // results would either lose the tail or spin while manual work runs.
+            requested = true;
+          } });
           if (result.leased === 0 && result.embeddingRetries.leased === 0) {
             break;
           }
@@ -397,11 +476,11 @@ function createAutoWorkerDrain(
         }
       } while (requested && !continueSoon && !disposed);
     } catch (error) {
-      workerLogger.error("drain.failed", memoryErrorFields(error));
+      if (!disposed) workerLogger.error("drain.failed", memoryErrorFields(error));
     } finally {
       running = false;
       drainStopped?.();
-      if (disposed) {
+      if (disposed || startupFailed) {
         return;
       }
       if (requested || continueSoon) {
@@ -417,27 +496,28 @@ function createAutoWorkerDrain(
   }
 
   function scheduleNextDueJob(): void {
-    if (disposed) {
+    if (disposed || startupFailed) {
       return;
     }
     if (delayedTimer) {
       return;
     }
     const delayMs = nextWorkerRunAfterDelayMs(service);
-    if (delayMs === undefined) {
-      return;
-    }
+    // Recheck even with no known due job: a legacy writer or another process
+    // may leave an orphan after the worker has already become idle.
+    const wakeAfterMs = Math.min(delayMs ?? options.idlePollMs, options.idlePollMs);
     delayedTimer = setTimeout(() => {
       delayedTimer = undefined;
       requested = true;
       void drain();
-    }, delayMs);
+    }, wakeAfterMs);
   }
 
   function schedule(): void {
-    if (disposed) {
+    if (disposed || startupFailed) {
       return;
     }
+    service.notifyWorkerWorkAvailable();
     startupReleased = true;
     requested = true;
     if (startupTimer) {
@@ -467,8 +547,12 @@ function createAutoWorkerDrain(
       clearTimeout(delayedTimer);
       delayedTimer = undefined;
     }
-    scheduleNextDueJob();
+    service.notifyWorkerWorkAvailable();
+    if (!running) scheduleNextDueJob();
   });
+
+  // Capture failures still leave durable work, even when the HTTP response fails.
+  service.setCapturePendingListener(schedule);
 
   service.setPersistRecoveredListener(() => {
     if (disposed || !workerStarted) {
@@ -503,8 +587,10 @@ function createAutoWorkerDrain(
     schedule,
     async dispose(): Promise<void> {
       disposed = true;
+      admissionAbort.abort();
       service.setAppBudgetReconcileListener(undefined);
       service.setPersistRecoveredListener(undefined);
+      service.setCapturePendingListener(undefined);
       requested = false;
       if (startupTimer) {
         clearTimeout(startupTimer);
@@ -518,7 +604,8 @@ function createAutoWorkerDrain(
         clearTimeout(scheduledTimer);
         scheduledTimer = undefined;
       }
-      await activeDrain;
+      await Promise.allSettled([activeDrain, startup]);
+      service.setWorkerStartupBarrier(undefined);
     }
   };
 }
@@ -542,11 +629,22 @@ async function routeRequest(
   principal: AuthPrincipal,
   canShutdown: boolean,
   pluginRuntimeAnalytics: PluginRuntimeAnalytics,
-  requestId: string
+  agentSources: AgentSourceExecutor,
+  requestId: string,
+  signal?: AbortSignal
 ): Promise<unknown> {
+  const localPanel=principal.kind==="local"||principal.kind==="anonymous"||principal.kind==="viewer";
+  const panelEnvelope=localPanelRequest({namespace:principal.namespace,timeZone:principal.timeZone},localPanel);
+  const readPanel = (method:string,args:unknown[]) => service.readPanel(method,args,signal);
   const path = url.pathname;
 
   if (method === "GET" && (path === "/health" || path === "/api/v1/health")) {
+    // Local cache preparation starts with the ready service, without a login or
+    // health request. Cloud statistics still require an authenticated scope.
+    if (principal.kind === "cloud" && principal.timeZone && principal.namespace?.userId) {
+      const input = { namespace: principal.namespace, timeZone: principal.timeZone };
+      service.panelStatsSnapshot(input,localPanel);
+    }
     return service.health([...API_ROUTES]);
   }
   if (method === "GET" && path === "/api/v1/admin/memory-token-budget") {
@@ -556,7 +654,8 @@ async function routeRequest(
   if (method === "POST" && path === "/api/v1/admin/reload-config") {
     requireAdminWrite(principal);
     const request = asObject(body, "admin.reload-config") as MemoryReloadConfigRequest;
-    const result = service.reloadConfig({
+    await agentSources.reconcileScanPermission?.();
+    const result = await service.withForegroundWrite(async () => service.reloadConfig({
       requestId: typeof request.requestId === "string" ? request.requestId : undefined,
       adapterId: typeof request.adapterId === "string" ? request.adapterId : undefined,
       reason: typeof request.reason === "string" ? request.reason : undefined,
@@ -564,7 +663,7 @@ async function routeRequest(
       restartFailedProcessing: typeof request.restartFailedProcessing === "boolean"
         ? request.restartFailedProcessing
         : undefined
-    });
+    }), signal);
     autoWorker.schedule();
     return result;
   }
@@ -595,12 +694,12 @@ async function routeRequest(
           workspacePath: request.workspacePath,
           meta: request.meta
         };
-    const result = await service.idempotent(
+    const result = await service.withForegroundWrite(() => service.idempotent(
       "sessions.create",
       publicRequest,
       publicRequest,
       () => service.openSession(publicRequest)
-    );
+    ), signal);
     if (request.l3WorldModelProtocolVersion === 2 && result.projectId) autoWorker.schedule();
     return publicOpenSessionResponse(result);
   }
@@ -610,9 +709,9 @@ async function routeRequest(
     requireMemoryWrite(principal);
     const request = envelopeWithPrincipal(asObject(body, "sessions.close"), principal) as RequestEnvelope;
     const sessionId = decodeMatchSegment(sessionClose, 1);
-    const result = await service.idempotent("sessions.close", request, { sessionId, request }, () =>
+    const result = await service.withForegroundWrite(() => service.idempotent("sessions.close", request, { sessionId, request }, () =>
       service.closeSession(sessionId, request)
-    );
+    ), signal);
     // Close can queue L3 batches even when no episode closes, so always wake the worker.
     autoWorker.schedule();
     return publicCloseSessionResponse(result);
@@ -647,6 +746,52 @@ async function routeRequest(
     scheduleAutoWorkerForEvolution(result, autoWorker);
     if (request.trigger === "token_compaction") autoWorker.schedule();
     return result;
+  }
+
+  if (method === "POST" && path === "/api/v1/l3/user-projects") {
+    requireMemoryWrite(principal);
+    const parsed = L3UserProjectsReplaceRequestSchema.safeParse(
+      strictEnvelopeWithPrincipal(asObject(body, "l3.user-projects"), principal)
+    );
+    if (!parsed.success) {
+      throw new MemoryServiceError(
+        "invalid_argument",
+        parsed.error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`).join("; ")
+      );
+    }
+    return service.replaceL3UserProjects(parsed.data);
+  }
+
+  if (method === "POST" && path === "/api/v1/l3/failed-batches/retry") {
+    requireMemoryWrite(principal);
+    const parsed = L3FailedBatchesRetryRequestSchema.safeParse(
+      strictEnvelopeWithPrincipal(asObject(body, "l3.failed-batches.retry"), principal)
+    );
+    if (!parsed.success) {
+      throw new MemoryServiceError(
+        "invalid_argument",
+        parsed.error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`).join("; ")
+      );
+    }
+    const retried = service.retryFailedL3Batches(parsed.data);
+    if (retried.requeued > 0) autoWorker.schedule();
+    return retried;
+  }
+
+  if (method === "POST" && path === "/api/v1/l3/scan-sessions/freeze") {
+    requireMemoryWrite(principal);
+    const parsed = L3ScanSessionsFreezeRequestSchema.safeParse(
+      strictEnvelopeWithPrincipal(asObject(body, "l3.scan-sessions.freeze"), principal)
+    );
+    if (!parsed.success) {
+      throw new MemoryServiceError(
+        "invalid_argument",
+        parsed.error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`).join("; ")
+      );
+    }
+    const frozen = service.freezeScanSessions(parsed.data);
+    if (frozen.batches > 0) autoWorker.schedule();
+    return frozen;
   }
 
   const l3Context = match(path, /^\/api\/v1\/l3-world-model\/sessions\/([^/]+)\/context$/);
@@ -720,7 +865,7 @@ async function routeRequest(
       toolCalls: request.toolCalls, toolResults: request.toolResults, artifacts: request.artifacts,
       sourceMemoryIds: request.sourceMemoryIds, usage: request.usage, status: request.status,
       tags: request.tags, userMemoryCorrection: request.userMemoryCorrection
-    });
+    }, signal, autoWorker.schedule);
     const result = request.channel === "hook"
       ? await trackStoredExternalSourceTurnCapture(
         pluginRuntimeAnalytics,
@@ -733,7 +878,7 @@ async function routeRequest(
         request,
         completeSourceTurn,
       )
-      : completeSourceTurn();
+      : await completeSourceTurn();
     if (result.result) scheduleAutoWorkerForEvolution(result.result, autoWorker);
     return result;
   }
@@ -773,7 +918,8 @@ async function routeRequest(
       () =>
         service.completeTurn(
           turnId,
-          publicRequest as TurnCompleteRequest & Record<string, unknown>
+          publicRequest as TurnCompleteRequest & Record<string, unknown>,
+          signal
         )
     );
     scheduleAutoWorkerForEvolution(result, autoWorker);
@@ -784,6 +930,9 @@ async function routeRequest(
     requireMemoryRead(principal);
     const request = requestWithPrincipal<MemorySearchRequest>(body, "memory.search", principal);
     requireStringField(request, "query", "memory.search");
+    if (request.recordEvent !== undefined && typeof request.recordEvent !== "boolean") {
+      throw new MemoryServiceError("invalid_argument", "memory.search recordEvent must be a boolean");
+    }
     const publicRequest: MemorySearchRequest = {
       requestId: request.requestId,
       adapterId: request.adapterId,
@@ -802,6 +951,7 @@ async function routeRequest(
         ? Math.max(0, Math.trunc(request.contextBudget))
         : undefined,
       includeInjectedContext: typeof request.includeInjectedContext === "boolean" ? request.includeInjectedContext : undefined,
+      recordEvent: request.recordEvent,
       verbose: request.verbose === true
     };
     return publicSearchResponse(await trackExternalToolCall(
@@ -815,12 +965,18 @@ async function routeRequest(
     ));
   }
 
+  if (method === "POST" && path === "/api/v1/models/embedding/infer") {
+    requireMemoryRead(principal);
+    const request = EmbeddingInferenceInputSchema.parse(body);
+    return service.embedTexts(request.texts, request.role);
+  }
+
   const recallEvidence = match(path, /^\/api\/v1\/memory\/recalls\/([^/]+)$/);
   if (method === "GET" && recallEvidence) {
     requireMemoryRead(principal);
     const queryId = decodeMatchSegment(recallEvidence, 1);
-    const request = envelopeWithPrincipal({}, principal) as RequestEnvelope;
-    return service.recallEvidence(queryId, request);
+    const request = ownerBoundRequest(envelopeWithPrincipal({}, principal), principal) as RequestEnvelope;
+    return service.recallEvidence(queryId, request, localPanel);
   }
 
   if (method === "POST" && path === "/api/v1/memory/add") {
@@ -847,18 +1003,26 @@ async function routeRequest(
       sourceSkillVersion: typeof request.sourceSkillVersion === "string" ? request.sourceSkillVersion : undefined,
       sourceContentHash: typeof request.sourceContentHash === "string" ? request.sourceContentHash : undefined
     };
-    const idempotency = memoryAddIdempotency(publicRequest, path);
     const result = await trackStoredExternalMemoryAdd(
       pluginRuntimeAnalytics,
       { ...request, layer: publicRequest.layer },
-      () =>
-        service.idempotent("memory.add", idempotency.request, idempotency.fingerprint, () =>
-          service.addMemory(publicRequest)
-        ),
+      () => isImportedSkillObservation(publicRequest)
+        ? service.addMemory(publicRequest)
+        : service.idempotent("memory.add", publicRequest, { path, request: publicRequest }, () =>
+            service.addMemory(publicRequest)
+          ),
     );
     if (!publicRequest.deferProcessing) {
       autoWorker.schedule();
     }
+    return result;
+  }
+
+  if (method === "POST" && path === "/api/v1/agent-skills/reconcile") {
+    requireMemoryWrite(principal);
+    const request = agentSkillReconcileRequest(requestWithPrincipal<RequestEnvelope & Record<string, unknown>>(body, "agent-skills.reconcile", principal));
+    const result = service.reconcileAgentSkills(request);
+    autoWorker.schedule();
     return result;
   }
 
@@ -916,9 +1080,9 @@ async function routeRequest(
       "worker.import-summaries.enqueue.memoryIds"
     );
     const result = service.enqueuePendingImportSummaries(10_000, memoryIds);
-    if (result.enqueued > 0) {
-      autoWorker.schedule();
-    }
+    // An existing queued task also needs a wake-up. Producers enqueue and
+    // observe status instead of starting their own targeted worker execution.
+    autoWorker.schedule();
     return result;
   }
 
@@ -941,10 +1105,10 @@ async function routeRequest(
 
   if (method === "GET" && path === "/api/v1/panel/overview") {
     requirePanelRead(principal);
-    return service.panelOverviewSummary({
-      namespace: principal.namespace,
+    return (await readPanel("overview", [{
+      namespace: panelEnvelope.namespace,
       timeZone: principal.timeZone
-    });
+    }])).data;
   }
 
   if (method === "GET" && path === "/api/v1/admin/export") {
@@ -954,26 +1118,34 @@ async function routeRequest(
       timeZone: principal.timeZone,
       includeRawText: url.searchParams.get("includeRawText") === "true",
       includeAudit: url.searchParams.get("includeAudit") === "true"
-    });
+    }, { includeApiLogs: canReadRawLogs(principal) });
   }
 
   if (method === "DELETE" && path === "/api/v1/admin/data") {
     requireMemoryWrite(principal);
-    return service.clearAllData();
+    if (!localPanel) throw new MemoryServiceError("forbidden", "Clearing device memory requires local access");
+    return agentSources.clearAllData();
+  }
+
+  const panelMemory=path.match(/^\/api\/v1\/panel\/memory\/([^/]+)$/u);
+  if(method==="GET"&&panelMemory){
+    requirePanelRead(principal);
+    return service.getPanelMemory(decodeURIComponent(panelMemory[1]!),ownerBoundRequest({namespace:principal.namespace,timeZone:principal.timeZone},principal),localPanel);
   }
 
   if (method === "GET" && path === "/api/v1/panel/analysis") {
     requirePanelRead(principal);
-    return service.panelAnalysis({
-      namespace: principal.namespace,
+    return (await readPanel("analysis", [{
+      namespace: panelEnvelope.namespace,
       timeZone: principal.timeZone
-    });
+    }])).data;
   }
 
   if (method === "GET" && path === "/api/v1/panel/items") {
     requirePanelRead(principal);
-    return publicPanelItemsResponse(service.panelItems({
-      namespace: principal.namespace,
+    return publicPanelItemsResponse((await readPanel("items", [{
+      userSummary: url.searchParams.get("userSummary") === "true",
+      namespace: panelEnvelope.namespace,
       timeZone: principal.timeZone,
       layer: parseRecallLayer(url.searchParams.get("layer")),
       status: parseStatus(url.searchParams.get("status")),
@@ -981,28 +1153,75 @@ async function routeRequest(
       sourceAgent: url.searchParams.get("sourceAgent") ?? undefined,
       excludedSourceAgents: url.searchParams.getAll("excludedSourceAgents"),
       page: parseNumber(url.searchParams.get("page"))
-    }));
+    }])).data);
+  }
+
+  if (method === "POST" && path === "/api/v1/panel/logs") {
+    requirePanelRead(principal);
+    const input=PanelLogsInputSchema.safeParse(body);
+    if(!input.success) throw new MemoryServiceError("invalid_argument","Invalid log query");
+    return (await readPanel("logs",[input.data,{namespace:panelEnvelope.namespace}])).data;
+  }
+  const logDetail=path.match(/^\/api\/v1\/panel\/logs\/(\d+)$/u);
+  if(method==="GET"&&logDetail) {requirePanelRead(principal);return (await readPanel("logDetail",[Number(logDetail[1]),{namespace:panelEnvelope.namespace}])).data;}
+  if (method === "GET" && path === "/api/v1/panel/stats") {
+    requirePanelRead(principal);
+    return service.panelStatsSnapshot(panelEnvelope,localPanel);
+  }
+  if (method === "GET" && path === "/api/v1/panel/overview-stats") {
+    requirePanelRead(principal);
+    return service.panelOverviewStatsSnapshot(panelEnvelope,localPanel);
+  }
+  if (method === "POST" && path === "/api/v1/panel/browse") {
+    requirePanelRead(principal);
+    const parsed = PanelBrowseInputSchema.safeParse(body);
+    if (!parsed.success) throw new MemoryServiceError("invalid_argument","Invalid panel browse request");
+    return service.browsePanel(parsed.data,{namespace:panelEnvelope.namespace,timeZone:principal.timeZone},signal,localPanel);
+  }
+
+  if (method === "GET" && path === "/api/v1/panel/task-summaries") {
+    requirePanelRead(principal);
+    return (await readPanel("tasks", [{ namespace: panelEnvelope.namespace, timeZone: principal.timeZone,
+      q: url.searchParams.get("q") ?? undefined, page: parseNumber(url.searchParams.get("page")) }])).data;
+  }
+  const taskCheckPath = path.match(/^\/api\/v1\/panel\/task-details\/([^/]+)\/check$/u);
+  if (method === "GET" && taskCheckPath) {
+    requirePanelRead(principal);
+    return (await readPanel("taskCheck", [decodeURIComponent(taskCheckPath[1]!), { namespace: panelEnvelope.namespace }])).data;
+  }
+  const taskDetailPath = path.match(/^\/api\/v1\/panel\/task-details\/([^/]+)$/u);
+  if (method === "GET" && taskDetailPath) {
+    requirePanelRead(principal);
+    return (await readPanel("detail", [decodeURIComponent(taskDetailPath[1]!), { namespace: panelEnvelope.namespace,
+      ...parsePanelInput(PanelTaskDetailInputSchema, url), timeZone: principal.timeZone }])).data;
+  }
+  const taskFieldPath = path.match(/^\/api\/v1\/panel\/task-details\/([^/]+)\/turns\/([^/]+)\/field$/u);
+  if (method === "GET" && taskFieldPath) {
+    requirePanelRead(principal);
+    const {field, ...input} = parsePanelInput(PanelTaskFieldInputSchema, url);
+    return (await readPanel("field", [decodeURIComponent(taskFieldPath[1]!), decodeURIComponent(taskFieldPath[2]!), field,
+      { ...input, namespace: panelEnvelope.namespace, timeZone: principal.timeZone }])).data;
   }
 
   if (method === "GET" && path === "/api/v1/panel/tasks") {
     requirePanelRead(principal);
-    return publicPanelTasksResponse(service.panelTasks({
-      namespace: principal.namespace,
+    return publicPanelTasksResponse((await readPanel("legacyTasks", [{
+      namespace: panelEnvelope.namespace,
       timeZone: principal.timeZone,
       q: url.searchParams.get("q") ?? undefined,
       page: parseNumber(url.searchParams.get("page"))
-    }));
+    }])).data);
   }
 
   if (method === "GET" && path === "/api/v1/memory/logs") {
-    requirePanelRead(principal);
+    if (!canReadRawLogs(principal)) throw new MemoryServiceError("forbidden", "raw logs require administrator access");
     return service.apiLogs({
       tools: parseApiLogTools(url.searchParams.get("tools")),
       sourceAgent: url.searchParams.get("sourceAgent") ?? undefined,
       excludedSourceAgents: url.searchParams.getAll("excludedSourceAgents"),
       limit: parseNumber(url.searchParams.get("limit")),
       offset: parseNumber(url.searchParams.get("offset"))
-    });
+    },localPanel);
   }
 
   if (method === "POST" && path === "/api/v1/memory/processing/status") {
@@ -1046,7 +1265,8 @@ async function routeRequest(
       () =>
         service.getMemory(
           decodeMatchSegment(memoryGet, 1),
-          { namespace: principal.namespace, timeZone: principal.timeZone }
+          ownerBoundRequest({ namespace: principal.namespace, timeZone: principal.timeZone }, principal),
+          localPanel
         ),
       (result) => ({ hit_count: hitCountFromGetResponse(result) }),
     );
@@ -1055,65 +1275,37 @@ async function routeRequest(
   const panelTaskDelete = match(path, /^\/api\/v1\/panel\/tasks\/([^/]+)$/);
   if (method === "DELETE" && panelTaskDelete) {
     requireMemoryWrite(principal);
-    const request = envelopeWithPrincipal(asObject(body, "panel.task.delete"), principal) as MemoryGovernanceRequest;
+    const request = ownerBoundRequest(envelopeWithPrincipal(asObject(body, "panel.task.delete"), principal), principal) as MemoryGovernanceRequest;
     const id = decodeMatchSegment(panelTaskDelete, 1);
-    return publicDeletePanelTaskResponse(service.deletePanelTask(id, request));
+    return publicDeletePanelTaskResponse(service.deletePanelTask(id, request, localPanel));
+  }
+
+  // The desktop App archives and reactivates skills with its service token,
+  // so these two viewer routes are also served here.
+  if (method === "POST" && (path === "/api/v1/skills/archive" || path === "/api/v1/skills/reactivate")) {
+    requireMemoryWrite(principal);
+    const operation = path.endsWith("/archive") ? "skill.archive" : "skill.reactivate";
+    const request = envelopeWithPrincipal(asObject(body, operation), principal) as MemoryGovernanceRequest & { skillId?: unknown };
+    requireStringField(request, "skillId", operation);
+    const { skillId, ...envelope } = request;
+    if (operation === "skill.archive") return service.archiveMemory(skillId as string, envelope);
+    const result = service.reactivateSkill(skillId as string, envelope);
+    // Reactivating can queue an embedding for a version that was never embedded.
+    autoWorker.schedule();
+    return result;
   }
 
   const memoryDelete = match(path, /^\/api\/v1\/memory\/([^/]+)$/);
   if (method === "DELETE" && memoryDelete) {
     requireMemoryWrite(principal);
-    const request = envelopeWithPrincipal(asObject(body, "memory.delete"), principal) as MemoryGovernanceRequest;
+    const request = ownerBoundRequest(envelopeWithPrincipal(asObject(body, "memory.delete"), principal), principal) as MemoryGovernanceRequest;
     const id = decodeMatchSegment(memoryDelete, 1);
-    return publicDeleteMemoryResponse(await service.idempotent("memory.delete", request, { id, request }, () =>
-      service.deleteMemory(id, request)
+    return publicDeleteMemoryResponse(await service.idempotent("memory.delete", request, { id, request, local: localPanel }, () =>
+      service.deleteMemory(id, request, localPanel)
     ));
   }
 
   throw new MemoryServiceError("not_found", `${method} ${path} is not registered`);
-}
-
-function memoryAddIdempotency(
-  request: MemoryAddRequest,
-  path: string
-): { request: RequestEnvelope; fingerprint: unknown } {
-  const sourceAgentId = request.sourceAgentId?.trim();
-  const sourceSkillId = request.sourceSkillId?.trim();
-  const sourceContentHash = request.sourceContentHash?.trim();
-  const isAgentSourceSkill =
-    request.layer === "Skill" &&
-    Boolean(request.requestId) &&
-    Boolean(sourceAgentId) &&
-    Boolean(sourceSkillId) &&
-    Boolean(sourceContentHash) &&
-    request.adapterId === `agent-source:${sourceAgentId}`;
-
-  if (!isAgentSourceSkill) {
-    return {
-      request,
-      fingerprint: { path, request }
-    };
-  }
-
-  const identity = {
-    namespace: request.namespace,
-    sourceAgentId,
-    sourceSkillId,
-    sourceContentHash
-  };
-  return {
-    request: {
-      adapterId: request.adapterId,
-      // Version the key so legacy full-request fingerprints cannot keep
-      // conflicting after volatile Skill metadata changes.
-      requestId: `agent-source-skill:v2:${stableHash(identity)}`,
-      namespace: request.namespace
-    },
-    fingerprint: {
-      path,
-      skill: identity
-    }
-  };
 }
 
 function publicOpenSessionResponse(result: unknown): Record<string, unknown> {
@@ -1159,6 +1351,7 @@ function publicCompleteTurnResponse(result: unknown): Record<string, unknown> {
     turnId: record.turnId,
     sessionId: record.sessionId,
     episodeId: record.episodeId,
+    assignmentStatus: record.assignmentStatus,
     rawTurnId: record.rawTurnId,
     userMemoryId: record.userMemoryId,
     userMemoryIds: record.userMemoryIds,
@@ -1334,7 +1527,7 @@ function writeViewerAsset(
 
 function writeError(response: ServerResponse, error: unknown, requestId?: string): void {
   if (error instanceof MemoryServiceError) {
-    writeJson(response, statusForCode(error.code), {
+    writeJson(response, error.status, {
       error: {
         code: error.code,
         message: error.message,
@@ -1361,9 +1554,7 @@ function authenticate(
   url: URL,
   options: MemoryHttpServerOptions
 ): AuthPrincipal {
-  if (url.pathname === "/health" || url.pathname === "/api/v1/health") {
-    return { kind: "anonymous", scopes: ["health:read"] };
-  }
+  const healthRequest = url.pathname === "/health" || url.pathname === "/api/v1/health";
   const auth = options.auth;
   const localToken = auth?.localServiceToken ?? options.apiKey;
   const candidate = tokenFromRequest(request, url);
@@ -1380,22 +1571,25 @@ function authenticate(
     return {
       kind: "cloud",
       tokenId: stableTokenId(candidate!),
-      namespace: mergeNamespaces(cloudNamespace, namespaceFromRequest(request, url)),
+      namespace: mergeNamespaces(namespaceFromRequest(request, url), cloudNamespace),
       authenticatedNamespace: cloudNamespace,
       scopes: ["*"]
     };
   }
+  // Health remains public, but a verified local/cloud token can establish the
+  // real user scope for background warming. Invalid probes never start work.
+  if (healthRequest) return { kind: "anonymous", scopes: ["health:read"] };
   const scoped = candidate ? auth?.scopedApiKeys?.[candidate] : undefined;
   if (scoped) {
     return {
       kind: "scoped",
       tokenId: stableTokenId(candidate!),
-      namespace: mergeNamespaces(scoped.namespace, namespaceFromRequest(request, url)),
+      namespace: mergeNamespaces(namespaceFromRequest(request, url), scoped.namespace),
       authenticatedNamespace: scoped.namespace,
       scopes: scoped.scopes ?? ["memory:read", "memory:write"]
     };
   }
-  if (!localToken && (!auth || auth.allowAnonymous === true)) {
+  if (!localToken && auth?.allowAnonymous === true) {
     return {
       kind: "anonymous",
       namespace: namespaceFromRequest(request, url),
@@ -1403,6 +1597,12 @@ function authenticate(
     };
   }
   throw new MemoryServiceError("unauthorized", "invalid memory service token", 401, requestIdFromHeaders(request));
+}
+
+function isSharedViewerRoute(method: string, path: string): boolean {
+  if (method === "DELETE" && (path === "/api/v1/admin/data" || /^\/api\/v1\/panel\/tasks\/[^/]+$/.test(path))) return true;
+  // The Viewer opens and deletes individual memories and reads /memory/logs.
+  return (method === "GET" || method === "DELETE") && /^\/api\/v1\/memory\/[^/]+$/.test(path);
 }
 
 function viewerPrincipal(): AuthPrincipal {
@@ -1475,6 +1675,12 @@ function requirePanelRead(principal: AuthPrincipal): void {
   requireAnyScope(principal, ["panel:read", "panel:write", "memory:read", "memory:write", "admin:read", "admin:write"]);
 }
 
+function canReadRawLogs(principal: AuthPrincipal): boolean {
+  if (principal.kind === "local" || principal.kind === "viewer") return true;
+  return principal.kind === "scoped" && (principal.scopes.includes("*") ||
+    hasScope(principal, "admin:read") || hasScope(principal, "admin:write"));
+}
+
 function requireAdminWrite(principal: AuthPrincipal): void {
   requireAnyScope(principal, ["admin:write"]);
 }
@@ -1495,6 +1701,62 @@ function hasScope(principal: AuthPrincipal, scope: string): boolean {
   }
   const [domain] = scope.split(":");
   return principal.scopes.includes(`${domain}:*`);
+}
+
+/** Keeps only the documented reconcile fields; unknown fields are dropped. */
+function agentSkillReconcileRequest(request: RequestEnvelope & Record<string, unknown>): AgentSkillReconcileRequest {
+  const text = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
+  const flag = (value: unknown): boolean | undefined => typeof value === "boolean" ? value : undefined;
+  const records = (value: unknown, field: string): Record<string, unknown>[] => {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || value.some((item) => !item || typeof item !== "object" || Array.isArray(item))) {
+      throw new MemoryServiceError("invalid_argument", `agent-skills.reconcile ${field} must be an array of objects`);
+    }
+    return value as Record<string, unknown>[];
+  };
+  const required = (item: Record<string, unknown>, key: string, field: string, allowEmpty = false): string => {
+    const value = text(item[key]);
+    if (value === undefined || (!allowEmpty && value.length === 0)) throw new MemoryServiceError("invalid_argument", `agent-skills.reconcile ${field}.${key} is required`);
+    return value;
+  };
+  const sourceAgentId = text(request.sourceAgentId);
+  if (!sourceAgentId?.trim()) throw new MemoryServiceError("invalid_argument", "agent-skills.reconcile requires sourceAgentId");
+  return {
+    requestId: request.requestId,
+    adapterId: request.adapterId,
+    namespace: request.namespace,
+    timeZone: request.timeZone,
+    sourceAgentId,
+    complete: request.complete === true,
+    disconnected: request.disconnected === true,
+    connectionState: request.connectionState === "connected" || request.connectionState === "disconnected" ? request.connectionState : undefined,
+    connectionKind: request.connectionKind === "skill" || request.connectionKind === "plugin" ? request.connectionKind : undefined,
+    ...(text(request.connectionEventId)?.trim() ? { connectionEventId: text(request.connectionEventId)!.trim() } : {}),
+    registrationsComplete: request.registrationsComplete === true,
+    skills: records(request.skills, "skills").map((item) => ({
+      sourceSkillId: required(item, "sourceSkillId", "skills"),
+      sourceSkillPath: required(item, "sourceSkillPath", "skills"),
+      title: required(item, "title", "skills"),
+      content: required(item, "content", "skills", true),
+      contentHash: required(item, "contentHash", "skills"),
+      modifiedAt: required(item, "modifiedAt", "skills"),
+      version: text(item.version),
+      description: text(item.description),
+      disableModelInvocation: flag(item.disableModelInvocation),
+      allowImplicitInvocation: flag(item.allowImplicitInvocation),
+      policyError: text(item.policyError),
+      frontmatterError: text(item.frontmatterError),
+      hasSupportingFiles: flag(item.hasSupportingFiles)
+    })),
+    ...(request.registrations === undefined ? {} : {
+      registrations: records(request.registrations, "registrations").map((item) => ({
+        sourceSkillId: required(item, "sourceSkillId", "registrations"),
+        sourceSkillPath: required(item, "sourceSkillPath", "registrations"),
+        name: required(item, "name", "registrations"),
+        pluginId: text(item.pluginId)
+      }))
+    })
+  };
 }
 
 function asObject(body: unknown, routeName: string): Record<string, unknown> {
@@ -1526,6 +1788,11 @@ function envelopeWithPrincipal<T extends Record<string, unknown>>(
   } as T & RequestEnvelope;
 }
 
+function ownerBoundRequest<T extends RequestEnvelope>(request: T, principal: AuthPrincipal): T {
+  if (principal.kind !== "cloud" && principal.kind !== "scoped") return request;
+  return { ...request, namespace: { ...request.namespace, userId: principal.authenticatedNamespace?.userId } };
+}
+
 function strictEnvelopeWithPrincipal(
   body: Record<string, unknown>,
   principal: AuthPrincipal
@@ -1535,7 +1802,6 @@ function strictEnvelopeWithPrincipal(
     : undefined;
   const principalNamespace = principal.namespace;
   const fields: Array<keyof RuntimeNamespace> = [
-    "userId",
     "tenantId",
     "projectId",
     "workspaceId",
@@ -1748,4 +2014,10 @@ function parseStatus(value: string | null): "activated" | "resolving" | "archive
     return value;
   }
   return undefined;
+}
+
+function parsePanelInput<T>(schema: {safeParse(value: unknown): {success: true; data: T} | {success: false}}, url: URL): T {
+  const result = schema.safeParse(Object.fromEntries(url.searchParams));
+  if (!result.success) throw new MemoryServiceError("invalid_argument", "Invalid panel query");
+  return result.data;
 }

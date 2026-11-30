@@ -238,6 +238,32 @@ describe("model HTTP responses", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("does not retry an HTTP 429 insufficient-quota response", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(
+      JSON.stringify({ error: { code: "40308", type: "insufficient_quota", message: "quota exhausted" } }),
+      { status: 429, headers: { "content-type": "application/json" } }
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const request = postJsonWithRetry({
+      provider: "memmy_account",
+      businessEnvelope: "memmy_account",
+      url: "https://api.example/v1/chat/completions",
+      body: {},
+      timeoutMs: 1_000,
+      maxRetries: 2
+    });
+    await expect(request).rejects.toMatchObject({
+      name: "ModelHttpError",
+      httpStatus: 429,
+      errorCode: "40308",
+      errorType: "insufficient_quota",
+      errorCategory: "quota_exhausted"
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("classifies embedding token-limit failures as terminal", () => {
     expect(classifyProcessingError(new ModelHttpError(
       "openai_compatible HTTP 400: maximum context length exceeded",

@@ -85,12 +85,6 @@ describe("account-client", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("preserves an explicit credit reward amount", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ hasReward: true, drawId: "credit-1", creditAmount: 200 })));
-    const client = createHttpAccountClient(config);
-    await expect(client.getLotteryReward()).resolves.toEqual({ hasReward: true, drawId: "credit-1", creditAmount: 200 });
-  });
-
   it("读取并确认到账 Token 奖励", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
@@ -121,6 +115,27 @@ describe("account-client", () => {
     });
     await expect(client.ackLotteryReward({ drawId: "1" })).resolves.toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("通过本地账号 API 自动发放并确认一次性任务 Token", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if (url.endsWith("/api/account/task-token-gift/ensure")) {
+        expect(init?.method).toBe("POST");
+        return jsonResponse({ hasGift: true, grantId: "launch-gift-20m", audience: "new",
+          tokenAmount: 20_000_000, totalTokens: 20_000_000 });
+      }
+      if (url.endsWith("/api/account/task-token-gift/ack")) {
+        expect(init?.method).toBe("POST");
+        expect(JSON.parse(String(init?.body))).toEqual({ grantId: "launch-gift-20m" });
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createHttpAccountClient(config);
+    await expect(client.ensureTaskTokenGift()).resolves.toMatchObject({ hasGift: true, audience: "new", totalTokens: 20_000_000 });
+    await expect(client.ackTaskTokenGift({ grantId: "launch-gift-20m" })).resolves.toEqual({ ok: true });
   });
 
   it("通过真实本地 API 完成验证码发送、校验和昵称更新", async () => {

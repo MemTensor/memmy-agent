@@ -45,13 +45,6 @@ export interface KnowledgePageProps {
   connection: { baseUrl: string; localToken: string };
   language?: string;
   onSignIn?: () => void;
-  request?: (path: string, method?: string, body?: unknown, signal?: AbortSignal) => Promise<unknown>;
-  headerNotice?: ReactNode;
-  fileNotice?: ReactNode;
-  /** Optional presentation data until the service exposes per-base storage usage. */
-  storagePreview?: { byBase: Record<string, string>; totalUsed: string; totalLimit: string; exceeded: boolean };
-  /** Local presentation examples supplied by the host; omitted in the live page. */
-  limitPreview?: { kind: "sharing"; maxMembers?: number };
 }
 
 function sharedAccountLabel(member: KnowledgeMember, zh: boolean) {
@@ -354,11 +347,6 @@ export function KnowledgePage({
   connection,
   language = "zh",
   onSignIn,
-  request,
-  headerNotice,
-  fileNotice,
-  storagePreview,
-  limitPreview,
 }: KnowledgePageProps) {
   const zh = language.startsWith("zh");
   const t = (cn: string, en: string) => (zh ? cn : en);
@@ -382,7 +370,7 @@ export function KnowledgePage({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameName, setRenameName] = useState("");
-  const [shareOpen, setShareOpen] = useState(limitPreview?.kind === "sharing");
+  const [shareOpen, setShareOpen] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<KnowledgeMember | null>(null);
   const [fileDeleteTarget, setFileDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [page, setPage] = useState(1);
@@ -453,7 +441,6 @@ export function KnowledgePage({
         body?: unknown,
         signal?: AbortSignal,
       ): Promise<T> => {
-        if (request) return await request(path, method, body, signal) as T;
         const encoded = encodeLocalBody(body);
         const started = Date.now();
         let response: Response;
@@ -513,7 +500,7 @@ export function KnowledgePage({
         }
         return data as T;
       },
-    [connection.baseUrl, connection.localToken, request],
+    [connection.baseUrl, connection.localToken],
   );
   const acceptSettings = useCallback(
     (value: KnowledgeSettings, fallback: "first" | "none" = "first") => {
@@ -1066,6 +1053,8 @@ export function KnowledgePage({
   const quotaReached = ownedBases.length >= maxBases;
   const activeCanEdit = canEditKnowledgeBase(active);
   const isReadOnlyShared = active?.shared === true && !activeCanEdit;
+  /** 知识库列表只在可用时出现：未登录或服务不可用时整块不渲染，避免空目录栏占位。 */
+  const listVisible = Boolean(settings?.serviceAvailable);
 
   /* ---------- 目录导航与操作 ---------- */
   const folderById = useMemo(
@@ -1433,26 +1422,26 @@ export function KnowledgePage({
               <span className={`mk-quota mk-storage-quota${storageInfo.exceeded ? " mk-storage-quota--exceeded" : ""}`}>
                 {t(`总容量：${storageInfo.totalUsed}/${storageInfo.totalLimit}`, `Storage: ${storageInfo.totalUsed}/${storageInfo.totalLimit}`)}
               </span>
-            )}
-          </footer>
-        )}
-      </aside>
-      <div
-        role="separator"
-        aria-label={t("调整知识库列表宽度", "Resize knowledge list")}
-        aria-orientation="vertical"
-        aria-valuemin={KNOWLEDGE_LIST_MIN_WIDTH}
-        aria-valuemax={KNOWLEDGE_LIST_MAX_WIDTH}
-        aria-valuenow={listWidth.width}
-        tabIndex={0}
-        className={`mk-resize${listWidth.isResizing ? " mk-resize-active" : ""}`}
-        onPointerDown={listWidth.beginResize}
-        onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
-          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-          event.preventDefault();
-          listWidth.resizeBy(event.key === "ArrowRight" ? 16 : -16);
-        }}
-      />
+            </footer>
+          </aside>
+          <div
+            role="separator"
+            aria-label={t("调整知识库列表宽度", "Resize knowledge list")}
+            aria-orientation="vertical"
+            aria-valuemin={KNOWLEDGE_LIST_MIN_WIDTH}
+            aria-valuemax={KNOWLEDGE_LIST_MAX_WIDTH}
+            aria-valuenow={listWidth.width}
+            tabIndex={0}
+            className={`mk-resize${listWidth.isResizing ? " mk-resize-active" : ""}`}
+            onPointerDown={listWidth.beginResize}
+            onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
+              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+              event.preventDefault();
+              listWidth.resizeBy(event.key === "ArrowRight" ? 16 : -16);
+            }}
+          />
+        </>
+      )}
 
       {/* ============ 主内容区 ============ */}
       <main className="mk-main">
@@ -1603,7 +1592,6 @@ export function KnowledgePage({
                   </div>
                 )}
               </header>
-              {headerNotice}
               <input
                 ref={uploadInput}
                 type="file"
@@ -1910,7 +1898,6 @@ export function KnowledgePage({
                   );
                 }}
               >
-                {fileNotice}
                 {!searching && !listing ? (
                   <p className="mk-loading">{t("正在读取文件…", "Loading files…")}</p>
                 ) : !searching && !hasVisibleRows && !creatingFolder ? (
@@ -2467,7 +2454,6 @@ const styles = `
 .mk-side-search input{border:0;padding:2px 0;font-size:12px;background:transparent}
 .mk-side-search input:focus-visible{outline:none;box-shadow:none;border:0}
 .mk-side-scroll{flex:1;overflow-y:auto;padding:0 12px 12px;min-height:0}
-.mk-side-loading{padding:20px 8px;font-size:12px;color:var(--mk-ter)}
 .mk-group{display:flex;flex-direction:column;gap:2px;margin-top:6px}
 .mk-group + .mk-group{margin-top:36px}
 .mk-group-title{display:flex;align-items:center;gap:6px;margin:0 0 2px;padding:4px 8px;font-size:12px;font-weight:500;line-height:20px;color:var(--mk-ter)}
@@ -2482,9 +2468,6 @@ const styles = `
 .mk-recall-dot{width:5px;height:5px;border-radius:50%;background:var(--mk-accent);flex-shrink:0}
 .mk-side-foot{padding:10px 16px}
 .mk-quota{font-size:11.5px;color:var(--mk-ter)}
-.mk-quota--exceeded{color:var(--mk-err);font-weight:700}
-.mk-storage-quota{display:block;margin-top:4px}
-.mk-storage-quota--exceeded{color:var(--mk-err);font-weight:700}
 
 /* ---------- 主内容区 ---------- */
 .mk-main{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;overflow-y:auto;padding-top:var(--codex-toolbar-height,46px)}
@@ -2631,7 +2614,7 @@ const styles = `
 .mk-share-modal{width:440px}
 .mk-share-modal .mk-share-hint{font-size:12.5px;color:var(--mk-sub);line-height:1.7;margin:0 0 14px!important;white-space:normal;overflow-wrap:anywhere}
 .mk-share-modal .mk-share-form{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;width:100%;max-width:100%;min-width:0}
-.mk-share-modal .mk-share-form input{flex:1 1 220px;width:auto;min-width:0;max-width:220px}
+.mk-share-modal .mk-share-form input{flex:1 1 auto;width:auto;min-width:0}
 .mk-share-modal .mk-share-form .mk-primary{flex:0 0 auto;width:auto;padding:8px 16px}
 .mk-members{list-style:none;padding:0;margin:14px 0 0;max-height:260px;overflow-y:auto}
 .mk-members li{display:flex;align-items:center;gap:12px;padding:10px 4px;border-radius:8px}

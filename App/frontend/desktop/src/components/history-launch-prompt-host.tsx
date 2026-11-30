@@ -1,12 +1,10 @@
-/** Offers Computer History once, through 2026-10-31 China time. */
+/** Offers Computer History once after the user actively enters Memory. */
 import { useEffect, useRef, useState } from "react";
 import { requestComputerHistoryLaunchEnable } from "../app/computer-history-launch-intent.js";
 import { isComputerHistorySupported } from "../app/computer-history-platform.js";
-import {
-  isCampaignPromptSessionReady,
-  isCampaignPromptSurfaceReady,
-} from "../app/campaign-prompt-state.js";
-import { isDesktopPromptPreview } from "../app/desktop-prompt-preview.js";
+import { isWorkspacePromptSessionReady, isWorkspacePromptSurfaceReady } from "../app/workspace-prompt-readiness.js";
+import { hasCollabLaunchPromptClaimedThisRun, isCollabLaunchPromptOpen } from "../app/collab-launch-prompt-state.js";
+import { reportOnboardingPromptOpen } from "../app/onboarding-activity.js";
 import {
   deferOtherPromptsForHistoryLaunch,
   markHistoryLaunchPromptActioned,
@@ -30,13 +28,14 @@ export function HistoryLaunchPromptHost() {
   const { state, dispatch } = useAppState();
   const [open, setOpen] = useState(false);
   const offeredRef = useRef(false);
-  const preview = isDesktopPromptPreview("history");
+  const previousPathRef = useRef<string | null>(null);
+  const triggerTimerRef = useRef<number | null>(null);
   const guidanceDone = useGuidanceDone(state.bootstrap?.onboarding?.completed === true);
-  const surfaceReady = state.navigation.windowVisible !== false && isCampaignPromptSurfaceReady({
+  const surfaceReady = state.navigation.windowVisible !== false && isWorkspacePromptSurfaceReady({
     startupStatus: state.startup.status,
     currentPath: state.navigation.currentPath,
   });
-  const sessionReady = isCampaignPromptSessionReady({
+  const sessionReady = isWorkspacePromptSessionReady({
     userMode: state.bootstrap?.app.userMode,
     accountUserId: state.account.userId,
     byokConfigured: Boolean(state.modelConfig?.catalog?.modelAssignments.byok.agent.candidates.length),
@@ -44,36 +43,63 @@ export function HistoryLaunchPromptHost() {
   });
 
   useEffect(() => {
-    if (open || offeredRef.current) return;
-    if (preview) {
-      offeredRef.current = true;
-      setHistoryLaunchPromptOpen(true);
-      setOpen(true);
-      return;
-    }
-    if (!surfaceReady || !sessionReady) return;
+    const currentPath = state.navigation.currentPath;
+    const previousPath = previousPathRef.current;
+    previousPathRef.current = currentPath;
 
-    offeredRef.current = true;
+    if (triggerTimerRef.current !== null) {
+      window.clearTimeout(triggerTimerRef.current);
+      triggerTimerRef.current = null;
+    }
+    if (open || offeredRef.current) return;
+    // Do not interrupt startup. The opportunity is a deliberate transition into
+    // Memory from another workspace page, after the page has settled briefly.
+    if (!surfaceReady || !sessionReady || !isComputerHistorySupported()
+      || currentPath !== "/memory" || previousPath === null || previousPath === "/memory") return;
+    if (isCollabLaunchPromptOpen() || hasCollabLaunchPromptClaimedThisRun()) return;
+
     const storage = localStorage();
     if (!shouldOfferHistoryLaunchPrompt({
       state: readHistoryLaunchPromptState(storage),
-      supported: isComputerHistorySupported(),
-    })) return;
-    markHistoryLaunchPromptShown(storage);
-    setHistoryLaunchPromptOpen(true);
-    setOpen(true);
-  }, [open, preview, sessionReady, surfaceReady]);
+      supported: true,
+    })) {
+      offeredRef.current = true;
+      return;
+    }
+
+    triggerTimerRef.current = window.setTimeout(() => {
+      triggerTimerRef.current = null;
+      // The collaboration announcement may claim this run while the page settles.
+      if (isCollabLaunchPromptOpen() || hasCollabLaunchPromptClaimedThisRun()) return;
+      offeredRef.current = true;
+      markHistoryLaunchPromptShown(storage);
+      setHistoryLaunchPromptOpen(true);
+      setOpen(true);
+    }, 900);
+    return () => {
+      if (triggerTimerRef.current !== null) {
+        window.clearTimeout(triggerTimerRef.current);
+        triggerTimerRef.current = null;
+      }
+    };
+  }, [open, sessionReady, state.navigation.currentPath, surfaceReady]);
+
+  useEffect(() => {
+    // 与协作项目的大卡共享「屏幕上有没有既有提示」：关掉之后大卡才重新开始计时。
+    reportOnboardingPromptOpen("history-launch", open);
+    return () => reportOnboardingPromptOpen("history-launch", false);
+  }, [open]);
 
   if (!open) return null;
 
   return <HistoryLaunchPrompt
     onDismiss={() => {
-      if (!preview) markHistoryLaunchPromptDismissed(localStorage());
+      markHistoryLaunchPromptDismissed(localStorage());
       setOpen(false);
       setHistoryLaunchPromptOpen(false);
     }}
     onEnable={() => {
-      if (!preview) markHistoryLaunchPromptActioned(localStorage());
+      markHistoryLaunchPromptActioned(localStorage());
       deferOtherPromptsForHistoryLaunch(typeof window === "undefined" ? undefined : window.sessionStorage);
       setOpen(false);
       setHistoryLaunchPromptOpen(false);

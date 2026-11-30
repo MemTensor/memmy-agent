@@ -1,11 +1,31 @@
+import { ComposerHighlightedTextarea } from "./composer-highlighted-textarea.js";
+import { useQuestionDockLayout } from "./use-question-dock-layout.js";
+import { PluginCapabilityLabelsContext } from "./plugin-tool-activity.js";
+import { useSharedRowWidth } from "./sidebar-resize.js";
+export * from "./plugin-conversation-controls.js";
+import { useConversationFeatures } from "./conversation-features.js";
+import { applySidebarRecordingAction, sidebarRecordingStatus } from "./recording-entry.js";
+import { pendingAgentQuestion, AgentQuestionCard, AgentQuestionActiveRequestContext } from "./agent-question-card.js";
 /** Home page module. */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type SetStateAction, type UIEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type SetStateAction, type UIEvent } from "react";
 import { resolveThinkingEnabled, resolveThinkingLevel, type AgentGatewayStartupIssue } from "@memmy/local-api-contracts";
 import { getRuntimeConfig } from "../api/runtime-config.js";
-import { hydrateAgentThreadInBackground, refreshAgentTaskList, useAgentRuntimeBridge, type AgentTaskStateCoordinator } from "../app/agent-runtime-bridge.js";
+import { createHttpCollabClient, type CollabProjectSession } from "../api/collab-client.js";
+import { collabEnabledFor } from "../app/collab-mode.js";
+import {
+  demoGuideWentBack,
+  dispatchDemoGuide,
+  getDemoGuideState,
+  subscribeDemoGuide,
+  type DemoGuidePhase,
+  type DemoGuideStatus
+} from "../app/collab-demo-guide-store.js";
+import { mentionEmptyLabelKey } from "./collab-session-mention.js";
+import { CollabShareToggle } from "./collab-share-toggle.js";
+import { getCollabProjectsSnapshot, requestCreateProject, sharedProjectFor, subscribeCollabProjects } from "../app/collab-projects-store.js";
+import { handOffDraftShare } from "../app/collab-share-intent.js";
+import { hydrateAgentThreadInBackground, refreshAgentTaskList, useAgentRuntimeBridge } from "../app/agent-runtime-bridge.js";
 import { useApiClients } from "../app/providers.js";
-import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
-import { requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
 import { FOCUSED_AGENT_CHAT_STORAGE_KEY, clearFocusedAgentTarget, isAccountTokenQuotaExhausted, normalizeAgentChatId, readLaunchAgentChatId, removeLaunchAgentChatIdFromUrl } from "../app/routes.js";
 import {
   MemmyAgentRequestError,
@@ -18,18 +38,20 @@ import {
   type AgentTurnSource,
   type MemmyAgentUiLanguage,
   type MemmyAgentWebSocketConnection,
+  type MemmyAgentMediaInput,
   type UploadAgentMediaInput,
   type UploadedAgentMedia,
-  type WebuiSessionTarget
+  type WebuiSessionTarget,
+  type ArtifactScope
 } from "../api/memmy-agent-client.js";
 import type { AnalyticsEvent } from "../analytics/analytics-events.js";
 import { setAnalyticsModelSource } from "../analytics/analytics-context.js";
 import { buildOnboardingActivationEvent } from "../analytics/onboarding-analytics.js";
 import { useAnalytics } from "../analytics/use-analytics.js";
 import { AgentModelSelector } from "../components/agent-model-selector.js";
-import { HomeCheckinCard } from "./credits-in-app.js";
 import { Memmy } from "../components/mascot/memmy.js";
 import { Select } from "../components/Select.js";
+import { Tooltip } from "../components/tooltip.js";
 import { formatMessage, type MessageKey, type MessageValues, zhCNMessages } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import {
@@ -39,12 +61,14 @@ import {
   type AgentAttachmentClassification,
 } from "../lib/agent-attachment.js";
 import { encodeAgentImage, type AgentImageMime } from "../lib/agent-image-encode.js";
+import type { AsrLiveLine } from "../lib/asr-live-transcription.js";
+import { mergeVoiceInputLines } from "../lib/asr-stream-transcription.js";
 import { formatConversationTitleForDisplay } from "../lib/format-conversation-title.js";
 import { ImChannelTitleIcon, imChannelTitleDisplay } from "../integrations/integration-meta.js";
 import { useTaskBus, type TaskBusAgentMessage } from "../lib/task-bus.js";
 import type { AppAction } from "../state/app-actions.js";
 import { agentActions, appActions, createAgentOperationError } from "../state/app-actions.js";
-import { NEW_TASK_MODEL_SCOPE_KEY, type AgentChatMessage, type AgentState, type AgentThinkingState } from "../state/agent-chat-slice.js";
+import { NEW_TASK_MODEL_SCOPE_KEY, type AgentChatMediaAttachment, type AgentChatMessage, type AgentState, type AgentThinkingState, type ComposerMention } from "../state/agent-chat-slice.js";
 import { useAppState } from "../state/app-state.js";
 import { isComposingKeyboardEvent } from "../utils/keyboard.js";
 import {
@@ -56,6 +80,12 @@ import {
   type PendingImage
 } from "../state/agent-composer-state.js";
 import { createModelWorkspace, defaultModelSelectionInput, resolveModelSelection, resolveThinkingConfigForModel, type ModelCandidate, type ModelWorkspace } from "../state/model-workspace.js";
+import {
+  CollabSessionMentionMenu,
+  applyMention,
+  mentionQueryFromInput,
+  useCollabSessionCandidates
+} from "./collab-session-mention.js";
 import {
   AgentCommandPalette,
   buildVisibleSlashCommands,
@@ -73,7 +103,7 @@ import { AgentAttachmentCard, splitAgentAttachmentName } from "./agent-file-atta
 import { AgentGoalBar, type AgentGoalControlRequest } from "./agent-goal-bar.js";
 import { AgentQueuedMessageList, queuedComposerEditDecision } from "./agent-queued-message-list.js";
 import { AgentThreadMessages, ChatImageLightbox } from "./agent-thread-messages.js";
-import { AgentThreadPanel, useAgentThreadPanel } from "./agent-thread-panel.js";
+import { AgentThreadPanel, PLUGIN_RECORDING_TAB_ID, useAgentThreadPanel } from "./agent-thread-panel.js";
 import { hasPendingBrowserOpen, MEMMY_BROWSER_OPEN_EVENT } from "./browser-panel.js";
 import { threadTabForInAppPreview, threadTabForPath } from "./agent-thread-panel-model.js";
 import { THREAD_SEARCH_SCROLL_OFFSET } from "./agent-thread-search.js";
@@ -82,8 +112,8 @@ import { AgentWorkspaceContext } from "./agent-workspace-context.js";
 import { AppFrame } from "./app-frame.js";
 import {
   MicrophonePermissionError,
-  mergeVoiceTranscript,
   microphonePermissionDeniedMessageKey,
+  mergeVoiceTranscript,
   useAsrRecorder
 } from "./asr-recorder.js";
 import { FirstEncounterRelayChallenge, FirstEncounterRelayOptIn, firstEncounterFollowUpMode, hasDetectedRelayAgents, relayAgentOptions } from "./first-encounter-relay-challenge.js";
@@ -98,10 +128,11 @@ import {
   writePendingFirstEncounterTaskLaunch
 } from "./first-encounter-task-launch.js";
 import { HistoryDagPanel, type HistoryDagPanelState } from "./history-dag-panel.js";
+import { HomeStarterActions } from "./home-starter-actions.js";
 import { LlmProviderLogo } from "./llm-provider-logo.js";
 import { Mic, Pause, Plus, Send } from "./memory/memory-prototype-icons.js";
 import { resolveWorkspaceEnvironmentScope, useWorkspaceEnvironment } from "./use-workspace-environment.js";
-import { ArrowDown, Check, ChevronDown, Folder, Plus as LucidePlus, RotateCw, Target, X } from "lucide-react";
+import { ArrowDown, Check, Folder, MessageSquare, PanelRight, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
 
 export { agentChatScopeKey, updateComposerDraftForScope };
 export { hydrateAgentThreadInBackground };
@@ -201,7 +232,8 @@ const TRANSLATABLE_AGENT_ERROR_KEYS = new Set<MessageKey>([
   "home.composer.emptyMessage",
   "home.goal.controlUnknown",
   "home.modelSelector.unavailable",
-  "home.project.desktopRequired",
+  "collab.share.failed",
+  "collab.create.shareQuotaExceeded",
   "home.queue.removeFailed",
   "home.queue.editBlocked",
   "home.queue.steerFailed",
@@ -232,6 +264,8 @@ export interface ComposerSubmitButtonProps {
   variant?: "empty" | "compact";
   /** On click. */
   onClick: () => void;
+  /** 新手引导的描边目标：只有演示里点发送那一步会带上。 */
+  demoGuideAnchor?: string;
 }
 export type StatusPanelState =
   | { open: false }
@@ -317,6 +351,11 @@ export interface SubmitAgentComposerMessageInput {
   settleComposer?: () => void;
   onChatResolved?: (chatId: string) => void;
   onNewChatMessageSent?: (chatId: string) => void;
+  /**
+   * 这一条已经发出去了：用来把任务标题显式定下来。
+   * 新手引导第二步给 Agent 的内容里带着执行提示，标题不能取正文，只能在这里写死成用户看到的那句话。
+   */
+  onMessageSent?: (chatId: string) => void;
   chatSelectionEpoch?: number;
   getChatSelectionEpoch?: () => number;
   scopeKey?: string;
@@ -365,8 +404,12 @@ export function isAgentConversationAtBottom(element: Pick<HTMLElement, "scrollTo
   return element.scrollTop + element.clientHeight >= element.scrollHeight - AGENT_CONVERSATION_BOTTOM_EPSILON_PX;
 }
 
-export function hasActiveAgentConversation(currentChatId: string | null, messageCount: number): boolean {
-  return Boolean(currentChatId) && messageCount > 0;
+export function hasActiveAgentConversation(
+  currentChatId: string | null,
+  messageCount: number,
+  hasFeatureActivity = false
+): boolean {
+  return Boolean(currentChatId) && (messageCount > 0 || hasFeatureActivity);
 }
 
 export function shouldAcceptAgentStatusResult(input: {
@@ -442,7 +485,7 @@ export function ComposerImageAttachmentChip(props: {
   const extensionLabel = splitAgentAttachmentName(item.fileName, item.encodedMime ? `.${item.encodedMime.slice("image/".length)}` : undefined).extensionLabel;
   const subline = item.status === "error"
     ? t(item.errorKey ?? "home.media.error.sendReadFailed")
-    : `${extensionLabel} · ${formatBytes(item.originalBytes)}`;
+    : item.reusedMedia ? extensionLabel : `${extensionLabel} · ${formatBytes(item.originalBytes)}`;
 
   return (
     <AgentAttachmentCard
@@ -473,7 +516,7 @@ export function ComposerFileAttachmentChip(props: {
       kind="file"
       name={item.fileName}
       mime={item.uploadMime}
-      subline={`${extensionLabel} · ${formatBytes(item.uploadBytes ?? item.originalBytes)}`}
+      subline={item.reusedMedia ? extensionLabel : `${extensionLabel} · ${formatBytes(item.uploadBytes ?? item.originalBytes)}`}
       removable
       removeLabel={props.removeLabel}
       title={item.fileName}
@@ -506,6 +549,7 @@ export function ComposerSubmitButton(props: ComposerSubmitButtonProps) {
       aria-label={props.isSending ? props.stopLabel : props.sendLabel}
       title={props.isSending ? props.stopLabel : props.sendLabel}
       className={className}
+      data-demo-guide={props.demoGuideAnchor}
     >
       {props.isSending ? (
         <span className="inline-flex items-center justify-center">
@@ -556,6 +600,36 @@ export function ComposerCommandChip(props: {
       </button>
       <span className="composer-command-chip__label">{label}</span>
     </div>
+  );
+}
+
+/**
+ * A referenced project task in the composer. It reads like the Goal token but carries its own icon,
+ * so the person can tell a reference from a command; the text it stands for travels with the message.
+ */
+export function ComposerMentionChip(props: {
+  label: string;
+  removeLabel: string;
+  /** 悬停说明：这颗 chip 代表什么（接续那条任务）。 */
+  hint: string;
+  onRemove: () => void;
+}) {
+  return (
+    <Tooltip content={props.hint}>
+      <div className="composer-command-chip composer-mention-chip">
+        <button
+          type="button"
+          className="composer-command-chip__leading"
+          aria-label={`${props.removeLabel} ${props.label}`}
+          title={`${props.removeLabel} ${props.label}`}
+          onClick={props.onRemove}
+        >
+          <MessageSquare size={13} strokeWidth={2} aria-hidden="true" className="composer-command-chip__icon composer-mention-chip__icon" />
+          <X size={13} strokeWidth={2.25} aria-hidden="true" className="composer-command-chip__icon composer-command-chip__icon--remove" />
+        </button>
+        <span className="composer-command-chip__label">{props.label}</span>
+      </div>
+    </Tooltip>
   );
 }
 
@@ -740,15 +814,15 @@ export async function submitAgentComposerMessage(input: SubmitAgentComposerMessa
     }
   }
 
-  const uploadInputs = input.pendingAttachments.map((item) => ({
+  const uploadInputs = input.pendingAttachments.filter((item) => !item.reusedMedia).map((item) => ({
     blob: uploadBlobForPendingAttachment(item),
     name: safeAgentAttachmentFilename(item.fileName, uploadClassificationForPendingAttachment(item)),
     kind: item.kind,
     mime: uploadMimeForPendingAttachment(item)
   }));
-  let uploadedAttachments: UploadedAgentMedia[];
+  let uploadedNewAttachments: UploadedAgentMedia[];
   try {
-    uploadedAttachments = uploadInputs.length ? await input.uploadAgentMedia(uploadInputs) : [];
+    uploadedNewAttachments = uploadInputs.length ? await input.uploadAgentMedia(uploadInputs) : [];
   } catch (error) {
     if (createdNewChat && chatId) {
       input.dispatch(agentActions.transientSendFailed(chatId));
@@ -761,6 +835,14 @@ export async function submitAgentComposerMessage(input: SubmitAgentComposerMessa
     input.setComposerMediaError?.(uploadErrorKey);
     return false;
   }
+  let newAttachmentIndex = 0;
+  const uploadedAttachments: MemmyAgentMediaInput[] = input.pendingAttachments.flatMap((item) => {
+    if (item.reusedMedia) {
+      return [{ ...item.reusedMedia, kind: item.reusedMedia.kind ?? item.kind, name: item.reusedMedia.name ?? item.fileName }];
+    }
+    const uploaded = uploadedNewAttachments[newAttachmentIndex++];
+    return uploaded ? [uploaded] : [];
+  });
 
   const payload = {
     type: "message",
@@ -856,6 +938,7 @@ export async function submitAgentComposerMessage(input: SubmitAgentComposerMessa
     return false;
   }
   input.settleComposer?.();
+  input.onMessageSent?.(chatId);
   input.track({ name: "agent_send_message", params: { page_path: "/main" }, consentTier: "basic" });
   if (input.scopeKey) {
     input.dispatch(agentActions.pendingModelPresetCleared(input.scopeKey));
@@ -869,9 +952,11 @@ export async function submitAgentComposerMessage(input: SubmitAgentComposerMessa
 /**
  * Renders the chat home page.
  *
+ * @param props.hiddenSurface 这个首页只是被保留挂载（当前显示的是看板等别的页面）：
+ *   应用级弹窗交给显示中的那个外壳渲染，避免同一份请求在两层外壳里各开一个。
  * @returns The chat home page node.
  */
-export function HomePage() {
+export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const { clients } = useApiClients();
   const [gatewayStartupIssue, setGatewayStartupIssue] = useState<AgentGatewayStartupIssue | undefined>(
     clients?.runtimeConfig.agentGateway?.startupIssue
@@ -919,7 +1004,6 @@ export function HomePage() {
   const [historyDagPanel, setHistoryDagPanel] = useState<HistoryDagPanelState>({ open: false });
   const [isCreatingChat, setIsCreatingChat] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
-  const [projectPickerOperationId, setProjectPickerOperationId] = useState<string | null>(null);
   const [firstEncounterRelayChatId, setFirstEncounterRelayChatId] = useState<string | null>(() => (
     readFirstEncounterRelayChat(typeof window === "undefined" ? undefined : window.sessionStorage)
   ));
@@ -932,9 +1016,11 @@ export function HomePage() {
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const workspaceLayoutRef = useRef<HTMLDivElement | null>(null);
+  const [workspaceLayoutRef, workspaceRowWidth] = useSharedRowWidth<HTMLDivElement>();
   const conversationPanelRef = useRef<HTMLElement | null>(null);
+  const conversationContentRef = useRef<HTMLDivElement | null>(null);
   const composerOverlayRef = useRef<HTMLDivElement | null>(null);
+  const [questionDockTarget, setQuestionDockTarget] = useState<HTMLDivElement | null>(null);
   const pendingStatusChatRef = useRef<string | null>(null);
   const pendingLastCompactionChatRef = useRef<string | null>(null);
   const pendingHistoryDagChatRef = useRef<string | null>(null);
@@ -947,16 +1033,60 @@ export function HomePage() {
   const lastNewChatRequestRef = useRef(state.agent.newChatRequestId);
   const initialFocusedChatLoadedRef = useRef(false);
   const composerDraftsRef = useRef<Record<string, string>>(composerDrafts);
+
+  /**
+   * 清掉与这一句完全相同的草稿：只动引导写进去的那一版，用户自己改过的留着。
+   * 演示用它处理第二步那句请求：那一步结束（或整轮演示结束）之后，它不该留在任何会话的输入框里。
+   */
+  function clearDraftIfUntouched(sentence: string) {
+    const trimmed = sentence.trim();
+    if (!trimmed) return;
+    for (const [scope, draft] of Object.entries(composerDraftsRef.current)) {
+      if (draft.trim() !== trimmed) continue;
+      dispatch(agentActions.composerDraftUpdated(scope, ""));
+    }
+  }
   const pendingAttachmentsRef = useRef<Record<string, PendingAttachment[]>>(pendingAttachmentsByScope);
   const stopRequestLocksRef = useRef<Set<string>>(new Set());
   const goalMutationLocksRef = useRef<Set<string>>(new Set());
   const messageSendLocksRef = useRef<Set<string>>(new Set());
+  const pluginConversationCreationRef = useRef<Promise<string | null> | null>(null);
   const queueRemoveLocksRef = useRef<Set<string>>(new Set());
   const queueSteerLocksRef = useRef<Set<string>>(new Set());
   const draftTargetRevisionRef = useRef(state.agent.draftTargetRevisionByScope);
   draftTargetRevisionRef.current = state.agent.draftTargetRevisionByScope;
-  const asrRecorder = useAsrRecorder(clients?.asr, { emptyAudioMessage: t("home.asrEmptyAudio") });
   const chatScopeKey = agentChatScopeKey(state.agent.currentChatId, state.agent.newChatRequestId);
+  const voiceInputRef = useRef<{
+    scopeKey: string;
+    lines: AsrLiveLine[];
+    range: VoiceTranscriptRange | null;
+    finishing?: boolean;
+  } | null>(null);
+  const asrRecorder = useAsrRecorder(clients?.asr, {
+    voiceInput: true,
+    emptyAudioMessage: t("home.asrEmptyAudio"),
+    live: {
+      onLine: (line) => {
+        const capture = voiceInputRef.current;
+        if (!capture) return;
+        const { scopeKey } = capture;
+        capture.lines = mergeVoiceInputLines(capture.lines, line);
+        const text = capture.lines.map((item) => item.text.trim()).filter(Boolean).join(" ");
+        setComposerDraftForScope(scopeKey, (current) => {
+          const updated = replaceVoiceTranscript(current, capture.range, text);
+          capture.range = updated.range;
+          return updated.value;
+        }, "voice");
+      }
+    }
+  });
+  const cancelVoiceInput = asrRecorder.cancel;
+  useLayoutEffect(() => {
+    if (voiceInputRef.current && voiceInputRef.current.scopeKey !== chatScopeKey) {
+      voiceInputRef.current = null;
+      cancelVoiceInput();
+    }
+  }, [chatScopeKey, cancelVoiceInput]);
   const modelSelectionScopeKey = state.agent.currentChatId ?? NEW_TASK_MODEL_SCOPE_KEY;
   const modelWorkspaceMode = state.bootstrap?.app.userMode === "byok" ? "byok" : "account";
   const pendingModelPreset = state.agent.pendingPresetByScope[modelSelectionScopeKey];
@@ -1004,11 +1134,70 @@ export function HomePage() {
   );
   const selectedComposerCommand = composerCommandDraft.command;
   const composerInput = composerCommandDraft.text;
+  // The @ menu: the caret decides which mention is being typed, so it is tracked with the text.
+  const [composerCaret, setComposerCaret] = useState(0);
+
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const collabClient = useMemo(() => (clients ? createHttpCollabClient(clients.runtimeConfig) : null), [clients]);
+  const collabProjects = useSyncExternalStore(subscribeCollabProjects, getCollabProjectsSnapshot, getCollabProjectsSnapshot);
+  const mentionQuery = useMemo(
+    () => (mentionDismissed ? null : mentionQueryFromInput(composerInput, composerCaret)),
+    [composerInput, composerCaret, mentionDismissed]
+  );
+  const pendingMentions = state.agent.composerMentionsByScope[chatScopeKey] ?? [];
   const pendingAttachments = pendingAttachmentsByScope[chatScopeKey] ?? [];
   const draftTarget = state.agent.draftTargetsByScope[chatScopeKey] ?? { kind: "standalone" as const };
   const selectedDraftProject = draftTarget.kind === "project"
     ? state.agent.projects.find((project) => project.id === draftTarget.projectId) ?? null
     : null;
+  // A reference stays inside the project the task belongs to, so the @ menu needs that project first: the
+  // draft's target for a new task, the session's project for an existing one.
+  const composerLocalProjectId = selectedDraftProject?.id
+    ?? (state.agent.currentSessionKey
+      ? state.agent.sessions.find((session) => session.key === state.agent.currentSessionKey)?.projectId
+      : undefined)
+    ?? null;
+  const composerOnlineProjectId = useMemo(() => {
+    if (!composerLocalProjectId) return null;
+    return getCollabProjectsSnapshot().projects?.find((project) => project.localProjectId === composerLocalProjectId)?.id ?? null;
+  }, [composerLocalProjectId, collabProjects]);
+  const mentionCandidates = useCollabSessionCandidates({
+    client: collabClient,
+    mention: mentionQuery,
+    projectId: composerOnlineProjectId
+  });
+  // Any @ opens the menu, so it always answers: the candidates, an empty project, or a task outside one.
+  const mentionOpen = mentionQuery !== null;
+  const mentionProjectName = collabProjects.projects?.find((project) => project.id === composerOnlineProjectId)?.name ?? null;
+  const mentionEmpty = mentionEmptyLabelKey({ projectName: composerOnlineProjectId ? mentionProjectName : null });
+  const mentionEmptyLabel = mentionEmpty.key === "home.mention.empty"
+    ? t("home.mention.empty", mentionEmpty.values)
+    : t("home.mention.noProject");
+  /**
+   * 输入框旁的共享开关：只在这条任务（或草稿）所属的项目已经开启协作共享时出现。
+   * 新建任务默认开启，选择先记在草稿上，发出第一条消息后由新会话接手（见 `onChatResolved`）。
+   */
+  const sharedOnlineProject = useMemo(() => {
+    if (!composerLocalProjectId) return null;
+    return (collabProjects.projects ?? []).find((project) => project.localProjectId === composerLocalProjectId) ?? null;
+  }, [composerLocalProjectId, collabProjects]);
+  const shareToggle = sharedOnlineProject && collabClient ? (
+    <CollabShareToggle
+      collab={collabClient}
+      projectId={sharedOnlineProject.id}
+      conversationId={state.agent.currentChatId}
+      draftScopeKey={chatScopeKey}
+      onError={() => dispatch(agentActions.operationFailed("chat", createAgentOperationError({
+        source: "send",
+        message: "collab.share.failed",
+        ...(state.agent.currentChatId ? { chatId: state.agent.currentChatId } : { scopeKey: chatScopeKey })
+      })))}
+    />
+  ) : null;
+  /**
+   * 标题栏只显示任务标题；项目内任务不再加「项目 / 项目名」面包屑，是否共享看输入框旁的开关。
+   */
   const environmentScope = resolveWorkspaceEnvironmentScope(
     state.agent.currentSessionKey,
     selectedDraftProject?.id ?? null,
@@ -1045,13 +1234,185 @@ export function HomePage() {
     && isSteerableCurrentTurn(currentActiveTurnSource, Boolean(isCurrentGoalActive))
     && !currentQueuedMessages.some((item) => item.status === "steering")
   );
-  const hasActiveConversation = hasActiveAgentConversation(state.agent.currentChatId, state.agent.messages.length);
+  const hasMessageConversation = hasActiveAgentConversation(state.agent.currentChatId, state.agent.messages.length);
+  const isOpeningConversation = Boolean(state.agent.currentChatId && state.agent.isLoadingHistory && !hasMessageConversation);
+  const hasBaseConversationShell = hasMessageConversation || isOpeningConversation;
+  const [blankThreadPanelEnabled, setBlankThreadPanelEnabled] = useState(false);
   const threadPanel = useAgentThreadPanel({
     scopeKey: chatScopeKey,
     containerRef: workspaceLayoutRef,
-    enabled: hasActiveConversation,
+    enabled: hasBaseConversationShell || blankThreadPanelEnabled,
   });
   const [sidePanelMounted, setSidePanelMounted] = useState(false);
+  const [recordingTabVisible, setRecordingTabVisible] = useState(false);
+  const ensurePluginConversation = useCallback((title: string): Promise<string | null> => {
+    if (state.agent.currentChatId) return Promise.resolve(state.agent.currentChatId);
+    if (pluginConversationCreationRef.current) return pluginConversationCreationRef.current;
+    const readyConnection = connection;
+    const expectedGeneration = readyConnection?.getReadyGeneration() ?? null;
+    if (!readyConnection || expectedGeneration === null || resolvedConversationModel.unavailable) {
+      return Promise.resolve(null);
+    }
+    const draftScope = chatScopeKey;
+    const selectionEpoch = state.agent.chatSelectionEpoch;
+    const flight = (async () => {
+      setIsCreatingChat(true);
+      try {
+        const created = await readyConnection.newChat(
+          expectedGeneration,
+          5000,
+          resolvedConversationModel.candidateId ?? undefined,
+          crypto.randomUUID()
+        );
+        if (chatSelectionEpochRef.current !== selectionEpoch) return null;
+        ensureChatSubscription(created.chatId);
+        threadPanel.promoteScope(draftScope, created.chatId);
+        // 插件从草稿建立的会话同样是用户新建的任务：按输入框旁开关的选择决定是否共享，与发送第一条消息一致。
+        void handOffDraftShare({
+          collab: collabClient,
+          onlineProjectId: sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null,
+          draftScopeKey: draftScope,
+          chatId: created.chatId
+        });
+        // A plugin-only chat has no Agent message yet, so it is absent from the
+        // canonical session snapshot. Keep an optimistic task row for it; without
+        // one the next sidebar refresh reopens the blank draft and hides the card.
+        dispatch(agentActions.pluginConversationStarted({
+          chatId: created.chatId,
+          title,
+          target: draftTarget,
+          createdAt: new Date().toISOString()
+        }));
+        dispatch(agentActions.pendingModelPresetUpdated(created.chatId, created.modelPreset));
+        taskStateCoordinator.refreshTaskState({
+          expectedChatId: created.chatId,
+          reason: "new-chat",
+          state: state.agent
+        });
+        return created.chatId;
+      } catch (error) {
+        dispatch(agentActions.operationFailed("chat", createAgentOperationError({
+          source: "new-chat",
+          message: error instanceof MemmyAgentMessageRejectedError
+            ? `${error.detail}:${error.reason}`
+            : readableError(error),
+          scopeKey: draftScope
+        })));
+        return null;
+      } finally {
+        setIsCreatingChat(false);
+      }
+    })();
+    pluginConversationCreationRef.current = flight;
+    void flight.finally(() => {
+      if (pluginConversationCreationRef.current === flight) pluginConversationCreationRef.current = null;
+    });
+    return flight;
+  }, [chatScopeKey, collabClient, composerLocalProjectId, connection, dispatch, ensureChatSubscription,
+    resolvedConversationModel.candidateId, resolvedConversationModel.unavailable, state.agent, taskStateCoordinator,
+    threadPanel.promoteScope, draftTarget]);
+  const features = useConversationFeatures({
+    scopeKey: chatScopeKey, sharedRowWidth: workspaceRowWidth,
+    agentMessages: state.agent.messages,
+    onDraft: (text) => setCurrentComposerDraft(text),
+    onStageFiles: (files) => attachMediaFilesToScope(chatScopeKey, files),
+    onStageExistingFiles: (files) => attachExistingMediaToScope(chatScopeKey, files),
+    onOpenArtifact: (artifact) => {
+      if (!artifact.path) return false;
+      const tab = threadTabForInAppPreview({ name: artifact.name, path: artifact.path });
+      if (!tab) return false;
+      setSidePanelMounted(true);
+      threadPanel.openTab(tab);
+      return true;
+    },
+    onOpenRecording: () => {
+      setSidePanelMounted(true);
+      threadPanel.openTab({ id: "recording:main", type: "recording", name: t("recording.page.title") });
+    },
+    onEnsureConversation: ensurePluginConversation,
+    onSend: (text, files = []) => submitAgentComposerMessage({
+      chatId: state.agent.currentChatId, target: state.agent.currentChatId ? null : draftTarget,
+      scopeKey: chatScopeKey,
+      onChatResolved: (chatId) => threadPanel.promoteScope(chatScopeKey, chatId),
+      connection, ensureChatSubscription, content: text, pendingAttachments: files.map(uploadedMediaToPendingAttachment), language,
+      dispatch, track, uploadAgentMedia: (files) => clients!.memmyAgent.uploadAgentMedia(files), clearComposer: () => {},
+      setCreatingChat: setIsCreatingChat, modelPreset: resolvedConversationModel.candidateId ?? undefined,
+      chatSelectionEpoch: state.agent.chatSelectionEpoch, getChatSelectionEpoch: () => chatSelectionEpochRef.current,
+    }),
+  });
+  const hasActiveConversation = hasActiveAgentConversation(
+    state.agent.currentChatId,
+    state.agent.messages.length,
+    features.hasConversationActivity
+  );
+  const hasConversationShell = hasActiveConversation || isOpeningConversation;
+  const pluginRecordingTabScopeRef = useRef<string | null>(null);
+  const pluginRecordingOpen = Boolean(features.pluginRecordingSession);
+  useEffect(() => {
+    if (pluginRecordingOpen) {
+      if (pluginRecordingTabScopeRef.current !== chatScopeKey) {
+        pluginRecordingTabScopeRef.current = chatScopeKey;
+        setSidePanelMounted(true);
+        threadPanel.openTab({ id: PLUGIN_RECORDING_TAB_ID, type: "recording", name: t("recording.page.title") });
+      }
+      return;
+    }
+    if (pluginRecordingTabScopeRef.current === chatScopeKey) threadPanel.closeTab(PLUGIN_RECORDING_TAB_ID);
+    pluginRecordingTabScopeRef.current = null;
+  }, [pluginRecordingOpen, chatScopeKey, threadPanel.openTab, threadPanel.closeTab, t]);
+  const [viewedRecordingId, setViewedRecordingId] = useState<string | null>(null);
+  const currentRecording = features.recording.session.live;
+  const recordingTabActive = !features.sidePanel && recordingTabVisible
+    && threadPanel.tabState.activeId === "recording:main";
+  useEffect(() => {
+    const session = features.recording.session;
+    if (recordingTabActive && session.view === "transcript" && currentRecording
+      && (currentRecording.status === "ready" || currentRecording.status === "failed")
+      && (session.opened?.id ?? currentRecording.id) === currentRecording.id) {
+      setViewedRecordingId(currentRecording.id);
+    }
+  }, [recordingTabActive, features.recording.session.view,
+    features.recording.session.opened?.id, currentRecording?.id, currentRecording?.status]);
+  const handledRecordingRequestRef = useRef(0);
+  const recordingSidebarPhase = sidebarRecordingStatus(features.recording.session);
+  useEffect(() => {
+    dispatch(appActions.recordingStatusChanged(recordingSidebarPhase));
+  }, [dispatch, recordingSidebarPhase]);
+  useEffect(() => () => dispatch(appActions.recordingStatusChanged("idle")), [dispatch]);
+  useEffect(() => {
+    const requestId = state.navigation.recordingRequestId;
+    if (state.navigation.currentPath !== "/main" || requestId <= state.navigation.recordingHandledId
+      || requestId <= handledRecordingRequestRef.current) return;
+    handledRecordingRequestRef.current = requestId;
+    dispatch(appActions.recordingRequestHandled(requestId));
+    if (!features.recordingAuthenticated) {
+      features.signIn();
+      return;
+    }
+    setBlankThreadPanelEnabled(true);
+    features.openRecording();
+    if (state.navigation.recordingRequestAction === "open"
+      && (features.recording.session.live?.status === "ready" || features.recording.session.live?.status === "failed")) {
+      features.recording.session.open(features.recording.session.live);
+    }
+    applySidebarRecordingAction(features.recording.session, state.navigation.recordingRequestAction);
+  }, [state.navigation.currentPath, state.navigation.recordingRequestId, state.navigation.recordingHandledId,
+    state.navigation.recordingRequestAction, dispatch, features.recordingAuthenticated, features.signIn,
+    features.openRecording, features.recording.session]);
+  const pendingNativeCard = state.agent.currentChatId && state.agent.stopInFlightByChatId[state.agent.currentChatId]
+    ? null : pendingAgentQuestion(state.agent.messages, currentActiveTurnId);
+  const pendingCardKey = pendingNativeCard ? `${chatScopeKey}:question:${pendingNativeCard.requestId}`
+    : features.pendingKey ? `${chatScopeKey}:plugin:${features.pendingKey}` : null;
+  useQuestionDockLayout({ panelRef: conversationPanelRef, composerRef: composerOverlayRef,
+    questionDock: questionDockTarget, pendingKey: pendingCardKey, scopeKey: chatScopeKey,
+    followingRef: shouldAutoScrollAgentConversationRef, scrollToLatest: scrollAgentConversationToBottom });
+  const answerQuestion = useCallback(async (_card: unknown, response: import("./agent-question-card.js").AgentQuestionResponse) => {
+    const generation = connection?.getReadyGeneration();
+    if (!connection || !state.agent.currentChatId || generation == null) return false;
+    try { await connection.respondToQuestion(state.agent.currentChatId, response, generation); return true; }
+    catch { return false; }
+  }, [connection, state.agent.currentChatId]);
+
   useEffect(() => {
     if (threadPanel.visible) setSidePanelMounted(true);
   }, [threadPanel.visible]);
@@ -1080,13 +1441,18 @@ export function HomePage() {
   const sessionArtifactClient = useMemo(() => {
     const client = clients?.memmyAgent;
     const sessionKey = state.agent.currentSessionKey;
-    if (!client || !sessionKey) return null;
+    // A task that has not sent its first message has no session yet, but its side panel already shows the
+    // draft project's files, so previews are authorized against that project instead.
+    const scope: ArtifactScope | null = sessionKey
+      ? { sessionKey }
+      : selectedDraftProject?.id ? { projectId: selectedDraftProject.id } : null;
+    if (!client || !scope) return null;
     return {
-      resolveArtifact: (path: string) => client.resolveArtifact(path, sessionKey),
-      revealArtifact: (path: string) => client.revealArtifact(path, sessionKey),
-      openArtifact: (path: string) => client.openArtifact(path, sessionKey)
+      resolveArtifact: (path: string) => client.resolveArtifact(path, scope),
+      revealArtifact: (path: string) => client.revealArtifact(path, scope),
+      openArtifact: (path: string) => client.openArtifact(path, scope)
     };
-  }, [clients?.memmyAgent, state.agent.currentSessionKey]);
+  }, [clients?.memmyAgent, state.agent.currentSessionKey, selectedDraftProject?.id]);
   const isCurrentAgentRunning = Boolean(
     state.agent.currentChatId &&
     (
@@ -1096,6 +1462,88 @@ export function HomePage() {
       state.agent.optimisticSendingByChatId[state.agent.currentChatId]
     )
   );
+  /**
+   * 新手引导：输入框里的那句话由引导写好，用户只点发送。预填读一次就够（nonce 变一次填一次），
+   * 用户自己改过的内容不会被再次覆盖。
+   */
+  const demoGuide = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
+  const demoPrefillNonceRef = useRef(0);
+  useEffect(() => {
+    const prefill = demoGuide.prefill;
+    if (!prefill || prefill.nonce === demoPrefillNonceRef.current) return;
+    demoPrefillNonceRef.current = prefill.nonce;
+    setCurrentComposerDraft(prefill.text);
+    window.requestAnimationFrame(() => {
+      const element = inputRef.current;
+      if (!element) return;
+      resizeComposerInput(element);
+      element.focus();
+    });
+  }, [demoGuide.prefill]);
+
+  /**
+   * 演示一结束（完成 / 退出 / 离开 / 心跳超时），第一步预填的那句话不该留在任何草稿里：
+   * 之后的空白会话会把一句没发生过的请求带出来。只清与那句话完全相同的那一版，人自己写的照旧留着。
+   */
+  const demoTaskSentenceRef = useRef("");
+  const demoEndedHandledRef = useRef(false);
+  useEffect(() => {
+    if (demoGuide.status === "active") {
+      demoTaskSentenceRef.current = t("collab.demo.prefill.task", { name: demoGuide.memberName, next: demoGuide.copy.taskNext });
+      demoEndedHandledRef.current = false;
+      return;
+    }
+    if (demoGuide.status !== "ended" || demoEndedHandledRef.current) return;
+    demoEndedHandledRef.current = true;
+    clearDraftIfUntouched(demoTaskSentenceRef.current);
+  }, [demoGuide.status, demoGuide.memberName, dispatch, t]);
+
+  /** 第一步骤被跳过时要停住的那一轮 Agent：指向下面的 `stopCurrentTurn`，避免 effect 重建时反复变化。 */
+  const stopTurnForDemoRef = useRef<(() => void) | null>(null);
+
+  /**
+   * 一轮回复从「运行中」变回空闲：引导的等待状态据此推进，不靠定时器猜。
+   * 这一轮以错误结束时不能当成成功：卡片要说「这一步没有完成」，并给重试与跳过。
+   */
+  const demoWasRunningRef = useRef(false);
+  /** 这一轮开始时已经存在的那条错误：只有它之后新出现的错误才算这一轮失败。 */
+  const demoTurnErrorIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const notice = state.agent.operationErrorNotice;
+    if (isCurrentAgentRunning) {
+      if (!demoWasRunningRef.current) demoTurnErrorIdRef.current = notice?.id ?? null;
+      demoWasRunningRef.current = true;
+      return;
+    }
+    if (!demoWasRunningRef.current) return;
+    demoWasRunningRef.current = false;
+    const freshError = Boolean(notice) && notice!.id !== demoTurnErrorIdRef.current;
+    if (freshError && demoGuide.status === "active") {
+      dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.title") });
+      return;
+    }
+    dispatchDemoGuide({ type: "agent-settled" });
+  }, [isCurrentAgentRunning, state.agent.operationErrorNotice, demoGuide.status, t]);
+
+  /**
+   * 人点了「上一步」：那一轮 Agent 还在替这句话干活，必须停下。
+   *
+   * 退回只把引导挪到另一屏，不会动 Agent：不停的话内容照样会写进对话，人会觉得没听他的。
+   *
+   * 顺序很要紧：先让界面把这一屏换掉（这一步在上一层已经 dispatch 完了），再停那一轮。
+   * 反过来就会先收到「这一轮结束」，那时候引导还停在原来那一屏上，会被当成「这一步做完了」或者「这一步失败了」。
+   */
+  const demoPhaseRef = useRef(demoGuide.phase);
+  useEffect(() => {
+    const previous = demoPhaseRef.current;
+    demoPhaseRef.current = demoGuide.phase;
+    if (demoGuide.status !== "active") return;
+    // 退回上一屏：这一屏可能是「等 Agent 写/等 Agent 发」的那两屏，先停住。
+    if (demoGuideWentBack(previous, demoGuide.phase)) {
+      stopTurnForDemoRef.current?.();
+    }
+  }, [demoGuide.phase, demoGuide.status]);
+
   const currentTaskCompletedUnseen = state.agent.chatWindowFocused && state.agent.chatViewVisible && !state.agent.blankDraftActive
     ? false
     : state.agent.tasks.find((task) => task.chatId === state.agent.currentChatId)?.completedUnseen;
@@ -1107,6 +1555,12 @@ export function HomePage() {
     environmentScope,
     environmentScope?.kind === "session" && isCurrentAgentRunning,
   );
+  const threadProjectId = state.agent.currentSessionKey
+    ? state.agent.sessions.find((session) => session.key === state.agent.currentSessionKey)?.projectId
+    : selectedDraftProject?.id;
+  const threadWorkspaceRoot = threadProjectId
+    ? state.agent.projects.find((project) => project.id === threadProjectId)?.rootPath ?? null
+    : null;
   const goalMutationPending = state.agent.currentChatId
     ? state.agent.goalMutationPendingByChatId[state.agent.currentChatId] ?? null
     : null;
@@ -1464,7 +1918,9 @@ export function HomePage() {
 
     void submitAgentComposerMessage({
       chatId: null,
-      target: { kind: "standalone" },
+      target: pendingLaunch.projectId
+        ? { kind: "project", projectId: pendingLaunch.projectId }
+        : { kind: "standalone" },
       connection,
       ensureChatSubscription,
       content: pendingLaunch.prompt,
@@ -1478,6 +1934,7 @@ export function HomePage() {
       chatSelectionEpoch: state.agent.chatSelectionEpoch,
       getChatSelectionEpoch: () => chatSelectionEpochRef.current,
       scopeKey: agentChatScopeKey(null, state.agent.newChatRequestId),
+      // 系统代用户新建的任务（如「添加 Agent 支持」）不接手草稿的共享选择，始终只在本机。
       onChatResolved: (chatId) => threadPanel.promoteScope(agentChatScopeKey(null, state.agent.newChatRequestId), chatId),
       onNewChatMessageSent: (chatId) => {
         rememberFirstEncounterRelayChatIfArmed(chatId);
@@ -1648,6 +2105,7 @@ export function HomePage() {
   const slashQuery = slashMenuDismissed ? null : slashQueryFromInput(composerInput);
   const localizedSlashCommands = localizeSlashCommands(slashCommands, language, t);
   const slashCommandsWithLocal = [
+    ...features.commandItems,
     lastCompactionSlashCommand,
     ...localizedSlashCommands.filter((command) => command.command !== "/last-compaction")
   ];
@@ -1655,7 +2113,7 @@ export function HomePage() {
   const modeVisibleSlashCommands = selectedComposerCommand
     ? filterGoalModeSlashCommands(visibleSlashCommands, Boolean(state.agent.currentChatId))
     : visibleSlashCommands;
-  const filteredSlashCommands = slashQuery == null ? [] : filterSlashCommands(modeVisibleSlashCommands, slashQuery, recentSlashCommands, state.agent.modelPresets);
+  const filteredSlashCommands = slashQuery == null ? [] : filterSlashCommands(modeVisibleSlashCommands, slashQuery, recentSlashCommands);
   const slashMenuOpen = filteredSlashCommands.length > 0;
   const displayConnectionStatus = state.agent.recoveryKind === "initial"
     ? "connecting"
@@ -1683,6 +2141,13 @@ export function HomePage() {
   const composerSendDisabled = !hasComposerPayload
     || hasBlockedPendingMedia
     || !connection
+    || isCreatingChat
+    || messageSendInFlight
+    || currentSessionProjectBlocked
+    || draftProjectBlocked
+    || state.agent.connectionStatus !== "connected"
+    || state.agent.recoveringGeneration !== null;
+  const recommendationSendDisabled = !connection
     || isCreatingChat
     || messageSendInFlight
     || currentSessionProjectBlocked
@@ -1826,8 +2291,11 @@ export function HomePage() {
   /**
    * Sends one round of a live Agent conversation.
    */
-  async function sendMessage() {
-    if (runExactLocalSlashCommand(input)) {
+  async function sendMessage(suggestedPrompt?: string) {
+    const fromRecommendation = suggestedPrompt !== undefined;
+    const messageInput = suggestedPrompt ?? input;
+    if (fromRecommendation && recommendationSendDisabled) return;
+    if (!fromRecommendation && runExactLocalSlashCommand(input)) {
       return;
     }
     if (resolvedConversationModel.unavailable) {
@@ -1846,9 +2314,17 @@ export function HomePage() {
     const sendScopeKey = chatScopeKey;
     if (messageSendLocksRef.current.has(sendScopeKey)) return;
     const clientRequestId = crypto.randomUUID();
-    const submittedDraft = input;
-    const submittedAttachments = [...pendingAttachments];
-    const submittedCommand = selectedComposerCommand;
+    const submittedDraft = messageInput;
+    const submittedAttachments = fromRecommendation ? [] : [...pendingAttachments];
+    const submittedCommand = fromRecommendation ? null : selectedComposerCommand;
+    const submittedMentions = fromRecommendation ? [] : [...pendingMentions];
+    // A conversation feature may rewrite what the agent receives; references are added on top of that.
+    const agentPrompt = features.agentPrompt(messageInput);
+    const promptedInput = agentPrompt ?? messageInput;
+    // The agent needs the file paths; the bubble shows only what the person wrote.
+    const contentWithReferences = submittedMentions.length
+      ? `${submittedMentions.map((item) => item.reference).join("\n\n")}\n\n${promptedInput}`
+      : promptedInput;
     messageSendLocksRef.current.add(sendScopeKey);
     dispatch(agentActions.messageSendLockUpdated(sendScopeKey, clientRequestId));
     dispatch(agentActions.modelSelectionRequestStarted(
@@ -1865,23 +2341,28 @@ export function HomePage() {
         clientRequestId,
         connection,
         ensureChatSubscription,
-        content: input,
-        displayContent: selectedComposerCommand ? composerInput : undefined,
+        content: contentWithReferences,
+        // With references, a command or a rewritten prompt the wire text differs from what was typed;
+        // show the typed part.
+        displayContent: (agentPrompt || submittedCommand || submittedMentions.length) ? messageInput : undefined,
         language,
-        pendingAttachments,
+        pendingAttachments: submittedAttachments,
         uploadAgentMedia: (attachments) => clients!.memmyAgent.uploadAgentMedia(attachments),
         dispatch,
         track,
         setCreatingChat: setIsCreatingChat,
         setComposerMediaError: (message) => setComposerMediaErrorForScope(sendScopeKey, message),
-        clearComposer: () => stageComposerForSend(sendScopeKey),
-        restoreComposer: () => restoreComposerAfterFailedSend(
-          sendScopeKey,
-          submittedDraft,
-          submittedAttachments,
-          submittedCommand
-        ),
-        settleComposer: () => settleComposerAfterSend(sendScopeKey, submittedAttachments),
+        clearComposer: () => { if (!fromRecommendation) stageComposerForSend(sendScopeKey); },
+        restoreComposer: () => {
+          if (!fromRecommendation) restoreComposerAfterFailedSend(
+            sendScopeKey,
+            submittedDraft,
+            submittedAttachments,
+            submittedCommand,
+            submittedMentions
+          );
+        },
+        settleComposer: () => { if (!fromRecommendation) settleComposerAfterSend(sendScopeKey, submittedAttachments); },
         chatSelectionEpoch: state.agent.chatSelectionEpoch,
         getChatSelectionEpoch: () => chatSelectionEpochRef.current,
         scopeKey: sendScopeKey,
@@ -1899,6 +2380,14 @@ export function HomePage() {
             clientRequestId,
             resolvedConversationModel.candidateId
           ));
+          // 在已共享的项目里新建任务默认共享给成员，草稿里关掉的不共享：会话一建立就写入本机记录，之后以它为准。
+          // 即使随后的发送失败，也只是共享了一条空任务，不影响别的任务。
+          void handOffDraftShare({
+            collab: collabClient,
+            onlineProjectId: sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null,
+            draftScopeKey: sendScopeKey,
+            chatId
+          });
         },
         onNewChatMessageSent: clients?.memmyAgent
           ? (chatId) => {
@@ -1913,6 +2402,9 @@ export function HomePage() {
       });
       if (!submitted) {
         dispatch(agentActions.modelSelectionRequestCancelled(clientRequestId));
+      } else {
+        // 引导在等这一下：发出去了才进入「Agent 正在读取…」。
+        dispatchDemoGuide({ type: "composer-sent" });
       }
     } catch (error) {
       dispatch(agentActions.modelSelectionRequestCancelled(clientRequestId));
@@ -1974,6 +2466,7 @@ export function HomePage() {
     const removed = await removeQueuedMessage(clientRequestId);
     if (!removed) return;
     setCurrentComposerDraft(item.content);
+    setCurrentPendingAttachments(item.media.map((media, index) => queuedMediaToPendingAttachment(media, clientRequestId, index)));
     inputRef.current?.focus();
   }
 
@@ -1999,6 +2492,9 @@ export function HomePage() {
       || item.status !== "queued"
       || queueSteerLocksRef.current.has(chatId)
     ) return;
+    const releasePluginInputs = features.capturePendingInputRelease(turnId);
+    const nativeQuestion = pendingNativeCard;
+    let steeringAccepted = false;
     queueSteerLocksRef.current.add(chatId);
     dispatch(agentActions.queueItemSteerStarted(chatId, clientRequestId));
     try {
@@ -2008,7 +2504,13 @@ export function HomePage() {
         turnId,
         generation
       );
-      if (result.outcome !== "steered") {
+      if (result.outcome === "steered") {
+        steeringAccepted = true;
+        await releasePluginInputs();
+        if (nativeQuestion && !await answerQuestion(nativeQuestion, {
+          requestId: nativeQuestion.requestId, cancelled: true, answers: []
+        })) throw new Error("Could not release the pending question");
+      } else {
         if (result.outcome === "already_dequeued") {
           dispatch(agentActions.queueItemSteerReset(chatId, clientRequestId));
         } else {
@@ -2033,7 +2535,7 @@ export function HomePage() {
         clientRequestId,
         createAgentOperationError({
           source: "queue",
-          message: "home.queue.steerFailed",
+          message: steeringAccepted ? "home.queue.questionReleaseFailed" : "home.queue.steerFailed",
           chatId
         })
       ));
@@ -2052,51 +2554,8 @@ export function HomePage() {
     setProjectPickerOpen(false);
   }
 
-  async function selectOtherProjectFolder() {
-    if (state.agent.currentChatId || messageSendInFlight || projectPickerOperationId || !clients?.memmyAgent) {
-      return;
-    }
-    if (!window.memmy?.selectProjectDirectory) {
-      dispatch(agentActions.operationFailed("chat", createAgentOperationError({
-        source: "new-chat",
-        message: "home.project.desktopRequired",
-        scopeKey: chatScopeKey
-      })));
-      return;
-    }
-    const operationId = `draft-project-picker-${crypto.randomUUID()}`;
-    const scopeKey = chatScopeKey;
-    const revision = state.agent.draftTargetRevisionByScope[scopeKey] ?? 0;
-    setProjectPickerOperationId(operationId);
-    try {
-      await runProjectTargetFolderSelection({
-        selectDirectory: () => window.memmy!.selectProjectDirectory(),
-        mutateProject: (operation) => taskStateCoordinator.mutateProject(operation),
-        onCommitted: (project) => {
-          const currentRevision = draftTargetRevisionRef.current[scopeKey] ?? 0;
-          if (scopeKey === chatScopeKey && currentRevision === revision) {
-            dispatch(agentActions.draftTargetUpdated(scopeKey, {
-              kind: "project",
-              projectId: project.id
-            }));
-          }
-          setProjectPickerOpen(false);
-        },
-        onError: (error) => dispatch(agentActions.operationFailed("chat", createAgentOperationError({
-          source: "new-chat",
-          message: error instanceof MemmyAgentRequestError
-            ? error.code ?? "project_operation_failed"
-            : "network_unavailable",
-          scopeKey
-        }))),
-        onRefresh: () => taskStateCoordinator.refreshTaskState({ reason: "manual", state: state.agent })
-      });
-    } finally {
-      setProjectPickerOperationId((current) => current === operationId ? null : current);
-    }
-  }
-
   function runExactLocalSlashCommand(command: string): boolean {
+    if (!pendingAttachments.length && features.runCommand(command)) { setCurrentComposerDraft(""); return true; }
     const normalized = command.trim().toLowerCase();
     if (pendingAttachments.length > 0) return false;
     if (normalized === "/last-compaction") {
@@ -2142,6 +2601,8 @@ export function HomePage() {
       track
     });
   }
+  // 新手引导在别处（跨组件）判到「这一步被跳过」时要停这一轮：颜色与复位都走上面这一条路，不另写一套。
+  stopTurnForDemoRef.current = stopCurrentTurn;
 
   async function controlGoal(request: AgentGoalControlRequest): Promise<void> {
     if (goalMutationLocksRef.current.has(request.chatId)) return;
@@ -2194,9 +2655,18 @@ export function HomePage() {
    * @param scopeKey The session or new-draft scope.
    * @param value The latest input content, or an updater function based on the previous value.
    */
-  function setComposerDraftForScope(scopeKey: string, value: SetStateAction<string>) {
+  function setComposerDraftForScope(scopeKey: string, value: SetStateAction<string>, source: "voice" | "manual" | "replace" = "replace") {
     const currentValue = composerDraftsRef.current[scopeKey] ?? "";
     const nextValue = typeof value === "function" ? value(currentValue) : value;
+    const capture = voiceInputRef.current;
+    if (capture?.scopeKey === scopeKey && source !== "voice") {
+      if (nextValue !== currentValue && (source === "replace" || !nextValue)) {
+        voiceInputRef.current = null;
+        cancelVoiceInput();
+      } else if (source === "manual") {
+        capture.range = trackVoiceTranscriptEdit(currentValue, nextValue, capture.range);
+      }
+    }
     const nextDrafts = updateComposerDraftForScope(composerDraftsRef.current, scopeKey, nextValue);
     if (nextDrafts === composerDraftsRef.current) {
       return;
@@ -2260,17 +2730,16 @@ export function HomePage() {
     })));
   }
 
-  function setCurrentComposerMediaError(message: string | null) {
-    setComposerMediaErrorForScope(chatScopeKey, message);
-  }
-
   /**
    * Updates the input box content and resets the slash command selection state.
    *
    * @param value The latest input box content.
    */
   function updateComposerInput(value: string) {
-    setCurrentComposerDraft(buildComposerCommandDraft(selectedComposerCommand, value));
+    setComposerDraftForScope(chatScopeKey, buildComposerCommandDraft(selectedComposerCommand, value), "manual");
+    // Typing again reopens the @ menu after an escape.
+    setMentionDismissed(false);
+    setMentionIndex(0);
     setSlashMenuDismissed(false);
     if (
       slashQueryFromInput(value) != null &&
@@ -2316,6 +2785,17 @@ export function HomePage() {
   }, [input, hasActiveConversation]);
 
   /**
+   * 带着项目进入空白草稿时把光标放进输入框：落地面板就能直接写第一句话。
+   * 只在项目草稿上生效，其他进入 /main 的场景保持原样——焦点仍然只跟着人的操作走。
+   */
+  const draftProjectId = draftTarget.kind === "project" ? draftTarget.projectId : null;
+  useEffect(() => {
+    if (hasActiveConversation || !draftProjectId) return undefined;
+    const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
+    return () => window.cancelAnimationFrame(frame);
+  }, [draftProjectId, hasActiveConversation]);
+
+  /**
    * Resets the input box height after sending, so the next empty input does not inherit the previous height.
    */
   function resetComposerHeight() {
@@ -2328,6 +2808,7 @@ export function HomePage() {
   function stageComposerForSend(scopeKey: string) {
     setSelectedComposerCommandForScope(scopeKey, null);
     setComposerDraftForScope(scopeKey, "");
+    dispatch(agentActions.composerMentionsUpdated(scopeKey, []));
     setPendingAttachmentsForScope(scopeKey, []);
     resetTransientConversationUi();
     resetComposerHeight();
@@ -2337,7 +2818,8 @@ export function HomePage() {
     scopeKey: string,
     draft: string,
     attachments: PendingAttachment[],
-    command: typeof COMPOSER_GOAL_COMMAND | null
+    command: typeof COMPOSER_GOAL_COMMAND | null,
+    mentions: ComposerMention[] = []
   ) {
     const currentDraft = composerDraftsRef.current[scopeKey] ?? "";
     const currentAttachments = pendingAttachmentsRef.current[scopeKey] ?? [];
@@ -2351,6 +2833,7 @@ export function HomePage() {
     }
     setComposerDraftForScope(scopeKey, currentDraft ? `${draft}\n\n${currentDraft}` : draft);
     setPendingAttachmentsForScope(scopeKey, restoredAttachments);
+    if (mentions.length) dispatch(agentActions.composerMentionsUpdated(scopeKey, mentions));
     window.requestAnimationFrame(() => {
       if (scopeKey === chatScopeKey && inputRef.current) {
         resizeComposerInput(inputRef.current);
@@ -2583,8 +3066,11 @@ export function HomePage() {
    */
   function startVoiceInput() {
     inputRef.current?.focus();
+    const capture = voiceInputRef.current = { scopeKey: chatScopeKey, lines: [], range: null };
     void asrRecorder.start().catch((error: unknown) => {
-      setCurrentComposerMediaError(toReadableAsrError(error, t));
+      if (voiceInputRef.current !== capture) return;
+      voiceInputRef.current = null;
+      setComposerMediaErrorForScope(capture.scopeKey, toReadableAsrError(error, t));
     });
   }
 
@@ -2592,19 +3078,26 @@ export function HomePage() {
    * Ends voice input on the main interface and merges in the transcribed text.
    */
   async function finishVoiceInput() {
+    const capture = voiceInputRef.current;
+    if (!capture || capture.finishing) return;
+    capture.finishing = true;
+    const { scopeKey } = capture;
     try {
       const transcript = await asrRecorder.finishAndTranscribe();
-      setCurrentComposerDraft((current) => mergeVoiceTranscript(current, transcript.text));
+      if (voiceInputRef.current !== capture) return;
+      setComposerDraftForScope(scopeKey, (current) => replaceVoiceTranscript(
+        current,
+        capture.range,
+        transcript.text
+      ).value, "voice");
+      voiceInputRef.current = null;
       setSlashMenuDismissed(false);
       setSelectedCommandIndex(0);
-      window.requestAnimationFrame(() => {
-        if (inputRef.current) {
-          resizeComposerInput(inputRef.current);
-          inputRef.current.focus();
-        }
-      });
+      if (scopeKey === chatScopeKey) window.requestAnimationFrame(() => inputRef.current?.focus());
     } catch (error: unknown) {
-      setCurrentComposerMediaError(toReadableAsrError(error, t));
+      if (voiceInputRef.current !== capture) return;
+      voiceInputRef.current = null;
+      setComposerMediaErrorForScope(scopeKey, toReadableAsrError(error, t));
     }
   }
 
@@ -2625,9 +3118,70 @@ export function HomePage() {
    *
    * @param event The textarea keyboard event.
    */
+  /**
+   * Downloads the session so its file is current, then writes the reference into the message. An agent that reads
+   * the message therefore gets the file path without asking the person for anything else.
+   */
+  async function selectMentionSession(session: CollabProjectSession) {
+    if (!mentionQuery) return;
+    const mention = mentionQuery;
+    let reference = session.shareText;
+    try {
+      const downloaded = await collabClient?.readReference(session.shareText || session.link);
+      if (downloaded?.text) reference = downloaded.text;
+    } catch {
+      // A failed download still leaves the link, which the agent can read with the skill.
+    }
+    const scopeKey = chatScopeKey;
+    const existing = state.agent.composerMentionsByScope[scopeKey] ?? [];
+    if (!existing.some((item) => item.id === session.id)) {
+      dispatch(agentActions.composerMentionsUpdated(scopeKey, [
+        ...existing,
+        { id: session.id, title: session.title, reference }
+      ]));
+    }
+    // The chip carries the reference, so the typed token only disappears.
+    const next = applyMention(composerInput, mention, "");
+    updateComposerInput(next);
+    setMentionDismissed(true);
+    setComposerCaret(Math.max(0, mention.start));
+  }
+
+  function removeMention(scopeKey: string, id: string) {
+    const existing = state.agent.composerMentionsByScope[scopeKey] ?? [];
+    dispatch(agentActions.composerMentionsUpdated(scopeKey, existing.filter((item) => item.id !== id)));
+  }
+
   function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (isComposingKeyboardEvent(event) && (event.key === "Enter" || event.key === "Tab")) {
       return;
+    }
+
+    if (mentionOpen) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionDismissed(true);
+        return;
+      }
+      // With no candidates the menu only explains why; arrows and Enter must fall through to the message.
+      if (mentionCandidates.length > 0) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setMentionIndex((index) => (index + 1) % mentionCandidates.length);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setMentionIndex((index) => (index - 1 + mentionCandidates.length) % mentionCandidates.length);
+          return;
+        }
+        if (event.key === "Enter" || event.key === "Tab") {
+          event.preventDefault();
+          const picked = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
+          if (picked) void selectMentionSession(picked);
+          return;
+        }
+      }
     }
 
     if (slashMenuOpen) {
@@ -2645,13 +3199,32 @@ export function HomePage() {
         event.preventDefault();
         const command = filteredSlashCommands[selectedCommandIndex] ?? filteredSlashCommands[0];
         if (command) {
-          selectSlashCommand(command);
+          const isExactModelCommand = (command.command === "/model" || command.command === "/model list")
+            && composerInput.trim() === command.command;
+          if (event.key === "Enter" && !event.shiftKey && isExactModelCommand
+            && composerPrimaryAction === "send" && !composerSendDisabled) {
+            rememberSlashCommand(command.command);
+            setSlashMenuDismissed(true);
+            void sendMessage();
+          } else {
+            selectSlashCommand(command);
+          }
         }
         return;
       }
       if (event.key === "Escape") {
         event.preventDefault();
         setSlashMenuDismissed(true);
+        return;
+      }
+    }
+
+    // Backspace at the very start of the text removes the last mention chip, like a chat mention.
+    if (event.key === "Backspace" && pendingMentions.length) {
+      const element = inputRef.current;
+      if (element && element.selectionStart === 0 && element.selectionEnd === 0) {
+        event.preventDefault();
+        removeMention(chatScopeKey, pendingMentions[pendingMentions.length - 1]!.id);
         return;
       }
     }
@@ -2775,6 +3348,30 @@ export function HomePage() {
     }
   }
 
+  /**
+   * Stages files that are already stored by the gateway.
+   *
+   * Recording transcripts live in the workspace's recordings folder. Reusing
+   * their paths avoids an identical upload into the private media cache (and
+   * the random cache prefix that comes with it).
+   */
+  async function attachExistingMediaToScope(scopeKey: string, media: UploadedAgentMedia[]): Promise<boolean> {
+    const seenSourceKeys = new Set((pendingAttachmentsRef.current[scopeKey] ?? []).map((item) => item.sourceKey));
+    const nextPending: PendingAttachment[] = [];
+    for (const item of media) {
+      if (item.kind !== "file" && item.kind !== "image") continue;
+      const pending = uploadedMediaToPendingAttachment(item);
+      if (seenSourceKeys.has(pending.sourceKey)) continue;
+      seenSourceKeys.add(pending.sourceKey);
+      nextPending.push(pending);
+    }
+    if (!nextPending.length) return false;
+    setPendingAttachmentsForScope(scopeKey, (current) => [...current, ...nextPending]);
+    setComposerMediaErrorForScope(scopeKey, null);
+    track({ name: "agent_media_attached", params: { page_path: "/main", media_type: mediaTypeForAnalytics(nextPending) }, consentTier: "basic" });
+    return true;
+  }
+
   async function updatePendingImageEncoding(scopeKey: string, id: string, file: File): Promise<boolean> {
     try {
       const encoded = await encodePendingAgentImage(file);
@@ -2809,7 +3406,6 @@ export function HomePage() {
       }
       return current.filter((item) => item.id !== id);
     });
-    setCurrentComposerMediaError(null);
     inputRef.current?.focus();
   }
 
@@ -2846,18 +3442,28 @@ export function HomePage() {
   const previewAttachmentInApp = useCallback((file: { name: string; path?: string; url?: string }) => {
     const tab = threadTabForInAppPreview(file);
     if (!tab) return false;
+    features.closeSidePanel();
     threadPanel.openTab(tab);
     return true;
-  }, [threadPanel.openTab]);
+  }, [threadPanel.openTab, features.closeSidePanel]);
   const openActivityFileInPanel = useCallback((file: { path: string; name: string }) => {
+    features.closeSidePanel();
     threadPanel.openTab(threadTabForPath(file.path, file.name));
-  }, [threadPanel.openTab]);
+  }, [threadPanel.openTab, features.closeSidePanel]);
   const threadPanelMotionClass = `thread-panel-motion--${threadPanel.motion}`;
 
   return (
     <AppFrame
       title={t("home.title")}
-      topBar={hasActiveConversation ? (
+      recordingActive={recordingTabActive}
+      recordingViewed={Boolean(currentRecording && viewedRecordingId === currentRecording.id)}
+      onNewTask={() => {
+        if (threadPanel.tabState.tabs.some((tab) => tab.id === "recording:main")) {
+          threadPanel.closeTab("recording:main");
+        }
+      }}
+      ownsOverlays={props.hiddenSurface !== true}
+      topBar={hasConversationShell ? (
         <AgentThreadToolbar
           key={chatScopeKey}
           title={activeConversationTitleDisplay}
@@ -2869,17 +3475,44 @@ export function HomePage() {
           onSearchNavigate={pauseAgentConversationAutoScroll}
           getSearchRoot={getAgentConversationSearchRoot}
         />
-      ) : null}
-      topBarEnd={hasActiveConversation && showHomeCheckin ? <HomeCheckinCard compact /> : null}
-      topBarBorder={hasActiveConversation}
-      topBarInset={hasActiveConversation ? false : undefined}
-      topBarClassName={hasActiveConversation ? `thread-topbar ${threadPanelMotionClass}` : undefined}
-      topBarStyle={hasActiveConversation ? { right: threadPanel.offset } : undefined}
-      sidePanel={sidePanelMounted ? (
+      ) : (
+        <div className="thread-toolbar">
+          <div className="thread-toolbar__actions" data-window-drag-exclusion="thread-toolbar-actions">
+            {threadPanel.phase !== "open" ? <button type="button"
+              className="thread-toolbar__button" aria-label={t("home.threadPanel.open")}
+              title={t("home.threadPanel.open")}
+              onClick={() => {
+                setSidePanelMounted(true);
+                setBlankThreadPanelEnabled(true);
+                threadPanel.open();
+              }}>
+              <PanelRight size={16} aria-hidden="true" />
+            </button> : null}
+          </div>
+        </div>
+      )}
+      topBarBorder={hasConversationShell}
+      topBarInset={hasConversationShell ? false : undefined}
+      topBarClassName={`thread-topbar ${threadPanelMotionClass}`}
+      topBarStyle={{ right: features.sidePanelWidth ?? threadPanel.offset }}
+      sidePanel={features.sidePanel ?? (sidePanelMounted ? (
         <AgentThreadPanel
+          recordingSession={features.recording.session}
+          pluginRecordingSession={features.pluginRecordingSession}
+          recordingAuthenticated={features.recordingAuthenticated}
+          recordingRevealRequestId={state.navigation.recordingRequestId}
+          onRecordingVisibleChange={setRecordingTabVisible}
+          onRecordingSignIn={features.signIn}
+          onOpenRecording={features.openRecording}
+          onCloseRecording={features.recording.close}
+          onClosePluginRecording={() => {
+            features.closePluginRecording();
+            threadPanel.closeTab(PLUGIN_RECORDING_TAB_ID);
+          }}
           controller={threadPanel}
           messages={state.agent.messages}
-          workspaceRoot={activeTask?.cwd.trim() || workspaceEnvironment.data?.snapshot.cwd || null}
+          conversationId={state.agent.currentChatId}
+          workspaceRoot={threadWorkspaceRoot}
           previewContext={{
             artifactClient: sessionArtifactClient,
             onPreviewFile: previewAttachmentInApp,
@@ -2889,31 +3522,62 @@ export function HomePage() {
             workspaceRoot: activeTask?.cwd.trim() || null,
           }}
         />
-      ) : null}
-      windowsTitlebarSafe={hasActiveConversation}
+      ) : null)}
+      windowsTitlebarSafe={hasConversationShell}
     >
+      {features.recorders}
       <div
         ref={workspaceLayoutRef}
         className={`agent-workspace-layout ${threadPanelMotionClass}`}
-        style={{ "--thread-panel-offset": `${threadPanel.offset}px` } as CSSProperties}
+        style={{ "--thread-panel-offset": `${features.sidePanelWidth ?? threadPanel.offset}px` } as CSSProperties}
       >
-        {!hasActiveConversation ? (
-        <section className="app-frame-page-content home-empty-screen flex flex-col items-center justify-center h-full">
-          <div className="text-center mb-8">
+        {isOpeningConversation ? (
+          <section className="agent-conversation-panel flex flex-col h-full" aria-busy="true">
+            <span className="sr-only">{t("home.history.loading")}</span>
+          </section>
+        ) : !hasActiveConversation ? (
+        <section className="app-frame-page-content home-empty-screen h-full">
+          <div className="home-empty-brand text-center">
+            <div className="conversation-feature-cards agent-confirmation-dock">{features.cards}</div>
             <div className="home-empty-brand-mascot flex justify-center">
-              <Memmy pose="think" size={165} className="memmy-bob" />
+              <Memmy pose="think" size={216} className="memmy-bob" />
             </div>
-            <h1 className="text-2xl font-bold text-text-ink">{t("home.subtitle")}</h1>
+            {/* 草稿落在某个项目上时，标题带出项目名：悬停显示完整路径，长名字换行不撑破版面 */}
+            <h1 className="home-empty-title text-2xl font-bold text-text-ink">
+              {selectedDraftProject ? (
+                <>
+                  {t("home.subtitle.projectPrefix")}
+                  <span className="home-empty-title__project" title={selectedDraftProject.rootPath}>
+                    {selectedDraftProject.name}
+                  </span>
+                  {t("home.subtitle.projectSuffix")}
+                </>
+              ) : t("home.subtitle")}
+            </h1>
           </div>
-          <div className="home-empty-column">
-            {showHomeCheckin ? <HomeCheckinCard dismissible /> : null}
+          <div className="home-empty-column home-empty-suggestions">
+            <HomeStarterActions scenarios={features.scenarios} disabled={recommendationSendDisabled} onSend={(prompt) => void sendMessage(prompt)} />
+          </div>
+          <div className="home-empty-column home-empty-input">
             <AgentOperationErrorSlot message={agentError} />
             <div className="home-empty-composer-stack">
               <div
                 className="relative home-empty-composer agent-composer-shell rounded-card-lg"
+                data-demo-guide="composer"
                 onDragOver={handleComposerDragOver}
                 onDrop={handleComposerDrop}
               >
+                {mentionOpen && (
+                  <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                    <CollabSessionMentionMenu
+                      sessions={mentionCandidates}
+                      selectedIndex={mentionIndex}
+                      heading={t("home.mention.sessions")}
+                      emptyLabel={mentionEmptyLabel}
+                      onSelect={(session) => void selectMentionSession(session)}
+                    />
+                  </div>
+                )}
                 {slashMenuOpen && (
                   <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
                     <AgentCommandPalette commands={filteredSlashCommands} heading={t("home.commandPalette.commands")} selectedIndex={selectedCommandIndex} onSelect={selectSlashCommand} />
@@ -2931,30 +3595,55 @@ export function HomePage() {
                   selectedLabel={t("home.media.addPhotoFile")}
                   t={t}
                 />
-                {selectedComposerCommand ? (
-                  <div className="composer-command-chip-slot composer-command-chip-slot--home">
-                    <ComposerCommandChip
-                      command={selectedComposerCommand}
-                      label={t("home.command.goalChip")}
-                      removeLabel={t("common.remove")}
-                      onRemove={clearSelectedComposerCommand}
-                    />
-                  </div>
-                ) : null}
-                <textarea
-                  ref={inputRef}
+                <ComposerHighlightedTextarea
+                  textareaRef={inputRef}
+                  highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
                   value={composerInput}
                   placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
                   rows={3}
+                  className="w-full px-5 pt-4 pb-12 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40"
                   onChange={(event) => {
+                    setComposerCaret(event.target.selectionStart ?? 0);
                     updateComposerInput(event.target.value);
                     resizeComposerInput(event.target);
                   }}
                   onKeyDown={handleComposerKeyDown}
                   onPaste={handleComposerPaste}
-                  className="w-full px-5 pt-4 pb-12 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40"
                 />
                 <div className="composer-actions absolute bottom-3 right-4 z-50">
+                  {/* 首页草稿：+ 与引用任务的 chip 是一组，云图标不在这行（它跟着底部的项目文件夹）。 */}
+                  <div className="home-composer-leading">
+                    <button
+                      type="button"
+                      aria-label={t("home.media.menu")}
+                      title={t("home.media.menu")}
+                      onClick={openMediaFilePicker}
+                      className="composer-action-btn home-composer-add-button"
+                    >
+                      <Plus size={15} strokeWidth={2} />
+                    </button>
+                    {selectedComposerCommand || pendingMentions.length ? (
+                      <div className="composer-mention-chips">
+                        {selectedComposerCommand ? (
+                          <ComposerCommandChip
+                            command={selectedComposerCommand}
+                            label={t("home.command.goalChip")}
+                            removeLabel={t("common.remove")}
+                            onRemove={clearSelectedComposerCommand}
+                          />
+                        ) : null}
+                        {pendingMentions.map((item) => (
+                          <ComposerMentionChip
+                            key={item.id}
+                            label={item.title}
+                            removeLabel={t("common.remove")}
+                            hint={t("home.mention.chipHint")}
+                            onRemove={() => removeMention(chatScopeKey, item.id)}
+                          />
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
                   <AgentModelSelector
                     mode={modelWorkspaceMode}
                     scopeKey={modelSelectionScopeKey}
@@ -2962,15 +3651,6 @@ export function HomePage() {
                     seedConfig={state.modelConfig}
                     onDefaultModelSelected={persistDefaultModel}
                   />
-                  <button
-                    type="button"
-                    aria-label={t("home.media.menu")}
-                    title={t("home.media.menu")}
-                    onClick={openMediaFilePicker}
-                    className="composer-action-btn"
-                  >
-                    <Plus size={15} strokeWidth={2} />
-                  </button>
                   <button
                     type="button"
                     aria-label={t("home.voiceInput")}
@@ -2986,6 +3666,7 @@ export function HomePage() {
                     disabled={composerSubmitDisabled}
                     sendLabel={t("home.send")}
                     stopLabel={t("home.stop")}
+                    demoGuideAnchor="composer-send"
                     onClick={isCurrentAgentRunning ? stopCurrentTurn : () => void sendMessage()}
                   />
                 </div>
@@ -2998,12 +3679,16 @@ export function HomePage() {
                   projects={state.agent.projects}
                   sessions={state.agent.sessions}
                   registryState={state.agent.projectRegistryState}
-                  disabled={messageSendInFlight || projectPickerOperationId != null}
+                  disabled={messageSendInFlight}
                   onToggle={() => setProjectPickerOpen((open) => !open)}
                   onClose={() => setProjectPickerOpen(false)}
                   onSelect={selectDraftTarget}
-                  onChooseOther={() => void selectOtherProjectFolder()}
+                  onCreateProject={() => {
+                    setProjectPickerOpen(false);
+                    requestCreateProject();
+                  }}
                 />
+                {shareToggle}
                 <AgentWorkspaceContext
                   snapshot={workspaceEnvironment.data?.snapshot ?? null}
                   branches={workspaceEnvironment.data?.branches ?? []}
@@ -3014,23 +3699,23 @@ export function HomePage() {
                 />
               </div>
             </div>
-            <div className="home-empty-status-area">
-              {statusText && <p className="text-center text-xs text-text-ink/45 mt-4">{statusText}</p>}
-              <p className="text-center text-[11px] text-text-ink/40 mt-4">{t("home.notice")}</p>
-            </div>
+          </div>
+          <div className="home-empty-column home-empty-footer">
+            {statusText && <p className="home-empty-connection-status" role="status">{statusText}</p>}
             <input ref={fileInputRef} type="file" accept={AGENT_MEDIA_ACCEPT} multiple hidden className="hidden" onChange={(event) => void selectMedia(event)} />
           </div>
         </section>
         ) : (
-        <section ref={conversationPanelRef} className="agent-conversation-panel flex flex-col h-full">
+        <section ref={conversationPanelRef} data-waiting-card={pendingCardKey ? "true" : undefined} className="agent-conversation-panel flex flex-col h-full" data-demo-guide="assist-task">
           <div
             ref={scrollRef}
+            data-demo-guide="conversation"
             className="app-frame-page-content agent-conversation-scroll flex-1 overflow-y-auto"
             onScroll={handleAgentConversationScroll}
             onWheel={markAgentConversationUserScrollIntent}
             onTouchMove={markAgentConversationUserScrollIntent}
           >
-            <div className="agent-conversation-content agent-conversation-column space-y-3">
+            <div ref={conversationContentRef} className="agent-conversation-content agent-conversation-column space-y-3">
               {displayConnectionStatus !== "connected" && (
                 <div className="text-center">
                   <span className="inline-flex text-[11px] px-3 py-1 rounded-tag bg-background-paper text-text-ink/55 border border-border-stone/30">
@@ -3038,8 +3723,11 @@ export function HomePage() {
                   </span>
                 </div>
               )}
+              <AgentQuestionActiveRequestContext.Provider value={pendingNativeCard?.requestId ?? null}>
+              <PluginCapabilityLabelsContext.Provider value={features.capabilityLabels}>
               <AgentThreadMessages
                 key={chatScopeKey}
+                onAnswerQuestion={answerQuestion}
                 chatScopeKey={chatScopeKey}
                 historyVersion={currentHistoryVersion}
                 messages={state.agent.messages}
@@ -3048,12 +3736,17 @@ export function HomePage() {
                 forceMessageActionsForMessageId={firstEncounterRelayAnswerMessageId}
                 retryWaitStatus={state.agent.currentChatId ? state.agent.retryWaitStatusByChatId[state.agent.currentChatId] ?? null : null}
                 isSending={state.agent.isSending}
+                activeTurnId={currentActiveTurnId}
+                taskPlan={state.agent.taskPlanState}
+                pluginInteractionStatus={features.processInteraction}
                 sanitizePlatformApiErrors={sanitizePlatformApiErrors}
                 artifactClient={sessionArtifactClient}
                 onPreviewFile={previewAttachmentInApp}
                 onOpenActivityFile={openActivityFileInPanel}
                 memoryRuntimeClient={clients?.memoryRuntime ?? null}
               />
+              </PluginCapabilityLabelsContext.Provider>
+              </AgentQuestionActiveRequestContext.Provider>
             </div>
           </div>
           {showScrollToBottomFab ? (
@@ -3070,6 +3763,47 @@ export function HomePage() {
           <div ref={composerOverlayRef} className="agent-conversation-composer">
             <div className="agent-conversation-content agent-conversation-content--composer agent-conversation-column">
               <div className="agent-composer-flow">
+                {mentionOpen && (
+                  <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                    <CollabSessionMentionMenu
+                      sessions={mentionCandidates}
+                      selectedIndex={mentionIndex}
+                      heading={t("home.mention.sessions")}
+                      emptyLabel={mentionEmptyLabel}
+                      onSelect={(session) => void selectMentionSession(session)}
+                    />
+                  </div>
+                )}
+                <AgentQueuedMessageList
+                  items={currentQueuedMessages}
+                  label={t("home.queue.label")}
+                  removeLabel={t("home.queue.remove")}
+                  editLabel={t("home.queue.edit")}
+                  steerLabel={t("home.queue.steer")}
+                  canSteer={canSteerCurrentQueue}
+                  attachmentOnlyLabel={(count) => t("home.queue.attachmentOnly", { count })}
+                  sourceLabels={{
+                    gui: t("home.queue.source.gui"),
+                    tui: t("home.queue.source.tui"),
+                    im: (channelName) => t("home.queue.source.im", { channel: channelName }),
+                    unknownIm: t("home.queue.source.imUnknown")
+                  }}
+                  onRemove={(clientRequestId) => void removeQueuedMessage(clientRequestId)}
+                  onEdit={(clientRequestId) => void editQueuedMessage(clientRequestId)}
+                  onSteer={(clientRequestId) => void steerQueuedMessage(clientRequestId)}
+                  onReorder={state.agent.currentChatId && connection?.getReadyGeneration() != null
+                    && state.agent.queueRevisionByChatId[state.agent.currentChatId] !== undefined
+                    ? (orderedIds) => {
+                      const chatId = state.agent.currentChatId!;
+                      const generation = connection.getReadyGeneration();
+                      const revision = state.agent.queueRevisionByChatId[chatId];
+                      if (generation === null || revision === undefined) return;
+                      connection.reorderQueuedMessages(chatId, orderedIds, revision, generation);
+                    }
+                    : undefined}
+                />
+                <div className="conversation-feature-cards agent-confirmation-dock">{features.cards}</div>
+                {features.shortcuts}
                 {slashMenuOpen && (
                   <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
                     <AgentCommandPalette commands={filteredSlashCommands} heading={t("home.commandPalette.commands")} selectedIndex={selectedCommandIndex} onSelect={selectSlashCommand} />
@@ -3114,24 +3848,10 @@ export function HomePage() {
                 ) : null}
                 <AgentOperationErrorSlot message={agentError} />
                 <div className="agent-composer-stack">
-                  <AgentQueuedMessageList
-                    items={currentQueuedMessages}
-                    label={t("home.queue.label")}
-                    removeLabel={t("home.queue.remove")}
-                    editLabel={t("home.queue.edit")}
-                    steerLabel={t("home.queue.steer")}
-                    canSteer={canSteerCurrentQueue}
-                    attachmentOnlyLabel={(count) => t("home.queue.attachmentOnly", { count })}
-                    sourceLabels={{
-                      gui: t("home.queue.source.gui"),
-                      tui: t("home.queue.source.tui"),
-                      im: (channelName) => t("home.queue.source.im", { channel: channelName }),
-                      unknownIm: t("home.queue.source.imUnknown")
-                    }}
-                    onRemove={(clientRequestId) => void removeQueuedMessage(clientRequestId)}
-                    onEdit={(clientRequestId) => void editQueuedMessage(clientRequestId)}
-                    onSteer={(clientRequestId) => void steerQueuedMessage(clientRequestId)}
-                  />
+                  <div ref={setQuestionDockTarget} className="agent-question-dock">
+                    {pendingNativeCard ? <AgentQuestionCard key={pendingNativeCard.requestId} card={pendingNativeCard}
+                      onSubmit={(response) => answerQuestion(pendingNativeCard, response)} /> : null}
+                  </div>
                   {state.agent.currentChatId && currentGoal ? (
                     <AgentGoalBar
                       chatId={state.agent.currentChatId}
@@ -3143,6 +3863,7 @@ export function HomePage() {
                   ) : null}
                   <div
                     className="relative agent-composer-shell agent-composer-shell--expanded rounded-card-lg"
+                    data-demo-guide="composer"
                     onDragOver={handleComposerDragOver}
                     onDrop={handleComposerDrop}
                   >
@@ -3153,21 +3874,47 @@ export function HomePage() {
                       selectedLabel={t("home.media.addPhotoFile")}
                       t={t}
                     />
-                    <textarea
-                      ref={inputRef}
+                    <ComposerHighlightedTextarea
+                      textareaRef={inputRef}
+                      highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
                       value={composerInput}
                       placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
-                      rows={1}
+                      rows={isComposerSingleLine ? 1 : 3}
+                      className={`${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm rounded-card-lg bg-background-paper`}
                       onChange={(event) => {
+                        setComposerCaret(event.target.selectionStart ?? 0);
                         updateComposerInput(event.target.value);
                         resizeComposerInput(event.target);
                       }}
                       onKeyDown={handleComposerKeyDown}
                       onPaste={handleComposerPaste}
-                      className={`${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40`}
                     />
                     <div className="agent-composer-toolbar">
                       <div className="agent-composer-toolbar__leading">
+                        <button
+                          type="button"
+                          aria-label={t("home.media.menu")}
+                          title={t("home.media.menu")}
+                          onClick={openMediaFilePicker}
+                          className="composer-action-btn"
+                        >
+                          <Plus size={15} strokeWidth={2} />
+                        </button>
+                        {/* 引用任务的 chip 排在共享开关（云图标）右侧，和首页输入框保持一致。 */}
+                        {shareToggle}
+                        {pendingMentions.length ? (
+                          <div className="composer-mention-chips">
+                            {pendingMentions.map((item) => (
+                              <ComposerMentionChip
+                                key={item.id}
+                                label={item.title}
+                                removeLabel={t("common.remove")}
+                                hint={t("home.mention.chipHint")}
+                                onRemove={() => removeMention(chatScopeKey, item.id)}
+                              />
+                            ))}
+                          </div>
+                        ) : null}
                         {selectedComposerCommand ? (
                           <ComposerCommandChip
                             command={selectedComposerCommand}
@@ -3187,15 +3934,6 @@ export function HomePage() {
                         />
                         <button
                           type="button"
-                          aria-label={t("home.media.menu")}
-                          title={t("home.media.menu")}
-                          onClick={openMediaFilePicker}
-                          className="composer-action-btn"
-                        >
-                          <Plus size={15} strokeWidth={2} />
-                        </button>
-                        <button
-                          type="button"
                           aria-label={t("home.voiceInput")}
                           title={t("home.voiceInput")}
                           disabled={asrRecorder.isTranscribing || asrRecorder.isStarting}
@@ -3210,6 +3948,7 @@ export function HomePage() {
                           sendLabel={t("home.send")}
                           stopLabel={t("home.stop")}
                           variant="compact"
+                          demoGuideAnchor="composer-send"
                           onClick={composerPrimaryAction === "stop" ? stopCurrentTurn : () => void sendMessage()}
                         />
                       </div>
@@ -3217,7 +3956,6 @@ export function HomePage() {
                   </div>
                 </div>
               </div>
-              <p className="agent-conversation-disclaimer">{t("home.notice")}</p>
               <input ref={fileInputRef} type="file" accept={AGENT_MEDIA_ACCEPT} multiple hidden className="hidden" onChange={(event) => void selectMedia(event)} />
             </div>
           </div>
@@ -3226,6 +3964,100 @@ export function HomePage() {
       </div>
     </AppFrame>
   );
+}
+
+export interface VoiceTranscriptRange {
+  start: number;
+  text: string;
+  corrections?: Array<{ base: string; changes: VoiceTextChange[] }>;
+}
+
+/** Keeps manual corrections in the voice range while later recognition continues. */
+export function trackVoiceTranscriptEdit(before: string, after: string, range: VoiceTranscriptRange | null): VoiceTranscriptRange | null {
+  if (!range || before === after) return range;
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let oldEnd = before.length;
+  let newEnd = after.length;
+  while (oldEnd > start && newEnd > start && before[oldEnd - 1] === after[newEnd - 1]) { oldEnd--; newEnd--; }
+  if (oldEnd <= range.start) return { ...range, start: range.start + after.length - before.length };
+  if (start >= range.start + range.text.length) return range;
+  const newStart = Math.min(range.start, start);
+  const rangeEnd = Math.max(range.start + range.text.length + after.length - before.length, newEnd);
+  const text = after.slice(newStart, rangeEnd);
+  return { start: newStart, text, corrections: [...(range.corrections ?? []),
+    { base: range.text, changes: voiceTextChanges(range.text, text) }] };
+}
+
+/** Replaces only the exact provisional range previously inserted by voice input. */
+export function replaceVoiceTranscript(
+  current: string,
+  previous: VoiceTranscriptRange | null,
+  next: string
+): { value: string; range: VoiceTranscriptRange | null } {
+  const nextText = next.trim();
+  if (!nextText && !previous) return { value: current, range: previous };
+  if (previous && current.slice(previous.start, previous.start + previous.text.length) === previous.text) {
+    const text = previous.corrections?.reduce((recognized, correction) =>
+      mergeVoiceCorrection(correction.base, correction.changes, recognized), nextText) ?? nextText;
+    return {
+      value: `${current.slice(0, previous.start)}${text}${current.slice(previous.start + previous.text.length)}`,
+      range: { ...previous, text }
+    };
+  }
+  const value = mergeVoiceTranscript(current, nextText);
+  return { value, range: { start: value.length - nextText.length, text: nextText } };
+}
+
+interface VoiceTextChange { start: number; end: number; text: string }
+
+function mergeVoiceCorrection(base: string, corrections: VoiceTextChange[], recognized: string): string {
+  const updates = voiceTextChanges(base, recognized).filter(update => !corrections.some(edit =>
+    update.start < edit.end && update.end > edit.start
+    || update.start === edit.start && (update.start === update.end || edit.start === edit.end)));
+  return [...corrections, ...updates].sort((a, b) => b.start - a.start || b.end - a.end)
+    .reduce((text, edit) => text.slice(0, edit.start) + edit.text + text.slice(edit.end), base);
+}
+
+/** Character changes, with common edges removed before alignment to keep live updates small. */
+function voiceTextChanges(before: string, after: string, offset = 0): VoiceTextChange[] {
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let end = before.length; let nextEnd = after.length;
+  while (end > start && nextEnd > start && before[end - 1] === after[nextEnd - 1]) { end--; nextEnd--; }
+  if (start === end && start === nextEnd) return [];
+  const a = before.slice(start, end); const b = after.slice(start, nextEnd);
+  const at = offset + start;
+  if (!a || !b || a.length === 1) {
+    const found = a ? b.indexOf(a) : -1;
+    if (found >= 0) return [
+      ...(found ? [{ start: at, end: at, text: b.slice(0, found) }] : []),
+      ...(found + 1 < b.length ? [{ start: at + 1, end: at + 1, text: b.slice(found + 1) }] : [])
+    ];
+    return [{ start: at, end: at + a.length, text: b }];
+  }
+  // Split the alignment using two linear-space LCS rows rather than a quadratic matrix.
+  const row = (left: string, right: string): Uint32Array => {
+    const result = new Uint32Array(right.length + 1);
+    for (let i = 0; i < left.length; i++) {
+      let diagonal = 0;
+      for (let j = 0; j < right.length; j++) {
+        const above = result[j + 1]!;
+        result[j + 1] = left[i] === right[j] ? diagonal + 1 : Math.max(above, result[j]!);
+        diagonal = above;
+      }
+    }
+    return result;
+  };
+  const middle = Math.floor(a.length / 2);
+  const left = row(a.slice(0, middle), b);
+  const right = row(a.slice(middle).split('').reverse().join(''), b.split('').reverse().join(''));
+  let split = 0;
+  for (let j = 1; j <= b.length; j++) {
+    if (left[j]! + right[b.length - j]! > left[split]! + right[b.length - split]!) split = j;
+  }
+  return [...voiceTextChanges(a.slice(0, middle), b.slice(0, split), at),
+    ...voiceTextChanges(a.slice(middle), b.slice(split), at + middle)];
 }
 
 export function ChatModelSelector(props: {
@@ -3285,53 +4117,6 @@ export function workspaceFolderName(rootPath: string): string {
   return displayPath.slice(displayPath.lastIndexOf("/") + 1) || displayPath;
 }
 
-/** Approximate UI width: CJK glyphs count double so paths collapse before the leaf is clipped. */
-function workspacePathDisplayWidth(value: string): number {
-  let width = 0;
-  for (const char of value) {
-    width += (char.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
-  }
-  return width;
-}
-
-function truncateWorkspacePathToWidth(value: string, maxWidth: number): string {
-  if (workspacePathDisplayWidth(value) <= maxWidth) return value;
-  let width = 0;
-  let cut = 0;
-  for (const char of value) {
-    const next = width + ((char.codePointAt(0) ?? 0) > 0xff ? 2 : 1);
-    if (next > Math.max(1, maxWidth - 1)) break;
-    width = next;
-    cut += char.length;
-  }
-  return `${value.slice(0, Math.max(1, cut))}…`;
-}
-
-/**
- * Single-line path label that always keeps the leaf folder name intact.
- * Collapse the middle/prefix first (`~/…/leaf`), never CSS-truncate the leaf.
- */
-export function formatCompactWorkspacePath(rootPath: string, maxWidth = 28): string {
-  const displayPath = formatWorkspaceDisplayPath(rootPath).replace(/\/+$/, "");
-  const folder = workspaceFolderName(rootPath);
-  if (workspacePathDisplayWidth(folder) >= maxWidth) {
-    return truncateWorkspacePathToWidth(folder, maxWidth);
-  }
-  if (workspacePathDisplayWidth(displayPath) <= maxWidth) {
-    return displayPath;
-  }
-
-  const homePrefixed = displayPath.startsWith("~/");
-  const drivePrefixed = /^[A-Za-z]:\//.test(displayPath);
-  const compact = homePrefixed
-    ? `~/…/${folder}`
-    : drivePrefixed
-      ? `${displayPath.slice(0, 2)}/…/${folder}`
-      : `…/${folder}`;
-  if (workspacePathDisplayWidth(compact) <= maxWidth) return compact;
-  return folder;
-}
-
 export const PROJECT_TARGET_PICKER_MAX_RECENT = 10;
 
 type ProjectPickerSessionActivity = Pick<MemmyAgentSessionSummary, "projectId" | "updatedAt" | "run_started_at">;
@@ -3385,43 +4170,8 @@ export const resolveProjectTargetPickerActiveIndex = (
   selectedKey: string | null
 ): number => Math.max(0, selectedKey ? itemKeys.indexOf(selectedKey) : 0);
 
-export interface RunProjectTargetFolderSelectionInput {
-  selectDirectory: NonNullable<Window["memmy"]>["selectProjectDirectory"];
-  mutateProject: AgentTaskStateCoordinator["mutateProject"];
-  onCommitted: (project: MemmyAgentProject) => void;
-  onError: (error: unknown) => void;
-  onRefresh: () => void;
-}
-
-export const runProjectTargetFolderSelection = async (
-  input: RunProjectTargetFolderSelectionInput
-): Promise<"canceled" | "committed" | "failed"> => {
-  try {
-    const selected = await input.selectDirectory();
-    if (selected.canceled) return "canceled";
-    const result = await input.mutateProject({
-      kind: "create",
-      input: { mode: "existing", path: selected.path }
-    });
-    if (result.status !== "committed" || !result.project) {
-      throw new MemmyAgentRequestError(
-        "project registration failed",
-        result.status === "rejected" ? 409 : 503,
-        result.status === "rejected" ? result.code : "network_unavailable"
-      );
-    }
-    input.onCommitted(result.project);
-    return "committed";
-  } catch (error) {
-    input.onError(error);
-    input.onRefresh();
-    return "failed";
-  }
-};
-
-const preserveProjectTargetPickerSearchFocus = (event: ReactPointerEvent<HTMLButtonElement>) => {
-  event.preventDefault();
-};
+const projectTargetPickerName = (project: MemmyAgentProject): string =>
+  project.name.trim() || workspaceFolderName(project.rootPath);
 
 export function ProjectTargetPicker(props: {
   open: boolean;
@@ -3434,7 +4184,7 @@ export function ProjectTargetPicker(props: {
   onToggle: () => void;
   onClose: () => void;
   onSelect: (target: WebuiSessionTarget) => void;
-  onChooseOther: () => void;
+  onCreateProject: () => void;
 }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
@@ -3449,14 +4199,14 @@ export function ProjectTargetPicker(props: {
   const selectedLabel = props.registryState === "corrupt"
     ? t("home.project.registryUnavailable")
     : props.selectedProject
-      ? workspaceFolderName(props.selectedProject.rootPath)
+      ? projectTargetPickerName(props.selectedProject)
       : t("home.project.optional");
   const visibleProjects = props.registryState === "ready"
     ? filterProjectTargetPickerProjects(props.projects, query, props.sessions)
     : [];
   const itemKeys = [
     ...visibleProjects.map((project) => `project:${project.id}`),
-    ...(props.registryState === "ready" ? ["new"] : []),
+    ...(props.registryState === "ready" ? ["create"] : []),
     ...(props.target.kind === "project" ? ["standalone"] : [])
   ];
   const selectedKey = props.target.kind === "project" ? `project:${props.target.projectId}` : null;
@@ -3494,8 +4244,8 @@ export function ProjectTargetPicker(props: {
   const activateItem = (key: string | undefined) => {
     if (key?.startsWith("project:")) {
       props.onSelect({ kind: "project", projectId: key.slice("project:".length) });
-    } else if (key === "new") {
-      props.onChooseOther();
+    } else if (key === "create") {
+      props.onCreateProject();
     } else if (key === "standalone") {
       props.onSelect({ kind: "standalone" });
     }
@@ -3525,15 +4275,13 @@ export function ProjectTargetPicker(props: {
     }
   };
 
-  const triggerActive = Boolean(props.selectedProject) || props.open;
-
   return (
     <div ref={rootRef} className="home-project-picker">
       <div className={`home-project-picker__control${props.selectedProject ? " home-project-picker__control--selected" : ""}${props.open ? " home-project-picker__control--open" : ""}`}>
         <button
           ref={triggerRef}
           type="button"
-          className={`home-project-picker__trigger${triggerActive ? " home-project-picker__trigger--selected" : ""}`}
+          className={`home-project-picker__trigger${props.selectedProject ? " home-project-picker__trigger--selected" : ""}`}
           disabled={props.disabled}
           aria-expanded={props.open}
           aria-haspopup="listbox"
@@ -3545,11 +4293,6 @@ export function ProjectTargetPicker(props: {
             {props.selectedProject ? <X size={13} className="home-project-picker__clear-icon" /> : null}
           </span>
           <span className="home-project-picker__label truncate">{selectedLabel}</span>
-          <ChevronDown
-            size={13}
-            className={`home-project-picker__chevron${props.open ? " home-project-picker__chevron--open" : ""}`}
-            aria-hidden="true"
-          />
         </button>
         {props.selectedProject ? (
           <button
@@ -3558,7 +4301,6 @@ export function ProjectTargetPicker(props: {
             disabled={props.disabled}
             aria-label={t("home.project.clear")}
             title={t("home.project.clear")}
-            onPointerDown={preserveProjectTargetPickerSearchFocus}
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
@@ -3571,6 +4313,7 @@ export function ProjectTargetPicker(props: {
       {props.open ? (
         <div className="home-project-picker__menu">
           <label className="home-project-picker__search">
+            <Search size={14} strokeWidth={1.8} className="home-project-picker__search-icon" aria-hidden="true" />
             <input
               ref={searchInputRef}
               value={query}
@@ -3596,7 +4339,7 @@ export function ProjectTargetPicker(props: {
                 <p className="home-project-picker__empty" role="status">{t("home.project.empty")}</p>
               ) : visibleProjects.map((project, index) => {
                 const selected = props.target.kind === "project" && props.target.projectId === project.id;
-                const displayPath = formatCompactWorkspacePath(project.rootPath);
+                const displayName = projectTargetPickerName(project);
                 return (
                   <button
                     id={`home-project-picker-option-${index}`}
@@ -3608,17 +4351,16 @@ export function ProjectTargetPicker(props: {
                     data-project-id={project.id}
                     className={`home-project-picker__option${selected ? " home-project-picker__option--selected" : ""}${hasKeyboardNavigated && activeIndex === index ? " home-project-picker__option--keyboard-active" : ""}`}
                     title={formatWorkspaceDisplayPath(project.rootPath)}
-                    onPointerDown={preserveProjectTargetPickerSearchFocus}
                     onClick={() => props.onSelect({ kind: "project", projectId: project.id })}
                   >
                     <Folder size={13} className="shrink-0" aria-hidden="true" />
-                    <span className="home-project-picker__path truncate">{displayPath}</span>
+                    <span className="home-project-picker__name truncate">{displayName}</span>
                     {selected ? <Check size={13} className="shrink-0" aria-hidden="true" /> : null}
                   </button>
                 );
               })}
             </div>
-            {itemKeys.some((key) => key === "new" || key === "standalone") ? (
+            {itemKeys.some((key) => key === "create" || key === "standalone") ? (
               <div className="home-project-picker__divider" role="separator" />
             ) : null}
             <div className="home-project-picker__actions" role="presentation">
@@ -3630,8 +4372,7 @@ export function ProjectTargetPicker(props: {
                   tabIndex={-1}
                   aria-selected="false"
                   className={`home-project-picker__option home-project-picker__option--action${hasKeyboardNavigated && activeIndex === visibleProjects.length ? " home-project-picker__option--keyboard-active" : ""}`}
-                  onPointerDown={preserveProjectTargetPickerSearchFocus}
-                  onClick={props.onChooseOther}
+                  onClick={props.onCreateProject}
                 >
                   <LucidePlus size={13} strokeWidth={1.75} className="shrink-0 home-project-picker__action-icon" aria-hidden="true" />
                   <span>{t("home.project.new")}</span>
@@ -3645,7 +4386,6 @@ export function ProjectTargetPicker(props: {
                   tabIndex={-1}
                   aria-selected="false"
                   className={`home-project-picker__option home-project-picker__option--action${hasKeyboardNavigated && activeIndex === itemKeys.length - 1 ? " home-project-picker__option--keyboard-active" : ""}`}
-                  onPointerDown={preserveProjectTargetPickerSearchFocus}
                   onClick={() => props.onSelect({ kind: "standalone" })}
                 >
                   <X size={13} className="shrink-0" aria-hidden="true" />
@@ -3714,7 +4454,7 @@ export function agentStatusText(
   if (status === "error") {
     return t(context.startupIssue === "model_config_invalid" && !context.hasConnected
       ? "home.modelSelector.unavailable"
-      : "home.agent.failed");
+      : "home.agent.connecting");
   }
   if (status === "reconnecting") {
     return t("home.agent.reconnecting");
@@ -3836,9 +4576,52 @@ function isPendingAttachmentReadyForUpload(item: PendingAttachment): boolean {
   if (item.status !== "ready") {
     return false;
   }
+  if (item.reusedMedia) return Boolean(item.reusedMedia.path);
   return item.kind === "image"
     ? Boolean(item.encodedBlob && item.encodedMime)
     : Boolean(item.uploadBlob && item.uploadMime);
+}
+
+export function queuedMediaToPendingAttachment(
+  media: AgentChatMediaAttachment,
+  clientRequestId: string,
+  index: number,
+): PendingAttachment {
+  if (!media.path) throw new Error("Queued attachment has no reusable path");
+  const fileName = media.name || `attachment-${index + 1}`;
+  const base = {
+    id: `queued-${clientRequestId}-${index}`,
+    sourceKey: `queued:${media.path}`,
+    fileName,
+    status: "ready" as const,
+    originalBytes: 0,
+    reusedMedia: { ...media, path: media.path, name: fileName, kind: media.kind ?? "file" as const },
+  };
+  return media.kind === "image"
+    ? { ...base, kind: "image", previewUrl: media.url ?? "" }
+    : { ...base, kind: "file", extension: fileName.includes(".") ? fileName.slice(fileName.lastIndexOf(".")) : "" };
+}
+
+/**
+ * Turns a gateway-owned file into a composer attachment without another upload.
+ *
+ * Only images and documents are composer attachment types. Audio recordings
+ * reach the conversation through their text transcript instead.
+ */
+export function uploadedMediaToPendingAttachment(media: UploadedAgentMedia): PendingAttachment {
+  if (media.kind === "audio") throw new Error("Audio cannot be attached directly to the composer");
+  const fileName = media.name || "attachment";
+  const base = {
+    id: randomPendingAttachmentId(media.kind),
+    sourceKey: `stored:${media.path}`,
+    fileName,
+    status: "ready" as const,
+    originalBytes: media.bytes,
+    reusedMedia: { ...media, path: media.path, name: fileName },
+  };
+  return media.kind === "image"
+    ? { ...base, kind: "image", previewUrl: media.url ?? "" }
+    : { ...base, kind: "file", extension: fileName.includes(".") ? fileName.slice(fileName.lastIndexOf(".")) : "" };
 }
 
 function uploadBlobForPendingAttachment(item: PendingAttachment): Blob {
@@ -4079,6 +4862,7 @@ function createPreviewUrl(file: File): string {
 }
 
 function revokePendingAttachment(item: PendingAttachment): void {
+  if (item.reusedMedia) return;
   if (item.kind === "image" && item.previewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
     URL.revokeObjectURL(item.previewUrl);
   }

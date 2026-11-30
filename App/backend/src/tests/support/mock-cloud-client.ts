@@ -25,7 +25,7 @@ import type {
   UpdateAccountGuideInput,
   UpdateCloudAccountProfileInput
 } from "../../adapters/outbound/cloud-client/types.js";
-import type { LegalAgreementUrls, LotteryStatus, PromotionFlags } from "@memmy/local-api-contracts";
+import { ASR_PROVIDER, QWEN_ASR_MODEL_ID, type LegalAgreementUrls, type LotteryStatus, type PromotionFlags } from "@memmy/local-api-contracts";
 
 export interface CreateMockCloudClientOptions {
   health?: CloudHealth;
@@ -77,6 +77,7 @@ export function createMockCloudClient(options: CreateMockCloudClientOptions = {}
           uuid: "mock-cloud-uuid",
           accountUuid: existingProfile.userId,
           isNewUser: false,
+          invitationResult: { status: input.invitationCode ? "not_new_user" : "not_provided" },
           profile: existingProfile
         };
       }
@@ -92,6 +93,7 @@ export function createMockCloudClient(options: CreateMockCloudClientOptions = {}
         planType: "mock",
         hasFinishedGuide: false,
         improvementProgramGranted: false,
+        entitlements: null,
         region: null,
         registeredAt,
         rawProfile: {
@@ -112,6 +114,7 @@ export function createMockCloudClient(options: CreateMockCloudClientOptions = {}
         uuid: "mock-cloud-uuid",
         accountUuid: profile.userId,
         isNewUser: true,
+        invitationResult: { status: input.invitationCode ? "pending" : "not_provided" },
         profile
       };
     },
@@ -242,6 +245,14 @@ export function createMockCloudClient(options: CreateMockCloudClientOptions = {}
 
     async ackLotteryReward() {
       return undefined;
+    },
+
+    async ensureTaskTokenGift() {
+      return { hasGift: false };
+    },
+
+    async ackTaskTokenGift() {
+      return undefined;
     }
   };
 }
@@ -262,6 +273,7 @@ function createDefaultProfile(registeredAt: string): CloudAccountProfile {
     planType: "mock",
     hasFinishedGuide: false,
     improvementProgramGranted: false,
+    entitlements: null,
     region: null,
     registeredAt,
     rawProfile: {
@@ -343,6 +355,7 @@ function createDefaultTokenUsage(): TokenUsageSnapshot {
     usedTokens: 0,
     remainingTokens: 30_000_000,
     expiresAt: null,
-    lastSyncedAt: null
+    lastSyncedAt: null,
+    sceneUsages: []
   };
 }

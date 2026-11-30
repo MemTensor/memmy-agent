@@ -1,3 +1,4 @@
+import { LEGACY_TEST_CONFIG } from "./fixtures/memory-service-fixture.js";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,11 +45,12 @@ describe("memmy CLI", () => {
     const db = new MemoryDb({ path: join(root, "memory.sqlite") });
     const service = new MemoryService({
       db,
+      config: LEGACY_TEST_CONFIG,
       mode: "dev",
       embedder: createTestEmbedder(),
       fetchAppMemoryBudget: async () => null
     });
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => {
@@ -195,11 +197,12 @@ describe("memmy CLI", () => {
     const db = new MemoryDb({ path: join(root, "memory.sqlite") });
     const service = new MemoryService({
       db,
+      config: LEGACY_TEST_CONFIG,
       mode: "dev",
       embedder: createTestEmbedder(),
       fetchAppMemoryBudget: async () => null
     });
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => {

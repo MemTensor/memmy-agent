@@ -1,10 +1,17 @@
+import { createConnectionCompensation, type ConnectionAction, type ConnectionEvent } from "@memmy/agent-source-core";
+import type { AgentSkillReconcileSkill } from "../service/import/agent-skill-library.js";
+import { nextScanGeneration } from "./scan-version.js";
+import { matchesScanExecution, compareScanVersions, type ScanVersion, type ScanLifecycle, type ScanControlInput } from "@memmy/agent-source-core/scan-state";
+import { readLegacyScanState } from "./legacy-state.js";
+import { openSourceCheckpoints, publishSourceCheckpoints, type SourceCheckpoints } from "./source-checkpoints.js";
+import { setImmediate as yieldEventLoop } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, readdirSync, rmSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { loadMemmyConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -21,6 +28,7 @@ import {
   resolveQwenworkHomeDirectory,
   resolveWorkbuddyHomeDirectory
 } from "./agent-paths.js";
+import { createAntigravitySourceAdapter } from "./adapters/antigravity/index.js";
 import { createClaudeCodeSourceAdapter } from "./adapters/claude-code/index.js";
 import { createCodexSourceAdapter } from "./adapters/codex/index.js";
 import { createCursorSourceAdapter } from "./adapters/cursor/index.js";
@@ -33,6 +41,7 @@ import { createQwenworkSourceAdapter } from "./adapters/qwenwork/index.js";
 import { createSourceRegistry, type SourceRegistry } from "./adapters/source-registry.js";
 import type { ConversationMessage, ScanProgress, SourceAdapter } from "./adapters/types.js";
 import {
+  antigravityConfigDirectory,
   hasStagedSourceTurn,
   isCompleteTurn,
   orderedTurns,
@@ -46,10 +55,16 @@ import {
   legacyTurnId,
   legacyImportTurnIdFromMessages,
   legacyTurnRequestId,
-  type ScanStore
+  readAgentSkillInventory,
+  readClaudeCodePluginSkills,
+  readCodexPluginSkills,
+  sharedSkillRootsForAgent,
+  type ScanStore,
+  type AgentSkillInventory
 } from "@memmy/agent-source-core";
-import { openMemoryAgentSourceScanStore, type MemoryAgentSourceScanStore } from "./scan-store.js";
+import { openMemoryAgentSourceScanStore, readScanRequestedMode, type MemoryAgentSourceScanStore } from "./scan-store.js";
 import { createWorkbuddySourceAdapter } from "./adapters/workbuddy/index.js";
+import { createAntigravitySkillTarget } from "./integration/antigravity/target.js";
 import { createClaudeCodeSkillTarget } from "./integration/claude-code/index.js";
 import { createCodexSkillTarget } from "./integration/codex/index.js";
 import { createCursorSkillTarget } from "./integration/cursor/index.js";
@@ -63,6 +78,7 @@ import {
   createSkillTargetRegistry,
   type SkillTargetRegistry
 } from "./integration/target-registry.js";
+import { readSkillInstallationState, rollbackSkillInstallation } from "./integration/skill-directory.js";
 import { renderMemmyDefaultSkillManifest } from "./integration/templates/memmy-default.js";
 import { createWorkbuddySkillTarget } from "./integration/workbuddy/index.js";
 import type {
@@ -92,23 +108,31 @@ export interface AgentSourceView {
 }
 
 export interface AgentSourceScanState {
+  version?: ScanVersion;
+  status?: ScanLifecycle;
   running: boolean;
   jobId: string | null;
+  attemptId?: string;
   sourceId: string | null;
   mode: "initial_subset" | "incremental" | "full" | null;
   progress: ScanProgress | null;
   startedAt: string | null;
   completedAt: string | null;
   error: string | null;
+  results?: Array<{ sourceId: string; discoveredConversations: number; emittedMessages: number; skipped: number; memoryIds?: string[]; memoryIdCount?: number; errorCount?: number; detailsTruncated?: boolean; errors: Array<{ conversationId: string; reason: string }> }>;
 }
 
+export interface ScanControlResult { ok: true; outcome: "applied" | "already_terminal" | "conflict"; snapshot: AgentSourceScanState }
+
 export interface AgentSourceExecutor {
+  connectionState(sourceId: string): Promise<{ connectionState: "connected" | "disconnected" | null; connectionEvent?: ConnectionEvent }>;
   list(): Promise<{ executorAvailable: true; sources: AgentSourceView[] }>;
-  startScan(input: unknown): Promise<{ accepted: true; jobId: string }>;
+  clearAllData(): Promise<ReturnType<MemoryService["clearAllData"]>>;
+  startScan(input: unknown): Promise<{ accepted: true; jobId: string; attemptId?: string; attemptStartedAt?: string; version?: ScanVersion }>;
   scanStatus(): AgentSourceScanState;
-  pauseScan(): Promise<{ ok: true }>;
-  cancelScan(): Promise<{ ok: true }>;
-  scanResults?(jobId: string, cursor?: string, limit?: number): Promise<{ items: Array<{ sourceId: string; conversationId: string; memoryId?: string; error?: string }>; nextCursor: string | null }>;
+  pauseScan(input?: ScanControlInput): Promise<ScanControlResult>;
+  cancelScan(input?: ScanControlInput): Promise<ScanControlResult>;
+  scanResults?(jobId: string, cursor?: string, limit?: number): Promise<{ items: Array<{ sourceId: string; conversationId: string; memoryId?: string; error?: string }>; nextCursor: string | null; attemptId?: string }>;
   mutateConnection(
     sourceId: string,
     kind: "plugin" | "skill",
@@ -116,20 +140,25 @@ export interface AgentSourceExecutor {
     installType?: "manual" | "auto_inject"
   ): Promise<unknown>;
   startAutomation(): void;
+  reconcileScanPermission?(): Promise<void>;
   dispose(): void | Promise<void>;
 }
 
 interface PersistedSourceState {
   status: AgentConnectionStatus;
   autoInjectSuppressed?: boolean;
+  suppressedRevision?: number;
   messageCount: number;
   lastScannedAt: string | null;
   latestSeenAt: string | null;
   contentHash?: string;
+  recoveryPending?: boolean;
+  syncBoundaryAt?: string | null;
 }
 
 interface PersistedState {
   version: 2;
+  legacyRecoveryChecked?: boolean;
   sources: Record<string, PersistedSourceState>;
 }
 
@@ -145,6 +174,7 @@ export interface CreateAgentSourceExecutorOptions {
   /** Resolves the Agent root used for optional cross-Agent Skill ingestion. */
   resolveAgentSkillRoot?: (sourceId: string) => string | null;
   scanStoreDirectory?: string;
+  legacyDatabasePath?: string;
   memoryAddAnalytics?: Pick<
     MemoryDesktopAddAnalytics,
     "trackAddStarted" | "trackAddSucceeded" | "trackAddFailed"
@@ -153,6 +183,7 @@ export interface CreateAgentSourceExecutorOptions {
 
 export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOptions): AgentSourceExecutor {
   const registry = options.sourceRegistry ?? createBuiltinSourceRegistry();
+  const resolveAgentSkillRoot = options.resolveAgentSkillRoot ?? agentRootDirectory;
   const configPath = options.configPath ?? join(
     process.env.MEMMY_HOME?.trim() || join(homedir(), ".memmy"),
     "config.yaml"
@@ -160,8 +191,18 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
   const integrationRegistry = options.integrationRegistry ?? createBuiltinIntegrationRegistry(configPath);
   const statePath = options.statePath ?? join(dirname(configPath), "memory-service", "agent-sources.json");
   const scanStoreDirectory = options.scanStoreDirectory ?? join(dirname(statePath), "agent-source-scans");
+  const compensation = createConnectionCompensation(async sourceId => options.service.agentSkillConnectionEvent?.(sourceId));
   let statePromise: Promise<PersistedState> | undefined;
-  let scan: AgentSourceScanState = emptyScanState();
+  const generation = nextScanGeneration(scanStoreDirectory);
+  let sequence = 0;
+  let scan: AgentSourceScanState = { ...restoredScanState(scanStoreDirectory), version: { generation, sequence } };
+  scan.status = scan.running ? "running" : scan.completedAt ? (scan.error ? "failed" : "completed") : scan.progress?.phase === "stopped" ? "paused" : "idle";
+  function setScan(next: AgentSourceScanState): void {
+    scan = { ...next, version: { generation, sequence: ++sequence },
+      status: next.running ? "running" : next.completedAt ? (next.error ? "failed" : "completed") : next.progress?.phase === "stopped" ? "paused" : next.status === "cancelled" ? "cancelled" : "idle" };
+  }
+  const snapshot = () => structuredClone(scan);
+  const controlResult = (outcome: ScanControlResult["outcome"]): ScanControlResult => ({ ok: true, outcome, snapshot: snapshot() });
   let scanTimer: ReturnType<typeof setTimeout> | undefined;
   let scanAbortController: AbortController | undefined;
   let activeScanRequest: ReturnType<typeof normalizeScanInput> | undefined;
@@ -169,11 +210,37 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
   let progressBeforePause: ScanProgress | null = null;
   let resumePausedScan: (() => void) | undefined;
   let disposed = false;
+  let cancellationCompletion: Promise<ScanControlResult> | undefined;
+  let lastPermissionCheck = 0;
+  let automationGeneration = 0;
+  let canceling = false;
+  let clearing = false;
+  let automationStarted = false;
   const activeScans = new Set<Promise<void>>();
   const canceledScanJobs = new Set<string>();
   let activeAutomation: Promise<void> | undefined;
 
-  const readState = () => statePromise ??= loadState(statePath);
+  const readState = () => statePromise ??= loadState(statePath).then(async (state) => {
+    if (!state.legacyRecoveryChecked && options.legacyDatabasePath) {
+      const legacy = readLegacyScanState(options.legacyDatabasePath);
+      const unfinishedAll = legacy.some((source) => source.sourceId === "all");
+      for (const adapter of registry.list()) {
+        const sourceId = adapter.descriptor.sourceId;
+        const previous = legacy.find((source) => source.sourceId === sourceId);
+        const existing = state.sources[sourceId];
+        if ((!existing && previous) || unfinishedAll || previous?.unfinished) {
+          state.sources[sourceId] = {
+            ...(existing ?? emptySourceState()),
+            ...(!existing && previous ? { messageCount: previous.messageCount, lastScannedAt: previous.lastScannedAt } : {}),
+            recoveryPending: true
+          };
+        }
+      }
+      state.legacyRecoveryChecked = true;
+      await writeState(statePath, state);
+    }
+    return state;
+  });
   const persist = async (state: PersistedState) => writeState(statePath, state);
 
   async function list(): Promise<{ executorAvailable: true; sources: AgentSourceView[] }> {
@@ -182,29 +249,63 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
       const stored = state.sources[adapter.descriptor.sourceId];
       const available = await adapter.detect();
       const target = integrationRegistry.get(adapter.descriptor.sourceId);
-      const installed = target
-        ? await target.isInstalled(adapter.descriptor.sourceId).catch((error) => {
-            logger.warn("connection.status_read_failed", {
-              sourceId: adapter.descriptor.sourceId,
-              ...memoryErrorFields(error)
-            });
-            return false;
+      const reportStatusError = (error: unknown) => logger.warn("connection.status_read_failed", {
+        sourceId: adapter.descriptor.sourceId,
+        ...memoryErrorFields(error)
+      });
+      const installation = target
+        ? await readSkillInstallationState(target, adapter.descriptor.sourceId, reportStatusError).catch((error) => {
+            reportStatusError(error);
+            return undefined;
           })
-        : false;
+        : undefined;
+      const event = options.service.agentSkillConnectionEvent?.(adapter.descriptor.sourceId);
+      const cleanupPending = stored?.autoInjectSuppressed === true
+        && stored.status !== "not_connected"
+        && !isSuppressionSuperseded(stored.suppressedRevision, event);
+      const status = cleanupPending || installation?.pluginInstalled || installation?.skillInstalled
+        ? connectionStatus(adapter.descriptor.sourceId)
+        : "not_connected";
       return {
         ...adapter.descriptor,
         available,
-        status: installed ? connectionStatus(adapter.descriptor.sourceId) : "not_connected",
+        status,
         messageCount: stored?.messageCount ?? 0,
-        lastScannedAt: stored?.lastScannedAt ?? null
+        lastScannedAt: stored?.lastScannedAt ?? null,
+        syncBoundaryAt: stored?.syncBoundaryAt ?? null
       };
     }));
     return { executorAvailable: true, sources };
   }
 
-  async function startScan(input: unknown): Promise<{ accepted: true; jobId: string }> {
+  function canScan(): boolean {
+    const permission = loadMemmyConfig(configPath).config.agentAccess.scanPermission;
+    return permission === undefined || permission === "scan_only" || permission === "scan_and_write_skill";
+  }
+
+  async function reconcileScanPermission(): Promise<void> {
+    if (canScan()) return;
+    automationGeneration += 1;
+    const automation = activeAutomation;
+    await cancelScan();
+    // Already-started installation must settle before acknowledging revocation.
+    await automation;
+  }
+
+  async function startScan(input: unknown): Promise<{ accepted: true; jobId: string; attemptId?: string; attemptStartedAt?: string; version?: ScanVersion }> {
+    if (!canScan()) throw new MemoryServiceError("forbidden", "Agent source scanning is not authorized");
+    if (clearing) throw new MemoryServiceError("conflict", "Clearing Memory data; try again after it completes");
+    if (canceling) throw new MemoryServiceError("conflict", "Canceling the previous scan");
     if (disposed) throw new MemoryServiceError("conflict", "Agent source executor is shutting down");
+    const expected = (input ?? {}) as ScanControlInput;
+    if (!matchesScanExecution(scan, expected.expectedExecution) || (expected.expectedVersion && (!scan.version || compareScanVersions(scan.version, expected.expectedVersion) !== 0))) {
+      throw new MemoryServiceError("conflict", "Scan state changed; refresh before starting or resuming");
+    }
     const request = normalizeScanInput(input);
+    if (request.sourceId !== "all" && !registry.get(request.sourceId)) throw new MemoryServiceError("invalid_argument", "Unknown Agent source");
+    if (!scanAbortController && scan.progress?.phase === "stopped" && !scan.completedAt && scan.sourceId !== request.sourceId) {
+      throw new MemoryServiceError("conflict", "Resume or cancel the recovered scan first");
+    }
     if (scan.running) throw new MemoryServiceError("conflict", "An Agent source scan is already running");
     if (scanPaused && scanAbortController && activeScanRequest && scan.jobId) {
       if (!sameScanRequest(activeScanRequest, request)) {
@@ -212,7 +313,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
       }
       const jobId = scan.jobId;
       scanPaused = false;
-      scan = {
+      setScan({
         ...scan,
         running: true,
         progress: progressBeforePause ?? {
@@ -223,43 +324,50 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
           message: "Scanning Agent history"
         },
         error: null
-      };
+      });
       resumePausedScan?.();
       resumePausedScan = undefined;
       logger.info("scan.resumed", { jobId, sourceId: request.sourceId });
-      return { accepted: true, jobId };
+      return { accepted: true, jobId, attemptId: scan.attemptId, attemptStartedAt: scan.startedAt ?? undefined, version: scan.version };
     }
     if (scanPaused) {
       throw new MemoryServiceError("conflict", "Stop the paused Agent source scan before starting another scan");
     }
     const jobId = findReusableScanJob(scanStoreDirectory, request.sourceId, request.mode, canceledScanJobs)
-      ?? `agent-scan-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
-    scan = {
+      ?? `agent-scan-${randomUUID()}`;
+    const recovering = scan.jobId === jobId && scan.progress?.phase === "stopped" && !scan.completedAt;
+    const attemptId = recovering ? scan.attemptId ?? `${jobId}:legacy` : randomUUID();
+    const startedAt = recovering ? scan.startedAt : new Date().toISOString();
+    setScan({
       running: true,
       jobId,
+      attemptId,
       sourceId: request.sourceId,
       mode: request.mode ?? null,
       progress: null,
-      startedAt: new Date().toISOString(),
+      startedAt,
       completedAt: null,
       error: null
-    };
+    });
     activeScanRequest = request;
     progressBeforePause = null;
     const controller = new AbortController();
     scanAbortController = controller;
-    const activeScan = runScan(request, controller.signal, jobId).then(() => {
-      if (scan.jobId !== jobId) return;
-      scan = { ...scan, running: false, completedAt: new Date().toISOString() };
+    const sourceIds = request.sourceId === "all"
+      ? registry.list().map(adapter => adapter.descriptor.sourceId) : [request.sourceId];
+    const activeScan = options.service.withAgentSourceScanPermit(sourceIds, controller.signal,
+      () => runScan(request, controller.signal, jobId)).then(() => {
+      if (scan.jobId !== jobId || controller.signal.aborted) return;
+      setScan({ ...scan, running: false, completedAt: scan.completedAt ?? new Date().toISOString() });
       logger.info("scan.completed", { jobId, sourceId: request.sourceId });
     }).catch((error) => {
       if (scan.jobId !== jobId || controller.signal.aborted) return;
-      scan = {
+      setScan({
         ...scan,
         running: false,
-        completedAt: new Date().toISOString(),
-        error: error instanceof Error ? error.message : String(error)
-      };
+        completedAt: scan.completedAt ?? new Date().toISOString(),
+        error: scan.error ?? (error instanceof Error ? error.message || "Agent source import failed" : String(error))
+      });
       logger.error("scan.failed", { jobId, sourceId: request.sourceId, ...memoryErrorFields(error) });
     }).finally(() => {
       activeScans.delete(activeScan);
@@ -273,7 +381,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     });
     activeScans.add(activeScan);
     logger.info("scan.started", { jobId, sourceId: request.sourceId, mode: request.mode });
-    return { accepted: true, jobId };
+    return { accepted: true, jobId, attemptId: scan.attemptId, attemptStartedAt: scan.startedAt ?? undefined, version: scan.version };
   }
 
   async function runScan(
@@ -282,26 +390,60 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     jobId: string
   ): Promise<void> {
     const failures: string[] = [];
+    setScan({ ...scan, results: [] });
     let failureCount = 0;
     const adapters = request.sourceId === "all"
       ? registry.list()
       : [registry.require(request.sourceId)];
     const state = await readState();
     let store: MemoryAgentSourceScanStore | undefined;
-    let completed = false;
+    let checkpoints: SourceCheckpoints | undefined;
     const preparedContentHashes = new Map<string, string>();
     const checkpoint = createScanCheckpoint(signal, () => waitWhilePaused(signal));
+    const persistCompletion = (error: string | null) => {
+      if (!store) return;
+      const completedAt = new Date().toISOString();
+      const completion = { ...scan, running: false, completedAt, error };
+      store.saveMeta({ jobId, sourceId: request.sourceId, mode: request.mode ?? "incremental",
+        phase: error ? "failed" : "done", createdAt: store.getMeta()?.createdAt ?? completedAt,
+        updatedAt: completedAt, ...(error ? { error } : {}), completion: JSON.stringify(completion) });
+      setScan({ ...scan, running: false, completedAt, error });
+    };
     try {
+      checkpoints = openSourceCheckpoints(`${statePath}.checkpoints.sqlite`);
       store = await openMemoryAgentSourceScanStore(join(scanStoreDirectory, `${jobId}.sqlite`), {
         jobId, sourceId: request.sourceId, mode: request.mode ?? "incremental", phase: "stage",
         createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
       });
+      const requestedMode = store.requestedMode();
+      if (request.mode === undefined && requestedMode !== undefined) request.mode = requestedMode ?? undefined;
+      if (requestedMode === undefined) store.saveRequestedMode(request.mode ?? null);
+      setScan({ ...scan, mode: request.mode ?? null });
+      store.beginAttempt(scan.attemptId!, scan.startedAt ?? undefined);
+      // Legacy waitForProcessing requests/options no longer change scan completion.
+      // Processing belongs to durable background jobs, independently of this scan.
       const available: SourceAdapter[] = [];
+      // detect() looks for conversation data; an Agent can have skills before it
+      // has any conversations, so its skills are still imported.
+      const skillOnly: SourceAdapter[] = [];
       for (const adapter of adapters) {
         await waitWhilePaused(signal);
         signal.throwIfAborted();
         if (await adapter.detect()) available.push(adapter);
+        else if (resolveAgentSkillRoot(adapter.descriptor.sourceId)) skillOnly.push(adapter);
         else if (request.sourceId !== "all") throw new MemoryServiceError("not_found", `${adapter.descriptor.displayName} is not installed`);
+      }
+      for (const adapter of available) {
+        const sourceId = adapter.descriptor.sourceId;
+        if (checkpoints.hasSource(sourceId)) continue;
+        const previous = state.sources[sourceId];
+        if (previous && (previous.lastScannedAt || previous.latestSeenAt || previous.messageCount > 0)) {
+          // Older states have no durable per-message identities. Reconcile once
+          // using the same safe replay policy as legacy desktop tasks.
+          state.sources[sourceId] = { ...previous, recoveryPending: true };
+          await persist(state);
+        }
+        checkpoints.initializeSource(sourceId);
       }
       const preservedModes = new Map<string, "initial_subset" | "incremental" | "full">();
       if (!request.mode) {
@@ -312,15 +454,15 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
           }
         }
       }
-      const globalInitial = request.sourceId === "all" && available.length > 0 &&
+      const globalInitial = request.sourceId === "all" && available.length > 0 && !available.some((adapter) => state.sources[adapter.descriptor.sourceId]?.recoveryPending) &&
         (request.mode === "initial_subset" || (request.mode === undefined && preservedModes.size === 0 && available.every((adapter) => !state.sources[adapter.descriptor.sourceId]?.lastScannedAt)));
       const stages: StandaloneSourceStage[] = [];
       for (const adapter of available) {
         const stored = state.sources[adapter.descriptor.sourceId] ?? emptySourceState();
-        const mode = request.mode ?? preservedModes.get(adapter.descriptor.sourceId) ?? (stored.lastScannedAt ? "incremental" : "initial_subset");
+        const mode = stored.recoveryPending ? "full" : request.mode ?? preservedModes.get(adapter.descriptor.sourceId) ?? (stored.lastScannedAt ? "incremental" : "initial_subset");
         store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "stage", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
         stages.push(await stageStandaloneSource(adapter, stored, mode, store, signal, checkpoint, (progress) => {
-          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; scan = { ...scan, progress }; }
+          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; setScan({ ...scan, progress }); }
         }));
       }
       for (const stage of stages) {
@@ -330,19 +472,21 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "prepare", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
         const sourceState = store.getSourceState(sourceId);
         store.saveSourceState({ ...(sourceState ?? { sourceId, mode, messageCount: store.count(sourceId), resultCount: store.resultCount(sourceId), errorCount: stage.scanErrorCount, updatedAt: new Date().toISOString() }), phase: "prepare", updatedAt: new Date().toISOString() });
-        preparedContentHashes.set(sourceId, await prepareStandaloneSource(store, sourceId, mode, stage.stored.latestSeenAt, stage.stored.contentHash, checkpoint));
+        preparedContentHashes.set(sourceId, await prepareStandaloneSource(store, checkpoints, sourceId, mode, stage.stored.latestSeenAt, checkpoint, (progress) => {
+          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; setScan({ ...scan, progress }); }
+        }));
       }
       if (globalInitial) store.selectInitialTurns(stages.map((stage) => stage.sourceId), INITIAL_SCAN_MESSAGE_LIMIT, 200);
       for (const stage of stages) {
         await waitWhilePaused(signal);
         signal.throwIfAborted();
-        const { adapter, stored, mode, sourceId, staged } = stage;
+        const { stored, mode, sourceId } = stage;
         if (mode === "initial_subset" && !globalInitial) store.selectInitialTurns([sourceId], INITIAL_SCAN_MESSAGE_LIMIT, 0);
         store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "ingest", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
         const preparedState = store.getSourceState(sourceId);
         store.saveSourceState({ ...(preparedState ?? { sourceId, mode, messageCount: store.count(sourceId), resultCount: store.resultCount(sourceId), errorCount: stage.scanErrorCount, updatedAt: new Date().toISOString() }), phase: "ingest", updatedAt: new Date().toISOString() });
-        const result = await ingestStagedMessages(options.service, store, sourceId, signal, checkpoint, (progress) => {
-          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; scan = { ...scan, progress }; }
+        const result = await ingestStagedMessages(options.service, store, checkpoints, sourceId, signal, checkpoint, (progress) => {
+          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; setScan({ ...scan, progress }); }
         }, options.scheduleWorker, options.memoryAddAnalytics, persistentScanMode(mode));
         const skillResult = await ingestAgentSkills(
           options.service,
@@ -352,37 +496,62 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
           options.resolveAgentSkillRoot,
           options.scheduleWorker,
           options.memoryAddAnalytics,
-          persistentScanMode(mode)
+          persistentScanMode(mode),
+          () => skillsDisconnected(sourceId, state.sources[sourceId]),
+          signal,
+          () => waitWhilePaused(signal)
         );
         await checkpoint();
-        const sourceErrorCount = stage.scanErrorCount + result.errorCount + skillResult.errorCount;
+        const sourceErrorCount = store.resultSummary(sourceId).errors;
+        const sourceErrors = store.errorDetails(sourceId);
+        // Skill import errors are reported with the source, but a skill that keeps
+        // failing must not hold back the conversation watermark.
+        const conversationScanSucceeded = store.conversationErrorCount(sourceId) === 0 && !result.hasUncommittedSkips;
         failureCount += sourceErrorCount;
-        for (const detail of [...stage.errors, ...result.errors, ...skillResult.errors]) {
+        for (const detail of sourceErrors.map((item) => `${item.conversationId}: ${item.reason}`)) {
           if (failures.length >= 1000) break;
           failures.push(detail);
         }
         const now = new Date().toISOString();
+        signal.throwIfAborted();
+        if (conversationScanSucceeded) {
+          // Raw records and required jobs are durable now; model outcomes cannot invalidate this checkpoint.
+          // Cancellation may retain committed batches. Keep source-wide completion below
+          // publication so an interrupted scan can safely replay the remaining conversations.
+          await publishSourceCheckpoints(store, checkpoints, sourceId, () => waitWhilePaused(signal));
+        }
         const nextSourceState: PersistedSourceState = {
           ...stored,
-          messageCount: mode === "incremental"
-            ? stored.messageCount + result.messageCount
-            : result.messageCount,
-          ...(stage.scanErrorCount === 0 && result.errorCount === 0 && skillResult.errorCount === 0 && !result.hasUncommittedSkips
+          ...(conversationScanSucceeded ? { recoveryPending: false, syncBoundaryAt: stored.syncBoundaryAt ?? result.latestSeenAt } : {}),
+          messageCount: checkpoints.messageCount(sourceId),
+          ...(conversationScanSucceeded
             ? { lastScannedAt: now }
             : stored.lastScannedAt ? { lastScannedAt: stored.lastScannedAt } : {}),
-          ...(stage.scanErrorCount === 0 && result.errorCount === 0 && skillResult.errorCount === 0 && !result.hasUncommittedSkips && preparedContentHashes.has(sourceId)
+          ...(conversationScanSucceeded && preparedContentHashes.has(sourceId)
             ? { contentHash: preparedContentHashes.get(sourceId) }
             : stored.contentHash ? { contentHash: stored.contentHash } : {}),
           // An unfinished recent turn keeps the watermark at its latest activity,
           // so the next incremental scan re-reads its conversation and captures it.
-          latestSeenAt: stage.scanErrorCount === 0 && result.errorCount === 0 && skillResult.errorCount === 0 && !result.hasUncommittedSkips
+          latestSeenAt: conversationScanSucceeded
             ? (result.retryFrom ?? result.latestSeenAt ?? stored.latestSeenAt)
             : stored.latestSeenAt
         };
         await writeState(statePath, { ...state, sources: { ...state.sources, [sourceId]: nextSourceState } }, signal);
-        signal.throwIfAborted();
+        // A pause can arrive while the source state is being published. Keep
+        // its stopped progress until resumed, before publishing source-done.
+        await checkpoint();
         if (scan.jobId !== jobId) throw new MemoryServiceError("conflict", "Agent source scan was replaced");
         state.sources[sourceId] = nextSourceState;
+        const details = [...store.results(sourceId, "0", 500)];
+        const summary = store.resultSummary(sourceId);
+        setScan({ ...scan, results: [...(scan.results ?? []), {
+          sourceId, discoveredConversations: summary.conversations,
+          emittedMessages: store.count(sourceId), skipped: result.skipped,
+          memoryIds: details.flatMap((row) => row.memoryId ? [row.memoryId] : []),
+          memoryIdCount: summary.memories, errorCount: Math.max(sourceErrorCount, summary.errors),
+          detailsTruncated: store.resultCount(sourceId) > 500,
+          errors: sourceErrors
+        }] });
         store.saveSourceState({
           sourceId,
           mode,
@@ -392,30 +561,65 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
           errorCount: sourceErrorCount,
           updatedAt: now
         });
-        store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "summarize", createdAt: store.getMeta()?.createdAt ?? now, updatedAt: now });
-        scan = { ...scan, progress: { sourceId, phase: "done", current: staged, total: staged, message: `Imported ${result.written} memories and ${skillResult.written} skills` } };
+        setScan({ ...scan, progress: { sourceId, phase: "done", current: store.count(sourceId), total: store.count(sourceId), message: `Imported ${result.written} memories and ${skillResult.written} skills` } });
+      }
+      for (const adapter of skillOnly) {
+        await waitWhilePaused(signal);
+        signal.throwIfAborted();
+        const skillResult = await ingestAgentSkills(
+          options.service,
+          adapter.descriptor.sourceId,
+          store,
+          checkpoint,
+          options.resolveAgentSkillRoot,
+          options.scheduleWorker,
+          options.memoryAddAnalytics,
+          persistentScanMode(request.mode),
+          () => skillsDisconnected(adapter.descriptor.sourceId, state.sources[adapter.descriptor.sourceId]),
+          signal,
+          () => waitWhilePaused(signal)
+        );
+        failureCount += skillResult.errorCount;
+        for (const detail of skillResult.errors) {
+          if (failures.length >= 1000) break;
+          failures.push(detail);
+        }
+      }
+      // A source disappearing between attempts must not erase its unresolved failures.
+      for (const sourceId of store.unresolvedSourceIds()) {
+        if (scan.results?.some((result) => result.sourceId === sourceId)) continue;
+        // Skill-only sources were just imported again and reported their current errors.
+        if (skillOnly.some((adapter) => adapter.descriptor.sourceId === sourceId)) continue;
+        const summary = store.resultSummary(sourceId);
+        const errors = store.errorDetails(sourceId);
+        failureCount += summary.errors;
+        failures.push(...errors.slice(0, 3).map((item) => `${sourceId}: ${item.reason}`));
+        setScan({ ...scan, results: [...(scan.results ?? []), { sourceId, discoveredConversations: summary.conversations, emittedMessages: store.count(sourceId),
+          skipped: 0, memoryIdCount: summary.memories, errorCount: summary.errors, errors }] });
       }
       await checkpoint();
-      store.saveMeta({ jobId, sourceId: request.sourceId, mode: request.mode ?? "incremental", phase: "done", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
-      if (failureCount > 0) {
-        const meta = store.getMeta();
-        if (meta) store.saveMeta({ ...meta, phase: "failed", updatedAt: new Date().toISOString(), error: failures.slice(0, 3).join("; ") });
+      // A recovered job can contain staged work for a source whose path is
+      // temporarily unavailable (or no longer registered). Keep the job
+      // retryable rather than publishing success for only the visible sources.
+      const unavailableSources = store.unfinishedSourceIds().filter(sourceId => !available.some(adapter => adapter.descriptor.sourceId === sourceId));
+      if (unavailableSources.length > 0) {
+        throw new Error(`Agent source scan has unfinished unavailable sources: ${unavailableSources.join(", ")}`);
       }
-      completed = failureCount === 0 && stages.every((stage) => {
-        const sourceState = store?.getSourceState(stage.sourceId);
-        return sourceState?.phase === "done";
-      }) && store.resultCount() <= INITIAL_SCAN_MESSAGE_LIMIT;
+      if (failureCount > 0) {
+        throw new Error(`Agent source scan completed with ${failureCount} import failure${failureCount === 1 ? "" : "s"}: ${failures.slice(0, 3).join("; ")}`);
+      }
+      persistCompletion(null);
     } catch (error) {
-      if (store) {
-        const meta = store.getMeta();
-        if (meta) store.saveMeta({ ...meta, phase: "failed", updatedAt: new Date().toISOString(), error: error instanceof Error ? error.message : String(error) });
+      if (signal.aborted) {
+        const meta = store?.getMeta();
+        if (meta) store!.saveMeta({ ...meta, phase: "stopped", updatedAt: new Date().toISOString() });
+      } else {
+        persistCompletion(error instanceof Error ? error.message || "Agent source import failed" : String(error));
       }
       throw error;
     } finally {
-      if (store) {
-        if (completed) store.remove();
-        else store.close();
-      }
+      store?.close();
+      checkpoints?.close();
       if (canceledScanJobs.has(jobId)) {
         // Windows cannot unlink SQLite while its handle is open. Explicit
         // cancellation clears this job; shutdown still preserves retry state.
@@ -427,19 +631,20 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         }
       }
     }
-    if (failureCount > 0) {
-      throw new Error(`Agent source scan completed with ${failureCount} import failure${failureCount === 1 ? "" : "s"}: ${failures.slice(0, 3).join("; ")}`);
-    }
   }
 
-  async function pauseScan(): Promise<{ ok: true }> {
-    if (scanPaused) return { ok: true };
+  async function pauseScan(input: ScanControlInput = {}): Promise<ScanControlResult> {
+    if (clearing) return controlResult("conflict");
+    if (!matchesScanExecution(scan, input.expectedExecution) || (input.expectedVersion && (!scan.version || compareScanVersions(scan.version, input.expectedVersion) !== 0))) return controlResult("conflict");
+    if (canceling) return controlResult("conflict");
+    if (scan.completedAt) return controlResult("already_terminal");
+    if (scanPaused || scan.progress?.phase === "stopped") return controlResult("applied");
     if (!scan.running || !scanAbortController || !activeScanRequest) {
-      throw new MemoryServiceError("conflict", "No Agent source scan is running");
+      return controlResult("already_terminal");
     }
     progressBeforePause = scan.progress;
     scanPaused = true;
-    scan = {
+    setScan({
       ...scan,
       running: false,
       progress: {
@@ -449,50 +654,87 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         total: scan.progress?.total ?? 0,
         message: "Agent source scan paused"
       }
-    };
+    });
     logger.info("scan.paused", { jobId: scan.jobId, sourceId: activeScanRequest.sourceId });
-    return { ok: true };
+    return controlResult("applied");
   }
 
-  async function cancelScan(): Promise<{ ok: true }> {
+  async function cancelScan(input: ScanControlInput = {}): Promise<ScanControlResult> {
+    if (!matchesScanExecution(scan, input.expectedExecution) || (input.expectedVersion && (!scan.version || compareScanVersions(scan.version, input.expectedVersion) !== 0))) return controlResult("conflict");
+    if (cancellationCompletion) return cancellationCompletion;
+    if (scan.completedAt) return controlResult("already_terminal");
     const controller = scanAbortController;
-    if (!controller && !scanPaused) return { ok: true };
+    if (!controller && !scanPaused && scan.progress?.phase !== "stopped") return controlResult("already_terminal");
+    if (canceling) return controlResult("conflict");
     const jobId = scan.jobId;
     const sourceId = activeScanRequest?.sourceId;
+    canceling = true;
     scanPaused = false;
     controller?.abort();
     if (jobId) canceledScanJobs.add(jobId);
     resumePausedScan?.();
     resumePausedScan = undefined;
-    scan = emptyScanState();
-    activeScanRequest = undefined;
-    progressBeforePause = null;
-    logger.info("scan.canceled", { jobId, sourceId });
-    return { ok: true };
+    const completion = (async (): Promise<ScanControlResult> => {
+      await Promise.all([...activeScans]);
+      if (jobId) {
+        const path = join(scanStoreDirectory, `${jobId}.sqlite`);
+        await Promise.all([rm(path, { force: true }), rm(`${path}-wal`, { force: true }), rm(`${path}-shm`, { force: true })]);
+      }
+      setScan({ ...emptyScanState(), jobId: scan.jobId, attemptId: scan.attemptId, startedAt: scan.startedAt, sourceId: scan.sourceId, status: "cancelled" });
+      activeScanRequest = undefined;
+      progressBeforePause = null;
+      logger.info("scan.canceled", { jobId, sourceId });
+      return controlResult("applied");
+    })();
+    cancellationCompletion = completion;
+    try {
+      return await completion;
+    } finally {
+      if (cancellationCompletion === completion) cancellationCompletion = undefined;
+      canceling = false;
+    }
   }
 
-  async function scanResults(jobId: string, cursor = "0", limit = 100): Promise<{ items: Array<{ sourceId: string; conversationId: string; memoryId?: string; error?: string }>; nextCursor: string | null }> {
+  async function scanResults(jobId: string, cursor = "0", limit = 100): Promise<{ items: Array<{ sourceId: string; conversationId: string; memoryId?: string; error?: string }>; nextCursor: string | null; attemptId?: string }> {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(jobId)) throw new MemoryServiceError("invalid_argument", "Invalid scan job id");
     const path = join(scanStoreDirectory, `${jobId}.sqlite`);
     if (!existsSync(path)) return { items: [], nextCursor: null };
     const store = await openMemoryAgentSourceScanStore(path, { jobId, sourceId: "all", mode: "incremental", phase: "ingest", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-    let removeAfterRead = false;
     try {
+      const attemptId = store.getMeta()?.attemptId;
+      const separator = cursor.lastIndexOf("/");
+      if (separator >= 0) {
+        if (cursor.slice(0, separator) !== attemptId) throw new MemoryServiceError("conflict", "Scan attempt changed; reload results from the first page");
+        cursor = cursor.slice(separator + 1);
+      }
       const safeLimit = Math.min(500, Math.max(1, limit));
       const safeCursor = Number.isFinite(Number(cursor)) && Number(cursor) >= 0 ? String(Math.floor(Number(cursor))) : "0";
       const rows = [...store.results(undefined, safeCursor, safeLimit)];
       const items = rows.map(({ cursor: _cursor, ...item }) => item);
-      const nextCursor = rows.length < safeLimit ? null : rows.at(-1)?.cursor ?? null;
-      removeAfterRead = nextCursor === null && store.getMeta()?.phase === "done";
-      return { items, nextCursor };
+      const nextCursor = rows.length < safeLimit ? null : `${attemptId}/${rows.at(-1)!.cursor}`;
+      return { items, nextCursor, attemptId };
     } finally {
       store.close();
-      if (removeAfterRead) {
-        await Promise.all([rm(path, { force: true }), rm(`${path}-wal`, { force: true }), rm(`${path}-shm`, { force: true })]);
-      }
+
     }
   }
 
+  let unitsSinceYield = 0;
+  let lastYieldAt = performance.now();
   async function waitWhilePaused(signal: AbortSignal): Promise<void> {
+    if (performance.now() - lastPermissionCheck >= 16) {
+      lastPermissionCheck = performance.now();
+      if (!canScan()) {
+        // Abort synchronously, but never await our own active writer.
+        void cancelScan().catch(error => logger.warn("scan.cancel_failed", memoryErrorFields(error)));
+      }
+    }
+    if (++unitsSinceYield >= 100 || performance.now() - lastYieldAt >= 16) {
+      await yieldEventLoop();
+      unitsSinceYield = 0;
+      lastYieldAt = performance.now();
+    }
+    signal.throwIfAborted();
     while (scanPaused) {
       await new Promise<void>((resolve, reject) => {
         const onAbort = () => {
@@ -509,53 +751,434 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     signal.throwIfAborted();
   }
 
-  async function mutateConnection(
-    sourceId: string,
-    kind: "plugin" | "skill",
-    method: "POST" | "DELETE",
-    installType: "manual" | "auto_inject" = "manual"
-  ): Promise<unknown> {
-    const adapter = registry.require(sourceId);
-    if (!(await adapter.detect())) {
-      throw new MemoryServiceError("not_found", `${adapter.descriptor.displayName} is not installed`);
+  /** Explicit connection events take precedence over legacy local state. */
+  async function skillsDisconnected(sourceId: string, stored: PersistedSourceState | undefined): Promise<boolean> {
+    const connectionState = options.service.agentSkillConnectionState?.(sourceId);
+    if (connectionState) return connectionState === "disconnected";
+    return isUserDisconnected(stored) || options.service.agentSkillsDisconnected(sourceId);
+  }
+
+  async function connectionState(sourceId: string): Promise<{ connectionState: "connected" | "disconnected" | null; connectionEvent?: ConnectionEvent }> {
+    registry.require(sourceId);
+    const state = await readState();
+    const explicit = options.service.agentSkillConnectionState?.(sourceId);
+    const event = options.service.agentSkillConnectionEvent?.(sourceId);
+    const connectionEvent = event ? { connectionEvent: event } : {};
+    const stored = state.sources[sourceId];
+    // A pending local removal can outlive a failed notification, leaving stale
+    // connected KV. Only a completed removal or a strictly newer committed
+    // reconnect revision may supersede the pending local removal.
+    const pendingRemoval = Boolean(
+      stored?.autoInjectSuppressed
+      && stored.status !== "not_connected"
+      && !(event?.state === "connected" && isSuppressionSuperseded(stored.suppressedRevision, event))
+    );
+    if (pendingRemoval || (stored?.autoInjectSuppressed && !explicit)) {
+      return { connectionState: "disconnected", ...connectionEvent };
     }
-    const target = integrationRegistry.get(sourceId);
-    if (!target) throw new MemoryServiceError("invalid_argument", `Agent source ${sourceId} cannot be connected automatically`);
-    if (method === "POST") {
-      if (!(await target.resolveRootDirectory())) {
-        throw new MemoryServiceError("not_found", `${adapter.descriptor.displayName} is not installed`);
+    return { connectionState: explicit ?? (await options.service.agentSkillsDisconnected?.(sourceId) ? "disconnected" : null), ...connectionEvent };
+  }
+
+  async function automaticConnectionAllowed(sourceId: string): Promise<boolean> {
+    return (await connectionState(sourceId)).connectionState !== "disconnected";
+  }
+
+  async function reconcileInstallationRemoval(sourceId: string, kind: "skill" | "plugin", action?: ConnectionAction): Promise<void> {
+    const baseline = action ? compensation.after(action) : await compensation.baseline(sourceId);
+    const target = integrationRegistry.get(sourceId)!;
+    const state = await readState();
+    const stored = state.sources[sourceId];
+    const pendingLocalRemoval = !action && stored?.autoInjectSuppressed && stored.status !== "not_connected";
+    const baselineRevision = action
+      ? (typeof action.event?.revision === "number"
+        ? action.event.revision
+        : action.startedEventKnown ? (action.startedEvent?.revision ?? 0) : stored?.suppressedRevision)
+      : (baseline.event?.revision ?? 0);
+    let owned: PersistedSourceState = {
+      ...(stored ?? emptySourceState()),
+      status: kind === "plugin" ? "plugin_installed" : "skill_installed",
+      autoInjectSuppressed: true,
+      ...(typeof baselineRevision === "number" ? { suppressedRevision: baselineRevision } : {})
+    };
+    state.sources[sourceId] = owned;
+    const save = async (snapshot: PersistedState) => {
+      try { await persist(snapshot); }
+      catch (error) {
+        if (action) throw new Error(`Skill sharing is stopped. Cleanup state could not be saved. Retry removal. ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+        throw error;
       }
-      if (kind === "plugin") {
-        if (!target.installPlugin) {
-          throw new MemoryServiceError("invalid_argument", `${adapter.descriptor.displayName} does not support automatic Hook or plugin installation`);
+    };
+    const saveLatest = async () => {
+      let latest: PersistedSourceState | undefined;
+      do { latest = state.sources[sourceId]; await save(state); }
+      while (state.sources[sourceId] !== latest);
+    };
+    const remove = kind === "plugin" && target.uninstallPlugin
+      ? [() => target.uninstallPlugin!(sourceId), ...(!target.pluginUninstallIncludesSkills ? [() => target.uninstall(sourceId)] : [])]
+      : [() => target.uninstall(sourceId)];
+    try {
+      if (!action || owned.suppressedRevision !== stored?.suppressedRevision) await save(state);
+      await compensation.compensate(sourceId, baseline, {
+        remove,
+        install: async desiredKind => {
+          if (desiredKind === "plugin") {
+            if (!target.installPlugin) throw new Error("Cannot restore explicitly connected plugin");
+            await target.installPlugin(sourceId);
+          } else await target.install(renderMemmyDefaultSkillManifest(sourceId));
+        },
+        commit: async decision => {
+          const current = state.sources[sourceId];
+          if (current === owned || decision.kind || decision.event?.state === "disconnected") {
+            const next = { ...(current ?? owned) };
+            if (decision.kind) {
+              next.status = decision.kind === "plugin" ? "plugin_installed" : "skill_installed";
+              delete next.autoInjectSuppressed;
+              delete next.suppressedRevision;
+            } else if (!pendingLocalRemoval || decision.event?.state === "disconnected") {
+              next.status = "not_connected";
+              next.autoInjectSuppressed = true;
+              const settledRevision = decision.event?.revision ?? owned.suppressedRevision;
+              if (typeof settledRevision === "number") next.suppressedRevision = settledRevision;
+            }
+            await save({ ...state, sources: { ...state.sources, [sourceId]: next } });
+            if (state.sources[sourceId] === current) state.sources[sourceId] = owned = next;
+          }
+          if (state.sources[sourceId] !== owned) await saveLatest();
         }
+      }, action);
+    } finally {
+      if (state.sources[sourceId] !== owned) await saveLatest();
+    }
+  }
+
+  function hasSupersedingDecision(decision: {
+    kind?: "skill" | "plugin";
+    event?: ConnectionEvent;
+    pendingLocalDisconnect?: boolean;
+  }): boolean {
+    return Boolean(decision.kind || decision.event || decision.pendingLocalDisconnect);
+  }
+
+  async function reconcileSupersededConnect(
+    sourceId: string,
+    attemptedKind: "skill" | "plugin",
+    before: Awaited<ReturnType<typeof readSkillInstallationState>> | undefined,
+    action: ConnectionAction,
+    fallbackEvent?: ConnectionEvent
+  ): Promise<void> {
+    const target = integrationRegistry.get(sourceId)!;
+    const state = await readState();
+    let owned = state.sources[sourceId];
+    const saveLatest = async () => {
+      let latest: PersistedSourceState | undefined;
+      do { latest = state.sources[sourceId]; await persist(state); }
+      while (state.sources[sourceId] !== latest);
+    };
+    const installDesired = async (desiredKind: "skill" | "plugin") => {
+      if (desiredKind === "plugin") {
+        if (!target.installPlugin) throw new Error("Cannot restore explicitly connected plugin");
         await target.installPlugin(sourceId);
       } else {
         await target.install(renderMemmyDefaultSkillManifest(sourceId));
       }
-    } else {
-      if (kind === "plugin" && target.uninstallPlugin) await target.uninstallPlugin(sourceId);
-      await target.uninstall(sourceId);
-    }
-    const state = await readState();
-    const stored = state.sources[sourceId] ?? emptySourceState();
-    const nextState: PersistedSourceState = {
-      ...stored,
-      status: method === "POST" ? connectionStatus(sourceId) : "not_connected"
     };
-    if (method === "DELETE") {
-      nextState.autoInjectSuppressed = true;
-    } else if (installType === "manual") {
-      delete nextState.autoInjectSuppressed;
+    const remove = [async () => {
+      const current = await readSkillInstallationState(target, sourceId, () => undefined);
+      const shouldRemovePlugin = Boolean(target.uninstallPlugin)
+        && (attemptedKind === "plugin" || before?.pluginInstalled === true || current.pluginInstalled === true);
+      if (shouldRemovePlugin) {
+        await target.uninstallPlugin!(sourceId);
+        if (!target.pluginUninstallIncludesSkills) await target.uninstall(sourceId);
+      } else {
+        await target.uninstall(sourceId);
+      }
+    }];
+    try {
+      await compensation.compensate(sourceId, compensation.afterConnectAttempt(action, fallbackEvent), {
+        remove,
+        install: installDesired,
+        ensureInstalled: async desiredKind => {
+          const current = await readSkillInstallationState(target, sourceId, () => undefined);
+          if (desiredKind === "plugin") {
+            if (current.pluginInstalled !== true || !current.skillInstalled) {
+              await installDesired("plugin");
+            }
+            return;
+          }
+          if (before?.pluginInstalled === false && current.pluginInstalled === true && target.uninstallPlugin) {
+            await target.uninstallPlugin(sourceId);
+            if (!target.pluginUninstallIncludesSkills) await target.uninstall(sourceId);
+            await installDesired("skill");
+            return;
+          }
+          if (!current.skillInstalled) await installDesired("skill");
+        },
+        commit: async decision => {
+          const current = state.sources[sourceId];
+          if (decision.kind || decision.event?.state === "disconnected") {
+            const next: PersistedSourceState = { ...(current ?? emptySourceState()) };
+            if (decision.kind) {
+              next.status = decision.kind === "plugin" ? "plugin_installed" : "skill_installed";
+              delete next.autoInjectSuppressed;
+              delete next.suppressedRevision;
+            } else {
+              next.status = "not_connected";
+              next.autoInjectSuppressed = true;
+              if (typeof decision.event?.revision === "number") {
+                next.suppressedRevision = decision.event.revision;
+              }
+            }
+            await persist({ ...state, sources: { ...state.sources, [sourceId]: next } });
+            if (state.sources[sourceId] === current) state.sources[sourceId] = owned = next;
+          }
+          if (state.sources[sourceId] !== owned) await saveLatest();
+        }
+      }, action);
+    } finally {
+      if (state.sources[sourceId] !== owned) await saveLatest();
     }
-    state.sources[sourceId] = nextState;
-    await persist(state);
-    logger.info(method === "POST" ? "connection.installed" : "connection.removed", { sourceId, kind });
-    return { ok: true, sourceId, status: state.sources[sourceId].status };
+  }
+
+  async function mutateConnection(
+    sourceId: string, kind: "plugin" | "skill", method: "POST" | "DELETE",
+    installType: "manual" | "auto_inject" = "manual", isAutomaticInstallAllowed?: () => boolean
+  ): Promise<unknown> {
+    const action = installType === "manual" ? await compensation.begin(sourceId, method === "POST" ? "connected" : "disconnected", kind) : undefined;
+    let successful = false;
+    try {
+      if (installType === "auto_inject" && method === "POST") await compensation.capture(sourceId);
+      const result = await mutateConnectionOperation(sourceId, kind, method, installType, isAutomaticInstallAllowed, action);
+      successful = true;
+      return result;
+    } finally { await compensation.settle(action, successful); }
+  }
+
+  async function mutateConnectionOperation(
+    sourceId: string,
+    kind: "plugin" | "skill",
+    method: "POST" | "DELETE",
+    installType: "manual" | "auto_inject" = "manual",
+    isAutomaticInstallAllowed?: () => boolean,
+    action?: ConnectionAction
+  ): Promise<unknown> {
+    const guard = async () => {
+      if (isAutomaticInstallAllowed && !isAutomaticInstallAllowed()) throw new Error("Automatic integration permission revoked");
+      if (!(await automaticConnectionAllowed(sourceId))) throw new Error("Automatic integration blocked by disconnection or pending cleanup");
+      if (isAutomaticInstallAllowed && !isAutomaticInstallAllowed()) throw new Error("Automatic integration permission revoked");
+    };
+    if (installType === "auto_inject" && method === "POST") await guard();
+    if (installType === "auto_inject" && method === "DELETE") return reconcileInstallationRemoval(sourceId, kind);
+    if (isAutomaticInstallAllowed && !isAutomaticInstallAllowed()) return;
+    const adapter = registry.require(sourceId);
+    if (method === "POST" && !(await adapter.detect())) {
+      throw new MemoryServiceError("not_found", `${adapter.descriptor.displayName} is not installed`);
+    }
+    if (isAutomaticInstallAllowed && !isAutomaticInstallAllowed()) return;
+    const target = integrationRegistry.get(sourceId);
+    if (!target) throw new MemoryServiceError("invalid_argument", `Agent source ${sourceId} cannot be connected automatically`);
+    const notifyConnection = (
+      connectionState: "connected" | "disconnected",
+      connectionKind: "skill" | "plugin" = kind,
+      connectionEventId?: string
+    ) => options.service.reconcileAgentSkills({
+      sourceAgentId: sourceId,
+      complete: false,
+      connectionState,
+      connectionKind,
+      ...(connectionEventId ? { connectionEventId } : {}),
+      disconnected: connectionState === "disconnected",
+      skills: []
+    });
+    if (method === "POST") {
+      if (!(await target.resolveRootDirectory())) {
+        throw new MemoryServiceError("not_found", `${adapter.descriptor.displayName} is not installed`);
+      }
+      if (isAutomaticInstallAllowed && !isAutomaticInstallAllowed()) return;
+      const installationBefore = installType === "auto_inject"
+        ? undefined
+        : await readSkillInstallationState(target, sourceId);
+      if (installType === "auto_inject") await guard();
+      let installError: unknown;
+      try {
+        if (kind === "plugin") {
+          if (!target.installPlugin) {
+            throw new MemoryServiceError("invalid_argument", `${adapter.descriptor.displayName} does not support automatic Hook or plugin installation`);
+          }
+          await target.installPlugin(sourceId);
+        } else {
+          await target.install(renderMemmyDefaultSkillManifest(sourceId));
+        }
+      } catch (error) { installError = error; }
+      if (installType === "auto_inject") {
+        try { await guard(); } catch (authorizationError) {
+          try { await reconcileInstallationRemoval(sourceId, kind); }
+          catch (cleanupError) { throw new AggregateError([installError, authorizationError, cleanupError].filter(Boolean), "Automatic integration could not be confirmed. Cleanup failed. Retry removal."); }
+          throw new AggregateError([installError, authorizationError].filter(Boolean), "Automatic integration canceled; installed files removed.");
+        }
+      }
+      if (installError) {
+        if (action && hasSupersedingDecision(await compensation.inspectConnectAttempt(action))) {
+          await reconcileSupersededConnect(sourceId, kind, installationBefore, action);
+        }
+        throw installError;
+      }
+      if (
+        action
+        && (
+          compensation.currentAction(sourceId) !== action
+          || hasSupersedingDecision(await compensation.inspectConnectAttempt(action))
+        )
+      ) {
+        await reconcileSupersededConnect(sourceId, kind, installationBefore, action);
+        throw new Error("Agent connection was superseded by a newer connection action.");
+      }
+      if (installationBefore && action) {
+        let notification: Awaited<ReturnType<typeof notifyConnection>>;
+        try {
+          notification = await notifyConnection("connected", kind, action.attemptEventId);
+        } catch (error) {
+          let fallbackEvent = action.startedEvent;
+          const initialDecision = await compensation.inspectConnectAttempt(action, fallbackEvent);
+          if (hasSupersedingDecision(initialDecision)) {
+            await reconcileSupersededConnect(sourceId, kind, installationBefore, action, fallbackEvent);
+            throw error;
+          }
+          const freshInstall = !installationBefore.skillInstalled && installationBefore.pluginInstalled === false;
+          const ownEvent = initialDecision.ownCommittedEvent;
+          const shouldCompensateDisconnect = (freshInstall && action.startedEvent?.state !== "connected")
+            || Boolean(ownEvent && action.startedEvent?.state === "disconnected");
+          if (shouldCompensateDisconnect) {
+            try {
+              const notification = await notifyConnection("disconnected", kind);
+              compensation.record(action, notification.connectionEvent);
+              if (notification.connectionEvent) fallbackEvent = notification.connectionEvent;
+            } catch (compensationError) {
+              if (hasSupersedingDecision(await compensation.inspectConnectAttempt(action, fallbackEvent))) {
+                await reconcileSupersededConnect(sourceId, kind, installationBefore, action, fallbackEvent);
+                throw error;
+              }
+              const state = await readState();
+              state.sources[sourceId] = {
+                ...(state.sources[sourceId] ?? emptySourceState()),
+                status: kind === "plugin" ? "plugin_installed" : connectionStatus(sourceId)
+              };
+              await persist(state);
+              throw new AggregateError([error, compensationError],
+                "Agent connection result is uncertain. Integration retained so disconnection can be retried.");
+            }
+          } else if (ownEvent && action.startedEvent?.state === "connected" && action.startedEvent.kind && action.startedEvent.kind !== kind) {
+            try {
+              const restored = await notifyConnection("connected", action.startedEvent.kind);
+              compensation.record(action, restored.connectionEvent);
+              if (restored.connectionEvent) fallbackEvent = restored.connectionEvent;
+            } catch {
+              // Keep the existing connected authorization if restoring prior kind fails.
+            }
+          }
+          if (hasSupersedingDecision(await compensation.inspectConnectAttempt(action, fallbackEvent))) {
+            await reconcileSupersededConnect(sourceId, kind, installationBefore, action, fallbackEvent);
+            throw error;
+          }
+          await rollbackSkillInstallation(target, sourceId, kind, installationBefore);
+          if (hasSupersedingDecision(await compensation.inspectConnectAttempt(action, fallbackEvent))) {
+            await reconcileSupersededConnect(sourceId, kind, installationBefore, action, fallbackEvent);
+          }
+          throw error;
+        }
+        if (notification.connectionEvent && notification.connectionEvent.id !== action.attemptEventId) {
+          if (hasSupersedingDecision(await compensation.inspectConnectAttempt(action))) {
+            await reconcileSupersededConnect(sourceId, kind, installationBefore, action);
+          }
+          throw new Error("Agent connection was superseded by a newer connection action.");
+        }
+        compensation.record(action, notification.connectionEvent);
+      }
+    } else {
+      let preparationError: Error | undefined;
+      try {
+        const state = await readState();
+        const previous = state.sources[sourceId];
+        const startedRevision = action?.startedEventKnown
+          ? (action.startedEvent?.revision ?? 0)
+          : previous?.suppressedRevision;
+        const prepared: PersistedSourceState = {
+          ...(previous ?? emptySourceState()),
+          status: kind === "plugin" ? "plugin_installed" : connectionStatus(sourceId),
+          autoInjectSuppressed: true,
+          ...(typeof startedRevision === "number" ? { suppressedRevision: startedRevision } : {})
+        };
+        if (typeof startedRevision !== "number") delete prepared.suppressedRevision;
+        state.sources[sourceId] = prepared;
+        await persist(state);
+      } catch (error) {
+        preparationError = error instanceof Error ? error : new Error(String(error));
+      }
+      try {
+        const notification = await notifyConnection("disconnected");
+        compensation.record(action, notification.connectionEvent);
+      } catch (error) {
+        if (preparationError) {
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new AggregateError([preparationError, error],
+            `Agent disconnection could not be confirmed. Cleanup state could not be saved. Retry removal. ${preparationError.message} ${reason}`);
+        }
+        throw error;
+      }
+      if (preparationError) {
+        throw new Error(`Skill sharing is stopped. Cleanup state could not be saved. Retry removal. ${preparationError.message}`,
+          { cause: preparationError });
+      }
+      try {
+        await reconcileInstallationRemoval(sourceId, kind, action);
+        const state = await readState();
+        const status = state.sources[sourceId]?.status ?? "not_connected";
+        logger.info(status === "not_connected" ? "connection.removed" : "connection.installed", { sourceId, kind });
+        return { ok: true, sourceId, status };
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("Skill sharing is stopped. Cleanup state")) throw error;
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`Skill sharing is stopped. Integration cleanup failed. Retry removal. ${reason}`, { cause: error });
+      }
+    }
+    try {
+      const state = await readState();
+      const expectedStatus = kind === "plugin" ? "plugin_installed" : "skill_installed";
+      if (action && compensation.currentAction(sourceId) !== action) {
+        return { ok: true, sourceId, status: state.sources[sourceId]?.status ?? expectedStatus };
+      }
+      const stored = state.sources[sourceId] ?? emptySourceState();
+      const nextState: PersistedSourceState = {
+        ...stored,
+        status: expectedStatus
+      };
+      delete nextState.autoInjectSuppressed;
+      delete nextState.suppressedRevision;
+      const next = { ...state, sources: { ...state.sources, [sourceId]: nextState } };
+      await persist(next);
+      // Check before replacing the cached source: another local removal may
+      // have published retryable suppression while this durable write waited.
+      if (installType === "auto_inject") await guard();
+      if (action && compensation.currentAction(sourceId) !== action) {
+        await persist(state);
+        return { ok: true, sourceId, status: state.sources[sourceId]?.status ?? expectedStatus };
+      }
+      state.sources[sourceId] = nextState;
+      logger.info("connection.installed", { sourceId, kind });
+      return { ok: true, sourceId, status: state.sources[sourceId].status };
+    } catch (error) {
+      if (installType === "auto_inject") {
+        try { await guard(); } catch (authorizationError) {
+          try { await reconcileInstallationRemoval(sourceId, kind); }
+          catch (cleanupError) { throw new AggregateError([error, authorizationError, cleanupError], "Automatic integration could not be confirmed. Cleanup failed. Retry removal."); }
+          throw new AggregateError([error, authorizationError], "Automatic integration canceled; installed files removed.");
+        }
+      }
+      throw error;
+    }
   }
 
   function scheduleAutomation(delay: number, startup: boolean): void {
-    if (disposed) return;
+    if (disposed || clearing) return;
     scanTimer = setTimeout(() => {
       scanTimer = undefined;
       activeAutomation = runAutomation(startup)
@@ -569,24 +1192,31 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
   }
 
   async function runAutomation(startup: boolean): Promise<void> {
-    if (disposed || scan.running) return;
+    if (disposed || clearing || canceling || scan.running || scanPaused || scan.progress?.phase === "stopped") return;
+
     const config = loadMemmyConfig(configPath).config.agentAccess;
+    if (!canScan()) return;
+    const generation = automationGeneration;
+    const isCurrent = () => !disposed && !clearing && generation === automationGeneration && canScan();
+    const canInstall = () => isCurrent() && loadMemmyConfig(configPath).config.agentAccess.autoInjectSkill;
     // Refresh an existing connection even when automatic *new* connections are
     // disabled. Explicit removal remains authoritative.
     const refreshTarget = integrationRegistry.get("opencode");
     if (registry.get("opencode") && refreshTarget?.isInstalledHookCurrent) {
       const stateBeforeRefresh = await readState();
-      if (!stateBeforeRefresh.sources.opencode?.autoInjectSuppressed
-        && (stateBeforeRefresh.sources.opencode?.status === "plugin_installed" || await refreshTarget.isInstalled("opencode"))) {
+      const opencodeStored = stateBeforeRefresh.sources.opencode;
+      const opencodeEvent = options.service.agentSkillConnectionEvent?.("opencode");
+      const opencodePendingRemoval = Boolean(
+        opencodeStored?.autoInjectSuppressed
+        && opencodeStored.status !== "not_connected"
+        && !(opencodeEvent?.state === "connected" && isSuppressionSuperseded(opencodeStored.suppressedRevision, opencodeEvent))
+      );
+      if (!opencodePendingRemoval
+        && (opencodeStored?.status === "plugin_installed" || await refreshTarget.isInstalled("opencode"))) {
         try {
           if (!(await refreshTarget.isInstalledHookCurrent())) {
-            const latestState = await readState();
-            if (!disposed && !latestState.sources.opencode?.autoInjectSuppressed) {
-              await mutateConnection("opencode", "plugin", "POST", "auto_inject");
-              const installedState = await readState();
-              if (installedState.sources.opencode?.autoInjectSuppressed) {
-                await mutateConnection("opencode", "plugin", "DELETE", "auto_inject");
-              }
+            if (isCurrent() && await automaticConnectionAllowed("opencode")) {
+              await mutateConnection("opencode", "plugin", "POST", "auto_inject", isCurrent);
             }
           }
         } catch (error) {
@@ -594,37 +1224,100 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         }
       }
     }
+
     if (config.autoInjectSkill) {
-      const state = await readState();
       const discovered = await list();
       for (const source of discovered.sources) {
-        if (disposed) return;
-        if (!source.available || source.status !== "not_connected" || state.sources[source.sourceId]?.autoInjectSuppressed === true) continue;
+        if (!canInstall()) return;
+        if (!source.available || !await automaticConnectionAllowed(source.sourceId)) continue;
+        const checkDshUpdate = source.sourceId === "deepseek_harness" && source.status === "plugin_installed";
+        if (source.status !== "not_connected" && !checkDshUpdate) continue;
         try {
-          const kind = agentConnectionKind(source.sourceId);
-          await mutateConnection(source.sourceId, kind, "POST", "auto_inject");
-          const currentState = await readState();
-          if (currentState.sources[source.sourceId]?.autoInjectSuppressed === true) {
-            await mutateConnection(source.sourceId, kind, "DELETE", "auto_inject");
+          if (checkDshUpdate) {
+            const target = integrationRegistry.get(source.sourceId);
+            if (await target?.isInstalledHookCurrent?.() !== false) continue;
+            if (!canInstall() || !await automaticConnectionAllowed(source.sourceId)) continue;
           }
+          const kind = agentConnectionKind(source.sourceId);
+          await mutateConnection(source.sourceId, kind, "POST", "auto_inject", canInstall);
         } catch (error) {
           logger.warn("connection.auto_install_failed", { sourceId: source.sourceId, ...memoryErrorFields(error) });
         }
       }
     }
-    const enabled = startup ? config.autoScanKnownAgents : config.watchFileChanges;
-    if (enabled && !disposed) await startScan({ sourceId: "all" });
+    const current = loadMemmyConfig(configPath).config.agentAccess;
+    const enabled = startup ? current.autoScanKnownAgents : current.watchFileChanges;
+    if (enabled && isCurrent()) await startScan({ sourceId: "all" });
+  }
+
+  async function clearAllData(): Promise<ReturnType<MemoryService["clearAllData"]>> {
+    if (disposed) throw new MemoryServiceError("conflict", "Agent source executor is shutting down");
+    if (clearing) throw new MemoryServiceError("conflict", "Memory data is already being cleared");
+    clearing = true;
+    if (scanTimer) clearTimeout(scanTimer);
+    scanTimer = undefined;
+    try {
+      if (scan.running || scanPaused || scan.progress?.phase === "stopped") {
+        const cancelled = await cancelScan({ expectedVersion: scan.version });
+        if (cancelled.outcome === "conflict") {
+          throw new MemoryServiceError("conflict", "Could not stop the Agent source scan before clearing Memory data");
+        }
+      }
+      if (activeAutomation) await activeAutomation;
+      await Promise.all([...activeScans]);
+
+      const current = await readState();
+      const sources = Object.fromEntries(Object.entries(current.sources).map(([sourceId, source]) => [sourceId, {
+        status: source.status,
+        ...(source.autoInjectSuppressed === true ? {
+          autoInjectSuppressed: true,
+          ...(typeof source.suppressedRevision === "number" ? { suppressedRevision: source.suppressedRevision } : {})
+        } : {}),
+        messageCount: 0,
+        lastScannedAt: null,
+        latestSeenAt: null
+      } satisfies PersistedSourceState]));
+      const resetState: PersistedState = { version: 2, legacyRecoveryChecked: true, sources };
+      await persist(resetState);
+      statePromise = Promise.resolve(resetState);
+
+      await removeScanDatabases(scanStoreDirectory);
+      await removeSQLiteDatabase(`${statePath}.checkpoints.sqlite`);
+      scanPaused = false;
+      activeScanRequest = undefined;
+      progressBeforePause = null;
+      resumePausedScan = undefined;
+      setScan(emptyScanState());
+
+      return await options.service.clearAllData();
+    } finally {
+      clearing = false;
+      if (!disposed && automationStarted) {
+        const config = loadMemmyConfig(configPath).config.agentAccess;
+        scheduleAutomation(
+          config.autoScanKnownAgents
+            ? options.initialScanDelayMs ?? INITIAL_SCAN_DELAY_MS
+            : options.scheduledScanIntervalMs ?? SCHEDULED_SCAN_INTERVAL_MS,
+          config.autoScanKnownAgents
+        );
+      }
+    }
+
   }
 
   return {
     list,
+    connectionState,
+    clearAllData,
     startScan,
-    scanStatus: () => scan,
+    scanStatus: snapshot,
     pauseScan,
     cancelScan,
     scanResults,
     mutateConnection,
+    reconcileScanPermission,
     startAutomation() {
+      automationStarted = true;
       if (scanTimer || disposed) return;
       const config = loadMemmyConfig(configPath).config.agentAccess;
       scheduleAutomation(
@@ -648,15 +1341,34 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
   };
 }
 
+async function removeScanDatabases(directory: string): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(directory);
+  } catch (error) {
+    if (isNodeError(error) && error.code === "ENOENT") return;
+    throw error;
+  }
+  const databases = entries.filter((entry) => /\.sqlite(?:-(?:wal|shm))?$/.test(entry));
+  await Promise.all(databases.map((entry) => rm(join(directory, entry), { force: true })));
+}
+
+async function removeSQLiteDatabase(path: string): Promise<void> {
+  await Promise.all([path, `${path}-wal`, `${path}-shm`].map((file) => rm(file, { force: true })));
+}
+
 function findReusableScanJob(directory: string, sourceId: string, mode?: string, excludedJobs: ReadonlySet<string> = new Set()): string | null {
   if (!existsSync(directory)) return null;
   let selected: { jobId: string; updatedAt: number } | null = null;
   for (const name of readdirSync(directory).filter((value) => value.endsWith(".sqlite"))) {
     const path = join(directory, name);
+    let db: InstanceType<typeof Database> | undefined;
     try {
-      const db = new Database(path, { readonly: true });
+      db = new Database(path, { readonly: true });
       const row = db.prepare("SELECT job_id AS jobId, source_id AS sourceId, mode, phase, updated_at AS updatedAt FROM scan_meta WHERE id=1").get() as { jobId: string; sourceId: string; mode?: string; phase: string; updatedAt: string } | undefined;
+      const requestedMode = readScanRequestedMode(db);
       db.close();
+      db = undefined;
       if (row && excludedJobs.has(row.jobId)) continue;
       if (row?.phase === "done") {
         const updatedAt = Date.parse(row.updatedAt);
@@ -667,11 +1379,12 @@ function findReusableScanJob(directory: string, sourceId: string, mode?: string,
         }
         continue;
       }
-      if (row && row.sourceId === sourceId && (!mode || !row.mode || row.mode === mode)) {
+      if (row && row.sourceId === sourceId && (!mode || (requestedMode === undefined ? !row.mode || row.mode === mode : requestedMode === mode))) {
         const updatedAt = Date.parse(row.updatedAt);
         if (!selected || updatedAt > selected.updatedAt) selected = { jobId: row.jobId, updatedAt };
       }
     } catch { /* leave corrupt stores for explicit diagnostics */ }
+    finally { db?.close(); }
   }
   return selected?.jobId ?? null;
 }
@@ -688,6 +1401,7 @@ export function createBuiltinSourceRegistry(): SourceRegistry {
     createCursorSourceAdapter(),
     createClaudeCodeSourceAdapter(),
     createCodexSourceAdapter(),
+    createAntigravitySourceAdapter(),
     createOpencodeSourceAdapter(),
     createOpenclawSourceAdapter(),
     createHermesSourceAdapter(),
@@ -703,6 +1417,7 @@ export function createBuiltinIntegrationRegistry(configPath: string): SkillTarge
     createCursorSkillTarget({ memmyConfigPath: configPath }),
     createClaudeCodeSkillTarget({ memmyConfigPath: configPath }),
     createCodexSkillTarget({ memmyConfigPath: configPath }),
+    createAntigravitySkillTarget({ memmyConfigPath: configPath }),
     createOpencodeSkillTarget({ memmyConfigPath: configPath }),
     createOpenclawSkillTarget({ memmyConfigPath: configPath }),
     createHermesSkillTarget({ memmyConfigPath: configPath }),
@@ -764,19 +1479,20 @@ async function stageStandaloneSource(
       const normalizedMessage = message.sourceId === sourceId ? message : { ...message, sourceId };
       const bytes = Buffer.byteLength(JSON.stringify(normalizedMessage));
       if (bytes > 64 * 1024 * 1024) {
-        recordScanItemSkip(store, sourceId, message.conversationId, "record exceeds 64 MiB");
+        recordScanItemSkip(store, sourceId, message.conversationId, "record exceeds 64 MiB", `read:${message.messageId}`);
         continue;
       }
-      if (batch.length > 0 && (batch.length >= 500 || batchBytes + bytes > 8 * 1024 * 1024)) {
+      if (batch.length > 0 && (batch.length >= 100 || batchBytes + bytes > 8 * 1024 * 1024)) {
         staged += store.stageBatch(batch);
         const last = batch[batch.length - 1]!;
         store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
         batch.length = 0;
         batchBytes = 0;
       }
+      store.resolveItem(sourceId, message.conversationId, `read:${message.messageId}`);
       batch.push({ ...normalizedMessage, ordinal: emittedOrdinal++ });
       batchBytes += bytes;
-      if (batch.length >= 500 || batchBytes >= 8 * 1024 * 1024) {
+      if (batch.length >= 100 || batchBytes >= 8 * 1024 * 1024) {
         staged += store.stageBatch(batch);
         const last = batch[batch.length - 1]!;
         store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
@@ -789,12 +1505,14 @@ async function stageStandaloneSource(
       const last = batch[batch.length - 1]!;
       store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
     }
+    store.resolveItem(sourceId, "scan", "reader");
+    if (!store.getConversationMeta(sourceId, "scan")) store.resolveItem(sourceId, "scan", "legacy");
   } catch (error) {
     if (signal.aborted) throw error;
     scanErrorCount += 1;
     const reason = error instanceof Error ? error.message : "Agent source scan failed";
     if (errors.length < 1000) errors.push(`${sourceId}: ${reason}`);
-    store.saveResult({ sourceId, conversationId: "scan", error: reason });
+    store.saveResult({ sourceId, conversationId: "scan", itemKey: "reader", error: reason });
   }
   store.saveSourceState({
     sourceId,
@@ -809,9 +1527,11 @@ async function stageStandaloneSource(
   return { adapter, stored, sourceId, mode, staged, scanErrorCount, errors };
 }
 
+/** Ingests a source's staged turns; the Sessions it touched go to L3 even when the pass stops early. */
 async function ingestStagedMessages(
   service: MemoryService,
   store: MemoryAgentSourceScanStore,
+  checkpoints: SourceCheckpoints,
   sourceId: string,
   signal: AbortSignal,
   checkpoint: () => Promise<void>,
@@ -822,9 +1542,43 @@ async function ingestStagedMessages(
     "trackAddStarted" | "trackAddSucceeded" | "trackAddFailed"
   >,
   scanMode?: MemoryDesktopAddScanMode
-): Promise<{ written: number; messageCount: number; errors: string[]; errorCount: number; latestSeenAt: string | null; retryFrom: string | null; hasUncommittedSkips: boolean }> {
+): ReturnType<typeof ingestStagedTurns> {
+  const scannedSessionIds: string[] = [];
+  try {
+    return await ingestStagedTurns(
+      service, store, checkpoints, sourceId, signal, checkpoint, onProgress, scannedSessionIds, scheduleWorker, memoryAddAnalytics, scanMode
+    );
+  } finally {
+    // Frozen batches are new queued jobs; wake the worker in case its drain already finished.
+    try {
+      if ((service.freezeScannedL3Sessions?.(scannedSessionIds) ?? 0) > 0) scheduleWorker?.();
+    } catch {
+      // A failed freeze must not hide the scan's own result; the idle sweep hands these Sessions over later.
+    }
+  }
+}
+
+async function ingestStagedTurns(
+  service: MemoryService,
+  store: MemoryAgentSourceScanStore,
+  checkpoints: SourceCheckpoints,
+  sourceId: string,
+  signal: AbortSignal,
+  checkpoint: () => Promise<void>,
+  onProgress: (progress: ScanProgress) => void,
+  /** Sessions this pass added turns to; the caller freezes them into L3 when the pass ends. */
+  scannedSessionIds: string[],
+  scheduleWorker?: () => void,
+  memoryAddAnalytics?: Pick<
+    MemoryDesktopAddAnalytics,
+    "trackAddStarted" | "trackAddSucceeded" | "trackAddFailed"
+  >,
+  scanMode?: MemoryDesktopAddScanMode
+): Promise<{ written: number; skipped: number; messageCount: number; errors: string[]; errorCount: number; latestSeenAt: string | null; retryFrom: string | null; hasUncommittedSkips: boolean }> {
   let written = 0;
   let messageCount = 0;
+  let skipped = 0;
+  let itemKey = "legacy";
   let processed = 0;
   // Staging is finished, so this total stays fixed throughout ingestion.
   const totalMessages = store.count(sourceId);
@@ -835,6 +1589,7 @@ async function ingestStagedMessages(
   let hasUncommittedSkips = false;
   let activeConversationId: string | null = null;
   let activeConversationFailed = false;
+  let wholeConversationAttempted = true;
   const noteUncommittedSkip = (reason: string, latestActivityAt: string | null) => {
     if (!sourceTurnSkipBlocksWatermark(reason)) return;
     activeConversationFailed = true;
@@ -850,6 +1605,7 @@ async function ingestStagedMessages(
   };
   const commitConversation = () => {
     if (!activeConversationId || activeConversationFailed) return;
+    if (wholeConversationAttempted) store.resolveItem(sourceId, activeConversationId, "legacy");
     const meta = store.getConversationMeta(sourceId, activeConversationId);
     if (!meta) return;
     const checkpoint = {
@@ -886,21 +1642,26 @@ async function ingestStagedMessages(
   for await (const turn of orderedTurns(pages)) {
     await checkpoint();
     signal.throwIfAborted();
+    // Staged message identity survives enrichment of previously missing native turn metadata.
+    itemKey = `turn:${turn.messages[0]!.messageId}`;
     const turnLatest = turn.messages[turn.messages.length - 1]?.createdAt ?? null;
     if (turnLatest && (latestSeenAt === null || Date.parse(turnLatest) > Date.parse(latestSeenAt))) latestSeenAt = turnLatest;
     if (turn.conversationId !== activeConversationId) {
       commitConversation();
       activeConversationId = turn.conversationId;
       activeConversationFailed = false;
+      wholeConversationAttempted = true;
     }
     const conversationMeta = store.getConversationMeta(sourceId, turn.conversationId);
     if (conversationMeta?.selected === false) {
+      wholeConversationAttempted = false;
       processed += turn.messages.length;
       onProgress({ sourceId, phase: "add", current: processed, total: totalMessages, message: "Capturing conversation turns" });
       continue;
     }
     const selectedTurn = store.getTurnMeta(sourceId, turn.conversationId, stableTurnIdentity(turn));
     if (selectedTurn && !selectedTurn.selected) {
+      wholeConversationAttempted = false;
       processed += turn.messages.length;
       onProgress({ sourceId, phase: "add", current: processed, total: totalMessages, message: "Capturing conversation turns" });
       continue;
@@ -918,7 +1679,7 @@ async function ingestStagedMessages(
         const sourceTurn = sourceTurnFromMessages(turn.messages);
         if (!sourceTurn) {
           const reason = sourceTurnFailureReason(turn.messages);
-          recordScanItemSkip(store, sourceId, turn.conversationId, reason);
+          recordScanItemSkip(store, sourceId, turn.conversationId, reason, itemKey, turnLatest);
           noteUncommittedSkip(reason, turnLatest);
           processed += turn.messages.length;
           onProgress({ sourceId, phase: "add", current: processed, total: totalMessages, message: "Capturing conversation turns" });
@@ -933,13 +1694,16 @@ async function ingestStagedMessages(
           ...(resolvedScanMode ? { scanMode: resolvedScanMode } : {})
         };
         addStartedAt = Date.now();
-        const result = service.completeSourceTurn({
+        let recoveredEvolutionScheduled = false;
+        const result = await service.completeSourceTurn({
           ...buildSourceTurnRequest(sourceTurn, "agent_source_scan"),
           ...(legacyImportTurnId ? { legacyImportTurnId } : {}),
           ...(scanMode === "initial_subset" || scanMode === "full" ? { captureLegacyHistory: true } : {})
-        });
+        }, () => { recoveredEvolutionScheduled = true; });
+        // Recovery can enqueue committed work even when this turn remains pending.
+        if (result.status === "stored" || recoveredEvolutionScheduled || result.result?.scheduledEvolution === true) scheduleWorker?.();
         if (result.status === "rejected" && result.reason === "legacy_before_activation" && (scanMode === "initial_subset" || scanMode === "full")) {
-          recordScanItemSkip(store, sourceId, turn.conversationId, result.reason);
+          recordScanItemSkip(store, sourceId, turn.conversationId, result.reason, itemKey, turnLatest);
           noteUncommittedSkip(result.reason, turnLatest);
           processed += turn.messages.length;
           onProgress({ sourceId, phase: "add", current: processed, total: totalMessages, message: "Capturing conversation turns" });
@@ -947,13 +1711,14 @@ async function ingestStagedMessages(
         }
         if (result.status === "pending" || result.status === "conflict") {
           const reason = result.reason ?? result.status;
-          recordScanItemSkip(store, sourceId, turn.conversationId, reason);
+          recordScanItemSkip(store, sourceId, turn.conversationId, reason, itemKey, turnLatest);
           noteUncommittedSkip(reason, turnLatest);
           processed += turn.messages.length;
           onProgress({ sourceId, phase: "add", current: processed, total: totalMessages, message: "Capturing conversation turns" });
           continue;
         }
         const ids = result.result?.l1MemoryIds ?? [];
+        if (result.status !== "stored") skipped += turn.messages.length;
         if (result.status === "stored") {
           written += ids.length;
           memoryAddAnalytics?.trackAddStarted(addAnalyticsBase);
@@ -964,13 +1729,18 @@ async function ingestStagedMessages(
           });
           reportedAdd = true;
         }
-        if (ids.length === 0) store.saveResult({ sourceId, conversationId: turn.conversationId });
-        for (const memoryId of ids) store.saveResult({ sourceId, conversationId: turn.conversationId, memoryId });
+        if (result.result?.sessionId) scannedSessionIds.push(result.result.sessionId);
+        if (ids.length === 0) store.saveResult({ sourceId, itemKey, conversationId: turn.conversationId });
+        for (const memoryId of ids) store.saveResult({ sourceId, itemKey, conversationId: turn.conversationId, memoryId });
+        checkpoints.markMessages(turn.messages);
         messageCount += turn.messages.length;
-        if (result.status === "stored") scheduleWorker?.();
       } catch (error) {
         const reason = error instanceof Error ? error.message : "native turn ingestion failed";
-        recordScanItemSkip(store, sourceId, turn.conversationId, reason);
+        activeConversationFailed = true;
+        hasUncommittedSkips = true;
+        errorCount += 1;
+        if (errors.length < 1000) errors.push(`${turn.conversationId}: ${reason}`);
+        recordScanItemSkip(store, sourceId, turn.conversationId, reason, itemKey);
         noteCaptureFailure();
         if (addAnalyticsBase && !reportedAdd) {
           memoryAddAnalytics?.trackAddStarted(addAnalyticsBase);
@@ -1004,6 +1774,11 @@ async function ingestStagedMessages(
         title: titleForTurn(sourceId, turn.messages), tags: ["agent-source", sourceId], source: sourceId,
         turnId: addAnalyticsBase.turnId, createdAt: turn.messages[0]!.createdAt, deferProcessing: true
       });
+      // Recovery belongs to an explicit history scan, not ordinary duplicate
+      // imports or incremental synchronization with unchanged configuration.
+      if (added.duplicate && (scanMode === "initial_subset" || scanMode === "full")) {
+        service.retryFailedMemoryProcessingOnScan(added.id, { source: sourceId, namespace: { source: sourceId, profileId: "default" } });
+      }
       if (!added.duplicate) {
         memoryAddAnalytics?.trackAddStarted(addAnalyticsBase);
         memoryAddAnalytics?.trackAddSucceeded({
@@ -1012,17 +1787,20 @@ async function ingestStagedMessages(
           storedCount: 1
         });
       }
-      store.saveResult({ sourceId, conversationId: turn.conversationId, memoryId: added.id });
-      if (!added.duplicate) { memoryIds.push(added.id); written += 1; }
+      store.saveResult({ sourceId, itemKey, conversationId: turn.conversationId, memoryId: added.id });
+      store.saveImportMemory(sourceId, added.id);
+      memoryIds.push(added.id);
+      if (!added.duplicate) written += 1;
+      else skipped += turn.messages.length;
+      checkpoints.markMessages(turn.messages);
     } catch (error) {
       succeeded = false;
       activeConversationFailed = true;
       const reason = error instanceof Error ? error.message : String(error);
       errorCount += 1;
       if (errors.length < 1000) errors.push(`${turn.conversationId}: ${reason}`);
-      store.saveResult({ sourceId, conversationId: turn.conversationId, error: reason });
       hasUncommittedSkips = true;
-      recordScanItemSkip(store, sourceId, turn.conversationId, reason);
+      recordScanItemSkip(store, sourceId, turn.conversationId, reason, itemKey);
       memoryAddAnalytics?.trackAddStarted(addAnalyticsBase);
       memoryAddAnalytics?.trackAddFailed({
         ...addAnalyticsBase,
@@ -1039,18 +1817,22 @@ async function ingestStagedMessages(
   }
   flush(true);
   commitConversation();
-  return { written, messageCount, errors, errorCount, latestSeenAt, retryFrom, hasUncommittedSkips };
+  return { written, skipped, messageCount, errors, errorCount, latestSeenAt, retryFrom, hasUncommittedSkips };
 }
 
 async function prepareStandaloneSource(
   store: MemoryAgentSourceScanStore,
+  checkpoints: SourceCheckpoints,
   sourceId: string,
   mode: "initial_subset" | "incremental" | "full",
   latestSeenAt: string | null,
-  previousContentHash: string | undefined,
-  checkpoint: () => Promise<void>
+  checkpoint: () => Promise<void>,
+  onProgress: (progress: ScanProgress) => void
 ): Promise<string> {
   let cursor: Parameters<ScanStore["messages"]>[1];
+  let prepared = 0;
+  const total = store.count(sourceId);
+  onProgress({ sourceId, phase: "prepare", current: 0, total });
   let currentConversation: string | null = null;
   let currentTurn: ConversationMessage[] = [];
   let hash = createHash("sha256");
@@ -1081,13 +1863,18 @@ async function prepareStandaloneSource(
   const flushConversation = () => {
     if (!currentConversation || !latest) return;
     hash.update("]");
-    const selected = mode !== "incremental" || !latestSeenAt || isAtOrAfter(latest.createdAt, latestSeenAt);
+    const contentHash = hash.digest("hex");
+    const previous = checkpoints.getCheckpoint(sourceId, currentConversation);
+    const selected = mode !== "incremental" || !previous
+      || previous.contentHash !== contentHash
+      || previous.lastCreatedAt !== latest.createdAt
+      || previous.lastMessageId !== latest.messageId;
     store.saveConversationMeta({
       sourceId,
       conversationId: currentConversation,
       lastMessageId: latest.messageId,
       lastCreatedAt: latest.createdAt,
-      contentHash: hash.digest("hex"),
+      contentHash,
       selected
     });
   };
@@ -1096,6 +1883,7 @@ async function prepareStandaloneSource(
     if (page.length === 0) break;
     for (const message of page) {
       await checkpoint();
+      if (++prepared % 100 === 0) onProgress({ sourceId, phase: "prepare", current: prepared, total });
       if (message.conversationId !== currentConversation) {
         flushTurn();
         flushConversation();
@@ -1135,7 +1923,6 @@ async function prepareStandaloneSource(
   flushConversation();
   sourceHash.update("]");
   const contentHash = sourceHash.digest("hex");
-  if (mode === "incremental" && previousContentHash !== contentHash) store.selectAllConversations(sourceId);
   return contentHash;
 }
 
@@ -1170,10 +1957,19 @@ function recordScanItemSkip(
   store: MemoryAgentSourceScanStore,
   sourceId: string,
   conversationId: string,
-  reason: string
+  reason: string,
+  itemKey = "legacy",
+  latestActivityAt?: string | null
 ): void {
   logger.warn("scan.item_skipped", { sourceId, conversationId, reason });
-  store.saveResult({ sourceId, conversationId, error: reason });
+  // Preserve v1.2.6: unfinished turns are held/revisited by the watermark,
+  // not failed imports. Unavailable capture and actual write failures still fail.
+  if (reason === "turn_cancelled" || (latestActivityAt !== undefined && sourceTurnSkipBlocksWatermark(reason) &&
+    sourceTurnSkipWatermarkEffect(reason, latestActivityAt) !== "rescan")) {
+    store.resolveItem(sourceId, conversationId, itemKey);
+    return;
+  }
+  store.saveResult({ sourceId, conversationId, itemKey, error: reason });
 }
 
 function readScanPage(store: MemoryAgentSourceScanStore, sourceId: string, cursor?: { conversationId: string; createdAt: string; messageId: string; ordinal: number }): ConversationMessage[] {
@@ -1198,112 +1994,141 @@ async function ingestAgentSkills(
     MemoryDesktopAddAnalytics,
     "trackAddStarted" | "trackAddSucceeded" | "trackAddFailed"
   >,
-  scanMode?: MemoryDesktopAddScanMode
+  scanMode?: MemoryDesktopAddScanMode,
+  isDisconnected: () => Promise<boolean> = async () => false,
+  signal?: AbortSignal,
+  waitIfPaused: () => Promise<void> = async () => undefined
 ): Promise<{ written: number; memoryIdCount: number; errorCount: number; errors: string[] }> {
+  // Each scan reads every skill again; errors of an earlier attempt no longer apply.
+  store.resolveSkillErrors(sourceId);
   const root = resolveAgentSkillRoot(sourceId);
   if (!root) return { written: 0, memoryIdCount: 0, errorCount: 0, errors: [] };
-  const skillsRoot = join(root, "skills");
   const errors: string[] = [];
   let written = 0;
   let memoryIdCount = 0;
   let errorCount = 0;
-  const pendingIds: string[] = [];
-  const flush = (force = false) => {
-    if (pendingIds.length === 0 || (!force && pendingIds.length < 100)) return;
-    service.enqueuePendingImportSummaries(INITIAL_SCAN_MESSAGE_LIMIT, pendingIds.splice(0));
-    scheduleWorker?.();
+  const reportScanErrors = (scanErrors: ReadonlyArray<{ path: string; reason: string }>) => {
+    for (const skillError of scanErrors) {
+      errorCount += 1;
+      errors.push(`skill:${skillError.path}: ${skillError.reason}`);
+      recordScanItemSkip(store, sourceId, `skill:${skillError.path}`, skillError.reason);
+    }
   };
-  for await (const filePath of findSkillFiles(skillsRoot, checkpoint)) {
-    await checkpoint();
-    const content = await readFile(filePath, "utf8");
-    await checkpoint();
-    const contentHash = createHash("sha256").update(content).digest("hex");
-    const sourceSkillId = relative(skillsRoot, dirname(filePath)).replaceAll("\\", "/");
-    const requestId = `agent-source-skill:${sourceId}:${sourceSkillId}:${contentHash}`;
-    const fileStat = await stat(filePath);
-    const turnId = `skill:${sourceSkillId}:${contentHash}`;
-    const addAnalyticsBase = {
+
+  let rootExists = false;
+  let rootComplete = true;
+  try {
+    rootExists = (await stat(root)).isDirectory();
+  } catch (error) {
+    const missing = error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
+    if (!missing) {
+      rootComplete = false;
+      reportScanErrors([{ path: root, reason: error instanceof Error ? error.message : String(error) }]);
+    }
+  }
+  const inventories: Array<{ prefix: string; inventory: AgentSkillInventory }> = [];
+  if (rootExists) {
+    inventories.push({ prefix: "", inventory: await readAgentSkillInventory(join(root, "skills"), { checkpoint }) });
+    // An absent Agent cannot load skills from the shared directory.
+    for (const shared of sharedSkillRootsForAgent(sourceId, homedir())) {
+      inventories.push({ prefix: `shared:${shared.id}/`, inventory: await readAgentSkillInventory(shared.root, { checkpoint }) });
+    }
+  }
+  const skills: AgentSkillReconcileSkill[] = [];
+  for (const { prefix, inventory } of inventories) {
+    reportScanErrors(inventory.errors);
+    for (const skill of inventory.items) {
+      if (skill.frontmatterError || skill.policyError) {
+        logger.warn("skill.metadata_unreadable", {
+          sourceId,
+          sourceSkillPath: skill.sourceSkillPath,
+          ...(skill.frontmatterError ? { frontmatterError: skill.frontmatterError } : {}),
+          ...(skill.policyError ? { policyError: skill.policyError } : {})
+        });
+      }
+      skills.push({
+        sourceSkillId: `${prefix}${skill.sourceSkillId}`,
+        sourceSkillPath: skill.sourceSkillPath,
+        title: skill.name ?? basename(skill.sourceSkillId),
+        content: skill.content,
+        contentHash: skill.contentHash,
+        modifiedAt: skill.modifiedAt,
+        ...(skill.version ? { version: skill.version } : {}),
+        ...(skill.description ? { description: skill.description } : {}),
+        disableModelInvocation: skill.disableModelInvocation,
+        ...(skill.allowImplicitInvocation === undefined ? {} : { allowImplicitInvocation: skill.allowImplicitInvocation }),
+        ...(skill.policyError ? { policyError: skill.policyError } : {}),
+        ...(skill.frontmatterError ? { frontmatterError: skill.frontmatterError } : {}),
+        hasSupportingFiles: skill.hasSupportingFiles
+      });
+    }
+  }
+  const plugins = !rootExists
+    ? { complete: rootComplete, items: [], errors: [] }
+    : sourceId === "claude_code" ? await readClaudeCodePluginSkills(root, { checkpoint })
+      : sourceId === "codex" ? await readCodexPluginSkills(root, { checkpoint }) : undefined;
+  if (plugins) reportScanErrors(plugins.errors);
+
+  await checkpoint();
+  await waitIfPaused();
+  signal?.throwIfAborted();
+  const startedAt = Date.now();
+  let result;
+  try {
+    const disconnected = await isDisconnected();
+    result = service.reconcileAgentSkills({
+      sourceAgentId: sourceId,
+      complete: rootComplete && inventories.every(({ inventory }) => inventory.complete),
+      disconnected,
+      skills,
+      ...(plugins ? {
+        registrations: plugins.items.map((plugin) => ({
+          sourceSkillId: plugin.sourceSkillId,
+          sourceSkillPath: plugin.sourceSkillPath,
+          name: plugin.name,
+          pluginId: plugin.pluginId
+        })),
+        registrationsComplete: plugins.complete
+      } : {})
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    recordScanItemSkip(store, sourceId, "skills", reason);
+    return { written, memoryIdCount, errorCount: errorCount + 1, errors: [...errors, `skills: ${reason}`] };
+  }
+  const contentHashes = new Map(skills.map((skill) => [skill.sourceSkillId, skill.contentHash]));
+  for (const item of result.skills) {
+    const analyticsBase = {
       adapterId: `agent-source:${sourceId}`,
-      conversationId: `skill:${sourceSkillId}`,
-      turnId,
+      conversationId: `skill:${item.sourceSkillId}`,
+      turnId: `skill:${item.sourceSkillId}:${contentHashes.get(item.sourceSkillId) ?? ""}`,
       layer: "Skill" as const,
       ...(scanMode ? { scanMode } : {})
     };
-    const addStartedAt = Date.now();
-    await checkpoint();
-    try {
-      const added = service.addMemory({
-        requestId,
-        adapterId: `agent-source:${sourceId}`,
-        content,
-        layer: "Skill",
-        title: frontmatterValue(content, "name") ?? sourceSkillId,
-        tags: ["agent-source", "cross-agent-skill", sourceId],
-        source: sourceId,
-        turnId,
-        createdAt: fileStat.mtime.toISOString(),
-        sourceAgentId: sourceId,
-        sourceSkillId,
-        sourceSkillPath: filePath,
-        sourceSkillVersion: frontmatterValue(content, "version") ?? contentHash,
-        sourceContentHash: contentHash,
-        deferProcessing: true
-      });
-      if (added.duplicate !== true && added.status !== "deleted") {
-        memoryAddAnalytics?.trackAddStarted(addAnalyticsBase);
-        memoryAddAnalytics?.trackAddSucceeded({
-          ...addAnalyticsBase,
-          durationMs: Date.now() - addStartedAt,
-          storedCount: 1
-        });
-      }
-      written += 1;
-      memoryIdCount += 1;
-      store.saveResult({ sourceId, conversationId: `skill:${sourceSkillId}`, memoryId: added.id });
-      if (!added.duplicate) {
-        pendingIds.push(added.id);
-        flush();
-      }
-    } catch (error) {
-      recordScanItemSkip(
-        store,
-        sourceId,
-        `skill:${sourceSkillId}`,
-        error instanceof Error ? error.message : String(error)
-      );
-      memoryAddAnalytics?.trackAddStarted(addAnalyticsBase);
-      memoryAddAnalytics?.trackAddFailed({
-        ...addAnalyticsBase,
-        durationMs: Date.now() - addStartedAt,
-        error
-      });
+    if (item.outcome === "failed") {
+      errorCount += 1;
+      errors.push(`skill:${item.sourceSkillId}: ${item.error ?? "skill import failed"}`);
+      recordScanItemSkip(store, sourceId, `skill:${item.sourceSkillId}`, item.error ?? "skill import failed");
+      memoryAddAnalytics?.trackAddStarted(analyticsBase);
+      memoryAddAnalytics?.trackAddFailed({ ...analyticsBase, durationMs: Date.now() - startedAt, error: new Error(item.error ?? "skill import failed") });
+      continue;
+    }
+    if (!item.memoryId) continue;
+    written += 1;
+    memoryIdCount += 1;
+    store.saveResult({ sourceId, conversationId: `skill:${item.sourceSkillId}`, memoryId: item.memoryId });
+    if (item.outcome === "created" || item.outcome === "updated") {
+      memoryAddAnalytics?.trackAddStarted(analyticsBase);
+      memoryAddAnalytics?.trackAddSucceeded({ ...analyticsBase, durationMs: Date.now() - startedAt, storedCount: 1 });
     }
   }
-  await checkpoint();
-  flush(true);
+  if (result.skills.some((item) => item.outcome === "created" || item.outcome === "updated")) scheduleWorker?.();
   return { written, memoryIdCount, errorCount, errors };
 }
 
-async function* findSkillFiles(root: string, checkpoint: () => Promise<void>): AsyncGenerator<string> {
-  yield* visit(root, 0);
-
-  async function* visit(directory: string, depth: number): AsyncGenerator<string> {
-    await checkpoint();
-    let entries;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch (error) {
-      if (isNodeError(error) && error.code === "ENOENT") return;
-      throw error;
-    }
-    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
-      await checkpoint();
-      if (entry.name === "memmy-memory" || entry.name === "node_modules" || entry.name === ".git") continue;
-      const path = join(directory, entry.name);
-      if (entry.isFile() && entry.name.toLowerCase() === "skill.md") yield path;
-      else if (depth < 2 && entry.isDirectory()) yield* visit(path, depth + 1);
-    }
-  }
+/** The user removed this Agent's connection; its skills stop being shared. */
+function isUserDisconnected(source: PersistedSourceState | undefined): boolean {
+  return source?.autoInjectSuppressed === true;
 }
 
 function agentRootDirectory(sourceId: string): string | null {
@@ -1311,6 +2136,7 @@ function agentRootDirectory(sourceId: string): string | null {
     case "cursor": return join(homedir(), ".cursor");
     case "claude_code": return resolveClaudeCodeHomeDirectory();
     case "codex": return resolveCodexHomeDirectory();
+    case "antigravity": return antigravityConfigDirectory();
     case "opencode": return resolveOpencodeConfigDirectory();
     case "openclaw": return resolveOpenclawStateDirectory();
     case "hermes": return resolveHermesHomeDirectory();
@@ -1320,15 +2146,6 @@ function agentRootDirectory(sourceId: string): string | null {
     case "qwenwork": return resolveQwenworkHomeDirectory();
     default: return null;
   }
-}
-
-function frontmatterValue(content: string, key: string): string | undefined {
-  if (!content.startsWith("---")) return undefined;
-  const end = content.indexOf("\n---", 3);
-  if (end < 0) return undefined;
-  return content.slice(3, end)
-    .match(new RegExp(`^${key}:\\s*["']?([^\\n"']+)["']?\\s*$`, "im"))?.[1]
-    ?.trim();
 }
 
 function persistentScanMode(value: string | undefined): MemoryDesktopAddScanMode | undefined {
@@ -1344,13 +2161,15 @@ function titleForTurn(sourceId: string, messages: readonly ConversationMessage[]
 function normalizeScanInput(value: unknown): {
   sourceId: string;
   mode?: "initial_subset" | "incremental" | "full";
+  waitForProcessing?: boolean;
 } {
   const input = record(value);
+  if (input.mode !== undefined && !["initial_subset", "incremental", "full"].includes(String(input.mode))) throw new MemoryServiceError("invalid_argument", "Invalid scan mode");
   const sourceId = typeof input.sourceId === "string" && input.sourceId.trim() ? input.sourceId.trim() : "all";
   const mode = input.mode === "initial_subset" || input.mode === "incremental" || input.mode === "full"
     ? input.mode
     : undefined;
-  return { sourceId, ...(mode ? { mode } : {}) };
+  return { sourceId, ...(mode ? { mode } : {}), ...(input.waitForProcessing === true ? { waitForProcessing: true } : {}) };
 }
 
 function emptyScanState(): AgentSourceScanState {
@@ -1386,15 +2205,23 @@ async function loadState(path: string): Promise<PersistedState> {
       const status = source.status === "skill_installed" || source.status === "plugin_installed" ? source.status : "not_connected";
       return [sourceId, {
         status,
-        ...(source.autoInjectSuppressed === true ? { autoInjectSuppressed: true } : {}),
+        ...(source.autoInjectSuppressed === true ? {
+          autoInjectSuppressed: true,
+          ...(typeof source.suppressedRevision === "number" && Number.isSafeInteger(source.suppressedRevision) && source.suppressedRevision >= 0
+            ? { suppressedRevision: source.suppressedRevision }
+            : {})
+        } : {}),
         messageCount: typeof source.messageCount === "number" && Number.isFinite(source.messageCount) ? Math.max(0, Math.floor(source.messageCount)) : 0,
         lastScannedAt: typeof source.lastScannedAt === "string" ? source.lastScannedAt : null,
         latestSeenAt: typeof source.latestSeenAt === "string" ? source.latestSeenAt : null,
+        ...(source.recoveryPending === true ? { recoveryPending: true } : {}),
+        ...(typeof source.syncBoundaryAt === "string" ? { syncBoundaryAt: source.syncBoundaryAt } : {}),
         ...(typeof source.contentHash === "string" ? { contentHash: source.contentHash } : {})
       } satisfies PersistedSourceState];
     }));
     const state: PersistedState = {
       version: 2,
+      legacyRecoveryChecked: value.legacyRecoveryChecked === true,
       sources
     };
     if (value.version !== 2 || hasLegacyIds) await writeState(path, state);
@@ -1492,12 +2319,18 @@ async function writeState(path: string, state: PersistedState, signal?: AbortSig
   }
 }
 
+function isSuppressionSuperseded(suppressedRevision: number | undefined, event: ConnectionEvent | undefined): boolean {
+  return typeof suppressedRevision === "number"
+    && typeof event?.revision === "number"
+    && event.revision > suppressedRevision;
+}
+
 function connectionStatus(sourceId: string): AgentConnectionStatus {
   return agentConnectionKind(sourceId) === "plugin" ? "plugin_installed" : "skill_installed";
 }
 
 function agentConnectionKind(sourceId: string): "plugin" | "skill" {
-  return ["cursor", "claude_code", "codex", "opencode", "openclaw", "hermes", "deepseek_harness"].includes(sourceId)
+  return ["cursor", "claude_code", "codex", "antigravity", "opencode", "openclaw", "hermes", "deepseek_harness"].includes(sourceId)
     ? "plugin"
     : "skill";
 }
@@ -1510,4 +2343,35 @@ function record(value: unknown): Record<string, unknown> {
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
+}
+
+/** Surface an interrupted Memory job as paused so every UI can resume or cancel it. */
+function restoredScanState(directory: string): AgentSourceScanState {
+  if (!existsSync(directory)) return emptyScanState();
+  let latest: AgentSourceScanState = emptyScanState();
+  let latestAt = 0;
+  for (const name of readdirSync(directory).filter((name) => name.endsWith(".sqlite"))) {
+    let db: InstanceType<typeof Database> | undefined;
+    try {
+      db = new Database(join(directory, name), { readonly: true, fileMustExist: true });
+      const row = db.prepare("SELECT * FROM scan_meta WHERE id=1").get() as { attempt_id?: string; attempt_started_at?: string; completion?: string; error?: string; job_id: string; source_id: string; mode: AgentSourceScanState["mode"]; phase: string; created_at: string; updated_at: string } | undefined;
+      if (!row || !/^[a-zA-Z0-9_-]{1,128}$/.test(row.job_id)) continue;
+      if (Date.parse(row.updated_at) < latestAt) continue;
+      latestAt = Date.parse(row.updated_at);
+      if (row.completion) { latest = JSON.parse(row.completion) as AgentSourceScanState; continue; }
+      if (row.phase === "done") { latest = emptyScanState(); continue; }
+      // scan_meta.mode describes the last source, not the global request.
+      // Legacy global jobs have no reliable request mode; retain their per-source
+      // recovery behavior instead of forcing one source's mode on all others.
+      const requestedMode = readScanRequestedMode(db);
+      latest = { ...emptyScanState(), attemptId: row.attempt_id ?? `${row.job_id}:legacy`,
+        ...(row.phase === "failed" ? { completedAt: row.updated_at, error: row.error ?? "Agent source import failed" } : {}), jobId: row.job_id, sourceId: row.source_id, mode: requestedMode === undefined ? (row.source_id === "all" ? null : row.mode) : requestedMode,
+        startedAt: row.attempt_started_at ?? row.created_at,
+        progress: row.phase === "failed" ? null : { sourceId: row.source_id, phase: "stopped", current: 0, total: 0, message: "Interrupted scan is ready to resume" }
+      };
+    } catch (error) {
+      logger.warn("scan.restore_failed", { file: name, ...memoryErrorFields(error) });
+    } finally { db?.close(); }
+  }
+  return latest;
 }

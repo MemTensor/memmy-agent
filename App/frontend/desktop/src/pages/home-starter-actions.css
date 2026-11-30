@@ -1,0 +1,33 @@
+.home-prompt-suggestions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 2px 16px;
+}
+.home-prompt-suggestions button {
+  display: flex;
+  align-items: center;
+  width: auto;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 7px 12px;
+  border: 1px solid var(--border-content-panel);
+  border-radius: 8px;
+  background: var(--color-background-paper);
+  color: color-mix(in srgb, var(--color-text-ink) 74%, transparent);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.home-prompt-suggestions button span { overflow-wrap: anywhere; }
+.home-prompt-suggestions button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-text-ink) 3%, var(--color-background-paper));
+  color: var(--color-text-ink);
+}
+.home-prompt-suggestions button:disabled {
+  cursor: default;
+  color: color-mix(in srgb, var(--color-text-ink) 62%, transparent);
+}

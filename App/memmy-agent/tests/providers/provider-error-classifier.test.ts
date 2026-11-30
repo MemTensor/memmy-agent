@@ -32,6 +32,7 @@ function imageFacts(overrides: Partial<ImageInputErrorFacts> = {}): ImageInputEr
 
 describe("classifyQuotaExhaustion", () => {
   it.each([
+    facts({ provider: "memmy_account", errorCode: "40308" }),
     facts({ provider: "memmy_account", errorCode: "40309" }),
     facts({ provider: "memmy_account", errorCode: "40308" }),
     facts({ provider: "memmy_account", errorCode: "CREDIT_INSUFFICIENT" }),

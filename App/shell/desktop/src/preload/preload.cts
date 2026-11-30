@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer }: typeof import("electron") = require("electron");
+const { contextBridge, ipcRenderer, webUtils }: typeof import("electron") = require("electron");
 type IpcRendererEvent = import("electron").IpcRendererEvent;
 type DesktopAppInfo = import("@memmy/desktop-interface").DesktopAppInfo;
 type DesktopUpdateCheckResult = import("@memmy/desktop-interface").DesktopUpdateCheckResult;
@@ -86,6 +86,10 @@ interface MemmyPreloadApi {
   openMailto(mailtoUrl: string): Promise<void>;
   copyImageToClipboard(request: DesktopImageActionRequest): Promise<void>;
   saveImage(request: DesktopImageActionRequest): Promise<DesktopImageSaveResult>;
+  getPathForFile(file: File): string;
+  getSystemFileIcon(filePath: string): Promise<DesktopSystemFileIconResult>;
+  getSystemFolderIcon(kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult>;
+  showItemInFolder(filePath: string): Promise<void>;
   saveFile(request: DesktopImageActionRequest): Promise<DesktopImageSaveResult>;
   saveCreditsExport(id: string, query: CreditsUsageExportQuery): Promise<DesktopCreditsExportResult>;
   cancelCreditsExport(id: string): void;
@@ -110,6 +114,10 @@ interface MemmyPreloadApi {
   setPetWindow(enabled: boolean, target?: { route?: string; hash?: string; agentChatId?: string; petIntent?: "user" }): Promise<void>;
   hidePetWindow(): Promise<void>;
   onRouteTargetRequest(callback: (target: { route?: string; hash?: string; agentChatId?: string }) => void): () => void;
+  /** 浏览器里的邀请链接用 memmy://invite/<code> 唤起桌面端，界面收到邀请码后弹「加入项目」。 */
+  onInviteLink(callback: (code: string) => void): () => void;
+  /** 取走界面就绪前收到的邀请（冷启动时链接比界面先到）。 */
+  takeInviteLinks(): Promise<string[]>;
   onEmbeddedBrowserOpen(callback: (url: string, owner?: { scopeKey?: string; sourceGuestId?: number }) => void): () => void;
   onEmbeddedBrowserClose(callback: (tabId: number) => void): () => void;
   copyEmbeddedBrowserTabMention(tabId: number): Promise<void>;
@@ -351,6 +359,22 @@ const memmyPreloadApi: MemmyPreloadApi = {
     return ipcRenderer.invoke("memmy:save-image", request);
   },
 
+  getPathForFile(file: File): string {
+    return webUtils.getPathForFile(file);
+  },
+
+  async getSystemFileIcon(filePath: string): Promise<DesktopSystemFileIconResult> {
+    return ipcRenderer.invoke("memmy:get-system-file-icon", filePath);
+  },
+
+  async getSystemFolderIcon(kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult> {
+    return ipcRenderer.invoke("memmy:get-system-folder-icon", kind);
+  },
+
+  async showItemInFolder(filePath: string): Promise<void> {
+    return ipcRenderer.invoke("memmy:show-item-in-folder", filePath);
+  },
+
   async saveFile(request: DesktopImageActionRequest): Promise<DesktopImageSaveResult> {
     return ipcRenderer.invoke("memmy:save-file", request);
   },
@@ -445,6 +469,22 @@ const memmyPreloadApi: MemmyPreloadApi = {
     };
     ipcRenderer.on("memmy:route-target-request", listener);
     return () => ipcRenderer.removeListener("memmy:route-target-request", listener);
+  },
+
+  onInviteLink(callback: (code: string) => void): () => void {
+    const listener = (_event: IpcRendererEvent, code: unknown) => {
+      // 主进程已经校验过格式，这里再挡一次：只有 16–32 位邀请码字符才交给界面。
+      if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{16,32}$/.test(code)) return;
+      callback(code);
+    };
+    ipcRenderer.on("memmy:open-invite", listener);
+    return () => ipcRenderer.removeListener("memmy:open-invite", listener);
+  },
+
+  async takeInviteLinks(): Promise<string[]> {
+    const pending = await ipcRenderer.invoke("memmy:take-invite-links");
+    if (!Array.isArray(pending)) return [];
+    return pending.filter((code): code is string => typeof code === 'string' && /^[A-Za-z0-9_-]{16,32}$/.test(code));
   },
 
   onEmbeddedBrowserOpen(callback: (url: string, owner?: { scopeKey?: string; sourceGuestId?: number }) => void): () => void {

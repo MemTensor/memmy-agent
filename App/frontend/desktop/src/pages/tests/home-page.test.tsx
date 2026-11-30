@@ -40,9 +40,13 @@ import {
   requestNewSessionReset,
   requestAgentRestart,
   requestAgentStop,
+  replaceVoiceTranscript,
+  trackVoiceTranscriptEdit,
   resolveComposerCommandDraft,
   shouldAcceptAgentStatusResult,
   submitAgentComposerMessage,
+  queuedMediaToPendingAttachment,
+  uploadedMediaToPendingAttachment,
   thinkingPayloadForSend,
   toReadableAsrError,
   updateAgentComposerOverlayHeight,
@@ -91,6 +95,7 @@ describe("HomePage", () => {
     );
 
     expect(html).toContain("分配一个任务或提问任何问题...");
+    expect(html).toContain('class="thread-toolbar__button" aria-label="展开右栏"');
     expect(html).toContain("添加图片和文件");
     expect(html).toContain("语音输入");
     expect(html).toContain("发送");
@@ -108,8 +113,7 @@ describe("HomePage", () => {
     expect(html).not.toContain("停止");
     expect(html).not.toContain('data-icon="image-plus"');
     expect(html).not.toContain('data-icon="pause"');
-    expect(html).toContain("内容由 AI 生成，请仔细甄别");
-    expect(html).toContain("text-center text-[11px] text-text-ink/40 mt-4");
+    expect(html).not.toContain("内容由 AI 生成，请仔细甄别");
     expect(html).not.toContain("未选择任何文件");
   });
 
@@ -120,7 +124,7 @@ describe("HomePage", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
     const styles = readFileSync(stylesSourcePath, "utf8");
     const chipStyles = styles.slice(
-      styles.indexOf(".composer-command-chip-slot {"),
+      styles.indexOf(".composer-command-chip {"),
       styles.indexOf(".home-project-picker {")
     );
 
@@ -139,7 +143,9 @@ describe("HomePage", () => {
     expect(html).toContain("lucide-x");
     expect(chipStyles).toContain("height: 32px;");
     expect(chipStyles).toContain("border-radius: 9px;");
-    expect(chipStyles).toContain("bottom: 12px;");
+    // 引用任务与 Goal 的 chip 跟着工具行走：不再用绝对定位浮在输入框左下角，那里是 + 按钮的位置。
+    expect(styles).toMatch(/\.composer-mention-chips\s*{[^}]*flex:\s*0 1 auto;/s);
+    expect(styles).not.toContain(".composer-command-chip-slot");
     expect(chipStyles).toContain(".composer-command-chip:hover");
     expect(chipStyles).toContain("border: 0;");
     expect(chipStyles).toContain("opacity: 0;");
@@ -149,7 +155,7 @@ describe("HomePage", () => {
     expect(chipStyles).toMatch(/\.composer-command-chip__leading\s*{[^}]*display:\s*inline-flex;/s);
     expect(source.match(/<ComposerCommandChip/g)).toHaveLength(2);
     expect(source.match(/value=\{composerInput\}/g)).toHaveLength(2);
-    expect(source).toContain("setCurrentComposerDraft(buildComposerCommandDraft(selectedComposerCommand, value));");
+    expect(source).toContain('setComposerDraftForScope(chatScopeKey, buildComposerCommandDraft(selectedComposerCommand, value), "manual");');
     expect(source).toContain("selectedComposerCommandsByScope[chatScopeKey] ?? null");
     expect(source).toContain("setSelectedComposerCommandForScope(chatScopeKey, COMPOSER_GOAL_COMMAND);");
     expect(source).toContain('label={t("home.command.goalChip")}');
@@ -255,14 +261,14 @@ describe("HomePage", () => {
     expect(agentStatusText("connected", "agent_chat", (key, values) => `${key}:${values?.model ?? ""}`)).toBeNull();
     expect(agentStatusText("connecting", null, (key) => key)).toBe("home.agent.connecting");
     expect(agentStatusText("reconnecting", null, (key) => key)).toBe("home.agent.reconnecting");
-    expect(agentStatusText("error", null, (key) => key)).toBe("home.agent.failed");
+    expect(agentStatusText("error", null, (key) => key)).toBe("home.agent.connecting");
     expect(agentStatusText("error", null, (key) => key, {
       startupIssue: "model_config_invalid"
     })).toBe("home.modelSelector.unavailable");
     expect(agentStatusText("error", null, (key) => key, {
       startupIssue: "model_config_invalid",
       hasConnected: true
-    })).toBe("home.agent.failed");
+    })).toBe("home.agent.connecting");
   });
 
   it("shows the specific queue steer failure messages", () => {
@@ -331,14 +337,14 @@ describe("HomePage", () => {
     expect(source).toContain("const activeConversationTitle = state.agent.currentSessionKey");
     expect(source).toContain("const activeImTitleDisplay = imChannelTitleDisplay(activeConversationTitle);");
     expect(source).toContain("formatConversationTitleForDisplay(activeImTitleDisplay?.title ?? activeConversationTitle)");
-    expect(source).toContain("topBar={hasActiveConversation ? (");
+    expect(source).toContain("topBar={hasConversationShell ? (");
     expect(source).toContain("<AgentThreadToolbar");
     expect(source).toContain("title={activeConversationTitleDisplay}");
     expect(source).toContain("titleTrailing={activeImTitleDisplay ? <ImChannelTitleIcon");
     expect(source).not.toContain("selectedDraftProject?.name");
-    expect(source).toContain("topBarBorder={hasActiveConversation}");
-    expect(source).toContain("topBarInset={hasActiveConversation ? false : undefined}");
-    expect(source).toContain("windowsTitlebarSafe={hasActiveConversation}");
+    expect(source).toContain("topBarBorder={hasConversationShell}");
+    expect(source).toContain("topBarInset={hasConversationShell ? false : undefined}");
+    expect(source).toContain("windowsTitlebarSafe={hasConversationShell}");
     expect(source).not.toContain("agent-conversation-titlebar");
     expect(source).toContain("app-frame-page-content agent-conversation-scroll flex-1 overflow-y-auto");
     expect(source).toContain("onScroll={handleAgentConversationScroll}");
@@ -391,9 +397,9 @@ describe("HomePage", () => {
     expect(source).toContain("state.agent.composerPendingAttachmentsByScope");
     expect(source).toContain("agentActions.composerDraftUpdated(scopeKey, nextValue)");
     expect(source).toContain("const sendScopeKey = chatScopeKey;");
-    expect(source).toContain("clearComposer: () => stageComposerForSend(sendScopeKey)");
-    expect(source).toContain("restoreComposer: () => restoreComposerAfterFailedSend(");
-    expect(source).toContain("settleComposer: () => settleComposerAfterSend(sendScopeKey, submittedAttachments)");
+    expect(source).toContain("if (!fromRecommendation) stageComposerForSend(sendScopeKey)");
+    expect(source).toContain("if (!fromRecommendation) restoreComposerAfterFailedSend(");
+    expect(source).toContain("if (!fromRecommendation) settleComposerAfterSend(sendScopeKey, submittedAttachments)");
     expect(source).not.toContain("useState<Record<string, string>>({})");
     expect(source).not.toContain("useState<Record<string, PendingAttachment[]>>({})");
     expect(source).not.toContain("composerMediaErrorByScope");
@@ -512,8 +518,8 @@ describe("HomePage", () => {
     expect(source).toContain('className="home-project-picker__projects"');
     expect(source).toContain('className="home-project-picker__actions"');
     expect(optionStyles).toContain("min-height: 32px;");
-    expect(styles).toContain(".home-project-picker__option--action {\n  min-height: 30px;");
-    expect(source).toContain("<ChevronDown");
+    expect(styles).toContain(".home-project-picker__option--action {\n  min-height: 40px;");
+    expect(source).not.toContain("<ChevronDown");
     expect(source).not.toContain("<FolderPlus");
     expect(source).toContain("<LucidePlus");
   });
@@ -537,7 +543,7 @@ describe("HomePage", () => {
 
   it("passes the current UI language into agent websocket messages", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
-    const sendBlock = source.slice(source.indexOf("async function sendMessage()"), source.indexOf("  /**\n   * 停止当前 Agent 回合"));
+    const sendBlock = source.slice(source.indexOf("async function sendMessage("), source.indexOf("  /**\n   * 停止当前 Agent 回合"));
 
     expect(source).toContain("const { language, t } = useTranslation();");
     expect(sendBlock).toContain("language,");
@@ -545,10 +551,10 @@ describe("HomePage", () => {
 
   it("intercepts exact local slash commands before normal message submission", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
-    const sendBlock = source.slice(source.indexOf("async function sendMessage()"), source.indexOf("  /**\n   * 停止当前 Agent 回合"));
+    const sendBlock = source.slice(source.indexOf("async function sendMessage("), source.indexOf("  /**\n   * 停止当前 Agent 回合"));
     const localSlashBlock = source.slice(source.indexOf("function runExactLocalSlashCommand"), source.indexOf("  /**\n   * 停止当前 Agent 回合"));
 
-    expect(sendBlock).toContain("if (runExactLocalSlashCommand(input))");
+    expect(sendBlock).toContain("if (!fromRecommendation && runExactLocalSlashCommand(input))");
     expect(sendBlock.indexOf("runExactLocalSlashCommand(input)")).toBeLessThan(sendBlock.indexOf("submitAgentComposerMessage({"));
     expect(localSlashBlock).toContain("if (pendingAttachments.length > 0) return false;");
     expect(localSlashBlock).toContain('normalized === "/last-compaction"');
@@ -557,6 +563,17 @@ describe("HomePage", () => {
     expect(localSlashBlock).toContain("requestHistoryDagPanel();");
     expect(localSlashBlock).toContain('normalized === "/status"');
     expect(localSlashBlock).toContain("requestStatusPanel();");
+  });
+
+  it("sends home recommendations directly without staging composer content", () => {
+    const source = readFileSync(homePageSourcePath, "utf8");
+    const sendBlock = source.slice(source.indexOf("async function sendMessage("), source.indexOf("async function removeQueuedMessage"));
+
+    expect(source).toContain("onSend={(prompt) => void sendMessage(prompt)}");
+    expect(sendBlock).toContain("const messageInput = suggestedPrompt ?? input;");
+    expect(sendBlock).toContain("const submittedAttachments = fromRecommendation ? [] : [...pendingAttachments];");
+    expect(sendBlock).toContain("content: contentWithReferences,");
+    expect(sendBlock).toContain("clearComposer: () => { if (!fromRecommendation) stageComposerForSend(sendScopeKey); }");
   });
 
   it("keeps last-compaction as a local composer panel backed by the session HTTP snapshot", () => {
@@ -586,14 +603,27 @@ describe("HomePage", () => {
     const startVoiceInput = source.slice(startVoiceInputStart, finishVoiceInputStart);
     const finishVoiceInput = source.slice(finishVoiceInputStart, toggleVoiceInputStart);
 
-    expect(startVoiceInput).toContain("setCurrentComposerMediaError(toReadableAsrError(error, t))");
-    expect(finishVoiceInput).toContain("setCurrentComposerMediaError(toReadableAsrError(error, t))");
+    expect(startVoiceInput).toContain('setComposerMediaErrorForScope(capture.scopeKey, toReadableAsrError(error, t))');
+    expect(finishVoiceInput).toContain('setComposerMediaErrorForScope(scopeKey, toReadableAsrError(error, t))');
     expect(startVoiceInput).not.toContain("agentActions.failed");
     expect(finishVoiceInput).not.toContain("agentActions.failed");
-    expect(source).toContain("MicrophonePermissionError");
-    expect(source).toContain("microphonePermissionDeniedMessageKey");
+    expect(source).toContain("mergeVoiceInputLines(capture.lines, line)");
+    expect(source).toContain("setComposerDraftForScope(scopeKey");
+    expect(source).toContain("replaceVoiceTranscript(current, capture.range, text)");
+    expect(finishVoiceInput).toContain("const { scopeKey } = capture;");
     expect(source).toContain("asr.error.microphonePermissionDenied.mac");
     expect(source).toContain("asr.error.microphonePermissionDenied.windows");
+  });
+
+  it("replaces provisional voice text without duplicating the final transcript", () => {
+    const partial = replaceVoiceTranscript("已有内容", null, "你");
+    expect(partial).toEqual({ value: "已有内容\n你", range: { start: 5, text: "你" } });
+    expect(replaceVoiceTranscript(partial.value, partial.range, "你好").value).toBe("已有内容\n你好");
+    expect(replaceVoiceTranscript("已有内容\n你，继续输入", partial.range, "你好").value).toBe("已有内容\n你好，继续输入");
+  });
+
+  it("never replaces matching user text when the provisional range was removed", () => {
+    expect(replaceVoiceTranscript("你好", { start: 3, text: "你好" }, "最终结果").value).toBe("你好\n最终结果");
   });
 
   it("uses the send button disabled state when handling Enter submit", () => {
@@ -610,7 +640,9 @@ describe("HomePage", () => {
     expect(agentChatScopeKey(null, 3)).toBe("draft-3");
     expect(hasActiveAgentConversation("chat-1", 1)).toBe(true);
     expect(hasActiveAgentConversation("chat-1", 0)).toBe(false);
+    expect(hasActiveAgentConversation("chat-1", 0, true)).toBe(true);
     expect(hasActiveAgentConversation(null, 1)).toBe(false);
+    expect(hasActiveAgentConversation(null, 0, true)).toBe(false);
   });
 
   it("keeps composer drafts isolated by chat scope", () => {
@@ -638,7 +670,7 @@ describe("HomePage", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
     const styles = readFileSync(stylesSourcePath, "utf8");
 
-    expect(source).toContain('${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40');
+    expect(source).toContain('${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm rounded-card-lg bg-background-paper');
     expect(source).not.toContain("agent-composer-input--command-selected");
     expect(styles).not.toContain("padding-left: 86px;");
     expect(source).toContain('className="relative agent-composer-shell agent-composer-shell--expanded rounded-card-lg"');
@@ -654,7 +686,7 @@ describe("HomePage", () => {
     const styles = readFileSync(stylesSourcePath, "utf8");
     const conversationColumnRule = styles.match(/\.agent-workspace-layout > \.agent-conversation-panel\s*\{[^}]*\}/)?.[0] ?? "";
 
-    expect(source).toContain('className="home-empty-column"');
+    expect(source).toContain('className="home-empty-column home-empty-input"');
     expect(styles).toMatch(/\.home-empty-column\s*{[^}]*width:\s*clamp\(min\(100%,\s*40rem\),\s*62cqw,\s*var\(--home-column-max,\s*50rem\)\);/s);
     expect(styles).toMatch(/\.home-empty-column\s*{[^}]*max-width:\s*min\(\s*100%,\s*max\(calc\(100cqw - 2 \* var\(--agent-column-min-gap,\s*80px\)\),\s*min\(100%,\s*20rem\)\)\s*\);/s);
     expect(styles).toMatch(/\.agent-conversation-content\s*{[^}]*--agent-conversation-track:\s*min\(832px,\s*100cqw\);[^}]*width:\s*calc\(var\(--agent-conversation-track\) - 2 \* var\(--agent-conversation-inset\)\);/s);
@@ -667,13 +699,14 @@ describe("HomePage", () => {
     expect(source).toContain('className="agent-conversation-content agent-conversation-column space-y-3"');
     expect(source).toContain('className="agent-conversation-content agent-conversation-content--composer agent-conversation-column"');
     const composerRule = styles.match(/\.agent-conversation-composer\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(composerRule).toContain("padding: 40px var(--codex-content-padding-x) 0;");
+    expect(composerRule).toContain("padding: 40px var(--codex-content-padding-x) 36px;");
     expect(styles).toContain("container-name: agent-workspace;");
     expect(source).toContain("const threadPanel = useAgentThreadPanel({");
     expect(source).toContain("className={`agent-workspace-layout ${threadPanelMotionClass}`}");
-    expect(source).toContain('style={{ "--thread-panel-offset": `${threadPanel.offset}px` } as CSSProperties}');
-    expect(source).toContain("topBarStyle={hasActiveConversation ? { right: threadPanel.offset } : undefined}");
-    expect(source).toContain("sidePanel={sidePanelMounted ? (\n        <AgentThreadPanel");
+    expect(source).toContain('style={{ "--thread-panel-offset": `${features.sidePanelWidth ?? threadPanel.offset}px` } as CSSProperties}');
+    expect(source).toContain("topBarStyle={{ right: features.sidePanelWidth ?? threadPanel.offset }}");
+    expect(source).toContain("topBarClassName={`thread-topbar ${threadPanelMotionClass}`}");
+    expect(source).toContain("sidePanel={features.sidePanel ?? (sidePanelMounted ? (\n        <AgentThreadPanel");
     expect(source).toContain("<AgentThreadPanel");
     expect(styles).toMatch(/body\.memmy-thread-panel-fullscreen \.app-frame-main\s*\{[^}]*isolation:\s*auto;/s);
     expect(styles).toMatch(/body\.memmy-thread-panel-fullscreen \.app-frame-content-topbar\.thread-topbar\s*\{[^}]*display:\s*none;/s);
@@ -681,6 +714,7 @@ describe("HomePage", () => {
     expect(source).not.toContain("<SlidersHorizontal");
     expect(conversationColumnRule).toContain("margin-right: var(--thread-panel-offset, 0px);");
     expect(conversationColumnRule).toContain("transition: margin-right 200ms cubic-bezier(0, 0, 0.2, 1);");
+    expect(styles).toMatch(/\.agent-workspace-layout > \.home-empty-screen\s*\{[^}]*margin-right: var\(--thread-panel-offset, 0px\);/s);
     expect(styles).toMatch(/\.thread-panel-motion--closing[^{]*\{[^}]*transition-duration:\s*150ms;[^}]*cubic-bezier\(0\.4, 0, 1, 1\)/s);
     expect(styles).toMatch(/\.thread-panel\s*\{[^}]*position:\s*absolute;[^}]*z-index:\s*20;/s);
   });
@@ -688,7 +722,7 @@ describe("HomePage", () => {
   it("lets expanded conversation text use the full width above the action footer", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
     const composerStart = source.indexOf('className="agent-conversation-composer"');
-    const textareaStart = source.indexOf("<textarea", composerStart);
+    const textareaStart = source.indexOf("<ComposerHighlightedTextarea", composerStart);
     const toolbarStart = source.indexOf('className="agent-composer-toolbar"', textareaStart);
     const textareaSource = source.slice(textareaStart, toolbarStart);
 
@@ -705,12 +739,12 @@ describe("HomePage", () => {
 
     const shell = window.document.createElement("div");
     shell.className = "agent-composer-shell agent-composer-shell--expanded";
-    const textarea = window.document.createElement("textarea");
-    textarea.className = "agent-composer-input--conversation";
-    shell.append(textarea);
+    const editor = window.document.createElement("textarea");
+    editor.className = "agent-composer-input--conversation";
+    shell.append(editor);
     window.document.body.append(shell);
 
-    expect(window.getComputedStyle(textarea).paddingRight).toBe("16px");
+    expect(window.getComputedStyle(editor).paddingRight).toBe("16px");
   });
 
   it("keeps the single-line conversation composer on a 76px field with the first line 12px from the top", () => {
@@ -723,13 +757,13 @@ describe("HomePage", () => {
     composer.className = "agent-conversation-composer";
     const shell = window.document.createElement("div");
     shell.className = "agent-composer-shell agent-composer-shell--expanded";
-    const textarea = window.document.createElement("textarea");
-    textarea.className = "agent-composer-input--single agent-composer-input--conversation py-3 text-sm";
-    shell.append(textarea);
+    const editor = window.document.createElement("textarea");
+    editor.className = "agent-composer-input--single agent-composer-input--conversation py-3 text-sm";
+    shell.append(editor);
     composer.append(shell);
     window.document.body.append(composer);
 
-    const computed = window.getComputedStyle(textarea);
+    const computed = window.getComputedStyle(editor);
     expect(computed.height).toBe("76px");
     expect(computed.fontSize).toBe("15px");
     expect(computed.lineHeight).toBe("26.25px");
@@ -744,7 +778,7 @@ describe("HomePage", () => {
     expect(source).toContain("useLayoutEffect(() => {\n    if (!inputRef.current) {\n      return;\n    }\n    resizeComposerInput(inputRef.current);\n  }, [input, hasActiveConversation]);");
   });
 
-  it("applies the composer single-line treatment only while the textarea is one line", () => {
+  it("applies the composer single-line treatment only while the input is one line", () => {
     vi.stubGlobal("window", {
       getComputedStyle: () => ({
         lineHeight: "24px",
@@ -753,7 +787,7 @@ describe("HomePage", () => {
       })
     });
 
-    const element = { clientHeight: 48, scrollHeight: 48 } as HTMLTextAreaElement;
+    const element = { clientHeight: 48, scrollHeight: 48 } as HTMLElement;
     expect(isSingleLineComposerInput(element)).toBe(true);
 
     Object.defineProperty(element, "scrollHeight", { value: 76 });
@@ -814,7 +848,7 @@ describe("HomePage", () => {
 
   it("prechecks platform quota only for the resolved account-sourced candidate", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
-    const sendBlock = source.slice(source.indexOf("async function sendMessage()"), source.indexOf("async function removeQueuedMessage"));
+    const sendBlock = source.slice(source.indexOf("async function sendMessage("), source.indexOf("async function removeQueuedMessage"));
 
     expect(sendBlock).toContain('resolvedConversationModel.candidate?.source === "platform"');
     expect(sendBlock).toContain("isAccountTokenQuotaExhausted(state.bootstrap)");
@@ -871,7 +905,7 @@ describe("HomePage", () => {
     );
     const conversationComposer = source.slice(
       source.indexOf("{state.agent.currentChatId && currentGoal ? ("),
-      source.indexOf('<p className="agent-conversation-disclaimer">')
+      source.indexOf('<input ref={fileInputRef}', source.indexOf("{state.agent.currentChatId && currentGoal ? ("))
     );
     expect(agentComposerPrimaryAction({ isRunning: true, isGoalActive: true, hasIntent: false })).toBe("stop");
     expect(agentComposerPrimaryAction({ isRunning: true, isGoalActive: true, hasIntent: true })).toBe("send");
@@ -892,7 +926,7 @@ describe("HomePage", () => {
       source.indexOf("/**\n   * Updates the input draft")
     );
     const sendBlock = source.slice(
-      source.indexOf("async function sendMessage()"),
+      source.indexOf("async function sendMessage("),
       source.indexOf("/**\n   * Stops the current Agent turn.")
     );
 
@@ -1168,12 +1202,13 @@ describe("HomePage", () => {
     expect(html).toContain('data-testid="agent-file-icon-docx"');
     expect(html).toContain('data-testid="agent-file-icon-xlsx"');
     expect(html).toContain('data-testid="agent-file-icon-pptx"');
-    expect(html).toContain('data-testid="agent-file-icon-file"');
     expect(html).toContain("agent-attachment-card__file-tile--pdf");
     expect(html).toContain("agent-attachment-card__file-tile--docx");
     expect(html).toContain("agent-attachment-card__file-tile--xlsx");
     expect(html).toContain("agent-attachment-card__file-tile--pptx");
-    expect(html).toContain("agent-attachment-card__file-tile--file");
+    expect(html).toContain('data-neutral-file-kind="text"');
+    expect(html).toContain('data-neutral-file-kind="data"');
+    expect(html).toContain('data-neutral-file-kind="sheet"');
     expect(html).toContain('aria-label="PDF file"');
     expect(html).toContain('aria-label="Word document"');
     expect(html).toContain('aria-label="Spreadsheet file"');
@@ -1357,6 +1392,63 @@ describe("HomePage", () => {
     expect(clearComposer).toHaveBeenCalledTimes(1);
     expect(onNewChatMessageSent).toHaveBeenCalledWith("chat-new");
     expect(track).toHaveBeenCalledWith({ name: "agent_send_message", params: { page_path: "/main" }, consentTier: "basic" });
+  });
+
+  it("resends an edited queue attachment by its saved path without reuploading", async () => {
+    const image = queuedMediaToPendingAttachment({
+      kind: "image", name: "screenshot.png", url: "http://agent.local/media/screenshot", path: "/media/websocket/webui/screenshot.png",
+    }, "queued-id", 0);
+    const file = queuedMediaToPendingAttachment({
+      kind: "file", name: "notes.pdf", path: "/media/websocket/webui/notes.pdf",
+    }, "queued-id", 1);
+    const uploadAgentMedia = vi.fn(async () => []);
+    const submitMessage = vi.fn(async () => ({ status: "queued" as const }));
+    expect(await submitAgentComposerMessage({
+      chatId: "chat-1",
+      connection: { getReadyGeneration: () => 1, newChat: vi.fn(), submitMessage },
+      content: "改后的说明",
+      pendingAttachments: [image, file],
+      uploadAgentMedia,
+      dispatch: vi.fn(),
+      track: vi.fn(),
+      clearComposer: vi.fn(),
+    })).toBe(true);
+    expect(uploadAgentMedia).not.toHaveBeenCalled();
+    expect(submitMessage).toHaveBeenCalledWith(expect.objectContaining({
+      media: [
+        expect.objectContaining({ path: "/media/websocket/webui/screenshot.png", kind: "image" }),
+        expect.objectContaining({ path: "/media/websocket/webui/notes.pdf", kind: "file" }),
+      ],
+    }), 1);
+  });
+
+  it("sends a stored recording transcript by path without uploading a cache copy", async () => {
+    const transcript = uploadedMediaToPendingAttachment({
+      kind: "file", name: "录音转写-2026-11-03T02-00-00-000Z.txt",
+      path: "/workspace/recordings/录音转写-2026-11-03T02-00-00-000Z.txt",
+      url: "/api/media/ws/transcript", mime: "text/plain", bytes: 24,
+    });
+    const uploadAgentMedia = vi.fn(async () => []);
+    const submitMessage = vi.fn(async () => ({ status: "accepted" as const }));
+
+    expect(await submitAgentComposerMessage({
+      chatId: "chat-1",
+      connection: { getReadyGeneration: () => 1, newChat: vi.fn(), submitMessage },
+      content: "请看录音转写",
+      pendingAttachments: [transcript],
+      uploadAgentMedia,
+      dispatch: vi.fn(),
+      track: vi.fn(),
+      clearComposer: vi.fn(),
+    })).toBe(true);
+
+    expect(uploadAgentMedia).not.toHaveBeenCalled();
+    expect(submitMessage).toHaveBeenCalledWith(expect.objectContaining({
+      media: [expect.objectContaining({
+        path: "/workspace/recordings/录音转写-2026-11-03T02-00-00-000Z.txt",
+        name: "录音转写-2026-11-03T02-00-00-000Z.txt",
+      })],
+    }), 1);
   });
 
   it("keeps a new project target on the optimistic task action", async () => {
@@ -1590,22 +1682,25 @@ describe("HomePage", () => {
     });
   });
 
-  it("anchors composer popovers above the queue and keeps Goal next to the composer", () => {
+  it("keeps the queue above pending cards and Goal next to the composer", () => {
     const source = readFileSync(homePageSourcePath, "utf8").replace(/\r\n/g, "\n");
     const flowStart = source.indexOf('<div className="agent-composer-flow">');
     const slashStart = source.indexOf("{slashMenuOpen && (", flowStart);
     const stackStart = source.indexOf('<div className="agent-composer-stack">', slashStart);
-    const queueStart = source.indexOf("<AgentQueuedMessageList", stackStart);
+    const queueStart = source.indexOf("<AgentQueuedMessageList", flowStart);
+    const pluginCardsStart = source.indexOf('className="conversation-feature-cards agent-confirmation-dock"', flowStart);
     const goalStart = source.indexOf("<AgentGoalBar", stackStart);
     const shellStart = source.indexOf('className="relative agent-composer-shell agent-composer-shell--expanded rounded-card-lg"', stackStart);
 
     expect(flowStart).toBeGreaterThan(0);
     expect(slashStart).toBeGreaterThan(flowStart);
     expect(stackStart).toBeGreaterThan(slashStart);
-    expect(queueStart).toBeGreaterThan(stackStart);
+    expect(queueStart).toBeGreaterThan(flowStart);
+    expect(pluginCardsStart).toBeGreaterThan(queueStart);
+    expect(stackStart).toBeGreaterThan(pluginCardsStart);
     expect(goalStart).toBeGreaterThan(queueStart);
     expect(shellStart).toBeGreaterThan(goalStart);
-    expect(source).toContain('ref={conversationPanelRef} className="agent-conversation-panel flex flex-col h-full"');
+    expect(source).toContain('ref={conversationPanelRef} data-waiting-card={pendingCardKey ? "true" : undefined} className="agent-conversation-panel flex flex-col h-full"');
     expect(source).toContain('ref={composerOverlayRef} className="agent-conversation-composer"');
     expect(source).toContain("updateAgentComposerOverlayHeight(panel, composer, measuredHeight)");
     expect(source).toContain('if (typeof ResizeObserver !== "undefined") return;');
@@ -1662,6 +1757,32 @@ describe("HomePage", () => {
     expect(unchanged).toBe(181);
     expect(grown).toBe(223);
     expect(panel.style.getPropertyValue("--agent-composer-overlay-height")).toBe("223px");
+  });
+
+  it("names the task after the sentence the person saw", async () => {
+    // 正文与气泡里显示的文案不一致时，任务标题取气泡里那句话，不从正文取。
+    const sentence = "请小饭团查一下上次分享会一共来了多少人";
+    const onMessageSent = vi.fn();
+
+    await expect(submitAgentComposerMessage({
+      chatId: "chat-demo",
+      connection: {
+        getReadyGeneration: () => 1,
+        newChat: vi.fn(async () => ({ chatId: "unused-chat", modelPreset: "desktop-openai-gpt-5" })),
+        submitMessage: vi.fn(async () => ({ status: "accepted" as const }))
+      },
+      content: `${sentence}\n\n补充说明：只统计现场签到的人数`,
+      displayContent: sentence,
+      pendingAttachments: [],
+      uploadAgentMedia: vi.fn(async () => []),
+      dispatch: vi.fn(),
+      track: vi.fn(),
+      clearComposer: vi.fn(),
+      onMessageSent
+    })).resolves.toBe(true);
+
+    // 发出之后才有 chatId：引导用它在拿到 id 之后把标题显式写成那一句话。
+    expect(onMessageSent).toHaveBeenCalledWith("chat-demo");
   });
 
   it("keeps the Goal command on the wire but shows only its objective", async () => {
@@ -1960,7 +2081,7 @@ describe("HomePage", () => {
     expect(dataTransferHasAttachmentFiles(null)).toBe(false);
   });
 
-  it("wires pasted attachments into both composer textareas", () => {
+  it("wires pasted attachments into both composer inputs", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
 
     expect(source).toContain("function handleComposerPaste(event: ClipboardEvent<HTMLTextAreaElement>)");
@@ -2168,3 +2289,70 @@ class MemoryStorage implements SlashCommandStorageLike {
     this.values.delete(key);
   }
 }
+
+
+describe("voice transcript editing", () => {
+  it("preserves existing indentation and trailing whitespace during partial and final replacement", () => {
+    const existing = "  user draft  \n\n";
+    const partial = replaceVoiceTranscript(existing, null, "hello");
+    expect(partial.value).toBe(existing + "hello");
+    expect(replaceVoiceTranscript(partial.value, partial.range, "hello world").value).toBe(existing + "hello world");
+  });
+  it("removes a retracted provisional sentence without clearing the existing draft", () => {
+    const partial = replaceVoiceTranscript("draft", null, "noise");
+    expect(replaceVoiceTranscript(partial.value, partial.range, "").value).toBe("draft\n");
+  });
+  it("tracks insertion before the live range and preserves text after it", () => {
+    const initial = replaceVoiceTranscript("note", null, "hello");
+    const edited = "new " + initial.value + " tail";
+    // Apply the two independent user edits in order, as textarea events do.
+    const moved = trackVoiceTranscriptEdit(initial.value, "new " + initial.value, initial.range);
+    const range = trackVoiceTranscriptEdit("new " + initial.value, edited, moved);
+    expect(replaceVoiceTranscript(edited, range, "hello world").value).toBe("new note\nhello world tail");
+  });
+  it("keeps a user correction and appends subsequent speech without duplicating the final result", () => {
+    const initial = replaceVoiceTranscript("笔记", null, "今天去北京");
+    const edited = "笔记\n今天去南京";
+    const range = trackVoiceTranscriptEdit(initial.value, edited, initial.range);
+    const live = replaceVoiceTranscript(edited, range, "今天去北京，明天去上海");
+    expect(live.value).toBe("笔记\n今天去南京，明天去上海");
+    expect(replaceVoiceTranscript(live.value, live.range, "今天去北京，明天去上海。").value)
+      .toBe("笔记\n今天去南京，明天去上海。");
+  });
+  it("preserves corrections when the recognizer also revises words before them", () => {
+    const initial = replaceVoiceTranscript("", null, "今天去北京");
+    const range = trackVoiceTranscriptEdit(initial.value, "今天去南京", initial.range);
+    expect(replaceVoiceTranscript("今天去南京", range, "今天要去北京，明天去上海").value)
+      .toBe("今天要去南京，明天去上海");
+  });
+  it("does not reinsert deleted voice text, but still accepts later speech", () => {
+    const initial = replaceVoiceTranscript("note", null, "hello");
+    const range = trackVoiceTranscriptEdit(initial.value, "note\n", initial.range);
+    expect(replaceVoiceTranscript("note\n", range, "hello").value).toBe("note\n");
+    expect(replaceVoiceTranscript("note\n", range, "hello world").value).toBe("note\n world");
+  });
+  it("keeps independent corrections and recognizer extensions", () => {
+    const initial = replaceVoiceTranscript("", null, "red cat, blue dog");
+    const corrected = "green cat, blue bird";
+    const range = trackVoiceTranscriptEdit(initial.value, corrected, initial.range);
+    expect(replaceVoiceTranscript(corrected, range, "red cat, blue dog, white horse").value)
+      .toBe("green cat, blue bird, white horse");
+  });
+});
+
+it("retains a manual correction even if one intermediate recognition happens to agree with it", () => {
+  const initial = replaceVoiceTranscript("", null, "今天去北京");
+  const range = trackVoiceTranscriptEdit(initial.value, "今天去南京", initial.range);
+  const agreed = replaceVoiceTranscript("今天去南京", range, "今天去南京");
+  expect(replaceVoiceTranscript(agreed.value, agreed.range, "今天去北京，明天去上海").value)
+    .toBe("今天去南京，明天去上海");
+});
+it("supports a second manual correction after recognition has extended the first one", () => {
+  const initial = replaceVoiceTranscript("", null, "今天去北京");
+  const range = trackVoiceTranscriptEdit(initial.value, "今天去南京", initial.range);
+  const extended = replaceVoiceTranscript("今天去南京", range, "今天去北京，明天去上海");
+  const edited = "今天去南京，明天去杭州";
+  const again = trackVoiceTranscriptEdit(extended.value, edited, extended.range);
+  expect(replaceVoiceTranscript(edited, again, "今天去北京，明天去上海，后天回家").value)
+    .toBe("今天去南京，明天去杭州，后天回家");
+});

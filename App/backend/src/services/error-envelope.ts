@@ -1,5 +1,7 @@
 /** Error envelope module. */
 import { ZodError } from "zod";
+import { ApiErrorCodeSchema, type ApiErrorCode } from "@memmy/local-api-contracts";
+import { VerificationRequestError } from "./verification-request-error.js";
 import { MemoryLayerError, MemoryLayerNetworkError } from "../adapters/outbound/memory-client/index.js";
 import type { FastifyReply, FastifyRequest, RouteHandlerMethod } from "fastify";
 
@@ -64,6 +66,9 @@ export const HTTP_STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = Objec
   rate_limited: 429,
   internal: 500,
   memory_layer_unavailable: 503,
+  memory_starting: 503,
+  memory_upgrading: 503,
+  memory_scan_upgrade_required: 503,
   missing_idempotency_key: 400,
   idempotency_body_mismatch: 409,
   scan_not_permitted: 403,
@@ -114,6 +119,8 @@ interface ErrorEnvelope {
   code: ApiErrorCode;
   status: number;
   message: string;
+  retryAfterSec?: number;
+  upstreamRequestId?: string;
 }
 
 /** Handles with error envelope. */
@@ -132,7 +139,8 @@ export function withErrorEnvelope<Reply>(
         error: {
           code: envelope.code,
           message: envelope.message,
-          requestId: extractRequestId(request)
+          requestId: extractRequestId(request),
+          ...(envelope.upstreamRequestId ? { upstreamRequestId: envelope.upstreamRequestId } : {})
         }
       });
     }
@@ -141,6 +149,9 @@ export function withErrorEnvelope<Reply>(
 
 /** Handles to error envelope. */
 function toErrorEnvelope(error: unknown): ErrorEnvelope {
+  if (error instanceof VerificationRequestError) {
+    return { code: error.code, status: error.status, message: error.message, retryAfterSec: error.retryAfterSec };
+  }
   if (error instanceof ZodError) {
     return {
       code: "invalid_argument",
@@ -154,7 +165,8 @@ function toErrorEnvelope(error: unknown): ErrorEnvelope {
     return {
       code,
       status: error.status,
-      message: error.message
+      message: error.message,
+      ...(error.requestId ? { upstreamRequestId: error.requestId } : {})
     };
   }
 
@@ -201,7 +213,7 @@ function extractRequestId(request: FastifyRequest): string {
 
   const headerValue = request.headers["x-request-id"] ?? request.headers["x-requestid"];
   const header = Array.isArray(headerValue) ? headerValue[0] : headerValue;
-  return typeof header === "string" && header.length > 0 ? header : "unknown";
+  return typeof header === "string" && header.length > 0 ? header : request.id;
 }
 
 /** Checks is api error code. */

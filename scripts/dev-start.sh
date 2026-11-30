@@ -6,6 +6,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 MEMMY_AGENT_DIR="$ROOT_DIR/App/memmy-agent"
 DESKTOP_DIR="$ROOT_DIR/App/shell/desktop"
 MEMORY_CLI_ENTRY="$ROOT_DIR/Memory/dist/src/cli/index.js"
+PROJECT_CLI_ENTRY="$ROOT_DIR/App/backend/dist/src/cli/memmy-project.js"
+NPM_DEPENDENCY_STAMP="${MEMMY_NPM_DEPENDENCY_STAMP:-$ROOT_DIR/node_modules/.memmy-dev-dependency-fingerprint}"
 MEMMY_CONFIG_PATH="${MEMMY_CONFIG:-$HOME/.memmy/config.yaml}"
 MEMMY_WORKSPACE_IS_EXPLICIT=0
 if [[ -n "${MEMMY_WORKSPACE:-}" ]]; then
@@ -27,6 +29,7 @@ WAIT_ON_BIN="$ROOT_DIR/node_modules/.bin/wait-on"
 LOG_DIR="$ROOT_DIR/.tmp/dev-stack"
 
 export MEMMY_CONFIG="$MEMMY_CONFIG_PATH"
+export MEMMY_BUNDLED_PLUGINS_DIR="${MEMMY_BUNDLED_PLUGINS_DIR:-$DESKTOP_DIR/dist/bundled-plugins}"
 export MEMMY_MEMORY_URL="${MEMMY_MEMORY_URL:-$MEMMY_MEMORY_ENDPOINT}"
 export MEMMY_MEMORY_LAYER_URL="${MEMMY_MEMORY_LAYER_URL:-$MEMMY_MEMORY_ENDPOINT}"
 if [[ -n "$MEMMY_MEMORY_TOKEN_VALUE" ]]; then
@@ -101,8 +104,14 @@ require_command() {
   fi
 }
 
+# Resolve the way the dev stack will actually load it. Resolving from the
+# caller's current directory reported every dependency missing when the script
+# was started from outside the repository.
 node_can_resolve() {
-  node --input-type=module --eval 'import.meta.resolve(process.argv[1])' "$1" >/dev/null 2>&1
+  (
+    cd "$ROOT_DIR"
+    node --input-type=module --eval 'import.meta.resolve(process.argv[1])' "$1" >/dev/null 2>&1
+  )
 }
 
 node_can_resolve_from_dir() {
@@ -114,12 +123,40 @@ node_can_resolve_from_dir() {
   )
 }
 
+root_dependency_fingerprint() {
+  node --input-type=module - "$ROOT_DIR/package.json" "$ROOT_DIR/package-lock.json" <<'NODE'
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+const hash = createHash("sha256");
+for (const file of process.argv.slice(2)) {
+  hash.update(file);
+  hash.update("\0");
+  hash.update(readFileSync(file));
+  hash.update("\0");
+}
+process.stdout.write(hash.digest("hex"));
+NODE
+}
+
+write_root_dependency_stamp() {
+  local fingerprint temporary
+  fingerprint="$(root_dependency_fingerprint)"
+  mkdir -p "$(dirname "$NPM_DEPENDENCY_STAMP")"
+  temporary="$NPM_DEPENDENCY_STAMP.$$"
+  printf '%s\n' "$fingerprint" >"$temporary"
+  mv "$temporary" "$NPM_DEPENDENCY_STAMP"
+}
+
 ensure_npm_dependencies() {
   local package
+  local expected_fingerprint installed_fingerprint
   local -a missing_packages=()
   local -a required_packages=(
     "concurrently"
     "wait-on"
+    "electron"
+    "jszip"
     "@types/proper-lockfile/index.d.ts"
     "electron-log/main"
     "electron-log/renderer"
@@ -132,11 +169,17 @@ ensure_npm_dependencies() {
     fi
   done
 
-  if [[ ${#missing_packages[@]} -eq 0 ]]; then
+  expected_fingerprint="$(root_dependency_fingerprint)"
+  installed_fingerprint="$(cat "$NPM_DEPENDENCY_STAMP" 2>/dev/null || true)"
+  if [[ ${#missing_packages[@]} -eq 0 && "$installed_fingerprint" == "$expected_fingerprint" ]]; then
     return
   fi
 
-  log "installing npm dependencies (missing: ${missing_packages[*]})"
+  if [[ ${#missing_packages[@]} -ne 0 ]]; then
+    log "installing npm dependencies (missing: ${missing_packages[*]})"
+  else
+    log "installing npm dependencies (package manifest or lockfile changed)"
+  fi
   cd "$ROOT_DIR"
   npm install
 
@@ -151,6 +194,7 @@ ensure_npm_dependencies() {
     printf '[dev-start] npm dependencies are still missing after install: %s\n' "${missing_packages[*]}" >&2
     exit 1
   fi
+  write_root_dependency_stamp
 }
 
 electron_runtime_available() {
@@ -165,14 +209,17 @@ ensure_electron_runtime() {
   local ELECTRON_PACKAGE_DIR
   ELECTRON_PACKAGE_DIR="$(cd "$DESKTOP_DIR" && node --print 'require("node:path").dirname(require.resolve("electron/package.json"))')"
 
-  if [[ ! -f "$ELECTRON_PACKAGE_DIR/install.js" ]]; then
-    printf '[dev-start] missing Electron package at %s; run npm install first\n' "$ELECTRON_PACKAGE_DIR" >&2
+ensure_electron_runtime() {
+  local electron_package_dir electron_platform electron_platform_path electron_zip_path
+
+  if ! electron_package_dir="$(resolve_electron_package_dir)" || [[ ! -f "$electron_package_dir/install.js" ]]; then
+    printf '[dev-start] unable to resolve the Electron package from %s; run npm install first\n' "$DESKTOP_DIR" >&2
     exit 1
   fi
 
   log "ensuring Electron runtime is installed after native dependency rebuild"
   (
-    cd "$ELECTRON_PACKAGE_DIR"
+    cd "$electron_package_dir"
     node install.js
   )
 
@@ -180,7 +227,7 @@ ensure_electron_runtime() {
     require_command unzip
     log "Electron installer returned before extraction completed; extracting the verified artifact synchronously"
     electron_zip_path="$(
-      cd "$ELECTRON_PACKAGE_DIR"
+      cd "$electron_package_dir"
       node --input-type=module <<'NODE'
 import { createRequire } from "node:module";
 
@@ -213,9 +260,9 @@ NODE
         electron_platform_path="electron"
         ;;
     esac
-    mkdir -p "$ELECTRON_PACKAGE_DIR/dist"
-    unzip -q -o "$electron_zip_path" -d "$ELECTRON_PACKAGE_DIR/dist"
-    printf '%s' "$electron_platform_path" >"$ELECTRON_PACKAGE_DIR/path.txt"
+    mkdir -p "$electron_package_dir/dist"
+    unzip -q -o "$electron_zip_path" -d "$electron_package_dir/dist"
+    printf '%s' "$electron_platform_path" >"$electron_package_dir/path.txt"
   fi
 
   if ! electron_runtime_available; then
@@ -331,6 +378,35 @@ user_cli_path() {
   printf '%s/%s\n' "$MEMMY_BIN_DIR" "$name"
 }
 
+is_orphaned_packaged_mac_cli() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 1
+  node --input-type=module - "$1" "$2" <<'NODE'
+import { accessSync, constants, readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+
+const [name, launcher] = process.argv.slice(2);
+const lines = readFileSync(launcher, "utf8").split(/\r?\n/u);
+if (lines[0] !== "#!/usr/bin/env bash" || lines[2] !== "# Memmy CLI launcher"
+  || !lines.includes('  local launcher="$app/Contents/Resources/cli/' + name + '"')) process.exit(1);
+
+const candidates = lines.filter(line => line.startsWith("search_app "));
+if (!candidates.length) process.exit(1);
+for (const line of candidates) {
+  const match = /^search_app ('.*') "\$@"$/u.exec(line);
+  if (!match) process.exit(1);
+  const quoted = match[1];
+  const app = quoted.slice(1, -1).replaceAll("'\\''", "'");
+  if (!isAbsolute(app) || quoted !== "'" + app.replaceAll("'", "'\\''") + "'") process.exit(1);
+  try {
+    accessSync(join(app, "Contents", "Resources", "cli", name), constants.X_OK);
+    process.exit(1);
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") process.exit(1);
+  }
+}
+NODE
+}
+
 is_managed_user_cli_target() {
   local name="$1"
   local path="$2"
@@ -339,6 +415,7 @@ is_managed_user_cli_target() {
   case "$name" in
     memmy-memory) expected_suffix="Memory/dist/src/cli/index.js" ;;
     memmy) expected_suffix="App/memmy-agent/dist/main.js" ;;
+    memmy-project) expected_suffix="App/backend/dist/src/cli/memmy-project.js" ;;
     *) return 1 ;;
   esac
 
@@ -358,8 +435,24 @@ is_managed_user_cli_target() {
   if [[ "$contents" == $'#!/bin/sh\nexec env ELECTRON_RUN_AS_NODE=1 '*"$expected_suffix"*' "$@"' ]]; then
     return 0
   fi
+  if [[ "$contents" == *'# Memmy CLI launcher'* ]] && is_orphaned_packaged_mac_cli "$name" "$path"; then
+    return 0
+  fi
   [[ "$contents" == *'rem Managed by Memmy dev-start.'* ]] \
     && [[ "$contents" == *'node "'*"$expected_suffix"'" %*'* ]]
+}
+
+select_dev_cli_bin() {
+  local name target
+  for name in memmy-memory memmy memmy-project; do
+    target="$(user_cli_path "$name")"
+    if [[ -e "$target" || -L "$target" ]] && ! is_managed_user_cli_target "$name" "$target"; then
+      MEMMY_BIN_DIR="$LOG_DIR/bin"
+      export PATH="$MEMMY_BIN_DIR:$PATH"
+      log "keeping existing CLI at $target; using development commands in $MEMMY_BIN_DIR"
+      return
+    fi
+  done
 }
 
 install_user_cli_link() {
@@ -537,7 +630,9 @@ try {
 }
 
 const defaults = config.agents?.defaults ?? {};
-const presetName = defaults.modelPreset;
+const presetName = defaults.modelPreset
+  ?? config.modelAssignments?.account?.agent?.default
+  ?? config.modelAssignments?.byok?.agent?.default;
 const preset = presetName ? config.modelPresets?.[presetName] : null;
 const providerName = preset?.provider;
 const endpointName = preset?.endpoint;
@@ -638,6 +733,13 @@ run_main() {
   "$MEMMY_RUNTIME_NODE_PATH" --eval \
     'const Database = require("better-sqlite3"); const db = new Database(":memory:"); db.close();'
 
+  # The agent is installed separately from the root workspace and can resolve
+  # its own native addon. Rebuild and check it with the same runtime as serve.
+  cd "$MEMMY_AGENT_DIR"
+  npm rebuild better-sqlite3
+  "$MEMMY_RUNTIME_NODE_PATH" --eval \
+    'const Database = require("better-sqlite3"); const db = new Database(":memory:"); db.close();'
+
   unset MEMMY_MIGRATIONS_READY_CONFIG MEMMY_MIGRATIONS_READY_WORKSPACE MEMMY_MIGRATIONS_READY_SESSION_DAG MEMMY_MIGRATIONS_READY_APP_DATABASE
   log "running startup migrations"
   cd "$MEMMY_AGENT_DIR"
@@ -677,7 +779,32 @@ NODE
   export MEMMY_MIGRATIONS_READY_SESSION_DAG="${MEMMY_AGENT_SESSION_DAG_DIR:-$(dirname "$MEMMY_WORKSPACE_DIR")/session-dag}"
   export MEMMY_APP_DATABASE="$MEMMY_APP_DATABASE_FILE"
   export MEMMY_MIGRATIONS_READY_APP_DATABASE="$MEMMY_APP_DATABASE_FILE"
+  if [[ -z "${VITE_MEMMY_AGENT_WEBUI_URL:-}" ]]; then
+    VITE_MEMMY_AGENT_WEBUI_URL="$("$MEMMY_RUNTIME_NODE_PATH" - "$MEMMY_CONFIG_PATH" <<'NODE'
+const fs = require("node:fs");
+const YAML = require("yaml");
+// build_and_install_memory_cli is what creates config.yaml, and it runs after
+// this, so on a first run the file is simply not there yet.  The defaults
+// below already cover that case; only a malformed config is worth failing on.
+let config = {};
+try {
+  config = YAML.parse(fs.readFileSync(process.argv[2], "utf8")) || {};
+} catch (error) {
+  if (error?.code !== "ENOENT") throw error;
+}
+const websocket = config?.channels?.websocket || {};
+const configuredHost = typeof websocket.host === "string" && websocket.host.trim()
+  ? websocket.host.trim()
+  : "127.0.0.1";
+const host = configuredHost === "0.0.0.0" || configuredHost === "::" ? "127.0.0.1" : configuredHost;
+const port = Number.isInteger(websocket.port) && websocket.port > 0 ? websocket.port : 18980;
+process.stdout.write(`http://${host}:${port}`);
+NODE
+)"
+    export VITE_MEMMY_AGENT_WEBUI_URL
+  fi
 
+  select_dev_cli_bin
   build_and_install_memory_cli
 
   ensure_electron_runtime
@@ -688,8 +815,19 @@ NODE
   "$(user_cli_path "memmy")" --version >/dev/null
   log "memmy command is ready in $MEMMY_BIN_DIR"
 
-  log "refreshing non-interactive memmy-agent onboard state"
-  node dist/main.js onboard --defaults </dev/null
+  # The project CLI is built with the desktop backend.
+  if [[ -f "$PROJECT_CLI_ENTRY" ]]; then
+    install_user_cli_link "memmy-project" "$PROJECT_CLI_ENTRY"
+  else
+    log "memmy-project is not built yet; the next dev-start links it"
+  fi
+
+  if config_has_agent_model; then
+    log "preserving existing model catalog; non-interactive onboard refresh is not required"
+  else
+    log "refreshing non-interactive memmy-agent onboard state"
+    node dist/main.js onboard --defaults </dev/null
+  fi
 
   log "starting agent API, frontend, and desktop backend; Electron manages Memory and supervises gateway"
   cd "$ROOT_DIR"

@@ -9,11 +9,14 @@ import {
   type AccountSessionView
 } from "@memmy/local-api-contracts";
 import type { DatabaseSync } from "node:sqlite";
+import { INSTALLATION_SCAN_SCOPE_UUID } from "../../installation-scan-scope.js";
 import { ensureAccountDefaults, getActiveAccountUuid, setActiveAccountUuid } from "../account-context.js";
 import type { SecretStore } from "../secret-store.js";
 
 export interface AccountSessionRepository {
   get(): AccountSessionView;
+  /** Reads effective grants: cloud-issued grants plus products available to every signed-in account. */
+  getEntitlements(): string[];
   /** Reads the explicit channel used to create the active login session. */
   getAuthChannel(): AccountChannel | null;
   /** Reads the channel bound to a persisted cloud credential without activating it. */
@@ -38,6 +41,8 @@ export interface AccountSessionProfileInput extends AccountProfileView {
 
 export interface UpsertAccountSessionInput {
   profile: AccountSessionProfileInput;
+  /** Local edits merge raw fields; cloud refreshes replace them so revoked grants are removed. */
+  rawProfileMode?: "replace" | "merge";
   /** Uuid. */
   uuid?: string;
   /** Cloud uuid. */
@@ -83,6 +88,16 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
         isNewUser: false,
         profile: toProfileView(row)
       });
+    },
+
+    getEntitlements() {
+      const row = getActiveAccountRow(db);
+      if (!row?.user_id || !row.nickname) return [];
+      // Match the cloud PluginEntitlements policy, including older/offline profiles
+      // that predate its entitlements field. Legal and other private grants remain
+      // exclusively cloud-issued; logout removes this account-wide product grant.
+      const grants = readEntitlements(parseRawProfile(row.raw_profile_json ?? "{}")?.entitlements);
+      return [...new Set([...grants, "plugin:literature-review"])];
     },
 
     getAuthChannel() {
@@ -185,7 +200,13 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
         toNullableInteger(input.profile.hasFinishedGuide),
         input.profile.region,
         registeredAt,
-        JSON.stringify(buildPersistedRawProfile(previous, input.profile.rawProfile, input.authChannel)),
+        JSON.stringify(buildPersistedRawProfile(
+          previous,
+          input.rawProfileMode === "merge" && previous?.user_id === input.profile.userId
+            ? { ...parseRawProfile(previous.raw_profile_json ?? "{}"), ...input.profile.rawProfile }
+            : input.profile.rawProfile,
+          input.authChannel
+        )),
         previous?.cloud_uuid_ref ?? null,
         now,
         now,
@@ -196,6 +217,31 @@ export function createAccountSessionRepository(db: DatabaseSync, secretStore: Se
         db.prepare("UPDATE cloud_accounts SET cloud_uuid_ref = ?, updated_at = ? WHERE uuid = ?").run(uuidRef, now, accountUuid);
       }
       ensureAccountDefaults(db, accountUuid);
+      // A reinstall wipes the local database while the cloud keeps the account's guide
+      // completion, so a returning user would be sent back through onboarding. Copy the
+      // cloud flag into the local row; the `has_finished_guide = 0` guard keeps a locally
+      // finished account untouched, which makes repeated logins idempotent.
+      if (input.profile.hasFinishedGuide === true) {
+        db.prepare(
+          `UPDATE account_onboarding_state
+          SET has_finished_guide = 1,
+              current_step = 'completed',
+              completed_at = COALESCE(completed_at, ?),
+              updated_at = ?
+          WHERE uuid = ?
+            AND has_finished_guide = 0`
+        ).run(now, now, accountUuid);
+        // The first-encounter report runs once per installation and gates the initial route.
+        // Migration 0031 back-fills it from an already finished account row, but on a fresh
+        // install it runs before any account exists, so the flag stays pending forever.
+        db.prepare(
+          `UPDATE account_onboarding_state
+          SET first_encounter_report_status = 'skipped',
+              updated_at = ?
+          WHERE uuid = ?
+            AND first_encounter_report_status = 'pending'`
+        ).run(now, INSTALLATION_SCAN_SCOPE_UUID);
+      }
       setActiveAccountUuid(db, accountUuid);
 
       return AccountSessionViewSchema.parse({
@@ -409,6 +455,23 @@ function resolveLegacyAccountAuthChannel(row: AccountSessionRow | null): Account
   );
   if (hasEmail === hasPhone) return null;
   return hasEmail ? "email" : "phone";
+}
+
+/**
+ * Reads account entitlements out of the persisted raw profile.
+ *
+ * Entitlements ride along in raw_profile_json rather than a dedicated column so the cloud can add
+ * grants without a client migration, matching how every other unrecognised profile field is kept.
+ *
+ * @param value the raw entitlements field.
+ * @returns the deduplicated non-empty grants; returns an empty array when absent or malformed.
+ */
+function readEntitlements(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const entries = value
+    .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+    .filter((entry) => entry.length > 0);
+  return [...new Set(entries)];
 }
 
 /**

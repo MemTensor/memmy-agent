@@ -1,7 +1,9 @@
+import { episodeGeneration, episodeRewardInputVersion, rewardInputIsCurrent } from "./episode-revision.js";
 import {
   BATCH_REFLECTION_PROMPT,
-  REFLECTION_SCORE_PROMPT,
   languageSteeringLine,
+  normalizeToolCalls,
+  REFLECTION_SCORE_PROMPT,
   steeredPromptLanguage,
   traceMetaFromMemory
 } from "../../algorithm/plugin-algorithms.js";
@@ -30,9 +32,21 @@ import {
 import { summarizeTurn as sessionSummarizeTurn } from "../session/session-turn-service.js";
 import type { EnqueueJobInput } from "../worker/job-handlers.js";
 import {
+  CAPTURE_SUMMARY_MAX_CHARS,
+  CAPTURE_TITLE_MAX_CHARS,
   normalizeCaptureSummaryUserText,
   sanitizeCaptureSummary
 } from "./capture-summary.js";
+import {
+  buildTurnJudgeMessages,
+  parseTurnJudgment,
+  TURN_JUDGE_INPUT_TOKEN_BUDGET,
+  TURN_JUDGE_MAX_TOKENS,
+  TURN_JUDGE_PROMPT_VERSION,
+  type TurnJudgeSnapshot,
+  type TurnJudgment
+} from "./turn-judge.js";
+import { loadTurnJudgeContext, type TurnJudgeContext } from "./turn-judge-context.js";
 
 type TraceMeta = NonNullable<ReturnType<typeof traceMetaFromMemory>>;
 
@@ -49,11 +63,13 @@ export interface TurnMemoryCaptureDecision {
   correctedUserMemoryContent?: string;
   l1Evidence: Array<{ quote: string; sourceRole: "user" | "assistant" | "tool"; kind: string }>;
   reason: string;
+  // turn.judge.v1 only: the model's flag for an L1 holding only general facts
+  // the turn shows no support for.
+  unverifiedAnswer?: boolean;
 }
 
 const pipelineLogger = createMemoryLogger("pipeline");
-export const CAPTURE_TITLE_MAX_CHARS = 30;
-export const CAPTURE_SUMMARY_MAX_CHARS = 180;
+export { CAPTURE_SUMMARY_MAX_CHARS, CAPTURE_TITLE_MAX_CHARS };
 
 export interface TraceCaptureSummary {
   title: string;
@@ -80,6 +96,7 @@ export class SpanPipeline {
     if (!memory || memory.memoryLayer !== "L1" || memory.status !== "activated") {
       return;
     }
+    if (this.deps.repos.runtime.isRawTurnAttributionPending(rawTurnIdFromMemory(memory))) return;
     const trace = this.deps.traceMeta(memory);
     if (!trace || traceReflectionWasScored(memory)) {
       return;
@@ -89,6 +106,7 @@ export class SpanPipeline {
     if (episodeId && (!episode || episode.status !== "closed")) {
       return;
     }
+    if (episode && typeof job.payload.episodeGeneration === "number" && job.payload.episodeGeneration !== episodeGeneration(episode)) return;
     if (!this.deps.skillLlm.isConfigured()) {
       if (this.applyUnconfiguredEpisodeDefault(job)) {
         if (episode) {
@@ -262,7 +280,7 @@ private async reflectEpisodeBatch(job: EvolutionJobRecord): Promise<boolean> {
       return false;
     }
     const memories = this.deps.repos.memories.getMany(episode.l1MemoryIds)
-      .filter((memory) => memory.memoryLayer === "L1" && memory.status === "activated")
+      .filter((memory) => memory.memoryLayer === "L1" && memory.status === "activated" && this.deps.traceMeta(memory) !== null)
       .sort((a, b) => traceSortKey(a) - traceSortKey(b));
     if (memories.length === 0) {
       return false;
@@ -272,6 +290,27 @@ private async reflectEpisodeBatch(job: EvolutionJobRecord): Promise<boolean> {
       return true;
     }
 
+    const inputVersion = episodeRewardInputVersion(this.deps.repos, episode);
+    const commitScores = (scores: BatchReflectionScore[]): void => {
+      let stale = false;
+      try {
+        this.deps.repos.transaction(() => {
+          if (!rewardInputIsCurrent(this.deps.repos, episode.id, inputVersion)
+            || memories.some(memory => this.deps.repos.memories.get(memory.id)?.version !== memory.version)) {
+            stale = true;
+            throw new Error("reflection inputs changed during generation");
+          }
+          this.applyBatchReflectionScores(job, memories, scores);
+        });
+      } catch (error) {
+        const current = this.deps.repos.runtime.getEpisode(episode.id);
+        if (stale && current?.status === "closed") this.deps.enqueueJob({ jobType: "reflection", userId: current.userId,
+          sessionId: current.sessionId, episodeId: current.id, targetMemoryId: job.targetMemoryId,
+          dedupeKey: `reflection:${job.targetMemoryId}:input:${episodeRewardInputVersion(this.deps.repos, current)}`,
+          payload: { reason: "stale_reflection", episodeGeneration: episodeGeneration(current) }, createdAt: nowIso() });
+        throw error;
+      }
+    };
     const primary = await this.runBatchReflectionWindowPass(
       episode,
       memories,
@@ -280,7 +319,7 @@ private async reflectEpisodeBatch(job: EvolutionJobRecord): Promise<boolean> {
       cfg.reflectionBatchPrimaryMaxRetries
     );
     if (primary.success) {
-      await this.applyBatchReflectionScores(job, memories, mergeBatchWindowScores(memories.length, primary.results));
+      commitScores(mergeBatchWindowScores(memories.length, primary.results));
       return true;
     }
 
@@ -292,12 +331,12 @@ private async reflectEpisodeBatch(job: EvolutionJobRecord): Promise<boolean> {
       cfg.reflectionBatchDegradedMaxRetries
     );
     if (degraded.success) {
-      await this.applyBatchReflectionScores(job, memories, mergeBatchWindowScores(memories.length, degraded.results));
+      commitScores(mergeBatchWindowScores(memories.length, degraded.results));
       return true;
     }
 
     const payload = this.batchReflectionPayload(episode, memories);
-    await this.applyBatchReflectionScores(job, memories, batchRelatedDefaultScores(
+    commitScores(batchRelatedDefaultScores(
       memories.length,
       Array.isArray(payload.steps) ? payload.steps : undefined
     ));
@@ -416,11 +455,11 @@ private async scoreBatchReflectionWindow(
     });
   }
 
-private async applyBatchReflectionScores(
+private applyBatchReflectionScores(
     job: EvolutionJobRecord,
     memories: MemoryRow[],
     scores: BatchReflectionScore[]
-  ): Promise<void> {
+  ): void {
     const at = nowIso();
     for (const [index, score] of scores.entries()) {
       const snapshot = memories[index];
@@ -481,7 +520,7 @@ private applyUnconfiguredEpisodeDefault(job: EvolutionJobRecord): boolean {
     const episode = this.deps.repos.runtime.getEpisode(job.episodeId);
     if (!episode || episode.status !== "closed" || episode.l1MemoryIds.length === 0) return false;
     const memories = this.deps.repos.memories.getMany(episode.l1MemoryIds)
-      .filter((memory) => memory.memoryLayer === "L1" && memory.status === "activated")
+      .filter((memory) => memory.memoryLayer === "L1" && memory.status === "activated" && this.deps.traceMeta(memory) !== null)
       .sort((a, b) => traceSortKey(a) - traceSortKey(b));
     if (memories.length === 0) return false;
     const at = nowIso();
@@ -864,6 +903,83 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
     };
   }
 
+  // turn.judge.v1: the single per-turn call on a stored input snapshot.
+  // Returns the parsed judgment; an answer the checks reject throws, which the
+  // job counts as a failed attempt.
+  async judgeTurnForCapture(input: {
+    trace: TraceMeta;
+    rawTurn: RawTurnRecord;
+    snapshot: TurnJudgeSnapshot;
+  }): Promise<TurnJudgment> {
+    const { snapshot } = input;
+    const result = await this.deps.llm.completeJson<Record<string, unknown>>(snapshot.messages, {
+      operation: "capture.summarize",
+      thinkingMode: "disabled",
+      temperature: 0,
+      maxTokens: TURN_JUDGE_MAX_TOKENS,
+      inputTokenBudget: TURN_JUDGE_INPUT_TOKEN_BUDGET
+    });
+    const judgment = parseTurnJudgment(result, {
+      taskEmpty: snapshot.taskEmpty,
+      mustKeep: snapshot.mustKeep,
+      candidateIds: snapshot.candidateIds,
+      visible: snapshot.visible,
+      source: {
+        userText: input.rawTurn.userText ?? "",
+        agentText: input.rawTurn.assistantText ?? "",
+        toolCalls: rawTurnToolCalls(input.rawTurn)
+      }
+    });
+    if (judgment.diagnostics.violations.length > 0) {
+      pipelineLogger.warn("turn_judge.violations", {
+        sourceMemoryId: input.trace.id,
+        rawTurnId: input.rawTurn.id,
+        violations: judgment.diagnostics.violations
+      });
+    }
+    return judgment;
+  }
+
+  // Builds the input from the stored turns as they were before this turn.
+  buildTurnJudgeSnapshot(
+    input: { trace: TraceMeta; rawTurn: RawTurnRecord; mustKeep: boolean; catchUp?: boolean; at: string }
+  ): TurnJudgeSnapshot {
+    const toolCalls = rawTurnToolCalls(input.rawTurn);
+    const context: TurnJudgeContext = input.catchUp
+      ? { filedByRule: "catch_up" }
+      : loadTurnJudgeContext(this.deps.repos, input.rawTurn);
+    const candidates = this.userMemoryCandidatesForCapture(input.trace);
+    const userText = input.rawTurn.userText ?? "";
+    const assistantText = input.rawTurn.assistantText ?? "";
+    const built = buildTurnJudgeMessages({
+      taskSoFar: context.taskSoFar,
+      capturedAtMs: input.trace.ts,
+      timeZone: input.trace.timeZone,
+      userText,
+      assistantText,
+      toolCalls,
+      candidates,
+      mustKeep: input.mustKeep,
+      languageLine: languageSteeringLine(steeredPromptLanguage(this.deps.config.language, [userText, assistantText]))
+    });
+    return {
+      promptVersion: TURN_JUDGE_PROMPT_VERSION,
+      builtAt: input.at,
+      taskEmpty: !context.taskSoFar,
+      ...(context.filedByRule ? { filedByRule: context.filedByRule } : {}),
+      ...(context.baseEpisodeId ? { baseEpisodeId: context.baseEpisodeId } : {}),
+      ...(context.previousRawTurnId ? { previousRawTurnId: context.previousRawTurnId } : {}),
+      ...(context.previousL1MemoryId ? { previousL1MemoryId: context.previousL1MemoryId } : {}),
+      mustKeep: input.mustKeep,
+      candidateIds: candidates.map((candidate) => candidate.id),
+      messages: built.messages,
+      visible: built.visible,
+      inputTokens: built.inputTokens,
+      truncationSteps: built.truncationSteps,
+      overBudget: built.overBudget
+    };
+  }
+
   private userMemoryCandidatesForCapture(
     trace: NonNullable<ReturnType<typeof traceMetaFromMemory>>
   ): Array<{ id: string; memoryTypes: UserMemoryType[]; content: string; updatedAt: string }> {
@@ -878,7 +994,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
       ? recall.userMemoryCandidateIds
       : injectedIds;
     return this.deps.repos.userMemories.getMany(recalledUserMemoryIds)
-      .filter((memory) => memory.userId === trace.userId && memory.status === "active")
+      .filter((memory) => memory.status === "active")
       .map((memory) => ({
         id: memory.id,
         memoryTypes: memory.memoryTypes,
@@ -1446,6 +1562,10 @@ function traceReflectionSynthPayload(input: {
     "DOWNSTREAM STEP PREVIEW:",
     input.downstreamPreview || "(none)"
   ].filter((line) => line !== "").join("\n");
+}
+
+function rawTurnToolCalls(rawTurn: RawTurnRecord): ToolCallPayload[] {
+  return normalizeToolCalls(rawTurn.toolCalls.filter(isToolCallPayload), rawTurn.toolResults);
 }
 
 function traceSummaryPayload(input: {

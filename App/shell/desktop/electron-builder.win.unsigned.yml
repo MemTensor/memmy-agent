@@ -1,4 +1,9 @@
 appId: cn.memtensor.memmy
+protocols:
+  # 浏览器打开邀请链接后，落地页用 memmy://invite/<code> 拉起桌面端并弹出「加入项目」。
+  - name: Memmy Invite
+    schemes:
+      - memmy
 productName: Memmy
 artifactName: Memmy-${version}-${arch}-unsigned.${ext}
 
@@ -14,6 +19,7 @@ files:
   - "!**/node_modules/sqlite-vec-{darwin,linux}-*{,/**}"
   - "!**/node_modules/sqlite-vec-windows-arm64{,/**}"
   - "!dist/runtime/memmy-agent/dist/skills/docx{,/**}"
+  - "!dist/runtime/memmy-agent/dist/skills/pdf{,/**}"
   - "!dist/runtime/memmy-agent/dist/skills/pptx{,/**}"
   - "!dist/runtime/memmy-agent/dist/skills/xlsx{,/**}"
   - "!dist/runtime/memmy-agent/dist/extra-dependencies/office-rendering{,/**}"
@@ -35,6 +41,7 @@ files:
 asar: true
 npmRebuild: false
 asarUnpack:
+  - "**/plugin-runtime/windows/**"
   - "dist/runtime/memmy-agent/dist/tools/computer-history/win/**"
   - "dist/runtime/memmy-agent/dist/tools/computer-history/mac/wechat/read_messages.py"
   - "dist/runtime/memmy-agent/dist/tools/computer-history/wechat_identity.py"
@@ -76,6 +83,10 @@ extraResources:
       - "**/*"
   - from: dist/embedding-models
     to: embedding-models
+    filter:
+      - "**/*"
+  - from: dist/bundled-plugins
+    to: bundled-plugins
     filter:
       - "**/*"
   - from: build/icon.ico

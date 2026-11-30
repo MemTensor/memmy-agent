@@ -254,12 +254,12 @@ describe("memmy memory tools", () => {
 
     expect(registry.has("memmy_memory_search")).toBe(true);
     expect(registry.has("memmy_memory_get")).toBe(true);
-    expect(searchResult).toContain('<memmy_memory_context source="tool_search">');
+    expect(searchResult).toContain('<memmy_memory_context source="tool_search" turn_id="turn-1">');
     expect(searchResult).toContain("No relevant Memmy memories found.");
-    expect(searchResult).toContain("<current_user_request>\nSummarize the current README\n</current_user_request>");
-    expect(getResult).toContain('<memmy_memory_context source="tool_get">');
+    expect(searchResult).toContain('<current_user_request turn_id="turn-1">\nSummarize the current README\n</current_user_request>');
+    expect(getResult).toContain('<memmy_memory_context source="tool_get" turn_id="turn-1">');
     expect(getResult).toContain("/api/v1/memory/trace_123");
-    expect(getResult).toContain("<current_user_request>\nSummarize the current README\n</current_user_request>");
+    expect(getResult).toContain('<current_user_request turn_id="turn-1">\nSummarize the current README\n</current_user_request>');
     const body = JSON.parse(String(calls[0].init.body));
     expect(body).toMatchObject({
       query: "previous task",
@@ -335,7 +335,7 @@ describe("memmy memory tools", () => {
 
     const getResult = await registry.get("memmy_memory_get")!.execute({ id: "trace_123" });
 
-    expect(getResult).toContain('<memmy_memory_context source="tool_get">');
+    expect(getResult).toContain('<memmy_memory_context source="tool_get" turn_id="turn-1">');
     expect(getResult).toContain("User:\ncheck memory");
     expect(getResult).toContain("Assistant:\n16 GB");
     expect(getResult).not.toContain("Summary:");
@@ -349,6 +349,32 @@ describe("memmy memory tools", () => {
     expect(getResult).not.toContain("Value:");
     expect(getResult).not.toContain("Priority:");
     expect(getResult).not.toContain("embedding");
+  });
+
+  it("keeps the source directory line of an imported skill in memory get output", async () => {
+    const client = new MemmyMemoryClient(
+      { baseUrl: "http://memory.test", timeoutMs: 1000 },
+      vi.fn(async () => response({
+        id: "skill_123",
+        kind: "skill",
+        memoryLayer: "Skill",
+        title: "memory-systems",
+        body: "# Memory systems\nRun scripts/check.sh.\n\nsource dir: /home/me/.codex/skills/memory-systems"
+      })) as any,
+    );
+    const runtime: MemmyMemoryToolRuntime = {
+      requestEnvelope: () => ({}),
+      currentSessionId: () => "session-1",
+      currentEpisodeId: () => "episode-1",
+      currentTurnId: () => "turn-1",
+      currentUserText: () => "current task",
+    };
+    const registry = new ToolRegistry();
+    registerMemmyMemoryTools(registry, client, runtime);
+
+    const getResult = await registry.get("memmy_memory_get")!.execute({ id: "skill_123" });
+
+    expect(getResult).toContain("source dir: /home/me/.codex/skills/memory-systems");
   });
 
   it("maps empty search runtime session id to the active memory runtime session", async () => {

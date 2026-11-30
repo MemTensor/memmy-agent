@@ -1,5 +1,5 @@
 /** Global.d module. */
-import type { DesktopAppInfo, DesktopImageActionRequest, DesktopImageSaveResult, DesktopMemoryServiceRestartResult, DesktopProjectDirectorySelection, DesktopUpdateCheckResult, DesktopUpdateDownloadProgress, DesktopUpdateInstallResult } from "@memmy/desktop-interface";
+import type { DesktopAppInfo, DesktopImageActionRequest, DesktopImageSaveResult, DesktopMemoryServiceRestartResult, DesktopProjectDirectorySelection, DesktopSystemFileIconResult, DesktopSystemFolderIconKind, DesktopUpdateCheckResult, DesktopUpdateDownloadProgress, DesktopUpdateInstallResult } from "@memmy/desktop-interface";
 import type { AgentGatewayStartupIssue, BrowserAllowAllState, ComputerUseSurfaceAction, ComputerUseSurfaceMessage, ExternalBrowserInstallation } from "@memmy/local-api-contracts";
 
 declare global {
@@ -99,6 +99,10 @@ declare global {
       openMailto(mailtoUrl: string): Promise<void>;
       copyImageToClipboard(request: DesktopImageActionRequest): Promise<void>;
       saveImage(request: DesktopImageActionRequest): Promise<DesktopImageSaveResult>;
+      getPathForFile(file: File): string;
+      getSystemFileIcon(filePath: string): Promise<DesktopSystemFileIconResult>;
+      getSystemFolderIcon(kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult>;
+      showItemInFolder(filePath: string): Promise<void>;
       saveFile(request: DesktopImageActionRequest): Promise<DesktopImageSaveResult>;
       saveCreditsExport?(id: string, query: import("@memmy/local-api-contracts").CreditsUsageExportQuery): Promise<import("@memmy/desktop-interface").DesktopCreditsExportResult>;
       cancelCreditsExport?(id: string): void;
@@ -125,6 +129,10 @@ declare global {
       onRouteTargetRequest(
         callback: (target: { route?: string; hash?: string; agentChatId?: string }) => void
       ): () => void;
+      /** 浏览器邀请链接（memmy://invite/<code>）拉起桌面端后，界面从这里拿到邀请码。 */
+      onInviteLink?(callback: (code: string) => void): () => void;
+      /** 取走界面就绪前收到的邀请码。 */
+      takeInviteLinks?(): Promise<string[]>;
       setMenuBarIcon(enabled: boolean): Promise<{ enabled: boolean }>;
       setComputerHistoryTrayIndicator?(state: { enabled: boolean; recording: boolean }): void;
       onMainWindowActionRequest(

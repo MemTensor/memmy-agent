@@ -1,0 +1,99 @@
+name: Office plugin
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/office-plugin.yml"
+      - "plugins/office/**"
+      - "App/memmy-agent/src/skills/docx/**"
+      - "App/memmy-agent/src/skills/pdf/**"
+      - "App/memmy-agent/src/skills/pptx/**"
+      - "App/memmy-agent/src/skills/xlsx/**"
+      - "App/backend/src/adapters/outbound/plugin-runtime/**"
+      - "App/backend/src/adapters/inbound/local-api/routes/plugin-mcp.ts"
+      - "App/backend/src/tests/office-plugin-e2e.test.ts"
+      - "scripts/test-office-plugin-e2e.mjs"
+      - "App/shell/desktop/electron-builder*.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      TZ: Asia/Shanghai
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test pinned build-input provisioning
+        run: node --test plugins/office/tests/build-inputs.test.mjs plugins/office/tests/provision-windows.test.mjs
+      - name: Identify pinned release-build inputs
+        id: office-inputs
+        run: node plugins/office/scripts/office-build-inputs.mjs --cache-key >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/office-input-cache
+          key: ${{ steps.office-inputs.outputs.key }}
+      - name: Provision release-build inputs on macOS
+        if: runner.os == 'macOS'
+        run: |
+          node plugins/office/scripts/provision-macos.mjs
+          brew install poppler
+      - name: Provision release-build inputs on Windows
+        if: runner.os == 'Windows'
+        run: node plugins/office/scripts/provision-windows.mjs
+      - name: Install plugin build dependencies
+        run: npm ci --prefix plugins/office
+      - name: Prepare and smoke-test portable renderer
+        run: node plugins/office/scripts/prepare-runtime.mjs "$RUNNER_TEMP/office-runtime-tree"
+      - name: Install build dependencies
+        env:
+          # The CUDA execution-provider artifact onnxruntime-node downloads is no longer published;
+          # Memory's embedder pins device: "cpu", so the bundled CPU binaries suffice.
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+        run: |
+          npm ci
+          npm install --prefix App/memmy-agent --ignore-scripts --no-audit --no-fund
+          npm run build -w @memmy/local-api-contracts
+          npm run build -w @memmy/knowledge
+          npm run build -w @memmy/agent-source-core
+          npm run build -w @memmy/migrations
+      - name: Build portable runtime archive
+        run: |
+          TARGET=$(node -p 'process.platform + "-" + process.arch')
+          node plugins/office/scripts/package-runtime.mjs --root "$RUNNER_TEMP/office-runtime-tree" --destination plugins/office/release --target "$TARGET" --version "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --tools "$RUNNER_TEMP/office-runtime-tree/runtime-tools.json" --set-default
+      - name: Verify runtime and permission boundaries
+        run: |
+          npm --prefix plugins/office run build
+          npm run typecheck -w @memmy/backend
+          if [ "$RUNNER_OS" = macOS ]; then npm --prefix plugins/office test; fi
+      - name: Cold install and run four-format end-to-end validation
+        env:
+          OFFICE_E2E_MANAGED_RUNTIME: "1"
+          MEMMY_PLUGIN_SANDBOX_TRACE: "1"
+          OFFICE_E2E_QA_DIR: ${{ runner.temp }}/office-qa
+          OFFICE_E2E_REPORT: ${{ runner.temp }}/office-e2e.json
+        run: npm run test:office-plugin:e2e
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: office-package-and-validation-${{ matrix.os }}
+          path: |
+            plugins/office/release/
+            ${{ runner.temp }}/office-qa/
+            ${{ runner.temp }}/office-e2e.json
+            ${{ runner.temp }}/office-build-inputs/libreoffice-msi.log

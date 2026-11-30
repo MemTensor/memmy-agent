@@ -61,7 +61,6 @@ const IMPORT_PROCESSING_SUMMARY_LABELS: Record<string, MemoryProcessingStatus> =
   "\u53CD\u601D\u751F\u6210\u4E2D": "reflection"
 };
 const PROCESSING_REFRESH_INTERVAL_MS = 2_000;
-const MEMORIES_REFRESH_INTERVAL_MS = 5_000;
 
 export interface MemoriesSubPageProps {
   client: MemoryRuntimeClient | null;
@@ -98,12 +97,12 @@ export function buildPanelItemsInput(filters: MemorySearchFilters): PanelItemsIn
   return input;
 }
 
-export function loadMemoriesData(client: MemoryRuntimeClient, input: PanelItemsInput): Promise<PanelItemsOutput> {
-  return client.listPanelItems(input);
+export function loadMemoriesData(client: MemoryRuntimeClient, input: PanelItemsInput, signal?: AbortSignal): Promise<PanelItemsOutput> {
+  return signal ? client.listPanelItems(input, signal) : client.listPanelItems(input);
 }
 
 export function loadMemoryDetail(client: MemoryRuntimeClient, item: PanelItemsOutput["items"][number]): Promise<MemoryDetailOutput> {
-  return client.getMemory(item.id);
+  return readMemoryPanelDetail(client,item.id);
 }
 
 function memoriesCacheKeys(query: string, sourceAgent: string, page: number): string[] {
@@ -113,6 +112,8 @@ function memoriesCacheKeys(query: string, sourceAgent: string, page: number): st
 }
 
 export function MemoriesSubPage(props: MemoriesSubPageProps) {
+  const canRead = usePanelReadGuard(props.client);
+  const visible = usePanelVisible();
   const { t } = useTranslation();
   const { track } = useAnalytics();
   const { state: appState } = useAppState();
@@ -127,11 +128,33 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
   const [selectedMemoryId, setSelectedMemoryId] = useState<string | null>(null);
   const [retryFeedback, setRetryFeedback] = useState<ProcessingRetryFeedback>(null);
   const requestIdRef = useRef(0);
+  const requestAbortRef = useRef<AbortController | null>(null);
+  const submitSearch = usePanelLoad({ query, identity: [props.client, sourceAgent, page, t], load: () => refresh(),
+    invalidate: () => { requestIdRef.current++; requestAbortRef.current?.abort(); } });
+  usePanelPoll(Boolean(props.client) && !props.client?.checkPanelView, () => refresh(page, sourceAgent, { useCache: false }));
   const detailRequestIdRef = useRef(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    detailRequestIdRef.current++;
+    detailAbortRef.current?.abort();
+  }, [props.client]);
+  usePanelVisibilityLifecycle(props.client, () => {
+    detailRequestIdRef.current++;
+    detailAbortRef.current?.abort();
+    setDetail(null);
+  }, () => { if (selectedMemoryId) openDetailById(selectedMemoryId, false); });
   const retryRequestIdRef = useRef(0);
   const retryResetTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    retryRequestIdRef.current++;
+    setRetryFeedback(null);
+    if (retryResetTimerRef.current !== null) window.clearTimeout(retryResetTimerRef.current);
+    retryResetTimerRef.current = null;
+  }, [props.client, visible]);
 
-  function refresh(nextPage = page, nextSourceAgent = sourceAgent, options: { useCache?: boolean } = {}): Promise<PanelItemsOutput | undefined> {
+  const viewStatus=usePanelViewStatus(props.client,"L1",()=>{requestIdRef.current++; requestAbortRef.current?.abort(); detailRequestIdRef.current++; detailAbortRef.current?.abort(); setDetail(null); setSelectedMemoryId(null); setState({status:"loading"});},()=>refresh());
+  function refresh(nextPage = page, nextSourceAgent = sourceAgent, options: { useCache?: boolean; preserve?:boolean } = {}): Promise<PanelItemsOutput | undefined> {
+    if (!canRead()) return Promise.resolve(undefined);
     if (!props.client) {
       const message = t("memory.clientNotReady");
       setState({ status: "error", message });
@@ -139,22 +162,26 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
     }
 
     const normalizedPage = normalizePage(nextPage);
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
     const requestId = ++requestIdRef.current;
     const cacheKeys = memoriesCacheKeys(query, nextSourceAgent, normalizedPage);
     const useCache = options.useCache ?? true;
-    const cached = useCache ? readMemoryPanelCacheFirst<PanelItemsOutput>(cacheKeys) : null;
+    const cached = useCache && !props.client.resetPanelView ? readMemoryPanelCacheFirst<PanelItemsOutput>(cacheKeys) : null;
     if (cached) {
       setState({ status: "ready", data: cached });
     } else {
       setState((current) => current.status === "ready" ? current : { status: "loading" });
     }
 
-    return loadMemoriesData(props.client, buildPanelItemsInput({ query, sourceAgent: nextSourceAgent, page: normalizedPage }))
+    return loadMemoriesData(props.client, buildPanelItemsInput({ query, sourceAgent: nextSourceAgent, page: normalizedPage }), controller.signal)
       .then((data) => {
-        writeMemoryPanelCaches(cacheKeys, data);
         if (requestId !== requestIdRef.current) {
           return undefined;
         }
+        if (!props.client?.resetPanelView) writeMemoryPanelCaches(cacheKeys, data);
+        viewStatus.clear();
         setState({ status: "ready", data });
         if (data.page !== normalizedPage) {
           setPage(data.page);
@@ -165,13 +192,14 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
         if (requestId !== requestIdRef.current) {
           return undefined;
         }
-        setState({ status: "error", message: toErrorMessage(error) });
+        setState(current => options.preserve && canPreservePanelResult(error) && current.status === "ready" ? current : { status: "error", message: toErrorMessage(error) });
         throw error;
       });
   }
 
   function changeQuery(value: string) {
     detailRequestIdRef.current += 1;
+    detailAbortRef.current?.abort();
     setQuery(value);
     setDetail(null);
     setSelectedMemoryId(null);
@@ -180,10 +208,11 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
 
   function runSearch() {
     detailRequestIdRef.current += 1;
+    detailAbortRef.current?.abort();
     setDetail(null);
     setSelectedMemoryId(null);
     setPage(1);
-    void refresh(1)
+    void submitSearch(() => refresh(1), [props.client, sourceAgent, 1, t])
       .then((data) => {
         if (!data) {
           return;
@@ -199,6 +228,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
 
   function changeSourceAgent(value: string) {
     detailRequestIdRef.current += 1;
+    detailAbortRef.current?.abort();
     setSourceAgent(value);
     setDetail(null);
     setSelectedMemoryId(null);
@@ -212,15 +242,23 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
     }
 
     detailRequestIdRef.current += 1;
+    detailAbortRef.current?.abort();
     setDetail(null);
     setSelectedMemoryId(null);
     setPage(normalizedPage);
   }
 
-  function openDetailById(id: string) {
+  function openDetailById(id: string, trackOpen = true) {
     const requestId = ++detailRequestIdRef.current;
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
     setSelectedMemoryId(id);
-    track(buildMemoryUiDetailOpenedEvent({
+    if (!canRead()) {
+      setDetail(null);
+      return;
+    }
+    if (trackOpen) track(buildMemoryUiDetailOpenedEvent({
       subPage: "memories",
       filterLayer: memoriesFilterLayer(sourceAgent)
     }));
@@ -231,14 +269,14 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
     }
 
     setDetail({ status: "loading" });
-    void props.client.getMemory(id)
+    void readMemoryPanelDetail(props.client,id,controller.signal)
       .then((data) => {
-        if (requestId === detailRequestIdRef.current) {
+        if (requestId === detailRequestIdRef.current && canRead() && !controller.signal.aborted) {
           setDetail({ status: "ready", data });
         }
       })
       .catch((error) => {
-        if (requestId === detailRequestIdRef.current) {
+        if (requestId === detailRequestIdRef.current && canRead() && !controller.signal.aborted) {
           setDetail({ status: "error", message: toMemoryDetailErrorMessage(error, t("memory.detailUnavailable")) });
         }
       });
@@ -259,10 +297,11 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
       filterLayer: memoriesFilterLayer(sourceAgent)
     }));
     detailRequestIdRef.current += 1;
+    detailAbortRef.current?.abort();
     clearMemoryPanelCache();
     setDetail(null);
     setSelectedMemoryId(null);
-    void refresh(page, sourceAgent, { useCache: false }).catch(() => undefined);
+    void viewStatus.reloadCurrent().catch(() => undefined);
   }
 
   function updateOpenDetailProcessing(memoryId: string, processing: MemoryProcessingRecord) {
@@ -278,6 +317,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
   }
 
   async function retryMemoryProcessing(memoryId: string) {
+    if (!canRead()) return;
     if (!props.client) {
       setRetryFeedback({
         memoryId,
@@ -295,11 +335,13 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
     setRetryFeedback({ memoryId, status: "running" });
     try {
       const retry = await props.client.retryMemoryProcessing(memoryId);
+      if (requestId !== retryRequestIdRef.current || !canRead()) return;
       updateOpenDetailProcessing(memoryId, retry.processing);
       const deadline = Date.now() + 10 * 60_000;
       while (Date.now() < deadline) {
+        if (requestId !== retryRequestIdRef.current || !canRead()) return;
         const status = await props.client.getMemoryProcessingStatus([memoryId]);
-        if (requestId !== retryRequestIdRef.current) return;
+        if (requestId !== retryRequestIdRef.current || !canRead()) return;
         const processing = status.items.find((item) => item.memoryId === memoryId);
         if (!processing) throw new Error(t("memory.memories.processing.missing"));
         updateOpenDetailProcessing(memoryId, processing);
@@ -309,10 +351,10 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
         if (processing.state === "ready" || processing.state === "ready_text_only") {
           clearMemoryPanelCache();
           const [detailData] = await Promise.all([
-            props.client.getMemory(memoryId),
-            refresh(page, sourceAgent, { useCache: false })
+            readMemoryPanelDetail(props.client,memoryId),
+            viewStatus.reloadCurrent()
           ]);
-          if (requestId !== retryRequestIdRef.current) return;
+          if (requestId !== retryRequestIdRef.current || !canRead()) return;
           setDetail((current) => current?.status === "ready" && current.data.item.id === memoryId
             ? { status: "ready", data: detailData }
             : current);
@@ -327,7 +369,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
       }
       throw new Error(t("memory.memories.processing.retryTimeout"));
     } catch (error) {
-      if (requestId !== retryRequestIdRef.current) return;
+      if (requestId !== retryRequestIdRef.current || !canRead()) return;
       setRetryFeedback({
         memoryId,
         status: "error",
@@ -335,8 +377,8 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
         failedAt: new Date().toISOString()
       });
       clearMemoryPanelCache();
-      void refresh(page, sourceAgent, { useCache: false }).catch(() => undefined);
-      void props.client.getMemory(memoryId).then((data) => {
+      void viewStatus.reloadCurrent().catch(() => undefined);
+      void readMemoryPanelDetail(props.client,memoryId).then((data) => {
         if (requestId !== retryRequestIdRef.current) return;
         setDetail((current) => current?.status === "ready" && current.data.item.id === memoryId
           ? { status: "ready", data }
@@ -351,54 +393,50 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
   }, []);
 
   useEffect(() => {
-    const timeout = window.setTimeout(() => void refresh().catch(() => undefined), 180);
-    return () => window.clearTimeout(timeout);
-  }, [props.client, query, sourceAgent, page, t]);
-
-  useEffect(() => {
     if (props.openRequest) {
       openDetailById(props.openRequest.id);
     }
 
   }, [props.openRequest?.requestId]);
 
-  useEffect(() => {
-    if (state.status !== "ready" || !state.data.items.some(memoryProcessingStatus)) {
-      return;
-    }
-
-    const timeout = window.setTimeout(() => void refresh(page, sourceAgent, { useCache: false }).catch(() => undefined), PROCESSING_REFRESH_INTERVAL_MS);
-    return () => window.clearTimeout(timeout);
-  }, [state, props.client, query, sourceAgent, page, t]);
-
-  useEffect(() => {
-    if (!props.client) {
-      return undefined;
-    }
-    const interval = window.setInterval(() => void refresh(page, sourceAgent, { useCache: false }).catch(() => undefined), MEMORIES_REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(interval);
-  }, [props.client, query, sourceAgent, page, t]);
-
-  useEffect(() => {
-    if (!props.client || detail?.status !== "ready") return;
-    const item = detail.data.item;
+  const processingIds = state.status === "ready" ? state.data.items.filter((item) => {
     const processing = item.processing;
-    const processingActive = processing && processing.state !== "ready" && processing.state !== "ready_text_only"
+    return processing && processing.state !== "ready" && processing.state !== "ready_text_only"
       && (processing.state !== "failed" || processing.autoRetryScheduled);
-    const pendingObservation = item.kind === "observed_activity" && observationDisplayMetadata(item).state === "pending"
-      && processing?.state !== "failed";
-    if (!processingActive && !pendingObservation) return;
+  }).map((item) => item.id) : [];
+  usePanelPoll(Boolean(props.client) && processingIds.length > 0, async () => {
+    const generation = requestIdRef.current;
+    const result = await props.client!.getMemoryProcessingStatus(processingIds);
+    if (generation !== requestIdRef.current) return;
+    const byId = new Map(result.items.map((item) => [item.memoryId, item]));
+    setState((current) => current.status !== "ready" ? current : { status: "ready", data: {
+      ...current.data, items: current.data.items.map((item) => byId.has(item.id) ? { ...item, processing: byId.get(item.id)! } : item)
+    } });
+  }, PROCESSING_REFRESH_INTERVAL_MS);
+
+  const openItem = detail?.status === "ready" ? detail.data.item : undefined;
+  const openProcessing = openItem?.processing;
+  const openProcessingActive = Boolean(openProcessing && openProcessing.state !== "ready" && openProcessing.state !== "ready_text_only"
+    && (openProcessing.state !== "failed" || openProcessing.autoRetryScheduled));
+  const pendingObservation = Boolean(openItem?.kind === "observed_activity" && observationDisplayMetadata(openItem).state === "pending"
+    && openProcessing?.state !== "failed");
+  usePanelPoll(Boolean(props.client) && (openProcessingActive || pendingObservation), async () => {
     const requestId = detailRequestIdRef.current;
-    let inFlight = false;
-    const interval = window.setInterval(() => {
-      if (inFlight) return;
-      inFlight = true;
-      void props.client!.getMemory(item.id).then((data) => {
-        if (requestId === detailRequestIdRef.current) setDetail({ status: "ready", data });
-      }).catch(() => undefined).finally(() => { inFlight = false; });
-    }, PROCESSING_REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(interval);
-  }, [props.client, detail]);
+    const data = await readMemoryPanelDetail(props.client!,openItem!.id);
+    if (requestId === detailRequestIdRef.current) setDetail({ status: "ready", data });
+  }, PROCESSING_REFRESH_INTERVAL_MS);
+
+  // A failed drawer can be retried elsewhere. Check its small processing record,
+  // then reload the full detail only when that record actually changes.
+  usePanelPoll(Boolean(props.client) && openProcessing?.state === "failed", async () => {
+    const requestId = detailRequestIdRef.current;
+    const result = await props.client!.getMemoryProcessingStatus([openItem!.id]);
+    if (requestId !== detailRequestIdRef.current) return;
+    const updated = result.items.find((record) => record.memoryId === openItem!.id);
+    if (!updated || JSON.stringify(updated) === JSON.stringify(openProcessing)) return;
+    const data = await readMemoryPanelDetail(props.client!,openItem!.id);
+    if (requestId === detailRequestIdRef.current) setDetail({ status: "ready", data });
+  }, 5_000);
 
   useEffect(() => {
     if (!props.client || state.status !== "ready" || detail?.status !== "ready") return;
@@ -415,7 +453,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
     if (!newer) return;
     const requestId = detailRequestIdRef.current;
     let active = true;
-    void props.client.getMemory(current.id).then((data) => {
+    void readMemoryPanelDetail(props.client,current.id).then((data) => {
       if (active && requestId === detailRequestIdRef.current) setDetail({ status: "ready", data });
     }).catch(() => undefined);
     return () => { active = false; };
@@ -452,6 +490,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
       retryFeedback={retryFeedback}
       onCloseDetail={() => {
         detailRequestIdRef.current += 1;
+        detailAbortRef.current?.abort();
         setDetail(null);
         setSelectedMemoryId(null);
       }}
@@ -461,7 +500,6 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
 }
 
 export interface MemoriesSubPageViewProps {
-  notice?: ReactNode;
   state: RemoteData<PanelItemsOutput> | ({ status: "ready"; data: PanelItemsOutput; detail: DetailState });
   detail?: DetailState;
   query: string;
@@ -497,7 +535,6 @@ export function MemoriesSubPageView(props: MemoriesSubPageViewProps) {
         </div>
         <MemoryRefreshButton onClick={props.onRefresh} />
       </div>
-      {props.notice}
       <div className="memory-toolbar">
         <div className="memory-source-search-control">
           <label className="memory-search">
@@ -552,7 +589,7 @@ function MemoryListState(input: { props: MemoriesSubPageViewProps }) {
     return <MemoryStateBox message={props.state.message} tone="error" />;
   }
 
-  const visibleItems = props.state.data.items;
+  const visibleItems = props.state.data.items.filter((item) => item.kind !== "span");
 
   return (
     <>
@@ -592,7 +629,7 @@ function MemoryListState(input: { props: MemoriesSubPageViewProps }) {
                   {item.kind === "observed_activity" && <span className="memory-pill">{t("memory.memories.observedActivity")}</span>}
                   {skippedObservation && <span className="memory-pill">{t("memory.memories.observationSkipped")}</span>}
                   <span>{formatDateTime(item.createdAt)}</span>
-                  {item.kind !== "observed_activity" && <span className="memory-card__score">{formatMemoryScore(item.metrics)}</span>}
+                  {item.kind !== "observed_activity" && formatMemoryScore(item.metrics) && <span className="memory-card__score">{formatMemoryScore(item.metrics)}</span>}
                   {processingStatus && (
                     <span className={`memory-pill memory-pill--processing${processingStatus === "failed" ? " memory-pill--failed" : ""}`}>
                       {t(item.kind === "observed_activity" && item.processing?.errorCode === "summary_model_unconfigured"
@@ -808,21 +845,14 @@ function MemoryProcessingFailureCard(props: {
   const displayedErrorMessage = retryError?.message ?? processing?.errorMessage ?? null;
   const callUncertain = processing?.errorCode === "CREDIT_CALL_UNCERTAIN";
   const settingsRequired = processing?.retryAction === "open_settings" && processing.state !== "ready" && processing.state !== "ready_text_only";
-  // Older memory services also flag a first attempt that is merely queued.
-  const autoRetryScheduled = Boolean(processing?.autoRetryScheduled && (processing.errorCode || processing.errorMessage));
-  const processingRetryInProgress = Boolean(
-    processing?.errorMessage &&
-    !settingsRequired &&
-    !autoRetryScheduled &&
-    processing.state !== "failed" &&
-    processing.state !== "ready" &&
-    processing.state !== "ready_text_only"
-  );
-  const retryInProgress = feedback?.status === "running" || processingRetryInProgress;
+  // Background processing keeps its normal progress indicator, even when a
+  // previous attempt failed. Only an explicit manual retry needs this feedback.
+  const retryInProgress = feedback?.status === "running";
+  const quotaExhausted = processing?.errorCode === "quota_exhausted" ||
+    processing?.errorCode === "40308" || processing?.errorCode === "40309";
   if (
     processing?.state !== "failed" &&
     !retryInProgress &&
-    !autoRetryScheduled &&
     !settingsRequired &&
     feedback?.status !== "succeeded" &&
     feedback?.status !== "error"
@@ -845,17 +875,15 @@ function MemoryProcessingFailureCard(props: {
       ? t("memory.memories.processing.creditsUncertain")
     : retryInProgress
       ? t("memory.memories.processing.retrying")
-      : processing?.errorCode === "40309"
+      : quotaExhausted
         ? t(ERROR_NOTICE_KEYS.memory.quotaExhausted)
         : settingsRequired && processing?.state !== "failed"
           ? t("memory.memories.processing.needsSettings")
-        : autoRetryScheduled
-          ? t(ERROR_NOTICE_KEYS.memory.autoRetryScheduled)
-          : t(ERROR_NOTICE_KEYS.memory.failed);
+        : t(ERROR_NOTICE_KEYS.memory.failed);
   return (
     <section
-      className={`agent-model-error-notice memory-processing-notice${feedback?.status === "succeeded" ? " memory-processing-notice--success" : ""}`}
-      role={feedback?.status === "succeeded" ? "status" : "alert"}
+      className={`agent-model-error-notice memory-processing-notice${feedback?.status === "succeeded" ? " memory-processing-notice--success" : retryInProgress ? " memory-processing-notice--progress" : ""}`}
+      role={feedback?.status === "succeeded" || retryInProgress ? "status" : "alert"}
     >
       <div className="agent-model-error-notice__header">
         {feedback?.status === "succeeded"
@@ -865,7 +893,7 @@ function MemoryProcessingFailureCard(props: {
             : <AlertTriangle size={16} className="agent-model-error-notice__icon" aria-hidden="true" />}
         <h5 className="agent-model-error-notice__title">{title}</h5>
       </div>
-      {displayedErrorMessage && feedback?.status !== "succeeded" ? (
+      {displayedErrorMessage && feedback?.status !== "succeeded" && !retryInProgress ? (
         <ErrorNoticeDetail
           showLabel={t("agent.error.showDetails")}
           hideLabel={t("agent.error.hideDetails")}
@@ -874,7 +902,7 @@ function MemoryProcessingFailureCard(props: {
         </ErrorNoticeDetail>
       ) : null}
       <div className="memory-processing-failure__actions">
-        {(settingsRequired || processing?.errorCode === "40309") && props.onOpenSettings && !retryDisabled && (
+        {(settingsRequired || quotaExhausted) && props.onOpenSettings && !retryDisabled && (
           <button type="button" className="memory-processing-action" onClick={props.onOpenSettings}>
             <Settings2 size={14} />
             {t("memory.memories.processing.openSettings")}
@@ -981,7 +1009,10 @@ function TraceMemoryDetail(props: {
     : detail.steps.flatMap((step) => step.toolCalls);
   const turnEvents = buildTraceTurnEvents(detail, toolCalls);
   const hasTurnSteps = turnEvents.length > 0;
-  const summaryText = displayMemorySummaryText(detail.summary || props.item.summary, t, props.item.processing);
+  const rawBody = !hasTurnSteps && props.item.body?.trim() ? props.item.body : undefined;
+  // The read model owns summary validity and legacy field precedence. Raw trace
+  // metadata may still contain a placeholder or an older copy of the summary.
+  const summaryText = displayMemorySummaryText(props.item.summary, t, props.item.processing);
 
   return (
     <>
@@ -1012,11 +1043,13 @@ function TraceMemoryDetail(props: {
       </section>
 
       <section className="memory-detail-card">
-        <h5 className="memory-detail-card__label">{t("memory.memories.turnSteps")}</h5>
+        <h5 className="memory-detail-card__label">{t(rawBody ? "memory.memories.body" : "memory.memories.turnSteps")}</h5>
         {hasTurnSteps ? (
           <div className="memory-turn">
             {turnEvents.map((event) => <TraceTurnEventBlock key={event.key} event={event} />)}
           </div>
+        ) : rawBody ? (
+          <div className="memory-detail-text memory-detail-raw-body">{rawBody}</div>
         ) : (
           <MemoryStateBox message={t("memory.memories.noTurnSteps")} />
         )}
@@ -1047,7 +1080,7 @@ function TraceTurnEventBlock(props: { event: TraceTurnEvent }) {
 
   return (
     <MemoryTurnBlock label={label} tone={event.kind}>
-      <MemoryMarkdown text={event.text} />
+      <MemoryMarkdown text={event.text} literalHtml />
     </MemoryTurnBlock>
   );
 }
@@ -1162,12 +1195,10 @@ function formatDateTime(value: string): string {
   return formatUserDateTime(value);
 }
 
-function formatMemoryScore(metrics: MemoryDetailOutput["item"]["metrics"] | undefined): string {
-  return `V ${formatScoreNumber(metrics?.value)} · α ${formatScoreNumber(metrics?.alpha)}`;
-}
-
-function formatScoreNumber(value: number | undefined): string {
-  return value === undefined ? "-" : value.toFixed(2);
+function formatMemoryScore(metrics: MemoryDetailOutput["item"]["metrics"] | undefined): string | null {
+  if (!metrics?.reflectionDone || metrics.valuePending || metrics.alphaPending
+    || metrics.value === undefined || metrics.alpha === undefined) return null;
+  return `V ${metrics.value.toFixed(2)} · α ${metrics.alpha.toFixed(2)}`;
 }
 
 function memoryProcessingStatus(item: Pick<PanelItemsOutput["items"][number], "processing">): MemoryProcessingStatus | null {

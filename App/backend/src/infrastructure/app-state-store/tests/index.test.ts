@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -109,14 +109,19 @@ describe("app state store migrations", () => {
   it("creates initial tables and seed rows idempotently", () => {
     tempDir = mkdtempSync(join(tmpdir(), "memmy-app-state-"));
     const databasePath = join(tempDir, "app.sqlite");
+    const expectedMigrations = [
+      new URL("../migrations/", import.meta.url),
+      new URL("../../agent-source-store/migrations/", import.meta.url),
+      new URL("../../idempotency-store/migrations/", import.meta.url)
+    ].flatMap((dir) => readdirSync(dir).filter((name) => name.endsWith(".sql"))).sort();
 
     const firstStore = createAppStateStore({ databasePath });
     const onboarding = firstStore.repositories.bootstrap.getOnboardingState();
-    const firstMigrationCount = getMigrationCount(firstStore.db);
+    const firstMigrations = getAppliedMigrationNames(firstStore.db);
     firstStore.close();
 
     const secondStore = createAppStateStore({ databasePath });
-    const secondMigrationCount = getMigrationCount(secondStore.db);
+    const secondMigrations = getAppliedMigrationNames(secondStore.db);
     const settings = secondStore.repositories.bootstrap.getAppSettings();
     const agentSources = secondStore.repositories.agentSources.listSources();
     secondStore.close();
@@ -131,8 +136,8 @@ describe("app state store migrations", () => {
     expect(settings.menuBarIconEnabled).toBe(true);
     expect(settings.stopMemoryServiceOnExit).toBe(false);
     expect(agentSources).toEqual([]);
-    expect(firstMigrationCount).toBe(35);
-    expect(secondMigrationCount).toBe(35);
+    expect(firstMigrations).toEqual(expectedMigrations);
+    expect(secondMigrations).toEqual(firstMigrations);
   });
 
   it("preserves the authenticated account when upgrading the legacy 0007 database", () => {
@@ -1543,6 +1548,33 @@ describe("app state store migrations", () => {
     expect(historicalMigration).toBeUndefined();
   });
 
+  it("recognizes the earlier plugin removal migration filename", () => {
+    tempDir = mkdtempSync(join(tmpdir(), "memmy-app-state-"));
+    const databasePath = join(tempDir, "app.sqlite");
+    const initialStore = createAppStateStore({ databasePath });
+
+    initialStore.db
+      .prepare("UPDATE _migrations SET name = ? WHERE name = ?")
+      .run("0030-plugin-uninstall-preferences.sql", "0029-plugin-uninstall-preferences.sql");
+    initialStore.close();
+
+    const recoveredStore = createAppStateStore({ databasePath });
+    const currentMigration = recoveredStore.db
+      .prepare("SELECT name FROM _migrations WHERE name = ?")
+      .get("0029-plugin-uninstall-preferences.sql");
+    const historicalMigration = recoveredStore.db
+      .prepare("SELECT name FROM _migrations WHERE name = ?")
+      .get("0030-plugin-uninstall-preferences.sql");
+    const table = recoveredStore.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plugin_uninstall_preferences'")
+      .get();
+    recoveredStore.close();
+
+    expect(currentMigration).toEqual({ name: "0029-plugin-uninstall-preferences.sql" });
+    expect(historicalMigration).toBeUndefined();
+    expect(table).toEqual({ name: "plugin_uninstall_preferences" });
+  });
+
   it("migrates the existing account scan permission into the installation scope", () => {
     tempDir = mkdtempSync(join(tmpdir(), "memmy-app-state-"));
     const databasePath = join(tempDir, "app.sqlite");
@@ -2349,9 +2381,9 @@ describe("bootstrap repository writes", () => {
   });
 });
 
-function getMigrationCount(db: { prepare(sql: string): { get(): unknown } }): number {
-  const row = db.prepare("SELECT COUNT(*) AS count FROM _migrations").get() as { count: number };
-  return row.count;
+function getAppliedMigrationNames(db: DatabaseSync): string[] {
+  const rows = db.prepare("SELECT name FROM _migrations ORDER BY name").all() as { name: string }[];
+  return rows.map((row) => row.name);
 }
 
 function resetInstallationScanPermissionMigration(db: DatabaseSync): void {

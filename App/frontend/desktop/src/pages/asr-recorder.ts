@@ -1,13 +1,43 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AsrTranscriptionResponse } from "@memmy/local-api-contracts";
+import { ASR_MAX_AUDIO_BYTES, type AsrTranscriptionResponse, type AsrSession } from "@memmy/local-api-contracts";
 import type { AsrClient } from "../api/asr-client.js";
 import { formatMessage, type MessageKey, zhCNMessages } from "../i18n/messages.js";
+import {
+  createChunkedLiveTranscriber,
+  type AsrLiveLine,
+  type AsrLiveTranscriber
+} from "../lib/asr-live-transcription.js";
+import { createStreamLiveTranscriber } from "../lib/asr-stream-transcription.js";
+import { createPcmTap, PCM_TAP_SAMPLE_RATE, type PcmTap } from "../lib/audio-pcm-tap.js";
+import { repairWebmDuration } from "../lib/webm-duration.js";
+
+/**
+ * Opus bitrate for recordings, mono.
+ *
+ * Chosen so a two-hour interview still fits {@link ASR_MAX_AUDIO_BYTES} in a
+ * single request. Opus is designed for speech at this rate, and ASR cares about
+ * intelligibility rather than fidelity.
+ */
+export const ASR_AUDIO_BITS_PER_SECOND = 16_000;
+
+/** Longest recording that fits the payload ceiling at the pinned bitrate. */
+export const ASR_MAX_RECORDING_MS = Math.floor((ASR_MAX_AUDIO_BYTES * 8) / ASR_AUDIO_BITS_PER_SECOND) * 1_000;
 
 const EMPTY_AUDIO_ERROR_MESSAGE = formatMessage(zhCNMessages["asr.error.emptyAudio"]);
 const MICROPHONE_PERMISSION_ERROR_MESSAGE = formatMessage(zhCNMessages["asr.error.microphonePermissionDenied"]);
 
 export type AsrRecorderStatus = "idle" | "checkingPermission" | "requestingPermission" | "starting" | "recording" | "paused" | "transcribing" | "error";
 export type MicrophoneAccessStatus = "not-determined" | "granted" | "denied" | "restricted" | "unsupported";
+
+export interface AsrTranscribeOptions {
+  /** Requests speaker separation. Honoured only by upstream models that support it. */
+  diarization?: boolean;
+  /**
+   * Called once the browser recording has been stopped, before the ASR request
+   * starts. Callers can keep the audio visible while transcription is pending.
+   */
+  onRecordingReady?(recording: Blob, recordingMimeType: string, durationMs: number | undefined): void;
+}
 
 export interface AsrRecorder {
   status: AsrRecorderStatus;
@@ -19,8 +49,95 @@ export interface AsrRecorder {
   pause(): void;
   resume(): void;
   cancel(): void;
-  finishAndTranscribe(): Promise<AsrTranscriptionResponse>;
+  /** Stops capture, finalizes the live result, and returns the recording for background work. */
+  stop(): Promise<AsrStoppedRecording>;
+  finishAndTranscribe(options?: AsrTranscribeOptions): Promise<AsrRecordingTranscription>;
 }
+
+/** A stopped recording and the result of its optional realtime pass. */
+export interface AsrStoppedRecording {
+  transport?: "http" | "websocket";
+  /** Present only after the live stream completed successfully. */
+  liveText?: string;
+  liveError?: Error;
+  recording: Blob;
+  recordingMimeType: string;
+  durationMs: number | undefined;
+}
+
+/**
+ * Transcribes a finished recording.
+ *
+ * Independent of any recorder instance, so it can run after the card that
+ * captured the audio has gone — which is what lets the user move on while a
+ * long interview is still being transcribed.
+ *
+ * @param asrClient Transcription client.
+ * @param recording The captured audio.
+ * @param durationMs Measured length, forwarded to the upstream model.
+ * @param options Diarization and the empty-audio message.
+ * @returns The transcript, with the recording it came from.
+ */
+export async function transcribeRecording(
+  asrClient: AsrClient,
+  recording: Blob,
+  durationMs: number | undefined,
+  options: { diarization?: boolean; emptyAudioMessage?: string; signal?: AbortSignal; sessionId?: string } & Pick<AsrStoppedRecording, "transport" | "liveText" | "liveError"> = {}
+): Promise<AsrRecordingTranscription> {
+  options.signal?.throwIfAborted();
+  try {
+    if (options.transport === "websocket") {
+      if (options.liveText && !options.liveError) {
+        return { text: options.liveText, transcribedAt: new Date().toISOString(), recording,
+          recordingMimeType: recording.type || "audio/webm", durationMs };
+      }
+      // Failed realtime input may retry the complete recording once, under its original account.
+      const mayFallback = options.liveError && options.sessionId
+        && !["model_config_changed", "unauthorized", "forbidden"].includes((options.liveError as { code?: string }).code ?? "");
+      if (!mayFallback) {
+        throw options.liveError ?? Object.assign(
+          new Error(options.emptyAudioMessage ?? EMPTY_AUDIO_ERROR_MESSAGE), { code: "empty_audio" }
+        );
+      }
+    }
+    if (recording.size > ASR_MAX_AUDIO_BYTES) {
+      // Fail here with the recording still in hand rather than letting the
+      // gateway reject the payload after a long upload.
+      throw Object.assign(new Error(formatMessage(zhCNMessages["asr.error.audioTooLarge"])), { code: "audio_too_large" });
+    }
+    const encoded = await blobToAudioBase64(recording, options.emptyAudioMessage);
+    options.signal?.throwIfAborted();
+    const result = await asrClient.transcribe({
+      ...(options.transport === "websocket" && options.sessionId ? { sessionId: options.sessionId } : {}),
+      audioBase64: encoded.audioBase64,
+      mimeType: encoded.mimeType,
+      durationMs,
+      ...(options.diarization ? { diarization: true } : {})
+    }, options.signal);
+    options.signal?.throwIfAborted();
+    if (!hasTranscribedSpeech(result)) {
+      throw Object.assign(new Error(options.emptyAudioMessage ?? EMPTY_AUDIO_ERROR_MESSAGE), { code: "empty_audio" });
+    }
+    const text = result.text.trim() ? result.text
+      : result.segments!.map((segment) => segment.text.trim()).filter(Boolean).join(" ");
+    return { ...result, text, recording, recordingMimeType: encoded.mimeType, durationMs };
+  } catch (caught) {
+    options.signal?.throwIfAborted();
+    const cause = caught instanceof Error ? caught : new Error(String(caught));
+    const error = new Error(cause.message, { cause });
+    error.name = "AsrTranscriptionError";
+    Object.assign(error, { code: (error.cause as { code?: string }).code });
+    throw error;
+  }
+}
+
+/** A finished recording together with its transcript. */
+export type AsrRecordingTranscription = Pick<AsrTranscriptionResponse, "text" | "transcribedAt" | "segments"> & {
+  /** The audio as captured, for callers that have to keep or upload the original. */
+  recording: Blob;
+  recordingMimeType: string;
+  durationMs: number | undefined;
+};
 
 export interface EncodedAudio {
   audioBase64: string;
@@ -28,7 +145,28 @@ export interface EncodedAudio {
 }
 
 export interface AsrRecorderOptions {
+  /** Only voice-input entry points consume the platform realtime result. */
+  voiceInput?: boolean;
   emptyAudioMessage?: string;
+  /**
+   * Transcribes the recording while it is still running.
+   *
+   * Supplying this opens a second read of the microphone stream for raw
+   * samples. The lines it reports are provisional: they carry no speaker
+   * labels, because the realtime protocols implemented here do not expose
+   * speaker separation in their normalized events.
+   */
+  live?: {
+    onLine(line: AsrLiveLine): void;
+    onError?(error: Error): void;
+    /** Receives a 0..1 loudness reading per captured block, for the waveform. */
+    onLevel?(level: number): void;
+  };
+}
+
+/** Recording previews are best-effort and retain their existing timeout guidance. */
+export function isLiveAsrTimeout(error: Error): boolean {
+  return /\btime(?:out|d out)\b/i.test(error.message);
 }
 
 export interface MicrophoneAccessBridge {
@@ -69,21 +207,54 @@ export function useAsrRecorder(asrClient?: AsrClient, options: AsrRecorderOption
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const startedAtRef = useRef<number | null>(null);
+  const tapRef = useRef<PcmTap | null>(null);
+  const liveRef = useRef<AsrLiveTranscriber | null>(null);
+  const pausedAtRef = useRef<number | null>(null);
+  const pausedDurationRef = useRef(0);
+  const generationRef = useRef(0);
+  const transcriptionAbortRef = useRef<AbortController | null>(null);
+  const sessionRef = useRef<AsrSession | null>(null);
+  const liveFailureRef = useRef<Error | null>(null);
+  const releaseSession = useCallback(() => {
+    const id = sessionRef.current?.sessionId;
+    sessionRef.current = null;
+    if (id) void asrClient?.release(id).catch(() => undefined);
+  }, [asrClient]);
+  // Held in a ref so a caller passing fresh handler closures each render does
+  // not restart the recording.
+  const liveOptionsRef = useRef(options.live);
+  liveOptionsRef.current = options.live;
+
+  const releaseLiveCapture = useCallback(() => {
+    liveRef.current?.cancel();
+    liveRef.current = null;
+    void tapRef.current?.close().catch(() => undefined);
+    tapRef.current = null;
+  }, []);
 
   const cancel = useCallback(() => {
+    generationRef.current += 1;
+    transcriptionAbortRef.current?.abort();
+    transcriptionAbortRef.current = null;
+    releaseSession();
     stopRecorderSilently(recorderRef.current);
     recorderRef.current = null;
     chunksRef.current = [];
     startedAtRef.current = null;
+    releaseLiveCapture();
+    pausedAtRef.current = null;
+    pausedDurationRef.current = 0;
     stopStream(streamRef.current);
     streamRef.current = null;
     setStatus("idle");
-  }, []);
+  }, [releaseLiveCapture, releaseSession]);
 
   useEffect(() => cancel, [cancel]);
 
   const start = useCallback(async () => {
     cancel();
+    const generation = generationRef.current;
+    liveFailureRef.current = null;
     setError(null);
 
     try {
@@ -98,51 +269,123 @@ export function useAsrRecorder(asrClient?: AsrClient, options: AsrRecorderOption
       }
 
       setStatus("checkingPermission");
+      const prepared = options.voiceInput ? await asrClient.prepare() : null;
+      const sessionId = prepared?.sessionId;
+      const transport = prepared?.transport ?? null;
+      if (generation !== generationRef.current) {
+        if (sessionId) void asrClient.release(sessionId).catch(() => undefined);
+        return;
+      }
+      sessionRef.current = prepared;
       await ensureMicrophoneAccess(getMicrophoneAccessBridge(), (status) => {
-        if (status === "requestingPermission") {
+        if (generation === generationRef.current && status === "requestingPermission") {
           setStatus("requestingPermission");
         }
       });
+      if (generation !== generationRef.current) return;
       setStatus("starting");
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      } catch (mediaError) {
-        if (isMicrophonePermissionDenial(mediaError)) {
-          throw new MicrophonePermissionError("denied");
+      let captureRequested = false;
+      const acquireStream = async (): Promise<MediaStream> => {
+        assertCurrentRecording(generation);
+        captureRequested = true;
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: { channelCount: 1, sampleRate: PCM_TAP_SAMPLE_RATE, echoCancellation: true, noiseSuppression: true }
+          });
+        } catch (mediaError) {
+          if (isMicrophonePermissionDenial(mediaError)) throw new MicrophonePermissionError("denied");
+          throw mediaError;
         }
-        throw mediaError;
+        if (generation !== generationRef.current) {
+          stopStream(stream);
+          throw new DOMException("Recording cancelled", "AbortError");
+        }
+        streamRef.current = stream;
+        return stream;
+      };
+      let captureStarted = false;
+      const live = liveOptionsRef.current;
+      const useWebSocket = options.voiceInput ? transport === "websocket" : Boolean(live);
+      const failLive = (caught: unknown) => {
+        if (generation !== generationRef.current || !options.voiceInput || !useWebSocket) return;
+        const error = caught instanceof Error ? caught : new Error(String(caught));
+        liveFailureRef.current = error;
+        setError(error);
+        liveRef.current?.cancel();
+        liveRef.current = null;
+      };
+      if (useWebSocket || live?.onLevel) {
+        // Voice input uses the prepared transport; recording previews retain their HTTP fallback.
+        const streamed = useWebSocket ? createStreamLiveTranscriber(() => asrClient.openStream(sessionId), {
+          sampleRate: PCM_TAP_SAMPLE_RATE,
+          finalResult: options.voiceInput,
+          onLine: (line) => { if (generation === generationRef.current) liveOptionsRef.current?.onLine(line); },
+          onError: (liveError) => {
+            if (generation !== generationRef.current) return;
+            if (!options.voiceInput) {
+              liveOptionsRef.current?.onError?.(liveError);
+              if (recorderRef.current && liveRef.current === streamed) liveRef.current = createChunkedLiveTranscriber(asrClient, {
+                sampleRate: PCM_TAP_SAMPLE_RATE,
+                onLine: line => liveOptionsRef.current?.onLine(line),
+                onError: error => liveOptionsRef.current?.onError?.(error)
+              });
+              return;
+            }
+            failLive(liveError);
+          }
+        }) : null;
+        liveRef.current = streamed;
+        const tapStarting = createPcmTap(acquireStream, {
+          onError: failLive,
+          sampleRate: PCM_TAP_SAMPLE_RATE,
+          onSamples: (samples) => {
+            if (generation === generationRef.current && captureStarted) liveRef.current?.push(samples);
+          },
+          onLevel: (level) => {
+            if (generation === generationRef.current && pausedAtRef.current === null) liveOptionsRef.current?.onLevel?.(level);
+          }
+        }).then(async (tap) => {
+          if (generation !== generationRef.current) { await tap.close().catch(() => undefined); return; }
+          tapRef.current = tap;
+        }).catch((caught: unknown) => {
+          if (generation !== generationRef.current) return;
+          if (captureRequested && !streamRef.current) throw caught;
+          failLive(caught);
+        });
+        // Start both captures together so a successful realtime pass includes the opening speech.
+        await tapStarting;
       }
+      if (generation !== generationRef.current) return;
+      const stream = streamRef.current ?? await acquireStream();
+      assertCurrentRecording(generation);
       const recorder = new MediaRecorder(stream, pickRecorderOptions());
-      chunksRef.current = [];
-      streamRef.current = stream;
+      const chunks: Blob[] = [];
+      chunksRef.current = chunks;
       recorderRef.current = recorder;
       recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          chunksRef.current.push(event.data);
-        }
+        if (event.data.size > 0) chunks.push(event.data);
       };
       recorder.start();
+      captureStarted = true;
       startedAtRef.current = Date.now();
       setStatus("recording");
     } catch (caught) {
+      if (generation !== generationRef.current) return;
       const nextError = caught instanceof Error ? caught : new Error(String(caught));
-      stopRecorderSilently(recorderRef.current);
-      recorderRef.current = null;
-      chunksRef.current = [];
-      startedAtRef.current = null;
-      stopStream(streamRef.current);
-      streamRef.current = null;
+      cancel();
       setError(nextError);
       setStatus("error");
       throw nextError;
     }
-  }, [asrClient, cancel]);
+  }, [asrClient, cancel, options.voiceInput]);
 
   const pause = useCallback(() => {
     const recorder = recorderRef.current;
     if (!recorder || recorder.state !== "recording") return;
     recorder.pause();
+    tapRef.current?.setPaused(true);
+    pausedAtRef.current = Date.now();
     setStatus("paused");
   }, []);
 
@@ -150,10 +393,13 @@ export function useAsrRecorder(asrClient?: AsrClient, options: AsrRecorderOption
     const recorder = recorderRef.current;
     if (!recorder || recorder.state !== "paused") return;
     recorder.resume();
+    tapRef.current?.setPaused(false);
+    if (pausedAtRef.current !== null) pausedDurationRef.current += Date.now() - pausedAtRef.current;
+    pausedAtRef.current = null;
     setStatus("recording");
   }, []);
 
-  const finishAndTranscribe = useCallback(async () => {
+  const finishAndTranscribe = useCallback(async (transcribeOptions: AsrTranscribeOptions = {}) => {
     if (!asrClient) {
       throw new Error("ASR client is not configured");
     }
@@ -163,32 +409,112 @@ export function useAsrRecorder(asrClient?: AsrClient, options: AsrRecorderOption
       throw new Error("No active recording");
     }
 
+    const generation = generationRef.current;
     try {
       setStatus("transcribing");
-      const durationMs = startedAtRef.current ? Math.max(0, Date.now() - startedAtRef.current) : undefined;
-      const blob = await stopRecorder(recorder, chunksRef.current);
-      recorderRef.current = null;
-      stopStream(streamRef.current);
-      streamRef.current = null;
-      startedAtRef.current = null;
-      const encoded = await blobToAudioBase64(blob, options.emptyAudioMessage);
-      const result = await asrClient.transcribe({
-        audioBase64: encoded.audioBase64,
-        mimeType: encoded.mimeType,
-        durationMs
+      const { recording: blob, durationMs, liveText, liveError } = await stopCapture(recorder);
+      // The recording is already complete at this point. Notify the caller
+      // before size checks and encoding so it can keep the audio visible even
+      // when the final ASR request will be rejected.
+      transcribeOptions.onRecordingReady?.(blob, blob.type || "audio/webm", durationMs);
+      assertCurrentRecording(generation);
+      const controller = new AbortController();
+      transcriptionAbortRef.current = controller;
+      const result = await transcribeRecording(asrClient, blob, durationMs, {
+        ...(options.voiceInput ? { signal: controller.signal, sessionId: sessionRef.current?.sessionId,
+          transport: sessionRef.current?.transport, liveText, liveError } : {}),
+        diarization: transcribeOptions.diarization,
+        emptyAudioMessage: options.emptyAudioMessage
       });
+      assertCurrentRecording(generation);
+      transcriptionAbortRef.current = null;
+      releaseSession();
       chunksRef.current = [];
+      setError(null);
       setStatus("idle");
       return result;
     } catch (caught) {
+      if (generation !== generationRef.current) throw caught;
       const nextError = caught instanceof Error ? caught : new Error(String(caught));
+      cancel();
       setError(nextError);
       setStatus("error");
-      stopStream(streamRef.current);
-      streamRef.current = null;
       throw nextError;
     }
-  }, [asrClient, options.emptyAudioMessage]);
+  }, [asrClient, cancel, options.emptyAudioMessage, options.voiceInput, releaseSession]);
+
+  /**
+   * Stops the microphone and returns the recording without transcribing it.
+   *
+   * Transcribing a long interview takes minutes. A caller that has to hand the
+   * recording on straight away — so the user is not left waiting — stops here
+   * and runs {@link transcribeRecording} itself, somewhere that outlives the
+   * card this recorder belongs to.
+   */
+  const stop = useCallback(async (): Promise<AsrStoppedRecording> => {
+    const recorder = recorderRef.current;
+    if (!recorder) throw new Error("No active recording");
+    const generation = generationRef.current;
+    try {
+      setStatus("transcribing");
+      const stopped = await stopCapture(recorder);
+      releaseSession();
+      chunksRef.current = [];
+      setStatus("idle");
+      return stopped;
+    } catch (caught) {
+      if (generation !== generationRef.current) throw caught;
+      const nextError = caught instanceof Error ? caught : new Error(String(caught));
+      cancel();
+      setError(nextError);
+      setStatus("error");
+      throw nextError;
+    }
+  }, [cancel, options.voiceInput, releaseSession]);
+
+  /** Ends capture and the live pass, leaving the recording in hand. */
+  async function stopCapture(recorder: MediaRecorder): Promise<AsrStoppedRecording> {
+    const generation = generationRef.current;
+    const transport = sessionRef.current?.transport;
+    const stream = streamRef.current;
+    const tap = tapRef.current;
+    const live = liveRef.current;
+    const durationMs = startedAtRef.current !== null
+      ? Math.max(0, (pausedAtRef.current ?? Date.now()) - startedAtRef.current - pausedDurationRef.current) : undefined;
+    recorderRef.current = null;
+    // Stop both captures now; waiting for MediaRecorder.onstop first captures extra realtime-only audio.
+    const tapClosing = tap?.close().then(() => undefined, (error: unknown) =>
+      error instanceof Error ? error : new Error(String(error)));
+    const blob = await stopRecorder(recorder, chunksRef.current);
+    const tapError = await tapClosing;
+    assertCurrentRecording(generation);
+    if (tapError) {
+      liveFailureRef.current = tapError;
+      live?.cancel();
+    }
+    tapRef.current = null;
+    stopStream(stream);
+    streamRef.current = null;
+    startedAtRef.current = null;
+    pausedAtRef.current = null;
+    const liveResult = await live?.finish();
+    assertCurrentRecording(generation);
+    liveRef.current = null;
+    const recording = await repairWebmDuration(blob, durationMs ?? 0);
+    assertCurrentRecording(generation);
+    return {
+      recording,
+      recordingMimeType: recording.type || blob.type || "audio/webm",
+      durationMs,
+      ...(transport ? { transport } : {}),
+      ...(options.voiceInput && liveFailureRef.current ? { liveError: liveFailureRef.current } : {}),
+      ...(options.voiceInput && liveResult?.text ? { liveText: liveResult.text } : {})
+    };
+  }
+
+  function assertCurrentRecording(generation: number) {
+    if (generation !== generationRef.current) throw new DOMException("Recording cancelled", "AbortError");
+  }
 
   return {
     status,
@@ -200,6 +526,7 @@ export function useAsrRecorder(asrClient?: AsrClient, options: AsrRecorderOption
     pause,
     resume,
     cancel,
+    stop,
     finishAndTranscribe
   };
 }
@@ -252,33 +579,56 @@ export function isMicrophonePermissionDenial(error: unknown): boolean {
 
 export async function blobToAudioBase64(blob: Blob, emptyAudioMessage = EMPTY_AUDIO_ERROR_MESSAGE): Promise<EncodedAudio> {
   if (blob.size <= 0) {
-    throw new Error(emptyAudioMessage);
+    throw Object.assign(new Error(emptyAudioMessage), { code: "empty_audio" });
   }
 
   const dataUrl = await readBlobAsDataUrl(blob);
   const encoded = parseAudioDataUrl(dataUrl, blob.type);
   if (!encoded.audioBase64.trim()) {
-    throw new Error(emptyAudioMessage);
+    throw Object.assign(new Error(emptyAudioMessage), { code: "empty_audio" });
   }
   return encoded;
+}
+
+/** True when the ASR model returned text in either its aggregate or segmented result. */
+export function hasTranscribedSpeech(result: Pick<AsrTranscriptionResponse, "text" | "segments">): boolean {
+  return Boolean(result.text.trim() || result.segments?.some((segment) => segment.text.trim()));
 }
 
 export function mergeVoiceTranscript(current: string, transcript: string): string {
   const next = transcript.trim();
   if (!next) return current;
-  const existing = current.trim();
-  return existing ? `${existing}\n${next}` : next;
+  return current ? `${current}${current.endsWith("\n") ? "" : "\n"}${next}` : next;
 }
 
 /**
  * Picks a recording format supported by the browser.
+ *
+ * The bitrate is pinned rather than left to the browser: a whole transcription
+ * has to travel as one inline payload, and the browser default is high enough
+ * that an interview would blow past {@link ASR_MAX_AUDIO_BYTES} after a few
+ * minutes. Splitting the audio is not an alternative — speaker numbering
+ * restarts per transcription, so a split recording loses its diarization.
  *
  * @returns The MediaRecorder init options.
  */
 function pickRecorderOptions(): MediaRecorderOptions {
   const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
   const mimeType = candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate));
-  return mimeType ? { mimeType } : {};
+  return {
+    ...(mimeType ? { mimeType } : {}),
+    audioBitsPerSecond: ASR_AUDIO_BITS_PER_SECOND
+  };
+}
+
+/**
+ * Reports how much recording time is left before the payload ceiling.
+ *
+ * @param elapsedMs Recording time so far.
+ * @returns Remaining milliseconds, floored at zero.
+ */
+export function asrRecordingTimeRemainingMs(elapsedMs: number): number {
+  return Math.max(0, ASR_MAX_RECORDING_MS - elapsedMs);
 }
 
 /**

@@ -15,6 +15,34 @@ afterEach(() => {
 });
 
 describe("account session repository", () => {
+  it("isolates grants by account identity even when nicknames match or change", () => {
+    tempDir = mkdtempSync(join(tmpdir(), "memmy-account-identity-"));
+    const store = createAppStateStore({ databasePath: join(tempDir, "app.sqlite") });
+    const repo = store.repositories.accountSession;
+    const profile = (userId: string, nickname: string, grants?: string[]) => ({
+      userId, nickname, email: null, phoneNumber: null, avatarUrl: null,
+      planType: "free", hasFinishedGuide: true, region: null, registeredAt: null,
+      rawProfile: { id: userId, userName: nickname, ...(grants ? { entitlements: grants } : {}) }
+    });
+    try {
+      repo.upsert({ uuid: "account-a", cloudUuid: "credential-a", profile: profile("user-a", "Same Name", ["plugin:legal-labor"]) });
+      repo.upsert({ profile: profile("user-a", "Changed Name"), rawProfileMode: "merge" });
+      expect(repo.getEntitlements()).toEqual(["plugin:legal-labor", "plugin:literature-review"]);
+
+      repo.upsert({ uuid: "account-b", cloudUuid: "credential-b", profile: profile("user-b", "Changed Name"), rawProfileMode: "merge" });
+      expect(repo.getEntitlements()).toEqual(["plugin:literature-review"]);
+      expect(repo.activateByCloudUuid("credential-a")).toBe(true);
+      expect(repo.getEntitlements()).toEqual(["plugin:legal-labor", "plugin:literature-review"]);
+
+      // Even a reused local row must not merge grants across different cloud user IDs.
+      repo.upsert({ uuid: "account-a", profile: profile("user-c", "Changed Name"), rawProfileMode: "merge" });
+      expect(repo.getEntitlements()).toEqual(["plugin:literature-review"]);
+      repo.clear();
+      expect(repo.getEntitlements()).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
   it("tracks send-code timestamps by hashed identifier before login", () => {
     tempDir = mkdtempSync(join(tmpdir(), "memmy-account-session-"));
     const store = createAppStateStore({ databasePath: join(tempDir, "app.sqlite") });
@@ -365,6 +393,46 @@ describe("account session repository", () => {
     expect(store.repositories.accountSession.get()).toEqual({ authenticated: false });
     expect(store.repositories.accountSession.activateByCloudUuid("cloud.login.uuid.both", "email")).toBe(true);
     store.close();
+  });
+
+  it("restores cloud guide completion into the local onboarding state on every login", () => {
+    tempDir = mkdtempSync(join(tmpdir(), "memmy-account-onboarding-sync-"));
+    const store = createAppStateStore({ databasePath: join(tempDir, "app.sqlite") });
+    const profile = {
+      userId: "u1",
+      nickname: "n",
+      email: null,
+      phoneNumber: null,
+      avatarUrl: null,
+      planType: "free",
+      hasFinishedGuide: true,
+      region: null,
+      registeredAt: null,
+      rawProfile: { id: "u1" }
+    };
+    try {
+      // A fresh install starts with the default (unfinished) onboarding row.
+      expect(store.repositories.bootstrap.getOnboardingState()).toMatchObject({
+        completed: false,
+        firstEncounterReportStatus: "pending"
+      });
+
+      store.repositories.accountSession.upsert({ uuid: "acct-1", cloudUuid: "cred-1", profile });
+      expect(store.repositories.bootstrap.getOnboardingState()).toMatchObject({
+        completed: true,
+        currentStep: "completed",
+        firstEncounterReportStatus: "skipped"
+      });
+
+      store.repositories.accountSession.upsert({ uuid: "acct-1", cloudUuid: "cred-1", profile });
+      expect(store.repositories.bootstrap.getOnboardingState()).toMatchObject({
+        completed: true,
+        currentStep: "completed",
+        firstEncounterReportStatus: "skipped"
+      });
+    } finally {
+      store.close();
+    }
   });
 
   it("repairs missing phone column from raw cloud profile", () => {

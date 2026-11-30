@@ -1,10 +1,17 @@
+import { once } from "node:events";
+import { closeMemoryHttpServer, createMemoryHttpServer } from "../../../src/server/http.js";
+import { probeDuringLongWrite } from "../../fixtures/startup-http-probe.js";
+import { assignedEpisodeId } from "../../fixtures/memory-service-fixture.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalJson, sha256Hex } from "../../../src/contracts/index.js";
+import { PolicyEvidenceMaintenance } from "../../../src/service/evolution/policy-evidence-maintenance.js";
+import { finishStartupSteps } from "../../../src/service/worker/startup-reconciliation.js";
+import { SqliteStorageBackend } from "../../../src/storage/backend.js";
 import { Repositories } from "../../../src/storage/repositories.js";
-import { createMemoryServiceFixture, createBatchReflectionLlm } from "../../fixtures/memory-service-fixture.js";
+import { createMemoryServiceFixture, createBatchReflectionLlm, LEGACY_TEST_CONFIG } from "../../fixtures/memory-service-fixture.js";
 import {
   insertActivePolicyMemory,
   insertActiveSkillMemoryForTest,
@@ -15,13 +22,14 @@ import {
 
 const {
   cleanup,
-  createTestService
+  createTestService,
+  createTestMemoryService
 } = createMemoryServiceFixture();
 
 afterEach(cleanup);
 
 describe("MemoryService / lifecycle / governance", () => {
-  it("restores missing Policy evidence links when the declared L1 source is still valid", () => {
+  it("restores missing Policy evidence links when the declared L1 source is still valid", async () => {
     const { db, service } = createTestService();
     const namespace = {
       source: "codex",
@@ -29,12 +37,12 @@ describe("MemoryService / lifecycle / governance", () => {
       userId: "restorable-policy-user"
     };
     const session = service.openSession({ namespace, workspaceId: "restorable-policy-workspace" });
-    const trace = service.completeTurn("turn-restorable-policy", {
+    const trace = (await service.completeTurn("turn-restorable-policy", {
       sessionId: session.sessionId,
       episodeId: "episode-restorable-policy",
       query: "修复 pytest 失败并验证结果",
       answer: "已修复失败并验证测试通过。"
-    });
+    }));
     makeTraceEligibleForL2(db, trace.l1MemoryId);
     insertActivePolicyMemory(db, {
       id: "policy_restorable",
@@ -44,7 +52,7 @@ describe("MemoryService / lifecycle / governance", () => {
       appId: "restorable-policy-workspace",
       profileId: namespace.profileId,
       sourceTraceId: trace.l1MemoryId,
-      sourceEpisodeId: trace.episodeId
+      sourceEpisodeId: assignedEpisodeId(service, trace)
     });
 
     const first = service.reconcileWorkerStartup();
@@ -132,7 +140,64 @@ describe("MemoryService / lifecycle / governance", () => {
     db.close();
   });
 
-  it("[BC-11][BC-26] recomputes Policy, World Model, and Skill dependencies after deleting L1 evidence", () => {
+  it("serves health and authenticated requests during a slow policy repair with no legacy Skills", async () => {
+    const { db } = createTestService();
+    insertActivePolicyMemory(db, { userId: "owner", sessionId: "session", agentId: "codex", appId: "app",
+      profileId: "local", id: "p", sourceTraceId: "missing", sourceEpisodeId: "missing" });
+    db.db.exec(`CREATE TRIGGER slow_policy BEFORE UPDATE ON memories WHEN OLD.id = 'p' AND NEW.status = 'archived'
+      BEGIN SELECT (WITH RECURSIVE slow(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM slow WHERE n<20000000)
+        SELECT sum(n) FROM slow); END`);
+    const service = createTestMemoryService({ backend: new SqliteStorageBackend(db) });
+    const server = createMemoryHttpServer({ service, auth: { localServiceToken: "test" },
+      workerPostHealthDelayMs: 0, workerStartupFallbackMs: 60_000 });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected a test port");
+      await probeDuringLongWrite(db.path, `http://127.0.0.1:${address.port}/api/v1`);
+      await vi.waitFor(() => expect(memoryState(db, "p")).toBe("archived"), { timeout: 20_000 });
+    } finally {
+      await closeMemoryHttpServer(server);
+    }
+  }, 30_000);
+
+  it("rolls back an interrupted policy and its dependent Skill, then repairs both on the next file-backed startup", async () => {
+    const { db } = createTestService();
+    const owner = { userId: "owner", sessionId: "session", agentId: "codex", appId: "app", profileId: "local" };
+    insertActivePolicyMemory(db, { ...owner, id: "p", sourceTraceId: "missing", sourceEpisodeId: "missing" });
+    insertActiveSkillMemoryForTest(db, { ...owner, id: "s", sourcePolicyIds: ["p"] });
+    const service = createTestMemoryService({ backend: new SqliteStorageBackend(db) });
+    db.db.exec(`CREATE TRIGGER interrupt_policy_repair BEFORE UPDATE ON memories WHEN OLD.id = 's'
+      BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END`);
+    const run = () => service.reconcileWorkerStartupInBackground(new AbortController().signal);
+    await expect(run()).rejects.toThrow("simulated interruption");
+    for (const id of ["p", "s"]) expect(memoryState(db, id)).toBe("activated");
+    db.db.exec("DROP TRIGGER interrupt_policy_repair");
+    expect(await run()).toMatchObject({
+      reconciledOrphanPolicies: 1, policyEvidencePreflight: { orphanPolicyIds: ["p"], affectedSkillIds: ["s"] }
+    });
+    for (const id of ["p", "s"]) expect(memoryState(db, id)).toBe("archived");
+    expect((await run()).reconciledOrphanPolicies).toBe(0);
+  }, 30_000);
+
+  it("rechecks a preflight candidate before writing when the link is restored between stages", async () => {
+    const { db, service } = createTestService();
+    const owner = { userId: "owner", agentId: "codex", appId: "app", profileId: "local" };
+    const session = service.openSession({ namespace: { source: "codex", profileId: owner.profileId, userId: owner.userId } });
+    const trace = await service.completeTurn("restored-concurrently", { sessionId: session.sessionId, query: "test", answer: "done" });
+    makeTraceEligibleForL2(db, trace.l1MemoryId);
+    insertActivePolicyMemory(db, { ...owner, sessionId: session.sessionId, id: "p",
+      sourceTraceId: trace.l1MemoryId, sourceEpisodeId: assignedEpisodeId(service, trace) });
+    const policies = new PolicyEvidenceMaintenance(new Repositories(db.db), () => LEGACY_TEST_CONFIG.algorithm);
+    const report = finishStartupSteps(policies.preview(10));
+    expect(report.restorablePolicyIds).toEqual(["p"]);
+    insertTracePolicyLinkForTest(db, { userId: owner.userId, l1MemoryId: trace.l1MemoryId, l2MemoryId: "p" });
+    expect(finishStartupSteps(policies.repair(new Date().toISOString(), report, 10))).toBe(0);
+    expect(memoryState(db, "p")).toBe("activated");
+  });
+
+  it("[BC-11][BC-26] recomputes Policy, World Model, and Skill dependencies after deleting L1 evidence", async () => {
     const { db, service } = createTestService();
     const namespace = {
       source: "codex",
@@ -141,18 +206,18 @@ describe("MemoryService / lifecycle / governance", () => {
       projectId: "dependency-project"
     };
     const session = service.openSession({ namespace, workspaceId: "dependency-workspace" });
-    const p1Trace = service.completeTurn("turn-dependency-p1", {
+    const p1Trace = (await service.completeTurn("turn-dependency-p1", {
       sessionId: session.sessionId,
       episodeId: "episode-dependency-p1",
       query: "修复迁移失败并运行测试验证结果",
       answer: "已定位迁移错误，修复后测试通过。"
-    });
-    const p2Trace = service.completeTurn("turn-dependency-p2", {
+    }));
+    const p2Trace = (await service.completeTurn("turn-dependency-p2", {
       sessionId: session.sessionId,
       episodeId: "episode-dependency-p2",
       query: "检查数据库回滚流程并验证结果",
       answer: "已验证回滚流程可用。"
-    });
+    }));
     const policyInput = {
       userId: namespace.userId,
       sessionId: session.sessionId,
@@ -164,13 +229,13 @@ describe("MemoryService / lifecycle / governance", () => {
       ...policyInput,
       id: "policy_dependency_p1",
       sourceTraceId: p1Trace.l1MemoryId,
-      sourceEpisodeId: p1Trace.episodeId
+      sourceEpisodeId: assignedEpisodeId(service, p1Trace)
     });
     insertActivePolicyMemory(db, {
       ...policyInput,
       id: "policy_dependency_p2",
       sourceTraceId: p2Trace.l1MemoryId,
-      sourceEpisodeId: p2Trace.episodeId
+      sourceEpisodeId: assignedEpisodeId(service, p2Trace)
     });
     insertTracePolicyLinkForTest(db, {
       userId: namespace.userId,
@@ -249,11 +314,11 @@ describe("MemoryService / lifecycle / governance", () => {
       },
       workspaceId: "workspace-alpha"
     });
-    const complete = first.service.completeTurn("turn-governance", {
+    const complete = (await first.service.completeTurn("turn-governance", {
       sessionId: session.sessionId,
       query: "secret raw user text should not be exported by default",
       answer: "secret raw assistant text should stay in raw turn only"
-    });
+    }));
     first.service.closeSession(session.sessionId);
     await first.service.runWorkerOnce(20);
     await first.service.runWorkerOnce(20);
@@ -445,7 +510,7 @@ function memoryProperties(
 }
 
 describe("L3 project environment scan triggers", () => {
-  it("queues on project Session creation and only on successful compaction with an L1 head", () => {
+  it("queues on project Session creation and only on successful compaction with an L1 head", async () => {
     const { db, root, service } = createTestService();
     const projectRoot = join(root, "project");
     mkdirSync(projectRoot);
@@ -481,11 +546,11 @@ describe("L3 project environment scan triggers", () => {
     })).toThrow("through L1 memory was not registered");
     expect(jobCount()).toBe(1);
 
-    const completed = service.completeTurn("project-trigger-turn", {
+    const completed = (await service.completeTurn("project-trigger-turn", {
       sessionId: opened.sessionId,
       query: "Change one file",
       answer: "Changed one file"
-    });
+    }));
     expect(jobCount()).toBe(1);
     const envelope = {
       requestId: "89e0763c-a864-40f4-b6fd-98fb4af1f722",
@@ -572,7 +637,7 @@ describe("L3 project environment scan triggers", () => {
 
 
 describe("L3 World Model scope deletion", () => {
-  it("detaches the unique scope and makes already queued field work no-change", () => {
+  it("detaches the unique scope and makes already queued field work no-change", async () => {
     const { db, service } = createTestService();
     const namespace = {
       source: "codex",
@@ -585,13 +650,13 @@ describe("L3 World Model scope deletion", () => {
       l3WorldModelTransition: "resume_only",
       namespace
     });
-    const completed = service.completeTurn("l3-delete-turn", {
+    const completed = (await service.completeTurn("l3-delete-turn", {
       sessionId: opened.sessionId,
       query: "Never destroy source data without confirmation.",
       answer: "The source data was preserved.",
       toolCalls: [{ name: "delete", input: { path: "source.csv" } }],
       toolResults: [{ name: "delete", output: "confirmation required", exitCode: 1 }]
-    });
+    }));
     service.l3WorldModelBoundary(opened.sessionId, {
       requestId: "b14640a4-3f57-4fb4-9007-ad2f6bd22bc4",
       adapterId: "codex-memory",
@@ -633,7 +698,7 @@ describe("L3 World Model scope deletion", () => {
     db.close();
   });
 
-  it("resets project profile state and prevents an old profile job from recreating the deleted L3", async () => {
+  it("preserves the independent profile request when deleting a contract-only L3", () => {
     const { db, service } = createTestService();
     const userId = "l3-project-delete-user";
     const workspaceUri = "file:///workspace/project-delete";
@@ -664,30 +729,20 @@ describe("L3 World Model scope deletion", () => {
       value: "Run project tests before commit."
     })!;
 
+    const profileBefore = db.db.prepare("SELECT * FROM l3_world_model_project_environment_state").get();
+    const jobsBefore = db.db.prepare("SELECT * FROM evolution_jobs WHERE job_type='project_environment_profile'").all();
     service.deleteMemory(existing.id, { namespace });
 
     expect(repos.l3WorldModels.getScope(userId, opened.projectId)).toMatchObject({
       workspaceUri,
       memoryId: undefined
     });
-    expect(db.db.prepare(
-      `SELECT status, current_scan_id, applied_scan_id, fingerprint, last_error
-       FROM l3_world_model_project_environment_state`
-    ).get()).toEqual({
-      status: "uninitialized",
-      current_scan_id: null,
-      applied_scan_id: null,
-      fingerprint: null,
-      last_error: null
-    });
+    expect(db.db.prepare("SELECT * FROM l3_world_model_project_environment_state").get()).toEqual(profileBefore);
+    expect(db.db.prepare("SELECT * FROM evolution_jobs WHERE job_type='project_environment_profile'").all()).toEqual(jobsBefore);
     expect(service.panelItems({ layer: "L3" }).items.some((item) => item.id === existing.id)).toBe(false);
 
-    await service.runWorkerOnce(10);
-    expect(db.db.prepare(
-      `SELECT status FROM evolution_jobs WHERE job_type = 'project_environment_profile'`
-    ).get()).toEqual({ status: "succeeded" });
-    expect(repos.l3WorldModels.getScope(userId, opened.projectId)?.memoryId).toBeUndefined();
-
+    // Directory execution and publication are covered with real temporary
+    // projects in project-environment-independent-deletion.test.ts.
     db.close();
   });
 });

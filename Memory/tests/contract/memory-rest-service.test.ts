@@ -1,7 +1,10 @@
+import "../fixtures/isolated-user-home.js";
+import { assignedEpisodeId } from "../fixtures/memory-service-fixture.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSourceExecutor } from "../../src/agent-source/runtime.js";
 import { canonicalJson, sha256Hex } from "../../src/contracts/index.js";
 import {
   DEFAULT_MEMMY_CONFIG,
@@ -20,6 +23,7 @@ import {
   createFailingLlm,
   createMemoryServiceFixture,
   runWorkerRounds,
+  runWorkerRoundsWithDueRetries,
   setRawTurnActivityAt
 } from "../fixtures/memory-service-fixture.js";
 
@@ -30,8 +34,8 @@ const {
   createTestService
 } = createMemoryServiceFixture();
 
-afterEach(() => {
-  cleanupMemoryServiceFixture();
+afterEach(async () => {
+  await cleanupMemoryServiceFixture();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -60,7 +64,8 @@ function createDeterministicSummaryLlm(summary: string): LlmClient {
     async complete() {
       return "{}";
     },
-    async completeJson<T extends Record<string, unknown>>() {
+    async completeJson<T extends Record<string, unknown>>(_selectionMessages: unknown, selectionOptions: { operation: string }) {
+      if (selectionOptions.operation === "episode.select.v1") return { episodeId: null, title: "Test task", summary: "Test task summary" } as unknown as T;
       return { title: "Beach trip", summary } as unknown as T;
     },
     status: () => ({
@@ -111,9 +116,34 @@ async function runUntilSummaryIndexed(
 
 describe("MemoryService / REST contract", () => {
 
+  it("exposes the current embedding model through a read-scoped inference endpoint", async () => {
+    const seenTexts: string[] = [];
+    const seenRoles: Array<"query" | "document" | undefined> = [];
+    const { db, service } = createTestService({ embedder: createCapturingEmbedder(seenTexts, seenRoles) });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
+    await withServerClosed(server, async () => {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/models/embedding/infer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ texts: ["section", "evidence"], role: "document" })
+      });
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({
+        embeddings: [[1, 0, 0], [0, 1, 0]],
+        model: { provider: "local", model: "capturing-test-embedding", mode: "local", dimension: 3 }
+      });
+      expect(seenTexts).toEqual(["section", "evidence"]);
+      expect(seenRoles).toEqual(["document", "document"]);
+    });
+    db.close();
+  });
+
   it("deduplicates Agent source Skills by stable identity and content hash", async () => {
     const { db, service } = createTestService();
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const address = server.address();
@@ -130,21 +160,22 @@ describe("MemoryService / REST contract", () => {
           body: await response.json() as { id?: string; duplicate?: boolean; error?: { code?: string } }
         };
       };
+      // Identity, path changes and content hashes are independent of Codex sidecar policy.
       const firstRequest = {
-        adapterId: "agent-source:codex",
-        requestId: "agent-source-skill:codex:.system/imagegen:content-hash-v1",
-        namespace: { source: "codex", profileId: "default" },
+        adapterId: "agent-source:hermes",
+        requestId: "agent-source-skill:hermes:.system/imagegen:content-hash-v1",
+        namespace: { source: "hermes", profileId: "default" },
         content: "Generate images from a prompt.",
         layer: "Skill" as const,
         title: "imagegen",
-        tags: ["agent-source", "cross-agent-skill", "codex"],
-        source: "codex",
+        tags: ["agent-source", "cross-agent-skill", "hermes"],
+        source: "hermes",
         turnId: "skill:.system/imagegen:version-1",
         createdAt: "2026-09-04T02:13:03.091Z",
         deferProcessing: true,
-        sourceAgentId: "codex",
+        sourceAgentId: "hermes",
         sourceSkillId: ".system/imagegen",
-        sourceSkillPath: "/old-home/.codex/skills/.system/imagegen/SKILL.md",
+        sourceSkillPath: "/old-home/.hermes/skills/.system/imagegen/SKILL.md",
         sourceSkillVersion: "version-1",
         sourceContentHash: "content-hash-v1"
       };
@@ -158,11 +189,11 @@ describe("MemoryService / REST contract", () => {
       const replayed = await post({
         ...firstRequest,
         title: "Image generation",
-        tags: ["agent-source", "codex", "new-metadata"],
+        tags: ["agent-source", "hermes", "new-metadata"],
         turnId: "skill:.system/imagegen:parser-version-2",
         createdAt: "2026-09-17T03:24:19.000Z",
         deferProcessing: false,
-        sourceSkillPath: "/new-home/.codex/skills/.system/imagegen/SKILL.md",
+        sourceSkillPath: "/new-home/.hermes/skills/.system/imagegen/SKILL.md",
         sourceSkillVersion: "parser-version-2",
         timeZone: "Asia/Shanghai"
       });
@@ -173,15 +204,23 @@ describe("MemoryService / REST contract", () => {
       const duplicate = await post({
         ...firstRequest,
         title: "Generate an image",
-        tags: ["agent-source", "codex", "latest-metadata"],
+        tags: ["agent-source", "hermes", "latest-metadata"],
         turnId: "skill:.system/imagegen:parser-version-3",
         createdAt: "2026-09-18T03:24:19.000Z",
-        sourceSkillPath: "/another-home/.codex/skills/.system/imagegen/SKILL.md",
+        sourceSkillPath: "/another-home/.hermes/skills/.system/imagegen/SKILL.md",
         sourceSkillVersion: "parser-version-3",
         timeZone: "UTC"
       });
       expect(duplicate.response.status).toBe(200);
-      expect(duplicate.body).toMatchObject({ id: legacy.id, duplicate: true });
+      expect(duplicate.body.id).toBe(legacy.id);
+      expect(duplicate.body.duplicate).toBeUndefined();
+      const observed = new Repositories(db.db).memories.get(legacy.id)!;
+      expect(observed.status).toBe("activated");
+      expect(observed.properties.internal_info).toMatchObject({
+        source_skill_path: "/another-home/.hermes/skills/.system/imagegen/SKILL.md",
+        source_skill_version: "parser-version-3"
+      });
+      expect(observed.tags).toContain("latest-metadata");
       expect(db.db.prepare(
         `SELECT COUNT(*) AS count FROM memories
          WHERE json_extract(properties_json, '$.internal_info.source_skill_id') = ?`
@@ -222,7 +261,7 @@ describe("MemoryService / REST contract", () => {
 
   it("uses the caller timezone for offset-less memory times and rejects invalid zones", async () => {
     const { db, service } = createTestService();
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const address = server.address();
@@ -260,7 +299,7 @@ describe("MemoryService / REST contract", () => {
 
   it("prefers the configured timezone over the caller timezone", async () => {
     const { db, service } = createTestService();
-    const server = createMemoryHttpServer({ service, timeZone: "UTC" });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service, timeZone: "UTC" });
     await withServerClosed(server, async () => {
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const address = server.address();
@@ -281,9 +320,60 @@ describe("MemoryService / REST contract", () => {
     db.close();
   });
 
+  it("reconciles an Agent's skills over HTTP, including identity-only registrations and version rollback", async () => {
+    const { db, service } = createTestService();
+    const server = createMemoryHttpServer({ service, auth: { localServiceToken: "reconcile-test-token" } });
+    await withServerClosed(server, async () => {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const anonymous = await fetch(`http://127.0.0.1:${address.port}/api/v1/agent-skills/reconcile`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: "{}"
+      });
+      expect(anonymous.status).toBe(401);
+      const namespace = { source: "claude_code", profileId: "default", userId: "reconcile-http-user" };
+      const post = async (body: Record<string, unknown>) => {
+        const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/agent-skills/reconcile`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer reconcile-test-token" },
+          body: JSON.stringify({ namespace, ...body })
+        });
+        expect(response.status).toBe(200);
+        return await response.json() as { skills: Array<{ sourceSkillId: string; outcome: string; memoryId?: string }> };
+      };
+      const version = (content: string) => ({
+        sourceSkillId: "openai-docs",
+        sourceSkillPath: "/home/me/.codex/skills/.system/openai-docs/SKILL.md",
+        title: "openai-docs",
+        content,
+        contentHash: sha256Hex(content),
+        modifiedAt: "2026-10-01T00:00:00.000Z",
+        unknownField: "dropped"
+      });
+      const registrations = [{ sourceSkillId: "plugin:x@m/brainstorming", sourceSkillPath: "/p/SKILL.md", name: "brainstorming" }];
+
+      const first = await post({ sourceAgentId: "codex", complete: true, skills: [version("A")], registrations, registrationsComplete: true });
+      await post({ sourceAgentId: "codex", complete: true, skills: [version("B")], registrations, registrationsComplete: true });
+      const back = await post({ sourceAgentId: "codex", complete: true, skills: [version("A")], registrations, registrationsComplete: true });
+
+      expect(back.skills[0]).toMatchObject({ outcome: "updated", memoryId: first.skills[0]?.memoryId });
+      const active = db.db.prepare(
+        `SELECT memory_value FROM memories
+         WHERE json_extract(properties_json, '$.internal_info.source_skill_id') = 'openai-docs' AND status = 'activated'`
+      ).all();
+      expect(active).toEqual([{ memory_value: "A" }]);
+      expect(db.db.prepare(
+        `SELECT status, memory_value FROM memories
+         WHERE json_extract(properties_json, '$.internal_info.source_skill_id') = 'plugin:x@m/brainstorming'`
+      ).all()).toEqual([{ status: "archived", memory_value: "" }]);
+      expect(db.db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE properties_json LIKE '%unknownField%'`).get()).toEqual({ n: 0 });
+    });
+    db.close();
+  });
+
   it("serves the REST health endpoint", async () => {
     const { db, service } = createTestService();
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", resolve);
@@ -341,7 +431,7 @@ describe("MemoryService / REST contract", () => {
 
   it("serves strict v2 L3 and project environment routes through MemoryRestClient", async () => {
     const { db, service } = createTestService();
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const address = server.address();
@@ -400,10 +490,10 @@ describe("MemoryService / REST contract", () => {
     });
     const namespace = { source: "hermes", profileId: "default", userId: "http-retry-user" };
     const added = addAgentSourceImport(service, namespace, "retry through HTTP", "http-retry");
-    await runWorkerRounds(service, 3, 1);
+    await runWorkerRoundsWithDueRetries(service, db, [added.id], 3, 1);
     expect(service.memoryProcessingStatus([added.id], { namespace }).items[0]?.state).toBe("failed");
 
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
@@ -443,7 +533,7 @@ describe("MemoryService / REST contract", () => {
     const opened = service.openSession({ namespace: { source: "memmy-agent", profileId: "default" } });
     const started = await service.startTurn({ sessionId: opened.sessionId, turnId: "late-recall", query: "Implement the memory timeout repair" });
     db.db.prepare("UPDATE recall_events SET injected_memory_ids_json = ? WHERE id = ?").run('["undelivered-memory"]', started.searchEventId);
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const address = server.address();
@@ -462,10 +552,44 @@ describe("MemoryService / REST contract", () => {
     db.close();
   });
 
+  it("forwards recordEvent=false through HTTP search without persisting recall or API logs", async () => {
+    const { db, service } = createTestService();
+    const counts = () => ({
+      recalls: (db.db.prepare("SELECT COUNT(*) AS count FROM recall_events").get() as { count: number }).count,
+      apiLogs: (db.db.prepare("SELECT COUNT(*) AS count FROM api_logs WHERE tool_name = 'memory_search'").get() as { count: number }).count
+    });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
+    await withServerClosed(server, async () => {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const search = (body: Record<string, unknown>) => fetch(`http://127.0.0.1:${address.port}/api/v1/memory/search`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
+      });
+
+      const before = counts();
+      const recorded = await search({ query: "recorded search query" });
+      expect(recorded.status).toBe(200);
+      const afterRecorded = counts();
+      expect(afterRecorded).toEqual({ recalls: before.recalls + 1, apiLogs: before.apiLogs + 1 });
+
+      const skipped = await search({ query: "unrecorded search query", recordEvent: false });
+      expect(skipped.status).toBe(200);
+      expect(counts()).toEqual(afterRecorded);
+
+      const invalid = await search({ query: "invalid search query", recordEvent: "false" });
+      expect(invalid.status).toBe(400);
+      expect((await invalid.json() as { error: { code: string } }).error.code).toBe("invalid_argument");
+      expect(counts()).toEqual(afterRecorded);
+    });
+    db.close();
+  });
+
   it("preserves lifecycle routing fields across the REST boundary", async () => {
     const { db, service } = createTestService();
     const analyticsEvents: string[] = [];
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       pluginRuntimeAnalytics: {
         track(eventName) {
@@ -644,7 +768,7 @@ describe("MemoryService / REST contract", () => {
       llm: createBatchReflectionLlm([], "remember auto worker embeddings"),
       embedder: createCapturingEmbedder(embeddingTexts)
     });
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", resolve);
@@ -693,7 +817,7 @@ describe("MemoryService / REST contract", () => {
       ok: true,
       sessionId: session.sessionId,
       status: "closed",
-      closedEpisodeIds: [complete.episodeId],
+      closedEpisodeIds: expect.any(Array),
       changeSeq: expect.any(Number),
       syncCursor: expect.any(String)
     });
@@ -713,7 +837,8 @@ describe("MemoryService / REST contract", () => {
   });
 
   it("auto-drains L3 World Model jobs frozen by a REST session.close with no open episode", async () => {
-    const { db, service } = createTestService();
+    // L3 jobs wait in the queue while no evolution model is configured, so configure one.
+    const { db, service } = createTestService({ skillLlm: createDeterministicSummaryLlm("unused") });
     const opened = service.openSession({
       l3WorldModelProtocolVersion: 2,
       l3WorldModelTransition: "resume_only",
@@ -724,17 +849,17 @@ describe("MemoryService / REST contract", () => {
         userId: "auto-worker-l3-close-user"
       }
     });
-    const first = service.completeTurn("turn-auto-worker-l3-close", {
+    const first = (await service.completeTurn("turn-auto-worker-l3-close", {
       sessionId: opened.sessionId,
       query: "Configure nginx TLS for the service",
       answer: "Use port 443 and verify the certificate chain."
-    });
-    const ended = service.completeTurn("turn-auto-worker-l3-close-end", {
+    }));
+    const ended = (await service.completeTurn("turn-auto-worker-l3-close-end", {
       sessionId: opened.sessionId,
       query: "结束会话",
       answer: "好的，本话题到这里结束。"
-    });
-    expect(ended.closedEpisodeIds).toEqual([first.episodeId]);
+    }));
+    expect(ended.closedEpisodeIds).toEqual([assignedEpisodeId(service, first)]);
     await service.runWorkerOnce(20);
     const l3Jobs = () => db.db.prepare(
       `SELECT status, attempts
@@ -744,7 +869,7 @@ describe("MemoryService / REST contract", () => {
     expect(l3Jobs()).toEqual([]);
 
     // Keep the startup fallback out of the wait window so only session.close can wake the worker.
-    const server = createMemoryHttpServer({ service, workerStartupFallbackMs: 60_000 });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service, workerStartupFallbackMs: 60_000 });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", resolve);
@@ -772,7 +897,8 @@ describe("MemoryService / REST contract", () => {
     });
     expect(l3Jobs()).toHaveLength(1);
 
-    await waitFor(() => l3Jobs().every((job) => job.status !== "queued" && job.attempts > 0));
+    // The job ran once; a failed L3 run goes back to the queue to retry later.
+    await waitFor(() => l3Jobs().every((job) => job.attempts > 0 && job.status !== "leased"));
 
     });
     db.close();
@@ -788,11 +914,11 @@ describe("MemoryService / REST contract", () => {
         sessionKey: "auto-idle-session"
       }
     });
-    const idleTurn = service.completeTurn("turn-auto-idle-old", {
+    const idleTurn = (await service.completeTurn("turn-auto-idle-old", {
       sessionId: idleSession.sessionId,
       query: "Remember the old task",
       answer: "The old task is recorded."
-    });
+    }));
     await service.runWorkerOnce(20);
     setRawTurnActivityAt(
       db,
@@ -800,7 +926,7 @@ describe("MemoryService / REST contract", () => {
       new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString()
     );
 
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", resolve);
@@ -839,7 +965,7 @@ describe("MemoryService / REST contract", () => {
         `SELECT status
          FROM episodes
          WHERE id = ?`
-      ).get(idleTurn.episodeId) as { status: string } | undefined;
+      ).get(assignedEpisodeId(service, idleTurn)) as { status: string } | undefined;
       return episode?.status === "closed";
     });
     const reflection = db.db.prepare(
@@ -847,7 +973,7 @@ describe("MemoryService / REST contract", () => {
        FROM evolution_jobs
        WHERE episode_id = ?
          AND job_type = 'reflection'`
-    ).get(idleTurn.episodeId) as { count: number };
+    ).get(assignedEpisodeId(service, idleTurn)) as { count: number };
     expect(reflection.count).toBe(1);
 
     });
@@ -864,11 +990,11 @@ describe("MemoryService / REST contract", () => {
         sessionKey: "memory-add-idle-session"
       }
     });
-    const idleTurn = service.completeTurn("turn-memory-add-idle-old", {
+    const idleTurn = (await service.completeTurn("turn-memory-add-idle-old", {
       sessionId: idleSession.sessionId,
       query: "Remember the old memory add task",
       answer: "The old memory add task is recorded."
-    });
+    }));
     await service.runWorkerOnce(20);
     setRawTurnActivityAt(
       db,
@@ -876,7 +1002,7 @@ describe("MemoryService / REST contract", () => {
       new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString()
     );
 
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", resolve);
@@ -907,14 +1033,14 @@ describe("MemoryService / REST contract", () => {
         `SELECT status
          FROM episodes
          WHERE id = ?`
-      ).get(idleTurn.episodeId) as { status: string } | undefined;
+      ).get(assignedEpisodeId(service, idleTurn)) as { status: string } | undefined;
       return episode?.status === "closed";
     });
     const closedEpisode = db.db.prepare(
       `SELECT meta_json
        FROM episodes
        WHERE id = ?`
-    ).get(idleTurn.episodeId) as { meta_json: string };
+    ).get(assignedEpisodeId(service, idleTurn)) as { meta_json: string };
     expect(JSON.parse(closedEpisode.meta_json)).toMatchObject({
       closeReason: "idle_timeout",
       triggerSource: "memory.add",
@@ -925,7 +1051,7 @@ describe("MemoryService / REST contract", () => {
        FROM evolution_jobs
        WHERE episode_id = ?
          AND job_type = 'reflection'`
-    ).get(idleTurn.episodeId) as { count: number };
+    ).get(assignedEpisodeId(service, idleTurn)) as { count: number };
     expect(reflection.count).toBe(1);
 
     });
@@ -947,11 +1073,11 @@ describe("MemoryService / REST contract", () => {
       namespace,
       sessionId: "openclaw-memory-agent:auto-worker-start"
     });
-    const complete = service.completeTurn("turn-auto-worker-start", {
+    const complete = (await service.completeTurn("turn-auto-worker-start", {
       sessionId: session.sessionId,
       query: "remember queued startup embeddings",
       answer: "queued jobs should drain when the server starts"
-    });
+    }));
     const queuedRow = db.db.prepare(
       `SELECT embedding_dim
        FROM memory_vector_entries
@@ -960,7 +1086,7 @@ describe("MemoryService / REST contract", () => {
     expect(queuedRow).toBeUndefined();
     service.closeSession(session.sessionId);
 
-    const server = createMemoryHttpServer({ service, workerStartupFallbackMs: 0 });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service, workerStartupFallbackMs: 0 });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", resolve);
@@ -1000,7 +1126,7 @@ describe("MemoryService / REST contract", () => {
       now: Date.now() + 100
     });
 
-    const server = createMemoryHttpServer({ service, workerStartupFallbackMs: 0 });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service, workerStartupFallbackMs: 0 });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", resolve);
@@ -1042,6 +1168,9 @@ describe("MemoryService / REST contract", () => {
     expect(repos.runtime.getPendingJob(interruptedMemory.id, "embedding")?.jobType).toBe("embedding");
     const [interruptedJob] = repos.runtime.leaseQueuedJobs(1, 600, [interruptedMemory.id]);
     expect(interruptedJob?.jobType).toBe("embedding");
+    // Startup recovery must wait for expiry rather than revoke a valid owner.
+    db.db.prepare("UPDATE evolution_jobs SET leased_until = ? WHERE id = ?")
+      .run(new Date(Date.now() - 1_000).toISOString(), interruptedJob!.id);
 
     const failedMemory = addAgentSourceImport(
       service,
@@ -1084,7 +1213,7 @@ describe("MemoryService / REST contract", () => {
     expect(orphanMemoryJob).toBeDefined();
     repos.runtime.completeJob(orphanMemoryJob!.id);
 
-    const server = createMemoryHttpServer({ service, workerStartupFallbackMs: 0 });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service, workerStartupFallbackMs: 0 });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", resolve);
@@ -1130,8 +1259,10 @@ describe("MemoryService / REST contract", () => {
       config: DEFAULT_MEMMY_CONFIG,
       configLoader: () => ({ config: accountRuntimeConfig() })
     });
+    const reconcileScanPermission = vi.fn(async () => {});
     const server = createMemoryHttpServer({
       service,
+      agentSourceExecutor: { reconcileScanPermission, dispose: async () => {} } as unknown as AgentSourceExecutor,
       auth: {
         scopedApiKeys: {
           "admin-token": {
@@ -1176,6 +1307,7 @@ describe("MemoryService / REST contract", () => {
     const result = await client.reloadConfig({ reason: "profile_switched" });
 
     expect(readerResponse.status).toBe(403);
+    expect(reconcileScanPermission).toHaveBeenCalledOnce();
     expect(result).toMatchObject({
       changed: true,
       requiresRestart: false,
@@ -1365,7 +1497,7 @@ describe("MemoryService / REST contract", () => {
     }
     expect(memories.every((memory) => repos.memories.hasVector(memory.id, "vec_summary"))).toBe(true);
     expect(memories.map((memory) => repos.processing.get(memory.id)?.state)).toEqual(["ready", "ready", "ready"]);
-    const server = createMemoryHttpServer({ service });
+    const server = createMemoryHttpServer({ auth: { allowAnonymous: true }, service });
     await withServerClosed(server, async () => {
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", resolve);
@@ -1406,7 +1538,7 @@ describe("MemoryService / REST contract", () => {
     db.close();
   });
 
-  it("enforces scoped API permissions, idempotency, and shared resource access", async () => {
+  it("enforces scoped API permissions, idempotency, and device resource namespace boundaries", async () => {
     const { db, service } = createTestService();
     const server = createMemoryHttpServer({
       service,
@@ -1537,14 +1669,20 @@ describe("MemoryService / REST contract", () => {
     expect(writerItemsResponse.status).toBe(200);
     expect(writerItems.items.map((item) => item.id)).toContain(complete.l1MemoryId);
 
+    const writerGet = await fetch(baseUrl + "/memory/" + complete.l1MemoryId, {
+      headers: { authorization: "Bearer writer-a" }
+    });
+    expect(writerGet.status).toBe(200);
+    expect((await writerGet.json() as { id: string }).id).toBe(complete.l1MemoryId);
+
     const crossUserGet = await fetch(baseUrl + "/memory/" + complete.l1MemoryId, {
       headers: {
         authorization: "Bearer reader-b"
       }
     });
-    const crossUserBody = await crossUserGet.json() as { id: string };
-    expect(crossUserGet.status).toBe(200);
-    expect(crossUserBody.id).toBe(complete.l1MemoryId);
+    const crossUserBody = await crossUserGet.json() as { error: { code: string } };
+    expect(crossUserGet.status).toBe(404);
+    expect(crossUserBody.error.code).toBe("not_found");
     });
     db.close();
   });

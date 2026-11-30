@@ -5,7 +5,6 @@ import {
   type AppSettingsDto,
   type HealthStatus,
   type LegalAgreementUrls,
-  type LotteryStatus,
   type OnboardingStateDto,
   type PromotionFlags,
   type TokenUsageDto
@@ -27,6 +26,8 @@ export interface CreateBootstrapServiceOptions {
   memoryClient: MemoryClient;
   cloudClient: CloudClient;
   bootstrapScenario?: BootstrapScenario;
+  getMemoryUserId?: () => string;
+  timeZone?: string;
   scanPreferencesStore?: Pick<ScanPreferencesStore, "getScanPreferences">;
 }
 
@@ -177,17 +178,9 @@ async function getPromotions(cloudClient: CloudClient): Promise<PromotionFlags> 
   }
 }
 
-async function getLotteryStatus(cloudClient: CloudClient): Promise<LotteryStatus | undefined> {
+async function getMemoryHealth(memoryClient: MemoryClient, userId?: string, timeZone?: string): Promise<HealthStatus> {
   try {
-    return await cloudClient.getLotteryStatus();
-  } catch {
-    return undefined;
-  }
-}
-
-async function getMemoryHealth(memoryClient: MemoryClient): Promise<HealthStatus> {
-  try {
-    const health = await memoryClient.health();
+    const health = await memoryClient.health(userId ? { userId, ...(timeZone ? {timeZone} : {}) } : undefined);
     return health.ok ? "ok" : "unavailable";
   } catch (error) {
     return "unavailable";

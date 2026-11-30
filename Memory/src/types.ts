@@ -1,4 +1,5 @@
 import type {
+  ApiErrorBody as RuntimeApiErrorBody,
   L3WorldModelFeatures,
   L3WorldModelProtocolVersion,
   L3WorldModelTransition,
@@ -66,6 +67,8 @@ export interface MemoryProcessingRecord {
   updatedAt: IsoTime;
 }
 export type JobType =
+  | "episode_assignment"
+  | "episode_finalize"
   | "episode_idle_close"
   | "episode_title"
   | "trace_summary"
@@ -82,6 +85,7 @@ export type JobType =
   | "l2_induction"
   | "l3_abstraction"
   | "l3_world_model_update"
+  | "l3_unit_update"
   | "project_environment_profile"
   | "skill_crystallization"
   | "skill_cluster_assign"
@@ -112,20 +116,7 @@ export interface RequestEnvelope {
   timeZone?: string;
 }
 
-export interface ApiErrorBody {
-  error: {
-    code:
-      | "invalid_argument"
-      | "unauthorized"
-      | "forbidden"
-      | "not_found"
-      | "conflict"
-      | "rate_limited"
-      | "internal";
-    message: string;
-    requestId?: string;
-  };
-}
+export type ApiErrorBody = RuntimeApiErrorBody;
 
 export interface JobRef {
   jobId: string;
@@ -185,11 +176,17 @@ export interface MemoryStatsRow {
 }
 
 export interface MemoryFilter {
+  /** Request-local exclusions; applied before candidate windows and LIMIT. */
+  excludedIds?: readonly string[];
   userId?: string;
   sessionId?: string;
   conversationId?: string;
   agentId?: string;
   excludedAgentIds?: string[];
+  /** Panel producer filtering only; ordinary ownership/retrieval filters keep their semantics. */
+  panelSource?: boolean;
+  /** Management reads only: reject revoked declared sources before pagination. */
+  panelVisible?: boolean;
   appId?: string;
   createdAtGte?: IsoTime;
   createdAtLt?: IsoTime;
@@ -198,8 +195,15 @@ export interface MemoryFilter {
   tags?: string[];
   ids?: string[];
   memoryKind?: MemoryKind | MemoryKind[];
+  excludedMemoryKinds?: MemoryKind[];
   workMemoryUserId?: string;
   workMemoryProjectId?: string | null;
+  /** Leaves out skills imported from this Agent (compared after normalizing the Agent id). */
+  excludedImportedSkillSourceAgentId?: string;
+  /** Apply source eligibility before candidate LIMITs, independently of requester installations. */
+  eligibleImportedSkillsOnly?: boolean;
+  /** Restricts Skill queries to imported Agent skills only or excludes them. */
+  importedSkillsMode?: "only" | "exclude";
 }
 
 export interface RecallHit {
@@ -262,6 +266,8 @@ export interface MemoryListItem {
     value?: number;
     alpha?: number;
     reflectionDone: boolean;
+    valuePending?: boolean;
+    alphaPending?: boolean;
   };
   metadata?: Record<string, unknown>;
   createdAt: IsoTime;
@@ -298,7 +304,7 @@ export interface MemoryDetailItem extends MemoryListItem {
 
 export interface RawTurnSummary {
   rawTurnId: string;
-  episodeId: string;
+  episodeId?: string;
   turnId: string;
   userText?: string;
   assistantText?: string;
@@ -352,6 +358,7 @@ export interface TurnStartRequest extends RequestEnvelope {
   turnId?: string;
   layers?: MemoryLayer[];
   contextHints?: Record<string, unknown>;
+  /** Estimated recalled-context token limit; fixed task instructions are exempt. Default: 1800. */
   contextBudget?: number;
 }
 
@@ -386,6 +393,11 @@ export interface SourceTurnIdentity {
   completedAt: IsoTime;
   sequence?: number;
   completionEvidence: string;
+  externalImport?: {
+    sourcePath: string;
+    contentHash?: string;
+    importedThreadId: string;
+  };
 }
 
 export interface SourceTurnCompleteRequest extends Omit<TurnCompleteRequest, "sessionId"> {
@@ -405,7 +417,8 @@ export interface SourceTurnCompleteRequest extends Omit<TurnCompleteRequest, "se
 export interface TurnCompletionResult {
   turnId: string;
   sessionId: string;
-  episodeId: string;
+  episodeId?: string;
+  assignmentStatus?: "pending" | "assigned";
   rawTurnId: string;
   userMemoryId: string;
   userMemoryIds: string[];
@@ -499,8 +512,15 @@ export interface MemorySearchRequest extends RequestEnvelope {
   layers?: MemoryLayer[];
   tags?: string[];
   limit?: number;
+  /** Estimated recalled-context token limit; fixed task instructions are exempt. Default: 1800. */
   contextBudget?: number;
   includeInjectedContext?: boolean;
+  /**
+   * When false, skip persisting the recall event and memory_search API log.
+   * Retrieval model calls, request idempotency records and plugin analytics are unaffected,
+   * and the returned searchEventId does not resolve to a stored recall event.
+   */
+  recordEvent?: boolean;
   verbose?: boolean;
 }
 
@@ -578,7 +598,7 @@ export interface FeedbackRequest extends RequestEnvelope {
 
 export interface SkillUseRequest extends RequestEnvelope {
   sessionId: string;
-  episodeId: string;
+  episodeId?: string;
   l1MemoryId?: string;
   rawTurnId?: string;
   turnId?: string;
@@ -624,6 +644,7 @@ export interface HealthResponse {
     backend: "sqlite" | "openmem-cloud-rest";
     backendId?: "sqlite-local" | "openmem-cloud-rest";
     schemaVersion: string;
+    targetSchemaVersion?: number;
     ready: boolean;
     lastMigrationId?: string;
     fullText?: "fts5" | "tsvector" | "remote" | "none";
@@ -632,6 +653,13 @@ export interface HealthResponse {
     idempotency?: boolean;
     jobs?: boolean;
     importExport?: boolean;
+  };
+  startup?: {
+    phase: string;
+    elapsedMs: number;
+    currentSchemaVersion?: number;
+    targetSchemaVersion: number;
+    error?: string;
   };
   models: {
     summary: {

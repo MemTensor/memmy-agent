@@ -11,6 +11,7 @@ import {
 import { MemoryTokenBudgetLedger } from "../../src/service/memory-token-budget-ledger.js";
 import { Repositories } from "../../src/storage/repositories.js";
 import { TokenUsageOutbox } from "../../src/storage/token-usage-outbox.js";
+import { JobLeaseLostError, withJobLeaseGuard } from "../../src/storage/job-lease-context.js";
 
 const roots: string[] = [];
 const recorders: HttpByokTokenUsageRecorder[] = [];

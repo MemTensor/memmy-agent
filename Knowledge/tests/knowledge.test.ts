@@ -131,6 +131,30 @@ it("honors selected scope changes while recalling", async () => {
   });
   expect(await client.recall("问题")).toEqual({ enabled: false, evidence: [] });
 });
+it("still asks the cloud for a project's bases when the personal switch is off", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const off = { ...settings, enabled: false };
+  const fetcher = vi.fn(async (url: unknown, init?: RequestInit) => {
+    if (String(url).endsWith("/recall")) {
+      bodies.push(JSON.parse(String(init?.body)));
+      return reply({ enabled: true, evidence });
+    }
+    return reply(off);
+  });
+  const client = new ManagedKnowledgeClient({
+    baseUrl: "https://cloud.example",
+    getSession: () => session,
+    fetcher,
+  });
+  // 个人开关关着、只靠项目关联：客户端不能提前返回空，否则项目的库永远检索不到。
+  expect(await client.recall("问题", "project-1")).toEqual({ enabled: true, evidence });
+  expect(bodies).toEqual([{ query: "问题", projectId: "project-1" }]);
+  // 没有项目时，开关关着就不必请求。
+  bodies.length = 0;
+  expect(await client.recall("问题")).toEqual({ enabled: false, evidence: [] });
+  expect(bodies).toEqual([]);
+});
+
 it("keeps recall isolated from Memory and removes only its own context", async () => {
   const client = { recall: vi.fn(async () => ({ enabled: true, evidence })) };
   const hook = new KnowledgeRecall(client);

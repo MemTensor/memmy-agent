@@ -1,4 +1,9 @@
 appId: cn.memtensor.memmy
+protocols:
+  # 浏览器打开邀请链接后，落地页用 memmy://invite/<code> 拉起桌面端并弹出「加入项目」。
+  - name: Memmy Invite
+    schemes:
+      - memmy
 productName: Memmy
 artifactName: Memmy-${version}-${arch}.${ext}
 
@@ -11,7 +16,10 @@ files:
   - package.json
   - "!dist/runtime/memory/**"
   - "!dist/native/sqlcipher/**"
+  # Plugins load from extraResources; exclude the duplicate ASAR copy.
+  - "!dist/bundled-plugins{,/**}"
   - "!dist/runtime/memmy-agent/dist/skills/docx{,/**}"
+  - "!dist/runtime/memmy-agent/dist/skills/pdf{,/**}"
   - "!dist/runtime/memmy-agent/dist/skills/pptx{,/**}"
   - "!dist/runtime/memmy-agent/dist/skills/xlsx{,/**}"
   - "!dist/runtime/memmy-agent/dist/extra-dependencies/office-rendering{,/**}"
@@ -31,6 +39,7 @@ files:
 
 asar: true
 asarUnpack:
+  - "**/plugin-runtime/windows/**"
   - "dist/native/memmy-pip.node"
   - "dist/native/menu-bar-appearance.node"
   - "dist/runtime/memmy-agent/dist/tools/computer-history/mac/native/**"
@@ -73,6 +82,8 @@ extraResources:
     to: embedding-models
     filter:
       - "**/*"
+  - from: dist/bundled-plugins
+    to: bundled-plugins
   - from: dist/native/sqlcipher
     to: native/sqlcipher
     filter:

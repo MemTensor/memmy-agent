@@ -1,13 +1,13 @@
+import { type AgentSourceScanStatusResponse, type ScanResult } from "@memmy/local-api-contracts";
 import { useComputerHistoryModelSync } from "./app/computer-history-model-sync.js";
 import { isComputerHistorySupported } from "./app/computer-history-platform.js";
-import { creditErrorScenario, isCreditsPreviewMode } from "./app/credits-preview-mode.js";
 /** App module. */
 import { SseEventSchema, type AccountSessionView, type SseEvent } from "@memmy/local-api-contracts";
 import { rememberPublishedMemoryBudget } from "./components/memory-token-budget-banner.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { setAnalyticsUserId, setAnalyticsUserMode } from "./analytics/analytics-context.js";
 import { trackCloudAnalyticsEvent } from "./analytics/cloud-analytics.js";
-import { trackAgentSourceScanOutcome } from "./analytics/memory-ui-analytics.js";
+import { useScanCompletions } from "./app/use-scan-completions.js";
 import { useAnalytics } from "./analytics/use-analytics.js";
 import { buildInvitationToastEvent } from "./app/invitation-analytics.js";
 import {
@@ -16,16 +16,19 @@ import {
   type AgentTaskStateCoordinator
 } from "./app/agent-runtime-bridge.js";
 import { AppProviders, useApiClients } from "./app/providers.js";
+import { usePluginUi } from "./app/plugin-ui-context.js";
+import { AgentSourceScanReconciler } from "./app/agent-source-scan-reconciler.js";
 import { AppRouter } from "./app/router.js";
 import { UpdateCoordinatorProvider } from "./app/update-coordinator.js";
-import { CampaignPromptHost } from "./components/campaign-prompt-host.js";
 import { GithubStarPromptHost } from "./components/github-star-prompt-host.js";
+import { CollabLaunchPromptHost } from "./components/collab-launch-prompt-host.js";
 import { HistoryLaunchPromptHost } from "./components/history-launch-prompt-host.js";
 import { InviteResultToast } from "./components/invite-result-toast.js";
 import { NotificationCenterProvider } from "./components/notification-center.js";
-import { TokenCreditToastHost } from "./components/token-credit-toast-host.js";
+import { TaskTokenGiftPromptHost } from "./components/task-token-gift-prompt-host.js";
 import {
   FOCUSED_AGENT_CHAT_STORAGE_KEY,
+  GUIDANCE_PROGRESS_STORAGE_KEY,
   readGuidanceCompleted,
   readLaunchModeOverride,
   readPetIntentOverride,
@@ -45,15 +48,9 @@ import { MemmyAgentRequestError, type MemmyAgentClient } from "./api/memmy-agent
 import { getRuntimeConfig } from "./api/runtime-config.js";
 import { readHistoryPermissionSetup } from "./pages/memory/computer-history-permission-state.js";
 import { shouldReturnToWeChatSettings } from "./pages/memory/computer-history-wechat-permission-state.js";
-import { clearMemoryPanelCache } from "./pages/memory/memory-panel-cache.js";
 import { readLocalNickname } from "./app/nickname.js";
-import {
-  formatAgentSourceScanRequestError,
-  formatScanCompletedError
-} from "./pages/agent-source-scan-error.js";
 import { useTranslation } from "./i18n/use-translation.js";
 import {
-  AGENT_SOURCE_SCAN_COMPLETION_FEEDBACK_MS,
   agentActions,
   appActions,
   createAgentOperationError,
@@ -62,6 +59,11 @@ import {
 import type { AgentState } from "./state/agent-chat-slice.js";
 import { useAppState } from "./state/app-state.js";
 import { useComputerHistoryTrayIndicator } from "./app/computer-history-tray-indicator.js";
+
+// Machine-level "guidance completed" mark. routes.ts owns the read/write side of this key
+// (readGuidanceCompleted / writeGuidanceCompleted) but keeps the literal module-private, so it is
+// repeated here. The two must stay identical.
+const GUIDANCE_COMPLETED_STORAGE_KEY = "memmy.guidanceCompleted";
 
 /** Handles app. */
 export function App() {
@@ -75,7 +77,10 @@ export function App() {
 /** Runs runtime app. */
 function RuntimeApp() {
   const { state, dispatch } = useAppState();
+  const scanStateRef = useRef(state.agentSources);
+  scanStateRef.current = state.agentSources;
   const { clients, setClients } = useApiClients();
+  const { receive: receivePluginEvent, reconcilePendingCalls } = usePluginUi();
   useComputerHistoryTrayIndicator(clients?.memmyAgent ?? null);
   useComputerHistoryModelSync({
     client: clients?.memmyAgent ?? null,
@@ -87,11 +92,13 @@ function RuntimeApp() {
   const translationRef = useRef(t);
   const agentStateRef = useRef(state.agent);
   const isScanningRef = useRef(false);
+  const scanUnavailableRef = useRef(false);
   const rendererReadyReportedRef = useRef(false);
   const [bootKey, setBootKey] = useState(0);
   translationRef.current = t;
   agentStateRef.current = state.agent;
   isScanningRef.current = state.agentSources.isScanning;
+  scanUnavailableRef.current = Boolean(state.agentSources.scanUnavailable);
   const taskStateCoordinator = useMemo(() => (
     clients?.memmyAgent
       ? createAgentTaskStateCoordinator(
@@ -103,6 +110,8 @@ function RuntimeApp() {
   ), [clients?.memmyAgent, dispatch]);
 
   const retry = useCallback(() => setBootKey((value) => value + 1), []);
+
+  useScanCompletions(clients?.agentSources ?? null, state.agentSources, dispatch, t);
 
   useEffect(() => {
     setAnalyticsUserMode(state.bootstrap?.app.userMode ?? "unset");
@@ -170,32 +179,22 @@ function RuntimeApp() {
   useEffect(() => {
     let events: EventSource | undefined;
     let isActive = true;
-    const scanCompletionTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
-
-    function scheduleScanCompletionExpiry(jobId: string) {
-      const existingTimeout = scanCompletionTimeouts.get(jobId);
-      if (existingTimeout) clearTimeout(existingTimeout);
-      scanCompletionTimeouts.set(jobId, setTimeout(() => {
-        scanCompletionTimeouts.delete(jobId);
-        dispatch(appActions.agentSourceScanCompletionExpired(jobId));
-      }, AGENT_SOURCE_SCAN_COMPLETION_FEEDBACK_MS));
+    function handleScanCompletion(
+      completion: NonNullable<AgentSourceScanStatusResponse["completion"]>,
+      _client: ReturnType<typeof createAppClients>["agentSources"],
+      scanResults?: ScanResult[]
+    ) {
+      if (isActive) dispatch(appActions.agentSourceScanCompleted({ ...completion, results: scanResults }));
     }
 
     async function reconcileAgentSourceScanStatus(agentSourceClient: ReturnType<typeof createAppClients>["agentSources"]) {
+      const requestGeneration = scanStateRef.current.scanRequestGeneration ?? 0;
       try {
         const status = await agentSourceClient.getScanStatus();
         if (!isActive) return;
-        if (status.progress) {
-          dispatch(appActions.agentSourceScanProgressReceived(status.progress));
-          return;
-        }
-        if (status.completion) {
-          trackAgentSourceScanOutcome(status.completion);
-          dispatch(appActions.agentSourceScanCompleted(status.completion));
-          scheduleScanCompletionExpiry(status.completion.jobId);
-          return;
-        }
-        dispatch(appActions.agentSourceScanCompleted());
+        dispatch(appActions.agentSourceScanAvailability(status.unavailable ?? null));
+        if (status.unavailable) return;
+        dispatch(appActions.agentSourceScanStatusReceived(status, requestGeneration));
       } catch {
         // The next scanning heartbeat or reconnect will reconcile again.
       }
@@ -206,22 +205,11 @@ function RuntimeApp() {
       dispatch(appActions.startupLoading());
 
       try {
-        const creditsPreview = import.meta.env.DEV && !window.memmy && isCreditsPreviewMode();
-        const errorPreview = creditErrorScenario();
-        if (creditsPreview) {
-          const { creditErrorPreviewBootstrap } = await import("./app/credits-error-preview-bootstrap.js");
-          if (!isActive) return;
-          dispatch(appActions.accountUpdated({ userId: "credits-preview", nickname: t("credits.preview.example"), email: "" }));
-          const previewRoute = readLaunchRouteOverride(window.location.search)
-            ?? (errorPreview === "agent" ? "/limits" : errorPreview === "memory" ? "/memory" : errorPreview === "knowledge" ? "/knowledge" : "/plans");
-          dispatch(appActions.bootstrapLoaded(creditErrorPreviewBootstrap(), previewRoute));
-          return;
-        }
         const runtimeConfig = await getRuntimeConfig();
         const clients = createAppClients({ runtimeConfig });
         const bootstrap = await clients.bootstrap.getBootstrap();
         const currentRoute = readCurrentRoute(typeof window === "undefined" ? undefined : window.sessionStorage);
-        const guidanceCompleted = readGuidanceCompleted(typeof window === "undefined" ? undefined : window.localStorage);
+        let guidanceCompleted = readGuidanceCompleted(typeof window === "undefined" ? undefined : window.localStorage);
         const launchModeOverride = readLaunchModeOverride(typeof window === "undefined" ? undefined : window.location.search);
         const petIntent = readPetIntentOverride(typeof window === "undefined" ? undefined : window.location.search);
         const launchRouteOverride = readLaunchRouteOverride(typeof window === "undefined" ? undefined : window.location.search);
@@ -232,6 +220,22 @@ function RuntimeApp() {
           clients.agentSources.getScanStatus()
         ]);
         const effectiveBootstrap = reconcileInitialOnboarding({ bootstrap, accountSession });
+        // The guidance completion mark is machine-level and lives only in localStorage, while the account's
+        // hasFinishedGuide lives in the cloud. Reinstalling or clearing app data wipes localStorage but keeps
+        // the cloud flag, so an existing user would replay the product tour, the nickname step and the one-shot
+        // prompts. Stamp the same keys readGuidanceCompleted()/readDeferredGuidanceStep() read and carry the
+        // value into this boot, so resolveInitialView() below acts on it in the same pass. BYOK has no cloud
+        // account and therefore nothing to adopt.
+        const guidanceStorage = typeof window === "undefined" ? undefined : window.localStorage;
+        if (guidanceStorage && !guidanceCompleted && accountSession.authenticated && accountSession.profile.hasFinishedGuide === true) {
+          try {
+            guidanceStorage.setItem(GUIDANCE_COMPLETED_STORAGE_KEY, "1");
+            guidanceStorage.setItem(GUIDANCE_PROGRESS_STORAGE_KEY, "completed");
+            guidanceCompleted = true;
+          } catch {
+            // A storage that refuses writes only costs one extra showing of the guidance.
+          }
+        }
         const persistedPreferredMode = resolvePreferredLaunchMode({
           defaultLaunchMode: effectiveBootstrap.app.defaultLaunchMode,
           lastLaunchMode: effectiveBootstrap.app.lastLaunchMode
@@ -278,12 +282,13 @@ function RuntimeApp() {
           });
         }
         dispatch(appActions.agentSourcesLoaded(sources));
+        dispatch(appActions.agentSourceScanAvailability(scanStatus.unavailable ?? null));
         if (scanStatus.progress) {
           dispatch(appActions.agentSourceScanProgressReceived(scanStatus.progress));
         } else if (scanStatus.completion) {
-          trackAgentSourceScanOutcome(scanStatus.completion);
-          dispatch(appActions.agentSourceScanCompleted(scanStatus.completion));
-          scheduleScanCompletionExpiry(scanStatus.completion.jobId);
+          handleScanCompletion(scanStatus.completion, clients.agentSources);
+        } else {
+          dispatch(appActions.agentSourceScanStatusReceived(scanStatus));
         }
         if (accountSession.authenticated) {
           dispatch(appActions.accountUpdated({
@@ -301,9 +306,6 @@ function RuntimeApp() {
         }
         dispatch(appActions.modelConfigUpdated(modelConfig));
         dispatch(appActions.preferredModeUpdated(persistedPreferredMode));
-        if (typeof window !== "undefined" && !window.memmy && isCreditsPreviewMode(window.location.search)) {
-          return;
-        }
         dispatch(appActions.eventStatusChanged("connecting"));
 
         events = createEventsConnection(runtimeConfig);
@@ -313,7 +315,7 @@ function RuntimeApp() {
         });
         events.addEventListener("app.heartbeat", () => {
           dispatch(appActions.eventStatusChanged("heartbeat"));
-          if (isScanningRef.current) {
+          if (isScanningRef.current || scanUnavailableRef.current || scanStateRef.current.scanProgress || scanStateRef.current.scanControl) {
             void reconcileAgentSourceScanStatus(clients.agentSources);
           }
         });
@@ -328,28 +330,17 @@ function RuntimeApp() {
           if (parsed?.type !== "agent_source.scan_completed") {
             return;
           }
-          const { jobId, sourceId, results: scanResults } = parsed.payload;
-          const scanSucceeded = scanResults.every((result) => result.errors.length === 0);
-          trackAgentSourceScanOutcome({ jobId, sourceId, succeeded: scanSucceeded });
-          clearMemoryPanelCache();
-          dispatch(appActions.agentSourceScanCompleted({ jobId, sourceId, succeeded: scanSucceeded }));
-          scheduleScanCompletionExpiry(jobId);
-          void clients.agentSources
-            .listSources()
-            .then((nextSources) => {
-              dispatch(appActions.agentSourcesLoaded(nextSources));
-              const scanError = scanResults
-                ? formatScanCompletedError(scanResults, nextSources, translationRef.current)
-                : null;
-              if (scanError) {
-                dispatch(appActions.agentSourcesFailed(scanError));
-              }
-            })
-            .catch((error) =>
-              dispatch(appActions.agentSourcesFailed(
-                formatAgentSourceScanRequestError(error, undefined, translationRef.current)
-              ))
-            );
+          const { results: scanResults, ...completion } = parsed.payload;
+          const succeeded = completion.succeeded ?? scanResults.every((result) => (result.errorCount ?? result.errors.length) === 0 && result.errors.length === 0);
+          handleScanCompletion({ ...completion, succeeded, completedAt: parsed.timestamp }, clients.agentSources, scanResults);
+        });
+        events.addEventListener("plugin.capability_event", (event) => {
+          const parsed = parseSseEvent(event);
+          if (parsed?.type === "plugin.capability_event") receivePluginEvent(parsed.payload);
+        });
+        events.addEventListener("plugin.capability_snapshot", (event) => {
+          const parsed = parseSseEvent(event);
+          if (parsed?.type === "plugin.capability_snapshot") reconcilePendingCalls(parsed.payload.calls);
         });
         events.onerror = () => dispatch(appActions.eventStatusChanged("reconnecting"));
       } catch (error) {
@@ -366,20 +357,18 @@ function RuntimeApp() {
     return () => {
       isActive = false;
       events?.close();
-      for (const timeout of scanCompletionTimeouts.values()) {
-        clearTimeout(timeout);
-      }
     };
-  }, [bootKey, dispatch, setClients]);
+  }, [bootKey, dispatch, receivePluginEvent, reconcilePendingCalls, setClients]);
 
   return (
     <UpdateCoordinatorProvider>
       <AgentRuntimeBridge taskStateCoordinator={taskStateCoordinator ?? undefined}>
         <NotificationCenterProvider>
+        <AgentSourceScanReconciler />
           <AppRouter onRetry={retry} />
+          <CollabLaunchPromptHost />
+          <TaskTokenGiftPromptHost />
           <HistoryLaunchPromptHost />
-          <CampaignPromptHost />
-          <TokenCreditToastHost />
           <GithubStarPromptHost />
           {state.invitationToast ? (
           <InviteResultToast

@@ -14,6 +14,7 @@ import {
   IntegrationToolResultSchema,
   InvitationResultSchema,
   LotteryRewardSchema,
+  TaskTokenGiftNoticeSchema,
   LotteryStatusSchema,
   OkResponseSchema,
   PromotionFlagsSchema,
@@ -21,6 +22,7 @@ import {
   TokenQuotaApplyResultSchema,
   TokenQuotaEligibilitySchema,
   TokenUsageDtoSchema,
+  type AsrTranscriptSegment,
   type AuthorizeIntegrationResponse,
   type AccountInvitationView,
   type IntegrationCapabilitiesResponse,
@@ -60,6 +62,8 @@ import type {
   GetTokenUsageInput,
   GrantTokensInput,
   AckLotteryRewardInput,
+  AckTaskTokenGiftInput,
+  TaskTokenGiftInput,
   ReleaseCheckResult,
   RequestTokenQuotaInput,
   TokenQuotaApplyResult,
@@ -73,6 +77,8 @@ import type {
 } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+// Code delivery can include an upstream SMS/email provider round trip.
+const CLOUD_VERIFICATION_TIMEOUT_MS = 10_000;
 const CLOUD_SOCIAL_LOGIN_TIMEOUT_MS = 20_000;
 const CLOUD_COMPOSIO_ROUTER_TIMEOUT_MS = 60_000;
 const CLOUD_CREDITS_EXPORT_TIMEOUT_MS = 120_000;
@@ -163,7 +169,7 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
     },
 
     async sendEmailCode(input: SendEmailCodeInput): Promise<void> {
-      await requestBoolean(fetchImpl, baseUrl, timeoutMs, "/api/agentUser/sendEmailVerification", {
+      await requestBoolean(fetchImpl, baseUrl, Math.max(timeoutMs, CLOUD_VERIFICATION_TIMEOUT_MS), "/api/agentUser/sendEmailVerification", {
         body: {
           email: input.email,
           zhEnv: input.zhEnv
@@ -175,18 +181,19 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
     },
 
     async sendPhoneCode(input: SendPhoneCodeInput): Promise<void> {
-      await requestBoolean(fetchImpl, baseUrl, timeoutMs, "/api/agentUser/sendPhoneVerification", {
+      await requestBoolean(fetchImpl, baseUrl, Math.max(timeoutMs, CLOUD_VERIFICATION_TIMEOUT_MS), "/api/agentUser/sendPhoneVerification", {
         body: {
           phoneNumber: input.phoneNumber,
           zhEnv: input.zhEnv
         },
         lang: langFromZhEnv(input.zhEnv),
-        deviceId
+        deviceId,
+        toError: toCloudPhoneVerificationError
       });
     },
 
     async login(input: CloudLoginInput): Promise<CloudLoginResult> {
-      const data = await requestCloudData<Record<string, unknown>>(fetchImpl, baseUrl, timeoutMs, "/api/agentUser/login", {
+      const data = await requestCloudData<Record<string, unknown>>(fetchImpl, baseUrl, Math.max(timeoutMs, CLOUD_VERIFICATION_TIMEOUT_MS), "/api/agentUser/login", {
         body: {
           ...(input.email ? { email: input.email } : {}),
           ...(input.phoneNumber ? { phoneNumber: input.phoneNumber } : {}),
@@ -542,6 +549,18 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
         lang: "zh",
         bearerCredential: input.uuid
       });
+    },
+    async ensureTaskTokenGift(input: TaskTokenGiftInput) {
+      const data = await requestCloudData<unknown>(fetchImpl, baseUrl, timeoutMs, "/api/agentUser/quota/launchGift/ensure", {
+        body: {}, lang: "zh", bearerCredential: input.uuid
+      });
+      return TaskTokenGiftNoticeSchema.parse(data);
+    },
+
+    async ackTaskTokenGift(input: AckTaskTokenGiftInput): Promise<void> {
+      await requestBoolean(fetchImpl, baseUrl, timeoutMs, "/api/agentUser/quota/launchGift/ack", {
+        body: { grantId: input.grantId }, lang: "zh", bearerCredential: input.uuid
+      });
     }
   };
 }
@@ -603,6 +622,7 @@ async function requestCloudData<T>(
   options: CloudRequestOptions
 ): Promise<T> {
   const method = options.method ?? "POST";
+  const signal = AbortSignal.timeout(timeoutMs);
   const response = await fetchImpl(`${baseUrl}${path}`, {
     method,
     headers: {
@@ -616,7 +636,6 @@ async function requestCloudData<T>(
     body: options.body instanceof FormData ? options.body : options.body === undefined ? undefined : JSON.stringify(options.body),
     signal: AbortSignal.timeout(timeoutMs)
   });
-  const envelope = await readCloudEnvelope(response);
 
   if (!response.ok || envelope.code !== 0) {
     const error = options.toError?.(response.status, envelope) ?? new Error(envelope.message || `Cloud request failed with HTTP ${response.status}`);
@@ -663,7 +682,8 @@ async function readCloudEnvelope(response: Response): Promise<CloudEnvelope> {
       message: typeof value.message === "string" ? value.message : undefined,
       data: "data" in value ? value.data : null
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) throw error;
     return {
       code: response.ok ? 0 : response.status,
       message: response.ok ? "ok" : `Cloud request failed with HTTP ${response.status}`,
@@ -701,6 +721,7 @@ function toCloudAccountProfile(data: Record<string, unknown>): CloudAccountProfi
     planType: readString(data.planType),
     hasFinishedGuide: readNullableBoolean(data.hasFinishedGuide),
     improvementProgramGranted: readNullableBoolean(data.improvementProgramGranted ?? data.improvement_program_granted),
+    entitlements: readStringArray(data.entitlements ?? data.entitlementList ?? data.entitlement_list),
     region: readString(data.region),
     registeredAt: readIsoTime(data.registeredAt, data.registerTime, data.createdAt, data.created_at, data.createTime, data.create_time),
     rawProfile
@@ -994,13 +1015,40 @@ function toOkResponse(value: unknown): OkResponse {
  */
 function toCloudAsrTranscriptionResult(value: unknown): CloudAsrTranscriptionResult {
   const record = asRecord(value);
+  const segments = readAsrSegments(record.segments);
   return {
     text: readString(record.text) ?? "",
     ...(typeof record.userId === "string" && typeof record.callId === "string" && Number.isSafeInteger(record.accountVersion)
       ? { creditSettlement: { userId: record.userId, callId: record.callId, accountVersion: record.accountVersion as number } } : {}),
     modelId: QWEN_ASR_MODEL_ID,
-    provider: ASR_PROVIDER
+    provider: ASR_PROVIDER,
+    ...(segments ? { segments } : {})
   };
+}
+
+/**
+ * Maps the Cloud diarization segments into local transcript segments.
+ *
+ * @param value the raw segments field.
+ * @returns the segments carrying text; returns null when diarization was not returned.
+ */
+function readAsrSegments(value: unknown): AsrTranscriptSegment[] | null {
+  if (!Array.isArray(value)) return null;
+  const segments = value.flatMap((entry) => {
+    const record = asRecord(entry);
+    const text = readString(record.text);
+    if (!text) return [];
+    const speakerId = readOptionalNonNegativeInteger(record.speakerId ?? record.speaker_id);
+    const startMs = readOptionalNonNegativeInteger(record.startMs ?? record.start_ms ?? record.beginTime);
+    const endMs = readOptionalNonNegativeInteger(record.endMs ?? record.end_ms ?? record.endTime);
+    return [{
+      text,
+      ...(speakerId === null ? {} : { speakerId }),
+      ...(startMs === null ? {} : { startMs }),
+      ...(endMs === null ? {} : { endMs })
+    }];
+  });
+  return segments.length ? segments : null;
 }
 
 /**
@@ -1071,7 +1119,14 @@ function toCloudVerificationError(status: number, envelope: CloudEnvelope): Erro
     : classifyCloudError(status, envelope.code);
   const message = envelope.message || `Cloud email verification request failed with HTTP ${status}`;
 
-  return Object.assign(new Error(message), { code });
+  return Object.assign(new Error(message), { code, status });
+}
+
+/** Keeps phone HTTP/business throttling recognizable by the local API. */
+function toCloudPhoneVerificationError(status: number, envelope: CloudEnvelope): Error {
+  return Object.assign(new Error(envelope.message || `Cloud phone verification request failed with HTTP ${status}`), {
+    code: classifyCloudError(status, envelope.code), status
+  });
 }
 
 /**
@@ -1294,6 +1349,22 @@ function readTimestampNumber(value: unknown): number | null {
 }
 
 /**
+ * Reads an optional non-negative integer such as a speaker index or a millisecond offset.
+ *
+ * Distinct from `readNonNegativeInteger`, which defaults to 0: for a speaker index and a
+ * segment start offset 0 is a real value, so absence must stay distinguishable from zero.
+ *
+ * @param value an unknown cloud field.
+ * @returns the integer; returns null when absent or not a non-negative integer.
+ */
+function readOptionalNonNegativeInteger(value: unknown): number | null {
+  const numericValue = typeof value === "number"
+    ? value
+    : typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value.trim()) : Number.NaN;
+  return Number.isInteger(numericValue) && numericValue >= 0 ? numericValue : null;
+}
+
+/**
  * Reads a string from an unknown value.
  *
  * @param value an unknown cloud field.
@@ -1309,6 +1380,26 @@ function readString(value: unknown): string | null {
   }
 
   return null;
+}
+
+/**
+ * Parses a cloud string-array field such as account entitlements.
+ *
+ * Some cloud deployments send a comma-separated string instead of an array, so both shapes are accepted.
+ *
+ * @param value the raw cloud field value.
+ * @returns the deduplicated non-empty entries; returns null when the field is absent or unusable.
+ */
+function readStringArray(value: unknown): string[] | null {
+  const raw = typeof value === "string" ? value.split(",") : Array.isArray(value) ? value : null;
+  if (!raw) {
+    return null;
+  }
+
+  const entries = raw
+    .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+    .filter((entry) => entry.length > 0);
+  return [...new Set(entries)];
 }
 
 /**

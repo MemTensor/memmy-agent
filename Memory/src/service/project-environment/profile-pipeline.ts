@@ -74,37 +74,14 @@ export class ProjectEnvironmentProfilePipeline {
     const payload = projectEnvironmentProfileJobPayload(job.payload);
     if (job.userId !== payload.userId) throw new Error("project_environment_job_owner_mismatch");
     const state = this.deps.repos.projectEnvironments.getState(payload.userId, payload.projectId);
-    if (!state || state.currentScanId !== payload.scanId) return;
+    if (!state || state.currentScanId !== payload.scanId ||
+        !this.deps.repos.projectEnvironments.isCurrentScan(payload.userId, payload.projectId, payload.scanId)) return;
 
-    const currentProfile = this.deps.repos.l3WorldModels.fields(
-      payload.userId,
-      payload.projectId
-    ).projectEnvironmentProfile;
-    const evidenceSupportsProfile = projectEnvironmentEvidenceSupportsProfile(derived);
-    const basePrompt = derived.projectKind === "code" ? CODE_PROFILE_PROMPT : FOLDER_PROFILE_PROMPT;
-    const language = currentProfile?.trim()
-      ? undefined
-      : steeredPromptLanguage(this.deps.language, [derived.compactFileTree]);
-    const systemPrompt = language ? `${basePrompt}\n\n${languageSteeringLine(language)}` : basePrompt;
+    const snapshot = this.deps.repos.l3WorldModels.effectiveFields(payload.projectId);
+    const currentProfile = snapshot.fields.projectEnvironmentProfile;
     let output: ReturnType<typeof validateProjectEnvironmentProfileOutput>;
     try {
-      output = await completeStrictJson({
-        llm: this.deps.llm,
-        operation: derived.projectKind === "code"
-          ? "project_environment_code_profile"
-          : "project_environment_folder_profile",
-        systemPrompt,
-        dynamicInput: profileDynamicInput(derived, currentProfile),
-        expectedSchema: {
-          op: "noop | create | update",
-          profile: "complete final profile; empty only for noop or update-clear"
-        },
-        validate: (value) => validateProjectEnvironmentProfileOutput(
-          value,
-          currentProfile,
-          evidenceSupportsProfile
-        )
-      });
+      output = await summarizeProjectProfile(this.deps, derived, currentProfile);
     } catch (error) {
       const latest = this.deps.repos.projectEnvironments.getState(payload.userId, payload.projectId);
       const latestProfile = this.deps.repos.l3WorldModels.fields(
@@ -114,6 +91,7 @@ export class ProjectEnvironmentProfilePipeline {
       if (
         !latest ||
         latest.currentScanId !== payload.scanId ||
+        !this.deps.repos.projectEnvironments.isCurrentScan(payload.userId, payload.projectId, payload.scanId) ||
         latestProfile !== currentProfile
       ) return;
       throw error;
@@ -125,10 +103,42 @@ export class ProjectEnvironmentProfilePipeline {
       projectKind: derived.projectKind,
       fingerprint: derived.fingerprint,
       expectedCurrentProfile: currentProfile,
+      expectedCurrentRevision: snapshot.revisions.projectEnvironmentProfile,
       operation: output.op,
       profile: output.profile
     });
   }
+}
+
+/** One model call that turns scan evidence into the project environment profile (shared by old and new L3). */
+export async function summarizeProjectProfile(
+  deps: { llm: LlmClient; language?: MemoryLanguage },
+  derived: ProjectEnvironmentDerivedEvidence,
+  currentProfile: string | null
+): Promise<{ op: "noop" | "create" | "update"; profile: string }> {
+  const evidenceSupportsProfile = projectEnvironmentEvidenceSupportsProfile(derived);
+  const basePrompt = derived.projectKind === "code" ? CODE_PROFILE_PROMPT : FOLDER_PROFILE_PROMPT;
+  const language = currentProfile?.trim()
+    ? undefined
+    : steeredPromptLanguage(deps.language, [derived.compactFileTree]);
+  const systemPrompt = language ? `${basePrompt}\n\n${languageSteeringLine(language)}` : basePrompt;
+  return completeStrictJson({
+    llm: deps.llm,
+    operation: derived.projectKind === "code"
+      ? "project_environment_code_profile"
+      : "project_environment_folder_profile",
+    systemPrompt,
+    dynamicInput: profileDynamicInput(derived, currentProfile),
+    expectedSchema: {
+      op: "noop | create | update",
+      profile: "complete final profile; empty only for noop or update-clear"
+    },
+    validate: (value) => validateProjectEnvironmentProfileOutput(
+      value,
+      currentProfile,
+      evidenceSupportsProfile
+    )
+  });
 }
 
 export function projectEnvironmentProfileJobPayload(value: Record<string, unknown>): {

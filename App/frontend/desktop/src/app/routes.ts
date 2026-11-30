@@ -18,15 +18,9 @@ export type AppRoutePath =
   | "/tools"
   | "/memory"
   | "/knowledge"
+  | "/collab"
   | "/memory-sources"
-  | "/credit-purchase-details"
-  | "/credit-reward-details"
-  | "/credit-packs"
-  | "/redeem"
-  | "/credit-checkout"
-  | "/plans"
-  | "/checkin"
-  | "/limits"
+  | "/plugin"
   | "/settings";
 
 const CURRENT_ROUTE_STORAGE_KEY = "memmy.currentRoute";
@@ -63,15 +57,9 @@ export const routeTable: Record<AppRoutePath, AppRouteDefinition> = {
   "/tools": { path: "/tools", navKey: "nav.tools", requiresBootstrap: true },
   "/memory": { path: "/memory", navKey: "nav.memory", requiresBootstrap: true },
   "/knowledge": { path: "/knowledge", navKey: "nav.knowledge", requiresBootstrap: true },
+  "/collab": { path: "/collab", navKey: "nav.collab", requiresBootstrap: true },
   "/memory-sources": { path: "/memory-sources", navKey: "nav.memory", requiresBootstrap: true },
-  "/credit-purchase-details": { path: "/credit-purchase-details", navKey: "credits.plans.title", requiresBootstrap: true },
-  "/credit-reward-details": { path: "/credit-reward-details", navKey: "credits.detail.rewardTitle", requiresBootstrap: true },
-  "/credit-packs": { path: "/credit-packs", navKey: "credits.plans.title", requiresBootstrap: true },
-  "/redeem": { path: "/redeem", navKey: "credits.redeem.title", requiresBootstrap: true },
-  "/credit-checkout": { path: "/credit-checkout", navKey: "credits.plans.title", requiresBootstrap: true },
-  "/plans": { path: "/plans", navKey: "credits.plans.title", requiresBootstrap: true },
-  "/checkin": { path: "/checkin", navKey: "credits.checkin.title", requiresBootstrap: true },
-  "/limits": { path: "/limits", navKey: "credits.limits.title", requiresBootstrap: true },
+  "/plugin": { path: "/plugin", navKey: "plugin.surface.title", requiresBootstrap: true },
   "/settings": { path: "/settings", navKey: "nav.settings", requiresBootstrap: true }
 };
 
@@ -181,8 +169,47 @@ function hasCompletedAccountGuide(session: AccountSessionView | undefined): bool
   return Boolean(session?.authenticated && session.profile.hasFinishedGuide);
 }
 
+/**
+ * Restores the completed guide state for an account that already finished it on another install.
+ *
+ * A reinstall removes the local data directory, so `account_onboarding_state` falls back to the
+ * new-machine defaults while the cloud still reports `hasFinishedGuide`. Neither of the two reset
+ * branches below covers that pair: one requires a locally completed state, the other requires an
+ * unfinished cloud guide. The installation-local first encounter report is skipped here for the
+ * same reason as the rest of onboarding, it belongs to the machine that already produced it.
+ *
+ * @returns the completed onboarding patch, or null when the account has not finished the guide.
+ */
+function restoreCompletedAccountOnboarding(
+  input: ReconcileInitialOnboardingInput
+): OnboardingStateDto | null {
+  const onboarding = input.bootstrap.onboarding;
+  if (
+    input.bootstrap.app.userMode !== "account" ||
+    !hasCompletedAccountGuide(input.accountSession) ||
+    onboarding.completed
+  ) {
+    return null;
+  }
+
+  return {
+    ...onboarding,
+    completed: true,
+    currentStep: "completed",
+    firstEncounterReportStatus: shouldShowFirstEncounterReport(onboarding)
+      ? "skipped"
+      : onboarding.firstEncounterReportStatus,
+    completedAt: onboarding.completedAt ?? new Date().toISOString()
+  };
+}
+
 /** Handles reconcile initial onboarding. */
 export function reconcileInitialOnboarding(input: ReconcileInitialOnboardingInput): AppBootstrapResponse {
+  const restoredOnboarding = restoreCompletedAccountOnboarding(input);
+  if (restoredOnboarding) {
+    return { ...input.bootstrap, onboarding: restoredOnboarding };
+  }
+
   const firstEncounterPending = shouldShowFirstEncounterReport(input.bootstrap.onboarding);
   if (firstEncounterPending && input.bootstrap.onboarding.completed) {
     const onboarding = input.bootstrap.app.userMode === "byok"
@@ -708,7 +735,7 @@ function isAppRoutePath(value: string | null): value is AppRoutePath {
 }
 
 function isRestorableRoute(path: AppRoutePath): boolean {
-  return path === "/main" || path === "/pet" || path === "/tools" || path === "/memory" || path === "/memory-sources" || path === "/credit-purchase-details" || path === "/credit-reward-details" || path === "/credit-packs" || path === "/redeem" || path === "/credit-checkout" || path === "/plans" || path === "/checkin" || path === "/limits" || path === "/settings";
+  return path === "/main" || path === "/pet" || path === "/tools" || path === "/memory" || path === "/memory-sources" || path === "/settings";
 }
 
 function isPostOnboardingRoute(path: AppRoutePath): boolean {
