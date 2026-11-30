@@ -39,6 +39,23 @@ describe("plugin and connection catalog localization", () => {
   });
 
   it.each([
+    ["zh-CN", "录制我正在做的操作，整理成可复用的技能"],
+    ["en-US", "Record my workflow and turn it into a reusable skill"]
+  ])("shows Teach Mode its own example copy in %s", (language, example) => {
+    const html = renderToString(<I18nProvider language={language}>
+      <PluginDetailPreview category="other" name="Teach Mode" pluginId="teach-mode" />
+      <PluginDetailPreview category="other" name="Custom plugin" />
+    </I18nProvider>);
+    const rendered = document.createElement("div");
+    rendered.innerHTML = html;
+    const lists = [...rendered.querySelectorAll(".plugin-detail-preview-examples")];
+    expect(lists).toHaveLength(2);
+    expect(lists[0]!.textContent).toContain(example);
+    // Other plugins in the same category keep the generic defaults.
+    expect(lists[1]!.textContent).toContain(language === "zh-CN" ? "整理这份材料，列出关键要点" : "Organize this material and list its key points");
+  });
+
+  it.each([
     ["zh-CN", "应用工具", "搜索应用工具", "全部类别", "没有匹配的结果。"],
     ["en-US", "App tools", "Search app tools", "All categories", "No matching results."]
   ])("localizes connection filters and category options in %s", (language, title, search, category, empty) => {
