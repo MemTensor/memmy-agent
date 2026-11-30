@@ -2183,8 +2183,19 @@ body.memmy-thread-panel-fullscreen .sidebar-restore-button {
 }
 
 .sidebar-shell--windows-titlebar .memory-page-main .app-frame-page-content,
-.sidebar-shell--windows-titlebar .settings-page > .app-frame-page-content,
 .sidebar-shell--windows-titlebar .app-frame-main .tools-page-content {
+  padding-top: var(--app-frame-menu-padding-top);
+}
+
+/* Settings page lives outside .app-frame-main and must clear the native drag
+ * region on its own. Use the toolbar height plus a small buffer. */
+.sidebar-shell--windows-titlebar .settings-page > .app-frame-page-content {
+  padding-top: calc(var(--codex-toolbar-height) + 10px);
+}
+
+/* When settings is embedded inside the main app frame the frame's own
+ * topbar already clears the drag region; only the sidebar menu offset applies. */
+.sidebar-shell--windows-titlebar .app-frame-main .settings-page > .app-frame-page-content {
   padding-top: var(--app-frame-menu-padding-top);
 }
 
@@ -2932,9 +2943,13 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
 }
 
 .thread-tab {
-  display: flex;
+  display: grid;
+  /* Additional actions get their own track; long titles shrink to a visible ellipsis. */
+  grid-template-columns: 16px minmax(1.75em, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: 14px;
   height: 32px;
-  min-width: 50px;
+  min-width: min-content;
   max-width: 180px;
   flex: 0 1 156px;
   align-items: center;
@@ -2961,22 +2976,19 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
 
 .thread-tab__icon {
   display: inline-flex;
-  flex: 0 0 auto;
 }
 
 .thread-tab__title {
   min-width: 0;
-  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.thread-tab__close {
+.thread-tab__action {
   display: inline-flex;
   width: 14px;
   height: 14px;
-  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   padding: 0;
@@ -2988,13 +3000,13 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
   opacity: 0;
 }
 
-.thread-tab:hover .thread-tab__close,
-.thread-tab:focus-visible .thread-tab__close,
-.thread-tab--active .thread-tab__close {
+.thread-tab:hover .thread-tab__action,
+.thread-tab:focus-within .thread-tab__action,
+.thread-tab--active .thread-tab__action {
   opacity: 1;
 }
 
-.thread-tab__close:hover {
+.thread-tab__action:hover {
   background: color-mix(in srgb, var(--color-text-ink) 10%, transparent);
   color: var(--color-text-ink);
 }
@@ -14497,6 +14509,22 @@ body.memmy-platform-windows :is(
 
 .ch__settings-card > * + * {
   border-top: 1px solid var(--ch-border);
+}
+
+.ch__dependent-settings {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ch__dependent-settings > * + * { border-top: 1px solid var(--ch-border); }
+.ch__dependent-settings:disabled { opacity: 0.45; }
+.ch__dependent-settings > section[aria-label] {
+  border-right: 0;
+  border-bottom: 0;
+  border-left: 0;
+  border-radius: 0;
+  padding: 0;
 }
 
 .ch__settings-card .ch__recording-setting {

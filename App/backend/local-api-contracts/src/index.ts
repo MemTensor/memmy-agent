@@ -1,8 +1,10 @@
 /** Memmy local API contract. */
 import { z } from "zod";
+import { ApiErrorCodeSchema } from "./memory-runtime.js";
 import { ModelThinkingConfigSchema } from "./model-thinking-levels.js";
 import { PluginCapabilityEventPayloadSchema } from "./plugin.js";
 export * from "@memmy/agent-source-core/scan-state";
+export { resolveMemoryConnection, sameHttpOrigin } from "@memmy/agent-source-core/memory-connection";
 
 export const ScanVersionSchema = z.object({ generation: z.number().int().nonnegative(), sequence: z.number().int().nonnegative() });
 export const ScanLifecycleSchema = z.enum(["idle", "running", "paused", "completed", "failed", "cancelled"]);
@@ -13,6 +15,7 @@ export { normalizeOutputLanguage } from "./output-language.js";
 
 export * from "./model-catalog-resolver.js";
 export * from "./model-thinking-levels.js";
+export { anthropicRequestModelId } from "./anthropic-model-id.js";
 
 export * from "./memory-runtime.js";
 export * from "./memory-canonical-json.js";
@@ -22,6 +25,7 @@ export * from "./endpoints.js";
 export * from "./cloud-service.js";
 export * from "./desktop-runtime-manifest.js";
 export * from "./plugin.js";
+export * from "./plugin-version.js";
 export * from "./computer-use-surface.js";
 export * from "./browser-profile-control.js";
 export * from "./embedded-browser-control.js";
@@ -1250,7 +1254,18 @@ export const ASR_MAX_AUDIO_BYTES = 15 * 1024 * 1024;
 /** Base64 inflates by 4/3; the route needs headroom for that plus the JSON envelope. */
 export const ASR_MAX_REQUEST_BYTES = Math.ceil(ASR_MAX_AUDIO_BYTES * 4 / 3) + 64 * 1024;
 
+/** Opaque platform realtime session, valid for three hours and released after capture. */
+export const AsrSessionHandleSchema = z.object({ sessionId: z.string().uuid() });
+/** BYOK keeps the existing HTTP path without creating a realtime session. */
+export const AsrSessionSchema = z.discriminatedUnion("transport", [
+    AsrSessionHandleSchema.extend({ transport: z.literal("websocket") }),
+    z.object({ transport: z.literal("http"), sessionId: z.undefined().optional() })
+]);
+export type AsrSession = z.infer<typeof AsrSessionSchema>;
+
 export const AsrTranscriptionInputSchema = z.object({
+    /** Present only for the HTTP fallback of a prepared platform realtime input. */
+    sessionId: z.string().uuid().optional(),
     audioBase64: z.string().min(1).max(Math.ceil(ASR_MAX_AUDIO_BYTES * 4 / 3)),
     mimeType: z.string().min(1),
     durationMs: z.number().int().nonnegative().optional(),
@@ -1292,8 +1307,8 @@ export type AsrTranscriptionResponse = z.infer<typeof AsrTranscriptionResponseSc
  * JSON text frames back. `partial` is a provisional reading of the sentence
  * being spoken; a later frame with the same `sentenceId` replaces it, and
  * `sentence` is the final text for that id. Speaker attribution is never
- * present here: the realtime model does not separate speakers, so labels come
- * only from the diarized pass over the finished recording.
+ * present here: voice input uses the realtime text; recording workflows may
+ * request a separate diarized transcription of the finished recording.
  */
 export const AsrStreamEventSchema = z.discriminatedUnion("type", [
     z.object({
@@ -1303,8 +1318,9 @@ export const AsrStreamEventSchema = z.discriminatedUnion("type", [
         beginMs: z.number().int().nonnegative(),
         endMs: z.number().int().nonnegative().optional()
     }),
+    z.object({ type: z.literal("ready") }),
     z.object({ type: z.literal("finished") }),
-    z.object({ type: z.literal("error"), message: z.string() })
+    z.object({ type: z.literal("error"), message: z.string(), code: ApiErrorCodeSchema.optional().catch(undefined) })
 ]);
 export type AsrStreamEvent = z.infer<typeof AsrStreamEventSchema>;
 

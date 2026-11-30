@@ -1,5 +1,6 @@
 /** Error envelope tests. */
 import Fastify from "fastify";
+import { ApiErrorBodySchema } from "@memmy/local-api-contracts";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryLayerError, MemoryLayerNetworkError } from "../../adapters/outbound/memory-client/index.js";
 import { API_ERROR_CODES, HTTP_STATUS_BY_CODE, withErrorEnvelope } from "../error-envelope.js";
@@ -41,7 +42,7 @@ describe("withErrorEnvelope", () => {
       });
 
       expect(response.statusCode).toBe(HTTP_STATUS_BY_CODE[code]);
-      expect(response.json()).toEqual({
+      expect(ApiErrorBodySchema.parse(response.json())).toEqual({
         error: {
           code,
           message: `${code} message`,
@@ -51,6 +52,22 @@ describe("withErrorEnvelope", () => {
       await app.close();
       app = undefined;
     }
+  });
+
+  it("reports collaboration quota exhaustion with a 429 and the fallback request ID", async () => {
+    app = Fastify({ logger: false, genReqId: () => "quota-request" });
+    app.get("/quota", withErrorEnvelope(async () => {
+      throw Object.assign(new Error("Project limit reached"), { code: "collab_quota_exceeded" });
+    }));
+
+    const response = await app.inject({ method: "GET", url: "/quota" });
+
+    expect(response.statusCode).toBe(429);
+    expect(ApiErrorBodySchema.parse(response.json()).error).toEqual({
+      code: "collab_quota_exceeded",
+      message: "Project limit reached",
+      requestId: "quota-request"
+    });
   });
 
   it("passes through MemoryLayerError status and whitelisted code", async () => {
@@ -74,6 +91,32 @@ describe("withErrorEnvelope", () => {
         code: "not_found",
         message: "missing memory",
         requestId: "req-1"
+      }
+    });
+  });
+
+  it("preserves the upstream Memory request id separately from the local request id", async () => {
+    app = Fastify({ logger: false });
+    app.post(
+      "/fail",
+      withErrorEnvelope(async () => {
+        throw new MemoryLayerError("memory_starting", 503, "Memory is starting", undefined, "memory-req-1");
+      })
+    );
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/fail",
+      payload: { requestId: "desktop-req-1" }
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({
+      error: {
+        code: "memory_starting",
+        message: "Memory is starting",
+        requestId: "desktop-req-1",
+        upstreamRequestId: "memory-req-1"
       }
     });
   });

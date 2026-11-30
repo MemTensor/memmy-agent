@@ -87,6 +87,7 @@ import {
   type GoalState,
   type GoalStatus,
 } from "../session/goal-state.js";
+import { goalObjectiveFromCommand } from "../session/webui-user-content.js";
 import { finishWebuiTurn, markWebuiSession, maybeGenerateWebuiTitle, publishTurnRunStatus, publishWebuiThreadSessionUpdated, shouldPublishWebuiRunStatus, WEBUI_LANGUAGE_METADATA_KEY } from "../session/webui-turns.js";
 import { renderTemplate } from "../../utils/prompt-templates.js";
 import { imageGenerationPrompt } from "../../utils/image-generation-intent.js";
@@ -131,6 +132,7 @@ import {
 import { AgentHook, AgentHookContext, CompositeAgentHook } from "./hook.js";
 import { loadExternalAgentHooks } from "./external-hook-loader.js";
 import { SubagentManager } from "./subagent.js";
+import { sessionToolDiscovery } from "./tool-discovery.js";
 import { AutoCompact } from "./autocompact.js";
 import { configuredModelPresets, defaultSelectionSignature, makePresetSnapshotLoader, normalizePresetName } from "./model-presets.js";
 import { installMemmyMemory, type MemmyMemoryIntegration } from "../../memmy-memory/index.js";
@@ -981,7 +983,7 @@ export class AgentLoop {
       sessions: this.sessions,
       contextWindowTokens: this.contextWindowTokens,
       buildMessages: (args: any) => this.context.buildMessages({ ...(args ?? {}), hook: args?.hook ?? this.lifecycleHook() }),
-      getToolDefinitions: () => this.tools.getDefinitions(),
+      getToolDefinitions: (session) => sessionToolDiscovery(session).definitions(this.tools.getDefinitions()),
       maxCompletionTokens: this.provider?.generation?.maxTokens ?? defaults.maxTokens,
       consolidationRatio: init.consolidationRatio ?? defaults.consolidationRatio,
       unifiedSession: this.unifiedSession,
@@ -1275,6 +1277,13 @@ export class AgentLoop {
     };
     void initialization.then(clearInitialization, clearInitialization);
     return initialization;
+  }
+
+  /** Long-running service only: keep Memory's copy of the desktop project list current. */
+  startL3UserProjectSync(): void {
+    const projectStore = this.projectStore;
+    if (!projectStore) return;
+    this.memmyMemoryIntegration.startL3UserProjectSync?.(() => projectStore.snapshot());
   }
 
   async closeRuntimeTools(): Promise<void> {
@@ -3920,6 +3929,7 @@ export class AgentLoop {
         } : undefined,
         provider: activeProvider,
         tools: activeTools,
+        toolDiscovery: session ? sessionToolDiscovery(session) : undefined,
         model: activeModel,
         maxIterations: this.maxIterations,
         maxIterationsFinalPrompt: renderTemplate("agent/max-iterations-final-response.md", { strip: true }),
@@ -5026,12 +5036,19 @@ export class AgentLoop {
       const commandState = await this.stateCommand(ctx);
       if (commandState === "shortcut") {
         if (ctx.mirrorTurn && ctx.outbound?.content) {
-          this.guiTranscriptMirror?.final(
-            ctx.mirrorTurn,
-            ctx.outbound.content,
-            null,
-            ctx.outbound.metadata?.agentUi,
-          );
+          if (isGuiImChannel(ctx.msg.channel) && ctx.msg.role === "user" && !ctx.msg.internal) {
+            if (goalObjectiveFromCommand(ctx.msg.content)) {
+              this.guiTranscriptMirror?.user(ctx.mirrorTurn, ctx.msg.content, ctx.msg.media);
+            }
+          }
+          if (ctx.outbound.metadata?.webuiGoalCreateAck !== true) {
+            this.guiTranscriptMirror?.final(
+              ctx.mirrorTurn,
+              ctx.outbound.content,
+              null,
+              ctx.outbound.metadata?.agentUi,
+            );
+          }
         }
         return ctx.outbound;
       }
