@@ -14,7 +14,7 @@ describe("optional Teach browser enrichment", () => {
       subscribeTeachingBrowserHistory: () => () => { released = true; },
     };
     try {
-      const source = await createTeachingBrowserEnhancement(bridge).acquire("session", directory);
+      const source = await createTeachingBrowserEnhancement(bridge).acquire("session", directory, Date.now() - 1000);
       const checkpoint = await source.checkpoint();
       expect(checkpoint).toMatchObject({ running: true, complete: true,
         limitations: [expect.stringContaining("not connected")] });

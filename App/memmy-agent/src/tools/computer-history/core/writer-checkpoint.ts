@@ -3,7 +3,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { persistedCheckpoint, type PersistedCheckpoint } from "./recorder-checkpoint.js";
 import type { CaptureRange } from "./event-capture-source.js";
 
-interface RecorderFence {
+export interface RecorderFence {
   complete: boolean;
   rangeEvaluated: boolean;
   through: string;

@@ -46,8 +46,8 @@ export class PluginEventSessions {
   private polling: Promise<void> | null = null;
   private readonly timer: ReturnType<typeof setInterval>;
   private closing = false;
-  constructor(private readonly options: { dataRoot: string; source: EventCaptureSource;
-    browserEnhancement?: { acquire(sessionId: string, directory: string): Promise<EventCaptureSubscription> };
+  constructor(private readonly options: { dataRoot: string; source?: EventCaptureSource;
+    browserEnhancement?: { acquire(sessionId: string, directory: string, consentedAt: number): Promise<EventCaptureSubscription> };
     permissions: () => Promise<HistoryPermissions>; now?: () => number }) {
     fs.mkdirSync(options.dataRoot, { recursive: true });
     // A Host crash never resumes acquisition. Keep the partial evidence.
@@ -140,7 +140,7 @@ export class PluginEventSessions {
       try { return [this.read(owner, id)]; } catch { return []; }
     }).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }
-  start(owner: string, conversationId: string, goal: string, consent: boolean) {
+  start(owner: string, conversationId: string, goal: string, consent: boolean, source = this.options.source) {
     return this.serial(async () => {
       if (this.closing) throw new Error("capture_shutting_down");
       if (consent !== true || !goal.trim() || goal.length > 2_000) throw new Error("capture_goal_and_consent_required");
@@ -163,10 +163,12 @@ export class PluginEventSessions {
         controller.signal.throwIfAborted();
         if (!grants.supported) throw new Error("Computer History recording requires macOS or Windows 11");
         if (!grants.accessibility || !grants.inputMonitoring) throw new Error("capture_permission_required");
-        subscription = await this.options.source.acquireEventCapture(this.folder(owner, session.id), owner);
-        if (this.options.browserEnhancement) {
+        if (!source) throw new Error("Host event-sessions/v1 is unavailable; update the desktop Host");
+        const consentedAt = Date.parse(session.startedAt);
+        subscription = await source.acquireEventCapture(this.folder(owner, session.id), consentedAt);
+        if (owner === "teach-mode" && this.options.browserEnhancement) {
           try {
-            const enhancement = await this.options.browserEnhancement.acquire(session.id, this.folder(owner, session.id));
+            const enhancement = await this.options.browserEnhancement.acquire(session.id, this.folder(owner, session.id), consentedAt);
             subscription = withBrowserEnhancement(subscription, enhancement);
           } catch {
             session.limitations.push("Browser enhancement is unavailable; desktop recording continues.");
@@ -441,7 +443,7 @@ export class PluginEventSessions {
     const nextOffset = offset + events.length < records.length ? offset + events.length : null;
     return { session, events, nextOffset };
   }
-  async invoke(owner: string, conversationId: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async invoke(owner: string, conversationId: string, input: Record<string, unknown>, source = this.options.source): Promise<Record<string, unknown>> {
     if (input.action === "permissions") return { ...(await this.options.permissions()) };
     if (input.action === "permission-alert") {
       if (input.pending !== true) { this.permissionAlerts.delete(conversationId); return { pending: false }; }
@@ -454,7 +456,7 @@ export class PluginEventSessions {
       this.permissionAlerts.set(conversationId, alert);
       return { pending: true, ...alert };
     }
-    if (input.action === "start") return this.start(owner, conversationId, String(input.goal ?? ""), input.consent === true);
+    if (input.action === "start") return this.start(owner, conversationId, String(input.goal ?? ""), input.consent === true, source);
     if (input.action === "status" || input.action === "list") return {
       sessions: this.list(owner, conversationId),
       active: input.action === "status" ? this.activeFor(owner) : null,

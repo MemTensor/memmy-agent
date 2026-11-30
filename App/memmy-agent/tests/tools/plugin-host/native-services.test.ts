@@ -22,7 +22,7 @@ describe("identity-bound native plugin services", () => {
     let released = false;
     const f = fixture({ platform: "darwin", osRelease: "23.0.0", toolNames: () => ["read_file", "write_file"],
       permissions: async () => ({ supported: true, accessibility: true, inputMonitoring: true }),
-      source: { acquireEventCapture: async () => ({
+      teachingSource: { acquireEventCapture: async () => ({
         checkpoint: async () => ({ running: !released, complete: true, boundaryConfirmed: true,
           limitations: [], streams: [{ id: "mac-fixture", file: stream, size: fs.statSync(stream).size }] }),
         release: async () => { released = true; },
@@ -44,13 +44,30 @@ describe("identity-bound native plugin services", () => {
     expect(fs.readFileSync(snapshot.eventsPath as string, "utf8")).toContain("mouse_click");
     await expect(f.invoke("teach-mode", "collector", { action: "acquire" })).rejects.toThrow();
   });
+  it.each([["ordinary", "teach-mode"], ["teach-mode", "ordinary"]])("selects a source for each start (%s then %s)", async (first, second) => {
+    const subscription = () => ({ checkpoint: async () => ({ running: true, limitations: [], streams: [] }), release: async () => {} });
+    const teachingSource = { acquireEventCapture: vi.fn(async () => subscription()) };
+    const history = { acquireEventCapture: vi.fn(async () => subscription()) };
+    const f = fixture({ teachingSource });
+    for (const pluginId of [first, second]) {
+      const invoke = (input: Record<string, unknown>) => f.service.invoke({ pluginId, service: "event-sessions",
+        input: { conversationId: "chat", ...input } }, { history, toolNames: [] });
+      const session = await invoke({ action: "start", consent: true, goal: "Demo" });
+      const directory = path.join(f.dataRoot, pluginId, "event-sessions", String(session.id));
+      expect(fs.existsSync(path.join(directory, "browser-enhancement.jsonl"))).toBe(pluginId === "teach-mode");
+      expect(pluginId === "teach-mode" ? teachingSource.acquireEventCapture : history.acquireEventCapture).toHaveBeenCalledTimes(1);
+      await invoke({ action: "stop", session_id: session.id });
+    }
+    expect(history.acquireEventCapture).toHaveBeenCalledTimes(1);
+    expect(teachingSource.acquireEventCapture).toHaveBeenCalledTimes(1);
+  });
   it.each([
     ["darwin", "22.6.0", "requires macOS 14 or later"],
     ["win32", "10.0.19045", "requires macOS or Windows 11"],
     ["linux", "6.8.0", "requires macOS or Windows 11"],
   ] as const)("rejects recording on %s %s before reading grants or creating a session", async (platform, osRelease, error) => {
     const acquireEventCapture = vi.fn(), permissions = vi.fn();
-    const f = fixture({ platform, osRelease, permissions, source: { acquireEventCapture } });
+    const f = fixture({ platform, osRelease, permissions, teachingSource: { acquireEventCapture } });
     expect(await f.invoke("teach-mode", "event-sessions", { action: "configuration" })).toMatchObject({ supported: false });
     await expect(f.invoke("teach-mode", "event-sessions", { action: "start", conversationId: "chat", consent: true, goal: "Demo" }))
       .rejects.toThrow(error);
@@ -61,7 +78,7 @@ describe("identity-bound native plugin services", () => {
   it.each(["accessibility", "inputMonitoring"])("returns the baseline error before capture when %s is missing", async missing => {
     const permissions = vi.fn(async () => ({ supported: true, accessibility: true, inputMonitoring: true, [missing]: false }));
     const acquireEventCapture = vi.fn();
-    const f = fixture({ platform: "darwin", osRelease: "23.0.0", permissions, source: { acquireEventCapture } });
+    const f = fixture({ platform: "darwin", osRelease: "23.0.0", permissions, teachingSource: { acquireEventCapture } });
     await expect(f.invoke("teach-mode", "event-sessions", { action: "start", conversationId: "chat", consent: true, goal: "Demo" }))
       .rejects.toThrow(/^capture_permission_required$/);
     expect(permissions.mock.calls).toEqual([[]]);
@@ -73,7 +90,7 @@ describe("identity-bound native plugin services", () => {
     ["window-focus", "focus"],
     ...["start", "get", "stop", "pin", "delete", "media"].map(action => ["recording", action]),
   ])("rejects the retired %s service (%s) before allocating capture resources", async (name, action) => {
-    const acquireEventCapture = vi.fn(), f = fixture({ source: { acquireEventCapture } });
+    const acquireEventCapture = vi.fn(), f = fixture({ teachingSource: { acquireEventCapture } });
     await expect(f.invoke("teach-mode", name!, { action })).rejects.toThrow();
     expect(acquireEventCapture).not.toHaveBeenCalled();
     expect(fs.readdirSync(f.dataRoot)).toEqual([]);
@@ -86,7 +103,7 @@ it("reclaims a capture owner after its backend heartbeat disappears and keeps an
   const stream = path.join(root, "events.jsonl"); fs.writeFileSync(stream, "");
   let now = 0, releases = 0;
   const service = createNativePluginServices({ dataRoot: root, platform: "win32", osRelease: "10.0.22631", now: () => now, leaseTimeoutMs: 30,
-    source: { acquireEventCapture: async () => ({ checkpoint: async () => ({ running: true, complete: true, limitations: [], streams: [{ id: "test", file: stream, size: 0 }] }), release: async () => { releases++; } }) } });
+    history: { acquireEventCapture: async () => ({ checkpoint: async () => ({ running: true, complete: true, limitations: [], streams: [{ id: "test", file: stream, size: 0 }] }), release: async () => { releases++; } }) } });
   const start = (pluginId: string, conversationId: string) =>
     service.invoke({ pluginId, service: "event-sessions", input: { action: "start", conversationId, goal: "Capture", consent: true } });
   const ownerStatus = (pluginId: string) => service.invoke({ pluginId, service: "event-sessions", input: { action: "owner-status" } });

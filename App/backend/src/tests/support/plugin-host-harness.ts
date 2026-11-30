@@ -39,7 +39,7 @@ export function createPluginHostHarness(options: {
   const toolNames = () => options.availableTools ?? ["read_file", "write_file"];
   loader.availableTools = toolNames;
   const native = createNativePluginServices({ dataRoot: path.join(options.root, "plugin-data"),
-    platform: options.platform ?? process.platform, source: options.source,
+    platform: options.platform ?? process.platform, teachingSource: options.source, history: options.source,
     // A cross-platform fixture controls the OS version as well as its event source.
     ...(options.platform === "darwin" && process.platform !== "darwin" ? { osRelease: "23.0.0" } : {}),
     ...(options.platform === "win32" && process.platform !== "win32" ? { osRelease: "10.0.22631" } : {}),

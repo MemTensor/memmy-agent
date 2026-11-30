@@ -46,18 +46,18 @@ describe("conversation event fragments", () => {
 
   it.each(["poll", "stop"])("keeps desktop evidence partial after a browser checkpoint fails at %s", async phase => {
     const f = fixture({ browserEnhancement: true });
-    const session = await f.service.start("test.capture", "chat", "Test recording", true);
+    const session = await f.service.start("teach-mode", "chat", "Test recording", true);
     f.advance(1);
     f.event("desktop action");
     f.event("browser action", undefined, f.browserStream);
     f.browserCheckpoint.mockRejectedValueOnce(new Error("fixture checkpoint failure"));
     if (phase === "poll") {
-      await vi.waitFor(() => expect(f.service.activeFor("test.capture")?.availability).toBe("partial"), { timeout: 3000 });
+      await vi.waitFor(() => expect(f.service.activeFor("teach-mode")?.availability).toBe("partial"), { timeout: 3000 });
     }
-    const ended = await f.service.stop("test.capture", "chat", session.id);
+    const ended = await f.service.stop("teach-mode", "chat", session.id);
     expect(ended).toMatchObject({ state: "ready", availability: "partial", eventCount: phase === "poll" ? 2 : 1 });
     expect(ended.limitations).toContainEqual(expect.stringContaining("Browser enhancement checkpoint failed"));
-    expect(JSON.stringify(f.service.readEvents("test.capture", "chat", session.id))).toContain("desktop action");
+    expect(JSON.stringify(f.service.readEvents("teach-mode", "chat", session.id))).toContain("desktop action");
   });
 
   it("publishes byte-identical evidence with relative metadata, isolation and restricted file access", async () => {
@@ -195,15 +195,15 @@ describe("conversation event fragments", () => {
   });
   it("keeps optional browser and desktop events in timestamp order in one session", async () => {
     const f = fixture({ browserEnhancement: true });
-    const session = await f.service.start("test.capture", "chat-a", "Use Chrome and desktop", true);
+    const session = await f.service.start("teach-mode", "chat-a", "Use Chrome and desktop", true);
     f.advance(20);
     f.event("desktop later", Date.parse(session.startedAt) + 15);
     fs.appendFileSync(f.browserStream, JSON.stringify({ recordType: "human_event", sequence: 1,
       eventType: "browser_action", timestamp: new Date(Date.parse(session.startedAt) + 5).toISOString(),
       application: { name: "Google Chrome" }, details: { action: "click" } }) + "\n");
-    const ended = await f.service.stop("test.capture", "chat-a", session.id);
+    const ended = await f.service.stop("teach-mode", "chat-a", session.id);
     expect(ended).toMatchObject({ state: "ready", eventCount: 2, endReason: "recording_controls_stopped" });
-    expect(f.service.readEvents("test.capture", "chat-a", session.id).events).toMatchObject([
+    expect(f.service.readEvents("teach-mode", "chat-a", session.id).events).toMatchObject([
       { index: 0, source: { stream: "browser:fixture" }, event: { eventType: "browser_action" } },
       { index: 1, source: { stream: "first" }, event: { details: { value: "desktop later" } } },
     ]);
@@ -212,17 +212,17 @@ describe("conversation event fragments", () => {
     vi.useFakeTimers();
     try {
       const f = fixture({ browserEnhancement: true });
-      const session = await f.service.start("test.capture", "chat-a", "Late browser event", true);
+      const session = await f.service.start("teach-mode", "chat-a", "Late browser event", true);
       f.advance(20);
       f.event("desktop arrived first", Date.parse(session.startedAt) + 15);
       await vi.advanceTimersByTimeAsync(1_000);
-      expect(f.service.list("test.capture", "chat-a")[0]?.eventCount).toBe(1);
+      expect(f.service.list("teach-mode", "chat-a")[0]?.eventCount).toBe(1);
       fs.appendFileSync(f.browserStream, JSON.stringify({ recordType: "human_event", sequence: 1,
         eventType: "browser_action", timestamp: new Date(Date.parse(session.startedAt) + 5).toISOString(),
         application: { name: "Google Chrome" }, details: { action: "click" } }) + "\n");
-      const ended = await f.service.stop("test.capture", "chat-a", session.id);
+      const ended = await f.service.stop("teach-mode", "chat-a", session.id);
       expect(ended.eventCount).toBe(2);
-      expect(f.service.readEvents("test.capture", "chat-a", session.id).events).toMatchObject([
+      expect(f.service.readEvents("teach-mode", "chat-a", session.id).events).toMatchObject([
         { index: 0, source: { stream: "browser:fixture" } },
         { index: 1, source: { stream: "first" } },
       ]);

@@ -145,6 +145,7 @@ struct CGPoint { var x: Double; var y: Double }
 enum EventType { case leftMouseDown, rightMouseDown, leftMouseUp, keyDown, scrollWheel, tapDisabledByTimeout, tapDisabledByUserInput, other }
 enum EventField { case mouseEventClickState, keyboardEventKeycode }
 final class CGEvent {
+  let timestamp = DispatchTime.now().uptimeNanoseconds
   let location = CGPoint(x: 0, y: 0)
   let text: String
   init(_ text: String) { self.text = text }
@@ -155,7 +156,7 @@ typealias CGEventTapCallBack = (Int, EventType, CGEvent, Any?) -> Unmanaged<CGEv
 func AXUIElementCreateSystemWide() -> AXUIElement { AXUIElement("AXApplication") }
 func AXUIElementCopyElementAtPosition(_ system: AXUIElement, _ x: Float, _ y: Float, _ element: inout AXUIElement?) -> AXResult { .noValue }
 func modifierList(_ event: CGEvent) -> [String] { [] }
-func requestScrollSample(application: [String: Any]) {}
+func requestScrollSample(application: [String: Any], occurredAt: Date = Date()) {}
 func characters(from event: CGEvent) -> String { event.text }
 func secureInputActive() -> Bool { false }
 func excludesUnconsentedWeChat(_ app: [String: Any]) -> Bool { false }
@@ -167,7 +168,7 @@ func enqueueEnrichment(key: String? = nil, _ work: @escaping () -> Void) { enric
 let enrichmentQueueKey = DispatchSpecificKey<Bool>()
 enrichmentQueue.setSpecific(key: enrichmentQueueKey, value: true)
 var eventTap: Int?
-var dragOrigin: (point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
+var dragOrigin: (occurredAt: Date, point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
 var emitted: [[String: Any]] = []
 func timestamp() -> String { "2026-10-09T00:00:00Z" }
 func nextEventId() -> String { "synthetic-event" }
@@ -242,7 +243,7 @@ var secure = false
 func secureInputActive() -> Bool { secure }
 func excludesUnconsentedWeChat(_ app: [String: Any]) -> Bool { false }
 var emitted: [[String: Any]] = []
-func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
   var event = extra; event["kind"] = kind; emitted.append(event)
 }
 ${production("func emitSelectionChanged(", "// MARK: - Accessibility tree snapshots")}

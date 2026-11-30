@@ -189,7 +189,7 @@ func observe(parent int, consent string) error {
 		}
 		_ = emit(map[string]any{"kind": "session.ended", "timestamp": time.Now().UTC().Format(time.RFC3339Nano)})
 	}()
-	_ = emit(map[string]any{"kind": "session.started", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "runtimeId": runtimeID})
+	_ = emit(map[string]any{"kind": "session.started", "occurredAtMs": processStarted.UnixMilli(), "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "runtimeId": runtimeID})
 	diagnostic("heartbeat")
 	schedule := scheduler{}
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -305,6 +305,7 @@ func observe(parent int, consent string) error {
 				diagnostic("ax_snapshot_failed")
 			}
 			if gap := actionCaptureGap(a, result, readErr); gap != nil {
+				gap["occurredAtMs"] = a.firstObservedAt.UnixMilli()
 				_ = emit(gap)
 			}
 			if readErr != nil {
@@ -376,6 +377,7 @@ func observe(parent int, consent string) error {
 				}
 			}
 			lastWindow = windowID
+			event["occurredAtMs"] = a.firstObservedAt.UnixMilli()
 			if err := emit(event); err != nil {
 				return err
 			}

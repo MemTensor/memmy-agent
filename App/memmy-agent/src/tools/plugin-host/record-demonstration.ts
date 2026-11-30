@@ -5,7 +5,7 @@ import { run, recorderFailureMessage } from "../computer-history/mac/record-huma
 
 /** A user-started demonstration owns its recording policy independently of History. */
 export function runDemonstration(argv = process.argv) {
-  return run(argv, () => DEFAULT_OBSERVATION_SETTINGS);
+  return run(argv, () => DEFAULT_OBSERVATION_SETTINGS, true);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -16,5 +16,5 @@ export interface EventCaptureSubscription {
   release(): Promise<void>;
 }
 export interface EventCaptureSource {
-  acquireEventCapture(directory: string, owner: string): Promise<EventCaptureSubscription>;
+  acquireEventCapture(directory: string, consentedAt: number): Promise<EventCaptureSubscription>;
 }

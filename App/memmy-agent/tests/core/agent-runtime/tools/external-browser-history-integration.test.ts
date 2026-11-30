@@ -169,7 +169,7 @@ describe("browser History bridge to canonical event stream", () => {
     const h = await harness();
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-teach-gap-"));
     resources.push(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("teach-session", directory);
+    const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("teach-session", directory, Date.now() - 1000);
     resources.push(() => teaching.release());
     h.emit(h.payload("before-disconnect"));
     await vi.waitFor(async () => expect((await teaching.checkpoint()).streams[0]?.size).toBeGreaterThan(0));
@@ -205,11 +205,12 @@ describe("browser History bridge to canonical event stream", () => {
     fs.writeFileSync(h.settingsFile, JSON.stringify(settings));
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-teach-browser-"));
     resources.push(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("teach-session", directory);
+    const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("teach-session", directory, Date.now() - 1000);
     resources.push(() => teaching.release());
     const generation = h.bridge.teachingBrowserCaptureIntent().generation;
     h.send({ type: "browser_history_config_request", id: "teaching-page", ...h.context });
     await vi.waitFor(() => expect(h.messages.find(message => message.id === "teaching-page")?.enabled).toBe(true));
+    h.emit({ ...h.payload("before-consent"), observedAt: Date.now() - 5000, generation });
     h.emit({ ...h.payload("teaching-only"), generation });
     await vi.waitFor(async () => expect((await teaching.checkpoint()).streams[0]?.size).toBeGreaterThan(0));
     expect(h.records()).toHaveLength(0);
@@ -221,7 +222,7 @@ describe("browser History bridge to canonical event stream", () => {
     await h.service.pauseObservation();
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-teach-browser-paused-"));
     resources.push(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("teach-paused", directory);
+    const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("teach-paused", directory, Date.now() - 1000);
     resources.push(() => teaching.release());
     const generation = h.bridge.teachingBrowserCaptureIntent().generation;
     expect(generation).toMatch(/^teach:/);

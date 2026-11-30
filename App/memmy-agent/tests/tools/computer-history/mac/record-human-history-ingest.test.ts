@@ -567,9 +567,41 @@ test.each([false, true])("filters the two consumers before their first event wri
     { scope: "app", bundleID: "com.google.Chrome", behavior: "observe" },
     { scope: "url", urlDomain: "excluded.example", behavior: "do_not_observe" },
   ] } };
-  const records = await record(policy, { recorder: demonstration ? runDemonstration : run });
+  const now = Date.now();
+  helper.events.forEach(event => { event.occurredAtMs = now; });
+  const records = await record(policy, { recorder: demonstration ? runDemonstration : run,
+    flags: demonstration ? ["--consented-at", new Date(now - 1).toISOString()] : [] });
   const apps = records.filter(e => e.eventType === "mouse_click").map(e => e.application.bundleId);
   expect(apps).toEqual(demonstration ? ["com.alibaba.DingTalkMac", "com.microsoft.VSCode", "test.explicitly-excluded", "com.google.Chrome"] : ["com.alibaba.DingTalkMac"]);
   expect(JSON.stringify(records).includes("websitefixture")).toBe(demonstration);
   expect(JSON.stringify(records)).not.toContain("unconsentedfixture");
+});
+
+test("excludes late, unproven and same-millisecond inputs before the first Teach write", async () => {
+  const consent = Date.now() - 100;
+  const cases = [["old", consent - 1], ["equal", consent], ["unknown", undefined],
+    ["bad", "invalid"], ["after", consent + 1]] as const;
+  helper.events = cases.map(([marker, occurredAtMs]) => ({ kind: "mouse.click", app,
+    timestamp: new Date().toISOString(), occurredAtMs, mouse: { target: { role: "AXButton", title: marker } } }));
+  const output = path.join(directory, "events.jsonl");
+  const observed: string[] = [];
+  helper.afterEvent = () => { observed.push(fs.readFileSync(output, "utf8")); };
+  await expect(record(undefined, { recorder: runDemonstration })).rejects.toThrow("consent time");
+  await record(undefined, { recorder: runDemonstration, flags: ["--consented-at", new Date(consent).toISOString()] });
+  expect(observed).toHaveLength(cases.length);
+  for (const content of observed) {
+    for (const [marker] of cases.slice(0, -1)) expect(content).not.toContain(JSON.stringify(marker));
+  }
+  expect(observed.at(-1)).toContain('"after"');
+});
+
+test("keeps delayed pre-consent keys out of a post-consent text burst", async () => {
+  const consent = Date.now() - 100;
+  const target = { role: "AXTextArea", description: "Editor" };
+  helper.events = [["BEFORE_CONSENT", consent - 1], ["after", consent + 1]].map(([text, occurredAtMs]) =>
+    ({ kind: "keyboard.text_input", app, timestamp: new Date().toISOString(), occurredAtMs, keyboard: { text, target } }));
+  const records = await record(undefined, { recorder: runDemonstration,
+    flags: ["--capture-text", "--consented-at", new Date(consent).toISOString()] });
+  expect(records.filter(event => event.eventType === "text_input").map(event => event.details.text)).toEqual(["after"]);
+  expect(JSON.stringify(records)).not.toContain("BEFORE_CONSENT");
 });

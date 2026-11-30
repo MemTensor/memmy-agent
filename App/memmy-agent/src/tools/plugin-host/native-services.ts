@@ -19,7 +19,7 @@ const Request = z.object({ pluginId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,12
 export function createNativePluginServices(options: {
   dataRoot?: string; platform?: NodeJS.Platform; osRelease?: string;
   now?: () => number; leaseTimeoutMs?: number;
-  source?: EventCaptureSource; skillCreatorFile?: string; toolNames?: () => string[];
+  teachingSource?: EventCaptureSource; history?: EventCaptureSource; skillCreatorFile?: string; toolNames?: () => string[];
   skills?: () => Array<{ name: string; path: string }>;
   /** Recorder permission reader; defaults to the real macOS TCC check. */
   permissions?: () => Promise<HistoryPermissions>;
@@ -35,13 +35,12 @@ export function createNativePluginServices(options: {
     }
   })().finally(() => { reconciling = undefined; });
   const leaseTimer = setInterval(() => { void reconcile().catch(() => undefined); }, 5_000); leaseTimer.unref();
-  async function invoke(raw: unknown, context?: { evidenceWorkspace?: string; toolNames: string[]; skills?: Array<{ name: string; path: string }> }): Promise<Record<string, unknown>> {
+  async function invoke(raw: unknown, context?: { history?: EventCaptureSource; evidenceWorkspace?: string; toolNames: string[]; skills?: Array<{ name: string; path: string }> }): Promise<Record<string, unknown>> {
     const { pluginId, service, input } = Request.parse(raw);
     seen.set(pluginId, options.now?.() ?? Date.now());
     if (service === "release") { await release(pluginId); return { ok: true }; }
     if (service === "event-sessions") {
       if (input.action === "owner-status") return { busy: events?.isBusy(pluginId) ?? false };
-      const source = options.source ?? desktopEventSource;
       const platform = options.platform ?? process.platform;
       const release = options.osRelease ?? os.release();
       const windowsSupported = isWindows11(platform, release);
@@ -60,7 +59,7 @@ export function createNativePluginServices(options: {
           : "Computer History recording requires macOS or Windows 11");
       }
       if (!events) {
-        events = new PluginEventSessions({ dataRoot: options.dataRoot ?? path.join(os.homedir(), ".memmy", "plugin-data"), source,
+        events = new PluginEventSessions({ dataRoot: options.dataRoot ?? path.join(os.homedir(), ".memmy", "plugin-data"),
           permissions: options.permissions ?? (windowsSupported
             ? async () => ({ supported: true, accessibility: true, inputMonitoring: true })
             : readHistoryPermissions),
@@ -71,7 +70,8 @@ export function createNativePluginServices(options: {
         if (!context?.evidenceWorkspace) throw new Error("capture_workspace_unavailable");
         return events.publishEvidence(pluginId, conversationId, String(input.session_id), context.evidenceWorkspace);
       }
-      return events.invoke(pluginId, conversationId, input);
+      const source = pluginId === "teach-mode" ? options.teachingSource ?? desktopEventSource : options.history ?? context?.history;
+      return events.invoke(pluginId, conversationId, input, source);
     }
     throw new Error("Unknown plugin event service");
   }

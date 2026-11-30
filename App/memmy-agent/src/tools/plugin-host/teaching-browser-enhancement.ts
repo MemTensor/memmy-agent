@@ -14,7 +14,7 @@ export interface TeachingBrowserBridge {
 /** Optional, session-local browser evidence. It never writes into a History segment. */
 export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) {
   return {
-    async acquire(sessionId: string, directory: string): Promise<EventCaptureSubscription> {
+    async acquire(sessionId: string, directory: string, consentedAt: number): Promise<EventCaptureSubscription> {
       const file = path.join(directory, "browser-enhancement.jsonl");
       const fd = fs.openSync(file, "wx", 0o600);
       const seen = new Set<string>();
@@ -24,7 +24,7 @@ export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) 
       const unsubscribe = bridge.subscribeTeachingBrowserHistory((payload, context) => {
         if (closed || failed) return;
         const prepared = prepareBrowserHistoryEvent(payload, context, bridge.teachingBrowserCaptureIntent());
-        if (!prepared || seen.has(prepared.deduplicationKey)) return;
+        if (!prepared || !(Date.parse(prepared.event.timestamp) > consentedAt) || seen.has(prepared.deduplicationKey)) return;
         contributors.add(context.connectionId);
         seen.add(prepared.deduplicationKey);
         if (seen.size > 4096) seen.delete(seen.values().next().value!);

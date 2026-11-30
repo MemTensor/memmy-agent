@@ -60,6 +60,7 @@ export interface RecorderArgs {
   observationSettings?: string;
   /** Windows only: authoritative browser tab state from the extension bridge. */
   browserAuthority?: string;
+  consentedAt?: number;
   sharedObserver?: boolean;
   help?: boolean;
 }
@@ -144,7 +145,11 @@ export function parseArgs(argv: string[]): RecorderArgs {
     else if (key === "--allow-app") args.allowApps.push(value());
     else if (key === "--only-app") args.onlyApps.push(value());
     else if (key === "--observation-settings") args.observationSettings = value();
-    else if (key === "--shared-observer") args.sharedObserver = true;
+    else if (key === "--consented-at") {
+      const boundary = value();
+      args.consentedAt = Date.parse(boundary);
+      if (!Number.isFinite(args.consentedAt) || new Date(args.consentedAt).toISOString() !== boundary) throw new Error("Invalid recording consent time");
+    } else if (key === "--shared-observer") args.sharedObserver = true;
     else if (key === "--browser-authority") args.browserAuthority = value();
     else if (key === "--no-screenshots") args.screenshots = false;
     else if (key === "--help" || key === "-h") args.help = true;
@@ -531,12 +536,14 @@ async function captureScreenshot(file: string, width: number): Promise<string> {
 export async function run(
   argv: string[] = process.argv,
   readPolicy = loadObservationSettings,
+  requireConsentTime = false,
 ): Promise<{ output: string; recordingId: string; events: number } | null> {
   const args = parseArgs(argv);
   if (args.help) {
     usage();
     return null;
   }
+  if (requireConsentTime && args.consentedAt === undefined) throw new Error("Demonstration recording requires a consent time");
   const windows = process.platform === "win32";
   if (windows && !isWindows11()) throw new Error("Computer History requires Windows 11 build 22000 or later");
   if (!windows && process.platform !== "darwin") throw new Error("Computer History requires macOS or Windows 11");
@@ -757,7 +764,6 @@ export async function run(
 
   const ingest = async (event: HelperEvent) => {
     const application = appFrom(event);
-    if (event.kind === "session.ended") return;
     if (args.onlyApps.length && !appAllowed(application, args.onlyApps)) {
       invalidateObservation();
       return;
@@ -1024,6 +1030,16 @@ export async function run(
         }));
         else health.report("helper_parse_error");
         return;
+      }
+      // Delayed native observations can arrive after a Teach writer attaches.
+      // Check occurrence time before buffering keys, updating AX state, or writing any payload.
+      if (event.kind === "session.ended") return;
+      if (args.consentedAt !== undefined) {
+        if (!Number.isSafeInteger(event.occurredAtMs) || event.occurredAtMs <= 0 || event.occurredAtMs > Date.now()) {
+          health.report("event_processing_error");
+          return;
+        }
+        if (event.occurredAtMs <= args.consentedAt) return;
       }
       if (event.type === "recorder.capture_gap") {
         const gap = captureGapRecord(event);
