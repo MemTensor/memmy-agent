@@ -6,6 +6,7 @@ import { z } from "zod";
 import { fileURLToPath } from "node:url";
 import { PluginEventSessions } from "./event-sessions.js";
 import type { EventCaptureSource } from "../computer-history/core/event-capture-source.js";
+import type { HistoryPermissions } from "../computer-history/mac/permissions.js";
 import { PLUGIN_HOST_CAPABILITIES } from "@memmy/local-api-contracts";
 import { isMacNativeRuntimeSupported } from "../computer-use/mac-native-runtime-support.js";
 import { externalBrowserBridge } from "../../core/agent-runtime/tools/external-browser-bridge.js";
@@ -18,6 +19,8 @@ export function createNativePluginServices(options: {
   now?: () => number; leaseTimeoutMs?: number;
   history?: EventCaptureSource; skillCreatorFile?: string; toolNames?: () => string[];
   skills?: () => Array<{ name: string; path: string }>;
+  /** Recorder permission reader; defaults to the real macOS TCC check. */
+  permissions?: () => Promise<HistoryPermissions>;
 } = {}) {
   let events: PluginEventSessions | undefined;
   const seen = new Map<string, number>();
@@ -50,6 +53,7 @@ export function createNativePluginServices(options: {
       const conversationId = z.string().trim().min(1).max(500).parse(input.conversationId).replace(/^websocket:/, "");
       if (!events) {
         events = new PluginEventSessions({ dataRoot: options.dataRoot ?? path.join(os.homedir(), ".memmy", "plugin-data"), source,
+          ...(options.permissions ? { permissions: options.permissions } : {}),
           browserEnhancement: createTeachingBrowserEnhancement(externalBrowserBridge) });
       }
       if (input.action === "evidence-files") {

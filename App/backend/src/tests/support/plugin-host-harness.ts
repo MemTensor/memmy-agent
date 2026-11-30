@@ -12,6 +12,7 @@ import { createMockMemoryClient } from "./mock-memory-client.js";
 import { createNativePluginServices } from "../../../../memmy-agent/src/tools/plugin-host/native-services.js";
 import { SkillsLoader } from "../../../../memmy-agent/src/core/agent-runtime/skills.js";
 import type { EventCaptureSource } from "../../../../memmy-agent/src/tools/computer-history/core/event-capture-source.js";
+import type { HistoryPermissions } from "../../../../memmy-agent/src/tools/computer-history/mac/permissions.js";
 
 export { MEMMY_VERSION } from "../../project-version.js";
 export { PLUGIN_HOST_CAPABILITIES } from "../../services/plugin-host-capabilities.js";
@@ -22,6 +23,8 @@ export function createPluginHostHarness(options: {
   /** Source checks can use repository skills without building a Host kit. */
   skillsRoot?: string;
   source: EventCaptureSource; availableTools?: string[];
+  /** Recorder grants are outside artifact conformance; the fixture controls them like its event source. */
+  permissions?: () => Promise<HistoryPermissions>;
 }) {
   const assetRoot = path.dirname(fileURLToPath(import.meta.url));
   const skillsRoot = options.skillsRoot ?? path.join(assetRoot, "skills");
@@ -38,6 +41,7 @@ export function createPluginHostHarness(options: {
     platform: options.platform ?? process.platform, history: options.source,
     // A cross-platform fixture controls the OS version as well as its event source.
     ...(options.platform === "darwin" && process.platform !== "darwin" ? { osRelease: "23.0.0" } : {}),
+    permissions: options.permissions ?? (async () => ({ supported: true, accessibility: true, inputMonitoring: true })),
     toolNames: loader.availableTools, skills: () => loader.listSkills(false).map(({ name, path }) => ({ name, path })),
     skillCreatorFile: path.join(skillsRoot, "skill-creator", "SKILL.md") });
   let reloads = 0;
