@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { mixProjectRecall, awaitLocalRecall } from "../src/server/project-memory.js";
 import { countSummaryTokens } from "../src/model/llm.js";
 import type { InjectedContext } from "../src/types.js";
@@ -27,4 +27,29 @@ it("returns project evidence on a failed local retrieval and enforces the trajec
   expect(mixed.injectedContext.markdown).toContain("rollback");
   expect(mixed.injectedContext.markdown).toContain("故障");
   expect(countSummaryTokens(mixed.injectedContext.markdown)).toBeLessThanOrEqual(180);
+});
+
+it("starts the local recall deadline while project retrieval is still in flight", async () => {
+  vi.useFakeTimers();
+  try {
+    const stalledLocal = new Promise<never>(() => {});
+    const cloud = new Promise<Record<string, unknown>>(resolve => {
+      setTimeout(() => resolve({ project_item_list: [{ id: "item" }] }), 2000);
+    });
+    const result = vi.fn();
+    const joined = awaitLocalRecall(stalledLocal, cloud).then(result);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(result).toHaveBeenCalledWith({
+      local: undefined,
+      found: { project_item_list: [{ id: "item" }], degraded: ["local_unavailable"] }
+    });
+    await joined;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("returns local recall when the project request fails", async () => {
+  const joined = awaitLocalRecall(Promise.resolve(local), Promise.reject(new Error("gateway offline")));
+  await expect(joined).resolves.toEqual({ local, found: { degraded: ["desktop_unavailable"] } });
 });

@@ -87,17 +87,26 @@ export class DesktopProjectMemory {
 
 // When the gateway has usable evidence, a slow local retriever must not consume the host's whole recall budget.
 export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row> | undefined) {
+  if (!cloud) return { local: await local, found: undefined };
+
   const settled = local.then(value => ({ value }), error => ({ error }));
-  const found = await cloud;
-  const canFallback = rows(found?.project_item_list).length > 0 || rows(found?.projects).some(p => rows(p.topics).length > 0);
+  const project = cloud.catch((): Row => ({ degraded: ["desktop_unavailable"] })).then(found => ({
+    found,
+    hasEvidence: rows(found?.project_item_list).length > 0 || rows(found?.projects).some(p => rows(p.topics).length > 0)
+  }));
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Both searches are in flight. Measure the local deadline from the start of their joint wait.
+  const deadline = new Promise<{ error: Error }>(resolve => {
+    timer = setTimeout(() => resolve({ error: new Error("local_timeout") }), 1500);
+  });
   try {
-    const result = canFallback ? await Promise.race([settled, new Promise<{ error: Error }>(resolve => {
-      timer = setTimeout(() => resolve({ error: new Error("local_timeout") }), 1500);
-    })]) : await settled;
+    const [{ found, hasEvidence }, result] = await Promise.all([
+      project,
+      project.then(({ hasEvidence }) => hasEvidence ? Promise.race([settled, deadline]) : settled)
+    ]);
     if ("value" in result) return { local: result.value, found };
-    if (!canFallback || (result.error instanceof MemoryServiceError && result.error.status < 500)) throw result.error;
-    return { local: undefined, found: { ...found, degraded: [...(Array.isArray(found?.degraded) ? found.degraded : []), "local_unavailable"] } };
+    if (!hasEvidence || (result.error instanceof MemoryServiceError && result.error.status < 500)) throw result.error;
+    return { local: undefined, found: { ...found, degraded: [...(Array.isArray(found.degraded) ? found.degraded : []), "local_unavailable"] } };
   } finally { clearTimeout(timer); }
 }
 

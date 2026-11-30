@@ -39,7 +39,7 @@ import { DEFAULT_NAMESPACE_SOURCE } from "../types.js";
 import { MemoryService } from "../service/memory-service.js";
 import { withoutWorkerSchedulerContext } from "../service/worker/worker-scheduler.js";
 import { MemoryServiceError, statusForCode } from "../utils/error.js";
-import { stableHash } from "../utils/id.js";
+import { newId, stableHash } from "../utils/id.js";
 import { resolveTimeZone } from "../utils/time.js";
 import { readDesktopAnalyticsIdentity } from "./desktop-analytics-identity.js";
 import {
@@ -756,17 +756,20 @@ async function routeRequest(
       contextBudget: request.contextBudget
     };
     const recall = (turnId: string) => projects?.searchTurn(request, turnId);
-    const cloud = request.turnId ? recall(request.turnId) : undefined;
+    const turnId = request.turnId ?? (projects ? newId("turn") : undefined);
+    let cloud: ReturnType<typeof recall>;
     const local = trackExternalHookRecall(pluginRuntimeAnalytics, request, () =>
-      service.idempotent("turn.start", publicRequest, { request: publicRequest }, () =>
-        service.startTurn(publicRequest as TurnStartRequest & Record<string, unknown>)
-      )
+      service.idempotent("turn.start", publicRequest, { request: publicRequest }, () => {
+        // Fresh turns start both recalls here. Replays reuse the recorded turn ID below.
+        if (turnId) cloud = recall(turnId);
+        return service.startTurn({ ...publicRequest, turnId });
+      })
     );
     const { local: result, found: parallel } = await awaitLocalRecall(local, cloud);
     if (!result) {
       const fallback = { injectedContext: { markdown: "", sections: [] }, sourceMemoryIds: [], hits: [] };
-      return { ...fallback, turnId: request.turnId, sessionId: request.sessionId, status: ["local_unavailable"],
-        contextPacketId: "project:" + request.turnId, searchEventId: "project:" + request.turnId, serverTime: new Date().toISOString(),
+      return { ...fallback, turnId, sessionId: request.sessionId, status: ["local_unavailable"],
+        contextPacketId: "project:" + turnId, searchEventId: "project:" + turnId, serverTime: new Date().toISOString(),
         ...mixProjectRecall(fallback, parallel!, request.query, request.contextBudget) };
     }
     scheduleAutoWorkerForEvolution(result, autoWorker);
