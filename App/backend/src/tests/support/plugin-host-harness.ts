@@ -60,7 +60,9 @@ export function createPluginHostHarness(options: {
       reloadMcpConfig: async () => { reloads++; return { ok: true, message: "", requires_restart: false }; },
       hasActiveTasks: async () => false,
       tryAcquirePluginUpdateLease: async () => async () => {},
-      invokePluginHostService: (pluginId, service, input) => native.invoke({ pluginId, service, input })
+      // The desktop Host binds evidence to the conversation's workspace; the fixture has one workspace.
+      invokePluginHostService: (pluginId, service, input) => native.invoke({ pluginId, service, input },
+        { history: options.source, toolNames: loader.availableTools(), evidenceWorkspace: workspace })
     }
   });
   return {
