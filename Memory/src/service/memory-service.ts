@@ -1,4 +1,28 @@
 import { accountHasCredits } from "../model/credit-checkpoint.js";
+import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
+import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
+import { PolicyEvidenceMaintenance, type PolicyEvidenceRecovery } from "./evolution/policy-evidence-maintenance.js";
+import { finishStartupSteps, runStartupSteps } from "./worker/startup-reconciliation.js";
+import { AgentSkillLibrary, type AgentSkillReconcileRequest, type AgentSkillReconcileResult } from "./import/agent-skill-library.js";
+import { isImportedSkill } from "../storage/imported-skill.js";
+import { PanelMemoryBudget } from "./panel/memory-budget.js";
+import { retryFtsRepairs } from "../storage/fts-maintenance.js";
+import { DEVICE_MEMORY_OWNER } from "./namespace/memory-owner.js";
+import { statsStore } from "./panel/stats-store.js";
+import { PanelWriteCoordinator } from "./panel/write-coordinator.js";
+import {localPanelRequest} from "./panel/local-read.js";
+import { panelCacheRevision } from "../storage/panel-cache.js";
+import { EmbeddingMaintenance } from "./embedding/embedding-maintenance.js";
+import { EmbeddingMaintenanceReader } from "./embedding/embedding-maintenance-reader.js";
+import { embeddingRetryTargetKindForMemory, embeddingRetryVectorFieldForMemory } from "./embedding/embedding-pipeline.js";
+import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { canRetryMemoryProcessing } from "./import/processing-retry-policy.js";
+import {PanelStats} from "./panel/stats.js";
+import { PanelReader } from "./panel/reader.js";
+import { PanelBrowse } from "./panel/browse.js";
+import { panelSafetyToken } from "../storage/panel-security.js";
+import { userMemoryPanelItem } from "./read-model/panel-read.js";
 import {
   assertJsonValue,
   canonicalJson,
@@ -745,6 +769,27 @@ export class MemoryService {
       memoryBudgetNextWakeAtMs: () => this.tokenBudgetLedger.nextWakeAtMs(),
       memoryBudgetNextReconcileAtMs: () => this.nextAppBudgetReconcileAtMs(),
       summaryModelConfigured: () => workerRunnerOwner.llm.isConfigured(),
+      configurationFingerprint: () => {
+        const config = workerRunnerOwner.effectiveModelConfig();
+        return stableHash({ summary: config.summary, evolution: config.evolution,
+          embedding: config.embedding, roleRouting: config.roleRouting });
+      },
+      beforeRun: async request => {
+        await this.ensureAppBudgetReconciled();
+        // Run upgrade planning inside the shared worker entry so stop and scoped
+        // requests retain the same boundary as ordinary durable work.
+        if (request && this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding() && !request.targetMemoryIds) {
+          this.embeddingUpgradeInFlight ??= this.withModelTaskContext(() => this.embeddingMaintenance().resumeUpgrade())
+            .finally(() => { this.embeddingUpgradeInFlight = undefined; });
+          await this.embeddingUpgradeInFlight;
+        }
+      },
+      maintenanceNextRunAtMs: () => this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding()
+        ? this.embeddingMaintenance().nextUpgradeAttemptAt() : undefined,
+      afterRun: async () => {
+        if (this.config.algorithm.enableMemoryAdd) await this.embeddingMaintenance().upgradeProgress();
+        this.reconcileAutomaticHistorySkills(nowIso());
+      },
       canResumeCredits: async (jobType) => {
         const configs = jobTypeBudgetRoles(jobType).map(role => role === "memory_summary" ? this.config.summary
           : role === "memory_evolution" ? resolveEvolutionConfig(this.config) : this.config.embedding);
@@ -1364,6 +1409,7 @@ export class MemoryService {
     };
     return {
       ok: schema.version > 0 && ![summary, evolution, embedding].some((model) => Boolean(model.lastError)),
+      status: "ready",
       creditPaused: this.repos.runtime.creditPausedJobs(1).length > 0 || this.repos.runtime.creditPausedEmbeddingRetries(1).length > 0,
       serviceVersion: PROJECT_VERSION,
       ...(MEMORY_RUNTIME_BUILD_ID ? { buildId: MEMORY_RUNTIME_BUILD_ID } : {}),

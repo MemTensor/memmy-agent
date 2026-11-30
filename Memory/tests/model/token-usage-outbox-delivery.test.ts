@@ -27,6 +27,62 @@ afterEach(() => {
 });
 
 describe("durable BYOK token usage delivery", () => {
+  it("accounts for consumed tokens after a task loses its lease while keeping business writes fenced", async () => {
+    const harness = createSqliteHarness();
+    const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse({ ok: true }));
+    const recorder = sqliteRecorder(harness, fetchMock);
+    let held = true;
+    withJobLeaseGuard({ id: "late-model-result" }, () => held, () => {
+      held = false;
+      expect(recorder.record(usageEvent({ totalTokens: 37 }))).toBe("recorded");
+      expect(harness.ledger.snapshot().lifetimeUsed).toBe(37);
+      expect(() => harness.db.db.prepare("INSERT INTO runtime_kv(key, value_json, updated_at) VALUES ('obsolete', '{}', 'now')").run())
+        .toThrow(JobLeaseLostError);
+    });
+    await waitFor(() => fetchMock.mock.calls.length === 1 && !harness.outbox.hasPending());
+    expect(recorder.isPersistUnreliable()).toBe(false);
+  });
+
+  it("deletes an acknowledged outbox event after the producing task has finished", async () => {
+    let release!: (response: Response) => void;
+    const fetchMock = vi.fn<typeof fetch>(() => new Promise<Response>((done) => { release = done; }));
+    const harness = createSqliteHarness();
+    const recorder = sqliteRecorder(harness, fetchMock);
+    let held = true;
+    withJobLeaseGuard({ id: "finished-job" }, () => held, () => {
+      expect(recorder.record(usageEvent({ totalTokens: 23 }))).toBe("recorded");
+    });
+    await waitFor(() => fetchMock.mock.calls.length === 1);
+    held = false;
+    release(jsonResponse({ ok: true }));
+    await waitFor(() => !harness.outbox.hasPending());
+    expect(harness.ledger.snapshot().lifetimeUsed).toBe(23);
+    expect(recorder.isPersistUnreliable()).toBe(false);
+  });
+
+  it("lets delivery retries outlive the producing task lease", async () => {
+    const harness = createSqliteHarness();
+    let firstResponse!: (response: Response) => void;
+    let requests = 0;
+    const fetchMock = vi.fn<typeof fetch>((): Promise<Response> => {
+      requests++;
+      return requests === 1
+        ? new Promise<Response>((done) => { firstResponse = done; })
+        : Promise.resolve(jsonResponse({ ok: true }));
+    });
+    const recorder = sqliteRecorder(harness, fetchMock);
+    let held = true;
+    withJobLeaseGuard({ id: "retry-producing-job" }, () => held, () => {
+      recorder.record(usageEvent({ totalTokens: 11 }));
+    });
+    await waitFor(() => fetchMock.mock.calls.length === 1);
+    held = false;
+    firstResponse(new Response("temporarily unavailable", { status: 503 }));
+    await waitFor(() => fetchMock.mock.calls.length === 2 && !harness.outbox.hasPending());
+    expect(harness.ledger.snapshot().lifetimeUsed).toBe(11);
+    expect(recorder.isPersistUnreliable()).toBe(false);
+  });
+
   it.each(["home", "env", "option"])("uses the current profile runtime with %s precedence", async (source) => {
     const root = createRoot();
     for (const [file, port] of [["runtime.json", 18110], ["env.json", 18120], ["option.json", 18130]] as const) {

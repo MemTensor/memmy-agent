@@ -1,4 +1,6 @@
 import { isCreditModelError } from "../../model/http.js";
+import { initialSkillEtaContributions } from "./skill-eta-contributions.js";
+import { revisionInputHash, episodeRewardInputVersion } from "./episode-revision.js";
 import {
   DEFAULT_DIRECT_SKILL_CLUSTERING,
   DIRECT_SKILL_META_PROMPT,
@@ -395,7 +397,7 @@ export class SkillClusterPipeline {
         nowIso()
       );
     } catch (error) {
-      if (isCreditModelError(error)) throw error;
+      if (isCreditModelError(error) || error instanceof RejectedDirectSkillDraftError || error instanceof StaleDirectSkillInputError) throw error;
       rejectReason = error instanceof Error ? error.message : String(error);
       logEvolutionDecision(job, "skill_batch_evolve", "llm-failed", {
         clusterId: cluster.id,

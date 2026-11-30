@@ -1,4 +1,7 @@
 import { isCreditModelError } from "../../model/http.js";
+import { initialPolicyContributions, readPolicyContributions, revisePolicyFeedback } from "../evolution/episode-contributions.js";
+import { embeddingIdentity, vectorEmbeddingIdentity, type EmbeddingIdentity } from "../../model/embedding-identity.js";
+import { updateMemoryVectorField } from "../embedding/embedding-pipeline.js";
 import type {
   FeedbackTextClassification,
   FeedbackTextShape,

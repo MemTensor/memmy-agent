@@ -1,4 +1,9 @@
 import { isCreditModelError } from "../../model/http.js";
+import { revisionInputHash } from "./episode-revision.js";
+import { readPolicyContributions } from "./episode-contributions.js";
+import { initialSkillEtaContributions, reviseSkillEtaSource, readSkillEtaContributions, skillEtaBodyRevision } from "./skill-eta-contributions.js";
+import { readSkillPolicyBaseline, revisePolicySkillEta, seedPolicySkillEta, readSkillPolicyObservations, reviseObservedPolicySkillEta } from "./skill-policy-contributions.js";
+import { l2ContentRevision } from "./l2-content-revision.js";
 import {
   L2_SKILL_CRYSTALLIZE_PROMPT,
   SKILL_REBUILD_PROMPT,
@@ -1561,7 +1566,13 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
       };
     } catch (error) {
       if (isCreditModelError(error)) throw error;
-      return { ok: false, reason: `llm-failed: ${errorMessageFromUnknown(error) ?? "unknown"}` };
+      return {
+        ok: false,
+        reason: `llm-failed: ${errorMessageFromUnknown(error) ?? "unknown"}`,
+        error,
+        llmCalled: true,
+        failureKind: "llm_transport"
+      };
     }
   }
 }
