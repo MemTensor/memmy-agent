@@ -10,10 +10,53 @@ import { createAppStateStore } from "../../App/backend/src/infrastructure/app-st
 import { ProjectMemoryService } from "../../App/backend/src/services/project-memory/service.js";
 import { openRuntimeSession } from "../../Memory/src/agent-source/integration/workspace-bridge/runtime.js";
 import { listenMemoryHttpServer, closeMemoryHttpServer } from "../../Memory/src/server/http.js";
+import { DesktopProjectMemory } from "../../Memory/src/server/project-memory.js";
 import { createMemoryServiceFixture, LEGACY_TEST_CONFIG } from "../../Memory/tests/fixtures/memory-service-fixture.js";
 
 const fixture = createMemoryServiceFixture();
 afterEach(async () => { vi.unstubAllEnvs(); await fixture.cleanup(); });
+
+it.each(["turns/start", "memory/search"])("starts local and project recall in parallel for %s", async endpoint => {
+  const { service } = fixture.createTestService({ config: LEGACY_TEST_CONFIG });
+  const projects = new DesktopProjectMemory();
+  let release!: () => void;
+  const running = new Promise<void>(resolve => { release = resolve; });
+  const remote = vi.spyOn(projects, "call").mockImplementation(async path => {
+    if (path !== "search") return {};
+    await running;
+    return { project_evidence_list: [{ project_id: "A", window_key: "w1", content: "restored-v1" }] };
+  });
+  const { url, server } = await listenMemoryHttpServer({ service, projectMemory: projects, apiKey: "memory-test", port: 0, startAgentSourceAutomation: false });
+  const post = (path: string, body: object) => fetch(`${url}/api/v1/${path}`, {
+    method: "POST", headers: { authorization: "Bearer memory-test", "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  try {
+    const opened = await post("sessions/open", { source: "memmy-agent", sessionId: "parallel" });
+    const { sessionId } = await opened.json();
+    const startTurn = service.startTurn.bind(service);
+    const search = service.search.bind(service);
+    const local = endpoint === "turns/start"
+      ? vi.spyOn(service, "startTurn").mockImplementationOnce(async request => { await running; return startTurn(request); })
+      : vi.spyOn(service, "search").mockImplementationOnce(async request => { await running; return search(request); });
+    const pending = post(endpoint, { source: "memmy-agent", sessionId, query: "restored-v1",
+      ...(endpoint === "memory/search" ? { turnId: "active-turn" } : {}) });
+    try {
+      await vi.waitFor(() => {
+        expect(local).toHaveBeenCalledTimes(1);
+        expect(remote).toHaveBeenCalledWith("search", expect.objectContaining({ turn_id: expect.any(String) }));
+      });
+    } finally {
+      release();
+    }
+    const response = await pending;
+    const data = await response.json();
+    expect(response.status, JSON.stringify(data)).toBe(200);
+    expect(endpoint === "turns/start" ? data.injectedContext.markdown : data.injectedContext).toContain("restored-v1");
+  } finally {
+    await closeMemoryHttpServer(server);
+  }
+});
 
 it("captures a Memmy turn, recalls it from Codex, and routes a native completion to both projects", async () => {
   const { service, root } = fixture.createTestService({
@@ -61,6 +104,15 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     await post("turns/start", turn);
     const stored = await post("turns/turn-1/complete", { ...turn, answer, toolCalls: [{ id: "call-1", name: "rollback", input: { version: "v1" } }], toolResults: [{ toolCallId: "call-1", output: "restored-v1" }] });
     expect(stored.projectMemory.submissions.map(x => x.project_id)).toEqual(["A","B"]);
+    const taskId = stored.projectMemory.submissions[0].task_id;
+    const status = await fetch(desktopUrl + "/api/project-memory/status/" + encodeURIComponent(taskId), {
+      headers: { "x-memmy-local-token": "local-test" },
+    });
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({
+      task_id: taskId, status: "completed",
+      memory_views: { project: { memory_ids: [expect.stringMatching(/^topic_/)], open_episode_messages: 0 } },
+    });
 
     const codex = await post("sessions/open", { source: "codex", sessionId: "codex-2", namespace: { source: "codex", profileId: "default", sessionKey: "codex-2" }, workspacePath: join(bound, "src") });
     const input = { source: "codex", sessionId: codex.sessionId, turnId: "hook-turn", query: "409" };
@@ -73,8 +125,35 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     expect(toolSearch.injectedContext).toContain("rollback");
     const ref = toolSearch.debug.projectMemory.selectedIds.find(id => id.startsWith("project:A:"));
     const detail = await post("project-memory/item", { ...input, project_id: "A", memory_id: ref.split(":")[2] });
-    expect(detail.content).toMatchObject({ role: "tool", tool_call_id: "call-1", content: "restored-v1",
-      tool_calls: [{ function: { name: "rollback", arguments: '{"version":"v1"}' } }] });
+    expect(detail.kind).toBe("window");
+    expect(detail.content.content).toContain("rollback");
+    expect(detail.content.content).toContain("restored-v1");
+    expect(detail.content.source_refs.map(ref => ref.source_path)).toEqual([
+      "/tool_calls/0/function/arguments", "/content"
+    ]);
+    const inputSource = detail.content.source_refs[0];
+    const inputPage = await post("project-memory/item", {
+      ...input, project_id: "A", memory_id: ref.split(":")[2],
+      source_read: { message_id: inputSource.message_id, source_path: inputSource.source_path, limit: 64 }
+    });
+    expect(inputPage.kind).toBe("source");
+    expect(inputPage.content.content).toBe('{"version":"v1"}');
+
+    const startTurn = vi.spyOn(service, "startTurn").mockRejectedValueOnce(new Error("local recall unavailable"));
+    try {
+      const implicitTurn = await post("turns/start", { source: input.source, sessionId: input.sessionId, query: "restored-v1" });
+      expect(implicitTurn.turnId).toMatch(/^turn_/);
+      expect(implicitTurn.status).toContain("local_unavailable");
+      expect(implicitTurn.injectedContext.markdown).toContain("restored-v1");
+      const selectedRef = implicitTurn.projectMemory.selectedIds.find(id => id.startsWith("project:A:"));
+      const recovered = await post("project-memory/item", {
+        ...input, turnId: implicitTurn.turnId, project_id: "A", memory_id: selectedRef.split(":")[2]
+      });
+      expect(recovered.content.content).toContain("restored-v1");
+    } finally {
+      startTurn.mockRestore();
+    }
+
     const native = await post("source-turns/complete", { ...input, query: "HTTP 409 retry timing", answer: "Check status before retry.",
       recallTurnId: "hook-turn", channel: "hook", namespace: { source: "codex", profileId: "default", sessionKey: "codex-2" },
       sourceTurn: { source: "codex", profileId: "default", conversationId: "codex-2", turnId: "native-turn",

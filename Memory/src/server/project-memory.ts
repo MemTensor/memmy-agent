@@ -72,7 +72,7 @@ export class DesktopProjectMemory {
         { role: "user", content: request.query, chat_time: native?.startedAt },
         ...projectToolMessages(request.toolCalls, request.toolResults),
         { role: "assistant", content: request.answer, chat_time: native?.completedAt }
-      ].filter(m => m.role === "tool" || m.content?.trim())
+      ].filter(m => m.role === "tool" || "tool_calls" in m || m.content?.trim())
     });
   }
 
@@ -87,17 +87,27 @@ export class DesktopProjectMemory {
 
 // When the gateway has usable evidence, a slow local retriever must not consume the host's whole recall budget.
 export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row> | undefined) {
+  if (!cloud) return { local: await local, found: undefined };
+
   const settled = local.then(value => ({ value }), error => ({ error }));
-  const found = await cloud;
-  const canFallback = rows(found?.project_item_list).length > 0 || rows(found?.projects).some(p => rows(p.topics).length > 0);
+  const project = cloud.catch((): Row => ({ degraded: ["desktop_unavailable"] })).then(found => ({
+    found,
+    hasEvidence: rows(found.topic_detail_list).length > 0 || rows(found.project_evidence_list).length > 0 ||
+      rows(found.projects).some(p => rows(p.topics).length > 0)
+  }));
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Both searches are in flight. Measure the local deadline from the start of their joint wait.
+  const deadline = new Promise<{ error: Error }>(resolve => {
+    timer = setTimeout(() => resolve({ error: new Error("local_timeout") }), 1500);
+  });
   try {
-    const result = canFallback ? await Promise.race([settled, new Promise<{ error: Error }>(resolve => {
-      timer = setTimeout(() => resolve({ error: new Error("local_timeout") }), 1500);
-    })]) : await settled;
+    const [{ found, hasEvidence }, result] = await Promise.all([
+      project,
+      project.then(({ hasEvidence }) => hasEvidence ? Promise.race([settled, deadline]) : settled)
+    ]);
     if ("value" in result) return { local: result.value, found };
-    if (!canFallback || (result.error instanceof MemoryServiceError && result.error.status < 500)) throw result.error;
-    return { local: undefined, found: { ...found, degraded: [...(Array.isArray(found?.degraded) ? found.degraded : []), "local_unavailable"] } };
+    if (!hasEvidence || (result.error instanceof MemoryServiceError && result.error.status < 500)) throw result.error;
+    return { local: undefined, found: { ...found, degraded: [...(Array.isArray(found.degraded) ? found.degraded : []), "local_unavailable"] } };
   } finally { clearTimeout(timer); }
 }
 
@@ -105,13 +115,16 @@ function projectToolMessages(inputs: unknown, outputs: unknown) {
   const calls = normalizeOpenMemToolCalls(inputs);
   const results: unknown[] = Array.isArray(outputs) ? outputs : [];
   const byId = new Map(results.map(result => [toolCallIdFromResult(result), result]));
-  return calls.map((call, i) => {
+  return calls.flatMap((call, i) => {
     const inline = rows(inputs)[i];
     const positional = results[i];
     const result = byId.get(call.id) ?? (toolCallIdFromResult(positional) ? undefined : positional);
     const obj = result && typeof result === "object" ? result as Row : undefined;
     const output = obj?.output ?? obj?.content ?? obj?.error ?? result ?? inline?.output ?? inline?.error ?? "";
-    return { role: "tool", tool_call_id: call.id, tool_calls: [call], content: typeof output === "string" ? output : JSON.stringify(output) };
+    return [
+      { role: "assistant", tool_calls: [call], content: "" },
+      { role: "tool", tool_call_id: call.id, content: typeof output === "string" ? output : JSON.stringify(output) }
+    ];
   });
 }
 
@@ -120,9 +133,7 @@ function reference(project: string, id: string) {
 }
 
 function* evidenceRenderings(item: Row, key: string) {
-  const calls = rows(item.tool_calls).map(call => JSON.stringify(call.function));
-  const members = Array.isArray(item.message_ids) ? item.message_ids.map(id => reference(string(item.project_id), String(id))) : [];
-  const header = [key, string(item.role), ...calls, ...members].filter(Boolean).join(" ");
+  const header = key;
   const content = Array.from(string(item.content));
   let length = content.length;
   for (;;) {
@@ -158,7 +169,8 @@ function* topicRenderings(topic: Row, key: string) {
 
 // Local retrieval's hits establish rank. Sections are the indivisible pieces actually shown to the model.
 export function mixProjectRecall(local: { injectedContext: InjectedContext; hits: RecallHit[]; sourceMemoryIds: string[] }, cloud: Row, query: string, budget = 3000) {
-  const items = rows(cloud.project_item_list);
+  const topics = rows(cloud.topic_detail_list);
+  const evidence = rows(cloud.project_evidence_list);
   const indices: Row[] = rows(cloud.projects).flatMap(p => rows(p.topics).map(t => ({
     ...t, project_id: p.project_id, topic_description: t.latest_progress ?? t.topic_description
   })));
@@ -167,13 +179,12 @@ export function mixProjectRecall(local: { injectedContext: InjectedContext; hits
     .map(m => ({ text: m[1] ?? m[2] ?? m[3]!, numeric: !!m[2] }));
   const exact = (text: string) => anchors.some(a => a.numeric ? new RegExp("\\b" + a.text + "\\b").test(text) : text.includes(a.text));
   const candidates: Ranked[] = [];
-  for (const item of [...items, ...indices]) {
-    const project = string(item.project_id), id = string(item.id ?? item.topic_id);
+  for (const item of [...topics, ...evidence, ...indices]) {
+    const project = string(item.project_id), id = string(item.window_key ?? item.id ?? item.topic_id);
     if (!project || !id) continue;
     const key = reference(project, id);
-    const isTopic = !("content" in item);
-    const kind = isTopic ? "topic" : Array.isArray(item.message_ids) ? "turn" : item.role ? "message" : "episode";
-    const identity = JSON.stringify([key, item.conversation_id, kind]);
+    const isTopic = !("window_key" in item);
+    const identity = JSON.stringify([key, item.conversation_key, isTopic]);
     if (seen.has(identity)) continue;
     seen.add(identity);
     const parts = () => isTopic ? topicRenderings(item, key) : evidenceRenderings(item, key);

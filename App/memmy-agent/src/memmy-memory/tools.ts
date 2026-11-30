@@ -53,9 +53,13 @@ export const MEMOS_MEMORY_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "memmy_memory_get",
-    description: "Read one Memmy memory detail by id. Use the same tool for trace_, policy_, world_, skill_,, episode_, and project:… ids returned by search; episode_ ids expand the task timeline.",
+    description: "Read a memory by its search result id. For a project window, supply source_read with a message_id and source_path from its source_refs to page through that original field.",
     parameters: objectSchema({
       id: { type: "string" },
+      source_read: objectSchema({
+        message_id: { type: "string" }, source_path: { type: "string" },
+        start: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 8192 }
+      }, ["message_id", "source_path"]),
     }, ["id"]),
     readOnly: true,
     execute: async (client, params, runtime, key) => {
@@ -65,7 +69,8 @@ export const MEMOS_MEMORY_TOOL_SPECS: ToolSpec[] = [
       if (parts.length !== 3) throw new Error("Invalid project memory ID");
       return client.post("/api/v1/project-memory/item", {
         ...runtime.requestEnvelope(key), sessionId: runtime.currentSessionId(key), turnId: runtime.currentTurnId(key),
-        project_id: decodeURIComponent(parts[1]!), memory_id: decodeURIComponent(parts[2]!)
+        project_id: decodeURIComponent(parts[1]!), memory_id: decodeURIComponent(parts[2]!),
+        ...(params.source_read ? { source_read: params.source_read } : {})
       });
     },
   },

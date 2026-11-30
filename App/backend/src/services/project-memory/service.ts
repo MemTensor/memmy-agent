@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { CloudClient } from "../../adapters/outbound/cloud-client/types.js";
 import { ProjectMemoryScope } from "./scope.js";
-import { record, records, type HistoryImport, type ProjectAdd, type ProjectSearch, type Session } from "./contracts.js";
+import { record, records, type HistoryImport, type ProjectAdd, type ProjectSearch, type Session, type SourceRead } from "./contracts.js";
 
 type Data = Record<string, unknown>;
 type Account = { id: string; credential: string };
@@ -58,33 +58,37 @@ export class ProjectMemoryService {
   async index(a: Account, s: Session, size: number, turn?: string) {
     this.scope.open(a.id, s);
     const projects = this.scope.projects(a.id, s, turn);
-    const result = await this.readBatches(a, s, projects, "index", { size }, "projects", turn);
-    return { projects: result.items, degraded: result.degraded };
+    const result = await this.readBatches(a, s, projects, "index", { size }, ["projects"], turn);
+    return { projects: result.lists.projects!, degraded: result.degraded };
   }
 
-  private async readBatches(a: Account, s: Session, ids: string[], path: string, body: Data, field: string, turn?: string) {
+  private async readBatches(a: Account, s: Session, ids: string[], path: string, body: Data, fields: string[], turn?: string) {
     const batches: string[][] = [];
     for (let i = 0; i < ids.length; i += 20) batches.push(ids.slice(i, i + 20));
-    const read = async (project_ids: string[]): Promise<{ items: Data[]; degraded: unknown[] }> => {
+    type Result = { lists: Record<string, Data[]>; degraded: unknown[] };
+    const merge = (batches: Result[]) => Object.fromEntries(fields.map(field => [field,
+      interleave(batches.map(batch => ({ items: batch.lists[field] ?? [] })))]));
+    const read = async (project_ids: string[]): Promise<Result> => {
       try {
         const data = await this.request(a, path, { ...body, project_ids });
-        const items = records.parse(data[field]).filter(row => project_ids.includes(String(row.project_id)));
-        return { items, degraded: Array.isArray(data.degraded) ? data.degraded : [] };
+        const lists = Object.fromEntries(fields.map(field => [field,
+          rows(data[field]).filter(row => project_ids.includes(String(row.project_id)))]));
+        return { lists, degraded: Array.isArray(data.degraded) ? data.degraded : [] };
       } catch (e) {
         const code = codeOf(e);
         if (project_ids.length > 1 && (code === "forbidden" || code === "not_found")) {
           const allowed = await Promise.all(project_ids.map(id => read([id])));
-          return { items: interleave(allowed), degraded: allowed.flatMap(r => r.degraded) };
+          return { lists: merge(allowed), degraded: allowed.flatMap(r => r.degraded) };
         }
-        return { items: [], degraded: project_ids.map(project_id => ({ project_id, code })) };
+        return { lists: {}, degraded: project_ids.map(project_id => ({ project_id, code })) };
       }
     };
     const results = await Promise.all(batches.map(read));
     const current = this.scope.projects(a.id, s, turn);
-    if (this.current()?.id !== a.id) return { items: [], degraded: ["account_changed"] };
-    // Preserve each gateway ranking and interleave separate batches by rank.
-    const items = interleave(results).filter(row => current.includes(String(row.project_id)));
-    return { items, degraded: results.flatMap(r => r.degraded) };
+    if (this.current()?.id !== a.id) return { lists: merge([]), degraded: ["account_changed"] };
+    const lists = merge(results);
+    for (const field of fields) lists[field] = lists[field]!.filter(row => current.includes(String(row.project_id)));
+    return { lists, degraded: results.flatMap(r => r.degraded) };
   }
 
   async search(a: Account, s: ProjectSearch) {
@@ -92,31 +96,24 @@ export class ProjectMemoryService {
     const ids = this.scope.projects(a.id, s, s.turn_id, true);
     const wantIndex = s.include_index && this.scope.needsIndex(a.id, s);
     const [found, index] = await Promise.all([
-      this.readBatches(a, s, ids, "search", { conversation_id: conversationId(s), query: s.query, domains: s.domains, limit: s.limit },
-        "project_item_list", s.turn_id),
+      this.readBatches(a, s, ids, "search", { conversation_id: conversationId(s), query: s.query, domains: s.domains,
+        limit: s.limit, project_result_format: "topic" }, ["topic_detail_list", "project_evidence_list"], s.turn_id),
       wantIndex ? this.index(a, s, 8, s.turn_id) : { projects: [], degraded: [] }
     ]);
     if (wantIndex && ids.length && !index.degraded.length) this.scope.markIndex(a.id, s, false);
     const current = this.scope.projects(a.id, s, s.turn_id);
     const visible = (list: Data[]) => list.filter(item => this.current()?.id === a.id && current.includes(String(item.project_id)));
-    const items = visible(found.items).slice(0, s.limit);
+    const topics = visible(found.lists.topic_detail_list!).slice(0, s.limit);
+    const evidence = visible(found.lists.project_evidence_list!).slice(0, s.limit);
     const remember = this.db.prepare(`INSERT OR IGNORE INTO project_memory_references
       (account,source,conversation,turn,project,memory,origin,kind) VALUES(?,?,?,?,?,?,?,?)`);
-    for (const item of items) {
-      if (typeof item.id !== "string" || typeof item.conversation_id !== "string") continue;
-      const kind = Array.isArray(item.message_ids) ? "turn" : item.message_id ? "message" : "episode";
-      const save = (id: string, type: string) => remember.run(a.id, s.source, s.conversation_id, s.turn_id,
-        String(item.project_id), id, String(item.conversation_id), type);
-      save(item.id, kind);
-      if (Array.isArray(item.message_ids)) {
-        for (const id of item.message_ids) {
-          // Add may use the first member ID as the Turn ID. Its direct hit denotes the skeleton.
-          if (typeof id === "string" && id !== item.id) save(id, "message");
-        }
-      }
+    for (const item of evidence) {
+      if (typeof item.window_key !== "string" || typeof item.conversation_key !== "string") continue;
+      remember.run(a.id, s.source, s.conversation_id, s.turn_id,
+        String(item.project_id), item.window_key, item.conversation_key, "window");
     }
     return {
-      project_item_list: items,
+      topic_detail_list: topics, project_evidence_list: evidence,
       ...(wantIndex ? { projects: visible(index.projects) } : {}), degraded: [...found.degraded, ...index.degraded]
     };
   }
@@ -129,7 +126,7 @@ export class ProjectMemoryService {
     try {
       for (const m of [...s.messages].sort((x,y) => Date.parse(x.chat_time) - Date.parse(y.chat_time))) {
         const message = { ...m, content: cleanMessage(m.content) };
-        if (!message.content && message.role !== "tool") continue;
+        if (!message.content && message.role !== "tool" && !message.tool_calls?.length) continue;
         const n = encoder.encode(JSON.stringify(message), [], []).length + 2;
         if (n > 40000) throw error("invalid_argument", "A history message exceeds 40000 tokens");
         if (!batches.length || size + n > 40000) { batches.push([]); size = 0; }
@@ -155,10 +152,10 @@ export class ProjectMemoryService {
     const key = [a.id, s.source, s.conversation_id, s.turn_id];
     const times = this.db.prepare("UPDATE project_memory_turns SET completed=coalesce(completed,?) WHERE account=? AND source=? AND conversation=? AND turn=? RETURNING started,completed")
       .get(new Date().toISOString(), ...key)!;
-    const messages = s.messages.map((m, i) => ({
+    const messages = s.messages.map(({ message_id, ...m }, i) => ({
       ...m, content: cleanMessage(m.content), chat_time: m.chat_time ?? String(m.role === "user" ? times.started : times.completed),
-      message_id: m.message_id ?? hash([s.source, s.conversation_id, s.turn_id, i]), role_id: m.role_id, role_name: m.role_name
-    })).filter(m => m.content || m.role === "tool");
+      id: message_id ?? hash([s.source, s.conversation_id, s.turn_id, i])
+    })).filter(m => m.content || m.role === "tool" || m.tool_calls?.length);
     if (!messages.length) return { submissions: [] };
     const submissions = await Promise.all(ids.map(project_id => this.submit(a, s, project_id, {
       project_ids: [project_id], submission_id: hash([s.source, s.conversation_id, s.submission_id, project_id]),
@@ -244,44 +241,41 @@ export class ProjectMemoryService {
     return data;
   }
 
-  readTurnItem(a: Account, s: Session & { turn_id: string; project_id: string; memory_id: string }) {
+  async readTurnItem(a: Account, s: Session & { turn_id: string; project_id: string; memory_id: string; source_read?: SourceRead }) {
     const refs = this.db.prepare(`SELECT origin,kind FROM project_memory_references
       WHERE account=? AND source=? AND conversation=? AND turn=? AND project=? AND memory=? LIMIT 2`)
       .all(a.id, s.source, s.conversation_id, s.turn_id, s.project_id, s.memory_id);
     if (refs.length > 1) throw error("conflict", "Ambiguous project reference; specify the source conversation and kind");
     const ref = refs[0];
-    return this.item(a, s.project_id, s.memory_id, ref && String(ref.origin), ref && String(ref.kind));
+    if (s.source_read && ref?.kind !== "window") throw error("not_found", "Window unavailable in this turn");
+    const item = await this.item(a, s.project_id, s.memory_id, ref && String(ref.origin), ref && String(ref.kind));
+    if (!s.source_read) return item;
+    const source = s.source_read;
+    const window = record.parse(item.content);
+    if (!rows(window.source_refs).some(r => r.message_id === source.message_id && r.source_path === source.source_path)) {
+      throw error("not_found", "Source is outside the window");
+    }
+    const content = await this.request(a, "read-message", {
+      project_id: s.project_id, conversation_key: String(ref!.origin), ...source
+    });
+    const returned = record.parse(content.source_ref);
+    if (content.conversation_key !== ref!.origin || returned.message_id !== source.message_id ||
+        returned.source_path !== source.source_path || returned.start !== source.start) {
+      throw error("not_found", "Project source mismatch");
+    }
+    return { project_id: s.project_id, memory_id: s.memory_id, kind: "source", content };
   }
 
   async item(a: Account, project: string, id: string, origin?: string, kind?: string) {
-    const key = [a.id, project, JSON.stringify([id, origin, kind])];
-    const clear = () => this.db.prepare("DELETE FROM project_memory_cache WHERE account=? AND project=? AND memory=?").run(...key);
-    const cached = this.db.prepare("SELECT data FROM project_memory_cache WHERE account=? AND project=? AND memory=?").get(...key);
-    const fetchItem = async (view: string) => {
-      const params = new URLSearchParams({ project_id: project, view });
-      if (origin) params.set("source_conversation_id", origin);
-      if (kind) params.set("kind", kind);
-      const data = await this.request(a, "items/" + segment(id) + "?" + params);
-      const content = record.safeParse(data.content);
-      const source = data.conversation_id ?? (content.success ? content.data.conversation_id : undefined);
-      if ((origin && source && origin !== source) || (kind && data.kind !== kind)) throw error("not_found", "Project evidence mismatch");
-      if (data.memory_id !== id || data.project_id !== project) throw error("not_found", "Project memory item unavailable");
-      return data;
-    };
-    const immutable = (v: Data) => v.cache_policy === "immutable" && v.revision == null && v.version == null && v.version_id == null && v.kind !== "entry_version" && v.kind !== "topic";
-    try {
-      if (cached) {
-        const meta = await fetchItem("metadata");
-        if (immutable(meta)) return { ...JSON.parse(String(cached.data)), read_from: "local_cache" };
-        clear();
-      }
-      const data = await fetchItem("content");
-      if (!("content" in data)) throw error("memory_layer_unavailable", "Missing project memory content");
-      if (immutable(data)) this.db.prepare("INSERT OR REPLACE INTO project_memory_cache VALUES(?,?,?,?)").run(...key, JSON.stringify(data));
-      return { ...data, read_from: "cloud" };
-    } catch (e) {
-      if (["not_found", "unauthorized", "forbidden"].includes(codeOf(e))) clear();
-      throw e;
-    }
+    const params = new URLSearchParams({ project_id: project });
+    if (origin) params.set("source_conversation_id", origin);
+    if (kind) params.set("kind", kind);
+    const data = await this.request(a, "items/" + segment(id) + "?" + params);
+    const content = record.safeParse(data.content);
+    const source = data.conversation_key ?? (content.success ? content.data.conversation_key : undefined);
+    if ((origin && origin !== source) || (kind && data.kind !== kind)) throw error("not_found", "Project evidence mismatch");
+    if (data.memory_id !== id || data.project_id !== project) throw error("not_found", "Project memory item unavailable");
+    if (!("content" in data)) throw error("memory_layer_unavailable", "Missing project memory content");
+    return data;
   }
 }

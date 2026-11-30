@@ -16,14 +16,19 @@ export const search = session.extend({
   include_index: z.boolean().optional()
 }).strict();
 const message = z.object({
-  role: z.enum(["user", "assistant", "tool"]), content: z.string(), chat_time: z.iso.datetime({ offset: true }).optional(),
+  role: z.enum(["user", "assistant", "tool", "system"]), content: z.string(), chat_time: z.iso.datetime({ offset: true }).optional(),
   tool_call_id: id.optional(),
-  tool_calls: z.array(z.object({ id, type: z.literal("function"), function: z.object({ name: id, arguments: z.string() }) })).length(1).optional(),
+  tool_calls: z.array(z.object({ id, type: z.literal("function"), function: z.object({ name: id, arguments: z.string() }) })).nonempty().optional(),
   message_id: id.optional(), role_id: id.optional(), role_name: id.optional()
 }).strict();
 const validMessage = (m: z.infer<typeof message>) => m.role === "tool"
-  ? !!m.tool_call_id && m.tool_calls?.[0]?.id === m.tool_call_id
-  : !!m.content.trim() && !m.tool_calls && !m.tool_call_id;
+  ? !!m.tool_call_id && !m.tool_calls
+  : !m.tool_call_id && (m.role === "assistant" && m.tool_calls ? true : !!m.content.trim() && !m.tool_calls);
+export const sourceRead = z.object({
+  message_id: id, source_path: z.string().regex(/^\/(?:content|tool_calls\/(?:0|[1-9]\d{0,7})\/function\/arguments)$/),
+  start: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(8192).default(1024)
+}).strict();
+export type SourceRead = z.infer<typeof sourceRead>;
 export const add = session.extend({
   turn_id: id, submission_id: id, messages: z.array(message.refine(validMessage, "Invalid project message")).nonempty(), domains: z.array(id).nonempty().optional()
 }).strict();

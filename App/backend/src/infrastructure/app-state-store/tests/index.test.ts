@@ -113,10 +113,12 @@ describe("app state store migrations", () => {
     const firstStore = createAppStateStore({ databasePath });
     const onboarding = firstStore.repositories.bootstrap.getOnboardingState();
     const firstMigrationCount = getMigrationCount(firstStore.db);
+    const projectSchemaMigration = firstStore.db.prepare("SELECT name FROM _migrations WHERE name = ?").get("0031-project-memory.sql");
     firstStore.close();
 
     const secondStore = createAppStateStore({ databasePath });
     const secondMigrationCount = getMigrationCount(secondStore.db);
+    const projectBodyCache = secondStore.db.prepare("SELECT name FROM sqlite_schema WHERE name = ?").get("project_memory_cache");
     const settings = secondStore.repositories.bootstrap.getAppSettings();
     const agentSources = secondStore.repositories.agentSources.listSources();
     secondStore.close();
@@ -131,8 +133,9 @@ describe("app state store migrations", () => {
     expect(settings.menuBarIconEnabled).toBe(true);
     expect(settings.stopMemoryServiceOnExit).toBe(false);
     expect(agentSources).toEqual([]);
-    expect(firstMigrationCount).toBe(39);
-    expect(secondMigrationCount).toBe(39);
+    expect(projectSchemaMigration).toBeDefined();
+    expect(secondMigrationCount).toBe(firstMigrationCount);
+    expect(projectBodyCache).toBeUndefined();
   });
 
   it("preserves the authenticated account when upgrading the legacy 0007 database", () => {

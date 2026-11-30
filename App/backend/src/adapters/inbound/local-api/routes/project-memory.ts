@@ -54,7 +54,7 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
   app.get(base + "status/:id", auth, withErrorEnvelope(async req =>
     service.detail(service.account(), "status", params.parse(req.params).id)));
   app.post(base + "read", auth, withErrorEnvelope(async req => {
-    const s = contract.session.extend({ turn_id: contract.id, project_id: contract.id, memory_id: contract.id }).parse(req.body);
+    const s = contract.session.extend({ turn_id: contract.id, project_id: contract.id, memory_id: contract.id, source_read: contract.sourceRead.optional() }).parse(req.body);
     const a = service.account();
     const allowed = () => service.scope.projects(a.id, s, s.turn_id).includes(s.project_id);
     if (allowed()) {
@@ -65,7 +65,7 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
   }));
   app.get(base + "items/:id", auth, withErrorEnvelope(async req => {
     const scope = contract.project.extend({ source_conversation_id: contract.id.optional(),
-      kind: z.enum(["message", "turn", "episode"]).optional() }).parse(req.query);
+      kind: z.literal("window").optional() }).strict().parse(req.query);
     return service.item(service.account(), scope.project_id, params.parse(req.params).id, scope.source_conversation_id, scope.kind);
   }));
 }
