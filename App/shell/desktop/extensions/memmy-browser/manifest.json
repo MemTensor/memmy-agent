@@ -9,8 +9,7 @@
     "debugger",
     "storage",
     "alarms",
-    "scripting",
-    "webNavigation"
+    "scripting"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
@@ -34,17 +33,6 @@
       "match_about_blank": false,
       "world": "ISOLATED",
       "run_at": "document_start"
-    },
-    {
-      "matches": [
-        "http://*/*",
-        "https://*/*"
-      ],
-      "js": [
-        "teaching-page.js"
-      ],
-      "run_at": "document_start",
-      "all_frames": false
     }
   ],
   "icons": {

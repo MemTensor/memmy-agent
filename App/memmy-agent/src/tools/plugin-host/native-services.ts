@@ -8,9 +8,7 @@ import { PluginEventSessions } from "./event-sessions.js";
 import type { EventCaptureSource } from "../computer-history/core/event-capture-source.js";
 import { PLUGIN_HOST_CAPABILITIES } from "@memmy/local-api-contracts";
 import { isMacNativeRuntimeSupported } from "../computer-use/mac-native-runtime-support.js";
-import { createBrowserCaptureProvider, type BrowserCaptureProvider } from "../computer-history/browser-event-capture.js";
 import { externalBrowserBridge } from "../../core/agent-runtime/tools/external-browser-bridge.js";
-import { launchTeachingBrowser } from "../computer-history/browser-capture-launch.js";
 import { createTeachingBrowserEnhancement } from "./teaching-browser-enhancement.js";
 
 const Request = z.object({ pluginId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,127}$/),
@@ -19,7 +17,6 @@ export function createNativePluginServices(options: {
   dataRoot?: string; platform?: NodeJS.Platform; osRelease?: string;
   now?: () => number; leaseTimeoutMs?: number;
   history?: EventCaptureSource; skillCreatorFile?: string; toolNames?: () => string[];
-  browser?: BrowserCaptureProvider;
   skills?: () => Array<{ name: string; path: string }>;
 } = {}) {
   let events: PluginEventSessions | undefined;
@@ -53,8 +50,6 @@ export function createNativePluginServices(options: {
       const conversationId = z.string().trim().min(1).max(500).parse(input.conversationId).replace(/^websocket:/, "");
       if (!events) {
         events = new PluginEventSessions({ dataRoot: options.dataRoot ?? path.join(os.homedir(), ".memmy", "plugin-data"), source,
-          browser: options.browser ?? createBrowserCaptureProvider(externalBrowserBridge, { platform: options.platform,
-            launch: browser => launchTeachingBrowser(browser, options.platform) }),
           browserEnhancement: createTeachingBrowserEnhancement(externalBrowserBridge) });
       }
       if (input.action === "evidence-files") {

@@ -178,7 +178,6 @@ function reconnectHarness(options: { alarms?: Map<string, Record<string, unknown
     }, set: save } },
     alarms: { get: async (name: string) => alarms.get(name), create: createAlarm,
       onAlarm: { addListener(listener: typeof onAlarm) { onAlarm = listener; } } },
-    webNavigation: { onCommitted: events, onCreatedNavigationTarget: events },
     tabs: { query: async () => [], onRemoved: events, onUpdated: events, onActivated: events, onCreated: events,
       get: async () => ({ id: 7, active: false, windowId: 1, url: "https://example.test/page" }) },
     windows: { onRemoved: events, onFocusChanged: { addListener(listener: () => void) { focusListeners.push(listener); } }, get: async () => ({ focused: false }) },
@@ -927,7 +926,7 @@ describe("Chrome and Edge extension packaging", () => {
       });
     }
     for (const file of ["manifest.json", "background.js", "popup.html", "popup.js", "auth.html", "auth.js",
-      "teaching-recorder.js", "teaching-page.js", "browser-history-background.js", "history-content.js", "history-sensor.js"]) {
+      "browser-history-background.js", "history-content.js", "history-sensor.js"]) {
       expect(fs.existsSync(path.join(extension, file))).toBe(true);
     }
   });
@@ -945,8 +944,9 @@ describe("Chrome and Edge extension packaging", () => {
     expect(manifest.host_permissions).toEqual(["http://127.0.0.1/*", "http://*/*", "https://*/*"]);
     expect(manifest.permissions).toContain("alarms");
     expect(manifest.permissions).toContain("scripting");
-    expect(manifest.permissions).toContain("webNavigation");
-    expect(manifest.content_scripts).toContainEqual({matches: ["http://*/*", "https://*/*"], js: ["teaching-page.js"], run_at: "document_start", all_frames: false});
+    expect(manifest.permissions).not.toContain("webNavigation");
+    expect(fs.existsSync(path.join(extension, "teaching-recorder.js"))).toBe(false);
+    expect(fs.existsSync(path.join(extension, "teaching-page.js"))).toBe(false);
     expect(manifest.permissions).not.toContain("history");
     expect(manifest.permissions).not.toContain("cookies");
   });
