@@ -174,6 +174,32 @@ describe("conversation event fragments", () => {
       expect(f.release).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
   });
+  it("ends a recording normally when its evidence reaches the size limit", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture(), session = await f.service.start("test.capture", "chat-a", "Large demo", true);
+      const folder = path.join(f.dataRoot, "test.capture", "event-sessions", session.id);
+      const large = "x".repeat(1024 * 1024);
+      f.advance(1); for (let i = 0; i < 40; i++) f.event(large);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(f.service.list("test.capture", "chat-a")[0]).toMatchObject({ state: "recording", eventCount: 40 });
+      f.advance(1); for (let i = 0; i < 40; i++) f.event(large);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const ended = f.service.list("test.capture", "chat-a")[0]!;
+      expect(ended).toMatchObject({ state: "ready", availability: "available", endReason: "max_size", error: null });
+      expect(ended.eventCount).toBeGreaterThan(40); expect(ended.eventCount).toBeLessThan(80);
+      expect(ended.limitations).toContain("The recording reached its size limit; later actions were not recorded.");
+      expect(fs.statSync(path.join(folder, "events.jsonl")).size).toBeLessThanOrEqual(64 * 1024 * 1024);
+      // The source range stops at the first event that was not written.
+      expect(ended.ranges[0]!.endByte).toBeLessThan(fs.statSync(f.stream).size);
+      expect(f.release).toHaveBeenCalledOnce();
+      // Evidence is usable like any finished recording.
+      const workspace = path.join(f.root, "workspace"); fs.mkdirSync(workspace);
+      expect(f.service.publishEvidence("test.capture", "chat-a", session.id, workspace)).toMatchObject({ eventCount: ended.eventCount, endReason: "max_size" });
+      expect(await f.service.stop("test.capture", "chat-a", session.id)).toMatchObject({ state: "ready", endReason: "max_size" });
+    } finally { vi.useRealTimers(); }
+  });
   it("keeps optional browser and desktop events in timestamp order in one session", async () => {
     const f = fixture({ browserEnhancement: true });
     const session = await f.service.start("test.capture", "chat-a", "Use Chrome and desktop", true);

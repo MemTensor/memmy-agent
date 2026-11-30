@@ -2,7 +2,7 @@ import { z } from "zod";
 
 /** Why a recording ended. Written by the Host so callers never infer it. */
 export const CaptureEndReasonSchema = z.enum([
-  "recording_controls_stopped", "recording_controls_cancelled", "max_duration", "service_terminated",
+  "recording_controls_stopped", "recording_controls_cancelled", "max_duration", "max_size", "service_terminated",
   "capture_failed", "start_failed",
   // Read-only compatibility with sessions written before the names were aligned.
   "user_stopped", "discarded", "time_limit", "shutdown"
