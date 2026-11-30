@@ -49,6 +49,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Linux CLI embeddings use the CPU provider in build and install smoke jobs.
+  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -67,9 +71,6 @@ jobs:
         with:
           go-version: '1.22'
       - run: npm ci
-        env:
-          # Local embeddings use the CPU provider.
-          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
       - run: npm ci --prefix App/memmy-agent
       - name: Resolve and verify version
         id: version
