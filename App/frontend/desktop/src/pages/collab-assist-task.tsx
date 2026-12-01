@@ -2,8 +2,8 @@
  * The member assist parts of the Memmy task page.
  *
  * Executor: when Memmy executes the assist, the assist is itself a Memmy task in the project. A breathing chip
- * above the input box says whose request it is and how this run is going — who stopped it, why it did not finish,
- * otherwise just the state; it can stop the run and end a time-limited grant. How far the authorization goes
+ * above the input box says whose request it is and how this run is going — who stopped it, or its current state;
+ * it can stop the run and end a time-limited grant. How far the authorization goes
  * (this once, or "runs directly within 1 hour (until 08:45)") is in the hover tooltip. If a later request in the
  * same investigation needs her confirmation, the confirm card appears at the bottom of the task and the run
  * continues there once she confirms; after the result is sent, a bottom line says who it went to and expands to
@@ -91,13 +91,12 @@ export function CollabAssistTaskChip(props: { view: AssistTaskView; collab: Coll
   const tone = running ? "running" : finished ? "done" : "stopped";
   const grantLive = thread.scope === "timed" && Boolean(thread.grant?.active);
   const label = t("collab.assist.requestFrom", { name: thread.requester.name, via: thread.via });
-  // Write this run's outcome straight into the chip: state who stopped it, give the reason when it did not finish,
-  // otherwise just the state.
+  // Leave error details in the conversation. The chip only shows the outcome, or who stopped the run.
   const outcome = latest && !running
     ? latest.status === "stopped"
       ? assistStopText(latest, t)
       : latest.status === "failed"
-        ? t("collab.assist.conv.notFinished", { reason: latest.failure ?? t("collab.assist.state.failed") })
+        ? t("collab.assist.task.executionFailed")
         : t(assistStatusKey(latest))
     : "";
   // The stop sentence already carries the name ("<member> stopped this run"), so the chip does not repeat "<member>'s

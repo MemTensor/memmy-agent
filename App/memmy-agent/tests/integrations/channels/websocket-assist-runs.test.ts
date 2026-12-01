@@ -8,6 +8,7 @@ import { Session, SessionManager } from "../../../src/core/session/manager.js";
 import { ProjectStore } from "../../../src/entrypoints/frontend-bridge/projects.js";
 import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
 import { AssistRunRecorder, TRANSCRIPT_PART_BYTES, describeToolEvent } from "../../../src/integrations/channels/webui-assist-run.js";
+import { EMPTY_FINAL_RESPONSE_MESSAGE } from "../../../src/utils/runtime.js";
 import { SystemPromptBuildContext } from "../../../src/core/agent-runtime/hook.js";
 import { createAssistRequestHook } from "../../../src/assist-request/index.js";
 
@@ -97,6 +98,52 @@ describe("AssistRunRecorder", () => {
     failed.consume({ event: "message", text: "", model_error: { category: "quota_exhausted" } });
     failed.consume({ event: "turn_end" });
     expect(failed.snapshot()).toMatchObject({ status: "failed", error: "quota_exhausted" });
+  });
+
+  it("fails a turn that ended without having finished the work, whatever text it wrote", () => {
+    // A tool threw a fatal error: the runtime writes it as the final reply and the turn still ends normally.
+    const toolError = new AssistRunRecorder({ chatId: "c1", clientRequestId: "r1" });
+    toolError.consume({ event: "message_accepted", client_request_id: "r1" });
+    toolError.consume({ event: "run_status", status: "running", turn_id: "t1" });
+    toolError.consume({
+      event: "message",
+      turn_id: "t1",
+      text: "Error: TypeError: cannot read properties of undefined",
+      metadata: { stopReason: "toolError" },
+    });
+    toolError.consume({ event: "turn_end", turn_id: "t1" });
+    expect(toolError.snapshot()).toMatchObject({ status: "failed", reply: "" });
+    expect(toolError.snapshot().transcript).toEqual([
+      { kind: "text", text: "Error: TypeError: cannot read properties of undefined" },
+    ]);
+
+    // The model produced no final answer at all.
+    const empty = new AssistRunRecorder({ chatId: "c1", clientRequestId: "r1" });
+    empty.consume({ event: "message_accepted", client_request_id: "r1" });
+    empty.consume({ event: "message", turn_id: "t1", text: EMPTY_FINAL_RESPONSE_MESSAGE, metadata: { stopReason: "emptyFinalResponse" } });
+    empty.consume({ event: "turn_end", turn_id: "t1" });
+    expect(empty.snapshot()).toMatchObject({ status: "failed", reply: "", error: "empty_final_response" });
+
+    // Out of steps, with only a partial answer.
+    const capped = new AssistRunRecorder({ chatId: "c1", clientRequestId: "r1" });
+    capped.consume({ event: "message_accepted", client_request_id: "r1" });
+    capped.consume({ event: "message", turn_id: "t1", text: "已经看了日志的前半段。", metadata: { stopReason: "maxIterations" } });
+    capped.consume({ event: "turn_end", turn_id: "t1" });
+    expect(capped.snapshot()).toMatchObject({ status: "failed", reply: "" });
+
+    // Stopped during the turn even though no stop_result arrived: stopped, not failed.
+    const cancelled = new AssistRunRecorder({ chatId: "c1", clientRequestId: "r1" });
+    cancelled.consume({ event: "message_accepted", client_request_id: "r1" });
+    cancelled.consume({ event: "message", turn_id: "t1", text: "", metadata: { stopReason: "cancelled" } });
+    expect(cancelled.snapshot()).toMatchObject({ status: "stopped", reply: "" });
+  });
+
+  it("keeps a completed turn as done", () => {
+    const recorder = new AssistRunRecorder({ chatId: "c1", clientRequestId: "r1" });
+    recorder.consume({ event: "message_accepted", client_request_id: "r1" });
+    recorder.consume({ event: "message", turn_id: "t1", text: "系统是 macOS 15.6。", metadata: { stopReason: "completed" } });
+    recorder.consume({ event: "turn_end", turn_id: "t1" });
+    expect(recorder.snapshot()).toMatchObject({ status: "done", reply: "系统是 macOS 15.6。" });
   });
 
   it("settles running steps when the turn is stopped", () => {
@@ -232,6 +279,97 @@ describe("WebUI assist runs", () => {
 
     // Once this turn ends the server connection unsubscribes and no longer holds onto the task.
     expect([...(channel.subscriptions.get(chatId) ?? [])]).toHaveLength(0);
+  });
+
+  it.each([false, true])("reports a model 409 as a failed assist (partial output: %s)", async (partial) => {
+    const { project, bus, channel, request, sessions } = setup();
+    const started = await request("POST", "/api/webui/assist/runs", {
+      project_id: project.id,
+      content: "查看系统版本",
+      assist: { requestId: "req-409", threadId: "th-409", via: "Memmy", attempt: 1 },
+    });
+    expect(started?.status).toBe(202);
+    const { chat_id: chatId } = responseJson(started);
+    const inbound = await bus.consumeInbound();
+    const turnId = "turn-409";
+    await channel.send(new OutboundMessage({
+      channel: "websocket",
+      chatId,
+      content: "",
+      metadata: {
+        webuiMessageAccepted: true,
+        clientRequestId: inbound.metadata.client_request_id,
+        webuiRequestSessionKey: `websocket:${chatId}`,
+      },
+    }));
+    await channel.sendRunStatus(chatId, "running", { startedAt: Date.now() / 1000, turnId });
+    if (partial) {
+      await channel.sendDelta(chatId, "已读取版本，正在核对。", { turn_id: turnId, streamId: "1" });
+      await channel.sendDelta(chatId, "", { turn_id: turnId, streamId: "1", streamEnd: true, resuming: true });
+    }
+    const error = "Error: 409 积分暂被其他调用占用，请稍后重试";
+    const session = sessions.get(`websocket:${chatId}`)!;
+    session.addMessage("user", inbound.content);
+    session.addMessage("assistant", error, { model_error: { category: "model_failed", detail: error } });
+    sessions.save(session);
+    await channel.send(new OutboundMessage({
+      channel: "websocket",
+      chatId,
+      content: "模型请求失败，请稍后重试",
+      metadata: { turn_id: turnId, modelErrorCategory: "model_failed", modelErrorDetail: error, stopReason: "error" },
+    }));
+    await channel.sendTurnEnd(chatId, { turnId });
+
+    const finished = responseJson(await request("GET", `/api/webui/assist/runs/${chatId}`));
+    expect(finished).toMatchObject({ status: "failed", reply: "", error, turn_id: turnId });
+    expect(finished.transcript).toEqual(partial ? [{ kind: "text", text: "已读取版本，正在核对。" }] : []);
+  });
+
+  it("reports a turn as failed when the task itself recorded the error", async () => {
+    const { sessions, project, bus, channel, request } = setup();
+
+    const errored = responseJson(await request("POST", "/api/webui/assist/runs", { project_id: project.id, content: "看一下" }));
+    const first = await bus.consumeInbound();
+    await channel.send(new OutboundMessage({
+      channel: "websocket",
+      chatId: errored.chat_id,
+      content: "",
+      metadata: {
+        webuiMessageAccepted: true,
+        clientRequestId: first.metadata.client_request_id,
+        webuiRequestSessionKey: `websocket:${errored.chat_id}`,
+      },
+    }));
+    const error = "Error: provider returned 500";
+    const errorSession = sessions.get(`websocket:${errored.chat_id}`) as Session;
+    errorSession.addMessage("user", "看一下");
+    // The runtime saves a failed turn as an ordinary assistant message, and the final message event may be missing
+    // (for example when the reply went out through the message tool).
+    errorSession.addMessage("assistant", error, { model_error: { category: "model_failed", detail: error } });
+    sessions.save(errorSession);
+    await channel.sendTurnEnd(errored.chat_id);
+    expect(responseJson(await request("GET", `/api/webui/assist/runs/${errored.chat_id}`)))
+      .toMatchObject({ status: "failed", reply: "", error });
+
+    const empty = responseJson(await request("POST", "/api/webui/assist/runs", { project_id: project.id, content: "看一下" }));
+    const second = await bus.consumeInbound();
+    await channel.send(new OutboundMessage({
+      channel: "websocket",
+      chatId: empty.chat_id,
+      content: "",
+      metadata: {
+        webuiMessageAccepted: true,
+        clientRequestId: second.metadata.client_request_id,
+        webuiRequestSessionKey: `websocket:${empty.chat_id}`,
+      },
+    }));
+    const emptySession = sessions.get(`websocket:${empty.chat_id}`) as Session;
+    emptySession.addMessage("user", "看一下");
+    emptySession.addMessage("assistant", EMPTY_FINAL_RESPONSE_MESSAGE);
+    sessions.save(emptySession);
+    await channel.sendTurnEnd(empty.chat_id);
+    expect(responseJson(await request("GET", `/api/webui/assist/runs/${empty.chat_id}`)))
+      .toMatchObject({ status: "failed", reply: "", error: "empty_final_response" });
   });
 
   it("continues the same task for a follow-up request and refuses while a turn is still running", async () => {

@@ -140,6 +140,7 @@ describe("createMemmyAssistRunner", () => {
   it("turns runtime reasons into sentences both sides can read", () => {
     expect(failureText("model_selection_unavailable")).toBe("执行方的 Memmy 没有可用的模型");
     expect(failureText("quota_exhausted")).toBe("执行方的 Memmy 模型额度已用完");
+    expect(failureText("empty_final_response")).toBe("执行方的 Memmy 没能给出回答");
     expect(failureText("something_else")).toBe("Memmy 执行失败：something_else");
   });
 });

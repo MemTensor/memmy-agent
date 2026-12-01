@@ -77,6 +77,7 @@ import {
   type WorkspaceEnvironmentContext,
 } from "../../core/session/workspace-environment.js";
 import { scrubSubagentMessagesForChannel } from "../../utils/subagent-channel-display.js";
+import { EMPTY_FINAL_RESPONSE_MESSAGE } from "../../utils/runtime.js";
 import {
   mcpPresetsSettingsAction,
   normalizeMcpPresetMentions,
@@ -1885,9 +1886,19 @@ export class WebSocketChannel extends BaseChannel {
     const run = this.assistRuns.get(chatId);
     if (!run) return httpJsonResponse({ error: "run_not_found" }, { status: 404 });
     const snapshot = run.recorder.snapshot();
-    // If the reply did not arrive through events (for example it only landed in the session), fill in the last reply
-    // from the session once the turn finishes.
-    if (run.recorder.finished && !snapshot.reply) snapshot.reply = this.lastAssistantReply(`websocket:${chatId}`);
+    if (snapshot.status === "done") {
+      // The events may not carry what the turn actually produced or how it ended (the reply went out through the
+      // message tool, or the error was saved straight into the task): read the task itself before handing the result
+      // back, so a turn that errored is never reported as completed.
+      const outcome = this.assistTurnOutcome(`websocket:${chatId}`);
+      if (outcome.failure !== null) {
+        snapshot.status = "failed";
+        snapshot.error = outcome.failure;
+        snapshot.reply = "";
+      } else if (!snapshot.reply) {
+        snapshot.reply = outcome.text;
+      }
+    }
     return httpJsonResponse(snapshot);
   }
 
@@ -1966,17 +1977,29 @@ export class WebSocketChannel extends BaseChannel {
     }
   }
 
-  private lastAssistantReply(sessionKey: string): string {
+  /**
+   * This turn's own outcome as the task records it: the last assistant message's text, or why the turn failed.
+   *
+   * <p>A failed turn is saved as an ordinary assistant message — a model error, or the placeholder the runtime writes
+   * when it could not produce an answer — so a run whose events missed either one can still be reported as failed.</p>
+   */
+  private assistTurnOutcome(sessionKey: string): { text: string; failure: string | null } {
     const session = this.sessionManager?.get?.(sessionKey) as Session | null;
     const messages = Array.isArray(session?.messages) ? session!.messages : [];
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];
       if (message?.role === "user") break;
-      if (message?.role === "assistant" && typeof message.content === "string" && message.content.trim()) {
-        return message.content.trim();
+      if (message?.role !== "assistant") continue;
+      const modelError = message.model_error;
+      if (modelError && typeof modelError === "object") {
+        return { text: "", failure: String(modelError.detail ?? modelError.category ?? "model_failed") };
       }
+      const text = typeof message.content === "string" ? message.content.trim() : "";
+      if (!text) continue;
+      if (text === EMPTY_FINAL_RESPONSE_MESSAGE) return { text: "", failure: "empty_final_response" };
+      return { text, failure: null };
     }
-    return "";
+    return { text: "", failure: null };
   }
 
   handleWebuiSidebarStateUpdate(request: any): HttpLikeResponse {

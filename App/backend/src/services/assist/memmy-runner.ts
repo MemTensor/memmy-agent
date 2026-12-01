@@ -196,6 +196,8 @@ export function failureText(error: string | null): string {
       return "执行方的 Memmy 没有可用的模型";
     case "quota_exhausted":
       return "执行方的 Memmy 模型额度已用完";
+    case "empty_final_response":
+      return "执行方的 Memmy 没能给出回答";
     case "run_in_progress":
       return "上一次请求还在执行，稍后再试";
     case null:

@@ -343,7 +343,7 @@ describe("执行方的协助任务", () => {
     expect(collab.revokeAssistGrant).toHaveBeenCalledWith("p1", REQUESTER.userId);
   });
 
-  it("这一次的结果写在同一行 chip 里：停下写谁停的，没跑完写原因，不再另起一行", async () => {
+  it("输入框上方的状态条显示执行结果，不重复失败原因", async () => {
     async function chipText(latest: AssistRequest): Promise<{ text: string; title: string | null; state: string | null }> {
       const view: AssistTaskView = { executing: { thread: thread({ agent: "memmy", scope: "once" }, [latest]), confirm: null }, requested: [] };
       await act(async () => root.render(
@@ -359,10 +359,11 @@ describe("执行方的协助任务", () => {
     const stopped = await chipText(request({ status: "stopped", stoppedBy: "requester", agent: "memmy", scope: "once" }));
     expect(stopped.text).toBe("孙起停止了这次执行");
     expect(stopped.state).toBe("stopped");
-    // Unfinished: it names whose request it is first, then states the reason.
-    const failed = await chipText(request({ status: "failed", failure: "Cursor 没有响应", agent: "memmy", scope: "once" }));
-    expect(failed.text).toBe("孙起的 Codex 请求 · 没有完成：Cursor 没有响应");
-    expect(failed.title).toContain("没有完成：Cursor 没有响应");
+    // Failed: leave the error details in the conversation, not in the chip or its tooltip.
+    const failure = "Error: 409 积分暂被其他调用占用，请稍后重试";
+    const failed = await chipText(request({ status: "failed", failure, via: "Memmy", agent: "memmy", scope: "once" }));
+    expect(failed.text).toBe("孙起的 Memmy 请求 · 执行失败");
+    expect(failed.title).not.toContain(failure);
     // Done: only the state remains because the result was already delivered. Finishing successfully is not
     // "stopped", so the chip stays in the success tier (green) and never turns red.
     const done = await chipText(request({ status: "done", agent: "memmy", scope: "once" }));
