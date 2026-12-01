@@ -102,6 +102,36 @@ describe("memmy project hook", () => {
     }
   }, 30000);
 
+  it.each([
+    // Claude Code replaces a hook context string over 10,000 characters with a file path and a short preview.
+    ["fits Claude Code project knowledge to the host's hook context limit", "claude-code" as const, true],
+    // Codex is given no limit, so its block keeps the full budget.
+    ["leaves Codex project knowledge at its full budget", "codex" as const, false],
+  ])("%s", async (_title, mode, fitted) => {
+    const fixture = installFixture(mode);
+    const evidence = Array.from({ length: 8 }, (_, index) => ({
+      id: `source-${index + 1}`, title: `制度 ${index + 1}`, content: `第 ${index + 1} 条。`.repeat(500)
+    }));
+    const server = await knowledgeServer(evidence);
+    try {
+      writeRuntimeJson(fixture, server.endpoint);
+      const result = await runHook(fixture.script, {
+        hook_event_name: "UserPromptSubmit", session_id: "host-session", prompt: "出差住宿标准是多少", cwd: tempDir
+      });
+      expect(result.stderr).toBe("");
+      const context = responseContext(result.stdout);
+      expect(context.endsWith("</memmy_knowledge_context>")).toBe(true);
+      expect(context).toContain('"id":"source-1"');
+      if (fitted) {
+        expect(context.length).toBeLessThanOrEqual(10_000);
+      } else {
+        expect(context.length).toBeGreaterThan(10_000);
+      }
+    } finally {
+      await server.close();
+    }
+  }, 30000);
+
   it("gives Codex the project sections on prompt submit as well as the knowledge", async () => {
     const fixture = installFixture("codex");
     writeLocalInstructions(fixture, tempDir);
@@ -354,7 +384,9 @@ function writeRuntimeJson(fixture: ProjectHookFixture, endpoint: string): void {
   writeFileSync(join(fixture.memmyHome, "runtime.json"), JSON.stringify({ baseUrl: endpoint, localToken: "local-token" }));
 }
 
-async function knowledgeServer(): Promise<{
+async function knowledgeServer(
+  evidence: Array<{ id: string; title: string; content: string }> = [{ id: "source-1", title: "差旅制度", content: "住宿上限 500 元" }]
+): Promise<{
   endpoint: string;
   requests: Array<{ query: string; workspace: string }>;
   close(): Promise<void>;
@@ -365,10 +397,7 @@ async function knowledgeServer(): Promise<{
     if (request.url === "/api/knowledge/recall") {
       requests.push({ query: String(body.query ?? ""), workspace: String(body.workspace ?? "") });
       response.setHeader("content-type", "application/json");
-      response.end(JSON.stringify({
-        enabled: true,
-        evidence: [{ id: "source-1", title: "差旅制度", content: "住宿上限 500 元" }]
-      }));
+      response.end(JSON.stringify({ enabled: true, evidence }));
       return;
     }
     response.statusCode = 404;
