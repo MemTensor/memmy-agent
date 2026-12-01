@@ -34,7 +34,10 @@ export const desktopEventSource: EventCaptureSource = {
         const { code, timestamp } = JSON.parse(line.slice("[recorder-health] ".length));
         const at = Date.parse(timestamp);
         if (!Number.isFinite(at)) return;
-        if (code === "observer_ready" || code === "heartbeat") heartbeat = Math.max(heartbeat, at);
+        if (code === "observer_ready" || code === "heartbeat") {
+          if (heartbeat && at - heartbeat > 60_000) gaps.add("heartbeat_missing", heartbeat + 60_000, at - 1);
+          heartbeat = Math.max(heartbeat, at);
+        }
         if (code === "observer_ready") ready = true;
         if (["observer_unavailable", "observer_notifications_unavailable", "input_monitoring_unavailable", "ax_snapshot_failed"].includes(code)) {
           gaps.setUnavailable(code, at, true);

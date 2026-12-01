@@ -8,7 +8,7 @@ import { NativeObserver, startEventWriter } from "../../../src/tools/desktop-cap
 
 // Run actual writer IPC connections against a native stand-in. Each writer
 // requests a marker on stdin and returns everything delivered by the observer.
-it("shares one upstream producer while either independent writer is alive", async () => {
+it.each(["observer_ready", "observer_notifications_unavailable"])("replays %s after a heartbeat gap and shares the live producer", async status => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-observer-test-"));
   const script = path.join(dir, "writer.cjs");
   fs.writeFileSync(script, `
@@ -55,8 +55,8 @@ it("shares one upstream producer while either independent writer is alive", asyn
     const ready = diagnostic("observer_ready", 90_000);
     const heartbeat = diagnostic("heartbeat", 2_000);
     await publish(ready);
-    await publish(heartbeat);
-    await publish(diagnostic("observer_notifications_unavailable", 95_000));
+    const cached = status === "observer_ready" ? ready : diagnostic(status, 80_000);
+    if (cached !== ready) await publish(cached);
     const late = await attach();
     const replayed: unknown[] = [];
     let buffer = "";
@@ -66,8 +66,14 @@ it("shares one upstream producer while either independent writer is alive", asyn
       buffer = lines.pop()!;
       replayed.push(...lines.map(line => JSON.parse(line)));
     });
-    await vi.waitFor(() => expect(replayed).toEqual(expect.arrayContaining([ready, heartbeat])));
-    expect(replayed).toHaveLength(2);
+    await vi.waitFor(() => expect(replayed).toHaveLength(1));
+    expect(replayed[0]).toEqual(diagnostic("heartbeat", 90_000));
+    await publish(heartbeat);
+    await vi.waitFor(() => expect(replayed.slice(1)).toEqual([cached, heartbeat]));
+    const fresh = await attach();
+    const freshSignals = await once(fresh.stdout, "data");
+    expect(String(freshSignals[0])).toContain(status);
+    await stop(fresh);
     await stop(late);
 
     await stop(history);

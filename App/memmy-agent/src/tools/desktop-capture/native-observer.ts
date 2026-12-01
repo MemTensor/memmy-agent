@@ -22,6 +22,7 @@ export class NativeObserver {
   // A late subscriber needs the current observer state, never earlier user events.
   private readonly readiness = new Map<string, RecorderHealthSignal>();
   private lastHeartbeat = 0;
+  private readonly waitingForHeartbeat = new Set<ChildProcessWithoutNullStreams>();
   private observer?: ChildProcessWithoutNullStreams;
   private transition: Promise<void> = Promise.resolve();
 
@@ -29,6 +30,7 @@ export class NativeObserver {
 
   attach(writer: ChildProcessWithoutNullStreams) {
     const detach = () => {
+      this.waitingForHeartbeat.delete(writer);
       if (!this.writers.delete(writer)) return;
       this.reconcile();
     };
@@ -37,11 +39,12 @@ export class NativeObserver {
     writer.on("message", message => {
       if (message === "observe" && writer.connected && !this.writers.has(writer)) {
         this.writers.set(writer, 0);
-        if (this.observer && Date.now() - this.lastHeartbeat < 60_000) {
-          // State transitions can be much older than the most recent proof of liveness.
-          const heartbeat = { code: "heartbeat", timestamp: new Date(this.lastHeartbeat).toISOString() };
-          for (const { code, timestamp } of [...this.readiness.values(), heartbeat]) {
-            writer.send({ type: "event", data: JSON.stringify({ type: "recorder.diagnostic", code, timestamp }) }, () => {});
+        if (this.observer) {
+          if (Date.now() - this.lastHeartbeat < 60_000) this.sendReadiness(writer);
+          else if (this.readiness.size) this.waitingForHeartbeat.add(writer);
+          if (this.lastHeartbeat) {
+            const timestamp = new Date(this.lastHeartbeat).toISOString();
+            writer.send({ type: "event", data: JSON.stringify({ type: "recorder.diagnostic", code: "heartbeat", timestamp }) }, () => {});
           }
         }
         this.reconcile();
@@ -78,6 +81,7 @@ export class NativeObserver {
       child.stdin.on("error", () => { /* Close revokes the subscriptions. */ });
       const lines = readline.createInterface({ input: child.stdout });
       lines.on("line", line => {
+        if (this.observer !== child) return;
         if (line.includes('"recorder.diagnostic"')) {
           try {
             const signal = nativeRecorderDiagnostic(JSON.parse(line));
@@ -90,6 +94,10 @@ export class NativeObserver {
               }
               if (signal.code === "input_monitoring_ready" || signal.code === "input_monitoring_unavailable") {
                 this.rememberReadiness("input", signal, "input_monitoring_ready");
+              }
+              if ((signal.code === "heartbeat" || signal.code === "observer_ready") && Date.now() - this.lastHeartbeat < 60_000) {
+                for (const writer of this.waitingForHeartbeat) if (writer.connected) this.sendReadiness(writer);
+                this.waitingForHeartbeat.clear();
               }
             }
           } catch { /* The consumer handles malformed envelopes. */ }
@@ -106,6 +114,12 @@ export class NativeObserver {
     }).catch(() => this.endWriters(1));
   }
 
+  private sendReadiness(writer: ChildProcessWithoutNullStreams) {
+    for (const { code, timestamp } of this.readiness.values()) {
+      writer.send({ type: "event", data: JSON.stringify({ type: "recorder.diagnostic", code, timestamp }) }, () => {});
+    }
+  }
+
   private rememberReadiness(group: string, signal: RecorderHealthSignal, readyCode: RecorderHealthSignal["code"]) {
     const previous = this.readiness.get(group);
     // nativeRecorderDiagnostic returns canonical ISO timestamps. Recovery wins a tie.
@@ -120,6 +134,7 @@ export class NativeObserver {
       if (writer.connected) writer.send({ type: "end", code }, () => {});
     }
     this.writers.clear();
+    this.waitingForHeartbeat.clear();
   }
 
   private broadcast(type: "event" | "diagnostic", data: string) {
