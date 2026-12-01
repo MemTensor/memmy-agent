@@ -1912,7 +1912,10 @@ export class MemoryService {
           parentRevisions.push([id, parentState.source_revision]);
         }
       }
-      const dependencies = parentRevisions.length ? { parentRevisions } : {};
+      // An explicit empty rollup membership rules out parents returned elsewhere on this status page.
+      const knownEmptyRollup = Array.isArray(parentIds) && parentIds.length === 0
+        && sourceRecordId.endsWith("-6h-summary") && externalEvidenceSourceMatchesMemory(memory, "computer_history");
+      const dependencies = parentRevisions.length || knownEmptyRollup ? { parentRevisions } : {};
       if (state?.status === "skipped") return { ...active, ...dependencies, skippedSummaryRevision: revision };
       const { title, summary } = memory.info;
       const l1Summary = typeof title === "string" && typeof summary === "string" && summary.trim()

@@ -352,6 +352,28 @@ describe("History meaningful-memory processing", () => {
     expect(repos.memories.get(row.id)?.memoryValue).toContain("## Blockers and open questions");
   });
 
+  it.each(["processed", "skipped"])("reports a known empty parent set for a %s six-hour record", async terminal => {
+    const { service, db } = createTestService({ llm: model(input => terminal === "processed"
+      ? semantic(input) : { keep: false, reason: "Incidental activity." }) });
+    const rollup = { ...evidence, sourceRecordId: "2026-10-09T06-00-00-6h-summary" };
+    const { id } = service.syncExternalEvidence(rollup);
+    const request = { source: evidence.source, namespace, includeL1Summary: true, sourceRecordIds: [rollup.sourceRecordId] };
+    const status = () => service.externalEvidenceStatus(request).evidence[0]!;
+    expect(status()).not.toHaveProperty("parentRevisions");
+    await runWorkerRounds(service, 3);
+    expect(status()).toHaveProperty(terminal === "processed" ? "l1Summary" : "skippedSummaryRevision");
+    expect(status().parentRevisions).toEqual([]);
+
+    // Older stored observations can lack membership information entirely.
+    const repos = new Repositories(db.db);
+    const saved = repos.memories.getIncludingDeleted(id)!;
+    const origin = { ...saved.properties.internal_info.external_evidence as Record<string, unknown> };
+    delete origin.parentSourceRecordIds;
+    repos.memories.update({ ...saved, properties: { ...saved.properties, internal_info: {
+      ...saved.properties.internal_info, external_evidence: origin } } });
+    expect(status()).not.toHaveProperty("parentRevisions");
+  });
+
   it("returns each window's processed L1 summary without scheduling more extraction", async () => {
     const calls: boolean[] = [];
     const { service } = createTestService({ llm: model((input) => {
@@ -372,6 +394,7 @@ describe("History meaningful-memory processing", () => {
       { id: child.id, parentRevisions: [[evidence.sourceRecordId, evidence.revision]], l1Summary: { revision: rollup.revision, title: "Window title", text: "Six-hour approval review." } },
       { id: parent.id, l1Summary: { revision: evidence.revision, title: "Segment title", text: "Ten-minute approval review." } },
     ]);
+    expect(status()[1]).not.toHaveProperty("parentRevisions");
     for (const flag of [false, undefined, "false"]) {
       expect(service.externalEvidenceStatus({ ...request, includeL1Summary: flag as boolean }).evidence[0]).not.toHaveProperty("l1Summary");
     }

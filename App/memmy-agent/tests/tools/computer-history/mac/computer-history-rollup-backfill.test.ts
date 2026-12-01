@@ -391,6 +391,10 @@ describe("preparing evidence for six-hour L1 aggregation", () => {
     }).applyL1Summaries(new Map([[rollupId, { revision: aggregate.revision, memoryId: "rollup-l1",
       title: "Current result", text: "Matched all parent revisions", parentRevisions: pairs }]]), null, page);
     apply(); // The legacy status page contains the rollup but omits its parent.
+    const originalMtime = fs.statSync(file, { bigint: true }).mtimeNs;
+    apply([], new Map([[parent, revision]])); // Same-page evidence cannot add a parent to an explicit empty set.
+    expect(fs.statSync(file, { bigint: true }).mtimeNs).toBe(originalMtime);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
     apply([[parent, new Date(Date.parse(revision) + 1).toISOString()]], new Map([[parent, revision]]));
     apply([[parent + "-wrong-id", revision]]);
     expect(fs.readFileSync(file, "utf8")).toBe(original);
