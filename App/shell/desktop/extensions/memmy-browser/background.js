@@ -8,7 +8,7 @@ const BRIDGE_PORTS = [47321, 47322, 47323];
 // Memmy updates replace these files in place, but Chrome keeps running the worker script it
 // registered at install, even across browser restarts, until the extension reloads.
 // Must equal "version" in manifest.json.
-const EXTENSION_VERSION = "1.2.5";
+const EXTENSION_VERSION = "1.2.6";
 // Chrome stops an idle MV3 worker about 30 seconds after Memmy goes away, which ends
 // the setTimeout retries. The alarm wakes the worker so it reconnects once Memmy is back.
 const RECONNECT_ALARM = "memmy-reconnect";
@@ -34,7 +34,7 @@ const USER_CANCEL_COOLDOWN_MS = 10_000;
 const USER_CANCELLED_REASON = "你关闭了浏览器顶部的“Memmy 已开始调试此浏览器”提示，Memmy 已停止操作这个网页。需要继续时，在 Memmy 里重新发起请求，或点击浏览器工具栏中的 Memmy 图标选择“重新连接”。";
 const COMMANDS_WITHOUT_DEBUGGER = new Set(["allowOrigin", "tabState", "open", "activate", "playwrightEnd"]);
 // Reported in the handshake so Memmy can tell an outdated installed copy from a slow one.
-const EXTENSION_CAPABILITIES = ["openTab", "playwright", "browserHistory"];
+const EXTENSION_CAPABILITIES = ["openTab", "playwright", "browserHistory", "browserHistoryCheckpoint"];
 const OPEN_TAB_READY_MS = 10_000;
 // Chrome's openerTabId names the tab that was active, not a background tab whose
 // link opened the new tab. A Page.windowOpen is paired with a tab created within

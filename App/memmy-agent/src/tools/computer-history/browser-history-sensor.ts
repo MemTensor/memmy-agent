@@ -13,7 +13,7 @@ export function browserHistorySensor(config: BrowserHistorySensorConfig, publish
     || !/^[A-Za-z0-9._:-]{1,200}$/u.test(config.documentId)) throw new Error("Invalid browser History sensor configuration");
   const document = page.document, location = page.location, slot = "__memmyBrowserHistorySensor";
   page[slot]?.stop?.();
-  const controller = new page.AbortController(), timers = new Set<any>(), pendingInputs = new Map<any, any>(), pendingActions = new Map<any, any>();
+  const controller = new page.AbortController(), timers = new Map<any, { done: Promise<void>; finish: () => void }>(), pendingInputs = new Map<any, any>(), pendingActions = new Map<any, any>();
   let stopped = false, sequence = 0, scrollTimer: any = null, firstScrollAt = 0, previousUrl = location.href, lastUserInput = 0;
   const luhn = (digits: string) => {
     let sum = 0;
@@ -111,10 +111,10 @@ export function browserHistorySensor(config: BrowserHistorySensorConfig, publish
   };
   const nextId = () => "dom-" + (page.crypto?.randomUUID?.() || Date.now() + "-" + (++sequence));
   const resultDelayMs = 180, inputDelayMs = 400, scrollDelayMs = 500;
-  const emit = (action: string, observedAt: number, el?: any, before?: unknown, key?: string, phase = "observed", interactionId?: string, firstObservedAt = observedAt) => {
+  const emit = (action: string, observedAt: number, el?: any, before?: unknown, key?: string, phase = "observed", interactionId?: string, firstObservedAt = observedAt, inputTarget?: unknown) => {
     if (stopped || (!publish && typeof page[bindingName] !== "function")) return;
-    const target = metadata(el), after = phase === "attempt" ? undefined : state(el);
-    const payload = { version: 1, eventId: nextId(), observedAt, firstObservedAt,
+    const target = inputTarget ?? metadata(el), after = phase === "attempt" ? undefined : state(el);
+    const payload = { version: 1, eventId: nextId(), observedAt, firstObservedAt, capturedAt: Date.now(), ...(inputTarget ? { targetObservedAt: observedAt } : {}),
       generation: config.generation, documentId: config.documentId, action, phase, ...(interactionId ? { interactionId } : {}),
       ...(target ? { target } : {}), ...(before ? { before } : {}), ...(after ? { after } : {}),
       ...(key ? { key: key.length === 1 || sensitive(el) ? "[REDACTED]" : clean(key) } : {}) };
@@ -122,8 +122,16 @@ export function browserHistorySensor(config: BrowserHistorySensorConfig, publish
     if (encoded.length <= 24_000) { if (publish) publish(payload); else page[bindingName](encoded); }
   };
   const later = (fn: () => void, delay = resultDelayMs) => {
-    const timer = page.setTimeout(() => { timers.delete(timer); if (!stopped) fn(); }, delay);
-    timers.add(timer); return timer;
+    let finish!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; });
+    const timer = page.setTimeout(() => {
+      timers.delete(timer);
+      try { if (!stopped) fn(); } finally { finish(); }
+    }, delay);
+    timers.set(timer, { done, finish }); return timer;
+  };
+  const cancelTimer = (timer: any) => {
+    page.clearTimeout(timer); timers.get(timer)?.finish(); timers.delete(timer);
   };
   const element = (event: any) => {
     const el = event.composedPath?.().find((node: any) => node?.nodeType === 1) || event.target;
@@ -165,8 +173,13 @@ export function browserHistorySensor(config: BrowserHistorySensorConfig, publish
     if (/^(?:checkbox|radio)$/u.test(el?.type) || el?.tagName === "SELECT") return;
     const at = Date.now();
     const pending = pendingInputs.get(el) || { before: undefined, at, timer: null };
-    if (pending.timer) { page.clearTimeout(pending.timer); timers.delete(pending.timer); }
-    pending.timer = later(() => { pendingInputs.delete(el); emit("input", at, el, pending.before, undefined, "observed", undefined, pending.at); }, inputDelayMs); pendingInputs.set(el, pending);
+    if (pending.timer) cancelTimer(pending.timer);
+    const inputTarget = metadata(el);
+    pending.timer = later(() => {
+      pendingInputs.delete(el);
+      emit("input", at, el, pending.before, undefined, "observed", undefined, pending.at, inputTarget);
+    }, inputDelayMs);
+    pendingInputs.set(el, pending);
   });
   for (const name of ["wheel", "touchmove"]) listen(name, event => { if (event.isTrusted) lastUserInput = Date.now(); });
   listen("keydown", event => {
@@ -183,7 +196,7 @@ export function browserHistorySensor(config: BrowserHistorySensorConfig, publish
   listen("scroll", event => {
     // Pages scroll themselves (live feeds, streamed answers); only user scrolling is a step.
     if (Date.now() - lastUserInput > 1_000) return;
-    if (scrollTimer) { page.clearTimeout(scrollTimer); timers.delete(scrollTimer); }
+    if (scrollTimer) cancelTimer(scrollTimer);
     const at = Date.now();
     if (!scrollTimer) firstScrollAt = at;
     scrollTimer = later(() => {
@@ -196,8 +209,8 @@ export function browserHistorySensor(config: BrowserHistorySensorConfig, publish
     const at = Date.now();
     previousUrl = location.href; later(() => emit("navigation", at));
   });
-  page[slot] = { stop() {
-    stopped = true; controller.abort(); for (const timer of timers) page.clearTimeout(timer);
+  page[slot] = { checkpoint: () => Promise.all([...timers.values()].map(timer => timer.done)), stop() {
+    stopped = true; controller.abort(); for (const timer of timers.keys()) cancelTimer(timer);
     timers.clear(); pendingInputs.clear(); pendingActions.clear(); delete page[slot];
   } };
   // A newly authorized document supplies context, without claiming which action caused it.

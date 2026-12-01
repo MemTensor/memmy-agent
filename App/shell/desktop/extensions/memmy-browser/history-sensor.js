@@ -9,7 +9,7 @@
         throw new Error("Invalid browser History sensor configuration");
     const document = page.document, location = page.location, slot = "__memmyBrowserHistorySensor";
     page[slot]?.stop?.();
-    const controller = new page.AbortController(), timers = new Set(), pendingInputs = new Map(), pendingActions = new Map();
+    const controller = new page.AbortController(), timers = new Map(), pendingInputs = new Map(), pendingActions = new Map();
     let stopped = false, sequence = 0, scrollTimer = null, firstScrollAt = 0, previousUrl = location.href, lastUserInput = 0;
     const luhn = (digits) => {
         let sum = 0;
@@ -134,11 +134,11 @@
     };
     const nextId = () => "dom-" + (page.crypto?.randomUUID?.() || Date.now() + "-" + (++sequence));
     const resultDelayMs = 180, inputDelayMs = 400, scrollDelayMs = 500;
-    const emit = (action, observedAt, el, before, key, phase = "observed", interactionId, firstObservedAt = observedAt) => {
+    const emit = (action, observedAt, el, before, key, phase = "observed", interactionId, firstObservedAt = observedAt, inputTarget) => {
         if (stopped || (!publish && typeof page[bindingName] !== "function"))
             return;
-        const target = metadata(el), after = phase === "attempt" ? undefined : state(el);
-        const payload = { version: 1, eventId: nextId(), observedAt, firstObservedAt,
+        const target = inputTarget ?? metadata(el), after = phase === "attempt" ? undefined : state(el);
+        const payload = { version: 1, eventId: nextId(), observedAt, firstObservedAt, capturedAt: Date.now(), ...(inputTarget ? { targetObservedAt: observedAt } : {}),
             generation: config.generation, documentId: config.documentId, action, phase, ...(interactionId ? { interactionId } : {}),
             ...(target ? { target } : {}), ...(before ? { before } : {}), ...(after ? { after } : {}),
             ...(key ? { key: key.length === 1 || sensitive(el) ? "[REDACTED]" : clean(key) } : {}) };
@@ -151,10 +151,25 @@
         }
     };
     const later = (fn, delay = resultDelayMs) => {
-        const timer = page.setTimeout(() => { timers.delete(timer); if (!stopped)
-            fn(); }, delay);
-        timers.add(timer);
+        let finish;
+        const done = new Promise(resolve => { finish = resolve; });
+        const timer = page.setTimeout(() => {
+            timers.delete(timer);
+            try {
+                if (!stopped)
+                    fn();
+            }
+            finally {
+                finish();
+            }
+        }, delay);
+        timers.set(timer, { done, finish });
         return timer;
+    };
+    const cancelTimer = (timer) => {
+        page.clearTimeout(timer);
+        timers.get(timer)?.finish();
+        timers.delete(timer);
     };
     const element = (event) => {
         const el = event.composedPath?.().find((node) => node?.nodeType === 1) || event.target;
@@ -208,11 +223,13 @@
             return;
         const at = Date.now();
         const pending = pendingInputs.get(el) || { before: undefined, at, timer: null };
-        if (pending.timer) {
-            page.clearTimeout(pending.timer);
-            timers.delete(pending.timer);
-        }
-        pending.timer = later(() => { pendingInputs.delete(el); emit("input", at, el, pending.before, undefined, "observed", undefined, pending.at); }, inputDelayMs);
+        if (pending.timer)
+            cancelTimer(pending.timer);
+        const inputTarget = metadata(el);
+        pending.timer = later(() => {
+            pendingInputs.delete(el);
+            emit("input", at, el, pending.before, undefined, "observed", undefined, pending.at, inputTarget);
+        }, inputDelayMs);
         pendingInputs.set(el, pending);
     });
     for (const name of ["wheel", "touchmove"])
@@ -237,10 +254,8 @@
         // Pages scroll themselves (live feeds, streamed answers); only user scrolling is a step.
         if (Date.now() - lastUserInput > 1_000)
             return;
-        if (scrollTimer) {
-            page.clearTimeout(scrollTimer);
-            timers.delete(scrollTimer);
-        }
+        if (scrollTimer)
+            cancelTimer(scrollTimer);
         const at = Date.now();
         if (!scrollTimer)
             firstScrollAt = at;
@@ -257,11 +272,11 @@
             previousUrl = location.href;
             later(() => emit("navigation", at));
         });
-    page[slot] = { stop() {
+    page[slot] = { checkpoint: () => Promise.all([...timers.values()].map(timer => timer.done)), stop() {
             stopped = true;
             controller.abort();
-            for (const timer of timers)
-                page.clearTimeout(timer);
+            for (const timer of timers.keys())
+                cancelTimer(timer);
             timers.clear();
             pendingInputs.clear();
             pendingActions.clear();

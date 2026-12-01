@@ -266,22 +266,33 @@ export class ExternalBrowserBridge {
   async refreshTabs(browser?: "chrome" | "edge"): Promise<void> {
     const clients = [...this.clients.entries()].filter(([, client]) => client.authorized
       && (!browser || client.browser === browser) && client.socket.readyState === WebSocket.OPEN);
-    await Promise.all(clients.map(([connectionId, client]) => {
-      const id = `${connectionId}:${this.nextId++}`;
-      return new Promise<unknown>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.pending.delete(id);
-          reject(new Error("Browser extension page refresh timed out"));
-        }, 4_000);
-        timer.unref?.();
-        this.pending.set(id, { resolve, reject, timer, cleanup: () => undefined });
-        try { client.socket.send(JSON.stringify({ type: "refresh_tabs", id })); }
-        catch (error) {
-          clearTimeout(timer); this.pending.delete(id);
-          reject(error instanceof Error ? error : new Error("External browser disconnected"));
-        }
-      });
-    }));
+    await Promise.all(clients.map(([connectionId, client]) =>
+      this.requestExtensionControl(connectionId, client, "refresh_tabs")));
+  }
+
+  async checkpointTeachingBrowserHistory(): Promise<boolean> {
+    const clients = [...this.clients.entries()].filter(([, client]) => client.authorized && client.capabilities.has("browserHistory"));
+    const results = await Promise.allSettled(clients.map(([connectionId, client]) =>
+      client.capabilities.has("browserHistoryCheckpoint")
+        ? this.requestExtensionControl(connectionId, client, "browser_history_checkpoint") : false));
+    return results.every(result => result.status === "fulfilled" && result.value === true);
+  }
+
+  private requestExtensionControl(connectionId: string, client: Client, type: "refresh_tabs" | "browser_history_checkpoint") {
+    const id = `${connectionId}:${this.nextId++}`;
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(type === "refresh_tabs" ? "Browser extension page refresh timed out" : "Browser History checkpoint timed out"));
+      }, 4_000);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer, cleanup: () => undefined });
+      try { client.socket.send(JSON.stringify({ type, id })); }
+      catch (error) {
+        clearTimeout(timer); this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error("External browser disconnected"));
+      }
+    });
   }
 
   /** Opens a background tab beside the source tab, or in the browser's current window, and resolves once it is offered. */

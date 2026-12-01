@@ -28,6 +28,8 @@ export interface BrowserSemanticHistoryEvent {
   version: 1;
   eventId: string;
   observedAt: number;
+  capturedAt?: number;
+  targetObservedAt?: number;
   firstObservedAt?: number; // Older extensions only timestamped publication.
   generation: string;
   documentId: string;
@@ -175,6 +177,10 @@ export function prepareBrowserHistoryEvent(payload: unknown, context: BrowserHis
   }).observe)) return null;
   const target = payload.target as BrowserHistoryTarget | undefined;
   const sensitive = [target, ...states.map(state => state?.target)].some(sensitiveTarget);
+  // Teach can keep the edit-time value across a stop. History keeps its original result-time snapshot.
+  const inputTargetSampled = payload.action === "input" && payload.targetObservedAt === payload.observedAt;
+  const resultTarget = inputTargetSampled && context.teachingLeaseStartedAt === undefined
+    ? (payload.after as BrowserHistoryState | undefined)?.target ?? target : target;
   const actorEvidence = context.actorEvidence;
   const actor: BrowserHistoryActor = actorEvidence?.kind === "memmy_command" && id(actorEvidence.commandId) ? "agent"
     : actorEvidence?.kind === "native_input" && id(actorEvidence.eventId) ? "human" : "unknown";
@@ -185,7 +191,7 @@ export function prepareBrowserHistoryEvent(payload: unknown, context: BrowserHis
     action: payload.action as BrowserHistoryAction,
     phase: phase as BrowserHistoryPhase,
     ...(typeof payload.interactionId === "string" ? { interactionId: payload.interactionId } : {}),
-    ...(target ? { target: targetEvidence(target, intent.captureText, sensitive) } : {}),
+    ...(resultTarget ? { target: targetEvidence(resultTarget, intent.captureText, sensitive) } : {}),
     ...(payload.before ? { before: stateEvidence(payload.before as BrowserHistoryState, intent.captureText, sensitive) } : {}),
     ...(payload.after ? { after: stateEvidence(payload.after as BrowserHistoryState, intent.captureText, sensitive) } : {}),
     ...(typeof payload.key === "string" ? { key: sensitive || payload.key.length === 1 ? "[REDACTED]" : redactSensitive(payload.key) } : {}),

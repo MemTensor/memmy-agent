@@ -146,6 +146,7 @@ describe("isolated passive browser History transport", () => {
     test.tab.url = "https://work.test/form?query=fixture";
     test.handlers.update(7, { url: test.tab.url }, { ...test.tab });
     expect(test.revocations).toHaveLength(0);
+    expect(await test.configure(sender({ url: test.tab.url }))).toMatchObject({ leaseId: configuration.leaseId });
     expect(await test.emit(configuration, sender({ url: test.tab.url }))).toEqual({ accepted: true });
     test.handlers.update(7, { status: "loading" }, { ...test.tab });
     expect(test.revocations).toHaveLength(1);
@@ -154,6 +155,18 @@ describe("isolated passive browser History transport", () => {
     test.handlers.update(7, { url: test.tab.url, status: "loading" }, { ...test.tab });
     expect(test.revocations).toHaveLength(2);
     expect(await test.emit(renewed, sender({ url: test.tab.url }))).toEqual({ accepted: false });
+    test.background.close();
+  });
+
+  it("ends the old grant when authorization fails on an in-page URL change", async () => {
+    const test = harness(); test.permit(); const first = await test.configure();
+    test.tab.url += "?q=restricted";
+    const current = sender({ url: test.tab.url });
+    test.setAllowed(false);
+    expect(await test.emit(first, current)).toEqual({ accepted: false });
+    test.setAllowed(true);
+    expect((await test.configure(current)).leaseId).not.toBe(first.leaseId);
+    expect(await test.emit(first, current)).toEqual({ accepted: false });
     test.background.close();
   });
 

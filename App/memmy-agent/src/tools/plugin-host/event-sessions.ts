@@ -50,7 +50,7 @@ export class PluginEventSessions {
   private readonly timer: ReturnType<typeof setInterval>;
   private closing = false;
   constructor(private readonly options: { dataRoot: string; source?: EventCaptureSource;
-    browserEnhancement?: { acquire(sessionId: string, directory: string, consentedAt: number, isOpen: () => boolean): Promise<EventCaptureSubscription> };
+    browserEnhancement?: { acquire(sessionId: string, directory: string, consentedAt: number, endTime: () => number): Promise<EventCaptureSubscription> };
     permissions: () => Promise<HistoryPermissions>; now?: () => number }) {
     fs.mkdirSync(options.dataRoot, { recursive: true });
     // A Host crash never resumes acquisition. Keep the partial evidence.
@@ -175,7 +175,7 @@ export class PluginEventSessions {
         if (owner === "teach-mode" && this.options.browserEnhancement) {
           try {
             const enhancement = await this.options.browserEnhancement.acquire(session.id, this.folder(owner, session.id), consentedAt,
-              () => !controller.signal.aborted && session?.endedAt === null);
+              () => controller.signal.aborted ? -Infinity : session?.endedAt ? Date.parse(session.endedAt) : Infinity);
             subscription = withBrowserEnhancement(subscription, enhancement);
           } catch {
             session.limitations.push("Browser enhancement is unavailable; desktop recording continues.");
