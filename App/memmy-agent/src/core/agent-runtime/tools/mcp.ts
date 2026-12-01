@@ -696,7 +696,10 @@ export class MCPToolWrapper extends Tool {
     }
     if (context?.abortSignal?.aborted) return "(MCP tool call was cancelled)";
     const meta = this.sendMemmyContext ? pluginCallMeta(context) : undefined;
-    const turnId = this.requestContext.get()?.metadata?.turn_id;
+    const requestMetadata = this.requestContext.get()?.metadata;
+    const uiLanguage = requestMetadata?.webui_language;
+    if (meta && (uiLanguage === "zh-CN" || uiLanguage === "en-US")) meta["memmy.dev/ui-language"] = uiLanguage;
+    const turnId = requestMetadata?.turn_id;
     if (meta && typeof turnId === "string") meta["memmy.dev/turn-id"] = turnId;
     const ready = PRIVATE_SKILL_READY.get(this.session)?.get(context?.sessionKey ?? "default");
     if (meta && ready?.size) meta["memmy.dev/private-skills-ready"] = JSON.stringify([...ready.values()]);

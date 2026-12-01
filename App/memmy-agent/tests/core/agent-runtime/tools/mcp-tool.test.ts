@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { RequestContext } from "../../../../src/core/agent-runtime/tools/context.js";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -210,6 +211,17 @@ describe("MCPToolWrapper execution", () => {
     callTool.mockClear();
     await new MCPToolWrapper({ callTool }, "external", toolDef("demo"), 0.1).execute({}, context);
     expect(callTool).toHaveBeenCalledWith("demo", {}, 0.1, undefined, undefined);
+  });
+
+  it("passes the desktop language to plugins without reading it from model arguments", async () => {
+    const callTool = vi.fn(async (..._args: any[]) => ({ content: [new FakeTextContent("ok")] }));
+    const wrapper = new MCPToolWrapper({ callTool }, "plugins", toolDef("demo"), 0.1);
+    wrapper.setContext(new RequestContext({ metadata: { webui_language: "en-US" } }));
+    await wrapper.execute({ language: "zh-CN" });
+    expect(callTool.mock.calls[0]?.[3]).toMatchObject({ "memmy.dev/ui-language": "en-US" });
+    wrapper.setContext(new RequestContext({ metadata: { webui_language: "zh-CN" } }));
+    await wrapper.execute({ language: "en-US" });
+    expect(callTool.mock.calls[1]?.[3]).toMatchObject({ "memmy.dev/ui-language": "zh-CN" });
   });
 
   it("preserves images and structured content returned by MCP tools", async () => {

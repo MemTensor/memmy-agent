@@ -32,6 +32,8 @@
 
 </div>
 
+Current release branch: **v1.2.801**. Literature review card language follows the desktop interface language with plugin **0.5.66**. See [Changelog](changelog.md).
+
 <a id="what"></a>
 
 ## What Is Memmy?
