@@ -402,6 +402,42 @@ describe("preparing evidence for six-hour L1 aggregation", () => {
     expect(fs.readFileSync(file, "utf8")).toContain("Matched all parent revisions");
   });
 
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("rechecks a rollup after access to its parent recording is restored", () => {
+    const parent = seed(10);
+    const other = seed(10, "", new Date(start.getTime() + 86_400_000));
+    const dir = path.join(root, "recordings", "segments", parent.replace("-10min-summary", ""));
+    const raw = path.join(dir, "events.jsonl");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(raw, "original activity");
+    const digest = createHash("sha256").update("original activity").digest("hex");
+    const md = fs.readFileSync(historyFile(parent), "utf8").replace("source_type:", `summary_input_sha256: ${digest}\nsource_type:`);
+    fs.writeFileSync(historyFile(parent), md);
+    const service = serviceAt();
+    service.realignRollups();
+    const revisions = new Map(evidence(service).map(row => [row.id, row.revision]));
+    const results = new Map([
+      [rollupId, { memoryId: "rollup", revision: revisions.get(rollupId)!, title: "Rollup L1", text: "Original account",
+        parentRevisions: [[parent, revisions.get(parent)!]] }],
+      [other, { memoryId: "other", revision: revisions.get(other)!, title: "Independent L1", text: "Separate account" }],
+    ]);
+    const apply = () => (service as unknown as { applyL1Summaries(items: Map<string, object>): void }).applyL1Summaries(results);
+    const original = fs.readFileSync(historyFile(rollupId), "utf8");
+    fs.appendFileSync(raw, "\nnew activity");
+    fs.chmodSync(dir, 0o600);
+    try {
+      expect(apply).toThrow(/EACCES/);
+      expect(fs.readFileSync(historyFile(rollupId), "utf8")).toBe(original);
+      expect(fs.readFileSync(historyFile(other), "utf8")).toContain("Independent L1");
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+    apply();
+    expect(fs.readFileSync(historyFile(rollupId), "utf8")).toBe(original);
+    fs.writeFileSync(raw, "original activity"); // The pending result again matches the readable evidence.
+    apply();
+    expect(fs.readFileSync(historyFile(rollupId), "utf8")).toContain("Original account");
+  });
+
   it("continues listing independent evidence when a parent's raw stream cannot be read", () => {
     const parent = seed(10);
     const other = seed(10, "", new Date(start.getTime() + 86_400_000));

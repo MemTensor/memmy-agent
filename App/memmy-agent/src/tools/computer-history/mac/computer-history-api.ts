@@ -1455,9 +1455,18 @@ export class ComputerHistoryDemoService {
   }
 
   private evidenceStillCurrent(entry: MarkdownEntry): boolean {
-    const raw = this.eventStreamPathFor(entry.id);
+    const segmentId = canonicalSegmentId(entry.id);
+    if (!segmentId) return true; // A rollup is checked through its parents.
+    const dir = path.join(this.segmentsDirectory, segmentId);
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return true;
+    if (this.segmentDirectoryFor(entry.id) !== dir) return false;
+    // Retention may remove the stream. A permission error must reach the per-record error handler.
+    const raw = path.join(dir, "events.jsonl");
+    const stat = fs.lstatSync(raw, { throwIfNoEntry: false });
+    if (!stat) return true;
+    if (!stat.isFile()) throw new Error("Computer History event stream is not a regular file");
     const digest = readFrontmatterValue(entry.markdown, "summary_input_sha256");
-    return !raw || !digest || hashBytes(fs.readFileSync(raw)) === digest;
+    return !digest || hashBytes(fs.readFileSync(raw)) === digest;
   }
 
   private memoryEvidence(onError?: (error: unknown) => void): HistoryEvidence[] {
