@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { zstdCompressSync } from "node:zlib";
 import { createSourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
 import type { ConversationMessage, SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { cleanQuestion, createLocalSessionReader, isInternalUserMessage } from "../local-session-reader.js";
@@ -31,7 +35,8 @@ describe("local session reader", () => {
     for (let index = 0; index < 40; index += 1) {
       const id = `c-${String(index).padStart(2, "0")}`;
       const at = new Date(start - index * 60_000).toISOString();
-      // 最前面 6 个是空记录，和真实目录里没有人工提问的记录一样，占窗口但不进列表。
+      // The first 6 are empty records, like records with no human question in a real directory: they take up window
+      // space without entering the list.
       messages.push(index < 6
         ? message("codex", id, "system", "boot", at, "/repo")
         : message("codex", id, "user", `第 ${index} 个问题`, at, "/repo"));
@@ -41,7 +46,7 @@ describe("local session reader", () => {
     const { sessions } = await reader.available({ limit: 30 });
 
     expect(sessions).toHaveLength(30);
-    // 补上的是更早的任务，空记录不会出现在列表里。
+    // What fills the gap are older tasks, and empty records never enter the list.
     expect(sessions.map((session) => session.conversationId))
       .toEqual(Array.from({ length: 30 }, (_, index) => `c-${String(index + 6).padStart(2, "0")}`));
   });
@@ -50,7 +55,8 @@ describe("local session reader", () => {
     const windows: number[] = [];
     const messages: ConversationMessage[] = [];
     const start = Date.UTC(2026, 9, 21, 12, 0, 0);
-    // 前 12 条是空记录：按 limit 算的窗口凑不满列表，旧实现会从零再扫一个更大的窗口。
+    // The first 12 are empty records: a window based on limit falls short of the list, and the old implementation
+    // rescanned from scratch with a wider window.
     for (let index = 0; index < 200; index += 1) {
       const id = `c-${String(index).padStart(3, "0")}`;
       const at = new Date(start - index * 60_000).toISOString();
@@ -66,11 +72,12 @@ describe("local session reader", () => {
         return windowed.scan(options);
       }
     };
-    const reader = readerWith([counted]);
+    // Sessions per source is fixed at 30 here: this case watches "the window is scanned once", not the default value.
+    const reader = createLocalSessionReader({ registry: createSourceRegistry([counted]), snapshotTtlMs: 0, sessionsPerSource: 30 });
 
     const { sessions } = await reader.available({ limit: 30 });
 
-    // 一次遍历、取能到达的最宽窗口（min(200, 30 * 4)），不再逐级重扫。
+    // A single pass at the widest window it can reach (min(200, 30 * 4)), with no progressive rescan.
     expect(windows).toEqual([120]);
     expect(sessions).toHaveLength(30);
     expect(sessions[0]?.conversationId).toBe("c-012");
@@ -115,7 +122,8 @@ describe("local session reader", () => {
       registry: createSourceRegistry([fakeAdapter("codex", "Codex", messages)]),
       snapshotTtlMs: 15_000,
       now: () => clock,
-      // 说不清有没有变的存储：过期后照旧先答旧列表、后台再扫。摘要能确定的存储见另一个测试。
+      // A store whose digest cannot be determined: once expired it still answers from the old list first and scans in
+      // the background. A store with a knowable digest is covered by another test.
       storeDigest: async () => null
     });
 
@@ -184,16 +192,90 @@ describe("local session reader", () => {
       .rejects.toThrow(/At most 50/u);
   });
 
+  it("tells an archived session apart from one that is gone when the archive cannot be decompressed", async () => {
+    const scanned: number[] = [];
+    const adapter: SourceAdapter = {
+      descriptor: { sourceId: "codex", displayName: "Codex", builtin: true, dataPath: "/fake/codex" },
+      detect: async () => true,
+      scan: async function* (options) {
+        scanned.push(options.maxScanTargets ?? 0);
+        yield message("codex", "c-live", "user", "明文会话里的问题", "2026-10-21T08:00:00.000Z", "/repo");
+      }
+    };
+    const reader = createLocalSessionReader({
+      registry: createSourceRegistry([adapter]),
+      snapshotTtlMs: 0,
+      // The index knows this one only has a compressed archive; the "missing" one answers null.
+      locateSessionFile: async (sourceId, conversationId) => {
+        if (sourceId !== "codex") return null;
+        return conversationId === "c-old" ? { path: "/does/not/matter.jsonl.zst", archived: true } : null;
+      }
+    });
+
+    // The archive cannot be opened (the file is gone): it says the compressed archive has no readable content rather
+    // than "the task is no longer on this machine".
+    await expect(reader.read({ sourceId: "codex", conversationId: "c-old" })).rejects.toMatchObject({
+      code: "toolkit_unsupported"
+    });
+    // A batch read lists the archives it cannot open separately and reads the rest as usual; an archive need not
+    // enter the scan, which could never read it anyway.
+    const batch = await reader.readMany({ sourceId: "codex", conversationIds: ["c-old", "c-live"] });
+    expect(batch.archived).toEqual(["c-old"]);
+    expect(batch.sessions.map((session) => session.conversationId)).toEqual(["c-live"]);
+    expect(scanned).toEqual([100]);
+  });
+
+  it("decompresses an archived session and reads it like a plain one", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "memmy-archive-test-"));
+    try {
+      const conversationId = "c-archived";
+      const archivePath = join(directory, `rollout-2026-10-01T08-00-00-${conversationId}.jsonl.zst`);
+      await writeFile(archivePath, zstdCompressSync(Buffer.from(codexRollout(conversationId), "utf8")));
+      const adapter: SourceAdapter = {
+        descriptor: { sourceId: "codex", displayName: "Codex", builtin: true, dataPath: directory },
+        detect: async () => true,
+        // The scan only sees plaintext: an archived task never reaches scan results and can only be read through the
+        // decompression path.
+        scan: async function* () {}
+      };
+      const reader = createLocalSessionReader({
+        registry: createSourceRegistry([adapter]),
+        snapshotTtlMs: 0,
+        locateSessionFile: async (sourceId, id) => sourceId === "codex" && id === conversationId
+          ? { path: archivePath, archived: true, workspacePath: "/repo" }
+          : null
+      });
+
+      const session = await reader.read({ sourceId: "codex", conversationId });
+      expect(session.title).toBe("存档里的问题");
+      expect(session.workspacePath).toBe("/repo");
+      expect(session.turns).toEqual([{
+        question: "存档里的问题",
+        reply: "存档里的回答",
+        steps: [],
+        startedAt: "2026-10-01T08:00:01.000Z"
+      }]);
+
+      // A batch read picks it up too, so it is no longer listed as having no readable content.
+      const batch = await reader.readMany({ sourceId: "codex", conversationIds: [conversationId] });
+      expect(batch.archived).toEqual([]);
+      expect(batch.sessions.map((item) => item.conversationId)).toEqual([conversationId]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("strips host-injected blocks and automation ids from titles", () => {
     expect(cleanQuestion("<environment_context>cwd</environment_context>帮我拉起服务")).toBe("帮我拉起服务");
     expect(cleanQuestion("Automation: MemOS 社区周报 Automation ID: abc")).toBe("MemOS 社区周报");
-    // 任务之间互相引用时留下的注释与引用前缀，不该出现在标题里
+    // Comments and quote prefixes left behind when tasks reference each other do not belong in a title
     expect(cleanQuestion("<!-- reply 2 --> > conversation_id 写入项目记忆时还是必填？ <!-- reply --> > 否"))
       .toBe("conversation_id 写入项目记忆时还是必填？ 否");
   });
 
   it("does not turn harness notes into questions or titles", async () => {
-    // Qoder 把打断标记、工作区说明与技能正文都写进用户消息；它们不是谁问的话。
+    // Qoder writes interrupt markers, workspace descriptions and skill bodies into user messages; none of them is
+    // something a person asked.
     expect(isInternalUserMessage("[Request interrupted by user for tool use]")).toBe(true);
     expect(isInternalUserMessage("Base directory for this skill: ~/.qoder/skills/memmy-project")).toBe(true);
     expect(isInternalUserMessage("Repository: MemOS-WorkSpace 聚合工作区\nBranch: local\n\n== Root-level Directory Tree (depth 2) ==\n.")).toBe(true);
@@ -293,4 +375,24 @@ function message(
     rawMeta,
     ...(sessionTitle ? { sessionTitle } : {})
   };
+}
+
+/** A minimal Codex rollout: the archive tests need one question, one reply and a turn completion marker. */
+function codexRollout(conversationId: string): string {
+  const rows = [
+    { type: "session_meta", timestamp: "2026-10-01T08:00:00.000Z", payload: { id: conversationId, cwd: "/repo" } },
+    { type: "turn_context", timestamp: "2026-10-01T08:00:00.000Z", payload: { turn_id: "t-1", cwd: "/repo" } },
+    {
+      type: "response_item",
+      timestamp: "2026-10-01T08:00:01.000Z",
+      payload: { type: "message", role: "user", content: [{ type: "input_text", text: "存档里的问题" }] }
+    },
+    {
+      type: "response_item",
+      timestamp: "2026-10-01T08:00:03.000Z",
+      payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "存档里的回答" }] }
+    },
+    { type: "event_msg", timestamp: "2026-10-01T08:00:04.000Z", payload: { type: "task_complete", turn_id: "t-1" } }
+  ];
+  return `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
 }

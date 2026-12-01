@@ -6,7 +6,7 @@
  * time for the same conversation, otherwise a session would read one way in the list and another after it is
  * uploaded. The rules therefore live here, once, and both paths finish a session through {@link finishSession}.</p>
  */
-import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import type { ConversationMessage, SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import type { LocalSession, LocalSessionTurn } from "./local-session-reader.js";
 import { directoryName } from "./session-group.js";
 import type { SessionGrouper } from "./session-group.js";
@@ -20,6 +20,59 @@ export interface SessionBuilder {
   turns: LocalSessionTurn[];
   /** The title the agent generated; the last one seen wins, since an agent may retitle as the work changes. */
   nativeTitle: string;
+}
+
+/**
+ * Records one message into the builder of the session it belongs to.
+ *
+ * <p>All three read paths share this rule: the full scan, the metadata read that only touches both ends of a file,
+ * and the decompression of old archives. Whichever path a session is read through, its questions, replies and tool
+ * steps should come out the same.</p>
+ */
+export function appendMessage(builder: SessionBuilder, message: ConversationMessage): void {
+  builder.workspacePath ??= message.workspacePath;
+  if (message.createdAt > builder.updatedAt) {
+    builder.updatedAt = message.createdAt;
+  }
+  const nativeTitle = message.sessionTitle?.trim();
+  if (nativeTitle) {
+    builder.nativeTitle = nativeTitle;
+  }
+  if (message.role === "system") {
+    return;
+  }
+  if (message.role === "user") {
+    // What the host and the agent itself write into a user message does not count as a question: interrupt markers,
+    // workspace descriptions, skill bodies.
+    if (isInternalUserMessage(message.content)) return;
+    builder.turns.push({ question: stripInjectedContext(message.content), reply: "", steps: [], startedAt: message.createdAt });
+    return;
+  }
+  let turn = builder.turns.at(-1);
+  if (!turn) {
+    turn = { question: "", reply: "", steps: [], startedAt: message.createdAt };
+    builder.turns.push(turn);
+  }
+  if (message.role === "assistant") {
+    const text = message.content.trim();
+    if (text) {
+      turn.reply = turn.reply ? `${turn.reply}\n\n${text}` : text;
+    }
+    return;
+  }
+  turn.steps.push(toolName(message));
+}
+
+/**
+ * Tool steps keep only the tool name: the step content adds no incremental value and would bloat a shared copy
+ * several times over.
+ */
+function toolName(message: ConversationMessage): string {
+  const fromMeta = message.rawMeta?.toolName;
+  if (typeof fromMeta === "string" && fromMeta.trim()) {
+    return fromMeta.trim();
+  }
+  return /^Tool:\s*(\S+)/u.exec(message.content)?.[1] ?? "tool";
 }
 
 /**
@@ -51,26 +104,28 @@ export function finishSession(
 }
 
 /**
- * 任务的第一条用户消息常常是宿主注入的上下文（AGENTS.md、推荐插件、环境说明、文件清单），
- * 直接拿来当标题会出现大量重复且无意义的条目。这里把它剥掉，留下人真正问的那句。
+ * The first user message of a task is often context the host injected (AGENTS.md, recommended plugins, environment
+ * description, file list), and using it as a title produces many duplicated, meaningless entries. This strips that
+ * away and keeps the sentence the person actually asked.
  */
 export function cleanQuestion(text: string): string {
   let value = text;
-  // 宿主注入的整块内容：已知标签 + 任意带属性/无属性的成对标签
+  // Whole blocks the host injected: known tags plus any paired tag, with or without attributes
   value = value.replace(/<(recommended_plugins|environment_context|user_instructions|system[_-]reminder|pasted_content|local-command-[a-z]+)(?:\s[^>]*)?>[\s\S]*?<\/\1>/giu, " ");
-  // HTML 注释与引用前缀：Agent 之间互相引用任务时留下 `<!-- reply 2 --> > 原话` 这类排版标记，不该出现在标题里
+  // HTML comments and quote prefixes: when agents reference each other's tasks they leave markers such as
+  // `<!-- reply 2 --> > original text`, which should not appear in a title
   value = value.replace(/<!--[\s\S]*?-->/gu, " ");
   value = value.replace(/(^|[\n。！？；：])\s*>\s*/gu, "$1 ");
-  // 自动任务：只保留任务名，去掉 ID 与 memory 路径
+  // Automation: keep the task name only, dropping the ID and the memory path
   const automation = /^Automation:\s*([^\n]+?)\s*(?:Automation ID|$)/iu.exec(value.trim());
   if (automation) {
     value = automation[1] ?? value;
   }
   const lines = value
     .split("\n")
-    // 引用前缀 `> ` 只是排版，去掉后才是原话
+    // The `> ` quote prefix is formatting only; the original text starts after it
     .map((line) => line.replace(/^\s*>\s?/u, ""))
-    // markdown 标题式的文件说明、文件清单头、代码围栏
+    // Markdown heading style file descriptions, file list headers, and code fences
     .filter((line) => {
       const trimmed = line.trim();
       if (/^```/u.test(trimmed)) return false;
@@ -83,50 +138,54 @@ export function cleanQuestion(text: string): string {
 }
 
 /**
- * 有些内容写在用户消息里，但没有人说过：
- * - `[Request interrupted by user for tool use]`：按停止键时宿主补的一条；
- * - `Repository: … / Branch: …` 加一整棵目录树：宿主在开头塞的工作区说明；
- * - `Base directory for this skill:`：Agent 加载技能时把技能正文写了进来。
- * 它们不该成为一问，也不该被拿来当任务标题。
+ * Some content appears in user messages without anybody having said it:
+ * - `[Request interrupted by user for tool use]`: a line the host adds when the stop key is pressed;
+ * - `Repository: … / Branch: …` plus a whole directory tree: the workspace description the host puts at the front;
+ * - `Base directory for this skill:`: the agent writes the skill body in when it loads a skill.
+ * None of them should become a question, nor be used as a task title.
  */
 export function isInternalUserMessage(text: string): boolean {
   const trimmed = text.trim();
-  // 按停止键时宿主补的一句：先写打断标记，有时只写这句指令
+  // The line the host adds when the stop key is pressed: it writes an interrupt marker first, and sometimes writes
+  // only this instruction
   if (/^\[Request interrupted by user[^\]]*\]/iu.test(trimmed)) return true;
   if (/^Do not call any more tools\./iu.test(trimmed)) return true;
   if (/^Base directory for this skill:/iu.test(trimmed)) return true;
-  // 工作区与模块说明：一段标签加一整棵目录树
+  // Workspace and module descriptions: a block of tags plus a whole directory tree
   if (/^Repository:[^\n]*\nBranch:[^\n]*/iu.test(trimmed) && /==\s*Root-level Directory Tree/iu.test(trimmed)) return true;
   return /^Module: [^\n]*\nSlug:/iu.test(trimmed) && /Directory tree for this module/iu.test(trimmed);
 }
 
-/** 判断一段用户消息像不像人真的问的问题，而不是宿主或自动化塞进来的模板。 */
+/**
+ * Whether a user message reads like something a person actually asked, rather than a template injected by the host or
+ * an automation.
+ */
 export function isHumanQuestion(text: string): boolean {
   if (text.length < 4 || !/[\p{L}\p{N}]/u.test(text)) {
     return false;
   }
-  // 纯链接、纯路径
+  // A bare link or a bare path
   if (/^(https?:\/\/\S+|\/\S+|@\S+)$/u.test(text)) {
     return false;
   }
-  // 常见注入模板的开头
+  // Openings of common injected templates
   if (/^(你现在的任务是|你的任务是|You are an? (AI|assistant)|Your task is|You MUST follow|Please follow these steps|Target file this round|Current (file|working))/iu.test(text)) {
     return false;
   }
-  // 文档标题、残留标签、以链接开头的消息：都不是「人问的那句话」
+  // Document headings, leftover tags, messages starting with a link: none of these is "the sentence a person asked"
   if (/^#/u.test(text) || /^<\/?[a-z]/iu.test(text) || /^https?:\/\//u.test(text)) {
     return false;
   }
-  // 以标点或代码围栏开头的碎片
+  // A fragment starting with punctuation or a code fence
   if (/^[.。,、:：\-–—]\s*/u.test(text) && !/[一-龥]/u.test(text.slice(0, 4))) {
     return false;
   }
-  // 链接占了大半内容
+  // Links make up most of the content
   const urlChars = text.match(/https?:\/\/\S+/gu)?.join("").length ?? 0;
   if (urlChars > 0 && urlChars / text.length > 0.6) {
     return false;
   }
-  // 一大段文件清单式的 markdown
+  // A long markdown listing of files
   if ((text.match(/\n#/gu)?.length ?? 0) >= 2) {
     return false;
   }
@@ -144,7 +203,10 @@ function collapse(text: string): string {
   return text.replace(/\s+/gu, " ").trim();
 }
 
-/** 选一个能代表任务的标题：优先人问的第一句，否则退回到目录或时间。 */
+/**
+ * Picks a title that represents the task: the person's first question when there is one, otherwise the directory or
+ * the time.
+ */
 function pickTitle(
   questions: readonly string[],
   adapter: SourceAdapter,

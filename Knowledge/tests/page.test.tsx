@@ -84,7 +84,7 @@ it("shows management only, with recall off by default and no exposed saved secre
   expect(container.textContent).not.toContain("内容(0)");
   expect(container.textContent).not.toMatch(/文件\s*\(\d+\)/);
   expect(container.textContent).not.toMatch(/\d+ 个文件/);
-  // 侧边栏分组数量与可创建上限
+  // Group counts in the sidebar and the creation limit
   expect(container.querySelector(".mk-group-title")?.textContent).toBe(
     "个人 (1)",
   );
@@ -307,6 +307,72 @@ it("keeps long file names inside the name column and exposes the full name on ho
   expect(styles).toContain(
     ".mk-fname-wrap:hover .mk-fname-tooltip{opacity:1;visibility:visible;",
   );
+});
+
+it("lists a base linked through a collaboration project as shared, without a personal recall switch", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const state: KnowledgeSettings = {
+    authenticated: true,
+    enabled: false,
+    serviceAvailable: true,
+    bases: [
+      {
+        id: "project-base",
+        name: "项目资料",
+        selected: false,
+        shared: true,
+        ownerName: "丰盈锦鲤",
+        viaProject: true,
+      },
+    ],
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: URL) => {
+      const path = String(url);
+      if (path.includes("/files"))
+        return new Response(JSON.stringify({ files: [], total: 0, page: 1 }));
+      if (path.includes("/folders"))
+        return new Response(JSON.stringify({ folders: [] }));
+      return new Response(JSON.stringify(state));
+    }),
+  );
+  const container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => {
+    root!.render(
+      <KnowledgePage
+        connection={{
+          baseUrl: "http://localhost:1234",
+          localToken: "local-test",
+        }}
+      />,
+    );
+  });
+
+  // The sidebar keeps the shared presentation: it appears under the shared group and states who it came from.
+  const side = container.querySelector(".mk-side");
+  expect(side?.textContent).toContain("共享 (1)");
+  expect(side?.textContent).toContain("项目资料");
+  expect(side?.textContent).toContain("来自 丰盈锦鲤");
+
+  const row = [...container.querySelectorAll('[role="button"]')].find(
+    (item) => item.textContent?.includes("项目资料"),
+  )!;
+  await act(async () => {
+    row.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+
+  const header = container.querySelector(".mk-kbheader-readonly");
+  expect(header?.querySelector("h1")?.textContent).toContain("项目资料");
+  // It explains where the base is visible from and its recall scope, and no longer offers a personal recall switch:
+  // it takes part in recall only inside project tasks.
+  expect(header?.textContent).toContain("项目成员可检索，仅在项目任务中参与召回");
+  expect(header?.querySelector('[role="switch"]')).toBeNull();
+  expect(header?.querySelector(".mk-recall-inline")).toBeNull();
+  expect(container.querySelector('[aria-label="更多操作"]')).toBeNull();
+  expect(container.textContent).not.toContain("直接上传");
 });
 
 it("removes a knowledge base from the list without waiting for delete to finish", async () => {
@@ -534,7 +600,7 @@ it("shows a centered sign-in empty state without extra copy", async () => {
     button.textContent?.includes("登录 Memmy"),
   );
   expect(signIn?.className).toContain("mk-primary");
-  // 未登录时不出现知识库目录侧栏，也不出现分隔条
+  // While signed out there is no knowledge base sidebar and no drag divider
   expect(container.querySelector(".mk-side")).toBeNull();
   expect(container.querySelector(".mk-resize")).toBeNull();
   expect(container.querySelector(".mk-new-btn")).toBeNull();
@@ -645,7 +711,7 @@ it("shows a centered retry empty state when knowledge is unavailable", async () 
   expect(container.textContent).not.toContain("还没有知识库");
   expect(container.textContent).not.toContain("可创建的知识库");
   expect(container.querySelector(".mk-illust-warn")).not.toBeNull();
-  // 服务不可用时同样不出现目录侧栏
+  // The sidebar is also absent when the service is unavailable
   expect(container.querySelector(".mk-side")).toBeNull();
   expect(container.querySelector(".mk-resize")).toBeNull();
   expect(

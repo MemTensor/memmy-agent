@@ -4062,6 +4062,9 @@ export class AgentLoop {
       metadata: {
         ...(msg.metadata ?? {}),
         ...(finalContentStreamed && !["error", "toolError"].includes(stopReason) ? { streamed: true } : {}),
+        // How the turn ended. A turn can end normally after an error, so a reader that judges whether the work was
+        // actually done (member assist) needs the stop reason, not just the presence of a final message.
+        ...(stopReason ? { stopReason } : {}),
         ...(turnLatencyMs != null ? { latencyMs: Math.trunc(turnLatencyMs) } : {}),
         ...(modelErrorCategory ? { modelErrorCategory } : {}),
         ...(modelErrorCategory && errorDetail ? { modelErrorDetail: errorDetail } : {}),

@@ -41,6 +41,7 @@ const running: WebSocketChannel[] = [];
 const tmpDirs: string[] = [];
 const originalMemmyAgentConfig = process.env.MEMMY_CONFIG;
 const originalMemmyAgentDataDir = process.env.MEMMY_AGENT_DATA_DIR;
+const originalMemmyHome = process.env.MEMMY_HOME;
 
 afterEach(async () => {
   await Promise.all(running.splice(0).map((channel) => channel.stop()));
@@ -54,6 +55,8 @@ afterEach(async () => {
   else process.env.MEMMY_CONFIG = originalMemmyAgentConfig;
   if (originalMemmyAgentDataDir === undefined) delete process.env.MEMMY_AGENT_DATA_DIR;
   else process.env.MEMMY_AGENT_DATA_DIR = originalMemmyAgentDataDir;
+  if (originalMemmyHome === undefined) delete process.env.MEMMY_HOME;
+  else process.env.MEMMY_HOME = originalMemmyHome;
 });
 
 describe("WebSocket HTTP route helpers", () => {
@@ -796,6 +799,88 @@ describe("WebSocket HTTP route helpers", () => {
     expect(listing.status).toBe(200);
     const sessions = (await listing.json() as any).sessions;
     expect(sessions.some((row: any) => row.key === seededBody.session_key && row.title === "First report")).toBe(true);
+  });
+
+  it("seeds a chat bound to a project and only writes the user message", async () => {
+    // The second step of the guide needs a task that already has a first sentence but no reply yet, and it has to
+    // land in the demo project.
+    const root = tmpRoot("memmy-ws-seed-project-");
+    const workspace = path.join(root, "project-root");
+    fs.mkdirSync(workspace);
+    const projectStore = new ProjectStore({ filePath: path.join(root, "projects.json") });
+    const project = projectStore.add(workspace, "existing", "演示项目");
+    const manager = new SessionManager(path.join(root, "sessions"));
+    const channel = makeChannel({ sessionManager: manager, projectStore, workspacePath: root });
+    const headers = withApiToken(channel);
+
+    const seeded = await channel.dispatchHttp(localConnection, {
+      path: "/api/webui/seed-chat",
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        user_text: "请小饭团查一下上次分享会一共来了多少人",
+        project_id: project.id,
+        title: "请小饭团查一下上次分享会一共来了多少人",
+      }),
+    });
+    expect(seeded?.status).toBe(200);
+    const seededBody = responseJson(seeded!);
+    expect(seededBody.chat_id).toMatch(/^[0-9a-f-]{36}$/i);
+
+    const session = manager.get(seededBody.session_key);
+    expect(session).toBeTruthy();
+    expect(session!.metadata.webuiProjectId).toBe(project.id);
+    expect(session!.metadata.webuiWorkspaceCwd).toBe(fs.realpathSync(workspace));
+
+    const thread = await channel.dispatchHttp(localConnection, {
+      path: `/api/sessions/${encodeURIComponent(seededBody.session_key)}/webui-thread`,
+      headers,
+    });
+    const threadBody = responseJson(thread!);
+    // Only the user sentence, with no pretended reply; this turn still counts as finished, so the UI does not show it
+    // as running.
+    expect(threadBody.messages.map((msg: any) => msg.role)).toEqual(["user"]);
+    expect(threadBody.messages[0].content).toBe("请小饭团查一下上次分享会一共来了多少人");
+    expect(threadBody.last_turn_closed).toBe(true);
+  });
+
+  it("refuses to seed into a project that does not exist", async () => {
+    // The project was removed or never existed: it answers with the status codes and reasons of project binding
+    // rather than creating a task of unclear ownership.
+    const root = tmpRoot("memmy-ws-seed-missing-");
+    const projectStore = new ProjectStore({ filePath: path.join(root, "projects.json") });
+    const channel = makeChannel({
+      sessionManager: new SessionManager(path.join(root, "sessions")),
+      projectStore,
+      workspacePath: root,
+    });
+    const headers = withApiToken(channel);
+
+    const seeded = await channel.dispatchHttp(localConnection, {
+      path: "/api/webui/seed-chat",
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        user_text: "查一下签到表",
+        project_id: "11111111-1111-4111-8111-111111111111",
+      }),
+    });
+    expect(seeded?.status).toBe(404);
+    expect(responseJson(seeded!)).toMatchObject({ error: "project_not_found" });
+  });
+
+  it("still needs the user message when seeding", async () => {
+    const root = tmpRoot("memmy-ws-seed-empty-");
+    const channel = makeChannel({ sessionManager: new SessionManager(root), workspacePath: root });
+    const headers = withApiToken(channel);
+
+    const seeded = await channel.dispatchHttp(localConnection, {
+      path: "/api/webui/seed-chat",
+      method: "POST",
+      headers,
+      body: JSON.stringify({ assistant_text: "只有回复没有提问" }),
+    });
+    expect(seeded?.status).toBe(400);
   });
 
   it("allows local renderer CORS preflight for WebUI bootstrap", async () => {
@@ -1777,6 +1862,54 @@ describe("WebSocket HTTP route helpers", () => {
     const channel = makeChannel({ config: { host: "0.0.0.0", tokenIssueSecret: "s3cret" } });
     const response = (channel as any).handleBootstrap(remoteConnection, { headers: { "X-Memmy-Agent-Auth": "s3cret" } });
     expect(response.status).toBe(200);
+  });
+
+  it("refuses to remove a local project another account still shares", async () => {
+    // Local project files are not per account, but shared bindings are stored per account. When signing in with
+    // another account, a project a previous account shared looks like an ordinary local project, and removing it
+    // would leave the cloud record pointing at a project that does not exist. The current account is ignored here and
+    // every record is scanned to catch it.
+    const root = tmpRoot();
+    process.env.MEMMY_AGENT_DATA_DIR = root;
+    // The binding records are stored under MEMMY_HOME, resolved the same way as collab-service's projectsDir.
+    process.env.MEMMY_HOME = root;
+    const projectFolder = path.join(root, "shared-project");
+    fs.mkdirSync(projectFolder, { recursive: true });
+    const projectStore = new ProjectStore({ filePath: path.join(root, "webui", "projects.json") });
+    const project = projectStore.add(projectFolder, "blank", "共享给别的账号");
+    const channel = makeChannel({ projectStore });
+    // A real removal also has to clear this project's tasks: that step belongs to the session deletion service, and a
+    // no-op is enough here.
+    channel.setSessionDeletionServices({
+      cronService: { removeWebuiJobsForSessionKeys: async () => undefined },
+    } as never);
+    const headers = withApiToken(channel);
+    const deleteRoute = `/api/projects/${encodeURIComponent(project.id)}`;
+    const linksDir = path.join(root, "projects", "online-project-1");
+    fs.mkdirSync(linksDir, { recursive: true });
+
+    fs.writeFileSync(path.join(linksDir, "links.json"), JSON.stringify({
+      projectId: "online-project-1",
+      accountId: "another-account",
+      localProjectId: project.id,
+    }), "utf8");
+
+    const blocked = await channel.dispatchHttp(localConnection, { path: deleteRoute, method: "DELETE", headers });
+    expect(blocked?.status).toBe(409);
+    expect(responseJson(blocked!)).toMatchObject({ code: "project_shared_elsewhere" });
+    // Being blocked means nothing was removed: the project is still in the local list.
+    expect(projectStore.listActive().map((item) => item.id)).toContain(project.id);
+
+    // Once that account stops sharing, the binding in the record is cleared and removal proceeds as usual.
+    fs.writeFileSync(path.join(linksDir, "links.json"), JSON.stringify({
+      projectId: "online-project-1",
+      accountId: "another-account",
+      localProjectId: null,
+    }), "utf8");
+
+    const removed = await channel.dispatchHttp(localConnection, { path: deleteRoute, method: "DELETE", headers });
+    expect(removed?.status).toBe(200);
+    expect(projectStore.listActive().map((item) => item.id)).not.toContain(project.id);
   });
 
   it("enforces bootstrap secrets even for localhost connections", () => {

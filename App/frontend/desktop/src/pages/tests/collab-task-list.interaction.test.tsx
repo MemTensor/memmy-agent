@@ -1,7 +1,10 @@
 // @vitest-environment happy-dom
 
 /**
- * The board displays a continuous, paginated task list with a member filter and row timestamps.
+ * The board's task list is split by member: the person's group comes first and every other member gets
+ * one; a group shows five rows by default and expands in place.
+ * Rows keep only the time, member information appears once in the group header, and a member who joined
+ * without tasks still gets a group that says "no tasks yet".
  */
 import { act } from "react";
 import type { ReactNode } from "react";
@@ -14,7 +17,7 @@ import { ASSIST_PANEL_WIDTH_STORAGE_KEY, READER_PANEL_WIDTH_STORAGE_KEY } from "
 
 const mocks = vi.hoisted(() => ({
   listProjects: vi.fn(),
-  // 已关联的其他 Agent：这些用例不涉及，空列表即可。
+  // Other linked Agents: these cases do not involve them, an empty list is enough.
   listAddedAgents: vi.fn().mockResolvedValue([]),
   listSessions: vi.fn(),
   getSyncProgress: vi.fn(),
@@ -25,7 +28,8 @@ const mocks = vi.hoisted(() => ({
   readSessionDetail: vi.fn(),
   listLocalSessions: vi.fn(),
   listMembers: vi.fn(),
-  /** 侧栏/看板用的本机任务列表与 dispatch：点开本人任务时要落到会话页。 */
+  /** The local task list and dispatch used by the sidebar and the board: opening the person's own task has
+   * to land on the session page. */
   tasks: [] as Array<{ sessionKey: string; projectId: string | null; title: string; archived?: boolean; updatedAt?: string }>,
   dispatch: vi.fn()
 }));
@@ -44,7 +48,8 @@ vi.mock("../app-frame.js", () => ({
 }));
 
 vi.mock("../../state/app-state.js", () => ({
-  // 内联在工厂里：vi.mock 会被提升到模块顶部，引用模块级常量会先在初始化前取到。
+  // Inlined in the factory: vi.mock is hoisted to the top of the module, so a module-level constant would
+  // be read before it is initialised.
   useOptionalAppState: () => ({
     state: {
       agent: {
@@ -68,7 +73,8 @@ const CLOUD_PROJECT = {
   localProjectId: "local-1"
 };
 
-/* 看板属于本机的项目，共享是它上面的一层；云端项目通过 localProjectId 挂到该项目上（见上面的 mock）。 */
+/* The board belongs to a local project and sharing is a layer on top of it; a cloud project hangs off
+ * that project through localProjectId (see the mock above). */
 
 /** A moment today, yesterday, or `daysAgo` days back, so the day headings are stable whatever the hour. */
 function daysBack(days: number, hour: number, minute: number): string {
@@ -107,26 +113,44 @@ async function flush(): Promise<void> {
   }
 }
 
-/** 成员筛选下拉的触发按钮。 */
-function trigger(): HTMLElement {
-  const element = document.querySelector<HTMLElement>("[aria-label='按成员筛选']");
-  if (!element) throw new Error("工具条里没有成员筛选下拉");
-  return element;
+/** The header of a member group, looked up by group key (`me` or `member:<nickname>`). The header is a
+ * container with the button role and also carries "Request assist". */
+function groupHead(name: string): HTMLElement {
+  const section = groupSection(name);
+  const head = section.querySelector<HTMLElement>("[data-collab-member-toggle]");
+  if (!head) throw new Error(`段落「${name}」没有段头`);
+  return head;
 }
 
-/** 点开下拉并选中一项：触发按钮是 combobox，菜单里是 role=option。 */
-function pickMember(label: string): void {
-  act(() => trigger().click());
-  const option = [...document.querySelectorAll<HTMLElement>("[role='option']")].find((node) => node.textContent?.trim() === label);
-  if (!option) throw new Error(`下拉里没有「${label}」`);
-  act(() => option.click());
+/** A whole member group. The person is stored as `me` and everyone else by nickname. */
+function groupSection(name: string): HTMLElement {
+  const wanted = name === "me" ? "me" : `member:${name}`;
+  const section = document.querySelector<HTMLElement>(`[data-collab-member-group="${wanted}"]`)
+    ?? [...document.querySelectorAll<HTMLElement>("[data-collab-member-group]")]
+      .find((node) => node.querySelector("[data-collab-member-name]")?.textContent === name);
+  if (!section) throw new Error(`看板里没有「${name}」这一段`);
+  return section;
 }
 
-/** 在搜索框里输入并回车，发起一次搜索。 */
+/** Group order on the page: read the nickname in the header (the person's own group names them too). */
+function groupNames(): string[] {
+  return [...document.querySelectorAll<HTMLElement>("[data-collab-member-group]")]
+    .map((node) => node.querySelector("[data-collab-member-name]")?.textContent?.trim() ?? "");
+}
+
+/** The task titles inside one group. */
+function titlesIn(name: string): string[] {
+  const section = groupSection(name);
+  return [...section.querySelectorAll<HTMLElement>("li")]
+    .map((node) => node.querySelector<HTMLElement>("[data-collab-row-title]")?.textContent?.trim() ?? "")
+    .filter(Boolean);
+}
+
+/** Types into the search box and presses Enter to run one search. */
 async function typeSearch(text: string): Promise<void> {
   const input = document.querySelector<HTMLInputElement>("input[aria-label='搜索任务标题、问题或成员']")!;
   await act(async () => input.dispatchEvent(new Event("input", { bubbles: true })));
-  // React 的受控输入要经过原生 setter 才会更新 state。
+  // A React controlled input only updates state through the native setter.
   await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     setter.call(input, text);
@@ -138,8 +162,9 @@ async function typeSearch(text: string): Promise<void> {
 }
 
 /**
- * 筛选空的说明卡片：标题、说明与图标。lucide 只加一个公共的 lucide 类，
- * 所以按 svg 内部形状分三种：搜索是 cx=11 的圆，单人是一条路径，成员是多条路径。
+ * The explanation card of an empty filter: title, body and icon. lucide adds only one shared lucide
+ * class, so the three kinds are told apart by the shape inside the svg: a circle with cx=11 for search,
+ * one path for a single person and several paths for members.
  */
 function filterEmptyCard(): { kind?: string; title: string; body: string; iconKind: string } {
   const card = document.querySelector<HTMLElement>("[data-collab-filter-empty]");
@@ -151,7 +176,8 @@ function filterEmptyCard(): { kind?: string; title: string; body: string; iconKi
   return {
     kind: card.dataset.collabFilterEmpty,
     title: title?.textContent ?? "",
-    // 说明就在标题后面那一行 span 里（图标也是 span，按标题找更稳）。
+    // The explanation sits in the span right after the title (the icon is a span too, so finding it by the
+    // title is safer).
     body: title?.nextElementSibling?.textContent ?? "",
     iconKind: icon.querySelector("circle[cx='11']") ? "search" : firstPath.startsWith("M19 21") ? "user" : "users"
   };
@@ -173,9 +199,9 @@ describe("collab task list", () => {
     mocks.getLinks.mockResolvedValue({ groups: [], sessions: [] });
     mocks.listProjectTasks.mockResolvedValue([]);
     mocks.readSessionDetail.mockResolvedValue({ session: SESSIONS[2], turns: [] });
-    // 空态里的「关联任务」会打开关联弹窗，它先读本机其他 Agent 的任务。
+    // The empty state's "Link tasks" opens the link dialog, which first reads the local tasks of other Agents.
     mocks.listLocalSessions.mockResolvedValue({ sessions: [], refreshing: false });
-    // 默认没有待审核的申请：看板开着的轮询不该改到其它用例的界面。
+    // No pending request by default: a polling board must not change another case's interface.
     mocks.listMembers.mockResolvedValue({
       project: CLOUD_PROJECT,
       joinMode: "approval",
@@ -205,21 +231,160 @@ describe("collab task list", () => {
     });
     await flush();
   }
-
-  it("displays every task on the page in the returned order, without time sections", async () => {
+  it("splits the board into one section per member, with your own section first", async () => {
     await renderBoard();
-    const rows = Array.from(container.querySelectorAll("li"));
-    expect(rows).toHaveLength(3);
-    expect(rows.map((row) => SESSIONS.find((entry) => row.textContent?.includes(entry.title))?.id)).toEqual(["s-1", "s-2", "s-3"]);
-    expect(container.querySelectorAll("h2 button")).toHaveLength(0);
-    // 本人的任务也写昵称，不再用「你」。
-    expect(document.body.textContent).toContain("林晓 · 09:05");
-    expect(document.body.textContent).toContain("林晓 · 昨天");
-    expect(document.body.textContent).toMatch(/陈墨 · \d{1,2}月\d{1,2}日/);
+    // Lin Xiao (the person) comes first, Chen Mo after; the headers carry the name and the count.
+    expect(groupNames()).toEqual(["林晓", "陈墨"]);
+    expect(container.querySelectorAll("li")).toHaveLength(3);
+    expect(titlesIn("林晓")).toEqual(["事项页的视觉重做", "删除成员权重"]);
+    expect(titlesIn("陈墨")).toEqual(["任务按额度滚动保留"]);
+    // The pager is gone: the whole list arrives in one payload.
+    expect(document.body.textContent).not.toContain("下一页");
+    expect(document.body.textContent).not.toContain("共 3 个任务");
+  });
+
+  it("writes the member once in the section head and only the time on each row", async () => {
+    await renderBoard();
+    const row = [...container.querySelectorAll<HTMLElement>("li")]
+      .find((node) => node.textContent?.includes("事项页的视觉重做"))!;
+    // A row no longer repeats the nickname and has no avatar; the time is still there.
+    expect(row.textContent).not.toContain("林晓 ·");
+    expect(row.querySelector("img, span[aria-hidden='true'].avatar")).toBeNull();
+    expect(row.textContent).toMatch(/\d{2}:\d{2}/);
+    // One header: name, count and avatar.
+    expect(groupHead("林晓").textContent).toContain("林晓");
+    expect(groupHead("林晓").textContent).toContain("2 个任务");
+  });
+
+  it("shows five rows per member and reveals ten more per click", async () => {
+    const many = Array.from({ length: 20 }, (_, index) => ({
+      ...SESSIONS[0]!,
+      id: `mine-${index}`,
+      title: `我的任务 ${index + 1}`,
+      lastActiveAt: daysBack(0, 9 + (index % 10), index)
+    }));
+    mocks.listSessions.mockResolvedValue({ project: CLOUD_PROJECT, sessions: many, total: many.length });
+    await renderBoard();
+
+    expect(container.querySelectorAll("li")).toHaveLength(5);
+    expect(document.body.textContent).toContain("展开其余 15 个");
+    // With nothing expanded there is no collapse action: once the whole group is visible a button is unneeded.
+    expect([...document.querySelectorAll("button")].filter((node) => node.textContent?.trim() === "收起")).toHaveLength(0);
+
+    const more = (): HTMLButtonElement => [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .find((node) => node.textContent?.trim().startsWith("展开其余"))!;
+    await act(async () => more().click());
+    // Ten more at a time: five becomes fifteen, and the rest is recomputed from the count.
+    expect(container.querySelectorAll("li")).toHaveLength(15);
+    expect(document.body.textContent).toContain("展开其余 5 个");
+
+    await act(async () => more().click());
+    expect(container.querySelectorAll("li")).toHaveLength(20);
+    // Once everything is shown there is nothing left to expand, and the collapse action on the right stays.
+    expect(document.body.textContent).not.toContain("展开其余");
+
+    const collapse = [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .find((node) => node.textContent?.trim() === "收起")!;
+    await act(async () => collapse.click());
+    // Collapsing goes back to the five most recent rows.
+    expect(container.querySelectorAll("li")).toHaveLength(5);
+    expect(document.body.textContent).toContain("展开其余 15 个");
+  });
+
+  it("collapses a whole section to its head and back", async () => {
+    await renderBoard();
+    expect(titlesIn("陈墨")).toHaveLength(1);
+
+    await act(async () => groupHead("陈墨").click());
+    expect(titlesIn("陈墨")).toHaveLength(0);
+    expect(groupHead("陈墨").getAttribute("aria-expanded")).toBe("false");
+    // The header itself is still there, with both the count and the name visible.
+    expect(groupHead("陈墨").textContent).toContain("1 个任务");
+
+    await act(async () => groupHead("陈墨").click());
+    expect(titlesIn("陈墨")).toHaveLength(1);
+  });
+
+  it("collapses every open section at once and brings them all back", async () => {
+    await renderBoard();
+    const toggle = (): HTMLButtonElement => document.querySelector<HTMLButtonElement>("[data-collab-groups-toggle]")!;
+    expect(toggle().getAttribute("aria-label")).toBe("全部折叠");
+    expect(container.querySelectorAll("li")).toHaveLength(3);
+
+    await act(async () => toggle().click());
+    // Both groups collapse to their headers: not a single task row is left, and the headers stay.
+    expect(container.querySelectorAll("li")).toHaveLength(0);
+    expect(groupHead("林晓").getAttribute("aria-expanded")).toBe("false");
+    expect(groupHead("陈墨").getAttribute("aria-expanded")).toBe("false");
+    // While everything is collapsed the same button becomes "Expand all", and pressing it puts every group
+    // back.
+    expect(toggle().getAttribute("aria-label")).toBe("全部展开");
+
+    await act(async () => toggle().click());
+    expect(container.querySelectorAll("li")).toHaveLength(3);
+    expect(toggle().getAttribute("aria-label")).toBe("全部折叠");
+  });
+
+  it("hides the collapse-all action while searching, because search ignores the collapse state", async () => {
+    await renderBoard();
+    expect(document.querySelector("[data-collab-groups-toggle]")).not.toBeNull();
+
+    mocks.listSessions.mockResolvedValue({ project: CLOUD_PROJECT, sessions: [SESSIONS[0]!], total: 1 });
+    await typeSearch("视觉");
+    await flush();
+    expect(document.querySelector("[data-collab-groups-toggle]")).toBeNull();
+  });
+
+  it("keeps a section for a member who has joined but has no tasks yet", async () => {
+    // The cloud lists three members and only two have tasks: Xu Zhi, who has none, still needs a group,
+    // otherwise the board cannot show that she is in the project.
+    mocks.listMembers.mockResolvedValue({
+      project: CLOUD_PROJECT,
+      joinMode: "approval",
+      canManage: true,
+      members: [
+        { userId: "1", name: "林晓", role: "owner", mine: true },
+        { userId: "2", name: "陈墨", role: "member", mine: false },
+        { userId: "3", name: "许知", role: "member", mine: false }
+      ],
+      requests: []
+    });
+    await renderBoard();
+
+    expect(groupNames()).toEqual(["林晓", "陈墨", "许知"]);
+    // The header of an empty group says "no tasks yet" instead of showing an empty list row.
+    expect(groupHead("许知").textContent).toContain("暂无任务");
+    expect(titlesIn("许知")).toEqual([]);
+  });
+
+  it("leaves out the members with no tasks while searching", async () => {
+    mocks.listMembers.mockResolvedValue({
+      project: CLOUD_PROJECT,
+      joinMode: "approval",
+      canManage: true,
+      members: [
+        { userId: "1", name: "林晓", role: "owner", mine: true },
+        { userId: "3", name: "许知", role: "member", mine: false }
+      ],
+      requests: []
+    });
+    await renderBoard();
+    expect(groupNames()).toContain("许知");
+
+    mocks.listSessions.mockImplementation(async (_project, options) => {
+      // The cloud filters by the query string: this mock returns only matching entries for the same query.
+      const hits = options?.query ? [SESSIONS[0]!] : SESSIONS;
+      return { project: CLOUD_PROJECT, sessions: hits, total: hits.length };
+    });
+    await typeSearch("视觉重做");
+    await flush();
+    // The result is a set of tasks: members without a hit no longer get a group, so results are not diluted.
+    expect(groupNames()).toEqual(["林晓"]);
   });
 
   it("hides a summary that stopped on an agent's task notification", async () => {
-    // Cursor 把 shell 完成通知写成了一轮，旧记录里摘要就停在这串标签上；任务行只留标题。
+    // Cursor writes shell completion notices as one turn, and old records stop their summary on those tags;
+    // the task row keeps only the title.
     const notified = session(9, {
       title: "Codex login record removal",
       lastQuestion: "<timestamp>Friday, Oct 30, 2026, 12:08 PM (UTC+8)</timestamp> <system_notification> The following task has finished.",
@@ -253,34 +418,28 @@ describe("collab task list", () => {
     expect(invite!.textContent).toContain("2");
   });
 
-  it("shows 10 tasks on the first page and loads the next page", async () => {
-    const all = Array.from({ length: 13 }, (_, index) => ({ ...SESSIONS[0]!, id: `page-${index}`, title: `任务 ${index + 1}` }));
-    mocks.listSessions.mockImplementation(async (_project, options) => ({
-      project: CLOUD_PROJECT,
-      sessions: all.slice(options.offset, options.offset + options.limit),
-      total: all.length
-    }));
+  it("keeps only the members whose tasks match the search, and counts the matches", async () => {
+    const matched = [
+      session(11, { title: "退款回调重试", lastQuestion: "重试三次后放弃。", mine: true, lastActiveAt: daysBack(0, 10, 0) }),
+      session(12, { title: "退款回调的日志", lastQuestion: "把请求体和响应都记下来。", mine: false, lastActiveAt: daysBack(1, 10, 0) })
+    ];
+    mocks.listSessions.mockImplementation(async (_project, options) => {
+      // The cloud filters by the query string: this mock returns only matching entries for the same query.
+      const hits = options?.query ? matched : SESSIONS;
+      return { project: CLOUD_PROJECT, sessions: hits, total: hits.length };
+    });
     await renderBoard();
-    expect(container.querySelectorAll("li")).toHaveLength(10);
-    const next = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
-      .find((entry) => entry.textContent?.trim() === "下一页");
-    expect(next).toBeTruthy();
-    await act(async () => next!.click());
-    await flush();
-    expect(container.querySelectorAll("li")).toHaveLength(3);
-    expect(container.textContent).toContain("任务 11");
-    expect(mocks.listSessions).toHaveBeenLastCalledWith(CLOUD_PROJECT.id, expect.objectContaining({ offset: 10, limit: 10 }));
-  });
 
-  it("filters by member from the dropdown beside the search box", async () => {
-    await renderBoard();
-    expect(trigger().textContent?.trim()).toBe("全部任务");
-
-    pickMember("我的任务");
+    await typeSearch("退款");
     await flush();
 
-    expect(mocks.listSessions).toHaveBeenLastCalledWith(CLOUD_PROJECT.id, expect.objectContaining({ member: "me" }));
-    expect(trigger().textContent?.trim()).toBe("我的任务");
+    expect(groupNames()).toEqual(["林晓", "陈墨"]);
+    // The header now reports the number of hits instead of the total.
+    expect(groupHead("林晓").textContent).toContain("命中 1 个");
+    expect(groupHead("陈墨").textContent).toContain("命中 1 个");
+    // Search spans all members: one local filter and one cloud query, and neither carries the member
+    // parameter afterwards.
+    expect(mocks.listSessions).toHaveBeenLastCalledWith(CLOUD_PROJECT.id, { query: "退款" });
   });
 
   it("explains an empty result under the search box, with the query in the title", async () => {
@@ -294,99 +453,50 @@ describe("collab task list", () => {
     expect(card.kind).toBe("search");
     expect(card.iconKind).toBe("search");
     expect(card.title).toBe("没有匹配「退款回调」的任务");
-    expect(card.body).toBe("换个关键词试试，或切换上方的筛选。");
+    expect(card.body).toBe("换个关键词试试，或清除搜索。");
+    // An empty result draws no group header at all.
+    expect(groupNames()).toEqual([]);
   });
 
-  it("explains an empty 「我的任务」 and offers linking tasks in place", async () => {
-    mocks.listSessions.mockResolvedValue({ project: CLOUD_PROJECT, sessions: [], total: 0 });
-    await renderBoard();
-
-    pickMember("我的任务");
-    await flush();
-
-    const card = filterEmptyCard();
-    expect(card.kind).toBe("me");
-    expect(card.iconKind).toBe("user");
-    expect(card.title).toBe("你还没有任务");
-    expect(card.body).toBe("在侧栏新建任务，发出第一条消息后即进入项目；或关联任务，把其他 Agent 中的任务纳入。");
-
-    // 说明里的「关联任务」与工具条上的主按钮打开同一个弹窗。
-    await act(async () => document.querySelector<HTMLElement>("[data-collab-filter-empty] button")!.click());
-    await flush();
-    expect(document.body.textContent).toContain("管理其他 Agent 的任务");
-  });
-
-  it("explains an empty 「成员任务」", async () => {
-    mocks.listSessions.mockResolvedValue({ project: CLOUD_PROJECT, sessions: [], total: 0 });
-    await renderBoard();
-
-    pickMember("成员任务");
-    await flush();
-
-    const card = filterEmptyCard();
-    expect(card.kind).toBe("others");
-    expect(card.iconKind).toBe("users");
-    expect(card.title).toBe("成员还没有任务");
-    expect(card.body).toBe("成员同步任务后，会列在这里。");
-  });
-
-  it("treats a search as the reason the list is empty even when a member filter is on", async () => {
-    mocks.listSessions.mockResolvedValue({ project: CLOUD_PROJECT, sessions: [], total: 0 });
-    await renderBoard();
-
-    pickMember("成员任务");
-    await typeSearch("退款回调");
-    await flush();
-
-    const card = filterEmptyCard();
-    expect(card.kind).toBe("search");
-    expect(card.title).toBe("没有匹配「退款回调」的任务");
-  });
-
-  it("keeps the member filter visible while selecting, but only when it is not 「全部」", async () => {
+  it("keeps the search out of the way while selecting", async () => {
     await renderBoard();
     const selectButton = (label: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
       .find((entry) => entry.textContent?.trim() === label)!;
 
-    // 全部：选择态把搜索与下拉一起收起来。
     await act(async () => selectButton("多选").click());
-    expect(document.querySelector("[aria-label='按成员筛选']")).toBeNull();
     expect(document.querySelector("input[aria-label='搜索任务标题、问题或成员']")).toBeNull();
     await act(async () => selectButton("取消").click());
-
-    // 筛着成员：下拉留着，否则看不出列表为什么少了。
-    pickMember("我的任务");
-    await flush();
-    await act(async () => selectButton("多选").click());
-    expect(document.querySelector("[aria-label='按成员筛选']")).not.toBeNull();
-    expect(trigger().textContent?.trim()).toBe("我的任务");
+    expect(document.querySelector("input[aria-label='搜索任务标题、问题或成员']")).not.toBeNull();
   });
 
-  it("selects and clears only the current page's own tasks", async () => {
-    const rows = SESSIONS.map((entry) => ({ ...entry, lastActiveAt: daysBack(0, 9, 5) }));
-    mocks.listSessions.mockResolvedValue({ project: CLOUD_PROJECT, sessions: rows, total: rows.length });
+  it("selects and clears only your own tasks across every section", async () => {
     await renderBoard();
     const button = (label: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
       .find((entry) => entry.textContent?.trim() === label);
 
     await act(async () => button("多选")!.click());
     const checks = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    // Only the person's own two tasks are selectable; other people's tasks have no checkbox.
     expect(checks).toHaveLength(2);
+    // The checkbox sits in an outer slot: it floats in the blank space on the left of the row and the title
+    // does not shift for it (see .rowCheckSlot).
+    expect(checks[0]!.parentElement?.tagName).toBe("SPAN");
     await act(async () => checks[0]!.click());
     expect(document.body.textContent).toContain("已选 1 个");
-    expect(button("全选本页")).toBeTruthy();
+    expect(button("全选")).toBeTruthy();
 
-    await act(async () => button("全选本页")!.click());
+    await act(async () => button("全选")!.click());
     expect(checks.every((check) => check.checked)).toBe(true);
     expect(document.body.textContent).toContain("已选 2 个");
     expect(button("取消全选")).toBeTruthy();
     await act(async () => button("取消全选")!.click());
     expect(checks.every((check) => !check.checked)).toBe(true);
-    expect(button("全选本页")).toBeTruthy();
+    expect(button("全选")).toBeTruthy();
   });
 
   it("opens the member's own Memmy task in its conversation page instead of the read-only panel", async () => {
-    // 本人在 Memmy 里建的任务正文就在本机：点开直接进会话页，不必先给一个只读面板。
+    // A task the person created in Memmy keeps its body locally: opening it goes straight to the session
+    // page, with no read-only panel first.
     const own = { ...SESSIONS[1]!, source: "memmy", conversationId: "chat-7" };
     mocks.listSessions.mockResolvedValue({ project: CLOUD_PROJECT, sessions: [own], total: 1 });
     mocks.tasks = [{ sessionKey: "websocket:chat-7", projectId: "local-1", title: own.title }];
@@ -400,12 +510,13 @@ describe("collab task list", () => {
 
     expect(mocks.readSessionDetail).not.toHaveBeenCalled();
     expect(document.querySelector("[data-collab-reader]")).toBeNull();
-    // 没有可用的 Agent 客户端时只切页面，但切换确实发生了。
+    // Without an available Agent client only the page switch happens, but the switch really happens.
     expect(mocks.dispatch).toHaveBeenCalled();
   });
 
   it("opens someone else's session as a floating panel, not a dialog", async () => {
-    // 云端里别人的任务用右侧浮起的面板读：看板留在原处，不是抽屉也不是居中弹窗。
+    // Other people's tasks in the cloud are read in a panel that floats on the right: the board stays put,
+    // and it is neither a drawer nor a centered dialog.
     mocks.readSessionDetail.mockResolvedValue({
       session: SESSIONS[2],
       turns: [
@@ -423,20 +534,21 @@ describe("collab task list", () => {
 
     const panel = document.querySelector<HTMLElement>("[data-collab-reader]");
     expect(panel, "读取视图应作为浮起的面板出现").toBeTruthy();
-    // 面板浮在页面上，不接管整屏：没有 .modal，也不声明成模态
+    // The panel floats over the page instead of taking the whole screen: no .modal and no modal declaration.
     expect(document.querySelector(".modal")).toBeNull();
     expect(panel!.getAttribute("aria-modal")).toBe("false");
     expect(panel!.querySelector("h2")?.textContent).toBe(SESSIONS[2]!.title);
     expect(panel!.textContent).toContain("仅供查看");
-    // 轮次照旧：提问一条、回复一条，工具步骤不出现
+    // Rounds as usual: one question row and one reply row, with no tool steps.
     expect(panel!.querySelectorAll('[data-collab-role="user"]')).toHaveLength(2);
     expect(panel!.querySelectorAll('[data-collab-role="agent"]')).toHaveLength(2);
     expect(panel!.textContent).toContain("第 1 轮");
     expect(panel!.textContent).not.toContain("Bash");
-    // 一个任务只标一次 Agent 名
+    // One task names its Agent once.
     expect(panel!.textContent?.match(/Claude Code/g) ?? []).toHaveLength(1);
 
-    // 左边缘往左拖可以拉宽：宽度记在本机，与协助会话各记各的。
+    // Drag the left edge to widen it: the width is stored locally and kept separately from the assist
+    // session.
     const handle = panel!.querySelector<HTMLElement>("[role='separator']")!;
     expect(handle.getAttribute("aria-label")).toBe("调整任务面板宽度");
     expect(panel!.style.width).toBe("520px");
@@ -449,11 +561,11 @@ describe("collab task list", () => {
     });
     expect(panel!.style.width).toBe("620px");
     expect(window.localStorage.getItem(READER_PANEL_WIDTH_STORAGE_KEY)).toBe("620");
-    // 协助会话的宽度不跟着变。
+    // The assist session width does not follow.
     expect(window.localStorage.getItem(ASSIST_PANEL_WIDTH_STORAGE_KEY)).not.toBe("620");
     window.localStorage.removeItem(READER_PANEL_WIDTH_STORAGE_KEY);
 
-    // Esc 关闭，面板回到看板
+    // Esc closes it and the panel returns to the board.
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     });
