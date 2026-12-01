@@ -295,26 +295,18 @@ it.each([
   expect(form.firstElementChild?.textContent).toMatch(/^01/);
 });
 const usageRow = { callId: "local-test-call", requestId: "local-test-request", domain: "agent", operation: "CHAT", model: "actual-test-model", inputTokens: 100, outputTokens: 20, chargedCredits: "1.01", status: "SETTLED", businessDate: "2026-11-03", callCount: 1, startedAt: "2026-11-03T10:00:00+08:00", settledAt: "2026-11-03T10:01:00+08:00", requestContent: null, requestContentStatus: "UNAVAILABLE" };
-it("loads billing details into the existing request hover and cancels them when accounts change", async () => {
+it("shows only the turn query and dismisses it on account change", async () => {
   const client = fixture();
-  client.usage.mockResolvedValue({ items: [usageRow], hasMore: false, nextCursor: null } as never);
-  client.usageDetail.mockResolvedValue({ ...usageRow, pricingVersion: "pricing-v2", settlementVersion: 2,
-    cachedTokens: 15, audioSeconds: null, inputCredits: "0.50", outputCredits: "1.00", chargeCredits: "1.50",
-    chargedCredits: "1.01", absorbedCredits: "0.49", settlementStatus: "SETTLED", remainingCredits: "99.00",
-    checkpoints: [{ sequence: 1, usageTokens: 80, chargedCredits: "0.75" }] } as never);
+  const query = "第一行\n请整理成表格";
+  client.usage.mockResolvedValueOnce({ items: [{ ...usageRow, operation: "AGENT_TURN", requestContent: query,
+    requestContentStatus: "AVAILABLE", callCount: 2, model: "" }], hasMore: false, nextCursor: null } as never);
   await mount(client);
+  expect(host.querySelector("tbody")?.textContent).toContain("多个模型");
   await act(async () => host.querySelector<HTMLElement>('tbody span[tabindex="0"]')!.focus());
-  const detail = document.querySelector('[role="region"]')!;
-  expect(client.usageDetail).toHaveBeenCalledWith("local-test-call", expect.any(AbortSignal));
-  expect(detail.textContent).toContain("请求内容不可用");
-  const fields = [...detail.querySelectorAll('dl dt')].map(label => [label.textContent, label.nextElementSibling?.textContent]);
-  expect(fields).toEqual(expect.arrayContaining([["输入积分", "0.50"], ["输出积分", "1.00"], ["实际扣除", "1.01"],
-    ["平台承担", "0.49"], ["价格版本", "pricing-v2"], ["结算版本", "2"], ["结算状态", "已结算"]]));
-  expect(detail.querySelector('details tbody')?.textContent).toBe("1800.75");
-  const signal = client.usageDetail.mock.calls[0]![1] as AbortSignal;
+  expect(document.querySelector('[role="tooltip"]')?.textContent).toBe(query);
+  expect(client.usageDetail).not.toHaveBeenCalled();
   await act(async () => switchAccount("100002"));
-  expect(signal.aborted).toBe(true);
-  expect(document.querySelector('[role="region"]')).toBeNull();
+  expect(document.querySelector('[role="tooltip"]')).toBeNull();
 });
 it("shows the actual result of a manual balance refresh even when the amount is unchanged", async () => {
   const client = fixture();
@@ -365,7 +357,7 @@ it("renders real usage in the original table without new detail or balance panel
   client.usage.mockResolvedValue({ items: [usageRow], hasMore: false, nextCursor: null, total: 11 } as never);
   await mount(client);
   expect(host.textContent).toContain("actual-test-model"); expect(host.textContent).toContain("1.01");
-  expect(host.textContent).toContain("请求内容不可用");
+  expect(host.textContent).toContain("原文不可用");
   expect(host.querySelector('tbody button')).toBeNull();
   expect(host.textContent).not.toContain("余额变动流水");
   const pagination = host.querySelector('nav[aria-label="消耗明细分页"]');
