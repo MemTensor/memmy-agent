@@ -316,7 +316,13 @@ describe("browser History bridge to canonical event stream", () => {
     resources.push(() => fs.rmSync(directory, { recursive: true, force: true }));
     const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("timing", directory, consent);
     resources.push(() => teaching.release());
-    const fixedTime = (at: number) => page.evaluate(value => { Date.now = () => value; }, at);
+    // Drive both ends of the bridge with the same event timeline, even on a slow runner.
+    const hostClock = vi.spyOn(Date, "now");
+    resources.push(() => { hostClock.mockRestore(); });
+    const fixedTime = async (at: number) => {
+      hostClock.mockReturnValue(at);
+      await page.evaluate(value => { Date.now = () => value; }, at);
+    };
     await fixedTime(consent - 10);
     await page.exposeFunction("__memmyFixturePublish", (encoded: string) => h.emit(JSON.parse(encoded)));
     await page.evaluate(browserHistorySensorScript({ generation: h.bridge.teachingBrowserCaptureIntent().generation!,
