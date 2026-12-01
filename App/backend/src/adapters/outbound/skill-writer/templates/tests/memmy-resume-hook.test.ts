@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -233,6 +233,41 @@ describe("memmy resume hook stop capture", () => {
     } finally {
       server.close();
     }
+  }, 30000);
+
+  it.each([
+    ["desktop", renderMemmyResumeHookScript],
+    ["memory CLI", renderCliHook],
+  ])("%s hook removes turn state that no Stop event claimed within a day", async (_label, render) => {
+    // A turn that ends without a captured Stop never clears its own file, and the next turn
+    // uses a different key. Each file holds the user's prompt, so they must not pile up.
+    tempDir = mkdtempSync(join(tmpdir(), "memmy-stale-turn-state-"));
+    const script = installHookFixture(tempDir, "claude_code", "claude-code", "http://127.0.0.1:9", runtimeAsset, render);
+    const expired = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    const stateWrittenAt = (at: Date) => JSON.stringify({ createdAt: at.toISOString(), query: "a prompt from an earlier turn" });
+    const write = (name: string, at: Date) => {
+      writeFileSync(join(tempDir, name), stateWrittenAt(at));
+      utimesSync(join(tempDir, name), at, at);
+    };
+    // Past the 24-hour TTL: readTurnState already ignores this one.
+    write("memmy-turn-state-1abc9z.json", expired);
+    // Still inside the TTL: its turn may yet complete.
+    write("memmy-turn-state-2def8y.json", new Date());
+    // Just as old, but not turn state.
+    for (const name of ["memmy-resume-state.json", "memmy-turn-state-1abc9z.json.bak", "memmy-turn-state-.json"]) write(name, expired);
+
+    const result = await runHook(script, {
+      hook_event_name: "Stop", session_id: "host-session", prompt_id: "prompt-of-another-turn", stop_hook_active: false,
+    });
+
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+    expect(readDirectory(tempDir).filter((name) => name.includes("-state")).sort()).toEqual([
+      "memmy-resume-state.json",
+      "memmy-turn-state-.json",
+      "memmy-turn-state-1abc9z.json.bak",
+      "memmy-turn-state-2def8y.json",
+    ]);
   }, 30000);
 
   it.each([
