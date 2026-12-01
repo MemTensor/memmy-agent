@@ -2,12 +2,12 @@
 import { act, useEffect, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { DesktopCreditsExportResult } from "@memmy/desktop-interface";
 import type { CreditsGrant } from "@memmy/local-api-contracts";
 import type { AppClients } from "../../api/client-types.js";
 import type { CreditsClient } from "../../api/credits-client.js";
 import { AppProviders, useApiClients } from "../../app/providers.js";
 import { readCreditGrants, useCreditAccount } from "../../app/use-credit-account.js";
+import { describeCreditPool, readCreditDemo } from "../../app/credits-preview-quota.js";
 import { useCreditsExhaustedPrompt, requestCreditsExhaustedPrompt } from "../../app/credits-exhausted-prompt.js";
 import { creditDisplayBuckets, creditUsagePercent, formatCreditAmount } from "../../app/credit-display.js";
 import { ApiRequestError } from "../../api/http.js";
@@ -35,7 +35,7 @@ function fixture() {
     grants: vi.fn(async () => ({ items: [reward, { ...reward, grantId: "2", sourceType: "PLAN" as const, sourceName: "Free", granted: "1000.00", remaining: "1000.00", reserved: "0.00" }], hasMore: false, nextCursor: null as string | null })),
     ledger: vi.fn(async () => ({ items: [], hasMore: false, nextCursor: null })) } satisfies CreditsClient;
 }
-function Harness({ client, home = false, language = "zh-CN" }: { client: CreditsClient; home?: boolean | "compact"; language?: "zh-CN" | "en-US" }) {
+function Harness({ client, home = false, language = "zh-CN" }: { client: CreditsClient; home?: boolean; language?: "zh-CN" | "en-US" }) {
   const { state, dispatch } = useAppState(); const { setClients } = useApiClients();
   switchAccount = id => dispatch(appActions.accountUpdated({ userId: id }));
   openPlans = () => dispatch(appActions.navigate("/plans"));
@@ -47,7 +47,7 @@ function Harness({ client, home = false, language = "zh-CN" }: { client: Credits
   if (state.bootstrap?.app.userMode !== "account") return null;
   if (state.navigation.currentPath === "/credit-reward-details") return <CreditsSourceDetailPage source="reward" />;
   if (state.navigation.currentPath === "/plans") return <CreditsPlansPage />;
-  return home ? <HomeCheckinCard compact={home === "compact"} dismissible={home === true} /> : <CreditsSettingsPanel />;
+  return home ? <HomeCheckinCard dismissible /> : <CreditsSettingsPanel />;
 }
 async function mount(client: CreditsClient, language?: "zh-CN" | "en-US") { await act(async () => root.render(<AppProviders><Harness client={client} language={language} /></AppProviders>)); }
 async function click(label: string) {
@@ -66,6 +66,7 @@ it("uses original balance/source/usage layout with real data and no simulated us
   expect([...host.querySelectorAll('dl dd')].map(el => el.textContent)).toEqual(["1,000.00", "214.56"]);
   expect(host.textContent).toContain("已用 15.44 / 250.00");
   expect(host.textContent).toContain("Agent 任务"); expect(host.textContent).toContain("记忆服务");
+  expect([...host.querySelectorAll("button")].some(button => button.textContent?.trim() === "导出")).toBe(false);
   expect(host.textContent).not.toContain("消费明细尚未接入"); expect(client.usage).toHaveBeenCalled(); expect(host.querySelectorAll("tbody tr")).toHaveLength(0);
   await click("刷新"); expect(client.summary).toHaveBeenCalledTimes(2);
   await click("兑换码"); expect(host.textContent).toContain("兑换后积分将发放至您的个人账户");
@@ -425,40 +426,6 @@ it("holds the previous height only while loading, then fits the actual rows", as
   bounds.mockRestore();
 });
 
-it("uses server CSV export and rejects a late download after switching accounts", async () => {
-  const client = fixture(); client.usage.mockResolvedValue({ items: [usageRow], hasMore: false, nextCursor: null } as never);
-  const url = "/api/credits/v1/usage/download?token=signed";
-  client.usageExport.mockResolvedValue({ exportId: "test-export", fileName: "test.csv", downloadUrl: url, rowCount: 1, expiresAt: usageRow.settledAt });
-  let resolve!: (value: { csv: string }) => void;
-  client.usageDownload.mockImplementation(() => new Promise(done => { resolve = done; }));
-  const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
-  await mount(client); await click("导出"); expect(client.usageExport).toHaveBeenCalledWith(expect.objectContaining({ domain: "agent" }), expect.any(AbortSignal));
-  await act(async () => switchAccount("100002")); await act(async () => resolve({ csv: "test-data" }));
-  expect(create).not.toHaveBeenCalled(); create.mockRestore();
-});
-it("disables native CSV export while saving and shows a specific size error toast", async () => {
-  const client = fixture();
-  client.usage.mockResolvedValue({ items: [usageRow], hasMore: false, nextCursor: null } as never);
-  let finishExport!: (result: DesktopCreditsExportResult) => void;
-  const saveCreditsExport = vi.fn(() => new Promise<DesktopCreditsExportResult>(resolve => { finishExport = resolve; }));
-  vi.stubGlobal("memmy", { saveCreditsExport, cancelCreditsExport: vi.fn() });
-  try {
-    await act(async () => root.render(<AppProviders><NotificationCenterProvider><Harness client={client} /></NotificationCenterProvider></AppProviders>));
-    const exportButton = [...host.querySelectorAll("button")].find(button => button.textContent === "导出")!;
-    await click("导出");
-    expect(exportButton.disabled).toBe(true);
-    expect(exportButton.textContent).toBe("正在导出...");
-    expect(host.querySelector('[role="status"]')?.textContent).toBe("");
-    expect(saveCreditsExport).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ domain: "agent" }));
-    expect(client.usageDownload).not.toHaveBeenCalled();
-    await act(async () => finishExport({ status: "failed", code: "EXPORT_TOO_LARGE" }));
-    expect(document.querySelector(".memmy-notification--warning")?.textContent).toContain("导出文件过大，请缩小日期范围后重试。");
-    expect(exportButton.disabled).toBe(false);
-    expect(exportButton.textContent).toBe("导出");
-  } finally {
-    vi.unstubAllGlobals();
-  }
-});
 it("uses ledger-derived consumed amounts for expired grants", () => {
   const bucket = creditDisplayBuckets([], [{ ...reward, used: "15.44", remaining: "0.00", reserved: "0.00", status: "EXPIRED" }])[0]!;
   expect(bucket.usageKnown).toBe(true); expect(bucket.used).toBe(1544n);
@@ -550,12 +517,19 @@ it("retries a live redemption with the same request ID and displays its actual r
   expect(client.redeem.mock.calls[0]?.[1]).toBe("TEST-123");
   expect(host.textContent).toContain("测试活动 +123.45"); expect(input.value).toBe("");
 });
-it("dismissal is per account and never claims a live check-in", async () => {
+it("hides the home reminder when today's check-in is already claimed", async () => {
+  const client = fixture();
+  client.summary.mockResolvedValue({ ...summary, checkin: { ...summary.checkin, claimedToday: true } });
+  await act(async () => root.render(<AppProviders><Harness client={client} home /></AppProviders>));
+  expect(host.querySelector(".home-checkin")).toBeNull();
+  expect(client.checkin).not.toHaveBeenCalled();
+});
+it("closes today's reminder without claiming and keeps it available for another account", async () => {
   const client = fixture();
   await act(async () => root.render(<AppProviders><Harness client={client} home /></AppProviders>));
-  const close = host.querySelector<HTMLButtonElement>(".home-checkin__close")!;
-  await act(async () => close.click());
-  expect(client.checkin).not.toHaveBeenCalled(); expect(host.querySelector(".home-checkin")).toBeNull();
+  await act(async () => host.querySelector<HTMLButtonElement>(".home-checkin__close")!.click());
+  expect(host.querySelector(".home-checkin")).toBeNull();
+  expect(client.checkin).not.toHaveBeenCalled();
   await act(async () => switchAccount("100002"));
   expect(host.querySelector(".home-checkin")).not.toBeNull();
 });
@@ -573,17 +547,37 @@ it("home check-in reminder collapses after a successful claim and confirms with 
   expect(host.querySelector(".home-checkin")).toBeNull();
   expect(window.localStorage.getItem("memmy.home.checkinDismissedOn:100001")).not.toBeNull();
   expect(document.body.textContent).toContain("今日已签到");
-  expect(document.body.textContent).toContain("+100 积分已到账");
+  expect(document.body.textContent).toContain("100 积分已到账");
+  expect(document.querySelector(".memmy-notification-stack--bottom-left")?.textContent).toContain("100 积分已到账");
+  expect(document.querySelector(".memmy-notification-stack--top-right")).toBeNull();
 });
-it("shows the compact check-in confirmation for three seconds before sliding out", async () => {
+it("confirms a preview check-in once, adds the reward once, and avoids live requests", async () => {
+  window.history.replaceState({}, "", "/?credits-preview=1");
+  const client = fixture();
+  await act(async () => root.render(<AppProviders><NotificationCenterProvider><Harness client={client} home /></NotificationCenterProvider></AppProviders>));
+  const balanceBefore = describeCreditPool(readCreditDemo()).totalRemaining;
+  const button = host.querySelector<HTMLButtonElement>(".home-checkin__action")!;
+  await act(async () => {
+    button.click();
+    button.click();
+  });
+  const toasts = document.querySelectorAll(".memmy-notification-stack--bottom-left .memmy-notification--success");
+  expect(toasts).toHaveLength(1);
+  expect(toasts[0]?.textContent).toContain("今日已签到");
+  expect(toasts[0]?.textContent).toContain("100 积分已到账");
+  expect(describeCreditPool(readCreditDemo()).totalRemaining).toBeCloseTo(balanceBefore + 100);
+  expect(host.querySelector(".home-checkin")).toBeNull();
+  expect(client.checkin).not.toHaveBeenCalled();
+});
+it("shows the check-in confirmation for three seconds before sliding out", async () => {
   const client = fixture();
   client.checkin.mockResolvedValue({ claimed: true, alreadyClaimed: false, grant: { amount: "100.00" }, accountVersion: 3 });
-  await act(async () => root.render(<AppProviders><NotificationCenterProvider><Harness client={client} home="compact" /></NotificationCenterProvider></AppProviders>));
+  await act(async () => root.render(<AppProviders><NotificationCenterProvider><Harness client={client} home /></NotificationCenterProvider></AppProviders>));
   vi.useFakeTimers();
   try {
-    await click("签到 +100");
+    await click("领取");
     const card = document.querySelector(".memmy-notification-stack .memmy-notification");
-    expect(card?.textContent).toContain("+100 积分已到账");
+    expect(card?.textContent).toContain("100 积分已到账");
     act(() => vi.advanceTimersByTime(2999));
     expect(card?.classList.contains("memmy-notification--leaving")).toBe(false);
     act(() => vi.advanceTimersByTime(1));
@@ -621,7 +615,6 @@ it("an already claimed check-in refreshes the status without showing a new rewar
   const reads = client.summary.mock.calls.length;
   await act(async () => host.querySelector<HTMLButtonElement>(".home-checkin__action")!.click());
   expect(client.summary.mock.calls.length).toBeGreaterThan(reads);
-  expect(host.querySelector(".home-checkin--claimed")).not.toBeNull();
-  expect(host.querySelector(".home-checkin__action")).toBeNull();
-  expect(document.body.textContent).not.toContain("+100 积分已到账");
+  expect(host.querySelector(".home-checkin")).toBeNull();
+  expect(document.body.textContent).not.toContain("100 积分已到账");
 });

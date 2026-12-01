@@ -3466,6 +3466,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         }
       }}
       ownsOverlays={props.hiddenSurface !== true}
+      sidebarFooterPopover={showHomeCheckin ? <HomeCheckinCard dismissible /> : null}
       topBar={hasConversationShell ? (
         <AgentThreadToolbar
           key={chatScopeKey}
@@ -3494,7 +3495,6 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           </div>
         </div>
       )}
-      topBarEnd={hasActiveConversation && showHomeCheckin ? <HomeCheckinCard compact /> : null}
       topBarBorder={hasConversationShell}
       topBarInset={hasConversationShell ? false : undefined}
       topBarClassName={`thread-topbar ${threadPanelMotionClass}`}
@@ -3563,7 +3563,6 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
             <HomeStarterActions scenarios={features.scenarios} disabled={recommendationSendDisabled} onSend={(prompt) => void sendMessage(prompt)} />
           </div>
           <div className="home-empty-column home-empty-input">
-            {showHomeCheckin ? <HomeCheckinCard dismissible /> : null}
             <AgentOperationErrorSlot message={agentError} />
             <div className="home-empty-composer-stack">
               <div

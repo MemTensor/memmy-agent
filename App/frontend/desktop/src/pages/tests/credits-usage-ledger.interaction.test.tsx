@@ -17,11 +17,11 @@ function change(el:HTMLInputElement|HTMLSelectElement,value:string){act(()=>{con
 beforeEach(()=>{vi.useFakeTimers();vi.setSystemTime(now);window.sessionStorage.clear();window.localStorage.clear();writeCreditDemo(createCreditDemo(now));host=document.createElement('div');document.body.append(host);root=createRoot(host);act(()=>root.render(<AppProviders><CreditsUsageLedger/></AppProviders>));});
 afterEach(()=>{act(()=>root.unmount());host.remove();vi.useRealTimers();vi.restoreAllMocks();});
 describe("usage list interaction",()=>{
-  it("always shows the selected date range immediately before the matching export button",()=>{
-    const date=button('选择日期'), exp=button('导出');
+  it("shows the selected date range without an export action",()=>{
+    const date=button('选择日期');
     expect(date.textContent).toBe('2026-10-09 – 2026-10-16');
-    expect(date.nextElementSibling).toBe(exp);
-    expect(date.className).toBe(exp.className);
+    expect(date.previousElementSibling).toBe(button('刷新消耗明细'));
+    expect(button('导出')).toBeUndefined();
     expect(host.querySelector('[aria-label="消耗日期范围"]')?.contains(date)).toBe(false);
     click(button('今天'));expect(date.textContent).toBe('2026-10-16 – 2026-10-16');
     click(button('30 天'));expect(date.textContent).toBe('2026-09-16 – 2026-10-16');
@@ -99,7 +99,7 @@ describe("usage list interaction",()=>{
     click(host.querySelector<HTMLButtonElement>('[data-day="2026-09-01"]:not(:disabled)')!);
     click(host.querySelector<HTMLButtonElement>('[data-day="2026-09-02"]:not(:disabled)')!);
     click(button('确定'));
-    expect(rows()).toHaveLength(0);expect(host.textContent).toContain('这段时间没有消耗');expect(button('导出').disabled).toBe(true);
+    expect(rows()).toHaveLength(0);expect(host.textContent).toContain('这段时间没有消耗');
     expect(readCreditDemo()).toEqual(before);
   });
   it("selects a range across two months and returns to presets",()=>{
@@ -110,7 +110,6 @@ describe("usage list interaction",()=>{
     click(button('确定'));
     expect(host.querySelector('[aria-controls="usage-date-calendar"]')?.textContent).toContain('2026-09-16 – 2026-10-16');
     expect(rows()).toHaveLength(10);
-    expect(button('导出').disabled).toBe(false);
     click(button('今天'));
     expect(host.querySelector('[aria-controls="usage-date-calendar"]')?.textContent).toContain('2026-10-16 – 2026-10-16');
   });
@@ -126,15 +125,5 @@ describe("usage list interaction",()=>{
     expect(button('确定').disabled).toBe(false);
     click(button('确定'));
     expect(button('选择日期').textContent).toBe('2026-09-15 – 2026-10-15');
-  });
-  it("exports all filtered calls, including off-page records and zero usage",()=>{
-    act(() => root.render(<AppProviders><NotificationCenterProvider><CreditsUsageLedger /></NotificationCenterProvider></AppProviders>));
-    let blob:Blob|undefined;
-    vi.spyOn(URL,'createObjectURL').mockImplementation(b=>{blob=b as Blob;return 'blob:usage-test';});
-    vi.spyOn(URL,'revokeObjectURL').mockImplementation(()=>{});
-    vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
-    click(button('导出'));expect(blob).toBeDefined();expect(blob!.size).toBeGreaterThan(1000);
-    expect(document.querySelector('.memmy-notification--success')?.textContent).toContain('已导出 48 条请求记录');
-    expect(rows()).toHaveLength(10);
   });
 });

@@ -84,6 +84,26 @@ describe("NotificationCenter", () => {
     expect(document.body.textContent).not.toContain("通知 4");
   });
 
+  it("shows bottom-left feedback even when the default stack is full", () => {
+    const onClose = vi.fn();
+    act(() => {
+      for (let i = 1; i <= NOTIFICATION_STACK_MAX_VISIBLE + 1; i += 1) {
+        center?.notify({ title: `通知 ${i}` });
+      }
+      center?.notify({ title: "积分已到账", placement: "bottom-left", onClose });
+    });
+    const top = document.querySelector(".memmy-notification-stack--top-right")!;
+    const bottom = document.querySelector(".memmy-notification-stack--bottom-left")!;
+    expect(top.querySelectorAll(".memmy-notification")).toHaveLength(NOTIFICATION_STACK_MAX_VISIBLE);
+    expect(bottom.textContent).toContain("积分已到账");
+    expect(top.textContent).not.toContain("积分已到账");
+    act(() => bottom.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.querySelector(".memmy-notification-stack--bottom-left")).toBeNull();
+    expect(top.querySelectorAll(".memmy-notification")).toHaveLength(NOTIFICATION_STACK_MAX_VISIBLE);
+    expect(top.textContent).not.toContain("通知 4");
+  });
+
   it("runs onClose on dismiss and reveals the next queued notification", () => {
     const onClose = vi.fn();
     act(() => {

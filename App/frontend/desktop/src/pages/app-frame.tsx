@@ -131,6 +131,8 @@ export interface AppFrameProps {
   topBarInsetOffsetPx?: number;
   topBarClassName?: string;
   topBarStyle?: CSSProperties;
+  /** Optional callout anchored above the sidebar account footer. */
+  sidebarFooterPopover?: ReactNode;
   /** Full-height panel docked to the right edge of the main area, stacked above the top bar. */
   sidePanel?: ReactNode;
   windowsTitlebarSafe?: boolean;
@@ -2114,7 +2116,12 @@ export function AppFrame(props: AppFrameProps) {
         </div>
         )}
 
-        {props.settingsNav ? null : sidebarUpdateAction ? (
+        {props.settingsNav ? null : (
+          <div className="app-frame-sidebar-footer-anchor">
+            {props.sidebarFooterPopover && !accountMenu ? (
+              <div className="app-frame-sidebar-footer-popover">{props.sidebarFooterPopover}</div>
+            ) : null}
+            {sidebarUpdateAction ? (
           <div className="app-frame-sidebar-footer app-frame-sidebar-footer--compound">
             <button
               type="button"
@@ -2224,6 +2231,8 @@ export function AppFrame(props: AppFrameProps) {
               </span>
             </span>
           </button>
+            )}
+          </div>
         )}
       </aside>
 

@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Download, RefreshCw } from "lucide-react";
+import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { Button } from "../components/button.js";
 import { useOptionalNotificationCenter } from "../components/notification-center.js";
 import { CreditRequestHover } from "./credit-request-hover.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { useCreditDemo } from "../app/use-credit-demo.js";
 import { creditRangeStart, formatDayKey, type LedgerSpan } from "../app/credits-preview-quota.js";
-import { createUsageMock, filterUsageCalls, groupUsageCalls, usageCsv, usageRange, type UsageCall, type UsageRow, type UsageTab } from "../app/credit-usage-ledger.js";
+import { createUsageMock, filterUsageCalls, groupUsageCalls, usageRange, type UsageCall, type UsageRow, type UsageTab } from "../app/credit-usage-ledger.js";
 import { useOptionalApiClients } from "../app/providers.js";
 import { useAppState } from "../state/app-state.js";
 import { useCreditRefresh } from "../app/use-credit-refresh.js";
 import { formatCreditAmount } from "../app/credit-display.js";
-import { ApiRequestError } from "../api/http.js";
 import styles from "./credits-usage-ledger.module.css";
 
 const MAX_DATE_RANGE_DAYS = 31;
@@ -100,7 +99,6 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
   const client = clients?.credits, userId = state.account.userId;
   const now = live ? new Date() : demoNow;
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
-  const exportController = useRef<AbortController | null>(null);
   const [tab,setTab]=useState<UsageTab>("agent");
   const [span,setSpan]=useState<LedgerSpan | "custom">("7");
   const [customOpen,setCustomOpen]=useState(false);
@@ -111,7 +109,6 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
   const [custom,setCustom]=useState({start:draftStart,end:draftEnd});
   const [page,setPage]=useState(1), [size,setSize]=useState(10);
   const [listStatus, setListStatus] = useState("");
-  const [exporting, setExporting] = useState(false);
   const tableRef=useRef<HTMLDivElement|null>(null);
   const tableHeight=useRef(0);
   const calendarRef=useRef<HTMLDivElement|null>(null);
@@ -150,7 +147,6 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
     if (!waitingForRows) tableHeight.current = tableRef.current?.getBoundingClientRect().height ?? 0;
   }, [waitingForRows, liveUsage.data, tab, size]);
   useEffect(() => { setPage(1); setCursors([undefined]); setListStatus(""); }, [userId, client, tab, from, to, size]);
-  useEffect(() => () => { exportController.current?.abort(); }, [userId, client, tab, from, to]);
   const currentPage=live ? page : Math.min(page,Math.max(1,Math.ceil(rows.length/size)));
   const visible=rows.slice((currentPage-1)*size,currentPage*size);
   const english=language==="en-US";
@@ -187,59 +183,6 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
     }
     setDraftEnd(day);setPickingEnd(false);
   }
-  async function exportCsv() {
-    if (live) {
-      if (!client || exportController.current) return;
-      const controller = new AbortController(); exportController.current = controller;
-      setExporting(true);
-      try {
-        const bridge = window.memmy;
-        if (bridge?.saveCreditsExport && bridge.cancelCreditsExport) {
-          const requestId = crypto.randomUUID();
-          const cancel = () => bridge.cancelCreditsExport?.(requestId);
-          controller.signal.addEventListener("abort", cancel, { once: true });
-          try {
-            const result = await bridge.saveCreditsExport(requestId, { domain: tab, from, to });
-            if (controller.signal.aborted) return;
-            if (result.status === "saved") showExportSuccess(result.rowCount);
-            else if (result.status === "failed") showExportError(result.code);
-          } finally {
-            controller.signal.removeEventListener("abort", cancel);
-          }
-          return;
-        }
-        const result = await client.usageExport({ domain: tab, from, to }, controller.signal);
-        const { csv } = await client.usageDownload(result.downloadUrl, controller.signal);
-        if (controller.signal.aborted) return;
-        saveCsv(csv, result.fileName);
-        showExportSuccess(result.rowCount);
-      } catch (error) {
-        if (!controller.signal.aborted) showExportError(error instanceof ApiRequestError ? error.code : null);
-      } finally {
-        exportController.current = null;
-        setExporting(false);
-      }
-      return;
-    }
-    try {
-      const headers=["RequestID",t("usage.requestContent"),t("usage.operation"),t("credits.ledger.model"),t("credits.ledger.credits")];
-      const csv=usageCsv(headers,filtered.map(c=>[c.id,c.modelInput,operation(c),c.model,c.credits.toFixed(2)]));
-      saveCsv(csv, `memmy-usage-${tab}-${start}-${end}.csv`);
-      showExportSuccess(filtered.length);
-    } catch {
-      showExportError(null);
-    }
-  }
-  function showExportSuccess(count: number) {
-    notifications?.notify({ variant: "success", title: t("usage.exported", { count }), autoDismissMs: 4000 });
-  }
-  function showExportError(code: string | null) {
-    const message = code === "EXPORT_TOO_LARGE" ? "usage.exportTooLarge"
-      : code === "EXPORT_RANGE_TOO_LARGE" ? "usage.exportRowLimit"
-      : code === "USAGE_DATE_RANGE_TOO_LARGE" ? "usage.dateRangeTooLarge"
-      : code === "EXPORT_SAVE_FAILED" ? "usage.exportSaveFailed" : "usage.exportFailed";
-    notifications?.notify({ variant: "warning", title: t(message), autoDismissMs: 4000 });
-  }
   return <section className={styles.section} aria-label={t("credits.ledger.title")}>
     <h2>{t("credits.ledger.title")}</h2>
     <div className={styles.tabs} role="tablist" aria-label={t("usage.category")}>
@@ -255,13 +198,6 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
         <div className={styles.toolbarActions}>
           <button type="button" className={`${styles.dateTrigger} ${styles.refreshTrigger}`} onClick={refreshUsage} aria-busy={live && liveUsage.loading} aria-label={t("usage.refresh")} title={t("usage.refresh")}><RefreshCw size={14}/></button>
           <button type="button" ref={calendarTriggerRef} className={styles.dateTrigger} aria-label={t("usage.chooseDate")} aria-expanded={customOpen} aria-controls="usage-date-calendar" onClick={toggleCalendar}><CalendarDays size={14} aria-hidden="true" />{start} – {end}</button>
-          <button
-            type="button"
-            className={styles.dateTrigger}
-            disabled={exporting || (live ? !liveUsage.data?.items.length || !!liveUsage.error : !filtered.length)}
-            aria-busy={exporting}
-            onClick={() => void exportCsv()}
-          ><Download size={14} aria-hidden="true" />{t(exporting ? "usage.exporting" : "usage.export")}</button>
         </div>
         {customOpen && <div ref={calendarRef} id="usage-date-calendar" className={styles.calendarPopover} role="dialog" aria-label={t("usage.chooseDate")}>
           <div className={styles.calendarMonths}>
@@ -272,7 +208,7 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
       </div>
       <div className={styles.listStatus} role="status">{liveUsage.error && !liveUsage.data ? t(liveUsage.error === "auth" ? "credits.live.auth" : "credits.live.error") : listStatus}</div>
       <div role="tabpanel" id="usage-list" aria-labelledby={`usage-tab-${tab}`} aria-busy={live && liveUsage.loading} className={styles.tableScroll} ref={tableRef} style={waitingForRows ? { minHeight: tableHeight.current } : undefined}>
-        <table className={styles.table}><thead><tr><th>{t(tab==="agent"?"credits.ledger.time":"usage.date")}</th><th>{t(tab==="agent"?"usage.request":"usage.operation")}</th><th>{t("credits.ledger.model")}</th><th className={styles.amount}>{t("credits.ledger.credits")}</th></tr></thead>
+        <table className={`${styles.table} ${tab === "memory" ? styles.memoryTable : ""}`}><thead><tr><th>{t(tab==="agent"?"credits.ledger.time":"usage.date")}</th><th>{t(tab==="agent"?"usage.request":"usage.operation")}</th><th>{t("credits.ledger.model")}</th><th className={styles.amount}>{t("credits.ledger.credits")}</th></tr></thead>
           <tbody>{!live && visible.map(row=><tr key={row.id}><td className={styles.time}>{dateLabel(row)}</td><td>{row.source==="agent" ? <CreditRequestHover content={title(row)} requestId={row.calls[0]!.id} /> : <span>{title(row)}</span>}{row.source==="agent" && <small className={styles.rowRequestId}>{row.calls[0]!.id}</small>}{row.source==="agent" && row.status==="interrupted" && <small className={styles.state}>{t(`usage.status.${row.status}`)}</small>}</td><td className={styles.model}>{model(row)}</td><td className={styles.amount}>{number(row.credits)}</td></tr>)}{live && liveUsage.data?.items.map(row => <tr key={row.callId ?? JSON.stringify([row.businessDate, row.operation, row.model])}>
             <td className={styles.time}>{tab === "agent" ? stamp(row.startedAt) : row.businessDate === new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(now) ? stamp(liveUsage.data!.refreshedAt.toISOString()) : row.businessDate}</td>
             <td>{tab === "agent" ? <><CreditRequestHover content={(row.operation === "GENERATE_TITLE" || row.operation === "TITLE" || row.operation === "SESSION_DAG" ? `${operationName(row.operation, t)} · ` : "") + (row.requestContent ?? t("credits.live.contentUnavailable"))} requestId={row.requestId ?? row.callId!} loadDetail={row.callId && client ? signal => client.usageDetail(row.callId!, signal) : undefined} /><small className={styles.rowRequestId}>{row.requestId ?? row.callId}</small></> : <span>{operationName(row.operation, t)}</span>}
@@ -296,11 +232,6 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
   </section>;
 }
 
-function saveCsv(csv: string, fileName: string) {
-  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-  const a = document.createElement("a"); a.href = url; a.download = fileName; document.body.append(a); a.click(); a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 function operationName(operation: string, t: ReturnType<typeof useTranslation>["t"]) {
   const names: Record<string, "reply" | "title" | "dag" | "summary" | "embedding" | "evolution" | "search"> = { CHAT: "reply", AGENT_CHAT: "reply", TITLE: "title", GENERATE_TITLE: "title", SESSION_DAG: "dag", SUMMARY: "summary", MEMORY_SUMMARY: "summary", EMBEDDING: "embedding", EVOLUTION: "evolution", MEMORY_EVOLUTION: "evolution", SEARCH: "search", RETRIEVAL: "search" };
   const key = names[operation.toUpperCase()];

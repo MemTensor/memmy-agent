@@ -1,5 +1,5 @@
-/** Generic top-right notification card. Compact base for all in-app notices. */
-import { useEffect, useRef, useState } from "react";
+/** Shared notification card for all in-app notices. */
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, X, type LucideIcon } from "lucide-react";
 import { useTranslation } from "../i18n/use-translation.js";
 
@@ -11,7 +11,7 @@ export const NOTIFICATION_EXIT_MS = 240;
 export interface NotificationToastProps {
   variant?: NotificationVariant;
   title: string;
-  body?: string;
+  body?: ReactNode;
   /** Optional emphasized value shown under the title, e.g. a credited token amount. */
   emphasis?: string;
   /** Optional leading icon. Omit for a text-only card. */

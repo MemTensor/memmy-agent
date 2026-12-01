@@ -1,6 +1,6 @@
 /** Credits balance, plans, and check-in, using the settings usage visual language. */
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Coins, Gift, Info, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Coins, Gift, Info, RefreshCw, X } from "lucide-react";
 import { Button } from "../components/button.js";
 import { useOptionalNotificationCenter } from "../components/notification-center.js";
 import { useTranslation } from "../i18n/use-translation.js";
@@ -386,11 +386,11 @@ export function CreditsSettingsPanel(props: { invitationContent?: ReactNode }) {
 }
 
 /** Check-in on the home screen. Claiming here uses the same preview balance as the check-in page. */
-export function HomeCheckinCard(props: { compact?: boolean; dismissible?: boolean }) {
+export function HomeCheckinCard(props: { dismissible?: boolean }) {
   const { state } = useAppState();
   return <AccountCheckinCard key={state.account.userId ?? "preview"} {...props} />;
 }
-function AccountCheckinCard(props: { compact?: boolean; dismissible?: boolean }) {
+function AccountCheckinCard(props: { dismissible?: boolean }) {
   const { language, t } = useTranslation();
   const { demo, update, now } = useCreditDemo();
   const account = useCreditAccount();
@@ -401,7 +401,7 @@ function AccountCheckinCard(props: { compact?: boolean; dismissible?: boolean })
   const [error, setError] = useState<string | null>(null);
   const requestId = useRef<string | null>(null);
   const today = formatDayKey(now);
-  const view = account.live ? { claimedToday: account.summary?.checkin.claimedToday ?? false, filled: 1 } : describeCheckin(demo, today);
+  const view = account.live ? { claimedToday: account.summary?.checkin.claimedToday ?? false } : describeCheckin(demo, today);
   const dismissKey = account.live ? `memmy.home.checkinDismissedOn:${state.account.userId}` : "memmy.home.checkinDismissedOn";
   const [dismissedOn, setDismissedOn] = useState<string | null>(() => {
     try { return window.localStorage.getItem(dismissKey); } catch { return null; }
@@ -413,8 +413,28 @@ function AccountCheckinCard(props: { compact?: boolean; dismissible?: boolean })
     try { window.localStorage.setItem(dismissKey, date); } catch { /* Keep this visit dismissed when storage is unavailable. */ }
   }
 
+  function notifyClaimed(amount: number) {
+    notifications?.notify({
+      variant: "success",
+      placement: "bottom-left",
+      title: t("credits.checkin.done"),
+      body: <><span className="credits-receipt-amount">{amount.toLocaleString(language)} {t("credits.unit")}</span>{t("credits.checkin.receivedSuffix")}</>,
+      autoDismissMs: 3000,
+    });
+  }
+
   async function claim() {
-    if (!account.live) { update(current => claimCheckin(current, formatDayKey(new Date()))); return; }
+    if (!account.live) {
+      let claimed = false;
+      update(current => {
+        const next = claimCheckin(current, formatDayKey(new Date()));
+        claimed = next !== current;
+        return next;
+      });
+      if (claimed) notifyClaimed(CHECKIN_DAILY);
+      if (props.dismissible) dismiss();
+      return;
+    }
     if (!clients?.credits || busy || !account.summary) return;
     requestId.current ??= crypto.randomUUID();
     setBusy(true); setError(null);
@@ -424,12 +444,7 @@ function AccountCheckinCard(props: { compact?: boolean; dismissible?: boolean })
       window.dispatchEvent(new CustomEvent("credits.changed", { detail: { userId: state.account.userId, accountVersion: result.accountVersion } }));
       account.reload();
       if (result.claimed && !result.alreadyClaimed) {
-        notifications?.notify({
-          variant: "success",
-          title: t("credits.checkin.done"),
-          emphasis: `+${Number(result.grant.amount).toLocaleString(language)} ${t("credits.checkin.received")}`,
-          autoDismissMs: 3000,
-        });
+        notifyClaimed(Number(result.grant.amount));
       }
       if (props.dismissible) dismiss();
     } catch (error) {
@@ -443,39 +458,23 @@ function AccountCheckinCard(props: { compact?: boolean; dismissible?: boolean })
   }
   const disabled = busy || (account.live && !account.summary);
 
-  if (props.compact) {
-    if (view.claimedToday) {
-      return null;
-    }
-    return (
-      <Button type="button" variant="primary" size="sm" className={usageStyles.creditsAction} disabled={disabled} onClick={claim} title={error ?? undefined} style={{ marginRight: 8 }}>
-        {t("credits.checkin.compactAction", { n: String(CHECKIN_DAILY) })}
-      </Button>
-    );
-  }
-
-  if (props.dismissible && dismissedOn === today) return null;
+  if (props.dismissible && (dismissedOn === today || view.claimedToday)) return null;
 
   return (
     <div className={`home-checkin${view.claimedToday ? " home-checkin--claimed" : ""}`}>
-      <span className="home-checkin__mark" aria-hidden="true">
-        {view.claimedToday ? <Check size={16} strokeWidth={1.8} /> : <CalendarDays size={16} strokeWidth={1.6} />}
-      </span>
-      {error && <span role="alert">{error}</span>}
       <div className="home-checkin__main" role={view.claimedToday ? "status" : undefined}>
         <p className="home-checkin__title">{t(view.claimedToday ? "credits.checkin.done" : "credits.checkin.title")}</p>
-        <p className="home-checkin__reward">
-          <strong>+{CHECKIN_DAILY.toLocaleString(language)}</strong>
-          <span>{view.claimedToday ? t("credits.checkin.received") : t("credits.unit")}</span>
+        <p className="home-checkin__description" role={error ? "alert" : undefined}>
+          {error ?? t(view.claimedToday ? "credits.checkin.claimedDescription" : "credits.checkin.description", { n: CHECKIN_DAILY.toLocaleString(language) })}
         </p>
       </div>
-      {view.claimedToday ? (
-        <span className="home-checkin__done">{account.live ? t("credits.checkin.received") : t("credits.checkin.streakReceived", { n: String(view.filled) })}</span>
-      ) : (
-        <button type="button" className="home-checkin__action" disabled={disabled} onClick={claim}>
-          {t("credits.checkin.action")}
-        </button>
-      )}
+      {!view.claimedToday ? (
+        <div className="home-checkin__footer">
+          <Button type="button" variant="primary" size="sm" className="home-checkin__action" disabled={disabled} onClick={claim}>
+            {t("credits.checkin.action")}
+          </Button>
+        </div>
+      ) : null}
       {props.dismissible ? (
         <button type="button" className="home-checkin__close" onClick={dismiss} aria-label={t("credits.checkin.close")} title={t("credits.checkin.dismissToday")}>
           <X size={14} strokeWidth={1.6} aria-hidden="true" />
