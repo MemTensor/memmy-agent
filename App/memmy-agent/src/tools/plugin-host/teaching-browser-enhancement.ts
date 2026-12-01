@@ -6,7 +6,7 @@ import { prepareBrowserHistoryEvent, type BrowserHistoryCaptureIntent,
 
 export interface TeachingBrowserBridge {
   subscribeTeachingBrowserHistory(listener: (payload: unknown, context: BrowserHistoryTrustedContext) => void,
-    onDisconnect: (connectionId: string) => void): () => void;
+    onDisconnect: (connectionId: string, lastConnection: boolean) => void): () => void;
   teachingBrowserCaptureIntent(): BrowserHistoryCaptureIntent;
   hasBrowserHistoryConnection(): boolean;
 }
@@ -20,11 +20,25 @@ export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) 
       const seen = new Set<string>();
       let sequence = 0, closed = false, failed = false;
       const contributors = new Set<string>();
-      let disconnected = false;
+      let disconnected = false, timingUnavailable = false;
       const unsubscribe = bridge.subscribeTeachingBrowserHistory((payload, context) => {
         if (closed || failed) return;
         const prepared = prepareBrowserHistoryEvent(payload, context, bridge.teachingBrowserCaptureIntent());
-        if (!prepared || !(Date.parse(prepared.event.timestamp) > consentedAt) || seen.has(prepared.deduplicationKey)) return;
+        if (!prepared || seen.has(prepared.deduplicationKey)) return;
+        const observedAt = Date.parse(prepared.event.timestamp);
+        if (observedAt <= consentedAt) return;
+        // Older sensors timestamped timer callbacks. Their events cannot prove consent.
+        const first = (payload as { firstObservedAt?: number }).firstObservedAt;
+        if (typeof first !== "number" || !Number.isSafeInteger(first) || first <= 0 || first > observedAt) {
+          timingUnavailable = true;
+          return;
+        }
+        if (first <= consentedAt) {
+          // A coalesced input may contain a pre-consent prefix in several DOM snapshots.
+          delete prepared.event.details.target;
+          delete prepared.event.details.before;
+          delete prepared.event.details.after;
+        }
         contributors.add(context.connectionId);
         seen.add(prepared.deduplicationKey);
         if (seen.size > 4096) seen.delete(seen.values().next().value!);
@@ -36,8 +50,8 @@ export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) 
             written += count;
           }
         } catch { failed = true; }
-      }, connectionId => {
-        if (contributors.delete(connectionId)) disconnected = true;
+      }, (connectionId, lastConnection) => {
+        if (contributors.delete(connectionId) || lastConnection) disconnected = true;
       });
       return {
         async checkpoint() {
@@ -46,10 +60,11 @@ export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) 
           const limitations = [
             ...(!connected ? ["Browser extension is not connected; browser steps rely on desktop accessibility."] : []),
             ...(disconnected ? ["Browser extension disconnected during teaching; some page details may be missing."] : []),
+            ...(timingUnavailable ? ["Browser event timing could not be verified; some page details may be missing."] : []),
             ...(failed ? ["Browser enhancement could not be saved; desktop capture continues."] : []),
           ];
           return { streams: [{ id: `browser:${sessionId}`, file, size: fs.statSync(file).size }],
-            running: true, complete: !failed && !disconnected, rangeEvaluated: true, limitations };
+            running: true, complete: !failed && !disconnected && !timingUnavailable, rangeEvaluated: true, limitations };
         },
         async release() {
           if (closed) return;

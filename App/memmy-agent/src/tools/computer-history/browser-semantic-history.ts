@@ -28,6 +28,7 @@ export interface BrowserSemanticHistoryEvent {
   version: 1;
   eventId: string;
   observedAt: number;
+  firstObservedAt?: number; // Older extensions only timestamped publication.
   generation: string;
   documentId: string;
   action: BrowserHistoryAction;

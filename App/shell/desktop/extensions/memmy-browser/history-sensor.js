@@ -10,7 +10,7 @@
     const document = page.document, location = page.location, slot = "__memmyBrowserHistorySensor";
     page[slot]?.stop?.();
     const controller = new page.AbortController(), timers = new Set(), pendingInputs = new Map(), pendingActions = new Map();
-    let stopped = false, sequence = 0, scrollTimer = null, previousUrl = location.href, lastUserInput = 0;
+    let stopped = false, sequence = 0, scrollTimer = null, firstScrollAt = 0, previousUrl = location.href, lastUserInput = 0;
     const luhn = (digits) => {
         let sum = 0;
         for (let index = 0; index < digits.length; index++) {
@@ -133,11 +133,12 @@
         return { url: safeUrl(), title: secret ? "[REDACTED]" : clean(document.title), text, ...(target ? { target } : {}) };
     };
     const nextId = () => "dom-" + (page.crypto?.randomUUID?.() || Date.now() + "-" + (++sequence));
-    const emit = (action, el, before, key, phase = "observed", interactionId) => {
+    const resultDelayMs = 180, inputDelayMs = 400, scrollDelayMs = 500;
+    const emit = (action, observedAt, el, before, key, phase = "observed", interactionId, firstObservedAt = observedAt) => {
         if (stopped || (!publish && typeof page[bindingName] !== "function"))
             return;
         const target = metadata(el), after = phase === "attempt" ? undefined : state(el);
-        const payload = { version: 1, eventId: nextId(), observedAt: Date.now(),
+        const payload = { version: 1, eventId: nextId(), observedAt, firstObservedAt,
             generation: config.generation, documentId: config.documentId, action, phase, ...(interactionId ? { interactionId } : {}),
             ...(target ? { target } : {}), ...(before ? { before } : {}), ...(after ? { after } : {}),
             ...(key ? { key: key.length === 1 || sensitive(el) ? "[REDACTED]" : clean(key) } : {}) };
@@ -149,7 +150,7 @@
                 page[bindingName](encoded);
         }
     };
-    const later = (fn, delay = 180) => {
+    const later = (fn, delay = resultDelayMs) => {
         const timer = page.setTimeout(() => { timers.delete(timer); if (!stopped)
             fn(); }, delay);
         timers.add(timer);
@@ -167,14 +168,14 @@
         const el = element(event);
         if (pendingActions.size >= 128)
             pendingActions.delete(pendingActions.keys().next().value);
-        const pending = { before: state(el), at: Date.now(), interactionId: nextId() };
+        const pending = { at: Date.now(), before: state(el), interactionId: nextId() };
         pendingActions.set(el, pending);
         return pending;
     };
     listen("pointerdown", event => {
         const pending = rememberBefore(event);
         if (pending)
-            emit("click", element(event), pending.before, undefined, "attempt", pending.interactionId);
+            emit("click", pending.at, element(event), pending.before, undefined, "attempt", pending.interactionId);
     });
     for (const name of ["click", "change", "submit"])
         listen(name, event => {
@@ -188,15 +189,16 @@
             const remembered = pendingActions.get(el);
             pendingActions.delete(el);
             const pending = remembered && Date.now() - remembered.at <= 1500 ? remembered : undefined;
+            const at = Date.now();
             const before = pending?.before ?? state(el);
-            later(() => emit(name, el, before, undefined, "observed", pending?.interactionId));
+            later(() => emit(name, at, el, before, undefined, "observed", pending?.interactionId, pending?.at));
         });
     listen("beforeinput", event => {
         if (!event.isTrusted)
             return;
         const el = element(event);
         if (!pendingInputs.has(el))
-            pendingInputs.set(el, { before: state(el), timer: null });
+            pendingInputs.set(el, { at: Date.now(), before: state(el), timer: null });
     });
     listen("input", event => {
         if (!event.isTrusted)
@@ -204,12 +206,13 @@
         const el = element(event);
         if (/^(?:checkbox|radio)$/u.test(el?.type) || el?.tagName === "SELECT")
             return;
-        const pending = pendingInputs.get(el) || { before: undefined, timer: null };
+        const at = Date.now();
+        const pending = pendingInputs.get(el) || { before: undefined, at, timer: null };
         if (pending.timer) {
             page.clearTimeout(pending.timer);
             timers.delete(pending.timer);
         }
-        pending.timer = later(() => { pendingInputs.delete(el); emit("input", el, pending.before); }, 400);
+        pending.timer = later(() => { pendingInputs.delete(el); emit("input", at, el, pending.before, undefined, "observed", undefined, pending.at); }, inputDelayMs);
         pendingInputs.set(el, pending);
     });
     for (const name of ["wheel", "touchmove"])
@@ -223,11 +226,12 @@
             return;
         const pending = event.isTrusted && ["Enter", " ", "Spacebar"].includes(event.key) ? rememberBefore(event) : undefined;
         if (pending && event.key === "Enter")
-            emit("key", element(event), pending.before, event.key, "attempt", pending.interactionId);
+            emit("key", pending.at, element(event), pending.before, event.key, "attempt", pending.interactionId);
         if (!event.isTrusted || !["Enter", "Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key))
             return;
+        const at = pending?.at ?? Date.now();
         const el = element(event), before = pending?.before ?? state(el);
-        later(() => emit("key", el, before, event.key, "observed", pending?.interactionId));
+        later(() => emit("key", at, el, before, event.key, "observed", pending?.interactionId));
     });
     listen("scroll", event => {
         // Pages scroll themselves (live feeds, streamed answers); only user scrolling is a step.
@@ -237,14 +241,21 @@
             page.clearTimeout(scrollTimer);
             timers.delete(scrollTimer);
         }
-        scrollTimer = later(() => { scrollTimer = null; emit("scroll", element(event)); }, 500);
+        const at = Date.now();
+        if (!scrollTimer)
+            firstScrollAt = at;
+        scrollTimer = later(() => {
+            scrollTimer = null;
+            emit("scroll", at, element(event), undefined, undefined, "observed", undefined, firstScrollAt);
+        }, scrollDelayMs);
     });
     for (const name of ["popstate", "hashchange"])
         listen(name, () => {
             if (previousUrl === location.href)
                 return;
+            const at = Date.now();
             previousUrl = location.href;
-            later(() => emit("navigation"));
+            later(() => emit("navigation", at));
         });
     page[slot] = { stop() {
             stopped = true;
@@ -257,7 +268,7 @@
             delete page[slot];
         } };
     // A newly authorized document supplies context, without claiming which action caused it.
-    emit("navigation", undefined, undefined, undefined, "context");
+    emit("navigation", Date.now(), undefined, undefined, undefined, "context");
     return true;
 };
 })();

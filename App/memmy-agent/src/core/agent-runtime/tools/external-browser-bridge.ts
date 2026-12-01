@@ -132,7 +132,7 @@ export class ExternalBrowserBridge {
   private readonly browserHistoryListeners = new Set<(payload: unknown, context: BrowserHistoryTrustedContext) => void>();
   private readonly teachingBrowserHistoryListeners = new Set<{
     onEvent: (payload: unknown, context: BrowserHistoryTrustedContext) => void;
-    onDisconnect?: (connectionId: string) => void;
+    onDisconnect?: (connectionId: string, lastConnection: boolean) => void;
   }>();
   private teachingBrowserGeneration: string | null = null;
   private readonly browserHistoryInputs = new Map<string, { connectionId: string; tabId: number; sentAt: number }>();
@@ -355,7 +355,7 @@ export class ExternalBrowserBridge {
 
   /** Teach Mode can observe the authenticated browser stream without changing History's policy. */
   subscribeTeachingBrowserHistory(onEvent: (payload: unknown, context: BrowserHistoryTrustedContext) => void,
-    onDisconnect?: (connectionId: string) => void): () => void {
+    onDisconnect?: (connectionId: string, lastConnection: boolean) => void): () => void {
     const listener = { onEvent, onDisconnect };
     if (!this.teachingBrowserHistoryListeners.size) this.teachingBrowserGeneration = `teach:${randomBytes(16).toString("hex")}`;
     this.teachingBrowserHistoryListeners.add(listener);
@@ -661,8 +661,10 @@ export class ExternalBrowserBridge {
       if (client.authorized && client.browser) this.recordConnection({ stage: 'disconnected',
         browser: client.browser, extensionVersion: client.extensionVersion, closeCode: code }, connectionPort);
       this.clients.delete(connectionId);
+      const lostLastBrowser = !!(client.authorized && client.browser && client.capabilities.has("browserHistory"))
+        && !this.hasBrowserHistoryConnection();
       for (const listener of this.teachingBrowserHistoryListeners) {
-        try { listener.onDisconnect?.(connectionId); } catch { /* Isolate source failures. */ }
+        try { listener.onDisconnect?.(connectionId, lostLastBrowser); } catch { /* Isolate source failures. */ }
       }
       for (const [id, input] of this.browserHistoryInputs) if (input.connectionId === connectionId) this.browserHistoryInputs.delete(id);
       for (const [id, pending] of this.pending) {
