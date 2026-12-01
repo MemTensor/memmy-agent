@@ -70,7 +70,7 @@ describe("usage list interaction",()=>{
     click(button('下一页'));expect(rows()).toHaveLength(10);expect(button('选择日期').textContent).toBe(range);
     click(button('记忆服务'));expect(host.querySelector('[aria-live="polite"]')?.textContent).toBe('1 / 4');expect(rows()).toHaveLength(10);
     click(button('今天'));expect(rows()).toHaveLength(5);
-    click(button('Agent 任务'));expect(rows()).toHaveLength(6);expect(button('今天').getAttribute('aria-pressed')).toBe('true');
+    click(button('Agent 任务'));expect(rows()).toHaveLength(3);expect(button('今天').getAttribute('aria-pressed')).toBe('true');
     click(button('30 天'));change(host.querySelector('select')!,'20');expect(rows()).toHaveLength(20);
   });
   it("keeps memory summaries flat, separates model changes, and refreshes without resetting the page",()=>{

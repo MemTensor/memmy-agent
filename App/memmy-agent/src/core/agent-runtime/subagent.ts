@@ -1,3 +1,4 @@
+import { billingScope } from "../../providers/billing-turn.js";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
@@ -316,7 +317,7 @@ export class SubagentManager {
     const controller = new AbortController();
     let cancelled = false;
     let settled = false;
-    const running = this.runSubagent(
+    const running = billingScope.run({ turn: billingScope.getStore()?.turn }, () => this.runSubagent(
       taskId,
       task,
       displayLabel,
@@ -325,7 +326,7 @@ export class SubagentManager {
       args.originMessageId ?? originMessageId,
       args.temperature ?? temperature,
       { signal: controller.signal },
-    )
+    ))
       .finally(() => {
         settled = true;
         this.runningTasks.delete(taskId);

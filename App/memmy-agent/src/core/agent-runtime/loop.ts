@@ -1,3 +1,4 @@
+import { billingScope, inboundBillingTurn } from "../../providers/billing-turn.js";
 import { requestTiming } from "../../utils/request-timing.js";
 import { initializeDesktopScreenCapture } from '../../tools/computer-use/desktop-screen-capture.js';
 import { closeNativeSurfacesForTurn, registerComputerUseTurnInterrupt } from '../../tools/computer-use/surface-preview.js';
@@ -2962,7 +2963,9 @@ export class AgentLoop {
     ) {
       this.clearQueueSteerTransferMetadata(session, msg.metadata.client_request_id);
     }
+    const turn = billingScope.getStore()?.turn;
     const metadataExtra = {
+      ...(turn && turn.query === msg.content ? { billing_query_id: turn.id } : {}),
       ...(mediaPaths.length ? { media: [...mediaPaths] } : {}),
       ...mcpSessionExtra(msg.metadata),
       ...(typeof msg.metadata?.client_request_id === "string"
@@ -3696,6 +3699,7 @@ export class AgentLoop {
       );
       session.addMessage("user", msg.content, {
         commandMessage: true,
+        billing_query_id: billingScope.getStore()?.turn?.id,
         ...(typeof msg.metadata?.client_request_id === "string"
           ? {
               client_request_id: msg.metadata.client_request_id,
@@ -3839,6 +3843,9 @@ export class AgentLoop {
         hook,
         concurrentTools: true,
         injectionCallback: ({ limit = 3 } = {}) => this.drainPendingQueue(pendingQueue, limit, session?.key ?? sessionKey, msg => {
+          const scope = billingScope.getStore();
+          const next = inboundBillingTurn(msg, activeSessionKey ?? msg.sessionKey);
+          if (scope && next) scope.turn = next;
           const request = computerUseRequestContext(msg, turnId);
           // A real user steer replaces the blocked/approved message scope.
           // Automatic subagent notices never confer a new user authorization.
@@ -4858,6 +4865,11 @@ export class AgentLoop {
     ctx.messageSendCallback = messageSendCallback ?? null;
     ctx.trustedSessionBinding = sessionBindingOverride ?? null;
 
+    return billingScope.run({ turn: inboundBillingTurn(message, key, ctx.turnId) }, () => this.processUserTurn(ctx));
+  }
+
+  private async processUserTurn(ctx: TurnContext): Promise<OutboundMessage | null> {
+    const { msg: message, sessionKey: key } = ctx;
     await this.stateRestore(ctx);
     if (message.channel !== "websocket") {
       ctx.mirrorTurn = this.guiTranscriptMirror?.turn(
@@ -4873,10 +4885,10 @@ export class AgentLoop {
       }
     }
     try {
-      this.autoCompact.checkExpired(
+      billingScope.exit(() => this.autoCompact.checkExpired(
         (promise) => this.scheduleBackground(promise),
         this.busySessionKeysForAutoCompact(),
-      );
+      ));
       await this.stateCompact(ctx);
       const commandState = await this.stateCommand(ctx);
       if (commandState === "shortcut") {

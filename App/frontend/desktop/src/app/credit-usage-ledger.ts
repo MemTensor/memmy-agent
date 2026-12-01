@@ -43,7 +43,7 @@ export function groupUsageCalls(calls: UsageCall[]): UsageRow[] {
   const groups = new Map<string, UsageCall[]>();
   for (const c of calls) {
     const day = formatDayKey(new Date(c.at));
-    const key = c.source === "agent" ? `agent:${c.id}` : `memory:${day}:${c.operation}:${c.model}`;
+    const key = c.source === "agent" ? `agent:${c.requestId}` : `memory:${day}:${c.operation}:${c.model}`;
     groups.set(key, [...(groups.get(key) ?? []), c]);
   }
   return [...groups].map(([id, items]): UsageRow => {
@@ -82,7 +82,7 @@ export function createUsageMock(anchor: Date): UsageCall[] {
         status:d===2 && r===2 ? "interrupted" : "settled"
       });
     }
-    calls.push({ id:`sample-title-${d}`, requestId:`sample-title-${d}`, source:"agent", operation:"title",
+    calls.push({ id:`sample-title-${d}`, requestId:`sample-agent-${d}-0`, source:"agent", operation:"title",
       prompt:PROMPTS[d%PROMPTS.length]![0], promptEn:PROMPTS[d%PROMPTS.length]![1],
       modelInput:agentMockInput(PROMPTS[d%PROMPTS.length]![0], true), model:"Qwen3-32B", at:at(4), credits:0, inputTokens:260,outputTokens:18,status:"settled" });
     for (const operation of ["embedding","summary","evolution","search"] as const) {
