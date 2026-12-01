@@ -301,7 +301,7 @@ it("shows only the turn query and dismisses it on account change", async () => {
   client.usage.mockResolvedValueOnce({ items: [{ ...usageRow, operation: "AGENT_TURN", requestContent: query,
     requestContentStatus: "AVAILABLE", callCount: 2, model: "" }], hasMore: false, nextCursor: null } as never);
   await mount(client);
-  expect(host.querySelector("tbody")?.textContent).toContain("多个模型");
+  expect(host.querySelector("tbody td:nth-child(3)")?.textContent).toBe("Memmy Agent 模型");
   await act(async () => host.querySelector<HTMLElement>('tbody span[tabindex="0"]')!.focus());
   expect(document.querySelector('[role="tooltip"]')?.textContent).toBe(query);
   expect(client.usageDetail).not.toHaveBeenCalled();
@@ -345,7 +345,7 @@ it("keeps cached balance, usage and rewards visible after a refresh fails", asyn
   client.usage.mockRejectedValueOnce(new Error("offline"));
   await act(async () => window.dispatchEvent(new Event("memmy:credits-refresh")));
   expect(host.textContent).toContain("1,214.56");
-  expect(host.textContent).toContain("actual-test-model");
+  expect(host.querySelector("tbody td:nth-child(3)")?.textContent).toBe("Memmy Agent 模型");
   expect(host.textContent).not.toContain("数据可能不是最新");
   await click("平台奖励积分");
   expect(host.textContent).toContain(reward.sourceName);
@@ -356,8 +356,8 @@ it("renders real usage in the original table without new detail or balance panel
   client.usage.mockResolvedValueOnce({ items: [usageRow], hasMore: true, nextCursor: "signed-next", total: 11 } as never);
   client.usage.mockResolvedValue({ items: [usageRow], hasMore: false, nextCursor: null, total: 11 } as never);
   await mount(client);
-  expect(host.textContent).toContain("actual-test-model"); expect(host.textContent).toContain("1.01");
-  expect(host.textContent).toContain("原文不可用");
+  expect(host.querySelector("tbody td:nth-child(3)")?.textContent).toBe("Memmy Agent 模型"); expect(host.textContent).toContain("1.01");
+  expect(host.textContent).toContain("请求内容不可用（未保存或已过保留期）");
   expect(host.querySelector('tbody button')).toBeNull();
   expect(host.textContent).not.toContain("余额变动流水");
   const pagination = host.querySelector('nav[aria-label="消耗明细分页"]');
@@ -388,6 +388,7 @@ it("shows daily memory totals with today's refresh time and historical dates per
     const amounts = () => [...host.querySelectorAll("#usage-list tbody td:last-child")].map(cell => cell.textContent);
     expect(dates()).toEqual([expect.stringMatching(/11\/19.*11:13/), "2026-11-18"]);
     expect(amounts()).toEqual(["0.59", "0.30"]);
+    expect(host.querySelector("tbody td:nth-child(3)")?.textContent).toBe(memoryRow.model);
     expect(host.textContent).toContain("共 2 条");
     expect(host.querySelector("#usage-list th")?.textContent).toBe("日期");
     vi.setSystemTime(new Date(2026, 10, 19, 12, 25));
