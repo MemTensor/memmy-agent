@@ -46,7 +46,7 @@ import { ApplicationIconReader } from "./application-icon.js";
 import { WindowsApplicationIconReader } from "../win/application-icon.js";
 import { isPersonalWeChatHistorySupported } from "../platform.js";
 import { isWindows11, listWindowsApplications } from "../win/win11.js";
-import { HistoryMemoryAdapter, type HistoryEvidence, type LinkedL1Summary, type HistorySkillGroup } from "../memory-adapter.js";
+import { HistoryMemoryAdapter, type ChatSource, type HistoryEvidence, type LinkedL1Summary, type HistorySkillGroup } from "../memory-adapter.js";
 import { markdownEvidenceHash, sourceMarkdown, withL1Summary } from "./l1-markdown.js";
 import { historyEvidenceSummary } from "../memory-evidence-summary.js";
 import { isCaptureInterruptionRecord, renderSummary } from "./summarize-history.js";
@@ -733,9 +733,9 @@ export class ComputerHistoryDemoService {
     this.memoryAdapter = new HistoryMemoryAdapter({
       historyDirectory: this.historyDirectory,
       enabled: () => true,
-      listEvidence: () => this.memoryEvidence(),
+      listEvidence: onError => this.memoryEvidence(onError),
       chatConsentId: () => this.weChatConsent.read().consentId,
-      onSummaries: (items, consentAtRequest) => this.applyL1Summaries(items, consentAtRequest),
+      onSummaries: (items, consentAtRequest, page) => this.applyL1Summaries(items, consentAtRequest, page),
       mayUpload: item => !item.requiresWeChatConsent || this.weChatConsent.read().consentId === item.requiresWeChatConsent,
       listSkillGroups: () => this.memorySkillGroups(),
       onSkillCandidate: (group, skillId, previousSkillId) => this.updateSkillGroupLinks(group, skillId, previousSkillId),
@@ -1358,7 +1358,8 @@ export class ComputerHistoryDemoService {
       coveredHistoryIds: rollupCoveredHistoryIds(markdown, entry.id) };
   }
 
-  private applyL1Summaries(items: ReadonlyMap<string, LinkedL1Summary>, consentAtRequest: string | null = null): void {
+  private applyL1Summaries(items: ReadonlyMap<string, LinkedL1Summary>, consentAtRequest: string | null = null,
+    pageRevisions: ReadonlyMap<string, string> = new Map()): void {
     const entries = this.readMarkdownDirectory(this.historyDirectory);
     const byId = new Map(entries.map(entry => [entry.id, entry]));
     const chatAllowed = !!consentAtRequest && this.weChatConsent.read().consentId === consentAtRequest;
@@ -1373,23 +1374,14 @@ export class ComputerHistoryDemoService {
         const staged = entry.filePath + ".staging";
         const fromStage = evidence.staged;
         if (!fromStage && readFrontmatterValue(readText(staged) ?? "", "status") === "incomplete") continue;
-        if (!chatAllowed && this.requiresChatConsent(evidence, parent => {
+        const access = this.evidenceAccess(evidence, parent => {
           const source = byId.get(parent);
           return source && this.evidenceEntry(source);
-        })) continue;
+        }, "writeback", summary.parentRevisions, pageRevisions);
+        if (!access || (access.requiresChat && !chatAllowed)) continue;
         if (!fromStage && readFrontmatterValue(entry.markdown, "evidence_revision") === summary.revision
           && readFrontmatterValue(entry.markdown, "l1_memory_id") === summary.memoryId && entry.title === summary.title && entry.description === summary.text) continue;
         if (!this.evidenceStillCurrent(evidence)) continue;
-        const parentVersions = new Map<string, string>();
-        if (evidence.coveredHistoryIds.some(parent => {
-          const source = byId.get(parent);
-          if (!source) return false;
-          const current = this.evidenceEntry(source);
-          parentVersions.set(evidenceSourceId(parent, current.markdown) + ".md", current.revision);
-          return !this.evidenceStillCurrent(current) || source.filePath === this.segment?.historyFile;
-        })) continue;
-        const membership = readFrontmatterValue(evidence.markdown, "parent_revision_hash");
-        if (membership && membership !== hashText(JSON.stringify([...parentVersions]))) continue;
         const text = withL1Summary(evidence.markdown, summary);
         atomicWriteText(entry.filePath, text, Math.max(Date.parse(summary.revision), fs.statSync(entry.filePath).mtime.getTime() + 1));
         if (fromStage) fs.unlinkSync(staged);
@@ -1400,21 +1392,92 @@ export class ComputerHistoryDemoService {
     if (errors.length) throw new Error(errors.join("; "));
   }
 
+  private evidenceAccess(entry: MarkdownEntry, parentFor: (id: string) => MarkdownEntry | undefined,
+    mode: "upload" | "writeback", remoteParents?: Array<[string, string]>, pageRevisions?: ReadonlyMap<string, string>):
+    { requiresChat: boolean; source: ChatSource } | undefined {
+    const source = this.chatSource(entry);
+    let requiresChat = source === "wechat";
+    if (entry.summaryWindow !== "6h") return { requiresChat, source };
+    const expected = readFrontmatterValue(entry.markdown, "parent_revision_hash");
+    const savedIds = readFrontmatterValue(entry.markdown, "memory_parent_source_ids")?.split(",");
+    if (!entry.coveredHistoryIds.length || (savedIds && savedIds.length !== entry.coveredHistoryIds.length)) return;
+    if (remoteParents !== undefined && (!Array.isArray(remoteParents) || remoteParents.length !== entry.coveredHistoryIds.length)) return;
+    const versions: string[][] = [];
+    for (const [index, parent] of entry.coveredHistoryIds.entries()) {
+      const file = path.join(this.historyDirectory, parent + ".md");
+      if (this.segment?.historyFile === file) return;
+      const current = parentFor(parent);
+      const currentId = current && evidenceSourceId(parent, current.markdown);
+      const sourceId = savedIds?.[index] ?? currentId ?? parent;
+      if (historyIdForSource(sourceId) !== parent || (currentId && currentId !== sourceId)) return;
+      if (current) {
+        if (!this.isClosedHistoryEntry(current) || !this.evidenceStillCurrent(current)) return;
+      } else if (fs.lstatSync(file, { throwIfNoEntry: false }) || fs.lstatSync(file + ".staging", { throwIfNoEntry: false })) return;
+      const local = current && { revision: current.revision, source: this.chatSource(current),
+        rawDigest: readFrontmatterValue(current.markdown, "summary_input_sha256") ?? undefined };
+      // The upload loop confirms local parents before it posts the rollup.
+      const version = local && mode === "upload" ? local : this.memoryAdapter.rollupParent(sourceId, local);
+      if (!current && !this.missingParentRecordingMatches(parent, sourceId, version?.rawDigest)) return;
+      if (!version) {
+        // Legacy prose may be uploaded with consent; writing new prose needs a comparable local version.
+        if (expected || mode === "writeback") return;
+        requiresChat = true;
+        continue;
+      }
+      // A hashless historical account cannot cover a parent revised after that account was saved.
+      if (!expected && Date.parse(version.revision) > Date.parse(entry.revision)) return;
+      if (mode === "writeback") {
+        // Older Memory versions can prove a parent only if its terminal revision came in this same response.
+        const pair = remoteParents?.[index];
+        if (remoteParents ? !Array.isArray(pair) || pair[0] !== sourceId || pair[1] !== version.revision
+          : pageRevisions?.get(sourceId) !== version.revision) return;
+      }
+      if ((!current && !expected) || version.source !== "other") requiresChat = true;
+      versions.push([sourceId + ".md", version.revision]);
+    }
+    if (expected && expected !== hashText(JSON.stringify(versions))) return;
+    return { requiresChat, source };
+  }
+
+  private missingParentRecordingMatches(id: string, sourceId: string, digest?: string): boolean {
+    const dir = path.join(this.segmentsDirectory, canonicalSegmentId(id)!);
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return true;
+    if (this.segmentDirectoryFor(id) !== dir) return false;
+    const metadataFile = path.join(dir, "metadata.json");
+    // Early recordings used the time bucket itself as identity and had no metadata file.
+    const metadataStat = fs.lstatSync(metadataFile, { throwIfNoEntry: false });
+    if (metadataStat && !metadataStat.isFile()) return false;
+    const metadata = metadataStat ? JSON.parse(fs.readFileSync(metadataFile, "utf8")) : {};
+    if ((metadata.state !== undefined && metadata.state !== "closed") || (metadata.memorySourceRecordId ?? id) !== sourceId) return false;
+    const events = path.join(dir, "events.jsonl");
+    const stat = fs.lstatSync(events, { throwIfNoEntry: false });
+    return !stat || (stat.isFile() && !!digest && /^[a-f0-9]{64}$/u.test(digest) && hashBytes(fs.readFileSync(events)) === digest);
+  }
+
   private evidenceStillCurrent(entry: MarkdownEntry): boolean {
     const raw = this.eventStreamPathFor(entry.id);
     const digest = readFrontmatterValue(entry.markdown, "summary_input_sha256");
     return !raw || !digest || hashBytes(fs.readFileSync(raw)) === digest;
   }
 
-  private memoryEvidence(): HistoryEvidence[] {
+  private memoryEvidence(onError?: (error: unknown) => void): HistoryEvidence[] {
     const consent = this.weChatConsent.read();
-    const entries = this.readMarkdownDirectory(this.historyDirectory).map(entry => this.evidenceEntry(entry));
+    const entries = this.readMarkdownDirectory(this.historyDirectory).flatMap(entry => {
+      try { return [this.evidenceEntry(entry)]; }
+      catch (error) { onError?.(error); return []; }
+    });
     const sources = new Map(entries.map(entry => [entry.id, evidenceSourceId(entry.id, entry.markdown)]));
     const byId = new Map(entries.map(entry => [entry.id, entry]));
     return entries.filter(entry => entry.filePath !== this.segment?.historyFile && this.isClosedHistoryEntry(entry))
       .flatMap((entry) => {
-        const requiresChat = this.requiresChatConsent(entry, id => byId.get(id));
-        if (requiresChat && !consent.consentId) return [];
+        let access;
+        try {
+          access = this.evidenceAccess(entry, id => byId.get(id), "upload");
+        } catch (error) {
+          onError?.(error);
+          return [];
+        }
+        if (!access || (access.requiresChat && !consent.consentId)) return [];
         const start = instantFromId(entry.id);
         if (!start) return [];
         const legacy = isNarrated(entry.markdown);
@@ -1431,7 +1494,9 @@ export class ComputerHistoryDemoService {
           return saved && historyIdForSource(saved) === id ? saved : sources.get(id) ?? id;
         });
         return [{ id: sources.get(entry.id)!, historyId: entry.id, sourceDigest: entry.sourceDigest, title: entry.title.slice(0, 160), content: content.slice(0, 16_000),
-          ...(requiresChat && consent.consentId ? { requiresWeChatConsent: consent.consentId } : {}),
+          ...(entry.summaryWindow === "10min" ? { chatSource: access.source,
+            rawDigest: readFrontmatterValue(entry.markdown, "summary_input_sha256") ?? undefined } : {}),
+          ...(access.requiresChat && consent.consentId ? { requiresWeChatConsent: consent.consentId } : {}),
           summary: legacy ? historyEvidenceSummary(entry.markdown, entry.description) : undefined,
           summarySource: legacy ? "model_narrated_computer_history" as const : "computer_history_evidence" as const,
           revision: entry.revision, startedAt: start.toISOString(), endedAt: new Date(start.getTime() + windowMs).toISOString(),
@@ -1441,21 +1506,7 @@ export class ComputerHistoryDemoService {
         || left.startedAt.localeCompare(right.startedAt));
   }
 
-  private requiresChatConsent(entry: MarkdownEntry, parentFor: (id: string) => MarkdownEntry | undefined): boolean {
-    const source = this.chatSource(entry);
-    if (source === "wechat") return true;
-    if (entry.summaryWindow !== "6h") return false;
-    // A rollup stores a union. Only a single parent's application metadata
-    // can be recovered from that union after its own file has expired.
-    const singleAttributedParent = entry.coveredHistoryIds.length === 1 && source === "other";
-    return entry.coveredHistoryIds.some(id => {
-      const parent = parentFor(id);
-      const parentSource = parent ? this.chatSource(parent) : "unknown";
-      return parentSource === "wechat" || (parentSource === "unknown" && !singleAttributedParent);
-    });
-  }
-
-  private chatSource(entry: MarkdownEntry): "wechat" | "other" | "unknown" {
+  private chatSource(entry: MarkdownEntry): ChatSource {
     const declared = readFrontmatterValue(entry.markdown, "applications");
     if (declared) {
       try {

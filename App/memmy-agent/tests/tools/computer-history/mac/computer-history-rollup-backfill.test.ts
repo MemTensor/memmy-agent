@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +13,7 @@ const start = new Date(2026, 8, 11, 6);
 const rollupId = `${instantId(start)}-6h-summary`;
 const historyFile = (id: string) => path.join(root, "histories", `${id}.md`);
 function evidence(service: ComputerHistoryDemoService) {
-  return (service as unknown as { memoryEvidence(): Array<{ id: string; content: string; parentSourceRecordIds: string[] }> }).memoryEvidence();
+  return (service as unknown as { memoryEvidence(): Array<{ id: string; revision: string; content: string; parentSourceRecordIds: string[] }> }).memoryEvidence();
 }
 function serviceAt() {
   const service = new ComputerHistoryDemoService({
@@ -32,6 +33,16 @@ function seed(minute: number, extra = "", at = start, applications: string[] = [
   return id;
 }
 
+function seedParentReceipts(ids: string[]): Array<[string, string]> {
+  const versions: Array<[string, string]> = ids.map(id => [id, fs.statSync(historyFile(id)).mtime.toISOString()]);
+  fs.writeFileSync(path.join(root, "histories", "memory-sync-state.json"), JSON.stringify({
+    synced: Object.fromEntries(versions), deleted: {},
+    sourceDigests: Object.fromEntries(ids.map(id => [id, createHash("sha256").update(fs.readFileSync(historyFile(id))).digest("hex")])),
+    parentReceipts: Object.fromEntries(versions.map(([id, revision]) => [id, { revision, source: "unknown" }])),
+  }));
+  return versions;
+}
+
 function legacy(id: string, cited: string[]) {
   const markdown = `---\ntitle: Standing account\nsource_type: rollup\nsummary_state: ready\n---\n\n## Memory summary\n\nThe original written account must survive.\n\n## Citations\n\n${cited.map((source) => `- ${source}.md`).join("\n")}\n`;
   fs.writeFileSync(historyFile(id), markdown);
@@ -47,6 +58,7 @@ afterEach(async () => {
   for (const service of services.splice(0)) await service.shutdown();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -108,7 +120,9 @@ describe("preparing evidence for six-hour L1 aggregation", () => {
     service.realignRollups();
     expect(evidence(service).map(entry => entry.id)).not.toContain(rollupId);
     new WeChatHistoryConsentStore(path.join(root, "wechat", "consent.json")).grant();
-    expect(evidence(service).at(-1)?.parentSourceRecordIds).toEqual([a, b, c]);
+    // Consent cannot replace a missing parent's revision. Its membership stays on disk for recovery.
+    expect(evidence(service).map(entry => entry.id)).not.toContain(rollupId);
+    expect(fs.readFileSync(historyFile(rollupId) + ".staging", "utf8")).toContain(c);
     seed(30);
     seed(20, "Updated source");
     service.realignRollups();
@@ -130,7 +144,7 @@ describe("preparing evidence for six-hour L1 aggregation", () => {
     expect(fs.readFileSync(historyFile(old), "utf8")).toBe(original);
     const revision = fs.statSync(historyFile(aligned)).mtime.toISOString();
     (service as unknown as { applyL1Summaries(items: Map<string, object>): void }).applyL1Summaries(new Map([
-      [aligned, { revision, memoryId: "memory-replacement", title: "Replacement", text: "Source accounted for" }],
+      [aligned, { revision, parentRevisions: [[id, fs.statSync(historyFile(id)).mtime.toISOString()]], memoryId: "memory-replacement", title: "Replacement", text: "Source accounted for" }],
     ]));
     service.realignRollups();
     expect(fs.existsSync(historyFile(old))).toBe(false);
@@ -225,11 +239,12 @@ describe("preparing evidence for six-hour L1 aggregation", () => {
     const original = legacy(rollupId, [notes, expired])
       .replace("summary_state: ready", `summary_state: ${state}\napplications: ["com.apple.Notes"]`);
     fs.writeFileSync(historyFile(rollupId), original);
+    const parentRevisions = seedParentReceipts([notes, expired]);
     fs.unlinkSync(historyFile(expired));
     const service = serviceAt();
     const store = new WeChatHistoryConsentStore(path.join(root, "wechat", "consent.json"));
     const summary = new Map([[rollupId, { revision: fs.statSync(historyFile(rollupId)).mtime.toISOString(),
-      memoryId: "legacy-memory", title: "L1 title", text: "Authorized L1 text" }]]);
+      parentRevisions, memoryId: "legacy-memory", title: "L1 title", text: "Authorized L1 text" }]]);
     const apply = (token: string | null) => (service as unknown as {
       applyL1Summaries(items: Map<string, object>, token: string | null): void
     }).applyL1Summaries(summary, token);
@@ -247,19 +262,194 @@ describe("preparing evidence for six-hour L1 aggregation", () => {
     expect(fs.readFileSync(historyFile(rollupId), "utf8")).toContain("Authorized L1 text");
   });
 
-  it.each(["pending", "ready"])("accepts a %s rollup attributed to one Notes parent after its file expires", state => {
+  it.each(["pending", "ready"])("requires consent for a %s legacy rollup with only an aggregate Notes label", state => {
     const notes = seed(10);
     const markdown = legacy(rollupId, [notes])
       .replace("summary_state: ready", `summary_state: ${state}\napplications: ["com.apple.Notes"]`);
     fs.writeFileSync(historyFile(rollupId), markdown);
+    const parentRevisions = seedParentReceipts([notes]);
     fs.unlinkSync(historyFile(notes));
     const service = serviceAt();
-    expect(evidence(service).map(item => item.id)).toEqual([rollupId]);
+    expect(evidence(service)).toEqual([]);
     const file = historyFile(rollupId);
-    (service as unknown as { applyL1Summaries(items: Map<string, object>): void }).applyL1Summaries(new Map([
-      [rollupId, { revision: fs.statSync(file).mtime.toISOString(), memoryId: "notes-l1", title: "Notes", text: "Notes L1 body" }],
-    ]));
+    const summary = new Map([[rollupId, { revision: fs.statSync(file).mtime.toISOString(),
+      parentRevisions, memoryId: "notes-l1", title: "Notes", text: "Notes L1 body" }]]);
+    const apply = (token: string | null) => (service as unknown as {
+      applyL1Summaries(items: Map<string, object>, consent: string | null): void
+    }).applyL1Summaries(summary, token);
+    apply(null);
+    expect(fs.readFileSync(file, "utf8")).toBe(markdown);
+    const token = new WeChatHistoryConsentStore(path.join(root, "wechat", "consent.json")).grant().consentId;
+    expect(evidence(service).map(item => item.id)).toEqual([rollupId]);
+    apply(token);
     expect(fs.readFileSync(file, "utf8")).toContain("Notes L1 body");
+  });
+
+  it.each(["Notes", "unknown", "multiple parents", "mixed WeChat"])("uses the confirmed revision of the exact expired %s source after restart", async scenario => {
+    vi.stubEnv("MEMMY_MEMORY_URL", "http://127.0.0.1:1");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, options) => {
+      const body = JSON.parse(String(options?.body));
+      return Response.json(body.sourceRecordIds ? { skills: [], evidence: body.sourceRecordIds.map((id: string) =>
+        ({ sourceRecordId: id, id: "memory-" + id, status: "activated" })) } : { status: "activated", revision: body.revision, id: "memory-" + body.sourceRecordId });
+    });
+    const apps = scenario === "unknown" ? [] : ["com.apple.Notes"];
+    if (scenario === "mixed WeChat") apps.push("");
+    const parent = seed(20, scenario === "mixed WeChat" ? "com.tencent.xinWeChat activity" : "", start, apps);
+    const source = parent.replace("-10min-summary", "~01234567-89ab-4cde-8901-23456789abcd-10min-summary");
+    const file = historyFile(parent);
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("source_type:", `memory_source_record_id: ${source}\nsource_type:`));
+    if (scenario === "multiple parents") seed(10);
+    const rawDirectory = path.join(root, "recordings", "segments", parent.replace("-10min-summary", ""));
+    fs.mkdirSync(rawDirectory, { recursive: true });
+    const events = path.join(rawDirectory, "events.jsonl");
+    const bytes = '{"eventType":"click"}\n';
+    fs.writeFileSync(events, bytes);
+    const metadata = path.join(rawDirectory, "metadata.json");
+    fs.writeFileSync(metadata, JSON.stringify({ state: "closed", memorySourceRecordId: source }));
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("source_type:", `summary_input_sha256: ${digest}\nsource_type:`));
+    const store = new WeChatHistoryConsentStore(path.join(root, "wechat", "consent.json"));
+    const consent = scenario === "unknown" || scenario === "mixed WeChat" ? store.grant().consentId : null;
+    const original = serviceAt();
+    original.realignRollups();
+    const sources = evidence(original);
+    const aggregate = sources.find(item => item.id === rollupId)!;
+    const revision = sources.find(item => item.id === source)!.revision;
+    expect(aggregate.parentSourceRecordIds).toContain(source);
+    await (original as unknown as { memoryAdapter: { flushNow(): Promise<void> } }).memoryAdapter.flushNow();
+    await original.shutdown();
+    fs.unlinkSync(file);
+    const standing = fs.readFileSync(historyFile(rollupId), "utf8");
+    expect(standing).toMatch(/^parent_revision_hash: [0-9a-f]{64}$/mu);
+    const summary = new Map([[rollupId, { revision: aggregate.revision, memoryId: "rollup-memory",
+      parentRevisions: aggregate.parentSourceRecordIds.map(id => [id, sources.find(row => row.id === id)!.revision]),
+      title: "Review", text: "Verified rollup L1" }]]);
+    const stateFile = path.join(root, "histories", "memory-sync-state.json");
+    const receipts = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const { synced } = receipts;
+    expect(synced[source]).toBe(revision);
+    const apply = (service: ComputerHistoryDemoService, token: string | null) =>
+      (service as unknown as { applyL1Summaries(items: Map<string, object>, consent: string | null): void }).applyL1Summaries(summary, token);
+    // Restart from persisted acknowledgements, including ambiguous and superseded versions.
+    for (const state of [
+      { synced: { ...synced, [source]: undefined, [parent]: revision }, deleted: {} },
+      { synced: { ...synced, [source]: new Date(Date.parse(revision) + 1).toISOString() }, deleted: {} },
+      { synced, parentReceipts: undefined, deleted: {} },
+      { synced, deleted: { [source]: revision } },
+      { synced, deleted: {}, pendingUpserts: { [source]: new Date(Date.parse(revision) + 1).toISOString() } },
+    ]) {
+      fs.writeFileSync(stateFile, JSON.stringify({ ...receipts, ...state }));
+      const restarted = serviceAt();
+      apply(restarted, consent);
+      expect(fs.readFileSync(historyFile(rollupId), "utf8")).toBe(standing);
+      await restarted.shutdown();
+    }
+    fs.writeFileSync(stateFile, JSON.stringify(receipts));
+    const restarted = serviceAt();
+    fs.writeFileSync(file + ".staging", "unfinished parent");
+    apply(restarted, consent);
+    expect(fs.readFileSync(historyFile(rollupId), "utf8")).toBe(standing);
+    fs.unlinkSync(file + ".staging");
+    fs.appendFileSync(events, "changed bytes");
+    apply(restarted, consent);
+    expect(fs.readFileSync(historyFile(rollupId), "utf8")).toBe(standing);
+    fs.writeFileSync(events, bytes);
+    for (const [state, id] of [["open", source], ["closed", parent]]) {
+      fs.writeFileSync(metadata, JSON.stringify({ state, memorySourceRecordId: id }));
+      apply(restarted, consent);
+      expect(fs.readFileSync(historyFile(rollupId), "utf8")).toBe(standing);
+    }
+    fs.writeFileSync(metadata, JSON.stringify({ state: "closed", memorySourceRecordId: source }));
+    let token = consent;
+    if (consent) {
+      store.revoke();
+      expect(evidence(restarted).some(row => row.id === rollupId)).toBe(false);
+      apply(restarted, consent);
+      apply(restarted, null);
+      expect(fs.readFileSync(historyFile(rollupId), "utf8")).toBe(standing);
+      token = store.grant().consentId;
+      apply(restarted, consent);
+      expect(fs.readFileSync(historyFile(rollupId), "utf8")).toBe(standing);
+    }
+    expect(evidence(restarted).map(row => row.id)).toContain(rollupId);
+    apply(restarted, token);
+    expect(fs.readFileSync(historyFile(rollupId), "utf8")).toContain("Verified rollup L1");
+  });
+
+  it.each(["legacy", "hashed"])("requires the same server snapshot before writing a %s rollup", async kind => {
+    const parent = seed(10);
+    const service = serviceAt();
+    if (kind === "legacy") legacy(rollupId, [parent]);
+    else service.realignRollups();
+    const rows = evidence(service);
+    const revision = rows.find(row => row.id === parent)!.revision;
+    const aggregate = rows.find(row => row.id === rollupId)!;
+    const file = historyFile(rollupId);
+    const original = fs.readFileSync(file, "utf8");
+    const apply = (pairs?: string[][], page = new Map<string, string>()) => (service as unknown as {
+      applyL1Summaries(items: Map<string, object>, token: null, page: Map<string, string>): void
+    }).applyL1Summaries(new Map([[rollupId, { revision: aggregate.revision, memoryId: "rollup-l1",
+      title: "Current result", text: "Matched all parent revisions", parentRevisions: pairs }]]), null, page);
+    apply(); // The legacy status page contains the rollup but omits its parent.
+    apply([[parent, new Date(Date.parse(revision) + 1).toISOString()]], new Map([[parent, revision]]));
+    apply([[parent + "-wrong-id", revision]]);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+    apply([[parent, revision]]); // An authoritative dependency list works even with no parent on this page.
+    expect(fs.readFileSync(file, "utf8")).toContain("Matched all parent revisions");
+  });
+
+  it("continues listing independent evidence when a parent's raw stream cannot be read", () => {
+    const parent = seed(10);
+    const other = seed(10, "", new Date(start.getTime() + 86_400_000));
+    const dir = path.join(root, "recordings", "segments", parent.replace("-10min-summary", ""));
+    fs.mkdirSync(dir, { recursive: true });
+    const raw = path.join(dir, "events.jsonl");
+    fs.writeFileSync(raw, "captured");
+    const digest = createHash("sha256").update("captured").digest("hex");
+    const parentFile = historyFile(parent);
+    fs.writeFileSync(parentFile, fs.readFileSync(parentFile, "utf8").replace("source_type:", `summary_input_sha256: ${digest}\nsource_type:`));
+    const service = serviceAt();
+    service.realignRollups();
+    fs.unlinkSync(raw);
+    fs.mkdirSync(raw); // EISDIR on read, independent of effective UID.
+    const report = vi.fn();
+    const rows = (service as unknown as { memoryEvidence(onError: typeof report): Array<{ id: string }> }).memoryEvidence(report);
+    expect(report).toHaveBeenCalled();
+    expect(rows.map(row => row.id)).toContain(other);
+    expect(rows.map(row => row.id)).not.toContain(rollupId);
+  });
+
+  it.each(["newer", "omitted"])("keeps local prose when the parent acknowledgement revision is %s", async result => {
+    vi.stubEnv("MEMMY_MEMORY_URL", "http://127.0.0.1:1");
+    const parent = seed(10);
+    const uploads: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, options) => {
+      const body = JSON.parse(String(options?.body));
+      if (body.sourceRecordIds) return Response.json({ skills: [], evidence: body.sourceRecordIds.map((id: string) =>
+        ({ sourceRecordId: id, id, status: "activated" })) });
+      uploads.push(body.sourceRecordId);
+      const revision = body.sourceRecordId !== parent ? body.revision
+        : result === "newer" ? new Date(Date.parse(body.revision) + 1).toISOString() : undefined;
+      return Response.json({ id: body.sourceRecordId, status: "activated", revision });
+    });
+    const first = serviceAt();
+    first.realignRollups();
+    const aggregate = evidence(first).find(row => row.id === rollupId)!;
+    const original = fs.readFileSync(historyFile(rollupId), "utf8");
+    const flush = (service: ComputerHistoryDemoService) =>
+      (service as unknown as { memoryAdapter: { flushNow(): Promise<void> } }).memoryAdapter.flushNow();
+    await flush(first);
+    await first.shutdown();
+    fs.unlinkSync(historyFile(parent));
+    const restarted = serviceAt();
+    const consent = new WeChatHistoryConsentStore(path.join(root, "wechat", "consent.json")).grant().consentId;
+    (restarted as unknown as { applyL1Summaries(items: Map<string, object>, consent: string | null): void })
+      .applyL1Summaries(new Map([[rollupId, { revision: aggregate.revision, memoryId: "rollup-l1",
+        title: "Obsolete", text: "Must not overwrite the original" }]]), consent);
+    await flush(restarted);
+    expect(fs.readFileSync(historyFile(rollupId), "utf8")).toBe(original);
+    expect(uploads.filter(id => id === parent)).toHaveLength(1);
+    if (result === "newer") expect(uploads).not.toContain(rollupId);
   });
 
   it("does not infer an expired source from an application list quoted in the narrative", () => {

@@ -559,6 +559,9 @@ export interface ExternalEvidenceStatusEntry {
   sourceRecordId: string;
   id?: string;
   status: "activated" | "deleted" | "missing";
+  /** Current source revision and ordered dependencies read in the same snapshot as the terminal result. */
+  sourceRevision?: string;
+  parentRevisions?: Array<[string, string]>;
   l1Summary?: ExternalEvidenceL1Summary;
   skippedSummaryRevision?: string;
 }

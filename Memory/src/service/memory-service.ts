@@ -1882,7 +1882,7 @@ export class MemoryService {
       invalid("evidence.skillIds must contain at most 200 Skill IDs");
     }
     const namespace = normalizeNamespace(request.namespace);
-    const evidence = [...new Set(request.sourceRecordIds)].map((sourceRecordId) => {
+    const evidence = this.repos.transaction(() => [...new Set(request.sourceRecordIds)].map((sourceRecordId) => {
       const memory = lookupExternalEvidence(this.repos.memories, namespace, request.source, sourceRecordId).memory;
       if (!memory || kindFromMemory(memory) !== "observed_activity") {
         return { sourceRecordId, status: "missing" as const };
@@ -1893,15 +1893,32 @@ export class MemoryService {
       if (request.includeL1Summary !== true) return { sourceRecordId, id: memory.id, status: "activated" as const };
       const state = observationMemoryState(memory);
       const revision = state?.source_revision;
-      if (state?.status === "skipped" && typeof revision === "string") {
-        return { sourceRecordId, id: memory.id, status: "activated" as const, skippedSummaryRevision: revision };
+      const active = { sourceRecordId, id: memory.id, status: "activated" as const,
+        ...(typeof revision === "string" ? { sourceRevision: revision } : {}) };
+      if (typeof revision !== "string" || (state?.status !== "skipped" && !isObservationMemoryProcessed(memory))) return active;
+      // Content updates invalidate dependent observations in the same transaction. Read the
+      // terminal result and its ordered parent versions together, even across status pages.
+      const origin = memory.properties.internal_info.external_evidence;
+      const parentIds = isRecord(origin) ? origin.parentSourceRecordIds : undefined;
+      const parentRevisions: Array<[string, string]> = [];
+      if (Array.isArray(parentIds)) {
+        if (parentIds.length > 50) return active;
+        for (const id of parentIds) {
+          if (typeof id !== "string") return active;
+          const parent = lookupExternalEvidence(this.repos.memories, namespace, request.source, id).memory;
+          const parentState = parent && observationMemoryState(parent);
+          if (!parent || parent.deletedAt || parent.status === "deleted" || typeof parentState?.source_revision !== "string"
+            || (parentState.status !== "skipped" && !isObservationMemoryProcessed(parent))) return active;
+          parentRevisions.push([id, parentState.source_revision]);
+        }
       }
+      const dependencies = parentRevisions.length ? { parentRevisions } : {};
+      if (state?.status === "skipped") return { ...active, ...dependencies, skippedSummaryRevision: revision };
       const { title, summary } = memory.info;
-      const l1Summary = isObservationMemoryProcessed(memory)
-        && typeof revision === "string" && typeof title === "string" && typeof summary === "string" && summary.trim()
+      const l1Summary = typeof title === "string" && typeof summary === "string" && summary.trim()
         ? { revision, title, text: summary } : undefined;
-      return { sourceRecordId, id: memory.id, status: "activated" as const, ...(l1Summary ? { l1Summary } : {}) };
-    });
+      return { ...active, ...dependencies, ...(l1Summary ? { l1Summary } : {}) };
+    }));
     const skills = [...new Set(request.skillIds ?? [])].map((id) => {
       const memory = this.repos.memories.getIncludingDeleted(id);
       const origin = memory?.properties.internal_info.external_evidence_candidate;

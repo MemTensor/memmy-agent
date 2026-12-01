@@ -369,7 +369,7 @@ describe("History meaningful-memory processing", () => {
     expect(status().map((row) => row.l1Summary?.text)).toEqual([undefined, "Ten-minute approval review."]);
     await runWorkerRounds(service, 3);
     expect(status()).toMatchObject([
-      { id: child.id, l1Summary: { revision: rollup.revision, title: "Window title", text: "Six-hour approval review." } },
+      { id: child.id, parentRevisions: [[evidence.sourceRecordId, evidence.revision]], l1Summary: { revision: rollup.revision, title: "Window title", text: "Six-hour approval review." } },
       { id: parent.id, l1Summary: { revision: evidence.revision, title: "Segment title", text: "Ten-minute approval review." } },
     ]);
     for (const flag of [false, undefined, "false"]) {
@@ -406,6 +406,9 @@ describe("History meaningful-memory processing", () => {
     await runWorkerRounds(service, 3);
     expect(observationMemoryState(repos.memories.get(derived.id)!)?.status).toBe("processed");
     expect(status()?.revision).toBe(revision);
+    const [row] = service.externalEvidenceStatus({ source: evidence.source, namespace, includeL1Summary: true,
+      sourceRecordIds: [rollup.sourceRecordId] }).evidence;
+    expect(row?.parentRevisions).toEqual([[evidence.sourceRecordId, "2026-10-09T10:20:00.000Z"]]);
     service.deleteMemory(first.id, { namespace });
     expect(repos.memories.get(derived.id)).toBeUndefined();
   });

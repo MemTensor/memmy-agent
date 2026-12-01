@@ -403,3 +403,32 @@ test("delivers current L1 results in bounded background batches without persisti
     expect(readFileSync(file, "utf8")).not.toContain("Processed ");
   } finally { await adapter.close(); }
 });
+
+test("polls a legacy rollup with its parents without starving other status pages", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "history-status-families-"));
+  roots.push(root);
+  const revision = "2026-11-01T12:00:00.000Z";
+  const rollup = "window-6h-summary";
+  const parent = "parent-10min-summary";
+  const ids = Array.from({ length: 600 }, (_, i) => i === 0 ? rollup : i === 300 ? parent : "other-" + i);
+  writeFileSync(path.join(root, "memory-sync-state.json"), JSON.stringify({
+    synced: Object.fromEntries(ids.map(id => [id, revision])), deleted: {},
+    memoryIds: Object.fromEntries(ids.map(id => [id, "mem-" + id])),
+  }));
+  const pages: string[][] = [];
+  const adapter = new HistoryMemoryAdapter({ historyDirectory: root, enabled: () => true,
+    listEvidence: () => [{ id: rollup, revision, title: "Rollup", content: "Activity", startedAt: revision,
+      endedAt: revision, applications: [], parentSourceRecordIds: [parent] }],
+    status: async ({ sourceRecordIds }) => {
+      pages.push(sourceRecordIds);
+      return { skills: [], evidence: sourceRecordIds.map(id => ({ sourceRecordId: id, id: "mem-" + id,
+        status: "activated", l1Summary: { revision, title: "Title", text: "Summary" } })) };
+    },
+  });
+  try {
+    for (let cycle = 0; cycle < 8; cycle++) await adapter.flushNow();
+    expect(pages.every(page => page.length <= 200)).toBe(true);
+    expect(new Set(pages.flat()).size).toBe(600);
+    expect(pages.some(page => page.includes(rollup) && page.includes(parent))).toBe(true);
+  } finally { await adapter.close(); }
+});
