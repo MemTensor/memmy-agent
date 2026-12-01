@@ -1,9 +1,17 @@
 /**
- * 临时预览页：把成员协助的各处界面用真实组件与样式渲出来，便于对照方案自查。
- * 地址参数 `?view=dialog|board-header|dialog-other|dialog-attachments|dialog-review|dialog-skipped|conversation-review|board|board-tasks|detail|conversation|conversation-attachments|chain|chain-memmy|task|task-ask|task-long|card|card-running|card-process|card-process-done|task-delivered|card-stopped-by-me|conversation-stop|task-stopped|requester|settings|settings-off|project-settings-owner|project-settings-member|project-settings-local`，不连接本机接口。
- * `detail` 与 `conversation` 是同一份协助会话（两轮请求：发起方由 Memmy 发起、执行方由 Memmy 执行，第二轮按限时授权直接执行），
- * 没有发起方记录，就是旧记录的显示。`chain` 是完整链条：DeepSeek Harness 发起、Memmy 执行，两轮（第二轮 --continue）；
- * `chain-memmy` 是 Memmy 发起的完整链条，第二轮收到后的记录还在同步。
+ * A temporary preview page: it renders the member assist interfaces with the real components and styles, so the plan
+ * can be checked against itself.
+ * The address parameter picks the screen and never connects to the local API:
+ * `?view=dialog|board-header|dialog-other|dialog-attachments|dialog-review|dialog-skipped|conversation-review|
+ * board-tasks|board|detail|conversation|conversation-attachments|chain|chain-memmy|task|task-ask|task-long|card|
+ * card-running|card-process|card-process-done|task-delivered|card-stopped-by-me|conversation-stop|task-stopped|
+ * requester|settings|settings-off|project-settings-owner|project-settings-member|project-settings-local`.
+ *
+ * `detail` and `conversation` are the same assist session (two rounds of requests: the requester starts from Memmy
+ * and the executor runs on Memmy, the second round running straight away under a time-limited grant); without a
+ * requester record this is how an older record displays. `chain` is the full chain: started from DeepSeek Harness
+ * and executed by Memmy, two rounds (the second with --continue); `chain-memmy` is the full chain started from
+ * Memmy, whose second round record is still syncing when it arrives.
  */
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -40,7 +48,7 @@ function request(overrides: Partial<AssistRequest> = {}): AssistRequest {
     title: "收集 Cursor 任务读取相关的信息",
     reason: "关联任务弹窗里看不到 Cursor 的任务",
     items: ITEMS,
-    /** 列表与收件箱不带附件正文；预览里默认没有附件。 */
+    /** The list and the inbox carry no attachment body; the preview has none by default. */
     attachments: null,
     status: "pending",
     agent: "claude_code",
@@ -64,7 +72,8 @@ function request(overrides: Partial<AssistRequest> = {}): AssistRequest {
     deliveredAt: null,
     executorOffline: false,
     waitingSeconds: null,
-    // 旧请求没有安全检查：预览里默认不带，单独在 dialog-review / conversation-review 里给。
+    // Older requests have no safety check: the preview leaves it out by default and supplies it in
+    // dialog-review / conversation-review.
     safety: null,
     ...overrides
   };
@@ -88,7 +97,7 @@ const inboxItem: AssistInboxItem = {
   conversationId: null
 };
 
-/** 限时授权：1 小时，从现在起还剩 42 分钟。 */
+/** A time-limited grant: one hour, with 42 minutes left from now. */
 const GRANT = { minutes: 60, expiresAt: new Date(Date.now() + 42 * 60_000).toISOString(), active: true, agent: null };
 
 const DONE_FIELDS: Partial<AssistRequest> = {
@@ -191,7 +200,8 @@ const THREADS: AssistThread[] = [
   ])
 ];
 
-/** 协助会话的示例：两轮请求。第一轮王雨允许、由 Memmy 执行并给了 1 小时限时授权；第二轮按限时授权直接执行。 */
+/** An example assist session: two rounds of requests. In the first round Wang Yu allows it and Memmy executes it,
+ * with a one-hour time-limited grant; the second round runs straight away under that grant. */
 const CONV_FIRST = request({
   id: "conv-1",
   threadId: "th-conv",
@@ -290,7 +300,8 @@ const CONVERSATION: AssistThread = thread({
   lastActiveAt: CONV_SECOND.decidedAt
 }, [CONV_SECOND, CONV_FIRST]);
 
-/* 完整链条：孙起在 DeepSeek Harness 里发起、王雨的 Memmy 执行，第二次用 --continue 接着查。内容都是自造的示例。 */
+/* The full chain: Sun Qi starts it from DeepSeek Harness and Wang Yu's Memmy executes it, the second call
+ * continuing with --continue. All content is made-up sample data. */
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 const ASK_ONE = 'memmy-project assist ask --project "Memmy 内测反馈" --member 王雨 --file /tmp/assist-share.json';
 const ASK_TWO = 'memmy-project assist ask --project "Memmy 内测反馈" --member 王雨 --file /tmp/assist-409.json --continue C4A1B2';
@@ -385,7 +396,8 @@ const CHAIN: AssistThread = thread({
   lastActiveAt: CHAIN_SECOND.finishedAt
 }, [CHAIN_SECOND, CHAIN_FIRST].map((item) => ({ ...item, sourceTask: null })));
 
-/* Memmy 发起的完整链条：收到的结果是送进任务的结果消息（显示成结果卡片）；第二轮收到后的记录还在同步。 */
+/* The full chain started from Memmy: the result received is a result message delivered into the task (shown as a
+ * result card); the record of the second round is still syncing when it arrives. */
 const MEMMY_CHAIN_FIRST = request({
   ...CONV_FIRST,
   origin: [
@@ -419,16 +431,16 @@ const MEMMY_CHAIN_SECOND = request({
 
 const MEMMY_CHAIN: AssistThread = { ...CONVERSATION, status: "done", requests: [MEMMY_CHAIN_SECOND, MEMMY_CHAIN_FIRST] };
 
-/** 第二位被授权成员：成员协助的限时授权列表要有两行才看得出行距。 */
+/** A second grantee: the time-limited grant list of member assist needs two rows for the spacing to show. */
 const SECOND_GRANTEE = { userId: "2102247370314383363", name: "孙落", mine: false };
 
 function fakeClient(options: {
   receiving?: boolean;
   defaultAgent?: string;
   thread?: AssistThread;
-  /** 项目设置里列出的限时授权，默认只有一条。 */
+  /** Time-limited grants listed in project settings; only one by default. */
   grants?: AssistGrant[];
-  /** 详情接口返回的请求：默认是已完成的那一份；带附件正文的预览用它。 */
+  /** The request the detail endpoint returns: the finished one by default; the previews with attachment bodies use it. */
   detail?: AssistRequest;
 } = {}): CollabClient {
   const grants: AssistGrant[] = options.grants ?? [
@@ -452,7 +464,8 @@ function fakeClient(options: {
       receiving = enabled;
       return { projectId: "p1", enabled };
     },
-    // 第一层：Memmy 与这个项目里用过的；第二层：能运行但这个项目里没用过的，默认收起。
+    // First group: Memmy and the agents used in this project; second group: ones that can run but were not used here,
+    // collapsed by default.
     assistAgents: async () => ({
       agents: [
         { sourceId: "memmy", name: "Memmy", available: true, group: "used", lastActiveAt: null },
@@ -477,7 +490,7 @@ function fakeClient(options: {
     revokeAssistGrant: async () => ({ grants: [] }),
     assistThreads: async () => ({ threads: THREADS, open: 1, retentionDays: 30, maxThreads: 100, prunedAt: null }),
     hideAssistThread: async (_projectId: string, threadId: string) => ({ threadId, removed: "hidden" as const }),
-    // 项目设置读同步进度、停共享与退出项目都走这几个方法。
+    // Reading sync progress, stopping sharing and leaving the project in project settings all go through these methods.
     listProjectTasks: async () => [
       { projectId: "p1", sessionKey: "s-1", synced: true },
       { projectId: "p1", sessionKey: "s-2", synced: false },
@@ -486,7 +499,7 @@ function fakeClient(options: {
     deleteProject: async () => ({ instructions: "saved" as const }),
     leaveProject: async () => undefined,
     assistThread: async () => ({
-      // DeepSeek Harness 发起时没有发起的 Memmy 任务。
+      // A request started from DeepSeek Harness has no originating Memmy task.
       thread: { ...(options.thread ?? CONVERSATION), sourceTask: options.thread?.via === "DeepSeek Harness" ? null : "chat-src" },
       serverTime: new Date().toISOString()
     }),
@@ -505,7 +518,8 @@ const REQUEST_MESSAGE = [
   "</memmy_assist_request>"
 ].join("\n");
 
-/* 附件与长正文的预览数据：一个要原样执行的脚本、一个作为输入的 JSON；事项超过三条且有续行。 */
+/* Preview data for attachments and a long body: a script to be run as it stands and a JSON file used as input;
+ * more than three items, one of them with a continuation line. */
 const PROBE_SCRIPT = [
   "#!/bin/sh",
   "set -eu",
@@ -580,7 +594,8 @@ const RESULT_MESSAGE = [
   "</memmy_assist_result>"
 ].join("\n");
 
-/** 预览里的任务页：一列宽度与真实会话一致，中间消息，底部是输入框之上的那一块（协助 chip 贴着输入框）。 */
+/** The task page in the preview: a column as wide as the real conversation, messages in the middle, and at the bottom
+ * the block just above the composer (the assist chip hugs the composer). */
 function TaskFrame(props: { bar?: ReactNode; children: ReactNode; dock?: ReactNode }) {
   return (
     <div style={{ height: "100vh", display: "flex", flexDirection: "column", background: "#fff" }}>
@@ -605,7 +620,8 @@ function AssistantText(props: { children: ReactNode }) {
 
 function Preview() {
   const view = new URLSearchParams(window.location.search).get("view") ?? "dialog";
-  // 项目协作的新手引导：`?view=demo-guide&step=1-task-row`，用假的项目与成员数据画出每一步的蒙版。
+  // The collaboration project guide: `?view=demo-guide&step=1-task-row`, drawing each step's overlay from fake
+  // project and member data.
   if (view === "demo-guide") {
     const step = (new URLSearchParams(window.location.search).get("step") ?? "1-task-row") as DemoGuidePreviewStep;
     return <DemoGuidePreview step={step} />;
@@ -614,7 +630,7 @@ function Preview() {
   const project = { id: "p1", name: "Memmy 内测反馈" };
 
   if (view === "settings" || view === "settings-off") {
-    // 接收协助请求这个字段单独看：与项目设置弹窗里的是同一个组件。
+    // The receive-assist-requests field on its own: the same component as in the project settings dialog.
     const settingsClient = fakeClient({
       receiving: view === "settings",
       grants: view === "settings"
@@ -655,7 +671,8 @@ function Preview() {
   }
 
   if (view === "project-settings-owner" || view === "project-settings-member" || view === "project-settings-local") {
-    // 三种状态的项目设置：所有者的已共享、成员的已共享、未共享的本机项目。
+    // Project settings in three states: an owner's shared project, a member's shared project, and an unshared local
+    // project.
     const local = {
       id: "local-1",
       name: "Memmy 内测反馈",
@@ -665,7 +682,7 @@ function Preview() {
     };
     const owner = view === "project-settings-owner";
     const member = view === "project-settings-member";
-    // 所有者开了接收协助并给出两条限时授权；成员关着接收协助，所以没有授权列表。
+    // The owner has receiving on and two time-limited grants; the member has receiving off, so there is no grant list.
     const settingsClient = fakeClient({
       receiving: owner,
       grants: owner
@@ -731,7 +748,8 @@ function Preview() {
   }
 
   if (view === "board-header") {
-    // 看板头部：只为了量「邀请 / 收起配置 / 项目设置」这几个按钮的热区与悬停反馈。
+    // The board header: only to measure the hit areas and hover feedback of the invite / collapse settings / project
+    // settings buttons.
     return (
       <div className={board.page} style={{ height: "100vh" }}>
         <div className={board.scroller}>
@@ -754,7 +772,7 @@ function Preview() {
                 </Button>
               </span>
             </header>
-            {/* 成员段头：鼠标移上来时右侧出现「请求协助」，协助不再有自己的 tab。 */}
+            {/* The member row head: hovering brings up "Request help" on the right; assist no longer has a tab of its own. */}
             <div className={board.groupHead} role="button" tabIndex={0} aria-expanded>
               <span className={`${board.avatar} ${board.avatarSoft} ${board.groupHeadAvatar}`} style={{ "--member": "#c98b2f" } as CSSProperties} aria-hidden="true">
                 孙
@@ -772,7 +790,8 @@ function Preview() {
   }
 
   if (view === "board") {
-    // 看板上不再有「协助」tab：协助的记录在项目设置里，这里直接展示那份弹窗（等你确认、还在跑、已完成）。
+    // The board no longer has an assist tab: assist records live in project settings, so that dialog is shown
+    // directly here (waiting for you, running, finished).
     const running = thread({ threadId: "th-running", status: "running", lastActiveAt: "2026-11-04T14:44:00Z" }, [
       request({ threadId: "th-running", title: "确认 409 那次请求的完整返回", reason: "孙起本机复现不了分享弹窗的 409", status: "running", agent: "claude_code", scope: "once", mine: true })
     ]);
@@ -790,12 +809,13 @@ function Preview() {
   }
 
   if (view === "board-tasks") {
-    // 任务 tab 的工具条（方案 B）：搜索与成员筛选下拉并排，右侧是刷新、多选与关联任务；下面是筛选空的说明卡片。
+    // The task tab's toolbar (plan B): search and the member filter dropdown side by side, with refresh, multi-select
+    // and linked task on the right; below it the note card for an empty filter.
     return (
       <div className={board.page} style={{ height: "100vh" }}>
         <div className={board.scroller}>
           <div className={board.wrap}>
-            {/* 成员段头：鼠标移上来时右侧出现「请求协助」，协助不再有自己的 tab。 */}
+            {/* The member row head: hovering brings up "Request help" on the right; assist no longer has a tab of its own. */}
             <div className={board.groupHead} role="button" tabIndex={0} aria-expanded>
               <span className={`${board.avatar} ${board.avatarSoft} ${board.groupHeadAvatar}`} style={{ "--member": "#c98b2f" } as CSSProperties} aria-hidden="true">
                 孙
@@ -856,7 +876,8 @@ function Preview() {
   }
 
   if (view === "conversation-attachments") {
-    // 附件与长正文：这里的请求来自 thread 详情，带附件正文；事项超过三条，默认收起。
+    // Attachments and a long body: this request comes from the thread detail and carries attachment bodies; there are
+    // more than three items, collapsed by default.
     const detailed = request({
       ...CONV_FIRST,
       id: "att-1",
@@ -865,7 +886,8 @@ function Preview() {
       reason: LONG_REASON,
       items: LONG_ITEMS,
       attachments: ATTACHMENTS,
-      // 执行方 Agent 收到的提示词：附件紧跟在要做的事后面，逐个写清是什么、怎么用。
+      // The prompt the executor's agent receives: attachments follow the items to do, each saying what it is and how
+      // to use it.
       prompt: [
         '<memmy_assist_request request="att-1" from="孙起" via="Memmy" attempt="1">',
         "孙起正在排查一个问题，需要这台电脑上的信息。",
@@ -935,8 +957,9 @@ function Preview() {
   }
 
   if (view === "conversation-stop") {
-    // 发起人在协助会话里看到执行中的那一次：页脚有「停止」。
-    // 不要把 CONVERSATION 的 requests 一起铺进来：thread() 里它排在后面的 requests 参数之前，会把下面这两轮盖掉。
+    // The requester sees the running round in the assist session: the footer has "Stop".
+    // Do not spread CONVERSATION's requests in as well: in thread() it comes before the later requests argument and
+    // would bury the two rounds below.
     const { requests: _ignored, ...conversationBase } = CONVERSATION;
     const runningThread: AssistThread = thread({
       ...conversationBase,
@@ -944,7 +967,8 @@ function Preview() {
       status: "running"
     }, [
       { ...CONV_SECOND, mine: true, status: "running" },
-      // 上一轮是对方停下的：每一轮的「执行方的决定」处按看的人写谁停的。
+      // The previous round was stopped by the other side: each round's "executor's decision" says who stopped it as
+      // the reader sees it.
       { ...CONV_FIRST, mine: true, status: "stopped", stoppedBy: "executor", failure: "王雨停止了这次执行" }
     ]);
     return (
@@ -973,7 +997,8 @@ function Preview() {
   }
 
   if (view === "card-running" || view === "card-stopped-by-me") {
-    // 发起方卡片：执行中时底栏有「停止」；自己停下的显示「你停止了这次执行」，对方停的写名字。
+    // The requester's card: while running the footer has "Stop"; stopped by oneself shows "You stopped this
+    // execution", and stopped by the other side names them.
     const running = request({
       status: "running",
       agent: "claude_code",
@@ -1012,7 +1037,8 @@ function Preview() {
   }
 
   if (view === "card-offline") {
-    // 对方不在线：不写「已通知」，按限时授权也说明要她上线才执行；过期写明她 24 小时内没有处理。
+    // The other side is offline: do not write "notified"; under the time-limited grant say that they still have to
+    // come online to run it, and an expired one says they did not handle it within 24 hours.
     return (
       <div style={{ minHeight: "100vh", background: "#fff", padding: "32px 24px" }}>
         <div style={{ maxWidth: 760, margin: "0 auto" }}>
@@ -1032,7 +1058,7 @@ function Preview() {
           <CollabAssistRequestCard request={request(DONE_FIELDS)} collab={client} />
           <CollabAssistRequestCard request={request({ status: "running", steps: STEPS, scope: null })} collab={client} />
           <CollabAssistRequestCard request={request({ status: "confirm", scope: "once" })} collab={client} />
-          {/* 她的限时授权还在：不写「等待授权」。 */}
+          {/* Her time-limited grant is still valid: do not write "waiting for authorization". */}
           <CollabAssistRequestCard request={request({ status: "pending", autoRun: true, agent: null, scope: null, grant: { ...GRANT, agent: "memmy" }, mine: true })} collab={client} />
         </div>
       </div>
@@ -1040,7 +1066,8 @@ function Preview() {
   }
 
   if (view === "card-process" || view === "card-process-done") {
-    // 任务窗口里的执行过程：执行中自动展开并带「正在执行」，结束后按最后一轮过程展示。
+    // The execution process in the task window: running expands automatically with "Running", and once finished it
+    // shows the last round's process.
     const done = view === "card-process-done";
     return (
       <div style={{ minHeight: "100vh", background: "#fff", padding: "32px 24px" }}>
@@ -1052,7 +1079,8 @@ function Preview() {
   }
 
   if (view === "task-delivered") {
-    // 结果已经回写：会话窗口底部仍留一行与「执行过程」，不随请求卡片一起消失。
+    // The result is already delivered: the session window keeps one line and "Execution process", which do not
+    // disappear with the request card.
     return (
       <TaskFrame
         dock={<CollabAssistTaskDock view={{ executing: null, requested: [{ ...CONV_FIRST, delivered: true }] }} collab={client} onChanged={() => undefined} />}
@@ -1063,7 +1091,8 @@ function Preview() {
   }
 
   if (view === "task-stopped") {
-    // 执行方：被发起方停下之后，协助 chip 写「孙起停止了这次执行」，停止按钮不再出现。
+    // The executor side: after the requester stops it, the assist chip reads "Sun Qi stopped this execution" and the
+    // stop button no longer appears.
     const stoppedRequest = {
       ...VERSION_DONE,
       status: "stopped" as const,
@@ -1086,7 +1115,7 @@ function Preview() {
   }
 
   if (view === "task-running") {
-    // 执行中：chip 是薄荷绿那一态，带脉动，右侧可以停止。
+    // Running: the chip is in its mint state with the pulse, and it can be stopped on the right.
     const runningRequest = {
       ...VERSION_DONE,
       status: "running" as const,
@@ -1130,7 +1159,8 @@ function Preview() {
   }
 
   if (view === "task-long") {
-    // 任务页的请求卡片：多行事项与附件段，默认显示前三条，其余可展开。
+    // The request card on the task page: several items and an attachment section, the first three shown by default
+    // and the rest expandable.
     return (
       <TaskFrame>
         <AssistMessageCard envelope={parseAssistEnvelope(LONG_REQUEST_MESSAGE)!} />
@@ -1138,7 +1168,8 @@ function Preview() {
     );
   }
 
-  // dialog-attachments：收件箱不带附件正文，弹窗打开时按需拉一次详情，拿到带正文的这份。
+  // dialog-attachments: the inbox carries no attachment body, so opening the dialog pulls the detail once and gets
+  // this version with bodies.
   if (view === "dialog-attachments") {
     const detailed = request({
       ...DONE_FIELDS,
@@ -1162,7 +1193,8 @@ function Preview() {
     );
   }
 
-  // dialog-review / dialog-skipped：她的 Memmy 检查后要求她确认，标题下多一行原因；上次有跳过时直接写跳过了什么。
+  // dialog-review / dialog-skipped: her Memmy asks her to confirm after checking, with a reason line under the title;
+  // when the last round had skips it says straight out what was skipped.
   if (view === "dialog-review" || view === "dialog-skipped") {
     const reviewSafety = view === "dialog-skipped"
       ? { executor: { status: "confirm" as const, reason: "上次跳过了：删除缓存目录" } }
@@ -1180,7 +1212,8 @@ function Preview() {
     );
   }
 
-  // conversation-review：协助会话里的一轮带检查结论、被跳过的工具步骤与「隐藏了几处密钥」。
+  // conversation-review: a round in the assist session with the check conclusion, the skipped tool steps and "how
+  // many secrets were hidden".
   if (view === "conversation-review") {
     const reviewed = request({
       ...CONV_FIRST,
@@ -1233,9 +1266,10 @@ function Preview() {
     );
   }
 
-  // dialog-other：上次为该成员使用的 Codex 显示在选择器里。
+  // dialog-other: the Codex last used for that member shows in the selector.
   const dialogClient = view === "dialog-other" ? fakeClient({ defaultAgent: "codex" }) : client;
-  // dialog-waited：她上线时请求已经等了 18 小时，弹窗写明多久前发起。
+  // dialog-waited: the request had been waiting 18 hours when she came online, and the dialog says how long ago it
+  // was started.
   const shownItem = view === "dialog-waited" ? { ...inboxItem, waitingSeconds: 18 * 3600 + 120 } : inboxItem;
   return (
     <div style={{ minHeight: "100vh", background: "var(--color-canvas-oat, #f4f7f6)" }}>

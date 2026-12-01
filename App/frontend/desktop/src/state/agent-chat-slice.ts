@@ -135,8 +135,8 @@ export interface AgentChatMessage {
   questionInterrupted?: boolean;
   activitySegmentId?: string;
   /**
-   * 这一条是「发起协助请求」那一轮的播报，被收进工作过程显示。
-   * 只有它按过程文字的灰显示，正常的旁白与回答都不受这个字段影响。
+   * This entry is the narration of the turn that issued an assist request, collected into the work process display.
+   * Only it is drawn in the process-text gray; ordinary narration and replies are unaffected by this field.
    */
   assistNarration?: boolean;
   compactionId?: string;
@@ -198,8 +198,9 @@ export interface ComposerMention {
 }
 
 /**
- * 这次要请哪位成员协助：从协助页点头像进来时带上，输入框左下角据此显示那颗 chip。
- * `projectName` 是云端项目名——发请求的那条命令按名字找项目，不认本机项目 id。
+ * Which member to ask for assist this time: carried when the person enters a session by clicking an avatar on the
+ * assist page, and the chip at the composer's bottom left is rendered from it. `projectName` is the cloud project
+ * name — the command that sends the request looks the project up by name and does not know the local project id.
  */
 export interface AssistTarget {
   userId: string;
@@ -237,8 +238,9 @@ export interface AgentState {
   currentSessionKey: string | null;
   projectRegistryState: "ready" | "corrupt";
   /**
-   * 本机项目清单是否真的读到过一次。清单没读到之前 `projects` 为空，不能拿它判断「某个本机项目不存在」，
-   * 否则启动时会把所有云端项目当成缺了落脚处，一人一个再造一遍。
+   * Whether the local project list has actually been read once. `projects` is empty until it has, and the empty list
+   * must not be used to decide that some local project does not exist; otherwise startup would treat every cloud
+   * project as missing a footing and recreate one per person.
    */
   projectRegistryLoaded: boolean;
   projects: MemmyAgentProject[];
@@ -296,7 +298,10 @@ export interface AgentState {
   composerPendingAttachmentsByScope: Record<string, PendingAttachment[]>;
   /** Sessions referenced into the message; the reference text is sent, the chips are what the person sees. */
   composerMentionsByScope: Record<string, ComposerMention[]>;
-  /** 这次请哪位成员协助：协助页点头像进入会话时带上，发出去或移除后清掉。 */
+  /**
+   * Which member to ask for assist this time: carried when entering a session by clicking an avatar on the assist
+   * page, and cleared once sent or removed.
+   */
   assistTargetByScope: Record<string, AssistTarget>;
   draftTargetsByScope: Record<string, WebuiSessionTarget>;
   draftTargetRevisionByScope: Record<string, number>;
@@ -1506,7 +1511,10 @@ function updateComposerMentions(state: AgentState, scopeKey: string, mentions: C
   return { ...state, composerMentionsByScope: { ...state.composerMentionsByScope, [scopeKey]: mentions } };
 }
 
-/** 协助目标只有一份：换人或取消都走这里，空值时把这一项删掉，不让空对象在状态里积下来。 */
+/**
+ * There is a single assist target: switching person and cancelling both go through here, and an empty value removes
+ * the entry so empty objects do not pile up in state.
+ */
 function updateAssistTarget(state: AgentState, scopeKey: string, target: AssistTarget | null): AgentState {
   if (!target) {
     if (!(scopeKey in state.assistTargetByScope)) return state;
@@ -1743,7 +1751,8 @@ function completeSessionSnapshotLoad(
   const loaded = completeSessionsLoad({
     ...state,
     projectRegistryState: snapshot.projectRegistryState,
-    // 清单读到才算数：注册表坏了时它读不出内容，这时的「空」不代表项目都不存在。
+    // Only a read list counts: a corrupted registry yields no content, and its "empty" does not mean no project
+    // exists.
     projectRegistryLoaded: snapshot.projectRegistryState === "ready",
     projects: snapshot.projects,
     draftTargetsByScope,

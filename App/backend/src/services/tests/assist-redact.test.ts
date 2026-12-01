@@ -125,7 +125,7 @@ describe("findSecrets", () => {
   });
 
   it("counts each secret once even when two rules match the same text", () => {
-    // `Authorization: Bearer ghp_…` 同时命中请求头规则与 GitHub 令牌规则：只报一处。
+    // `Authorization: Bearer ghp_…` matches both the request-header rule and the GitHub token rule: report it once.
     expect(findSecrets("Authorization: Bearer ghp_0123456789abcdefghijABCDEFGHIJ")).toHaveLength(1);
   });
 

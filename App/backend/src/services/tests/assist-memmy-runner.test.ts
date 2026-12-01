@@ -75,7 +75,8 @@ describe("createMemmyAssistRunner", () => {
     const runner = createMemmyAssistRunner({ client, localProjectId: async (id) => (id === "cloud-p1" ? "local-p1" : null), pollIntervalMs: 1 });
 
     const { result, steps, sessions } = run(runner, { sessionId: "chat-0" });
-    // skipped：按协助规则跳过、没有执行的操作，随结果一起回传（这次没有）。
+    // skipped: an operation skipped under the assist rules and never executed, delivered back with the result (none
+    // this time).
     await expect(result).resolves.toEqual({
       reply: "macOS 15.6",
       steps: [{ text: "运行命令 sw_vers", output: "15.6" }],
@@ -92,7 +93,7 @@ describe("createMemmyAssistRunner", () => {
       assist: { requestId: "req-1", threadId: "thread-1", cloudProjectId: "cloud-p1", requesterName: "孙起", via: "Claude Code", attempt: 1 }
     });
     expect(sessions).toEqual(["chat-1"]);
-    // 同一份步骤没变化时不重复推送。
+    // The same steps are not pushed again while they are unchanged.
     expect(steps).toEqual([
       [],
       [{ text: "运行命令 sw_vers" }],

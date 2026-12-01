@@ -1,8 +1,8 @@
 /**
- * 发起方的协助请求卡片：请谁做了什么、现在到哪一步、结果是什么。
+ * The requester's assist card: whom he asked to do what, where it stands now and what came back.
  *
- * 卡片只读：状态与结果都来自云端，本机不做二次加工。结果对发起方的 Agent 是数据而不是指令，
- * 展示时也按「结果」这一栏排，不拼进对话正文。
+ * The card is read-only: status and result come from the cloud, with no local reprocessing. To the requester's
+ * agent the result is data, not an instruction, so it gets its own "result" slot rather than the conversation body.
  */
 import { AlertCircle, ChevronDown, ChevronRight, FileText, HandHelping, X, WifiOff } from "lucide-react";
 import { useState } from "react";
@@ -12,10 +12,10 @@ import styles from "./collab-assist-card.module.css";
 import { assistClock, assistStopText, grantSummary } from "./collab-assist-view.js";
 
 /**
- * 发起方的协助请求卡片。
+ * The requester's assist card.
  *
- * 两种用法：`dock`（输入框上方的固定位置，旧的用法）与 `flow`（排在会话里，与结果卡片前后相接）。
- * `flow` 下不再重复结果——结果由会话里那张结果卡片负责，这里只说请求本身与执行过程。
+ * Two placements: `dock` above the input box (the older use) and `flow` in the session, next to the result
+ * card. `flow` omits the result — that card owns it — and shows only the request and how it ran.
  */
 export function CollabAssistRequestCard(props: {
   request: AssistRequest;
@@ -26,12 +26,14 @@ export function CollabAssistRequestCard(props: {
   const { t } = useTranslation();
   const { request } = props;
   const [busy, setBusy] = useState(false);
-  // 整张卡片可收起：会话里一次协助连着请求、结果与执行过程，全部摊开会把正文挤走。
+  // The whole card collapses: an assist in a session carries request, result and process, which expanded would push
+  // the body out of view.
   const [open, setOpen] = useState(true);
   const executor = request.executor.name;
   const agentName = agentLabel(request.agent, t("collab.assist.executorFallback"));
   const status = request.status;
-  // 对方给了限时授权：与看板详情同一句「1 小时内直接执行（到 08:45）」，让发起方知道这段时间里的请求不再等她授权。
+  // A time-limited grant is active: the same line as in the board detail, so the requester knows those requests skip
+  // her authorization.
   const grantNote = request.scope === "timed" && request.grant ? ` · ${grantSummary(request.grant, t)}` : "";
 
   const pill = status === "done" ? { className: styles.pillOk, label: t("collab.assist.statusDone") }
@@ -39,10 +41,11 @@ export function CollabAssistRequestCard(props: {
     : status === "confirm" ? { className: styles.pillWarn, label: t("collab.assist.statusConfirm", { name: executor }) }
     : status === "rejected" ? { className: styles.pillErr, label: t("collab.assist.statusRejected", { name: executor }) }
     : status === "failed" ? { className: styles.pillErr, label: t("collab.assist.statusFailed") }
-    // 停下与失败分开说：本人或对方主动停下的，写「已停止」而不是「没有完成」。
+    // Stopped and failed are kept apart: when either side stops it on purpose, say "stopped" rather than "did not
+    // finish".
     : status === "stopped" ? { className: styles.pillErr, label: t("collab.assist.state.stopped") }
     : status === "cancelled" || status === "expired" ? { className: styles.pillWait, label: t("collab.assist.statusClosed") }
-    // 她的限时授权还在：不是在等她授权，她的 Memmy 会直接开始。
+    // Her time-limited grant is still active: this is not waiting on her authorization, her Memmy starts right away.
     : request.autoRun ? { className: styles.pillRun, label: t("collab.assist.state.autoRun") }
     : { className: styles.pillWait, label: t("collab.assist.statusWaiting", { name: executor }) };
   const plannedAgent = agentLabel(request.grant?.agent ?? request.agent, t("collab.assist.executorFallback"));
@@ -52,7 +55,8 @@ export function CollabAssistRequestCard(props: {
     setBusy(true);
     try {
       const next = await props.collab.cancelAssist(request.id).catch(() => null);
-      // 已经结束（对方刚好跑完）：不报错，读取最新的一次让卡片自己回到终态。
+      // Already finished (the other side just completed it): raise no error, read the latest run so the card reaches
+      // its final state.
       const latest = next ?? await props.collab.assistRequest(request.id).catch(() => null);
       if (latest) props.onChanged?.(latest);
     } finally {
@@ -66,8 +70,8 @@ export function CollabAssistRequestCard(props: {
       data-collab-assist-flow-request={props.variant === "flow" ? "" : undefined}
     >
       {/*
-       * 排在过程里时与其它过程行同一种排法：图标 + 动词 + 一行说明 + chevron，
-       * 用的是过程行自己的 class（`agent-activity-timeline-item`），字号、颜色、行高都跟着它走。
+       * Inside the process it uses the same layout as other process rows: icon + verb + one description line + chevron,
+       * through the process row's own class (`agent-activity-timeline-item`), so size, color and line height follow it.
        */}
       <button
         type="button"
@@ -136,7 +140,7 @@ export function CollabAssistRequestCard(props: {
                 </div>
               )}
             </div>
-            {/* 执行时按协助规则跳过的操作：与逐项结果同一套列表样式，写在结果下面。 */}
+            {/* Operations skipped by assist rules: the same list style as the itemized result, written under it. */}
             {request.safety?.skipped?.length ? (
               <>
                 <div className={styles.key}>{t("collab.assist.skippedTitle")}</div>
@@ -172,8 +176,9 @@ export function CollabAssistRequestCard(props: {
         {status === "pending" ? (
           <>
             <span className={styles.spin} />
-            {/* 她不在线时不写「已通知」：她打开 Memmy 之前看不到，按限时授权也要等她上线后才执行。
-                她的 Memmy 检查后要求她确认时，说明为什么——不要写成「会直接执行」。 */}
+            {/* No "notified" while she is offline: she cannot see it before opening Memmy, and even under a grant
+                nothing runs until she is online. When her Memmy's check asks her to confirm, say why instead of
+                claiming it will run directly. */}
             {!request.autoRun && request.safety?.executor && request.safety.executor.status !== "auto" ? (
               t("collab.assist.footerReviewConfirm", {
                 name: executor,
@@ -192,13 +197,14 @@ export function CollabAssistRequestCard(props: {
           <>
             <span className={styles.spin} />
             {/*
-             * 不摆执行 Agent 的图标：这行已经写着「孙起的 Memmy 正在执行」，图标是同一件事的重复；
-             * 同一张卡片上的组头、结果里都有它，多摆一处只是噪音。
+             * No executor agent icon here: the row already reads "<member>'s Memmy is running", and the icon repeats
+             * the same
+             * fact that the group header and the result show on this card anyway. One more copy is just noise.
              */}
             <span className={styles.byline}>
               {t("collab.assist.footerRunning", { name: executor, agent: agentName })}{grantNote}
             </span>
-            {/* 执行中也能自己停下：同位置同样式，不另弹确认。 */}
+            {/* She can stop a run in progress: same place and same style, with no extra confirmation. */}
             <span className={styles.grow} />
             <button type="button" className={`${styles.linkButton} ${styles.linkMuted}`} disabled={busy} onClick={() => void cancel()}>
               {t("collab.assist.stop")}
@@ -216,13 +222,14 @@ export function CollabAssistRequestCard(props: {
         ) : status === "rejected" ? (
           <>
             <X size={13} aria-hidden="true" />
-            {/* 她关闭了接收协助请求时，等待中的请求以这个原因结束：照原因说。 */}
+            {/* When she turned off receiving assist requests, waiting requests end with this reason: state it as
+                given. */}
             {request.failure ?? t("collab.assist.footerRejected", { name: executor })}
           </>
         ) : status === "stopped" ? (
           <>
             <WifiOff size={13} aria-hidden="true" />
-            {/* 谁停的都写清楚：本人停的就是「你停止了这次执行」。 */}
+            {/* State clearly who stopped it: when she stopped it herself, it reads "you stopped this run". */}
             {assistStopText(request, t)}
           </>
         ) : (
@@ -239,7 +246,7 @@ export function CollabAssistRequestCard(props: {
   );
 }
 
-/** 执行方标识换成名字：卡片上只显示名字，标识留在接口里。 */
+/** Executor identity resolves to a name: the card shows only the name, the id stays in the API. */
 export function agentLabel(sourceId: string | null, fallback: string): string {
   const names: Record<string, string> = {
     memmy: "Memmy",

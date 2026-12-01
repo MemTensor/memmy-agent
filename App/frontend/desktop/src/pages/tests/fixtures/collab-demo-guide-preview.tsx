@@ -1,8 +1,9 @@
 /**
- * 新手引导的预览页：`assist-preview.html?view=demo-guide&step=<步骤>`。
+ * The preview page for the guide: `assist-preview.html?view=demo-guide&step=<step>`.
  *
- * 用一套假的项目与成员数据摆出看板、只读面板、输入框、协助弹窗与「协助」列表，再把真正的蒙版画在上面，
- * 这样不连本机接口也能逐步检查亮区位置、说明卡会不会挡住目标、窄窗口下是否溢出。
+ * A set of fake project and member data puts up the board, the read panel, the composer, the assist dialog and the
+ * assist list, with the real overlay drawn on top, so the lit area's position, whether the card covers the target and
+ * whether a narrow window overflows can all be checked step by step without the local API.
  */
 import type { CSSProperties, ReactNode } from "react";
 import { Check, ChevronDown, LifeBuoy, Link2, Search, Settings, Send, UserPlus } from "lucide-react";
@@ -12,10 +13,11 @@ import { demoGuideIsTourPhase, type DemoGuidePhase, type DemoGuideState } from "
 import board from "../../collab-page.module.css";
 
 /**
- * 预览里的步骤：卡片上的名字与 {@link DemoGuidePhase} 一一对应。
+ * The steps in the preview: the names on the card map one to one onto {@link DemoGuidePhase}.
  *
- * `0-*` 是建项目之前的那一段（新建弹窗上的六屏，加上加入项目之后看板上的成员亮区），`t-*` 是五步看板导览
- * （纯介绍），`1-*`「2-*」`3-*` 是体验段三步。
+ * `0-*` is the stretch before the project exists (the six screens on the create dialog plus the member highlight on the
+ * board after joining), `t-*` the five board tour steps (explanation only), and `1-*`, `2-*`, `3-*` the three hands-on
+ * steps.
  */
 export const DEMO_GUIDE_PREVIEW_STEPS = {
   "0-intro": "intro",
@@ -29,7 +31,7 @@ export const DEMO_GUIDE_PREVIEW_STEPS = {
   "t-tabs": "tour-tabs",
   "t-associate": "tour-associate",
   "t-associate-pick": "tour-associate-pick",
-  // 同一站、还没授权：弹窗是授权说明，「下一步」换成「授权并查看」。
+  // The same stop, not authorized yet: the dialog is the authorization note and "Next" becomes "Authorize and view".
   "t-associate-lock": "tour-associate-pick",
   "t-new-task": "tour-new-task",
   "1-task-row": "task-row",
@@ -52,8 +54,9 @@ export type DemoGuidePreviewStep = keyof typeof DEMO_GUIDE_PREVIEW_STEPS | "comp
 const MEMBER = "小饭团";
 
 /**
- * 建项目之前的那些阶段：还没有云端项目，也还不知道演示成员是谁，卡片这时用中性叫法。
- * 前五个在新建弹窗上，`create-project` 停在弹窗的「创建项目」按钮上。
+ * The phases before the project exists: there is no cloud project yet and nobody knows who the demo member is, so the
+ * card uses neutral wording here. The first five sit on the create dialog, and `create-project` sits on the dialog's
+ * "Create project" button.
  */
 const PRE_PROJECT_PHASES: readonly DemoGuidePhase[] = [
   "intro",
@@ -69,7 +72,8 @@ function stateFor(step: DemoGuidePreviewStep): DemoGuideState {
     ? (step === "complete" ? "complete" : "reply-waiting")
     : DEMO_GUIDE_PREVIEW_STEPS[step];
   const beforeProject = PRE_PROJECT_PHASES.includes(phase);
-  // 第三步的这几个阶段意味着前两步都走过了：完成弹窗与卡片都按它列条目。
+  // These phases of the third step mean the first two are done: the completion dialog and the card both list their
+  // entries by it.
   const lateStep = step === "3-gear" || step === "3-settings" || step === "3-waiting" || step === "3-dialog" || step === "3-running" || step === "3-done";
   return {
     status: step === "complete" ? "complete" : "active",
@@ -90,7 +94,8 @@ function stateFor(step: DemoGuidePreviewStep): DemoGuideState {
     askRequestId: null,
     askThreadId: null,
     askDelivered: step === "2-done",
-    // 「关联会话」那一屏：预览里直接摆扫完的样子（列表 + 计数），主按钮可用；`t-associate-lock` 摆未授权的样子。
+    // The "linked session" screen: the preview simply shows it after the scan (list plus count) with the main button
+    // usable; `t-associate-lock` shows the unauthorized version.
     scan: phase === "tour-associate-pick"
       ? (step === "t-associate-lock" ? { status: "locked", count: 0 } : { status: "done", count: 12 })
       : { status: "idle", count: 0 },
@@ -106,7 +111,8 @@ const card: CSSProperties = {
   boxShadow: "0 1px 2px rgba(16,26,25,.06)"
 };
 
-/** 看板的一列：标题、任务行、右侧项目配置，与真实看板同一套类名与外观。 */
+/** One column of the board: title, task rows, project settings on the right, with the same class names and look as the
+ * real board. */
 function BoardSurface(props: { withSettings: boolean; withMembersAnchor?: boolean }) {
   return (
     <div
@@ -132,8 +138,9 @@ function BoardSurface(props: { withSettings: boolean; withMembersAnchor?: boolea
             </button>
           </header>
           {/*
-           * 成员段头：名字、条数与折叠箭头；鼠标移上来时右侧出现「请求协助」，导览第二站就亮这颗按钮。
-           * 「协助上手」那一屏按悬停的样子常显（`groupHeadPreview`），亮区落在这一行上。
+           * The member row head: name, count and the collapse arrow; on hover a "Request help" appears on the right, and
+           * the tour's second stop lights up that button. The "assist onboarding" screen keeps the hovered look
+           * permanently (`groupHeadPreview`), and the highlight falls on this row.
            */}
           <div
             className={board.groupHead}
@@ -156,16 +163,16 @@ function BoardSurface(props: { withSettings: boolean; withMembersAnchor?: boolea
               <input readOnly placeholder="搜索任务" className={board.search} />
             </label>
             <span className={board.grow} />
-            {/* 「新建任务」：导览最后一站亮它。 */}
+            {/* "New task": the tour's last stop lights it up. */}
             <button type="button" className="button button-primary button-sm" data-demo-guide="board-new-task">
               新建任务
             </button>
-            {/* 「关联任务」：演示第二步唯一亮起来的控件。 */}
+            {/* "Link task": the only control the demo's second step lights up. */}
             <button type="button" className="button button-primary button-sm" data-demo-guide="board-associate">
               <Link2 size={14} aria-hidden="true" />关联任务
             </button>
           </div>
-          {/* 导览第一步只框任务列表那一片。 */}
+          {/* The tour's first step frames only the task list. */}
           <ul className={`${board.list} ${board.stream} ${board.flatStream}`} data-demo-guide="board-list">
             <li className={`${board.row} ${board.rowOpenable}`} data-demo-guide="board-task-row">
               <span className={`${board.avatar} ${board.avatarSoft}`} style={{ "--member": "#8fb6ae" } as CSSProperties} aria-hidden="true">
@@ -186,11 +193,13 @@ function BoardSurface(props: { withSettings: boolean; withMembersAnchor?: boolea
 }
 
 /**
- * 新建项目弹窗：体验入口的样子——名称已填好、协作开关已打开，底部「创建项目」是蒙版唯一亮起的控件。
- * 弹窗交出自己的暗底（见 DEMO_GUIDE_YIELD_BACKDROP），否则蒙版下面会叠两层灰。
+ * The create-project dialog as the experience entry looks: the name is filled in, the collaboration switch is on, and
+ * the "Create project" at the bottom is the only control the overlay lights up. The dialog hands over its own scrim
+ * (see DEMO_GUIDE_YIELD_BACKDROP), or two layers of grey stack under the overlay.
  *
- * 建项目之前的六个阶段都摆这个弹窗：`intro` 框整个弹窗，其余四个框到名称、文件夹、协作开关与左下角的
- * 「加入项目」，`create-project` 框底部按钮。锚点与真实弹窗的 `data-demo-guide` 一一对应。
+ * All six phases before the project use this dialog: `intro` frames the whole dialog, the other four frame the name,
+ * the folder, the collaboration switch and the "join project" at the bottom left, and `create-project` frames the button
+ * at the bottom. The anchors correspond one to one with the real dialog's `data-demo-guide`.
  */
 function CreateProjectSurface() {
   const field: CSSProperties = {
@@ -233,7 +242,8 @@ function CreateProjectSurface() {
           <span style={{ flex: 1 }}>开启项目协作</span>
           <button type="button" role="switch" aria-checked="true" aria-label="开启项目协作" className={board.settingsSwitchOn} />
         </div>
-        {/* 左下是「加入项目」，右下是取消与创建：与真实弹窗的页脚一致（三个按钮同一尺寸）。 */}
+        {/* "Join project" at the bottom left, cancel and create at the bottom right: the same footer as the real dialog (all
+            three buttons the same size). */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginTop: 20 }}>
           <button
             type="button"
@@ -258,13 +268,14 @@ function CreateProjectSurface() {
   );
 }
 
-/** 右侧的只读任务面板：头部有「继续任务」，正文两轮对话。 */
+/** The read-only task panel on the right: the header has "Continue task", and the body holds two rounds of dialogue. */
 function ReaderSurface() {
   return (
     <div
       className={board.readerPanel}
       data-demo-guide="reader-panel"
-      // 舞台里绝对定位、写死高度：截图时窗口尺寸怎么变，量出来的位置都是同一个。
+      // Absolutely positioned inside the stage with a fixed height: however the window is resized for a screenshot, the
+      // measured position stays the same.
       style={{ position: "absolute", right: 28, top: 76, bottom: 24, width: 420 }}
     >
       <header className={board.readerHead}>
@@ -305,7 +316,7 @@ function ReaderSurface() {
   );
 }
 
-/** 对话页：输入框、发送按钮与对话区。 */
+/** The conversation page: composer, send button and the conversation area. */
 function ChatSurface(props: { phase: DemoGuidePhase }) {
   const waiting = props.phase === "reply-waiting" || props.phase === "ask-waiting";
   return (
@@ -344,9 +355,10 @@ function ChatSurface(props: { phase: DemoGuidePhase }) {
 }
 
 /**
- * 关联会话弹窗：标题、Agent 列与扫出来的会话列表；展示模式没有底部。
+ * The linked-session dialog: title, agent columns and the sessions the scan found; display mode has no footer.
  *
- * 真实组件还连本机接口真扫；预览只摆布局与亮区锚点，名字与真实弹窗的 `data-demo-guide` 一致。
+ * The real component still connects to the local API and really scans; the preview only lays out the anchors, and their
+ * names match the real dialog's `data-demo-guide`.
  */
 function AssociatePickSurface({ locked = false }: { locked?: boolean }) {
   const rows = [
@@ -413,7 +425,7 @@ function AssociatePickSurface({ locked = false }: { locked?: boolean }) {
   );
 }
 
-/** 协助授权弹窗：谁请求、做什么、由谁执行与允许方式。 */
+/** The assist authorization dialog: who asks, what for, who executes it and how it is allowed. */
 function AssistDialogSurface() {  return (
     <div style={{ position: "absolute", inset: 0, background: "rgba(16,26,25,.06)", display: "flex", alignItems: "center", justifyContent: "center" }}>
       <div
@@ -446,9 +458,10 @@ function AssistDialogSurface() {  return (
 }
 
 /**
- * 任务页：请求卡片与执行过程，输入框上方一个协助 chip（谁的请求、仅这一次、状态），
- * 底部「结果已发给谁」。第四步点〔允许〕之后人应该站在这一页上，而不是看板的「协助」里。
- * `done` 为真是执行完成之后的样子，为假时停在执行中。
+ * The task page: the request card and the execution process, an assist chip above the composer (whose request, this
+ * once only, its status), and "Result sent to whom" at the bottom. After pressing Allow in the fourth step the person
+ * should be standing on this page, not in an assist list on the board. `done` true is the look after execution finished;
+ * false stays running.
  */
 function AssistTaskSurface(props: { done: boolean }) {
   const chip = {
@@ -459,7 +472,7 @@ function AssistTaskSurface(props: { done: boolean }) {
     maxWidth: "100%",
     padding: "5px 12px 5px 10px",
     borderRadius: 999,
-    // 进行中与已完成都是薄荷绿（完成后停止呼吸），只有停下与失败才是红的。
+    // Running and finished are both mint (the breathing stops when finished); only stopped and failed are red.
     background: props.done ? "color-mix(in srgb, #5cbfae 12%, #fff)" : "color-mix(in srgb, #5cbfae 11%, #fff)",
     color: "#3aa893",
     fontSize: 12.5
@@ -510,7 +523,8 @@ function AssistTaskSurface(props: { done: boolean }) {
           </div>
         ) : null}
       </div>
-      {/* 任务底部：结果发出去之后写明发给了谁。真实页面上它与输入框一起在居中的那一列里。 */}
+      {/* The bottom of the task: once the result goes out it says who it went to. On the real page it sits with the composer
+          in the centered column. */}
       <div style={{ width: 784, margin: "0 auto", paddingBottom: 28, display: "flex", flexDirection: "column", gap: 8 }}>
         <div
           style={{ display: "flex", alignItems: "center", gap: 6, padding: "10px 0 8px", fontSize: 12.5, color: "rgba(16,26,25,.62)" }}
@@ -519,7 +533,8 @@ function AssistTaskSurface(props: { done: boolean }) {
           <Send size={13} aria-hidden="true" />
           <span>{props.done ? `结果已发给${MEMBER}` : `执行中，结果会发给${MEMBER}`}</span>
         </div>
-        {/* 执行方的协助 chip：只写是谁的请求，进行中与已完成都是绿的（后者不呼吸），停下才变红。 */}
+        {/* The executor's assist chip: it only says whose request, and running and finished are both green (the latter does not
+          breathe); only a stop turns it red. */}
         <div style={chip} data-collab-assist-chip="" data-state={props.done ? "done" : "running"}>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 2, height: 12 }} aria-hidden="true">
             <i style={pulseBar(4, 0.55)} />
@@ -537,8 +552,9 @@ function AssistTaskSurface(props: { done: boolean }) {
 }
 
 /**
- * 舞台尺寸：写死的盒子，锚点全在里面，量出来的位置不随截图窗口的缩放变。
- * 默认按 1280 宽、713 高（这块 Chrome 的布局视口比窗口矮 87），窄窗口用 `?w=&h=` 指定。
+ * The stage size: a fixed box with all the anchors inside, so the measured positions do not change with the scaling of the
+ * screenshot window. The default is 1280 wide and 713 high (this Chrome's layout viewport is 87 shorter than the
+ * window); a narrow window is set with `?w=&h=`.
  */
 export function demoGuidePreviewStage(): { width: number; height: number } {
   if (typeof window === "undefined") return { width: 1280, height: 713 };
@@ -556,12 +572,14 @@ export function DemoGuidePreview(props: { step: DemoGuidePreviewStep }) {
 
   const phase = state.phase;
   const chat = phase === "compose" || phase === "reply-waiting" || phase === "reply-done" || phase === "ask-compose" || phase === "ask-waiting" || phase === "ask-done";
-  // 看板导览的五步：只摆看板（「关联会话」多一张弹窗，最后一步多一条侧栏），不换页。
+  // The five board tour steps: only the board is put up (the linked-session stop adds a dialog, the last step adds a
+  // sidebar row), and no page changes.
   const tour = demoGuideIsTourPhase(phase);
   let surface: ReactNode;
-  // 建项目之前的六个阶段全在新建弹窗上，只换亮区。
+  // All six phases before the project sit on the create dialog, and only the lit area changes.
   if (PRE_PROJECT_PHASES.includes(phase)) surface = <CreateProjectSurface />;
-  // 加入之后人已经在看板上：亮区只套住头部的成员徽章，没有独立的提示窗。
+  // After joining the person is already on the board: the lit area wraps only the member chip in the header, with no
+  // notice of its own.
   else if (phase === "joined") surface = <BoardSurface withSettings withMembersAnchor />;
   else if (chat) surface = <ChatSurface phase={phase} />;
   else if (tour) {
@@ -573,16 +591,17 @@ export function DemoGuidePreview(props: { step: DemoGuidePreviewStep }) {
     );
   }
   else if (phase === "reader") surface = (<><BoardSurface withSettings={false} /><ReaderSurface /></>);
-  // 协助上手：两屏都落在看板上（第二屏亮 tab 那一行）。
+  // Assist onboarding: both screens land on the board (the second lights up the row of tabs).
   else if (phase === "help-dialog") surface = <AssistDialogSurface />;
-  // 允许之后人就在那条任务里：协助 chip、执行过程与「结果已发给谁」都在这一页。
+  // After allowing, the person is in that task: the assist chip, the execution process and "Result sent to whom" are
+  // all on this page.
   else if (phase === "help-running") surface = <AssistTaskSurface done={false} />;
   else if (phase === "help-done") surface = <AssistTaskSurface done />;
   else surface = <BoardSurface withSettings />;
 
   return (
     <I18nProvider language="zh-CN">
-      {/* 固定大小的盒子：位置可复现，蒙版按它里面的锚点来画。 */}
+      {/* A fixed-size box: positions are reproducible and the overlay draws by the anchors inside it. */}
       <div style={{ position: "fixed", left: 0, top: 0, width: stage.width, height: stage.height, overflow: "hidden" }}>
         {surface}
         <CollabDemoGuideOverlay
@@ -593,7 +612,7 @@ export function DemoGuidePreview(props: { step: DemoGuidePreviewStep }) {
           onRetry={() => undefined}
           onCloseComplete={() => undefined}
           onInvite={() => undefined}
-          // 「加入项目」不在弹窗里时，界面自己报一下，状态机跳过那一屏。
+          // When "join project" is not in the dialog the interface reports it itself and the state machine skips that screen.
           onSkipJoinEntry={() => undefined}
         />
       </div>

@@ -1,9 +1,10 @@
 /*
- * 成员协助在 Memmy 任务页上的部分：输入框上方的协助 chip、消息流里的请求与结果卡片、任务底部的确认与「已发给谁」。
- * 颜色只用现有的薄荷绿主题变量；页面自身的顶栏与输入框沿用产品现有的。
+ * The member assist parts of the Memmy task page: the assist chip above the input box, the request and result
+ * cards in the message stream, the confirm card at the bottom and "sent to". Colors use the existing mint theme
+ * variables only; the page's own top bar and input box stay as they are.
  */
 
-/* ---------- 输入框上方的协助 chip ---------- */
+/* ---------- assist chip above the input box ---------- */
 
 .chipRow {
   display: flex;
@@ -11,7 +12,8 @@
   min-width: 0;
 }
 
-/* 三种状态：进行中薄荷绿并轻轻呼吸，顺利完成保持薄荷绿、静止，只有停下或失败才变红。 */
+/* Three states: mint and gently breathing while running, steady mint once it finishes, red only when stopped or
+   failed. */
 .chip {
   display: inline-flex;
   align-items: center;
@@ -41,7 +43,7 @@
   }
 }
 
-/* 已完成：成功的绿，比进行中不透明一点，不呼吸。 */
+/* Finished: the success green, slightly more opaque than running, no breathing. */
 .chipDone {
   background: color-mix(in srgb, var(--color-action-sky, #5cbfae) 12%, white);
   color: var(--color-action-sky-hover, #3aa893);
@@ -52,7 +54,7 @@
   color: #c4485c;
 }
 
-/* 脉动的三条竖线：与「N 个子 Agent 工作中」同一套语汇；停下之后停止跳动。 */
+/* Three pulsing bars: the same vocabulary as "N sub-agents working"; they stop once it is halted. */
 .pulse {
   display: inline-flex;
   align-items: center;
@@ -171,7 +173,7 @@
   color: var(--color-accent-deep, #2f8f7f);
 }
 
-/* ---------- 消息流里的请求与结果卡片 ---------- */
+/* ---------- request and result cards in the message stream ---------- */
 
 .request {
   width: 100%;
@@ -190,7 +192,7 @@
   background: color-mix(in srgb, var(--color-canvas-oat, #f3f8f7) 60%, transparent);
   border: 0;
   border-bottom: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 40%, transparent);
-  /* 整行可点：收起或展开这张卡片 */
+  /* The whole row is clickable: it collapses or expands this card */
   font: inherit;
   font-size: 12.5px;
   text-align: left;
@@ -207,7 +209,7 @@
   color: var(--color-text-ink, #111d1c);
 }
 
-/* 这次执行的时间：用时与授权方式，排在结果下面、执行过程之前 */
+/* The timing of this run: elapsed time and authorization mode, under the result and before the process */
 .ran {
   margin: 8px 0 0;
   font-size: 12px;
@@ -228,11 +230,12 @@
 
 .requestBody p {
   margin: 0;
-  /* 背景可以是多行：保留发起方写的换行。 */
+  /* Background can span several lines: keep the line breaks the requester wrote. */
   white-space: pre-wrap;
 }
 
-/* 背景单独成块：左侧一道竖线，与下方的「要做的事」分开。「背景」是行内标签，正文换行回到左边缘。 */
+/* Background gets its own block with a vertical rule on the left, separate from "what to do" below. "Background" is
+   an inline label; body text wraps back to the left edge. */
 .requestBody .requestReason {
   margin: 0 0 8px;
   padding: 5px 9px;
@@ -259,7 +262,7 @@
   list-style: decimal;
 }
 
-/* 一条事项可以多行：正文保留发起方写的换行与缩进。 */
+/* One item can span several lines: keep the line breaks and indentation the requester wrote. */
 .requestBody ol li {
   white-space: pre-wrap;
 }
@@ -295,7 +298,7 @@
   flex: 1;
 }
 
-/* ---------- 任务底部 ---------- */
+/* ---------- bottom of the task ---------- */
 
 .dock {
   display: flex;
@@ -315,7 +318,8 @@
   cursor: pointer;
 }
 
-/* 任务里的执行过程：请求卡片与已结束条目共用，展开后按行列出说明、思考与工具调用 */
+/* The execution process in the task: shared by the request card and finished entries, listing descriptions, thinking
+   and tool calls line by line when expanded */
 .process {
   display: flex;
   flex-direction: column;
@@ -343,8 +347,8 @@
   cursor: pointer;
 }
 
-/* 悬停只把这一行读清楚一点：加深到正文色，不用强调色——它不是一条可执行的行动，
-   只是展开过程的入口，变绿会让它读起来像一个操作按钮。 */
+/* Hover only makes this line easier to read: it deepens to the body color rather than an accent color, because
+   this is not an action — it merely expands the process, and turning it green would read as a button. */
 .processToggle:hover {
   color: var(--color-text-ink, #111d1c);
 }

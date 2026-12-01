@@ -22,8 +22,9 @@ function run(argv: string[], deps: Parameters<typeof runMemmyProject>[1]) {
 }
 
 /**
- * 命令会先把 --project 换成项目 id（同名时要在本地分清楚再发），所以只关心后续请求的用例
- * 用这个包一层：项目列表统一由这里回答，其余照旧给它自己。
+ * The command resolves --project into a project id first (when names collide it has to disambiguate locally before
+ * sending), so tests that only care about the request that follows wrap it in this: the project list is answered here
+ * and everything else is passed through to the real one.
  */
 function withProjectList(
   fetcher: (input: string | URL, init?: RequestInit) => Promise<Response>,
@@ -120,7 +121,8 @@ describe("memmy-project", () => {
     const fetcher = (async (input: string | URL) => {
       const path = new URL(String(input)).pathname;
       paths.push(path);
-      // 成员名字让 Agent 能把「让孙落看一下」对到 --member；读不到成员的项目只显示人数。
+      // Member names let the agent map "ask Sun Luo to take a look" onto --member; a project whose members cannot be
+      // read shows only the count.
       if (path === "/api/collab/projects/p1/members") {
         return new Response(JSON.stringify({ members: [{ name: "孙起" }, { name: "孙落" }] }), { status: 200 });
       }
@@ -137,7 +139,8 @@ describe("memmy-project", () => {
       .toBe("已加入 2 个协作项目：\nMemmy 开发 · 2 位成员（孙起、孙落） · 32 个任务\n设计评审 · 3 位成员 · 0 个任务");
     expect(paths[0]).toBe("/api/collab/projects");
 
-    // 项目列表带上谁接收协助请求：Agent 据此在对方开启了的项目里发请求。
+    // The project list carries who receives assist requests: the agent uses it to send a request in a project where
+    // the other side has it enabled.
     projects = [
       { id: "p1", name: "Memmy 开发", memberCount: 2, sessionCount: 32, assistReceivers: [{ userId: "2", name: "孙落" }] },
       { id: "p2", name: "设计评审", memberCount: 3, sessionCount: 0, assistReceivers: [] }
@@ -301,7 +304,8 @@ describe("memmy-project", () => {
         ]
       }
     });
-    // 上传成功后文件被删掉；没有它，下次会重复整理同一份内容。
+    // The file is deleted after a successful upload; without that, the same content would be processed again next
+    // time.
     expect(existsSync(file)).toBe(false);
   });
 
@@ -365,7 +369,7 @@ describe("memmy-project", () => {
 
     expect(await run(["agent", "connect", "--name", "Kimi Code", "--skill-dir", "~/.kimi/skills"], { fetch: fetcher, runtimeConfigPath }))
       .toBe("已添加 Kimi Code。");
-    // 不再需要规则文件：解读记录格式已经不在这一版的能力里。
+    // No rules file is needed any more: interpreting record formats is no longer part of what this version can do.
     expect(body).toEqual({ name: "Kimi Code", skillDirectory: "~/.kimi/skills" });
     await expect(run(["agent", "connect", "--name", "Kimi Code"], { runtimeConfigPath })).rejects.toThrow(/--skill-dir/u);
   });
@@ -378,7 +382,7 @@ describe("memmy-project", () => {
     }) as typeof fetch;
     const runtimeConfigPath = runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" });
 
-    // exec 把当前会话写进 MEMMY_TASK_ID，命令据此认出这一条任务。
+    // exec writes the current session into MEMMY_TASK_ID, and the command recognizes this task from it.
     const shared = await run(["session", "share"], { fetch: fetcher, runtimeConfigPath, env: { MEMMY_TASK_ID: "chat-1" } });
     expect(shared).toContain("已把当前任务「部署记录」共享给协作项目");
     expect(requests).toEqual([{ path: "/api/collab/sessions/share", body: { conversationId: "chat-1", shared: true } }]);
@@ -389,7 +393,7 @@ describe("memmy-project", () => {
       body: { conversationId: "chat-1", shared: false, project: "Memmy 开发" }
     });
 
-    // 在其他 Agent 里没有这条命令：那边用 session add。
+    // This command does not exist in other agents: there `session add` is used.
     await expect(run(["session", "share"], { fetch: fetcher, runtimeConfigPath, env: {} }))
       .rejects.toThrow(/只能在 Memmy 的任务里使用 session share/u);
   });
@@ -435,18 +439,21 @@ describe("memmy-project", () => {
     expect(await run(["session", "read", "a1b2c3#12"], { fetch: fetcher, runtimeConfigPath })).toBe("以下为第 12 轮。");
     expect(body).toEqual({ reference: "a1b2c3", view: { turns: { from: 12, to: 12 } } });
 
-    // 链接也可以直接带上轮次。
+    // A link can also carry the turn number directly.
     await run(["session", "read", "https://memmy.example/s/abc-123#7"], { fetch: fetcher, runtimeConfigPath });
     expect(body).toEqual({ reference: "https://memmy.example/s/abc-123", view: { turns: { from: 7, to: 7 } } });
 
-    // 坐标本身就是范围，再给一个范围只会让两处说法打架。
+    // The coordinate is itself a range, and adding another range only makes the two statements contradict each other.
     await expect(run(["session", "read", "a1b2c3#12", "--turns", "3-8"], { fetch: fetcher, runtimeConfigPath }))
       .rejects.toThrow(/不要再加 --turns/u);
   });
 });
 
 describe("memmy-project instructions", () => {
-  /** 一个可写的全文文件：Agent 先把内容写进去再用 --file 交给命令。 */
+  /**
+   * A writable full-text file: the agent writes the content into it first and then hands it to the command with
+   * --file.
+   */
   function contentFile(text: string): string {
     const root = mkdtempSync(join(tmpdir(), "memmy-instructions-"));
     roots.push(root);
@@ -519,7 +526,7 @@ describe("memmy-project instructions", () => {
       .resolves.toBe("项目「MemOS」的背景与规范没有变化，没有写入。");
     expect(paths).toEqual(["GET /api/collab/projects"]);
 
-    // 正文不接在命令行上：说得清的都写进 --file 的文件。
+    // The body does not go on the command line: everything that has to be stated goes into the file given to --file.
     await expect(run(["instructions", "set", "--project", "MemOS"], deps)).rejects.toThrow(/需要 --file/u);
     await expect(run(["instructions", "set", "--project", "MemOS", "--file", join(tmpdir(), "不存在-instructions.md")], deps))
       .rejects.toThrow(/找不到内容文件/u);
@@ -569,7 +576,8 @@ describe("memmy-project instructions", () => {
     }) as typeof fetch;
     const deps = { fetch: two, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
 
-    // 同名时给用户两样能认出来的东西：里面是谁、最近在聊什么；id 只作为选定后传回去的坐标。
+    // With duplicate names the user gets two things they can recognize: who is inside and what was discussed
+    // recently; the id only serves as the coordinate passed back once one is chosen.
     const card = await run(["instructions", "show", "--project", "MemOS"], deps).catch((error: Error) => error.message);
     expect(card).toContain("有 2 个项目叫「MemOS」，请用户选一个：");
     expect(card).toContain("1. #p1a2b3c4 · 成员：你、李四、王五");
@@ -577,7 +585,8 @@ describe("memmy-project instructions", () => {
     expect(card).toContain("2. #q9z8y7x6 · 成员：李四");
     expect(card).toContain("最近任务：还没有任务");
     expect(card).toContain("作为 --project 再运行同一条命令");
-    // 成员与任务都没读到时也一样能选：按云端给的人数与「还没有任务」写。
+    // A choice is still possible when neither members nor tasks could be read: it is written from the member count
+    // the cloud gave and "no tasks yet".
     expect(card).not.toContain("role");
   });
 
@@ -594,7 +603,7 @@ describe("memmy-project instructions", () => {
     }) as typeof fetch;
     const deps = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
 
-    // 用户会把卡片上的「#p1a2b3c4」原样念回来，也会只念前几位。
+    // The user reads "#p1a2b3c4" off the card back verbatim, and sometimes only the first few characters.
     expect(await run(["instructions", "show", "--project", "#p1a2b3c4"], deps)).toContain("一");
     expect(await run(["instructions", "show", "--project", "q9z8"], deps)).toContain("二");
     expect(await run(["instructions", "show", "--project", "q9z8y7x6"], deps)).toContain("二");
@@ -606,7 +615,7 @@ describe("memmy-project instructions", () => {
     ] }))) as typeof fetch;
     const deps = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
 
-    // 名字记错一半时，手里有什么应当顺带说出来，而不是只说「没有」。
+    // When half a name is misremembered, what is at hand should be said as well instead of only "none".
     await expect(run(["instructions", "show", "--project", "设计评审"], deps))
       .rejects.toThrow(/没有项目「设计评审」[\s\S]*你加入的是：MemOS #p1a2b3c4/u);
     await expect(run(["instructions", "show"], deps)).rejects.toThrow(/需要 --project/u);
@@ -638,9 +647,11 @@ describe("memmy-project assist", () => {
       "assist", "ask", "--project", "Memmy 内测反馈", "--member", "王雨", "--file", requestFile()
     ], { fetch: withProjectList(fetcher), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env: { CODEX_THREAD_ID: "thread-1" } });
 
-    // 请求只写要做的事和原因，不指定由哪个 Agent 执行；发起方是哪个 Agent 要带上去，弹窗里才说得清。
+    // The request writes only what to do and why, without naming the agent that executes it; which agent the
+    // requester is has to travel with it so the dialog can explain it.
     expect(body).toMatchObject({
-      // 项目名在本地已换成 id：同名时不让云端拿名字去猜。
+      // The project name is already resolved into an id locally: with duplicate names the cloud is not left to guess
+      // from a name.
       project: "p1",
       member: "王雨",
       title: "收集 Cursor 任务读取相关的信息",
@@ -650,7 +661,8 @@ describe("memmy-project assist", () => {
     });
     expect(body).not.toHaveProperty("thread");
     expect(output).toContain("已发送协助请求 A7F3K1。");
-    // 末尾带一行运行时认的标记：界面靠它知道这一轮发过协助请求，不必去猜命令文本。
+    // A marker line the runtime recognizes ends the output: the UI relies on it to know this turn sent an assist
+    // request instead of guessing from the command text.
     expect(output.trimEnd().endsWith(`memmy-assist-request ${body.request_id ?? "a7f3k111"}`)).toBe(true);
   });
 
@@ -791,14 +803,15 @@ describe("memmy-project assist", () => {
     }) as typeof fetch;
     const deps = (fetcher: typeof fetch) => ({ fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) });
 
-    // 还没开始的撤回。
+    // Withdrawing one that has not started.
     await expect(run(["assist", "cancel", "r1"], deps(cancelTo({ id: "r1", status: "cancelled" }))))
       .resolves.toBe("已撤回这次协助请求；对方那边的通知随之消失。");
-    // 已经在执行的直接停：说明过程还在，并给出换个要求的写法。
+    // Stopping one already running: it explains that the process still exists and shows how to phrase a different
+    // request.
     const stopped = await run(["assist", "cancel", "r1"], deps(cancelTo({ id: "a7f3k111-1111", status: "stopped", executor: { name: "李四" } })));
     expect(stopped).toContain("已停止李四那边的执行");
     expect(stopped).toContain("memmy-project assist ask --continue A7F3K1");
-    // 已经结束的不是故障：没有可撤回或停止的。
+    // A finished request is not a failure: there is nothing to withdraw or stop.
     await expect(run(["assist", "cancel", "r1"], deps(cancelTo({}, 409)))).resolves.toBe("这次请求已经结束，没有可撤回或停止的。");
   });
 
@@ -823,7 +836,7 @@ describe("memmy-project assist", () => {
     }) as typeof fetch;
     const deps = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
 
-    // 换了对话、手里没有请求 ID：取本人最近一次发给李四的请求。
+    // A different conversation with no request id at hand: the person's latest request to Li Si is taken.
     await expect(run(["assist", "status", "--project", "Memmy 内测反馈", "--member", "李四"], deps))
       .resolves.toBe("已完成：李四的 Memmy 在李四的电脑上执行。");
     expect(asked).toContain("/api/collab/assist/requests/new-2/status");
@@ -844,11 +857,11 @@ describe("memmy-project assist", () => {
     const deps = (fetcher: typeof fetch) => ({ fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) });
     const mine = { id: "a7f3k111-1111", title: "查日志", status: "running", mine: true, executor: { name: "李四" } };
 
-    // 恰好一条：直接停它。
+    // Exactly one: it is stopped directly.
     await expect(run(["assist", "cancel", "--project", "Memmy 内测反馈", "--member", "李四"], deps(listing([mine]))))
       .resolves.toContain("已停止李四那边的执行");
 
-    // 多条时列出短 id、标题与状态，让用户指定，不猜。
+    // With several, the short id, title and status are listed for the user to choose, without guessing.
     const several = await run(["assist", "cancel", "--project", "Memmy 内测反馈", "--member", "李四"], deps(listing([
       { ...mine, id: "a7f3k111-1111", title: "查日志", status: "running" },
       { ...mine, id: "b8e4m222-2222", title: "看磁盘", status: "pending" }
@@ -857,7 +870,7 @@ describe("memmy-project assist", () => {
     expect(several).toContain("A7F3K1 · 查日志 · 执行中");
     expect(several).toContain("B8E4M2 · 看磁盘 · 等待对方授权");
 
-    // 没有：说明没有，不报错。
+    // None: it says so without failing.
     await expect(run(["assist", "cancel", "--project", "Memmy 内测反馈", "--member", "李四"], deps(listing([
       { ...mine, status: "done" }
     ])))).resolves.toBe("没有你发给李四、还没结束的协助请求。");
@@ -871,8 +884,9 @@ describe("memmy-project assist", () => {
 });
 
 /**
- * `assist ask` 的附件：请求文件里列本地路径，这里读成正文与指纹，内联随请求一起提交；
- * 只收文本与脚本，正文偏长又没带附件时提示一句。
+ * Attachments of `assist ask`: the request file lists local paths, which are read here into a body and a fingerprint
+ * and submitted inline with the request. Only text and scripts are accepted, and a note is added when the body is
+ * long without attachments.
  */
 describe("memmy-project assist ask 的附件", () => {
   function workdir(): string {
@@ -887,7 +901,10 @@ describe("memmy-project assist ask 的附件", () => {
     return path;
   }
 
-  /** 附件用例只关心请求体：项目列表由 withProjectList 回答，名字叫 P 的那个先给好。 */
+  /**
+   * The attachment tests only care about the request body: the project list comes from withProjectList, with the one
+   * named P provided up front.
+   */
   function askFetcher(seen: { body?: Record<string, unknown> }) {
     return withProjectList((async (_input: string | URL, init?: RequestInit) => {
       seen.body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -908,10 +925,10 @@ describe("memmy-project assist ask 的附件", () => {
     expect(output).toContain("已发送协助请求 abc-1");
     const attachments = seen.body?.attachments as Array<Record<string, string>>;
     expect(attachments).toHaveLength(1);
-    // 说明压成一行：它写进对方提示词里附件那一行。
+    // The note is compressed into one line: it lands on the attachment line of the other side's prompt.
     expect(attachments[0]).toMatchObject({ name: "probe.sh", content: "#!/bin/sh\necho hi\n", note: "排查脚本， 用 sh 运行" });
     expect(attachments[0]!.sha256).toMatch(/^[a-f0-9]{64}$/u);
-    // 有附件时不再提示「把脚本写进 attachments」。
+    // With attachments present, the hint to put the script into attachments is no longer shown.
     expect(output).not.toContain("这条请求正文较长");
   });
 
@@ -934,7 +951,8 @@ describe("memmy-project assist ask 的附件", () => {
   });
 
   it("refuses an attachment without a note and says how to write it", async () => {
-    // 对方的 Agent 只拿到一个目录里的几个文件：不说清是什么、怎么用，它只能按文件名猜。
+    // The other side's agent only gets a few files in a directory: without saying what they are and how to use them,
+    // it can only guess from the file names.
     const root = workdir();
     const script = join(root, "probe.sh");
     writeFileSync(script, "#!/bin/sh\necho hi\n");

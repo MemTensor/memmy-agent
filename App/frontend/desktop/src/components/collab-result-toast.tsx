@@ -1,8 +1,10 @@
 /**
- * 一次性结果卡：加入成功、申请未通过、申请已提交。顶部水平居中、图标 + 主行 + 副行。
+ * One-off result card: joined successfully, request not approved, request submitted. Horizontally centered at the
+ * top, with an icon plus a main line and a secondary line.
  *
- * 与右上角的通知栈分工不同：通知栈留给需要人处理的事（协助请求、操作失败），
- * 这里只报一个已经发生、看完就走的结果，所以放在视线正上方、给足停留时间，也不带动作。
+ * It differs from the notification stack in the top right corner: the stack is for things a person has to deal with
+ * (assist requests, failed operations), while this only reports something that has already happened and is read
+ * once and forgotten, so it sits directly in the line of sight, stays long enough to read, and carries no action.
  */
 import { AlertTriangle, CheckCircle2, X } from "lucide-react";
 import { useEffect } from "react";
@@ -13,13 +15,16 @@ export type CollabResultTone = "success" | "warning";
 
 export interface CollabResult {
   tone: CollabResultTone;
-  /** 主行：一句话说清结果。 */
+  /** Main line: one sentence that states the result. */
   title: string;
-  /** 副行：接下来会发生什么，或下一步能做什么。 */
+  /** Secondary line: what happens next, or what the next step can be. */
   body?: string;
 }
 
-/** 结果卡停留时间：比操作提示长，读完一句主行加一句副行不需要抢。 */
+/**
+ * How long the result card stays: longer than an action hint, since reading one main line and one secondary line
+ * needs no rush.
+ */
 export const COLLAB_RESULT_MS = 5_000;
 
 const TONE_ICONS = {

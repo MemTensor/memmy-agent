@@ -56,7 +56,7 @@ function setup() {
 describe("AssistRunRecorder", () => {
   it("ignores events before its own message is accepted, then records steps and the reply", () => {
     const recorder = new AssistRunRecorder({ chatId: "c1", clientRequestId: "r1" });
-    // 订阅时推过来的旧内容不算这一轮的。
+    // Old content pushed in when subscribing does not belong to this turn.
     recorder.consume({ event: "message", text: "上一轮的回答" });
     recorder.consume({ event: "turn_end" });
     expect(recorder.status).toBe("starting");
@@ -136,7 +136,7 @@ describe("AssistRunRecorder", () => {
     recorder.consume({ event: "message", kind: "tool_hint", turn_id: "t1", text: "sw_vers", tool_events: [{ phase: "start", ui_tool_call_id: "u1", name: "exec", arguments: { command: "sw_vers" } }] });
     recorder.consume({ event: "message", kind: "progress", turn_id: "t1", tool_events: [{ phase: "end", ui_tool_call_id: "u1", name: "exec", result: "ProductName:\tmacOS\nProductVersion:\t15.6\n" }] });
     recorder.consume({ event: "stream_end", turn_id: "t1", text: "macOS 15.6。" });
-    // 同一段回答经由 message 再送一次：不重复记。
+    // The same reply arrives again through message: it is not recorded twice.
     recorder.consume({ event: "message", turn_id: "t1", text: "macOS 15.6。" });
     recorder.consume({ event: "turn_end", turn_id: "t1" });
 
@@ -145,7 +145,7 @@ describe("AssistRunRecorder", () => {
       { kind: "tool", name: "运行命令 sw_vers", input: "sw_vers", output: "ProductName:\tmacOS\nProductVersion:\t15.6\n", status: "done" },
       { kind: "text", text: "macOS 15.6。" }
     ]);
-    // 摘要照旧只留一行。
+    // The summary still keeps a single line.
     expect(recorder.snapshot().steps[0]).toMatchObject({ output: "ProductName: macOS ProductVersion: 15.6" });
   });
 
@@ -183,7 +183,8 @@ describe("WebUI assist runs", () => {
     expect(run.status).toBe("starting");
     const chatId = run.chat_id as string;
 
-    // 任务已经在项目下，标题用请求标题，模型不会另起。
+    // The task is already under the project, and the title comes from the request title, so the model does not pick
+    // another.
     const session = sessions.get(`websocket:${chatId}`)!;
     expect(session.metadata).toMatchObject({
       webui: true,
@@ -195,7 +196,7 @@ describe("WebUI assist runs", () => {
     });
     expect(session.metadata.assistRequest).not.toHaveProperty("ignored");
 
-    // 派发出去的就是一条普通的 WebUI 消息。
+    // What goes out is an ordinary WebUI message.
     const inbound = await bus.consumeInbound();
     expect(inbound.chatId).toBe(chatId);
     expect(inbound.content).toBe("孙起正在排查一个问题，需要这台电脑上的信息。");
@@ -203,7 +204,7 @@ describe("WebUI assist runs", () => {
     const clientRequestId = inbound.metadata.client_request_id as string;
     expect(clientRequestId).toMatch(/^[0-9a-f-]{36}$/u);
 
-    // 运行时按正常顺序推事件：接受、开始、一步工具、回答、结束。
+    // The runtime pushes events in the normal order: accepted, started, one tool step, reply, end.
     await channel.send(new OutboundMessage({
       channel: "websocket",
       chatId,
@@ -229,7 +230,7 @@ describe("WebUI assist runs", () => {
     const finished = responseJson(await request("GET", `/api/webui/assist/runs/${chatId}`));
     expect(finished).toMatchObject({ status: "done", reply: "系统是 macOS 15.6。", turn_id: "turn-1" });
 
-    // 这一轮结束后，服务端连接退订，不再占着这条任务。
+    // Once this turn ends the server connection unsubscribes and no longer holds onto the task.
     expect([...(channel.subscriptions.get(chatId) ?? [])]).toHaveLength(0);
   });
 
@@ -259,7 +260,7 @@ describe("WebUI assist runs", () => {
     expect(next?.status).toBe(202);
     expect(responseJson(next).chat_id).toBe(first.chat_id);
     expect((await bus.consumeInbound()).content).toBe("再看日志");
-    // 标题保持第一次的，协助标记换成这一次的请求。
+    // The title stays from the first request, and the assist marker switches to this request.
     const session = sessions.get(`websocket:${first.chat_id}`)!;
     expect(session.metadata.title).toBe("第一次");
     expect(session.metadata.assistRequest).toMatchObject({ requestId: "req-2", attempt: 2 });
@@ -295,7 +296,8 @@ describe("WebUI assist runs", () => {
     expect((await bus.consumeInbound()).content).not.toContain("结果：");
     const key = `websocket:${run.chat_id}`;
     expect(sessions.get(key)!.metadata.assistRequest.context).toBe("最后另起一段，以「结果：」开头。");
-    // 实际注入系统提示词的那段随开始的回应返回，协助会话里与提示词分开显示。
+    // The part actually injected into the system prompt comes back with the start response, and assist sessions
+    // display it separately from the prompt.
     expect(run.prompt_context).toContain("# 成员协助");
     expect(run.prompt_context).toContain("最后另起一段，以「结果：」开头。");
 
@@ -338,8 +340,9 @@ describe("WebUI assist runs", () => {
   });
 
   it("pushes the delivered result to the task's UI as a user message", async () => {
-    // 界面手里没有这条消息时，这一轮看起来就像「没有输入却凭空写了回答」，
-    // 渲染层只能靠猜哪一轮是协助；所以送回结果时要像用户那句话一样推给界面。
+    // When the UI does not have this message, the turn looks like "a reply written from nothing with no input", and
+    // the renderer can only guess which turn is an assist one; so a delivered result is pushed to the UI exactly like
+    // a user sentence.
     const { sessions, project, channel, request } = setup();
     const chatId = "6f0b0c3e-cccc-4222-8333-444455556666";
     const source = new Session({ key: `websocket:${chatId}` });
@@ -360,7 +363,7 @@ describe("WebUI assist runs", () => {
     expect(user?.chat_id).toBe(chatId);
     expect(user?.text).toContain("memmy_assist_result");
     expect(typeof user?.client_request_id).toBe("string");
-    // 送进会话的那一份照旧：界面这一份只是让这一轮的输入在界面上可见。
+    // The copy written into the session stays as before: this UI copy only makes the turn's input visible there.
     expect(sessions.get(source.key)).toBeTruthy();
   });
 

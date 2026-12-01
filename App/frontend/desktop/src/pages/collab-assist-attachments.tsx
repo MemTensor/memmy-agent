@@ -1,8 +1,8 @@
 /**
- * 协助请求附带的文本与脚本：一行一个文件，右侧「预览」展开只读原文。
+ * Text and scripts attached to an assist request: one file per line, with a read-only preview on the right.
  *
- * <p>只给名字、类型图标与预览：附件只收文本与脚本，她要看的是「要跑的是什么」，
- * 文件大小、用途徒标与说明段落都是额外的理解成本，不在这里展开。</p>
+ * <p>Name, type icon and preview only: attachments take text and scripts, and what matters is seeing what
+ * is about to run. File size, purpose badges and description paragraphs are extra load, so they stay out.</p>
  */
 import { useState } from "react";
 import { FileCode2, FileText } from "lucide-react";
@@ -10,9 +10,12 @@ import type { AssistRequest } from "../api/collab-client.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import styles from "./collab-assist-attachments.module.css";
 
-/** 附件正文的预览上限：再长就只给前一段，超出注明已截断。 */
+/** Preview limit for an attachment body: longer content shows only the first part, with a truncation note. */
 const PREVIEW_CHARS = 4_000;
-/** 与后端一碗水：这几个扩展名落盘后置为可执行。图标据此区分脚本与文本。 */
+/**
+ * Mirrors the backend: these extensions are marked executable once written to disk. The icon uses it to split scripts
+ * from text.
+ */
 const SCRIPT_EXTENSIONS = new Set([".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".rb"]);
 
 export function AssistAttachments(props: {
@@ -58,12 +61,12 @@ export function AssistAttachments(props: {
   );
 }
 
-/** 预览正文：超出上限时截断，界面另注一行「已截断」。 */
+/** Preview body: truncated past the limit, and the UI adds its own "truncated" line. */
 function previewOf(content: string): string {
   return content.length > PREVIEW_CHARS ? content.slice(0, PREVIEW_CHARS) : content;
 }
 
-/** 扩展名（小写，含点）：类型图标与徽标都按它判断。 */
+/** Lowercase extension including the dot: both the type icon and the badge are chosen from it. */
 function extensionOf(name: string): string {
   const at = name.lastIndexOf(".");
   return at > 0 ? name.slice(at).toLowerCase() : "";

@@ -123,7 +123,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
   const appStateStore = createAppStateStore({ databasePath: options.databasePath });
   let server: Awaited<ReturnType<typeof createLocalApiServer>> | null = null;
   let collabSyncTimer: ReturnType<typeof setInterval> | undefined;
-  /** 成员协助的轮询器：关闭后端时一并停掉。 */
+  /** The member-assist poller, stopped together with the backend. */
   let collabAssistTimer: (() => void) | undefined;
   let pluginService: PluginService | null = null;
   let mcpBridgeRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -270,8 +270,9 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     const localToken = await permissionManager.getRuntimeToken();
     const composioMcpToken = `mmt_${randomBytes(32).toString("base64url")}`;
     await removeLegacyKnowledgeCredentials(memmyConfigPath);
-    // 老版本把协作项目的云端指令镜像在本机项目指令文件里。搬到协作侧自己的文件后从老文件删掉，
-    // 否则同一段指令会被两个钩子各注入一次。
+    // Older versions mirrored a collaboration project's cloud instructions into the local project instructions file.
+    // After the move to the collaboration side's own file they are deleted from the old file, otherwise the same
+    // instructions would be injected twice, once by each hook.
     const legacyInstructions = await services.projectInstructions.snapshot();
     const legacyCloudEntries = Object.entries(legacyInstructions.projects)
       .filter(([, entry]) => entry.origin === "cloud" && Boolean(entry.cloudProjectId))
@@ -300,32 +301,37 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     /** Reads the login mode on every call: switching between account and API Key takes effect without a restart. */
     const userMode = () => appStateStore.repositories.bootstrap.getAppSettings().userMode;
     /**
-     * 协作项目只在账号模式可用。API Key 模式（byok）不连接云端，但上一次登录留下的凭据还在这台机器上，
-     * 不在这里挡住的话，项目与成员会在纯本地环境里出现。知识库不按这条处理：它有自己的账号会话语义。
+     * Collaboration projects are available in account mode only. API Key mode (byok) does not reach the cloud, but
+     * credentials left behind by a previous sign-in are still on this machine, so without this check projects and
+     * members would appear in a purely local environment. Knowledge bases are not handled this way: they have their
+     * own account session semantics.
      */
     const getCollabAccount = () => (userMode() === "byok" ? null : getCloudAccount());
     /**
-     * 用户添加的 Agent 只装 memmy-project，Memmy 不读它们的任务记录，所以这里只用内置来源；
-     * 启动时顺手把它们的技能刷到当前版本。
+     * Agents added by the user only get memmy-project installed, and Memmy does not read their task records, so only
+     * the built-in sources are used here; their skills are refreshed to the current version during startup.
      */
     const collabHome = defaultCollabHome();
     const collabAgentRegistry = createBuiltinAgentSourceRegistry();
     /**
-     * 在其他 Agent 中使用协作项目的授权。读取任务、安装 `memmy-project` 都看这一份：
-     * 未授权时本机任务读取器一个适配器也不给，根本就不去扫它们的记录。
+     * The authorization to use collaboration projects in other agents. Both reading tasks and installing
+     * `memmy-project` consult it: when it is not granted, the local session reader is given no adapter at all and
+     * never scans their records.
      */
     const collabAgentAccess = createCollabAgentAccessService({
       homeDirectory: collabHome,
       skillDistributionService: services.skillDistribution,
       sourceRegistry: collabAgentRegistry
     });
-    // 用户自己添加的 Agent 不在授权范围里：添加它们本身就是那一下授权，启动时照旧刷到当前版本。
+    // Agents added by the user are outside this authorization: adding them is itself the grant, so their skills are
+    // refreshed to the current version as usual at startup.
     void refreshCollabAgentSkills({ homeDirectory: collabHome }).then((updated) => {
       if (updated > 0) console.log(`Refreshed the memmy-project skill of ${updated} added agent(s)`);
     }).catch((error: unknown) => {
       console.warn(`Refreshing added agents' skills did not complete: ${error instanceof Error ? error.message : String(error)}`);
     });
-    // 内置 Agent 看协作项目的授权：授权还在时给新出现的 Agent 补装，未授权时什么也不写。
+    // Built-in agents follow the collaboration project authorization: while it is granted, agents that appear later
+    // get the install too; without it nothing is written.
     void collabAgentAccess.read()
       .then(async (access) => (access.granted ? await collabAgentAccess.install() : null))
       .then((result) => {
@@ -342,14 +348,17 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       // The backend reads this machine's agent sessions itself, so association works without the Memory service.
       localSessions: createLocalSessionReader({
         registry: collabAgentRegistry,
-        // 未授权时一个都不读；关掉的 Agent 也不进入扫描范围，而不是读完再筛。
+        // None are read without authorization; a disabled agent also stays out of the scan scope rather than being
+        // filtered after the read.
         adapters: async () => {
           const allowed = new Set(await collabAgentAccess.readableSourceIds());
           return collabAgentRegistry.list().filter((adapter) => allowed.has(adapter.descriptor.sourceId));
         },
-        // 读一份存储是几秒的同步解析：挪到别的线程去读，同时进来的发消息、切页面、同步就不必等它读完。
+        // Reading one store is a multi-second synchronous parse: moving it to another thread means messages, page
+        // switches and syncs that arrive meanwhile do not wait for it.
         offloadScan: createSessionScanOffload(),
-        // 上传要读正文：Codex 的索引库知道会话文件在哪，直接读那一份（压缩过的也一样），不扫整份历史。
+        // An upload needs the body: Codex's index database knows where the session file is, so that one file is read
+        // directly (compressed ones included) instead of scanning the whole history.
         locateSessionFile: async (sourceId, conversationId) => {
           if (sourceId !== "codex") return null;
           const adapter = collabAgentRegistry.get(sourceId);
@@ -358,14 +367,17 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       }),
       agentAccess: () => collabAgentAccess.read(),
       ...(process.env.MEMMY_SESSION_LINK_BASE_URL?.trim() ? { linkBaseUrl: process.env.MEMMY_SESSION_LINK_BASE_URL.trim() } : {}),
-      // 协作项目的指令存在协作侧自己的文件里，与本机项目的项目指令互不影响。
+      // Collaboration project instructions live in the collaboration side's own file and never affect a local
+      // project's instructions.
       collabInstructions: services.collabInstructions,
-      // 只在一个方向上写：停止共享时把背景与规范写回创建者的本机项目。
+      // Written in one direction only: stopping sharing writes the background and conventions back to the creator's
+      // local project.
       projectInstructions: services.projectInstructions
     });
     // Groups associated with an online project pick up new sessions, and associated sessions their new turns.
     collabSyncTimer = setInterval(() => {
-      // API Key 模式不连接云端：没有账号就没有可同步的协作项目，定时任务也就不必去试。
+      // API Key mode does not reach the cloud: with no account there is no collaboration project to sync, so the
+      // scheduled job need not try.
       if (userMode() === "byok") return;
       void collab.syncLinkedSessions().catch((error: unknown) => {
         console.warn(`Online project sync did not complete: ${error instanceof Error ? error.message : String(error)}`);
@@ -373,10 +385,13 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     }, COLLAB_SYNC_INTERVAL_MS);
     collabSyncTimer.unref();
     /**
-     * 成员协助：执行方轮询收件箱、拉起对方选的 Agent、回传结果；发起方的请求与等结果也在这一份里。
-     * 它用与协作项目同一套云端签名。执行方可以选的第一个是 Memmy 自己（在对应项目下新建一条任务执行），
-     * 其后是这台电脑上能运行的 Agent（按启动配方查命令行，需要适配器的看本体命令行）；
-     * 「在其他 Agent 中使用协作项目」里被逐个关掉的不列。分层与默认项在 collab-assist-service 里按项目算。
+     * Member assist: the executor polls its inbox, brings up the agent the other side chose, and delivers the result
+     * back; the requester's requests and its waiting for results live here too. It uses the same cloud signing as
+     * collaboration projects. The first choice an executor can make is Memmy itself (creating one task under the
+     * corresponding project to run it), followed by the agents this computer can run (command lines are looked up
+     * from the launch recipe, and adapters that need one use their own); those switched off one by one under "Use
+     * collaboration projects in other agents" are not listed. Tiers and defaults are computed per project in
+     * collab-assist-service.
      */
     const memmyAgentAdmin = options.memmyAgentAdminClient;
     const memmyCanAssist = Boolean(memmyAgentAdmin?.startAssistRun && memmyAgentAdmin.readAssistRun);
@@ -387,9 +402,11 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
         (await collab.ensureWorkingDirectory(projectId, projectName)).localDirectory ?? null,
       agents: async () => {
         const view = await collabAgentAccess.view();
-        // 判断用的是补上登录 shell PATH 的环境：打包后的 Memmy 进程 PATH 里没有 Homebrew / nvm 的目录，
-        // 按进程 PATH 判断会把装了命令行的人也说成不可用（见 services/assist/shell-env）。
-        // 能运行才出现：有数据目录或装过协作组件不代表能拉起来（Pi 有数据目录却没有命令行）。
+        // The check uses an environment with the login shell's PATH added: a packaged Memmy process has no Homebrew
+        // or nvm directories in PATH, so judging by the process PATH would call someone who installed a command line
+        // unavailable (see services/assist/shell-env).
+        // Only runnable agents appear: a data directory or installed collaboration components do not mean it can be
+        // started (Pi has a data directory but no command line).
         const assistEnvironment = assistEnv();
         const external = view.agents
           .filter((agent) => agent.enabled && agent.available && assistRunnable(agent.sourceId, assistEnvironment))
@@ -398,14 +415,16 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
           ? [{ sourceId: MEMMY_SOURCE_ID, name: "Memmy", available: true }, ...external]
           : external;
       },
-      // 本机关联记录里各 Agent 的使用情况：这个项目里关联过的放在第一层。
+      // Usage of each agent in this machine's link records: the ones linked inside this project come first.
       agentUsage: (projectId: string) => collab.agentUsage(projectId),
-      // 只剩执行方那次审查：用她本机账号的「Agent 任务模型」，也就是她自己的额度。发起方只按规则查密钥，不调模型。
+      // Only the executor's review is left: it uses the "agent task model" of her own local account, that is, her own
+      // quota. The requester only looks up keys by rule and never calls a model.
       reviewer: createAssistReviewer({
         resolveModel: async () =>
           (await createCatalogAgentTaskModelResolver(appStateStore, memmyConfigWriter).getAgentTaskModel()) ?? null
       }),
-      // 执行时会不会发批准请求：决定限时授权下能不能直接自动执行（不会请求批准的 Agent 必须她看过再决定）。
+      // Whether the agent asks for approval while executing: this decides whether a time-limited grant can run it
+      // automatically (an agent that never asks for approval must be reviewed by her first).
       agentAsksForApproval: assistAsksForApproval,
       runner: createAssistRunner({
         acp: createAcpAssistRunner(),
@@ -414,11 +433,13 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
           localProjectId: (projectId) => collab.localProjectIdFor(projectId)
         })
       }),
-      // 在 Memmy 任务里发起的请求：结果回来后送回那条任务，Memmy 接着分析。
+      // A request started inside a Memmy task: once the result comes back it is delivered into that task, and Memmy
+      // continues the analysis.
       ...(memmyAgentAdmin?.deliverAssistResult
         ? { deliverResult: (input: { chatId: string; content: string }) => memmyAgentAdmin.deliverAssistResult!(input) }
         : {}),
-      // 结果送回后 Memmy 那一轮的回复：作为「发起方 Agent 收到后的回复」记进协助会话。
+      // The reply of Memmy's turn after the result was delivered back: recorded into the assist session as "the reply
+      // the requester's agent got".
       ...(memmyAgentAdmin?.readAssistRun
         ? {
             readDeliveryReply: async (chatId: string) => {
@@ -428,7 +449,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
           }
         : {})
     });
-    // 轮询在后台跑：5 秒一次查收件箱，有生效中的限时授权的请求直接开始执行。
+    // Polling runs in the backend: the inbox is checked every 5 seconds, and a request under a valid time-limited
+    // grant starts executing right away.
     collabAssistTimer = collabAssist.start();
     server = createLocalApiServer({
       knowledge: {

@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 
 /**
- * 项目协作里的协助怎么摆：看板只列任务，协助的发起在成员段头上（悬停出现的「请求协助」），
- * 等你处理的请求提示在任务列表上方，历史记录在项目设置里。
+ * Where member assist lives in a collaboration project: the board lists only tasks, and assist starts
+ * from a member group header; waiting requests are announced above the task list, history in settings.
  *
- * 三处的共同前提是「协助只有发起人和执行人看得到」，所以都不该混进成员分区。
+ * All three share one premise: assist is visible only to its requester and executor, so none belongs in a group.
  */
 import { act } from "react";
 import type { ReactNode } from "react";
@@ -56,7 +56,7 @@ vi.mock("../../state/app-state.js", () => ({
       agent: {
         projects: [{ id: "local-1", name: "Memmy 内测反馈", rootPath: "/tmp/feedback", pinned: false, createdAt: "2026-10-21T03:00:00.000Z" }],
         tasks: [],
-        // 成员段头上的「请求协助」会开一条新任务：建草稿的判定要读这几项。
+        // "Request assist" in a member group header opens a new task: the draft check reads these fields.
         blankDraftActive: false,
         newChatRequestId: 1,
         composerDraftsByScope: {},
@@ -137,7 +137,7 @@ function clickTextIn(scope: string, text: string): void {
   act(() => target.click());
 }
 
-/** 打开项目设置里的「协助记录」。设置与记录是两个弹窗，前一个会先收起。 */
+/** Opens the assist records in project settings. Settings and records are two dialogs; the former collapses first. */
 async function openRecords(): Promise<void> {
   act(() => {
     const settings = document.querySelector<HTMLElement>("[data-demo-guide='board-settings']");
@@ -206,15 +206,15 @@ describe("assists on the project board", () => {
     const done = thread(request("d1", "done"));
     await renderBoard([waiting, done]);
 
-    // 看板只有任务列表：没有 tab 行，也没有协助行。
+    // The board carries only the task list: no tab row and no assist row.
     expect(document.querySelector("[role='tablist']")).toBeNull();
     expect(document.body.textContent).toContain("分享弹窗的排查记录");
     expect(records()).toHaveLength(0);
-    // 等你授权的那一条提示在列表上方；已完成的不提示。
+    // The request waiting for your grant is announced above the list; finished ones are not.
     const banner = document.querySelector("[data-collab-assist-waiting]");
     expect(banner?.textContent).toContain("孙起请你协助「看一下 ~/.memmy 的大小」，等你处理");
 
-    // 授权宿主不可用时，「去处理」仍可展开请求详情。
+    // Even when no authorization host is available, "Go handle" still expands the request details.
     clickText("去处理");
     await flush();
     expect(document.querySelector("[data-collab-assist-conversation]")?.textContent).toContain("看一下 ~/.memmy 的大小");
@@ -288,7 +288,7 @@ describe("assists on the project board", () => {
     await renderBoard([]);
     await openRecords();
 
-    // 没有记录时不再另起一段说明，只给一句不带标点的空态。
+    // With no records, no extra explanation paragraph appears: just one empty-state sentence, no punctuation.
     expect(records()).toHaveLength(0);
     expect(document.body.textContent).toContain("暂无协助记录");
     expect(document.body.textContent).not.toContain("记录你参与过的协助过程");
@@ -302,7 +302,7 @@ describe("assists on the project board", () => {
     await openRecords();
 
     const rows = records();
-    // 还没结束的那一行没有菜单。
+    // A row that has not finished has no menu.
     expect(rows.find((row) => row.textContent?.includes("还在跑"))!.querySelector("[aria-label='更多']")).toBeNull();
     const row = rows.find((item) => item.textContent?.includes("查版本"))!;
     act(() => row.querySelector<HTMLElement>("[aria-label='更多']")!.click());
@@ -351,7 +351,7 @@ describe("assists on the project board", () => {
 
     clickText("多选");
     await flush();
-    // 还没结束的那一行没有勾选框，也不计入全选。
+    // A row that has not finished has no checkbox and does not count toward select-all.
     const runningRow = records().find((row) => row.textContent?.includes("还在跑"))!;
     expect(runningRow.querySelector("input[type='checkbox']")).toBeNull();
     clickText("全选");
@@ -380,7 +380,7 @@ describe("assists on the project board", () => {
     act(() => records()[0]!.click());
     await flush();
 
-    // 记录弹窗让位给详情：不叠两层。
+    // The records dialog makes way for the detail: they never stack.
     expect(records()).toHaveLength(0);
     const panel = () => document.querySelector<HTMLElement>("[data-collab-assist-conversation]");
     expect(panel()?.textContent).toContain("查版本");
@@ -412,14 +412,14 @@ describe("assists on the project board", () => {
     await renderBoard([done]);
     await flush();
 
-    // 不再有 tab 可以切：详情直接叠在任务列表上。
+    // There is no tab to switch to any more: the detail stacks directly on the task list.
     expect(document.querySelector("[data-collab-assist-conversation]")?.textContent).toContain("查版本");
     expect(document.querySelector("[role='tablist']")).toBeNull();
     expect(getAssistFocus()).toBeNull();
     consumeAssistFocus();
   });
 
-  /** 某位成员的段头：按段键找，`me` 或 `member:<昵称>`。 */
+  /** A member group header, looked up by group key: `me` or `member:<nickname>`. */
   function memberHead(key: string): HTMLElement {
     const head = document.querySelector<HTMLElement>(`[data-collab-member-toggle='${key}']`);
     if (!head) throw new Error(`没有找到段头「${key}」`);
@@ -431,11 +431,13 @@ describe("assists on the project board", () => {
   }
 
   it("puts a request-help button on the row of a member who takes requests, and takes you into a session for her", async () => {
-    // 云端只在项目列表里给出开了「接收协助请求」的成员；本人即使也开了，也不会在自己的行上出现。
+    // The cloud lists only members who turned on "Receive assist requests"; the person is not shown on
+    // their own row even when they did.
     mocks.listProjects.mockResolvedValue([
       { ...project, assistReceivers: [ME, { userId: "9", name: "孙起", mine: false }] }
     ]);
-    // 本人也留一条任务：这样两段都在，才能说明按钮只挂在别人那一行上。
+    // The person keeps one task so both groups exist, which is what shows that the action only sits on
+    // other people's rows.
     mocks.listSessions.mockResolvedValue({
       project,
       sessions: [session, { ...session, id: "s-2", title: "我自己的任务", memberName: "王雨", mine: true }],
@@ -443,14 +445,16 @@ describe("assists on the project board", () => {
     });
     await renderBoard([]);
 
-    // 任务列表按成员分区：孙起有一条任务，所以有她这一段；本人这一段没有按钮可请。
+    // The task list is split by member: Sun Qi has a task so her group exists, and the person's own group
+    // has no action to offer.
     expect(askButton("member:孙起")?.textContent).toBe("请求协助");
     expect(askButton("me")).toBeNull();
 
     act(() => askButton("member:孙起")!.click());
     await flush();
 
-    // 建草稿、指定项目、带上这次请谁，然后回会话页；不再多一层确认。
+    // Create the draft, set the project, carry whom this request is for, then return to the session page;
+    // no extra confirmation step.
     expect(mocks.dispatch).toHaveBeenCalledWith({ type: "agent/newChatRequested" });
     expect(mocks.dispatch).toHaveBeenCalledWith({
       type: "agent/draftTargetUpdated",

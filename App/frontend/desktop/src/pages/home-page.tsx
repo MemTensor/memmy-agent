@@ -141,7 +141,7 @@ export { hydrateAgentThreadInBackground };
 export { isComposingKeyboardEvent } from "../utils/keyboard.js";
 export type { PendingAttachment, PendingAttachmentBase, PendingFileAttachment, PendingImage };
 
-/** 稳定的空数组：会话流用 === 比较插入项，没有请求时不因新数组重画消息。 */
+/** Stable empty array: the session stream compares inserted items with ===, so with no requests a fresh array will not redraw messages. */
 const EMPTY_ASSIST_INSERTS: ReadonlyArray<{ beforeMessageId: string; node: ReactNode; autoOpen?: boolean }> = [];
 
 const AGENT_WS_SAFE_FRAME_BYTES = 1024 * 1024;
@@ -176,9 +176,9 @@ const FIRST_ENCOUNTER_MEMORY_VERIFY_INTERVAL_MS = 2_000;
 /** Definition for stop confirmation grace ms. */
 export const STOP_CONFIRMATION_GRACE_MS = 8000;
 /**
- * 新手引导第二步：结果已经送回任务、Agent 也空闲这么久之后，就当作这一步做完了。
+ * Guide step two: once the result has been delivered back to the task and the Agent has been idle this long, the step counts as done.
  *
- * 送达之后一般会再起一轮回复，那一轮结束时会自己推进；这里只管「没有下一轮可等」的那一次。
+ * Delivery is usually followed by another reply turn, which advances the step on its own when it ends; this only covers the case where no next turn is left to wait for.
  */
 const DEMO_ASK_IDLE_SETTLE_MS = 4_000;
 
@@ -275,7 +275,7 @@ export interface ComposerSubmitButtonProps {
   variant?: "empty" | "compact";
   /** On click. */
   onClick: () => void;
-  /** 新手引导的描边目标：只有演示里点发送那一步会带上。 */
+  /** Outline target for the guide: only the send step of the demo carries it. */
   demoGuideAnchor?: string;
 }
 export type StatusPanelState =
@@ -363,8 +363,8 @@ export interface SubmitAgentComposerMessageInput {
   onChatResolved?: (chatId: string) => void;
   onNewChatMessageSent?: (chatId: string) => void;
   /**
-   * 这一条已经发出去了：用来把任务标题显式定下来。
-   * 发给 Agent 的正文可能与用户写的那句不同（引用、命令、协助提示），那时标题要写成用户看到的那句话。
+   * This message has already gone out: used to pin the task title explicitly.
+   * The body sent to the Agent may differ from what the user wrote (references, commands, assist hints), and the title should then be the sentence the user saw.
    */
   onMessageSent?: (chatId: string) => void;
   chatSelectionEpoch?: number;
@@ -621,7 +621,7 @@ export function ComposerCommandChip(props: {
 export function ComposerMentionChip(props: {
   label: string;
   removeLabel: string;
-  /** 悬停说明：这颗 chip 代表什么（接续那条任务）。 */
+  /** Hover explanation: what this chip stands for (continuing that task). */
   hint: string;
   onRemove: () => void;
 }) {
@@ -645,8 +645,8 @@ export function ComposerMentionChip(props: {
 }
 
 /**
- * 会话页输入框左下角的协助目标：`@ 陈可`。它说的是「这次请她」，不是引用一条任务，所以图标用 @；
- * 样子与接续任务的 chip 一致（常驻无底色，悬停才变胶囊），此时 @ 换成 ×，点一下就取消这次指定，退回给 Memmy 自己。
+ * Assist target at the bottom left of the session composer: `@ <name>`. It means "ask her this time" rather than referencing a task, which is why the icon is @;
+ * it looks like the continue-task chip (no fill at rest, a pill on hover) except the @ becomes an x, and one click cancels this choice and hands it back to Memmy itself.
  */
 export function ComposerAssistChip(props: {
   name: string;
@@ -992,8 +992,8 @@ export async function submitAgentComposerMessage(input: SubmitAgentComposerMessa
 /**
  * Renders the chat home page.
  *
- * @param props.hiddenSurface 这个首页只是被保留挂载（当前显示的是看板等别的页面）：
- *   应用级弹窗交给显示中的那个外壳渲染，避免同一份请求在两层外壳里各开一个。
+ * @param props.hiddenSurface This home page is mounted but kept hidden (the board or another page is showing):
+ *   app-level dialogs are rendered by the surface that is actually showing, so the same request is not opened in two shells.
  * @returns The chat home page node.
  */
 export function HomePage(props: { hiddenSurface?: boolean } = {}) {
@@ -1073,8 +1073,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerDraftsRef = useRef<Record<string, string>>(composerDrafts);
 
   /**
-   * 清掉与这一句完全相同的草稿：只动引导写进去的那一版，用户自己改过的留着。
-   * 演示用它处理第二步那句请求：那一步结束（或整轮演示结束）之后，它不该留在任何会话的输入框里。
+   * Clear a draft identical to this sentence: only the version written by the guide is cleared, anything the user edited stays.
+   * The demo uses it for the sentence of step two: once that step ends (or the whole demo ends), the sentence must not linger in any composer.
    */
   function clearDraftIfUntouched(sentence: string) {
     const trimmed = sentence.trim();
@@ -1148,8 +1148,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const collabClient = useMemo(() => (clients ? createHttpCollabClient(clients.runtimeConfig) : null), [clients]);
   const collabProjects = useSyncExternalStore(subscribeCollabProjects, getCollabProjectsSnapshot, getCollabProjectsSnapshot);
   /**
-   * 成员协助：这条任务是执行方的一次协助（输入框上方的协助 chip、底部确认卡片与「已发给谁」），或者在它里面请成员协助过
-   * （底部请求卡片）。只在账号模式读；普通任务拿到空视图，页面上不多出任何东西。
+   * Member assist: this task is an assist executed by the receiver (the assist chip above the composer, the confirmation card and "sent to" at the bottom), or a member was asked to assist from inside it
+   * (the request card at the bottom). Only read in account mode; an ordinary task gets an empty view and nothing extra appears on the page.
    */
   const assistTask = useAssistTask(
     collabClient,
@@ -1157,17 +1157,17 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     collabEnabledFor(state.bootstrap?.app.userMode) && Boolean(state.account.userId)
   );
   /**
-   * 发起方的协助请求排在会话里，不进输入框上方的固定条：与接收方看到的一样，
-   * 按发生顺序是「请求 → 执行 → 结果」。结果消息回来了就插在它前面（结果消息本身属于工作过程，
-   * 插在它前面就等于进了这一轮的过程）；还没回写就挂在最后一个工作过程上。
+   * A requester's assist request is placed inside the session instead of the fixed strip above the composer: as the receiver sees it,
+   * the order of events is "request, execution, result". Once the result message exists the request is inserted ahead of it (the result message is part of the work process itself,
+   * so inserting ahead of it puts the request into this turn's process); before it is written back the request hangs on the last work step.
    *
-   * 只依赖这两个确定事实：结果消息在不在、请求有没有送达。不从工具调用文本里推断哪一轮发过请求——
-   * `grep assist ask`、`assist ask --help` 这类操作会误判，一旦误判整轮正文都会被当成过程。
+   * It relies on only two certain facts: whether the result message exists and whether the request was delivered. It never infers from tool call text which turn sent the request:
+   * operations such as `grep assist ask` or `assist ask --help` would be misread, and a misread would treat the whole turn body as process.
    */
   const assistFlow = useMemo(() => {
     const requested = assistTask.view.requested;
     if (!requested.length) return { inserts: EMPTY_ASSIST_INSERTS, pendingAssist: null as ReactNode, tail: null as ReactNode };
-    // 结果消息的锚点：`<memmy_assist_result request="…">` 里的那个 id 就是请求 id。
+    // Anchor for the result message: the id inside `<memmy_assist_result request="...">` is the request id.
     const anchorOf = new Map<string, string>();
     for (const message of state.agent.messages) {
       if (message.role !== "user" || typeof message.content !== "string") continue;
@@ -1190,8 +1190,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           <AssistProcessBlock collab={collabClient} request={request} inline />
         </div>
       );
-      // 结果已经回来：排在结果那条消息之前（锚点稳定，消息 id 不会变）。
-      // 还在等：交给 pendingAssist，挂在最后一个工作过程上。
+      // The result has come back: place it ahead of the result message (the anchor is stable, message ids do not change).
+      // Still waiting: hand it to pendingAssist, which hangs on the last work step.
       const delivered = anchorOf.get(request.id);
       if (delivered) inserts.push({ beforeMessageId: delivered, node });
       else if (!request.delivered) pending.push(node);
@@ -1210,8 +1210,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const pendingMentions = state.agent.composerMentionsByScope[chatScopeKey] ?? [];
   const assistTarget = state.agent.assistTargetByScope[chatScopeKey] ?? null;
   /**
-   * 从协助页点头像进来时，输入框问的就是「给这位成员的请求」；名字带进句子里，
-   * 不再另加一行说明。剩下两种情况照旧：选了 Goal 命令、普通提问。
+   * Coming in from an avatar on the assist page, the composer asks for "a request to this member" and the name goes into the sentence,
+   * with no separate line of explanation added. The other two cases stay as they are: a Goal command is selected, or a plain question.
    */
   const composerPlaceholder = assistTarget
     ? t("home.assist.placeholder", { name: assistTarget.name })
@@ -1245,8 +1245,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     ? t("home.mention.empty", mentionEmpty.values)
     : t("home.mention.noProject");
   /**
-   * 输入框旁的共享开关：只在这条任务（或草稿）所属的项目已经开启协作共享时出现。
-   * 新建任务默认开启，选择先记在草稿上，发出第一条消息后由新会话接手（见 `onChatResolved`）。
+   * Share toggle next to the composer: shown only when the project this task (or draft) belongs to already has collaboration sharing enabled.
+   * New tasks are shared by default, the choice is recorded on the draft first and taken over by the new session after the first message is sent (see `onChatResolved`).
    */
   const sharedOnlineProject = useMemo(() => {
     if (!composerLocalProjectId) return null;
@@ -1266,7 +1266,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     />
   ) : null;
   /**
-   * 标题栏只显示任务标题；项目内任务不再加「项目 / 项目名」面包屑，是否共享看输入框旁的开关。
+   * The title bar shows only the task title; tasks inside a project no longer add a "project / name" breadcrumb, and sharing is read from the toggle next to the composer.
    */
   const environmentScope = resolveWorkspaceEnvironmentScope(
     state.agent.currentSessionKey,
@@ -1337,7 +1337,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         if (chatSelectionEpochRef.current !== selectionEpoch) return null;
         ensureChatSubscription(created.chatId);
         threadPanel.promoteScope(draftScope, created.chatId);
-        // 插件从草稿建立的会话同样是用户新建的任务：按输入框旁开关的选择决定是否共享，与发送第一条消息一致。
+        // A session created by a plugin from a draft is still a task the user created: sharing follows the toggle next to the composer, same as sending the first message.
         void handOffDraftShare({
           collab: collabClient,
           onlineProjectId: sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null,
@@ -1533,13 +1533,13 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     )
   );
   /**
-   * 新手引导：输入框里的那句话由引导写好，用户只点发送。预填读一次就够（nonce 变一次填一次），
-   * 用户自己改过的内容不会被再次覆盖。
+   * Guide: the sentence in the composer is written by the guide and the user only presses send. Pre-filling reads it once (one fill per nonce),
+   * and content the user has already edited is never overwritten again.
    */
   const demoGuide = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
-  /** 上一次把引导那句话填进输入框的 nonce：同一个 nonce 只填一次。 */
+  /** Nonce of the last fill of the guide sentence into the composer: one fill per nonce. */
   const demoPrefillNonceRef = useRef(0);
-  /** 那句话被填进了哪个草稿作用域：换了任务就不再属于它，留给新任务是错的。 */
+  /** Draft scope the sentence was filled into: once the task changes it no longer belongs there and leaving it for a new task would be wrong. */
   const demoPrefillScopeRef = useRef<string | null>(null);
   useEffect(() => {
     const prefill = demoGuide.prefill;
@@ -1556,18 +1556,18 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   }, [demoGuide.prefill, chatScopeKey]);
 
   /**
-   * 第二步预填的那句话只在「请求成员协助」这一屏里成立：一旦离开（跳过、退回上一步、进入第三步、
-   * 演示结束），任何草稿里都不该再留着它——不然下次点「新建任务」，一句没发生过的请求会跟着冒出来。
+   * The sentence pre-filled by step two only holds while the "ask a member to assist" screen is showing: once it is left (skip, back, step three,
+   * demo end), no draft should still carry it, otherwise the next "new task" would surface a request that never happened.
    *
-   * 只清与那句话完全相同的那一版，用户自己改过的照旧留着。
+   * Only the exact same version is cleared; what the user edited is kept.
    */
   const demoAskSentenceRef = useRef("");
   const demoAskPhase = demoGuide.status === "active"
     && (demoGuide.phase === "ask-compose" || demoGuide.phase === "ask-waiting");
   /**
-   * 第二步的输入框只读：那句话由引导写好，发送前不能改，只有发送可用。
+   * The composer of step two is read-only: the sentence is written by the guide and cannot be changed before sending, only send is available.
    *
-   * 改了字就与请求内容、与那条任务的第一句对不上，人也不知道自己改的那句算不算。
+   * Any edit would no longer match the request content or the first sentence of that task, and the person could not tell whether the edited sentence counted.
    */
   const demoAskComposerLocked = demoGuide.status === "active" && demoGuide.phase === "ask-compose";
   useEffect(() => {
@@ -1575,14 +1575,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       ? t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence })
       : "";
     if (sentence) demoAskSentenceRef.current = sentence;
-    // 还停在第二步的输入与等待：那句话就是这一步要发的内容，留着。
+    // Still in the input and wait of step two: that sentence is exactly what this step sends, so keep it.
     if (demoAskPhase) return;
     clearDraftIfUntouched(demoAskSentenceRef.current || sentence);
   }, [demoAskPhase, demoGuide.status, demoGuide.memberName, demoGuide.copy, dispatch, t]);
 
   /**
-   * 换了任务（点「新建任务」、切到别的会话）时，上一张输入框里那句引导写的话要收回来：
-   * 新任务是空的，不该带着还没发生的请求。用户在这期间自己改过的内容不动。
+   * When the task changes ("new task" clicked, or another session selected), the guide's sentence in the previous composer must be taken back:
+   * the new task is empty and should not carry a request that has not happened. Content the user edited in the meantime is left alone.
    */
   useEffect(() => {
     const scope = demoPrefillScopeRef.current;
@@ -1591,19 +1591,19 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     clearDraftIfUntouched(demoAskSentenceRef.current);
   }, [chatScopeKey]);
 
-  /** 第二步被跳过时要停住的那一轮 Agent：指向下面的 `stopCurrentTurn`，避免 effect 重建时反复变化。 */
+  /** The Agent turn to stop when step two is skipped: points at `stopCurrentTurn` below so the effect does not change on every rebuild. */
   const stopTurnForDemoRef = useRef<(() => void) | null>(null);
 
   /**
-   * 第一步那句话发在哪条任务里：第二步的请求与结果都挂在它上面（`sourceTask`）。
+   * Which task the sentence of step one was sent in: the request and result of step two hang on it (`sourceTask`).
    *
-   * 新任务要到会话建好之后才有 id（`onChatResolved`），所以发送前先清空、建好后记下。
+   * A new task only has an id once the session exists (`onChatResolved`), so it is cleared before sending and recorded after creation.
    */
   const demoTaskChatIdRef = useRef<string | null>(null);
 
   /**
-   * 第二步（请成员协助）一完成就把那句话清掉，不等到整轮结束：下一步是为成员执行任务，
-   * 输入框里不该还留着上一句。用户自己改过的内容不动。
+   * The sentence is cleared as soon as step two (asking a member to assist) completes rather than waiting for the whole run: the next step works for the member,
+   * and the composer should not keep the previous sentence. Content the user edited is left alone.
    */
   const demoAskClearedRef = useRef(false);
   useEffect(() => {
@@ -1617,19 +1617,19 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   }, [demoGuide.status, demoGuide.phase, demoGuide.memberName, dispatch, t]);
 
   /**
-   * 第二步那句话：进输入框、也作为请求的标题与条目（云端会换成剧本）。
-   * 按当前语言现取，与预填时是同一句。
+   * The sentence of step two: it goes into the composer and also serves as the request title and entry (the cloud replaces it with the script).
+   * Read in the current language, it is the same sentence as the pre-fill.
    */
   const demoAssistSentence = demoGuide.status === "active"
     ? t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence })
     : "";
 
   /**
-   * 一轮回复从「运行中」变回空闲：引导的等待状态据此推进，不靠定时器猜。
-   * 这一轮以错误结束时不能当成成功：卡片要说「这一步没有完成」，并给重试与跳过。
+   * A reply turn goes from running back to idle: the guide advances its waiting state on that instead of guessing with a timer.
+   * A turn that ends with an error must not count as success: the card says this step was not completed and offers retry and skip.
    */
   const demoWasRunningRef = useRef(false);
-  /** 这一轮开始时已经存在的那条错误：只有它之后新出现的错误才算这一轮失败。 */
+  /** The error that already existed when this turn started: only errors appearing after it count as a failure of this turn. */
   const demoTurnErrorIdRef = useRef<string | null>(null);
   useEffect(() => {
     const notice = state.agent.operationErrorNotice;
@@ -1649,28 +1649,28 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   }, [isCurrentAgentRunning, state.agent.operationErrorNotice, demoGuide.status, t]);
 
   /**
-   * 第二步的兜底收尾：结果已经送回那条任务，而这一轮 Agent 已经空闲了几秒。
+   * Fallback close for step two: the result has been delivered back to that task and this Agent turn has been idle for a few seconds.
    *
-   * 正常路径靠上面的 `agent-settled`：送达之后任务里会再起一轮回复，那一轮结束时推进。
-   * 但送达之后未必还有一轮可等（本机送回结果时那条任务本来就是空的）：
-   * 那就等空闲几秒就自己收尾，卡片不会一直停在「已发出」。
+   * The normal path relies on `agent-settled` above: delivery is followed by another reply turn in the task, which advances when it ends.
+   * But after delivery there may be no turn left to wait for (when the result is delivered locally the task was empty to begin with):
+   * then a few seconds of idleness close it, and the card never stays at "sent" forever.
    */
   useEffect(() => {
     if (demoGuide.status !== "active" || demoGuide.phase !== "ask-waiting" || !demoGuide.askDelivered) return undefined;
-    // 还有一轮在写：等它结束，那时由 `agent-settled` 推进，不在这里抢。
+    // Another turn is still writing: wait for it to end, `agent-settled` advances then and nothing races it here.
     if (isCurrentAgentRunning) return undefined;
     const timer = setTimeout(() => dispatchDemoGuide({ type: "assist-settled" }), DEMO_ASK_IDLE_SETTLE_MS);
     return () => clearTimeout(timer);
   }, [demoGuide.status, demoGuide.phase, demoGuide.askDelivered, isCurrentAgentRunning]);
 
   /**
-   * 任何一步被跳过，或者人点了「上一步」：那一轮 Agent 还在替这句话干活，必须停下。
+   * Any step skipped, or "back" pressed: the Agent turn is still working on that sentence and has to stop.
    *
-   * 跳过与退回都只把引导挪到另一屏，不会动 Agent：不停的话请求照样会发出去、内容照样会写进对话，
-   * 人会觉得没听他的（第一步点了跳过，那条会话还在后面继续写通知）。
+   * Skip and back only move the guide to another screen and never touch the Agent: without stopping, the request still goes out and the content still lands in the conversation,
+   * and the person feels ignored (after skipping step one, that session keeps writing the notification behind them).
    *
-   * 顺序很要紧：先让界面把这一屏换掉（这一步在上一层已经 dispatch 完了），再停那一轮。
-   * 反过来就会先收到「这一轮结束」，那时候引导还停在原来那一屏上，会被当成「这一步做完了」或者「这一步失败了」。
+   * Order matters: first let the UI switch this screen (that dispatch already happened in the layer above), then stop the turn.
+   * Reversed, the "turn ended" event arrives while the guide still sits on the old screen and is read as "this step finished" or "this step failed".
    */
   const demoPhaseRef = useRef(demoGuide.phase);
   const demoSkippedRef = useRef(demoGuide.skipped);
@@ -1680,13 +1680,13 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     demoPhaseRef.current = demoGuide.phase;
     demoSkippedRef.current = demoGuide.skipped;
     if (demoGuide.status !== "active") return;
-    // 退回上一屏：这一屏可能是「等 Agent 写」的那两屏，先停住。
+    // Going back one screen: this screen may be one of the two "waiting for the Agent" screens, so stop it first.
     if (demoGuideWentBack(previous, demoGuide.phase)) {
       stopTurnForDemoRef.current?.();
       return;
     }
-    // 任何一步被「跳过这一步」跳掉时，那一轮 Agent 可能还在写（第一步写通知、第二步的结果回复）：先停住，
-    // 别让它接着把内容写进对话。判据见 `demoGuideSkipStopsTurn`。
+    // When any step is skipped, the Agent turn may still be writing (the notification of step one, the result reply of step two): stop it first,
+    // and do not let it keep writing into the conversation. The predicate is described at `demoGuideSkipStopsTurn`.
     if (!demoGuideSkipStopsTurn(previous, skippedBefore, demoGuide.skipped)) return;
     stopTurnForDemoRef.current?.();
   }, [demoGuide.phase, demoGuide.status, demoGuide.skipped]);
@@ -2081,7 +2081,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       chatSelectionEpoch: state.agent.chatSelectionEpoch,
       getChatSelectionEpoch: () => chatSelectionEpochRef.current,
       scopeKey: agentChatScopeKey(null, state.agent.newChatRequestId),
-      // 系统代用户新建的任务（如「添加 Agent 支持」）不接手草稿的共享选择，始终只在本机。
+      // A task the system creates on the user's behalf (such as "add Agent support") does not take over the draft share choice and stays local.
       onChatResolved: (chatId) => threadPanel.promoteScope(agentChatScopeKey(null, state.agent.newChatRequestId), chatId),
       onNewChatMessageSent: (chatId) => {
         rememberFirstEncounterRelayChatIfArmed(chatId);
@@ -2436,10 +2436,10 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   }
 
   /**
-   * 新手引导第二步的发送：直接建一条协助请求，不经过用户的 Agent，也不拼执行提示。
+   * Sending for guide step two: creates an assist request directly, without going through the user's Agent and without composing an executor hint.
    *
-   * 与卡片上的「再试一次」走同一条路（见 `collab-demo-ask`）；输入框里那句话就是请求的内容。
-   * 发出去了就把那句话从输入框里清掉；没发出去就留着，人可以直接再点一次发送。
+   * It takes the same path as "try again" on the card (see `collab-demo-ask`); the sentence in the composer is the request content.
+   * On success the sentence is cleared from the composer; on failure it stays so the person can press send again.
    */
   async function sendDemoGuideAsk() {
     if (!collabClient) {
@@ -2461,7 +2461,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     const fromRecommendation = suggestedPrompt !== undefined;
     const messageInput = suggestedPrompt ?? input;
     if (fromRecommendation && recommendationSendDisabled) return;
-    // 新手引导第二步：这句话不再交给 Agent，由引导直接向小饭团发协助请求。
+    // Guide step two: this sentence is no longer handed to the Agent, the guide sends an assist request to the demo member directly.
     if (!fromRecommendation && demoGuide.status === "active" && demoGuide.phase === "ask-compose") {
       await sendDemoGuideAsk();
       return;
@@ -2502,16 +2502,16 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     const contentWithReferences = submittedMentions.length
       ? `${submittedMentions.map((item) => item.reference).join("\n\n")}\n\n${promptedInput}`
       : promptedInput;
-    // 从协助页点头像进来时带着协助目标：把「请谁、在哪个项目」写成执行提示追在后面，
-    // Agent 据此直接发请求，不必再反问；气泡里只显示人自己写的那句（同新手引导的做法）。
+    // Coming in from an avatar on the assist page carries an assist target: "whom to ask, in which project" is appended as an executor hint,
+    // so the Agent can send the request straight away without asking back; the bubble only shows what the person wrote (same as the guide).
     const assistHint = assistTarget
       ? t("home.assist.hint", { name: assistTarget.name, project: assistTarget.projectName })
       : null;
     const contentWithAssist = assistHint ? `${contentWithReferences}\n\n${assistHint}` : contentWithReferences;
     messageSendLocksRef.current.add(sendScopeKey);
     dispatch(agentActions.messageSendLockUpdated(sendScopeKey, clientRequestId));
-    // 新任务的 id 要到会话建好才知道：发送前先清掉上一次的，由 `onChatResolved` 填。
-    // 第二步不在这里发（它不建任务、不走 Agent），所以只认第一步。
+    // A new task only gets its id once the session exists: clear the previous one before sending and let `onChatResolved` fill it.
+    // Step two is not sent here (it creates no task and does not use the Agent), so only step one counts.
     if (demoGuide.status === "active" && demoGuide.phase === "compose") demoTaskChatIdRef.current = null;
     dispatch(agentActions.modelSelectionRequestStarted(
       sendScopeKey,
@@ -2560,7 +2560,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         ),
         onChatResolved: (chatId) => {
           threadPanel.promoteScope(sendScopeKey, chatId);
-          // 新手引导第一步：记下这条任务，第二步的请求与结果都挂在它上面。
+          // Guide step one: record this task, the request and result of step two hang on it.
           if (demoGuide.status === "active" && demoGuide.phase === "compose") demoTaskChatIdRef.current = chatId;
           dispatch(agentActions.modelSelectionRequestStarted(
             sendScopeKey,
@@ -2568,8 +2568,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
             clientRequestId,
             resolvedConversationModel.candidateId
           ));
-          // 在已共享的项目里新建任务默认共享给成员，草稿里关掉的不共享：会话一建立就写入本机记录，之后以它为准。
-          // 即使随后的发送失败，也只是共享了一条空任务，不影响别的任务。
+          // A task created in an already shared project is shared with members by default, and one whose draft turned it off is not: the local record is written as soon as the session exists and counts from then on.
+          // Even if the send that follows fails, only an empty task was shared and other tasks are unaffected.
           void handOffDraftShare({
             collab: collabClient,
             onlineProjectId: sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null,
@@ -2591,7 +2591,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       if (!submitted) {
         dispatch(agentActions.modelSelectionRequestCancelled(clientRequestId));
       } else {
-        // 引导在等这一下：发出去了才进入「Agent 正在读取…」。
+        // The guide is waiting for this: it enters "the Agent is reading..." only once the send goes out.
         dispatchDemoGuide({ type: "composer-sent", sourceTask: demoTaskChatIdRef.current ?? state.agent.currentChatId ?? null });
       }
     } catch (error) {
@@ -2789,7 +2789,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       track
     });
   }
-  // 新手引导在别处（跨组件）判到「这一步被跳过」时要停这一轮：颜色与复位都走上面这一条路，不另写一套。
+  // When the guide decides elsewhere (across components) that this step is skipped, this turn must stop: the color and the reset both go through the path above, with no second copy.
   stopTurnForDemoRef.current = stopCurrentTurn;
 
   async function controlGoal(request: AgentGoalControlRequest): Promise<void> {
@@ -2968,8 +2968,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   }, [input, hasActiveConversation]);
 
   /**
-   * 带着项目进入空白草稿时把光标放进输入框：落地面板就能直接写第一句话。
-   * 只在项目草稿上生效，其他进入 /main 的场景保持原样——焦点仍然只跟着人的操作走。
+   * Entering an empty draft with a project puts the cursor into the composer: the landing panel can be typed into right away.
+   * It applies to project drafts only, and other ways of entering /main stay as they are: focus keeps following the person's actions.
    */
   const draftProjectId = draftTarget.kind === "project" ? draftTarget.projectId : null;
   useEffect(() => {
@@ -3325,7 +3325,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     dispatch(agentActions.composerMentionsUpdated(scopeKey, existing.filter((item) => item.id !== id)));
   }
 
-  /** 拿掉协助目标：这次不请人，退回给 Memmy 自己；项目不变。 */
+  /** Drop the assist target: no one is asked this time, it falls back to Memmy itself, and the project stays. */
   function clearAssistTarget(scopeKey: string) {
     dispatch(agentActions.assistTargetUpdated(scopeKey, null));
   }
@@ -3721,7 +3721,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
             <div className="home-empty-brand-mascot flex justify-center">
               <Memmy pose="think" size={216} className="memmy-bob" />
             </div>
-            {/* 草稿落在某个项目上时，标题带出项目名：悬停显示完整路径，长名字换行不撑破版面 */}
+            {/* When a draft lands on a project the title carries the project name: the full path shows on hover and a long name wraps without breaking the layout */}
             <h1 className="home-empty-title text-2xl font-bold text-text-ink">
               {selectedDraftProject ? (
                 <>
@@ -3791,7 +3791,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                   onPaste={handleComposerPaste}
                 />
                 <div className="composer-actions absolute bottom-3 right-4 z-50">
-                  {/* 首页草稿：+ 与引用任务的 chip 是一组，云图标不在这行（它跟着底部的项目文件夹）。 */}
+                  {/* Home draft: the + and the task reference chip form one group, and the cloud icon is not on this row (it follows the project folder at the bottom). */}
                   <div className="home-composer-leading">
                     <button
                       type="button"
@@ -4055,7 +4055,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                       onControl={(request) => void controlGoal(request)}
                     />
                   ) : null}
-                  {/* 成员协助的 chip 贴着输入框上方：自己的请求跑在哪个任务里，就跟着那条任务走。 */}
+                  {/* The member assist chip sits above the composer: a request follows the task it runs in. */}
                   <CollabAssistTaskChip view={assistTask.view} collab={collabClient} onChanged={() => void assistTask.refresh()} />
                   <div
                     className="relative agent-composer-shell agent-composer-shell--expanded rounded-card-lg"
@@ -4097,7 +4097,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                         >
                           <Plus size={15} strokeWidth={2} />
                         </button>
-                        {/* 引用任务的 chip 排在共享开关（云图标）右侧，和首页输入框保持一致。 */}
+                        {/* The task reference chip sits to the right of the share toggle (cloud icon), consistent with the home composer. */}
                         {shareToggle}
                         {assistTarget ? (
                           <div className="composer-mention-chips">

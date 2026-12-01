@@ -15,16 +15,18 @@ const ProjectSchema = z.object({
    */
   localProjectId: z.string().nullish().transform((value) => value ?? null),
   /**
-   * 项目指令全文，成员只读。早于该字段的后端不返回，按空指令处理，避免整份列表因此读不出来。
+   * Full text of the project instructions, read-only for members. A backend predating this field omits it and
+   * empty instructions are used, so the whole list does not become unreadable.
    */
   instructions: z.string().nullish().transform((value) => value ?? ""),
   /**
-   * 本人在这项目里是否接收协助请求；旧后端不返回时按不接收处理。
+   * Whether the user receives assist requests in this project; an old backend that omits it counts as not receiving.
    */
   acceptAssist: z.boolean().nullish().transform((value) => value ?? false),
   /**
-   * 开启了「接收协助请求」的成员（含本人）：这些人现在就能被请，协助页据此列出可点的头像。
-   * 单个项目的接口不带这一项，此时为空数组。
+   * Members who turned receiving assist requests on, including the user: they can be asked right now, which is why
+   * the assist page lists their avatars as clickable.
+   * The single-project endpoint omits it and an empty array results.
    */
   assistReceivers: z.array(z.object({
     userId: z.string(),
@@ -32,8 +34,10 @@ const ProjectSchema = z.object({
     mine: z.boolean().nullish().transform((value) => value ?? false)
   })).nullish().transform((value) => value ?? []),
   /**
-   * 新手引导的演示：只有演示进行中的项目带它。云端给 `null` / 不返回时按普通项目处理，
-   * 桌面端不自己判断「是不是演示项目」，也不认任何写死的账号或昵称。
+   * The onboarding demo, carried only by projects with a demo in progress. A `null` or missing value counts as an
+   * ordinary project,
+   * and the desktop app never decides on its own whether a project is a demo, nor trusts any hard-coded account or
+   * nickname.
    */
   demo: z.object({
     active: z.boolean(),
@@ -41,8 +45,10 @@ const ProjectSchema = z.object({
     memberName: z.string(),
     step: z.string().nullish().transform((value) => value ?? null),
     /**
-     * 剧本里要出现在界面上的几句。三步实际做什么只有云端知道，界面上的话得跟着剧本走。
-     * 早于该字段的后端不返回，由桌面端用本地缺省（与云端缺省剧本同一套）兵底。
+     * The script lines that appear in the UI. Only the cloud knows what the three steps really do, so the copy has to
+     * follow the script.
+     * A backend predating this field omits it and the desktop falls back to its local default, the same set as the
+     * cloud's default script.
      */
     copy: z.object({
       taskTitle: z.string(),
@@ -53,7 +59,7 @@ const ProjectSchema = z.object({
   }).nullish().transform((value) => (value && value.active ? value : null))
 });
 
-/** 项目配置里的知识库：只有引用，名字与「是不是本人关联的」由云端给。 */
+/** Knowledge bases in the project config: references only, with names and ownership supplied by the cloud. */
 const KnowledgeViewSchema = z.object({
   canManage: z.boolean().nullish().transform((value) => value ?? false),
   maxBases: z.number().nullish().transform((value) => value ?? 10),
@@ -61,7 +67,8 @@ const KnowledgeViewSchema = z.object({
     id: z.string(),
     name: z.string(),
     mine: z.boolean().nullish().transform((value) => value ?? false),
-    /** 关联人的昵称：别人关联的库要说明是谁关联的，旧云端不返回时按「其他成员」显示。 */
+    /** Nickname of the person who linked it, needed to say who linked a base owned by someone else; an old cloud
+    * omits it and another member is shown instead. */
     addedByName: z.string().nullish().transform((value) => (value == null ? null : value))
   })).nullish().transform((value) => value ?? [])
 });
@@ -77,11 +84,12 @@ const ProjectSessionSchema = z.object({
   source: z.string(),
   turnCount: z.number(),
   lastActiveAt: z.string().nullable(),
-  /** 单任务超出容量上限时只保留最近轮次，只有详情接口带这个标记。 */
+  /** Only the most recent turns are kept once a task exceeds its size limit; only the detail endpoint carries it. */
   trimmed: z.boolean().nullish().transform((value) => value ?? false),
   /**
-   * 本人在这台电脑上用 Memmy 建的这条任务的对话 id；别人的、或别的 Agent 的任务为 null。
-   * 看板据此把点开落到会话页。
+   * Conversation id of this task when the user built it with Memmy on this computer; null for other people's tasks
+   * or tasks of other Agents.
+   * The board uses it to open the conversation page.
    */
   conversationId: z.string().nullish().transform((value) => value ?? null),
   link: z.string(),
@@ -104,7 +112,8 @@ const LocalAgentSessionSchema = z.object({
   group: LocalSessionGroupSchema.nullable(),
   updatedAt: z.string(),
   turnCount: z.number(),
-  /** 会话只留下了 Agent 的压缩存档；读取时会解压，解不开才在上传时报错。旧后端没有这个字段。 */
+  /** The session only left the Agent's compressed archive, decompressed on read, failing at upload only when it
+  * cannot be opened. Old backends have no such field. */
   archived: z.boolean().optional()
 });
 
@@ -118,7 +127,8 @@ const ApplicationSchema = z.object({
   projectName: z.string(),
   createdAt: z.string().nullable().optional()
 });
-/** 已审完的加入申请：通过或未通过。旧后端没有这一列，所以整字段可缺省。 */
+/** A reviewed join application, approved or rejected. An old backend has no such column, so the whole field is
+ * optional. */
 const DecisionSchema = z.object({
   projectId: z.string(),
   projectName: z.string(),
@@ -127,22 +137,26 @@ const DecisionSchema = z.object({
 });
 const ProjectsResponseSchema = z.object({
   projects: z.array(ProjectSchema),
-  /** 旧后端没有待审核列表时省略；空数组表示当前没有申请。 */
+  /** Omitted when an old backend has no pending list; an empty array means no applications right now. */
   applications: z.array(ApplicationSchema).optional(),
   decisions: z.array(DecisionSchema).optional(),
-  /** 每个账号可创建的在线项目数上限；旧后端不返回，桌面端就不提前提示额度。 */
+  /** Upper bound on online projects per account; an old backend omits it and the desktop then gives no early quota
+  * warning. */
   maxOwnedProjects: z.number().optional(),
   /**
-   * 每名成员在一个项目内可共享的会话数；与 `maxOwnedProjects` 一样由云端一处下发，旧后端不返回。
+   * Sessions each member may share in one project, sent from a single place in the cloud like `maxOwnedProjects`;
+   * old backends omit it.
    */
   sessionsPerMember: z.number().optional(),
-  /** 云端判断「这个人可以体验一次新手引导」；旧后端不返回，桌面端按不能体验处理。 */
+  /** The cloud decides this person may go through the onboarding guide once; an old backend omits it and the
+  * desktop treats the demo as unavailable. */
   demoEligible: z.boolean().optional()
 });
 const CreateProjectResponseSchema = z.object({ project: ProjectSchema, localDirectory: z.string().optional() });
 /**
- * 会话额度的缺省值，与云端 `CollabLimits.DEFAULT_MAX_SESSIONS_PER_MEMBER` 一致。
- * 只用于旧后端不返回额度时的兜底；实际值由云端随列表下发，页面不要再写一个数字。
+ * Default session quota, matching the cloud's `CollabLimits.DEFAULT_MAX_SESSIONS_PER_MEMBER`.
+ * Used only as a fallback when an old backend returns no quota; the cloud sends the real value with the list, so
+ * pages should not hard-code another number.
  */
 export const DEFAULT_SESSIONS_PER_MEMBER = 100;
 const ProjectSessionsResponseSchema = z.object({
@@ -151,13 +165,16 @@ const ProjectSessionsResponseSchema = z.object({
   /** Every session matching the query, which may be more than this page. */
   total: z.number().optional(),
   /**
-   * 可运营调整的额度，随列表一起下发。旧后端不返回时按缺省值处理，不能因此读不出整个列表。
+   * The quota, adjustable by operations and sent with the list. An old backend that omits it falls back to the
+   * default, which must not make the whole list unreadable.
    */
   limits: z.object({ sessionsPerMember: z.number().optional() }).optional()
 });
 /**
- * 一轮的工具步骤只有工具名。开发期间有一版把步骤存成对象（工具名 + 入参与输出摘要），测试环境里还留着
- * 这样的副本，读到时只取工具名，解析不能因此失败；读不出名字的步骤没有可显示的内容，直接丢掉。
+ * A turn's tool steps carry only the tool name. One development build stored steps as objects with the tool name
+ * plus input and output summaries, and copies remain in the test environment,
+ * so reading one takes only the name and parsing must not fail, while a step without a readable name has nothing
+ * to show and is dropped.
  */
 const SessionStepsSchema = z.array(z.unknown()).transform((values): string[] =>
   values.flatMap((value) => {
@@ -166,7 +183,8 @@ const SessionStepsSchema = z.array(z.unknown()).transform((values): string[] =>
   })
 );
 
-/** 一步的工具名：字符串步骤原样保留；对象取非空的 `name`；其余不算一步。 */
+/** Tool name of one step: a string step is kept as is, an object yields a non-empty `name`, anything else is not
+ * a step. */
 function toolStepName(value: unknown): string {
   if (typeof value === "string") return value;
   if (!value || typeof value !== "object" || Array.isArray(value)) return "";
@@ -188,14 +206,14 @@ const LocalSessionsResponseSchema = z.object({
 const AddedAgentSchema = z.object({
   sourceId: z.string(),
   name: z.string(),
-  /** 添加时装进技能的那个目录，界面上用来确认是不是同一个 Agent。 */
+  /** The directory the skill was installed into when added, which the UI uses to confirm it is the same Agent. */
   skillDirectory: z.string()
 });
 /** An agent the person added: Memmy installs memmy-project for it and never reads its task records. */
 export type AddedAgent = z.infer<typeof AddedAgentSchema>;
 const AddedAgentsResponseSchema = z.object({ agents: z.array(AddedAgentSchema) });
 const RemoveAgentResponseSchema = z.object({ text: z.string() });
-/** 「在其他 Agent 中使用协作项目」：设置里列出的一个 Agent。 */
+/** An Agent listed in settings for using collaboration projects in other Agents. */
 const CollabAgentAccessAgentSchema = z.object({
   sourceId: z.string(),
   name: z.string(),
@@ -211,8 +229,8 @@ const CollabAgentInstallResultSchema = z.object({
   message: z.string().optional()
 });
 /**
- * 授权状态与 Agent 清单。`results` 只在授权或重新安装的回应里有：
- * 失败的几个可以在界面上重试，其余当已装好。
+ * Authorization state and the Agent list. `results` appears only in the response to authorizing or reinstalling:
+ * the ones that failed can be retried in the UI and the rest count as installed.
  */
 const CollabAgentAccessViewSchema = z.object({
   granted: z.boolean(),
@@ -244,11 +262,12 @@ const ProjectTaskSchema = z.object({
   turnCount: z.number(),
   included: z.boolean(),
   synced: z.boolean(),
-  // 旧版后端不返回这个字段：没有它时按未归档处理，弹窗照旧列出所有任务。
+  // An old backend does not return this field, so a missing value counts as not archived and the dialog lists all
+  // tasks as before.
   archived: z.boolean().default(false)
 });
 const ProjectTasksResponseSchema = z.object({ tasks: z.array(ProjectTaskSchema) });
-/** 一条 Memmy 任务的共享状态；`started` 是这次排进上传队列的任务数。 */
+/** Sharing state of one Memmy task; `started` is the number of tasks queued for upload this time. */
 const TaskSharingSchema = z.object({
   shared: z.boolean(),
   synced: z.boolean(),
@@ -261,10 +280,10 @@ const MemberSchema = z.object({
   userId: z.string(),
   name: z.string(),
   role: RoleSchema,
-  /** The signed-in person, labelled「（你）」. */
+  /** The signed-in person, labelled "(you)". */
   mine: z.boolean(),
   joinedAt: z.string().nullable(),
-  /** 演示成员那一行为 true：成员列表据此显示「官方」标记，不认 userId 或昵称。 */
+  /** True on the demo member's row, which the member list marks as official without trusting any userId or nickname. */
   demo: z.boolean().nullish().transform((value) => value ?? false)
 });
 const JoinRequestSchema = z.object({
@@ -282,7 +301,8 @@ const MembersResponseSchema = z.object({
   members: z.array(MemberSchema),
   requests: z.array(JoinRequestSchema)
 });
-/** 等自己审核的申请：带上项目，一个人可能是多个项目的所有者或管理员。 */
+/** A join application awaiting the user's own review, carrying its project, since one person can own or
+ * administrate several projects. */
 const ManagedJoinRequestSchema = JoinRequestSchema.extend({
   projectId: z.string(),
   projectName: z.string()
@@ -307,20 +327,23 @@ const JoinResultSchema = z.object({
 });
 
 export type CollabProject = z.infer<typeof ProjectSchema>;
-/** 项目里的演示：跟随项目视图返回，`active` 为假时后端给 null。 */
+/** The demo of a project, returned with the project view; the backend gives null when `active` is false. */
 export type CollabDemo = z.infer<typeof ProjectSchema>["demo"];
 
 /**
- * 停止共享时背景与规范的落点：`saved` 已写成本机项目的背景与规范（以云端为准，覆盖本机旧内容），
- * `none` 没有可写回的内容或目录。
+ * Where the background and rules land when sharing stops: `saved` means they were written into the local project,
+ * with the cloud as the source of truth over the old local content,
+ * while `none` means there was nothing or no directory to write back to.
  */
 export type CollabInstructionsHandover = "saved" | "none";
-/** 已提交、还在等审核的加入申请。还不是本机项目，侧边栏只展示名称和状态。 */
+/** A join application already submitted and awaiting review. It is not a local project yet, so the sidebar shows
+ * only its name and status. */
 export interface CollabApplication {
   projectId: string;
   projectName: string;
 }
-/** 审核结果：桌面端据此给一次明确提示，而不是让「申请中」默默消失。 */
+/** A review outcome, which lets the desktop report it once instead of letting the pending state silently
+ * vanish. */
 export interface CollabApplicationDecision {
   projectId: string;
   projectName: string;
@@ -339,8 +362,10 @@ export interface CollabSessionPage {
   sessions: CollabProjectSession[];
   total: number;
   /**
-   * 每名成员在一个项目内可共享的会话数，由云端随列表下发（`collab.limits.sessions-per-member`）。
-   * 旧后端不返回时用 {@link DEFAULT_SESSIONS_PER_MEMBER}，不要在页面里另写一个数字。
+   * Sessions each member may share in one project, sent by the cloud with the list as
+   * `collab.limits.sessions-per-member`.
+   * An old backend that omits it falls back to {@link DEFAULT_SESSIONS_PER_MEMBER}, and pages should not hard-code
+   * another number.
    */
   sessionsPerMember: number;
 }
@@ -352,7 +377,8 @@ export type CollabRole = z.infer<typeof RoleSchema>;
 export type CollabJoinMode = z.infer<typeof JoinModeSchema>;
 export type CollabMember = z.infer<typeof MemberSchema>;
 export type CollabJoinRequest = z.infer<typeof JoinRequestSchema>;
-/** 等自己审核的加入申请，带项目名：邀请人的 Memmy 靠它弹窗。 */
+/** A join application awaiting the user's review, with the project name, which the inviter's Memmy uses to raise
+ * the dialog. */
 export type CollabManagedJoinRequest = z.infer<typeof ManagedJoinRequestSchema>;
 export type CollabMembers = z.infer<typeof MembersResponseSchema>;
 export type CollabInvite = z.infer<typeof InviteSchema>;
@@ -360,12 +386,12 @@ export type CollabInvitePreview = z.infer<typeof InvitePreviewSchema>;
 export type CollabJoinResult = z.infer<typeof JoinResultSchema>;
 
 export type CollabKnowledgeView = z.infer<typeof KnowledgeViewSchema>;
-/** 授权状态与设置里列出的 Agent。 */
+/** Authorization state and the Agents listed in settings. */
 export type CollabAgentAccessView = z.infer<typeof CollabAgentAccessViewSchema>;
 export type CollabAgentAccessAgent = z.infer<typeof CollabAgentAccessAgentSchema>;
 export type CollabAgentInstallResult = z.infer<typeof CollabAgentInstallResultSchema>;
 
-/** 一条协助请求里的一位成员。 */
+/** One member in an assist request. */
 const AssistMemberSchema = z.object({
   userId: z.string(),
   name: z.string(),
@@ -385,31 +411,32 @@ const AssistResultItemSchema = z.object({
 const AssistFileSchema = z.object({
   name: z.string(),
   size: z.string(),
-  /** 只有发起方读详情时带正文：执行方那边自己就有这些日志。 */
+  /** The body comes only when the requester reads the detail, since the executor already has these logs. */
   content: z.string().nullish().transform((value) => value ?? null)
 });
 
-/** 请求的状态：与云端一致，界面按它选徽标与说明。 */
+/** Request status, matching the cloud, which the UI uses to pick a badge and an explanation. */
 const AssistStatusSchema = z.enum([
   "pending", "running", "confirm", "done", "rejected", "cancelled", "expired", "failed", "stopped"
 ]);
 
-/** 授权方式：仅这一次或限时；认不出的旧值（已取消的 always）按没有授权方式处理。 */
+/** Authorization scope, once or timed; an unrecognized old value, the retired always, counts as no scope. */
 const AssistScopeSchema = z.string().nullish().transform((value): "once" | "timed" | null =>
   value === "timed" ? "timed" : value === "once" ? "once" : null);
 
-/** 限时授权：时长（分钟）、到期时间、是否仍然有效。 */
+/** A time-limited grant: minutes, expiry time and whether it is still active. */
 const AssistGrantInfoSchema = z.object({
   minutes: z.number().nullish().transform((value) => value ?? null),
   expiresAt: z.string(),
   active: z.boolean(),
-  /** 还在等待、按限时授权会直接执行的请求：由哪个 Agent 执行。 */
+  /** The Agent that runs a still-waiting request which the time-limited grant lets start straight away. */
   agent: z.string().nullish().transform((value) => value ?? null)
 });
 
 /**
- * 完整执行过程里的一项：Agent 的说明文字、思考、一次工具调用，或「中间省略了几步」。发起方记录另有用户说的话（user），
- * 「拿到结果的那一步」带 delivery。
+ * One item of the full run: a note from the Agent, a thought, a tool call, or a marker for omitted steps. The
+ * requester's own record additionally has what the user said (user),
+ * and the step that received the result carries delivery.
  */
 const AssistTranscriptItemSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("text"), text: z.string(), truncated: z.boolean().optional() }),
@@ -420,7 +447,7 @@ const AssistTranscriptItemSchema = z.discriminatedUnion("kind", [
     name: z.string(),
     input: z.string().default(""),
     output: z.string().default(""),
-    /** skipped：按协助规则没有执行（执行方的 Memmy 拦下了这一步）。 */
+    /** skipped: not run under the assist rules, because the executor's Memmy blocked this step. */
     status: z.enum(["running", "done", "failed", "skipped"]),
     truncated: z.boolean().optional(),
     delivery: z.boolean().optional()
@@ -428,15 +455,18 @@ const AssistTranscriptItemSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("omitted"), count: z.number() })
 ]);
 
-/** 执行过程与发起方记录：不认识的条目（更新的版本加的）丢掉，不让整次协助读不出来。 */
+/** The run and the requester's record: unrecognized items, added by newer versions, are dropped so the whole
+ * assist stays readable. */
 const AssistTranscriptSchema = z.array(z.unknown()).transform((items) => items.flatMap((item) => {
   const parsed = AssistTranscriptItemSchema.safeParse(item);
   return parsed.success ? [parsed.data] : [];
 }));
 
 /**
- * 安全检查：执行方收到后那次（executor）、执行时跳过的操作（skipped）与回传前隐藏的密钥处数（redacted）。
- * `requester` 只出现在旧请求里（发起方的模型审查已经取消），读到时界面不显示；整段没有时按 null 读。
+ * Safety checks: the one the executor ran on receipt (executor), the operations skipped while running (skipped)
+ * and how many secrets were hidden before delivering back (redacted).
+ * `requester` appears only in old requests, since the requester-side model review was removed, and the UI does
+ * not show it; a missing block reads as null.
  */
 const AssistSafetySchema = z.object({
   requester: z.object({
@@ -459,34 +489,36 @@ const AssistRequestSchema = z.object({
   projectName: z.string(),
   threadId: z.string(),
   attempt: z.number(),
-  /** 发起方的 Agent 名称（如 Codex、Memmy）。 */
+  /** Name of the requester's Agent, such as Codex or Memmy. */
   via: z.string(),
   title: z.string(),
-  /** 背景：为什么请对方协助。弹窗、卡片与通知里都会显示它。 */
+  /** Background on why the other side is being asked, shown in the dialog, on cards and in notifications. */
   reason: z.string(),
   items: z.array(z.string()),
   /**
-   * 随请求附带的文本与脚本：列表、收件箱与发件箱里服务端不带正文（null），只有详情与 thread 带 `content`。
-   * 旧云端没有这个字段，按 null 读，界面按「没有附件」处理。
+   * Text and scripts attached to the request: the server sends no body (null) in lists, the inbox and the outbox,
+   * and only the detail and thread calls carry `content`.
+   * An old cloud has no such field, which reads as null and the UI treats as having no attachments.
    */
   attachments: z.array(z.object({
     name: z.string(),
     content: z.string().optional(),
     sha256: z.string().optional(),
-    /** 发起方写的用途说明；旧云端没有这个字段。 */
+    /** Purpose note written by the requester; an old cloud has no such field. */
     note: z.string().optional()
   })).nullish().transform((value) => value ?? null),
   status: AssistStatusSchema,
   agent: z.string().nullable(),
   scope: AssistScopeSchema,
-  /** 这次用的是限时授权时的时长与到期时间；仅这一次、或旧后端时为 null。 */
+  /** Duration and expiry when a time-limited grant applies; null for a one-off approval or an old backend. */
   grant: AssistGrantInfoSchema.nullish().transform((value) => value ?? null),
   steps: z.array(AssistStepSchema),
   reply: z.string(),
   resultItems: z.array(AssistResultItemSchema),
   files: z.array(AssistFileSchema),
   failure: z.string().nullable(),
-  /** "谁停了这次执行"：发起方、执行方，或空（没停）。旧后端不给时为 null，界面按执行方处理。 */
+  /** Who stopped this run: the requester, the executor or nobody, given as null by an old backend and then treated
+  * as the executor. */
   stoppedBy: z.string().nullish().transform((value): "requester" | "executor" | null =>
     value === "requester" ? "requester" : value === "executor" ? "executor" : null),
   requester: AssistMemberSchema,
@@ -495,51 +527,61 @@ const AssistRequestSchema = z.object({
   createdAt: z.string().nullable(),
   decidedAt: z.string().nullable(),
   finishedAt: z.string().nullable(),
-  /** 发起方在 Memmy 的哪条任务里发出这次请求：只回给发起人本人；外部 Agent 发起、或旧后端时为 null。 */
+  /** Which Memmy task the requester sent this from, returned only to the requester; null for a request from an
+  * external Agent or from an old backend. */
   sourceTask: z.string().nullish().transform((value) => value ?? null),
-  /** 还在等待、但执行方的限时授权仍然有效：她的 Memmy 会直接执行，不写「等待授权」。 */
+  /** Still waiting while the executor's time-limited grant holds, so her Memmy runs it directly instead of showing
+  * that it awaits authorization. */
   autoRun: z.boolean().nullish().transform((value) => value ?? false),
-  /** 这一次新给出的限时授权时长；仅这一次、或按已有限时授权直接执行时为 null。 */
+  /** Duration of the time-limited grant newly given here; null for a one-off approval or when an existing grant
+  * runs it directly. */
   decidedMinutes: z.number().nullish().transform((value) => value ?? null),
-  /** 发起方第一次收到结果的时间。 */
+  /** When the requester first received the result. */
   deliveredAt: z.string().nullish().transform((value) => value ?? null),
-  /** 执行方此刻不在线（她的 Memmy 没有运行或没有登录）：只在请求还在等她处理时可能为 true；旧后端不给时按在线。 */
+  /** Whether the executor is offline now, with her Memmy not running or not signed in: it can only be true while
+  * the request waits on her, and an old backend that omits it counts as online. */
   executorOffline: z.boolean().nullish().transform((value) => value ?? false),
-  /** 请求已经等了多久（秒），由云端算；旧后端不给时为 null。 */
+  /** How long the request has been waiting in seconds, computed by the cloud; null from an old backend. */
   waitingSeconds: z.number().nullish().transform((value) => value ?? null),
-  /** 安全检查与执行时跳过的操作；旧请求没有这一段，按 null 读。 */
+  /** Safety checks and operations skipped while running; old requests have no such block and read as null. */
   safety: AssistSafetySchema,
-  // 以下是会话内容，只在打开一次协助时返回；旧请求没有时为 undefined / null，界面按已有内容显示。
-  /** 执行方 Agent 收到的提示词。 */
+  // The following is session content, returned only when opening one assist; old requests leave it undefined or
+  // null and the UI shows what it has.
+  /** Prompt the executor's Agent received. */
   prompt: z.string().nullish(),
-  /** Memmy 执行时隐藏注入的格式要求。 */
+  /** Hidden injected formatting requirements when Memmy runs it. */
   promptContext: z.string().nullish(),
-  /** 完整执行过程。 */
+  /** The full run. */
   transcript: AssistTranscriptSchema.optional(),
-  /** 发起方 Agent 实际收到的内容。 */
+  /** What the requester's Agent actually received. */
   delivery: z.string().nullish(),
-  /** 发起方 Agent 收到后的回复。 */
+  /** The reply the requester's Agent gave after receiving it. */
   deliveryReply: z.string().nullish(),
   /**
-   * 发起方一侧的记录：发起前（origin）与收到后（followup）。只有 Memmy 与 DeepSeek Harness 发起时有；
-   * 旧请求、其他 Agent 发起或记录读不到时为 null，界面退回原来的显示。
+   * The requester-side record, before sending (origin) and after receiving (followup). It exists only for Memmy and
+   * DeepSeek Harness requests;
+   * old requests, requests from other Agents or unreadable records give null and the UI falls back to what it showed
+   * before.
    */
   origin: AssistTranscriptSchema.nullish(),
   followup: AssistTranscriptSchema.nullish()
 });
 
 const AssistInboxItemSchema = AssistRequestSchema.extend({
-  /** 有生效中的限时授权：执行方的 Memmy 直接开始执行，不再弹授权。 */
+  /** An active time-limited grant lets the executor's Memmy start right away without asking again. */
   granted: z.boolean(),
   grantAgent: z.string().nullable(),
   grantExpiresAt: z.string().nullish().transform((value) => value ?? null),
-  /** 同一次排查上一次由哪个 Agent 执行：等待确认的请求还没选 Agent，通知与确认卡片据此说明。 */
+  /** Which Agent ran this investigation last time, since a request awaiting confirmation has none yet and the
+  * notification and confirmation card say so from this. */
   lastAgent: z.string().nullish().transform((value) => value ?? null),
-  /** 上一次由 Memmy 执行时，这次排查在这台电脑上对应的任务：确认就在那条任务里进行。 */
+  /** The task on this computer that this investigation maps to when Memmy ran it last time, where confirmation
+  * takes place. */
   conversationId: z.string().nullish().transform((value) => value ?? null)
 });
 
-/** 外部 Agent 发出的请求有了结果、Agent 还没取走：发起方的 Memmy 据此弹一条通知。 */
+/** A request from an external Agent has a result the Agent has not collected yet, which the requester's Memmy
+ * announces as a notification. */
 const AssistOutcomeSchema = z.object({
   requestId: z.string(),
   projectId: z.string(),
@@ -551,7 +593,7 @@ const AssistOutcomeSchema = z.object({
   failure: z.string().nullable()
 });
 
-/** 项目里的一次排查（看板上的一行协助）：只有发起人和执行人看得到。 */
+/** One investigation in a project, one assist row on the board: only the requester and the executor see it. */
 const AssistThreadSchema = z.object({
   threadId: z.string(),
   projectId: z.string(),
@@ -567,9 +609,10 @@ const AssistThreadSchema = z.object({
   mine: z.boolean(),
   createdAt: z.string().nullable(),
   lastActiveAt: z.string().nullable(),
-  /** 各次请求，按新到旧：第一条就是最近一次。 */
+  /** Requests, newest first, so the first entry is the latest attempt. */
   requests: z.array(AssistRequestSchema),
-  /** 执行方本人、由 Memmy 执行时这台电脑上对应的任务：看板点开直接进入它。 */
+  /** The task on this computer that maps to it when the user is the executor and Memmy ran it, opened directly from
+  * the board. */
   conversationId: z.string().nullish().transform((value) => value ?? null)
 });
 
@@ -579,14 +622,14 @@ const AssistGrantSchema = z.object({
   grantee: AssistMemberSchema,
   agent: z.string(),
   active: z.boolean(),
-  /** 授权时长与到期时间：项目设置里显示剩余时间。 */
+  /** Grant duration and expiry, from which project settings shows the time left. */
   minutes: z.number().nullish().transform((value) => value ?? null),
   expiresAt: z.string().nullish().transform((value) => value ?? null),
   createdAt: z.string().nullable(),
   revokedAt: z.string().nullable()
 });
 
-/** 一条 Memmy 任务上的协助：它本身是一次协助的执行，或在它里面发出过请求。 */
+/** Assist on one Memmy task: either it is running an assist itself or a request was sent from it. */
 const AssistTaskViewSchema = z.object({
   executing: z.object({
     thread: AssistThreadSchema,
@@ -602,7 +645,7 @@ const AssistExecutionSchema = z.object({
   agent: z.string(),
   status: z.enum(["queued", "running", "done", "failed"]),
   steps: z.array(AssistStepSchema),
-  /** 由 Memmy 执行时，这次执行所在的那条 Memmy 任务；外部 Agent 执行、或旧后端不返回时为 null。 */
+  /** The Memmy task this run belongs to when Memmy runs it; null for an external Agent or an old backend. */
   conversationId: z.string().nullable().optional().transform((value) => value ?? null),
   startedAt: z.string(),
   finishedAt: z.string().nullable(),
@@ -613,16 +656,17 @@ const AssistAgentSchema = z.object({
   sourceId: z.string(),
   name: z.string(),
   available: z.boolean(),
-  /** `used`：这个项目里用过（Memmy 固定在这一层）；`other`：能运行但没用过，弹窗里默认收起。 */
+  /** `used` for Agents already used in this project, where Memmy always sits; `other` for runnable but unused ones,
+  * collapsed by default in the dialog. */
   group: z.enum(["used", "other"]).nullish().transform((value) => value ?? "used"),
   lastActiveAt: z.string().nullish().transform((value) => value ?? null)
 });
 
-/** 本人在一个项目里是否接收协助请求。 */
+/** Whether the user receives assist requests in a project. */
 const AssistReceivingSchema = z.object({
   projectId: z.string(),
   enabled: z.boolean(),
-  /** 关闭时结束了几条还在等待的请求。 */
+  /** How many waiting requests ended when this was turned off. */
   closed: z.number().optional()
 });
 
@@ -641,21 +685,22 @@ export type AssistAgent = z.infer<typeof AssistAgentSchema>;
 export type AssistGrantInfo = z.infer<typeof AssistGrantInfoSchema>;
 export type AssistReceiving = z.infer<typeof AssistReceivingSchema>;
 export type AssistTranscriptItem = z.infer<typeof AssistTranscriptItemSchema>;
-/** 一条请求的安全检查结果（执行方的检查、跳过的操作、隐藏的密钥处数；发起方的检查只在旧数据里）。 */
+/** Safety outcome of one request: the executor's check, the skipped operations and the hidden secret count, with
+ * the requester's check existing only in old data. */
 export type AssistSafety = NonNullable<z.infer<typeof AssistSafetySchema>>;
 
-/** 打开一次协助：完整会话，加上双方在这台电脑上能打开的任务。 */
+/** Opens one assist: the full session plus the tasks either side can open on this computer. */
 const AssistThreadDetailSchema = z.object({
   thread: AssistThreadSchema.extend({
-    /** 发起方由 Memmy 发起时，发起的那条任务（只给发起人本人）。 */
+    /** The task the request was sent from when Memmy sent it, given only to the requester. */
     sourceTask: z.string().nullish().transform((value) => value ?? null)
   }),
-  /** 云端数据库的当前时间：与本机时钟的差用来把会话里的时间换成本机时间。 */
+  /** Current time of the cloud database, whose offset from the local clock converts session times to local time. */
   serverTime: z.string().nullish().transform((value) => value ?? null)
 });
 export type AssistThreadDetail = z.infer<typeof AssistThreadDetailSchema>;
 
-/** 看板上的协助列表。 */
+/** The assist listing shown on the board. */
 export interface AssistThreadListing {
   threads: AssistThread[];
   open: number;
@@ -663,46 +708,52 @@ export interface AssistThreadListing {
   maxThreads: number | null;
   prunedAt: string | null;
 }
-/** 授权弹窗、任务内确认与项目设置里「换用」共用的候选，以及默认选中的那一个。 */
+/** Candidates shared by the authorization dialog, in-task confirmation and the change in project settings, plus
+ * the one selected by default. */
 export interface AssistAgentChoice {
   agents: AssistAgent[];
   defaultAgent: string | null;
 }
-/** 执行方这次授权到什么程度：仅这一次，还是一段时间内直接执行。 */
+/** How far the executor authorizes this: just this once, or directly for a period. */
 export type AssistScope = "once" | "timed";
-/** 限时授权的四档时长（分钟），默认 1 小时。 */
+/** The four time-limited grant durations in minutes, one hour by default. */
 export type AssistGrantMinutes = 30 | 60 | 120 | 240;
 
 export interface CollabClient {
   listProjects(): Promise<{
     projects: CollabProject[];
     applications?: CollabApplication[];
-    /** 后台没实现审核结果（旧版本）时不填字段，申请人侧就不提示。 */
+    /** An old backend without review outcomes leaves the field out, so the applicant side stays quiet. */
     decisions?: CollabApplicationDecision[];
-    /** 本人还能创建多少个在线项目，由后端给出上限；旧后端不返回。 */
+    /** How many more online projects the user may create, with the limit set by the backend; old backends omit it. */
     maxOwnedProjects?: number;
-    /** 云端判定可以再体验一次新手引导；旧后端不返回该字段。 */
+    /** The cloud decides the user may go through the onboarding guide again; old backends omit the field. */
     demoEligible?: boolean;
   }>;
   /**
    * Creates the cloud project and returns the directory its tasks run in, absent on a backend without it.
-   * `demo` 只在「本人第一次创建共享项目」时带：是否真的开始演示由云端决定，传了也不代表一定演示。
-   * `localProjectId` 让这次创建可重复：同一个本机项目已经共享过时拿回的是原来那个项目，不会再建一个。
+   * `demo` is sent only when the user creates a shared project for the first time: the cloud decides whether a demo
+   * really starts, so sending it does not guarantee one.
+   * `localProjectId` makes the creation repeatable: when a local project is already shared the original comes back
+   * instead of a second one being created.
    */
   createProject(
     name: string,
     directory?: string,
     options?: { demo?: boolean; localProjectId?: string }
   ): Promise<{ project: CollabProject; localDirectory?: string }>;
-  /** 演示进行中的心跳与步骤上报：云端按它判断演示还活着。旧后端没有这两个接口。 */
+  /** Heartbeat and step reporting while a demo runs, from which the cloud knows the demo is alive. Old backends
+  * have neither endpoint. */
   demoHeartbeat?(projectId: string, step: "1" | "2" | "3" | "finish"): Promise<{ demo: CollabDemo }>;
-  /** 结束演示：云端立即把演示成员移出项目；幂等，发不出去靠云端心跳超时兜底。 */
+  /** Ends the demo and the cloud removes the demo member right away; it is idempotent, and a failed send relies on
+  * the cloud heartbeat timeout. */
   demoEnd?(projectId: string, reason: "finished" | "exited" | "skipped" | "left"): Promise<{ ok: boolean }>;
   /** Records which local Memmy project runs this online project's tasks. */
   bindLocalProject(projectId: string, localProjectId: string): Promise<void>;
   /**
    * Deletes the shared project and keeps the local project, so its tasks stay on this computer.
-   * `instructions` 说背景与规范去了哪里：`saved` 已写成本机项目的，`none` 没有可写回的内容。
+   * `instructions` says where the background and rules went: `saved` means they were written into the local project,
+   * `none` means there was nothing to write back.
    */
   deleteProject(projectId: string): Promise<{ instructions: CollabInstructionsHandover }>;
   /** Renames the project for every member; only the owner may do it, and the cloud enforces that. */
@@ -742,15 +793,19 @@ export interface CollabClient {
   listAddedAgents(): Promise<AddedAgent[]>;
   /** Removes the agent's memmy-project skill and forgets it; tasks it already joined stay in the project. */
   removeAddedAgent(name: string): Promise<{ text: string }>;
-  /** 在其他 Agent 中使用协作项目的授权状态：「关联会话」与设置页都读它。 */
+  /** Authorization state for using collaboration projects in other Agents, read by linked sessions and the
+  * settings page alike. */
   getAgentAccess(): Promise<CollabAgentAccessView>;
-  /** 授权并安装（`true`）或撤销并移除组件（`false`）。 */
+  /** Authorizes and installs with `true`, or revokes and removes the components with `false`. */
   setAgentAccess(granted: boolean): Promise<{ view: CollabAgentAccessView; results: CollabAgentInstallResult[] }>;
-  /** 已授权但没装上的重新装一次；不传 `sourceIds` 时只补没装的。 */
+  /** Retries installation for authorized Agents that failed it; without `sourceIds` only the missing ones are
+  * installed. */
   installAgentAccess(sourceIds?: readonly string[]): Promise<{ view: CollabAgentAccessView; results: CollabAgentInstallResult[] }>;
-  /** 记下已经在项目里询问过一次。看板不再主动询问，保留它是为了兼容已有云端记录。 */
+  /** Records that the project already asked once. The board no longer asks on its own and this remains for
+  * compatibility with existing cloud records. */
   markAgentAccessAsked(): Promise<CollabAgentAccessView>;
-  /** 设置里逐个开关某个 Agent：关掉不再读取并卸载组件，打开时若已授权就装回去。 */
+  /** Toggles one Agent in settings: turning it off stops reading it and uninstalls the components, while turning
+  * it on reinstalls them when authorized. */
   setAgentEnabled(sourceId: string, enabled: boolean): Promise<{ view: CollabAgentAccessView; results: CollabAgentInstallResult[] }>;
   /** Saves the selection and queues the upload; it returns before the sessions arrive. */
   saveLinks(projectId: string, links: CollabLinks): Promise<CollabSyncResult>;
@@ -758,9 +813,10 @@ export interface CollabClient {
   listProjectTasks(projectId: string): Promise<CollabProjectTask[]>;
   /** Keeps only the listed sessions in the project and queues what is missing. */
   saveProjectTasks(projectId: string, included: readonly string[]): Promise<CollabSyncResult>;
-  /** 一条 Memmy 任务在这个项目里是否共享；输入框旁的开关据此显示当前状态。 */
+  /** Whether one Memmy task is shared in this project, which the switch beside the input box shows. */
   taskSharing(projectId: string, conversationId: string): Promise<CollabTaskSharing>;
-  /** 开关共享：开启后排队上传，关闭会把云端副本一并删掉，本机任务保留。 */
+  /** Toggles sharing: turning it on queues an upload, and turning it off deletes the cloud copy while the local
+  * task stays. */
   setTaskSharing(projectId: string, conversationId: string, shared: boolean): Promise<CollabTaskSharing>;
   getSyncProgress(projectId: string): Promise<CollabSyncProgress>;
   removeSession(projectId: string, sessionId: string): Promise<void>;
@@ -772,13 +828,13 @@ export interface CollabClient {
   syncSessions(options?: { tasksOnly?: boolean; projectId?: string }): Promise<CollabSyncResult>;
   /** Who is in the project; owners and admins also get the join mode's pending requests. */
   listMembers(projectId: string): Promise<CollabMembers>;
-  /** 等自己审核的加入申请，跨项目一次取回。 */
+  /** Join applications awaiting the user's review, fetched across projects in one call. */
   joinRequests(): Promise<CollabManagedJoinRequest[]>;
-  /** 项目关联的知识库：只读列表，附「能不能管理」。 */
+  /** Knowledge bases linked to the project, a read-only list that also says whether the user can manage them. */
   knowledge(projectId: string): Promise<CollabKnowledgeView>;
-  /** 关联一个知识库；云端只接受调用者本来就能访问的库。 */
+  /** Links a knowledge base; the cloud only accepts bases the caller could already access. */
   addKnowledge(projectId: string, baseId: string): Promise<CollabKnowledgeView>;
-  /** 解除关联；云端判定权限（关联人自己或所有者、管理员）。 */
+  /** Removes the link, with the cloud checking permissions: the linker, an owner or an admin. */
   removeKnowledge(projectId: string, baseId: string): Promise<CollabKnowledgeView>;
   /** The person's own invite link to the project. */
   createInvite(projectId: string): Promise<CollabInvite>;
@@ -794,41 +850,46 @@ export interface CollabClient {
   /** Joins at once or applies, as the project's join mode says; `directory` is where its tasks will run. */
   joinProject(reference: string, directory?: string, nickname?: string): Promise<CollabJoinResult>;
 
-  // ---------- 成员协助 ----------
+  // ---------- Member assist ----------
 
-  /** 执行方收件箱：等着她授权或确认的请求，以及正在执行的请求。 */
+  /** The executor's inbox: requests waiting for her authorization or confirmation, and ones already running. */
   assistInbox(): Promise<{ requests: AssistInboxItem[] }>;
   /**
-   * 发起方：外部 Agent 发出、已经有结果但 Agent 还没取走的请求。通知过就调 {@link dismissAssistOutcome}。
-   * 可选：测试替身与旧版本可以不实现。
+   * Requester side: requests sent by an external Agent that have a result the Agent has not collected yet. After
+   * notifying, call {@link dismissAssistOutcome}.
+   * Optional, so test doubles and old versions may leave it out.
    */
   assistOutcomes?(): Promise<AssistOutcome[]>;
   dismissAssistOutcome?(requestId: string): Promise<void>;
-  /** 本人在这个项目里是否接收协助请求（项目设置里的开关）。 */
+  /** Whether the user receives assist requests in this project, the switch in project settings. */
   assistReceiving(projectId: string): Promise<AssistReceiving>;
-  /** 打开或关闭「接收协助请求」；关闭时她给出的限时授权结束，等待中的请求以明确原因结束。 */
+  /** Turns receiving assist requests on or off; turning it off ends the grants she gave and closes waiting
+  * requests with an explicit reason. */
   setAssistReceiving(projectId: string, enabled: boolean): Promise<AssistReceiving>;
   /**
-   * 执行方的候选：这台电脑上能运行的 Agent，分「本项目用过」与「其他」两层。
-   * 给出 `requester` 时，默认项是她给这位成员选过的 Agent，没有就是 Memmy。
+   * Candidates for the executor: the Agents that can run on this computer, split into those used in this project
+   * and the others.
+   * With `requester` given, the default is the Agent she picked for this member, and Memmy when she has not.
    */
   assistAgents(projectId: string, requester?: string): Promise<AssistAgentChoice>;
-  /** 一条请求的详情。`withAttachments` 为真时要附件正文（界面预览附件、执行前落盘用）；默认不带。 */
+  /** Detail of one request. `withAttachments` asks for attachment bodies, needed to preview them and to write them
+  * out before running, and they are excluded by default. */
   assistRequest(requestId: string, options?: { withAttachments?: boolean }): Promise<AssistRequest>;
-  /** 允许或拒绝。允许时要写清由哪个 Agent 执行、这次授权到什么程度；限时授权带时长。 */
+  /** Allows or rejects. Allowing has to name the executing Agent and the scope, and a time-limited grant carries
+  * minutes. */
   decideAssist(requestId: string, decision: {
     action: "allow" | "reject";
     agent?: string;
     scope?: AssistScope;
     minutes?: AssistGrantMinutes;
   }): Promise<AssistRequest>;
-  /** 执行方停止当前执行，发起方会看到「谁停止了这次执行」。 */
+  /** The executor stops the current run, and the requester sees who stopped it. */
   stopAssist(requestId: string): Promise<AssistRequest>;
-  /** 执行方在任务页补充一句说明：作为一条进展发给发起方。 */
+  /** The executor adds a note on the task page, delivered to the requester as a progress update. */
   noteAssist(requestId: string, note: string): Promise<void>;
-  /** 发起方撤回，或停下已经在执行的请求。 */
+  /** The requester withdraws a request, or stops one already running. */
   cancelAssist(requestId: string): Promise<AssistRequest>;
-  /** 发起一次协助请求；同一次排查的后续请求带 `thread`。 */
+  /** Starts an assist request; follow-up requests of the same investigation carry `thread`. */
   createAssistRequest(input: {
     project: string;
     member: string;
@@ -836,30 +897,36 @@ export interface CollabClient {
     reason?: string;
     items: string[];
     thread?: string;
-    /** 这次请求是在哪条 Memmy 任务里发起的：结果回来后送回这条任务。 */
+    /** The Memmy task this request was sent from, where the result is delivered back. */
     sourceTask?: string;
   }): Promise<{ request: AssistRequest; threadId: string; text: string }>;
-  /** 本机正在执行与排队中的请求。 */
+  /** Requests running or queued on this computer. */
   assistExecutions(): Promise<AssistExecution[]>;
   assistGrants(projectId: string): Promise<{ grants: AssistGrant[] }>;
-  /** 本人在这个项目里仍然有效的限时授权。更换某位成员的执行 Agent：一位成员只对应一个。 */
+  /** Active time-limited grants in this project, used to change a member's executing Agent, one per member. */
   setAssistGrantAgent(projectId: string, grantee: string, agent: string): Promise<{ grants: AssistGrant[] }>;
-  /** 结束对某位成员的授权；之后的请求重新问她。 */
+  /** Ends a member's grant, so later requests ask her again. */
   revokeAssistGrant(projectId: string, grantee: string): Promise<{ grants: AssistGrant[] }>;
   /**
-   * 项目里的协助：本人作为发起人或执行人的排查，按一次排查一行，保留 30 天（没执行过的 7 天）。列表只有概要。
-   * {@code prunedAt}：最近 30 天里因为超过项目上限（{@code maxThreads} 次排查或 200MB）清掉过较早的协助。
+   * Assists in the project where the user is requester or executor, one row per investigation, kept 30 days and 7
+   * days when never run. The list holds summaries only.
+   * {@code prunedAt}: older assists were cleared within the last 30 days for exceeding the project limits of
+   * {@code maxThreads} investigations or 200MB.
    */
   assistThreads(projectId: string): Promise<AssistThreadListing>;
-  /** 从本人的列表中移除一次已经结束的协助：只对自己隐藏，双方都移除后云端删除。 */
+  /** Removes a finished assist from the user's own list, hidden only for them and deleted by the cloud once both
+  * sides remove it. */
   hideAssistThread(projectId: string, threadId: string): Promise<{ threadId: string; removed: "hidden" | "deleted" }>;
-  /** 打开一次协助：各次请求的提示词、执行过程、回复与发起方收到的内容。只有发起人和执行人能读。 */
+  /** Opens one assist: prompts, runs and replies of its requests plus what the requester received. Only the
+  * requester and the executor may read it. */
   assistThread(projectId: string, threadId: string): Promise<AssistThreadDetail>;
-  /** 一条 Memmy 任务上的协助：任务页据此显示协助条、请求卡片与确认卡片。 */
+  /** Assist on one Memmy task, from which the task page shows the assist bar, request cards and confirmation
+  * cards. */
   assistTask(chatId: string): Promise<AssistTaskView>;
 }
 
-/** 只取状态部分：安装结果与状态同一个回应，界面把它们分开用。 */
+/** Takes only the state part, since installation results and state share one response and the UI uses them
+ * separately. */
 function toAgentAccessView(result: { granted: boolean; askedInProject: boolean; agents: CollabAgentAccessAgent[] }): CollabAgentAccessView {
   return { granted: result.granted, askedInProject: result.askedInProject, agents: result.agents };
 }
@@ -875,7 +942,7 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
         status: item.status,
         decidedAt: item.decidedAt ?? null
       }));
-      // 旧后端没有申请列表时也就不带额度，两个字段都不填。
+      // An old backend without an application list carries no quota either, so neither field is filled.
       if (!result.applications) {
         return {
           projects: result.projects,
@@ -963,7 +1030,7 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       const result = await requestJson({
         config,
         path: `/api/collab/projects/${encodeURIComponent(projectId)}`,
-        // 旧版本后端不带这个字段：当成没有写回处理，界面就不提这件事。
+        // An old backend does not carry this field, which counts as nothing written back and the UI stays quiet.
         schema: z.object({ ok: z.literal(true), instructions: z.enum(["saved", "none"]).optional() }),
         init: { method: "DELETE" }
       });
@@ -1342,7 +1409,8 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
     },
 
     async assistRequest(requestId, options) {
-      // 附件正文默认不带（轮询每 2 秒一次，不能反复传 2MB）：要预览附件时显式要一次。
+      // Attachment bodies are excluded by default, since polling every 2 seconds must not carry 2MB each time, and a
+      // preview asks for them explicitly once.
       const query = options?.withAttachments ? "?attachments=true" : "";
       return (await requestJson({
         config,
@@ -1445,7 +1513,7 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
           threads: z.array(AssistThreadSchema),
           open: z.number(),
           retentionDays: z.number(),
-          // 旧版本机后端不给这两项：按「没有上限说明」处理。
+          // An old local backend omits both, which counts as no limit to report.
           maxThreads: z.number().nullable().optional().transform((value) => value ?? null),
           prunedAt: z.string().nullable().optional().transform((value) => value ?? null)
         })

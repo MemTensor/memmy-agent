@@ -1,8 +1,10 @@
 /**
- * 成员协助在各处共用的小部件与说法：执行 Agent 的名字与图标、状态的界面用语、时间与用时。
+ * Widgets and wording shared across member assist surfaces: the executor agent's name and icon, the UI wording for
+ * states, times and durations.
  *
- * 看板条目、协助详情、任务页的协助 chip 与卡片都用同一套说法，状态与请求卡片一致：
- * 等待授权、执行中、等待确认、已完成、未允许、已撤回、已过期、没有完成。
+ * Board entries, assist detail, the assist chip and cards on the task page all use the same wording, matching
+ * the state and request card: waiting for authorization, running, waiting for confirmation, finished, not allowed,
+ * withdrawn, expired, did not finish.
  */
 import { useEffect, useState } from "react";
 import type {
@@ -21,9 +23,12 @@ import grantStyles from "./collab-assist-grant.module.css";
 
 type Translate = (key: MessageKey, values?: Record<string, string>) => string;
 
-/** 限时授权的四档时长（分钟）。不提供永久，也不设 10 分钟：单次执行最长 30 分钟，太短的授权等不到下一次请求。 */
+/**
+ * The four time-limited grant durations in minutes. No permanent option and no 10 minutes: a single run lasts at most
+ * 30 minutes, and a shorter grant would not reach the next request.
+ */
 export const ASSIST_GRANT_MINUTES: readonly AssistGrantMinutes[] = [30, 60, 120, 240];
-/** 默认 1 小时。 */
+/** 1 hour by default. */
 export const DEFAULT_GRANT_MINUTES: AssistGrantMinutes = 60;
 
 const GRANT_MINUTE_KEYS: Record<AssistGrantMinutes, MessageKey> = {
@@ -34,23 +39,24 @@ const GRANT_MINUTE_KEYS: Record<AssistGrantMinutes, MessageKey> = {
 };
 
 /**
- * 一段正文的人读规模：事项、附件都用它。小于 1KB 写字节数，否则保留一位小数。
- * 按 UTF-8 字节算：中文一个字三个字节，跟附件上传时算的是同一个口径。
+ * Human-readable size of a body, used for items and attachments. Under 1KB it prints bytes, otherwise one decimal
+ * place.
+ * Measured in UTF-8 bytes, where one Chinese character is three bytes — the same measure used for attachment uploads.
  */
 export function assistTextSize(text: string): string {
   const bytes = new TextEncoder().encode(text).length;
   return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
 }
 
-/** 一档时长的说法：30 分钟、1 小时……；不是四档之一时按分钟写。 */
+/** The wording for one duration step: 30 minutes, 1 hour…; outside the four steps it prints minutes. */
 export function grantDurationLabel(minutes: number | null, t: Translate): string {
   if (minutes && minutes in GRANT_MINUTE_KEYS) return t(GRANT_MINUTE_KEYS[minutes as AssistGrantMinutes]);
   return minutes ? t("collab.assist.duration.minutes", { minutes: String(minutes) }) : "";
 }
 
 /**
- * 限时授权的一句说明：「1 小时内直接执行（到 08:45）」；已经结束时写「限时授权已结束」。
- * 执行方任务页的协助 chip、看板右侧详情、发起方卡片共用这一句。
+ * One sentence for a time-limited grant: "runs directly within 1 hour (until 08:45)"; once it has ended it reads
+ * "time-limited grant ended". Shared by the executor's assist chip, the board detail and the requester's card.
  */
 export function grantSummary(grant: AssistGrantInfo, t: Translate, now: Date = new Date()): string {
   const ended = !grant.active || new Date(grant.expiresAt).getTime() <= now.getTime();
@@ -61,7 +67,7 @@ export function grantSummary(grant: AssistGrantInfo, t: Translate, now: Date = n
     : t("collab.assist.grantTimedShort", { time });
 }
 
-/** 剩余时间：「还剩 42 分钟」「还剩 1 小时 12 分钟」。项目设置的授权列表用它。 */
+/** Time remaining: "42 minutes left", "1 hour 12 minutes left". Used by the grant list in project settings. */
 export function grantRemaining(expiresAt: string | null, t: Translate, now: Date = new Date()): string {
   if (!expiresAt) return "";
   const left = Math.ceil((new Date(expiresAt).getTime() - now.getTime()) / 60_000);
@@ -75,7 +81,7 @@ export function grantRemaining(expiresAt: string | null, t: Translate, now: Date
     : t("collab.assist.left.hours", { hours: String(hours) });
 }
 
-/** 时长的分段选择：授权弹窗与任务内确认卡片共用。 */
+/** The duration segmented picker: shared by the authorization dialog and the in-task confirm card. */
 export function GrantDurationPicker(props: {
   value: AssistGrantMinutes;
   onChange: (minutes: AssistGrantMinutes) => void;
@@ -103,8 +109,9 @@ export function GrantDurationPicker(props: {
 }
 
 /**
- * 读一次执行方候选（授权弹窗、任务内确认、项目设置的「换用」用同一份）。
- * `enabled` 为假时不读；读失败时给空候选，调用方退回已知的 Agent。
+ * Read the executor candidates once (the authorization dialog, in-task confirm and the "switch agent" action in
+ * project settings all share it). A falsy `enabled` reads nothing; on failure it yields an empty list and the caller
+ * falls back to a known agent.
  */
 export function useAssistAgentChoice(
   collab: CollabClient | null,
@@ -131,7 +138,10 @@ export function useAssistAgentChoice(
   return choice;
 }
 
-/** 在候选里取一个执行方：想用的那个能运行就用它，否则用候选的默认项，最后才退回想用的那个。 */
+/**
+ * Pick one executor from the candidates: use the wanted one if it can still run, otherwise the candidate default, and
+ * only then fall back to the wanted one.
+ */
 export function pickAssistAgent(choice: AssistAgentChoice | null, preferred: string | null): string | null {
   if (!choice) return preferred;
   if (preferred && choice.agents.some((agent) => agent.sourceId === preferred)) return preferred;
@@ -152,12 +162,12 @@ const AGENT_NAMES: Record<string, string> = {
   pi: "Pi"
 };
 
-/** 执行方标识换成名字：界面只显示名字，标识留给接口。 */
+/** Executor identity resolves to a name: the UI shows only the name, the id stays in the API. */
 export function assistAgentName(sourceId: string | null | undefined, fallback: string): string {
   return sourceId ? AGENT_NAMES[sourceId] ?? sourceId : fallback;
 }
 
-/** 状态的界面用语：看板条目、详情与卡片共用。 */
+/** The UI wording for a state: shared by board entries, assist detail and cards. */
 export const ASSIST_STATUS_KEYS: Record<AssistStatus, MessageKey> = {
   pending: "collab.assist.state.pending",
   running: "collab.assist.state.running",
@@ -171,8 +181,9 @@ export const ASSIST_STATUS_KEYS: Record<AssistStatus, MessageKey> = {
 };
 
 /**
- * 一次请求或一次排查（取最近一次请求）的状态用语：还在等待、但执行方的限时授权仍然有效时，
- * 不写「等待授权」，写「按限时授权执行」——她的 Memmy 会直接开始。
+ * The state wording for one request, or for one investigation (latest request). While it is still waiting but the
+ * executor's time-limited grant is still valid, say "runs under a time-limited grant" rather than "waiting for
+ * authorization" — her Memmy starts right away.
  */
 export function assistStatusKey(target: { status: AssistStatus; autoRun?: boolean; requests?: Array<{ autoRun?: boolean }> }): MessageKey {
   const autoRun = target.autoRun ?? target.requests?.[0]?.autoRun ?? false;
@@ -181,8 +192,9 @@ export function assistStatusKey(target: { status: AssistStatus; autoRun?: boolea
 }
 
 /**
- * 请求等了多久，用于执行方弹窗「18 小时前发起」。不到 10 分钟不写：刚发出的请求不需要说明。
- * 秒数由云端算，不受两端时钟与时区影响。
+ * How long the request has been waiting, used for "requested 18 hours ago" in the executor dialog. Under 10
+ * minutes nothing is written, since a request just sent needs no explanation. The cloud computes the seconds, so
+ * neither side's clock or timezone matters.
  */
 export function assistWaitedText(
   seconds: number | null | undefined,
@@ -194,11 +206,12 @@ export function assistWaitedText(
 }
 
 /**
- * 执行方检查结论的那一行：需要她看过时说明为什么。
+ * The executor verdict line: explain why she needs to look at it.
  *
- * <p>三种说法各司其职：上次有跳过的操作时后端已经写成「上次跳过了：…」，原样显示（不再套「需要你确认：」，
- * 免得两个冒号；审查没能完成时换成一句完整的话；其余情况套「需要你确认：{原因}」。结论是「可以自动执行」
- * 或根本没有这次结论时不显示。</p>
+ * <p>Three wordings with distinct jobs: when the last run skipped operations the backend already writes
+ * "skipped last time: …", shown as is (not wrapped again, to avoid two colons); when the check could not
+ * complete it is replaced with a full sentence; otherwise it wraps "needs your confirmation: {reason}". A verdict of
+ * "can run automatically", or no verdict at all, shows nothing.</p>
  */
 export function assistReviewLine(
   request: Pick<AssistRequest, "safety">,
@@ -213,14 +226,15 @@ export function assistReviewLine(
   return t("collab.assist.reviewConfirm", { reason });
 }
 
-/** 请求还没结束：等待授权、执行中、等待确认。 */
+/** The request has not ended: waiting for authorization, running, waiting for confirmation. */
 export function assistIsOpen(status: AssistStatus): boolean {
   return status === "pending" || status === "running" || status === "confirm";
 }
 
 /**
- * 谁停了这次执行，按看的人换成「你」：本人停的就是「你停止了这次执行」，对方停的写名字。
- * 旧后端不给 stoppedBy 时按执行方算（V1.0.19 之前只有执行方能停）。
+ * Who stopped this run, in the viewer's words: when she stopped it herself it reads "you stopped this run",
+ * otherwise it names the other side. When an older backend omits stoppedBy, treat it as the executor (before V1.0.19
+ * only the executor could stop).
  */
 export function assistStopText(
   request: Pick<AssistRequest, "stoppedBy" | "status" | "mine" | "requester" | "executor">,
@@ -233,7 +247,10 @@ export function assistStopText(
     : t("collab.assist.stoppedBy", { name: byRequester ? request.requester.name : request.executor.name });
 }
 
-/** 用时：从对方授权到结果回传；没授权就从发出算起。说法交给调用方的 t()。 */
+/**
+ * Elapsed time: from the other side's authorization to the result coming back; without a grant, from the request.
+ * Wording is left to the caller's t().
+ */
 export function assistDuration(
   request: Pick<AssistRequest, "decidedAt" | "createdAt" | "finishedAt">,
   t: (key: MessageKey, values?: Record<string, string>) => string
@@ -260,7 +277,7 @@ export function assistClock(value: string | null, padHours = false): string {
   return `${hours}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-/** 执行 Agent 的图标：有内置图标用图标，否则用名字首字。 */
+/** The executor agent's icon: a built-in icon when available, otherwise the first character of the name. */
 export function AssistAgentLogo(props: { agent: string | null; name: string; className?: string; markClassName?: string }) {
   const url = props.agent ? agentSourceLogoUrl(props.agent) : null;
   return (

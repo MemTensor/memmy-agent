@@ -1315,7 +1315,8 @@ export class AgentRunner {
         raw = raw + hint;
       } else {
         spec.outputLocation?.record(outputFiles);
-        // 发出协助请求的调用带一行标记：还剩它（模型不该看到），改成工具事件上的结构化字段。
+        // The call that issued an assist request carries a marker line: once it has served its purpose (the model
+        // should not see it), it becomes a structured field on the tool event.
         const assist = extractAssistRequestMarker(raw);
         if (assist) raw = assist.text.trimEnd();
         const detail = toolEventDetail(raw);
@@ -2430,12 +2431,14 @@ function toolEventDetail(result: any): string {
 }
 
 /**
- * `memmy-project assist ask` 成功时会在输出末尾带一行机器可读标记，与
- * `App/backend/src/cli/memmy-project.ts` 的 ASSIST_REQUEST_MARKER 同一个协议值。
+ * A successful `memmy-project assist ask` ends its output with a machine-readable marker line, the same protocol
+ * value as ASSIST_REQUEST_MARKER in `App/backend/src/cli/memmy-project.ts`.
  *
- * 认它而不是去猜命令文本：`grep assist ask`、`assist ask --help` 这类操作会误判，而这条标记只有
- * 真正发出请求并成功时才写得出来。标记行会从输出里剥掉，不占模型的上下文；识别结果放在这次调用的
- * 工具事件上（`assist_request_id`），界面据此知道这一轮的正文属于工作过程。
+ * The marker is matched instead of guessing at the command text: operations such as `grep assist ask` or
+ * `assist ask --help` would be misread, while this marker can only be written when the request is really sent and
+ * succeeds. The marker line is stripped from the output so it takes up no model context; the result is put on the
+ * tool event of this call (`assist_request_id`), and the UI uses it to know that the body of this turn belongs to
+ * the work process.
  */
 const ASSIST_REQUEST_MARKER_PATTERN = /^[ \t]*memmy-assist-request[ \t]+(\S+)[ \t]*$/mu;
 

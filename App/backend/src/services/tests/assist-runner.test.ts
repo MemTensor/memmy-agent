@@ -28,14 +28,15 @@ function lines(file: string): string[] {
 }
 
 /**
- * 一个「没登录就跑不起来」的 Claude Code 适配器：session/new 先回认证错误，
- * 登录完成（标记文件出现）之后才给会话。同时把收到的请求记进 calls 文件。
+ * A Claude Code adapter that cannot run without a login: session/new answers with an authentication error first
+ * and hands out a session only after the login finishes (the marker file appears). Every request received is
+ * recorded in the calls file.
  */
 const FAKE_ADAPTER = String.raw`
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args.includes("--cli")) {
-  // 适配器把 --cli 之后的参数交给自带的 claude，这里只回答 auth status。
+  // The adapter hands everything after --cli to its bundled claude; here it only answers auth status.
   process.stdout.write(JSON.stringify({ loggedIn: process.env.FAKE_LOGGED_IN === "1" }));
   process.exit(0);
 }
@@ -61,10 +62,10 @@ process.stdin.on("data", (data) => {
         reply(message.id, { sessionId: "s-1" });
       }
     } else if (message.method === "authenticate") {
-      // 适配器自己的登录方法在没登录时也拿不到身份：仍然失败，让它走到登录页那一步。
+      // The adapter's own login method cannot establish an identity either, so it still fails and the caller moves on to the login page.
       send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "Authentication required" } });
     } else if (message.method === "session/set_config_option") {
-      // 适配器支持 mode 选项：设完按当前值回一份选项列表。
+      // The adapter supports a mode option: after setting it, answer with the current option list.
       reply(message.id, { configOptions: [{ id: "mode", currentValue: message.params.value }] });
     } else if (message.method === "session/prompt") {
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
@@ -75,7 +76,7 @@ process.stdin.on("data", (data) => {
 process.stdin.resume();
 `;
 
-/** 一次「真的登录成功」的登录命令：写下登录标记，并留一个「跑过」的痕迹。 */
+/** A login command that really succeeds: write the login marker and leave a trace that it ran. */
 const SUCCESSFUL_LOGIN = 'require("node:fs").writeFileSync("__STATE__", "1");require("node:fs").writeFileSync("__MARKER__", "1");';
 
 interface Harness {
@@ -86,8 +87,8 @@ interface Harness {
 }
 
 /**
- * 一个装好假适配器的 home。登录命令用环境变量覆盖成一段脚本，脚本的行为由 body 决定：
- * 正常登录会写下 state，让下一次 session/new 成功。
+ * A home with the fake adapter installed. The login command is overridden by an environment variable pointing at a
+ * script whose behaviour body decides: a normal login writes the state so that the next session/new succeeds.
  */
 function harness(loginBody: string): Harness {
   const home = workdir();
@@ -115,7 +116,7 @@ function harness(loginBody: string): Harness {
   return { runner, calls, state, loginRan };
 }
 
-/** 一次协助请求的最小输入。 */
+/** The minimal input of one assist request. */
 function input(steps: string[] = []): Parameters<AssistRunner["run"]>[0] {
   return {
     agent: "claude_code",
@@ -136,10 +137,10 @@ describe("没登录时代为登录并重跑一次", () => {
     const result = await runner.run(input(steps));
 
     expect(result.reply).toBe("ok");
-    // 执行方看得到浏览器已经打开，知道要去完成哪一步。
+    // The executor can see that the browser was opened and knows which step to finish.
     expect(steps.join("\n")).toContain("Claude Code 没有登录，已在浏览器打开登录页，请在浏览器中完成登录");
     expect(existsSync(loginRan)).toBe(true);
-    // 登录前失败一次、登录后成功一次：只重试一次，不多试。
+    // One failure before the login and one success after: retry once, not more.
     expect(lines(calls).filter((call) => call === "session/new")).toHaveLength(2);
     expect(lines(calls).filter((call) => call === "session/prompt")).toHaveLength(1);
   });
@@ -152,12 +153,13 @@ describe("没登录时代为登录并重跑一次", () => {
     expect(error).toBeInstanceOf(AcpError);
     expect((error as AcpError).kind).toBe("unauthenticated");
     expect((error as AcpError).message).toBe("Claude Code 的登录没有完成，完成登录后再试");
-    // 登录都没成就不该重跑：只留下失败的那一次会话请求。
+    // With no login at all it must not rerun: only the failed session request is left.
     expect(lines(calls).filter((call) => call === "session/new")).toHaveLength(1);
   });
 
   it("does not retry more than once when the retry also needs login", async () => {
-    // 登录命令正常退出，但登录其实没生效：重跑照样失败，这里必须收手。
+    // The login command exits normally but the login did not take effect: a rerun fails the same way, so this has to
+    // stop here.
     const { runner, calls } = harness("process.exit(0);");
 
     const error = await runner.run(input()).catch((reason: unknown) => reason);

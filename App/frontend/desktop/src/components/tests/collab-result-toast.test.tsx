@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-/** 一次性结果卡：主行、副行、关闭与自动消失。 */
+/** One-off result card: the main line, the secondary line, closing, and dismissing itself. */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -41,7 +41,7 @@ describe("CollabResultToast", () => {
 
     const card = document.querySelector(".collab-result-toast");
     expect(card?.className).toContain("collab-result-toast--success");
-    // 结果卡在页面根部、正文之上：关掉弹窗后它仍留在屏幕上。
+    // The result card sits at the page root above the body: it stays on screen after the dialog closes.
     expect(card?.parentElement).toBe(document.body);
     expect(card?.textContent).toContain("已加入「元气松鼠项目111」");
     expect(card?.textContent).toContain("项目已出现在左侧列表中");

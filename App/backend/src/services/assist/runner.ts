@@ -1,14 +1,17 @@
 /**
- * 执行方真正跑一次协助请求：先保证这个 Agent 的运行组件就位，再交给 ACP 客户端。
+ * Actually run one assist request on the executor side: first make sure this Agent's runtime components are in place,
+ * then hand it to the ACP client.
  *
- * <p>六个 Agent 原生支持 ACP，直接拉起它们自己的程序；Claude Code、Codex、Pi 需要一层适配器，
- * 由 {@link ./adapters} 在授权后按需装到 Memmy 自己的目录里——用户不需要先装任何东西。</p>
+ * <p>Six Agents support ACP natively and their own programs are launched directly; Claude Code, Codex and Pi need an
+ * adapter layer, which {@link ./adapters} installs into Memmy's own directory on demand after authorization — the
+ * user never has to install anything first.</p>
  *
- * <p>拉起失败、组件没装成、中途退出都变成一句能直接给双方看的原因（例如「没能准备好 Claude Code
- * 的运行组件」），由上层回传成 FAILED，而不是让请求一直停在「执行中」。</p>
+ * <p>A failed launch, a component that could not be installed, and an exit mid-run all become one reason both sides
+ * can read directly (for example "could not prepare the Claude Code runtime components"), which the layer above
+ * delivers back as FAILED instead of leaving the request stuck in "running".</p>
  *
- * <p>没登录不再直接失败：先由 Memmy 用这个 Agent 引擎自带的登录命令在她电脑上打开浏览器（见 ./login），
- * 登录完成后用同样的参数重跑一次，只重试一次。</p>
+ * <p>Not being signed in no longer fails outright: Memmy first opens a browser on her computer with this Agent engine's
+ * own login command (see ./login), and reruns with the same arguments once she has signed in — one retry only.</p>
  */
 import { ACP_TIMEOUT_MS, AcpError, runAcpAgent, type AcpRunOptions } from "./acp-client.js";
 import { adapterFor, adapterLaunch, ensureAdapter } from "./adapters.js";
@@ -19,7 +22,8 @@ import { assistEnv } from "./shell-env.js";
 import type { AssistRunner } from "../collab-assist-service.js";
 
 /**
- * 按执行方分派：选了 Memmy 自己时在项目下新建一条 Memmy 任务（见 ./memmy-runner），其余 Agent 走 ACP。
+ * Dispatch by executor: when Memmy itself was picked, create a Memmy task under the project (see ./memmy-runner);
+ * other Agents go through ACP.
  */
 export function createAssistRunner(runners: { acp: AssistRunner; memmy: AssistRunner }): AssistRunner {
   return {
@@ -29,17 +33,17 @@ export function createAssistRunner(runners: { acp: AssistRunner; memmy: AssistRu
 
 export interface AcpAssistRunnerOptions {
   env?: NodeJS.ProcessEnv;
-  /** 单次请求上限，默认 30 分钟。 */
+  /** Per-request upper bound; defaults to 30 minutes. */
   timeoutMs?: number;
-  /** 本机状态目录，默认 ~/.memmy；适配器也装在这下面。 */
+  /** Local state directory, ~/.memmy by default; adapters are installed under it too. */
   home?: string;
-  /** QwenWork 应用包位置，测试可注入。 */
+  /** QwenWork app bundle locations; injectable in tests. */
   qwenWorkAppDirs?: readonly string[];
-  /** 等登录完成的上限，默认 5 分钟。 */
+  /** Upper bound for waiting for sign-in to finish; defaults to 5 minutes. */
   loginTimeoutMs?: number;
 }
 
-/** 一次执行要用什么命令、参数、环境变量：装好适配器之后才定得下来。 */
+/** What command, arguments and environment one run needs: only settled once the adapter is installed. */
 interface AssistLaunch {
   command: string;
   args: readonly string[];
@@ -49,13 +53,15 @@ interface AssistLaunch {
 }
 
 export function createAcpAssistRunner(options: AcpAssistRunnerOptions = {}): AssistRunner {
-  // 单次执行的上限：没配时按产品内置的 30 分钟，与 Memmy 自己执行那边一致。
-  // 并行化之后这条不能少：挂住的请求不会再挡住别人，但它自己必须能结束。
+  // Per-run upper bound: the product default of 30 minutes when unset, matching Memmy's own execution side.
+  // After parallelization this cannot be dropped: a stuck request no longer blocks others, but it still has to end
+  // itself.
   const timeoutMs = options.timeoutMs ?? ACP_TIMEOUT_MS;
   /**
-   * 协助用的环境变量：打包后的 Memmy 进程 PATH 只有系统默认目录，要补上用户登录 shell 的那一份
-   * （见 ./shell-env），否则 Homebrew / nvm 装的 npm、node 与各 Agent 的命令行都找不到。
-   * 第一次真的要执行时才读：读一次要起一个登录 shell，不该拖慢启动。
+   * Environment variables for assists: the packaged Memmy process has only the system default directories on PATH, so
+   * the user's login shell copy has to be added (see ./shell-env); otherwise npm, node and every Agent's CLI installed
+   * through Homebrew / nvm cannot be found. Read only on the first real execution: one read starts a login shell and
+   * should not slow down startup.
    */
   let prepared: NodeJS.ProcessEnv | null = null;
   const assistEnvironment = (): NodeJS.ProcessEnv => (prepared ??= options.env ?? assistEnv());
@@ -64,7 +70,8 @@ export function createAcpAssistRunner(options: AcpAssistRunnerOptions = {}): Ass
       const name = assistAgentName(input.agent);
       const env = assistEnvironment();
 
-      // 需要适配器的 Agent：没有就地装一次。装的过程作为一步进展显示出来，避免界面一直静着。
+      // Agents that need an adapter: install it on the spot when missing. The installation shows up as a progress step
+      // so the UI is not left silent.
       const adapter = await ensureAdapter(input.agent, {
         ...(options.home === undefined ? {} : { home: options.home }),
         env,
@@ -76,12 +83,14 @@ export function createAcpAssistRunner(options: AcpAssistRunnerOptions = {}): Ass
 
       const recipe = assistRecipe(input.agent, env);
       if (!recipe) {
-        // 不认识这个执行方：要么是手动添加的 Agent（Memmy 不读它的记录，也不驱动它），要么是被撤掉了。
+        // Unknown executor: either a manually added Agent (Memmy neither reads its records nor drives it) or one that
+        // was removed.
         throw new AcpError(`${name} 不能由 Memmy 在这台电脑上启动`, "unavailable");
       }
 
       const launch = (): AssistLaunch => {
-        // DeepSeek Harness 的入口与环境变量要单独解析：桌面版自带的引擎优先，参数里还要叠上模型补丁。
+        // DeepSeek Harness's entry point and environment variables are resolved separately: the engine bundled with the
+        // desktop build comes first, and the model patch is layered onto the arguments.
         if (input.agent === DEEPSEEK_HARNESS_SOURCE_ID) {
           const resolved = deepSeekHarnessLaunch({
             env,
@@ -90,15 +99,17 @@ export function createAcpAssistRunner(options: AcpAssistRunnerOptions = {}): Ass
           if (!resolved.ok) throw new AcpError(`${name} 未启动：${resolved.reason}`, "unavailable");
           return { command: resolved.command, args: resolved.args, env: resolved.env };
         }
-        // 适配器用自己的运行环境跑包内入口（见 ./adapters 的 adapterLaunch）：
-        // 这台电脑没有 node 也能执行。引擎路径单独传给适配器，用它装在本机的那一份。
+        // The adapter runs its package entry on its own runtime (see adapterLaunch in ./adapters): it works on
+        // machines without node. The engine path is passed to the adapter separately so it uses the copy installed
+        // here.
         const adapterSpec = adapterFor(input.agent)
           ? adapterLaunch(adapterFor(input.agent)!, { env, ...(options.home === undefined ? {} : { home: options.home }) })
           : null;
         const engine = input.agent === "qwenwork" ? qwenWorkEngine(env, options.qwenWorkAppDirs) : null;
         const engineEnv = agentEngineEnv(input.agent, env);
-        // 适配器只带翻译层，引擎用本机那一份：没有引擎时先把话说清楚，
-        // 不要让适配器自己去 require 它没带的引擎包（那会报一句对方看不懂的 module not found）。
+        // The adapter carries only the translation layer and the engine comes from this machine: say so clearly when
+        // the engine is missing, rather than letting the adapter require an engine package it does not ship (which
+        // surfaces as a module-not-found message the other side cannot interpret).
         if (adapterSpec && input.agent === "codex" && !engineEnv.CODEX_PATH) {
           throw new AcpError(`${name} 未启动：这台电脑上没有找到 Codex，先安装 Codex 再试`, "unavailable");
         }
@@ -128,13 +139,15 @@ export function createAcpAssistRunner(options: AcpAssistRunnerOptions = {}): Ass
           command: current.command,
           args: current.args,
           cwd: input.cwd,
-          // 拉起 Agent 时也要带上补好的 PATH：Agent 自己的工具要靠它找到 node、git 这些命令。
+          // The corrected PATH goes along when launching the Agent too: the Agent's own tools rely on it to find node,
+          // git and the like.
           env: mergedEnv(env, current.env),
           prompt: input.prompt,
           agentName: name,
           ...(current.sessionConfig ? { sessionConfig: current.sessionConfig } : {}),
           ...(current.sessionMode ? { sessionMode: { ...current.sessionMode } } : {}),
-          // 这次执行是自动开始的（deny）还是她点过允许的（allow）：取不到时按拒绝处理。
+          // Whether this run started automatically (deny) or after she approved it (allow): when unavailable it is
+          // treated as denied.
           approval: input.approval ?? "deny",
           ...(input.onSkipped ? { onSkipped: input.onSkipped } : {}),
           ...(input.sessionId ? { sessionId: input.sessionId } : {}),
@@ -150,7 +163,8 @@ export function createAcpAssistRunner(options: AcpAssistRunnerOptions = {}): Ass
         return await runOnce();
       } catch (error) {
         if (!(error instanceof AcpError) || error.kind !== "unauthenticated") throw error;
-        // 没登录：先替她发起这个 Agent 自己的登录，登录完成后重跑一次，只重试一次。
+        // Not signed in: start this Agent's own sign-in on her behalf first, then rerun once after it finishes — one
+        // retry only.
         const outcome: AssistSignInOutcome = await signIn({
           sourceId: input.agent,
           name,
@@ -172,12 +186,14 @@ export function createAcpAssistRunner(options: AcpAssistRunnerOptions = {}): Ass
 }
 
 /**
- * 要传给适配器的引擎路径：适配器不打包引擎本体，用它自己装在本机的那一份。
+ * The engine path to pass to the adapter: the adapter does not bundle the engine itself and uses the copy installed on
+ * this machine.
  *
- * <p>Codex 的适配器读 `CODEX_PATH`（见 codex-acp 的 dist：`process.env["CODEX_PATH"]` 优先，
- * 没有时才去找它自己依赖里的 `@openai/codex`）。这里指到本机已装的 `codex`，
- * Windows 上是官方安装器放在 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` 的那一份
- * （见 ./executables 的 agentDirectories）。找不到时不传，由适配器报它自己的原因。</p>
+ * <p>The Codex adapter reads `CODEX_PATH` (see codex-acp's dist: `process.env["CODEX_PATH"]` takes precedence, and
+ * only when absent does it look for `@openai/codex` among its own dependencies). This points at the `codex` installed
+ * here, which on Windows is the copy the official installer places in `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`
+ * (see agentDirectories in ./executables). When none is found nothing is passed, and the adapter reports its own
+ * reason.</p>
  */
 function agentEngineEnv(sourceId: string, env: NodeJS.ProcessEnv): Record<string, string> {
   if (sourceId !== "codex") return {};
@@ -185,7 +201,10 @@ function agentEngineEnv(sourceId: string, env: NodeJS.ProcessEnv): Record<string
   return engine ? { CODEX_PATH: engine } : {};
 }
 
-/** 执行用的环境变量：补好的 PATH 加上配方自己要的那几个变量（值都是确定的字符串）。 */
+/**
+ * Environment variables for execution: the corrected PATH plus the variables the recipe itself wants (all values are
+ * definite strings).
+ */
 function mergedEnv(
   base: NodeJS.ProcessEnv,
   extra?: Readonly<Record<string, string>>
@@ -198,9 +217,9 @@ function mergedEnv(
   return merged;
 }
 
-/** 登录没成时给双方看的原因：直接说没成什么，不用比喻。 */
+/** The reason shown to both sides when sign-in fails: state plainly what did not happen, without metaphors. */
 function signInFailure(name: string, outcome: Exclude<AssistSignInOutcome, "ok" | "cancelled">): string {
-  // 没有可代为执行的登录命令：只能请她在自己电脑上登录一次。
+  // No login command can be run on her behalf: all that is left is to ask her to sign in once on her own computer.
   if (outcome === "unsupported") return `${name} 没有登录，在这台电脑上登录后再试`;
   if (outcome === "timeout") return `${name} 的登录页长时间没有完成，完成登录后再试`;
   return `${name} 的登录没有完成，完成登录后再试`;

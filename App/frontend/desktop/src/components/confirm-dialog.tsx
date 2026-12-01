@@ -28,10 +28,11 @@ export interface ConfirmDialogProps {
   title?: string;
   width?: ConfirmDialogSizeValue;
   /**
-   * 这次没做成的理由，直接写在正文下方。
+   * Why this attempt did not succeed, written directly below the body.
    *
-   * 有确认弹窗的操作失败时，弹窗不关、原因就地显示：人已经点过一次确认，把他推回原来的界面
-   * 再另找一句提示，等于让他猜刚才发生了什么。
+   * When an operation behind a confirm dialog fails, the dialog stays open and the reason is shown in place: the
+   * person already confirmed once, and pushing them back to the previous screen to hunt for another hint would
+   * leave them guessing what just happened.
    */
   error?: ReactNode;
   onCancel?: () => void;

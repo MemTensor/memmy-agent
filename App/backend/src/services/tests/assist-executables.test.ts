@@ -18,7 +18,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-/** 一个只放了给定命令的 PATH 目录。 */
+/** A PATH directory holding only the given commands. */
 function binWith(...commands: string[]): string {
   const root = mkdtempSync(join(tmpdir(), "memmy-assist-exec-"));
   roots.push(root);
@@ -32,7 +32,7 @@ function binWith(...commands: string[]): string {
   return bin;
 }
 
-/** 一个「存在的文件」集合：Windows 的路径在别的平台上打不开，用注入代替文件系统。 */
+/** A set of "files that exist": Windows paths cannot be opened on other platforms, so injection replaces the filesystem. */
 function existsIn(files: readonly string[]): (path: string) => boolean {
   const set = new Set(files);
   return (path) => set.has(path);
@@ -40,7 +40,7 @@ function existsIn(files: readonly string[]): (path: string) => boolean {
 
 describe("findExecutable", () => {
   it("looks through the PATH directories and the usual places", () => {
-    // 命令名里没有目录，只能靠在 PATH 与常见目录里找。
+    // The command name carries no directory, so it can only be found on PATH and in the usual directories.
     const bin = binWith("memmy-only-here");
     expect(findExecutable("memmy-only-here", { PATH: bin } as NodeJS.ProcessEnv)).toBe(join(bin, "memmy-only-here"));
   });
@@ -48,22 +48,23 @@ describe("findExecutable", () => {
   it("takes a path as a path instead of joining it to every PATH directory", () => {
     const bin = binWith("memmy-by-path");
     const file = join(bin, "memmy-by-path");
-    // 绝对路径只判断存在性；同一份透传给别的目录拼一遍会得到一个不存在的路径。
+    // An absolute path only has its existence checked; joining it onto another directory produces a path that does not
+    // exist.
     expect(findExecutable(file, { PATH: "/nonexistent" } as NodeJS.ProcessEnv)).toBe(file);
     expect(findExecutable(join(bin, "missing"), { PATH: "/nonexistent" } as NodeJS.ProcessEnv)).toBeNull();
-    // 带目录的相对写法按路径处理，不去 PATH 上拼。
+    // A relative form that carries a directory is treated as a path and never looked up on PATH.
     expect(findExecutable("./bin/memmy-by-path", { PATH: bin } as NodeJS.ProcessEnv)).toBeNull();
   });
 
   it("returns null when nothing matches", () => {
     expect(findExecutable("memmy-nowhere", { PATH: binWith() } as NodeJS.ProcessEnv, {
-      // 常见目录里可能有同名的东西，这里只认注入进来的那一份。
+      // The usual directories may hold something with the same name; only the injected copy counts here.
       exists: () => false
     })).toBeNull();
   });
 
   it("splits PATH with semicolons on Windows and finds the .cmd behind the command name", () => {
-    // Windows 的 PATH 用 `;` 分隔，命令名不带后缀，实际文件是 `.cmd`。
+    // On Windows PATH is separated by `;`, the command name carries no suffix, and the actual file is `.cmd`.
     const exists = existsIn(["C:\\tools\\cursor-agent.cmd"]);
     const found = findExecutable(
       "cursor-agent",
@@ -74,7 +75,8 @@ describe("findExecutable", () => {
   });
 
   it("does not split a Windows PATH with colons", () => {
-    // 用 `:` 切会把两段拼成一个不存在的目录：这条用例防的就是只改分隔符漏改这一处的情况。
+    // Splitting on `:` joins the two parts into a directory that does not exist: this case guards the spot where only
+    // the separator was changed.
     const exists = existsIn(["C:\\tools\\cursor-agent.cmd"]);
     expect(findExecutable(
       "cursor-agent",
@@ -84,7 +86,7 @@ describe("findExecutable", () => {
   });
 
   it("falls back to the default PATHEXT when the environment has none", () => {
-    // 打包后的环境可能没有 PATHEXT，默认的那四个后缀仍要能命中。
+    // A packaged environment may have no PATHEXT, and the four default suffixes still have to match.
     const exists = existsIn(["C:\\Windows\\npm.EXE"]);
     expect(findExecutable("npm", { PATH: "C:\\Windows" } as NodeJS.ProcessEnv, {
       platform: "win32",
@@ -101,7 +103,7 @@ describe("findExecutable", () => {
   });
 
   it("only looks at PATHEXT on Windows", () => {
-    // macOS / Linux 上命令本身就是文件名，不应该自己去拼后缀。
+    // On macOS and Linux the command is the file name itself, so no suffix should be appended.
     const bin = binWith("memmy-no-suffix");
     const exists = existsIn([join(bin, "memmy-no-suffix.cmd")]);
     expect(findExecutable("memmy-no-suffix", { PATH: bin, PATHEXT: ".CMD" } as NodeJS.ProcessEnv, { exists })).toBeNull();
@@ -116,8 +118,8 @@ describe("findExecutable", () => {
   });
 
   it("reads the environment block's `Path` spelling", () => {
-    // Windows 的环境块里写的是 `Path`；`{...process.env}` 复制成普通对象后没有大小写不敏感的代理，
-    // 只认 env.PATH 会真的读不到。
+    // The Windows environment block spells it `Path`; `{...process.env}` copied into a plain object has no
+    // case-insensitive proxy, so reading only env.PATH really finds nothing.
     const exists = existsIn(["C:\\tools\\opencode.cmd"]);
     expect(findExecutable("opencode", { Path: "C:\\tools" } as NodeJS.ProcessEnv, {
       platform: "win32",
@@ -126,8 +128,9 @@ describe("findExecutable", () => {
   });
 
   it("prefers the .cmd over the extensionless sh shim npm writes beside it", () => {
-    // npm 的 bin-links 在 Windows 上给每个命令同时写三份：无后缀的 sh 脚本、`.cmd`、`.ps1`。
-    // 无后缀那份是给 posix shell 的，spawn 会 ENOENT；先试它就会选中一个「存在但跑不了」的文件。
+    // npm's bin-links writes three files per command on Windows: an extensionless sh script, `.cmd` and `.ps1`.
+    // The extensionless one is for a posix shell and spawn fails with ENOENT, so trying it first selects a file that
+    // exists but cannot run.
     const exists = existsIn(["C:\\tools\\opencode", "C:\\tools\\opencode.cmd"]);
     expect(findExecutable("opencode", { PATH: "C:\\tools", PATHEXT: ".COM;.EXE;.BAT;.CMD" } as NodeJS.ProcessEnv, {
       platform: "win32",
@@ -136,7 +139,8 @@ describe("findExecutable", () => {
   });
 
   it("still falls back to an extensionless file when no suffixed one exists", () => {
-    // 确实是 PE 可执行文件时仍要能认出来：无后缀候选只是排到最后，不是被删掉。
+    // A genuine PE executable still has to be recognised: the extensionless candidate is only ordered last, not
+    // removed.
     const exists = existsIn(["C:\\tools\\native-tool"]);
     expect(findExecutable("native-tool", { PATH: "C:\\tools", PATHEXT: ".EXE" } as NodeJS.ProcessEnv, {
       platform: "win32",
@@ -157,7 +161,7 @@ describe("findExecutable", () => {
 
 describe("splitPathList / joinPathList", () => {
   it("keeps POSIX directories as they are", () => {
-    // 目录名里可能有空格，posix 上不做 trim。
+    // Directory names may contain spaces, and nothing is trimmed on posix.
     expect(splitPathList("/usr/bin:/Users/a b/bin::/bin")).toEqual(["/usr/bin", "/Users/a b/bin", "/bin"]);
     expect(joinPathList(["/usr/bin", "/bin"])).toBe("/usr/bin:/bin");
   });
@@ -181,7 +185,7 @@ describe("lookupDirs", () => {
     expect(dirs).toContain("C:\\Users\\q sun\\AppData\\Local\\Microsoft\\WindowsApps");
     expect(dirs).toContain("C:\\Users\\q sun\\AppData\\Roaming\\npm");
     expect(dirs).toContain("C:\\Program Files");
-    // macOS 的目录在 Windows 上没有意义。
+    // macOS directories are meaningless on Windows.
     expect(dirs).not.toContain("/opt/homebrew/bin");
   });
 
@@ -204,7 +208,8 @@ describe("shellLaunch", () => {
   });
 
   it("hands a .cmd to cmd.exe and quotes every part of the command line", () => {
-    // `.cmd` 是批处理脚本，Node 直接 spawn 会 ENOENT；带空格的目录也不能在空格处断开。
+    // `.cmd` is a batch script and Node cannot spawn it directly, and a directory with spaces must not be split at the
+    // space.
     const spec = shellLaunch(
       "C:\\Users\\q sun\\AppData\\Roaming\\npm\\npm.cmd",
       ["install", "--prefix", "C:\\Users\\q sun\\.memmy\\assist\\adapters", "pkg@^1.0.0"],
@@ -212,7 +217,8 @@ describe("shellLaunch", () => {
     );
     expect(spec.command).toBe("C:\\Windows\\system32\\cmd.exe");
     expect(spec.args.slice(0, 3)).toEqual(["/d", "/s", "/c"]);
-    // 整条命令再包一层引号：cmd 的 `/s` 会去掉最外层那一对，剩下的正好是排好引号的命令。
+    // Wrap the whole command in one more pair of quotes: cmd's `/s` strips the outermost pair and what remains is the
+    // properly quoted command.
     expect(spec.args[3]).toBe(
       '""C:\\Users\\q sun\\AppData\\Roaming\\npm\\npm.cmd" "install" "--prefix" '
       + '"C:\\Users\\q sun\\.memmy\\assist\\adapters" "pkg@^1.0.0""'
@@ -221,7 +227,8 @@ describe("shellLaunch", () => {
   });
 
   it("switches an extensionless command to the .cmd beside it", () => {
-    // 拿到无后缀路径时不包装就 spawn，Windows 上会 ENOENT；同名 `.cmd` 在就改走它。
+    // Resolving to the extensionless path and spawning it directly fails with ENOENT on Windows; a `.cmd` of the same
+    // name next to it is used instead.
     const spec = shellLaunch("C:\\tools\\opencode", ["acp"], {
       platform: "win32",
       env: { ComSpec: "C:\\Windows\\system32\\cmd.exe" } as NodeJS.ProcessEnv,
@@ -232,7 +239,7 @@ describe("shellLaunch", () => {
   });
 
   it("hands a bare command to cmd.exe when the caller asks for it", () => {
-    // npm 装的命令行程序在 PATH 上只有不带后缀的名字，靠 cmd 自己的 PATHEXT 解析。
+    // Command-line tools installed by npm appear on PATH without a suffix, and cmd's own PATHEXT resolves them.
     const spec = shellLaunch("npm", ["install"], { platform: "win32", always: true, env: {} as NodeJS.ProcessEnv });
     expect(spec.command).toBe("cmd.exe");
     expect(spec.args).toEqual(["/d", "/s", "/c", '""npm" "install""']);
@@ -245,8 +252,8 @@ describe("shellLaunch", () => {
 
 describe("desktop app engines on Windows", () => {
   /**
-   * 已安装包仓库的查询：真实安装上是一次 `reg query <仓库> /f <包名前缀> /k`，
-   * 再对每个包 `reg query <仓库>\<包名> /v PackageRootFolder`。
+   * Lookup of installed packages in the registry: a real install runs `reg query <registry> /f <name prefix> /k`
+   * and then `reg query <registry>\<package> /v PackageRootFolder` for each package.
    */
   const REPOSITORY = "HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
   const HIVE = "HKEY_CURRENT_USER\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
@@ -268,7 +275,7 @@ describe("desktop app engines on Windows", () => {
     return { readRegistry, queries };
   }
 
-  /** 只有列出来的路径算存在：真实 Windows 路径在 macOS 上打不开，必须注入。 */
+  /** Only the listed paths count as existing: real Windows paths cannot be opened on macOS, so they have to be injected. */
   function onlyThese(paths: readonly string[]) {
     const present = new Set(paths.map((path) => path.toLowerCase()));
     return (candidate: string) => present.has(candidate.toLowerCase());
@@ -287,7 +294,8 @@ describe("desktop app engines on Windows", () => {
   });
 
   it("finds the engine inside the ChatGPT desktop package", () => {
-    // 官网下载与 Store 渠道是同一个 MSIX 包；目录不能枚举，但精确路径可执行。
+    // The website download and the Store channel are the same MSIX package; the directory cannot be enumerated but an
+    // exact path can be executed.
     const name = "OpenAI.Codex_26.1120.6357.0_arm64__2p2nqsd0c76g0";
     const root = `C:\\Program Files\\WindowsApps\\${name}`;
     const engine = `${root}\\app\\resources\\codex.exe`;
@@ -301,7 +309,8 @@ describe("desktop app engines on Windows", () => {
   });
 
   it("skips a package that has no engine and keeps looking", () => {
-    // 同一台机器上还有 CodexPrimaryRuntime 这种不含引擎的运行时包，且它版本更高。
+    // The same machine also has runtime packages such as CodexPrimaryRuntime that contain no engine, and that one has
+    // a higher version.
     const runtime = "OpenAI.CodexPrimaryRuntime.v26-1123-915-0_26.1123.915.0_arm64__3k8sg7r9htsxt";
     const app = "OpenAI.Codex_26.1120.6357.0_arm64__2p2nqsd0c76g0";
     const runtimeRoot = `C:\\Program Files\\WindowsApps\\${runtime}`;
@@ -372,12 +381,14 @@ describe("desktop app engines on Windows", () => {
     expect(findExecutable("codex", WINDOWS_ENV, options)).toBe(engine);
     const afterFirst = queries.length;
     expect(findExecutable("codex", WINDOWS_ENV, options)).toBe(engine);
-    // 第二次直接命中缓存：协助面板每次刷新都会问一遍能不能用，不该每次起一个 reg.exe。
+    // The second call hits the cache directly: the assist panel asks whether it can be used on every refresh and must
+    // not start a reg.exe each time.
     expect(queries.length).toBe(afterFirst);
   });
 
   it("looks again once the cached engine is gone", () => {
-    // App 自动更新后包目录换了名字，旧路径不见了：不能一直返回那个已经不存在的路径。
+    // After an app update the package directory is renamed and the old path disappears: a path that no longer exists
+    // must not be returned forever.
     const oldName = "OpenAI.Codex_26.1120.6357.0_arm64__2p2nqsd0c76g0";
     const newName = "OpenAI.Codex_26.3000.1.0_arm64__cccccccccccccccc";
     const oldEngine = `C:\\Program Files\\WindowsApps\\${oldName}\\app\\resources\\codex.exe`;
@@ -401,7 +412,8 @@ describe("desktop app engines on Windows", () => {
 
 describe("splitCommandLine", () => {
   it("keeps a quoted Windows path in one piece", () => {
-    // 覆盖值的用法就是这样：Windows 默认安装路径自带空格，按空白切会把命令切成 `C:\Program`。
+    // That is how the override value is used: the default Windows install path contains a space, and splitting on
+    // whitespace cuts the command to `C:\Program`.
     expect(splitCommandLine('"C:\\Program Files\\WindowsApps\\OpenAI.Codex\\codex.exe" app-server'))
       .toEqual(["C:\\Program Files\\WindowsApps\\OpenAI.Codex\\codex.exe", "app-server"]);
   });

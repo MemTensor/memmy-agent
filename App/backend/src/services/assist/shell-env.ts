@@ -1,26 +1,29 @@
 /**
- * 协助用的环境变量：把用户登录 shell 的 PATH 补进来。
+ * Environment variables for assist: fold the PATH of the user's login shell into the environment.
  *
- * <p>打包后的 Memmy 从 Dock 启动时，进程 PATH 只有系统默认的几个目录，不读 {@code ~/.zshrc}。
- * Homebrew、nvm、fnm、volta 装的 npm / node，以及各 Agent 的命令行都装在这些目录里，按进程 PATH
- * 去找一个都找不到；{@code npm} 本身还是 {@code #!/usr/bin/env node} 脚本，PATH 上没有 node 时
- * 即使按绝对路径找到它也跑不起来。因此第一次需要时读一次用户登录 shell 的 PATH，进程内缓存。</p>
+ * <p>When the packaged Memmy is started from the Dock, the process PATH only holds the few default system
+ * directories and does not read {@code ~/.zshrc}. npm / node installed by Homebrew, nvm, fnm or volta, and the
+ * command lines of every Agent, live in those directories, so a lookup limited to the process PATH finds none
+ * of them; {@code npm} itself is a {@code #!/usr/bin/env node} script, and even when found by an absolute path
+ * it cannot start without node on PATH. The login shell PATH is therefore read once on first need and cached
+ * in-process.</p>
  *
- * <p>读取时用定界标记包住 {@code $PATH}：rc 文件经常会打印别的东西（版本提示、首次配置向导），
- * 直接取整段输出会把这些噪音当成 PATH。读取设了短超时，rc 文件里有卡住的命令时退回进程 PATH，
- * 不能让一次读取把协助拖住。Windows 没有这套登录 shell，直接跳过。</p>
+ * <p>The read wraps {@code $PATH} in sentinel markers: rc files often print other things (version banners,
+ * first-run wizards), and taking the whole output would treat that noise as PATH. The read has a short
+ * timeout, so a stuck command in the rc file falls back to the process PATH instead of holding up the assist.
+ * Windows has no such login shell, so it is skipped entirely.</p>
  */
 import { execFileSync } from "node:child_process";
 
 import { joinPathList, lookupDirs, splitPathList } from "./executables.js";
 
-/** 包住 PATH 的定界标记：rc 文件打印的内容不会包含它。 */
+/** The sentinel markers wrapping PATH: content printed by rc files never contains them. */
 const PATH_MARKER = "__MEMMY_ASSIST_PATH__";
 
-/** 读登录 shell 的上限：rc 文件卡住时不能一直等。 */
+/** Upper bound on reading the login shell: it cannot wait forever when an rc file hangs. */
 export const LOGIN_SHELL_TIMEOUT_MS = 5_000;
 
-/** 执行登录 shell 的方式：默认同步执行并带超时，测试可替换。 */
+/** How the login shell is executed: synchronous with a timeout by default, replaceable in tests. */
 export type LoginShellRunner = (
   shell: string,
   script: string,
@@ -29,30 +32,32 @@ export type LoginShellRunner = (
 ) => string | null;
 
 export interface LoginShellPathOptions {
-  /** 读 PATH 时用的环境变量（要读 {@code SHELL} 与 {@code HOME}）。 */
+  /** Environment variables used when reading PATH (it needs {@code SHELL} and {@code HOME}). */
   env?: NodeJS.ProcessEnv;
-  /** 指定登录 shell，默认取 {@code $SHELL}。 */
+  /** Explicit login shell; defaults to {@code $SHELL}. */
   shell?: string;
   timeoutMs?: number;
-  /** 直接当作「读不到」：不需要登录 shell PATH 时用，单测也用它避免真的跑用户 shell。 */
+  /** Treat it as "could not read": used where the login shell PATH is not needed, and by unit tests so they
+   * never run the real user shell. */
   disabled?: boolean;
-  /** 只在测试里替换执行方式。 */
+  /** Replaces the execution method in tests only. */
   run?: LoginShellRunner;
-  /** 只在测试里替换平台判断。 */
+  /** Replaces the platform check in tests only. */
   platform?: NodeJS.Platform;
 }
 
 /**
- * 读一次用户登录 shell 的 PATH；读不到时返回 null（调用方退回进程 PATH）。
- * 这里不缓存，缓存由 {@link loginShellPath} 负责。
+ * Reads the PATH of the user's login shell once; returns null when it cannot be read, and the caller then
+ * falls back to the process PATH. Nothing is cached here, caching is {@link loginShellPath}'s job.
  */
 export function readLoginShellPath(options: LoginShellPathOptions = {}): string | null {
-  // Windows 没有 `zsh -ilc` 这套，也没有 rc 文件里追加 PATH 的习惯。
+  // Windows has no `zsh -ilc` equivalent and no habit of appending to PATH from an rc file.
   if ((options.platform ?? process.platform) === "win32") return null;
   if (options.disabled) return null;
   const env = options.env ?? process.env;
   const shell = (options.shell ?? env.SHELL ?? "").trim();
-  // 没有登录 shell 可用时不必猜：进程 PATH 加上常见目录已经覆盖了大部分安装位置。
+  // Without a login shell there is nothing to guess: the process PATH plus the common directories already
+  // covers most install locations.
   if (!shell) return null;
   const script = `printf '${PATH_MARKER}%s${PATH_MARKER}' "$PATH"`;
   const output = (options.run ?? runLoginShell)(shell, script, env, options.timeoutMs ?? LOGIN_SHELL_TIMEOUT_MS);
@@ -66,14 +71,15 @@ export function readLoginShellPath(options: LoginShellPathOptions = {}): string 
   return value || null;
 }
 
-/** 同步执行登录 shell：超时由 execFileSync 自己杀掉进程，失败一律当作读不到。 */
+/** Run the login shell synchronously: execFileSync kills the process on timeout, and every failure counts as
+ * "could not read". */
 function runLoginShell(shell: string, script: string, env: NodeJS.ProcessEnv, timeoutMs: number): string | null {
   try {
     const output = execFileSync(shell, ["-ilc", script], {
       encoding: "utf8",
       timeout: timeoutMs,
       env,
-      // stderr 里是 rc 文件的噪音与交互提示，不需要。
+      // stderr carries rc file noise and interactive prompts, which are not needed.
       stdio: ["ignore", "pipe", "ignore"],
       maxBuffer: 1024 * 1024
     });
@@ -84,13 +90,15 @@ function runLoginShell(shell: string, script: string, env: NodeJS.ProcessEnv, ti
 }
 
 /**
- * 进程内缓存：登录 shell 的 PATH 在一次运行里不会变，同一个 shell 只读一次。
- * 按 shell 分开存，测试注入别的环境时既不会读到上一份，也不会把真实结果带进来。
+ * In-process cache: the login shell PATH does not change during one run, so the same shell is read only once.
+ * Entries are keyed by shell, so a test that injects another environment neither reads the previous entry nor
+ * brings the real result in.
  */
 const loginShellPathCache = new Map<string, string | null>();
 
 /**
- * 缓存的登录 shell PATH。显式注入 shell 或执行方式时不走缓存，避免测试之间串味。
+ * The cached login shell PATH. An explicitly injected shell or execution method bypasses the cache, so tests
+ * do not leak into each other.
  */
 export function loginShellPath(options: LoginShellPathOptions = {}): string | null {
   if (options.disabled) return null;
@@ -103,18 +111,20 @@ export function loginShellPath(options: LoginShellPathOptions = {}): string | nu
   return loginShellPathCache.get(key) ?? null;
 }
 
-/** 清掉缓存：只在测试里用。 */
+/** Drop the cache: only used in tests. */
 export function resetLoginShellPathCache(): void {
   loginShellPathCache.clear();
 }
 
 /**
- * 协助查找命令用的 PATH：登录 shell 的 PATH 在前，进程自己的 PATH 其次，最后补常见目录，去重后合并。
- * 登录 shell 在前是因为用户实际用的是它那一份（nvm / fnm 的 node 就在里面）。
+ * The PATH used to look up commands for assist: the login shell PATH first, then the process PATH, and the
+ * common directories last, deduplicated and merged. The login shell comes first because it is the one the user
+ * actually works with (the nvm / fnm node lives there).
  *
- * <p>分隔符与常见目录都按平台来：Windows 用 `;` 且没有登录 shell（{@link readLoginShellPath} 直接返回 null），
- * 这时只剩进程 PATH 与 Windows 自己的常见目录。原来固定用 `:` 拼接，在 Windows 上会把整条 PATH
- * 变成一段没人认得的字符串，比不补更糟。</p>
+ * <p>The separator and the common directories are platform-specific: Windows uses `;` and has no login shell
+ * ({@link readLoginShellPath} returns null there), leaving only the process PATH and the Windows common
+ * directories. The code used to join with `:`, which on Windows turned the whole PATH into one string nothing
+ * recognised, worse than not extending it at all.</p>
  */
 export function assistSearchPath(
   basePath: string | undefined,
@@ -130,16 +140,17 @@ export function assistSearchPath(
   };
   push(loginPath ?? undefined);
   push(basePath);
-  // Windows 的常见目录要看 LOCALAPPDATA / ProgramFiles 这些变量，因此把 env 传下去。
+  // Windows common directories depend on variables such as LOCALAPPDATA / ProgramFiles, so pass env down.
   push(joinPathList(lookupDirs(platform, options.env ?? process.env), platform));
   return joinPathList(dirs, platform);
 }
 
 /**
- * 取进程 PATH 的值。
+ * Reads the value of the process PATH.
  *
- * <p>Windows 的环境块里这个键通常写作 `Path`；被复制成普通对象后就不再有任何大小写不敏感的代理，
- * 只读 {@code env.PATH} 会真的读不到，补 PATH 时就把原有的一整条弄丢了。</p>
+ * <p>In a Windows environment block this key is usually spelled `Path`; once the block is copied into a plain
+ * object there is no case-insensitive proxy any more, so reading {@code env.PATH} alone really finds nothing
+ * and extending PATH would lose the whole original value.</p>
  */
 function pathValue(env: NodeJS.ProcessEnv): string | undefined {
   if (env.PATH !== undefined) return env.PATH;
@@ -148,15 +159,15 @@ function pathValue(env: NodeJS.ProcessEnv): string | undefined {
 }
 
 /**
- * 协助用的环境变量：在传入的 env 基础上换掉 PATH。
- * 找命令、判断能不能运行、装适配器、拉起 Agent 与登录命令都用这一份。
+ * Environment variables for assist: replace PATH on top of the given env.
+ * Command lookup, runnability checks, adapter installs, launching Agents and login commands all use this one.
  */
 export function assistEnv(base: NodeJS.ProcessEnv = process.env, options: LoginShellPathOptions = {}): NodeJS.ProcessEnv {
   const loginPath = loginShellPath({ ...options, env: base });
   const platform = options.platform ?? process.platform;
   const env: NodeJS.ProcessEnv = { ...base, PATH: assistSearchPath(pathValue(base), loginPath, { platform, env: base }) };
-  // 原来那份 `Path` 要删掉：同时留两份会在子进程的环境块里出现两个同名变量，
-  // Windows 取哪一条不由我们决定，可能正好取到没补过的那一份。
+  // The original `Path` has to be removed: keeping both would put two same-named variables in the child
+  // process environment block, and Windows decides which one wins, possibly the unextended copy.
   for (const key of Object.keys(env)) {
     if (key !== "PATH" && key.toLowerCase() === "path") delete env[key];
   }

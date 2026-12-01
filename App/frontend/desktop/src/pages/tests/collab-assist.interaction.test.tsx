@@ -118,7 +118,7 @@ afterEach(() => {
   resetDemoGuideStore();
 });
 
-/** 等读取限时授权的两三个请求落地并重画。 */
+/** Waits for the two or three time-limited grant reads to land and the view to repaint. */
 async function flush(): Promise<void> {
   for (let index = 0; index < 4; index += 1) {
     await act(async () => new Promise((resolve) => window.setTimeout(resolve, 0)));
@@ -140,7 +140,7 @@ function client(overrides: Partial<CollabClient> = {}): CollabClient {
       defaultAgent: "memmy"
     }),
     decideAssist: vi.fn().mockResolvedValue(request({ status: "running" })),
-    // 弹窗打开时拉一次详情拿附件正文：默认返回没有附件的那一份。
+    // The dialog reads the detail once when it opens to get attachment bodies; the default response has none.
     assistRequest: vi.fn().mockResolvedValue(request()),
     stopAssist: vi.fn().mockResolvedValue(request({ status: "stopped" })),
     noteAssist: vi.fn().mockResolvedValue(undefined),
@@ -188,7 +188,7 @@ describe("成员协助的授权弹窗", () => {
     expect(document.body.textContent).toContain(
       "Memmy 可在这段时间内直接执行孙起在本项目的后续请求。授权到期自动结束，也可在项目设置中提前结束。"
     );
-    // 四档时长，默认 1 小时；没有永久，也没有 10 分钟。
+    // Four durations with one hour as the default; there is no permanent option and no 10-minute option.
     const options = [...document.querySelectorAll<HTMLButtonElement>("[role=radio]")];
     expect(options.map((item) => item.textContent)).toEqual(["30 分钟", "1 小时", "2 小时", "4 小时"]);
     expect(options.find((item) => item.getAttribute("aria-checked") === "true")?.textContent).toBe("1 小时");
@@ -206,7 +206,8 @@ describe("成员协助的授权弹窗", () => {
     ));
 
     const logos = [...document.querySelectorAll<HTMLImageElement>("button img")].map((item) => item.getAttribute("src") ?? "");
-    // 水彩插画是 512×308 的横图，塞进 15px 方块会被压成一条；Memmy 在这类槽位用应用图标。
+    // The watercolor illustration is a 512x308 landscape image that would be squeezed into a single line
+    // inside a 15px square; Memmy uses the app icon in slots like this.
     expect(logos.some((src) => src.includes("memmy-app-icon"))).toBe(true);
     expect(logos.some((src) => src.includes("memmy-rice"))).toBe(false);
   });
@@ -258,14 +259,14 @@ describe("成员协助的授权弹窗", () => {
     await act(async () => button("Claude Code")?.click());
     expect(document.querySelector('[role="combobox"]')?.textContent).toBe("Claude Code");
 
-    // 宿主下一次轮询把审查结论传进来，当前 Agent 选择仍然保留。
+    // The next host poll delivers the review verdict, and the current Agent choice survives it.
     await act(async () => root.render(page({
       executor: { status: "confirm", reason: "附带的脚本会删除下载目录里的文件" }
     })));
 
     expect(document.body.textContent).toContain("需要你确认：附带的脚本会删除下载目录里的文件");
     expect(document.querySelector('[role="combobox"]')?.textContent).toBe("Claude Code");
-    // 没有因为换了一份数据就重新拉一次 Agent 候选、把选择清掉。
+    // A fresh payload does not fetch the Agent candidates again or reset the choice.
     expect(collab.assistAgents).toHaveBeenCalledTimes(1);
     await act(async () => button("允许这一次")?.click());
     expect(onDecided).toHaveBeenCalledWith({ action: "allow", agent: "claude_code", scope: "once" });
@@ -297,15 +298,16 @@ describe("成员协助的授权弹窗", () => {
     ));
     await flush();
 
-    // 弹窗拿到的是收件箱里的那份（attachments 为 null），按需拉一次带附件正文的详情。
+    // The dialog receives the inbox copy (attachments is null) and fetches the detail carrying attachment
+    // bodies on demand.
     expect(collab.assistRequest).toHaveBeenCalledWith("r1", { withAttachments: true });
     expect(document.body.textContent).toContain("scan-probe.sh");
-    // 默认只看前三条，其余收起。
+    // Only the first three attachments show by default; the rest are collapsed.
     expect(document.body.textContent).toContain("第一条");
     expect(document.body.textContent).not.toContain("第四条");
     await act(async () => button("展开其余 2 条")?.click());
     expect(document.body.textContent).toContain("第四条");
-    // 背景和附件默认折叠，展开后可查看附件原文。
+    // Context and attachments are collapsed by default; expanding them reveals the original attachment text.
     const requestDetails = document.querySelector<HTMLDetailsElement>("details")!;
     expect(requestDetails.open).toBe(false);
     expect(requestDetails.querySelector("summary")?.textContent).toContain("1 个附件");
@@ -330,7 +332,7 @@ describe("执行方的协助任务", () => {
 
     const until = new Date(expiresAt);
     const clock = `${String(until.getHours()).padStart(2, "0")}:${String(until.getMinutes()).padStart(2, "0")}`;
-    // chip 只写是谁的请求；授权方式与到期时间收在悬停提示里。
+    // The chip names only whose request it is; the grant type and the expiry live in the hover tooltip.
     const chip = document.querySelector("[data-collab-assist-chip]");
     expect(chip?.textContent?.startsWith("孙起的 Codex 请求")).toBe(true);
     expect(chip?.getAttribute("data-state")).toBe("running");
@@ -353,19 +355,20 @@ describe("执行方的协助任务", () => {
       return { text: chip?.textContent ?? "", title: chip?.getAttribute("title") ?? null, state: chip?.getAttribute("data-state") ?? null };
     }
 
-    // 停下：那句话本身就带名字，不再重复一遍「谁的 Codex 请求」。
+    // Stopped: the sentence already carries the name, so it does not repeat "whose Codex request".
     const stopped = await chipText(request({ status: "stopped", stoppedBy: "requester", agent: "memmy", scope: "once" }));
     expect(stopped.text).toBe("孙起停止了这次执行");
     expect(stopped.state).toBe("stopped");
-    // 没跑完：先写是谁的请求，再写原因。
+    // Unfinished: it names whose request it is first, then states the reason.
     const failed = await chipText(request({ status: "failed", failure: "Cursor 没有响应", agent: "memmy", scope: "once" }));
     expect(failed.text).toBe("孙起的 Codex 请求 · 没有完成：Cursor 没有响应");
     expect(failed.title).toContain("没有完成：Cursor 没有响应");
-    // 跑完：只剩状态，结果已经发给她。顺利做完不是「停下」，chip 保持成功那一档（绿），不能变红。
+    // Done: only the state remains because the result was already delivered. Finishing successfully is not
+    // "stopped", so the chip stays in the success tier (green) and never turns red.
     const done = await chipText(request({ status: "done", agent: "memmy", scope: "once" }));
     expect(done.text).toBe("孙起的 Codex 请求 · 已完成");
     expect(done.state).toBe("done");
-    // 拒绝、过期、撤回这些才是没能做成的那一档。
+    // Rejected, expired and cancelled are the ones that belong to the failed tier.
     for (const status of ["rejected", "expired", "cancelled", "failed"] as const) {
       const other = await chipText(request({ status, agent: "memmy", scope: "once" }));
       expect(other.state, status).toBe("stopped");
@@ -390,7 +393,7 @@ describe("执行方的协助任务", () => {
     expect(document.body.textContent).toContain("这次将由 Memmy 在同一个会话里继续执行");
     expect(button("不允许")).toBeTruthy();
     expect(button("限时直接执行")).toBeTruthy();
-    // 候选与授权弹窗是同一份。
+    // The candidate list and the authorization dialog read the same payload.
     expect(collab.assistAgents).toHaveBeenCalledWith("p1", REQUESTER.userId);
     await act(async () => button("允许这一次")?.click());
     expect(collab.decideAssist).toHaveBeenCalledWith("r2", { action: "allow", agent: "memmy", scope: "once" });
@@ -446,7 +449,7 @@ describe("执行方的协助任务", () => {
         <CollabAssistTaskDock view={view} collab={client()} onChanged={() => undefined} />
       </I18nProvider>
     ));
-    // 结果与过程都在会话里看得见，输入框上方不再重复一遍。
+    // Result and process are both visible in the session, so nothing repeats above the input box.
     expect(document.body.textContent).toBe("");
   });
 
@@ -462,7 +465,7 @@ describe("执行方的协助任务", () => {
     ].join("\n");
     const envelope = parseAssistEnvelope(content);
     expect(envelope?.kind).toBe("request");
-    // 不再画卡片：交给标准气泡一段 Markdown。
+    // No custom card any more: a standard bubble renders one piece of Markdown.
     const text = assistRequestBubbleText(envelope!, (key, values) => {
       const table: Record<string, string> = {
         "collab.assist.bubbleTitle": "{name}请你协助",
@@ -488,7 +491,7 @@ describe("发起方在 Memmy 中", () => {
         <CollabAssistTaskDock view={{ executing: null, requested: [waiting] }} collab={client()} onChanged={() => undefined} />
       </I18nProvider>
     ));
-    // 请求卡片在会话里（见 home-page 的 assistFlow），这里不该再出现一份。
+    // The request card lives in the session (see assistFlow in home-page); it must not appear here too.
     expect(document.body.textContent).not.toContain("请求王雨协助");
 
     await act(async () => root.render(
@@ -496,7 +499,7 @@ describe("发起方在 Memmy 中", () => {
         <CollabAssistTaskDock view={{ executing: null, requested: [{ ...waiting, status: "done", delivered: true }] }} collab={client()} onChanged={() => undefined} />
       </I18nProvider>
     ));
-    // 结果回写之后同样只由会话里的两张卡片承接。
+    // Once the result is written back, the two cards in the session still carry it on their own.
     expect(document.body.textContent).not.toContain("请求王雨协助");
 
     const result = parseAssistEnvelope([
@@ -520,7 +523,7 @@ describe("发起方在 Memmy 中", () => {
     ));
     expect(document.body.textContent).toContain("王雨的 Memmy 完成了协助");
     expect(document.body.textContent).toContain("总大小14G");
-    // 正文里的列表留在正文里，不被当成逐项结果。
+    // A list inside the body stays part of the body and is not read as per-item results.
     expect(document.body.textContent).toContain("- sessions：11G");
     expect(document.body.textContent).toContain("以上内容来自王雨的电脑");
     expect(document.body.textContent).not.toContain("请结合这份结果");
@@ -550,12 +553,12 @@ describe("发起方看到的两张卡片", () => {
     expect(document.body.textContent).toContain("请求王雨协助");
     expect(document.body.textContent).not.toContain("第 2 次");
     expect(document.body.textContent).not.toContain("也能在协助会话里看到");
-    // 状态只写一句，不做成胶囊。
+    // The state is written as one plain sentence, not as a pill.
     const state = document.querySelector<HTMLElement>("[data-collab-assist-state]");
-    // 排在过程里：状态跟在动词后面同一行，与工具行那条说明同一种排法。
+    // It sits in the process: the state follows the verb on the same line, laid out like the tool row note.
     expect(state?.textContent).toBe("已完成");
     expect(state?.className).toContain("agent-activity-timeline-item__detail");
-    // 结果归结果卡片：请求卡片上不再有「由谁执行 · 用时」那一行。
+    // The result belongs to the result card; the request card no longer carries an "executed by · took" row.
     expect(document.body.textContent).not.toContain("用时");
   });
 
@@ -591,7 +594,7 @@ describe("发起方看到的两张卡片", () => {
         />
       </I18nProvider>
     ));
-    // 只显示用时与授权时间：不再写「由谁执行」。
+    // It shows only duration and grant time; "executed by" is gone.
     expect(document.body.textContent).toContain("用时 9 秒");
     expect(document.body.textContent).toContain("30 分钟内直接执行");
     expect(document.body.textContent).not.toContain("由王雨的 Memmy 执行");
@@ -625,12 +628,13 @@ describe("发起方停下执行中的请求", () => {
       </I18nProvider>
     ));
     expect(document.body.textContent).toContain("正在执行");
-    // 执行中也能自己停：位置与样式同等待授权时的「撤回」。
+    // A running request can be stopped here too, placed and styled like "Withdraw" while awaiting a grant.
     await act(async () => button("停止")?.click());
     expect(collab.cancelAssist).toHaveBeenCalledWith("r1");
     expect(onChanged).toHaveBeenCalledWith(expect.objectContaining({ status: "stopped" }));
 
-    // 卡片由持有请求的那一层重画：换成停下的这一份后，按钮消失、写明是你停的。
+    // The layer holding the request repaints the card: with the stopped copy the button disappears and the
+    // card states that you stopped it.
     await act(async () => root.render(
       <I18nProvider language="zh-CN">
         <CollabAssistRequestCard request={running({ status: "stopped", stoppedBy: "requester" })} collab={collab} onChanged={onChanged} />
@@ -745,16 +749,16 @@ describe("看板上的协助会话", () => {
     expect(text).toContain("运行命令 sw_vers");
     expect(text).toContain("孙起的 Codex 收到的内容");
     expect(text).toContain("收到，接着看日志。");
-    // 第二轮还没取回结果。
+    // The second round has not received its result yet.
     expect(text).toContain("孙起还没有取回结果");
-    // 回复与说明按 Markdown 渲染，不露出原样的符号。
+    // Replies and notes render as Markdown, with no raw symbols showing.
     expect(text).not.toContain("**");
     expect(document.querySelector("[data-assist-part='reply'] strong")?.textContent).toBe("macOS 15.6");
-    // 工具调用默认收起，展开后是命令与完整的多行输出。
+    // Tool calls are collapsed by default; expanding shows the command and the full multi-line output.
     const tool = document.querySelector<HTMLDetailsElement>("details[data-assist-tool]");
     expect(tool?.open).toBe(false);
     expect(tool?.querySelector("[data-detail='result'] pre")?.textContent).toBe("ProductName: macOS\nProductVersion: 15.6");
-    // 轮次按时间顺序：第 1 次在前。
+    // Rounds follow time order: the first one comes first.
     const rounds = [...document.querySelectorAll("[data-assist-round]")].map((node) => node.getAttribute("data-assist-round"));
     expect(rounds).toEqual(["1", "2"]);
   });
@@ -786,19 +790,19 @@ describe("看板上的协助会话", () => {
     const text = document.body.textContent ?? "";
     expect(text).toContain("发起方 · 孙起的 DeepSeek Harness");
     expect(text).toContain("执行方 · 王雨的 Memmy");
-    // 链上的顺序：发起方的对话在请求之前，收到后的过程在最后。
+    // Chain order: the requester's conversation precedes the request, and the received process comes last.
     const parts = [...document.querySelectorAll("[data-assist-part]")].map((node) => node.getAttribute("data-assist-part"));
     expect(parts.indexOf("origin")).toBeLessThan(parts.indexOf("request"));
     expect(parts.indexOf("reply")).toBeLessThan(parts.indexOf("followup"));
-    // 有发起方记录时不再单列「收到的内容」。
+    // With the requester record present, "received content" is no longer listed separately.
     expect(parts).not.toContain("delivery");
-    // 用户的话按 Markdown；思考默认收起，只露第一行。
+    // The person's words render as Markdown; thinking is collapsed and shows only its first line by default.
     expect(document.querySelector("[data-assist-item='user'] strong")?.textContent).toBe("版本");
     const thinking = [...document.querySelectorAll<HTMLDetailsElement>("details[data-assist-item='thinking']")];
     expect(thinking).toHaveLength(2);
     expect(thinking.every((node) => !node.open)).toBe(true);
     expect(text).toContain("等待协助结果");
-    // 拿到结果的那一步单独突出。
+    // The step that received the result is highlighted on its own.
     const received = document.querySelector("[data-assist-part='followup'] [data-assist-item='received']");
     expect(received?.textContent).toContain("收到的结果");
     expect(received?.textContent).toContain("已完成：版本是 15.6");
@@ -815,7 +819,7 @@ describe("看板上的协助会话", () => {
     });
     const second = request({
       id: "r2", attempt: 2, status: "done", agent: "memmy", scope: "timed", via: "Memmy", reply: "日志正常",
-      // 刚刚结束：发起方还在补传收到后的记录。
+      // Just finished: the requester is still uploading the record of what came back.
       createdAt: "2026-11-05T01:05:00Z", finishedAt: new Date().toISOString(),
       delivery: message,
       origin: [{ kind: "thinking", text: "再问一次。" }],
@@ -832,7 +836,8 @@ describe("看板上的协助会话", () => {
     expect(text).not.toContain("<memmy_assist_result");
     expect(document.querySelector("[data-assist-part='followup'] [data-collab-assist-result]")).not.toBeNull();
     expect(text).toContain("好的，版本一致。");
-    // 第二轮：收到后的记录还没同步，先显示收到的内容（也是卡片）。
+    // Second round: the after-receipt record has not synced yet, so the received content shows first,
+    // as a card too.
     expect(text).toContain("孙起的 Memmy 收到结果之后的记录还在同步。");
     expect(document.querySelector("[data-assist-part='delivery'] [data-collab-assist-result]")).not.toBeNull();
   });
@@ -855,7 +860,7 @@ describe("看板上的协助会话", () => {
           { kind: "text" as const, text: "王雨那边是 macOS 15.6，和我这边一致。" }
         ]
       };
-      // 云端每次返回的都是当时的时间。
+      // The cloud returns the time as of each read.
       let reads = 0;
       const assistThread = vi.fn().mockImplementation(async () => {
         reads += 1;
@@ -870,7 +875,7 @@ describe("看板上的协助会话", () => {
       await act(async () => undefined);
       expect(document.body.textContent).toContain("收到结果之后的记录还在同步。");
 
-      // 看板那一行没有变，面板自己重读到发起方补传的内容。
+      // The board row is unchanged; the panel itself re-reads what the requester uploaded.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(5_000);
       });
@@ -878,7 +883,7 @@ describe("看板上的协助会话", () => {
       expect(text).toContain("王雨那边是 macOS 15.6，和我这边一致。");
       expect(text).not.toContain("还在同步");
 
-      // 30 分钟之后不会再有新内容，停止重读。
+      // Nothing new can arrive after 30 minutes, so re-reading stops.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(31 * 60_000);
       });
@@ -929,7 +934,7 @@ describe("看板上的协助会话", () => {
       expect(panel()?.style.width).toBe("520px");
       expect(handle().getAttribute("aria-label")).toBe("调整协助会话宽度");
 
-      // 按住左边缘往左拖 300：变宽 300。
+      // Drag the left edge 300 to the left: the panel becomes 300 wider.
       await act(async () => {
         handle().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: 1000 }));
       });
@@ -940,7 +945,7 @@ describe("看板上的协助会话", () => {
       expect(panel()?.style.width).toBe("820px");
       expect(window.localStorage.getItem(ASSIST_PANEL_WIDTH_STORAGE_KEY)).toBe("820");
 
-      // 再拖也给看板留出一截：窗口 1600 时最宽 1600 - 48 - 240。
+      // Dragging further still leaves the board a strip: at a 1600 window the maximum is 1600 - 48 - 240.
       await act(async () => {
         handle().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: 700 }));
       });
@@ -950,19 +955,19 @@ describe("看板上的协助会话", () => {
       });
       expect(panel()?.style.width).toBe("1312px");
 
-      // 键盘：右方向键变窄。
+      // Keyboard: the right arrow key narrows it.
       await act(async () => {
         handle().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowRight" }));
       });
       expect(panel()?.style.width).toBe("1296px");
 
-      // 关掉再打开：沿用上次的宽度。
+      // Closing and reopening keeps the last width.
       await act(async () => root.unmount());
       root = createRoot(container);
       await act(async () => render(thread({ agent: "memmy" }, [done])));
       expect(panel()?.style.width).toBe("1296px");
 
-      // 窗口变窄：只收窄显示的宽度，记下的宽度不变。
+      // The window narrows: only the displayed width shrinks, the stored width stays the same.
       await act(async () => {
         Object.defineProperty(window, "innerWidth", { configurable: true, value: 1000 });
         window.dispatchEvent(new Event("resize"));
@@ -970,7 +975,7 @@ describe("看板上的协助会话", () => {
       expect(panel()?.style.width).toBe("712px");
       expect(window.localStorage.getItem(ASSIST_PANEL_WIDTH_STORAGE_KEY)).toBe("1296");
 
-      // 很窄的窗口里面板铺满，不再能拖。
+      // In a very narrow window the panel fills the space and can no longer be dragged.
       await act(async () => {
         Object.defineProperty(window, "innerWidth", { configurable: true, value: 700 });
         window.dispatchEvent(new Event("resize"));
@@ -1000,10 +1005,10 @@ describe("看板上的协助会话", () => {
     );
     await act(async () => render(summary));
     await act(async () => undefined);
-    // 看板那一行变了：再读一次，这次还没返回。
+    // The board row changed, so it reads again; this read has not returned yet.
     await act(async () => render({ ...summary, lastActiveAt: "2026-11-05T02:00:00Z" }));
     expect(assistThread).toHaveBeenCalledTimes(2);
-    // 关掉面板，之后那次读取才返回。
+    // Close the panel, and only then let that read return.
     await act(async () => render(null));
     expect(document.querySelector("[data-collab-assist-conversation]")).toBeNull();
     await act(async () => {
@@ -1111,7 +1116,8 @@ describe("成员协助的宿主", () => {
         <CollabAssistHost collab={collab} enabled onOpenTask={onOpenTask} />
       </I18nProvider>
     ));
-    // 收件箱里的待授权请求直接弹出授权弹窗，Memmy 是默认的执行方。
+    // A pending request in the inbox opens the authorization dialog directly, with Memmy as the default
+    // executor.
     expect(document.body.textContent).toContain("孙起请求你的电脑协助");
 
     await act(async () => button("允许这一次")?.click());
@@ -1121,13 +1127,13 @@ describe("成员协助的宿主", () => {
 
     expect(collab.decideAssist).toHaveBeenCalledWith("r1", { action: "allow", agent: "memmy", scope: "once" });
     expect(onOpenTask).toHaveBeenCalledWith("chat-1");
-    // 不再另开协助视图。
+    // No separate assist view opens.
     expect(document.body.textContent).not.toContain("孙起请求你的电脑协助");
     expect(document.body.textContent).not.toContain("结束授权");
   });
 
   it("演出演示时允许之后也进那条 Memmy 任务，不在看板上停下", async () => {
-    // 引导正停在第四步的授权弹窗上。
+    // The guide is parked on the authorization dialog of step four.
     setDemoGuideStateForTest({
       status: "active",
       phase: "help-dialog",
@@ -1171,8 +1177,9 @@ describe("成员协助的宿主", () => {
       await new Promise((resolve) => setTimeout(resolve, 700));
     });
 
-    // 与正式逻辑同一条路：进那条任务，让人看到协助 chip、执行过程与结果。
-    // 右侧那张协助详情（技术细节、注入的提示词）不是给人看的，绝不能停在那里。
+    // Same path as the real logic: open that task so the person sees the assist chip, the process, the result.
+    // The assist detail on the right (technical details, injected prompt) is not meant for people, so the
+    // guide must never stop there.
     expect(onOpenTask).toHaveBeenCalledWith("chat-1");
     expect(onOpenBoard).not.toHaveBeenCalled();
     expect(getDemoGuideState().phase).toBe("help-running");
@@ -1198,7 +1205,7 @@ describe("成员协助的宿主", () => {
     const collab = client({
       assistInbox: vi.fn().mockResolvedValue({ requests: [inbox] }),
       decideAssist: vi.fn().mockResolvedValue(request({ status: "running", agent: "memmy", scope: "once" })),
-      // 执行方那边失败了：不会再有任务可进，不等满 15 秒。
+      // The executor side failed: no task will ever open, so it does not wait the full 15 seconds.
       assistExecutions: vi.fn().mockResolvedValue([{
         requestId: "r1",
         threadId: "t1",
@@ -1230,7 +1237,7 @@ describe("成员协助的宿主", () => {
     vi.useFakeTimers();
     try {
       Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
-      // 引导正停在第三步的授权弹窗上。
+      // The guide is parked on the authorization dialog of step three.
       setDemoGuideStateForTest({
         status: "active",
         phase: "help-dialog",
@@ -1254,8 +1261,10 @@ describe("成员协助的宿主", () => {
       ));
       expect(document.body.textContent).toContain("孙起请求你的电脑协助");
 
-      // 点了「跳过这一步」：引导整轮收场（第三步跳过就是结束），弹窗必须当场消失。
-      // 以前要等下一轮收件箱轮询（5 秒）才发现请求不在了，人看到的是「点了跳过，窗口还挂着」。
+      // Skip this step was clicked: the guide ends entirely (skipping step three ends it), so the dialog must
+      // disappear at once.
+      // It used to take the next inbox poll (5 seconds) to notice the request was gone, so people saw the
+      // window linger after skipping.
       await act(async () => setDemoGuideStateForTest({
         status: "ended",
         phase: "complete",
@@ -1273,7 +1282,7 @@ describe("成员协助的宿主", () => {
       }));
 
       expect(document.body.textContent).not.toContain("孙起请求你的电脑协助");
-      // 没有等到 5 秒那一拍：收件箱只读过挂载时那一次。
+      // The 5-second tick never came: the inbox was read only once, when the component mounted.
       expect(assistInbox).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
@@ -1320,13 +1329,14 @@ describe("成员协助的宿主", () => {
           </NotificationCenterProvider>
         </I18nProvider>
       ));
-      // 结论还没落地：限时授权有效，先不打扰她。
+      // The verdict is not in yet: the time-limited grant is valid, so do not bother her.
       expect(document.body.textContent).not.toContain("孙起请求你的电脑协助");
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(5_000);
       });
-      // 结论要求她看过：和没有授权的请求一样弹出授权弹窗，原因行一起出来。
+      // The verdict requires her to look: it opens the authorization dialog like a request without a grant,
+      // reason line included.
       expect(document.body.textContent).toContain("孙起请求你的电脑协助");
       expect(document.body.textContent).toContain("需要你确认：附带的脚本会删除下载目录里的文件");
       expect(document.querySelector(".memmy-notification-stack")).toBeNull();
@@ -1414,7 +1424,8 @@ describe("成员协助的宿主", () => {
 
 describe("项目设置的成员协助", () => {
   it("打开设置时就按列表带回的状态画，不等读取回来", async () => {
-    // 云端还没回：开关此刻必须已是列表里的那个状态（开着），不能先画成关着再翻过来。
+    // The cloud has not answered: the switch must already show the state from the list (on) and may not
+    // paint off first and flip back.
     let resolveReading: (() => void) | null = null;
     const collab = client({
       assistReceiving: vi.fn().mockImplementation(() => new Promise((resolve) => {
@@ -1448,7 +1459,7 @@ describe("项目设置的成员协助", () => {
     ));
 
     const toggle = document.querySelector<HTMLButtonElement>("[role=switch]");
-    // 标成还在读：看上去不是「关着」，也不能拨。
+    // Marked as still reading: it does not look off and cannot be toggled.
     expect(toggle?.getAttribute("aria-busy")).toBe("true");
     expect(toggle?.disabled).toBe(true);
   });
@@ -1522,12 +1533,12 @@ describe("项目设置的成员协助", () => {
 
     const toggle = document.querySelector<HTMLButtonElement>("[role=switch]");
     expect(document.body.textContent).toContain("接收协助请求");
-    // 说明不常驻：点问号才出现。
+    // The explanation is not permanent: it appears only when the question mark is clicked.
     expect(document.body.textContent).not.toContain("成员可以请你电脑上的 Agent 执行任务");
     const help = document.querySelector<HTMLButtonElement>("button[aria-label='协助说明']")!;
     await act(async () => help.click());
     expect(document.querySelector("[role='note']")?.textContent).toContain("成员可以请你电脑上的 Agent 执行任务，每次都会先问你");
-    // 点问号只看说明，不切换开关。
+    // Clicking the question mark only shows the explanation and never toggles the switch.
     expect(collab.setAssistReceiving).not.toHaveBeenCalled();
     expect(toggle?.getAttribute("aria-checked")).toBe("false");
     expect(document.querySelector("[aria-label='限时授权']")).toBeNull();
@@ -1537,11 +1548,11 @@ describe("项目设置的成员协助", () => {
     expect(collab.setAssistReceiving).toHaveBeenCalledWith("p1", true);
     expect(document.querySelector("[aria-label='限时授权']")).toBeTruthy();
     expect(document.body.textContent).toContain("· 还剩 43 分钟");
-    // 每日次数上限已经取消：不再说「今天已执行」与「每天最多 20 次」。
+    // The daily cap is gone: it no longer says "run today" or "20 times a day".
     expect(document.body.textContent).not.toContain("今天已执行");
     expect(document.body.textContent).not.toContain("20 次");
     expect(button("结束授权")).toBeTruthy();
-    // 次数与时长限制移到协助请求弹窗里说明，设置这一节不再重复。
+    // Rate and duration limits moved into the assist request dialog; this section no longer repeats them.
     expect(document.body.textContent).not.toContain("单次最长 30 分钟");
   });
 
@@ -1574,12 +1585,12 @@ describe("项目设置的成员协助", () => {
     ));
     await flush();
 
-    // 字段自带「接收协助请求」，不依赖外面的弹窗。
+    // The field carries "Receive assist requests" itself and does not depend on the enclosing dialog.
     expect(document.body.textContent).toContain("接收协助请求");
     expect(document.body.textContent).toContain("孙起");
-    // 头像上只有首字，名字单独一行。
+    // The avatar shows only the initial, and the name sits on its own line.
     expect(document.body.textContent).toContain("孙");
-    // 由哪个 Agent 执行就是下拉本身，文字里不再重复「由 … 执行」。
+    // Which Agent executes is the select itself, so the text no longer repeats "executed by ...".
     const select = document.querySelector<HTMLSelectElement>("select[aria-label='孙起的请求由哪个 Agent 执行']");
     expect(select?.value).toBe("claude_code");
     expect(document.body.textContent).not.toContain("由 Claude Code 执行");
@@ -1620,7 +1631,7 @@ describe("项目设置的成员协助", () => {
     await flush();
 
     expect(document.querySelector("[role=switch]")?.getAttribute("aria-checked")).toBe("true");
-    // 没有授权就不占位置：不写「限时授权 / 暂无」，也没有授权行。
+    // Without a grant it takes no space: no "time-limited grant / none" text and no grant row.
     expect(document.body.textContent).not.toContain("限时授权");
     expect(document.body.textContent).not.toContain("暂无");
     expect(document.querySelector("[aria-label='限时授权']")).toBeNull();

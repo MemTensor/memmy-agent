@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 
 /**
- * 看板右侧的项目配置：背景与规范卡片显示当前内容，所有者与管理员可以编辑，成员只读。
- * 仅在本机的项目写本机，协作项目写云端并同步回本机。
+ * Project settings on the right of the board: the background-and-guidelines card shows the current
+ * content, owners and admins can edit it, members only read.
+ * A project that exists only on this computer writes locally; a collaboration project writes to the
+ * cloud and syncs back.
  */
 import { act } from "react";
 import type { ReactNode } from "react";
@@ -14,9 +16,9 @@ import { CollabPage } from "../collab-page.js";
 
 const mocks = vi.hoisted(() => ({
   listProjects: vi.fn(),
-  // 已关联的其他 Agent：这些用例不涉及，空列表即可。
+  // Other linked Agents: these cases do not involve them, an empty list is enough.
   listAddedAgents: vi.fn().mockResolvedValue([]),
-  // 项目配置会读关联的知识库；这一层不关心内容，给空列表即可。
+  // Project settings reads the linked knowledge bases; this layer does not care about content, empty list.
   knowledge: vi.fn(),
   addKnowledge: vi.fn(),
   removeKnowledge: vi.fn(),
@@ -160,7 +162,7 @@ describe("project board configuration", () => {
     return found!;
   }
 
-  /** 知识库列表里的一行：勾选状态就是关联状态。 */
+  /** A row in the knowledge base list: its checked state is its linked state. */
   function knowledgeCheckbox(name: string): HTMLInputElement {
     const found = document.querySelector<HTMLInputElement>(`input[aria-label="${name}"]`);
     expect(found, `知识库「${name}」应已渲染`).toBeTruthy();
@@ -171,7 +173,7 @@ describe("project board configuration", () => {
     await renderBoard();
     expect(document.body.textContent).toContain("项目配置");
     expect(document.body.textContent).toContain("背景与规范");
-    // 未设定时给出说明，而不是空白卡片。
+    // When nothing is set it explains, instead of showing an empty card.
     expect(document.body.textContent).toContain("设定项目的背景与规范");
     expect(instructionMocks.readProjectInstructions).toHaveBeenCalledWith(
       expect.objectContaining({ baseUrl: "http://127.0.0.1:1" }),
@@ -198,7 +200,7 @@ describe("project board configuration", () => {
       PROJECT.rootPath,
       "本项目负责 Memmy 桌面端的研发。"
     );
-    // 保存成功关掉弹窗，卡片上能看到刚写下的指令。
+    // A successful save closes the dialog, and the card shows the guidelines just written.
     expect(document.querySelector("textarea")).toBeNull();
     expect(document.body.textContent).toContain("本项目负责 Memmy 桌面端的研发。");
     expect(document.body.textContent).toContain("已保存");
@@ -220,19 +222,20 @@ describe("project board configuration", () => {
     await act(async () => byText("保存").click());
     await flush();
 
-    // 协作项目的指令以云端为准，看板不再去读本机项目指令（那是另一套存储）。
+    // Guidelines of a collaboration project follow the cloud, and the board no longer reads local project
+    // instructions (a different store).
     expect(mocks.setInstructions).toHaveBeenCalledWith(CLOUD_PROJECT.id, "对外文案使用书面语。");
-    // 保存不落本机项目指令文件。
+    // Saving writes no local project instruction file.
     expect(instructionMocks.saveProjectInstructions).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("对外文案使用书面语。");
   });
 
   it("shows a member the instructions read only", async () => {
     await renderBoard({ ...CLOUD_PROJECT, role: "member", instructions: "前端代码遵循《前端代码规范》。" });
-    // 成员看不到编辑按钮。
+    // Members never see the edit button.
     expect(document.querySelector('button[aria-label="编辑背景与规范"]')).toBeNull();
 
-    // 点指令卡片本身打开只读弹窗（aside 的第一个按钮是收起）。
+    // Clicking the guidelines card itself opens a read-only dialog (the aside's first button is the collapse).
     const card = Array.from(document.querySelectorAll<HTMLElement>("aside button"))
       .find((element) => element.textContent?.includes("前端代码遵循"));
     expect(card).toBeTruthy();
@@ -271,7 +274,7 @@ describe("project board configuration", () => {
     expect(mocks.removeKnowledge).toHaveBeenCalledWith("cloud-1", "19");
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("已关联 1 个知识库");
 
-    // 关掉就结束：不会再冒出另一个知识库弹窗。
+    // Closing ends it: no other knowledge dialog pops up afterwards.
     await act(async () => byText("完成").click());
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(sidebar.textContent).toContain("知识库1");
@@ -294,7 +297,7 @@ describe("project board configuration", () => {
   it("keeps one entry: the plus and the card body open the same dialog", async () => {
     mocks.knowledge.mockResolvedValue({ bases: [{ id: "one", name: "团队资料", mine: true }], maxBases: 10, canManage: false });
     await renderBoard(CLOUD_PROJECT);
-    // 卡片上只有加号，不再有与它作用相同的「管理」。
+    // The card carries only a plus, and no "Manage" with the same effect.
     expect(document.querySelector("aside")!.textContent).not.toContain("管理");
 
     await act(async () => iconButton("添加知识库").click());
@@ -311,13 +314,13 @@ describe("project board configuration", () => {
   it("offers direct addition when no knowledge is linked", async () => {
     await renderBoard(CLOUD_PROJECT);
     expect(document.querySelector("aside")?.textContent).toContain("尚未关联知识库");
-    // 入口是卡片右上角的加号：卡片里不再有「添加知识库」这行文字。
+    // The entry is the plus in the card's top right corner: the card no longer holds an "Add knowledge base" line.
     await act(async () => iconButton("添加知识库").click());
     await flush();
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("关联知识库");
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("已关联 0 个知识库");
     await act(async () => byText("完成").click());
-    // 卡片的正文本身也可点：整块都是加号的等价入口。
+    // The card body itself is clickable: the whole block is an equivalent entry to the plus.
     await act(async () => byText("尚未关联知识库").click());
     await flush();
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("关联知识库");
@@ -326,12 +329,13 @@ describe("project board configuration", () => {
   it("keeps one control for the panel: collapse inside it, expand in the header", async () => {
     await renderBoard();
     expect(document.body.textContent).toContain("设定项目的背景与规范");
-    // 展开时只有面板标题栏里的收起入口，页头不再放一个作用相同的按钮。
+    // While expanded the only collapse entry is in the panel header; the page header no longer holds one
+    // with the same effect.
     expect(document.querySelector('button[aria-label="展开项目配置"]')).toBeNull();
 
     await act(async () => iconButton("收起项目配置").click());
     expect(document.body.textContent).not.toContain("设定项目的背景与规范");
-    // 收起后展开入口出现在页头，且面板里的收起入口随之消失。
+    // After collapsing, the expand entry appears in the page header and the collapse entry in the panel goes away.
     expect(document.querySelector('button[aria-label="收起项目配置"]')).toBeNull();
     await act(async () => iconButton("展开项目配置").click());
     expect(document.body.textContent).toContain("设定项目的背景与规范");

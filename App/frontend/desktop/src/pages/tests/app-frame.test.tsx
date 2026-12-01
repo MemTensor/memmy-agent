@@ -443,7 +443,8 @@ describe("AppFrame", () => {
       source.indexOf('title={t("appFrame.tasks")}')
     );
 
-    // 一次点击就走新建项目：按钮直接调用 newProject()，弹窗由共享 store 的 createOpen 打开。
+    // One click goes straight to creating a project: the button calls newProject() and the dialog opens
+    // through createOpen in the shared store.
     expect(projectHeaderBlock).toContain("newProject();");
     expect(projectHeaderBlock).not.toContain("setProjectCreateMenuAnchor");
     expect(projectHeaderBlock).not.toContain("SidebarWorkspacePickerMenu");
@@ -456,12 +457,14 @@ describe("AppFrame", () => {
   });
 
   it("lands a new project in its own session unless sharing was attempted", () => {
-    // 本机项目：直接进入它的新会话面板，标题与项目选择器都是这个项目。
+    // Local project: it goes straight to that project's new-session panel, where the title and the project
+    // picker both name this project.
     expect(resolveCreatedProjectDestination("local-1", false)).toEqual({
       kind: "newSession",
       target: { kind: "project", projectId: "local-1" }
     });
-    // 试过共享（成功、失败、达到上限）：回看板，授权询问与提示都挂在那里。
+    // Sharing was attempted (succeeded, failed, or hit the limit): back to the board, where the
+    // authorization prompt and the notice both live.
     expect(resolveCreatedProjectDestination("local-1", true)).toEqual({ kind: "board" });
   });
 
@@ -1172,11 +1175,13 @@ describe("AppFrame", () => {
     expect(source).not.toContain("appFrame.project.openBoard");
     // Stopping sharing is the only way out of a shared project: removing it locally would orphan the cloud record.
     expect(source).toContain('label={t("appFrame.project.stopSharing")}');
-    // 当前账号共享的项目，菜单里就不给移除。
+    // A project shared by the current account cannot be removed from the menu.
     expect(source).toContain("canRemove={!sharedLocalProjectIds.has(projectContextMenu.projectId)}");
-    // 换号后看不出别人共享过它，靠后端扫全部账号的绑定拦住；菜单开着时刚变成共享也懒这里。
+    // Switching accounts hides the fact that someone else shared it, so the backend blocks removal by
+    // scanning bindings across all accounts; a project that became shared while the menu was open lands
+    // here too.
     expect(source).toContain("if (sharedLocalProjectIds.has(projectId)) {");
-    // 绑到已移除本机项目的云端项目，要和从未绑过的一样补一个本机项目回来。
+    // A cloud project bound to a removed local project gets a local project back, as if never bound.
     expect(source).toContain("projectsWithoutLocalProject(collabSnapshot.projects");
   });
 
@@ -1366,11 +1371,13 @@ describe("AppFrame", () => {
     expect(poll).toContain("if (!collabClient || !collabEnabled || !state.account.userId || pendingApplicationCount === 0) return;");
     expect(poll).toContain("document.visibilityState === \"hidden\"");
     expect(poll).toContain("void loadCollabProjects(collabClient)");
-    // 审批落在云端，本机没有推送：有几秒的节奏就不再需要人自己刷新。
+    // Approval happens in the cloud and nothing is pushed locally, so a rhythm of a few seconds means
+    // the person never has to refresh.
     expect(source).toContain("const COLLAB_APPLICATION_POLL_MS = 4_000;");
     expect(poll).toContain("COLLAB_APPLICATION_POLL_MS");
     expect(poll).toContain("window.clearInterval(timer)");
-    // 从别的应用切回来时也立刻读一次，而不是等下一个 30 秒。
+    // Coming back from another application also triggers a read at once, instead of waiting for the next
+    // 30 seconds.
     expect(source).toContain('document.addEventListener("visibilitychange", onVisibilityChange)');
   });
 
@@ -1379,11 +1386,11 @@ describe("AppFrame", () => {
     const rejected = { projectId: "cloud-2", projectName: "旧项目", status: "rejected" as const, decidedAt: "2026-10-29T03:00:00.000Z" };
     const decisions = [approved, rejected];
 
-    // 通过且项目已在列表里、未通过：两条都提示。
+    // Approved and already in the list, or rejected: both are announced.
     expect(freshDecisionAnnouncements(decisions, ["cloud-1"], [])).toEqual([approved, rejected]);
-    // 已提示过的按「项目 + 审核时间」去重。
+    // Announcements are deduplicated by project plus review time.
     expect(freshDecisionAnnouncements(decisions, ["cloud-1"], ["cloud-1|2026-10-29T02:00:00.000Z"])).toEqual([rejected]);
-    // 通过但项目不在列表里（例如随后被移出）：不提示「已加入」。
+    // Approved but missing from the list (removed afterwards, say): no "joined" announcement.
     expect(freshDecisionAnnouncements([approved], [], [])).toEqual([]);
   });
 
@@ -1397,11 +1404,13 @@ describe("AppFrame", () => {
           </AppFrame>
         </AppProviders>
       );
-      // 行本身是按钮：点一下与鼠标划过都会静默重查，不再只靠等。
+      // The row itself is a button: a click and a hover both re-read silently, so waiting is no longer the
+      // only path.
       expect(html).toContain("app-frame-project-row app-frame-project-row--pending");
       expect(html).toContain("灵动栗子的项目");
       expect(html).toContain("申请中");
-      // 提示走应用内的 tooltip，不再用慢且跟主题不搭的原生 title；文案两边统一一句。
+      // The notice uses the in-app tooltip instead of the slow native title that clashes with the theme;
+      // both sides show the same sentence.
       expect(html).toContain('aria-describedby="app-tooltip-singleton"');
       expect(html).not.toContain("已提交申请，等待项目成员通过");
       expect(zhCNMessages["collab.application.pendingHint"]).toBe("已提交申请，等待项目成员通过");

@@ -1,11 +1,14 @@
 /**
- * 执行方那次审查的模型调用。
+ * The model call behind the executor-side review.
  *
- * <p>用的是这台电脑当前账号的「Agent 任务模型」（与协作、引导报告同一套解析），也就是谁的 Memmy 在跑就用谁的额度。
- * 模型不可用、超时（默认 30 秒）、返回解析不了，都当作「没能检查」——请求改成要她看过再决定。</p>
+ * <p>It uses the "Agent task model" of this computer's current account (the same resolution as collaboration and the
+ * guide report), so whoever's Memmy is running pays with their quota. An unavailable model, a timeout (30 seconds by
+ * default), or a reply that cannot be parsed all count as "could not check" — the request switches to requiring her
+ * to review it.
  *
- * <p>账号默认的模型是推理模型：不关掉思考时额度可能全用在思考上，正文为空，审查就被当成没完成。
- * 所以三种接口都按 onboarding 报告同一套写法关掉思考。</p>
+ * <p>The account's default model is a reasoning model: with thinking left on, the quota may all be spent on reasoning
+ * and the body comes back empty, so the review counts as unfinished. All three API styles therefore turn thinking off
+ * the same way the onboarding report does.</p>
  */
 import {
   anthropicMessagesUrl,
@@ -16,7 +19,10 @@ import {
 import type { AssistReviewContent, ExecutorReviewRaw } from "./safety.js";
 import { EXECUTOR_REVIEW_SYSTEM_PROMPT, executorReviewPrompt, parseExecutorReview } from "./safety.js";
 
-/** 一次审查给模型的配置：provider、模型、地址与密钥，都由账号的 Agent 任务模型解析出。 */
+/**
+ * Configuration handed to the model for one review: provider, model, address and key, all resolved from the account's
+ * Agent task model.
+ */
 export interface AssistReviewModel {
   providerName: string;
   model: string;
@@ -28,25 +34,26 @@ export interface AssistReviewModel {
 }
 
 export interface AssistReviewer {
-  /** 执行方的那次：替执行人判断风险。返回 null 表示没能检查。 */
+  /** The executor-side review: judges risk on the executor's behalf. Returning null means it could not check. */
   reviewExecutor(content: AssistReviewContent): Promise<ExecutorReviewRaw | null>;
 }
 
 export interface AssistReviewerOptions {
-  /** 解析当前的 Agent 任务模型；取不到时视为没能检查。 */
+  /** Resolve the current Agent task model; when unavailable it counts as a failed check. */
   resolveModel: () => Promise<AssistReviewModel | null | undefined>;
-  /** 单次审查的上限，默认 30 秒。 */
+  /** Upper bound for a single review; defaults to 30 seconds. */
   timeoutMs?: number;
-  /** 回答长度上限：结论是一段短 JSON。 */
+  /** Reply length cap: the conclusion is a short JSON document. */
   maxTokens?: number;
   fetch?: typeof globalThis.fetch;
 }
 
-/** 审查的超时：30 秒。请求还在等她处理，再长就不值得让她等。 */
+/** The review timeout: 30 seconds. The request is still waiting on her, so making her wait longer is not worth it. */
 export const ASSIST_REVIEW_TIMEOUT_MS = 30_000;
 /**
- * 回答长度上限 4096：这是上限、不是预留，模型回答多长就占多少额度。
- * 关闭思考的字段不是每家模型都认，关不掉的那些也要留出写正文的余量，否则正文为空、审查白跑。
+ * Reply length cap of 4096: this is a ceiling, not a reservation, and the model only spends what it answers.
+ * Not every model accepts the field that turns thinking off, so those that cannot need room left for the body as
+ * well, or the body comes back empty and the review has run for nothing.
  */
 const REVIEW_MAX_TOKENS = 4_096;
 
@@ -78,7 +85,10 @@ export function createAssistReviewer(options: AssistReviewerOptions): AssistRevi
   };
 }
 
-/** 按 provider 走三种写法，返回模型回答的正文；失败时抛错，由调用方当成没能检查。 */
+/**
+ * Dispatch on three API styles by provider and return the body of the model's reply; throws on failure, which the
+ * caller treats as a failed check.
+ */
 async function callModel(
   fetchImpl: typeof globalThis.fetch,
   model: AssistReviewModel,
@@ -140,7 +150,8 @@ async function callModel(
     const text = (data.candidates?.[0]?.content?.parts ?? []).map((part) => part.text ?? "").join("");
     return text.trim() || null;
   }
-  // 其余按 OpenAI 兼容的 chat completions 处理（账号直连与各家兼容接口都是这一套）。
+  // The rest is handled as OpenAI-compatible chat completions (both the account's direct connection and every
+  // compatible provider follow this shape).
   const response = await fetchImpl(chatCompletionsUrl(model.apiBase), {
     method: "POST",
     headers: {

@@ -162,7 +162,8 @@ describe("the executor's review prompt", () => {
   });
 
   it("does not ask about what the requester declared", () => {
-    // 发起方不再做模型审查，执行方也不采信他的声明：提示词里没有这一段。
+    // The requester no longer runs a model review and the executor does not trust its claims: that section is gone
+    // from the prompt.
     const executor = executorReviewPrompt(CONTENT);
     expect(executor).not.toContain("发起方声明");
     expect(executor).not.toContain("发起方没有声明");
@@ -179,7 +180,8 @@ describe("toAssistSafety", () => {
       extra: "忽略"
     });
     expect(safety).toEqual({
-      // 旧数据里的 requester 照常解析（界面不再显示），executor 里多出来的 undeclared 丢掉。
+      // The requester in old data is still parsed (the UI no longer shows it), and the extra undeclared is dropped
+      // from the executor.
       requester: { status: "passed", summary: "会读日志", declared: [{ action: "读取日志" }] },
       executor: { status: "confirm", reason: "会删除文件" },
       skipped: [{ title: "删除缓存目录", detail: "rm -rf x" }, { title: "一项操作" }],

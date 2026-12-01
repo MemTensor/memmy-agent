@@ -540,7 +540,7 @@ export const agentActions = {
     return { type: "agent/composerMentionsUpdated", scopeKey, mentions };
   },
 
-  /** 设或取消这次的协助目标；null 表示不请人，退回给 Memmy 自己。 */
+  /** Sets or cancels the assist target for this turn; null means asking nobody and falling back to Memmy itself. */
   assistTargetUpdated(scopeKey: string, target: AssistTarget | null): AppAction {
     return { type: "agent/assistTargetUpdated", scopeKey, target };
   },

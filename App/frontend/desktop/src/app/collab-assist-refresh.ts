@@ -1,5 +1,6 @@
 /**
- * 立即刷新协助收件箱，供新手引导刷新请求或从项目看板重新打开授权。
+ * Refresh the assist inbox immediately; the onboarding guide uses it to refresh requests, and the project
+ * board uses it to reopen the authorization.
  */
 let refresh: ((requestId?: string) => Promise<boolean>) | null = null;
 

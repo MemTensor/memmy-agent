@@ -16,7 +16,8 @@ describe("assistPrompt", () => {
     expect(prompt).toContain("背景：关联任务弹窗里看不到 Cursor 的任务");
     expect(prompt).toContain("- 查看 Memmy、Cursor 与系统的版本");
     expect(prompt).toContain("- 在 Memmy 后台日志里找出与 Cursor 记录相关的最近记录");
-    // 约定最后一段逐项结果，执行方的 Memmy 靠它填「结果」表格。
+    // The last section is agreed to hold the per-item results and the executor's Memmy uses it to fill the results
+    // table.
     expect(prompt).toContain("以「结果：」开头");
   });
 
@@ -57,7 +58,7 @@ describe("parseResultItems", () => {
   });
 
   it("returns nothing when the agent wrote no result section", () => {
-    // 没有那一段也能用：整条回答就是结果正文，不硬造表格。
+    // It works without that section too: the whole answer is the result body and no table is invented.
     expect(parseResultItems("版本是 2.1.4，日志里有 37 条空会话。")).toEqual([]);
   });
 });
@@ -89,9 +90,10 @@ describe("assistPrompt for a Memmy-run request", () => {
 });
 
 /**
- * 与界面的往返：`assistPrompt` 写出的正文，界面用 `readAssistRequestBody` 读回来要逐字相等。
- * 正文放宽到每条 4000 字、保留换行之后，多行事项与多行背景全靠「续行缩进两个空格」这条约定，
- * 任何一侧改动都要在这里对齐。
+ * The round trip with the UI: the body written by `assistPrompt` must read back verbatim through
+ * `readAssistRequestBody`. Now that the body allows 4000 characters per item and keeps line breaks,
+ * multi-line items and multi-line background rely entirely on the "continuation lines are indented by two
+ * spaces" convention, so any change on either side has to be aligned here.
  */
 describe("assistPrompt 与界面解析的往返", () => {
   it("keeps multi-line items and a multi-line reason byte-for-byte", async () => {
@@ -140,13 +142,13 @@ describe("assistPrompt 与界面解析的往返", () => {
     });
 
     expect(prompt).toContain("随请求附带的 2 个文件已放在 /Users/sunq/.memmy/media/assist/runs/r-5：");
-    // 脚本：发起方写的用途，再加一句原样运行。
+    // Scripts: the purpose written by the requester plus a line saying to run it as given.
     expect(prompt).toContain(
       "- scan-probe.sh：排查脚本，在终端用 bash 运行，把完整输出贴回结果。运行时直接用这个文件，不要改写内容，也不要另写一份代替它。"
     );
-    // 文本：只有用途；说明自带句号时不再补一个。
+    // Text: only the purpose; no extra full stop when the description already ends with one.
     expect(prompt).toContain("- cases.json：scan-probe.sh 读取的会话清单，不需要单独处理。\n");
-    // 附件紧跟在要做的事后面，前面几次的结论放在最后。
+    // Attachments come right after the thing to do, and the conclusions of earlier runs come last.
     expect(prompt.indexOf("随请求附带的")).toBeLessThan(prompt.indexOf("同一次排查里"));
     const body = readAssistRequestBody(prompt.split("\n"));
     expect(body.items).toEqual(["跑 scan-probe.sh"]);

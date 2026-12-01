@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 
 /**
- * 看板上的引导：「使用方式」浮层已移除，剩下「继续任务」。
- * 断言落在“话有没有说出口”和“点了之后新任务有没有带上引用”上，而不是样式。
+ * The guide on the board: the "how to use" overlay is gone, and "Continue the task" is what remains.
+ * Assertions look at whether the sentence was said and whether the new task carries the reference, not
+ * at styling.
  */
 import { act } from "react";
 import type { ReactNode } from "react";
@@ -14,7 +15,7 @@ import { CollabPage } from "../collab-page.js";
 
 const mocks = vi.hoisted(() => ({
   listProjects: vi.fn(),
-  // 已关联的其他 Agent：这些用例不涉及，空列表即可。
+  // Other linked Agents: these cases do not involve them, an empty list is enough.
   listAddedAgents: vi.fn().mockResolvedValue([]),
   knowledge: vi.fn(),
   listSessions: vi.fn(),
@@ -35,7 +36,8 @@ vi.mock("../../app/providers.js", () => ({
   useApiClients: () => ({ clients: { runtimeConfig: {} }, setClients: vi.fn() })
 }));
 
-/** 草稿状态齐全：继续任务要读 newChatRequestId 与草稿内容来判断是复用还是另开一张。 */
+/** Complete draft state: continuing a task reads newChatRequestId and the draft content to tell reuse
+ * from opening a new one. */
 vi.mock("../../state/app-state.js", () => ({
   useOptionalAppState: () => ({
     state: {
@@ -138,7 +140,8 @@ describe("collab board guidance", () => {
   });
 
   it("keeps the header free of its own help entry", async () => {
-    // 头部不再放「使用方式」浮层：引导交给后续的 teach mode，看板只保留就地的一行提示。
+    // The header no longer carries the "how to use" overlay: guidance is left to the later teach mode and
+    // the board keeps one inline hint.
     expect(buttonByText("使用方式")).toBeUndefined();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
@@ -158,7 +161,8 @@ describe("collab board guidance", () => {
     await act(async () => action!.click());
     await flush();
 
-    // 引用取的是任务全文，取不到才退回链接；这里走的是取到的那条。
+    // The reference is the task's full text and falls back to the link only when reading fails; this case
+    // takes the successful path.
     expect(mocks.readReference).toHaveBeenCalledWith(otherSession.shareText);
     const actions = mocks.dispatch.mock.calls.map(([action]) => action);
     expect(actions).toContainEqual({

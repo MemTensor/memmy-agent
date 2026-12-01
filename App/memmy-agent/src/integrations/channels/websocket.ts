@@ -419,12 +419,16 @@ const WEBUI_RECORDINGS_TARGET = "recordings";
 const WEBUI_RECORDINGS_DIR = "recordings";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-/** 成员协助里由 Memmy 执行的那一轮，派发时用这个发送方：与人在界面里发的消息区分开。 */
+/**
+ * The turn of a member assist that Memmy executes; this sender is used when dispatching it, keeping it distinct from
+ * a message a person sends in the UI.
+ */
 const ASSIST_RUN_CLIENT_ID = "memmy-assist";
 
 /**
- * 协助任务上记的请求信息：界面据此说明「这是谁的请求」。只留已知字段，每个都限长度，
- * 不认识的一律丢掉，避免把任意内容写进会话。
+ * The request information recorded on an assist task, which the UI uses to say whose request this is. Only known
+ * fields are kept and each is length-capped; anything unrecognised is dropped so arbitrary content cannot be
+ * written into a session.
  */
 function assistRunMetadata(value: unknown): Record<string, string | number> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -434,9 +438,11 @@ function assistRunMetadata(value: unknown): Record<string, string | number> | nu
     const item = raw[key];
     if (typeof item === "string" && item.trim()) out[key] = item.trim().slice(0, 200);
   }
-  // 交给模型、不在任务里显示的要求（结果的写法）：由协助钩子放进系统提示词。
+  // A requirement handed to the model but not shown inside the task (how the result should read): the assist hook
+  // puts it into the system prompt.
   if (typeof raw.context === "string" && raw.context.trim()) out.context = raw.context.trim().slice(0, 4_000);
-  // 这次执行对敏感操作的策略：deny 是限时授权自动开始的（工具执行前按规则拦下），allow 是她点过允许的。
+  // The policy for sensitive operations in this run: deny starts from a time-limited grant (tools are stopped by rule
+  // before they execute), allow is what she approved by clicking.
   if (raw.approval === "deny" || raw.approval === "allow") out.approval = raw.approval;
   if (typeof raw.attempt === "number" && Number.isSafeInteger(raw.attempt) && raw.attempt > 0) out.attempt = raw.attempt;
   return out.requestId ? out : null;
@@ -845,8 +851,8 @@ export class WebSocketChannel extends BaseChannel {
   activeTurnSourceByChatId = new Map<string, TurnSource>();
   connectionSurface = new Map<any, ClientSurface>();
   /**
-   * 成员协助里由 Memmy 执行的几轮，按任务 id 记着：本机后端据此读取进度、停止执行。
-   * 每一轮由一个服务端连接订阅，与界面收到同一份事件。
+   * The member-assist turns Memmy executes, tracked by task id so the local backend can read their progress and
+   * stop them. Each turn is subscribed by one server connection, which receives the same events as the UI.
    */
   private readonly assistRuns = new Map<string, { recorder: AssistRunRecorder; connection: any }>();
   mediaSecret = crypto.randomBytes(32);
@@ -1683,11 +1689,13 @@ export class WebSocketChannel extends BaseChannel {
    * Seeds a finished WebUI chat from an already-generated user/assistant pair
    * (e.g. onboarding first report) without running the agent again.
    *
-   * <p>不带 `assistant_text` 时只写用户那一句：新手引导第二步要的是一条“已经有第一句话、但还没有回复”的任务，
-   * 那条请求的卡片就挂在这条任务里。记录里同样以 `turn_end` 收尾，界面把这一轮视为已结束，不显示运行中。</p>
+   * <p>Without `assistant_text` only the user sentence is written: the second step of the guide needs a task that
+   * already has a first sentence but no reply yet, and the request card hangs inside that task. The record likewise
+   * ends with `turn_end`, so the UI treats the turn as finished and does not show it as running.</p>
    *
-   * <p>带 `project_id` 时按 {@link assistRunBinding} 的规则把任务挂到本机项目上：项目归属与工作目录都用项目的，
-   * 与在界面里从项目里新建的任务一致；不传时行为与以前完全一样。</p>
+   * <p>With `project_id` the task is bound to a local project by the rules of {@link assistRunBinding}: project
+   * ownership and working directory both come from the project, matching a task created from a project in the UI;
+   * without it the behavior is exactly as before.</p>
    */
   handleWebuiSeedChat(request: any): HttpLikeResponse {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
@@ -1761,13 +1769,16 @@ export class WebSocketChannel extends BaseChannel {
   }
 
   /**
-   * 成员协助：在项目下新建一条任务，把另一位成员的请求作为第一条消息交给 Memmy 执行。
+   * Member assist: creates a task under a project and hands another member's request to Memmy as its first message.
    *
-   * <p>任务先建好再派发：项目绑定、标题（用请求标题，模型不再另起）和协助标记都写在会话上，界面据此把它
-   * 显示成一条普通的项目任务。派发走与界面完全相同的路径（{@link dispatchEnvelope} 的 `message`），由一个
-   * 服务端连接订阅这条任务，执行方在界面里打开它看到的就是同一轮。</p>
+   * <p>The task is created before dispatch: the project binding, the title (taken from the request title, so the
+   * model does not pick another) and the assist marker are all written onto the session, and the UI shows it as an
+   * ordinary project task. Dispatch goes through exactly the same path as the UI ({@link dispatchEnvelope}'s
+   * `message`), and one server connection subscribes to this task, so what the executor opens in the UI is the same
+   * turn.</p>
    *
-   * <p>带 `chat_id` 时是同一次排查的后续请求：续在同一条任务里，Memmy 记得前面查到的内容。</p>
+   * <p>With a `chat_id` this is a follow-up request of the same investigation: it continues in the same task, and
+   * Memmy remembers what it found earlier.</p>
    */
   async handleAssistRunStart(request: any): Promise<HttpLikeResponse> {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
@@ -1781,14 +1792,16 @@ export class WebSocketChannel extends BaseChannel {
     }
     if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return httpError(400, "body must be an object");
     const content = typeof decoded.content === "string" ? decoded.content.trim() : "";
-    // 送回发起方的结果里带着完整回复（云端上限 64KB），请求本身也可能较长：按 80,000 字放行。
+    // The result delivered back to the requester carries the full reply (the cloud caps it at 64KB) and the request
+    // itself may be long too: allow 80,000 characters.
     if (!content || content.length > 80_000) return httpError(400, "content is required");
     const title = typeof decoded.title === "string" ? decoded.title.trim().slice(0, 120) : "";
     const projectId = typeof decoded.project_id === "string" && UUID_RE.test(decoded.project_id)
       ? decoded.project_id
       : null;
     const assist = assistRunMetadata(decoded.assist);
-    // 「deliver」：把协助结果送回发起方已有的任务，只续发，不建任务，也不改任务上的协助标记。
+    // "deliver": sends the assist result back into an existing task of the requester — continuing only, without
+    // creating a task or changing the task's assist marker.
     const deliver = decoded.mode === "deliver";
 
     const continuing = typeof decoded.chat_id === "string"
@@ -1831,11 +1844,13 @@ export class WebSocketChannel extends BaseChannel {
     const clientRequestId = crypto.randomUUID();
     const recorder = new AssistRunRecorder({ chatId, clientRequestId });
     /*
-     * 送回结果（deliver）：这条消息就是界面里这一轮的输入。它必须像用户发的那句话一样进到界面，
-     * 否则界面手里的一轮会“没有输入只是凭空写了一堆东西”——渲染层就只能靠猜哪一轮是协助，
-     * 而猜错的代价是整轮正文被当成过程。
+     * Deliver: this message is the input of this turn in the UI. It has to reach the UI like a sentence the user
+     * sent, otherwise the turn the UI holds ends up with "no input yet a pile of things written" — the renderer
+     * would then have to guess which turn is an assist one, and guessing wrong turns the whole reply body into
+     * process steps.
      *
-     * 必须在把协助订阅接进这条任务之前发：那条内部连接也会收到任务上的广播，它只需要记录这一轮的状态。
+     * It must be sent before the assist subscription is attached to this task: that internal connection also
+     * receives broadcasts on the task, and it only needs to record the state of this turn.
      */
     if (deliver) {
       await this.sendTurnPayload(
@@ -1855,10 +1870,11 @@ export class WebSocketChannel extends BaseChannel {
       client_request_id: clientRequestId,
       turn_admission: "queue",
     });
-    // 新任务出现在侧栏与项目里：界面收到这条通知会重新读取任务列表。
+    // The new task shows up in the sidebar and the project: on receiving this notice the UI rereads the task list.
     this.queueGlobalSessionUpdated(chatId, "metadata");
     const snapshot: Record<string, unknown> = { ...recorder.snapshot() };
-    // 这一轮实际交给模型、不在任务里显示的那段系统提示词：协助会话里与提示词分开显示。
+    // The system prompt actually handed to the model for this turn but not shown inside the task: assist sessions
+    // display it separately from the prompt.
     const hidden = !deliver && assist && typeof assist.context === "string" ? renderAssistRequestSection(assist.context) : "";
     if (hidden) snapshot.prompt_context = hidden;
     return httpJsonResponse(snapshot, { status: recorder.status === "failed" ? 409 : 202 });
@@ -1869,7 +1885,8 @@ export class WebSocketChannel extends BaseChannel {
     const run = this.assistRuns.get(chatId);
     if (!run) return httpJsonResponse({ error: "run_not_found" }, { status: 404 });
     const snapshot = run.recorder.snapshot();
-    // 回答若没有经由事件送达（例如只落进了会话），收尾后从会话里补上最后一条回答。
+    // If the reply did not arrive through events (for example it only landed in the session), fill in the last reply
+    // from the session once the turn finishes.
     if (run.recorder.finished && !snapshot.reply) snapshot.reply = this.lastAssistantReply(`websocket:${chatId}`);
     return httpJsonResponse(snapshot);
   }
@@ -1880,9 +1897,9 @@ export class WebSocketChannel extends BaseChannel {
     const run = this.assistRuns.get(chatId);
     if (!run) return httpJsonResponse({ error: "run_not_found" }, { status: 404 });
     if (!run.recorder.finished) {
-      // 与界面里点「停止」同一条路径：停下当前这一轮，订阅方收到 stop_result。
+      // The same path as clicking "Stop" in the UI: stops the current turn, and the subscriber receives stop_result.
       await this.dispatchEnvelope(run.connection, ASSIST_RUN_CLIENT_ID, { type: "stop", chat_id: chatId });
-      // 还在排队、没有开始的那一轮不会有 stop_result，这里直接落定。
+      // A turn still queued and never started produces no stop_result, so it is settled here directly.
       run.recorder.finish("stopped");
     }
     return httpJsonResponse(run.recorder.snapshot());
@@ -1904,7 +1921,10 @@ export class WebSocketChannel extends BaseChannel {
     return { projectId: project.id, cwd };
   }
 
-  /** 订阅协助任务的服务端连接：收到的每个事件交给记录器，这一轮结束后退订。 */
+  /**
+   * The server connection subscribed to an assist task: every event it receives goes to the recorder, and it
+   * unsubscribes once the turn ends.
+   */
   private assistRunConnection(recorder: AssistRunRecorder): any {
     const connection = {
       remoteAddress: null,
@@ -1912,7 +1932,7 @@ export class WebSocketChannel extends BaseChannel {
         try {
           recorder.consume(JSON.parse(raw));
         } catch {
-          // 不是 JSON 的推送与这一轮无关。
+          // A push that is not JSON has nothing to do with this turn.
         }
       },
       close: () => undefined,
@@ -1921,13 +1941,14 @@ export class WebSocketChannel extends BaseChannel {
       if (!recorder.finished) return;
       unsubscribe();
       this.safeCleanupConnection(connection);
-      // 界面没有订阅这条任务时收不到这一轮的结束事件：广播一次，让侧栏与项目里的「进行中」状态及时消失。
+      // When the UI is not subscribed to this task it misses the end event of this turn: broadcast once so the
+      // "running" state leaves the sidebar and the project promptly.
       this.queueGlobalSessionUpdated(recorder.chatId, "metadata");
     });
     return connection;
   }
 
-  /** 记住这一轮；结束超过一小时的不再保留，总数也有上限。 */
+  /** Remembers this turn; finished turns older than an hour are dropped, and the total count is capped. */
   private rememberAssistRun(chatId: string, recorder: AssistRunRecorder, connection: any): void {
     const previous = this.assistRuns.get(chatId);
     if (previous && previous.connection !== connection) this.safeCleanupConnection(previous.connection);
@@ -3248,25 +3269,28 @@ export class WebSocketChannel extends BaseChannel {
   }
 
   /**
-   * 删本机项目之前，看本机还有没有哪个账号的协作项目拴着它。
+   * Before removing a local project, checks whether any account still has a collaboration project bound to it.
    *
-   * 本项目文件不分账号，共享绑定却按账号存（`~/.memmy/projects/<云端项目 id>/links.json` 的 `accountId`）。
-   * 于是换号登进来时，上一个账号共享过的本机项目看着就是一个普通本机项目，界面上的「已共享」徽标和移除
-   * 拦截都只认当前账号的名单，拦不住。删下去云端那条记录就指向一个不存在的本机项目，那个账号回来时
-   * 项目不在侧栏，只剩一条没人认的绑定。
+   * Local project files are not per account, but shared bindings are stored per account (the `accountId` in
+   * `~/.memmy/projects/<cloud project id>/links.json`). So when signing in with another account, a local project
+   * that a previous account shared looks like an ordinary local project, and the "shared" badge and the removal
+   * guard only consult the current account's list, which cannot stop it. Removing it would leave the cloud record
+   * pointing at a local project that no longer exists; when that account returns, the project is gone from the
+   * sidebar and only an unrecognised binding remains.
    *
-   * 所以这里不看当前账号，扫全部账号：只要有一条记录拴着这个本机项目就拒绝，让人先去对应账号停共享。
-   * 正常先停共享再移除的路径不会被拦：停共享会把那条记录的 `localProjectId` 清成 null。
+   * So the current account is ignored here and every account is scanned: as soon as one record binds this local
+   * project the removal is refused, and the person has to stop sharing from that account first. The normal path of
+   * unsharing before removing is never blocked: unsharing clears that record's `localProjectId` to null.
    */
   private async assertProjectNotBoundElsewhere(projectId: string): Promise<void> {
-    // 与 collab-service 的 `projectsDir` 同一套解析：MEMMY_HOME 优先，否则 ~/.memmy。
+    // Resolves like collab-service's `projectsDir`: MEMMY_HOME wins, otherwise ~/.memmy.
     const memmyHome = process.env.MEMMY_HOME?.trim() || path.join(os.homedir(), ".memmy");
     const projectsDir = path.join(memmyHome, "projects");
     let entries: fs.Dirent[];
     try {
       entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
     } catch {
-      // 本机还没有任何协作项目记录：没什么可挂的。
+      // No collaboration project record on this machine yet: nothing can be bound.
       return;
     }
     for (const entry of entries) {
@@ -3275,7 +3299,7 @@ export class WebSocketChannel extends BaseChannel {
       try {
         stored = JSON.parse(await fs.promises.readFile(path.join(projectsDir, entry.name, "links.json"), "utf8"));
       } catch {
-        // 没写过或写坏了：这条记录挂不住任何项目。
+        // Never written or corrupted: this record cannot bind any project.
         continue;
       }
       if (!stored || typeof stored !== "object" || Array.isArray(stored)) continue;

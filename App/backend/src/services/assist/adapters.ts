@@ -1,13 +1,15 @@
 /**
- * 执行方的运行组件（ACP 适配器）：按需安装，用户不需要自己动手。
+ * The executor's runtime component (ACP adapter): installed on demand so users never have to do it themselves.
  *
- * <p>六个内置 Agent 原生支持 ACP（Cursor、OpenCode、OpenClaw、Hermes、QwenWork、
- * DeepSeek Harness），直接拉起它们自己的程序即可。另外三个——Claude Code、Codex、Pi——需要一层
- * 适配器把 ACP 翻成它们各自的接口。适配器不随安装包分发：授权之后由 Memmy 自己装到
- * {@code ~/.memmy/assist/adapters}，装一次之后一直复用，升级时也由这里负责。</p>
+ * <p>Six built-in agents support ACP natively (Cursor, OpenCode, OpenClaw, Hermes, QwenWork and DeepSeek Harness),
+ * so their own programs can be launched directly. The other three — Claude Code, Codex and Pi — need an adapter
+ * layer that translates ACP into their own interfaces. Adapters are not shipped with the installer: after
+ * authorization Memmy installs them itself under {@code ~/.memmy/assist/adapters}, reuses the one it installed,
+ * and owns the upgrade path.</p>
  *
- * <p>安装失败不能静默：对方点完允许却一直等不到结果是最坏的情况。失败原因会作为这次执行的失败
- * 回传给双方，并说明是哪个 Agent 的运行组件没准备好。</p>
+ * <p>An install failure must never be silent: the other side clicking allow and then waiting forever is the worst
+ * outcome. The failure reason is delivered back to both sides as the failure of this run, and it names which
+ * agent's runtime component was not ready.</p>
  */
 import { spawn } from "node:child_process";
 import { accessSync, chmodSync, constants as fsConstants, existsSync, realpathSync, statSync } from "node:fs";
@@ -17,30 +19,34 @@ import { join } from "node:path";
 import { findExecutable, shellLaunch } from "./executables.js";
 import { installPackages, type PackageRequest } from "./npm-install.js";
 
-/** 需要适配器的 Agent：npm 包、要执行的可执行文件名、以及最小可用版本。 */
+/** An agent that needs an adapter: its npm package, the executable name to run, and the minimum usable version. */
 export interface AssistAdapter {
   sourceId: string;
-  /** 界面上显示的名字，失败原因里要说清是哪个 Agent。 */
+  /** Name shown in the interface; failure reasons have to say which agent it was. */
   name: string;
-  /** 包名与版本（`@scope/name@1.2.3`）：交给系统 npm 时用的一整串。 */
+  /** Package name with version (`@scope/name@1.2.3`): the single string handed to the system npm. */
   package: string;
-  /** 只有包名：拼安装目录、找包内入口都用它。 */
+  /** Package name alone: used to build the install directory and find the in-package entry. */
   packageName: string;
-  /** 包提供的可执行文件名；装好后去 node_modules/.bin 里找它。 */
+  /** Executable name the package provides; once installed it is looked up in node_modules/.bin. */
   bin: string;
-  /** 包内真正要跑的那份 JS：用 Memmy 自带的运行环境执行，不依赖对方装 node。 */
+  /** The JS actually run from inside the package: executed by the runtime Memmy already ships, so no node install
+   *  is required. */
   entry: string;
-  /** 这个适配器自己的代码要装的是哪几个包；引擎本体不在这里（见 {@link ADAPTER_ENGINE_PACKAGES}）。 */
+  /** Which packages this adapter's own code needs; the engine itself is not here
+   *  (see {@link ADAPTER_ENGINE_PACKAGES}). */
   packages: readonly PackageRequest[];
-  /** 由本机已装的 Agent 提供的包：不进 Memmy 的目录，避免下载几百 MB。 */
+  /** Packages provided by an agent already installed on this machine: kept out of Memmy's directory to avoid
+   *  downloading hundreds of MB. */
   enginePackages: readonly string[];
 }
 
 /**
- * 只有原生不支持 ACP 的三个才需要 adapter；其余 Agent 直接用它们自己的入口。
+ * Only the three agents that lack native ACP support need an adapter; the others use their own entry directly.
  *
- * <p>{@code packages} 为空表示这条还不走「不依赖 npm 的安装」（对子上游版本未核实的依赖树），
- * 继续用系统 npm，有内置目录时依旧优先用内置的那份。</p>
+ * <p>An empty {@code packages} means this entry does not yet use the npm-free install path (the dependency tree
+ * against the upstream version has not been verified), so it keeps using the system npm while still preferring a
+ * bundled copy when one exists.</p>
  */
 export const ASSIST_ADAPTERS: readonly AssistAdapter[] = [
   {
@@ -48,7 +54,7 @@ export const ASSIST_ADAPTERS: readonly AssistAdapter[] = [
     name: "Claude Code",
     package: "@agentclientprotocol/claude-agent-acp@^0.100.0",
     packageName: "@agentclientprotocol/claude-agent-acp",
-    // 包在改名后同时提供了两个可执行名，配方用新的那个。
+    // After the rename the package ships two executable names; the recipe uses the new one.
     bin: "claude-agent-acp",
     entry: "dist/index.js",
     packages: [],
@@ -61,12 +67,14 @@ export const ASSIST_ADAPTERS: readonly AssistAdapter[] = [
     packageName: "@agentclientprotocol/codex-acp",
     bin: "codex-acp",
     entry: "dist/index.js",
-    // 适配器自己的代码只有几 MB；`@openai/codex`（引擎，Windows 包解开 450～523 MB）由本机已有的
-    // 那一份提供，执行时用 CODEX_PATH 指回去，不再下载。本机这一份可以是 CLI，
-    // 也可以是 ChatGPT 桌面版自带的引擎（见 ./executables 的 desktopBundledEngine）。
+    // The adapter's own code is only a few MB; `@openai/codex` (the engine, whose Windows archive unpacks to
+    // 450–523 MB) comes from the copy already on this machine, pointed to by CODEX_PATH at run time, so it is never
+    // downloaded. That local copy can be the CLI, or the engine bundled in the ChatGPT desktop app (see
+    // desktopBundledEngine in ./executables).
     //
-    // 版本对齐 2.12.0：它声明的引擎依赖是 `@openai/codex@^0.171.0`，与桌面版实测到的
-    // 0.171.0 app-server 协议同一条线；2.7.0 是按 0.166 写的，握手能过但后续方法可能对不上。
+    // Version pinned to 2.12.0: it declares an engine dependency of `@openai/codex@^0.171.0`, the same app-server
+    // protocol line as the 0.171.0 measured in the desktop app; 2.7.0 was written against 0.166, where the handshake
+    // passes but later methods may not line up.
     packages: [{ name: "@agentclientprotocol/codex-acp", version: "2.12.0" }],
     enginePackages: ["@openai/codex"]
   },
@@ -82,23 +90,23 @@ export const ASSIST_ADAPTERS: readonly AssistAdapter[] = [
   }
 ];
 
-/** 安装超时：npm 走网络，冷启动可能慢，但也不能让执行一直挂着。 */
+/** Install timeout: npm goes over the network and a cold start can be slow, but a run must never hang on it. */
 const INSTALL_TIMEOUT_MS = 180_000;
 
 export interface AdapterInstallResult {
-  /** 装好（或本来就装好）的可执行文件绝对路径；没装成时为 null。 */
+  /** Absolute path of the installed (or already present) executable; null when the install did not succeed. */
   executable: string | null;
-  /** 这次是否真的跑了一次安装。 */
+  /** Whether an install actually ran this time. */
   installed: boolean;
-  /** 没装成的原因，直接给双方看。 */
+  /** Why it was not installed; shown to both sides as is. */
   failure?: string;
-  /** 适配器包自己的入口（用 Memmy 的运行环境跑它，而不是系统 node）。 */
+  /** The adapter package's own entry (run with Memmy's runtime rather than the system node). */
   entry?: string | null;
 }
 
 /**
- * 能由 Memmy 自己准备的那一份：安装包里预先放好（`<resources>/assist-adapters`），
- * 或者测试、排障时用环境变量指到别处。
+ * The copy Memmy can prepare itself: pre-bundled in the installer (`<resources>/assist-adapters`), or pointed
+ * elsewhere through an environment variable for testing and troubleshooting.
  */
 export function bundledAdaptersDirectory(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.MEMMY_ASSIST_ADAPTERS_DIR?.trim();
@@ -107,20 +115,21 @@ export function bundledAdaptersDirectory(env: NodeJS.ProcessEnv = process.env): 
   return resources ? join(resources, "assist-adapters") : "";
 }
 
-/** 内置目录里的包入口：打包时把 adapter 包放进去，第一次执行不必联网。 */
+/** Package entry inside the bundled directory: adapters are shipped with the installer, so the first run needs no
+ *  network. */
 export function bundledAdapterPath(adapter: AssistAdapter, env: NodeJS.ProcessEnv = process.env): string | null {
   const root = bundledAdaptersDirectory(env);
   if (!root) return null;
   return packageEntry(join(root, "node_modules"), adapter);
 }
 
-/** 适配器包里的入口 JS：`node_modules/<package>/<entry>`。 */
+/** The entry JS inside an adapter package: `node_modules/<package>/<entry>`. */
 function packageEntry(nodeModules: string, adapter: AssistAdapter): string | null {
   const candidate = join(nodeModules, adapter.packageName, adapter.entry);
   return existsSync(candidate) ? candidate : null;
 }
 
-/** 适配器装在哪个目录：与协助的本机状态放在一起，卸载 Memmy 时一起清掉。 */
+/** Where adapters are installed: alongside the assist's local state, so uninstalling Memmy clears it too. */
 export function adaptersDirectory(home = process.env.MEMMY_HOME?.trim() || join(homedir(), ".memmy")): string {
   return join(home, "assist", "adapters");
 }
@@ -130,18 +139,20 @@ export function adapterFor(sourceId: string): AssistAdapter | null {
 }
 
 /**
- * 已经装好的适配器：node_modules/.bin 里的那个文件在、而且能执行，才算装好。
+ * An adapter that is already installed: the file in node_modules/.bin must exist and be executable to count.
  *
- * <p>「在」不等于「能跑」：`.bin` 里是一个指向包内 `dist/index.js` 的软链接，而 npm 只在部分情况下
- * 才给目标文件加可执行位。实测同一个包、同样的 npm（10.9.8），在干净目录里装出来是 `-rwxr-xr-x`，
- * 在已有旧 `package-lock.json` 的目录里（`npm install` 认为 up to date、不重写文件）却是
- * `-rw-r--r--`；此时直接 spawn 这个软链接就报 EACCES，表现为「无法启动这个 Agent」。所以这里补一次
- * 可执行位：补得上就照常使用，补不上（例如文件系统只读）才当作没装好，让它走重装。</p>
+ * <p>Existing does not mean runnable: `.bin` holds a symlink to the package's `dist/index.js`, and npm only sets the
+ * executable bit on that target in some cases. The same package with the same npm (10.9.8) came out as `-rwxr-xr-x`
+ * in a clean directory, but as `-rw-r--r--` in a directory holding a stale `package-lock.json` (where `npm install`
+ * considers itself up to date and rewrites nothing); spawning that symlink then fails with EACCES, surfacing as "this
+ * agent cannot be started". So the executable bit is restored here: when that works the adapter is used as is, and
+ * only when it cannot be restored (a read-only filesystem, for example) is the install treated as missing so it gets
+ * reinstalled.</p>
  */
 export function installedAdapterPath(adapter: AssistAdapter, home?: string): string | null {
   const binDir = join(adaptersDirectory(home), "node_modules", ".bin");
-  // Windows 上 npm 给每个 bin 装出 `名字.cmd`（批处理）与一个给 posix shell 用的同名脚本；
-  // 后者在 Windows 上跑不起来，所以先找 `.cmd`。macOS / Linux 只有一个普通文件，保持原样。
+  // On Windows npm installs a `name.cmd` wrapper plus a same-named script for posix shells; the latter cannot run
+  // on Windows, so `.cmd` is looked up first. macOS and Linux have a single plain file, which is used as is.
   const names = process.platform === "win32"
     ? [`${adapter.bin}.cmd`, `${adapter.bin}.exe`, adapter.bin]
     : [adapter.bin];
@@ -153,8 +164,8 @@ export function installedAdapterPath(adapter: AssistAdapter, home?: string): str
 }
 
 /**
- * 保证这个可执行文件能被执行：软链接顺着找到真实文件，没有执行位就补一个。
- * 返回是否可用——Windows 上没有可执行位这回事，直接算可用。
+ * Ensures this executable can be run: follow the symlink to the real file and restore the executable bit when it is
+ * missing. Returns whether it is usable — Windows has no executable bit, so it counts as usable right away.
  */
 function ensureExecutable(path: string): boolean {
   if (process.platform === "win32") return true;
@@ -164,21 +175,23 @@ function ensureExecutable(path: string): boolean {
     accessSync(target, fsConstants.X_OK);
     return true;
   } catch {
-    // 补不上（只读文件系统、没有权限、软链接断了）：当作没装好，交给重装。
+    // Could not be restored (read-only filesystem, no permission, broken symlink): treat it as not installed
+    // and let a reinstall handle it.
     return false;
   }
 }
 
 /**
- * 正在装的适配器：同一次安装被几轮执行同时需要时只跑一次。
- * 不同排查的请求现在会同时执行，两个人恰好都选了这个 Agent 时，两次 npm install 装进同一个
- * node_modules 会互相破坏，因此按「目录 + 包」合并成一次。
+ * Adapters currently being installed: a single install requested by several concurrent runs happens once.
+ * Troubleshooting requests now run concurrently, and when two people happen to pick the same agent, two npm
+ * installs writing into the same node_modules would corrupt each other, so they are merged per directory and
+ * package.
  */
 const installing = new Map<string, Promise<AdapterInstallResult>>();
 
 /**
- * 这个 Agent 现在能用哪一份适配器：安装包里自带的那份优先（免下载），其次是之前装好的。
- * 返回包内入口 JS 的绝对路径；两边都没有时返回 null。
+ * Which adapter copy this agent can use right now: the bundled one comes first (no download), then the previously
+ * installed one. Returns the absolute path of the in-package entry, or null when neither exists.
  */
 export function adapterEntryPath(
   adapter: AssistAdapter,
@@ -191,11 +204,12 @@ export function adapterEntryPath(
 }
 
 /**
- * 拉起适配器要用的命令：用 Memmy 自己的运行环境执行包内入口，不要求这台电脑上有 node。
+ * The command used to launch the adapter: Memmy's own runtime executes the in-package entry, so node does not have
+ * to exist on this machine.
  *
- * <p>打包后的 Memmy 可执行文件在 `ELECTRON_RUN_AS_NODE=1` 时就是一个完整的 Node，
- * Memory runtime 已经这么做（`App/shell/desktop/src/main/runtime-services.ts`）。
- * 只有老版本装出来的 `.bin` 脚本（没有包内入口）才直接执行它。</p>
+ * <p>With `ELECTRON_RUN_AS_NODE=1` the packaged Memmy executable is a complete Node, the same approach the Memory
+ * runtime already takes (`App/shell/desktop/src/main/runtime-services.ts`). Only the `.bin` script written by older
+ * installs (which has no in-package entry) is executed directly.</p>
  */
 export interface AdapterLaunchSpec {
   command: string;
@@ -216,8 +230,8 @@ export function adapterLaunch(
 }
 
 /**
- * 确保这个 Agent 的适配器可用：自带的那份、装好的那份、或者现场装一次。
- * 只有需要适配器的 Agent 才会走到这里；原生 ACP 的 Agent 返回 null 表示不需要。
+ * Makes sure this agent's adapter is usable: the bundled copy, the installed copy, or an install run now.
+ * Only agents that need an adapter get here; native ACP agents return null to signal that nothing is needed.
  */
 export async function ensureAdapter(
   sourceId: string,
@@ -226,7 +240,7 @@ export async function ensureAdapter(
     env?: NodeJS.ProcessEnv;
     onInstalling?: () => void;
     onProgress?: (message: string) => void;
-    /** 测试注入：不联网时用它给一个会失败的 fetch，走「装不上」那条分支。 */
+    /** Test injection: supply a fetch that fails so the "cannot install" branch is exercised without network access. */
     fetch?: typeof fetch;
     registry?: string;
   } = {}
@@ -234,7 +248,7 @@ export async function ensureAdapter(
   const adapter = adapterFor(sourceId);
   if (!adapter) return null;
   const env = options.env ?? process.env;
-  // 之前装好的（包括只有 `.bin` 的老安装）直接用，不再走一次安装。
+  // A previously installed copy (including older installs that only have `.bin`) is used directly, with no install run.
   const installed = installedAdapterPath(adapter, options.home);
   const entry = adapterEntryPath(adapter, { env, ...(options.home === undefined ? {} : { home: options.home }) });
   if (installed || entry) {
@@ -246,8 +260,9 @@ export async function ensureAdapter(
   const key = `${directory}:${adapter.package}`;
   let installation = installing.get(key);
   if (!installation) {
-    // 先让界面知道这一刻在做什么：装一次可能要十几秒，静默等待会让人以为卡住了。
-    // 只在真的要装时说一次：同时等同一份安装的其余几轮不必重复提示。
+    // Tell the interface what is happening now: an install can take a dozen seconds, and a silent wait reads as a
+    // freeze. Say it once, only when an install really starts: the other runs waiting on the same install need no
+    // repeated notice.
     options.onInstalling?.();
     installation = runInstall(adapter, directory, env, options)
       .finally(() => installing.delete(key));
@@ -256,7 +271,8 @@ export async function ensureAdapter(
   return await installation;
 }
 
-/** 真正跑一次安装：先走不依赖 npm 的那条，失败再退回系统 npm。装完重新看一次入口在不在。 */
+/** Runs one install for real: the npm-free path first, falling back to the system npm on failure, then checks again
+ *  whether the entry exists. */
 async function runInstall(
   adapter: AssistAdapter,
   directory: string,
@@ -274,9 +290,9 @@ async function runInstall(
       await installPackages({
         root: directory,
         packages: adapter.packages,
-        // 引擎只在「本机确实有一份」时才跳过：没装 Codex CLI、只用 ChatGPT 桌面版的用户，
-        // 靠桌面版里那份引擎已经能跑（见 ./executables 的 desktopBundledEngine）；
-        // 两处都没有的人不能就此后退到「这台电脑没有 npm」，改成把引擎也装上。
+        // Skip the engine only when this machine really has a copy: users without the Codex CLI who rely on the
+        // ChatGPT desktop app can already run with the engine inside it (see desktopBundledEngine in ./executables),
+        // and anyone with neither must not be left with "this machine has no npm", so the engine is installed too.
         skip: enginePackagesPresent(adapter, env),
         signal: AbortSignal.timeout(INSTALL_TIMEOUT_MS),
         ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -293,7 +309,8 @@ async function runInstall(
   if (entry) {
     return { executable: installedAdapterPath(adapter, options.home) ?? entry, installed: true, entry };
   }
-  // 不依赖 npm 的那条没成（例如对方网络要代理）：还有系统 npm 时再试一次，与以前的路径一致。
+  // The npm-free path failed (a proxy requirement on the other side, for example): retry with the system npm
+  // when one exists, the same path as before.
   const npmFailure = await runNpmInstall(adapter, directory, env);
   const executable = installedAdapterPath(adapter, options.home);
   const entryAfterNpm = adapterEntryPath(adapter, { env, ...(options.home === undefined ? {} : { home: options.home }) });
@@ -310,12 +327,13 @@ async function runInstall(
 }
 
 /**
- * `npm install --prefix <目录> <包>`：装进 Memmy 自己的目录，不动用户的全局 npm。
- * npm 不存在（打包后的应用不带 Node）时给出可以直接读懂的原因。
+ * `npm install --prefix <directory> <package>`: installs into Memmy's own directory and leaves the user's global npm
+ * alone.
+ * When npm is missing (the packaged app ships no Node) the reason is one people can read directly.
  *
- * <p>Windows 上 npm 是 `npm.cmd`，Node 不能直接拉起，走 {@link shellLaunch} 交给 cmd.exe；
- * 解析不到时把命令名原样交给 cmd，让它用自己的 PATH 与 PATHEXT 去查。macOS / Linux 保持原来的
- * 直接 spawn，行为不变。</p>
+ * <p>On Windows npm is `npm.cmd`, which Node cannot spawn directly, so {@link shellLaunch} hands it to cmd.exe; when
+ * it cannot be resolved the bare command name goes to cmd so it looks it up with its own PATH and PATHEXT. macOS and
+ * Linux keep the direct spawn, unchanged.</p>
  */
 function runNpmInstall(adapter: AssistAdapter, directory: string, env: NodeJS.ProcessEnv): Promise<string | null> {
   return new Promise((resolve) => {
@@ -360,11 +378,12 @@ function runNpmInstall(adapter: AssistAdapter, directory: string, env: NodeJS.Pr
 }
 
 /**
- * 这些引擎包里，本机已经有几份。
+ * How many of these engine packages this machine already has.
  *
- * <p>适配器不打包引擎（解开动辄几百 MB），默认用本机那一份。但「本机那一份」不只有命令行：
- * Codex 的引擎还可能在 ChatGPT 桌面版里（见 ./executables 的 desktopBundledEngine）。
- * 两处都没有时不能跳过：跳过等于要求用户自己去装 CLI，而多数人不会。</p>
+ * <p>The adapter does not bundle engines (unpacked they run to hundreds of MB) and uses the local copy by default.
+ * That local copy is not necessarily on the command line: the Codex engine may also live in the ChatGPT desktop app
+ * (see desktopBundledEngine in ./executables). With neither present it must not be skipped, because skipping amounts
+ * to telling the user to install the CLI themselves, which most people never do.</p>
  */
 function enginePackagesPresent(adapter: AssistAdapter, env: NodeJS.ProcessEnv): string[] {
   if (!adapter.enginePackages.length) return [];
@@ -373,7 +392,7 @@ function enginePackagesPresent(adapter: AssistAdapter, env: NodeJS.ProcessEnv): 
   return findExecutable(command, env) ? [...adapter.enginePackages] : [];
 }
 
-/** 引擎包对应的命令名：找得到这一份就不用下载引擎。 */
+/** Command name for the engine package: when this copy is found, there is no need to download the engine. */
 const ENGINE_PACKAGE_COMMANDS: Readonly<Record<string, string>> = Object.freeze({
   codex: "codex"
 });

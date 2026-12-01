@@ -210,7 +210,8 @@ describe("collab launch waits for the existing guidance", () => {
   });
 
   it("brings the walkthrough demo along once nothing is queued", async () => {
-    // 名单已经回来、并且说这个人可以体验：大卡这时点「新建项目」才带六屏。
+    // The list has come back and says this person can take the tour: only then does "create project" on the card open
+    // the six screens.
     await act(async () => {
       await loadCollabProjects({ listProjects: async () => ({ projects: [], demoEligible: true }) } as never);
     });

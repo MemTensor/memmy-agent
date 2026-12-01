@@ -5136,7 +5136,8 @@ describe("agent chat slice", () => {
   });
 
   it("marks the local project list as read only once a snapshot carried it", () => {
-    // 自愈要靠这份清单判断「某个本机项目还在不在」：没读到过就不能拿空清单当结论，否则会把云端项目全建一遍。
+    // Self-healing uses this list to decide whether a local project still exists: an empty list must not be read as a
+    // conclusion before it has ever been read, otherwise every cloud project would be recreated.
     let state = agentReducer(initialAgentState, {
       type: "agent/taskStateLoading",
       request: {
@@ -5156,7 +5157,7 @@ describe("agent chat slice", () => {
     });
     expect(state.projectRegistryLoaded).toBe(true);
 
-    // 注册表不可用时清单读出来的永远是空，这时不能把它当成「项目都不存在了」。
+    // A corrupt registry always yields an empty list, and that must not be taken to mean no project exists.
     const corrupt = agentReducer(initialAgentState, {
       type: "agent/sessionSnapshotApplied",
       snapshot: { sessions: [], projects: [], projectRegistryState: "corrupt", sidebarState: initialAgentState.sidebarState }
@@ -5884,7 +5885,7 @@ describe("agent chat slice", () => {
     });
     expect(state.assistTargetByScope["draft-1"]).toEqual(target);
 
-    // 换人只改这一个 scope，别的 scope 不受影响。
+    // Switching person changes only this scope; other scopes are unaffected.
     state = agentReducer(state, {
       type: "agent/assistTargetUpdated",
       scopeKey: "draft-1",
@@ -5892,7 +5893,7 @@ describe("agent chat slice", () => {
     });
     expect(state.assistTargetByScope["draft-1"]).toEqual({ userId: "9", name: "小饭团", projectName: "前端设计" });
 
-    // 拿掉目标时把这一项删掉，不留空值在状态里。
+    // Removing the target deletes the entry so no empty value is left in state.
     state = agentReducer(state, { type: "agent/assistTargetUpdated", scopeKey: "draft-1", target: null });
     expect("draft-1" in state.assistTargetByScope).toBe(false);
 

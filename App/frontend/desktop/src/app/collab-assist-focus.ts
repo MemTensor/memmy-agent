@@ -1,14 +1,15 @@
 /**
- * 打开看板上的某一次协助：执行方在授权弹窗里选了外部 Agent、或从通知点开时，应用切到那个项目的看板，
- * 并在右侧展开这次协助的详情。
+ * Opens a specific assist on the board: when the executor picks an external Agent in the authorization
+ * dialog, or opens the assist from a notification, the app switches to that project's board and expands
+ * the detail of the assist on the right.
  *
- * 与 `collab-projects-store` 的 `taskPickerFor` 同一个做法：写入方只记一个请求，看板读到后消费掉，
- * 不会因为之后再打开看板又弹一次。
+ * Same approach as `taskPickerFor` in `collab-projects-store`: the writer only records a request and the
+ * board consumes it when it reads it, so opening the board again later does not show it a second time.
  */
 type Listener = () => void;
 
 export interface AssistFocus {
-  /** 云端项目 id：看板按它判断请求是不是属于当前项目。 */
+  /** Cloud project id: the board uses it to tell whether the request belongs to the current project. */
   projectId: string;
   threadId: string;
 }

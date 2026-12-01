@@ -1,14 +1,16 @@
 /**
- * 成员协助在 Memmy 任务页上的部分。
+ * The member assist parts of the Memmy task page.
  *
- * 执行方：协助由 Memmy 执行时，协助本身就是项目里的一条 Memmy 任务。输入框上方一个可呼吸的小 chip 说明是谁的请求，
- * 以及这一次的进展——停下时说清是谁停的、没跑完时给出原因、其余只写状态；执行中可以在 chip 里停止、限时授权可以结束。
- * 授权到什么程度（仅这一次，或「1 小时内直接执行（到 08:45）」）收在悬停提示里，
- * 同一次排查的后续请求需要她确认时，确认卡片出现在任务底部，
- * 确认后就在这条任务里继续；结果发出后，底部一行说明「结果已发给谁」，可展开查看发出去的内容。
- *
- * 发起方：在 Memmy 的任务里请成员协助后，这条任务底部出现请求卡片，状态随进展更新；
- * 结果送回任务后，卡片让位给消息流里的结果卡片。
+ * Executor: when Memmy executes the assist, the assist is itself a Memmy task in the project. A breathing chip
+ * above the input box says whose request it is and how this run is going — who stopped it, why it did not finish,
+ * otherwise just the state; it can stop the run and end a time-limited grant. How far the authorization goes
+ * (this once, or "runs directly within 1 hour (until 08:45)") is in the hover tooltip. If a later request in the
+ * same investigation needs her confirmation, the confirm card appears at the bottom of the task and the run
+ * continues there once she confirms; after the result is sent, a bottom line says who it went to and expands to
+ * the content that was sent.
+ * Requester: after asking a member for help from a Memmy task, the request card appears at the bottom of that
+ * task and its status follows progress; once the result comes back, the card gives way to the result card in the
+ * message stream.
  */
 import { useCallback, useEffect, useState } from "react";
 import type { AssistTaskView, CollabClient } from "../api/collab-client.js";
@@ -25,19 +27,22 @@ import {
 } from "./collab-assist-view.js";
 import styles from "./collab-assist-task.module.css";
 
-/** 任务页读协助的间隔：与收件箱一致。 */
+/** How often the task page reads assist state: the same as the inbox. */
 export const ASSIST_TASK_POLL_MS = 5_000;
 
 const EMPTY_VIEW: AssistTaskView = { executing: null, requested: [] };
 
-/** 内容没变就保留原对象：任务页的其他部分不必跟着轮询重画。 */
+/**
+ * Keep the previous object when the content is unchanged, so other parts of the task page need not repaint on every
+ * poll.
+ */
 function sameView(left: AssistTaskView, right: AssistTaskView): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
 /**
- * 读一条 Memmy 任务上的协助。只在协作可用时读；不是协助、也没有发出过请求的任务拿到的是空视图，
- * 页面上什么都不多出来。
+ * Read the assist state of one Memmy task. Only read while collaboration is available; a task that is not an
+ * assist and has never sent a request gets an empty view and nothing extra appears on the page.
  */
 export function useAssistTask(collab: CollabClient | null, chatId: string | null, enabled: boolean) {
   const [view, setView] = useState<AssistTaskView>(EMPTY_VIEW);
@@ -47,7 +52,7 @@ export function useAssistTask(collab: CollabClient | null, chatId: string | null
       const next = await collab.assistTask(chatId);
       setView((current) => (sameView(current, next) ? current : next));
     } catch {
-      // 本机接口短暂不可用：保留上一份，下一轮再读。
+      // The local interface is briefly unavailable: keep the previous copy and read again next round.
     }
   }, [collab, chatId, enabled]);
 
@@ -65,9 +70,10 @@ export function useAssistTask(collab: CollabClient | null, chatId: string | null
 }
 
 /**
- * 输入框上方的协助 chip：写是谁的哪个 Agent 发来的请求，这一次的状态也写在同一行里，不另起一行。
- * 状态用三种样子表达——进行中薄荷绿并轻轻呼吸，顺利完成同样薄荷绿、只是不再呼吸，
- * 只有停下或失败才变红；授权方式、第几次这些细节收进悬停提示，不摊在 chip 上。
+ * The assist chip above the input box: it names whose agent sent the request and puts this run's state on the
+ * same line rather than a second one. Three appearances carry the state — mint and gently breathing while
+ * running, steady mint once it finishes, red only when stopped or failed; details such as the authorization mode
+ * and the attempt count go into the hover tooltip instead of the chip.
  */
 export function CollabAssistTaskChip(props: { view: AssistTaskView; collab: CollabClient | null; onChanged: () => void }) {
   const { t } = useTranslation();
@@ -77,12 +83,16 @@ export function CollabAssistTaskChip(props: { view: AssistTaskView; collab: Coll
   const latest = thread.requests[0];
   const runningRequest = latest?.status === "running" ? latest : null;
   const running = runningRequest !== null;
-  /** 这次是顺利做完的：与进行中同样用薄荷绿，只是不再呼吸——红色留给停下与失败。 */
+  /**
+   * This run finished cleanly: mint like the running state, just not breathing — red is reserved for stopped and
+   * failed.
+   */
   const finished = latest?.status === "done";
   const tone = running ? "running" : finished ? "done" : "stopped";
   const grantLive = thread.scope === "timed" && Boolean(thread.grant?.active);
   const label = t("collab.assist.requestFrom", { name: thread.requester.name, via: thread.via });
-  // 这一次的结果直接写进 chip：停下时说清是谁停的，没跑完时给出原因，其余只写状态本身。
+  // Write this run's outcome straight into the chip: state who stopped it, give the reason when it did not finish,
+  // otherwise just the state.
   const outcome = latest && !running
     ? latest.status === "stopped"
       ? assistStopText(latest, t)
@@ -90,9 +100,10 @@ export function CollabAssistTaskChip(props: { view: AssistTaskView; collab: Coll
         ? t("collab.assist.conv.notFinished", { reason: latest.failure ?? t("collab.assist.state.failed") })
         : t(assistStatusKey(latest))
     : "";
-  // 停下那句话本身就带名字（「小饭团停止了这次执行」），不再重复一遍「小饭团的 Memmy 请求」。
+  // The stop sentence already carries the name ("<member> stopped this run"), so the chip does not repeat "<member>'s
+  // Memmy request".
   const chipText = !outcome || latest?.status === "stopped" ? outcome || label : `${label} · ${outcome}`;
-  // 悬停时才看的细节：第几次、授权到什么程度、这一次的结局。
+  // Details only worth a hover: the attempt count, how far the authorization goes and how this run ended.
   const detail = [
     latest && thread.attempt > 1 ? t("collab.assist.attemptLabel", { attempt: String(thread.attempt) }) : "",
     thread.scope === "timed" && thread.grant
@@ -107,7 +118,7 @@ export function CollabAssistTaskChip(props: { view: AssistTaskView; collab: Coll
     try {
       await run();
     } catch {
-      // 失败时 chip 保持原样，下一轮读取会给出真实状态。
+      // On failure the chip stays as it is, and the next read reports the real state.
     } finally {
       setBusy(false);
       props.onChanged();
@@ -151,10 +162,11 @@ export function CollabAssistTaskChip(props: { view: AssistTaskView; collab: Coll
 }
 
 /**
- * 任务底部：执行方要动手的确认卡片。
+ * Bottom of the task: the confirm card the executor has to act on.
  *
- * 发起方的请求与执行过程都排在会话里（见 home-page 的 assistFlow），这里不再重复；
- * 「结果已发给谁」也不写——结果与过程在会话里已经看得见，这一行只是噪音。
+ * The requester's request and its execution process both sit in the session (see assistFlow in home-page), so
+ * they are not repeated here; "sent to" is left out as well, since the result and process are already visible in the
+ * session and that line would only be noise.
  */
 export function CollabAssistTaskDock(props: { view: AssistTaskView; collab: CollabClient | null; onChanged: () => void }) {
   const { t } = useTranslation();
@@ -164,9 +176,10 @@ export function CollabAssistTaskDock(props: { view: AssistTaskView; collab: Coll
   const thread = executing?.thread ?? null;
   const pendingConfirm = executing?.confirm ?? null;
   if (!thread || !pendingConfirm) return null;
-  // 这一屏之后不再换人：闭包里用的是同一个请求。
+  // No more switching after this screen: the closure works on the same request.
   const confirm = pendingConfirm;
-  // 确认时由谁执行：与授权弹窗同一份候选，上一次的 Agent 仍能运行就用它，否则用默认项。
+  // Who executes on confirm: the same candidates as the authorization dialog — reuse the previous agent if it can
+  // still run, otherwise the default one.
   const choice = useAssistAgentChoice(collab, confirm.projectId, confirm.requester.userId, true);
   const confirmAgent = pickAssistAgent(choice, confirm.lastAgent ?? thread.agent ?? null);
 
@@ -179,7 +192,7 @@ export function CollabAssistTaskDock(props: { view: AssistTaskView; collab: Coll
         ? { action: "allow", agent, scope: decision.scope, ...(decision.scope === "timed" ? { minutes: decision.minutes } : {}) }
         : { action: "reject" });
     } catch {
-      // 请求可能已在别处处理：下一轮读取会更新。
+      // The request may already have been handled elsewhere: the next read updates it.
     } finally {
       setBusy(false);
       props.onChanged();
@@ -201,10 +214,13 @@ export function CollabAssistTaskDock(props: { view: AssistTaskView; collab: Coll
   );
 }
 
-/** 消息里的请求与结果卡片也要用到执行 Agent 的图标。 */
+/** The request and result cards in the message stream need the executor agent icon too. */
 export { AssistAgentLogo };
 
-/** 成员头像的底色：按 id 取一个稳定的颜色，同一个人在自己这边与成员那边看到的一样。 */
+/**
+ * Background color of a member avatar: a stable color picked by id, so the same person looks the same on her own side
+ * and on the member side.
+ */
 export function memberColor(userId: string): string {
   const palette = ["#3aa893", "#e08a5a", "#7a8ee0", "#c98ac0", "#58a6c9", "#c9a227"];
   let sum = 0;

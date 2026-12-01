@@ -1,16 +1,20 @@
 /**
- * Codex 的会话清单直接读它自己的索引库，而不是扫 `~/.codex/sessions` 下的会话文件。
+ * The Codex session list reads Codex's own index database instead of scanning the session files under
+ * `~/.codex/sessions`.
  *
- * <p>Codex 把一个会话写完就压成 `rollout-*.jsonl.zst`，一台机器上绝大多数历史都是这种形式（本机 700 个
- * 文件里 696 个是压缩的），而压缩流不能随机读：为了列表里的一行标题与目录去解压几十兆不划算。索引库
- * `state_<N>.sqlite` 的 `threads` 表恰好有列表要的全部字段——标题、目录、最后活动时间、会话文件路径——
- * 一次查询就够，实测 100 行 1 ms、200 行 2 ms，与条数几乎无关。</p>
+ * <p>Codex compresses a session into `rollout-*.jsonl.zst` as soon as it stops writing, and on a typical machine
+ * almost all history takes that shape (696 of 700 files on this machine are compressed). A compressed stream
+ * cannot be read at random: decompressing tens of megabytes just to get a title and a directory for one list row
+ * is not worth it. The `threads` table of the index database `state_<N>.sqlite` happens to carry every field the
+ * list needs — title, directory, last activity time, session file path — so one query covers it; measured at
+ * 1 ms for 100 rows and 2 ms for 200 rows, essentially independent of row count.</p>
  *
- * <p>表里有几类不是人开的会话：`guardian_review` 是 Codex 自己的自动评审，`subagent` 是子 Agent 派生的
- * 记录（本机 740 行里合计 410 行）。它们和文件扫描里的过滤口径一致，都不出现在列表里。</p>
+ * <p>The table holds several kinds of sessions a person did not start: `guardian_review` is Codex's own
+ * automatic review, and `subagent` records are spawned by subagents (410 of 740 rows on this machine). They
+ * follow the same filtering rules as the file scan and never show up in the list.</p>
  *
- * <p>读不到索引（老版本没有这个库、库被占用、没有 `threads` 表）时返回 null，调用方回退到文件扫描：
- * 慢一点，但结果不会漏。</p>
+ * <p>When the index cannot be read (an older version without this database, a database in use, no `threads`
+ * table) this returns null and the caller falls back to the file scan: slower, but nothing is missed.</p>
  */
 import { statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
@@ -21,13 +25,14 @@ import { createSessionGrouper } from "../session-group.js";
 import { finishSession, type SessionBuilder } from "../session-shape.js";
 import type { LocatedSessionFile, LocalSession } from "../local-session-reader.js";
 
-/** 人自己开的会话：这三类（外加语音）以外都是 Codex 自己发起的记录。 */
+/** Sessions a person started: outside these three sources plus realtime voice, every record is one Codex initiated itself. */
 const HUMAN_THREAD_SOURCES = ["user", "vscode", "automation", "realtime_voice"] as const;
 
-/** 一次列表最多读多少行索引：真要用到 200 以上时再调，查询本身不是瓶颈。 */
+/** Rows of index read per list call at most: raise it once more than 200 rows is genuinely needed; the query itself
+ * is not the bottleneck. */
 const MAX_INDEX_ROWS = 500;
 
-/** 索引库的名字是 `state_<版本号>.sqlite`，版本号大的更新。 */
+/** Index databases are named `state_<version>.sqlite`; the higher the version, the newer the database. */
 const STATE_DATABASE = /^state_(\d+)\.sqlite$/iu;
 
 interface ThreadRow {
@@ -44,17 +49,17 @@ interface ThreadRow {
 
 interface OpenIndex {
   database: DatabaseSync;
-  /** 这台 Codex 的 `threads` 表实际有哪些列：老版本的库少了后加的几列。 */
+  /** Which columns this Codex's `threads` table actually has: databases from older versions lack columns added later. */
   columns: Set<string>;
 }
 
-/** 打开最新的索引库；没有可用库时返回 null。 */
+/** Opens the newest index database; returns null when no usable database exists. */
 async function openIndex(codexHome: string): Promise<OpenIndex | null> {
   let database: DatabaseSync;
   try {
     const file = await newestStateDatabase(codexHome);
     if (!file) return null;
-    // 只读打开：绝不在用户的 Codex 库里写任何东西。
+    // Open read-only: nothing is ever written into the user's Codex database.
     database = new DatabaseSync(file, { readOnly: true });
   } catch {
     return null;
@@ -76,7 +81,7 @@ async function openIndex(codexHome: string): Promise<OpenIndex | null> {
   }
 }
 
-/** `state_5.sqlite` 之类里版本号最大的那个；没有时 null。 */
+/** The highest version among files such as `state_5.sqlite`; null when there is none. */
 async function newestStateDatabase(codexHome: string): Promise<string | null> {
   const entries = await readdir(codexHome).catch(() => [] as string[]);
   let best: { path: string; version: number } | null = null;
@@ -88,7 +93,7 @@ async function newestStateDatabase(codexHome: string): Promise<string | null> {
   return best?.path ?? null;
 }
 
-/** 按列是否存在拼一句 SELECT，老库少列时不报错。 */
+/** Builds a SELECT from the columns that exist, so a missing column in an older database raises no error. */
 function selectThreads(index: OpenIndex, limit: number): ThreadRow[] {
   const { database, columns } = index;
   const column = (name: string, fallback: string): string => (columns.has(name) ? `"${name}"` : fallback);
@@ -96,7 +101,8 @@ function selectThreads(index: OpenIndex, limit: number): ThreadRow[] {
   const where: string[] = [];
   if (columns.has("archived")) where.push("COALESCE(archived, 0) = 0");
   if (columns.has("thread_source")) {
-    // 老库里这一列可能为空，空的按人开的处理：宁可多列一条，也不要漏掉真任务。
+    // This column may be empty in older databases; empty counts as human-started: listing one extra row beats
+    // dropping a real task.
     where.push(`COALESCE(thread_source, 'user') IN (${HUMAN_THREAD_SOURCES.map((value) => `'${value}'`).join(", ")})`);
   }
   const sql = `SELECT ${column("id", "''")} AS id,`
@@ -126,12 +132,13 @@ function selectThreads(index: OpenIndex, limit: number): ThreadRow[] {
 }
 
 /**
- * 本机 Codex 的会话清单，按最后活动时间倒序。
+ * Session list of local Codex, ordered by last activity time descending.
  *
- * <p>只列会话文件还在的那些：文件被归档或删掉之后，列表里留着一条点开就失败，不如不列。这一层探测只对
- * 取出的这一页做（每行一次 stat），不影响查询本身。</p>
+ * <p>Only sessions whose file still exists are listed: once a file is archived or deleted, a row that fails on
+ * open is worse than no row at all. This probe runs only for the page that was read (one stat per row) and does
+ * not affect the query itself.</p>
  *
- * @returns 会话清单；读不到索引库时为 null，调用方回退到文件扫描。
+ * @returns Session list; null when the index database cannot be read, and the caller falls back to the file scan.
  */
 export async function listCodexIndexSessions(adapter: SourceAdapter, limit: number): Promise<LocalSession[] | null> {
   const sessionsRoot = adapter.descriptor.dataPath;
@@ -148,7 +155,8 @@ export async function listCodexIndexSessions(adapter: SourceAdapter, limit: numb
       const file = existingSessionFile(codexHome, sessionsRoot, row.rolloutPath);
       if (!file) continue;
       const updatedAt = isoTime(row.updatedAtMs, row.updatedAt);
-      // Codex 自己起过名的会话用它的名字（`name`，也就是侧栏里看到的标题）；没起过名的用它记录的首句。
+      // Sessions Codex named itself use that name (`name`, the title seen in the sidebar); unnamed ones use the first
+      // message it recorded.
       const typed = oneLine(row.firstUserMessage) || oneLine(row.title);
       const named = oneLine(row.name);
       const question = typed || named;
@@ -160,7 +168,8 @@ export async function listCodexIndexSessions(adapter: SourceAdapter, limit: numb
         nativeTitle: named || typed
       };
       const session = finishSession(adapter, grouper, row.id, builder);
-      // 只有压缩存档的会话也列出来并标成存档：读正文时会按这个位置解压它。
+      // Sessions that exist only as a compressed archive are listed and flagged as archived: the body reader
+      // decompresses from this location.
       if (session) sessions.push(file.archived ? { ...session, archived: true } : session);
     }
     return sessions;
@@ -172,10 +181,12 @@ export async function listCodexIndexSessions(adapter: SourceAdapter, limit: numb
 }
 
 /**
- * 某个会话的会话文件，以及它是不是压缩存档。
+ * The session file of one session, and whether it is a compressed archive.
  *
- * <p>索引记的是 `.jsonl`，而 Codex 写完之后把它压成 `.jsonl.zst` 并删掉原文件。所以这里把「有文件、但只有
- * 存档」单独报出来：调用方据此知道要解压哪一份，也知道解不开时该说「读不出内容」而不是「任务不存在」。</p>
+ * <p>The index records `.jsonl`, while Codex compresses it into `.jsonl.zst` and deletes the original once it is
+ * done. So the case of "the file exists but only as an archive" is reported separately: the caller learns which
+ * copy to decompress, and that a failed decompress means "content unreadable" rather than "task does not
+ * exist".</p>
  */
 export async function codexSessionFileFor(adapter: SourceAdapter, conversationId: string): Promise<LocatedSessionFile | null> {
   if (!conversationId.trim()) return null;
@@ -190,7 +201,7 @@ export async function codexSessionFileFor(adapter: SourceAdapter, conversationId
       | { rollout_path?: unknown; cwd?: unknown }
       | undefined;
     const located = existingSessionFile(codexHome, sessionsRoot, text(row?.rollout_path));
-    // 目录只在解压读取时用得上：明文路径本来就带着 `session_meta` 里的 cwd。
+    // The directory is only needed when reading through decompression: a plain path already carries the cwd from `session_meta`.
     return located && hasCwd ? { ...located, workspacePath: text(row?.cwd) } : located;
   } catch {
     return null;
@@ -200,31 +211,33 @@ export async function codexSessionFileFor(adapter: SourceAdapter, conversationId
 }
 
 /**
- * 会话文件在磁盘上的那一份：先压好的，再原样明文。
+ * The on-disk copy of a session file: the compressed one first, then the untouched plain file.
  *
- * <p>索引记的路径通常是绝对路径；万一存的是相对的，先按 Codex 的根目录解释（`sessions/...`），再按
- * `sessions` 目录解释。Windows 上两边都由 `path` API 拼接，不吃分隔符的亏。</p>
+ * <p>The path recorded in the index is usually absolute; should it be relative, it is resolved against the
+ * Codex home first (`sessions/...`) and then against the `sessions` directory. On Windows both joins go through
+ * the `path` API, so separators never cause trouble.</p>
  */
 function existingSessionFile(codexHome: string, sessionsRoot: string, recordedPath: string | null): LocatedSessionFile | null {
   if (!recordedPath) {
-    // 索引里没有路径（老库）时按 Codex 自己的文件名规律找不到，只能交给调用方回退。
+    // With no recorded path (older databases) Codex's own file naming offers no way to find it, so the caller has to fall back.
     return null;
   }
   const bases = isAbsolute(recordedPath) ? [recordedPath] : [resolve(codexHome, recordedPath), resolve(sessionsRoot, recordedPath)];
   for (const base of bases) {
-    // 明文优先：Codex 重新打开过一个旧会话时，最新内容是那份新写下的明文。
+    // Plain text takes precedence: once Codex reopened an old session, the newest content is the plain file it wrote on.
     for (const [candidate, archived] of [[`${base}.zst`, true], [`${base}.zstd`, true], [base, false]] as const) {
       try {
         if (statSync(candidate).isFile()) return { path: candidate, archived };
       } catch {
-        // 试下一个后缀与下一个基准目录。
+        // Try the next suffix, then the next base directory.
       }
     }
   }
   return null;
 }
 
-/** 秒或毫秒的时间戳写成 ISO；两个都没有时给空串，让 `finishSession` 按没有时间处理。 */
+/** Writes a seconds or milliseconds timestamp as ISO; with neither it returns an empty string so `finishSession`
+ * treats it as having no time. */
 function isoTime(ms: number | null, seconds: number | null): string {
   const value = ms ?? (seconds === null ? null : seconds * 1000);
   if (value === null || !Number.isFinite(value) || value <= 0) return "";

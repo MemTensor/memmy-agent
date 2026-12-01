@@ -10,7 +10,8 @@ import type { CollabKnowledgeView } from "../../api/collab-client.js";
 vi.mock("../../api/knowledge-bases-client.js", () => ({ listKnowledgeBases: vi.fn() }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-/** 本人可访问的全部知识库；已关联的也会出现在这里，弹窗按关联状态合并成一份列表。 */
+/** Every knowledge base the person can reach; already linked ones appear here too, and the dialog merges
+ * them into one list by link state. */
 const options = [
   { id: "product", name: "MemOS产品" },
   { id: "team", name: "团队规范", shared: true, sharedByMe: false, ownerName: "小林" },
@@ -79,9 +80,10 @@ afterEach(async () => {
 describe("project knowledge dialog", () => {
   it("lists linked bases first and makes the checkbox itself the link state", async () => {
     await render();
-    // 只有一个弹窗，已关联的和可关联的在同一份列表里：勾着的是已关联。
+    // Only one dialog, linked and linkable entries in the same list: the checked ones are linked.
     expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
-    // 提示语只留前半句：说清成员能检索，不再解释原文权限。
+    // The hint keeps only its first half: it says members can search and no longer explains access to the
+    // source text.
     expect(document.body.textContent).toContain("关联后，项目成员的 Agent 可检索所选知识库");
     expect(document.body.textContent).not.toContain("原文访问权限保持不变");
     expect(document.body.textContent).toContain("已关联 2 个知识库");
@@ -104,7 +106,7 @@ describe("project knowledge dialog", () => {
     await render({ ...view, canManage: false });
     expect(checkbox("别人的资料").checked).toBe(true);
     expect(checkbox("别人的资料").disabled).toBe(true);
-    // 旧云端不返回昵称时退回不点名的说法。
+    // When an older cloud returns no nickname, it falls back to wording that names nobody.
     expect(document.body.textContent).toContain("由其他成员关联");
 
     await act(async () => checkbox("别人的资料").closest("label")!.click());
@@ -119,7 +121,7 @@ describe("project knowledge dialog", () => {
     };
     await render(named);
     expect(checkbox("别人的资料").disabled).toBe(true);
-    // 昵称与两侧文字之间各留一个空格。
+    // One space sits between the nickname and the text on either side.
     expect(document.body.textContent).toContain("由 丰盈锦鲤 关联，仅所有者可解除");
     expect(document.body.textContent).not.toContain("由其他成员关联");
   });

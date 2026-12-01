@@ -1,7 +1,7 @@
 /**
- * 成员协助的授权弹窗。
+ * The member assist authorization dialog.
  *
- * 默认选中上次为该成员使用的可用 Agent，授权范围默认为仅这一次。
+ * It preselects the agent last used for that member and defaults the authorization scope to this once.
  */
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertCircle, ChevronDown, X } from "lucide-react";
@@ -27,19 +27,26 @@ import styles from "./collab-assist-dialog.module.css";
 
 export function CollabAssistDialog(props: {
   open: boolean;
-  /** 收到的那条请求：谁发的、要做的事、来自哪个项目。 */
+  /** The request that arrived: who sent it, what to do, which project it came from. */
   request: AssistInboxItem | null;
   /**
-   * 这条请求最新的安全检查：宿主每次轮询收件箱都传进来。审查在弹窗打开之后才完成时，
-   * 原因行靠它出现；`request` 对象保持不变，她在这里做的选择不会被重置。
+   * The latest safety check for this request: the host passes it in on every inbox poll. When the check finishes
+   * after the dialog opened, the reason line relies on it; the `request` object stays the same, so her choice here is
+   * never reset.
    */
   safety?: AssistSafety | null;
   collab: CollabClient | null;
-  /** 她做完选择：允许时带上 Agent 与授权方式（限时带时长），拒绝时只有 action。 */
+  /**
+   * She has chosen: on allow it carries the agent and the authorization mode (a time-limited grant adds
+   * the duration); on deny it carries only the action.
+   */
   onDecided: (decision: { action: "allow" | "reject"; agent?: string; scope?: AssistScope; minutes?: AssistGrantMinutes }) => Promise<void> | void;
-  /** 新手引导的演示中：弹窗是亮区、「允许」是描边目标，弹窗自己的遮罩让给引导遮罩。 */
+  /**
+   * Guide demo in progress: the dialog is the lit area and "allow" is the outlined target, and its own scrim yields
+   * to the guide's.
+   */
   demoAnchor?: boolean;
-  /** 关闭弹窗，等于这次先不做选择：请求仍在收件箱里等她。 */
+  /** Close the dialog without deciding: the request stays in the inbox waiting for her. */
   onClose: () => void;
 }) {
   const { t } = useTranslation();
@@ -50,7 +57,10 @@ export function CollabAssistDialog(props: {
   const [minutes, setMinutes] = useState<AssistGrantMinutes>(DEFAULT_GRANT_MINUTES);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** 收件箱不带附件正文：拿到带正文的详情后替换显示用的请求。 */
+  /**
+   * The inbox carries no attachment body: once the detail with bodies arrives, it replaces the request used for
+   * display.
+   */
   const [detail, setDetail] = useState<AssistRequest | null>(null);
   const durationRef = useRef<HTMLDivElement | null>(null);
   const { collab, open, request } = props;
@@ -65,7 +75,7 @@ export function CollabAssistDialog(props: {
     };
   }), [agents]);
 
-  // 短窗口中，把新展开的时长滚进可见区域。
+  // In a short window, scroll the newly opened duration choice into view.
   useEffect(() => {
     if (scope === "timed") durationRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [scope]);
@@ -95,7 +105,8 @@ export function CollabAssistDialog(props: {
     };
   }, [collab, open, request]);
 
-  // 收件箱里的请求不带附件正文：弹窗打开时按需拉一次详情。拉不到就不显示附件区，不弹错误打扰她。
+  // Inbox requests carry no attachment body, so the dialog fetches the detail on open. If that fails, the attachment
+  // section is simply not shown and no error interrupts her.
   useEffect(() => {
     setDetail(null);
     if (!open || !collab || !request || request.attachments !== null) return;
@@ -118,7 +129,8 @@ export function CollabAssistDialog(props: {
   const chosen = agents?.find((item) => item.sourceId === agent) ?? null;
   const agentName = chosen?.name ?? t("collab.assist.executorFallback");
   const waited = assistWaitedText(request.waitingSeconds, t);
-  // 宿主传进来的是最新的一份，详情是为附件拉的、可能比收件箱晚一步：哪份有结论就用哪份。
+  // The copy from the host is the newest; the detail was fetched for attachments and may lag behind the inbox,
+  // so whichever one carries a verdict is used.
   const safety = props.safety?.executor ? props.safety : shown.safety;
   const reviewLine = assistReviewLine({ safety }, t);
   const detailsLabel = attachments.length

@@ -1,63 +1,73 @@
 /**
- * 不依赖 npm 与 node 的包装安装：从 npm registry 取 tarball，解到指定目录。
+ * Package installation without npm or node: fetch the tarball from the npm registry and extract it into a given
+ * directory.
  *
- * <p>为什么不用 `npm install`：打包后的 Memmy 里没有 npm，也不能保证用户机器上有 node。
- * 执行协助需要的那三个适配器（Claude Code、Codex、Pi）的代码加起来只有几 MB，版本由我们自己钉住，
- * 因此这里只做「解析版本、下载、校验、解包」四件事，不处理 npm 脚本、bin 链接、lock 这些能力。</p>
+ * <p>Why not `npm install`: a packaged Memmy ships without npm and cannot assume node exists on the user's
+ * machine. The three adapters assist execution needs (Claude Code, Codex, Pi) total only a few MB of code and
+ * their versions are pinned by us, so this only does four things — resolve the version, download, verify,
+ * extract — and does not handle npm scripts, bin linking, or lock files.</p>
  *
- * <p>引擎本体（`@openai/codex`、`@anthropic-ai/claude-agent-sdk` 的平台包）动辄几百 MB，
- * 一律跳过：执行时用它自己装在本机的那一份（见 {@link ./engines}），把路径传给适配器。</p>
+ * <p>The engines themselves (the platform packages of `@openai/codex` and `@anthropic-ai/claude-agent-sdk`)
+ * run to hundreds of MB and are always skipped: execution uses the copy already installed on this machine
+ * (see {@link ./engines}) and passes its path to the adapter.</p>
  *
- * <p>失败一律抛出带原因的错误，由调用方转成给双方看的失败说明；这里不吞错、不重试。</p>
+ * <p>Every failure throws a descriptive error and the caller turns it into a failure explanation both sides can
+ * read; nothing is swallowed or retried here.</p>
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
-/** npm registry；测试与本机私有 registry 都可以换。 */
+/** npm registry; tests and a local private registry can both override it. */
 export const DEFAULT_REGISTRY = "https://registry.npmjs.org";
 
 export interface PackageRequest {
-  /** 包名，可以是 scoped（`@agentclientprotocol/codex-acp`）。 */
+  /** Package name, possibly scoped (`@agentclientprotocol/codex-acp`). */
   name: string;
-  /** `1.2.3`、`^1.2.3`、`~1.2.3` 或 `*`；精确版本直接取，范围按 registry 里的最高版本解析。 */
+  /**
+   * `1.2.3`, `^1.2.3`, `~1.2.3` or `*`; an exact version is used as is, a range resolves to the highest version in the
+   * registry.
+   */
   version: string;
 }
 
 export interface InstallPackagesOptions {
-  /** 装到哪里：包会落在 `<root>/node_modules/<name>`。 */
+  /** Where to install: packages land in `<root>/node_modules/<name>`. */
   root: string;
-  /** 要装的包（含传递依赖，由这里自己解析）。 */
+  /** The packages to install (transitive dependencies included, resolved right here). */
   packages: readonly PackageRequest[];
-  /** 由本机提供的包：不下载，也不要求它存在（引擎本体走这条路）。 */
+  /** Packages provided by this machine: neither downloaded nor required to exist (the engines take this path). */
   skip?: readonly string[];
-  /** 每装完一个包回报一次，界面上可以说清正在准备什么。 */
+  /** Called once per installed package so the UI can show what is being prepared. */
   onInstalled?: (name: string, version: string) => void;
   registry?: string;
-  /** 测试可注入；默认用全局 fetch。 */
+  /** Injectable in tests; defaults to the global fetch. */
   fetch?: typeof fetch;
   signal?: AbortSignal;
-  /** 按哪个平台挑可选依赖的平台包，默认当前进程；测试里用来验证 win32 / arm64 的选择。 */
+  /**
+   * Which platform to pick optional-dependency platform packages for; defaults to the current process, and tests use it
+   * to verify win32 / arm64 selection.
+   */
   platform?: NodeJS.Platform;
-  /** 按哪个架构挑可选依赖的平台包，默认当前进程。 */
+  /** Which architecture to pick optional-dependency platform packages for; defaults to the current process. */
   arch?: string;
 }
 
 export interface InstallPackagesResult {
   installed: PackageRequest[];
-  /** 跳过的包，调用方用它确认引擎由本机提供。 */
+  /** Skipped packages, which the caller uses to confirm the engine comes from this machine. */
   skipped: string[];
 }
 
-/** registry 里一个版本的元数据，只取用得到的字段。 */
+/** Metadata for one version in the registry, keeping only the fields that matter. */
 interface VersionMetadata {
   tarball: string;
   integrity: string | null;
   dependencies: Record<string, string>;
-  /** 平台相关的可选依赖：引擎本体、原生绑定这类按 os/cpu 分开发的包。 */
+  /** Platform-specific optional dependencies: engines and native bindings shipped per os/cpu. */
   optionalDependencies: Record<string, string>;
-  /** npm 的平台约束：不在这个列表里的系统不装。 */
+  /** npm's platform constraints: systems outside this list are not installed. */
   os: readonly string[];
   cpu: readonly string[];
 }
@@ -74,7 +84,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** 精简 metadata（install-v1）里的版本表：比默认格式小一个量级。 */
+/** The version table in the trimmed metadata (install-v1): an order of magnitude smaller than the default format. */
 async function readPackument(
   registry: string,
   name: string,
@@ -92,7 +102,7 @@ async function readPackument(
   return { latest, versions, json: isRecord(data.versions) ? data.versions : {} };
 }
 
-/** 三段版本比较；预发布后缀按「比同号正式版小」处理就够了。 */
+/** Three-part version comparison; treating a prerelease suffix as lower than the same-numbered release is enough. */
 export function compareVersions(left: string, right: string): number {
   const parse = (value: string): number[] => value.split("-")[0]!.split(".").map((part) => Number.parseInt(part, 10) || 0);
   const a = parse(left);
@@ -108,10 +118,11 @@ export function compareVersions(left: string, right: string): number {
 }
 
 /**
- * 判断版本是否满足一个范围。
+ * Whether a version satisfies a range.
  *
- * <p>只实现 registry 上这批包实际会写的写法：精确版本、`^`、`~`、`>`/`>=`、`*`。
- * `||` 这类组合范围退回「取最高版本」——这些适配器的依赖里没有用到，用不到的能力不写猜测实现。</p>
+ * <p>Only the syntax these registry packages actually use is implemented: exact versions, `^`, `~`, `>`/`>=`,
+ * `*`. Combined ranges such as `||` fall back to "take the highest version" — none of these adapters'
+ * dependencies use it, and an unused capability does not earn a guessed implementation.</p>
  */
 export function satisfiesRange(version: string, range: string): boolean {
   const value = range.trim();
@@ -127,19 +138,19 @@ export function satisfiesRange(version: string, range: string): boolean {
   if (!operator) return compareVersions(version, wanted) === 0;
   if (operator === ">=") return compareVersions(version, wanted) >= 0;
   if (operator === ">") return compareVersions(version, wanted) > 0;
-  // `^` 与 `~` 的差别只在次版本能不能涨：`^0.x` 与 `~0.x` 都锁在 0.minor，
-  // `^1.2` 允许涨次版本，`~1.2` 不允许。
+  // `^` and `~` differ only in whether the minor version may increase: `^0.x` and `~0.x` both stay pinned at
+  // 0.minor, while `^1.2` allows a minor bump and `~1.2` does not.
   const parsed = version.split("-")[0]!.split(".").map((part) => Number.parseInt(part, 10) || 0);
   if (compareVersions(version, wanted) < 0) return false;
   if (operator === "~") return parsed[0] === Number(major) && parsed[1] === Number(minor ?? 0);
   const majorNumber = Number(major);
   if (majorNumber > 0) return parsed[0] === majorNumber;
-  // `^0.x.y`：只锁到 x，`^0.0.z`：只锁到 z。
+  // `^0.x.y`: pinned only to x; `^0.0.z`: pinned only to z.
   if (Number(minor ?? 0) > 0) return parsed[0] === 0 && parsed[1] === Number(minor);
   return parsed[0] === 0 && parsed[1] === 0 && parsed[2] === Number(patch ?? 0);
 }
 
-/** 从候选版本里挑出满足范围的最高正式版。 */
+/** Pick the highest stable version among the candidates that satisfies the range. */
 export function pickVersion(versions: readonly string[], range: string): string | null {
   const stable = versions.filter((version) => !version.includes("-"));
   const matched = stable.filter((version) => satisfiesRange(version, range));
@@ -180,18 +191,19 @@ async function readVersion(
   };
 }
 
-/** 元数据里的 os / cpu 字段：可能缺失、也可能是字符串。 */
+/** The os / cpu fields in metadata: possibly missing, possibly a bare string. */
 function stringList(value: unknown): readonly string[] {
   if (typeof value === "string") return [value];
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
 /**
- * 这个包能不能装在这台电脑上：看它自己声明的 {@code os} / {@code cpu}。
+ * Whether this package can be installed on this machine: it depends on the {@code os} / {@code cpu} it declares.
  *
- * <p>与 npm 的规则一致：两个字段只在存在时生效，`!xxx` 表示「不是这个」。
- * 另有一条例外：名字里带 `musl` 的平台包一律跳过——它们是给 musl 系 Linux 的预编译件，
- * 而它声明的 os/cpu 与 glibc 那份完全相同，不靠名字区分就会装错一份。</p>
+ * <p>Same rules as npm: both fields apply only when present, and `!xxx` means "not this one". There is one
+ * exception: platform packages whose names contain `musl` are always skipped — they are prebuilt artifacts for
+ * musl Linux whose declared os/cpu is identical to the glibc build, so without distinguishing by name the
+ * wrong one gets installed.</p>
  */
 export function packageMatchesPlatform(
   name: string,
@@ -212,10 +224,11 @@ function matchesConstraint(values: readonly string[], actual: string): boolean {
 }
 
 /**
- * 把要装的包连同传递依赖解析成一棵平铺清单。
+ * Resolve the requested packages plus their transitive dependencies into one flat list.
  *
- * <p>平铺（都装在同一个 `node_modules` 下）是 npm 的经典做法，Node 从包目录向上找就能命中。
- * 同一个包被两个版本要求时取更高的那个：这批依赖都是小工具库，差异不影响接口。</p>
+ * <p>Flattening (everything under a single `node_modules`) is npm's classic approach and Node finds packages by
+ * walking up from the package directory. When one package is required at two versions the higher one wins:
+ * these dependencies are all small utilities whose differences do not affect the interface.</p>
  */
 export async function resolveInstallPlan(options: {
   packages: readonly PackageRequest[];
@@ -223,9 +236,12 @@ export async function resolveInstallPlan(options: {
   registry?: string;
   fetch?: typeof fetch;
   signal?: AbortSignal;
-  /** 按哪个平台选可选依赖，默认当前进程；测试里用来验证 win32 / arm64 的选择。 */
+  /**
+   * Which platform to pick optional dependencies for; defaults to the current process, and tests use it to verify win32
+   * / arm64 selection.
+   */
   platform?: NodeJS.Platform;
-  /** 按哪个架构选可选依赖，默认当前进程。 */
+  /** Which architecture to pick optional dependencies for; defaults to the current process. */
   arch?: string;
 }): Promise<PackageRequest[]> {
   const registry = options.registry ?? DEFAULT_REGISTRY;
@@ -250,8 +266,9 @@ export async function resolveInstallPlan(options: {
     const previous = resolved.get(request.name);
     if (previous && compareVersions(previous, version) >= 0) continue;
     const meta = await readVersion(registry, request.name, version, fetchImpl, options.signal);
-    // 声明的系统或架构对不上就不装（例如 linux 平台包在 Windows 上）：这不算失败，跳过即可。
-    // 但顶层明确要的包对不上要报出来，否则调用方会以为装好了。
+    // A declared os or architecture mismatch means it is not installed (e.g. a linux platform package on Windows):
+    // that is not a failure, just a skip. But a mismatched package explicitly requested at the top level has to
+    // be reported, or the caller will think it was installed.
     if (!packageMatchesPlatform(request.name, meta, platform, arch)) {
       if (options.packages.some((item) => item.name === request.name)) {
         throw new Error(`${request.name} 不支持 ${platform}-${arch}`);
@@ -263,21 +280,23 @@ export async function resolveInstallPlan(options: {
       if (skip.has(name) || name.startsWith("@types/")) continue;
       queue.push({ name, version: range });
     }
-    // 可选依赖不能整组丢掉：引擎本体与原生绑定都靠它按平台发（`@openai/codex-win32-arm64`）。
-    // 按 os / cpu 逐项筛，对不上的在下一轮处理时被跳过，不会把别的平台的二进制装进来。
+    // Optional dependencies cannot be dropped wholesale: engines and native bindings are all shipped per
+    // platform through them (`@openai/codex-win32-arm64`). Filter item by item on os / cpu so mismatches get
+    // skipped when their turn comes and no other platform's binaries are pulled in.
     for (const [name, range] of Object.entries(meta.optionalDependencies)) {
       if (skip.has(name) || name.startsWith("@types/")) continue;
       queue.push({ name, version: range });
     }
   }
 
-  // 依赖先装、被依赖的后装：清单按名字排序即可，解包不执行任何脚本，顺序只影响日志可读性。
+  // Dependencies are installed before their dependents; sorting the list by name suffices, since extraction runs
+  // no scripts and order only affects how readable the logs are.
   return [...resolved.entries()]
     .map(([name, version]) => ({ name, version }))
     .sort((left, right) => left.name.localeCompare(right.name, "en"));
 }
 
-/** 校验 registry 给的 sha512：下载到的字节被换过时不能装进去。 */
+/** Verify the sha512 the registry supplied: bytes that were swapped in transit must not be installed. */
 function verifyIntegrity(bytes: Buffer, integrity: string | null, label: string): void {
   if (!integrity) return;
   const sha512 = integrity.split(/\s+/u).find((part) => part.startsWith("sha512-"));
@@ -287,7 +306,7 @@ function verifyIntegrity(bytes: Buffer, integrity: string | null, label: string)
   if (actual !== expected) throw new Error(`${label} 校验不通过（下载内容与 registry 记录不一致）`);
 }
 
-/** 一个 tar 条目：只保留解包需要的字段。 */
+/** One tar entry, keeping only the fields extraction needs. */
 interface TarEntry {
   name: string;
   type: "file" | "dir" | "symlink";
@@ -295,19 +314,20 @@ interface TarEntry {
 }
 
 /**
- * 解析 tar（ustar + pax）：npm 打出来的包用这套格式。
+ * Parse tar (ustar + pax): this is the format npm builds its packages in.
  *
- * <p>只处理这里真的会出现的类型：普通文件、目录、符号链接、以及 pax 的扩展头（超长路径）。
- * 其余类型跳过，出问题会作为解包失败报出来，不静默丢文件。</p>
+ * <p>Only the entry types that actually show up are handled: regular files, directories, symlinks, and pax
+ * extended headers (overlong paths). Other types are skipped, and problems are reported as an extraction failure
+ * rather than silently dropping files.</p>
  */
 export function readTarEntries(archive: Buffer): TarEntry[] {
   const entries: TarEntry[] = [];
   let offset = 0;
-  /** pax 头给下一个条目用的长路径。 */
+  /** Long path a pax header supplies for the next entry. */
   let pendingName: string | null = null;
   while (offset + 512 <= archive.length) {
     const header = archive.subarray(offset, offset + 512);
-    // 全零块是归档结束标记。
+    // An all-zero block marks the end of the archive.
     if (header.every((byte) => byte === 0)) break;
     const rawName = readString(header, 0, 100);
     const size = readOctal(header, 124, 12);
@@ -317,7 +337,7 @@ export function readTarEntries(archive: Buffer): TarEntry[] {
     if (bodyEnd > archive.length) throw new Error("压缩包的 tar 结构不完整");
     const body = archive.subarray(bodyStart, bodyEnd);
     if (type === "x") {
-      // pax 扩展头：正文形如「<长度> path=<值>\n」。
+      // pax extended header: the body looks like `<length> path=<value>\n`.
       const match = /\d+ path=([^\n]*)\n/u.exec(body.toString("utf8"));
       if (match?.[1]) pendingName = match[1];
     } else if (type !== "g") {
@@ -331,7 +351,7 @@ export function readTarEntries(archive: Buffer): TarEntry[] {
         });
       }
     }
-    // 每个条目占整数个 512 字节块。
+    // Every entry occupies a whole number of 512-byte blocks.
     offset = bodyStart + Math.ceil(size / 512) * 512;
   }
   return entries;
@@ -350,15 +370,19 @@ function readOctal(header: Buffer, start: number, length: number): number {
   return Number.isFinite(value) ? value : 0;
 }
 
-/** 把 npm 包解开：条目都以 `package/` 开头，落到目标目录时去掉这一层。 */
+/**
+ * Unpack an npm package: entries all start with `package/`, and that level is dropped on the way to the target
+ * directory.
+ */
 export function extractPackage(archive: Buffer, target: string): void {
-  // 先清掉旧目录：装一半失败时不能留下半套文件，让下一次看起来「已装好」。
+  // Clear the old directory first: a half-finished install must not leave a partial tree that makes the next run look
+  // "already installed".
   rmSync(target, { recursive: true, force: true });
   mkdirSync(target, { recursive: true });
   for (const entry of readTarEntries(archive)) {
     const relative = entry.name.startsWith("package/") ? entry.name.slice("package/".length) : entry.name;
     if (!relative) continue;
-    // 防目录穿越：包内容不能写到目标目录之外。
+    // Block path traversal: package content must not be written outside the target directory.
     if (relative.split("/").includes("..")) continue;
     const path = join(target, relative);
     if (entry.type === "dir") {
@@ -367,11 +391,13 @@ export function extractPackage(archive: Buffer, target: string): void {
     }
     mkdirSync(dirname(path), { recursive: true });
     if (entry.type === "symlink") {
-      // 包内链接只在包内活动，按原样写出来（Windows 上没有权限时忽略，不影响入口文件）。
+      // In-package links stay inside the package, so write them as they are (ignored on Windows without the permission,
+      // which does not affect the entry file we use).
       try {
         symlinkSync(entry.body.toString("utf8"), path);
       } catch {
-        // Windows 上建符号链接要开发者模式或管理员权限：包内链接不影响我们用的入口。
+        // Creating symlinks on Windows needs developer mode or administrator rights; in-package links do not affect the
+        // entry we use.
       }
       continue;
     }
@@ -379,7 +405,7 @@ export function extractPackage(archive: Buffer, target: string): void {
   }
 }
 
-/** 读一个已安装包的版本；没装时返回 null。 */
+/** Read the version of an installed package; returns null when it is not installed. */
 export function installedVersion(root: string, name: string): string | null {
   const file = join(root, "node_modules", name, "package.json");
   if (!existsSync(file)) return null;
@@ -392,8 +418,8 @@ export function installedVersion(root: string, name: string): string | null {
 }
 
 /**
- * 按清单安装：解析依赖、逐个下载解包。
- * 已经装好同一版本的跳过，不重复下载。
+ * Install according to the plan: resolve dependencies, then download and extract one by one.
+ * A package already installed at the same version is skipped and not downloaded again.
  */
 export async function installPackages(options: InstallPackagesOptions): Promise<InstallPackagesResult> {
   const registry = options.registry ?? DEFAULT_REGISTRY;

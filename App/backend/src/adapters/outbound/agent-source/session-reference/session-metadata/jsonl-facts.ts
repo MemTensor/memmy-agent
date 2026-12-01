@@ -57,8 +57,9 @@ export interface FileFacts {
   /**
    * Whether the newest question is also the newest thing the file holds.
    *
-   * <p>只读到一问就停下是不够的：文件里最后一句提问之后往往还有几十兆工具输出，先读到的那一问并不是最新的一问。
-   * 只有它后面的记录也都读过了，它才真的是「最后一问」。</p>
+   * <p>Stopping as soon as one question is in hand is not enough: the rows after the last question are often
+   * tens of megabytes of tool output, so the first question found is not the newest one. Only once everything
+   * after it has also been read is it truly the last question.</p>
    */
   trailingAfterLastQuestion: boolean;
   /** The time of the newest question seen so far, so a record older than it never counts as coming after. */
@@ -68,7 +69,8 @@ export interface FileFacts {
   /**
    * The newest timestamp any row of the file carried, parsed or not.
    *
-   * <p>跳过解析不代表跳过时间：会话的最后活动时间取自最后一条记录，那条记录常常是助手正文或工具输出。</p>
+   * <p>Skipping the parse does not mean skipping the time: a session's last activity time comes from its last
+   * record, and that record is often assistant text or tool output.</p>
    */
   fileUpdatedAt: string;
 }
@@ -98,8 +100,9 @@ export interface ObserverContext {
   /**
    * What the rows before this window decided, when the read resumes after them.
    *
-   * <p>一个回合是 Codex 自己发起的这件事，只写在回合开头那条记录上。尾窗口从中间开始读，看不到那条，
-   * 于是同一个文件里前半段的评审回合会被当成人的提问——头窗口读过那些记录，把结论带过来。</p>
+   * <p>Whether a turn was started by Codex itself is written only on the record at the start of that turn. A tail
+   * window that begins mid-file never sees that record, so review turns from the first half of the same file
+   * would be taken for questions a person asked — the head window read those rows and passes the conclusion on.</p>
    */
   resume?: unknown;
 }
@@ -120,8 +123,10 @@ export interface JsonlMetadataSource {
   /**
    * Whether a row has to be parsed, judged from its raw text.
    *
-   * <p>会话文件里绝大多数记录是工具输出与助手正文，列表不为它们要内容，只要一个时间。用一行正则挡掉它们，
-   * 解析量从「每条记录」降到「人的提问与记账记录」，实测不到 15%。默认全解析，宁可慢一点也不猜错。</p>
+   * <p>Most records in a session file are tool output and assistant text, and the list wants no content from them,
+   * only a time. One regex line keeps them out, cutting the parse work from every record down to the questions
+   * people asked and the bookkeeping records, measured under 15%. Parsing everything stays the default: a little
+   * slow beats a wrong guess.</p>
    */
   wantsParse?: (line: string) => boolean;
 }
@@ -149,12 +154,14 @@ const TAIL_MAX_CHUNK_BYTES = 512 * 1024;
 /**
  * Reads one file's facts.
  *
- * <p>会话文件只被追加，而列表每分钟都要重算一次（后台同步）且每次打开弹窗也要重算，所以读过的结论按文件
- * 缓存起来：大小与 mtime 都没变就是同一份文件，直接用上次的事实；变长了只读新追加的那一段，把新记录接着
- * 上次的结论往下累积。变小或开始位置不在记录边界（被重写过）时重读整份。</p>
+ * <p>Session files are only appended to, while the list is recomputed every minute (background sync) and again
+ * every time the picker opens. So the conclusion read once is cached per file: with the same size and mtime it is
+ * the same file and the previous facts are used outright; when the file grew, only the newly appended stretch is
+ * read and the new records accumulate on top of the earlier conclusions. When the file shrank or the start offset
+ * does not sit on a record boundary (the file was rewritten), the whole file is read again.</p>
  *
  * @param hasTitle Whether the agent keeps this session's title outside the file; the whole-file read covers both.
- * @param cache 上次扫描的结论，由调用方持有；不给时每次都重读整份。
+ * @param cache Conclusions from the previous scan, held by the caller; without it the whole file is read every time.
  */
 export async function summarizeJsonlFile(
   filePath: string,
@@ -170,28 +177,33 @@ export async function summarizeJsonlFile(
     return createFileFacts();
   }
   const cached = cache?.get(filePath);
-  // 同一份文件：上次读到的字节数与修改时间都对得上，一个字节也不用再读。
+  // The same file: both the byte count and the mtime read last time match, so not a single byte is read again.
   if (cached && cached.size === state.size && cached.mtimeMs === state.mtimeMs) {
     return cached.facts;
   }
-  // 只追加未重写：从上次读完的位置往下读，把新记录接在已有结论后面。
+  // Appended to, not rewritten: read on from where the last read ended and let the new records extend the existing conclusions.
   if (cached && cached.size < state.size && !isCompressedStore(filePath) && await startsAtRecord(filePath, cached.offset)) {
     const facts = cloneFileFacts(cached.facts);
     if (await readWholeFile(filePath, source, facts, cached.offset)) {
       cache?.set(filePath, { offset: state.size, size: state.size, mtimeMs: state.mtimeMs, facts });
       return facts;
     }
-    // 追加的那一段读不下去：当作整份文件重读，宁可慢也不留半份结论。
+    // The appended stretch cannot be read: treat it as a full re-read of the file, better slow than half a conclusion.
   }
-  // 整份顺序读一遍，不解析没人说的话。
+  // One full forward read, parsing nothing nobody said.
   //
-  // <p>只读文件两头会取错「最后一问」：一句提问之后 Agent 常会再跑很久，它的输出在文件里可以占几十兆，
-  // 而窗口必须设上界，否则就退化成读整个文件。整份读解决了这个矛盾——代价本来也不在字节数上：
-  // 会话文件里绝大多数记录是工具输出与助手正文，它们用正则取个时间就够了，只有人的提问与记账记录需要
-  // JSON.parse（实测不到 15%）。一个 50MB 的会话全文读完约 0.1 秒，峰值内存 50MB 量级。</p>
+  // <p>Reading only the two ends of a file takes the wrong "last question": after a question the agent often
+  // keeps running for a long while and its output can fill tens of megabytes of the file, while the window has to
+  // have an upper bound or it degenerates into reading the whole file. A full read resolves that tension — and the
+  // cost never lay in the byte count anyway: most records in a session file are tool output and assistant text,
+  // and a regex on their timestamp is enough, so only questions people asked and bookkeeping records need
+  // JSON.parse (measured under 15%). A 50MB session reads through in about 0.1 seconds with peak memory around
+  // 50MB.</p>
   //
-  // <p>只读两端的前提是「文件中间没有要看的东西」，而列表要的恰好是文件里最新的一问，它在哪里事先不知道。
-  // 顺序读一遍没有这个前提，标题、最后一问、最后活动时间因此与完整扫描逐字相同。</p>
+  // <p>Reading only the two ends assumes "nothing in the middle of the file is wanted", while what the list needs
+  // is exactly the newest question in that file, whose position is unknown in advance. A single forward read
+  // carries no such assumption, so the title, the last question and the last activity time come out word for word
+  // identical to the full scan.</p>
   const facts = createFileFacts();
   if (await readWholeFile(filePath, source, facts)) {
     settleFileUpdatedAt(facts);
@@ -202,7 +214,7 @@ export async function summarizeJsonlFile(
   return facts;
 }
 
-/** 文件级的最后一个时间属于这个文件里最后出现的那个会话（记录按时间写）。 */
+/** The file's last time belongs to the conversation that appears last in this file (records are written in time order). */
 function settleFileUpdatedAt(facts: FileFacts): void {
   if (!facts.fileUpdatedAt) return;
   const owner = facts.conversations.get(facts.lastConversationId) ?? [...facts.conversations.values()].at(-1);
@@ -211,7 +223,7 @@ function settleFileUpdatedAt(facts: FileFacts): void {
   }
 }
 
-/** 一份事实的副本：追加读取要往旧结论上接着写，不能改到缓存里那份。 */
+/** A copy of the facts: an incremental read extends the earlier conclusions, so it must not mutate the cached copy. */
 function cloneFileFacts(facts: FileFacts): FileFacts {
   return {
     ...facts,
@@ -221,16 +233,18 @@ function cloneFileFacts(facts: FileFacts): FileFacts {
 }
 
 /**
- * 这份存储是不是压缩过的会话存档（Codex 的 `rollout-*.jsonl.zst`、DeepSeek Harness 的 `.jsonl.zstd`）。
+ * Whether this store is a compressed session archive (Codex's `rollout-*.jsonl.zst`, DeepSeek Harness's
+ * `.jsonl.zstd`).
  *
- * <p>压缩流不能从中间的偏移继续读，追加也只会重写整帧，所以这类文件不做增量读取。后缀按大小写不敏感比较：
- * Windows 与 macOS 的文件名不区分大小写，写了 `.ZST` 的存储装着同样的行。</p>
+ * <p>A compressed stream cannot continue reading from a middle offset, and an append rewrites the whole frame, so
+ * these files are never read incrementally. Suffixes are compared case-insensitively: file names on Windows and
+ * macOS are case-insensitive, and a store written as `.ZST` holds the same rows.</p>
  */
 function isCompressedStore(filePath: string): boolean {
   return /\.(?:zst|zstd)$/iu.test(filePath);
 }
 
-/** 文件的大小与修改时间；读不到或不是普通文件时 null。 */
+/** The file's size and mtime; null when it cannot be read or is not a regular file. */
 async function fileState(filePath: string): Promise<{ size: number; mtimeMs: number } | null> {
   try {
     const info = await stat(filePath);
@@ -240,7 +254,8 @@ async function fileState(filePath: string): Promise<{ size: number; mtimeMs: num
   }
 }
 
-/** 这个字节位置是不是一条记录的开头。不是的话说明文件被重写过，不能接在旧结论后面。 */
+/** Whether this byte offset starts a record. If not, the file was rewritten, so no conclusion may extend the old
+ * ones. */
 async function startsAtRecord(filePath: string, offset: number): Promise<boolean> {
   if (offset <= 0) return true;
   try {
@@ -303,12 +318,13 @@ async function scanHead(filePath: string, source: JsonlMetadataSource, needQuest
         break;
       }
     }
-    // 头窗口读过的行决定的回合归属，尾窗口续读时要用：否则同一个文件后半段的评审回合会被当成人问的话。
+    // Turn ownership decided by the head window's rows is carried into the resuming tail read: without it, review
+    // turns in the later half of the same file are taken for questions a person asked.
     outcome = { facts, end: window.end, resume: observer.resume?.() };
     if (isReadEnough(facts, needQuestion)) {
       return outcome;
     }
-    // 已经读到文件末尾：再放大也只是重复读同样的字节。
+    // The end of the file is already reached: widening the window again would only read the same bytes over.
     if (window.end >= window.size) {
       return outcome;
     }
@@ -343,8 +359,9 @@ async function scanTail(
     }
     readable += endOffset - chunk.start;
     if (chunk.lines.length === 0) {
-      // 窗口整个落在一条过长的记录里。加大窗口，再不行就跳到这条记录之前的一条记录开头：
-      // 窗口的边界必须落在记录边界上，否则跨过边界的记录永远读不到。
+      // The window fell entirely inside one overlong record. Enlarge the window, and failing that jump to the
+      // start of the record before it: a window boundary must land on a record boundary, otherwise a record that
+      // spans the boundary can never be read.
       if (chunkBytes < TAIL_MAX_CHUNK_BYTES && chunk.start > floor) {
         chunkBytes = Math.min(chunkBytes * 2, TAIL_MAX_CHUNK_BYTES);
         continue;
@@ -359,7 +376,7 @@ async function scanTail(
     chunkBytes = TAIL_CHUNK_BYTES;
     const observer = source.createObserver(filePath, { seedConversationId, backward: !forward, ...(resume === undefined ? {} : { resume }) });
     if (forward) {
-      // 正着读一个窗口，行序就是文件里的顺序：按回合判断的存储只能这样读。
+      // A forward window keeps the row order of the file, which is the only way to read a store that judges one turn at a time.
       for (const line of chunk.lines) {
         observeLine(line, sink, observer);
       }
@@ -393,8 +410,9 @@ function isTailReadEnough(facts: FileFacts): boolean {
       return false;
     }
   }
-  // 最后一句问话后面还有内容，说明这一块没读到真正的最新一问：一问之后 Agent 还会跑很久，它的输出在文件里
-  // 可能占几十兆。只有最新一问之后的记录都看过了，才敢说它就是最后一问。
+  // There is content after the last question, so this pass never reached the truly newest one: after a question
+  // the agent keeps running for a long while and its output can fill tens of megabytes of the file. Only once
+  // every record after the newest question has been seen can it be called the last question.
   return facts.trailingAfterLastQuestion;
 }
 
@@ -406,7 +424,8 @@ function isReadEnough(facts: FileFacts, needQuestion: boolean): boolean {
   if (!facts.firstConversationId) {
     return false;
   }
-  // 标题已经出现（Agent 写在文件里，或者索引里查到了），标题就轮不到「第一句问话」去猜了。
+  // A title already showed up (written into the file by the agent, or found in the index), so it no longer falls
+  // to the first question to be guessed.
   if (!needQuestion || facts.questionCount > 0 || facts.titles.size > 0 || facts.fileTitle) {
     return true;
   }
@@ -419,7 +438,7 @@ function observeLine(line: string, sink: FactSink, observer: RowObserver): boole
   try {
     record = JSON.parse(line);
   } catch {
-    // 窗口可能切在一条记录中间，坏行跳过，后面的照读。
+    // A window may cut through the middle of a record; a bad line is skipped and the rest is still read.
     return false;
   }
   if (!isRecord(record)) {
@@ -446,7 +465,7 @@ function createSink(facts: FileFacts, backward: boolean): FactSink {
       if (createdAt > fact.updatedAt) {
         fact.updatedAt = createdAt;
       }
-      // 比最新一问更晚的一问出现后，先前那一问就不再是最后一问。
+      // Once a question later than the newest one shows up, the earlier one is no longer the last question.
       if (facts.questionCount > 0 && startedAtNewer(createdAt, facts.newestQuestionAt)) {
         facts.trailingAfterLastQuestion = false;
       }
@@ -458,7 +477,7 @@ function createSink(facts: FileFacts, backward: boolean): FactSink {
         return;
       }
       if (backward) {
-        // 倒着读时先遇到的是最新的一问，它排在最前。
+        // Read backwards, the newest question is met first, so it goes to the front.
         fact.questions.unshift({ question, startedAt: createdAt });
       } else {
         fact.questions.push({ question, startedAt: createdAt });
@@ -476,7 +495,7 @@ function createSink(facts: FileFacts, backward: boolean): FactSink {
       if (createdAt > fact.updatedAt) {
         fact.updatedAt = createdAt;
       }
-      // 只有比最新一问更晚的记录，才算「这一问之后还有内容」。
+      // Only a record later than the newest question counts as content after that question.
       if (facts.questionCount > 0 && createdAt >= facts.newestQuestionAt) {
         facts.trailingAfterLastQuestion = true;
       }
@@ -487,7 +506,7 @@ function createSink(facts: FileFacts, backward: boolean): FactSink {
         return;
       }
       if (conversationId === null) {
-        // 倒着读时先遇到的是文件里最后一个标题；正着读时是最后一个看到的。
+        // Read backwards, the first title met is the file's last one; read forwards, it is the last one seen.
         if (!backward || !facts.fileTitle) {
           facts.fileTitle = value;
         }
@@ -517,13 +536,13 @@ function mergeSide(merged: FileFacts, side: FileFacts): void {
       continue;
     }
     for (const question of fact.questions) {
-      // 两个窗口可能覆盖同一条记录（文件很短时），同一问句不会重复出现。
+      // The two windows may cover the same record (in a very short file), so the same question never appears twice.
       if (!existing.questions.some((known) => known.question === question.question && known.startedAt === question.startedAt)) {
         existing.questions.push(question);
       }
     }
-    // 头窗口从头读、尾窗口从尾读，两边的问句拼起来不一定还按文件顺序：按时间排回去，
-    // 否则「最后一问」会取到更早的那一句。
+    // The head reads from the start and the tail from the end, so the questions from both sides do not line up in
+    // file order once joined: sort them back by time, or the last question picks up an earlier one.
     existing.questions.sort((left, right) => (Date.parse(left.startedAt) || 0) - (Date.parse(right.startedAt) || 0));
     if (fact.updatedAt > existing.updatedAt) {
       existing.updatedAt = fact.updatedAt;
@@ -547,7 +566,8 @@ function mergeSide(merged: FileFacts, side: FileFacts): void {
 async function readWholeFile(filePath: string, source: JsonlMetadataSource, facts: FileFacts, fromByte = 0): Promise<boolean> {
   const observer = source.createObserver(filePath, { seedConversationId: facts.firstConversationId, backward: false });
   const sink = createSink(facts, false);
-  // 每一行只在「可能含要看的记录」时解析：文件里绝大多数是工具输出，解析它们只为了取一个时间戳。
+  // Each line is parsed only when it may hold a record of interest: most of the file is tool output, and parsing
+  // it would only be to read a timestamp.
   const wantsParse = wantsParseFor(source);
   try {
     for await (const row of readJsonlRowsCheap(filePath, wantsParse, fromByte)) {
@@ -555,12 +575,14 @@ async function readWholeFile(filePath: string, source: JsonlMetadataSource, fact
       if (record) {
         observer(record, sink);
       } else {
-        // 没解析的行仍然带着时间：会话的最后活动时间是最后一条记录的时间，不管它是什么记录。
+        // An unparsed line still carries a time: the session's last activity time is that of its last record, whatever
+        // kind it is.
         observerTimestampOnly(row.text, facts);
       }
     }
   } catch {
-    // 读不动就用手上已有的事实；调用方据此决定这份结论能不能进缓存。
+    // When the read fails, the facts in hand are used; the caller decides from the return value whether they may enter
+    // the cache.
     return false;
   }
   return true;
@@ -569,17 +591,19 @@ async function readWholeFile(filePath: string, source: JsonlMetadataSource, fact
 /**
  * The timestamp a raw row carries, applied to the conversation the file is currently in.
  *
- * <p>一行不解析也能读出时间，而会话的最后活动时间是最后一条记录的时间——那条记录往往是工具输出或助手正文，
- * 不做 JSON.parse 也照样知道它是何时写下的。归属用最近一次出现过的会话：同一个文件里的记录是按时间写的，
- * 最后那几条属于最后那个会话。</p>
+ * <p>A time can be read without parsing the row, and a session's last activity time is that of its last
+ * record — often tool output or assistant text, whose time is known without JSON.parse all the same. Ownership
+ * goes to the conversation seen most recently: records in one file are written in time order, so the last few
+ * belong to the last conversation.</p>
  */
 function observerTimestampOnly(line: string, facts: FileFacts): void {
   const stamped = TIMESTAMP_FIELD.exec(line)?.[1];
   if (!stamped || !Number.isFinite(Date.parse(stamped))) {
     return;
   }
-  // 没有解析的行不参与时间：完整扫描只为「会变成消息的记录」更新时间，记账行、附件行、请求行都不算。
-  // 那些行交给 wantsParse 决定是否解析，这里什么都不做。
+  // Unparsed rows never move the time: the full scan only updates it for records that become messages, and
+  // bookkeeping, attachment and request rows do not count. Whether those rows get parsed is left to wantsParse,
+  // so nothing happens here.
   void stamped;
 }
 
@@ -591,8 +615,10 @@ function wantsParseFor(source: JsonlMetadataSource): (line: string) => boolean {
 /**
  * A row's own timestamp, read without parsing the row.
  *
- * <p>键的顺序由写出方决定：Codex 把 timestamp 放在第一个，Claude Code 却把 type 放在前面。只在行首找会
- * 全部落空，于是时间退回成最后一个能解析的记录——恰好是人的提问，比真实最后活动时间早几十秒。</p>
+ * <p>The key order is up to whoever writes the file: Codex puts `timestamp` first, while Claude Code puts `type`
+ * ahead of it. Looking only at the start of a line would miss every one of them, and the time would fall back to
+ * the last record that could be parsed — exactly the question a person asked, tens of seconds earlier than the
+ * real last activity time.</p>
  */
 const TIMESTAMP_FIELD = /"timestamp"\s*:\s*"([^"]+)"/u;
 
@@ -617,7 +643,8 @@ export async function listJsonlSessions(
         builder = { workspacePath: null, updatedAt: "", turns: [], nativeTitle: "" };
         builders.set(conversationId, builder);
       }
-      // 扫描时目录、时间都取自第一条见到的消息，这里也只补空位、只往后推时间。
+      // The scan takes directory and time from the first message it sees, so this only fills gaps and only pushes the
+      // time forward.
       builder.workspacePath ??= file.workspacePath;
       if (fact.updatedAt > builder.updatedAt) {
         builder.updatedAt = fact.updatedAt;

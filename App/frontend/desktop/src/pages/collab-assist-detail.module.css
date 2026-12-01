@@ -1,6 +1,7 @@
 /*
- * 看板右侧的协助详情：面板外框沿用只读任务面板（collab-page.module.css 的 reader*），
- * 这里只画面板里的内容，以及任务页与详情共用的确认卡片。颜色只用现有的薄荷绿主题变量。
+ * Assist detail on the right side of the board: the panel frame reuses the read-only task panel (reader* in
+ * collab-page.module.css), so this file only draws the content inside it plus the confirm card shared with
+ * the task page. Colors come from the existing mint theme variables only.
  */
 
 .route {
@@ -239,7 +240,8 @@
   font-weight: 600;
 }
 
-/* 确认卡片：同一次排查里她授权过、现在没有生效中的限时授权，后续请求先问她。 */
+/* Confirm card: she authorized during this same investigation, no time-limited grant is active now, so further
+   requests ask her first. */
 .confirm {
   border: 1px solid color-mix(in srgb, #e4b44a 40%, transparent);
   border-radius: 12px;
@@ -265,7 +267,7 @@
   line-height: 1.75;
 }
 
-/* 「限时直接执行」的时长：放在按钮上方一行，默认 1 小时。 */
+/* "Run directly for a limited time" duration: one line above the buttons, 1 hour by default. */
 .confirmDuration {
   display: flex;
   flex-wrap: wrap;

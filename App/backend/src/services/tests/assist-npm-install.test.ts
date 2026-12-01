@@ -25,8 +25,8 @@ function tempRoot(): string {
 }
 
 /**
- * 造一个最小 tar：只写 ustar 的固定字段，用于验证解包本身。
- * 真实 npm 包用的是同一套 header，多出来的只有 pax 扩展头（长路径）。
+ * Build a minimal tar: only the fixed ustar fields are written, to verify unpacking itself.
+ * Real npm packages use the same headers; the only extra is the pax extended header (long paths).
  */
 function tarEntry(name: string, body: string, type = "0"): Buffer {
   const content = Buffer.from(body, "utf8");
@@ -79,13 +79,13 @@ describe("解开 npm 包", () => {
     ]);
     extractPackage(archive, join(root, "node_modules", "x"));
 
-    // 解出来的必须只是包内容，外层 package/ 不能出现在目标目录里。
+    // Only the package contents may come out; the outer package/ must not appear in the target directory.
     expect(readFileSync(join(root, "node_modules", "x", "package.json"), "utf8")).toContain("\"version\":\"1.0.0\"");
     expect(readFileSync(join(root, "node_modules", "x", "dist", "index.js"), "utf8")).toContain("console.log(1)");
   });
 
   it("reads the archive the way the registry serves it: gunzip, then read the tar", () => {
-    // registry 给的是 .tgz：调用方先 gunzipSync 再解包，这条链路要和真实包一致。
+    // The registry serves .tgz: callers gunzipSync first and then unpack, and this path has to match real packages.
     const compressed = gzipSync(Buffer.concat([tarEntry("package/a.txt", "hello")]));
     const entries = readTarEntries(gunzipSync(compressed));
     expect(entries).toHaveLength(1);
@@ -102,11 +102,11 @@ describe("解开 npm 包", () => {
 });
 
 describe("平台相关的可选依赖", () => {
-  /** 一份能冒充 npm registry 的 fetch：按 URL 尾巴返回预设元数据。 */
+  /** A fetch that can impersonate an npm registry: returns preset metadata keyed by the URL tail. */
   function fakeRegistry(metadata: Record<string, unknown>): typeof fetch {
     return (async (input: string | URL | Request) => {
       const url = String(input);
-      // `/包名` 取版本表，`/包名/版本` 取单个版本的元数据。
+      // `<name>` returns the version table and `<name>/<version>` the metadata of a single version.
       const body = metadata[url];
       if (body === undefined) return new Response("not found", { status: 404 });
       return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
@@ -139,7 +139,7 @@ describe("平台相关的可选依赖", () => {
   });
 
   it("never installs a musl build, whose os/cpu look the same as the glibc one", () => {
-    // 这两个包声明的 os/cpu 完全相同，只靠名字区分。
+    // These two packages declare exactly the same os/cpu, so only the name tells them apart.
     expect(packageMatchesPlatform("@anthropic-ai/claude-agent-sdk-linux-x64-musl", { os: ["linux"], cpu: ["x64"] }, "linux", "x64"))
       .toBe(false);
     expect(packageMatchesPlatform("@anthropic-ai/claude-agent-sdk-linux-x64", { os: ["linux"], cpu: ["x64"] }, "linux", "x64"))
@@ -152,7 +152,8 @@ describe("平台相关的可选依赖", () => {
       [`${registry}/native-tool/1.0.0`]: version("https://t/native.tgz", { os: ["linux"], cpu: ["x64"] })
     });
 
-    // 顶层明确要的包对不上要报出来，不能装作装好了。
+    // A package the caller explicitly asked for has to be reported when it cannot be matched, not passed off as
+    // installed.
     await expect(resolveInstallPlan({
       packages: [{ name: "native-tool", version: "1.0.0" }],
       registry,
@@ -171,7 +172,7 @@ describe("平台相关的可选依赖", () => {
       [`${registry}/adapter-darwin-arm64/1.0.0`]: version("https://t/mac.tgz", { os: ["darwin"], cpu: ["arm64"] })
     });
 
-    // Windows 上那份 darwin 平台包对不上，跳过即可；适配器本身仍要装上。
+    // On Windows the darwin platform package cannot match and is skipped; the adapter itself still has to be installed.
     const plan = await resolveInstallPlan({
       packages: [{ name: "adapter", version: "1.0.0" }],
       registry,

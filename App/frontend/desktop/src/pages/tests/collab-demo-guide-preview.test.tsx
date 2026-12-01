@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 
 /**
- * 预览页每张截图都对应引导的一个阶段：`?view=demo-guide&step=…` 的键要与状态机的阶段一一对上。
- * 这里只保证两件事：新增的「建项目之前」能画出来，且它的亮区锚点在预览页上也存在。
+ * Every screenshot on the preview page maps to one guide phase: the `?view=demo-guide&step=…` keys must
+ * line up one to one with the phases of the state machine.
+ * This only guarantees two things: the new "before creating a project" phase can be drawn, and its lit
+ * anchors also exist on the preview page.
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -35,7 +37,7 @@ describe("the demo guide preview", () => {
     await act(async () => {
       root.render(<DemoGuidePreview step={step} />);
     });
-    // 蒙版每帧量一次位置：等几帧再断言。
+    // The mask measures its position every frame: wait a few frames before asserting.
     for (let index = 0; index < 3; index += 1) {
       await act(async () => new Promise((resolve) => window.requestAnimationFrame(() => resolve(null))));
     }
@@ -45,11 +47,11 @@ describe("the demo guide preview", () => {
     expect(DEMO_GUIDE_PREVIEW_STEPS["0-create-project"]).toBe("create-project");
     await render("0-create-project");
 
-    // 亮区锚点就是这个按钮：蒙版只亮它，其余都不接点击。
+    // The lit anchor is this button: the mask lights it only, and nothing else takes clicks.
     expect(document.querySelector("[data-demo-guide='create-project-submit']")).toBeTruthy();
-    // 弹窗自己的暗底让给蒙版，否则会叠两层灰。
+    // The dialog's own dim backdrop yields to the mask, otherwise two layers of grey would stack.
     expect(document.querySelector("[data-demo-guide-yield-backdrop]")).toBeTruthy();
-    // 名字与协作开关都已替人填好。
+    // The name and the share switch are both filled in for the person.
     expect(document.body.textContent).toContain("项目协作体验");
   });
 
@@ -57,7 +59,8 @@ describe("the demo guide preview", () => {
     expect(DEMO_GUIDE_PREVIEW_STEPS["0-joined"]).toBe("joined");
     await render("0-joined");
 
-    // 加入不再是一张居中的提示窗：亮区锚点是看板头部的成员徽章，旧的 [data-demo-join] 没有了。
+    // Joining is no longer a centered prompt: the lit anchor is the member badge in the board header, and
+    // the old [data-demo-join] is gone.
     expect(document.querySelector("[data-demo-guide='board-members']")).toBeTruthy();
     expect(document.querySelector("[data-demo-join]")).toBeNull();
     expect(document.body.textContent).not.toContain("小饭团加入了项目");
@@ -75,7 +78,7 @@ describe("the demo guide preview", () => {
     ] as const) {
       await render(step);
       expect(document.querySelector(`[data-demo-guide='${anchor}']`)).toBeTruthy();
-      // 六屏都在新建弹窗上：名称已填、协作开关已开。
+      // All six screens are on the create dialog: the name is filled in and the share switch is on.
       expect(document.body.textContent).toContain("项目协作体验");
     }
   });
@@ -87,9 +90,11 @@ describe("the demo guide preview", () => {
     expect(DEMO_GUIDE_PREVIEW_STEPS["t-associate-pick"]).toBe("tour-associate-pick");
     expect(DEMO_GUIDE_PREVIEW_STEPS["t-new-task"]).toBe("tour-new-task");
 
-    // 每一步的锚点都在预览页上：任务列表那一片、成员行上的「请求协助」、工具条右侧的关联任务、关联会话弹窗、
-    // 工具条上的「新建任务」（不再用侧栏项目行那个「＋」）。
-    // 「项目名与成员」那一步已经删掉，也没有 board-header 这个锚点；看板上的 tab 行也随「协助」一起撤掉了。
+    // Every step's anchor exists on the preview page: the task list area, Request assist on a member row,
+    // the linked tasks on the right of the toolbar, the link-session dialog,
+    // and "New task" on the toolbar (no longer the "+" on a sidebar project row).
+    // The "project name and members" step has been deleted and there is no board-header anchor; the tab row
+    // on the board went away together with "Assist".
     for (const [step, anchor] of [
       ["t-board", "board-list"],
       ["t-tabs", "board-member-ask"],
@@ -99,16 +104,18 @@ describe("the demo guide preview", () => {
     ] as const) {
       await render(step);
       expect(document.querySelector(`[data-demo-guide='${anchor}']`)).toBeTruthy();
-      // 导览段不描边：没有任何「这里可以点」的控件。
+      // The tour section has no stroke: no control there is marked as clickable.
       expect(document.querySelector("[data-demo-stroke]")).toBeNull();
     }
-    // 五站；「关联会话」那一站另有一张未授权的样子，是同一站的第二个预览。
+    // Five stops; the "link session" stop has a second preview for its unauthorized look.
     expect(new Set(Object.values(DEMO_GUIDE_PREVIEW_STEPS).filter((phase) => phase.startsWith("tour-")))).toHaveLength(5);
-    // 「关联会话」真的摆出了扫到的会话与计数（卡片上的计数在真实客户端里渲染，预览只验弹窗本身）。
+    // The "link session" stop really lays out scanned sessions and their count (the count renders in the
+    // real client, so the preview only checks the dialog itself).
     await render("t-associate-pick");
     expect(document.body.textContent).toContain("共 3 个会话");
     expect(document.body.textContent).not.toContain("这里只做展示");
-    // 同一站的未授权样子：弹窗是授权说明，一条会话都不摆，底部也没有任何文字。
+    // The unauthorized look of the same stop: the dialog is an authorization note, no session is listed and
+    // no text sits at the bottom.
     await render("t-associate-lock");
     expect(document.body.textContent).toContain("允许 Memmy 读取本机 Agent 的任务？");
     expect(document.body.textContent).not.toContain("共 3 个会话");
@@ -121,17 +128,18 @@ describe("the demo guide preview", () => {
     expect(DEMO_GUIDE_PREVIEW_STEPS["3-running"]).toBe("help-running");
     expect(DEMO_GUIDE_PREVIEW_STEPS["3-done"]).toBe("help-done");
     await render("3-running");
-    // 站在那条任务里：协助 chip 写明是谁的请求、仅这一次、执行中。
+    // Standing inside that task: the assist chip says whose request it is, that it is once only, and running.
     expect(document.querySelector("[data-collab-assist-chip]")?.textContent).toBe("小饭团的 Memmy 请求");
     expect(document.querySelector("[data-collab-assist-chip]")?.getAttribute("data-state")).toBe("running");
     expect(document.body.textContent).toContain("执行中");
-    // 亮区锚点在这个任务页上（看板的「协助」行不是目标）。
+    // The lit anchor is on this task page (the assist row on the board is not the target).
     expect(document.querySelector("[data-demo-guide='assist-task']")).toBeTruthy();
     expect(document.querySelector("[data-demo-guide='assist-row']")).toBeNull();
 
     await render("3-done");
-    // 跑完之后：协助 chip 到已完成，底部一行写明结果发给了谁，卡片给出「完成」。
-    // 做完了是成功那一档，不能跟「停下」共用一个红色。
+    // After the run: the assist chip reaches done, one bottom line states who received the result, and the
+    // card offers Done.
+    // Finishing is the success tier and must not share the red used for "stopped".
     expect(document.querySelector("[data-collab-assist-chip]")?.getAttribute("data-state")).toBe("done");
     expect(document.querySelector("[data-collab-assist-dock]")?.textContent).toContain("结果已发给小饭团");
     expect(document.body.textContent).toContain("完成");

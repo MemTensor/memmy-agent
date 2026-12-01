@@ -155,7 +155,7 @@ describe("agent paths", () => {
       codex: "C:\\Users\\alice\\.codex\\sessions",
       opencode: "C:\\Users\\alice\\.local\\share\\opencode\\opencode.db",
       openclaw: "C:\\Users\\alice\\.openclaw",
-      // Hermes 的官方 Windows 安装器用 %LOCALAPPDATA%\\hermes，不是 ~/.hermes。
+      // The official Hermes Windows installer uses %LOCALAPPDATA%\\hermes, not ~/.hermes.
       hermes: "C:\\Users\\alice\\AppData\\Local\\hermes",
       deepseekHarness: "C:\\Users\\alice\\.dsh\\sessions",
       pi: "C:\\Users\\alice\\.pi\\agent\\sessions",
@@ -192,19 +192,21 @@ describe("Hermes 主目录的前向兼容", () => {
   });
 
   it("uses the official Windows location on a fresh machine", () => {
-    // 两个都不存在时指向新位置：失败原因里给出的就是官方安装器会用的那个目录。
+    // When neither exists it points at the new location: the failure reason names exactly the directory the official
+    // installer uses.
     expect(resolveHermesHomeDirectory(options([]))).toBe(current);
     expect(resolveHermesHomeDirectory(options([current]))).toBe(current);
   });
 
   it("keeps the legacy ~/.hermes when that is where the components already are", () => {
-    // 升级前 Memmy 把 skill 与 hook 装进 ~/.hermes：新位置没出现时必须沿用旧位置，
-    // 否则这批用户的组件会「失联」，被当成没装而重装一份。
+    // Before the upgrade Memmy installed the skill and hook into ~/.hermes: while the new location is absent the old
+    // one has to be kept, otherwise those users' components go missing and get reinstalled as if absent.
     expect(resolveHermesHomeDirectory(options([legacy]))).toBe(legacy);
   });
 
   it("prefers the official location once it exists on both", () => {
-    // 用户后装了官方 Hermes：真实数据在新位置，就改用它（旧目录里的组件留在那里，无害）。
+    // The user installed the official Hermes later: the real data is in the new location, so it is used instead (the
+    // components in the old directory stay there, harmlessly).
     expect(resolveHermesHomeDirectory(options([legacy, current]))).toBe(current);
   });
 

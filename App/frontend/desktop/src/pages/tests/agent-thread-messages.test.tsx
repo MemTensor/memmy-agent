@@ -63,20 +63,22 @@ describe("AgentThreadMessages", () => {
         />
       </I18nProvider>
     );
-    // 结果原文不进主列：用户要看的是模型据此写出的回答。
+    // The raw result text stays out of the main column: people want the answer the model wrote from it.
     expect(html).not.toContain("结果原文");
     expect(html).not.toContain("data-collab-assist-result");
-    // 主列只剩用户的问题与最终回答。
+    // The main column keeps only the question and the final answer.
     expect(html).toContain("帮我看一下系统的版本");
     expect(html).toContain("孙起那边查到了");
-    // 过程收起时请求卡片也不铺在主列上：它在工作过程里面，展开才看得见。
+    // A collapsed process keeps the request card off the main column as well: the card lives inside the
+    // process and only appears when that is expanded.
     expect(html).not.toContain("data-assist-run");
-    // 没有结果消息可锚定的请求排在消息末尾。
+    // A request with no result message to anchor to is listed after the last message.
     expect(html).toContain("第二个请求");
   });
 
   it("keeps a normal multi-paragraph turn in the main column unchanged", () => {
-    // 同一轮里模型说了两段正文、中间没有协助：两段都留在主列，一段都不能收进过程。
+    // The model wrote two bodies in one turn with no assist in between: both stay in the main column, and
+    // neither may be folded into the process.
     const messages = [
       { id: "u-1", role: "user" as const, content: "看一下这个报错" },
       { id: "a-1", role: "assistant" as const, content: "我先查一下日志。" },
@@ -100,14 +102,16 @@ describe("AgentThreadMessages", () => {
     ];
     const units = buildAgentDisplayUnits(messages, { chatScopeKey: "chat-assist-narration" });
     const singles = units.filter((unit) => unit.type === "single").map((unit) => (unit as { message: { id: string } }).message.id);
-    // 「已把请求发给孙起了」后面紧跟协助结果：收进过程；回答仍是主列那一条。
+    // The assist result directly after the "request sent" line folds into the process; the answer stays
+    // the one row in the main column.
     expect(singles).toEqual(["u-1", "a-2"]);
     const activity = units.find((unit) => unit.type === "activity");
     expect(activity?.type === "activity" && activity.messages.map((message) => message.id)).toContain("a-1");
   });
 
   it("folds the asking turn into the process from the marker, before any result arrives", () => {
-    // 判据是运行时打在工具事件上的 assist_request_id：不等结果、也不看轮询回来的请求列表。
+    // The signal is the assist_request_id the runtime stamps on tool events: it neither waits for a result
+    // nor reads the polled request list.
     const messages = [
       { id: "u-1", role: "user" as const, content: "查一下 hermes 的版本", turnId: "turn-1" },
       {
@@ -129,7 +133,7 @@ describe("AgentThreadMessages", () => {
   });
 
   it("does not fold a turn that only talked about assist", () => {
-    // grep、--help 这类操作没有 assist_request_id：整轮照常留在主列。
+    // grep, --help and the like carry no assist_request_id: the whole turn stays in the main column as usual.
     const messages = [
       { id: "u-1", role: "user" as const, content: "协助是怎么实现的", turnId: "turn-1" },
       {
@@ -175,7 +179,8 @@ describe("AgentThreadMessages", () => {
   });
 
   it("keeps the process open, and does not fold it, while a member assist is still waiting", () => {
-    // 这一段过程里有一次还没回音的协助：曲终不散——流式结束后也不收起，只有用户自己才收。
+    // This process holds an assist that has no reply yet: it stays open after the stream ends, and only the
+    // person can fold it.
     const messages = [
       { id: "u-1", role: "user" as const, content: "再请孙起查一下 hermes 的版本" },
       { id: "a-1", role: "assistant" as const, content: "已请孙起查 Hermes Agent 的版本。", turnId: "turn-1" },
@@ -190,7 +195,7 @@ describe("AgentThreadMessages", () => {
         />
       </I18nProvider>
     );
-    // 过程默认展开：等回音的请求不能被折叠藏起来。
+    // The process is expanded by default: a request waiting for a reply must not be folded out of sight.
     expect(html).toContain("data-pending-assist");
   });
 

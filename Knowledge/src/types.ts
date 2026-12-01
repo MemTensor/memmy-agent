@@ -7,8 +7,8 @@ export interface KnowledgeBase {
   ownerName?: string;
   memberCount?: number;
   /**
-   * 只因所在协作项目关联了这个库才可见：按共享库展示与只读，
-   * 但召回跟着项目走，个人召回不涉及它。
+   * Visible only because the collaboration project it lives in links this base: shown as a shared base and
+   * read-only, while recall follows the project, and personal recall never touches it.
    */
   viaProject?: boolean;
 }
@@ -26,15 +26,15 @@ export interface KnowledgeFile {
   status: string;
   message: string;
   folderId?: string;
-  /** ISO 时间；上游未返回时为空字符串。 */
+  /** ISO time; an empty string when the upstream did not return it. */
   createdAt?: string;
 }
 export interface KnowledgeFolder {
   id: string;
-  /** 父目录 id，空字符串表示位于知识库根目录。 */
+  /** Parent folder id; an empty string means the knowledge base root. */
   parentId: string;
   name: string;
-  /** ISO 时间；上游未返回时为空字符串。 */
+  /** ISO time; an empty string when the upstream did not return it. */
   createdAt?: string;
 }
 export interface KnowledgeFiles {
@@ -72,7 +72,10 @@ export function record(value: unknown): Record<string, unknown> {
 export function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
-/** 从上游对象里取出创建时间，统一成 ISO 字符串；缺失或无法解析时返回空字符串。 */
+/**
+ * Reads the creation time out of an upstream object and normalizes it to an ISO string; answers an empty string when
+ * it is missing or cannot be parsed.
+ */
 export function createdAtText(value: Record<string, unknown>): string {
   const raw =
     value.createdAt ??

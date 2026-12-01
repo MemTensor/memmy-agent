@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 
 /**
- * 看板在没有项目时不该停在空状态页：那里没有任何可讲的内容，
- * 人删掉最后一个项目后应当直接回到新会话页面。
- * 断言落在「有没有要求导航到 /main」，不落在样式上。
+ * The board must not sit on the empty state when there is no project: there is nothing to say there,
+ * and after someone deletes the last project it should go straight back to the new-session page.
+ * Assertions look at whether navigation to /main was requested, not at styling.
  */
 import { act } from "react";
 import type { ReactNode } from "react";
@@ -26,7 +26,7 @@ const mocks = vi.hoisted(() => ({
   dispatch: vi.fn()
 }));
 
-/** 本机没有任何项目：删除最后一个之后的状态。 */
+/** No projects on this computer: the state after the last one was deleted. */
 const projects: unknown[] = [];
 
 vi.mock("../../api/collab-client.js", async (importOriginal) => {
@@ -80,7 +80,8 @@ describe("the board without any project", () => {
       );
     });
 
-    // 共享列表还没回来时不跳：启动瞬间本机项目可能只是还没读出来。
+    // It does not navigate while the shared list has not returned: at startup the local projects may simply
+    // not have been read yet.
     expect(mocks.dispatch).not.toHaveBeenCalledWith({ type: "navigate", path: "/main" });
 
     await act(async () => {

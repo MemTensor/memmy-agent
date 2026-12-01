@@ -91,18 +91,20 @@ interface AgentThreadMessagesProps {
   afterMessageId?: string | null;
   afterMessageContent?: ReactNode;
   /**
-   * 插在指定消息之前：与 afterMessage 对称，可多条。协助请求按发生顺序排在它自己的结果消息之前，
-   * 消息流里就与接收方看到的一样是「请求 → 执行 → 结果」。
+   * Inserted before the given message: symmetric with afterMessage, and allowed several times. Assist requests sit
+   * before their own result message in the order they happened, so the stream reads "request → execution → result" as
+   * the receiver saw it.
    */
   inserts?: readonly { beforeMessageId: string; node: ReactNode; autoOpen?: boolean }[];
-  /** 排在所有消息之后：兜底的一格，正常不该用到。 */
+  /** Placed after all messages: a fallback slot that should not normally be used. */
   tail?: ReactNode;
   /**
-   * 还在等回音的协助请求（请求行 + 对方执行过程）。
+   * Assist requests still waiting for a reply (request row + the other side's execution process).
    *
-   * 它固定挂在**最后一个工作过程**里，而不是按某条消息的 id 找位置：锚点会随会话变长而漂移，
-   * 之前正是这样出现了「先展开、随即收缩成一行」的抖动。挂在最后一个过程上位置稳定，
-   * 而且它本来就是这一轮正在做的事，收起过程时才看不见。
+   * It is pinned to the **last work process** rather than located by a message id: anchors drift as the session
+   * grows, which is exactly what produced the "expands, then collapses to one line" flicker before. Pinned to the
+   * last process the position is stable, and it is what this round is doing anyway, so it disappears only when the
+   * process is collapsed.
    */
   pendingAssist?: ReactNode;
   /** Shows standard reply actions on the final text reply when a supplement follows activity. */
@@ -133,8 +135,9 @@ export type AgentDisplayUnit =
       isCurrentTurnActivity: boolean;
       stoppedByUser: boolean;
       /**
-       * 这一段过程里请过成员协助、结果还没回来：过程保持展开，不随流式结束收成一行。
-       * 结果回来后（或没请过协助）为假，按普通会话折叠。
+       * Member assist was requested inside this process and no result has come back: the process stays expanded
+       * instead of collapsing to one line when streaming ends. Once the result arrives (or if no assist was
+       * requested) it is false and folds like an ordinary session.
        */
       awaitsAssist?: boolean;
     }
@@ -188,7 +191,7 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
     }),
     [props.activeTurnId, props.chatScopeKey, props.messages, props.retryWaitStatus]
   );
-  /** 挂着等回音请求的那个过程：它的下标（没有就是 -1）。 */
+  /** The process holding a pending request: its index (-1 when there is none). */
   const pendingAssistIndex = useMemo(() => {
     if (!assistPending) return -1;
     for (let index = units.length - 1; index >= 0; index -= 1) {
@@ -197,8 +200,9 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
     return -1;
   }, [assistPending, units]);
   /**
-   * 锚点消息已经不在会话里了（最常见的是上下文压缩把它压掉了）：这些插入项原本会静默消失，
-   * 协助请求与执行过程也跟着不见。把它们挪到消息流末尾，宁可位置不精确也不能丢。
+   * The anchor message is no longer in the session (most often context compaction removed it): these insertions
+   * would silently disappear, taking the assist request and its process with them. They move to the end of the
+   * stream: an imprecise position beats losing them.
    */
   const orphanInserts = useMemo(() => {
     const inserts = props.inserts ?? [];
@@ -211,7 +215,7 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
     const orphan = inserts.filter((item) => !ids.has(item.beforeMessageId));
     return orphan.length ? orphan : EMPTY_INSERTS;
   }, [props.inserts, units]);
-  /** 最后一个工作过程：等回音的协助请求挂在这里。 */
+  /** The last work process: pending assist requests hang here. */
   const lastActivityIndex = useMemo(() => {
     for (let index = units.length - 1; index >= 0; index -= 1) {
       if (units[index]?.type === "activity") return index;
@@ -276,7 +280,8 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
         if (unit.type !== "activity") {
           continue;
         }
-        // 这一步还在等对方的回音：别跟着流式结束一起收起，否则用户只看到一行。
+        // This step is still waiting for the other side: do not collapse it with the end of streaming, or the user
+        // sees a single line.
         if (unitIndex === pendingAssistIndex || unit.awaitsAssist) continue;
         const isAutoOpenRunning = activityRunningByKey[unit.activityKey] === true;
         const wasRunning = previousRunningByActivityKey.current[unit.activityKey] === true;
@@ -313,8 +318,9 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
         if (unit.type === "activity") {
           const isAutoOpenRunning = activityRunningByKey[unit.activityKey] === true;
           const manualOpen = manualOpenByActivityKey[unit.activityKey];
-          // 挂着等回音的协助请求：这一段过程默认展开，用户自己收起才收起。
-          // 判据只有会话里的消息（这一轮发过 assist ask、后面还没有结果），不看轮询回来的请求列表。
+          // Pending assist request in this process: it starts expanded and collapses only when the user collapses it.
+          // The only criterion is the messages in the session (this round sent an assist ask and no result has
+          // arrived), not the polled request list.
           const assistOpen = unit.awaitsAssist === true
             || (index === pendingAssistIndex && props.pendingAssist != null);
           const open = (processInteraction && index === interactionAnchor)
@@ -389,10 +395,10 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
   );
 }, areAgentThreadMessagesPropsEqual);
 
-/** 稳定的空数组：memo 比较用 ===，没有多余插入项时不因新数组重画。 */
+/** A stable empty array: memo compares with ===, so no extra insertions means no repaint from a new array. */
 const EMPTY_INSERTS: readonly { beforeMessageId: string; node: ReactNode; autoOpen?: boolean }[] = [];
 
-/** 这一轮之前要插的内容：按 id 匹配，顺序以调用方给的为准。 */
+/** What to insert before this round: matched by id, ordered as the caller provides. */
 function insertsBefore(
   inserts: readonly { beforeMessageId: string; node: ReactNode; autoOpen?: boolean }[] | undefined,
   ids: readonly string[]
@@ -431,21 +437,23 @@ function areAgentThreadMessagesPropsEqual(previous: AgentThreadMessagesProps, ne
 export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: {
   chatScopeKey: string;
   retryWaitStatus?: AgentRetryWaitStatus | null;
-  /** 当前正在跑的那一轮：它里面的正文还在长，不能当成过程播报收起来。 */
+  /** The round currently running: its body is still growing and must not be collapsed into a process narration. */
   activeTurnId?: string | null;
 }): AgentDisplayUnit[] {
   const units: AgentDisplayUnit[] = [];
   const lastUserIndex = findLastMessageIndex(messages, "user");
   /**
-   * 哪几轮请过成员协助。
+   * Which rounds requested member assist.
    *
-   * 判据是运行时打在工具事件上的 `assist_request_id`：`memmy-project assist ask` 成功时输出一行标记，
-   * 运行时认它、把它从输出里剥掉、写到这次调用的事件上。所以这是数据里的事实，不是从命令文本里猜——
-   * `grep assist ask`、`assist ask --help` 这些不会打上标记，也就不会把一轮讨论误判成協助轮。
+   * The criterion is `assist_request_id` stamped on the tool event by the runtime: `memmy-project assist ask`
+   * prints a marker on success, the runtime recognizes it, strips it from the output and writes it onto this call's
+   * event. So this is a fact in the data, not a guess from command text — `grep assist ask` and `assist ask --help`
+   * carry no marker, so a discussion round is never mistaken for an assist round.
    *
-   * 轮次用运行时的 `turnId` 切；没 turnId 的旧记录退回按用户消息切（协助结果本身也是用户消息，效果一样）。
-   * 手动在终端里跑 CLI 发起的请求没有经过 EXEC，就不带标记，这类旧会话退回
-   * {@link isAssistTurnNarration} 那一条：结果回来了就认，等着的时候不猜。
+   * Rounds are cut by the runtime's `turnId`; older records without one fall back to user messages (an assist
+   * result is itself a user message, so the effect is the same). Requests sent by running the CLI manually in a
+   * terminal never went through EXEC and carry no marker, so such old sessions fall back to {@link
+   * isAssistTurnNarration}: once the result arrives it counts, and while waiting nothing is guessed.
    */
   const turnKeyOf: string[] = [];
   let currentTurnKey = "start";
@@ -462,10 +470,11 @@ export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: {
     if (messageIssuedAssistRequest(message)) assistTurnKeys.add(turnKey);
     if (seenTurnKeys.has(turnKey)) return;
     seenTurnKeys.add(turnKey);
-    // 结果回来之后的那一轮：第一句就是协助结果，模型写的是最终回答。
+    // The round after the result came back: its first sentence is the assist result, and the model wrote the final
+    // answer.
     if (message.role === "user" && isAssistResultMessage(message)) resultTurnKeys.add(turnKey);
   });
-  /** 请过协助、结果还没回来的那几轮：这几轮的过程在等回音期间保持展开。 */
+  /** The rounds that requested assist and have no result yet: their process stays expanded while waiting. */
   const awaitingAssistTurnKeys = new Set<string>();
   for (const turnKey of assistTurnKeys) {
     const start = turnKeyOf.indexOf(turnKey);
@@ -476,7 +485,8 @@ export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: {
   messages.forEach((message, index) => {
     if (message.id && !indexOfMessage.has(message.id)) indexOfMessage.set(message.id, index);
   });
-  // 按 id 认轮次：收进过程的旁白是一份改写过的副本，对象身份变了，id 不变。
+  // Match rounds by id: the narration folded into the process is a rewritten copy, so object identity changes while
+  // the id does not.
   const awaitsAssist = (activity: readonly AgentChatMessage[]): boolean => activity.some((message) => {
     const index = indexOfMessage.get(message.id);
     return index != null && awaitingAssistTurnKeys.has(turnKeyOf[index] ?? "");
@@ -541,11 +551,14 @@ export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: {
     }
 
     /*
-     * 说协助那一轮的正文：它只是「我去请人了」的播报，真正的答案要等结果回来。
-     * 两条判据，都是确定事实：
-     * ① 这一轮发过 `assist ask`（运行时打在工具事件上的 `assist_request_id`）——从发出请求那一刻就成立；
-     * ② 它后面紧跟着的就是协助结果——没经过 EXEC 发出的请求（外部 Agent、旧会话）靠这一条。
-     * 都不命中时，主列的渲染与改动前完全一致；运行时的 resuming 语义（中途草稿标记 narration）不受影响。
+     * The body of the round that reported the assist: it only says "I went to ask someone", while the real answer
+     * waits for the result. Two criteria, both facts:
+     * 1) this round sent `assist ask` (the `assist_request_id` the runtime stamps on the tool event) — true from the
+     * moment the request is sent;
+     * 2) an assist result follows immediately — this covers requests that never went through EXEC (external agents,
+     * old sessions).
+     * When neither matches, the main column renders exactly as before; the runtime's resuming semantics (marking a
+     * mid-turn draft as narration) are unaffected.
      */
     if (message && isAssistantBodyMessage(message)
       && (assistTurnKeys.has(turnKeyOf[index] ?? "") || isAssistTurnNarration(messages, index))) {
@@ -569,27 +582,30 @@ export function buildAgentDisplayUnits(messages: AgentChatMessage[], options: {
 }
 
 /**
- * 有正文的助手消息（真回答，或这一轮里的旁白）：排除过程条目、本机追问卡与模型报错那条
- * （报错是卡片，不是回答；它前面已经输出的内容仍算回答，不能被折进过程）。
+ * An assistant message with body text (a real answer, or a narration in this round): excluding process entries,
+ * local follow-up cards and the model error entry (the error is a card, not an answer; content already output before
+ * it still counts as an answer and must not be folded into the process).
  */
 function isAssistantBodyMessage(message: AgentChatMessage): boolean {
   return message.role === "assistant"
     && message.kind !== "trace"
     && !readAgentQuestionCard(message.agentUi)
     && !message.modelError
-    // 定时任务推送是各自独立的一条结果，不是某一轮里的旁白。
+    // Scheduled task pushes are independent results, not narration inside a round.
     && !message.proactiveDelivery
     && message.content.trim().length > 0;
 }
 
 /**
- * 这一条正文是不是「发起协助请求」那一轮说的话。
+ * Whether this body text is what the assist-request round said.
  *
- * 只有一个判据：紧跟在它后面的就是协助结果消息。这是会话里确定存在的事实，不需要猜。
- * 由此带来的边界（已知，不在这里补）：等待回音期间结果还没到，播报会留在主列；
- * 要让它也在过程里，得由发出请求的一方把这个事实写进数据（例如运行时给这一轮打标记），
- * 而不是靠匹配工具调用的命令文本——后者会把 `grep assist ask`、`assist ask --help`
- * 这类操作误判成「请人了」，整轮正文都会被当成过程。
+ * There is only one criterion: an assist result message follows immediately. That is a fact in the session, no
+ * guessing needed.
+ * The limitation this brings (known, not fixed here): while waiting for the reply the result has not arrived, so
+ * the narration stays in the main column; to fold it into the process as well, the requesting side has to record
+ * that fact in the data (for example by marking the round in the runtime), rather than matching the command text
+ * of tool calls — the latter would read `grep assist ask` or `assist ask --help` as "asked someone", folding the
+ * whole round body into the process.
  */
 function isAssistTurnNarration(
   messages: readonly AgentChatMessage[],
@@ -600,9 +616,9 @@ function isAssistTurnNarration(
 }
 
 /**
- * 这条消息里的工具调用发过成员协助请求：运行时认到 `memmy-project assist ask` 的标记后，
- * 会给那次调用的事件写上 `assist_request_id`。只看这个字段，不看命令文本——
- * `grep assist ask`、`assist ask --help` 这些操作不会带上它。
+ * A tool call in this message sent a member assist request: after recognizing the `memmy-project assist ask`
+ * marker the runtime writes `assist_request_id` onto that call's event. Only this field is checked, never the
+ * command text — `grep assist ask` or `assist ask --help` never carry it.
  */
 function messageIssuedAssistRequest(message: AgentChatMessage): boolean {
   const events = message.toolEvents;
@@ -610,7 +626,10 @@ function messageIssuedAssistRequest(message: AgentChatMessage): boolean {
   return events.some((event) => typeof (event as { assist_request_id?: unknown }).assist_request_id === "string");
 }
 
-/** 把一段正文变成工作过程里的旁白：正文保留，思考另起一段。协助那一轮的播报另记一个标记，显示时置灰。 */
+/**
+ * Turn a body into narration inside the work process: the body stays and thinking starts a new paragraph. The
+ * assist-round narration is flagged as well, so it renders gray.
+ */
 function narrationActivityMessage(message: AgentChatMessage): AgentChatMessage {
   return { ...message, kind: "narration", assistNarration: true };
 }
@@ -844,14 +863,17 @@ const SingleMessage = memo(function SingleMessage(props: SingleMessageProps) {
 
   if (message.role === "user") {
     if (readAgentQuestionResponse(message.content)) return null;
-    // 成员协助的两条消息：结果不进主列（它已经在工作过程里），请求换成一段普通气泡。
+    // The two member assist messages: the result stays out of the main column (it is already in the process), and the
+    // request becomes an ordinary bubble.
     const assistEnvelope = parseAssistEnvelope(message.content);
     if (assistEnvelope?.kind === "result") return null;
     const assistRequestText = assistEnvelope?.kind === "request" ? assistRequestBubbleText(assistEnvelope, t) : null;
     const hasContent = (assistRequestText ?? message.content).trim().length > 0;
-    // 新手引导第二步发出去的那句话后面跟着一段给 Agent 的执行提示：发送时必须带着，显示时去掉。
-    // 去掉之后再判断一次有没有内容：只剩提示的那条消息不画气泡。
-    // 协助请求：输入框上方的胶囊已经说明这是谁的请求，气泡里只留背景与要做的事。
+    // The second guide step sends a line followed by an execution prompt for the agent: it must be sent with it and
+    // stripped when displayed.
+    // After stripping, check for content again: a message that is only the prompt draws no bubble.
+    // Assist request: the chip above the input box already says whose request it is, so the bubble keeps only
+    // background and what to do.
     const visibleContent = assistRequestText ?? withoutDemoGuideHint(message.content);
     const hasVisibleContent = visibleContent.trim().length > 0;
     const timestamp = messageTimestamp(message.createdAt);
@@ -2627,7 +2649,10 @@ function AgentActivityCluster(props: {
   artifactClient?: AgentArtifactClient | null;
   onPreviewFile?: InAppFilePreviewHandler;
   onOpenActivityFile?: (file: ActivityPreviewFile) => void;
-  /** 这一段过程里请过谁协助：请求卡片与对方的执行过程，排在过程正文的末尾。 */
+  /**
+   * Who was asked for help inside this process: the request card and the other side's execution process, at the end
+   * of the process body.
+   */
   assistRun?: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -3186,7 +3211,10 @@ interface ActivityNarrationSegment {
   type: "narration";
   key: string;
   text: string;
-  /** 协助那一轮的播报：按过程文字的灰显示，与思考、工具行同一档。 */
+  /**
+   * The narration of the assist round: rendered in the gray of process text, the same level as thinking and tool
+   * rows.
+   */
   muted?: boolean;
 }
 
@@ -3286,7 +3314,8 @@ function buildActivitySegments(messages: AgentChatMessage[], t: Translate): Acti
   const hasQuestion = messages.some((message) => Boolean(readAgentQuestionCard(message.agentUi)));
   messages.forEach((message, messageIndex) => {
     const messageKey = message.id || `message-${messageIndex}`;
-    // 协助结果的正文不显示：用户要看的是模型据此写出的回答，这一条只作为过程的一环存在。
+    // The result body is not shown: the user wants the answer the model wrote from it, and this message exists only
+    // as one link in the process.
     if (isAssistResultMessage(message)) return;
     if (message.reasoning) {
       segments.push({ type: "thought", key: `${messageKey}:thought`, text: message.reasoning });
@@ -3663,7 +3692,8 @@ function traceLinesForActivity(message: AgentChatMessage): string[] {
 
 function isAgentActivityMessage(message: AgentChatMessage): boolean {
   if (readAgentQuestionCard(message.agentUi)) return true;
-  // 成员的协助结果：对方回传的数据，不是用户说的话。放进工作过程，主列只留最终回答。
+  // The member's assist result: data delivered back by the other side, not something the user said. It goes into the
+  // work process, leaving only the final answer in the main column.
   if (isAssistResultMessage(message)) return true;
   // The whole loop process — thoughts, tools, and mid-turn drafts (narration)
   // — belongs to ONE per-run "Worked for" cluster, exactly like Cursor: while
@@ -3676,7 +3706,7 @@ function isAgentActivityMessage(message: AgentChatMessage): boolean {
   return message.role === "assistant" && !message.content.trim() && Boolean(message.reasoning || message.reasoningStreaming || message.isStreaming);
 }
 
-/** 这条消息是不是成员协助回传的结果（`<memmy_assist_result>`）。 */
+/** Whether this message is a member assist result delivered back (`<memmy_assist_result>`). */
 function isAssistResultMessage(message: AgentChatMessage): boolean {
   if (message.role !== "user" || typeof message.content !== "string") return false;
   return parseAssistEnvelope(message.content)?.kind === "result";

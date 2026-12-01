@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import { readAssistRequestBody } from "../collab-assist-protocol.js";
 
 /**
- * 请求正文的协议解析：正文放宽到每条 4000 字、保留换行之后，多行事项靠两个空格缩进表达。
- * 这些用例对着本机后端 `assistPrompt` 写出的格式逐字校验（往返测试在
- * `App/backend/src/services/tests/assist-prompt.test.ts`）。
+ * Protocol parsing for the request body: after the body was widened to 4000 characters per item with
+ * newlines kept, multi-line items are expressed by two-space indentation. These cases check, character
+ * by character, the format written by the local backend `assistPrompt`; the round-trip test lives in
+ * `App/backend/src/services/tests/assist-prompt.test.ts`.
  */
 describe("readAssistRequestBody", () => {
   it("reads a single-line item as before", () => {
@@ -29,7 +30,7 @@ describe("readAssistRequestBody", () => {
       "  - composer-2 可能是旧键"
     ]);
 
-    // 缩进的 `- ` 也算续行：嵌套列表不会被拆成同级事项。
+    // An indented `- ` counts as a continuation line too, so a nested list is not split into sibling items.
     expect(body.items).toEqual([
       "先原样跑 scan-probe.sh",
       "再看 cases.json 里的两个会话\n- composer-1 应该是新键\n- composer-2 可能是旧键"
@@ -62,7 +63,8 @@ describe("readAssistRequestBody", () => {
   });
 
   it("读得懂新的「背景：」，也读得懂旧消息里的「起因：」", () => {
-    // 现在写的是「背景：」；已经写进任务里的旧消息还是「起因：」，两种都要能读。
+    // The writer now emits the `背景：` marker, while messages already written into tasks still use `起因：`;
+    // both must stay readable.
     expect(readAssistRequestBody(["背景：孙起本机复现不了", "要做的事：看版本", "- 跑脚本"]).reason)
       .toBe("孙起本机复现不了");
     expect(readAssistRequestBody(["起因：孙起本机复现不了", "要做的事：看版本", "- 跑脚本"]).reason)
@@ -97,7 +99,8 @@ describe("readAssistRequestBody", () => {
   });
 
   it("still reads the older attachment lines, which carried the sha256", () => {
-    // 附件段的前缀没变，但每条后面的写法变了；早先写进任务里的消息还要能读。
+    // The attachment section kept its prefix but each item changed its trailing form; messages written
+    // into tasks earlier must still be readable.
     const body = readAssistRequestBody([
       "要做的事：原样跑一遍脚本",
       "- 跑 scan-probe.sh",

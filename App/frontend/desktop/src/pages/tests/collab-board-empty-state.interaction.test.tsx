@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
 
 /**
- * 看板「任务」的空状态：一句话里嵌着可点的操作，不摆图标、不加按钮。
- * 本机项目没有可关联的对象，只讲新建任务；共享给成员（协作项目）两种操作都讲。
- * 断言落在「哪几个词出现在这句话里」，与样式无关。
+ * The empty state of the board's tasks: one sentence with clickable actions embedded, no icon, no button.
+ * A local project has nothing to link, so only "New task" is offered; a project shared with members (a
+ * collaboration project) offers both actions.
+ * Assertions look at which words appear in that sentence, never at styling.
  */
 import { act } from "react";
 import type { ReactNode } from "react";
@@ -36,7 +37,7 @@ vi.mock("../../app/providers.js", () => ({
   useApiClients: () => ({ clients: { runtimeConfig: {} }, setClients: vi.fn() })
 }));
 
-/** 本机项目列表由用例决定：一个本机项目，或一个已经共享出去的项目。 */
+/** Local projects are decided by the test: one local project, or one that has already been shared. */
 let localProjects: unknown[] = [];
 
 vi.mock("../../state/app-state.js", () => ({
@@ -94,10 +95,11 @@ describe("the project board with no tasks", () => {
     resetCollabProjectsStore();
     mocks.listProjects.mockReset();
     mocks.knowledge.mockResolvedValue({ bases: [], maxBases: 10 });
-    // 共享项目会去读它的任务列表：空列表表示这个项目还没有任务。
+    // A shared project reads its task list: an empty list means the project has no tasks yet.
     mocks.listSessions.mockResolvedValue({ project: sharedProject, sessions: [], total: 0 });
     mocks.getSyncProgress.mockResolvedValue({ running: false, total: 0, completed: 0, failed: 0 });
-    // 成员名单：本人加一位还没共享任务的成员。0 任务时看板靠它铺出成员分段。
+    // Members: the person plus one member who has not shared a task yet. With 0 tasks the board uses this to
+    // lay out member groups.
     mocks.listMembers.mockResolvedValue({
       canManage: true,
       requests: [],
@@ -137,7 +139,7 @@ describe("the project board with no tasks", () => {
     const text = container.textContent ?? "";
     expect(text).toContain("项目中还没有任务，可以");
     expect(text).toContain("新建任务");
-    // 本机项目没有可关联的东西：不讲「关联任务」。
+    // A local project has nothing to link: it never mentions "Link tasks".
     expect(text).not.toContain("关联任务");
     expect(container.querySelector('button[aria-label="协作项目使用指南"]')).toBeNull();
   });
@@ -148,7 +150,8 @@ describe("the project board with no tasks", () => {
     await render("zh-CN");
 
     const text = container.textContent ?? "";
-    // 还有别人时这一屏回答的是「这里都有谁、能找谁」：只留成员分段，不再重讲工具条上的两个动作。
+    // With other people present this screen answers "who is here, whom can I ask": only member groups stay,
+    // and the two toolbar actions are not explained again.
     expect(text).not.toContain("项目中还没有任务，可以");
     const groups = [...container.querySelectorAll("[data-collab-member-group]")];
     expect(groups.map((group) => group.getAttribute("data-collab-member-group"))).toEqual(["me", "member:小饭团"]);
@@ -275,7 +278,7 @@ describe("the project board with no tasks", () => {
       .find((node) => node.textContent?.trim() === "新建任务");
     expect(start).toBeDefined();
     await act(async () => start!.click());
-    // 走的是与侧栏「＋」同一条路径：先建草稿，再切到对话页。
+    // Same path as the sidebar "+": create the draft first, then switch to the chat page.
     expect(mocks.dispatch).toHaveBeenCalledWith(expect.objectContaining({ path: "/main" }));
   });
 

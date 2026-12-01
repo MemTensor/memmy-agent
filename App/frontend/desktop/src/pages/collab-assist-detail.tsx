@@ -1,8 +1,10 @@
 /**
- * 执行方的任务内确认卡片：同一次排查里她已经授权过、但现在没有生效中的限时授权时，后续请求在这里确认。
+ * In-task confirm card for the executor: it asks again when she authorized during this same investigation but no
+ * time-limited grant is active.
  *
- * 看板右侧原来的协助详情已由协助会话（collab-assist-conversation.tsx）取代；这张卡片在会话与执行方任务页底部共用，
- * 样式仍在 collab-assist-detail.module.css。
+ * The assist detail that used to sit on the right of the board has been replaced by the assist session
+ * (collab-assist-conversation.tsx). This card is shared by that session and the executor's task page, and its
+ * styles still live in collab-assist-detail.module.css.
  */
 import { useState } from "react";
 import { AlertCircle } from "lucide-react";
@@ -11,16 +13,17 @@ import { useTranslation } from "../i18n/use-translation.js";
 import { DEFAULT_GRANT_MINUTES, GrantDurationPicker } from "./collab-assist-view.js";
 import styles from "./collab-assist-detail.module.css";
 
-/** 任务内确认的选择：不允许、允许这一次，或在一段时间内直接执行。 */
+/** The in-task confirm choices: deny, allow this once, or run directly for a period of time. */
 export type ConfirmDecision =
   | { action: "allow"; scope: "once" }
   | { action: "allow"; scope: "timed"; minutes: AssistGrantMinutes }
   | { action: "reject" };
 
 /**
- * 同一次排查里她已经授权过、但现在没有生效中的限时授权时，后续请求需要执行方确认。三个选择与授权弹窗一致：
- * 不允许 / 允许这一次 / 限时直接执行（默认 1 小时）。由 Memmy 执行时这张卡片出现在那条任务的底部，
- * 外部 Agent 执行时出现在这里。
+ * She has authorized during this same investigation but no time-limited grant is active, so later requests need
+ * her confirmation here. The three choices match the authorization dialog: deny / allow this once / run directly
+ * for a limited time (1 hour by default). When Memmy executes, this card appears at the bottom of that task; when an
+ * external agent executes, it appears here.
  */
 export function ConfirmCard(props: {
   requesterName: string;

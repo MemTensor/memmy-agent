@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { AcpError, assistFailureReason, runAcpAgent } from "../assist/acp-client.js";
 
-/** 一个说得清话的假 Agent：按 ACP 的顺序回应 initialize、session/new、session/prompt。 */
+/** A fake agent that talks properly: it answers initialize, session/new and session/prompt in ACP order. */
 const FAKE_AGENT = String.raw`
 let buffer = "";
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
@@ -18,7 +18,7 @@ process.stdin.on("data", (chunk) => {
     if (message.method === "initialize") reply(message.id, { protocolVersion: 1, agentCapabilities: {} });
     else if (message.method === "session/new") reply(message.id, { sessionId: "s-1" });
     else if (message.method === "session/prompt") {
-      // 先说一句话，再做一步工具调用，中途请求一次审批，最后给出结果。
+      // Say one thing, make one tool call, ask for approval midway, then give the result.
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "先看版本。" } } } });
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-1", update: { sessionUpdate: "tool_call", title: "运行 sw_vers" } } });
       send({ jsonrpc: "2.0", id: 900, method: "session/request_permission", params: { sessionId: "s-1", options: [ { optionId: "once", name: "Allow once", kind: "allow_once" }, { optionId: "never", name: "Reject", kind: "reject_once" } ] } });
@@ -33,7 +33,7 @@ process.stdin.on("data", (chunk) => {
 process.stdin.resume();
 `;
 
-/** 假 Agent 收到审批请求后记下我们回了什么；由 stdout 的最后一行带出来。 */
+/** The fake agent records what we answered to its approval request; the last stdout line carries it out. */
 const RECORDING_AGENT = String.raw`
 let buffer = "";
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
@@ -58,7 +58,7 @@ process.stdin.on("data", (chunk) => {
 process.stdin.resume();
 `;
 
-/** 会请求批准、并且给得出拒绝选项的假 Agent：记下我们回了哪一个。 */
+/** A fake agent that asks for approval and offers a reject option: it records which one we picked. */
 const DENYING_AGENT = String.raw`
 let buffer = "";
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
@@ -96,7 +96,7 @@ process.stdin.on("data", (chunk) => {
 process.stdin.resume();
 `;
 
-/** 只给「允许」的假 Agent：没有拒绝的选项时，我们回 cancelled。 */
+/** A fake agent that only offers "allow": with no reject option we answer cancelled. */
 const ALLOW_ONLY_AGENT = String.raw`
 let buffer = "";
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
@@ -139,7 +139,9 @@ describe("runAcpAgent", () => {
 
     expect(result.sessionId).toBe("s-1");
     expect(result.reply).toBe("先看版本。版本是 15.6。");
-    // 一步工具调用在开始时记一条、完成时带输出再记一条：界面按顺序显示，最后一条带结果。
+    // A tool call is recorded once when it starts and again with the output when it finishes: the UI shows them in
+    // order
+    // and the last entry carries the result.
     expect(steps[0]).toBe("运行 sw_vers");
     expect(steps.at(-1)).toBe("运行 sw_vers → macOS 15.6");
   });
@@ -150,7 +152,7 @@ describe("runAcpAgent", () => {
       args: ["-e", RECORDING_AGENT],
       cwd: process.cwd(),
       prompt: "看一下版本",
-      // 她在授权弹窗里点过允许：这次可以放行，但只放行一次（不选 allow_always）。
+      // She clicked allow in the authorization dialog: this call may pass, once only (allow_always is not chosen).
       approval: "allow",
       timeoutMs: 5_000
     });
@@ -167,16 +169,17 @@ describe("runAcpAgent", () => {
       args: ["-e", DENYING_AGENT],
       cwd: process.cwd(),
       prompt: "清理缓存后重新复现",
-      // 限时授权自动开始的那次：Agent 请求批准时一律不允许。
+      // The run started automatically under a time-limited grant: whenever the agent asks for approval, it is refused.
       approval: "deny",
       onSkipped: (item) => skipped.push(item),
       timeoutMs: 5_000
     });
 
-    // 回给 Agent 的是拒绝，而不是 allow。
+    // The agent gets a rejection, not an allow.
     expect(result.reply).toContain('"optionId":"never"');
     expect(result.reply).not.toContain('"optionId":"allow"');
-    // 这一步记成「跳过的操作」：标题与命令都要留下，随结果一起回传。
+    // This step is recorded as a skipped operation: both the title and the command are kept and delivered back with
+    // the result.
     expect(skipped).toEqual([{ title: "删除缓存目录", detail: "rm -rf ~/Library/Caches/foo" }]);
     expect(result.skipped).toEqual([{ title: "删除缓存目录", detail: "rm -rf ~/Library/Caches/foo" }]);
     const tool = result.transcript.find((item) => item.kind === "tool");
@@ -193,13 +196,14 @@ describe("runAcpAgent", () => {
       timeoutMs: 5_000
     });
 
-    // 它只给了「允许」：绝不顺着选，直接取消这一步。
+    // It only offered "allow": never go along with that, cancel this step instead.
     expect(result.reply).toContain('"outcome":"cancelled"');
     expect(result.skipped).toHaveLength(1);
   });
 
   it("does not count the history a resumed session replays as part of this run", async () => {
-    // 按 ACP 的规定，session/load 先把会话历史重放一遍，再回应 load；之后才是这一次的执行。
+    // As ACP specifies, session/load replays the session history before answering the load; this run comes only after
+    // that.
     const RESUMING_AGENT = String.raw`
 let buffer = "";
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
@@ -261,7 +265,7 @@ process.stdin.resume();
 
 describe("assistFailureReason", () => {
   it("skips the Node version line and reports the real error", () => {
-    // 实测的失败样子：Node 崩溃时最后一行只是运行时版本号。
+    // The shape of the failure we measured: when Node crashes, the last line is only the runtime version.
     const stderr = [
       "Error: Cannot find module '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/bin.js'",
       "    at Module._resolveFilename (node:internal/modules/cjs/loader:1210:15)",
@@ -310,7 +314,8 @@ process.exit(1);
   });
 
   it("passes a JSON-RPC error from session/prompt through as the reason", async () => {
-    // 模型没配好时 DSH 会这样回：必须原样告诉双方，否则只能看到一句“中断了”。
+    // This is how DSH answers when the model is misconfigured: both sides have to be told as-is, otherwise all they
+    // see is "interrupted".
     const FAILING_AGENT = String.raw`
 let buffer = "";
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
@@ -360,7 +365,8 @@ describe("runAcpAgent cancellation", () => {
   });
 
   it("stops an Agent that never answers when the time is up", async () => {
-    // 挂住的请求不能一直占着：到点自己也结束，理由两边都看得到。
+    // A hung request must not hold forever: it ends on its own when time is up, and the reason is visible on both
+    // sides.
     const error = await runAcpAgent({
       command: process.execPath,
       args: ["-e", "process.stdin.resume();"],

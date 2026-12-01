@@ -1,6 +1,7 @@
 /*
- * 发起方的协助请求卡片：在他自己的任务里说明「请谁做了什么、现在到哪一步、结果是什么」。
- * 尺寸与间距照着原型来。
+ * The requester's assist card: inside his own task it states whom he asked to do what, where it stands now and what
+ * came back.
+ * Sizes and spacing follow the prototype.
  */
 
 .card {
@@ -25,7 +26,7 @@
   border: 0;
   border-bottom: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 40%, transparent);
   background: color-mix(in srgb, var(--color-canvas-oat, #f3f8f7) 60%, transparent);
-  /* 整行可点：收起或展开这张卡片 */
+  /* The whole row is clickable: it collapses or expands this card */
   font: inherit;
   text-align: left;
   cursor: pointer;
@@ -40,7 +41,7 @@
   color: color-mix(in srgb, var(--color-text-ink, #111d1c) 40%, transparent);
 }
 
-/* 状态只写一句，不做成胶囊 */
+/* The status is one sentence, not a pill */
 .stateText {
   flex: none;
   font-size: 12px;
@@ -77,7 +78,7 @@
   color: var(--color-text-ink, #111d1c);
 }
 
-/* 状态跟在标题后面同一行：不带颜色，与过程行的说明同一档灰 */
+/* The status follows the title on the same line: no color, the same gray as the process description lines */
 .cardFlow .stateText,
 .cardFlow .stateText[data-collab-assist-state="done"],
 .cardFlow .stateText[data-collab-assist-state="failed"],
@@ -90,13 +91,14 @@
   color: color-mix(in srgb, var(--color-text-ink, #111d1c) 45%, transparent);
 }
 
-/* 展开后的正文：与过程正文同宽同档，不单独成块 */
+/* The expanded body: same width and type scale as the process body, not its own block */
 .cardFlow .body {
   padding: 4px 0 2px 23px;
   font-size: 13px;
 }
 
-/* 过程里不画竖线：与「要做的事」同一档标签，正文换行回到左边 */
+/* No vertical rule inside the process: this is a label at the same level as "what to do", with body text wrapping
+   back to the left */
 .cardFlow .reason {
   margin: 0 0 6px;
   padding: 0;
@@ -111,7 +113,7 @@
   font-size: 12px;
 }
 
-/* 展开内容在工具卡片那个框里：与过程正文同档字号，列表照常缩进 */
+/* The expanded content sits inside the tool-card frame: same font size as the process body, lists keep their indent */
 .flowCard .key {
   font-size: 12px;
 }
@@ -123,7 +125,7 @@
   list-style: decimal;
   font-size: 12.5px;
   line-height: 1.65;
-  /* 与「背景」下面那段正文同一档颜色，不用正文那么深 */
+  /* Same color as the body under "background", lighter than the main body text */
   color: color-mix(in srgb, var(--color-text-ink, #111d1c) 70%, transparent);
 }
 
@@ -207,8 +209,8 @@
 }
 
 /*
- * 排在工作过程里：不画框、不铺底、不加阴影，读起来与「思考」「运行命令」是同一层的东西。
- * 段头就是一行小字，展开后是缩进正文。
+ * Sits inside the work process: no frame, no fill, no shadow, so it reads as the same layer as "thinking" and
+ * "running a command". The section header is a single small line; expanded, it is an indented body.
  */
 .cardFlow {
   margin: 2px 0 2px;
@@ -246,7 +248,7 @@
   list-style: decimal;
 }
 
-/* 对方在协助会话里看得到这一轮：一行小字，与「要做的事」标签同一档颜色 */
+/* The other side sees this round in the assist session: one small line, same color class as the "what to do" label */
 .visibility {
   margin: 0 0 8px;
   font-size: 11.5px;
@@ -284,7 +286,7 @@
   color: color-mix(in srgb, var(--color-text-ink, #111d1c) 80%, transparent);
 }
 
-/* 没有执行的操作：与「要做的事」同一套有序列表，条目下带一行命令。 */
+/* Operations that did not run: the same ordered list as "what to do", each item with a command line under it. */
 .skipped {
   margin: 0 0 10px;
   padding-left: 18px;
@@ -321,7 +323,8 @@
   color: color-mix(in srgb, var(--color-text-ink, #111d1c) 40%, transparent);
 }
 
-/* 状态行与上面的正文之间不画分隔线：两者是同一张卡片里的两段，靠留白分层就够了。 */
+/* No rule between the status line and the body above: they are two parts of one card, and whitespace is enough to
+   separate them. */
 .footer {
   display: flex;
   align-items: center;

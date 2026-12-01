@@ -39,7 +39,8 @@ describe("ConfirmDialog", () => {
   });
 
   it("shows why the action failed without closing the dialog", () => {
-    // 失败的理由写在正文下面，弹窗本身不关：这一步没做成，人还在这里就能看到原因。
+    // The reason for the failure is written below the body and the dialog itself stays open: the step failed and the
+    // reason is visible while the person is still here.
     const html = renderToString(
       <ConfirmDialog
         open

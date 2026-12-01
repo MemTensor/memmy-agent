@@ -1,7 +1,8 @@
 /**
- * 引导第二步的发请求：首次发送与「再试一次」共用同一条路。
+ * Sending the request in the guide's second step: the first send and "try again" share one path.
  *
- * 这里只测那条共用路径本身（挂哪条任务、先撤回、再新建），界面上的按钮与卡片在宿主/页面测试里。
+ * Only that shared path is tested here (which task it hangs on, withdrawing first, then creating a new one); the
+ * buttons and cards in the interface are covered by the host and page tests.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CollabClient } from "../../api/collab-client.js";
@@ -68,7 +69,7 @@ describe("the demo guide's assist request", () => {
   });
 
   it("creates a task in the demo project first when the first step left none", async () => {
-    // 第一步被跳过：没有现成的任务，先建一条属于演示项目的，再把请求挂在它上面。
+    // The first step was skipped: no task exists yet, so create one in the demo project first and hang the request on it.
     const createTask = vi.fn().mockResolvedValue("chat-new");
     const openTask = vi.fn();
     registerDemoAskSurface({ openTask, openDraft: vi.fn(), createTask });
@@ -92,7 +93,7 @@ describe("the demo guide's assist request", () => {
     expect(state.askRequestId).toBe("req-1");
     expect(state.askThreadId).toBe("thread-1");
     expect(state.askSeen).toBe(true);
-    // 任务由建任务那一步打开，这里不必再开一次。
+    // The task is opened by the step that creates it, so it need not be opened a second time here.
     expect(openTask).not.toHaveBeenCalled();
   });
 
@@ -111,7 +112,8 @@ describe("the demo guide's assist request", () => {
   });
 
   it("hangs the first request on the task the first step sent, before anything recorded a source task", async () => {
-    // 真实流程里第一步只记下 taskChatId，askSourceTask 要到请求建出来才有：第一次发送必须认 taskChatId。
+    // In the real flow the first step only records taskChatId, and askSourceTask exists once the request is created:
+    // the first send has to go by taskChatId.
     const createTask = vi.fn().mockResolvedValue("chat-other");
     const openTask = vi.fn();
     registerDemoAskSurface({ openTask, openDraft: vi.fn(), createTask });
@@ -125,7 +127,8 @@ describe("the demo guide's assist request", () => {
   });
 
   it("withdraws the request still running before sending the next one", async () => {
-    // 超时重试时上一条可能还开着：云端不允许同时跑两条，先撤回再新建。
+    // On a retry after a timeout the previous request may still be open: the cloud does not allow two at once, so
+    // withdraw first and create a new one after.
     const order: string[] = [];
     const collab = client({
       assistThreads: vi.fn().mockImplementation(() => {
@@ -174,7 +177,7 @@ describe("the demo guide's assist request", () => {
     const failed = getDemoGuideState();
     expect(failed.phase).toBe("ask-compose");
     expect(failed.error).toBe("没发出去。");
-    // 任务记下来了：再点一次只重发请求，不会又开一条任务。
+    // The task is recorded: clicking again only resends the request and does not open another task.
     expect(failed.askSourceTask).toBe("chat-new");
 
     (collab.createAssistRequest as ReturnType<typeof vi.fn>).mockResolvedValue({ request: { id: "req-2" }, threadId: "thread-2", text: "" });

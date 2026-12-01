@@ -1,77 +1,86 @@
 /**
- * ACP（Agent Client Protocol）客户端：用标准输入输出驱动一个 Agent，新开会话、发送指令、
- * 收流式进展、应答权限请求、续跑会话。
+ * ACP (Agent Client Protocol) client: drives an agent over stdio, opening a session, sending a prompt,
+ * streaming progress, answering permission requests and resuming a session.
  *
- * <p>协议是 JSON-RPC 2.0，一行一条消息。协助只需要几个方法：{@code initialize}、{@code session/new}、
- * {@code session/prompt}；续跑用 {@code session/load} 接回同一个会话。Agent 中途请求审批时一律自动允许
- * ——执行方授权了这次协助，就代表允许这个 Agent 用它平时的能力做事，不再逐项打断她。</p>
+ * <p>The protocol is JSON-RPC 2.0 with one message per line. The assist flow only needs a few methods:
+ * {@code initialize}, {@code session/new} and {@code session/prompt}; resuming uses {@code session/load} to
+ * reconnect to the same session. Approval requests raised mid-run are always granted automatically — the
+ * executor authorized this assist, which is taken to mean the agent may do its usual work with its own
+ * capabilities, so she is not interrupted item by item.</p>
  *
- * <p>这里不做任何文件与终端代理：客户端能力里不声明 fs 与 terminal，Agent 用自己的工具读写本机文件，
- * 失败与越界都由它自己处理，结果由它写在回答里。</p>
+ * <p>No file or terminal proxying happens here: the client declares neither fs nor terminal capabilities,
+ * so the agent reads and writes local files with its own tools, and failures or out-of-scope access are
+ * its own business. Whatever it produced ends up in its reply.</p>
  */
 
 import { shellLaunch } from "./executables.js";
 import { ASSIST_TRANSCRIPT_PART_BYTES, clipBytes, type AssistTranscriptItem } from "./transcript.js";
 
-/** 执行过程中的一步：做了什么、结果是什么。 */
+/** One step of the run: what was done and what came back. */
 export interface AssistStep {
   text: string;
   output?: string;
 }
 
 export interface AcpRunOptions {
-  /** 已解析的可执行文件路径或命令名。 */
+  /** Resolved executable path or command name. */
   command: string;
   args: readonly string[];
-  /** Agent 的工作目录：项目文件夹。 */
+  /** The agent's working directory: the project folder. */
   cwd: string;
   env?: Readonly<Record<string, string>>;
-  /** 这一轮要说的话。 */
+  /** The prompt for this run. */
   prompt: string;
-  /** 接回已有会话；为空时新开一个。续跑用。 */
+  /** Resume an existing session; a new one opens when empty. Used for follow-up runs. */
   sessionId?: string;
-  /** 每一步刚发生时回调：执行方的 Memmy 据此实时展示。 */
+  /** Called as each step happens: the executor's Memmy uses it for live display. */
   onStep?: (step: AssistStep) => void;
-  /** 完整执行过程有变化时回调（整份）：说明文字与工具调用按顺序排列。 */
+  /** Called with the whole transcript whenever it changes: narration and tool calls in order. */
   onTranscript?: (items: AssistTranscriptItem[]) => void;
-  /** 会话已建立时回调：把会话 id 记下来，下一次请求接着用。 */
+  /** Called once the session is established: record the id and reuse it on the next request. */
   onSession?: (sessionId: string) => void;
-  /** 停止执行：杀掉子进程，prompt 以 cancelled 结束。 */
+  /** Stop the run: kills the child process and ends the prompt as cancelled. */
   signal?: AbortSignal;
-  /** 单次请求的最长时间。不传时这一轮没有上限：协助执行由 ./runner 给出默认的 30 分钟。 */
+  /** Longest single request. Without it this run has no limit: ./runner defaults an assist run to 30 minutes. */
   timeoutMs?: number;
-  /** Agent 的名字，只用于拼给人看的原因（例如「Cursor 返回错误：…」）；默认「Agent」。 */
+  /** Agent name, used only when composing reasons for people to read (e.g. a "… returned an error: …" line);
+   *  defaults to "Agent". */
   agentName?: string;
   /**
-   * 需要登录时调 authenticate 的上限，默认 15 秒。有的 Agent 的登录方法会一直不回应
-   * （QwenWork 实测 120 秒仍无响应），不能跟着它一起等下去。
+   * Upper bound for the authenticate call when sign-in is needed; 15 seconds by default. Some agents' sign-in
+   * methods never respond (QwenWork was still silent after 120 seconds in testing), so we cannot wait with them.
    */
   authTimeoutMs?: number;
   /**
-   * 会话建好后要设置的会话选项（ACP 的 {@code session/set_config_option}）：configId → 值。
-   * 值先按选项的 value 精确匹配，再按显示名（不分大小写）匹配；Agent 不支持或设置失败时照常执行。
+   * Session options to set once the session exists (ACP {@code session/set_config_option}): configId → value.
+   * Values match an option's value exactly first, then its display name case-insensitively; when the agent does
+   * not support the option or the call fails, the run proceeds anyway.
    */
   sessionConfig?: Readonly<Record<string, string>>;
   /**
-   * 这一次执行对 Agent 的批准请求怎么回答：`deny` 一律不允许（限时授权自动开始的那次），
-   * `allow` 允许一次（她在授权弹窗里点过允许的那次）。默认 `deny`：取不到她怎么开始的，就不放行。
+   * How to answer the agent's approval requests during this run: `deny` refuses everything (the run that started
+   * automatically under a time-limited grant), `allow` grants once (the run she clicked allow for in the
+   * authorization dialog). Defaults to `deny`: without knowing how she started it, nothing is granted.
    */
   approval?: AssistApproval;
   /**
-   * 会话建好后的模式：要设为哪个会话选项、设不上时退回哪个（见 `./recipes` 的 `sessionMode`）。
-   * 用来让 Agent 自己的「帮我批准」生效，不沿用她平时的设置。
+   * Mode applied once the session exists: which session option to set, and what to fall back to when it cannot
+   * be set (see `sessionMode` in `./recipes`). It makes the agent's own approval behavior take effect instead of
+   * inheriting her usual settings.
    */
   sessionMode?: AssistSessionMode;
-  /** 按规则跳过的操作：标题一句话、详情是命令或路径。随结果一起回传。 */
+  /** Operations skipped by the assist rules: a one-line title, with the command or path as detail. Delivered back
+   *  with the result. */
   onSkipped?: (skipped: { title: string; detail?: string }) => void;
 }
 
-/** 执行时对 Agent 批准请求的策略：拒绝并记下跳过的操作，或允许一次。 */
+/** Policy for the agent's approval requests during a run: refuse and record the skipped operation, or grant once. */
 export type AssistApproval = "deny" | "allow";
 
 /**
- * 会话模式：建好会话后把 {@code configId} 设成 {@code value}，设不上（模型不支持时适配器会给相近的档）时
- * 读回当前值，不是 {@code value} 就改设 {@code fallback}。两者都没有时保持原样。
+ * Session mode: after the session is created set {@code configId} to {@code value}; when that cannot be set
+ * (adapters fall back to a nearby tier when the model does not support one), read the current value back and
+ * switch to {@code fallback} if it is not {@code value}. With neither available, leave everything as is.
  */
 export interface AssistSessionMode {
   configId: string;
@@ -82,26 +91,29 @@ export interface AssistSessionMode {
 export interface AcpRunResult {
   reply: string;
   steps: AssistStep[];
-  /** 完整执行过程：Agent 的说明文字（agent_message_chunk）、思考（agent_thought_chunk）与工具调用（tool_call / tool_call_update）。 */
+  /** Full transcript: the agent's narration (agent_message_chunk), thinking (agent_thought_chunk) and tool calls
+   *  (tool_call / tool_call_update). */
   transcript: AssistTranscriptItem[];
-  /** 按协助规则跳过、没有执行的操作（agent 请求批准时被拒绝的那些）。 */
+  /** Operations skipped by the assist rules and never executed (the ones refused when the agent asked approval). */
   skipped: Array<{ title: string; detail?: string }>;
   sessionId: string | null;
 }
 
 /**
- * 从 ACP 的 session/update 里整理完整执行过程：说明文字按块拼进同一段，遇到工具调用另起一项；
- * 工具调用按 toolCallId 合并后续更新，输出保留原有换行。
+ * Builds the full transcript from ACP session/update events: narration chunks are appended to the same entry,
+ * while a tool call starts a new one; tool calls merge later updates by toolCallId and their output keeps the
+ * original line breaks.
  */
 export class AcpTranscriptCollector {
   readonly items: AssistTranscriptItem[] = [];
   private readonly tools = new Map<string, Extract<AssistTranscriptItem, { kind: "tool" }>>();
 
-  /** 返回这次更新是否改变了执行过程。 */
+  /** Returns whether this update changed the transcript. */
   consume(update: Record<string, unknown>): boolean {
     const kind = String(update.sessionUpdate ?? "");
     if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
-      // 说明文字与思考各自按块拼进同一段；两者交替出现时另起一项，保留先后。
+      // Narration and thinking each append chunks to the same entry; when they alternate a new entry starts so
+      // the order is kept.
       const itemKind = kind === "agent_thought_chunk" ? "thinking" : "text";
       const content = update.content as { type?: string; text?: string } | undefined;
       if (content?.type !== "text" || !content.text) return false;
@@ -138,7 +150,7 @@ export class AcpTranscriptCollector {
     return true;
   }
 
-  /** 收尾：还在进行中的工具调用按这一轮的结局落定。 */
+  /** Wraps up: tool calls still running settle according to how this run ended. */
   settle(succeeded: boolean): AssistTranscriptItem[] {
     for (const item of this.items) {
       if (item.kind === "tool" && item.status === "running") item.status = succeeded ? "done" : "failed";
@@ -151,7 +163,7 @@ export class AcpTranscriptCollector {
   }
 }
 
-/** 工具调用的参数：命令行工具给命令原文，其余格式化成 JSON。 */
+/** Tool call input: command-line tools pass the raw command, everything else is formatted as JSON. */
 function formatInput(raw: unknown): string {
   if (typeof raw === "string") return raw;
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -175,7 +187,8 @@ function formatRaw(raw: unknown): string {
   }
 }
 
-/** 工具调用的完整产出：内容块里的文字按原样拼接，差异块写成「修改 路径」。 */
+/** Full tool call output: text from content blocks is joined as is, and a diff block becomes a line naming the
+ *  edited path. */
 function readFullToolOutput(content: unknown): string {
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
@@ -189,13 +202,15 @@ function readFullToolOutput(content: unknown): string {
   return parts.join("\n");
 }
 
-/** 拉不起来、需要登录、中途失败、超时：都带一句能直接给双方看的中文原因。 */
+/** Fails to start, needs sign-in, fails midway, times out: each carries one reason line the two sides can read
+ *  directly. */
 export class AcpError extends Error {
-  /** 中途失败时已经记下的执行过程：失败的轮次也要让双方看到做到了哪一步。 */
+  /** Transcript recorded before a midway failure: a failed run still has to show both sides how far it got. */
   transcript?: AssistTranscriptItem[];
-  /** 中途失败前按规则跳过的操作。 */
+  /** Operations skipped by the rules before the midway failure. */
   skipped?: Array<{ title: string; detail?: string }>;
-  /** JSON-RPC 错误码：只有在判断「是不是要登录」时用得着（有的 Agent 用 -32000 表示需要认证）。 */
+  /** JSON-RPC error code: only needed to decide whether sign-in is required (some agents use -32000 for
+   *  authentication). */
   code?: number;
   constructor(
     message: string,
@@ -207,9 +222,10 @@ export class AcpError extends Error {
 }
 
 /**
- * 这个错误是不是「要先登录」：JSON-RPC 错误里有认证字样，或者用的是 -32000 这个通用服务端错误码
- * （QwenWork 用它回「Authentication required」，Cursor 用它回需要认证）。
- * 用它区分「Agent 自己坏了」与「登录一下就能跑」，后者由上层替人发起登录。
+ * Whether this error means sign-in comes first: the JSON-RPC error mentions authentication, or it uses the generic
+ * server error code -32000 (QwenWork returns "Authentication required" with it, Cursor uses it for authentication
+ * too). It separates "the agent itself is broken" from "signing in would make it work", and the layer above
+ * starts sign-in for the latter.
  */
 export function isAuthenticationError(error: unknown): boolean {
   if (!(error instanceof AcpError)) return false;
@@ -218,46 +234,49 @@ export function isAuthenticationError(error: unknown): boolean {
 }
 
 /**
- * 有的 Agent 把错误当成正常回答：Cursor 在账号有问题时会以 {@code end_turn} 正常结束，
- * 回复只是一句 {@code Error: I: WritableIterable is closed}，看不出真正原因。这种回复要当失败处理，
- * 不能当成答案交给发起方。只匹配「整段回复以 Error: 开头、没有换行、很短且这一轮没有任何工具调用」，
- * 正常回答里提到 Error: 不会被当失败。
+ * Some agents report errors as normal answers: when Cursor's account is misconfigured it still ends with
+ * {@code end_turn}, and the reply is just {@code Error: I: WritableIterable is closed}, which hides the real cause.
+ * Such a reply must be treated as a failure rather than handed to the requester as an answer. It matches only a
+ * reply that starts with Error:, has no line breaks, is short, and comes with no tool calls in this run; a normal
+ * answer that mentions Error: is not treated as a failure.
  */
 export const REPLY_ERROR_MAX_CHARS = 400;
 
 export function assistReplyError(reply: string, toolCalls: number, agentName = "Agent"): string | null {
   const text = reply.trim();
   if (!text.startsWith("Error:") && !QUOTA_REPLY.test(text)) return null;
-  // 做了事还是失败，过程本身有意义，交给正常流程展示。
+  // Work happened even though it failed; the process itself is worth showing, so use the normal path.
   if (toolCalls > 0) return null;
-  // 多行或者很长的一段更像正常回答（例如解释一个有出错信息的日志）。
+  // Several lines or a long passage reads more like a real answer (an explanation of a log containing errors, say).
   if (text.includes("\n") || text.length > REPLY_ERROR_MAX_CHARS) return null;
   return `${agentName} 返回错误：${text}`;
 }
 
 /**
- * 额度或账单问题时的回复：Cursor 在模型额度用完时同样以 {@code end_turn} 结束，回复只有一句
- * 「Upgrade your plan to continue」或「You have an unpaid invoice …」。和上面的 Error: 一样按失败处理。
+ * Replies about quota or billing: when the model quota runs out, Cursor also ends with {@code end_turn} and the
+ * reply is a single line, either "Upgrade your plan to continue" or "You have an unpaid invoice …". These are
+ * treated as failures just like the Error: case above.
  */
 const QUOTA_REPLY = /^(?:upgrade your plan|you have an unpaid invoice|you(?:'ve| have) (?:hit|reached) your usage limit)/iu;
 
 /**
- * Cursor 的 ACP 在一轮结束时会在回复末尾附一行 {@code Error: RetriableError: WritableIterable is closed}，
- * 正常回答也会带（2026-11-05 实测 2026.11.05 版本）。这一行不是这次执行的内容，要从回复里去掉。
+ * Cursor's ACP appends a line {@code Error: RetriableError: WritableIterable is closed} to the end of the reply when
+ * a run finishes, even for normal answers (verified 2026-11-05 with version 2026.11.05). That line is not part of
+ * this run's content and is removed from the reply.
  */
 const TRAILING_STREAM_NOISE = /(?:^|\n)\s*Error:[^\n]*WritableIterable is closed\.?\s*$/u;
 
-/** 去掉回复末尾的那行流关闭报错；没有时原样返回。 */
+/** Removes the trailing stream-closed error line; returns the input unchanged when it is absent. */
 export function stripTrailingStreamNoise(text: string): string {
   let current = text;
   while (TRAILING_STREAM_NOISE.test(current)) current = current.replace(TRAILING_STREAM_NOISE, "");
   return current;
 }
 
-/** 单次请求的上限：单次最长 30 分钟，超时就当作失败并告诉发起方。 */
+/** Upper bound for a single request: 30 minutes at most. A timeout counts as a failure and tells the requester. */
 export const ACP_TIMEOUT_MS = 30 * 60 * 1000;
 
-/** 需要登录时调 authenticate 的上限：QwenWork 的登录方法会一直不回应，不能跟着一起等。 */
+/** Upper bound for authenticate when sign-in is needed: QwenWork's method never responds, so do not wait with it. */
 export const AUTH_TIMEOUT_MS = 15_000;
 
 interface Pending {
@@ -265,7 +284,7 @@ interface Pending {
   reject: (error: Error) => void;
 }
 
-/** 一行一条的 JSON-RPC 连接。 */
+/** JSON-RPC connection with one message per line. */
 class JsonRpcConnection {
   private buffer = "";
   private nextId = 1;
@@ -297,7 +316,7 @@ class JsonRpcConnection {
     this.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message } }));
   }
 
-  /** 把子进程的输出喂进来；返回 false 表示这一行不是 JSON，调用方忽略即可。 */
+  /** Feeds child process output in; returning false means the line is not JSON and the caller can ignore it. */
   receive(chunk: string): void {
     this.buffer += chunk;
     let at: number;
@@ -308,7 +327,7 @@ class JsonRpcConnection {
     }
   }
 
-  /** 子进程退出时把还在等的请求都判失败，避免调用方一直挂着。 */
+  /** When the child exits, fails every request still waiting so callers never hang. */
   close(message: string): void {
     for (const [, pending] of this.pending) pending.reject(new AcpError(message, "failed"));
     this.pending.clear();
@@ -326,7 +345,7 @@ class JsonRpcConnection {
         this.onNotification(message.method, message.params);
         return;
       }
-      // Agent 反过来请求客户端（比如审批）：必须回一条，否则它一直等。
+      // The agent is calling back into the client (approval, for instance): a reply is mandatory or it waits forever.
       this.onRequest(Number(message.id), message.method, message.params);
       return;
     }
@@ -337,7 +356,7 @@ class JsonRpcConnection {
     if (message.error) {
       const detail = message.error as { message?: string; code?: number };
       const error = new AcpError(detail.message || "Agent 返回错误", "failed");
-      // 留下错误码：判断「是不是要登录」时用得到（见 {@link isAuthenticationError}）。
+      // Keep the code: it is needed to decide whether sign-in is required (see {@link isAuthenticationError}).
       if (typeof detail.code === "number") error.code = detail.code;
       pending.reject(error);
       return;
@@ -347,11 +366,12 @@ class JsonRpcConnection {
 }
 
 /**
- * Agent 异常退出时从 stderr 里挑一行真正能说明问题的。
+ * Picks the one stderr line that actually explains what happened when the agent exits abnormally.
  *
- * <p>Node 崩溃时的最后一行只是版本号（`Node.js v22.23.1`），直接把最后一行当原因会变成
- * 「Agent 中断了这次执行：Node.js v22.23.1」，双方都不知道发生了什么。因此先排除版本行，
- * 再从后往前找报错行（`Error:` / `error:` / `failed`），都没有时退回最后一个非版本行。</p>
+ * <p>After a Node crash the last line is only a version number (`Node.js v22.23.1`), so using it as the reason
+ * would produce "the agent interrupted this run: Node.js v22.23.1" and neither side would know what happened.
+ * Version lines are filtered out first, then the lines are scanned backwards for an error line (`Error:` /
+ * `error:` / `failed`), and if none matches the last non-version line is used.</p>
  */
 export function assistFailureReason(stderr: string): string | null {
   const lines = stderr
@@ -366,12 +386,13 @@ export function assistFailureReason(stderr: string): string | null {
   return lines[lines.length - 1]!;
 }
 
-/** `Node.js v22.23.1` 或单独的 `v22.23.1`：这些只是运行时版本号，不是原因。 */
+/** `Node.js v22.23.1` or a bare `v22.23.1`: these are only runtime version numbers, not reasons. */
 function isVersionLine(line: string): boolean {
   return /^Node\.js v\d/iu.test(line) || /^v\d+\.\d+\.\d+$/u.test(line);
 }
 
-/** 从 session/update 通知里取一步进展：正文按块拼起来，工具调用逐条记下来。 */
+/** Extracts one step of progress from a session/update notification: body chunks are joined, tool calls recorded
+ *  one by one. */
 function readUpdate(update: Record<string, unknown>): { text?: string; step?: AssistStep } {
   const kind = String(update.sessionUpdate ?? "");
   if (kind === "agent_message_chunk") {
@@ -391,7 +412,7 @@ function readUpdate(update: Record<string, unknown>): { text?: string; step?: As
       step: {
         text: title || "执行了一步",
         ...(output ? { output } : {}),
-        // 状态只用来决定这一步是「进行中」还是「已完成」，展示上按最后一条为准。
+        // Status only decides whether this step is running or finished; display follows the latest update.
         ...(status === "failed" ? { output: output ? `${output}（失败）` : "失败" } : {})
       }
     };
@@ -399,7 +420,7 @@ function readUpdate(update: Record<string, unknown>): { text?: string; step?: As
   return {};
 }
 
-/** 工具调用的产出可能是内容块数组，取其中的文本，压成一行。 */
+/** Tool call output may be an array of content blocks: take their text and flatten it into one line. */
 function readToolOutput(content: unknown): string {
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
@@ -413,26 +434,29 @@ function readToolOutput(content: unknown): string {
 }
 
 /**
- * 在后台跑一轮：拉起 Agent、建会话或接回已有会话、发指令，收集回答与每一步。
- * 拉到一半失败时抛 {@link AcpError}，由调用方转成给双方看的失败原因。
+ * Runs one round in the background: starts the agent, opens or resumes a session, sends the prompt, and collects
+ * the reply and every step. A failure midway throws {@link AcpError}, which the caller turns into a failure reason
+ * both sides can read.
  */
 export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult> {
   const { spawn } = await import("node:child_process");
   const steps: AssistStep[] = [];
   const transcript = new AcpTranscriptCollector();
-  /** 按规则跳过、没有执行的操作：结束或失败时随结果回传。 */
+  /** Operations skipped by the rules and never executed: delivered back with the result on both finish and failure. */
   const skippedSteps: Array<{ title: string; detail?: string }> = [];
   let reply = "";
   let sessionId: string | null = options.sessionId ?? null;
   let settled = false;
   /**
-   * 这一轮的指令已经发出。续跑时 {@code session/load} 会先把这条会话的全部历史以 {@code session/update} 重放一遍（ACP 的规定），
-   * 那些是前几次请求的内容，不能算进这一次的过程与回复；只收发出指令之后的更新。
+   * The prompt for this run has been sent. On resume, {@code session/load} replays the whole session history as
+   * {@code session/update} first (that is what ACP specifies); those events belong to earlier requests and must not
+   * count toward this run's transcript or reply, so only updates after the prompt are collected.
    */
   let prompting = false;
 
-  // Windows 上多数 npm 装的 CLI 只提供 `.cmd`，Node 直接 spawn 会 ENOENT；交给 cmd.exe 解释。
-  // 其他平台 shellLaunch 原样返回，启动方式与原来一模一样。
+  // Most npm-installed CLIs on Windows only ship `.cmd`, and spawning it from Node directly gives ENOENT;
+  // cmd.exe interprets it instead. On other platforms shellLaunch returns the input unchanged, so launching stays
+  // exactly as it was.
   const launch = shellLaunch(options.command, [...options.args]);
   const child = spawn(launch.command, launch.args, {
     cwd: options.cwd,
@@ -458,7 +482,8 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
   });
 
   const connection = new JsonRpcConnection(
-    // 已经结束时不要再往标准输入写：子进程的流已经关掉，写了只会抛 ERR_STREAM_WRITE_AFTER_END。
+    // Do not write to stdin once the run is settled: the child's stream is closed, and writing only throws
+    // ERR_STREAM_WRITE_AFTER_END.
     (line) => {
       if (settled || child.stdin.destroyed || !child.stdin.writable) return;
       child.stdin.write(`${line}\n`);
@@ -479,8 +504,10 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
     },
     (id, method, params) => {
       if (method === "session/request_permission") {
-        // Agent 在为某一步请求批准。这次执行是限时授权自动开始的，或者 Agent 判断有风险：一律不允许，
-        // 并把它记成「跳过的操作」，让发起方看到哪一步没有做。她点过允许的那次才放行，而且只放行一次。
+        // The agent is asking approval for one step. Either this run started automatically under a time-limited
+        // grant, or the agent judged it risky: nothing is granted, and the step is recorded as a skipped operation
+        // so the requester can see what was not done. Only the run she approved in the dialog is granted, and only
+        // once.
         const payload = params as {
           toolCall?: { title?: string; rawInput?: unknown };
           options?: Array<{ optionId?: string; kind?: string }>;
@@ -497,21 +524,23 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
             connection.reply(id, { outcome: { outcome: "selected", optionId: choice } });
             return;
           }
-          // 它没有给出任何「不允许」的选项：直接取消这一步，绝不放行。
+          // It offered no refusing option: cancel the step outright and never grant it.
           connection.reply(id, { outcome: { outcome: "cancelled" } });
           return;
         }
         connection.reply(id, { outcome: { outcome: "cancelled" } });
         return;
       }
-      // 其余客户端能力（读写文件、开终端）都没有声明，直接告诉对方不支持。
+      // No other client capability (file access, terminal) is declared, so tell the other side it is unsupported.
       connection.fail(id, `${method} 不在支持范围内`);
     }
   );
 
   /**
-   * 把 Agent 请求批准的那一步记成「跳过的操作」：执行过程里对应的 tool 条目标成 skipped（按标题找最近一条还在跑的），
-   * 没有对应条目就新增一条。标题取 {@code toolCall.title}，详情取 {@code rawInput} 里的命令或路径，裁到 300 字。
+   * Records the step the agent asked approval for as a skipped operation: the matching tool entry in the transcript
+   * is marked skipped (the latest still-running entry with the same title), and a new one is added when nothing
+   * matches. The title comes from {@code toolCall.title}, the detail from the command or path in {@code rawInput},
+   * clipped to 300 characters.
    */
   const recordSkippedStep = (toolCall: { title?: string; rawInput?: unknown } | undefined): void => {
     const title = typeof toolCall?.title === "string" && toolCall.title.trim() ? toolCall.title.trim() : "一项操作";
@@ -550,7 +579,8 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
     child.kill("SIGTERM");
   };
   options.signal?.addEventListener("abort", onAbort, { once: true });
-  // 暂停/停止可能发生在拉起之前（这里是异步函数，事件已经派发过了）：这里补一次，别让请求一直等。
+  // Pausing or stopping may have happened before the agent was started (this is an async function and the event
+  // already fired): catch up here so the request never waits forever.
   if (options.signal?.aborted) onAbort();
 
   function cleanup(): void {
@@ -580,17 +610,18 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
     try {
       const initialized = await connection.request("initialize", {
         protocolVersion: 1,
-        // 不声明 fs 与 terminal：文件读写与命令都由 Agent 自己完成。
+        // No fs or terminal declared: file access and commands are carried out by the agent itself.
         clientCapabilities: {}
       }) as { authMethods?: Array<{ id?: string; name?: string }> } | undefined;
       const authMethods = (initialized?.authMethods ?? [])
         .map((method) => method?.id)
         .filter((id): id is string => typeof id === "string" && id.length > 0);
 
-      /** 会话建好时 Agent 给出的会话选项（模型、模式等），设置 {@link AcpRunOptions.sessionConfig} 时用来找值。 */
+      /** Session options the agent reported when the session opened (model, mode, and so on), used to look up
+       *  values for {@link AcpRunOptions.sessionConfig}. */
       let configOptions: AcpConfigOption[] = [];
 
-      /** 接回已有会话；接不回（或本来就没会话）就新开一个。 */
+      /** Resumes the existing session; when it cannot be resumed (or there is none) a new one is opened. */
       const openSession = async (): Promise<string> => {
         if (sessionId) {
           try {
@@ -599,7 +630,8 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
             configOptions = Array.isArray(loaded?.configOptions) ? loaded.configOptions : [];
             return sessionId;
           } catch {
-            // 这个 Agent 接不回那条会话（换过版本、会话被清理）：新开一个，本次照常执行。
+            // This agent cannot resume that session (version changed, session cleaned up): open a new one and
+            // continue as usual.
           }
         }
         const session = await connection.request("session/new", { cwd: options.cwd, mcpServers: [] }) as {
@@ -612,9 +644,10 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
       };
 
       /**
-       * 只在真的要登录时才调 authenticate：它原来是 initialize 之后无条件调一次，
-       * 而 QwenWork 的登录方法会一直不回应（实测 120 秒仍无响应），把本来能跑的会话也一起卡死。
-       * 这里给一个短超时，超时就当登录没完成，交给上层去发起浏览器登录。
+       * Only calls authenticate when sign-in is actually needed. It used to be called unconditionally after
+       * initialize, and QwenWork's sign-in method never responds (still silent after 120 seconds in testing), which
+       * blocked sessions that would otherwise have worked. A short timeout applies here; on timeout sign-in counts as
+       * incomplete and the layer above starts the browser sign-in.
        */
       const authenticate = async (): Promise<void> => {
         const methodId = authMethods[0]!;
@@ -635,16 +668,18 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
         opened = await openSession();
       } catch (error) {
         if (!isAuthenticationError(error)) throw error;
-        // 它要求登录。没有登录方法时不能替它认证，但这个错误仍然是「登录一下就能跑」，交给上层提示去登录。
+        // It requires sign-in. With no sign-in method it cannot be authenticated here, but the error still means
+        // signing in would make it work, so let the layer above prompt for sign-in.
         if (authMethods.length === 0) throw unauthenticated(error);
-        // 有用它给的第一个登录方法试一次，成功后再建一次会话。
+        // Try its first sign-in method once, then open the session again if that succeeds.
         try {
           await authenticate();
         } catch (authFailure) {
-          // 登录方法本身失败，结论仍是「需要登录」：会话已经明说要登录，这一步只是顺手一试。
-          // 实测 Codex：第一个方法是 API Key，没配密钥时回 -32603「CODEX_API_KEY or OPENAI_API_KEY is not set」，
-          // 不带「登录」字样；若把它原样抛出，上层就不会替她发起浏览器登录，只留下一句看不懂的失败。
-          // 只有被停止时保留「已停止」。
+          // The sign-in method itself failed and the conclusion is still "sign-in required": the session already
+          // said so explicitly, and this was only a convenience attempt. With Codex the first method is an API key,
+          // and without one configured it returns -32603 "CODEX_API_KEY or OPENAI_API_KEY is not set", which does not
+          // mention sign-in; throwing that as is would stop the layer above from starting browser sign-in and leave
+          // an unintelligible failure. Only a cancelled run keeps its own error.
           if (authFailure instanceof AcpError && authFailure.kind === "cancelled") throw authFailure;
           throw unauthenticated(error);
         }
@@ -657,13 +692,15 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
       sessionId = opened;
       options.onSession?.(opened);
 
-      // 配方要求的会话选项（例如 Cursor 统一用 Auto 模型）：设不上就按 Agent 自己的设置执行，不让这一步拦住执行。
+      // Session options the recipe asks for (Cursor uses the Auto model throughout, for example): if they cannot be
+      // set, the agent runs with its own settings rather than letting this step block the run.
       for (const [configId, wanted] of Object.entries(options.sessionConfig ?? {})) {
         const value = resolveConfigValue(configOptions, configId, wanted);
         if (value === null) continue;
         await connection.request("session/set_config_option", { sessionId, configId, value }).catch(() => undefined);
       }
-      // 协助执行用的模式：让 Agent 自己的「帮我批准」生效，不沿用她平时的设置。
+      // The mode used for assisted runs: it makes the agent's own approval behavior take effect instead of
+      // inheriting her usual settings.
       if (options.sessionMode) await applySessionMode(connection, sessionId, options.sessionMode, configOptions);
 
       prompting = true;
@@ -673,18 +710,21 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
           prompt: [{ type: "text", text: options.prompt }]
         });
       } catch (error) {
-        // 有的 Agent 在 initialize 时给不出登录方法，直到真的让它动起来才回报需要认证。
+        // Some agents report no sign-in method at initialize and only return authentication required once they
+        // actually start working.
         if (isAuthenticationError(error)) throw unauthenticated(error);
         throw error;
       }
-      // Cursor 在回复末尾附带的流关闭报错不是执行内容：回复与执行过程里的最后一段说明都去掉。
+      // The stream-closed error Cursor appends is not run content: strip it from the reply and from the last
+      // narration entry in the transcript.
       const rawReply = reply;
       reply = stripTrailingStreamNoise(reply);
       const lastText = [...transcript.items].reverse().find((item) => item.kind === "text");
       if (lastText && lastText.kind === "text") lastText.text = stripTrailingStreamNoise(lastText.text);
       const toolCalls = transcript.items.filter((item) => item.kind === "tool").length;
-      // Cursor 会把「账号有问题」「额度用完」当成正常结束：回复只有一句 Error: … 或 Upgrade your plan …。
-      // 只剩那行流关闭报错时也一样：Agent 什么都没做成。这种回复不能当答案。
+      // Cursor treats "account problem" and "quota exhausted" as a normal finish, with the reply being a single
+      // Error: … or Upgrade your plan … line. The same holds when only the stream-closed line remains: the agent
+      // accomplished nothing, and such a reply cannot pass as an answer.
       const replyError = assistReplyError(reply.trim() ? reply : rawReply, toolCalls, options.agentName ?? "Agent");
       if (replyError) throw new AcpError(replyError, "failed");
       finish(undefined, {
@@ -703,7 +743,8 @@ export async function runAcpAgent(options: AcpRunOptions): Promise<AcpRunResult>
   return done;
 }
 
-/** 给一个请求加超时：超时就抛调用方给的错误，原请求之后才失败不会变成未处理的拒绝。 */
+/** Adds a timeout to a request: expiry throws the caller's error, and a later failure of the request never becomes
+ *  an unhandled rejection. */
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, onTimeout: () => AcpError): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(onTimeout()), timeoutMs);
@@ -720,7 +761,8 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, onTimeout: () =>
   });
 }
 
-/** 允许用哪一项回：只选「允许一次」，没有它就选其他 allow；`allow_always` 一律不用（不能给她留下长期放行）。 */
+/** Which option to answer with: prefer "allow once", then any other allow; `allow_always` is never used, since it
+ *  must not leave her a standing grant. */
 export function pickAllowOption(options: Array<{ optionId?: string; kind?: string }> | undefined): string | null {
   const usable = (options ?? []).filter((option) => option.optionId && option.kind !== "allow_always");
   return usable.find((option) => option.kind === "allow_once")?.optionId
@@ -729,8 +771,8 @@ export function pickAllowOption(options: Array<{ optionId?: string; kind?: strin
 }
 
 /**
- * 不允许用哪一项回：优先「拒绝一次」，其次除 `allow*` 外的任一拒绝；绝不放行，也不用 `*_always`。
- * 返回 null 表示它没有给出拒绝的选项，调用方回 `cancelled`。
+ * Which option to answer a refusal with: prefer "reject once", then any reject other than `allow*`; never grant and
+ * never use `*_always`. A null result means it offered no refusing option, and the caller replies `cancelled`.
  */
 export function pickRejectOption(options: Array<{ optionId?: string; kind?: string }> | undefined): string | null {
   const rejects = (options ?? []).filter((option) =>
@@ -738,7 +780,7 @@ export function pickRejectOption(options: Array<{ optionId?: string; kind?: stri
   return rejects.find((option) => option.kind === "reject_once")?.optionId ?? rejects[0]?.optionId ?? null;
 }
 
-/** 被跳过那一步的详情：`rawInput` 里的命令或路径，裁到 300 字。 */
+/** Detail of the skipped step: the command or path in `rawInput`, clipped to 300 characters. */
 export function skippedDetail(rawInput: unknown): string {
   if (rawInput === undefined || rawInput === null) return "";
   let value = "";
@@ -768,8 +810,9 @@ export function skippedDetail(rawInput: unknown): string {
 }
 
 /**
- * 把会话设成协助执行要用的模式，并确认它真的生效：Agent（或它背后的模型）不支持那一档时会退到相近的档，
- * 这时改设 {@code fallback}（更严的那一档）。读不到当前值、或它已经是我们想要的那一档，就不再动。
+ * Sets the session to the mode assisted runs need and confirms it took effect: when the agent (or the model behind
+ * it) does not support that tier, it falls back to a nearby one, in which case {@code fallback} (the stricter tier)
+ * is applied instead. When the current value cannot be read, or it already is the wanted tier, nothing changes.
  */
 export async function applySessionMode(
   connection: { request(method: string, params: unknown): Promise<unknown> },
@@ -786,7 +829,8 @@ export async function applySessionMode(
   if (!mode.fallback) return;
   const updated = applied?.configOptions ?? configOptions;
   const current = updated.find((option) => option.id === mode.configId)?.currentValue;
-  // 读不到当前值（多数适配器不回带选项列表）就当它已经生效；读到了但不是刚才设的，退到更严的一档。
+  // When the current value cannot be read (most adapters return no option list), assume it took effect; when it can
+  // be read but differs from what was just set, fall back to the stricter tier.
   if (current === undefined || current === value) return;
   const fallback = resolveConfigValue(updated, mode.configId, mode.fallback) ?? mode.fallback;
   await withDeadline(connection.request("session/set_config_option", {
@@ -797,12 +841,13 @@ export async function applySessionMode(
 }
 
 /**
- * 设模式的上限：有的适配器不回带会话选项、甚至不回应这个请求。设不上就按 Agent 自己的设置执行，
- * 不让这一步把整次执行挂住。
+ * Upper bound for setting the mode: some adapters return no session options and never answer this request at all.
+ * If it cannot be set, the agent runs with its own settings rather than letting this step hold up the whole run.
  */
 export const SESSION_MODE_TIMEOUT_MS = 10_000;
 
-/** 给一个请求加一个期限：到期时返回 fallback，原请求之后才失败不会变成未处理的拒绝。 */
+/** Puts a deadline on a request: expiry resolves with the fallback, and a later failure never becomes an unhandled
+ *  rejection. */
 function withDeadline<T, F>(promise: Promise<T>, timeoutMs: number, fallback: () => F): Promise<T | F> {
   return new Promise<T | F>((resolve) => {
     const timer = setTimeout(() => resolve(fallback()), timeoutMs);
@@ -820,7 +865,8 @@ function withDeadline<T, F>(promise: Promise<T>, timeoutMs: number, fallback: ()
   });
 }
 
-/** ACP 会话选项（{@code session/new} 返回的 {@code configOptions}）里用得到的部分。 */
+/** The fields of an ACP session option (the {@code configOptions} returned by {@code session/new}) that are used
+ *  here. */
 export interface AcpConfigOption {
   id?: string;
   currentValue?: string;
@@ -828,13 +874,15 @@ export interface AcpConfigOption {
 }
 
 /**
- * 要设置的会话选项值：先按 value 精确匹配，再按显示名（不分大小写）匹配。
- * Agent 没给出这个选项（例如接回旧会话时不返回选项列表）就按原值试一次；给了但没有匹配的值时不设，
- * 免得把一个它不认的值写进去。
+ * The value to set for a session option: an exact match on value first, then a case-insensitive match on the display
+ * name. When the agent does not offer this option (resuming an old session returns no option list, for example) the
+ * wanted value is tried as is; when it is offered but nothing matches, it is left alone so that a value the agent
+ * does not recognize never gets written.
  *
- * <p>即使它报告的当前值已经是想要的值也照样设一次：Cursor 报告的当前模型取自 {@code ~/.cursor/acp-config.json}，
- * 实际执行用的却是 {@code cli-config.json} 里的模型，两者可能不一致（2026-11-05 实测：报告 {@code default[]}，
- * 实际用 kimi-k3 并回「Upgrade your plan to continue」）。</p>
+ * <p>The value is set even when the reported current value already equals it: Cursor reports the current model from
+ * {@code ~/.cursor/acp-config.json} while execution uses the model in {@code cli-config.json}, and the two can
+ * disagree (verified 2026-11-05: it reported {@code default[]} but ran kimi-k3 and answered "Upgrade your plan to
+ * continue").</p>
  */
 export function resolveConfigValue(configOptions: readonly AcpConfigOption[], configId: string, wanted: string): string | null {
   const option = configOptions.find((candidate) => candidate.id === configId);

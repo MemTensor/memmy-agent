@@ -8,20 +8,25 @@ import { Modal } from "../components/modal.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import styles from "./collab-knowledge-dialog.module.css";
 
-/** 一个候选知识库在列表里的状态：已关联的排前面，勾选状态就是关联状态。 */
+/**
+ * The state of one candidate knowledge base in the list: linked ones come first, and the checkbox state is the link
+ * state.
+ */
 interface KnowledgeRow {
   id: string;
   name: string;
   linked: boolean;
-  /** 已关联但解除关联的权限不在自己手上（关联人本人或所有者、管理员才行）。 */
+  /** Linked, but she lacks permission to unlink it (only the person who linked it, the owner or an admin can). */
   removable: boolean;
   detail: string | null;
 }
 
 /**
- * 项目知识库的唯一入口：已关联的与可关联的在同一个列表里，勾选即关联、取消勾选即解除。
+ * The single entry point for project knowledge bases: linked and linkable bases share one list, checking links and
+ * unchecking unlinks.
  *
- * <p>只加引用：原文访问权限仍按知识库自己的共享设置，关联不会带来新的访问权。</p>
+ * <p>References only: access to the original content still follows the knowledge base's own sharing settings, so
+ * linking grants no new access.</p>
  */
 export function ProjectKnowledgeDialog(props: {
   open: boolean;
@@ -36,7 +41,8 @@ export function ProjectKnowledgeDialog(props: {
   const searchRef = useRef<HTMLInputElement>(null);
   const [options, setOptions] = useState<KnowledgeBaseOption[] | null>(null);
   const [query, setQuery] = useState("");
-  // 一次只处理一个改动：请求在途时锁住全部勾选，避免重复提交同一个库。
+  // One change at a time: while a request is in flight every checkbox is locked so the same base cannot be submitted
+  // twice.
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -84,7 +90,8 @@ export function ProjectKnowledgeDialog(props: {
           name: base.name,
           linked: true,
           removable,
-          // 解不掉的库先说明是谁关联的：那才是「为什么我动不了它」的答案。
+          // Explain who linked a base before saying it cannot be unlinked: that is the answer to "why can't I touch
+          // it".
           detail: removable
             ? (option ? detailOf(option) : null)
             : base.addedByName
@@ -109,7 +116,7 @@ export function ProjectKnowledgeDialog(props: {
     return rows.filter((row) => !keyword || row.name.toLowerCase().includes(keyword));
   }, [rows, query]);
 
-  /** 勾选状态就是关联状态：勾上就关联，取消勾选就解除。 */
+  /** The checkbox state is the link state: checking links, unchecking unlinks. */
   async function toggle(row: KnowledgeRow) {
     if (busy || !props.knowledge) return;
     if (row.linked ? !row.removable : remaining === 0) return;

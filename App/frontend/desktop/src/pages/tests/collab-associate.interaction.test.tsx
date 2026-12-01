@@ -51,21 +51,22 @@ describe("associate other agents' tasks", () => {
     const onGrantAccess = vi.fn().mockResolvedValue(true);
     await act(async () => root.render(<I18nProvider language="zh-CN"><AssociateSessionsModal open collab={client} project={project} accessGranted={false} onGrantAccess={onGrantAccess} onClose={onClose} onLinked={onLinked} /></I18nProvider>));
 
-    // 未授权：正文是授权说明，一个本机记录也不读，也没有「保存」。
+    // Unauthorized: the body is the authorization note, no local record is read at all, and there is no Save.
     expect(document.body.textContent).toContain("关联前需要你的授权");
     expect(listLocalSessions).not.toHaveBeenCalled();
     expect([...document.querySelectorAll("button")].some((item) => item.textContent?.trim() === "保存")).toBe(false);
 
     await act(async () => button("授权并继续").click());
     expect(onGrantAccess).toHaveBeenCalledOnce();
-    // 父级把授权状态翻成已授权后，同一个弹窗里直接列出任务，不用关掉再点一次。
+    // After the parent flips the authorization state to granted, the same dialog lists the tasks, no reopen needed.
     await act(async () => root.render(<I18nProvider language="zh-CN"><AssociateSessionsModal open collab={client} project={project} accessGranted onGrantAccess={onGrantAccess} onClose={onClose} onLinked={onLinked} /></I18nProvider>));
     expect(listLocalSessions).toHaveBeenCalled();
     expect(document.querySelector("nav[aria-label='Agent']")?.textContent).toContain("WorkBuddy");
   });
 
   it("lists a task that only survives in an archive and lets it be associated", async () => {
-    // Codex 把旧会话压成 .jsonl.zst：列表照旧显示它，勾选与普通任务一样（后端在读取时解压）。
+    // Codex compresses old sessions into .jsonl.zst: the list still shows them, and they are checked like
+    // ordinary tasks (the backend decompresses them on read).
     const archived = [
       ...sessions,
       { ...sessions[0]!, conversationId: "old", title: "旧会话（存档）", archived: true }
@@ -78,7 +79,7 @@ describe("associate other agents' tasks", () => {
     await act(async () => root.render(<I18nProvider language="zh-CN"><AssociateSessionsModal open collab={client} project={project} onClose={onClose} onLinked={onLinked} /></I18nProvider>));
     await expand();
 
-    // 不再出现「压缩存档」这类拦截文案，时间与其它行一样正常显示。
+    // The blocking copy about a compressed archive is gone; the time shows like any other row.
     expect(document.body.textContent).toContain("旧会话（存档）");
     expect(document.body.textContent).not.toContain("压缩存档");
     const checkbox = taskCheckbox("旧会话（存档）");
@@ -102,7 +103,8 @@ describe("associate other agents' tasks", () => {
   });
 
   it("keeps agents the person added out of the list, because Memmy cannot read their tasks", async () => {
-    // 用户添加的 Agent 只能自己提交任务，没有可勾选的历史，所以左侧不出现它的行。
+    // An Agent the person added can only submit its own tasks and has no history to check, so no row for it
+    // appears on the left.
     await render(whole);
     const rows = Array.from(document.querySelectorAll<HTMLElement>("nav[aria-label='Agent'] button"));
     expect(rows.map((row) => row.textContent)).toEqual([expect.stringContaining("WorkBuddy")]);

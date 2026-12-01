@@ -16,7 +16,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-/** 一个临时目录，用来放「收到过哪些请求」与「认证过没有」两个标记。 */
+/** A temporary directory holding the two markers: which requests came in, and whether authenticate happened. */
 function workdir(): string {
   const root = mkdtempSync(join(tmpdir(), "memmy-assist-auth-"));
   roots.push(root);
@@ -32,8 +32,8 @@ function calls(file: string): string[] {
 }
 
 /**
- * 一个按模式行事的假 Agent。模式决定 session/new 与 session/prompt 怎么回应；
- * 每收到一个请求都把方法名记进 FAKE_RECORD，用来断言「有没有调 authenticate」。
+ * A fake agent that acts by mode. The mode decides how session/new and session/prompt respond;
+ * every request records its method name in FAKE_RECORD, so a test can assert whether authenticate was called.
  */
 const FAKE_AGENT = String.raw`
 const fs = require("node:fs");
@@ -58,7 +58,7 @@ process.stdin.on("data", (data) => {
       const authMethods = mode === "no-auth-methods" ? [] : [{ id: "faux-login", name: "Faux" }];
       reply(message.id, { protocolVersion: 1, authMethods });
     } else if (message.method === "session/new") {
-      // 需要登录的三种模式在登录之前都回同一个认证错误。
+      // The three modes that need a login all answer with the same authentication error before signing in.
       if (mode !== "never-needs-auth" && mode !== "prompt-auth" && !authed()) {
         return fail(message.id, -32000, "Authentication required: Authentication is required.");
       }
@@ -70,8 +70,8 @@ process.stdin.on("data", (data) => {
       record("set:" + message.params.configId + "=" + message.params.value);
       reply(message.id, { configOptions: [] });
     } else if (message.method === "authenticate") {
-      if (mode === "auth-hangs") return; // 一直不回应：实测 QwenWork 就是这样
-      // Codex（codex-acp）的第一个登录方法是 API Key：没配密钥时不说「需要登录」，而是报 -32603。
+      if (mode === "auth-hangs") return; // Answer nothing at all: QwenWork really behaves this way.
+      // Codex (codex-acp) offers API key as its first login method: without a key it does not say "authentication required", it answers -32603.
       if (mode === "auth-method-fails") return fail(message.id, -32603, "Internal error: CODEX_API_KEY or OPENAI_API_KEY is not set");
       if (process.env.FAKE_AUTHED) fs.writeFileSync(process.env.FAKE_AUTHED, "1");
       reply(message.id, {});
@@ -108,7 +108,10 @@ interface FakeRun {
   calls: string[];
 }
 
-/** 跑一次假 Agent；登录标记放在临时目录里，认证成功由 Agent 自己写下。 */
+/**
+ * Run the fake agent once; the login marker lives in the temporary directory and the agent writes it after
+ * authenticating.
+ */
 async function run(
   mode: string,
   extra: { authTimeoutMs?: number; agentName?: string; sessionConfig?: Record<string, string> } = {}
@@ -134,7 +137,7 @@ describe("authenticate 按需调用", () => {
   it("does not authenticate when the session opens without it", async () => {
     const { result, calls: seen } = await run("never-needs-auth");
     expect(result?.reply).toBe("ok");
-    // QwenWork 的登录方法会一直不回应：不能因为 initialize 给了 authMethods 就先无条件调一遍。
+    // QwenWork's login method never answers: authMethods from initialize is no reason to call it unconditionally.
     expect(seen).not.toContain("authenticate");
   });
 
@@ -149,7 +152,8 @@ describe("authenticate 按需调用", () => {
     const started = Date.now();
     const { error } = await run("auth-hangs", { authTimeoutMs: 300 });
     expect((error as AcpError).kind).toBe("unauthenticated");
-    // 30 分钟的总超时不能先到：登录方法不回应时这里必须自己收尾。
+    // The 30-minute overall timeout must not fire first: when the login method stops answering, this call has to
+    // finish on its own.
     expect(Date.now() - started).toBeLessThan(10_000);
   });
 
@@ -159,22 +163,26 @@ describe("authenticate 按需调用", () => {
   });
 
   it("reports needing login even when the agent offers no login method", async () => {
-    // 没有登录方法就不能替它认证，但这个错误仍然是「登录一下就能跑」，上层据此提示去登录。
+    // Without a login method it cannot authenticate on the agent's behalf, but the error still means "sign in and it
+    // will run", so callers tell the user to sign in.
     const { error, calls: seen } = await run("no-auth-methods");
     expect((error as AcpError).kind).toBe("unauthenticated");
     expect(seen).not.toContain("authenticate");
   });
 
   it("still reports needing login when the login method itself fails for another reason", async () => {
-    // 2026-11-11 实测 Codex：session/new 回 -32000「Authentication required」，顺手试的第一个登录方法是 API Key，
-    // 没配密钥就回 -32603「Internal error: CODEX_API_KEY or OPENAI_API_KEY is not set」。这条不带「登录」字样，
-    // 旧逻辑把它当成普通失败抛出，上层就不会替她发起 codex login。会话已经明说要登录，结论不该变。
+    // Measured on Codex, 2026-11-11: session/new answers -32000 "Authentication required", and the first login method
+    // it
+    // tries is an API key, which answers -32603 "Internal error: CODEX_API_KEY or OPENAI_API_KEY is not set". That
+    // message
+    // mentions no login, so the old logic threw it as an ordinary failure and no codex login was started for the user.
+    // The session already says a login is needed, so the conclusion must not change.
     const { error, calls: seen } = await run("auth-method-fails");
     expect(error).toBeInstanceOf(AcpError);
     expect((error as AcpError).kind).toBe("unauthenticated");
     expect((error as AcpError).message).toContain("需要先登录");
     expect(seen.filter((call) => call === "authenticate")).toHaveLength(1);
-    // 登录没成功就不再建第二次会话。
+    // After a failed login no second session is created.
     expect(seen.filter((call) => call === "session/new")).toHaveLength(1);
   });
 });
@@ -188,7 +196,8 @@ describe("isAuthenticationError", () => {
   });
 
   it("does not treat an unrelated failure as a login problem", () => {
-    // 模型没配好是 -32603：把它当认证问题会把人带到登录页，而问题在别处。
+    // A misconfigured model is -32603: treating it as an authentication problem sends the person to the login page
+    // while the cause is elsewhere.
     const failure = Object.assign(new AcpError('no credential for provider route "deepseek-official"', "failed"), {
       code: -32603
     });
@@ -203,7 +212,7 @@ describe("把 Error: 回复当失败", () => {
     expect(error).toBeInstanceOf(AcpError);
     expect((error as AcpError).kind).toBe("failed");
     expect((error as AcpError).message).toBe("Cursor 返回错误：Error: I: WritableIterable is closed");
-    // 失败轮次也要留下执行过程：双方能看到它走到哪一步。
+    // A failed round still leaves a trace of the run: both sides can see how far it got.
     expect(Array.isArray((error as AcpError).transcript)).toBe(true);
   });
 
@@ -214,7 +223,7 @@ describe("把 Error: 回复当失败", () => {
 
   it("only matches the whole reply, not a long or multi-line one", () => {
     expect(assistReplyError("Error: boom", 0, "Cursor")).toBe("Cursor 返回错误：Error: boom");
-    // 做过工具调用的一轮不算：过程本身有意义。
+    // A round that already made a tool call does not count: the trace itself is meaningful.
     expect(assistReplyError("Error: boom", 2, "Cursor")).toBeNull();
     expect(assistReplyError("Error: 第一行\n第二行的说明", 0, "Cursor")).toBeNull();
     expect(assistReplyError(`Error: ${"x".repeat(401)}`, 0, "Cursor")).toBeNull();
@@ -266,10 +275,10 @@ describe("会话选项（Cursor 统一用 Auto）", () => {
   it("resolves the value by display name, sets it even when reported as current, and skips unknown values", () => {
     const options = [{ id: "model", currentValue: "kimi-k3", options: [{ value: "default[]", name: "Auto" }, { value: "kimi-k3", name: "kimi-k3" }] }];
     expect(resolveConfigValue(options, "model", "auto")).toBe("default[]");
-    // 报告的当前值不可信（Cursor 报告与实际不一致），照样设。
+    // The current value it reports cannot be trusted (Cursor reports something else), and it is set anyway.
     expect(resolveConfigValue(options, "model", "kimi-k3")).toBe("kimi-k3");
     expect(resolveConfigValue(options, "model", "nope")).toBeNull();
-    // 没给出这个选项（接回旧会话时）就按原值试一次。
+    // When the option is not offered (reattaching to an old session), try once with the original value.
     expect(resolveConfigValue([], "model", "default[]")).toBe("default[]");
   });
 });

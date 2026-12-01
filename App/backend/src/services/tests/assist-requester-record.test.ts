@@ -21,7 +21,10 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-/** DeepSeek Harness 会话事件的构造器：与真实记录同一结构（type / seq / data），内容是自造的。 */
+/**
+ * A builder for DeepSeek Harness session events: the same structure as real records (type / seq / data), with made-up
+ * content.
+ */
 function dsh() {
   let seq = 0;
   const events: Array<Record<string, unknown>> = [{ type: "session", id: "dsh-session-1", cwd: "/tmp/project" }];
@@ -77,9 +80,10 @@ describe("DeepSeek Harness 发起方记录", () => {
 
     expect(slice.found).toBe(true);
     expect(slice.origin.map((item) => item.kind)).toEqual(["user", "thinking", "tool", "thinking", "tool", "text", "tool", "thinking", "tool"]);
-    // 只有用户说的那句话：记忆与技能目录这些注入的 user/message 不展示。
+    // Only what the user said: injected user/message entries such as memory and skill directories are not shown.
     expect(slice.origin[0]).toEqual({ kind: "user", text: "请王雨看一下她那边 Memmy 的磁盘占用" });
-    // 技能正文不展示，命令行工具以说明为名、以命令为参数。
+    // The skill body is not shown; command-line tools carry the description as the title and the command as an
+    // argument.
     expect(slice.origin[2]).toMatchObject({ kind: "tool", name: "skill memmy-project", output: "" });
     expect(slice.origin[6]).toMatchObject({ kind: "tool", name: "发起协助请求", input: ASK("/tmp/req.json") });
     expect(slice.origin[8]).toMatchObject({ kind: "tool", output: PENDING });
@@ -88,7 +92,7 @@ describe("DeepSeek Harness 发起方记录", () => {
       { kind: "thinking", text: "整理结论" },
       { kind: "text", text: "王雨那边总共 14G。" }
     ]);
-    // 输出里的密钥脱敏。
+    // Secrets in the output are redacted.
     const delivered = slice.followup?.[0];
     expect(delivered && delivered.kind === "tool" ? delivered.output : "").not.toContain(SECRET);
     expect(slice.complete).toBe(true);
@@ -99,10 +103,10 @@ describe("DeepSeek Harness 发起方记录", () => {
     log.turn(1);
     log.user("请王雨跑一下脚本");
     log.tool(1, 1, "bash", { command: ASK("/tmp/req.json") }, SENT(R1));
-    // 真实的「还没结束」带着做完的步骤，其中有单独一行「已完成：」。
+    // A real "not finished yet" carries the completed steps, including a separate line that only holds the done marker.
     log.tool(1, 2, "bash", { command: "memmy-project assist wait AB12CD 2>&1 | tail -30" },
       "还没结束：王雨的 WorkBuddy 正在执行（第 1 次）。\n已完成：\n✓ `which python3`\n再运行一次 memmy-project assist wait AB12CD 继续等待。");
-    // 拿到结果的那次被 tail 截掉了开头的「已完成：王雨的 …」。
+    // The run that produced the result had the beginning of that header line cut off by tail.
     log.tool(1, 3, "bash", { command: "memmy-project assist wait AB12CD 2>&1 | tail -5" },
       "hello kitty\n\n同一次排查需要追问时，用 memmy-project assist ask --continue AB12CD 发出，王雨会在同一个会话里接着做。");
     log.assistant(1, 4, [{ type: "text", text: "王雨那边输出了 hello kitty。" }]);
@@ -144,7 +148,7 @@ describe("DeepSeek Harness 发起方记录", () => {
     expect(texts.join("\n")).not.toContain("rebase");
     expect(slice.followup?.[0]).toEqual({ kind: "user", text: "现在呢" });
     expect(slice.followup?.[1]).toMatchObject({ kind: "tool", delivery: true });
-    // 第 4 轮还没写入 turn/end：还会有内容，不算完成。
+    // Round 4 has not written turn/end yet: more content may come, so it does not count as finished.
     expect(slice.complete).toBe(false);
   });
 
@@ -171,7 +175,7 @@ describe("DeepSeek Harness 发起方记录", () => {
     expect(second.origin[0]).toEqual({ kind: "thinking", text: "写第二次请求" });
     expect(second.origin.map((item) => item.kind)).toEqual(["thinking", "tool", "tool"]);
     const all = [...first.origin, ...(first.followup ?? []), ...second.origin, ...(second.followup ?? [])];
-    // 这一轮的每一条恰好出现一次。
+    // Each entry of this round appears exactly once.
     expect(all).toHaveLength(parsed.entries.length);
   });
 

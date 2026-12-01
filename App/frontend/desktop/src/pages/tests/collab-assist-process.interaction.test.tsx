@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
 
 /**
- * 任务会话里的「执行过程」：不管对方用哪个 Agent，发起方在任务里就能展开看每一步。
+ * The "execution process" inside a task session: whoever the other side uses, the requester can expand
+ * every step right inside the task.
  *
- * 三件必须成立的事：默认收起（排在会话里，展开着会把模型正文挤下去）；折叠着不发请求；点开才读。
+ * Three things must hold: collapsed by default (it sits in the session, and expanding it would push the
+ * model body down), no request while collapsed, and read only when opened.
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -79,7 +81,8 @@ describe("the assist process inside a task", () => {
     const client = collab();
     await render(client, request({ status: "running" }));
     const toggle = container.querySelector<HTMLElement>("[data-collab-assist-process-toggle]");
-    // 排进会话里时默认收起：模型正文就在它下面，不能一上来就被挡住。
+    // Collapsed by default when placed in the session: the model body sits right below it and must not be
+    // covered from the start.
     expect(toggle?.getAttribute("aria-expanded")).toBe("false");
     expect(client.detail).not.toHaveBeenCalled();
 
@@ -91,7 +94,8 @@ describe("the assist process inside a task", () => {
   });
 
   it("names the member and the agent that ran it, so it does not read as local steps", async () => {
-    // 这一段紧跟发起方自己的「执行了 N 步」：只写「执行过程」会被读成本机做的。
+    // This section immediately follows the requester's own "ran N steps": calling it only "execution
+    // process" would read as work done locally.
     const client = collab();
     await render(client, request({
       status: "done",

@@ -1,12 +1,14 @@
 /**
- * 项目设置「协作」一组里的「接收协助请求」一行。
+ * The "receive assist requests" row in the collaboration group of project settings.
  *
- * 本人在这个项目里的「接收协助请求」开关，加入项目时默认开启：开着的时候，项目里的其他成员才能请她
- * 电脑上的 Agent 执行任务，她随时可以在这里关掉。说明收在问号里。开启且有仍然有效的限时授权时，在这一行下面
- * 列出它们：剩余时间、由哪个 Agent 执行，可以换用或提前结束；没有授权时什么都不多写。关闭时云端结束她在这个项目里的
- * 限时授权，还在等待的请求以「某某已关闭接收协助请求」结束。
- *
- * 次数限制不做成设置项：同一时间一个、单次最长 30 分钟，由产品内置，在协助请求弹窗里说明。
+ * Her own "receive assist requests" switch in this project, on by default when joining: while it is on, other
+ * members can ask the agent on her computer to run tasks, and she can turn it off here at any time. The explanation
+ * sits behind the question mark. When it is on and time-limited grants are still valid, they are listed below this
+ * row: time remaining, which agent executes, with options to switch agent or end early; with no grant nothing more
+ * is written. Turning it off ends her time-limited grants in this project in the cloud, and pending requests
+ * close with "<name> turned off receiving assist requests".
+ * Count limits are not a setting: one at a time and at most 30 minutes per run are built into the product and
+ * explained in the assist request dialog.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, Loader2, LifeBuoy } from "lucide-react";
@@ -18,29 +20,33 @@ import { agentSourceLogoUrl } from "./agent-source-logos.js";
 import { assistAgentName, grantRemaining } from "./collab-assist-view.js";
 import frame from "./collab-page.module.css";
 
-/** 剩余时间每 30 秒刷新一次：列表显示的是「还剩 42 分钟」这样的整分钟。 */
+/** Time remaining refreshes every 30 seconds: the list shows whole minutes such as "42 minutes left". */
 const REMAINING_TICK_MS = 30_000;
 
-/** 项目设置的「成员协助」：接收协助请求的开关，开启时列出限时授权。 */
+/** The member assist group in project settings: the receive switch, with time-limited grants listed while it is on. */
 export function CollabAssistProjectSettings(props: {
   client: CollabClient | null;
   projectId: string;
-  /** 开关被打开或被关掉之后告诉上层：新手引导在开启后立即关掉设置、去等演示成员的请求。 */
+  /**
+   * Tell the parent when the switch is turned on or off: the guide closes settings right after it is turned on and
+   * waits for the demo member's request.
+   */
   onEnabledChange?: (enabled: boolean) => void;
-  /** 新手引导的演示中：给开关加一个锚点，蒙版的描边落在它上面。 */
+  /** Guide demo in progress: the switch gets an anchor so the scrim outline lands on it. */
   demoAnchor?: boolean;
   /**
-   * 引导正讲到这一行：开关只展示、不能拨。
+   * The guide is on this row: the switch is shown but cannot be toggled.
    *
-   * 接收协助现在默认开启，引导这一步只是在说明「它开着、你随时可以关」；
-   * 引导期间让人顺手关掉，后面等演示成员请求那一步就永远等不到。
+   * Receiving assist is now on by default, and this guide step only explains that it is on and can be turned off
+   * at any time; letting someone turn it off mid-guide would leave the next step, waiting for the demo member's
+   * request, waiting forever.
    */
   locked?: boolean;
   /**
-   * 打开时先按这个值画：云端项目列表带回来的「本人是否接收协助请求」。
+   * Draw this value first when opening: the "do I receive assist requests" flag carried by the cloud project list.
    *
-   * 打开项目设置的那一刻只有这一份现成的状态。不给的话开关会先画成关着，
-   * 读到云端再翻成开着——看得到的一次闪烁，而且读错了一瞬。
+   * Opening project settings has only this ready-made state. Without it the switch would paint as off and flip to
+   * on once the cloud read lands — a visible flicker, and a moment of being wrong.
    */
   initialEnabled?: boolean | null;
 }) {
@@ -49,25 +55,33 @@ export function CollabAssistProjectSettings(props: {
   const [enabled, setEnabled] = useState<boolean | null>(() => props.initialEnabled ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** 画面上的这个值属于哪个项目：换项目时才回到「还没读到」，同一个项目内保留当前值。 */
+  /**
+   * Which project the on-screen value belongs to: reset to "not read yet" on project switch, kept within the same
+   * project.
+   */
   const shownFor = useRef<string>(projectId);
-  /** 最新的初始值：列表刷新会带新的对象进来，effect 不该因此再读一遍云端。 */
+  /**
+   * The latest initial value: a list refresh brings in a new object, and the effect should not re-read the cloud
+   * because of it.
+   */
   const initialEnabled = useRef(props.initialEnabled);
   initialEnabled.current = props.initialEnabled;
-  /** 读取的序号：拨过开关之后再回来的旧结果不能把开关翻回去。 */
+  /** Read sequence number: an older read that lands after a toggle must not flip the switch back. */
   const readSeq = useRef(0);
 
   useEffect(() => {
     if (!client) return;
     let cancelled = false;
-    // 换项目时先把列表带回的状态画上，同一个项目内不动：刚拨过的开关不能因为重新读一遍又翻回去。
+    // On project switch paint the state from the list first and leave it alone within the same project: a switch just
+    // toggled must not flip back because of a re-read.
     if (shownFor.current !== projectId) {
       shownFor.current = projectId;
       setEnabled(initialEnabled.current ?? null);
     }
     setError(null);
     const seq = ++readSeq.current;
-    // 读失败（含旧版本的本机接口）时按关闭显示，并说明没读到；已经显示着某个状态就留着，不因一次读失败翻面。
+    // On a failed read (including older local interfaces) show off and note that it was not read; if a state is
+    // already shown, keep it rather than flipping on one failure.
     void (async () => {
       try {
         const view = await client.assistReceiving(projectId);
@@ -94,9 +108,10 @@ export function CollabAssistProjectSettings(props: {
     try {
       const saved = await client.setAssistReceiving(projectId, next);
       setEnabled(saved.enabled);
-      // 拨过开关之前发出的那次读取已经旧了：它回来的值不能盖掉这一次写入。
+      // The read issued before the toggle is stale: its value must not overwrite this write.
       readSeq.current += 1;
-      // 写回项目列表那一份：下次打开项目设置先按它画，不用等再读一次云端。
+      // Write back to the project list copy so the next project settings open paints from it without another cloud
+      // read.
       markCollabProjectAssistReceiving(projectId, saved.enabled);
       props.onEnabledChange?.(saved.enabled);
     } catch {
@@ -107,12 +122,13 @@ export function CollabAssistProjectSettings(props: {
   }
 
   const on = enabled === true;
-  /** 还不知道实际状态：画一个转圈，不要先画成关着。 */
+  /** The real state is unknown: draw a spinner instead of painting off. */
   const reading = enabled === null;
-  // 这一行放在项目设置「协作」那一组里，外框由那一组提供。
+  // This row lives in the collaboration group of project settings, which provides the frame.
   return (
     <div className={frame.settingsAssist} data-collab-assist-settings="">
-      {/* 点整行任意位置都能切换（问号除外），开关自己不处理点击，避免切换两次 */}
+      {/* Clicking anywhere on the row toggles it, the question mark aside; the switch ignores clicks itself so it
+          cannot toggle twice */}
       <div
         className={`${frame.settingsRow} ${frame.settingsRowAction}`}
         onClick={() => {
@@ -149,7 +165,10 @@ export function CollabAssistProjectSettings(props: {
   );
 }
 
-/** 本人在这个项目里给出的、仍然有效的限时授权：剩余时间、由哪个 Agent 执行，可换用或结束。 */
+/**
+ * Time-limited grants she has given in this project that are still valid: time remaining, which agent executes, with
+ * switch or end options.
+ */
 export function CollabAssistGrants(props: { client: CollabClient | null; projectId: string }) {
   const { t } = useTranslation();
   const { client, projectId } = props;
@@ -163,7 +182,7 @@ export function CollabAssistGrants(props: { client: CollabClient | null; project
     if (!client) return;
     setError(null);
     try {
-      // 「换用」与授权弹窗用同一份候选：这台电脑上能运行的 Agent。
+      // "Switch agent" shares the candidate list with the authorization dialog: agents that can run on this computer.
       const [grantView, choice] = await Promise.all([client.assistGrants(projectId), client.assistAgents(projectId)]);
       setGrants(grantView.grants.filter((grant) => grant.active));
       setAgents(choice.agents);
@@ -177,7 +196,7 @@ export function CollabAssistGrants(props: { client: CollabClient | null; project
     void load();
   }, [load]);
 
-  // 到期的授权自动从列表里消失，剩余时间跟着走。
+  // Expired grants drop out of the list automatically, and the remaining time follows.
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), REMAINING_TICK_MS);
     return () => clearInterval(timer);
@@ -198,7 +217,7 @@ export function CollabAssistGrants(props: { client: CollabClient | null; project
   }
 
   const live = grants?.filter((grant) => !grant.expiresAt || new Date(grant.expiresAt).getTime() > now.getTime()) ?? null;
-  // 读中与没有授权时不占位置；有授权时贴在开关那一行下面，每位成员一行。
+  // No space while reading or with no grants; with grants it sits under the switch row, one row per member.
   return (
     <>
       {live?.length ? (
@@ -212,7 +231,7 @@ export function CollabAssistGrants(props: { client: CollabClient | null; project
                   <span className={frame.grantAvatar} aria-hidden="true">{initialOf(grant.grantee.name)}</span>
                   <div className={frame.grantText}>
                     <span className={frame.grantName}>{grant.grantee.name}</span>
-                    {/* 由哪个 Agent 执行就是这一行里的下拉本身，不再在文字里重复一遍 */}
+                    {/* Which agent executes is the dropdown on this row itself, so the text does not repeat it */}
                     <span className={frame.grantDetail}>
                       <AgentMark sourceId={grant.agent} />
                       <span className={frame.grantSelectWrap}>
@@ -260,7 +279,7 @@ export function CollabAssistGrants(props: { client: CollabClient | null; project
   );
 }
 
-/** 头像上的第一个字：名字为空时退回一个中性符号，不空出一块。 */
+/** The first character of the name: fall back to a neutral symbol when the name is empty rather than leaving a gap. */
 function initialOf(name: string): string {
   const first = Array.from(name.trim())[0];
   return first ? first.toUpperCase() : "·";

@@ -1,8 +1,9 @@
 /**
- * Codex 的列表读索引库（`state_<N>.sqlite` 的 `threads` 表），不读会话文件。
+ * Codex's listing reads the index database (the `threads` table of `state_<N>.sqlite`) instead of session files.
  *
- * <p>这些用例锁住三件事：读出来的字段与文件扫描一致（标题、目录、分组、最后活动时间）、Codex 自己发起的记录
- * 不进列表、以及会话文件被压成 `.jsonl.zst` 之后仍然能找到它。</p>
+ * <p>These cases pin down three things: the fields read match the file scan (title, directory, group, last activity
+ * time), records Codex started itself never enter the list, and a session file compressed into `.jsonl.zst` can
+ * still be found.</p>
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,11 +47,12 @@ describe("codex index listing", () => {
     const sessions = await listCodexIndexSessions(adapter, 100);
 
     expect(sessions?.map((session) => session.conversationId)).toEqual(["t-1", "t-2"]);
-    // 名字是 Codex 自己生成的标题；没起名的用它记录的第一句。
+    // The name is the title Codex generated itself; an untitled thread uses the first sentence it recorded.
     expect(sessions?.[0]?.title).toBe("评估项目追加文件夹需求");
     expect(sessions?.[0]?.lastQuestion).toBe("帮我看下追加文件夹怎么做");
     expect(sessions?.[1]?.title).toBe("没有起名的一问");
-    // 目录落在 Codex 项目的 root 下就归入那个项目，与文件扫描的分组同一套规则。
+    // A directory under a Codex project's root belongs to that project, using the same grouping rule as the file
+    // scan.
     expect(sessions?.[0]?.group).toEqual({ id: "p-1", label: "Memmy", path: null });
     expect(sessions?.[0]?.updatedAt).toBe(new Date(1_795_514_529_000).toISOString());
   });
@@ -77,12 +79,13 @@ describe("codex index listing", () => {
         thread({ id: "gone", name: "文件不见了", cwd: "/repo", rolloutPath: join("sessions", "2026", "11", "24", "rollout-gone.jsonl") })
       ]
     });
-    // Codex 写完之后把 rollout 压成 `.jsonl.zst`，索引里记的还是 `.jsonl`。
+    // Codex compresses the rollout into `.jsonl.zst` after writing it, while the index still records `.jsonl`.
     writeFileSync(join(root, "sessions", "2026", "11", "24", "rollout-old.jsonl.zst"), Buffer.from("KLUv/QRogQAAeyJhIjoxfQp7ImIiOjJ9ChNHTEg=", "base64"));
 
     const sessions = await listCodexIndexSessions(adapter, 100);
 
-    // 存档仍然能列出来（标题、时间都在索引里），读正文时要知道它是存档而不是「不存在」，并带上索引记的目录。
+    // An archived session is still listed (title and time live in the index), and reading its body must know it is an
+    // archive rather than "missing", carrying the directory the index recorded.
     expect(sessions?.map((session) => session.conversationId)).toEqual(["compressed"]);
     await expect(codexSessionFileFor(adapter, "compressed")).resolves.toEqual({
       path: join(root, "sessions", "2026", "11", "24", "rollout-old.jsonl.zst"),
@@ -141,7 +144,8 @@ function setup(options: { threads: ThreadSeed[]; projectRoots?: Array<[string, s
   }
   for (const seed of options.threads) {
     const file = seed.rolloutPath === undefined ? join("sessions", "2026", "11", "24", `rollout-${seed.id}.jsonl`) : seed.rolloutPath;
-    // 明文的会话文件建出来；压缩的那份由用例自己写，缺文件的那个故意不建。
+    // Plaintext session files are created here; the compressed one is written by the test itself, and the missing one
+    // is deliberately left out.
     if (seed.id !== "gone" && seed.id !== "compressed") {
       writeFileSync(join(root, file), "");
     }

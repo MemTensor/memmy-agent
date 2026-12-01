@@ -802,7 +802,8 @@ describe("WebSocket HTTP route helpers", () => {
   });
 
   it("seeds a chat bound to a project and only writes the user message", async () => {
-    // 新手引导第二步要的是一条「已经有第一句话、但还没有回复」的任务，并且要落在演示项目里。
+    // The second step of the guide needs a task that already has a first sentence but no reply yet, and it has to
+    // land in the demo project.
     const root = tmpRoot("memmy-ws-seed-project-");
     const workspace = path.join(root, "project-root");
     fs.mkdirSync(workspace);
@@ -836,14 +837,16 @@ describe("WebSocket HTTP route helpers", () => {
       headers,
     });
     const threadBody = responseJson(thread!);
-    // 只有用户那一句，没有假装有回复；这一轮同样算已结束，界面不显示运行中。
+    // Only the user sentence, with no pretended reply; this turn still counts as finished, so the UI does not show it
+    // as running.
     expect(threadBody.messages.map((msg: any) => msg.role)).toEqual(["user"]);
     expect(threadBody.messages[0].content).toBe("请小饭团查一下上次分享会一共来了多少人");
     expect(threadBody.last_turn_closed).toBe(true);
   });
 
   it("refuses to seed into a project that does not exist", async () => {
-    // 项目已删或不存在：按项目绑定那套状态码与原因返回，别建出一条归属不明的任务。
+    // The project was removed or never existed: it answers with the status codes and reasons of project binding
+    // rather than creating a task of unclear ownership.
     const root = tmpRoot("memmy-ws-seed-missing-");
     const projectStore = new ProjectStore({ filePath: path.join(root, "projects.json") });
     const channel = makeChannel({
@@ -1862,18 +1865,21 @@ describe("WebSocket HTTP route helpers", () => {
   });
 
   it("refuses to remove a local project another account still shares", async () => {
-    // 本机项目不分账号，共享绑定却按账号存。换号进来时，上一个账号共享过的项目在界面上就是个普通本机项目，
-    // 删下去云端那条记录就指向不存在的项目。这里不看当前账号，扫全部记录兜住。
+    // Local project files are not per account, but shared bindings are stored per account. When signing in with
+    // another account, a project a previous account shared looks like an ordinary local project, and removing it
+    // would leave the cloud record pointing at a project that does not exist. The current account is ignored here and
+    // every record is scanned to catch it.
     const root = tmpRoot();
     process.env.MEMMY_AGENT_DATA_DIR = root;
-    // 绑定记录按 MEMMY_HOME 落盘，和 collab-service 的 projectsDir 同一套解析。
+    // The binding records are stored under MEMMY_HOME, resolved the same way as collab-service's projectsDir.
     process.env.MEMMY_HOME = root;
     const projectFolder = path.join(root, "shared-project");
     fs.mkdirSync(projectFolder, { recursive: true });
     const projectStore = new ProjectStore({ filePath: path.join(root, "webui", "projects.json") });
     const project = projectStore.add(projectFolder, "blank", "共享给别的账号");
     const channel = makeChannel({ projectStore });
-    // 真删要清这个项目的任务：这一步由会话删除服务完成，用例里给一个空实现即可。
+    // A real removal also has to clear this project's tasks: that step belongs to the session deletion service, and a
+    // no-op is enough here.
     channel.setSessionDeletionServices({
       cronService: { removeWebuiJobsForSessionKeys: async () => undefined },
     } as never);
@@ -1891,10 +1897,10 @@ describe("WebSocket HTTP route helpers", () => {
     const blocked = await channel.dispatchHttp(localConnection, { path: deleteRoute, method: "DELETE", headers });
     expect(blocked?.status).toBe(409);
     expect(responseJson(blocked!)).toMatchObject({ code: "project_shared_elsewhere" });
-    // 拦住就是没删：项目还在本机清单里。
+    // Being blocked means nothing was removed: the project is still in the local list.
     expect(projectStore.listActive().map((item) => item.id)).toContain(project.id);
 
-    // 那个账号停止共享之后，记录里的绑定清空，移除照常。
+    // Once that account stops sharing, the binding in the record is cleared and removal proceeds as usual.
     fs.writeFileSync(path.join(linksDir, "links.json"), JSON.stringify({
       projectId: "online-project-1",
       accountId: "another-account",

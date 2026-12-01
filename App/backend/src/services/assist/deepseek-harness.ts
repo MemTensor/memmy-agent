@@ -1,23 +1,24 @@
 /**
- * DeepSeek Harness（下称 DSH）的启动入口。
+ * Launch entry points for DeepSeek Harness (DSH below).
  *
- * <p>DSH 有两处入口，能跑 ACP 的条件不一样：</p>
+ * <p>DSH has two entry points, and the conditions for running ACP differ between them:</p>
  *
  * <ul>
- *   <li>桌面版：{@code /Applications/DeepSeek Harness.app} 自带完整的 dsh（在 app.asar 里）。它的 Node
- *   能读 asar，所以用包内的 {@code bin.js} 作为参数、把应用本身当 Node 跑（{@code ELECTRON_RUN_AS_NODE=1}）。
- *   桌面版的版本都带内置的 {@code acp} profile。</li>
- *   <li>命令行：全局 {@code dsh} 需要 0.2.0 及以上才有 {@code acp} profile；更早的版本执行
- *   {@code --profile acp} 会直接报 profile 不存在并退出。</li>
+ *   <li>Desktop app: {@code /Applications/DeepSeek Harness.app} bundles a complete dsh (inside app.asar). Its Node
+ *   can read asar, so the bundled {@code bin.js} is passed as an argument and the app itself runs as Node
+ *   ({@code ELECTRON_RUN_AS_NODE=1}). Every desktop release ships the built-in {@code acp} profile.</li>
+ *   <li>Command line: a global {@code dsh} needs 0.2.0 or later to have the {@code acp} profile; earlier versions
+ *   exit immediately reporting that the profile does not exist when given {@code --profile acp}.</li>
  * </ul>
  *
- * <p>更麻烦的是模型：{@code acp} profile 里的 {@code @deepseek-ai/dsh-acp} 自带
- * {@code deepseek-official / deepseek-v4-flash}，没有官方 Key 时会报「no API key」。而用户在桌面版里
- * 选的模型写在 {@code ~/.dsh/profiles/desktop/cordis.patch.yml} 的 {@code agent-default-model} 里，
- * {@code acp} profile 读不到这份补丁。因此这里把桌面版的补丁层叠上去，并另外生成一小段补丁，把 acp 插件的
- * 模型改成桌面版的默认模型——用户不用装命令行、也不用改任何配置。</p>
+ * <p>The model is the trickier part: {@code @deepseek-ai/dsh-acp} inside the {@code acp} profile defaults to
+ * {@code deepseek-official / deepseek-v4-flash} and reports "no API key" without an official key. The model the user
+ * picked in the desktop app is written to {@code agent-default-model} in
+ * {@code ~/.dsh/profiles/desktop/cordis.patch.yml}, and the {@code acp} profile cannot read that patch. So the
+ * desktop patch layer is layered on top here, plus a small generated patch that points the acp plugin at the desktop
+ * default model — the user installs no CLI and changes no configuration.</p>
  *
- * <p>凭据由 dsh 自己从 {@code ~/.dsh/.credentials.yaml} 读，Memmy 不碰。</p>
+ * <p>Credentials are read by dsh itself from {@code ~/.dsh/.credentials.yaml}; Memmy does not touch them.</p>
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
@@ -27,49 +28,52 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 import { ASSIST_COMMAND_ENV, findExecutable, pathForPlatform, shellLaunch, splitCommandLine } from "./executables.js";
 
-/** 与内置来源的标识一致，协作项目的执行方就按它记录。 */
+/** Matches the built-in source identifier; the collaboration project's executor records it under this name. */
 export const DEEPSEEK_HARNESS_SOURCE_ID = "deepseek_harness";
 
-/** 桌面版包内的 dsh 入口：相对 asar（macOS 是 {@code Contents/Resources/app.asar}，Windows 是 {@code resources\app.asar}）。
- * 两个平台实测都存在这份入口。 */
+/** The dsh entry bundled in the desktop app, relative to the asar ({@code Contents/Resources/app.asar} on macOS,
+ * {@code resources\app.asar} on Windows). The entry exists there on both platforms, as verified. */
 const DESKTOP_DSH_BIN_SEGMENTS = ["dsh", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"] as const;
 
-/** 读版本不能让界面卡住：命令行慢或卡死时按「读不到版本」处理。 */
+/** Reading the version must not stall the interface: a slow or hung command line counts as "version unavailable". */
 const VERSION_TIMEOUT_MS = 5_000;
 
 export interface DeepSeekHarnessOptions {
   env?: NodeJS.ProcessEnv;
-  /** Memmy 自己的目录：生成的模型补丁写在这下面。默认 {@code MEMMY_HOME}，再退回 {@code ~/.memmy}。 */
+  /** Memmy's own directory: the generated model patch is written under it. Defaults to {@code MEMMY_HOME},
+   *  then {@code ~/.memmy}. */
   home?: string;
-  /** dsh 的主目录。默认 {@code DSH_HOME}，再退回 {@code ~/.dsh}。 */
+  /** dsh's home directory. Defaults to {@code DSH_HOME}, then {@code ~/.dsh}. */
   dshHome?: string;
-  /** 桌面版的位置，按顺序找。默认 macOS 的 {@code /Applications} 与 {@code ~/Applications}，
-   * Windows 的 {@code %LOCALAPPDATA%\Programs} 与 {@code %ProgramFiles%}；测试可注入。 */
+  /** Desktop app locations, searched in order. Defaults to {@code /Applications} and {@code ~/Applications} on
+   *  macOS, {@code %LOCALAPPDATA%\Programs} and {@code %ProgramFiles%} on Windows; tests may inject them. */
   appDirs?: readonly string[];
-  /** 按哪个平台找桌面版，默认当前进程；测试里用来验证 Windows 的目录布局。 */
+  /** Which platform to search the desktop app on; defaults to the current process. Tests use it to verify the
+   *  Windows directory layout. */
   platform?: NodeJS.Platform;
-  /** 只在测试里替换「文件在不在」的判断（Windows 的 `C:\…` 在 macOS 上打不开）。 */
+  /** Replaces the existence check for tests only (a Windows `C:\…` cannot be opened on macOS). */
   exists?: (path: string) => boolean;
 }
 
 export type DeepSeekHarnessResolution =
   | {
       ok: true;
-      /** 入口从哪来：桌面版、命令行、还是环境变量覆盖。 */
+      /** Where the entry came from: the desktop app, the command line, or an environment override. */
       via: "desktop" | "cli" | "override";
       command: string;
       args: string[];
-      /** 需要补的环境变量（桌面版要 {@code ELECTRON_RUN_AS_NODE=1}）。 */
+      /** Environment variables to add (the desktop launch needs {@code ELECTRON_RUN_AS_NODE=1}). */
       env: Record<string, string>;
     }
   | { ok: false; reason: string };
 
 /**
- * 桌面版的默认位置。
+ * The default desktop app locations.
  *
- * <p>macOS 是 {@code .app} 包；Windows 是用户级安装器装出来的普通目录，默认在
- * {@code %LOCALAPPDATA%\Programs\DeepSeek Harness}（已实测核实），机器级安装才会落在
- * {@code %ProgramFiles%}，作为兜底一并列出。两个平台的包内层级不同，由 {@link desktopLayout} 给出。</p>
+ * <p>macOS uses an {@code .app} bundle; Windows uses a plain directory written by the per-user installer, by default
+ * under {@code %LOCALAPPDATA%\Programs\DeepSeek Harness} (verified by measurement), with machine-wide installs
+ * landing in {@code %ProgramFiles%}, which is listed as a fallback. The in-package layout differs between the two
+ * platforms and is provided by {@link desktopLayout}.</p>
  */
 export function defaultHarnessAppDirs(
   platform: NodeJS.Platform = process.platform,
@@ -86,7 +90,8 @@ export function defaultHarnessAppDirs(
   return ["/Applications/DeepSeek Harness.app", path.join(homedir(), "Applications", "DeepSeek Harness.app")];
 }
 
-/** 一个桌面版目录里「应用本身」与「asar」的位置：两个平台的包内层级不一样。 */
+/** Where "the app itself" and "the asar" sit inside a desktop app directory: the in-package layout differs
+ *  between the platforms. */
 function desktopLayout(
   bundle: string,
   platform: NodeJS.Platform
@@ -101,10 +106,11 @@ function desktopLayout(
 }
 
 /**
- * 找到 DSH 的入口，不带任何与 profile 有关的参数；找不到时说明原因。
+ * Finds DSH's entry point with no profile-related arguments attached, and explains why when it is not found.
  *
- * <p>顺序：环境变量覆盖 → 桌面版 → 命令行（且版本支持 acp）。环境变量覆盖保持原有行为，值按空格切成
- * 命令与参数，不再追加任何东西。</p>
+ * <p>Order: environment override, desktop app, then the command line (when its version supports acp). The environment
+ * override keeps its previous behavior: the value is split on whitespace into a command and its arguments, and nothing
+ * else is appended.</p>
  */
 export function resolveDeepSeekHarness(options: DeepSeekHarnessOptions = {}): DeepSeekHarnessResolution {
   const env = options.env ?? process.env;
@@ -129,18 +135,19 @@ export function resolveDeepSeekHarness(options: DeepSeekHarnessOptions = {}): De
 }
 
 /**
- * 真正拉起时要用的命令、参数与环境变量：在入口后补 {@code --profile acp}，再把手上的模型补丁叠上去。
- * 找不到 DSH 时返回原因。
+ * The command, arguments and environment variables used for the actual launch: append {@code --profile acp} after the
+ * entry, then layer the available model patches on top. Returns the reason when DSH is not found.
  */
 export function deepSeekHarnessLaunch(options: DeepSeekHarnessOptions = {}): DeepSeekHarnessResolution {
   const resolved = resolveDeepSeekHarness(options);
   if (!resolved.ok) return resolved;
-  // 环境变量覆盖由使用者自己写全，不再替他加参数（保持原有行为）。
+  // An environment override is written out in full by whoever sets it, so no argument is appended for them
+  // (previous behavior preserved).
   if (resolved.via === "override") return resolved;
   return { ...resolved, args: [...resolved.args, "--profile", "acp", ...acpArgs(options)] };
 }
 
-/** 桌面版自带的 dsh：用应用本身当 Node，包内的 bin.js 作为第一个参数。 */
+/** The dsh bundled in the desktop app: the app itself runs as Node, with the bundled bin.js as the first argument. */
 function findDesktopHarness(
   options: DeepSeekHarnessOptions
 ): { command: string; args: string[]; env: Record<string, string> } | null {
@@ -150,8 +157,9 @@ function findDesktopHarness(
   for (const appDir of options.appDirs ?? defaultHarnessAppDirs(platform, env)) {
     const bundle = appDir.replace(/[\\/]+$/u, "");
     const { executable, asar } = desktopLayout(bundle, platform);
-    // 普通 Node 在 asar 里 existsSync 一定是 false，所以只判断「应用在」与「asar 在」这两件事；
-    // 包内路径随版本稳定，作为参数交给桌面版自己的 Node 就能读。
+    // A plain Node always gets false from existsSync inside an asar, so only two facts are checked: the app exists
+    // and the asar exists. The in-package path is stable across versions, and handing it to the desktop app's own
+    // Node as an argument is enough to read it.
     if (!exists(executable) || !exists(asar)) continue;
     return {
       command: executable,
@@ -163,8 +171,8 @@ function findDesktopHarness(
 }
 
 /**
- * acp profile 要叠的补丁：桌面版的补丁层（里面有用户的模型渠道配置）与 Memmy 生成的模型补丁。
- * 没有桌面版补丁时不加参数，让 DSH 用它自己的默认。
+ * Patches the acp profile layers: the desktop patch layer (which carries the user's model provider configuration) and
+ * the model patch Memmy generates. With no desktop patch, no argument is added and DSH uses its own default.
  */
 function acpArgs(options: DeepSeekHarnessOptions): string[] {
   const desktopPatch = join(dshHome(options), "profiles", "desktop", "cordis.patch.yml");
@@ -176,13 +184,13 @@ function acpArgs(options: DeepSeekHarnessOptions): string[] {
   return args;
 }
 
-/** dsh 主目录：尊重 {@code DSH_HOME}。 */
+/** dsh home directory: respects {@code DSH_HOME}. */
 function dshHome(options: DeepSeekHarnessOptions): string {
   const env = options.env ?? process.env;
   return options.dshHome?.trim() || env.DSH_HOME?.trim() || join(homedir(), ".dsh");
 }
 
-/** Memmy 自己的目录：与适配器放在一起（见 ./adapters），卸载 Memmy 时一起清掉。 */
+/** Memmy's own directory: kept alongside the adapters (see ./adapters), so uninstalling Memmy clears it too. */
 function memmyHome(options: DeepSeekHarnessOptions): string {
   const env = options.env ?? process.env;
   return options.home?.trim() || env.MEMMY_HOME?.trim() || join(homedir(), ".memmy");
@@ -194,13 +202,15 @@ export interface DshDefaultModel {
 }
 
 /**
- * 从桌面版的补丁层里读默认模型：{@code agent-default-model} 的 {@code provider} 与 {@code model}。
- * 读不出来（文件坏了、没配、或格式变了）时返回 null，此时不生成模型补丁。
+ * Reads the default model from the desktop patch layer: the {@code provider} and {@code model} of
+ * {@code agent-default-model}. When it cannot be read (a corrupt file, nothing configured, or a changed format) null
+ * is returned and no model patch is generated.
  */
 export function readDefaultModel(path: string): DshDefaultModel | null {
   let entries: unknown;
   try {
-    // 桌面版补丁里允许 `!!js` 表达式：解析成字符串即可，不必求值，也不要把警告打到日志里。
+    // The desktop patch allows `!!js` expressions: parsing them into a string is enough, no evaluation is needed, and
+    // warnings must not be written to the log.
     entries = parseYaml(readFileSync(path, "utf8"), { logLevel: "silent" });
   } catch {
     return null;
@@ -218,7 +228,8 @@ export function readDefaultModel(path: string): DshDefaultModel | null {
   return null;
 }
 
-/** 把 acp 插件的模型改成桌面版的默认模型，写进 Memmy 自己的目录；内容没变不重写。 */
+/** Points the acp plugin at the desktop app's default model and writes it into Memmy's own directory; unchanged
+ *  content is not rewritten. */
 function writeAcpModelPatch(options: DeepSeekHarnessOptions, model: DshDefaultModel): string | null {
   const file = join(memmyHome(options), "assist", "dsh-acp.patch.yml");
   const content = stringifyYaml([
@@ -234,15 +245,18 @@ function writeAcpModelPatch(options: DeepSeekHarnessOptions, model: DshDefaultMo
     writeFileSync(file, content, "utf8");
     return file;
   } catch {
-    // 写不了就退回 DSH 自己的默认模型：至少执行能起来，失败原因也会由它自己给出。
+    // If it cannot be written, fall back to DSH's own default model: at least the run starts, and the failure reason
+    // then comes from DSH itself.
     return null;
   }
 }
 
-/** 版本够不够的判断结果缓存：每个可执行文件（按真实路径与修改时间）只跑一次 {@code dsh --version}。 */
+/** Cache of version-check results: {@code dsh --version} runs once per executable (keyed by real path and
+ *  modification time). */
 const VERSION_CACHE = new Map<string, boolean>();
 
-/** 这个命令行 dsh 有没有 {@code acp} profile：0.2.0 起才内置；读不到版本按没有处理。 */
+/** Whether this command-line dsh has the {@code acp} profile: built in from 0.2.0 on; an unreadable version
+ *  counts as absent. */
 function supportsAcpProfile(command: string, env: NodeJS.ProcessEnv): boolean {
   const key = versionCacheKey(command);
   const cached = VERSION_CACHE.get(key);
@@ -265,7 +279,8 @@ function versionCacheKey(command: string): string {
 
 function readVersion(command: string, env: NodeJS.ProcessEnv): number[] | null {
   try {
-    // Windows 上命令行 dsh 可能是 `dsh.cmd`，execFile 不能直接跑批处理，同样交给 cmd.exe。
+    // On Windows the command-line dsh may be `dsh.cmd`, and execFile cannot run a batch file directly, so it goes
+    // through cmd.exe as well.
     const launch = shellLaunch(command, ["--version"], { env });
     const output = execFileSync(launch.command, launch.args, {
       encoding: "utf8",

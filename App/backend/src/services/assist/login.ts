@@ -1,15 +1,16 @@
 /**
- * 未登录时由 Memmy 代为发起登录。
+ * Memmy signs in on the user's behalf when an Agent is not logged in.
  *
- * <p>执行方选的 Agent 没登录时，最坏的情况是对方点完允许、等了很久才看到一句「执行失败」。
- * 这里在那一步接过来：用这个 Agent 引擎自带的登录命令在**执行方的电脑上**打开浏览器，
- * 她登录完成后用同样的参数重跑一次。Memmy 不读也不解密任何 App 自己的令牌——那些令牌只在
- * App 拉起引擎时注入，登录结果由命令行写进这个 Agent 自己的配置目录（{@code ~/.claude}、
- * {@code ~/.codex} 等），与 App 共用。</p>
+ * <p>When the Agent the executor picked is not logged in, the worst case is that the requester waits a long
+ * time after approving only to see "execution failed". This step takes over: it runs the Agent engine's own
+ * login command to open a browser <b>on the executor's computer</b>, and once she has signed in reruns the
+ * request with the same arguments. Memmy neither reads nor decrypts any of the App's own tokens — those are
+ * injected only when the App launches the engine, and the login result is written by the command line into
+ * that Agent's own config directory ({@code ~/.claude}, {@code ~/.codex} and so on), shared with the App.</p>
  *
- * <p>登录命令只接标准输出与标准错误，不接标准输入：这些命令都要靠浏览器完成，
- * 不应该要求有人在终端里粘贴东西。核实下来确实要交互终端的 Agent 在这里没有配置登录命令，
- * 只给出「登录后再试」的提示。</p>
+ * <p>Login commands only get stdout and stderr, never stdin: these commands all finish in the browser, so
+ * nothing should require someone to paste into a terminal. Agents verified to genuinely need an interactive
+ * terminal have no login command configured here; they only get a "sign in and try again" hint.</p>
  */
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -21,23 +22,30 @@ import { ASSIST_COMMAND_ENV, findExecutable, shellLaunch } from "./executables.j
 import { qwenWorkEngine } from "./recipes.js";
 import { assistEnv } from "./shell-env.js";
 
-/** 打开登录页后最多等这么久：超过就当这次登录没有完成。 */
+/** How long to wait after opening the login page: past this the login counts as not completed. */
 export const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 
-/** 查「是不是已经登录」的上限：只是读状态，不该等太久。 */
+/** Upper bound for the "is it signed in already" check: it only reads state and should not take long. */
 const LOGIN_STATUS_TIMEOUT_MS = 5_000;
 
-/** 一个 Agent 的登录命令：命令与参数。进程退出即代表登录完成（成功时退出码为 0）。 */
+/**
+ * The login command for one Agent: command and arguments. Process exit means the login finished (exit code 0 on
+ * success).
+ */
 export interface AssistLoginCommand {
   command: string;
   args: string[];
-  /** 登录进程也要带的环境变量：用 Memmy 自带运行环境跑适配器时要带 `ELECTRON_RUN_AS_NODE`。 */
+  /**
+   * Environment variables the login process also needs: `ELECTRON_RUN_AS_NODE` when running an adapter through Memmy's
+   * bundled runtime.
+   */
   env?: Record<string, string>;
 }
 
 /**
- * 覆盖某个 Agent 的登录命令：`MEMMY_ASSIST_LOGIN_<SOURCE_ID>=…`，值按空格切成命令与参数。
- * 与 {@link ASSIST_COMMAND_ENV} 同一套思路：对方升级后命令变了，不必改代码。
+ * Overrides the login command for one Agent: `MEMMY_ASSIST_LOGIN_<SOURCE_ID>=…`, with the value split on
+ * whitespace into command and arguments. Same idea as {@link ASSIST_COMMAND_ENV}: when the other side ships
+ * a renamed command there is no code change.
  */
 export function ASSIST_LOGIN_ENV(sourceId: string): string {
   return `MEMMY_ASSIST_LOGIN_${sourceId.toUpperCase().replace(/[^A-Z0-9]/gu, "_")}`;
@@ -45,27 +53,29 @@ export function ASSIST_LOGIN_ENV(sourceId: string): string {
 
 export interface AssistSignInLookupOptions {
   env?: NodeJS.ProcessEnv;
-  /** 适配器与协助状态目录，默认 {@code MEMMY_HOME} 或 {@code ~/.memmy}。 */
+  /** Adapter and assist state directory; defaults to {@code MEMMY_HOME} or {@code ~/.memmy}. */
   home?: string;
-  /** 已经准备好的适配器可执行文件；有它就不用再去找。 */
+  /** An adapter executable that is already prepared; when present no further lookup is needed. */
   adapterExecutable?: string | null;
   /**
-   * 适配器包内的入口 JS：有它时用 Memmy 自己的运行环境执行（这台电脑没有 node 也能跑），
-   * 与执行时用的是同一份适配器。
+   * The adapter package's entry JS: when present it runs on Memmy's own runtime (works on machines without
+   * node), using the same adapter copy as execution.
    */
   adapterEntry?: string | null;
-  /** QwenWork 应用包位置，测试可注入。 */
+  /** QwenWork app bundle locations; injectable in tests. */
   qwenWorkAppDirs?: readonly string[];
 }
 
 /**
- * 这个 Agent 自带的登录命令；没有可用命令时返回 null（只提示去登录，不代为发起）。
+ * The login command this Agent ships with; returns null when no usable command exists (only a sign-in hint,
+ * no sign-in on her behalf).
  *
  * <ul>
- *   <li>Claude Code：适配器的 {@code --cli auth login --claudeai}（把参数转给适配器自带的 CLI），
- *       没有适配器时用 PATH 上的 {@code claude auth login --claudeai}。两者都写 {@code ~/.claude}。</li>
- *   <li>Codex：适配器装出来的 {@code codex login}，没有再退回 PATH 上的 {@code codex login}。</li>
- *   <li>QwenWork：应用包里的 {@code qoderclicn login}。</li>
+ *   <li>Claude Code: the adapter's {@code --cli auth login --claudeai} (arguments forwarded to the CLI the
+ *       adapter ships with); without an adapter, {@code claude auth login --claudeai} on PATH. Both write
+ *       {@code ~/.claude}.</li>
+ *   <li>Codex: the {@code codex login} the adapter installed, falling back to {@code codex login} on PATH.</li>
+ *   <li>QwenWork: {@code qoderclicn login} inside the app bundle.</li>
  * </ul>
  */
 export function assistLoginCommand(
@@ -93,7 +103,8 @@ export function assistLoginCommand(
     return cli ? { command: cli, args: ["auth", "login", "--claudeai"] } : null;
   }
   if (sourceId === "codex") {
-    // 适配器把 codex 装在自己的 node_modules 里：优先用它那一份，与执行时用的是同一个引擎。
+    // The adapter installs codex inside its own node_modules: prefer that copy, which is the same engine used for
+    // execution.
     const bundled = bundledCodexExecutable(options.home, env);
     if (bundled) return { command: bundled, args: ["login"] };
     const cli = findExecutable("codex", env);
@@ -103,15 +114,16 @@ export function assistLoginCommand(
     const engine = qwenWorkEngine(env, options.qwenWorkAppDirs);
     return engine ? { command: engine, args: ["login"] } : null;
   }
-  // 其余 Agent（Cursor、OpenCode、OpenClaw、Hermes、DeepSeek Harness）：不代为登录，只提示。
+  // Other Agents (Cursor, OpenCode, OpenClaw, Hermes, DeepSeek Harness): no sign-in on her behalf, only a hint.
   return null;
 }
 
-/** 适配器装出来的 codex 可执行文件：先看 .bin，再退回包内的 bin。 */
+/** The codex executable the adapter installed: look in .bin first, then fall back to the package's own bin. */
 function bundledCodexExecutable(home: string | undefined, env: NodeJS.ProcessEnv): string | null {
   const binDir = join(adaptersDirectory(home), "node_modules", ".bin");
-  // Windows 上 npm 给每个 bin 同时装出 `codex.cmd`（批处理）与一个给 posix shell 用的同名无后缀脚本，
-  // 后者在 Windows 上跑不起来，所以先找 .cmd。macOS / Linux 上本来就只有无后缀那一个。
+  // On Windows npm installs both `codex.cmd` (a batch file) and an extensionless script of the same name for
+  // posix shells; the latter cannot run on Windows, so look for .cmd first. macOS / Linux only ever have the
+  // extensionless one.
   const candidates = process.platform === "win32"
     ? [join(binDir, "codex.cmd"), join(binDir, "codex.exe"), join(binDir, "codex")]
     : [join(binDir, "codex")];
@@ -134,10 +146,11 @@ function installedAdapterFor(sourceId: string, home: string | undefined): string
 }
 
 /**
- * 这个 Agent 现在是不是已经登录了：只有能读状态的才给得出答案，其余返回 null（不知道）。
+ * Whether this Agent is signed in right now: only those whose state can be read give an answer, the rest
+ * return null (unknown).
  *
- * <p>Codex 不查：它可以用 API Key 或自定义 provider（config.toml 里的 model_providers），
- * 只看 {@code auth.json} 在不在会误判。</p>
+ * <p>Codex is not checked: it works with an API key or a custom provider ({@code model_providers} in
+ * config.toml), so merely testing whether {@code auth.json} exists would misjudge it.</p>
  */
 export async function assistSignedIn(
   sourceId: string,
@@ -162,7 +175,7 @@ export async function assistSignedIn(
       }
     }
   } else if (sourceId === "qwenwork") {
-    // status 输出「Account: Not logged in」或「Logged in as …」。
+    // status prints `Account: Not logged in` or `Logged in as …`.
     command = qwenWorkEngine(env, options.qwenWorkAppDirs);
     args = ["status"];
   }
@@ -177,7 +190,7 @@ export async function assistSignedIn(
       return null;
     }
   }
-  // 输出形如「Account: Not logged in」或「Account: 用户名 / 邮箱」。
+  // The output looks like `Account: Not logged in` or `Account: user name / email`.
   const account = /^\s*account\s*:\s*(.+)$/imu.exec(output)?.[1]?.trim();
   if (!account) return null;
   return !/not logged in|not signed in|no account|^none$/iu.test(account);
@@ -187,7 +200,7 @@ export type AssistSignInOutcome = "ok" | "unsupported" | "failed" | "timeout" | 
 
 export interface AssistSignInOptions extends AssistSignInLookupOptions {
   sourceId: string;
-  /** 界面上显示的名字，用来拼「Claude Code 没有登录，已在浏览器打开登录页…」。 */
+  /** Name shown in the UI, used to compose "Claude Code is not signed in; the login page is open in your browser…". */
   name: string;
   onStep: (step: AssistStep) => void;
   signal: AbortSignal;
@@ -196,11 +209,12 @@ export interface AssistSignInOptions extends AssistSignInLookupOptions {
 }
 
 /**
- * 正在进行的登录：同一个 Agent 被几轮执行同时需要登录时只开一次浏览器。
- * 不同排查的请求现在会同时执行，同一个 Agent 的登录命令开两份会互相抢同一份凭据。
+ * Sign-ins in progress: when several executions need the same Agent signed in at once, only one browser opens.
+ * Requests from different investigations now run concurrently, and two login commands for the same Agent would
+ * fight over the same credentials.
  *
- * 这份登录不挂在某一轮的 signal 上：一轮被停了不该把还在等的另一轮一起判成已取消。
- * 用引用计数，等到最后一轮也不再等时才把它结束。
+ * This sign-in is not tied to any single run's signal: one run being stopped must not mark another run that is
+ * still waiting as cancelled. A reference count keeps it alive until the last waiter gives up.
  */
 interface SignInBatch {
   promise: Promise<AssistSignInOutcome>;
@@ -210,10 +224,12 @@ interface SignInBatch {
 const signingIn = new Map<string, SignInBatch>();
 
 /**
- * 替人发起一次登录并等它结束。返回结果由调用方决定后续文案（这里不改请求状态）。
- * 可以是 "ok" 的三种情况：已经登录（不必再开登录页）、登录进程正常退出、命令不支持。
+ * Signs in on the user's behalf and waits for it to finish. The caller decides what to say afterwards (the
+ * request state is not touched here). Three cases can yield "ok": already signed in (no login page needed),
+ * the login process exited cleanly, or the command is unsupported.
  *
- * <p>同一个 Agent 已经有登录在等：直接等那一次的结果，不再开第二个登录页。</p>
+ * <p>When the same Agent already has a sign-in waiting, wait for that result instead of opening a second
+ * login page.</p>
  */
 export async function signIn(options: AssistSignInOptions): Promise<AssistSignInOutcome> {
   if (options.signal.aborted) return "cancelled";
@@ -227,16 +243,16 @@ export async function signIn(options: AssistSignInOptions): Promise<AssistSignIn
   }
   batch.waiters += 1;
   try {
-    // 等同一份登录结果，但自己先被停止时不再继续等。
+    // Wait for the shared sign-in result, but stop waiting as soon as this run itself is stopped.
     return await raceAbort(batch.promise, options.signal);
   } finally {
     batch.waiters -= 1;
-    // 最后一轮也不再等了：登录页不必留着。
+    // No run is waiting any more: the login page does not need to stay open.
     if (batch.waiters <= 0) batch.controller.abort();
   }
 }
 
-/** 等一个已有的登录结果，但调用方自己停止时立即返回「已取消」。 */
+/** Wait for an existing sign-in result, returning "cancelled" immediately when the caller itself is stopped. */
 function raceAbort(pending: Promise<AssistSignInOutcome>, signal: AbortSignal): Promise<AssistSignInOutcome> {
   return new Promise<AssistSignInOutcome>((resolve) => {
     const onAbort = (): void => resolve("cancelled");
@@ -261,19 +277,20 @@ async function startSignIn(options: AssistSignInOptions): Promise<AssistSignInOu
     env,
     timeoutMs: options.statusTimeoutMs ?? LOGIN_STATUS_TIMEOUT_MS
   }).catch(() => null);
-  // 查到的状态比当前失败更可信：CLI 说已登录，就当作登录信息在，直接重试执行。
+  // A successfully read state is more trustworthy than the current failure: if the CLI says signed in, treat
+  // the credentials as present and retry the execution right away.
   if (signedIn === true) return "ok";
 
   const login = assistLoginCommand(options.sourceId, { ...pickLookup(options), env });
   if (!login) return "unsupported";
   if (options.signal.aborted) return "cancelled";
 
-  // 先让界面知道浏览器要开了：登录页在这一步弹出，她需要在浏览器里完成。
+  // Tell the UI a browser is about to open first: the login page appears at this step and she needs to finish there.
   options.onStep({ text: `${options.name} 没有登录，已在浏览器打开登录页，请在浏览器中完成登录` });
   return await waitForLogin(login, env, options.timeoutMs ?? LOGIN_TIMEOUT_MS, options.signal);
 }
 
-/** 只挑查询登录信息用的字段：其余是给执行流程的。 */
+/** Pick only the fields used for sign-in lookups; the rest belong to the execution flow. */
 function pickLookup(options: AssistSignInLookupOptions): AssistSignInLookupOptions {
   return {
     ...(options.home === undefined ? {} : { home: options.home }),
@@ -283,7 +300,7 @@ function pickLookup(options: AssistSignInLookupOptions): AssistSignInLookupOptio
   };
 }
 
-/** 拉起登录命令并等它退出；超时或点了停止都杀掉进程。 */
+/** Spawn the login command and wait for it to exit; kill the process on timeout or when stopped. */
 function waitForLogin(
   login: AssistLoginCommand,
   env: NodeJS.ProcessEnv,
@@ -295,8 +312,10 @@ function waitForLogin(
       resolve("cancelled");
       return;
     }
-    // 不接标准输入：登录靠浏览器完成，要求有人在终端里粘贴东西的 Agent 不在这里代为登录。
-    // Windows 上登录命令常是 `.cmd`（适配器与 npm 装出来的 CLI），同样要交给 cmd.exe（见 ./executables）。
+    // No stdin: sign-in completes in the browser, so Agents that would require someone to paste into a
+    // terminal do not get signed in on her behalf here.
+    // On Windows the login command is often a `.cmd` (adapters and npm-installed CLIs), which likewise has to
+    // go through cmd.exe (see ./executables).
     const launch = shellLaunch(login.command, login.args, { env });
     const child = spawn(launch.command, launch.args, {
       env: { ...env, ...(login.env ?? {}) },
@@ -315,7 +334,8 @@ function waitForLogin(
     const timer = setTimeout(() => settle("timeout"), timeoutMs);
     const onAbort = (): void => settle("cancelled");
     signal.addEventListener("abort", onAbort, { once: true });
-    // 登录命令的输出去哪了不重要，但不读会让子进程在管道写满时卡住。
+    // Where the login command's output goes does not matter, but not reading it would stall the child process
+    // once the pipe fills up.
     child.stdout?.resume();
     child.stderr?.resume();
     child.on("error", () => settle("failed"));
@@ -324,10 +344,11 @@ function waitForLogin(
 }
 
 /**
- * 跑一条只读命令取回标准输出（查登录状态用）。
+ * Run a read-only command and collect its stdout (used for sign-in status checks).
  *
- * <p>不看退出码：{@code claude auth status} 在未登录时会打印 JSON 然后以 1 退出（实测 0.100.0），
- * 按退出码判断会把它当成「查不到状态」。能不能读出登录状态以输出为准，读不出再当作不知道。</p>
+ * <p>The exit code is ignored: {@code claude auth status} prints JSON and then exits with 1 when not signed in
+ * (verified on 0.100.0), so judging by exit code would read it as "status unavailable". Whether the sign-in
+ * state can be read is decided by the output; if nothing can be read it counts as unknown.</p>
  */
 function runToEnd(
   command: string,

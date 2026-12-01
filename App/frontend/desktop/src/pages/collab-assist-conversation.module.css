@@ -1,6 +1,7 @@
 /*
- * 协助会话：外框沿用只读任务面板（collab-page.module.css 的 reader*），工具步骤沿用对话页的
- * agent-activity-* 全局样式，这里只画请求气泡、决定行、提示词与收到的内容这几块。颜色只用现有的薄荷绿主题变量。
+ * Assist session: the frame reuses the read-only task panel (reader* in collab-page.module.css) and tool steps
+ * reuse the global agent-activity-* styles from the conversation page, so this file only draws the request
+ * bubble, the decision line, prompts and received content. Colors come from the existing mint theme variables only.
  */
 
 .note {
@@ -10,7 +11,8 @@
   line-height: 1.6;
 }
 
-/* 两次检查的结论：次要文字，跟在请求与决定之后、提示词之前，不加图标、不加块。 */
+/* Verdicts of the two checks: secondary text, after the request and decision and before the prompt, with no icon or
+   block. */
 .checks {
   display: flex;
   flex-direction: column;
@@ -25,7 +27,7 @@
   line-height: 1.6;
 }
 
-/* 回传前隐藏了几处密钥：与上面两行同一套次要文字。 */
+/* Several secrets were hidden before delivering back: same secondary text as the two lines above. */
 .redacted {
   margin: 6px 0 0;
   color: var(--collab-ter, #8a9a96);
@@ -33,12 +35,13 @@
   line-height: 1.6;
 }
 
-/* 按协助规则跳过的那一步：状态文字换成「未执行（按协助规则跳过）」，颜色也回到次要色。 */
+/* A step skipped by assist rules: the status text becomes "not run (skipped by assist rules)" and the color returns
+   to secondary. */
 .skippedStep {
   color: var(--collab-ter, #8a9a96);
 }
 
-/* 发起方的请求：与对话里人说的话同一侧、同一种底色 */
+/* The requester's request: same side and same background as what a person says in a conversation */
 .requestSide {
   display: flex;
   flex-direction: column;
@@ -71,7 +74,8 @@
   font-weight: 650;
 }
 
-/* 背景单独成块：左侧一道竖线，与下方的事项分开。「背景」是行内标签，正文换行回到左边缘。 */
+/* Background gets its own block with a vertical rule on the left, separate from the items below. "Background" is an
+   inline label; body text wraps back to the left edge. */
 .requestReason {
   margin: 4px 0 8px;
   padding: 5px 9px;
@@ -79,7 +83,7 @@
   border-radius: 0 7px 7px 0;
   background: color-mix(in srgb, var(--color-canvas-oat, #f3f8f7) 50%, transparent);
   color: var(--collab-ink-2, #2a3a37);
-  /* 背景可以是多行：保留发起方写的换行。 */
+  /* Background can span several lines: keep the line breaks the requester wrote. */
   white-space: pre-wrap;
 }
 
@@ -99,12 +103,12 @@
   margin-top: 2px;
 }
 
-/* 请求附带的文本与脚本：在请求正文下面，紧凑一行式。 */
+/* Text and scripts attached to the request: under the request body, one compact line each. */
 .requestAttachments {
   margin-top: 6px;
 }
 
-/* 执行方的决定：一行居中的说明，两侧细线 */
+/* The executor's decision: one centered line with thin rules on both sides */
 .decision {
   display: flex;
   align-items: center;
@@ -182,7 +186,7 @@
   text-underline-offset: 2px;
 }
 
-/* 执行过程：左侧一道细线把说明与工具步骤归成一组，与下面的回复区分开 */
+/* Execution process: a thin rule on the left groups descriptions and tool steps, kept apart from the reply below */
 .process {
   display: flex;
   flex-direction: column;
@@ -192,7 +196,8 @@
   border-left: 2px solid var(--collab-line-soft, rgba(214, 223, 220, 0.45));
 }
 
-/* 过程里 Agent 的说明文字：比回复正文淡一档、小一号，与对话页的过程区一致 */
+/* Descriptions the agent writes during the process: one notch lighter and one size smaller than the reply body,
+   matching the process area of the conversation page */
 .processText {
   min-width: 0;
   --chat-md-root: 13.5px;
@@ -281,7 +286,7 @@
   margin-top: 6px;
 }
 
-/* 完整链条：每一段前面一行写明是哪一方、谁的哪个 Agent */
+/* The full chain: each segment is preceded by a line naming the side and whose agent */
 .side {
   display: flex;
   flex-direction: column;
@@ -298,7 +303,7 @@
   font-weight: 600;
 }
 
-/* 发起方记录里用户说的话：与对话页人说的话同一侧、同一种底色 */
+/* What the user said in the requester's record: same side and same background as what a person says in a conversation */
 .userSide {
   display: flex;
   justify-content: flex-end;
@@ -314,7 +319,7 @@
   --chat-md-root: 14px;
 }
 
-/* 发起方拿到结果的那一步：浅底细边框，与过程区分开 */
+/* The step where the requester receives the result: light fill with a thin border, kept apart from the process */
 .received {
   display: flex;
   flex-direction: column;
@@ -342,7 +347,7 @@
   overflow-wrap: anywhere;
 }
 
-/* 思考：默认收起，一行灰字预览，展开看全文 */
+/* Thinking: collapsed by default, previewed as one gray line, expands to the full text */
 .thinking {
   min-width: 0;
 }

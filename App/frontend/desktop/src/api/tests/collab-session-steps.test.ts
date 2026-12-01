@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHttpCollabClient } from "../collab-client.js";
 
 /**
- * 共享副本的 `steps` 是工具名的字符串数组；开发期间有一版上传的是对象（工具名 + 入参与输出摘要）。
- * 那些副本还在测试环境里，读到时要照常解析成工具名，不能整份会话解析失败。
+ * The `steps` of a shared copy are an array of tool-name strings; during development one version uploaded objects
+ * instead (tool name plus input and output summaries). Those copies are still in the test environment, so they have
+ * to
+ * be parsed into tool names as usual rather than failing the whole session parse.
  */
 const config: RuntimeConfig = { baseUrl: "http://127.0.0.1:18100", localToken: "test-token" };
 

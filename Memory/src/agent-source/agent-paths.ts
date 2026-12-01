@@ -103,16 +103,19 @@ export function resolveOpenclawConfigPath(
 }
 
 /**
- * Hermes 的主目录。
+ * Hermes' home directory.
  *
- * <p>官方 Windows 安装器用 {@code %LOCALAPPDATA%\hermes}（{@code install.ps1} 的
- * {@code $HermesHome} 默认值，命令发布在它下面的 {@code bin}）；macOS / Linux 是 {@code ~/.hermes}。
- * 按 {@code ~/.hermes} 去找，标准装的 Windows 机器上永远是空的，于是「本机有没有 Hermes」被误判成没有。</p>
+ * <p>The official Windows installer uses {@code %LOCALAPPDATA%\hermes} (the {@code $HermesHome} default in
+ * {@code install.ps1}, with the command published under its {@code bin}); macOS and Linux use {@code ~/.hermes}.
+ * Looking only under {@code ~/.hermes} is always empty on a Windows machine installed the standard way, so
+ * "does this machine have Hermes" is wrongly answered no.</p>
  *
- * <p>但 Windows 上不能只认新位置：升级前 Memmy 自己把 Hermes 的 skill 与 hook 装进了
- * {@code ~/.hermes}，那批用户的组件还留在那里。所以先看新位置在不在，不在而旧位置在就沿用旧位置，
- * 免得已装的组件突然「失联」、被当成没装而重装一份。两个都不存在时仍指新位置作为提示。
- * {@code HERMES_HOME} 依旧最优先。</p>
+ * <p>On Windows the new location cannot be the only one, though: before the upgrade Memmy itself installed
+ * Hermes' skill and hook into {@code ~/.hermes}, and those people still have the components there. So the new
+ * location is checked first, and when it is absent while the old one exists, the old one is kept, otherwise the
+ * already installed components would suddenly go missing and be treated as not installed and reinstalled. When
+ * neither exists, the new location is still returned as a hint. {@code HERMES_HOME} remains the highest
+ * priority.</p>
  */
 export function resolveHermesHomeDirectory(
   options: ResolveAgentPathOptions & { exists?: (path: string) => boolean } = {}
@@ -128,7 +131,8 @@ export function resolveHermesHomeDirectory(
     "hermes"
   );
   const exists = options.exists ?? existsSync;
-  // 新位置不在、旧位置在：这是升级前装过 Hermes 组件的机器，沿用旧位置。
+  // New location absent, old one present: this machine installed Hermes components before the upgrade, so the old
+  // location is kept.
   if (!exists(current) && exists(legacy)) return legacy;
   return current;
 }

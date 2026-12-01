@@ -1,12 +1,12 @@
 /**
- * 成员协助在消息流里的两张卡片。
+ * The two member assist cards in the message stream.
  *
- * 协助相关的两条消息由 Memmy 自己写进任务，正文包在标签里：
- * - `<memmy_assist_request>`：执行方任务的第一条消息（及同一次排查的后续请求），显示成请求卡片——
- *   谁的哪个 Agent 请求、第几次、背景、要做的事。交给模型的格式要求不在这条消息里。
- * - `<memmy_assist_result>`：结果回来后送回发起方任务的那条消息，显示成结果卡片。
+ * Memmy writes both assist messages into the task itself, with the body wrapped in tags:
+ * - `<memmy_assist_request>`: the first message of the executor's task (and later requests in the same
+ *   investigation), shown as a request card — whose agent asked, which attempt, background, what to do. The
+ *   format handed to the model is not part of this message.
  *
- * 模型读到的是完整原文；界面只把它换成卡片，不改写消息本身。
+ * The model reads the full text; the UI only turns it into a card and never rewrites the message itself.
  */
 import { useState, type ReactNode } from "react";
 import { CheckCircle2, ChevronDown, ChevronRight, CircleAlert } from "lucide-react";
@@ -21,8 +21,9 @@ export { parseAssistEnvelope, type AssistEnvelope } from "./collab-assist-protoc
 import styles from "./collab-assist-task.module.css";
 
 /**
- * 结果卡片额外要的东西：这一次请求本身（算「用时」与授权方式）与执行过程（由调用方建好传进来，
- * 因为执行过程要读协助详情，只有任务页知道客户端）。
+ * Extra input for the result card: the request itself (for the elapsed time and authorization mode) and the
+ * execution process, built by the caller and passed in, because reading it needs the assist detail and only the task
+ * page knows the client.
  */
 type Translate = (key: MessageKey, values?: Record<string, string>) => string;
 
@@ -38,8 +39,9 @@ export function AssistMessageCard(props: { envelope: AssistEnvelope; result?: As
 }
 
 /**
- * 接收方看到的那条协助请求：不再画卡片，换成一段可以直接放进标准会话气泡的 Markdown。
- * 输入框上方的胶囊已经写着「谁的哪个 Agent 请求」，气泡里只留请求本身：背景与要做的事。
+ * The assist request as the receiver sees it: no card, but Markdown that fits a standard session bubble.
+ * The chip above the input box already says whose agent asked, so the bubble keeps only the request itself:
+ * background and what to do.
  */
 export function assistRequestBubbleText(envelope: AssistEnvelope, t: Translate): string {
   const { attrs, lines } = envelope;
@@ -85,12 +87,12 @@ function AssistRequestMessage(props: { envelope: AssistEnvelope }) {
   );
 }
 
-/** 正文超过这么多字时先收起：逐项结果已经给出要点，正文按需展开。 */
+/** Collapse the body past this length: the itemized result already gives the gist, and the body expands on demand. */
 const REPLY_PREVIEW_CHARS = 280;
 
 function AssistResultMessage(props: { envelope: AssistEnvelope; result: AssistResultExtra | null }) {
   const { t } = useTranslation();
-  // 正文太长时先收起；整张卡片另外可以整体收起（段头那一下）。
+  // Collapse a long body first; the whole card can also collapse (the section header).
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState(true);
   const { attrs, lines } = props.envelope;
@@ -99,7 +101,8 @@ function AssistResultMessage(props: { envelope: AssistEnvelope; result: AssistRe
   const name = attrs.from ?? "";
   const agent = attrs.agent ?? "";
   const sourceId = agentSourceIdOf(agent);
-  // 「用时 9 秒 · 30 分钟内直接执行（到 15:50）」：这一段原来写在请求卡片底部，结果回写后归到结果这一侧。
+  // "Took 9s · runs directly within 30 minutes (until 15:50)": this line used to sit at the bottom of the request
+  // card and moves to the result side once the result is written back.
   const ran = props.result ? runMeta(props.result.request, t) : "";
   return (
     <div className={styles.request} data-collab-assist-result="">
@@ -156,8 +159,9 @@ function AssistResultMessage(props: { envelope: AssistEnvelope; result: AssistRe
 }
 
 /**
- * 这次执行的时间：用时与授权方式。「30 分钟内直接执行（到 15:50）」按当时给的授权算，
- * 不随授权过期变成「已结束」——它记的是这一次怎么跑的。
+ * The timing of this run: elapsed time and authorization mode. "runs directly within 30 minutes (until 15:50)"
+ * reflects the grant given at the time and does not turn into "finished" when it expires — it records how this one
+ * run went.
  */
 function runMeta(request: AssistRequest, t: Translate): string {
   const parts: string[] = [];
@@ -173,7 +177,7 @@ function runMeta(request: AssistRequest, t: Translate): string {
   return parts.join(" · ");
 }
 
-/** 结果里写的是 Agent 的名字：换回标识以便取图标。 */
+/** The result mentions the agent's name: map it back to the id to look up the icon. */
 export function agentSourceIdOf(name: string): string | null {
   const ids: Record<string, string> = {
     Memmy: "memmy",

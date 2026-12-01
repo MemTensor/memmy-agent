@@ -117,7 +117,8 @@ export async function runMemmyProject(argv: readonly string[], deps: MemmyProjec
     const query = rest.join(" ").trim();
     if (!query) throw new Error("knowledge search 需要检索问题");
     const project = optionString(parsed, "project")?.trim();
-    // 指定了项目就先把名字换成 id：同名项目在这里一次问清，不让云端或用户再猜一轮。
+    // With a project given, resolve the name to an id first: projects sharing a name are settled once here, rather
+    // than another round against the cloud or the user.
     const target = project ? text((await resolveProject(deps, project)).id) : "";
     const running = runningConversation(deps.env ?? process.env);
     const result = await localApi(deps, "POST", "/api/collab/knowledge/search", { query, ...(target ? { project: target } : {}), ...(running ?? {}) });
@@ -161,7 +162,8 @@ export async function runMemmyProject(argv: readonly string[], deps: MemmyProjec
     if (!raw) {
       throw new Error("session read 需要 Memmy 任务链接或任务 ID");
     }
-    // 搜索结果的 `任务ID#轮次` 本身就是读取范围：和 --turns 等价，不用再猜轮次从几开始。
+    // A `taskID#turn` from search results already states the read range: it equals `--turns`, so no guessing where the
+    // turns start.
     const { reference, turn } = parseTurnCoordinate(raw);
     const view = readView(parsed);
     if (turn !== undefined && Object.keys(view).length) {
@@ -183,7 +185,7 @@ export async function runMemmyProject(argv: readonly string[], deps: MemmyProjec
       throw new Error("session add 的 --agent 与 --file 要一起用");
     }
     if (agentName && file) {
-      // 用户添加的 Agent：内容由它自己整理成 JSON，上传成功后删掉这个文件。
+      // An agent the user added: it shapes the content into JSON itself, and the file is deleted once the upload succeeds.
       const source = optionString(parsed, "source")?.trim();
       const submission = await readSubmission(file, agentName, source);
       const result = await localApi(deps, "POST", "/api/collab/sessions/add", {
@@ -204,7 +206,7 @@ export async function runMemmyProject(argv: readonly string[], deps: MemmyProjec
   }
   if (action === "share") {
     if (rest.length) throw new Error("session share 不接受额外参数，用 --project 指定项目名称");
-    // 只有在 Memmy 自己的任务里才知道这条任务的会话 id：exec 把当前会话写进环境变量。
+    // The session id of a task is only known inside a Memmy task: exec writes the current session into an environment variable.
     const conversationId = (deps.env ?? process.env).MEMMY_TASK_ID?.trim() ?? "";
     if (!conversationId) {
       throw new Error("只能在 Memmy 的任务里使用 session share；其他 Agent 中用 memmy-project session add 把当前会话加入项目。");
@@ -240,10 +242,11 @@ export async function runMemmyProject(argv: readonly string[], deps: MemmyProjec
  * current task can be added without guessing among others in the directory.
  */
 export function runningConversation(env: NodeJS.ProcessEnv): { sourceId: string; conversationId: string } | undefined {
-  // Memmy 自己的任务：exec 把当前会话写进 MEMMY_TASK_ID，加入 / 共享都按这一条走。
+  // A Memmy task of its own: exec writes the current session into MEMMY_TASK_ID, and adding or sharing goes by that one.
   const memmy = env.MEMMY_TASK_ID?.trim();
   if (memmy) return { sourceId: "memmy", conversationId: memmy };
-  // DeepSeek Harness 每次执行命令都重新注入 DSH_SESSION_ID（并去掉继承来的 DSH_*），它就是当前这条会话。
+  // DeepSeek Harness re-injects DSH_SESSION_ID on every command it runs (and strips inherited DSH_* values), and
+  // that is the current session.
   const dsh = env.DSH_SESSION_ID?.trim();
   if (dsh) return { sourceId: "deepseek_harness", conversationId: dsh };
   const cursor = env.CURSOR_CONVERSATION_ID?.trim();
@@ -265,8 +268,8 @@ async function listProjects(deps: MemmyProjectDeps): Promise<Record<string, unkn
 }
 
 /**
- * Member names per project: an agent matches「让李四看一下」to `--member` with them. One request per project
- * (at most ten members each); a project whose members cannot be read just shows the count.
+ * Member names per project: an agent uses them to turn a request like "ask Li Si to take a look" into `--member`.
+ * One request per project (at most ten members each); a project whose members cannot be read just shows the count.
  */
 async function memberNames(deps: MemmyProjectDeps, projects: readonly Record<string, unknown>[]): Promise<Map<string, string[]>> {
   const names = new Map<string, string[]>();
@@ -293,7 +296,8 @@ function formatProjects(projects: readonly Record<string, unknown>[], names: Rea
     const receivers = Array.isArray(project.assistReceivers)
       ? project.assistReceivers.filter(isRecord).map((member) => text(member.name).trim()).filter(Boolean)
       : null;
-    // 旧版本的本机后端不返回这一项：那时不写，免得被读成「没有人接收」。
+    // An older local backend does not return this field: then nothing is written, so it is not read as "nobody
+    // receives assist requests".
     const assist = receivers === null ? "" : ` · 接收协助：${receivers.length ? receivers.join("、") : "无人开启"}`;
     return `${text(project.name)} · ${people}${assist} · ${count(project.sessionCount)} 个任务`;
   });
@@ -368,7 +372,8 @@ function formatSearchLine(session: Record<string, unknown>): string {
   if (!first) {
     return `${text(session.id)}  ${text(session.title)}  ${meta}`;
   }
-  // 第一处命中放进标题行的坐标里，其余各占一行缩进：Agent 读到 `ID#轮次` 就能直接去读那一轮。
+  // The first hit goes into the coordinate on the title line and the rest take an indented line each: an agent
+  // reading `ID#turn` can go straight to that turn.
   const lines = [`${text(session.id)}#${first.turnNo}  ${text(session.title)}  ${meta}`];
   if (first.snippet) lines.push(`    ${first.snippet}`);
   for (const hit of hits.slice(1)) {
@@ -382,7 +387,8 @@ interface TurnHit {
   snippet: string;
 }
 
-/** 云端在正文里找到的轮次与片段；旧云端没有这个字段时为空，按原来的单行输出。 */
+/** Turns and snippets the cloud found in the body; empty when an older cloud has no such field, so the single-line
+ * output stays as before. */
 function searchHits(session: Record<string, unknown>): TurnHit[] {
   if (!Array.isArray(session.hits)) return [];
   return session.hits
@@ -391,7 +397,8 @@ function searchHits(session: Record<string, unknown>): TurnHit[] {
     .filter((hit) => Number.isInteger(hit.turnNo) && hit.turnNo > 0);
 }
 
-/** `任务ID#轮次` 或 `链接#轮次`：`#` 之后是从 1 开始的轮次，其余部分仍按链接或 ID 解析。 */
+/** `taskID#turn` or `link#turn`: whatever follows `#` is the turn number starting at 1, and the rest is still parsed
+ * as a link or an id. */
 export function parseTurnCoordinate(reference: string): { reference: string; turn?: number } {
   const match = /^(.*?)#(\d+)$/u.exec(reference.trim());
   if (!match) return { reference: reference.trim() };
@@ -429,8 +436,10 @@ async function localApi(
 }
 
 /**
- * 带上发起方会话调用本机接口。桌面端可能比命令行旧（启动脚本先跑 checkout 的命令行），旧接口不认这个字段时回 400，
- * 这时去掉它再试一次：协助照常进行，只是协助会话里没有发起方的记录。
+ * Calls the local API together with the requester's session. The desktop app may be older than the command line
+ * (the start script runs the command line from the checkout), and an older API rejects this field with 400; then the
+ * field is dropped and the call retried: the assist still goes ahead, only the assist session has no record of the
+ * requester.
  */
 async function withRequesterSession(
   deps: MemmyProjectDeps,
@@ -448,7 +457,7 @@ async function withRequesterSession(
   }
 }
 
-/** 发起方在哪个 Agent 的哪一条会话里。 */
+/** Which session of which agent the requester is in. */
 interface AssistRequesterSession {
   sourceId: "memmy" | "deepseek_harness";
   sessionId: string;
@@ -456,9 +465,11 @@ interface AssistRequesterSession {
 }
 
 /**
- * 发起方会话：本机据此读出发起这次协助的那一轮，双方在协助会话里都能看到。目前读得到的只有 Memmy 与
- * DeepSeek Harness：Memmy 是 MEMMY_TASK_ID；DeepSeek Harness 是 DSH_SESSION_ID 加 DSH_SESSION_JSONL（记录文件的绝对路径，
- * 只是位置提示，首次写盘前可能还不存在，所以只记下路径，由本机之后再读）。
+ * The requester's session: the machine reads the turn that started this assist from it, and both sides then see it
+ * in the assist session. Only Memmy and DeepSeek Harness are readable today: Memmy through MEMMY_TASK_ID,
+ * DeepSeek Harness through DSH_SESSION_ID plus DSH_SESSION_JSONL (the absolute path of its record file, which is
+ * only a location hint — the file may not exist before the first write — so the path is merely noted and read later
+ * on the machine).
  */
 export function requesterSessionFrom(env: NodeJS.ProcessEnv): AssistRequesterSession | undefined {
   const memmy = env.MEMMY_TASK_ID?.trim();
@@ -515,8 +526,8 @@ function text(value: unknown): string {
 }
 
 /**
- * 读取用户添加的 Agent 交上来的任务文件：`{ title, turns: [{ question, reply, at? }] }`。
- * 内容由那个 Agent 整理，这里只做形状校验，不做改写。
+ * Reads the task file an agent the user added hands over: `{ title, turns: [{ question, reply, at? }] }`.
+ * That agent shapes the content; this only validates the shape and never rewrites it.
  */
 async function readSubmission(
   file: string,
@@ -557,27 +568,29 @@ async function readSubmission(
 }
 
 /**
- * 交给运行时的机器可读标记：这一轮发过协助请求。
+ * A machine-readable marker handed to the runtime: this turn has sent an assist request.
  *
- * 只有 Memmy 的 exec 认它：运行时（`App/memmy-agent` 的 runner）看到这一行就把它从输出里剥掉（模型看不到），
- * 并给它这次调用的事件打上 `assist_request_id`；界面据此知道这一轮的正文属于工作过程，不必去猜命令文本
- * （`grep assist ask`、`assist ask --help` 这类操作不会被误判）。手动在终端跑时它只是一行普通输出。
+ * Only Memmy's exec recognises it: the runtime (the runner in `App/memmy-agent`) strips this line from the output
+ * (the model never sees it) and tags the event of this call with `assist_request_id`; the interface then knows that
+ * this turn's body is working process and does not have to work it out from the command text (`grep assist ask` or
+ * `assist ask --help` are not mistaken for one). Run by hand in a terminal it is just an ordinary output line.
  *
- * 两边用的是同一个协议值：改这里要同步 `App/memmy-agent/src/core/agent-runtime/runner.ts` 的
- * ASSIST_REQUEST_MARKER_PATTERN。
+ * Both sides use the same protocol value: changing it here means syncing ASSIST_REQUEST_MARKER_PATTERN in
+ * `App/memmy-agent/src/core/agent-runtime/runner.ts`.
  */
 export const ASSIST_REQUEST_MARKER = "memmy-assist-request";
 
-/** 标记行单独一行放末尾，便于调用方按整行剥掉。 */
+/** The marker line sits on a line of its own at the end, so a caller can strip it whole. */
 function assistRequestMarkerLine(requestId: string): string {
   return requestId ? `\n${ASSIST_REQUEST_MARKER} ${requestId}` : "";
 }
 
 /**
- * 成员协助：请另一位成员的电脑执行任务。
+ * Member assist: ask another member's machine to run a task.
  *
- * `ask` 只写要做的事与原因，不指定由哪个 Agent 执行——那由对方决定。同一次排查的后续请求带
- * `--continue <请求 id>`，对方在同一个会话里续跑，她的 Agent 记得前面查过什么。
+ * `ask` states only what has to be done and why, never which agent should do it — the executor decides that.
+ * Follow-up requests for the same investigation carry `--continue <request id>`, so the executor keeps going in the
+ * same session and their agent remembers what was already checked.
  */
 async function runAssist(
   deps: MemmyProjectDeps,
@@ -594,16 +607,20 @@ async function runAssist(
     }
     const thread = optionString(parsed, "continue")?.trim();
     const wait = parsed.options.wait === true || parsed.options.wait === "true";
-    // 先校请求文件再查项目：自己手里的内容不对时，不必跑一趟项目列表。
+    // Validate the request file before resolving the project: when the content in hand is wrong there is no point
+    // making a trip to the project list.
     const request = await readAssistFile(file);
     const env = deps.env ?? process.env;
-    // 发起方是哪个 Agent：对方弹窗里要说明「他的 Codex 需要……」，所以把它带上去。
+    // Which agent the requester is: the receiver's dialog has to say "their Codex needs ...", so it is carried along.
     const via = optionString(parsed, "via")?.trim() || requestingAgentName(env);
-    // 在 Memmy 的任务里发起：记下这条任务，结果回来后自动送回来，Memmy 不必守着等。
+    // Started inside a Memmy task: record that task, so the result is delivered back automatically and Memmy does
+    // not have to wait for it.
     const sourceTask = env.MEMMY_TASK_ID?.trim();
-    // Memmy 的任务记录由 sourceTask 找得到；其余读得到记录的 Agent（DeepSeek Harness）另带会话与记录路径。
+    // A Memmy task record is found through sourceTask; other agents whose records can be read (DeepSeek Harness)
+    // also carry the session and its record path.
     const session = requesterSessionFrom(env);
-    // 项目名换成完整 id 再发：同名时先把候选摆给用户，不让云端拿一个名字去猜。
+    // Resolve the project name to its full id before sending: when names collide the candidates are put to the
+    // user first, instead of leaving the cloud to guess from a name.
     const projectId = text((await resolveProject(deps, project)).id);
     const created = await withRequesterSession(deps, "/api/collab/assist/requests", {
       project: projectId,
@@ -615,10 +632,11 @@ async function runAssist(
     }, session?.sourceId === "memmy" ? undefined : session);
     const requestId = isRecord(created.request) ? text(created.request.id) : "";
     const sent = typeof created.text === "string" ? created.text : `已发送协助请求 ${requestId}。`;
-    // 正文很长又没带附件：对方多半得自己重写一做，提一句就好，不拦着发。
+    // Long body without attachments: the receiver most likely has to rewrite the work themselves, so it is
+    // mentioned without holding the request back.
     const hint = longBodyHint(request);
     if (!wait || !requestId) return `${sent}${hint}${assistRequestMarkerLine(requestId)}`;
-    // --wait 在本轮里等结果：等待期间可以继续做别的，结果回来再接着分析。
+    // --wait waits for the result within this turn: other work can go on meanwhile and the analysis picks up when it arrives.
     const waited = await waitForAssist(deps, requestId, waitTimeoutMs(parsed), session);
     return `${sent}${hint}\n\n${text(waited.text)}${assistRequestMarkerLine(requestId)}`;
   }
@@ -631,7 +649,8 @@ async function runAssist(
   if (action === "status") {
     let requestId = rest[0]?.trim();
     if (!requestId) {
-      // 换了对话、手里没有请求 ID：按项目与成员找最近一次发给她的请求。
+      // A new conversation without the request id in hand: find the most recent request sent to that member by
+      // project and member.
       const project = optionString(parsed, "project")?.trim();
       const member = optionString(parsed, "member")?.trim();
       if (!project || !member) throw new Error("assist status 用请求 ID，或用 --project 与 --member 查最近一次发给这位成员的请求");
@@ -639,8 +658,9 @@ async function runAssist(
       if (!latest) return `最近 30 天里没有你发给${member}的协助请求。`;
       requestId = text(latest.id);
     }
-    // 由本机后端写这段话：第一次读到终态时，它就是发起方 Agent 收到的内容，会记进协助会话。
-    // 旧版后端没有这个接口时退回读详情、在这里格式化。
+    // The local backend writes this text: the first time a terminal state is read it is what the requester's agent
+    // receives, and it is recorded in the assist session. An older backend without this endpoint falls back to
+    // reading the details and formatting them here.
     const status = await withRequesterSession(deps, `/api/collab/assist/requests/${encodeURIComponent(requestId)}/status`, {},
       requesterSessionFrom(deps.env ?? process.env)).catch(() => null);
     if (status && typeof status.text === "string") return status.text;
@@ -664,7 +684,8 @@ async function runAssist(
       }
       requestId = text(found[0]!.id);
     }
-    // 请求已经结束时云端回 409：不是故障，照实说没有可撤回或停止的。
+    // The cloud answers 409 once the request has ended: not a failure, so say straight out that there is nothing
+    // to withdraw or stop.
     const result = await localApi(deps, "POST", `/api/collab/assist/requests/${encodeURIComponent(requestId)}/cancel`)
       .catch((error: unknown) => {
         if ((error as { status?: number }).status === 409) return null;
@@ -692,13 +713,15 @@ async function runAssist(
   throw new Error(`未知命令：assist ${action ?? ""}\n\n${USAGE}`);
 }
 
-/** 背景与规范的上限，与云端、看板一致。 */
+/** Upper bound on a project's background and guidelines, matching the cloud and the board. */
 const INSTRUCTIONS_MAX_CHARS = 10_000;
 
 /**
- * 项目的背景与规范：成员都能看，只有所有者能改。写入是整篇替换，没有增量修改。
+ * A project's background and guidelines: every member can read them, only the owner can change them. A write
+ * replaces the whole text; there is no incremental edit.
  *
- * <p>命令只负责读写与权限校验；「改成什么」由 Agent 与用户商量，命令不替它拟内容。</p>
+ * <p>The command only reads, writes and checks permissions; what the text should become is worked out between the
+ * agent and the user, and the command never drafts it.</p>
  */
 async function runInstructions(
   deps: MemmyProjectDeps,
@@ -718,7 +741,8 @@ async function runInstructions(
     if (!current) return `项目「${projectName}」还没有设定背景与规范（你是${role}）。`;
     return `项目「${projectName}」的背景与规范（你是${role}）：\n\n${current}`;
   }
-  // 背景与规范对这个项目所有成员的任务生效：只由所有者改，管理员与成员一律拒绝，避免 Agent 绕开界面权限。
+  // Background and guidelines apply to every member's tasks in this project, so only the owner changes them:
+  // admins and members are refused outright, so an agent cannot step around the interface's permissions.
   if (text(project.role) !== "owner") {
     throw new Error(`只有项目所有者能修改背景与规范；你在项目「${projectName}」里是${instructionRoleLabel(text(project.role))}，不能写入。可以请项目所有者修改。`);
   }
@@ -731,10 +755,12 @@ async function runInstructions(
   if (chars > INSTRUCTIONS_MAX_CHARS) {
     throw new Error(`背景与规范不超过 ${INSTRUCTIONS_MAX_CHARS} 字，这一版有 ${chars} 字，先精简再写`);
   }
-  // 与云端内容一样就不写：用户刚说过的话不必再落一次盘，也免得多出一个「改动」时间。
+  // Identical to the cloud's copy, so nothing is written: text the user just said need not be stored again, and no
+  // extra "changed" timestamp is created.
   if (instructions === current) return `项目「${projectName}」的背景与规范没有变化，没有写入。`;
   const id = text(project.id);
-  // 本机接口把云端返回的项目原样带回来：带回来的正是刚写的全文，才说明云端已经收下。
+  // The local API hands back the project as the cloud returned it: only when the echo is exactly what was just
+  // written has the cloud accepted it.
   const result = await localApi(deps, "PATCH", `/api/collab/projects/${encodeURIComponent(id)}`, { instructions });
   const echoed = isRecord(result.project) ? text(result.project.instructions).trim() : "";
   const lines = [instructions.length
@@ -746,7 +772,7 @@ async function runInstructions(
   return lines.join("\n");
 }
 
-/** 角色在用者面前的叫法：命令回给 Agent 的话直接转述给用户。 */
+/** The role as the person sees it: whatever the command tells the agent is passed on to the user verbatim. */
 function instructionRoleLabel(role: string): string {
   if (role === "owner") return "所有者";
   if (role === "admin") return "管理员";
@@ -754,10 +780,12 @@ function instructionRoleLabel(role: string): string {
 }
 
 /**
- * 按 id、id 的前几位或名称找项目。命令之间共用这一处，免得「能不能用 # 开头的那一段」各说一套。
+ * Finds a project by id, by the leading digits of its id, or by name. Every command shares this one place, so they
+ * do not each decide differently whether a leading `#` segment may be used.
  *
- * <p>id 前缀排在名称前面：同名项目的候选里给出的就是这一段，用户念回来的必须认。
- * 用户从候选里抄 `#a1b2c3` 时连 `#` 一起带上了，也照认。</p>
+ * <p>Id prefixes are matched before names: the candidates shown for projects sharing a name are given in that form
+ * and what the user reads back has to be accepted. A `#a1b2c3` copied from those candidates, `#` included, is
+ * accepted as well.</p>
  */
 function matchProjects(projects: readonly Record<string, unknown>[], reference: string): Record<string, unknown>[] {
   const value = reference.trim();
@@ -773,9 +801,10 @@ function matchProjects(projects: readonly Record<string, unknown>[], reference: 
   return projects.filter((item) => text(item.name).toLowerCase() === folded);
 }
 
-/** 项目 id 在候选里露多少位：够分开同名的，也够用户念回来。 */
+/** How many digits of a project id are shown in candidates: enough to tell projects sharing a name apart, and
+ * enough for the user to read back. */
 const PROJECT_TAG_CHARS = 8;
-/** 候选里各写几条：再多也帮不上认项目，只会把输出拉长。 */
+/** How many entries are written per candidate: more would not help recognise the project, only lengthen the output. */
 const CANDIDATE_TASK_COUNT = 3;
 const CANDIDATE_MEMBER_COUNT = 6;
 
@@ -784,7 +813,8 @@ function projectTag(id: string): string {
 }
 
 /**
- * 项目最近共享的几条任务：云端已按最近交互倒序，取前几条即可。读不到时当没有，不影响选项目。
+ * A few of the tasks most recently shared to a project: the cloud already orders them by recent interaction, so
+ * taking the first few is enough. When they cannot be read they count as none, and choosing a project is unaffected.
  */
 async function recentTasks(deps: MemmyProjectDeps, projectId: string): Promise<string[]> {
   if (!projectId) return [];
@@ -799,11 +829,13 @@ async function recentTasks(deps: MemmyProjectDeps, projectId: string): Promise<s
 }
 
 /**
- * 同名项目摆给用户看的两样东西：谁在里面、最近在聊什么。有这两样通常就读得出是哪一个，
- * 不必把 id、角色、创建时间、任务总数一起塞上去。两个都没有任务的同名项目谁也分不出来，
- * 那时写「还没有任务」让用户自己判断。
+ * The two things shown to the user for projects sharing a name: who is in it, and what was discussed lately. With
+ * those two it is usually clear which one is meant, without also stuffing in the id, the role, the creation time
+ * and the task count. Two projects of that name that both have no task cannot be told apart either, and then
+ * "no tasks yet" is written so the user decides.
  *
- * <p>只在真的分不出来时才取一次：成员与任务各一次请求，读不到就少写一行。</p>
+ * <p>The requests are made only when the name really is ambiguous: one for members and one for tasks, and a line
+ * is simply left out when a read fails.</p>
  */
 async function projectCandidateCard(deps: MemmyProjectDeps, matched: readonly Record<string, unknown>[]): Promise<string> {
   const name = text(matched[0]!.name);
@@ -825,8 +857,9 @@ async function projectCandidateCard(deps: MemmyProjectDeps, matched: readonly Re
 }
 
 /**
- * 按名称或 id 找项目；分不出来时把候选摆出来，不替人挑一个。
- * 用 `/api/collab/projects` 的成员视图：它带着本人的角色与当前的背景与规范，读与写都用这一份。
+ * Finds a project by name or id; when the answer is ambiguous the candidates are shown and no choice is made for the
+ * person. Uses the member view of `/api/collab/projects`: it carries the person's own role and the current background
+ * and guidelines, and reads and writes both go through it.
  */
 async function resolveProject(deps: MemmyProjectDeps, reference: string): Promise<Record<string, unknown>> {
   const projects = await listProjects(deps);
@@ -835,12 +868,14 @@ async function resolveProject(deps: MemmyProjectDeps, reference: string): Promis
   const matched = matchProjects(projects, reference);
   if (matched.length === 1) return matched[0]!;
   if (matched.length > 1) throw new Error(await projectCandidateCard(deps, matched));
-  // 找不到时把手里有的列出来：名字记错一半是最常见的情况，这时应当能指着改。
+  // When nothing matches, list what is available: a name half-remembered is the common case, and then the user
+  // should be able to point at the right one.
   const names = projects.map((project) => `${text(project.name)} ${projectTag(text(project.id))}`.replace(/\s+$/u, ""));
   throw new Error(`没有项目「${reference}」，或你不是项目成员。\n你加入的是：${names.join("、")}\n用其中之一的名称或 # 片段重试。`);
 }
 
-/** 发起协助请求的 Agent 名称：外部 Agent 用它在记录里的名字，认不出来时退回 Memmy。 */
+/** Name of the agent sending an assist request: an external agent goes by the name in its record, and Memmy is the
+ * fallback when it cannot be recognised. */
 export function requestingAgentName(env: NodeJS.ProcessEnv): string {
   const running = runningConversation(env);
   const names: Record<string, string> = {
@@ -854,8 +889,9 @@ export function requestingAgentName(env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * 一次等多久：默认 90 秒。Agent 执行命令有超时（Claude Code 默认 2 分钟），等太久会被中途杀掉；
- * 没结束时命令会说明进展与下一条命令，由 Agent 再等一轮。
+ * How long one wait lasts: 90 seconds by default. Agents time out on commands (Claude Code defaults to 2 minutes),
+ * and a wait that runs too long gets killed halfway; while nothing has finished the command reports progress and the
+ * next command to run, and the agent waits another round.
  */
 function waitTimeoutMs(parsed: ParsedArgs): number {
   const raw = optionString(parsed, "timeout")?.trim();
@@ -865,7 +901,8 @@ function waitTimeoutMs(parsed: ParsedArgs): number {
   return Math.min(seconds, 16 * 60) * 1000;
 }
 
-/** 在本轮里等结果：等不到就把当前状态告诉 Agent，不假装完成。 */
+/** Waits for the result within this turn: when it does not arrive, the current status goes to the agent rather than
+ * pretending it finished. */
 async function waitForAssist(
   deps: MemmyProjectDeps,
   requestId: string,
@@ -876,12 +913,12 @@ async function waitForAssist(
     { timeoutMs: Math.min(timeoutMs, 16 * 60 * 1000) }, session, timeoutMs + 15_000);
 }
 
-/** 请求 id 显示前 6 位：与 Memmy 里显示的短 id 一致。 */
+/** Shows the first 6 digits of a request id, matching the short id shown in Memmy. */
 function shortRequestId(id: string): string {
   return id.replace(/-/gu, "").slice(0, 6).toUpperCase();
 }
 
-/** 一条还没结束的请求在列表里的状态：只说等什么，不展开。 */
+/** Status of an unfinished request in the list: only says what is being waited for, nothing more. */
 function requestStatusLabel(status: string): string {
   if (status === "pending") return "等待对方授权";
   if (status === "confirm") return "等待对方确认";
@@ -890,8 +927,8 @@ function requestStatusLabel(status: string): string {
 }
 
 /**
- * 本人发给某位成员、在某项目里还没结束的请求。`--project --member` 找的就是它们：
- * 恰好一条直接处理，多条就让用户指定 ID，不猜。
+ * Requests the person sent to one member in one project that have not ended: this is what `--project --member`
+ * finds. Exactly one is handled directly, several and the user names the id; nothing is guessed.
  */
 async function openRequestsTo(
   deps: MemmyProjectDeps,
@@ -916,8 +953,8 @@ async function openRequestsTo(
 }
 
 /**
- * 本人最近一次发给某位成员的请求（不论是否结束）：用户在新对话里问「看看李四的协助结果」时，Agent 手里没有请求 ID，
- * 按项目与成员取最近的一次。
+ * The latest request the person sent to one member (ended or not): when the user asks "how did Li Si's assist go"
+ * in a new conversation, the agent has no request id in hand and takes the most recent one by project and member.
  */
 async function latestRequestTo(
   deps: MemmyProjectDeps,
@@ -940,7 +977,8 @@ async function latestRequestTo(
   return latest;
 }
 
-/** 执行方标识换成名字：命令行与界面用同一套叫法；认不出来时退回标识。 */
+/** Turns an executor's identifier into a name: command line and interface use the same names; an unrecognised one
+ * falls back to the identifier. */
 function assistAgentLabel(sourceId: string): string {
   const names: Record<string, string> = {
     memmy: "Memmy",
@@ -959,8 +997,9 @@ function assistAgentLabel(sourceId: string): string {
 }
 
 /**
- * 停止这次执行的人，按看的人换成「你」：本人停的就是「你停止了这次执行」。
- * 旧后端不给 stoppedBy 时按执行方算（那时只有执行方能停）。
+ * Who stopped this execution, turned into "you" from the reader's point of view: stopping it yourself reads "you
+ * stopped this execution". An older backend that gives no stoppedBy is taken as the executor (only the executor
+ * could stop back then).
  */
 function stoppedText(request: Record<string, unknown>): string {
   const byRequester = text(request.stoppedBy) === "requester";
@@ -970,7 +1009,7 @@ function stoppedText(request: Record<string, unknown>): string {
   return `${stopperIsMe ? "你" : byRequester ? requester : executor}停止了这次执行`;
 }
 
-/** `assist status` 的一行：谁在执行、到哪一步、结果或原因。 */
+/** One line of `assist status`: who is executing, how far it got, the result or the reason. */
 function formatAssistStatus(request: Record<string, unknown>): string {
   const status = text(request.status);
   const executor = isRecord(request.executor) ? text(request.executor.name) : "对方";
@@ -982,7 +1021,8 @@ function formatAssistStatus(request: Record<string, unknown>): string {
   else if (status === "confirm") lines.push(`等待${executor}确认这次请求。`);
   else if (status === "running") lines.push(`${executor}的 ${agent || "Agent"} 正在执行。`);
   else if (status === "done") lines.push(`已完成：由${executor}的 ${agent} 执行。`);
-  // 她关闭了接收协助请求时，等待中的请求以这个原因结束：照原因说，不笼统写「没有允许」。
+  // When the receiver turned off receiving assist requests, a waiting request ends with this reason: state the
+  // reason itself rather than a blanket "not allowed".
   else if (status === "rejected") lines.push(text(request.failure) ? `${text(request.failure)}。` : `${executor}没有允许这次请求。`);
   else if (status === "cancelled") lines.push("这次请求已撤回。");
   else if (status === "expired") lines.push(`这次请求已过期：${executor} 24 小时内没有处理。`);
@@ -1000,8 +1040,9 @@ function formatAssistStatus(request: Record<string, unknown>): string {
 }
 
 /**
- * 读取协助请求文件：`{ title, reason?, items: [], attachments?: [{ path, note }] }`。
- * 内容由发起方的 Agent 写，这里只校验形状；附件在这里就读成正文与指纹：只收文本与脚本，内联随请求一起提交。
+ * Reads an assist request file: `{ title, reason?, items: [], attachments?: [{ path, note }] }`.
+ * The requester's agent writes the content; only the shape is validated here. Attachments are read into text and a
+ * fingerprint at this point too: text and scripts only, sent inline with the request.
  */
 async function readAssistFile(file: string): Promise<{
   title: string;
@@ -1034,7 +1075,7 @@ async function readAssistFile(file: string): Promise<{
   };
 }
 
-/** 附件只收脚本与文本：脚本 256KB、文本 1MB，最多 8 个、合计 2MB。 */
+/** Attachments are scripts and text only: a script up to 256KB, text up to 1MB, at most 8 of them and 2MB in total. */
 const ATTACHMENT_SCRIPT_EXTENSIONS: readonly string[] = [".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".rb"];
 const ATTACHMENT_TEXT_EXTENSIONS: readonly string[] = [
   ".txt", ".md", ".json", ".csv", ".log", ".yaml", ".yml", ".xml", ".toml", ".ini", ".cfg"
@@ -1043,26 +1084,29 @@ const ATTACHMENT_SCRIPT_BYTES = 256 * 1024;
 const ATTACHMENT_TEXT_BYTES = 1024 * 1024;
 const ATTACHMENT_TOTAL_BYTES = 2 * 1024 * 1024;
 const ATTACHMENT_MAX_COUNT = 8;
-/** 附件说明的上限：一两句话，与云端一致。 */
+/** Upper bound on an attachment note: a sentence or two, matching the cloud. */
 const ATTACHMENT_NOTE_CHARS = 500;
 
-/** 随请求提交的一个附件：原文、指纹，以及发起方写的用途说明。 */
+/** One attachment sent with the request: the text, a fingerprint, and the note the requester wrote about its use. */
 interface AssistFileAttachment {
   name: string;
   content: string;
   sha256: string;
-  /** 这个文件是什么、对方要怎么用：对方的 Agent 只能从这里知道它的用途。 */
+  /** What this file is and how the receiver should use it: the receiver's agent can only learn its purpose from here. */
   note: string;
 }
 
-/** 请求文件里附件应有的写法：报错时原样给出，发起方的 Agent 照着改。 */
+/** The shape an attachment takes in a request file: handed out verbatim in errors so the requester's agent can fix it. */
 const ATTACHMENT_SHAPE_HINT = "{ \"path\": \"本机文件路径\", \"note\": \"这个文件是什么、对方要怎么用\" }";
 
 /**
- * 把请求文件里列出的附件读成内联附件：`name` 用文件名，`content` 是 UTF-8 原文，`sha256` 供对方落盘后核对，
- * `note` 是发起方写的用途说明。只收文本与脚本：要对方原样执行的东西就应该是这两类，PDF、图片这类对方也读不到原文。
+ * Reads the attachments listed in a request file into inline attachments: `name` is the file name, `content` the
+ * UTF-8 text, `sha256` lets the receiver verify it after writing it out, and `note` is the purpose the requester
+ * wrote. Only text and scripts are accepted: anything the receiver is meant to run verbatim should be one of those
+ * two, and a PDF or an image could not be read as text on the other side anyway.
  *
- * <p>`note` 必填：对方的 Agent 拿到的只是一个目录里的几个文件，不说清楚是什么、怎么用，它只能靠文件名猜。</p>
+ * <p>`note` is required: the receiver's agent gets a few files in a directory, and without being told what they are
+ * and how to use them it can only guess from the file names.</p>
  */
 async function readAssistAttachments(value: unknown): Promise<AssistFileAttachment[]> {
   const entries = Array.isArray(value) ? value : [];
@@ -1105,7 +1149,8 @@ async function readAssistAttachments(value: unknown): Promise<AssistFileAttachme
 }
 
 /**
- * 正文偏长又没有附件时提醒一句：这时候对方多半得自己重写一遍要做的事。只提示，不拦着发。
+ * One line of warning when the body is long and carries no attachment: the receiver most likely has to rewrite the
+ * work themselves. Only a hint; the request still goes out.
  */
 function longBodyHint(request: { reason?: string; items: string[]; attachments?: unknown[] }): string {
   if (request.attachments?.length) return "";

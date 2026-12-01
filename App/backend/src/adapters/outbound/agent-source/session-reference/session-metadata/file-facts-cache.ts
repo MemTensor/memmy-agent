@@ -1,29 +1,33 @@
 /**
- * 列表扫描的缓存：打开一次弹窗、每分钟一次同步，都不必把同一批文件从头再读一遍。
+ * The cache behind list scans: neither opening the picker once nor the once-a-minute sync has to read the same
+ * batch of files from the start again.
  *
- * <p>列表要的字段（标题、最后一句提问、目录、最后活动时间）都从会话文件的正文里来，而会话文件只会被追加。
- * 缓存按「文件 + 上次读到的大小与 mtime」记下算出来的结论：文件没变就直接用，变长了只读新追加的那一段，
- * 变小或改了内容才重读。本机 Claude Code 的历史合计 760MB，全文读一遍约 3 秒；命中缓存之后是几次 stat。</p>
+ * <p>Every field the list needs (title, last question, directory, last activity time) comes out of the body of
+ * the session file, and session files are only ever appended to. The cache records the conclusions it computed
+ * per file together with the size and mtime read up to: an unchanged file is used as it stands, a longer one only
+ * reads the newly appended stretch, and only a shrunk or rewritten file is read again. Claude Code history on
+ * this machine totals 760MB and a full read takes about 3 seconds; once the cache hits it is a few stats.</p>
  *
- * <p>标题还要单独一份：Claude Code 与 WorkBuddy 把标题写在会话文件末尾的一段记录里，读它要翻最多 1MB，
- * 而它与会话正文的结论一样只在文件变化时才可能变。</p>
+ * <p>Titles need a cache of their own: Claude Code and WorkBuddy write the title into a record at the end of the
+ * session file, reading it means scrolling up to 1MB, and like the body conclusion it can only change when the
+ * file changes.</p>
  *
- * <p>只在内存里，进程重启就没了：重读一遍的代价与现在一样，不需要落盘，也不必担心磁盘上的旧结论与本机
- * 真实文件不一致。</p>
+ * <p>In memory only, gone on restart: re-reading costs the same as it does now, nothing needs to be written to
+ * disk, and a stale conclusion on disk can never disagree with the real files on this machine.</p>
  */
 import { resolve } from "node:path";
 import type { FileFacts } from "./jsonl-facts.js";
 
-/** 一份文件的结论，以及它对应的文件状态。 */
+/** The facts read from one file, together with the file state they belong to. */
 export interface FileFactsEntry {
-  /** 读到的事实结束在文件第几个字节；下次从这里往后读。 */
+  /** Byte offset where the facts read so far end; the next read continues from here. */
   offset: number;
   size: number;
   mtimeMs: number;
   facts: FileFacts;
 }
 
-/** 一份文件里读出来的标题，以及它对应的文件状态。 */
+/** The title read from one file, together with the file state it belongs to. */
 export interface FileTitleEntry {
   size: number;
   mtimeMs: number;
@@ -33,7 +37,7 @@ export interface FileTitleEntry {
 export interface FileFactsCache {
   get(filePath: string): FileFactsEntry | undefined;
   set(filePath: string, entry: FileFactsEntry): void;
-  /** 主动作废一份（文件变小、读失败）。 */
+  /** Invalidates one entry by hand (the file shrank, the read failed). */
   delete(filePath: string): void;
   size(): number;
 }
@@ -45,17 +49,19 @@ export interface FileTitleCache {
   size(): number;
 }
 
-/** 一次扫描用到的两份缓存；同一线程上的重复扫描共用一份。 */
+/** The two caches one scan uses; repeated scans on the same thread share one set. */
 export interface SessionScanCaches {
   facts: FileFactsCache;
   titles: FileTitleCache;
 }
 
 /**
- * 有上限的缓存。
+ * A cache with an upper bound.
  *
- * <p>本机各 Agent 的会话文件合计两三千个，每个条目只存几问与几个时间，几百 KB 量级。超出上限时丢最早
- * 写入的那一条：这些文件在列表里的顺序本来就按最近活动，最久没被读到的正好是最不需要留的。</p>
+ * <p>The session files of the agents on this machine total two to three thousand, and each entry stores only a few
+ * questions and a few times, on the order of hundreds of KB. When the bound is exceeded the earliest written entry
+ * is dropped: those files are ordered by recent activity in the list anyway, so the one unread the longest is
+ * exactly the one not worth keeping.</p>
  */
 function boundedMap<T>(maxEntries: number): {
   get(key: string): T | undefined;
@@ -70,7 +76,8 @@ function boundedMap<T>(maxEntries: number): {
     },
     set(key, value) {
       const normalized = resolve(key);
-      // 重新写入要排到队尾：LRU 的「最近用过」由写入顺序表达，读命中不重排，免得每次列表都改一遍 Map。
+      // A rewrite moves the key to the tail: LRU recency is expressed by write order and a read hit does not
+      // reorder, so a list call never rewrites the whole Map.
       entries.delete(normalized);
       entries.set(normalized, value);
       while (entries.size > maxEntries) {

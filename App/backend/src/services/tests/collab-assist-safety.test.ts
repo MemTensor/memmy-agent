@@ -21,7 +21,7 @@ function home(): string {
   return root;
 }
 
-/** 等后台审查跑完：轮询不再等它，测试得自己等一小段。 */
+/** Wait for the background review to finish: polling no longer waits for it, so the test has to wait a little itself. */
 async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!condition()) {
@@ -34,7 +34,7 @@ const MEMBER = { userId: "2102247370314383361", name: "孙起", mine: false };
 const ME = { userId: "2102247370314383362", name: "王雨", mine: true };
 const REQUEST_ID = "a7f3k111-1111-1111-1111-111111111111";
 
-/** 一份真实形状的 GitHub 令牌：与 redact 的规则同一套形状，不指向任何真实账号。 */
+/** A GitHub token of the real shape: the same shape as the redact rules and pointing at no real account. */
 const TOKEN = "ghp_0123456789abcdefghijABCDEFGHIJ";
 
 function request(overrides: Record<string, unknown> = {}) {
@@ -81,10 +81,10 @@ function fakeCloud(handler: (path: string, init?: { method?: string; body?: any 
   };
 }
 
-/** 审查器：按需给出结论，并记下被问了什么。 */
+/** A reviewer: answers on demand and records what it was asked. */
 function reviewer(options: {
   executor?: Awaited<ReturnType<AssistReviewer["reviewExecutor"]>>;
-  /** 一直不返回的审查：用来验证轮询没有被它占住。 */
+  /** A review that never returns: used to verify that polling is not blocked by it. */
   hang?: boolean;
 }): AssistReviewer & { executorInputs: unknown[] } {
   const executorInputs: unknown[] = [];
@@ -181,14 +181,14 @@ describe("the requester's check only looks for secrets", () => {
     });
 
     const sent = calls.find((call) => call.path === "/projects/p1/assist/requests");
-    // 发起方不再做模型审查：请求里没有 safety，也不查密钥以外的任何东西。
+    // The requester no longer runs a model review: the request carries no safety and looks at nothing but secrets.
     expect(sent?.body.safety).toBeUndefined();
     expect(exec.executorInputs).toHaveLength(0);
   });
 });
 
 describe("the executor's check decides whether it still runs directly", () => {
-  /** 一个等着被自动执行的请求：限时授权仍然有效、执行方是 Codex。 */
+  /** A request waiting to be started automatically: the time-limited grant is still valid and the executor is Codex. */
   function granted(): Record<string, unknown> {
     return request({
       status: "pending",
@@ -204,7 +204,7 @@ describe("the executor's check decides whether it still runs directly", () => {
     reviewer: AssistReviewer;
     runner: AssistRunner;
     asksForApproval?: (sourceId: string) => boolean;
-    /** 详情里那条请求由谁执行：决定提示词里放不放执行边界。 */
+    /** Who executes that request in the details: decides whether the prompt carries the execution boundary. */
     detailAgent?: string;
   }) {
     const { calls, cloud } = fakeCloud((path) => {
@@ -214,7 +214,8 @@ describe("the executor's check decides whether it still runs directly", () => {
       if (path.endsWith("/decision")) return { request: request({ status: "running", agent: "codex" }) };
       if (path.endsWith("/progress")) return { ok: true };
       if (path.endsWith("/result")) return { request: request({ status: "done" }) };
-      // 详情：已经决定执行的那条按「执行中」返回，execute 才会真正跑起来。
+      // Details: the request already decided to be executed is returned as running, and execute is what really starts
+      // it.
       if (path.includes("/assist/requests/")) {
         return { request: request({ status: "running", agent: input.detailAgent ?? "codex" }) };
       }
@@ -240,7 +241,7 @@ describe("the executor's check decides whether it still runs directly", () => {
         executor: { sensitive: [{ action: "删除缓存目录" }], injected: false, reason: "会删除 Memmy 的缓存目录" }
       }),
       runner: recordingRunner(),
-      // Codex 会自己请求批准：这一次拦住它的是审查结论，不是 Agent 的能力。
+      // Codex asks for approval on its own: what blocks it this time is the review verdict, not the agent's capability.
       asksForApproval: () => true
     });
 
@@ -267,7 +268,8 @@ describe("the executor's check decides whether it still runs directly", () => {
     expect(calls.find((call) => call.path.endsWith("/review"))?.body).toEqual({ executor: { status: "auto" } });
     const decision = calls.find((call) => call.path.endsWith("/decision"));
     expect(decision?.body).toMatchObject({ action: "allow", agent: "codex", scope: "timed" });
-    // 自动开始的这次：批准策略是 deny，执行边界里没有允许的敏感操作。
+    // This run started automatically: the approval policy is deny and the execution boundary allows no sensitive
+    // operation.
     expect(runner.inputs[0]?.approval).toBe("deny");
     expect(runner.inputs[0]?.prompt).toContain("这次请求允许的敏感操作：无");
   });
@@ -285,7 +287,8 @@ describe("the executor's check decides whether it still runs directly", () => {
     await created.pollNow();
     await waitFor(() => runner.inputs.length > 0);
 
-    // 任务页会显示消息正文：执行边界不进正文，改成随隐藏的上下文交给模型。
+    // The task page shows the message body: the execution boundary stays out of the body and is handed to the model as
+    // hidden context.
     expect(runner.inputs[0]?.prompt).not.toContain("执行边界");
     expect(runner.inputs[0]?.boundary).toContain("这次请求允许的敏感操作：无");
   });
@@ -332,7 +335,8 @@ describe("the executor's check decides whether it still runs directly", () => {
     await created.pollNow();
     await created.pollNow();
     await waitFor(() => exec.executorInputs.length === 1);
-    // 两次轮询之间那条审查还没回来：不能因为又来了一轮就再问一次模型。
+    // The review for that request has not come back between the two polls: one more round is no reason to ask the
+    // model again.
     expect(exec.executorInputs).toHaveLength(1);
   });
 
@@ -349,7 +353,7 @@ describe("the executor's check decides whether it still runs directly", () => {
       asksForApproval: () => true
     });
 
-    // 审查永远不返回：这一轮轮询仍然要照常往下走，执行中的那条照常开跑。
+    // The review never returns: this polling round still proceeds and the running request still starts.
     await created.pollNow();
     await waitFor(() => runner.inputs.length > 0);
 
@@ -389,7 +393,8 @@ describe("the executor's check decides whether it still runs directly", () => {
     await waitFor(() => calls.some((call) => call.path.endsWith("/decision")));
     await created.pollNow();
 
-    // 只问了一次模型，第二轮照记下的结论再试一次自动执行，而不是永远停在收件箱里。
+    // The model was asked once, and the second round retries the automatic run with the recorded verdict instead of
+    // staying in the inbox forever.
     expect(exec.executorInputs).toHaveLength(1);
     expect(calls.filter((call) => call.path.endsWith("/decision"))).toHaveLength(2);
   });

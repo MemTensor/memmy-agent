@@ -1,9 +1,10 @@
 /**
- * 说明卡上的字：一句都不能漏掉占位符。
+ * The words on the explanation cards: not one of them may miss a placeholder.
  *
- * `formatMessage` 只替换传进来的那几项，没传的 `{name}` 会原样留在句子里——之前有一屏
- * 就是这么把「{name}的问题」印到卡片上的。这里把每个子状态、两种语言的卡片都生成一遍，
- * 断言正文里不出现字面的 `{`；顺带把导览四步与那句无名字的文案钉住。
+ * `formatMessage` replaces only the values passed in, so a missing `{name}` stays in the sentence as it is — a
+ * screen once printed "{name}'s question" onto its card that way. Every substate and both languages have their
+ * card generated here, asserting that the body contains no literal `{`; the four tour steps and the sentence that
+ * carries no name are pinned down along the way.
  */
 import { describe, expect, it } from "vitest";
 import { formatMessage, messageCatalogs, type MessageKey } from "../../../i18n/messages.js";
@@ -12,7 +13,8 @@ import { demoGuideCard, demoGuideTourCard } from "../collab-demo-guide-overlay.j
 
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string;
 
-/** 真实目录里的那句话：与界面上的 t() 同一个函数，缺键时直接报错而不是悄悄返回空串。 */
+/** A sentence from the real catalogue: the same function as t() in the interface, which throws on a missing key
+ * instead of quietly returning an empty string. */
 function translate(language: "zh-CN" | "en-US"): Translate {
   return (key, values) => {
     const template = messageCatalogs[language][key];
@@ -23,7 +25,7 @@ function translate(language: "zh-CN" | "en-US"): Translate {
   };
 }
 
-/** 引导的每一个子状态：删掉一步之后仍要逐个看一遍。 */
+/** Every substate of the guide: after a step is removed they all still have to be looked at one by one. */
 const PHASES: DemoGuidePhase[] = [
   "create-project",
   "joined",
@@ -78,7 +80,7 @@ describe("the demo guide copy", () => {
       const t = translate(language);
       const cards = [
         ...PHASES.map((phase) => demoGuideCard(stateFor(phase), t)),
-        // 导览段按序号取文案：四步都要有，不能落回空串。
+        // The tour takes its copy by index: all four steps must exist, and none may fall back to an empty string.
         ...[0, 1, 2, 3].map((index) => demoGuideTourCard(index, t))
       ];
       for (const card of cards) {
@@ -92,14 +94,16 @@ describe("the demo guide copy", () => {
 
   it("keeps the approved wording for the step whose name is written out", () => {
     const t = translate("zh-CN");
-    // 不带人名的句子照旧不写死叫法：执行中的状态只说结果回传给发起的人。
+    // A sentence that carries no name still does not hard-code a wording: a running status only says the result goes
+    // back to the requester.
     expect(demoGuideCard(stateFor("help-running"), t).status)
       .toBe("正在本机执行，完成后结果会回传给小饭团。");
   });
 
   it("never says the member's own computer is running the second step", () => {
-    // 第二步由引导直接发请求、云端回放：小饭团只是一个身份，没有任何机器在替他执行，
-    // 也没有「他确认后」这一步，更不需要 Agent 跑一遍命令行。
+    // The guide sends the second step's request itself and the cloud replays it: Xiaofantuan is only an identity,
+    // no machine runs anything on his behalf, there is no "after he confirms" step either, and no agent has to run
+    // the command line.
     const zh = translate("zh-CN");
     const en = translate("en-US");
     expect(demoGuideCard(stateFor("ask-compose"), zh).body)
@@ -108,7 +112,8 @@ describe("the demo guide copy", () => {
       .toBe("协助请求已发出，正在等小饭团返回结果…");
     expect(demoGuideCard({ ...stateFor("ask-waiting"), askSeen: true, askDelivered: true }, zh).status)
       .toBe("结果已回到这条任务，正在等 Agent 接着回复…");
-    // 引导结束时协助记录会删掉，所以不能说「完整的执行记录在协助中」。
+    // The assist record is deleted when the guide ends, so the card cannot say "the full execution record is in the
+    // assist".
     expect(demoGuideCard(stateFor("ask-done"), zh).body)
       .toBe("查询结果直接回到任务里，不需要对方手动发送文件。");
 
@@ -123,7 +128,7 @@ describe("the demo guide copy", () => {
   it("keeps the five tour steps in the approved words", () => {
     const zh = [0, 1, 2, 3, 4].map((index) => demoGuideTourCard(index, translate("zh-CN")));
     expect(zh.map((card) => card.stepName)).toEqual(["任务列表", "请求协助", "关联任务", "关联会话", "新建任务"]);
-    // 「请求协助」这一站用一句短话：在哪点、点完谁去执行、结果回到哪。
+    // The "Request help" stop uses one short sentence: where to click, who runs it afterwards, where the result lands.
     expect(zh.map((card) => card.body)).toEqual([
       "成员共享的任务都在这里。每项任务的完整对话与进展都能读到，也可以接着往下推进，不用反复同步背景。",
       "成员那边的本地文件或环境无法访问时，点击「请求协助」可以让对方本地的Agent帮助你执行任务，执行结果自动回传",
@@ -131,7 +136,7 @@ describe("the demo guide copy", () => {
       "之后可以在这里选择对应的会话内容，共享给其他成员，不过这次我们先进入下面的环节吧。",
       "需要开展新工作时，从这里新建任务。项目内新建的任务默认对成员可见，方便他们查看进展、接着推进或发起协助。"
     ]);
-    // 只有「请求协助」加粗：它说的就是那颗按钮上写的字。
+    // Only "Request help" is bold: it is exactly the word written on that button.
     expect(zh[1]?.bodyParts?.filter((part) => part.strong).map((part) => part.text)).toEqual(["请求协助"]);
     expect(zh[1]?.bodyParts?.map((part) => part.text).join("")).toBe(zh[1]?.body);
     const en = [0, 1, 2, 3, 4].map((index) => demoGuideTourCard(index, translate("en-US")));
@@ -147,19 +152,20 @@ describe("the demo guide copy", () => {
 
   it("asks for the authorization on the link-session step before it can scan anything", () => {
     const zh = translate("zh-CN");
-    // 没授权：弹窗只给授权说明，主按钮是「授权并查看」而不是「下一步」。
+    // Not authorized: the dialog only gives the authorization note, and the main button is "Authorize and view"
+    // rather than "Next".
     const locked = demoGuideCard({ ...stateFor("tour-associate-pick"), scan: { status: "locked", count: 0 } }, zh);
     expect(locked.action).toBe("grant");
     expect(locked.actionDisabled).toBe(false);
     expect(locked.status).toBe("关联会话要读取这台电脑上的 Agent 记录，先授权一次即可。");
 
-    // 授权中：同一个按钮置灰，不让人连点。
+    // Authorizing: the same button is greyed out so it cannot be clicked twice.
     const granting = demoGuideCard({ ...stateFor("tour-associate-pick"), scan: { status: "granting", count: 0 } }, zh);
     expect(granting.action).toBe("next");
     expect(granting.actionDisabled).toBe(true);
     expect(granting.status).toBe("正在接入这台电脑上的 Agent…");
 
-    // 英文同步。
+    // The English copy moves with it.
     const en = demoGuideCard({ ...stateFor("tour-associate-pick"), scan: { status: "locked", count: 0 } }, translate("en-US"));
     expect(en.action).toBe("grant");
     expect(en.status).toBe("Linking sessions reads this computer's agent history. Authorize once to look.");
@@ -167,16 +173,16 @@ describe("the demo guide copy", () => {
 
   it("holds the next button on the link-session step until the scan has a result", () => {
     const zh = translate("zh-CN");
-    // 扫描中：按钮置灰，卡片写着正在扫，主按钮的字仍是「下一步」。
+    // Scanning: the button is greyed out, the card says a scan is running, and the main button still reads "Next".
     const scanning = demoGuideCard({ ...stateFor("tour-associate-pick"), scan: { status: "scanning", count: 0 } }, zh);
     expect(scanning.actionDisabled).toBe(true);
     expect(scanning.status).toBe("正在扫描这台电脑上的历史会话…");
     expect(scanning.action).toBe("next");
-    // 扫到会话：给出计数，按钮可用。
+    // Sessions found: a count is given and the button becomes usable.
     const done = demoGuideCard({ ...stateFor("tour-associate-pick"), scan: { status: "done", count: 7 } }, zh);
     expect(done.actionDisabled).toBe(false);
     expect(done.status).toBe("已扫描到 7 个会话");
-    // 一个也没扫到也算有了结果：不让按钮一直置灰。
+    // Finding none counts as a result too: the button does not stay greyed out forever.
     const empty = demoGuideCard({ ...stateFor("tour-associate-pick"), scan: { status: "done", count: 0 } }, zh);
     expect(empty.actionDisabled).toBe(false);
     expect(empty.status).toBe("这台电脑上暂时没有可以关联的会话。");
@@ -190,12 +196,14 @@ describe("the demo guide copy", () => {
   });
 
   it("reads the authorization step with a title and the notice that follows", () => {
-    // 授权弹窗那一步：标题写谁发来的请求，正文说他为什么需要这台电脑，并顺带说明执行方可以换。
+    // The authorization dialog step: the title says who sent the request, the body why they need this computer, and
+    // it mentions that the executor can be changed.
     expect(demoGuideCard(stateFor("help-dialog"), translate("zh-CN"))).toMatchObject({
       title: "小饭团发来了一条协助请求",
       body: "他请你电脑上的 Agent 确认这台电脑的系统版本。可以选择其他本地 Agent 执行，不过这次就先交给 Memmy 吧。"
     });
-    // 拒绝之后只有一句「已拒绝本次协助请求，这台电脑未执行任何操作。」，没有额外的标题。
+    // After a refusal there is only the sentence "The request was declined; nothing ran on this computer", and no
+    // extra title.
     expect(demoGuideCard(stateFor("help-rejected"), translate("zh-CN"))).toMatchObject({
       title: null,
       body: "已拒绝本次协助请求，这台电脑未执行任何操作。"
@@ -203,8 +211,10 @@ describe("the demo guide copy", () => {
   });
 
   it("reads the scenario content from the cloud instead of writing its own", () => {
-    // 剧本一句都不该在客户端写死：云端换了任务名与要接着做的事，卡片上的字跟着换。
-    // 从前两边各写一份，云端改剧本后同一屏里会同时出现「项目协作上手清单」和「分享会通知」。
+    // Not a single line of the script may be hard-coded in the client: when the cloud changes the task name and the
+    // work to continue, the words on the cards follow.
+    // Both sides used to keep their own copy, so after the cloud changed the script one screen showed the checklist
+    // title and the share-meeting notice at the same time.
     const custom = {
       taskTitle: "下周五的团队分享会",
       taskNext: "写一段分享会的通知",
@@ -216,24 +226,27 @@ describe("the demo guide copy", () => {
 
     expect(demoGuideCard(state("task-row"), t).body).toContain("下周五的团队分享会");
     expect(demoGuideCard(state("reader"), t).body).toContain("写一段分享会的通知");
-    // 授权弹窗这一屏必须说清对方要这台电脑做什么，内容同样来自云端。
+    // This dialog screen has to say what the requester needs this computer for, and that content comes from the
+    // cloud as well.
     expect(demoGuideCard(state("help-dialog"), t).body).toContain("确认这台电脑的系统版本");
     expect(demoGuideCard(state("help-done"), t).body).toContain("确认这台电脑的系统版本");
-    // 换了剧本，客户端原来那套内容不得再出现。
+    // With a different script, the old content of the client must not appear any more.
     const bodies = PHASES
       .map((phase) => demoGuideCard(state(phase), t))
       .flatMap((card) => [card.title, card.body, card.status])
       .filter((text): text is string => Boolean(text))
       .join(" ");
-    // 自指的旧剧本（清单 / FAQ / 介绍产品）不得再出现在任何一屏上。
+    // The self-referential old script (a checklist, an FAQ, a product introduction) must not appear on any screen
+    // either.
     for (const stale of ["上手清单", "项目协作常见问题", "介绍一下 Memmy"]) {
       expect(bodies, stale).not.toContain(stale);
     }
   });
 
   it("keeps the six screens before the project exists and the joining screen", () => {
-    // 建项目之前的六屏与加入项目这一屏：这两段的挂载由结构那边决定，这里先把字钉住，
-    // 改一个字、少一个键都会失败（`translate` 缺键时直接报错）。
+    // The six screens before the project exists and the joining screen: how these two stretches are mounted is
+    // decided on the structure side, so the words are pinned here first; a changed word or a missing key fails right
+    // away (`translate` throws on a missing key).
     const expected: Array<[MessageKey, string, string]> = [
       ["collab.demo.intro.badge", "官方", "Official"],
       ["collab.demo.intro.name", "小饭团", "Xiaofantuan"],

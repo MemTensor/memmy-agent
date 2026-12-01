@@ -15,7 +15,7 @@ const ANSWER = JSON.stringify({
   reason: "附带的脚本会删除下载目录里的文件"
 });
 
-/** 一次调用：记下请求的地址与正文，回一段固定的回答。 */
+/** One call: record the URL and the body of the request, and answer with a fixed reply. */
 function fakeFetch(answer: string) {
   const calls: Array<{ url: string; body: any; headers: Record<string, string> }> = [];
   const fetchImpl = (async (url: string, init: { body?: string; headers?: Record<string, string> }) => {
@@ -56,7 +56,7 @@ describe("the review model call", () => {
     const body = calls[0]!.body;
     expect(body.enable_thinking).toBe(false);
     expect(body.temperature).toBe(0.1);
-    // 4096 是上限：关不掉思考的模型也要留出写正文的余量。
+    // 4096 is the limit: even a model that cannot turn off reasoning needs room left for the body.
     expect(body.max_tokens).toBe(4096);
   });
 

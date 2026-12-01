@@ -20,9 +20,10 @@ export interface AgentToolProgressEvent {
   files?: unknown[];
   embeds?: unknown[];
   /**
-   * 这次调用真的发出了成员协助请求：`memmy-project assist ask` 成功时会在输出里带一行标记，
-   * 运行时认它并写到这个字段上，同时把标记从输出里剥掉。界面据此把这一轮的正文归进工作过程，
-   * 不必去猜命令文本。不是协助请求就没有这个字段。
+   * This call really issued a member-assist request: a successful `memmy-project assist ask` carries a marker line in
+   * its output, the runtime recognizes it, writes it onto this field and strips the marker from the output. The UI
+   * uses it to put the body of this turn under the work process instead of guessing from the command text. A call
+   * that is not an assist request has no such field.
    */
   assist_request_id?: string;
   function?: {

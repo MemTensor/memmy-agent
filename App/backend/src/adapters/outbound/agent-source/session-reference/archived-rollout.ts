@@ -47,7 +47,8 @@ export async function readArchivedSession(
   }
   const workingDirectory = await mkdtemp(join(tmpdir(), "memmy-archive-"));
   try {
-    // 文件名就是会话的 id 来源之一：保留去掉压缩后缀的原名，解析器才能把它当成同一份会话。
+    // The file name is one of the sources of a session's id: keeping the original name with the compression suffix
+    // stripped is what lets the parser treat it as the same session.
     const plainPath = join(workingDirectory, basename(filePath).replace(/\.(?:zst|zstd)$/iu, ""));
     await writeFile(plainPath, decompress(await readFile(filePath)));
     const builder: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle: "" };

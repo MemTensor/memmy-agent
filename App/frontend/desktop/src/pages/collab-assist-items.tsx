@@ -1,15 +1,17 @@
 /**
- * 协助请求里「要做的事」的列表：默认显示前 3 条，其余收起成一行「展开其余 N 条」，右侧写明条数与人读的规模。
+ * The list of things to do in an assist request: the first 3 are shown by default and the rest collapse into a "show
+ * N more" row, with the count and a human-readable size on the right.
  *
- * <p>正文放宽到每条 4000 字、保留换行之后，一条请求可能很长；一致用法是默认看到前三条足够的上下文，
- * 需要时再展开。展开状态不持久化，换一次弹窗或换一条请求就回到收起。</p>
+ * <p>With the body allowed up to 4000 characters per item and line breaks preserved, one request can get long;
+ * the convention is to show the first three, which carry enough context, and expand on demand. Expansion is not
+ * persisted: closing the dialog or opening another request collapses it again.</p>
  */
 import { useState } from "react";
 import { useTranslation } from "../i18n/use-translation.js";
 import { assistTextSize } from "./collab-assist-view.js";
 import styles from "./collab-assist-items.module.css";
 
-/** 默认显示前几条。 */
+/** How many items are shown before expanding. */
 const PREVIEW_ITEMS = 3;
 
 export function AssistItems(props: { items: readonly string[]; showSummary?: boolean }) {

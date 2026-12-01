@@ -1,10 +1,11 @@
 /**
- * 任务会话里的「执行过程」：不管对方用的是哪个 Agent，发起方在自己的 Memmy 任务里就能展开看对方执行的每一步，
- * 不必切到项目看板的协助记录。
+ * "Execution process" inside the task session: whichever agent the other side uses, the requester can expand
+ * every step in his own Memmy task instead of switching to the assist record on the board.
  *
- * 数据只有一次协助的详情里才有（transcript 不在列表、收件箱与轮询里给），所以这里按需读、按次缓存：
- * 展开时才读，执行中每 3 秒重读一次，结束后读一次就够（结果回传时会把最后的过程一起写进去）。
- * 这一段只进界面、不进任务消息，模型读到的仍是结果那一条。
+ * The data exists only in the detail of one assist (the transcript is not in the list, the inbox or the polling
+ * payload), so it is read on demand and cached per request: read on expand, every 3 seconds while running,
+ * and once after it finishes (the result write-back carries the final process). This section is UI only and
+ * never enters the task message, so the model still reads just the result.
  */
 import { ChevronRight, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -14,15 +15,15 @@ import { assistAgentName } from "./collab-assist-view.js";
 import { TranscriptLine } from "./collab-assist-conversation.js";
 import styles from "./collab-assist-task.module.css";
 
-/** 执行中多久重读一次过程：与协助面板同一个节奏。 */
+/** How often the process is re-read while running: the same cadence as the assist panel. */
 export const ASSIST_PROCESS_POLL_MS = 3_000;
 
-/** 还在推进的状态：过程会继续变长，需要重读。 */
+/** States that are still moving: the process keeps growing and needs another read. */
 const LIVE_STATUS: ReadonlySet<AssistRequest["status"]> = new Set(["pending", "confirm", "running"]);
 
 /**
- * 读一次请求的完整执行过程。`enabled` 为假时不发请求：折叠着的卡片不占带宽。
- * 读失败保留上一次的结果，只在界面上说明这一次没读到。
+ * Read the full execution process of one request. A falsy `enabled` sends no request: a collapsed card costs no
+ * bandwidth. A failed read keeps the previous result and only notes in the UI that this read did not land.
  */
 export function useAssistTranscript(props: {
   collab: CollabClient | null;
@@ -64,7 +65,7 @@ export function useAssistTranscript(props: {
       return () => { cancelled = true; };
     }
     const timer = setInterval(() => {
-      // 窗口不在前台时不刷新：与任务页其他轮询同一取舍。
+      // Do not refresh while the window is in the background: the same trade-off as other polling on the task page.
       if (document.visibilityState === "visible") void load();
     }, ASSIST_PROCESS_POLL_MS);
     return () => {
@@ -76,20 +77,21 @@ export function useAssistTranscript(props: {
   return { items, loading, failed };
 }
 
-/** 有过程可看的状态：等待受理的阶段不摆入口，免得展开后是一句「还没有」。 */
+/** States with a process to show: no entry point while waiting to be accepted, so expanding never shows "nothing yet". */
 const PROCESS_STATUS: ReadonlySet<AssistRequest["status"]> = new Set(["running", "done", "failed", "stopped"]);
 
 /**
- * 卡片里的执行过程：一行入口写着有几步，展开后按发生顺序列出说明、思考与工具调用。
- * 默认收起：它排在会话里，展开着会把模型正文挤到下面看不见；想看时点一下。
+ * The execution process inside the card: an entry line stating the step count, expanding into descriptions,
+ * thinking and tool calls in the order they happened. Collapsed by default, since it sits in the session and
+ * expanded would push the model body out of view.
  */
 export function AssistProcessBlock(props: { collab: CollabClient | null; request: AssistRequest; inline?: boolean }) {
   const { t } = useTranslation();
   const available = PROCESS_STATUS.has(props.request.status);
   /*
-   * 标题写清「谁、用哪个 Agent」：这一段紧跟在发起方自己的「执行了 N 步」下面，
-   * 只说「执行过程」会被读成发起方本机做的。成员名与 Agent 名都来自这次请求本身；
-   * 对方还没选执行 Agent 时（执行前）退回通用说法，不显示成空白。
+   * The title states who, using which agent: this section sits right under the requester's own "ran N steps",
+   * where a bare "execution process" would read as something his machine did. Member and agent names come from
+   * the request itself; before an executor is chosen, fall back to a generic wording rather than an empty title.
    */
   const executorName = props.request.executor?.name?.trim() ?? "";
   const executorAgent = assistAgentName(

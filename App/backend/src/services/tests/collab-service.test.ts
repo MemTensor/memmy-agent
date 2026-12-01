@@ -103,7 +103,7 @@ describe("collab service", () => {
   it("accepts a pasted link, the copied share text, or a bare session ID", () => {
     const id = cloudSession.id;
     expect(parseSessionReference(`https://memmy.example/api/s/${id}`)).toBe(id);
-    // 落地页在 `/api` 下，旧版本复制出去的 `/s/<id>` 也要继续能读
+    // The landing page lives under `/api`, and the `/s/<id>` links that older versions copied out have to keep working.
     expect(parseSessionReference(`https://memmy.example/s/${id}`)).toBe(id);
     expect(parseSessionReference(`【Memmy】重复分享返回 409 https://memmy.example/api/s/${id} 按这个处理`)).toBe(id);
     expect(parseSessionReference(id)).toBe(id);
@@ -112,14 +112,14 @@ describe("collab service", () => {
   });
 
   it("quotes the task name so a pasted title does not read as an instruction", () => {
-    // 任务标题是成员当时的第一句话，常是指令句。分享文案写成「共享任务「…」」，
-    // 另一头的 Agent 才看得出这是任务的名字，不会照它在本机再执行一遍。
+    // The task title is the member's first sentence and is often an imperative. The share text wraps it as
+    // "shared task 「…」", so an agent on the other end sees it as the task name and does not run it locally again.
     const link = `https://memmy.example/api/s/${cloudSession.id}`;
     expect(shareTextFor("查询本机 codex 版本", link)).toBe(`【Memmy】共享任务「查询本机 codex 版本」 ${link}`);
-    // 标题里的「」和换行不能把外面那层引号截断。
+    // The 「」 and line breaks in the title must not cut off the outer quotes.
     expect(shareTextFor("重复分享返回「409」\n怎么办", "l")).toBe("【Memmy】共享任务「重复分享返回『409』 怎么办」 l");
     expect(shareTextFor("   ", "l")).toBe("【Memmy】共享任务 l");
-    // 新文案仍然直接交给 read 就能解析出任务 ID。
+    // The new text can still be handed straight to read and yields the task id.
     expect(parseSessionReference(shareTextFor("查询本机 codex 版本", link))).toBe(cloudSession.id);
   });
 
@@ -145,7 +145,7 @@ describe("collab service", () => {
 
     service(fetcher, { projectsDir: root });
 
-    // 清理在后台进行，与启动同时；等它完成后再断言。
+    // Cleanup runs in the background alongside startup; the assertion comes after it finishes.
     for (let attempt = 0; attempt < 50 && existsSync(legacy); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
@@ -164,7 +164,7 @@ describe("collab service", () => {
     const svc = service(fetcher, { projectsDir: root });
     const reference = await svc.readSession(`【Memmy】重复分享返回 409 https://memmy.example/s/${cloudSession.id}`);
 
-    // 协作任务只在云端保存：读取不建目录、不写文件。
+    // Collaboration tasks live only in the cloud: reading creates no directory and writes no file.
     expect(existsSync(join(root, "p-1"))).toBe(false);
     expect(reference.session.id).toBe(cloudSession.id);
     expect(reference.text).toContain("已读取用户C的任务「重复分享返回 409」（Memmy 开发，");
@@ -175,7 +175,8 @@ describe("collab service", () => {
   });
 
   it("reads object steps uploaded by the brief digest change as tool names", async () => {
-    // 那一版把 steps 传成了对象；已经存进云端的副本还在，读到时只取工具名，空名与异类型的步骤丢掉。
+    // That version passed steps as an object; copies already stored in the cloud are still there, and on read only the
+    // tool name is kept while steps without a name or of the wrong type are dropped.
     const { fetcher } = fakeFetch({
       [`GET /api/collab/sessions/${cloudSession.id}`]: () => ({
         code: 0,
@@ -259,7 +260,7 @@ describe("collab service", () => {
       ["a", ["Markdown事项验证", "测试"]],
       ["c", ["测试"]]
     ]);
-    // 副本各自匹配了不同的轮次：合并后同一轮只出现一次，并按轮次排序。
+    // Each copy matched different rounds: after merging, the same round appears once and the rounds stay ordered.
     expect(sessions[0]!.hits.map((hit) => hit.turnNo)).toEqual([7, 12]);
     expect(sessions[1]!.hits).toEqual([]);
     // The cloud is asked for its full page and the window, so paging happens after the window rather than before.
@@ -506,7 +507,8 @@ describe("collab service", () => {
   });
 
   it("uploads only the most recent sessions within the member quota", async () => {
-    // 每名成员每项目有一个额度（云端缺省 100）：更早的任务不上传，省掉传完再被删的往返。
+    // Each member has a quota per project (the cloud defaults to 100): older tasks are not uploaded, which saves the
+    // round trip of uploading them only to have the cloud delete them again.
     const start = Date.UTC(2026, 9, 22, 10, 0, 0);
     const local = Array.from({ length: 105 }, (_, index) => localSession(
       "codex", `c-${String(index).padStart(3, "0")}`, null, new Date(start - index * 60_000).toISOString()));
@@ -575,7 +577,8 @@ describe("collab service", () => {
     const projectsDir = join(root, "projects");
     const svc = service(fetcher, { projectsDir, agentSessionsDir: join(root, "workspace", "sessions") });
     await svc.bindLocalProject("p-9", "local-9");
-    // 本机记录着每个云端副本对应的会话：看板据此把本人的任务点开成会话页。
+    // The machine records the session behind every cloud copy: that is how the board opens your own task as a session
+    // page.
     const path = join(projectsDir, "p-9", "links.json");
     const links = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
     writeFileSync(path, JSON.stringify({
@@ -587,7 +590,7 @@ describe("collab service", () => {
     const page = await svc.listSessions("p-9");
     expect(page.sessions).toMatchObject([
       { id: "id-task-a", conversationId: "task-a" },
-      // 别人的任务没有本机会话可开，按只读面板读云端副本。
+      // Other people's tasks have no local session to open, so the cloud copy is read in a read-only panel.
       { id: "id-cloud-1" }
     ]);
     expect(page.sessions[1]!.conversationId).toBeUndefined();
@@ -603,13 +606,14 @@ describe("collab service", () => {
     });
     const svc = service(fetcher, { projectsDir: join(root, "projects") });
 
-    // 第一次：云端新建，绑定在同一次请求里写好，不必等前端再调一次。
+    // First call: the cloud creates it and the binding is written in the same request, so the frontend need not call
+    // again.
     const created = await svc.createProject("灵动锦鲤01", undefined, { localProjectId: "local-9" });
     expect(created.project).toMatchObject({ id: "p-9f1c2e", localProjectId: "local-9" });
     expect(calls[0]!.body).toMatchObject({ name: "灵动锦鲤01", localProjectId: "local-9" });
     expect(await svc.localProjectIdFor("p-9f1c2e")).toBe("local-9");
 
-    // 第二次：已经有绑定，直接拿回来，一个建项请求都不发。
+    // Second call: a binding already exists, it is reused and no create request is sent at all.
     calls.length = 0;
     const again = await svc.createProject("灵动锦鲤01", undefined, { localProjectId: "local-9" });
     expect(again.project).toMatchObject({ id: "p-9f1c2e", localProjectId: "local-9" });
@@ -628,7 +632,7 @@ describe("collab service", () => {
     const svc = service(fetcher, { projectsDir: join(root, "projects") });
 
     await svc.bindLocalProject("p-1", "local-9");
-    // 换绑：旧的这一条要被释放，否则两个同名项目会一起持有同一个本机项目。
+    // Rebinding: the old row has to be released, otherwise two projects with the same name hold the same local project.
     await svc.bindLocalProject("p-2", "local-9");
     expect(await svc.localProjectIdFor("p-1")).toBeNull();
     expect(await svc.localProjectIdFor("p-2")).toBe("local-9");
@@ -711,7 +715,8 @@ describe("collab service", () => {
         data: null
       }), { status: 409 })
     });
-    // 数量上限不是服务故障：桌面端据此把项目留在本机并说明原因，不再提示「稍后重试」。
+    // The quota limit is not a service failure: the desktop keeps the project local and explains why, instead of
+    // saying "try again later".
     await expect(service(fetcher).createProject("第六个")).rejects.toMatchObject({
       code: "collab_quota_exceeded",
       message: "每人最多创建 5 个在线项目，停止共享后可再创建"
@@ -735,7 +740,8 @@ describe("collab service", () => {
           decisions: [
             { projectId: "p-9", projectName: "Memmy 开发", status: "approved", decidedAt: "2026-10-29T03:00:00.000Z" },
             { projectId: "p-8", projectName: "旧项目", status: "rejected", decidedAt: null },
-            // 旧云端或以后的第三态：不认识就不当结果，免得桌面端提示错。
+            // An old cloud or a future third state: anything unrecognised is not treated as a result, so the desktop
+            // shows no wrong message.
             { projectId: "p-7", projectName: "未知", status: "pending", decidedAt: null }
           ]
         }
@@ -771,7 +777,7 @@ describe("collab service", () => {
 
     await svc.bindLocalProject("p-9", "local-9");
     calls.length = 0;
-    // 新建任务默认只在本机：没有开启共享之前，任何同步都不会把它传上去。
+    // A new task stays local by default: nothing is uploaded before sharing is turned on.
     expect(await svc.syncLinkedSessions()).toEqual({ uploaded: 0, removed: 0, failed: 0 });
 
     expect(await svc.setTaskSharing("p-9", "task-1", true)).toMatchObject({ shared: true, started: 1 });
@@ -789,7 +795,9 @@ describe("collab service", () => {
     roots.push(root);
     const agentSessions = join(root, "workspace", "sessions");
     mkdirSync(agentSessions, { recursive: true });
-    // 标题生成失败时 metadata 里没有 title：看板要用第一句问题当标题，最新一句只算摘要。
+    // When title generation failed there is no title in the metadata: the board uses the first question as the title
+    // and
+    // counts only the latest one as a summary.
     writeMemmyTask(agentSessions, "task-1", "local-9", "", [
       { role: "user", content: "帮我看下部署", timestamp: "2026-10-22T03:00:00.000Z" },
       { role: "assistant", content: "已确认可以部署。", timestamp: "2026-10-22T03:00:01.000Z" },
@@ -881,7 +889,7 @@ describe("collab service", () => {
     const svc = service(fetcher, { projectsDir: join(root, "projects"), agentSessionsDir: agentSessions });
 
     await svc.bindLocalProject("p-9", "local-9");
-    // 新任务默认不共享：什么都没勾之前，两条都只在本机。
+    // New tasks are not shared by default: before anything is ticked, both stay local.
     expect((await svc.listProjectTasks("p-9")).tasks).toMatchObject([
       { conversationId: "task-a", title: "要分享的会话", included: false, synced: false },
       { conversationId: "task-b", title: "只留本机的会话", included: false, synced: false }
@@ -930,12 +938,12 @@ describe("collab service", () => {
     const svc = service(fetcher, { projectsDir: join(root, "projects"), agentSessionsDir: agentSessions, sidebarStatePath });
     await svc.bindLocalProject("p-9", "local-9");
 
-    // 两条都共享出去，确认归档之前它们都在项目里。
+    // Share both and confirm they are in the project before archiving.
     await svc.saveProjectTasks("p-9", ["task-a", "task-b"]);
     await waitForUploads(svc, "p-9");
     expect(uploadedIds(calls).sort()).toEqual(["task-a", "task-b"]);
 
-    // 侧栏把 task-b 归档、把 task-a 改了名。
+    // The sidebar archives task-b and renames task-a.
     mkdirSync(join(root, "webui"), { recursive: true });
     writeFileSync(sidebarStatePath, JSON.stringify({
       schema_version: 1,
@@ -948,27 +956,29 @@ describe("collab service", () => {
       updated_at: null
     }), "utf8");
 
-    // 弹窗只列侧栏看得见的那条；归档那条照样返回（项目统计要算上它），但带上 archived，标题跟侧栏一致。
+    // The dialog lists only what the sidebar can see; the archived one is still returned (project statistics count it)
+    // but flagged archived, with the sidebar's title.
     const listed = (await svc.listProjectTasks("p-9")).tasks;
     const byId = new Map(listed.map((task) => [task.conversationId, task]));
     expect(byId.get("task-a")).toMatchObject({ title: "侧栏里的新名字", included: true, synced: true, archived: false });
     expect(byId.get("task-b")).toMatchObject({ included: true, synced: true, archived: true });
 
-    // 保存时被隐藏的 task-b 不算取消共享：不删云端副本，共享状态照旧。
+    // Hiding task-b while saving does not un-share it: the cloud copy is not deleted and the share state stays as it
+    // was.
     calls.length = 0;
     await svc.saveProjectTasks("p-9", ["task-a"]);
     await waitForUploads(svc, "p-9");
     expect(calls.filter((call) => call.method === "DELETE")).toEqual([]);
     expect(await svc.getTaskSharing("p-9", "task-b")).toEqual({ shared: true, synced: true });
 
-    // 取消归档之后它又出现在侧栏那一批里，仍然勾着。
+    // After unarchiving it is back in the sidebar batch and still ticked.
     writeFileSync(sidebarStatePath, JSON.stringify({ archived_keys: [] }), "utf8");
     const afterUnarchive = (await svc.listProjectTasks("p-9")).tasks;
     expect(afterUnarchive.map((task) => task.conversationId).sort()).toEqual(["task-a", "task-b"]);
     expect(afterUnarchive.find((task) => task.conversationId === "task-b"))
       .toMatchObject({ included: true, synced: true, archived: false });
 
-    // 索引文件坏掉只当没有归档，不影响列任务。
+    // A corrupt index file only means nothing is archived; listing tasks is unaffected.
     writeFileSync(sidebarStatePath, "not json", "utf8");
     expect((await svc.listProjectTasks("p-9")).tasks).toHaveLength(2);
     expect((await svc.listProjectTasks("p-9")).tasks.every((task) => task.archived === false)).toBe(true);
@@ -1001,9 +1011,10 @@ describe("collab service", () => {
     const body = JSON.stringify(calls.find((call) => call.method === "PUT")!.body);
     expect(body).not.toContain("王雨电脑上的日志全文");
     expect(body).not.toContain("memmy_assist_result");
-    // 这一轮的提问写成正常的一句话（请谁、查什么），不是一句解释可见性的注释：看板把它当预览用。
+    // This round's question is a normal sentence (who is asked, what to look up), not a note explaining visibility:
+    // the board uses it as a preview.
     expect(body).toContain("请王雨协助");
-    // 发起方自己的分析照常共享。
+    // The requester's own analysis is shared as usual.
     expect(body).toContain("王雨那边是重复请求导致的 409。");
   });
 
@@ -1034,7 +1045,7 @@ describe("collab service", () => {
     await waitForUploads(svc, "p-9");
     expect(uploadedIds(calls)).toEqual(["task-a"]);
     expect(await svc.getTaskSharing("p-9", "task-a")).toEqual({ shared: true, synced: true });
-    // 另一条没有开启共享，仍然只在本机。
+    // The other task is not shared and stays local.
     expect((await svc.listProjectTasks("p-9")).tasks).toMatchObject([
       { conversationId: "task-a", included: true, synced: true },
       { conversationId: "task-b", included: false, synced: false }
@@ -1043,7 +1054,7 @@ describe("collab service", () => {
     calls.length = 0;
     expect(await svc.setTaskSharing("p-9", "task-a", false)).toMatchObject({ shared: false, synced: false });
     expect(calls.some((call) => call.method === "DELETE" && call.url.endsWith("/sessions/id-task-a"))).toBe(true);
-    // 停止共享之后，下一次同步不会把它当成共享中的任务重新传上去。
+    // After un-sharing, the next sync does not upload it again as a shared task.
     calls.length = 0;
     expect(await svc.syncProjectTasks("p-9")).toEqual({ uploaded: 0, removed: 0, failed: 0 });
     expect(calls.filter((call) => call.method === "PUT")).toEqual([]);
@@ -1064,7 +1075,8 @@ describe("collab service", () => {
     const projectsDir = join(root, "projects");
     const svc = service(fetcher, { projectsDir, agentSessionsDir: agentSessions });
     await svc.bindLocalProject("p-9", "local-9");
-    // 这一版之前上传过的任务没有出现在名单里，但云端已经有副本：按共享处理，不需要重新勾一次。
+    // Tasks uploaded before this version do not appear on the list, but the cloud already has a copy: they count as
+    // shared and need no new tick.
     const path = join(projectsDir, "p-9", "links.json");
     const links = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
     writeFileSync(path, JSON.stringify({
@@ -1108,17 +1120,18 @@ describe("collab service", () => {
     await waitForUploads(svc, "p-9");
     expect(uploadedIds(calls)).toEqual(["task-a"]);
 
-    // 再说一次不重复操作，也不重复上传。
+    // Calling it again repeats neither the operation nor the upload.
     calls.length = 0;
     expect((await svc.shareCurrentTask({ conversationId: "task-a", shared: true })).text).toContain("已经在协作项目「Memmy 开发」中共享");
     expect(calls.filter((call) => call.method === "PUT")).toEqual([]);
 
     expect((await svc.shareCurrentTask({ conversationId: "task-a", shared: false })).text).toContain("已停止共享当前任务");
-    // 在 Memmy 里「加入项目」就是共享这一条：session add 拿到 memmy 身份时也走这里。
+    // "Join the project" in Memmy means sharing this task: session add with a memmy identity takes the same path.
     expect((await svc.addCurrentSession({ sourceId: "memmy", conversationId: "task-a" })).text)
       .toContain("已把当前任务「这段对话」共享给协作项目「Memmy 开发」");
     await waitForUploads(svc, "p-9");
-    // 不属于任何协作项目的任务说清原因，不改去加入别的项目。
+    // A task that belongs to no collaboration project gets the reason spelled out and is not moved into another
+    // project.
     expect((await svc.shareCurrentTask({ conversationId: "task-other", shared: true })).text).toContain("还没有开启协作共享");
   });
 
@@ -1225,7 +1238,8 @@ describe("collab service", () => {
   it("uploades a session that only survives in an archive, reading it through the batch", async () => {
     const local: LocalAgentSession[] = [
       localSession("codex", "live", "/repo", "2026-10-22T01:00:00.000Z"),
-      // Codex 把旧会话压成了存档：整组关联会顺带算上它，正文由后端解压读出。
+      // Codex compressed the old session into an archive: whole-group linking counts it in, and the backend
+      // decompresses the body.
       { ...localSession("codex", "archived", "/repo", "2026-10-21T01:00:00.000Z"), archived: true }
     ];
     const { fetcher, calls } = fakeFetch({
@@ -1249,7 +1263,7 @@ describe("collab service", () => {
 
     const uploaded = calls.filter((call) => call.method === "PUT").map((call) => (call.body as { sessions: Array<{ sourceSessionId: string }> }).sessions[0]!.sourceSessionId);
     expect(uploaded.sort()).toEqual(["archived", "live"]);
-    // 解压成功就不算失败，也不该每次同步都重试一遍。
+    // A successful decompression is not a failure, and it must not be retried on every sync.
     expect(await svc.getSyncProgress("p-1")).toMatchObject({ failed: 0 });
   });
 
@@ -1477,7 +1491,7 @@ describe("collab service", () => {
       "POST /api/v1/agent-sessions/available": () => ({ sessions: local, refreshing: false }),
       "POST /api/v1/agent-sessions/read": () => ({ session: { title: "会话", updatedAt: "2026-10-22T01:00:00.000Z", turns: [] } }),
       "PUT /api/collab/projects/p-1/sessions": () => ({ code: 0, data: { sessions: [{ id: "id-a1" }] } }),
-      // 被移出后云端不再列出该项目：本机随之解除关联，不再上传。
+      // Once removed, the cloud no longer lists that project: this machine drops the link and stops uploading.
       "GET /api/collab/projects": () => ({ code: 0, data: { projects: [] } })
     });
     const svc = service(fetcher);
@@ -1664,7 +1678,8 @@ describe("collab service", () => {
   });
 
   it("adds a task an agent submitted, and overwrites the same one on a second submission", async () => {
-    // 已添加的 Agent 记录在 ~/.memmy/collab-agents.json：这里指到临时目录，避免读到真实用户的数据。
+    // Added agents are recorded in ~/.memmy/collab-agents.json: this points at a temporary directory so real user data
+    // is never read.
     const home = mkdtempSync(join(tmpdir(), "memmy-collab-home-"));
     roots.push(home);
     writeFileSync(join(home, "collab-agents.json"), JSON.stringify({
@@ -1696,7 +1711,7 @@ describe("collab service", () => {
     expect(first.ok).toBe(true);
     expect(first.text).toBe("已把任务「分享接口的重试策略」加入「Memmy 开发」，共 2 轮。\nMemmy 读不到这条任务的本地记录，之后要更新，在这里说「更新到项目」。");
     const uploaded = calls.find((call) => call.method === "PUT")!.body as { sessions: Array<{ source: string; turns: Array<{ question: string }> }> };
-    // 全部轮次一起上传，来源是添加时生成的 added- 前缀。
+    // All rounds are uploaded together, and the source carries the added- prefix generated when the agent was added.
     expect(uploaded.sessions[0]!.turns.map((turn) => turn.question)).toEqual(["重试几次？", "超时呢？"]);
     expect(uploaded.sessions[0]!.source).toBe("added-kimi-code-62d20b3a");
 
@@ -1704,18 +1719,21 @@ describe("collab service", () => {
       project: "Memmy 开发",
       submission: { agentName: "Kimi Code", title: "分享接口的重试策略", turns: [...turns, { question: "还有吗？", reply: "没了。" }] }
     });
-    // 第一轮提问相同即同一条任务：第二次是更新，不新增。
+    // The same first question means the same task: the second call updates it instead of adding one.
     expect(again.text).toBe("已更新项目「Memmy 开发」中的任务「分享接口的重试策略」，共 3 轮。");
     expect((await svc.getLinks("p-1")).sessions).toHaveLength(1);
     } finally {
       if (previousHome === undefined) delete process.env.MEMMY_HOME;
       else process.env.MEMMY_HOME = previousHome;
     }
-    // 没有给出 --source 时，定位记录文件本身允许等 5 秒，两次提交就是 10 秒：默认的 5 秒不够。
+    // Without --source, locating the record file alone may take 5 seconds and two submissions take 10: the default
+    // 5-second
+    // timeout is not enough.
   }, 20_000);
 
   it("binds a submitted task to its record file, then syncs the file's new turns", async () => {
-    // 已添加的 Agent 与它的记录文件：提交时给出 --source，绑定后按文件同步。
+    // The added agent and its record file: --source is given on submission, and afterwards the binding syncs from the
+    // file.
     const home = mkdtempSync(join(tmpdir(), "memmy-collab-home-"));
     roots.push(home);
     const skills = join(home, "skills");
@@ -1758,12 +1776,12 @@ describe("collab service", () => {
           sourcePath: record
         }
       });
-      // 找到记录文件就说明之后会自动同步。
+      // Finding the record file means it syncs automatically from then on.
       expect(added.text).toContain("会自动同步到项目");
       const links = JSON.parse(readFileSync(join(projectsDir, "p-1", "links.json"), "utf8"));
       expect(Object.values(links.synced)).toEqual([expect.objectContaining({ source: expect.objectContaining({ path: record, reader: "pi" }) })]);
 
-      // 文件里多了一轮：下一次同步把它补上，标题仍是提交时的那个。
+      // A round was appended to the file: the next sync picks it up and the title stays the one from submission.
       writeFileSync(record, piRecord([{ question: "重试几次", reply: "两次" }, { question: "超时呢", reply: "30 秒" }]));
       calls.length = 0;
       const syncResult = await svc.syncLinkedSessions();
@@ -1772,7 +1790,7 @@ describe("collab service", () => {
       expect(uploaded.at(-1)?.sessions[0]?.title).toBe("重试策略");
       expect(uploaded.at(-1)?.sessions[0]?.turns.map((turn) => turn.question)).toEqual(["重试几次", "超时呢"]);
 
-      // 记录文件被移走：停止跟随，项目里的内容保留，绑定也随之清掉。
+      // The record file was moved away: following stops, the project keeps its content, and the binding is cleared.
       rmSync(record);
       calls.length = 0;
       await svc.syncLinkedSessions();
@@ -1842,7 +1860,8 @@ describe("collab service", () => {
     });
     await waitForUploads(svc, "p-1");
 
-    // 名字已经指明是哪条会话：直接读那一条，不必把每个 Agent 的最近三十条列一遍。
+    // The name already identifies the session: read that one directly instead of listing the last thirty of every
+    // agent.
     expect(calls.some((call) => call.url === "local:/api/v1/agent-sessions/available"
       && (call.body as { fresh?: boolean }).fresh === true)).toBe(false);
     expect(calls.some((call) => call.url === "local:/api/v1/agent-sessions/read")).toBe(true);
@@ -1883,8 +1902,9 @@ describe("collab service", () => {
       console.warn = warn;
     }
 
-    // 失败留痕：links 里记下原因，而不是只把「上传中」摆回 false。
-    // 日志一句只在能拿到它时验证：同文件的其他用例也有后台上传，不把断言钉在全局 console 上。
+    // Failures leave a trace: the reason goes into links instead of only flipping "uploading" back to false.
+    // The log line is verified only when it can be obtained: other cases in this file also upload in the background,
+    // so the assertion is not bound to the global console.
     if (warnings.length) expect(warnings.join("\n")).toContain("upload did not complete");
     const links = JSON.parse(readFileSync(join(root, "p-1", "links.json"), "utf8")) as {
       lastUploadError?: { message: string; at: string };
@@ -1951,7 +1971,7 @@ describe("collab agent access", () => {
     const svc = service(fetcher, { agentAccess: async () => denied });
 
     await expect(svc.listLocalSessions({ limit: 10 })).rejects.toThrow(/授权/);
-    // 一个本机 Agent 的记录都没有读：拒绝发生在读之前。
+    // Not one local agent record was read: the refusal happens before any reading.
     expect(calls).toHaveLength(0);
   });
 
@@ -2008,7 +2028,7 @@ describe("collab agent access", () => {
       if (previousHome === undefined) delete process.env.MEMMY_HOME;
       else process.env.MEMMY_HOME = previousHome;
     }
-    // 没有 --source 时定位记录文件允许等 5 秒，超过默认的用例超时。
+    // Without --source, locating the record file may take 5 seconds, which exceeds the default test timeout.
   }, 20_000);
 
   it("tells the agent to authorize first instead of reading its records", async () => {
@@ -2086,7 +2106,8 @@ function writeMemmyTask(
 }
 
 /**
- * 直接改写本机的共享名单。开关自己的上传会干扰「谁该被上传」的断言，这些用例只改名单、再由同步上传。
+ * Rewrite the local share list directly. Uploads triggered by the toggle itself would interfere with assertions
+ * about which tasks should be uploaded, so these cases only change the list and let the sync do the upload.
  */
 function setSharedSessions(projectsDir: string, projectId: string, ids: readonly string[]): void {
   const path = join(projectsDir, projectId, "links.json");
@@ -2179,7 +2200,7 @@ describe("the demo walkthrough passed through to the cloud", () => {
       "POST /api/collab/projects/p-9/demo/heartbeat"
     ]);
     expect(calls[0]?.body).toEqual({ step: "2" });
-    // 云端说演示已结束：桌面端据此收起引导。
+    // The cloud says the demo has ended: the desktop collapses the guide accordingly.
     expect(result.demo).toBeNull();
   });
 
@@ -2224,7 +2245,8 @@ describe("协助结果在共享任务里的提问", () => {
       '<memmy_assist_result request="r1" from="孙起" agent="Memmy" status="done" attempt="1" title="查看电脑上 Hermes Agent 的版本">\n结果：\n孙起电脑上的内容\n</memmy_assist_result>'
     );
     expect(preview).toBe("请孙起协助：查看电脑上 Hermes Agent 的版本");
-    // 结果内容不进这句话：它来自对方的电脑，只有协助双方看得到。
+    // The result content does not belong in this sentence: it comes from the other person's machine and only the two
+    // sides of the assist can see it.
     expect(preview).not.toContain("孙起电脑上的内容");
   });
 

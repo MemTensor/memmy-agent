@@ -82,7 +82,7 @@ export function ComposerHighlightedTextarea(props: {
   placeholder?: string;
   rows?: number;
   highlightedCommands?: readonly string[];
-  /** 只读：值由界面写好，人只能用键盘切换焦点与按发送，不能改里面的字。 */
+  /** Read-only: the value is written by the UI; the user can only move focus with the keyboard and press send, and cannot change the text inside. */
   readOnly?: boolean;
   textareaRef?: Ref<HTMLTextAreaElement>;
   onChange?: ChangeEventHandler<HTMLTextAreaElement>;

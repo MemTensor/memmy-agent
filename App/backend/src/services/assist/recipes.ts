@@ -1,12 +1,13 @@
 /**
- * 内置 Agent 的启动配方。
+ * Launch recipes for the built-in Agents.
  *
- * <p>内置 Agent 大多能走 ACP（Agent Client Protocol）：六个原生支持，另外三个（Claude Code、
- * Codex、Pi）有现成的适配器。配方只描述「用哪个程序、带什么参数、要不要补环境变量」，
- * 协议交互都在 {@link ./acp-client}。</p>
+ * <p>Most built-in Agents speak ACP (Agent Client Protocol): six natively, and the other three (Claude Code,
+ * Codex, Pi) have ready-made adapters. A recipe only describes which program to run, with which arguments, and
+ * whether extra environment variables are needed; all protocol interaction lives in {@link ./acp-client}.</p>
  *
- * <p>这些程序的入口有一半来自桌面端自带的引擎或隐藏参数，对方升级后可能变化；因此每个配方都可以用
- * 环境变量覆盖（见 {@link ASSIST_COMMAND_ENV}），出问题时不必改代码。</p>
+ * <p>Half of these programs' entry points come from the engine bundled with the desktop app or from hidden
+ * flags, and may change when the other side ships an update; every recipe can therefore be overridden by
+ * environment variable (see {@link ASSIST_COMMAND_ENV}) so a fix never needs a code change.</p>
  */
 import { readdirSync } from "node:fs";
 import { existsSync } from "node:fs";
@@ -18,44 +19,57 @@ import type { DeepSeekHarnessOptions } from "./deepseek-harness.js";
 import { DEEPSEEK_HARNESS_SOURCE_ID, resolveDeepSeekHarness } from "./deepseek-harness.js";
 import { ASSIST_COMMAND_ENV, findExecutable, pathForPlatform, splitCommandLine } from "./executables.js";
 
-// 命令查找与覆盖用的环境变量拆到 ./executables：deepseek-harness 也要用，放在这里会形成环依赖。
+// Command lookup and the override environment variables live in ./executables: deepseek-harness needs them too, and
+// keeping them here would create a circular dependency.
 export { ASSIST_COMMAND_ENV, findExecutable } from "./executables.js";
 
-/** 一个执行方怎么被拉起来：命令、参数、追加的环境变量。 */
+/** How one executor gets launched: command, arguments, and extra environment variables. */
 export interface AssistRecipe {
-  /** 内置来源的 sourceId，与协作项目「在其他 Agent 中使用协作项目」里的标识一致。 */
+  /**
+   * sourceId of the built-in source, matching the identifier used by the collaboration project's "use the collaboration
+   * project from other Agents".
+   */
   sourceId: string;
-  /** 界面上显示的名字。 */
+  /** Name shown in the UI. */
   name: string;
   command: string;
   args: readonly string[];
-  /** 需要补的环境变量：有的 Agent 要靠它读取自己的配置。 */
+  /** Environment variables to add: some Agents need them to read their own config. */
   env?: Readonly<Record<string, string>>;
-  /** 工作目录不方便指定时（CLI 固定工作目录），改用 ACP 的 cwd 告知。 */
+  /** When the working directory cannot be set directly (the CLI pins it), tell the Agent through ACP's cwd instead. */
   cwdHint?: string;
-  /** 会话建好后要设的 ACP 会话选项（configId → 值或显示名），见 {@link ./acp-client} 的 sessionConfig。 */
+  /**
+   * ACP session options to set once the session is created (configId → value or display name); see sessionConfig in
+   * {@link ./acp-client}.
+   */
   sessionConfig?: Readonly<Record<string, string>>;
   /**
-   * 协助执行时把它设成哪个模式（见 {@link ./acp-client} 的 sessionMode）：为的是让 Agent 自己的「帮我批准」生效，
-   * 而不是沿用她平时可能关掉了批准的设置。
+   * Which mode to put it in for assist execution (see sessionMode in {@link ./acp-client}): the point is to make
+   * the Agent's own "approve for me" take effect instead of inheriting her usual setting, where approval may be
+   * turned off.
    */
   sessionMode?: Readonly<{ configId: string; value: string; fallback?: string }>;
   /**
-   * 协助执行时它会不会对危险操作发批准请求（ACP 的 {@code session/request_permission}）。
-   * 值为 false 的 Agent 执行时没有「帮我批准」这一层，请求只能由她看过再决定要不要自动执行。
+   * Whether it asks for approval on dangerous operations during assist execution (ACP's
+   * {@code session/request_permission}). Agents with a false value have no "approve for me" layer, so a request
+   * can only be auto-executed after she has reviewed it.
    */
   asksForApproval: boolean;
 }
 
 /**
- * 各内置 Agent 的 ACP 入口。按内置来源的 sourceId 索引。
+ * ACP entry points of the built-in Agents, indexed by the built-in source's sourceId.
  *
- * <p>取不到配方时不猜，直接作为失败告诉双方（「王雨的 Cursor 未启动」），让人换个 Agent 或去修。</p>
+ * <p>When no recipe is found it is not guessed at but reported to both sides as a failure ("Wang Yu's Cursor
+ * did not start"), so someone can switch Agents or go fix it.</p>
  */
 const RECIPES: readonly AssistRecipe[] = [
-  // 这三个要适配器把 ACP 翻成它们自己的接口；适配器由 Memmy 在授权后自己装（见 ./adapters）。
-  // Claude Code 的适配器有 mode 选项：协助执行时设为 auto（Auto review，有风险的操作请求批准），
-  // 模型不支持 auto 时适配器会退到 acceptEdits（改动不再询问），因此设完读回当前值，不是 auto 就改设 default。
+  // These three need adapters to translate ACP into their own interfaces; Memmy installs the adapters itself
+  // once authorized (see ./adapters).
+  // The Claude Code adapter has a mode option: set it to auto for assist execution (Auto review, asking approval
+  // for risky operations); when the model does not support auto the adapter falls back to acceptEdits (changes
+  // are no longer asked about), so read the current value back after setting it and switch to default if it is
+  // not auto.
   {
     sourceId: "claude_code",
     name: "Claude Code",
@@ -64,22 +78,27 @@ const RECIPES: readonly AssistRecipe[] = [
     sessionMode: { configId: "mode", value: "auto", fallback: "default" },
     asksForApproval: true
   },
-  // Codex 的模式由环境变量给出：agent = Auto review（只对判为有风险的操作请求批准，工作区可写、断网沙箱）。
-  // 续跑时同样设一次：session/load 接回的是她原来那个会话，模式要跟着协助走。
+  // Codex's mode comes from an environment variable: agent = Auto review (asks approval only for operations
+  // judged risky, writable workspace, sandbox without network).
+  // A continuation sets it again as well: what session/load reconnects to is her original session, so the mode
+  // has to follow the assist run.
   {
     sourceId: "codex",
     name: "Codex",
     command: "codex-acp",
     args: [],
-    // 新会话靠 INITIAL_AGENT_MODE 进 Auto review；续跑是接回她原来那个会话，模式不跟着来，这里再设一次。
+    // A new session enters Auto review via INITIAL_AGENT_MODE; a continuation reconnects to her original session,
+    // which does not bring the mode along, so set it again here.
     env: { INITIAL_AGENT_MODE: "agent" },
     sessionMode: { configId: "mode", value: "agent", fallback: "read-only" },
     asksForApproval: true
   },
-  // Cursor 的 ACP 入口是隐藏参数：帮助里看不到，但可以直接用。
-  // 模型统一用 Auto（ACP 里的值是 `default[]`）：CLI 的模型选择存在 ~/.cursor/cli-config.json，与 IDE 里选的不是一份，
-  // 而 Cursor 自家模型与其他模型分开计额度，CLI 里选的模型可能恰好没有额度（2026-11-05 实测：Other Models 用尽时
-  // kimi-k3 只回「Upgrade your plan to continue」，Auto 正常）。
+  // Cursor's ACP entry point is a hidden flag: it does not show in help but works directly.
+  // The model is always Auto (the ACP value is `default[]`): the CLI stores its model choice in
+  // ~/.cursor/cli-config.json, which is a separate copy from the IDE setting, and Cursor's own models are metered
+  // separately from other models, so the model picked in the CLI may happen to have no quota left (measured on
+  // 2026-11-05: with Other Models exhausted, kimi-k3 only answered "Upgrade your plan to continue" while Auto
+  // was fine).
   {
     sourceId: "cursor",
     name: "Cursor",
@@ -89,17 +108,20 @@ const RECIPES: readonly AssistRecipe[] = [
     asksForApproval: false
   },
   { sourceId: "opencode", name: "OpenCode", command: "opencode", args: ["acp"], asksForApproval: false },
-  // OpenClaw 的 CLI 工作目录固定，改由 ACP 的 cwd 指定。
+  // OpenClaw's CLI pins its working directory, so ACP's cwd specifies it instead.
   { sourceId: "openclaw", name: "OpenClaw", command: "openclaw", args: ["acp"], cwdHint: "acp", asksForApproval: false },
   { sourceId: "hermes", name: "Hermes", command: "hermes", args: ["acp"], asksForApproval: false },
-  // WorkBuddy 暂不支持执行协助（2026-11-05 下线）：原配方 `codebuddy --acp` 拉起的是另外安装的 CodeBuddy 命令行，
-  // 账号、额度都不是 WorkBuddy 的；WorkBuddy 自带的引擎由桌面端带着内部参数与账号拉起，单独走 ACP 没有响应。
-  // 等有稳定的调用方式再加回来。
-  // QwenWork 用桌面端包内的 Qoder 引擎，ACP 同样是隐藏参数。
-  // 引擎不在 PATH 上，装在应用包里（见 {@link qwenWorkEngine}），找不到时由它补上绝对路径。
+  // WorkBuddy does not support assist execution for now (retired 2026-11-05): the former recipe `codebuddy --acp`
+  // launched a separately installed CodeBuddy CLI whose account and quota belong to it, not to WorkBuddy;
+  // WorkBuddy's own engine is launched by the desktop app with internal arguments and the account, and has no
+  // response when spoken to over ACP alone. It will be added back once there is a stable way to invoke it.
+  // QwenWork uses the Qoder engine inside the desktop bundle, and ACP is likewise a hidden flag.
+  // The engine is not on PATH but inside the app bundle (see {@link qwenWorkEngine}), which supplies its absolute
+  // path when it cannot be found.
   { sourceId: "qwenwork", name: "QwenWork", command: "qoderclicn", args: ["--acp"], asksForApproval: false },
-  // DeepSeek Harness 的一次性模式不能续跑，协助统一走 ACP。真正的入口与参数由 ./deepseek-harness 解析：
-  // 桌面版自带的引擎优先，其次是版本够新的 dsh 命令行，并且要叠上桌面版的模型补丁。
+  // DeepSeek Harness's one-shot mode cannot continue, so assists always go through ACP. The real entry point and
+  // arguments are resolved by ./deepseek-harness: the engine bundled with the desktop build first, then a dsh CLI
+  // version new enough, with the desktop build's model patch layered on.
   {
     sourceId: DEEPSEEK_HARNESS_SOURCE_ID,
     name: "DeepSeek Harness",
@@ -107,35 +129,43 @@ const RECIPES: readonly AssistRecipe[] = [
     args: ["--profile", "acp"],
     asksForApproval: false
   },
-  // Pi 的适配器只在扩展弹窗时请求批准，工具执行不请求：协助执行时要她看过再决定（2026-11-13 核实 pi-acp 0.0.34）。
+  // The Pi adapter only asks for approval on extension popups and never on tool execution: assist execution needs her
+  // to review before deciding (verified pi-acp 0.0.34 on 2026-11-13).
   { sourceId: "pi", name: "Pi", command: "pi-acp", args: [], asksForApproval: false }
 ];
 
-/** 执行方标识里 Memmy 自己不用 ACP：它在项目下新建一条 Memmy 任务执行（见 {@link ./memmy-runner}）。 */
+/**
+ * Memmy itself does not use ACP as an executor: it creates a Memmy task under the project (see {@link ./memmy-runner}).
+ */
 export const MEMMY_SOURCE_ID = "memmy";
 
 export interface AssistAgentRecipe extends AssistRecipe {
-  /** 实际要执行的命令；环境变量覆盖时用覆盖后的值。 */
+  /** The command actually to run; the overridden value when an environment variable override applies. */
   resolved: string;
 }
 
 /**
- * 取某个 Agent 的配方。命令找不到时先看环境变量覆盖，再在常见目录里找一次；
- * 都没有就返回配方本身（命令仍是原始值），由调用方把「未安装」变成给双方看的失败原因。
+ * Get the recipe for one Agent. When the command cannot be found, check the environment variable override first,
+ * then look once in the usual directories; when neither works, return the recipe itself (command still at its
+ * original value) and let the caller turn "not installed" into a failure reason both sides can read.
  */
 export function assistRecipe(sourceId: string, env: NodeJS.ProcessEnv = process.env): AssistAgentRecipe | null {
   const base = RECIPES.find((recipe) => recipe.sourceId === sourceId);
   if (!base) return null;
   const override = env[ASSIST_COMMAND_ENV(sourceId)]?.trim();
   if (override) {
-    // 带空格的路径必须包在引号里（Windows 的默认安装位置就带空格），否则会在空格处被拆开。
+    // Paths containing spaces must be quoted (the default Windows install location has spaces), or they get split at
+    // the space.
     const [command, ...args] = splitCommandLine(override);
     if (command) return { ...base, resolved: command, args };
   }
   return { ...base, resolved: base.command };
 }
 
-/** 这台电脑上可以拿来执行的 Agent：只列配置了配方且能运行的，界面用它说明「可用」。 */
+/**
+ * Agents on this computer that can execute: only those with a recipe and that can run; the UI uses this to indicate
+ * availability.
+ */
 export function availableAssistAgents(
   env: NodeJS.ProcessEnv = process.env,
   options: AssistRunnableOptions = {}
@@ -145,46 +175,52 @@ export function availableAssistAgents(
 }
 
 /**
- * 靠适配器接入 ACP 的 Agent 里，本体命令行是跑起来的必要条件的那一个：
- * Pi 的适配器驱动的是 {@code pi} 本体，本体不在就装上也跑不起来。
+ * Among the Agents that join ACP through an adapter, the one whose own body CLI is a prerequisite for running:
+ * the Pi adapter drives the {@code pi} body, so installing it without the body present still does not run.
  *
- * <p>Claude Code 与 Codex 不在这里：它们的适配器自带引擎（适配器自己依赖 claude / codex 的可执行包），
- * 只装了 Claude App 或 Codex App（引擎在应用包里）的人命令行上并没有 {@code claude} / {@code codex}，
- * 按本体命令行判断会把他们错判成不可用。这两个看成「适配器已装好，或者能现场装」。</p>
+ * <p>Claude Code and Codex are not listed here: their adapters carry the engine themselves (the adapter depends
+ * on the claude / codex executable packages), and people who only installed the Claude App or Codex App (engine
+ * inside the app bundle) have no {@code claude} / {@code codex} on the command line, so judging by the body CLI
+ * would wrongly mark them unavailable. Those two count as "adapter installed, or installable on the spot".</p>
  */
 const BODY_COMMANDS: Readonly<Record<string, string>> = Object.freeze({
   pi: "pi"
 });
 
 /**
- * 走适配器的那两个 Agent，真正决定「能不能跑」的是引擎：
- * Claude Code 的引擎是 {@code claude}，Codex 的是 {@code codex}。
- * 适配器本身由 Memmy 自己准备（自带或现场装），不看这台电脑有没有 npm / node。
+ * For those two Agents that go through an adapter, what really decides "can it run" is the engine: Claude Code's
+ * engine is {@code claude} and Codex's is {@code codex}. The adapter itself is prepared by Memmy (bundled or
+ * installed on the spot) and does not depend on this computer having npm / node.
  */
 const ADAPTER_ENGINE_COMMANDS: Readonly<Record<string, string>> = Object.freeze({
   claude_code: "claude",
   codex: "codex"
 });
 
-/** 判断「能不能运行」时可以让测试注入的位置，正式运行按默认位置找。 */
+/** Locations tests can inject when deciding whether it can run; normal runs use the default locations. */
 export interface AssistRunnableOptions extends Pick<DeepSeekHarnessOptions, "appDirs" | "dshHome"> {
-  /** 适配器与协助状态目录，默认 {@code MEMMY_HOME} 或 {@code ~/.memmy}。 */
+  /** Adapter and assist state directory; defaults to {@code MEMMY_HOME} or {@code ~/.memmy}. */
   home?: string;
-  /** QwenWork 应用包的位置，按顺序找；测试可注入。 */
+  /** QwenWork app bundle locations, looked up in order; injectable in tests. */
   qwenWorkAppDirs?: readonly string[];
-  /** 按哪个平台找命令，默认当前进程；测试里用来验证 Windows 的安装位置。 */
+  /**
+   * Which platform to look commands up for; defaults to the current process, and tests use it to verify Windows install
+   * locations.
+   */
   platform?: NodeJS.Platform;
-  /** 只在测试里替换「文件在不在」的判断（Windows 的 `C:\…` 在其他平台上打不开）。 */
+  /**
+   * Replaces the "does the file exist" check in tests only (Windows `C:\…` paths cannot be opened on other platforms).
+   */
   exists?: (path: string) => boolean;
 }
 
 /**
- * QwenWork 桌面端应用包的默认位置。
+ * Default locations of the QwenWork desktop app bundle.
  *
- * <p>macOS 是 {@code .app} 包；Windows 是用户级安装器装出来的普通目录
- * {@code %LOCALAPPDATA%\Programs\QwenWorkCN}，应用本体在版本子目录里
- * （形如 {@code QwenWorkCN\2.0.2\QwenWorkCN.exe}），所以这一层只是「根」，
- * 真正找引擎时会再枚举一层版本目录（见 {@link qwenWorkEngine}）。</p>
+ * <p>On macOS it is a {@code .app} bundle; on Windows it is a plain directory produced by the per-user installer,
+ * {@code %LOCALAPPDATA%\Programs\QwenWorkCN}, with the app itself inside a version subdirectory (shaped like
+ * {@code QwenWorkCN\2.0.2\QwenWorkCN.exe}), so this level is only the root and the actual engine lookup
+ * enumerates one more level of version directories (see {@link qwenWorkEngine}).</p>
  */
 export function defaultQwenWorkAppDirs(
   platform: NodeJS.Platform = process.platform,
@@ -198,22 +234,27 @@ export function defaultQwenWorkAppDirs(
   return ["/Applications/QwenWorkCN.app", join(homedir(), "Applications", "QwenWorkCN.app")];
 }
 
-/** 引擎在 macOS 应用包里的位置：{@code Contents/Resources/bin/qoderclicn}。 */
+/** Engine location inside the macOS app bundle: {@code Contents/Resources/bin/qoderclicn}. */
 const QWENWORK_ENGINE_MACOS = join("Contents", "Resources", "bin", "qoderclicn");
 
-/** 引擎在 Windows 应用目录里的位置：{@code resources\bin\qoderclicn.exe}。 */
+/** Engine location inside the Windows app directory: {@code resources\bin\qoderclicn.exe}. */
 const QWENWORK_ENGINE_WINDOWS = ["resources", "bin", "qoderclicn.exe"];
 
-/** Windows 应用根目录下最多往下看几层版本目录：正常只有一层，留点余量不写死。 */
+/**
+ * How many version directory levels to descend at most under a Windows app root: normally just one, with a little slack
+ * rather than a hard-coded guess.
+ */
 const QWENWORK_WINDOWS_MAX_DEPTH = 2;
 
 /**
- * QwenWork 的引擎：这个程序既不在 PATH 上，也不在常见命令目录里，只在应用包里。
- * 找不到时返回 null，由调用方把「没装」变成给双方看的失败原因。
+ * QwenWork's engine: this program is neither on PATH nor in the usual command directories, only inside the app
+ * bundle. Returns null when it cannot be found, and the caller turns "not installed" into a failure reason both
+ * sides can read.
  *
- * <p>Windows 上要多走一步：应用本体在版本子目录里（升级后目录名会变），
- * 所以从根目录往下枚举一层，找带 {@code resources\bin\qoderclicn.exe} 的那一层。
- * 不按版本号排序猜路径，是为了升级后不用改代码。</p>
+ * <p>On Windows there is one more step: the app itself lives in a version subdirectory (whose name changes after
+ * an upgrade), so enumerate one level down from the root to find the level holding
+ * {@code resources\bin\qoderclicn.exe}. Paths are not guessed by sorting version numbers, so an upgrade needs no
+ * code change.</p>
  */
 export function qwenWorkEngine(
   env: NodeJS.ProcessEnv = process.env,
@@ -235,7 +276,7 @@ export function qwenWorkEngine(
       if (findExecutable(engine, env)) return engine;
       continue;
     }
-    // Windows：根目录本身与它下面的版本子目录都看一遍。
+    // Windows: check both the root itself and the version subdirectories below it.
     const candidates = qwenWorkEngineCandidates(root, findQwenWorkVersionDirectories(root, exists));
     for (const engine of candidates) {
       if (exists(engine)) return engine;
@@ -244,7 +285,10 @@ export function qwenWorkEngine(
   return null;
 }
 
-/** 应用根目录下的版本子目录名；读不到（目录不存在、权限不足）时给空列表，不猜。 */
+/**
+ * Version subdirectory names under the app root; when unreadable (directory missing, permission denied) an empty list
+ * is returned instead of a guess.
+ */
 function findQwenWorkVersionDirectories(root: string, exists: (path: string) => boolean): string[] {
   if (!exists(root)) return [];
   try {
@@ -258,9 +302,11 @@ function findQwenWorkVersionDirectories(root: string, exists: (path: string) => 
 }
 
 /**
- * Windows 上一个 QwenWork 应用根目录里要试的引擎路径：先根目录本身，再各版本子目录。
+ * Engine paths to try inside one QwenWork app root on Windows: the root itself first, then each version
+ * subdirectory.
  *
- * <p>单独抽出来是为了能测：真实目录枚举在 macOS 上读不到 `C:\…`，而这条拼法正是最容易写错的地方。</p>
+ * <p>Extracted as its own function so it can be tested: real directory enumeration cannot read `C:\…` on macOS,
+ * and this path construction is exactly the easiest place to get wrong.</p>
  */
 export function qwenWorkEngineCandidates(root: string, versionDirectories: readonly string[] = []): string[] {
   const path = pathForPlatform("win32");
@@ -272,14 +318,17 @@ export function qwenWorkEngineCandidates(root: string, versionDirectories: reado
 }
 
 /**
- * 这个 Agent 在这台电脑上能不能运行：有环境变量覆盖时看覆盖的命令；需要适配器的看适配器（已装好，
- * 或者有 npm 与 node 能现场装；Pi 另看本体命令行）；QwenWork 看应用包里的引擎；DeepSeek Harness 看
- * 桌面版或够新的命令行；其余看配方里的命令本身。没有配方的（用户自己添加的 Agent）一律不能由 Memmy 拉起。
+ * Whether this Agent can run on this computer: with an environment variable override, check the overridden command;
+ * adapter-based Agents check the adapter (installed, or installable on the spot given npm and node; Pi additionally
+ * checks the body CLI); QwenWork checks the engine inside the app bundle; DeepSeek Harness checks the desktop build
+ * or a new-enough command line; everything else checks the recipe's own command. Agents without a recipe (Agents the
+ * user added themselves) can never be launched by Memmy.
  *
- * <p>这里不看「有没有登录」：未登录的 Agent 在执行时由 Memmy 代为发起登录（见 ./login），
- * 从候选里剔掉会让只差一次登录的人找不到它。</p>
+ * <p>Sign-in state is not considered here: an Agent that is not signed in gets signed in by Memmy on her behalf at
+ * execution time (see ./login), and dropping it from the candidates would hide it from someone who is only one
+ * sign-in away.</p>
  */
-/** 把测试注入的查找条件传给 {@link findExecutable}。 */
+/** Pass the lookup conditions tests inject to {@link findExecutable}. */
 function lookupOptions(options: AssistRunnableOptions): { platform?: NodeJS.Platform; exists?: (path: string) => boolean } {
   return {
     ...(options.platform === undefined ? {} : { platform: options.platform }),
@@ -296,10 +345,12 @@ export function assistRunnable(
   const recipe = assistRecipe(sourceId, env);
   if (!recipe) return false;
   if (env[ASSIST_COMMAND_ENV(sourceId)]?.trim()) return findExecutable(recipe.resolved, env, lookupOptions(options)) !== null;
-  // DeepSeek Harness 的入口不止 PATH 上一个命令：桌面版自带的引擎能跑就够（见 ./deepseek-harness）。
+  // DeepSeek Harness's entry point is more than one command on PATH: a runnable engine bundled with the desktop build
+  // is enough (see ./deepseek-harness).
   if (sourceId === DEEPSEEK_HARNESS_SOURCE_ID) return resolveDeepSeekHarness({ ...options, env }).ok;
   if (sourceId === "qwenwork") {
-    // 平台与存在性判断要传下去：否则 qwenWorkEngine 会读 process.platform，Windows 的路径在测试里永远验不到。
+    // Pass platform and the existence check down: otherwise qwenWorkEngine reads process.platform, and Windows paths
+    // can never be exercised in tests.
     const appDirs = options.qwenWorkAppDirs
       ?? defaultQwenWorkAppDirs(options.platform ?? process.platform, env);
     return qwenWorkEngine(env, appDirs, options) !== null;
@@ -308,11 +359,13 @@ export function assistRunnable(
   if (body) return findExecutable(body, env, lookupOptions(options)) !== null;
   const adapter = adapterFor(sourceId);
   if (adapter) {
-    // 安装包里自带的那份（或之前装好的）：不必联网、也不必等第一次执行。
+    // The copy bundled in the installer (or one installed earlier): no network needed and no waiting for the first
+    // execution.
     if (bundledAdapterPath(adapter, env) !== null) return true;
     if (installedAdapterPath(adapter, options.home) !== null) return true;
-    // 适配器由 Memmy 自己准备，用不到对方的 npm / node（见 ./adapters 的 adapterLaunch）。
-    // 要判断的是引擎在不在：引擎用这台电脑上已经装好的那一份，没有就真的跑不起来。
+    // Memmy prepares the adapter itself and does not need the other side's npm / node (see adapterLaunch in
+    // ./adapters). What matters is whether the engine exists: it uses the copy already installed on this computer,
+    // without which it genuinely cannot run.
     const engine = ADAPTER_ENGINE_COMMANDS[sourceId];
     if (engine) return findExecutable(engine, env, lookupOptions(options)) !== null;
     return false;
@@ -320,12 +373,16 @@ export function assistRunnable(
   return findExecutable(recipe.command, env, lookupOptions(options)) !== null;
 }
 
-/** 已知的 Agent 名：失败原因要说清是哪个 Agent 起不来。下线的也留着名字，旧记录里仍然按名字显示。 */
+/**
+ * Known Agent names: a failure reason has to say which Agent could not start. Retired ones keep their names because old
+ * records still display by name.
+ */
 const RETIRED_NAMES: Readonly<Record<string, string>> = Object.freeze({ workbuddy: "WorkBuddy" });
 
 /**
- * 这个执行方在协助执行时会不会对危险操作发批准请求。Memmy 自己走第五节的那条检查，等同于是；
- * 没有配方或已下线的（用户自己添加的 Agent）一律按不会。
+ * Whether this executor asks for approval on dangerous operations during assist execution. Memmy itself goes
+ * through the check described in section five, which amounts to yes; Agents without a recipe or that are retired
+ * (Agents the user added themselves) all count as no.
  */
 export function assistAsksForApproval(sourceId: string): boolean {
   if (sourceId === MEMMY_SOURCE_ID) return true;

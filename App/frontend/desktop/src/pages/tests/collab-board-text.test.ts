@@ -1,5 +1,6 @@
 /**
- * 看板文字的纯函数：任务摘要要能识别出 Agent 写进会话的通知轮。
+ * Pure helpers for the board's text: the task summary has to recognise the notification turns an Agent
+ * writes into a session.
  */
 import { describe, expect, it } from "vitest";
 import { readableSummary } from "../collab-board-text.js";
@@ -11,7 +12,8 @@ describe("readableSummary", () => {
   });
 
   it("drops the notification turns Cursor and Codex append to a session", () => {
-    // 旧记录里云端把最后一轮当成摘要存了下来，桌面端不再把标签显示给成员。
+    // Old records have the cloud storing the last turn as the summary, so the desktop no longer shows those
+    // tags to members.
     expect(readableSummary("<timestamp>Friday, Oct 30, 2026, 12:08 PM (UTC+8)</timestamp> <task>finished</task>")).toBe("");
     expect(readableSummary("  <system_notification>任务已完成</system_notification>")).toBe("");
     expect(readableSummary("<TASK>finished</TASK>")).toBe("");

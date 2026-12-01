@@ -1,8 +1,10 @@
 /**
- * 成员协助的本机接口：执行方（授权、执行、记录）与发起方（请求卡片、等结果）。
+ * Local API for member assist: the executor side (authorization, execution, records) and the requester side (request
+ * cards, waiting for the result).
  *
- * <p>云端接口不直接暴露给界面与命令行：它们要账号凭据、也要在错误的时机给出能读的中文，
- * 这些都在 {@link CollabAssistService} 里做。这里只做参数校验与转发。</p>
+ * <p>The cloud endpoints are not exposed to the interface and the command line directly: they need account credentials
+ * and have to give readable messages at the wrong moment, and all of that happens in {@link CollabAssistService}.
+ * This file only validates parameters and forwards them.</p>
  */
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { z } from "zod";
@@ -16,22 +18,24 @@ export interface RegisterCollabAssistRoutesOptions {
 
 const ProjectIdSchema = z.string().regex(/^[A-Za-z0-9-]{1,36}$/u, "项目 ID 无效");
 const RequestIdSchema = z.string().regex(/^[A-Za-z0-9-]{1,36}$/u, "协助请求 ID 无效");
-/** 成员既可以是账号 id，也可以是名字：命令行用名字，界面用 id。 */
+/** A member can be an account id or a name: the command line uses names and the interface uses ids. */
 const MemberSchema = z.string().trim().min(1).max(100);
 const AgentSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/u, "执行方无效");
 const ItemsSchema = z.array(z.string().trim().min(1).max(4_000)).min(1).max(20);
 /**
- * 随请求一起提交的附件：只有文本与脚本，内联传输（不走上传接口）。
- * 单个说明里不重复按文本类/脚本类分别卡上限，按最宽的文本类算，总大小由云端与发起方一侧把关。
+ * Attachments sent along with a request: text and scripts only, transferred inline (no upload endpoint).
+ * A single note is not capped again per text/script kind — the widest text kind is applied — and the total size is
+ * guarded by the cloud and by the requester side.
  */
 const AssistAttachmentSchema = z.object({
   name: z.string().trim().min(1).max(120),
   content: z.string(),
   sha256: z.string().trim().max(128).optional(),
-  /** 这个文件是什么、对方要怎么用：写进执行方 Agent 的提示词。 */
+  /** What this file is and how the receiver should use it: written into the executor agent's prompt. */
   note: z.string().trim().max(500).optional()
 }).strict();
-/** 发起方在哪个 Agent 的哪一条会话里发起：本机据此读出发起方一侧的记录。路径只接受记录文件本身（服务里再校验文件名）。 */
+/** Which session of which agent the requester started from: the machine reads the requester side's record by it. Only a
+ * record file path is accepted (the service validates the file name again). */
 const RequesterSessionSchema = z.object({
   sourceId: z.enum(["memmy", "deepseek_harness"]),
   sessionId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/u, "会话 ID 无效"),
@@ -43,18 +47,18 @@ const CreateRequestSchema = z.object({
   title: z.string().trim().min(1).max(200),
   reason: z.string().trim().max(2_000).optional(),
   items: ItemsSchema,
-  /** 随请求附带的文本与脚本：最多 8 个，内联带上正文。 */
+  /** Text and scripts sent with the request: at most 8, carrying their content inline. */
   attachments: z.array(AssistAttachmentSchema).max(8).optional(),
-  /** 发起方的 Agent 名称：弹窗里要说明是谁的 Agent 在请求。 */
+  /** Name of the requester's agent: the dialog has to say whose agent is asking. */
   via: z.string().trim().max(40).optional(),
-  /** 同一次排查的续跑：带上上一次请求的 id（完整或 6 位短 id）。 */
+  /** Continuing the same investigation: carries the previous request's id (full or the 6-digit short id). */
   thread: z.string().regex(/^[A-Za-z0-9-]{1,36}$/u).optional(),
-  /** 在 Memmy 的哪条任务里发起：结果回来后送回这条任务。 */
+  /** Which Memmy task it started in: the result is delivered back to that task. */
   sourceTask: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u).optional(),
   requesterSession: RequesterSessionSchema.optional()
 }).strict();
 const ChatIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u, "任务 ID 无效");
-/** 限时授权只有四档：30 分钟、1 小时、2 小时、4 小时。 */
+/** A time-limited grant has only four sizes: 30 minutes, 1 hour, 2 hours, 4 hours. */
 const GrantMinutesSchema = z.union([z.literal(30), z.literal(60), z.literal(120), z.literal(240)]);
 const DecisionSchema = z.object({
   action: z.enum(["allow", "reject"]),
@@ -79,20 +83,23 @@ const EndAssistSchema = z.object({
 }).strict();
 
 /**
- * 发一条协助请求的请求体上限：正文最宽到 32KB，附件最多 8 个、合计 2MB，留出 JSON 转义的余量取 4MB。
- * Fastify 默认 1MiB，不在这条路由上单独放宽，带附件的请求会先被 413 拒掉；与云端
- * `MAX_ASSIST_WRITE_REQUEST_BYTES` 对齐。
+ * Body limit for sending an assist request: the body tops out at 32KB, attachments at 8 and 2MB in total, and with
+ * headroom for JSON escaping 4MB is taken. Fastify defaults to 1MiB and this route is not widened on its own, so a
+ * request with attachments is rejected with 413 first; the value lines up with the cloud's
+ * `MAX_ASSIST_WRITE_REQUEST_BYTES`.
  */
 const ASSIST_MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 
 export function registerCollabAssistRoutes(app: FastifyInstance, options: RegisterCollabAssistRoutesOptions): void {
   const guard = { preHandler: options.authenticateRuntimeToken };
 
-  // 执行方：收件箱。界面每 5 秒轮询它，第一次拿到就在右上角弹一条通知。
+  // Executor side: the inbox. The interface polls it every 5 seconds and pops a notice in the top right the first time
+  // it has one.
   app.get("/api/collab/assist/inbox", guard, withErrorEnvelope(async (_request, reply) =>
     reply.send(await options.assist.inbox())));
 
-  // 发起方：外部 Agent 发出的请求有了结果、Agent 还没取走时，界面据此弹通知；通知过就删掉。
+  // Requester side: while a request sent by an external agent has a result the agent has not collected, the interface
+  // pops a notice from it; the notice is deleted once shown.
   app.get("/api/collab/assist/outcomes", guard, withErrorEnvelope(async (_request, reply) =>
     reply.send({ outcomes: await options.assist.outcomes() })));
   app.delete<{ Params: { requestId: string } }>("/api/collab/assist/outcomes/:requestId", guard, withErrorEnvelope(async (request, reply) => {
@@ -100,7 +107,7 @@ export function registerCollabAssistRoutes(app: FastifyInstance, options: Regist
     return reply.send({ ok: true });
   }));
 
-  // 发起方：发一条请求，或续跑同一次排查（带 thread）。
+  // Requester side: send a request, or continue the same investigation (with thread).
   app.post("/api/collab/assist/requests", { ...guard, bodyLimit: ASSIST_MAX_REQUEST_BYTES }, withErrorEnvelope(async (request, reply) => {
     const input = CreateRequestSchema.parse(request.body ?? {});
     const created = await options.assist.createRequest({
@@ -118,9 +125,10 @@ export function registerCollabAssistRoutes(app: FastifyInstance, options: Regist
     return reply.send({ request: created.request, threadId: created.threadId, text: created.text, activeGrant: created.activeGrant });
   }));
 
-  // 一条请求的当前状态：界面刷新卡片、命令行 `assist status` 都用它。
-  // 附件正文默认不带（轮询每 2 秒一次，一次可达 2MB）；界面预览附件、执行前落盘时才带 `attachments=true` 要一次。
-  // 同时认 `1`：命令行里手写 query 时更省事。
+  // The current status of one request: both the interface refreshing a card and the command line's `assist status` use
+  // it. Attachment bodies are left out by default (polled every 2 seconds, up to 2MB a time); only previewing
+  // attachments in the interface or writing them to disk before execution asks for them once with `attachments=true`.
+  // `1` is accepted too, which is handier when typing the query on the command line.
   app.get<{ Params: { requestId: string } }>("/api/collab/assist/requests/:requestId", guard, withErrorEnvelope(async (request, reply) => {
     const requestId = RequestIdSchema.parse((request.params as { requestId: string }).requestId);
     const query = (request.query ?? {}) as { attachments?: string };
@@ -128,8 +136,9 @@ export function registerCollabAssistRoutes(app: FastifyInstance, options: Regist
     return reply.send({ request: await options.assist.requestStatus(requestId, withAttachments ? { withAttachments: true } : {}) });
   }));
 
-  // 命令行 `assist status`：当前状态的一段文字；第一次读到终态时把这段文字记为发起方收到的内容。
-  // 界面刷新卡片用上面的 GET，不经过这里，免得把界面的读取当成 Agent 收到了结果。
+  // The command line's `assist status`: a paragraph describing the current status; the first read of a terminal state
+  // records that paragraph as what the requester received. The interface refreshes cards through the GET above and not
+  // through here, so a read by the interface is not taken for the agent having received the result.
   app.post<{ Params: { requestId: string } }>("/api/collab/assist/requests/:requestId/status", guard, withErrorEnvelope(async (request, reply) => {
     const input = StatusSchema.parse(request.body ?? {});
     return reply.send(await options.assist.agentStatus(
@@ -138,7 +147,8 @@ export function registerCollabAssistRoutes(app: FastifyInstance, options: Regist
     ));
   }));
 
-  // 发起方等结果：等不到就返回当前状态，不假装完成。
+  // Requester side waits for the result: when it does not arrive the current status is returned rather than pretending
+  // it finished.
   app.post<{ Params: { requestId: string } }>("/api/collab/assist/requests/:requestId/wait", guard, withErrorEnvelope(async (request, reply) => {
     const requestId = RequestIdSchema.parse((request.params as { requestId: string }).requestId);
     const input = WaitSchema.parse(request.body ?? {});
@@ -148,7 +158,8 @@ export function registerCollabAssistRoutes(app: FastifyInstance, options: Regist
     }));
   }));
 
-  // 执行方允许或拒绝。允许之后本机立刻开始执行，界面不必等下一个轮询周期。
+  // The executor allows or refuses. Once allowed, execution starts on this machine at once, and the interface need not
+  // wait for the next poll.
   app.post<{ Params: { requestId: string } }>("/api/collab/assist/requests/:requestId/decision", guard, withErrorEnvelope(async (request, reply) => {
     const requestId = RequestIdSchema.parse((request.params as { requestId: string }).requestId);
     const input = DecisionSchema.parse(request.body ?? {});
@@ -161,13 +172,13 @@ export function registerCollabAssistRoutes(app: FastifyInstance, options: Regist
     }) });
   }));
 
-  // 执行方停止当前执行：发起方会看到「谁停止了这次执行」。
+  // The executor stops the current execution: the requester sees who stopped it.
   app.post<{ Params: { requestId: string } }>("/api/collab/assist/requests/:requestId/stop", guard, withErrorEnvelope(async (request, reply) => {
     const requestId = RequestIdSchema.parse((request.params as { requestId: string }).requestId);
     return reply.send({ request: await options.assist.stop(requestId) });
   }));
 
-  // 执行方补充一句说明：作为一条进展发给发起方。
+  // The executor adds a note: it goes to the requester as a progress update.
   app.post<{ Params: { requestId: string } }>("/api/collab/assist/requests/:requestId/note", guard, withErrorEnvelope(async (request, reply) => {
     const requestId = RequestIdSchema.parse((request.params as { requestId: string }).requestId);
     const input = NoteSchema.parse(request.body ?? {});
@@ -175,27 +186,29 @@ export function registerCollabAssistRoutes(app: FastifyInstance, options: Regist
     return reply.send({ ok: true });
   }));
 
-  // 发起方撤回：只对还没开始执行的请求有效。
+  // The requester withdraws it: only effective for a request that has not started executing.
   app.post<{ Params: { requestId: string } }>("/api/collab/assist/requests/:requestId/cancel", guard, withErrorEnvelope(async (request, reply) => {
     const requestId = RequestIdSchema.parse((request.params as { requestId: string }).requestId);
     return reply.send({ request: await options.assist.cancelRequest(requestId) });
   }));
 
-  // 结束协助：结束本人对这个项目里的成员的限时授权；之后的请求重新询问她。
+  // Ends the assist: it ends the person's own time-limited grants for members of this project, and later requests ask
+  // them again.
   app.post("/api/collab/assist/end", guard, withErrorEnvelope(async (request, reply) => {
     const input = EndAssistSchema.parse(request.body ?? {});
     return reply.send(await options.assist.endAssist(input));
   }));
 
-  // 执行方：本机正在执行与排队中的请求，界面按它展示每一步。
+  // Executor side: the requests running and queued on this machine; the interface shows each step by it.
   app.get("/api/collab/assist/executions", guard, withErrorEnvelope(async (_request, reply) =>
     reply.send({ executions: options.assist.executions() })));
 
-  // 执行方：当前并发情况（同一时间只执行一个，其余排队）。
+  // Executor side: the current concurrency (one runs at a time and the rest queue).
   app.get("/api/collab/assist/settings", guard, withErrorEnvelope(async (_request, reply) =>
     reply.send(options.assist.settings())));
 
-  // 本人在这个项目里是否接收协助请求：项目设置里的开关。默认关闭，只能改自己的。
+  // Whether the person receives assist requests in this project: the switch in project settings. Off by default, and
+  // only one's own can be changed.
   app.get<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/assist/receiving", guard, withErrorEnvelope(async (request, reply) =>
     reply.send(await options.assist.receiving(ProjectIdSchema.parse((request.params as { projectId: string }).projectId)))));
 
@@ -205,15 +218,16 @@ export function registerCollabAssistRoutes(app: FastifyInstance, options: Regist
     return reply.send(await options.assist.setReceiving(projectId, input.enabled));
   }));
 
-  // 执行方的候选：这台电脑上能运行的 Agent，分「本项目用过」与「其他」两层，带默认选中项。
-  // 授权弹窗、任务内确认与项目设置里的「换用」都用这一份；`requester` 给出时按她对这位发起人的选择定默认项。
+  // Candidates for the executor: the agents that can run on this machine, in two groups — used in this project and
+  // others — with a default selection. The authorization dialog, the in-task confirmation and the "switch agent" in
+  // project settings all use this one; when `requester` is given, the default follows their choice for this requester.
   app.get<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/assist/agents", guard, withErrorEnvelope(async (request, reply) => {
     const projectId = ProjectIdSchema.parse((request.params as { projectId: string }).projectId);
     const query = UserIdQuerySchema.parse(request.query ?? {});
     return reply.send(await options.assist.agents(projectId, query.requester));
   }));
 
-  // 限时授权：项目设置列出剩余时间、更换执行的 Agent、结束授权。
+  // Time-limited grants: project settings lists the remaining time, switches the executing agent and ends a grant.
   app.get<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/assist/grants", guard, withErrorEnvelope(async (request, reply) =>
     reply.send(await options.assist.grants(ProjectIdSchema.parse((request.params as { projectId: string }).projectId)))));
 
@@ -235,23 +249,27 @@ export function registerCollabAssistRoutes(app: FastifyInstance, options: Regist
     }));
   }));
 
-  // 项目里的协助：本人作为发起人或执行人的排查，按一次排查一行，保留 30 天。看板上的协助条目用它。
+  // Assists in the project: investigations the person is requester or executor of, one line per investigation, kept for
+  // 30 days. The assist entries on the board use it.
   app.get<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/assist/threads", guard, withErrorEnvelope(async (request, reply) =>
     reply.send(await options.assist.threads(ProjectIdSchema.parse((request.params as { projectId: string }).projectId)))));
 
-  // 打开一次协助：各次请求的提示词、执行过程、回复与发起方收到的内容，只有发起人和执行人能读。
+  // Opens one assist: the prompt of each request, the execution process, the reply and what the requester received;
+  // only the requester and the executor can read it.
   app.get<{ Params: { projectId: string; threadId: string } }>("/api/collab/projects/:projectId/assist/threads/:threadId", guard, withErrorEnvelope(async (request, reply) => {
     const params = request.params as { projectId: string; threadId: string };
     return reply.send(await options.assist.thread(ProjectIdSchema.parse(params.projectId), RequestIdSchema.parse(params.threadId)));
   }));
 
-  // 从本人的列表中移除一次已经结束的协助：只对自己隐藏，双方都移除后云端删除。所有者与管理员不能删别人的协助。
+  // Removes a finished assist from the person's own list: hidden only for oneself, and deleted in the cloud once both
+  // sides have removed it. Owners and admins cannot delete someone else's assist.
   app.delete<{ Params: { projectId: string; threadId: string } }>("/api/collab/projects/:projectId/assist/threads/:threadId", guard, withErrorEnvelope(async (request, reply) => {
     const params = request.params as { projectId: string; threadId: string };
     return reply.send(await options.assist.hideThread(ProjectIdSchema.parse(params.projectId), RequestIdSchema.parse(params.threadId)));
   }));
 
-  // 一条 Memmy 任务上的协助：它是执行方的一次协助，或者在它里面发出过请求。任务页据此显示协助条与卡片。
+  // The assist on one Memmy task: either it is an assist this person executes, or a request was sent from inside it.
+  // The task page shows the assist row and cards by this.
   app.get<{ Params: { chatId: string } }>("/api/collab/assist/tasks/:chatId", guard, withErrorEnvelope(async (request, reply) =>
     reply.send(await options.assist.taskAssist(ChatIdSchema.parse((request.params as { chatId: string }).chatId)))));
 }

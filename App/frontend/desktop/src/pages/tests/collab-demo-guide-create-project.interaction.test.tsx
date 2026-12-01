@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 
 /**
- * 新建项目时是否带上演示标记：只有本人还没有任何在线项目、并且这次要共享时才带。
- * 带上也不代表一定演示——云端会再判断开关、名单与是否已经体验过，返回 `demo.active` 才真的开始。
+ * Whether a new project carries the demo marker: only when the person has no online project yet and this
+ * create shares it. Carrying the marker does not promise a demo — the cloud also weighs the switch,
+ * the roster and whether the person has already tried it, and the walkthrough starts only when
+ * `demo.active` comes back.
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -46,9 +48,10 @@ async function flush(): Promise<void> {
 }
 
 /**
- * 把云端「这个人现在能不能体验」写成给定值。
+ * Makes the cloud's "can this person try it now" answer a fixed value.
  *
- * 项目列表响应里的 `demoEligible` 就是云端 `eligible()` 的结果，新建弹窗要不要走六屏按它判。
+ * `demoEligible` in the project list response is the result of the cloud's `eligible()`, and it decides
+ * whether the create dialog runs the six screens.
  */
 async function setDemoEligible(eligible: boolean): Promise<void> {
   await loadCollabProjects({
@@ -78,9 +81,10 @@ describe("new project dialog and the demo flag", () => {
     return target!;
   }
 
-  /** 启动引导并一路「下一步」到最后一屏：只有那一屏名称框可输入、「创建项目」可点。 */
+  /** Starts the guide and walks "Next" to the last screen: only there does the name field accept
+   * typing and "Create project" become clickable. */
   async function advanceToCreateScreen(): Promise<void> {
-    // 真实路径里引导由 app-frame 在弹窗打开后启动，这里补上这一步。
+    // In the real path app-frame starts the guide after the dialog opens; this adds that step.
     await act(async () => {
       startDemoGuideBeforeProject();
     });
@@ -91,11 +95,11 @@ describe("new project dialog and the demo flag", () => {
     }
   }
 
-  /** 用体验入口的样子打开一次弹窗：名称与协作开关都由引导替人填好。 */
+  /** Opens the dialog the way the walkthrough entry does: the guide fills in the name and the share switch. */
   async function renderDemoDialog(overrides?: {
     shareAvailable?: boolean;
     onJoinProject?: boolean;
-    /** 打开后直接推到最后一屏：要真的输入并提交的用例用这个。 */
+    /** An option on that helper that jumps straight to the last screen: cases really typing and submitting use it. */
     advanceToCreate?: boolean;
   }): Promise<void> {
     await act(async () => root.unmount());
@@ -127,7 +131,7 @@ describe("new project dialog and the demo flag", () => {
     if (overrides?.advanceToCreate) await advanceToCreateScreen();
   }
 
-  /** 弹窗上所有的引导锚点。 */
+  /** All the guide anchors on the dialog. */
   function anchors(): string[] {
     return Array.from(document.querySelectorAll<HTMLElement>("[data-demo-guide]"))
       .map((element) => element.getAttribute("data-demo-guide") ?? "");
@@ -142,9 +146,10 @@ describe("new project dialog and the demo flag", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     resetCollabProjectsStore();
-    // 本机「已退出过引导」的标记与用例无关，每个用例从干净状态开始。
+    // The local "guide already exited" marker is irrelevant here; every case starts from a clean state.
     clearDemoGuideDone();
-    // 默认云端说这个人还能体验：六屏是否真的走由它决定，不能演示的用例自己改成 false。
+    // By default the cloud says this person can still try it: that decides whether the six screens run, and
+    // cases forbidding a demo set it to false themselves.
     await setDemoEligible(true);
     mocks.prepareDirectory.mockResolvedValue("/Users/me/.memmy/local-projects/demo");
     mocks.mutateProject.mockResolvedValue({ status: "committed", project: { id: "local-1" } });
@@ -170,7 +175,8 @@ describe("new project dialog and the demo flag", () => {
         <I18nProvider language="zh-CN">
           <CreateProjectModal
             open
-            // 大卡与侧栏第一次新建都会把共享默认打开，演示只在这条路径上出现。
+            // The launch card and the sidebar's first create both open sharing by default; the demo appears only
+            // on that path.
             defaultShare
             collab={{ createProject: mocks.createProject, bindLocalProject: mocks.bindLocalProject } as never}
             onClose={vi.fn()}
@@ -197,22 +203,23 @@ describe("new project dialog and the demo flag", () => {
   it("opens the walkthrough entrance with the name and sharing already set", async () => {
     await renderDemoDialog();
 
-    // 名字替人填好，用户不用输任何东西。
+    // The name is filled in for the person, who types nothing.
     expect(nameInput().value).toBe("项目协作体验");
     const shareSwitch = document.querySelector<HTMLElement>("[role='switch']");
     expect(shareSwitch?.getAttribute("aria-checked")).toBe("true");
-    // 「创建项目」是引导唯一的亮区：锚点就在这个按钮上。
+    // Create project is the only lit area: the anchor sits on this button.
     expect(submitButton().getAttribute("data-demo-guide")).toBe("create-project-submit");
-    // 弹窗自己的暗底让给蒙版，否则会叠两层灰。
+    // The dialog's own dim backdrop yields to the mask, otherwise two layers of grey would stack.
     expect(document.querySelector(".modal-backdrop")?.className).toContain("backdropYield");
-    // 名称框不抢光标：这一步要点的是「创建项目」。
+    // The name field does not grab the cursor: this step is about clicking Create project.
     expect(document.activeElement).not.toBe(nameInput());
   });
 
   it("marks every control the walkthrough steps through", async () => {
     await renderDemoDialog();
 
-    // 六屏各一个亮区：整个弹窗、名称、文件夹、协作开关、左下「加入项目」与底部「创建项目」。
+    // One lit area per screen across the six: the whole dialog, the name, the folder, the share switch,
+    // Join project at bottom left and Create project at the bottom.
     expect(anchors().sort()).toEqual([
       "create-collab",
       "create-dialog",
@@ -221,7 +228,7 @@ describe("new project dialog and the demo flag", () => {
       "create-name",
       "create-project-submit"
     ]);
-    // 亮区之间是嵌套关系：外层框住整个弹窗，里面的四块各框一项。
+    // Lit areas nest: the outer one frames the whole dialog, and the four inside each frame one item.
     const dialog = document.querySelector("[data-demo-guide='create-dialog']");
     expect(dialog?.getAttribute("role")).toBe("dialog");
     for (const inner of ["create-name", "create-folder", "create-collab"]) {
@@ -230,12 +237,13 @@ describe("new project dialog and the demo flag", () => {
   });
 
   it("skips the join anchor when there is no join button", async () => {
-    // API Key 模式没有云端账号可加入：弹窗里整块共享入口都不出现。
+    // API Key mode has no cloud account to join: the whole share entry is absent from the dialog.
     await renderDemoDialog({ shareAvailable: false });
     expect(anchors()).toEqual([]);
 
-    // 协作可用但这次没给「加入项目」的入口：其余锚点都在，唯独没有 create-join，
-    // 状态机据此跳过那一步，不会把气泡指向不存在的元素。
+    // Collaboration is available but this create offers no "Join project" entry: every other anchor is
+    // there and only create-join is missing, so the state machine skips that step rather than pointing a
+    // bubble at an element that does not exist.
     await renderDemoDialog({ onJoinProject: false });
     expect(anchors()).not.toContain("create-join");
     expect(anchors()).toContain("create-project-submit");
@@ -247,7 +255,8 @@ describe("new project dialog and the demo flag", () => {
   });
 
   it("leaves an ordinary new project empty and without the anchor", async () => {
-    // 侧栏的普通新建：名称留空等人输入，按钮上没有引导锚点，其他地方也一个都不挂。
+    // A plain create from the sidebar: the name stays empty for the person to type, the button carries no
+    // guide anchor, and nothing else hangs one either.
     expect(nameInput().value).toBe("");
     expect(submitButton().getAttribute("data-demo-guide")).toBeNull();
     expect(anchors()).toEqual([]);
@@ -270,7 +279,8 @@ describe("new project dialog and the demo flag", () => {
   });
 
   it("still asks for the demo from the launch card when the person already has one", async () => {
-    // 大卡入口已经明确要体验：名下已有协作项目也照旧带标记，由云端按名单与是否体验过决定。
+    // The launch card entry already asks for the demo: the marker comes anyway when the person already has
+    // a collaboration project, and the cloud decides from the roster and past use.
     await act(async () => {
       addCollabProject({
         id: "p-existing",
@@ -287,10 +297,13 @@ describe("new project dialog and the demo flag", () => {
     expect(mocks.createProject).toHaveBeenCalledWith("项目协作体验", "/Users/me/.memmy/local-projects/demo", { demo: true, localProjectId: "local-1" });
   });
   /**
-   * 云端说这个人这次不能演示（已体验过、开关关掉、不在名单）：六屏就不该开。
+   * The cloud says this person cannot demo it now (already tried, switch off, not on the roster): the six
+   * screens must not start.
    *
-   * 判断只在打开那一刻做一次（`requestCreateProject`）：弹窗、预填的名称与蒙版因此同一刻到位。
-   * 弹窗自己再按 `demoEligible` 重算一遍就会多一个时机差——名单是随列表异步回来的。
+   * The decision is made once, when the dialog opens (`requestCreateProject`), so the dialog, the prefilled
+   * name and the mask all land at the same moment.
+   * Recalculating from `demoEligible` inside the dialog would add a timing gap: the roster arrives
+   * asynchronously with the list.
    */
   it("opens an ordinary dialog when the cloud cannot demo this person", async () => {
     await act(async () => {
@@ -300,38 +313,42 @@ describe("new project dialog and the demo flag", () => {
       requestCreateProject({ share: true, demo: true });
     });
 
-    // 名单说不能演示：这次新建按普通新建打开，弹窗收到的 demo 是 false，预填名称与六个亮区都不会出现。
+    // The roster forbids a demo: this create opens as a plain one, the dialog receives demo false, and
+    // neither the prefilled name nor the six lit areas appear.
     expect(getCollabProjectsSnapshot().createDemo).toBe(false);
-    // 分享仍按大卡的意图默认打开。
+    // Sharing still opens by default, as the launch card intends.
     expect(getCollabProjectsSnapshot().createShareDefault).toBe(true);
   });
 
   /**
-   * 名单晚于弹窗回来：不再补一次蒙版。
+   * The roster arrives after the dialog: the mask is not added a second time.
    *
-   * 补上去就是「弹窗先露出来、人已经在填名称，蒙版才盖上来」：预填的名称被清掉之后，蒙版挡着输入框，
-   * 「创建项目」也因为名称为空一直是灰的，两条路都堵住。
+   * Adding it then means the dialog shows first and the person is already typing the name when the mask
+   * comes down: the prefilled name is cleared, the mask covers the field, and
+   * "Create project" stays grey because the name is empty, so both paths are blocked.
    */
   it("never adds the walkthrough to a dialog that is already open", async () => {
     await act(async () => {
       resetCollabProjectsStore();
       requestCreateProject({ share: true, demo: true });
     });
-    // 名单还没读过：先按普通新建开，不猜。
+    // The roster has not been read yet: open a plain create and do not guess.
     expect(getCollabProjectsSnapshot().createDemo).toBe(false);
 
     await act(async () => {
       await setDemoEligible(true);
     });
-    // 名单回来说可以：这一次也不改，弹窗里人已经动过的东西不能被换掉。
+    // The roster then says yes: this create still changes nothing, because what the person already touched
+    // must not be swapped out.
     expect(getCollabProjectsSnapshot().createDemo).toBe(false);
   });
 
   /**
-   * 六屏在弹窗上走的时候，名称框先不接点击。
+   * While the six screens run on the dialog, the name field does not take clicks yet.
    *
-   * 蒙版要量出锚点位置才画得出来，这几帧里弹窗看上去和普通新建一样；人此时点进名称框把预填的名字删掉，
-   * 蒙版一盖上来就既改不回去也点不了创建。
+   * The mask can only be drawn once it has measured the anchors, and in those frames the dialog looks
+   * like a plain create; if the person clicks into the name field now and deletes the filled name,
+   * the mask that then comes down can neither restore it nor let Create project be clicked.
    */
   it("holds the name field and the submit button before the last screen", async () => {
     await act(async () => {
@@ -339,13 +356,15 @@ describe("new project dialog and the demo flag", () => {
     });
     await renderDemoDialog();
     expect(document.querySelector<HTMLElement>("[data-demo-guide='create-name']")?.style.pointerEvents).toBe("none");
-    // `pointerEvents` 只挡鼠标，键盘 Tab 仍能聚焦输入框并退格删字，所以名称框同时是只读且跳过 Tab。
+    // `pointerEvents` only blocks the mouse, while keyboard Tab can still focus the field and backspace
+    // the text, so the name field is also read-only and skipped by Tab.
     expect(nameInput().readOnly).toBe(true);
     expect(nameInput().tabIndex).toBe(-1);
-    // 最后一屏之前「创建项目」也不接点击：蒙版还没画出来时点下去，六屏一步都没走就建出了项目。
+    // Create project takes no clicks before the last screen either: a click while the mask is not drawn
+    // would create the project without walking a single screen.
     expect(submitButton().hasAttribute("disabled")).toBe(true);
 
-    // 引导收起（退出、跳过或云端说结束）：名称框回到可点。
+    // The guide closes (exit, skip, or the cloud calling it done): the name field takes clicks again.
     await act(async () => {
       setDemoGuideStateForTest(null);
     });
@@ -354,12 +373,15 @@ describe("new project dialog and the demo flag", () => {
   });
 
   /**
-   * 引导还没启动的那一帧也要拦住：弹窗与引导不是同一拍挂上来的，引导由 app-frame 的 effect 启动。
-   * 只看「引导是否 active」时首帧漏拦，而那一帧弹窗已经带着预填名称、「创建项目」也是亮的。
+   * The first frames before the guide starts have to be blocked too: the dialog and the guide do not
+   * mount in the same tick, and app-frame's effect starts the guide.
+   * Checking only whether the guide is active misses that first frame, when the dialog already carries
+   * the prefilled name and Create project is already lit.
    */
   it("holds the fields on the very first frame, before the walkthrough starts", async () => {
     await renderDemoDialog();
-    // 这一步没有调用 startDemoGuideBeforeProject：模拟弹窗先渲染、引导晚一拍。
+    // This step does not call startDemoGuideBeforeProject: the dialog renders first and the guide starts
+    // one tick later.
     expect(nameInput().value).toBe("项目协作体验");
     expect(nameInput().readOnly).toBe(true);
     expect(submitButton().hasAttribute("disabled")).toBe(true);
@@ -371,7 +393,8 @@ describe("new project dialog and the demo flag", () => {
     });
     await renderDemoDialog();
 
-    // 一路「下一步」到最后一屏：只有这里「创建项目」可点；名称仍然只读，人不需要也不能改名。
+    // Next all the way to the last screen: Create project is clickable only here; the name stays read-only
+    // and the person neither needs to nor can rename it.
     await advanceToCreateScreen();
     expect(nameInput().readOnly).toBe(true);
     expect(nameInput().value).toBe("项目协作体验");
@@ -379,12 +402,13 @@ describe("new project dialog and the demo flag", () => {
   });
 
   it("never asks for the demo once this machine has left the walkthrough", async () => {
-    // 用户点过「退出引导」：本机标记已写，之后第一次创建共享项目也不再请求演示。
+    // The person clicked "Exit guide": the local marker is written, so the next shared create no longer
+    // asks for a demo.
     markDemoGuideDone();
     await createNamed("我的第一个项目");
     expect(mocks.createProject).toHaveBeenCalledWith("我的第一个项目", "/Users/me/.memmy/local-projects/demo", { demo: false, localProjectId: "local-1" });
 
-    // 大卡入口同样不带：本机已经退出过，就不再带人走一遍。
+    // The launch card entry carries no marker either: after a local exit the guide is not offered again.
     await renderDemoDialog();
     await createNamed("项目协作体验");
     expect(mocks.createProject).toHaveBeenLastCalledWith("项目协作体验", "/Users/me/.memmy/local-projects/demo", { demo: false, localProjectId: "local-1" });

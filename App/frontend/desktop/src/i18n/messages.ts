@@ -639,7 +639,10 @@ export const zhCNMessages = {
   "collab.sessions.stamp.date": "{month}月{day}日",
   "collab.sessions.empty.title": "项目中还没有任务，可以新建任务或关联任务",
   "collab.sessions.empty.task.title": "新建任务",
-  /* 空看板那句说明拆成前后两段，中间两个操作是按钮：{前}新建任务{或}关联任务 */
+  /*
+   * The empty board sentence is split into a lead and a tail with two actions as buttons in between: {lead} new task
+   * {or} link a session
+   */
   "collab.sessions.empty.lineLead": "项目中还没有任务，可以",
   "collab.sessions.empty.lineStart": "新建任务",
   "collab.sessions.empty.lineJoin": "或",
@@ -648,7 +651,10 @@ export const zhCNMessages = {
   "collab.sessions.searchGo": "搜索",
   "collab.sessions.collapseAll": "全部折叠",
   "collab.sessions.expandAll": "全部展开",
-  /* 按成员分区：段头写名字与数量，段内默认五条，多的就地展开 */
+  /*
+   * Sections per member: the section header states the name and count, five entries show by default, and the rest
+   * expand in place
+   */
   "collab.sessions.groupToggle": "{name}的任务，展开或收起",
   "collab.sessions.groupCount": "{count} 个任务",
   "collab.sessions.groupEmpty": "暂无任务",
@@ -851,9 +857,14 @@ export const zhCNMessages = {
   "collab.assist.executorFallback": "Agent",
   "collab.assist.tag": "协助",
   "collab.assist.boardRoute": "{requester} → {executor}",
-  /* 成员段头上的按钮：悬停这一行才出现，按下去带着这位成员进会话页发起请求 */
+  /*
+   * The button on a member's section header: it appears only while hovering that row, and pressing it opens a session
+   * with this member to send a request
+   */
   "collab.assist.askButton": "请求协助",
-  /* 项目设置里的协助记录：看板不再单开「协助」tab，历史都在这里看 */
+  /*
+   * Assist records inside project settings: the board no longer has a separate assist tab, and history is read here
+   */
   "collab.assist.recordsRow": "协助记录",
   "collab.assist.recordsTitle": "协助记录",
   "collab.assist.recordsEmpty": "暂无协助记录",
@@ -863,7 +874,8 @@ export const zhCNMessages = {
   "collab.assist.bulkDeleteMessage": "选中的 {count} 个协助将从你的列表中移除，对方仍能看到；你们都移除后，记录会被删除。",
   "collab.assist.bulkDeleted": "已移除 {count} 个协助",
   "collab.assist.bulkDeletePartial": "已移除 {removed} 个，{failed} 个未能移除",
-  // 与「发起协助」同构：一行小标题 + 一句话；「项目设置」是那句话里的链接，点开项目设置弹窗，两侧留空格。
+  // Structured like "ask for assist": a small heading line plus one sentence, where "project settings" is a link
+  // inside that sentence that opens the project settings dialog, with a space on each side.
   "collab.assist.state.pending": "等待授权",
   "collab.assist.state.running": "执行中",
   "collab.assist.state.confirm": "等待确认",
@@ -952,14 +964,16 @@ export const zhCNMessages = {
   "collab.settings.assist.desc": "成员可以请你电脑上的 Agent 执行任务，每次都会先问你。",
   "collab.settings.assist.grantsTitle": "限时授权",
   "collab.settings.assist.saveFailed": "没有保存成功，请重试。",
-  // 小饭团演示（项目协作新手引导）：文案按产品定稿（第六版），演示成员一律写「小饭团」。
-  // 语气统一为「你会得到什么」，不指挥动作；只有云端返回的昵称才走 {name}。
+  // The Xiaofantuan demo (collaboration project guide): the copy follows the signed-off product version (sixth
+  // revision), and the demo member is always written as Xiaofantuan. The tone is uniformly "what you will get" and
+  // never instructs an action; only the nickname returned by the cloud goes through {name}.
   "collab.demo.cardLabel": "新手引导",
   "collab.demo.progress": "{step} / {total}",
   "collab.demo.stepName.1": "接续成员的任务",
   "collab.demo.stepName.2": "请求成员协助",
   "collab.demo.stepName.3": "处理成员的协助请求",
-  // 建项目之前：出场 + 四项介绍 + 聚焦「创建项目」，共 6 屏。徽章与名字只在出场那一屏出现。
+  // Before a project exists: an appearance plus four intros plus a focus on "create project", 6 screens in total. The
+  // badge and the name appear only on the appearance screen.
   "collab.demo.intro.badge": "官方",
   "collab.demo.intro.name": "小饭团",
   "collab.demo.intro.body": "你好，我是小饭团，接下来由我带你体验项目协作。开始前，先看创建项目时的几项设置。",
@@ -969,10 +983,12 @@ export const zhCNMessages = {
   "collab.demo.joinEntry.body": "如果其他成员已经建好项目并邀请了你，可以从这里直接加入。",
   "collab.demo.submit.body": "各项已就绪，点击「创建项目」，接下来进入项目看板。",
   "collab.demo.projectName": "项目协作体验",
-  // 加入项目：看板蒙版套住成员徽章，气泡在右侧，不再有独立的提示窗。
+  // Joining a project: the board mask wraps the member badge, the bubble sits on the right, and there is no separate
+  // hint window any more.
   "collab.demo.joined.body": "项目里还没有其他成员。这次先由我加入项目，带你完成一次协作。",
   "collab.demo.joined.continue": "继续",
-  // 看板导览：纯介绍，头部是「介绍」徽章而不是进度，最后一步的按钮是「开始协作」。
+  // Board tour: purely informational, the header is an "intro" badge instead of progress, and the last step's button
+  // is "start collaborating".
   "collab.demo.tour.label": "介绍",
   "collab.demo.tour.start": "开始协作",
   "collab.demo.tour.stepName.1": "任务列表",
@@ -984,9 +1000,13 @@ export const zhCNMessages = {
   "collab.demo.tour.body.4": "之后可以在这里选择对应的会话内容，共享给其他成员，不过这次我们先进入下面的环节吧。",
   "collab.demo.tour.stepName.5": "新建任务",
   "collab.demo.tour.body.5": "需要开展新工作时，从这里新建任务。项目内新建的任务默认对成员可见，方便他们查看进展、接着推进或发起协助。",
-  // 「关联会话」这一步：整条引导里唯一需要授权的地方。没授权时弹窗只给授权说明，
-  // 卡片的「授权并查看」就地授权，装完再真的扫；扫出结果之前不给「下一步」。
-  /* 导览第二站（请求协助）的正文：拆成几段，其中「请求协助」用重字，见 overlay 的 bodyParts。 */
+  // The "link sessions" step: the only place in the whole guide that needs an authorization. Without one the
+  // dialog only gives the authorization explanation, the card's "authorize and view" grants it in place and only
+  // then does the real scan run; "next" is unavailable until the scan returns results.
+  /*
+   * The body of the tour's second stop (ask for assist): split into several parts, with "ask for assist" set in bold,
+   * see the overlay's bodyParts.
+   */
   "collab.demo.tour.body.2.beforeAction": "成员那边的本地文件或环境无法访问时，点击「",
   "collab.demo.tour.body.2.action": "请求协助",
   "collab.demo.tour.body.2.trail": "」可以让对方本地的Agent帮助你执行任务，执行结果自动回传",
@@ -997,7 +1017,8 @@ export const zhCNMessages = {
   "collab.demo.scan.scanning": "正在扫描这台电脑上的历史会话…",
   "collab.demo.scan.done": "已扫描到 {count} 个会话",
   "collab.demo.scan.empty": "这台电脑上暂时没有可以关联的会话。",
-  // 体验三步：动手做的事与卡片上写的是同一件，句子里的成员名一律写死成小饭团。
+  // The three hands-on steps: what the person does is exactly what the card says, and the member name inside the
+  // sentences is always hard-coded as Xiaofantuan.
   "collab.demo.taskRow.body": "小饭团已经准备好「{task}」，点开这条任务查看。",
   "collab.demo.reader.body": "内容都在这条任务里，还差一步：{next}。",
   "collab.demo.compose.body": "这句话已填好，点击发送，让 Agent 接着小饭团的安排往下写。",
@@ -1024,7 +1045,7 @@ export const zhCNMessages = {
   "collab.demo.done": "完成",
   "collab.demo.skip": "跳过这一步",
   "collab.demo.exit": "退出引导",
-  // 退出确认：建项目之前的正文与之后不同，说明项目会不会留下。
+  // Exit confirmation: the body differs before and after a project exists, explaining whether the project stays.
   "collab.demo.exit.title": "退出新手引导？",
   "collab.demo.exit.body": "退出后引导结束：小饭团会离开项目，引导期间新建的任务一起删掉；已经创建的项目会保留，之后新建项目不再自动带引导。",
   "collab.demo.exit.bodyBeforeProject": "退出后引导结束，项目不会被创建；之后新建项目不再自动带引导。",
@@ -1040,7 +1061,7 @@ export const zhCNMessages = {
   "collab.demo.recallFailed": "这次请求已经发出去了，可能已经开始执行。",
   "collab.demo.retry": "再试一次",
   "collab.demo.ended": "引导已结束",
-  // 完成弹窗：只留一段说明与两个按钮。
+  // Completion dialog: one paragraph of explanation and two buttons only.
   "collab.demo.complete.title": "体验完成",
   "collab.demo.complete.lead": "邀请其他同事进入项目，开启协作吧！",
   "collab.demo.complete.invite": "邀请同事",
@@ -1114,7 +1135,10 @@ export const zhCNMessages = {
   "collab.assist.starting": "{agent} 正在启动",
   "collab.assist.notAllowed": "你没有允许这次请求，已告知{name}",
   "collab.assist.process.title": "执行过程",
-  /* 谁、用哪个 Agent 在做：读的人要一眼分清这是对方的机器，不是本机的步骤 */
+  /*
+   * Who is running it and with which agent: the reader has to see at a glance that this is the other side's machine,
+   * not a local step
+   */
   "collab.assist.process.titleOnTheirMachine": "{name}的 {agent} 执行过程",
   "collab.assist.process.count": "{count} 步",
   "collab.assist.process.loading": "正在读取执行过程…",
@@ -1224,7 +1248,7 @@ export const zhCNMessages = {
   "collab.pick.excluded": "已排除",
   "collab.pick.loading": "正在读取本机任务…",
   "collab.pick.empty": "没有找到任务",
-  // 新手引导里这张弹窗只做展示：不给勾选、不给保存。
+  // Inside the guide this dialog is display only: nothing to tick and nothing to save.
   "collab.pick.demoLocked": "授权后才能读取这台电脑上的会话。",
   "collab.pick.demoScanning": "正在扫描本机会话…",
   "collab.pick.demoNote": "这里只做展示，不会改动任何任务。",
@@ -4052,7 +4076,8 @@ export const enUSMessages: Record<keyof typeof zhCNMessages, string> = {
   "collab.sessions.groupLess": "Show less",
   "collab.sessions.filterEmpty.search.title": "No tasks match “{query}”",
   "collab.sessions.filterEmpty.search.body": "Try another keyword, or clear the search.",
-  // 英文的链接插在句子中间：前后两段各带一个空格，拼起来才是 “..., or Link sessions to bring in ...”。
+  // The English link sits mid-sentence: each of the two surrounding parts carries a space, so concatenating them
+  // reads "..., or Link sessions to bring in ...".
   "collab.session.you": "You",
   "collab.session.more": "More",
   "collab.session.continue": "Continue task",

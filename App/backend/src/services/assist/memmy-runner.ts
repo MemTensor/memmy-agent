@@ -1,11 +1,14 @@
 /**
- * 执行方选了 Memmy 自己：在这台电脑的对应项目下新建一条 Memmy 任务，把请求交给它执行。
+ * The executor picked Memmy itself: create a new Memmy task under the matching project on this computer and
+ * hand the request to it.
  *
- * <p>与外部 Agent 不同，这里不拉起子进程：任务由运行时按界面同一条路径执行（见 memmy-agent 的
- * `/api/webui/assist/runs`），执行方打开项目就能看到这条任务，过程实时可见，也可以在任务里直接停止。
- * 后端只负责发起、每秒读一次进度、把结果交回上层回传给发起方。</p>
+ * <p>Unlike external Agents, no child process is spawned here: the runtime executes the task along the same
+ * path the UI uses (see memmy-agent's `/api/webui/assist/runs`). The executor opens the project and sees this
+ * task, with progress visible live and stoppable from inside the task. The backend only starts it, reads
+ * progress once per second, and delivers the result back up to the caller to deliver back to the requester.</p>
  *
- * <p>同一次排查的后续请求续在同一条任务里（会话 id 就是任务 id），Memmy 记得前面查到的内容。</p>
+ * <p>Follow-up requests in the same investigation continue in the same task (the session id is the task id),
+ * so Memmy remembers what was already found.</p>
  */
 import type {
   AssistRunSnapshot,
@@ -18,16 +21,18 @@ import { ASSIST_RESULT_FORMAT } from "./prompt.js";
 
 export interface MemmyAssistRunnerOptions {
   client: Pick<MemmyAgentAdminClient, "startAssistRun" | "readAssistRun" | "stopAssistRun">;
-  /** 云端项目在这台电脑上对应的 Memmy 项目；没有时任务建成独立任务。 */
+  /**
+   * The Memmy project on this computer that matches the cloud project; without one the task becomes a standalone task.
+   */
   localProjectId: (cloudProjectId: string) => Promise<string | null>;
-  /** 读进度的间隔，默认 1 秒。 */
+  /** Progress read interval; defaults to 1 second. */
   pollIntervalMs?: number;
-  /** 单次请求上限，与外部 Agent 一致，默认 30 分钟。 */
+  /** Per-request upper bound, matching external Agents; defaults to 30 minutes. */
   timeoutMs?: number;
 }
 
 const DEFAULT_POLL_MS = 1_000;
-/** 连续读不到进度这么多次（运行时短暂不可用），才当作失败。 */
+/** Only after this many consecutive failed reads (the runtime briefly unavailable) does it count as a failure. */
 const MAX_READ_FAILURES = 10;
 
 export function createMemmyAssistRunner(options: MemmyAssistRunnerOptions): AssistRunner {
@@ -57,9 +62,11 @@ export function createMemmyAssistRunner(options: MemmyAssistRunnerOptions): Assi
             via: request.via,
             attempt: request.attempt,
             title: request.title,
-            // 结果的写法与执行边界交给模型、不出现在任务里：任务页只显示请求卡片。
+            // The result format and execution boundary go to the model and never appear in the task: the task page
+            // shows only the request card.
             context: [ASSIST_RESULT_FORMAT, input.boundary].filter(Boolean).join("\n\n"),
-            // 这次执行对工具调用的策略：Memory 没有「帮我批准」，由运行时的规则检查代替（见 memmy-agent 的 assist-request）。
+            // How tool calls are handled for this run: Memory has no "approve for me", so the runtime's rule checks
+            // take over (see memmy-agent's assist-request).
             approval: input.approval ?? "deny"
           }
         });
@@ -68,7 +75,8 @@ export function createMemmyAssistRunner(options: MemmyAssistRunnerOptions): Assi
       }
       const chatId = current.chatId;
       input.onSession(chatId);
-      // 这一轮实际交给模型、不在任务里显示的格式要求：协助会话里与提示词分开显示。
+      // The format requirement actually handed to the model that is not shown in the task: displayed separately from
+      // the prompt in the assist session.
       if (current.promptContext) input.onPromptContext?.(current.promptContext);
       if (current.status === "failed") throw new AcpError(failureText(current.error), "failed");
 
@@ -116,7 +124,7 @@ export function createMemmyAssistRunner(options: MemmyAssistRunnerOptions): Assi
             if (readFailures >= MAX_READ_FAILURES) throw failWith(new AcpError("读不到 Memmy 的执行进度，这次没有完成", "failed"));
             continue;
           }
-          // 运行时不认识这条任务：多半是执行中重启过，这一轮的结果已经拿不到了。
+          // The runtime does not know this task: it most likely restarted mid-run, and this run's result is gone.
           if (!next) throw failWith(new AcpError("Memmy 在执行中重新启动了，这次没有完成", "failed"));
           current = next;
           publishSteps(current);
@@ -145,8 +153,9 @@ function isFinished(status: AssistRunSnapshot["status"]): boolean {
 }
 
 /**
- * 执行过程里按协助规则跳过的工具调用：运行时的钩子把它标成 skipped（见 memmy-agent 的 assist-request）。
- * 标题取这一步的说明，详情取命令或参数，与外部 Agent 那边同一格式。
+ * Tool calls skipped by the assist rules during the run: the runtime's hook marks them as skipped (see
+ * memmy-agent's assist-request). The title comes from this step's description and the detail from the command
+ * or arguments, same format as on the external Agent side.
  */
 export function skippedFromTranscript(items: readonly AssistTranscriptItem[]): Array<{ title: string; detail?: string }> {
   return items
@@ -157,7 +166,9 @@ export function skippedFromTranscript(items: readonly AssistTranscriptItem[]): A
     }));
 }
 
-/** 发给发起方的步骤只有「做了什么」和产出；还在进行中的那一步不带产出。 */
+/**
+ * Steps delivered to the requester carry only what was done and the output; the step still running carries no output.
+ */
 function toSteps(snapshot: AssistRunSnapshot): AssistStep[] {
   return snapshot.steps.map((step) => ({
     text: step.text,
@@ -171,7 +182,7 @@ function toSteps(snapshot: AssistRunSnapshot): AssistStep[] {
   }));
 }
 
-/** 运行时给的原因码换成双方都能读懂的一句话。 */
+/** Turn the runtime's reason codes into one sentence both sides can understand. */
 export function failureText(error: string | null): string {
   switch (error) {
     case "project_not_found":

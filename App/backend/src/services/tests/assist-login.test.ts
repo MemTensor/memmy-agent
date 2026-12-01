@@ -16,7 +16,7 @@ function workdir(): string {
   return root;
 }
 
-/** 一个可以直接被 node 走的脚本。 */
+/** A script node can execute directly. */
 function script(dir: string, name: string, body: string): string {
   const path = join(dir, name);
   writeFileSync(path, body);
@@ -27,7 +27,8 @@ function script(dir: string, name: string, body: string): string {
 describe("各 Agent 的登录命令", () => {
   it("uses the Claude Code adapter's own CLI so the login is shared with the command line", () => {
     const command = assistLoginCommand("claude_code", { adapterExecutable: "/tmp/adapters/claude-agent-acp" });
-    // 适配器把 --cli 之后的参数原样交给自带的 claude：登录结果写进 ~/.claude，与命令行共用。
+    // The adapter passes everything after --cli to the bundled claude unchanged: the login result goes into
+    // ~/.claude and is shared with the command line.
     expect(command).toEqual({
       command: "/tmp/adapters/claude-agent-acp",
       args: ["--cli", "auth", "login", "--claudeai"]
@@ -39,7 +40,8 @@ describe("各 Agent 的登录命令", () => {
     const binDir = join(adaptersDirectory(home), "node_modules", ".bin");
     mkdirSync(binDir, { recursive: true });
     writeFileSync(join(binDir, "codex"), "#!/bin/sh\nexit 0\n");
-    // 适配器不装成也照样能找到它那份 codex：判断只看 .bin 里的文件在不在。
+    // The adapter still finds its own codex when the install is incomplete: the check only looks at whether the file
+    // in .bin exists.
     expect(assistLoginCommand("codex", { home, env: { PATH: "/usr/bin:/bin" } as NodeJS.ProcessEnv }))
       .toEqual({ command: join(binDir, "codex"), args: ["login"] });
   });
@@ -59,7 +61,8 @@ describe("各 Agent 的登录命令", () => {
   });
 
   it("does not invent a login command for agents whose login cannot run without a terminal", () => {
-    // Cursor、OpenCode、OpenClaw、Hermes、DeepSeek Harness 没有可代为执行的登录命令：只提示去登录。
+    // Cursor, OpenCode, OpenClaw, Hermes and DeepSeek Harness have no login command that can be run for the user: only
+    // tell the person to sign in.
     for (const sourceId of ["cursor", "opencode", "openclaw", "hermes", "deepseek_harness"]) {
       expect(assistLoginCommand(sourceId, { env: { PATH: "/usr/bin:/bin" } as NodeJS.ProcessEnv })).toBeNull();
     }
@@ -80,7 +83,7 @@ describe("assistSignedIn", () => {
     expect(await assistSignedIn("claude_code", { adapterExecutable: adapter, env: { PATH: "/usr/bin:/bin" } as NodeJS.ProcessEnv }))
       .toBe(true);
 
-    // 实测：未登录时它照样打印 JSON，但以 1 退出。按输出判断，不看退出码。
+    // Observed: without a login it still prints JSON but exits with 1. Judge by the output, not by the exit code.
     const out = script(
       dir,
       "claude-out.js",
@@ -105,13 +108,13 @@ describe("assistSignedIn", () => {
   });
 
   it("says it does not know for Codex, which may use an API key instead of a login", async () => {
-    // 只看 auth.json 在不在会误判：config.toml 里可能有自定义 provider。
+    // Checking only whether auth.json exists gives false positives: config.toml may declare a custom provider.
     expect(await assistSignedIn("codex", { env: { PATH: "/usr/bin:/bin" } as NodeJS.ProcessEnv })).toBeNull();
   });
 });
 
 describe("signIn", () => {
-  /** 一次登录的结果与执行方看到的进展。 */
+  /** The result of one login attempt and the progress the executor sees. */
   async function attempt(
     body: string,
     options: { timeoutMs?: number; signal?: AbortSignal; sourceId?: string } = {}
@@ -142,7 +145,7 @@ describe("signIn", () => {
     );
     expect(outcome).toBe("ok");
     expect(existsSync(marker)).toBe(true);
-    // 执行方要在她自己的 Memmy 里看到这一步，知道去浏览器完成。
+    // The executor has to see this step in her own Memmy and know that she has to finish in the browser.
     expect(steps.join("\n")).toContain("Codex 没有登录，已在浏览器打开登录页，请在浏览器中完成登录");
   });
 
@@ -185,7 +188,7 @@ describe("signIn", () => {
     const outcomes = await Promise.all(both);
 
     expect(outcomes).toEqual(["ok", "ok"]);
-    // 两份凭据开两个登录页会互相抢同一个账号：只该跑一次。
+    // Two credentials would open two login pages fighting over the same account: this has to run once.
     expect(readFileSync(marker, "utf8")).toBe("x");
     expect(steps).toHaveLength(1);
   });
@@ -211,7 +214,7 @@ describe("signIn", () => {
     const stayingOutcome = outcomeOf(staying.signal);
     stopping.abort();
 
-    // 一轮被停不能把还在等的另一轮一起判成已取消。
+    // Stopping one attempt must not mark another attempt that is still waiting as cancelled.
     expect(await stopped).toBe("cancelled");
     expect(await stayingOutcome).toBe("ok");
   });
@@ -227,7 +230,8 @@ describe("signIn", () => {
       signal: new AbortController().signal
     });
     expect(outcome).toBe("unsupported");
-    // 没有代为登录的路子时不要先跟人说「已经在浏览器打开登录页」。
+    // With no way to sign in on the user's behalf, do not tell the person "the login page is already open in the
+    // browser" first.
     expect(steps).toEqual([]);
     expect(existsSync(dir)).toBe(true);
   });

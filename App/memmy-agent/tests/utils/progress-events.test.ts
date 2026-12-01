@@ -11,8 +11,8 @@ import {
 
 describe("progress event payloads", () => {
   it("carries the assist request marker through to the UI event", () => {
-    // 抬到界面的工具事件是白名单字段拼出来的：发出协助请求的标记必须显式透传，
-    // 否则界面拿不到，只能退回去猜命令文本。
+    // The tool events surfaced to the UI are assembled from whitelisted fields: the assist request marker has to be
+    // passed through explicitly, otherwise the UI never receives it and falls back to guessing from the command text.
     const [finish] = buildToolEventFinishPayloads({
       toolCalls: [{ id: "call-1", name: "exec", arguments: { command: "memmy-project assist ask" } }],
       toolResults: ["已发送协助请求 8DCD3A。"],
@@ -20,7 +20,7 @@ describe("progress event payloads", () => {
     });
 
     expect(finish.assist_request_id).toBe("8dcd3a2c-5cbd");
-    // 普通调用不会多出这个字段。
+    // An ordinary call gains no such field.
     const [plain] = buildToolEventFinishPayloads({
       toolCalls: [{ id: "call-2", name: "exec", arguments: { command: "ls" } }],
       toolResults: ["a.txt"],

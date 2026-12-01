@@ -1,10 +1,12 @@
 // @vitest-environment happy-dom
 
 /**
- * 云端项目绑着的本机项目被移除之后，那个协作项目要能自己回来。
+ * After the local project a cloud project is bound to has been removed, that collaboration project has to return.
  *
- * 移除本机项目只删本机注册表与本机任务，不会回头改云端那份记录，云端记着的是一个已经不存在的本机项目。
- * 自愈原先只认「云端说没绑过」，于是这种项目两头都不认：侧栏没有行可挂，它再也不会出现。
+ * Removing a local project deletes only the local registry and local tasks and never rewrites the cloud
+ * record, which still names a local project that no longer exists.
+ * Self-healing used to recognise only "the cloud says it was never bound", so such a project belonged to
+ * neither side: no sidebar row could hold it and it never came back.
  */
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -35,7 +37,8 @@ vi.mock("../../api/collab-client.js", async (importOriginal) => {
   return { ...actual, createHttpCollabClient: () => mocks };
 });
 
-// 自愈要建一个本机项目、再把云端记录接过去：这两步都走运行时协调器与云端客户端。
+// Self-healing has to create a local project and then hand the cloud record over to it; both steps go
+// through the runtime coordinator and the cloud client.
 vi.mock("../../app/agent-runtime-bridge.js", () => ({
   useOptionalAgentRuntimeBridge: () => ({
     taskStateCoordinator: {
@@ -49,11 +52,11 @@ vi.mock("../../app/agent-runtime-bridge.js", () => ({
 
 const clients = {
   runtimeConfig: { baseUrl: "http://127.0.0.1:1", localToken: "token" },
-  // 删除项目要经本机接口；这里只用到会话 key 的换算。
+  // Deleting a project goes through the local API; here only the session-key conversion is needed.
   memmyAgent: { sessionKeyToChatId: (key: string) => key }
 } as unknown as AppClients;
 
-/** 这台电脑上还在的本机项目。 */
+/** The local projects still present on this computer. */
 const ALIVE_PROJECT = {
   id: "local-alive",
   name: "Memmy项目协作开发",
@@ -62,7 +65,7 @@ const ALIVE_PROJECT = {
   createdAt: "2026-11-19T00:00:00.000Z"
 };
 
-/** 云端还记着一个已经被移除的本机项目。 */
+/** The cloud still records a local project that has been removed. */
 const ORPHAN_PROJECT = {
   id: "cloud-orphan",
   name: "项目协作体验",
@@ -73,7 +76,7 @@ const ORPHAN_PROJECT = {
   localProjectId: "local-removed"
 };
 
-/** 云端这一侧的记录：绑定接口会改写它，重新读回来的就是改写后的样子。 */
+/** The record on the cloud side: the bind API rewrites it and a fresh read returns the rewritten form. */
 let cloudProjects: (typeof ORPHAN_PROJECT)[] = [];
 
 function Shell() {
@@ -82,7 +85,7 @@ function Shell() {
   useEffect(() => {
     dispatch(appActions.accountUpdated({ userId: "account-1" }));
     dispatch(appActions.bootstrapLoaded({ ...mockBootstrap, app: { ...mockBootstrap.app, userMode: "account" } }, "/main"));
-    // 本机清单读到了：从这一刻起，云端绑着哪个本机项目能被核对。
+    // The local list has been read: from this moment the cloud binding can be checked against it.
     dispatch(agentActions.sessionSnapshotApplied({
       sessions: [],
       projects: [ALIVE_PROJECT],
@@ -161,7 +164,7 @@ describe("a cloud project whose local project was removed", () => {
     });
     await flush();
 
-    // 绑到空处的那个项目和「从来没绑过」一样，要补一个本机项目。
+    // A project bound to nothing behaves like one never bound and gets a local project.
     expect(mocks.mutateProject).toHaveBeenCalledWith({
       kind: "create",
       input: {
@@ -171,13 +174,15 @@ describe("a cloud project whose local project was removed", () => {
         allowShared: true
       }
     });
-    // 补好就把云端记录接到新项目上，旧的那条绑定被覆盖，不会留下第二个孤儿。
+    // Once it exists the cloud record points at the new project and the old binding is overwritten, so no
+    // second orphan is left behind.
     expect(mocks.bindLocalProject).toHaveBeenCalledWith(ORPHAN_PROJECT.id, "local-new");
     expect(getCollabProjectsSnapshot().projects?.[0]?.localProjectId).toBe("local-new");
   });
 
   it("tells the person why removing a project failed instead of doing nothing", async () => {
-    // 看板上没有显示操作错误的地方：删除失败时若不另发通知，人看到的只是「点了没反应」。
+    // The board has no place to show an operation error: if a failed delete is not announced separately,
+    // all the person sees is a click that did nothing.
     mocks.mutateProject.mockResolvedValue({ status: "rejected", code: "project_shared_elsewhere" });
 
     await act(async () => {
@@ -197,8 +202,8 @@ describe("a cloud project whose local project was removed", () => {
     });
     await flush();
 
-    // 侧栏项目行右键打开菜单，再确认移除。
-    // 右键处理器挂在行内的 __main 上，事件不会往下传给子元素。
+    // Right-click the sidebar project row to open the menu, then confirm the removal.
+    // The right-click handler sits on __main inside the row, so the event never reaches child elements.
     const row = document.querySelector<HTMLElement>(".app-frame-project-row__main");
     expect(row, "侧栏应已渲染项目行").toBeTruthy();
     await act(async () => {
@@ -217,7 +222,8 @@ describe("a cloud project whose local project was removed", () => {
     await flush();
 
     expect(mocks.mutateProject).toHaveBeenCalledWith({ kind: "delete", projectId: ALIVE_PROJECT.id });
-    // 理由就近写在确认弹窗里，弹窗本身不关：人已经确认过一次，不该被推回原页面又去别处找原因。
+    // The reason is written next to the confirmation and the dialog stays open: the person already confirmed
+    // once and must not be pushed back to the page to hunt for the reason elsewhere.
     expect(document.body.textContent).toContain("先在共享它的账号里停止共享");
     expect(document.body.textContent).toContain("磁盘上的文件夹不会被删除");
     expect(document.querySelector(".confirm-dialog__error")?.textContent).toBe(
@@ -250,7 +256,8 @@ describe("a cloud project whose local project was removed", () => {
     await flush();
 
     expect(mocks.ensureWorkingDirectory).not.toHaveBeenCalled();
-    // 只关心自愈：不建也不绑。名字跟着云端同步是另一件事（owner 改过名），这里不作为判据。
+    // Only self-healing matters here: it creates nothing and binds nothing. Renaming that follows the cloud
+    // (the owner changed the name) is another matter and not a criterion here.
     const kinds = mocks.mutateProject.mock.calls.map(([operation]) => (operation as { kind: string }).kind);
     expect(kinds).not.toContain("create");
     expect(kinds).not.toContain("delete");

@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
 
 /**
- * 引导第二步写进输入框的那句话，只能在「请求成员协助」这一屏里存在。
+ * The sentence the guide's second step writes into the input box may exist only on the "request member
+ * assist" screen.
  *
- * 用户报过：跳过第二步之后点「新建任务」，新的空白输入框里躺着上一句请求——像一条还没发生的请求。
- * 两道关都要挡住：
- * - 离开第二步（跳过、退回、进第三步、演示结束）立刻清掉那句话；
- * - 换了任务时，上一张输入框里那句引导写的话也收回来，新任务是空的。
+ * People reported this: after skipping step two they click "New task" and the previous request is lying
+ * in the new empty input box, like a request that never happened.
+ * Both guards have to hold:
+ * - leaving step two (skip, stepping back, moving to step three, the demo ending) clears that sentence at once;
+ * - switching task also takes back what the guide wrote into the previous input box, so the new task is empty.
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -30,7 +32,7 @@ const runtime = vi.hoisted(() => ({
   connection: {
     getReadyGeneration: vi.fn(() => 1),
     submitMessage: vi.fn(() => Promise.resolve()),
-    // 退回上一屏会停掉那一轮 Agent：这里只需要它存在，不必真做。
+    // Stepping back stops that Agent run: it only has to exist here, it does not need to do anything.
     stop: vi.fn(),
     newChat: vi.fn(() => Promise.resolve({ chatId: "chat-new", modelPreset: "default" })),
     onStatusResult: vi.fn(() => () => undefined),
@@ -46,13 +48,14 @@ vi.mock("../../app/agent-runtime-bridge.js", async (importOriginal) => ({
   useAgentRuntimeBridge: () => runtime
 }));
 
-/** 第二步的请求直接走本机接口：这里只记下它收到了什么，别真去发 HTTP。 */
+/** Requests of step two go straight to the local API: record what it received here and never send HTTP. */
 const collab = vi.hoisted(() => ({
   createAssistRequest: vi.fn(),
   assistThreads: vi.fn(),
   cancelAssist: vi.fn(),
   setTaskSharing: vi.fn(),
-  /** 引导一活动，应用根部就会读这两个列表；这里给空值，免得它去连本机后端。 */
+  /** Once the guide is active the app root reads both lists; hand it empty values so it does not reach the
+   * local backend. */
   listProjects: vi.fn(),
   listProjectTasks: vi.fn()
 }));
@@ -61,7 +64,7 @@ vi.mock("../../api/collab-client.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/collab-client.js")>();
   return {
     ...actual,
-    // 只用得到协助相关的那几个：其余方法给一个什么都不做、也不会炸的实现。
+    // Only the assist-related methods are used: the rest get an implementation that does nothing and never throws.
     createHttpCollabClient: () => new Proxy(collab, {
       get: (target, property) => (
         property in target ? target[property as keyof typeof target] : () => Promise.resolve(undefined)
@@ -72,7 +75,7 @@ vi.mock("../../api/collab-client.js", async (importOriginal) => {
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-/** 第二步那句请求：与 i18n `collab.demo.prefill.ask` 拼出来的一致。 */
+/** The request sentence of step two: the same one the i18n key `collab.demo.prefill.ask` builds. */
 const ASK_SENTENCE = "请小饭团查一下上次分享会一共来了多少人";
 
 function guideState(phase: DemoGuidePhase, extra: Partial<DemoGuideState> = {}): DemoGuideState {
@@ -143,7 +146,7 @@ describe("the demo guide's prefilled sentence", () => {
     await act(async () => new Promise((resolve) => window.setTimeout(resolve, 40)));
   }
 
-  /** 把引导推到某个状态，并等界面跟着走一遍。 */
+  /** Pushes the guide to a state and waits for the interface to catch up. */
   async function step(state: DemoGuideState | null): Promise<void> {
     await act(async () => setDemoGuideStateForTest(state));
     await act(async () => new Promise((resolve) => window.setTimeout(resolve, 40)));
@@ -171,11 +174,11 @@ describe("the demo guide's prefilled sentence", () => {
 
   it("fills the sentence on the ask screen and drops it once that step is skipped", async () => {
     await mount();
-    // 进入第二步：引导把要发的那句话写好。
+    // Entering step two: the guide writes the sentence it is going to send.
     await step(guideState("ask-compose", { prefill: { text: ASK_SENTENCE, nonce: 1 } }));
     expect(composer().value).toBe(ASK_SENTENCE);
 
-    // 跳过第二步：这一屏没了，那句话也不该留在输入框里。
+    // Skipping step two: that screen is gone, and the sentence must not stay in the input box.
     await step(guideState("help-waiting"));
     expect(composer().value).toBe("");
   });
@@ -185,7 +188,8 @@ describe("the demo guide's prefilled sentence", () => {
     await step(guideState("ask-compose", { prefill: { text: ASK_SENTENCE, nonce: 1 } }));
     expect(composer().value).toBe(ASK_SENTENCE);
 
-    // 退回上一步（第二步完成那一屏）：那句话还没有发出去，不该跟着回去。
+    // Stepping back to the screen where step two is done: that sentence was never sent, so it must not
+    // come back with it.
     await step(guideState("reply-done"));
     expect(composer().value).toBe("");
   });
@@ -204,13 +208,13 @@ describe("the demo guide's prefilled sentence", () => {
     await step(guideState("ask-compose", { prefill: { text: ASK_SENTENCE, nonce: 1 } }));
     expect(composer().value).toBe(ASK_SENTENCE);
 
-    // 用户直接点「新建任务」：新的空白输入框必须是空的。
+    // The person just clicks "New task": the new empty input box has to be empty.
     await act(async () => app.dispatch(agentActions.newChatRequested()));
     await act(async () => new Promise((resolve) => window.setTimeout(resolve, 40)));
     expect(composer().value).toBe("");
   });
 
-  /** 连接就绪：发送按钮只在连着的时候可点。 */
+  /** Connection ready: the send button is clickable only while connected. */
   async function connect(): Promise<void> {
     await act(async () => {
       app.dispatch(agentActions.wsEventReceived({ event: "ready", connection_generation: 1 }));
@@ -219,7 +223,8 @@ describe("the demo guide's prefilled sentence", () => {
   }
 
   it("sends the request itself instead of handing the sentence to the agent", async () => {
-    // 这一步不再经过用户的 Agent 与 CLI：点发送就是引导直接建一条请求，结果送回这条任务。
+    // This step no longer goes through the person's Agent and CLI: clicking send makes the guide create a
+    // request, and the result returns to this task.
     await mount();
     await connect();
     await step(guideState("ask-compose", { prefill: { text: ASK_SENTENCE, nonce: 1 } }));
@@ -239,9 +244,9 @@ describe("the demo guide's prefilled sentence", () => {
       items: [ASK_SENTENCE],
       sourceTask: "chat-1"
     });
-    // 没有把这句话交给 Agent：那一轮模型调用不该发生。
+    // That sentence was never handed to the Agent: the model call for that round must not happen.
     expect(runtime.connection.submitMessage).not.toHaveBeenCalled();
-    // 发出去了，输入框里那句话就清掉。
+    // Sent, so the sentence is cleared from the input box.
     expect(composer().value).toBe("");
     expect(getDemoGuideState().phase).toBe("ask-waiting");
   });
@@ -258,13 +263,14 @@ describe("the demo guide's prefilled sentence", () => {
     });
 
     expect(getDemoGuideState().error).toBe("协助请求没有发出去。");
-    // 没发出去那句话还在：人可以直接再点一次发送。
+    // Not sent, so the sentence is still there: the person can click send again.
     expect(composer().value).toBe(ASK_SENTENCE);
     expect(runtime.connection.submitMessage).not.toHaveBeenCalled();
   });
 
   it("locks the composer while the sentence is the request itself", async () => {
-    // 那句话由引导写好：改了就与请求、与那条任务的第一句对不上，所以这一屏只留发送可用。
+    // The guide wrote that sentence: editing it would no longer match the request and the first line of
+    // that task, so this screen keeps only send.
     await mount();
     await step(guideState("ask-compose", { prefill: { text: ASK_SENTENCE, nonce: 1 } }));
     expect(composer().readOnly).toBe(true);
@@ -275,7 +281,8 @@ describe("the demo guide's prefilled sentence", () => {
 
   it("finishes the asking step once the result is back and the agent stays idle", async () => {
     await mount();
-    // 结果已经送回任务、Agent 也没有在写：闲几秒就收尾，卡片不会一直停在「已发出」。
+    // The result is already back in the task and the Agent is not writing: a few idle seconds wrap it up,
+    // so the card never sits on "sent".
     await step(guideState("ask-waiting", { askSeen: true, askDelivered: true }));
     expect(getDemoGuideState().phase).toBe("ask-waiting");
 
@@ -288,7 +295,7 @@ describe("the demo guide's prefilled sentence", () => {
     await mount();
     await step(guideState("ask-compose", { prefill: { text: ASK_SENTENCE, nonce: 1 } }));
     const input = composer();
-    // 人自己改了内容：离开这一屏时不能把他写的东西也清掉。
+    // The person edited the content themselves: leaving this screen must not clear what they wrote.
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
       setter?.call(input, "我自己写的一句话");

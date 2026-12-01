@@ -19,15 +19,16 @@ export interface MetadataListOptions {
   limit: number;
   /** Files one source may look at, from `recentScanWindow`. */
   window: number;
-  /** 上次扫描的结论；不传时用本线程共享的那一份。 */
+  /** Conclusions from the previous scan; when omitted, the set shared by this thread is used. */
   cache?: SessionScanCaches;
 }
 
 /**
- * 本线程共享的文件事实缓存。
+ * File facts cache shared within this thread.
  *
- * <p>同一份文件会被反复列出（一分钟一次的同步、每次打开弹窗），而它只会被追加。缓存放在这里而不是调用方，
- * 是因为工作线程也要用：扫描实际发生在那里，每个线程各自一份，互不影响。</p>
+ * <p>The same files get listed again and again (the once-a-minute sync, every time the picker opens) and they are
+ * only appended to. The cache lives here rather than with the caller because worker threads need it too: the scan
+ * actually happens there, so each thread keeps its own copy and they do not affect each other.</p>
  */
 const sharedCaches = createSessionScanCaches();
 
@@ -38,7 +39,8 @@ const sharedCaches = createSessionScanCaches();
  */
 export async function readRecentSessionsFromMetadata(adapter: SourceAdapter, options: MetadataListOptions): Promise<LocalSession[] | null> {
   try {
-    // Codex 的索引库一次查询就有全部字段，不必读会话文件；读不到时下面照旧走文件扫描。
+    // The Codex index database answers with every field in a single query, so no session file is read; when it
+    // cannot be read, the file scan below runs as before.
     const indexed = adapter.descriptor.sourceId === "codex"
       ? await listCodexIndexSessions(adapter, options.limit)
       : null;
@@ -49,7 +51,8 @@ export async function readRecentSessionsFromMetadata(adapter: SourceAdapter, opt
     const jsonl = await planJsonlSessions(adapter, options.window, caches.titles);
     if (jsonl && jsonl.files.length) {
       const listed = await listJsonlSessions(adapter, jsonl.source, jsonl.files, options.limit, caches.facts);
-      // 一个会话也没读出来，可能是这份存储的格式对不上：交给完整扫描，宁可慢也不漏。
+      // Not a single session came out, which may mean this store's format does not line up: hand it to the full
+      // scan, slower beats missing.
       if (listed.length) {
         return listed;
       }
@@ -60,7 +63,7 @@ export async function readRecentSessionsFromMetadata(adapter: SourceAdapter, opt
     }
     return null;
   } catch {
-    // 读不出来就交给完整扫描：这条路慢，但结果一定对。
+    // When nothing can be read, hand it to the full scan: that path is slow, but its result is always right.
     return null;
   }
 }

@@ -1,11 +1,15 @@
 /**
- * 看板上打开的一次协助：按会话展示双方的完整上下文，位置与排版和读成员任务的只读面板一致。
+ * One assist opened from the board: it shows the full context of both sides as a session, matching the position and
+ * layout of the read-only member task panel.
  *
- * 每一次请求是一轮，按时间顺序是一条链：发起方 Agent 里发起这次请求的对话（用户的话、思考、说明与工具调用）→
- * 请求 → 执行方的决定 → 执行方 Agent 收到的提示词（Memmy 执行时另有隐藏注入的格式要求）、执行过程与回复 →
- * 发起方收到的结果与之后的过程和回复。发起方那两段只有 Memmy 与 DeepSeek Harness 发起时有；旧请求与其他 Agent 发起时
- * 仍是「收到的内容 + 收到后的回复」。发起人与执行人看到的是同一份内容；项目里的其他成员看不到。执行中每 3 秒重读一次；
- * 请求结束后发起方那边还会陆续上传收到的内容与之后的过程，所以结束后 30 分钟内每 5 秒再读一次。
+ * Each request is one round, and in time order they form a chain: the conversation in the requester's agent where
+ * the request originated (user messages, thinking, descriptions and tool calls) → the request → the executor's
+ * decision → the prompt the executor's agent received (Memmy also injects hidden format requirements) and its
+ * process and reply → the result the requester received, plus any further process and reply. The requester's two
+ * segments exist only for requests initiated by Memmy or the DeepSeek Harness; older requests and requests from
+ * other agents still show "received content + the reply afterwards". Requester and executor see the same
+ * content, other project members do not. While running it re-reads every 3 seconds; after the request ends it
+ * reads every 5 seconds for 30 minutes, since the requester side keeps uploading received content and later process.
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
@@ -36,33 +40,38 @@ import styles from "./collab-assist-conversation.module.css";
 
 export type Translate = (key: MessageKey, values?: Record<string, string>) => string;
 
-/** 执行中多久重读一次。 */
+/** How often to re-read while running. */
 const LIVE_POLL_MS = 3_000;
-/** 请求结束后多久重读一次：与发起方 Memmy 追读本机记录的节奏一致。 */
+/** How often to re-read after the request ended: the same cadence as the requester's Memmy following the local record. */
 const SYNC_POLL_MS = 5_000;
 /**
- * 请求结束后还等发起方补传多久：与本机后端停止追读发起方记录、等待 Memmy 收到后回复的上限相同（30 分钟）。
- * 超过之后不会再有新内容，面板停止重读。
+ * How long to wait for the requester's follow-up uploads after the request ended: the same as the local backend's
+ * limit for following the requester's record and waiting for the reply after Memmy receives it (30 minutes). Past
+ * that nothing new arrives and the panel stops re-reading.
  */
 const SYNC_WINDOW_MS = 30 * 60_000;
-/** 提示词与收到的内容默认显示的行数。 */
+/** How many lines of the prompt and received content are shown by default. */
 const PREVIEW_LINES = 6;
 
-/** 旧的引用位置：宽度常量已移到 collab-reader-resize。 */
+/** The old reference point: the width constant moved to collab-reader-resize. */
 export { ASSIST_PANEL_WIDTH_STORAGE_KEY };
 
 export function CollabAssistConversation(props: {
-  /** 看板列表里的这一行：打开时先用它画出标题，详情读到后再补全会话。 */
+  /** This row in the board list: it draws the title on open, and the session fills in once the detail arrives. */
   thread: AssistThread | null;
   collab: CollabClient | null;
-  /** 发起的任务是否还在这台电脑上：只对还在的任务给出「打开发起的任务」。 */
+  /**
+   * Whether the originating task is still on this computer: "open the originating task" is offered only for tasks
+   * that still exist.
+   */
   sourceTaskAvailable?: (chatId: string) => boolean;
   onOpenTask?: (chatId: string) => void;
-  /** 撤回、停止或确认之后：看板重新读一次协助。 */
+  /** After withdrawing, stopping or confirming: the board re-reads the assist. */
   onChanged?: () => void;
   /**
-   * 从本人的列表中移除之后：只对自己隐藏（hidden），或者对方也移除过、记录已删除（deleted）。看板据此关掉面板并提示。
-   * 不给时不出现「删除」。删除只是从自己的列表中移除，另一方仍看得到。
+   * After removal from her own list: hidden for her only (hidden), or deleted when the other side removed it as well
+   * (deleted). The board closes the panel and notifies accordingly. When not passed, no "delete" appears. Deleting
+   * only removes it from her own list; the other side still sees it.
    */
   onRemoved?: (removed: "hidden" | "deleted") => void;
   onClose: () => void;
@@ -78,22 +87,26 @@ export function CollabAssistConversation(props: {
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** 点了「删除」，正在等确认：底部换成一句说明与「取消 / 删除」。 */
+  /** "Delete" was clicked and confirmation is pending: the footer becomes one line plus cancel / delete. */
   const [confirmingRemove, setConfirmingRemove] = useState(false);
-  /** 判断「还在等发起方补传」用的时刻：只在打开时与某次请求的等待到期时更新，不随轮询重画。 */
+  /**
+   * The moment used to decide "still waiting for the requester's uploads": updated on open and when a request's wait
+   * expires, not on every poll repaint.
+   */
   const [clock, setClock] = useState(() => Date.now());
-  /** 上一次读到的内容：没变就不写，面板不跟着轮询重画。 */
+  /** The content read last time: written only when it changed, so the panel does not repaint on every poll. */
   const loadedKey = useRef("");
   /**
-   * 现在开着的是哪一次协助（关着时为 null）。读取是异步的：关掉面板或换到另一次协助时，还在路上的那次读取
-   * 返回后不能再写进来，否则面板会在关闭后又显示出来，而且再也关不掉。
+   * Which assist is open now (null when closed). Reads are asynchronous: after closing the panel or switching to
+   * another assist, a read still in flight must not write back, or the panel would reappear after being closed and
+   * could not be closed again.
    */
   const activeThread = useRef<string | null>(null);
 
   const projectId = summary?.projectId ?? null;
   const threadId = summary?.threadId ?? null;
   activeThread.current = open ? threadId : null;
-  // 列表里这一行有变化（新请求、状态变了）时也重读一次。
+  // Re-read once when this row in the list changes (new request, different state).
   const changeKey = summary ? `${summary.lastActiveAt ?? ""}|${summary.status}|${summary.attempt}` : "";
 
   const load = useCallback(async () => {
@@ -107,8 +120,10 @@ export function CollabAssistConversation(props: {
         setDetail(next);
       }
       setLoadFailed(false);
-      // 云端数据库的时间与本机时钟的差：会话里的时间都按本机时间显示（测试库的时区设置差了 8 小时）。
-      // 每次读到的差会有几十毫秒的抖动，差超过 1 秒才更新，面板不跟着重画。
+      // The offset between cloud database time and the local clock: session times are shown in local time (the test
+      // database is 8 hours off).
+      // Each read yields a few tens of milliseconds of jitter, so the offset updates only past one second and the
+      // panel does not repaint.
       const server = next.serverTime ? Date.parse(next.serverTime) : Number.NaN;
       const nextOffset = Number.isFinite(server) ? Date.now() - server : 0;
       setOffset((current) => (Math.abs(current - nextOffset) > 1_000 ? nextOffset : current));
@@ -131,12 +146,12 @@ export function CollabAssistConversation(props: {
     void load();
   }, [open, load, changeKey]);
 
-  // 重新打开时从当前时刻算起：面板关着的时候时刻不更新。
+  // On reopening, count from the current moment: the moment does not update while the panel is closed.
   useEffect(() => {
     if (open) setClock(Date.now());
   }, [open, changeKey]);
 
-  // 关着时什么都不画；读到的内容只在属于现在开着的这次协助时才用。
+  // Draw nothing while closed; the content read is used only when it belongs to the assist open now.
   const current = open && detail && detail.thread.threadId === threadId ? detail : null;
   const thread = !open ? null : current?.thread ?? summary;
   const live = Boolean(thread?.requests.some((request) => request.status === "running" || request.status === "pending" || request.status === "confirm"));
@@ -164,8 +179,9 @@ export function CollabAssistConversation(props: {
   const rounds = useMemo(() => [...(thread?.requests ?? [])].reverse(), [thread]);
 
   /**
-   * 请求结束之后，发起方那边还会陆续上传收到的内容、收到之后的过程与回复。这些上传不改变看板上的时间，
-   * 列表那一行不会变，所以结束后的 30 分钟里面板自己接着读。按云端时间换算成本机时刻。
+   * After the request ends, the requester side keeps uploading received content and the process and reply that
+   * follow. Those uploads do not change the board time or the list row, so the panel keeps reading for 30 minutes
+   * after the end. Cloud time is converted to a local moment.
    */
   const syncDeadlines = useMemo(() => {
     const deadlines = new Map<string, number>();
@@ -183,7 +199,7 @@ export function CollabAssistConversation(props: {
   }, [syncDeadlines, clock]);
   const syncing = nextDeadline !== null;
 
-  // 等到期时更新一次时刻：停止重读，并把「还在同步」换成「没有读到」。
+  // Update the moment when the wait expires: stop re-reading and turn "still syncing" into "not read".
   useEffect(() => {
     if (!open || nextDeadline === null) return;
     const timer = setTimeout(() => setClock(Date.now()), Math.max(0, nextDeadline - Date.now()) + 50);
@@ -235,7 +251,8 @@ export function CollabAssistConversation(props: {
     try {
       await run();
     } catch (error) {
-      // 两人几乎同时停止、或对方刚好跑完时，后到的那一下拿到 409：不是故障，刷新面板就行。
+      // When both stop almost at once, or the other side just finished, the later call gets a 409: not a failure,
+      // just refresh the panel.
       if (!(error instanceof ApiRequestError && error.status === 409)) setError(t("collab.assist.failed"));
     } finally {
       props.onChanged?.();
@@ -333,7 +350,7 @@ export function CollabAssistConversation(props: {
         <footer className={detailStyles.foot}>
           <span className={detailStyles.footNote}>{t("collab.assist.detail.visibility")}</span>
           <span className={detailStyles.grow} />
-          {/* 结束了的协助可以从自己的列表中移除；还在进行的先撤回或停止。 */}
+          {/* A finished assist can be removed from her own list; one still running is withdrawn or stopped first. */}
           {!live && collab && props.onRemoved ? (
             <button type="button" className={detailStyles.button} disabled={busy} onClick={() => setConfirmingRemove(true)}>
               {t("collab.assist.remove")}
@@ -344,7 +361,7 @@ export function CollabAssistConversation(props: {
               {t("collab.assist.withdraw")}
             </button>
           ) : null}
-          {/* 发起人也能停下执行中的请求：同一位置、同一样式，只换文案。 */}
+          {/* The requester can also stop a running request: same place and same style, only the copy changes. */}
           {thread.mine && latest?.status === "running" && collab ? (
             <button type="button" className={detailStyles.button} disabled={busy} onClick={() => void act(() => collab.cancelAssist(latest.id))}>
               {t("collab.assist.stop")}
@@ -373,14 +390,20 @@ export function CollabAssistConversation(props: {
   );
 }
 
-/** 一次请求：发起方的对话、请求、决定、提示词、过程、回复、发起方收到的结果与之后的过程。 */
+/**
+ * One request: the requester's conversation, request, decision, prompt, process, reply, plus the received result and
+ * the process after it.
+ */
 function AssistRound(props: {
   request: AssistRequest;
   thread: AssistThread;
   showIndex: boolean;
-  /** 详情已经读到：没有会话内容时按旧请求处理，只显示已有的部分。 */
+  /**
+   * The detail has been read: with no session content, treat it as an older request and show only the parts that
+   * exist.
+   */
   withConversation: boolean;
-  /** 这次请求结束不到 30 分钟：发起方那边可能还在补传。 */
+  /** This request ended less than 30 minutes ago: the requester side may still be uploading. */
   syncing: boolean;
   shift: (iso: string | null) => string | null;
   t: Translate;
@@ -393,13 +416,15 @@ function AssistRound(props: {
   const ran = request.status === "running" || request.status === "done" || request.status === "failed" || request.status === "stopped";
   const finished = request.status === "done" || request.status === "failed" || request.status === "stopped"
     || request.status === "rejected" || request.status === "cancelled" || request.status === "expired";
-  // 新请求带完整过程；旧请求只有摘要步骤，按工具调用列出。
+  // New requests carry the full process; older ones have summary steps only, listed by tool call.
   const transcript: AssistTranscriptItem[] = request.transcript
     ?? request.steps.map((step) => ({ kind: "tool" as const, name: step.text, input: "", output: step.output ?? "", status: "done" as const }));
-  // 发起方的记录（Memmy 与 DeepSeek Harness 发起时有）：有就按链展示，没有就是原来的「收到的内容」。
+  // The requester's record (present when Memmy or the DeepSeek Harness initiated): render it as a chain when
+  // available, otherwise keep the original "received content".
   const chain = props.withConversation && (request.origin != null || request.followup != null);
-  // 检查的结论：只有执行方那次（发现了什么、为什么需要她看过）。旧请求没有 safety，不显示。
-  // 发起方的模型审查已经取消；旧数据里即使还留着 `safety.requester` 也不再显示。
+  // The check verdict: only the executor's one (what it found, why she had to look). Older requests have no safety
+  // data and show nothing.
+  // The requester's model review was cancelled; even if `safety.requester` remains in old data it is no longer shown.
   const checkLines: Array<{ key: string; text: string }> = [];
   if (request.safety?.executor) {
     const check = request.safety.executor;
@@ -427,7 +452,7 @@ function AssistRound(props: {
         <span className={frame.readerTurnIndex}>{t("collab.assist.attemptLabel", { attempt: String(request.attempt) })}</span>
       ) : null}
 
-      {/* 0. 发起方 Agent 里发起这次请求的对话 */}
+      {/* 0. The conversation in the requester's agent where this request originated */}
       {chain ? (
         <section className={styles.side} data-assist-part="origin">
           {requesterSide}
@@ -437,7 +462,7 @@ function AssistRound(props: {
         </section>
       ) : null}
 
-      {/* 1. 发起方的请求 */}
+      {/* 1. The request from the requester */}
       <div className={styles.requestSide} data-assist-part="request">
         <span className={styles.byline}>
           {[t("collab.assist.conv.requestBy", { requester, via: request.via }), assistClock(props.shift(request.createdAt))].filter(Boolean).join(" · ")}
@@ -451,7 +476,8 @@ function AssistRound(props: {
             </p>
           ) : null}
           <AssistItems items={request.items} />
-          {/* 这里的请求来自 thread 详情，带附件正文：直接列出，紧凑一行式。 */}
+          {/* This request comes from the thread detail and carries attachment bodies: list it directly, one
+              compact line each. */}
           {request.attachments?.length ? (
             <div className={styles.requestAttachments}>
               <AssistAttachments attachments={request.attachments} />
@@ -460,7 +486,7 @@ function AssistRound(props: {
         </div>
       </div>
 
-      {/* 2. 执行方的决定 */}
+      {/* 2. The executor's decision */}
       <p className={styles.decision} data-assist-part="decision">{decisionText(request, thread, agent, props.shift, t)}</p>
 
       {chain && (request.prompt || request.promptContext || ran) ? (
@@ -471,14 +497,15 @@ function AssistRound(props: {
         />
       ) : null}
 
-      {/* 2.1 两次检查的结论：发起方是否写清楚了、执行方判断出什么。没有 safety 的旧请求不显示。 */}
+      {/* 2.1 Verdicts of the two checks: whether the requester wrote it clearly, and what the executor concluded.
+            Older requests without safety show nothing. */}
       {checkLines.length ? (
         <div className={styles.checks} data-assist-part="checks">
           {checkLines.map((line) => <p key={line.key} className={styles.checkLine}>{line.text}</p>)}
         </div>
       ) : null}
 
-      {/* 3. 执行方 Agent 收到的提示词 */}
+      {/* 3. The prompt the executor's agent received */}
       {request.prompt || request.promptContext ? (
         <section className={styles.section} data-assist-part="prompt">
           <span className={styles.sectionLabel}>{t("collab.assist.conv.prompt", { executor, agent })}</span>
@@ -497,7 +524,7 @@ function AssistRound(props: {
         </section>
       ) : null}
 
-      {/* 4. 执行过程 */}
+      {/* 4. The execution process */}
       {ran && (transcript.length || running) ? (
         <section className={styles.section} data-assist-part="process">
           <span className={styles.sectionLabel}>{t("collab.assist.conv.process")}</span>
@@ -513,7 +540,7 @@ function AssistRound(props: {
         </section>
       ) : null}
 
-      {/* 5. 执行方的回复 */}
+      {/* 5. The executor's reply */}
       {request.status === "done" ? (
         <div className={frame.readerAgent} data-assist-part="reply">
           <div className={frame.readerAgentHead}>
@@ -543,7 +570,7 @@ function AssistRound(props: {
               ))}
             </div>
           ) : null}
-          {/* 回传前隐藏了几处密钥：只在她确实隐藏过时说明。 */}
+          {/* Several secrets were hidden before delivering back: explained only when she did hide any. */}
           {redactedCount > 0 ? (
             <p className={styles.redacted}>{t("collab.assist.redacted", { count: String(redactedCount) })}</p>
           ) : null}
@@ -558,7 +585,8 @@ function AssistRound(props: {
         </p>
       ) : null}
 
-      {/* 6. 发起方收到的结果：有发起方记录时是收到结果那一步起的过程与回复，否则是收到的内容与回复 */}
+      {/* 6. The result the requester received: with a requester record, the process and reply from the step that
+            received it; otherwise the received content and the reply */}
       {finished && chain && request.followup?.length ? (
         <section className={styles.side} data-assist-part="followup">
           {requesterSide}
@@ -595,7 +623,7 @@ function AssistRound(props: {
   );
 }
 
-/** 链上一段的归属：哪一方、谁的哪个 Agent。 */
+/** The owner of one segment in the chain: which side, whose agent. */
 function SideHead(props: { label: string; agent: string | null; name: string }) {
   return (
     <div className={styles.sideHead}>
@@ -606,8 +634,8 @@ function SideHead(props: { label: string; agent: string | null; name: string }) 
 }
 
 /**
- * 发起方记录的一段：用户说的话单独成气泡，其余（思考、说明、工具调用）与执行过程同一种排法；
- * 拿到结果的那一步突出显示为「收到的结果」。
+ * One segment of the requester's record: user messages become their own bubble, while thinking, descriptions and
+ * tool calls lay out like the execution process; the step where the result arrives is highlighted as "received result".
  */
 export function ChainItems(props: { items: readonly AssistTranscriptItem[]; t: Translate }) {
   const { t } = props;
@@ -650,7 +678,10 @@ export function ChainItems(props: { items: readonly AssistTranscriptItem[]; t: T
   return <>{blocks}</>;
 }
 
-/** 发起方拿到结果的那一步：外部 Agent 是那次 wait / status 的输出，Memmy 是送进任务的结果消息（显示成结果卡片）。 */
+/**
+ * The step where the requester receives the result: for an external agent it is the output of that wait / status; for
+ * Memmy it is the result message written into the task (shown as a result card).
+ */
 function ReceivedResult(props: { item: AssistTranscriptItem; t: Translate }) {
   const { item, t } = props;
   const text = item.kind === "tool" ? item.output : item.kind === "user" ? item.text : "";
@@ -666,13 +697,16 @@ function ReceivedResult(props: { item: AssistTranscriptItem; t: Translate }) {
   );
 }
 
-/** 发起方收到的内容：Memmy 的结果消息显示成结果卡片，不露出标签；命令行输出按原文显示。 */
+/**
+ * Content the requester received: Memmy's result message shows as a card without exposing its tags; command line
+ * output is shown as is.
+ */
 function DeliveredText(props: { text: string; t: Translate }) {
   const envelope = parseAssistEnvelope(props.text);
   return envelope ? <AssistMessageCard envelope={envelope} /> : <FoldedText text={props.text} t={props.t} />;
 }
 
-/** 一段思考：默认收起，只显示第一行，展开看全文。 */
+/** A piece of thinking: collapsed by default showing only the first line, expanding to the full text. */
 function ThinkingLine(props: { text: string; truncated?: boolean; t: Translate }) {
   const preview = props.text.trim().split("\n")[0] ?? "";
   return (
@@ -689,12 +723,12 @@ function ThinkingLine(props: { text: string; truncated?: boolean; t: Translate }
   );
 }
 
-/** 还在等她处理、而她此刻不在线：补一句她打开 Memmy 后才会看到。 */
+/** Still waiting on her while she is offline: add that she will see it once she opens Memmy. */
 function offlineSuffix(request: AssistRequest, executor: string, t: Translate): string {
   return request.executorOffline ? ` · ${t("collab.assist.conv.offline", { executor })}` : "";
 }
 
-/** 执行方的决定：一行说明谁允许、由哪个 Agent、授权到什么程度，或者为什么没有执行。 */
+/** The executor's decision: one line stating who allowed it, with which agent and to what extent, or why nothing ran. */
 function decisionText(
   request: AssistRequest,
   thread: AssistThread,
@@ -711,7 +745,7 @@ function decisionText(
     case "confirm":
       return t("collab.assist.conv.decision.confirm", { executor }) + offlineSuffix(request, executor, t);
     case "stopped":
-      // 谁停的按看的人写：本人停的就是「你停止了这次执行」。
+      // Who stopped it, in the viewer's words: when she stopped it herself it reads "you stopped this run".
       return assistStopText(request, t);
     case "rejected":
       return request.failure ?? t("collab.assist.conv.decision.rejected", { executor });
@@ -737,7 +771,7 @@ function decisionText(
   return t("collab.assist.conv.decision.once", { executor, agent });
 }
 
-/** 一段原文（提示词、收到的内容）：默认显示前几行，可展开全文。 */
+/** A piece of raw text (prompt, received content): the first few lines by default, expandable to the full text. */
 export function FoldedText(props: { text: string; t: Translate }) {
   const [open, setOpen] = useState(false);
   const lines = props.text.split("\n");
@@ -756,8 +790,9 @@ export function FoldedText(props: { text: string; t: Translate }) {
 }
 
 /**
- * 执行过程里的一项：说明文字按 Markdown 显示；工具调用一行写做了什么，默认收起，展开后是命令或参数与完整输出，
- * 样式与对话页的工具步骤一致。
+ * One entry in the execution process: descriptions render as Markdown; a tool call states what it did in one line,
+ * collapsed by default, expanding to the command or arguments and the full output, styled like tool steps on the
+ * conversation page.
  */
 export function TranscriptLine(props: { item: AssistTranscriptItem; t: Translate }) {
   const { item, t } = props;
@@ -773,7 +808,7 @@ export function TranscriptLine(props: { item: AssistTranscriptItem; t: Translate
     );
   }
   const failed = item.status === "failed";
-  // 按协助规则跳过的那一步：状态文字换成「未执行（按协助规则跳过）」，样式沿用工具步骤。
+  // A step skipped by assist rules: the status text becomes "not run (skipped by assist rules)", styled as a tool step.
   const skipped = item.status === "skipped";
   const summary = (
     <>

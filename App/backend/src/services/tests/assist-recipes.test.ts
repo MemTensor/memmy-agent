@@ -19,7 +19,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-/** 一个只放了给定命令的 PATH 目录：其余命令都找不到。 */
+/** A PATH directory holding only the given commands: anything else cannot be found. */
 function binWith(...commands: string[]): string {
   const root = mkdtempSync(join(tmpdir(), "memmy-assist-bin-"));
   roots.push(root);
@@ -34,18 +34,19 @@ function binWith(...commands: string[]): string {
 }
 
 /**
- * 执行方候选只放能运行的 Agent。常见目录（Homebrew、~/.local/bin 等）也会被查，
- * 所以这里用这台电脑上不可能存在的命令名来覆盖配方，验证判断依据而不是本机装了什么。
+ * Executor candidates only list agents that can run. The usual directories (Homebrew, ~/.local/bin and so on)
+ * are searched too, so this overrides the recipe with command names that cannot exist on this machine and
+ * verifies the judgement itself rather than what happens to be installed locally.
  */
 describe("assistRunnable", () => {
-  /** 一个临时 home：把适配器目录与真实的 ~/.memmy 隔开。 */
+  /** A temporary home: keeps the adapter directory away from the real ~/.memmy. */
   function tempHome(): string {
     const root = mkdtempSync(join(tmpdir(), "memmy-assist-home-"));
     roots.push(root);
     return root;
   }
 
-  /** 造一个「适配器已装好」的 home。 */
+  /** Build a home in which the adapters count as installed. */
   function homeWithAdapter(bin: string): string {
     const root = tempHome();
     const binDir = join(adaptersDirectory(root), "node_modules", ".bin");
@@ -56,8 +57,9 @@ describe("assistRunnable", () => {
   }
 
   it("treats Claude Code and Codex as usable once their adapter is there", () => {
-    // 适配器自带引擎（各自依赖 claude / codex 的可执行包），不需要 PATH 上有 claude / codex：
-    // 只装了 Claude App 或 Codex App 的人命令行上并没有这两个命令。
+    // The adapters bundle their own engine (each depends on the claude / codex executable package), so neither has to
+    // be on PATH:
+    // people who only installed the Claude or Codex app have neither command on their command line.
     expect(assistRunnable("claude_code", { PATH: "/usr/bin:/bin" } as NodeJS.ProcessEnv, {
       home: homeWithAdapter("claude-agent-acp")
     })).toBe(true);
@@ -74,8 +76,9 @@ describe("assistRunnable", () => {
   });
 
   it("finds Codex where its Windows installer puts it, without npm or node", () => {
-    // 用户装了 Codex（官方 install.ps1 放到 %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe），
-    // 但这台电脑没有 npm / node：以前这里返回 false，执行方列表里就只剩 Memmy。
+    // The user installed Codex (the official install.ps1 puts it in
+    // %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe),
+    // but this machine has no npm / node: this used to return false and the executor list showed Memmy only.
     const env = {
       PATH: "",
       LOCALAPPDATA: "C:\\Users\\q sun\\AppData\\Local",
@@ -85,7 +88,7 @@ describe("assistRunnable", () => {
     const codex = "C:\\Users\\q sun\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe";
     const exists = (path: string): boolean => path === codex;
     expect(assistRunnable("codex", env, { platform: "win32", exists, home: tempHome() })).toBe(true);
-    // 适配器由 Memmy 自己准备；没有引擎时仍然不可用，不能凭空列出来。
+    // Memmy prepares the adapter itself; without an engine it is still unusable and must not be listed out of nowhere.
     expect(assistRunnable("codex", env, { platform: "win32", exists: () => false, home: tempHome() })).toBe(false);
   });
 
@@ -95,7 +98,8 @@ describe("assistRunnable", () => {
   });
 
   it("finds QwenWork's engine inside its app bundle", () => {
-    // 引擎既不在 PATH 上也不在常见命令目录里，只在应用包里；按 PATH 找会一直说它不可用。
+    // The engine is neither on PATH nor in the usual command directories but inside the app bundle; a PATH lookup
+    // would always report it unusable.
     const root = mkdtempSync(join(tmpdir(), "memmy-assist-qwenwork-"));
     roots.push(root);
     const bundle = join(root, "QwenWorkCN.app");
@@ -107,7 +111,7 @@ describe("assistRunnable", () => {
     const env = { PATH: binWith() } as NodeJS.ProcessEnv;
     expect(qwenWorkEngine(env, [bundle])).toBe(join(bin, "qoderclicn"));
     expect(assistRunnable("qwenwork", env, { qwenWorkAppDirs: [bundle] })).toBe(true);
-    // 没有这个应用包时不能凭空说它能用。
+    // Without that app bundle, nothing may claim it works.
     expect(assistRunnable("qwenwork", env, { qwenWorkAppDirs: [join(root, "NotThere.app")] })).toBe(false);
   });
 
@@ -129,8 +133,10 @@ describe("assistRunnable", () => {
   });
 
   it("looks for QwenWork under the user's Programs folder on Windows", () => {
-    // 用户级安装器把它装在 %LOCALAPPDATA%\Programs\QwenWorkCN，应用本体在版本子目录里；
-    // 引擎靠 qwenWorkEngine 再往下枚举一层版本目录（见该函数的用例）。
+    // The per-user installer puts it in %LOCALAPPDATA%\Programs\QwenWorkCN with the app itself in a version
+    // subdirectory;
+    // the engine then enumerates one more level of version directories through qwenWorkEngine (see the cases for that
+    // function).
     expect(defaultQwenWorkAppDirs("win32", {
       LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local"
     } as NodeJS.ProcessEnv)).toEqual(["C:\\Users\\alice\\AppData\\Local\\Programs\\QwenWorkCN"]);
@@ -138,7 +144,8 @@ describe("assistRunnable", () => {
   });
 
   it("spells the Windows engine path the way QwenWork lays it out", () => {
-    // 版本目录名随升级变化，所以候选里既有根目录本身、也有各版本子目录。
+    // Version directory names change with upgrades, so the candidates include both the root directory and the
+    // per-version subdirectories.
     const root = "C:\\Users\\alice\\AppData\\Local\\Programs\\QwenWorkCN";
     expect(qwenWorkEngineCandidates(root, [])).toEqual([
       `${root}\\resources\\bin\\qoderclicn.exe`
@@ -155,15 +162,16 @@ describe("assistRunnable", () => {
   });
 
   it("never offers WorkBuddy, even when its old command line is on PATH", () => {
-    // WorkBuddy 2026-11-05 下线：`codebuddy` 拉起的是另外安装的 CodeBuddy 命令行，不是 WorkBuddy 自己。
+    // WorkBuddy was retired on 2026-11-05: `codebuddy` starts a separately installed CodeBuddy command line, not
+    // WorkBuddy itself.
     const env = { PATH: binWith("codebuddy") } as NodeJS.ProcessEnv;
     expect(assistRunnable("workbuddy", env)).toBe(false);
     expect(assistRecipe("workbuddy", env)).toBeNull();
-    // 以前带着它执行过的记录仍然按名字显示，不会露出标识。
+    // Records executed with it before are still shown by name and never expose the identifier.
     expect(assistAgentName("workbuddy")).toBe("WorkBuddy");
   });
 
-  /** 一个 --version 输出给定版本的 dsh。 */
+  /** A dsh whose --version prints the given version. */
   function dshWithVersion(version: string): string {
     const bin = binWith("dsh");
     writeFileSync(join(bin, "dsh"), `#!/bin/sh\necho "${version}"\n`);
@@ -172,7 +180,7 @@ describe("assistRunnable", () => {
 
   it("needs a DeepSeek Harness desktop app or a dsh that supports acp", () => {
     const old = { PATH: dshWithVersion("0.1.0-rc.6") } as NodeJS.ProcessEnv;
-    // 0.1.x 没有 acp profile：不能当作可执行方，否则用户选了它总是失败。
+    // 0.1.x has no acp profile: it must not count as an executor, otherwise the user picks it and always fails.
     expect(assistRunnable("deepseek_harness", old, { appDirs: [] })).toBe(false);
 
     const fresh = { PATH: dshWithVersion("0.2.1-rc.5") } as NodeJS.ProcessEnv;
@@ -180,7 +188,8 @@ describe("assistRunnable", () => {
   });
 
   it("accepts DeepSeek Harness when only its desktop app is installed", () => {
-    // 只装了桌面版、没有 dsh 命令行：应当算可运行（入口用桌面版自带的引擎）。
+    // Only the desktop build is installed and there is no dsh command line: it still counts as runnable (the entry
+    // uses the engine bundled with the desktop build).
     const root = mkdtempSync(join(tmpdir(), "memmy-assist-app-"));
     roots.push(root);
     const bundle = join(root, "DeepSeek Harness.app");
@@ -195,8 +204,9 @@ describe("assistRunnable", () => {
 });
 
 /**
- * 协助执行时会不会请求批准、要用哪个模式：决定限时授权下能不能直接自动执行（见 collab-assist-service）。
- * 值是按适配器源码与官方文档确认的，改配方时这里要一起改。
+ * Whether an assist run asks for approval and which mode to use: this decides whether a time-limited grant can
+ * start the run automatically (see collab-assist-service). The values were confirmed against the adapter sources
+ * and the official docs, so they have to change together with the recipes.
  */
 describe("assistAsksForApproval", () => {
   it("says yes for the two Agents that ask the client before risky steps", () => {
@@ -209,7 +219,7 @@ describe("assistAsksForApproval", () => {
   });
 
   it("says no for the Agents that never ask, and for unknown ones", () => {
-    // pi-acp 0.0.34 只在扩展弹窗时请求批准，工具执行不请求。
+    // pi-acp 0.0.34 asks for approval only when an extension popup appears, not when a tool runs.
     expect(assistAsksForApproval("pi")).toBe(false);
     expect(assistAsksForApproval("cursor")).toBe(false);
     expect(assistAsksForApproval("someone-elses-agent")).toBe(false);
@@ -219,7 +229,8 @@ describe("assistAsksForApproval", () => {
 describe("the mode each recipe asks for", () => {
   it("starts Codex in Auto review and keeps it there when resuming", () => {
     const recipe = assistRecipe("codex", {} as NodeJS.ProcessEnv);
-    // 新会话靠环境变量进 agent（Auto review）；续跑接回的是旧会话，模式要再设一次。
+    // A new session enters the agent through an environment variable (Auto review); a resumed run reattaches to the
+    // old session, so the mode has to be set again.
     expect(recipe?.env).toEqual({ INITIAL_AGENT_MODE: "agent" });
     expect(recipe?.sessionMode).toEqual({ configId: "mode", value: "agent", fallback: "read-only" });
   });

@@ -1,6 +1,6 @@
 /*
- * 限时授权的时长选择：30 分钟 / 1 小时 / 2 小时 / 4 小时，一排分段按钮。
- * 授权弹窗与任务内确认卡片共用，沿用薄荷绿主题变量。
+ * Time-limited grant duration picker: 30 minutes / 1 hour / 2 hours / 4 hours as a row of segmented buttons.
+ * Shared by the authorization dialog and the in-task confirm card; colors follow the mint theme variables.
  */
 
 .picker {

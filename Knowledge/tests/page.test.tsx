@@ -84,7 +84,7 @@ it("shows management only, with recall off by default and no exposed saved secre
   expect(container.textContent).not.toContain("内容(0)");
   expect(container.textContent).not.toMatch(/文件\s*\(\d+\)/);
   expect(container.textContent).not.toMatch(/\d+ 个文件/);
-  // 侧边栏分组数量与可创建上限
+  // Group counts in the sidebar and the creation limit
   expect(container.querySelector(".mk-group-title")?.textContent).toBe(
     "个人 (1)",
   );
@@ -351,7 +351,7 @@ it("lists a base linked through a collaboration project as shared, without a per
     );
   });
 
-  // 侧栏沿用共享的展示：出现在「共享」下，并写明来自谁。
+  // The sidebar keeps the shared presentation: it appears under the shared group and states who it came from.
   const side = container.querySelector(".mk-side");
   expect(side?.textContent).toContain("共享 (1)");
   expect(side?.textContent).toContain("项目资料");
@@ -366,7 +366,8 @@ it("lists a base linked through a collaboration project as shared, without a per
 
   const header = container.querySelector(".mk-kbheader-readonly");
   expect(header?.querySelector("h1")?.textContent).toContain("项目资料");
-  // 说明可见来源与召回范围，且不再给个人召回开关：它只在项目任务里参与召回。
+  // It explains where the base is visible from and its recall scope, and no longer offers a personal recall switch:
+  // it takes part in recall only inside project tasks.
   expect(header?.textContent).toContain("项目成员可检索，仅在项目任务中参与召回");
   expect(header?.querySelector('[role="switch"]')).toBeNull();
   expect(header?.querySelector(".mk-recall-inline")).toBeNull();
@@ -599,7 +600,7 @@ it("shows a centered sign-in empty state without extra copy", async () => {
     button.textContent?.includes("登录 Memmy"),
   );
   expect(signIn?.className).toContain("mk-primary");
-  // 未登录时不出现知识库目录侧栏，也不出现分隔条
+  // While signed out there is no knowledge base sidebar and no drag divider
   expect(container.querySelector(".mk-side")).toBeNull();
   expect(container.querySelector(".mk-resize")).toBeNull();
   expect(container.querySelector(".mk-new-btn")).toBeNull();
@@ -710,7 +711,7 @@ it("shows a centered retry empty state when knowledge is unavailable", async () 
   expect(container.textContent).not.toContain("还没有知识库");
   expect(container.textContent).not.toContain("可创建的知识库");
   expect(container.querySelector(".mk-illust-warn")).not.toBeNull();
-  // 服务不可用时同样不出现目录侧栏
+  // The sidebar is also absent when the service is unavailable
   expect(container.querySelector(".mk-side")).toBeNull();
   expect(container.querySelector(".mk-resize")).toBeNull();
   expect(

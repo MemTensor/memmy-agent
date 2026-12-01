@@ -17,23 +17,26 @@ export type { LocalSessionGroup } from "./session-group.js";
 export { cleanQuestion, isHumanQuestion, isInternalUserMessage, stripInjectedContext } from "./session-shape.js";
 
 /**
- * 每个 Agent 最多列出多少个最近任务。
+ * Maximum number of recent tasks listed per agent.
  *
- * <p>这个数字同时决定扫描窗口（`recentScanWindow`）：窗口是它的四倍、封顶 200 个文件。提到 100 不会把窗口再放大
- * （30 的窗口已经是 120 个文件，100 的窗口是 200），所以多出来的只有「返回更多条」，不是「多读文件」。
- * 一台机器上会话文件本来就没有那么多时（本机 Claude Code 共 122 个），代价完全不变。</p>
+ * <p>This number also sets the scan window (`recentScanWindow`): the window is four times it, capped at 200 files.
+ * Raising it to 100 does not widen the window any further (a window for 30 already covers 120 files, and one for 100
+ * covers 200), so the only effect is returning more entries, not reading more files. On a machine that holds fewer
+ * session files than that (Claude Code here holds 122 in total), the cost stays exactly the same.</p>
  */
 const DEFAULT_SESSIONS_PER_SOURCE = 100;
 /**
- * 列表要的是任务数，而窗口按文件算：空记录、后台派生的记录不出现在列表里。凑不满时向前扩大窗口，
- * 直到拿到要求数量的任务或到达这个上限。
+ * The list counts tasks while the window counts files: empty records and background-derived records never enter the
+ * list. When the count falls short the window widens, until it yields the requested number of tasks or reaches this
+ * cap.
  */
 const RECENT_SCAN_FACTORS = [1, 2, 4] as const;
 /** A wider window used only when the recent list comes up short. */
 const WIDE_SESSIONS_PER_SOURCE = 200;
 /**
- * 快照多久算旧。它现在只决定「多久拿摘要核对一次」——核对是几毫秒的 stat，不用再读盘，所以保持在 15 秒：
- * 弹窗拿到的列表依旧不会超过这个时长，而每分钟的后台同步也不会因此重新扫一遍。
+ * How old a snapshot may be before it counts as stale. It now only decides how often the digest is checked: the
+ * check is a few-millisecond stat that never rereads the disk, which is why 15 s is kept — the picker still answers
+ * with a list no older than that, and the per-minute background sync does not rescan because of it.
  */
 const DEFAULT_SNAPSHOT_TTL_MS = 15_000;
 const DEFAULT_AVAILABLE_LIMIT = 50;
@@ -61,7 +64,10 @@ export interface LocalSession {
   group: LocalSessionGroup | null;
   updatedAt: string;
   turns: LocalSessionTurn[];
-  /** 会话只留下了压缩存档：列表照常列出，读正文时解压（解不开才报读不出内容）。 */
+  /**
+   * The session only left a compressed archive: it is still listed, and reading its body decompresses it (the content
+   * is reported unreadable only when decompression fails).
+   */
   archived?: boolean;
 }
 
@@ -76,7 +82,9 @@ export interface LocalSessionCandidate {
   group: LocalSessionGroup | null;
   updatedAt: string;
   turnCount: number;
-  /** 会话只留下了压缩存档：照样列出、照样可关联，读取时由后端解压。 */
+  /**
+   * The session only left a compressed archive: still listed and still linkable; the backend decompresses it on read.
+   */
   archived?: boolean;
 }
 
@@ -117,7 +125,10 @@ export interface LocalSessionReader {
 export interface LocalSessionBatch {
   sessions: LocalSession[];
   missing: string[];
-  /** 会话被 Agent 压成了存档（Codex 的 `.jsonl.zst`）却解不开：列表里看得到，这次读不出正文。 */
+  /**
+   * The agent compressed this session into an archive (Codex's `.jsonl.zst`) that cannot be opened: it shows in the
+   * list, but its body cannot be read this time.
+   */
   archived: string[];
 }
 
@@ -133,32 +144,40 @@ export class LocalSessionReadError extends Error {
 }
 
 /**
- * 存档解不开时给用户的话：说清是什么、为什么、还能做什么。
+ * What the user is told when an archive cannot be opened: what it is, why it happened, and what still works.
  *
- * <p>正常情况下存档会被解压读出（见 {@link readArchivedSession}），只有解压或解析失败才提示这一句。</p>
+ * <p>Normally the archive is decompressed and read (see {@link readArchivedSession}); this text appears only when
+ * decompression or parsing fails.</p>
  */
 export const ARCHIVED_SESSION_TEXT = "这个任务只留下了压缩存档，这次没能解开它的内容。在 Codex 里重新打开它之后可以正常关联。";
 
-/** 一个会话的文件：路径，它是不是压缩存档（只有存档时读不出正文），以及索引记的目录。 */
+/**
+ * One session's file: its path, whether it is a compressed archive (only archived sessions have no readable body),
+ * and the directory the index recorded.
+ */
 export interface LocatedSessionFile {
   path: string;
   archived: boolean;
-  /** 索引记的工作目录；解压读取时用它把任务放回原来的分组，否则只能落在「未记录目录」。 */
+  /**
+   * The working directory the index recorded; a decompressed read uses it to put the task back in its original group,
+   * otherwise it can only land in the "unrecorded directory" group.
+   */
   workspacePath?: string | null;
 }
 
 /**
- * 索引说这份会话只有存档、而现在磁盘上也确实还是存档。
+ * The index says this session only has an archive, and the disk still holds only an archive as well.
  *
- * <p>不能只看索引：在 Codex 里重新打开一个旧会话，它会写下新的明文 rollout，那份就能正常读了。所以再确认一次
- * 磁盘上的状态，把「已经能读了」的情况让回扫描路径。</p>
+ * <p>The index alone is not enough: reopening an old session in Codex writes a fresh plaintext rollout, and that one
+ * reads normally. So the disk state is checked once more, letting the "already readable" case fall back to the scan
+ * path.</p>
  */
 function stillArchived(located: LocatedSessionFile): boolean {
   if (!located.archived) return false;
   try {
     return statSync(located.path).isFile();
   } catch {
-    // 索引里有、磁盘上找不到：仍然不是能读的正文。
+    // In the index but missing on disk: still not a readable body.
     return true;
   }
 }
@@ -189,18 +208,21 @@ export interface CreateLocalSessionReaderDeps {
   sessionsPerSource?: number;
   snapshotTtlMs?: number;
   now?: () => number;
-  /** 判断某份存储有没有变的廉价摘要；默认浅层 stat 一遍，测试里可以换成假的。 */
+  /** Cheap digest of whether a store changed; a shallow stat by default, replaceable with a fake in tests. */
   storeDigest?: StoreDigest;
   /**
-   * 把读盘交给别的线程。读一份存储是几秒的同步解析，留在调用方线程上会把同时到达的请求一起堵住；
-   * 没交出去、或者交出去没读成的源，照旧在本线程读。
+   * Hands the disk read to another thread. Reading one store is a multi-second synchronous parse, and keeping it on
+   * the caller's thread blocks every request that arrives meanwhile; a source that is not handed off, or handed off
+   * but not read, is still read on this thread.
    */
   offloadScan?: LocalSessionScanOffload;
   /**
-   * 某个会话的会话文件，索引已知时由它给出，并说明它是不是压缩存档。
+   * The session file of one session, answered by an index when it knows it, along with whether it is a compressed
+   * archive.
    *
-   * <p>索引（Codex 的索引库、Cursor 的库）本来就知道文件在哪，因此不必为一条会话扫一遍整份历史。只剩压缩存档
-   * （`.jsonl.zst`）的会话要按这个位置解压，它也让「读不了」与「不存在」两种失败分得开。</p>
+   * <p>The index (Codex's index database, Cursor's database) already knows where the file is, so one session does not
+   * require scanning its whole history. A session that only left a compressed archive (`.jsonl.zst`) is decompressed
+   * at that location, which also tells "cannot be read" apart from "does not exist".</p>
    */
   locateSessionFile?: (sourceId: string, conversationId: string) => Promise<LocatedSessionFile | null>;
 }
@@ -211,9 +233,9 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   const snapshotTtlMs = deps.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS;
   const now = deps.now ?? Date.now;
   const storeDigest = deps.storeDigest ?? createStoreDigest();
-  /** 每份存储上次扫描时的摘要与结果：摘要没变就不用再读一遍。 */
+  /** Digest and result of each store's last scan: an unchanged digest means no reread. */
   const perSource = new Map<string, { digest: string | null; sessions: LocalSession[] }>();
-  /** 快照里装的是哪几个 Agent，权限变了会变。 */
+  /** Which agents the snapshot holds; it changes when permissions change. */
   let snapshotSources = "";
   let snapshot: { loadedAt: number; sessions: LocalSession[] } | null = null;
   let loading: Promise<LocalSession[]> | null = null;
@@ -224,19 +246,21 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   }
 
   /**
-   * 扫描前先取各份存储的摘要：摘要对不上的才真去读盘。摘要比扫描早一步拿到，所以扫描期间刚写进来的内容
-   * 会让下次摘要对不上、多扫一遍，不会反过来漏掉。
+   * Takes each store's digest before scanning: only stores whose digest differs are actually read. The digests are
+   * taken one step ahead of the scan, so content written during a scan makes the next digest differ and costs one
+   * extra scan, never a missed session.
    */
   async function currentDigests(list: readonly SourceAdapter[]): Promise<Map<string, string | null>> {
     const digests = new Map<string, string | null>();
-    // 一个个来：一份摘要只值几毫秒，串行做占不满 I/O 线程池，也不跟真正的请求抢。
+    // One at a time: a digest costs a few milliseconds, serial work never saturates the I/O pool, and it does not
+    // compete with real requests.
     for (const adapter of list) {
       digests.set(adapter.descriptor.sourceId, await storeDigest(adapter.descriptor.dataPath));
     }
     return digests;
   }
 
-  /** 摘要变了，或者压根说不清有没有变的存储。 */
+  /** Stores whose digest changed, or whose digest cannot be determined at all. */
   function staleSources(list: readonly SourceAdapter[], digests: Map<string, string | null>): SourceAdapter[] {
     return list.filter((adapter) => {
       const cached = perSource.get(adapter.descriptor.sourceId);
@@ -250,9 +274,11 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   }
 
   /**
-   * 读这几份存储：先问别的线程能不能代读，回来的用它，没回来的在本线程读。
+   * Reads these stores: asks another thread to read them first, uses whatever comes back, and reads the rest on this
+   * thread.
    *
-   * <p>代读没答的源不能当成「读了但一个会话也没有」：前者要自己补读，后者就是空列表。</p>
+   * <p>A source the offload did not answer for must not be treated as "read, but with no sessions": the former still
+   * has to be read here, the latter is simply an empty list.</p>
    */
   async function readStores(list: readonly SourceAdapter[]): Promise<ReadonlyMap<string, readonly LocalSession[]>> {
     if (!list.length || !deps.offloadScan) {
@@ -265,14 +291,14 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
         limit: sessionsPerSource
       })));
     } catch {
-      // 代读整段挂了就全留在本线程：结果一样，只是慢回原来的样子。
+      // The whole offload broke: everything stays on this thread, same result, just as slow as before.
       return new Map();
     }
   }
 
   function scan(list: readonly SourceAdapter[], digests: Map<string, string | null>): Promise<LocalSession[]> {
     loading ??= (async () => {
-      /** 摘要对得上、已经在上次扫描里的源不必再读。 */
+      /** Sources whose digest matches and which are already in the last scan need no reread. */
       const pending: SourceAdapter[] = [];
       for (const adapter of list) {
         const sourceId = adapter.descriptor.sourceId;
@@ -288,7 +314,8 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
         const sessions = offloaded.get(sourceId) ?? await readRecentSessions(adapter, sessionsPerSource);
         perSource.set(sourceId, { digest: digests.get(sourceId) ?? null, sessions: [...sessions] });
       }
-      // 掉出扫描范围的 Agent 不留旧数据：关掉的 Agent 再打开时应该从头读一遍。
+      // An agent that dropped out of the scan scope keeps no stale data: reopening a disabled agent should read it
+      // from scratch.
       const visible = new Set(list.map((adapter) => adapter.descriptor.sourceId));
       for (const sourceId of perSource.keys()) {
         if (!visible.has(sourceId)) perSource.delete(sourceId);
@@ -307,7 +334,8 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
    * Scanning every agent takes seconds, so an expired snapshot is still answered at once while a new scan runs
    * behind it. Only the first request, or one that asks for `fresh`, waits for the scan.
    *
-   * 过期之后先花几毫秒比对摘要：本机什么都没变就当这份快照刚校验过，一次盘都不用读。
+   * Once expired it first spends a few milliseconds comparing digests: if nothing on this machine changed, the
+   * snapshot counts as just verified and no disk is read at all.
    */
   async function allSessions(fresh: boolean): Promise<{ sessions: LocalSession[]; refreshing: boolean }> {
     if (snapshot && now() - snapshot.loadedAt < snapshotTtlMs) {
@@ -326,7 +354,7 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
     return { sessions: await scan(list, digests), refreshing: false };
   }
 
-  /** 该源自己的文件定位；没配置时就是「不知道」，调用方按扫描的结果算。 */
+  /** This source's own file lookup; without it the answer is "unknown" and the caller relies on the scan result. */
   async function locateOne(adapter: SourceAdapter, conversationId: string): Promise<LocatedSessionFile | null> {
     const locate = deps.locateSessionFile;
     if (!locate) return null;
@@ -352,7 +380,8 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       if (!adapter) {
         throw new LocalSessionReadError("not_found", `Unknown agent source: ${input.sourceId}`);
       }
-      // 先看索引怎么说：会话只留了压缩存档时，扫描永远读不到它，要把它解压出来单独读。
+      // Ask the index first: a session that only left a compressed archive never shows up in a scan, so it has to be
+      // decompressed and read on its own.
       const located = await locateOne(adapter, input.conversationId);
       if (located && stillArchived(located)) {
         const archived = await readArchive(adapter, input.conversationId, located);
@@ -375,7 +404,8 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       if (wanted.length > MAX_READ_MANY) {
         throw new LocalSessionReadError("invalid_argument", `At most ${MAX_READ_MANY} sessions per read`);
       }
-      // 索引说是压缩存档的那些不必进扫描（扫描永远读不到它们），按需逐个解压；解不开的才单列成读不出内容。
+      // Sessions the index reports as archive-only need no scan (a scan never reads them); each is decompressed on
+      // demand, and only the ones that cannot be opened are listed separately as unreadable.
       const archived: string[] = [];
       const readable: string[] = [];
       const decompressed: LocalSession[] = [];
@@ -394,7 +424,10 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
     }
   };
 
-  /** 解压一份存档并读出正文；解不开时给 null，由调用方按「读不出内容」告知用户。 */
+  /**
+   * Decompresses one archive and reads its body; answers null when it cannot be opened, and the caller reports the
+   * content as unreadable.
+   */
   async function readArchive(
     adapter: SourceAdapter,
     conversationId: string,
@@ -402,7 +435,8 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   ): Promise<LocalSession | null> {
     if (!canReadArchive(adapter.descriptor.sourceId)) return null;
     try {
-      // 索引记着目录时按它归组：压缩文件里没有扫描路径那样现成的目录信息。
+      // Group by the directory the index recorded: a compressed file carries no ready-made directory information the
+      // way a scan path does.
       return await readArchivedSession(adapter, createSessionGrouper(adapter), conversationId, located.path, located.workspacePath ?? null);
     } catch {
       return null;
@@ -413,8 +447,9 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
 /** How one listing reads the stores: through the metadata path, or the full scan it replaces. */
 export interface ReadRecentSessionsOptions {
   /**
-   * 走不走元数据路径。列表只要四个字段，读会话两端就够了；上传要正文，仍走完整扫描。
-   * 关掉它就走原来的扫描路径，用于对照与兜底。
+   * Whether to take the metadata path. The list needs four fields only, so reading both ends of a session is enough;
+   * an upload needs the body and still goes through the full scan. Turning this off restores the old scan path, used
+   * for comparison and as a fallback.
    */
   preferMetadata?: boolean;
 }
@@ -449,7 +484,7 @@ export async function readRecentSessions(
     const sessions = [...builders.entries()]
       .map(([conversationId, builder]) => finishSession(adapter, grouper, conversationId, builder))
       .filter((session): session is LocalSession => session !== null);
-    // 扫描按最近优先返回，多出来的都是更早的任务。
+    // The scan returns most recent first, so whatever exceeds the limit is an older task.
     return sessions.slice(0, limit);
   } catch {
     return [];
@@ -457,12 +492,14 @@ export async function readRecentSessions(
 }
 
 /**
- * 一次读取用的窗口：就是原先逐级扩大能到达的最宽一档。
+ * The window one read uses: exactly the widest step the old progressive widening could reach.
  *
- * <p>窗口按文件算而列表按任务算，空记录与后台派生的记录占窗口却不进列表，所以窗口要比 `limit` 大。
- * 原先的做法是扫一遍、凑不满就从零再扫一个更大的窗口，前一遍的结果全部作废——同一份存储被读了两三遍。
- * 现在只用最宽那一档扫一遍：会话按最近优先排列，更宽窗口的前若干个正是窄窗口能拿到的那些，
- * 而原先每一遍的结果本来就只有最后一遍会被返回，所以结果集合与顺序不变。</p>
+ * <p>The window counts files while the list counts tasks, and empty records and background-derived records take up
+ * window space without entering the list, so the window has to be wider than `limit`. The old approach scanned once
+ * and, when the count fell short, scanned again from scratch with a larger window, throwing away every earlier pass —
+ * the same store was read two or three times. Now only the widest step is scanned once: sessions are ordered most
+ * recent first, the first entries of a wider window are exactly what a narrower one returns, and each earlier pass
+ * was never returned anyway, so the result set and its order stay unchanged.</p>
  */
 function recentScanWindow(limit: number): number {
   return Math.min(WIDE_SESSIONS_PER_SOURCE, limit * RECENT_SCAN_FACTORS[RECENT_SCAN_FACTORS.length - 1]!);

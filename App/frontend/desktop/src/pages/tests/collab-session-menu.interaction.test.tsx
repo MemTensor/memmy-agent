@@ -14,9 +14,9 @@ import { CollabPage } from "../collab-page.js";
 
 const mocks = vi.hoisted(() => ({
   listProjects: vi.fn(),
-  // 已关联的其他 Agent：这些用例不涉及，空列表即可。
+  // Other linked Agents: these cases do not involve them, an empty list is enough.
   listAddedAgents: vi.fn().mockResolvedValue([]),
-  // 项目配置会读关联的知识库；这一层不关心内容，给空列表即可。
+  // Project settings reads the linked knowledge bases; this layer does not care about content, empty list.
   knowledge: vi.fn(),
   listSessions: vi.fn(),
   readSessionDetail: vi.fn(),
@@ -155,11 +155,12 @@ describe("collab session row menu", () => {
     await act(async () => copy!.click());
     await flush();
 
-    // 复制的整句里带标题与任务链接，其他 Agent 拿到就能用 `memmy-project session read` 读全文。
+    // The copied text carries the title and the task link, so another Agent can read the full text with
+    // `memmy-project session read`.
     expect(mocks.writeText).toHaveBeenCalledWith(session.shareText);
     expect(document.body.textContent).toContain("链接已复制");
     expect(mocks.readSessionDetail).not.toHaveBeenCalled();
-    // 复制不该把读取面板一起打开：面板是浮在看板上的那块，而不是弹窗。
+    // Copying must not open the reader panel as well: the panel floats over the board and is not a dialog.
     expect(document.querySelector("[data-collab-reader]")).toBeNull();
   });
 
@@ -190,7 +191,8 @@ describe("collab session row menu", () => {
 
     expect(mocks.writeText).toHaveBeenCalledWith(session.shareText);
     expect(document.body.textContent).toContain("链接已复制");
-    // 复制是面板里的动作：面板不关，读到最后一项时不用退出再找入口。
+    // Copying is an action inside the panel: the panel stays open, so reading the last item needs no way
+    // back in.
     expect(document.querySelector("[data-collab-reader]")).toBeTruthy();
   });
 
@@ -212,7 +214,7 @@ describe("collab session row menu", () => {
 
     await act(async () => buttonByText("删除")!.click());
     await flush();
-    // 确认框里只有「删除」这一个同名按钮，另一个带「选中」二字。
+    // The confirmation holds a single button named Delete; the other one reads Select.
     const confirm = Array.from(document.querySelectorAll<HTMLElement>(".modal button"))
       .find((entry) => entry.textContent?.trim() === "删除");
     await act(async () => confirm!.click());
@@ -284,7 +286,7 @@ describe("collab session row menu", () => {
     await act(async () => title!.click());
     await flush();
 
-    // 单会话超出容量上限时，云端只保留近期轮次，阅读弹窗要说清楚。
+    // Above the capacity cap the cloud keeps only recent rounds, and the reader dialog has to say so.
     expect(document.body.textContent).toContain("该任务仅保留近期记录");
   });
 

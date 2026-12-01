@@ -10,25 +10,30 @@ import { isDesktopPromptPreview } from "./desktop-prompt-preview.js";
 export interface CollabProjectsSnapshot {
   /** Null until the first load finishes, so the sidebar can tell "none" from "not loaded yet". */
   projects: CollabProject[] | null;
-  /** 已提交、尚未通过的加入申请。云端没返回这个字段时保持上次的值。 */
+  /** Join applications already submitted and not yet approved. Keeps the previous value when the cloud omits it. */
   applications: CollabApplication[];
-  /** 已经审完的申请（通过或未通过），带审核时间；桌面端据此提示一次结果。 */
+  /** Reviewed applications (approved or rejected) with the review time; the desktop app shows the outcome once. */
   decisions: CollabApplicationDecision[];
   /** The local project whose board is open; the cloud project, if any, is derived from it. */
   selectedId: string | null;
   loading: boolean;
   error: string | null;
   /**
-   * 新建弹窗开着没有：这个状态放在 store 里而不是某个页面自己的 state 里。
-   * 首页在浏览完地址后又会被保留挂载，看板上可能同时存在两个应用外壳，
-   * 各自持一份就会一个关掉、另一个还开着，切回首页时弹窗自己冒出来。
+   * Whether the new-project dialog is open: this state lives in the store rather than in a page's own state.
+   * The home page stays mounted after browsing addresses, so the board can host two app shells at once, and
+   * separate copies would let one close the dialog while the other keeps it open, making it reappear when
+   * switching back to the home page.
    */
   createOpen: boolean;
-  /** 新建弹窗打开时「与成员共享」是否默认开启；目前只有新功能介绍的最后一页会要求开启。 */
+    /**
+   * Whether "share with members" is on by default when the new-project dialog opens; currently only the last
+   * page of the feature announcement asks for it.
+   */
   createShareDefault: boolean;
   /**
-   * 这次新建是新手引导的体验入口（从新功能大卡点进来的）：弹窗预填名称、预先打开共享，
-   * 蒙版停在「创建项目」上等人点一下。云端返回 `demo.active` 才真的开始演示。
+   * This creation is the onboarding guide's demo entry, opened from the launch card: the dialog pre-fills the
+   * name, turns sharing on in advance and the overlay parks on "create project" waiting for a click. The demo
+   * really starts only when the cloud returns `demo.active`.
    */
   createDemo: boolean;
   /**
@@ -37,17 +42,19 @@ export interface CollabProjectsSnapshot {
    */
   taskPickerFor: string | null;
   /**
-   * 看板顶部的一次性提示文案（已本地化）：例如新建项目时勾了共享但云端不可用。看板显示几秒后自行清除。
+   * One-off notice at the top of the board (already localized), for example when sharing was checked while
+   * creating a project but the cloud is unavailable. The board clears it after a few seconds.
    */
   notice: string | null;
   /**
-   * 每个账号可创建的在线项目数上限，由云端随列表一起给出；旧后端不返回时为 null，
-   * 新建弹窗就不提前提示额度。
+   * Upper bound on online projects per account, sent by the cloud along with the list. Null when the old backend
+   * omits it, in which case the new-project dialog does not warn about the quota ahead of time.
    */
   maxOwnedProjects: number | null;
   /**
-   * 云端在项目列表里表明「这个人可以再体验一次新手引导」。旧后端不带这个字段，按 false 处理，
-   * 因此侧栏第一次新建也不会意外进演示。
+   * The cloud marks in the project list that this person may go through the onboarding guide again. An old
+   * backend has no such field, which counts as false, so the first creation from the sidebar does not
+   * unexpectedly enter the demo.
    */
   demoEligible: boolean;
 }
@@ -95,15 +102,18 @@ export function sharedProjectFor(
 }
 
 /**
- * 云端项目里，这台电脑上没有可对应本机项目的那些：要么本来就没绑过（在别处加入、本机记录丢了），
- * 要么绑着的本机项目已经被移除。
+ * Cloud projects that have no matching local project on this machine: either they were never bound (joined
+ * elsewhere, or the local record is lost), or the bound local project has been removed.
  *
- * 后一种最容易漏：移除本机项目只删本机注册表与本机任务，不会回头改云端那份记录，于是云端记着一个
- * 已经不存在的本机项目。侧栏只能靠本机项目成行，而自愈原先只认「没有绑定」，这种绑空的记录两头都不认，
- * 那个协作项目就再也不回来了。把它当成「没绑过」处理，才会重新接上一个本机项目。
+ * The second case is the easy one to miss: removing a local project deletes only the local registry and local
+ * tasks and never touches the cloud record, so the cloud keeps a local project that no longer exists. The sidebar
+ * can only build rows from local projects, and self-healing used to recognize only "unbound", so a dangling
+ * binding fell through both paths and that collaboration project never came back. Treating it as "never bound"
+ * is what reconnects it to a local project.
  *
- * @param activeLocalProjectIds 这台电脑上还在的本机项目 id。传 null 表示本机清单还没读到（或注册表不可用），
- *        这时只看「云端说没绑过」的那一种：拿一份还没读出来的空清单去对照，会把所有项目都当成缺了。
+ * @param activeLocalProjectIds Ids of the local projects that still exist on this machine. Null means the local
+ *        list has not been read yet, or the registry is unavailable; only "the cloud says unbound" is considered
+ *        then, since comparing against an empty list that has not loaded would mark every project as missing.
  */
 export function projectsWithoutLocalProject(
   projects: CollabProject[] | null | undefined,
@@ -116,8 +126,9 @@ export function projectsWithoutLocalProject(
 }
 
 /**
- * 共享 store 的两个写入点都会收到「内容一样的新对象」（轮询、切回窗口后的重读），
- * 字段逐个比一遍就能判断要不要通知订阅方；值都是字符串与数字，浅比即可。
+ * Both write points of the shared store receive new objects with identical content (polling, a re-read after
+ * switching back to the window); comparing the fields one by one decides whether subscribers need notifying.
+ * The values are strings and numbers, so a shallow comparison is enough.
  */
 function sameRecord(left: object, right: object): boolean {
   const a = left as Record<string, unknown>;
@@ -142,23 +153,30 @@ let inFlight: Promise<void> | null = null;
 export async function loadCollabProjects(client: CollabClient): Promise<void> {
   if (inFlight) await inFlight.catch(() => undefined);
   const run = (async () => {
-    // 列表第一次读之前才需要「加载中」；重读时不动这个标记，也就不会白通知一次订阅方。
+    // "Loading" is only needed before the list is read for the first time; a re-read leaves the flag alone and
+    // therefore does not notify subscribers for nothing.
     if (snapshot.projects === null) update({ loading: true, error: null });
     try {
       const listed = normalizeProjectList(await client.listProjects());
       // The open project is local, so a reload must not move the board: only a vanished project clears it.
-      // 云端没带申请列表时保留本机刚记下的申请；已经是成员的项目不再显示「申请中」。
+      // Keep the locally recorded applications when the cloud sends no application list; projects already joined
+      // no longer show as pending.
       const joined = new Set(listed.projects.map((project) => project.id));
       const applications = (listed.applications ?? snapshot.applications)
         .filter((application) => !joined.has(application.projectId));
-      // 后台还没有审核结果这一列时保留上一次的值，免得一次刷新把待提示的结果冲掉。
-      // 结果不按「已加入」过滤：通过的那一条正是靠它给一次提示，提示过之后就记在本机不再弹。
+      // Keep the previous value while the backend has no review-outcome column yet, so a single refresh does not
+      // wipe an outcome still waiting to be shown.
+      // Outcomes are not filtered by "already joined": the approved entry is exactly what triggers the one-time
+      // notice, and after it is shown the record stays local and never pops again.
       const decisions = listed.decisions ?? snapshot.decisions;
-      // 额度随列表一起回来；这一次没拿到时保留上一次的值，免得弹窗上一会提示一会不提示。
+      // The quota comes back with the list; keep the previous value when this response lacks it, so the dialog
+      // does not warn and then stop warning.
       const maxOwnedProjects = listed.maxOwnedProjects ?? snapshot.maxOwnedProjects;
-      // 演示资格同样随列表回来：旧云端没有这个字段，就按「不能体验」处理，不保留上一次的 true。
+      // Eligibility also comes back with the list: the old cloud has no such field, which counts as "no demo",
+      // so a previous true is not kept.
       const demoEligible = listed.demoEligible === true;
-      // 一个字段都没变（切回窗口、轮询带来的重读）就不写：侧栏与看板不必跟着重画一遍。
+      // With no field changed (a re-read from switching back to the window or from polling) nothing is written,
+      // so the sidebar and the board need not repaint.
       const unchanged = snapshot.projects !== null
         && snapshot.error === null
         && sameRecords(snapshot.projects, listed.projects)
@@ -177,7 +195,8 @@ export async function loadCollabProjects(client: CollabClient): Promise<void> {
         demoEligible
       });
     } catch (cause) {
-      // 云端不可用时保留已有列表：项目就在本机，云端只决定能不能看共享内容。
+      // Keep the existing list when the cloud is unavailable: the project lives on this machine and the cloud
+      // only decides whether shared content can be read.
       update({ loading: false, error: messageOf(cause) });
     }
   })();
@@ -189,12 +208,13 @@ export async function loadCollabProjects(client: CollabClient): Promise<void> {
   }
 }
 
-/** 在看板顶部显示一次性提示（传入已本地化的文案），由看板在几秒后清除。 */
+/** Shows a one-off notice at the top of the board (pass already localized copy); the board clears it after a few
+ * seconds. */
 export function showCollabNotice(message: string): void {
   update({ notice: message });
 }
 
-/** 清除看板顶部的一次性提示。 */
+/** Clears the one-off notice at the top of the board. */
 export function dismissCollabNotice(): void {
   if (snapshot.notice !== null) update({ notice: null });
 }
@@ -205,7 +225,8 @@ export function selectCollabProject(localProjectId: string | null): void {
   update({ selectedId: localProjectId });
 }
 
-/** 申请刚提交时先记到侧边栏，随后的列表刷新会用云端结果替换。 */
+/** Records an application in the sidebar as soon as it is submitted; the next list refresh replaces it with the
+ * cloud result. */
 export function addPendingApplication(application: CollabApplication): void {
   const rest = snapshot.applications.filter((current) => current.projectId !== application.projectId);
   update({ applications: [application, ...rest] });
@@ -221,17 +242,21 @@ export function addCollabProject(project: CollabProject): void {
 export function replaceCollabProject(project: CollabProject): void {
   if (!snapshot.projects) return;
   const current = snapshot.projects.find((entry) => entry.id === project.id);
-  // 「谁接收协助请求」只有项目列表带这一项，单查项目与会话列表都不带。照那些回应写回就会把可请的
-  // 成员清空，协助页头上那排头像跟着消失；列表那一份有名单时一律沿用，新回应真给了才换。
+  // "Who receives assist requests" is carried only by the project list; neither the single-project response nor
+  // the session list has it. Writing those responses back would empty the settable members and the row of avatars
+  // in the assist header would disappear with them; once the list has a set of receivers, keep it and replace it
+  // only when a new response really provides one.
   const listedReceivers = current?.assistReceivers?.length ? current.assistReceivers : null;
   const merged = {
     ...project,
     ...(listedReceivers && !project.assistReceivers?.length ? { assistReceivers: listedReceivers } : {}),
-    // 「本人是否接收协助请求」同样只有项目列表与那个开关接口能给准：改名、保存指令这类回应不带它，
-    // 接它们写回会让开关下次打开时先画成关着。以本机记着的那一份为准，列表重新加载时自然更新。
+    // "Whether I receive assist requests" is likewise only accurate in the project list and the toggle endpoint:
+    // responses for renaming or saving instructions do not carry it, and writing them back would draw the toggle
+    // as off the next time it opens. The locally recorded copy wins, and a list reload updates it naturally.
     ...(current?.acceptAssist === undefined ? {} : { acceptAssist: current.acceptAssist })
   };
-  // 轮询每 5 秒带回一份新对象：字段没变就不通知，否则侧栏会跟着重画一次。
+  // Polling brings back a fresh object every 5 seconds: with no field changed nothing is emitted, otherwise the
+  // sidebar repaints along with it.
   if (current && sameRecord(current, merged)) return;
   update({ projects: snapshot.projects.map((entry) => (entry.id === project.id ? merged : entry)) });
 }
@@ -243,10 +268,11 @@ export function removeCollabProject(projectId: string): void {
 }
 
 /**
- * 记下本人刚改过的「接收协助请求」。
+ * Records the "receive assist requests" value the user just changed.
  *
- * 这一项只有项目列表带着，改开关的那个接口只回 `{ projectId, enabled }`，不写回这里的话，
- * 下一次打开项目设置看到的还是旧值：开关先按旧状态画，读到云端才翻过来。
+ * Only the project list carries this field, and the toggle endpoint answers just `{ projectId, enabled }`; without
+ * writing it back here, opening project settings next time would still show the old value, with the toggle drawn
+ * from that state until the cloud response flips it.
  */
 export function markCollabProjectAssistReceiving(projectId: string, acceptAssist: boolean): void {
   if (!snapshot.projects) return;
@@ -275,15 +301,17 @@ export function markCollabProjectBound(projectId: string, localProjectId: string
 /**
  * Opens the new-project dialog; `share` also turns sharing on when the dialog appears.
  *
- * 打开与关闭都在 store 里：弹窗是应用级的，同一个请求可能被多个挂着的应用外壳看到，
- * 任意一处关闭都对所有外壳生效。
+ * Both opening and closing live in the store: the dialog is app level, the same request may be seen by several
+ * mounted app shells, and closing it anywhere takes effect for all of them.
  *
- * 带不带六屏引导在**这一刻**就定下来，之后名单再怎么变也不改这次新建的样子：弹窗、预填的名称与蒙版
- * 必须同一刻到位。名单（`demoEligible`）还没回来时按普通新建打开，绝不等它回来再补——晚到的这一步会
- * 盖在已经开着的弹窗上，人早就在里面点过名称输入框、把预填的名字清掉了，蒙版一上来就既改不了名
- * 也点不了「创建项目」。
+ * Whether the six-screen guide runs is decided at this moment, and later changes of the list do not change how
+ * this creation looks: the dialog, the pre-filled name and the overlay must land in the same instant. While the
+ * list (`demoEligible`) is still missing, open a normal creation and never wait for it — that late step would
+ * land on top of a dialog already open, where the user has long typed into the name field and cleared the
+ * pre-filled name, so the overlay would neither let them rename nor click "create project".
  *
- * @param options.demo 这次是新手引导的体验入口（大卡或侧栏第一次新建）：名单允许时弹窗预填名称并提前打开共享。
+ * @param options.demo This is the onboarding guide's demo entry (the launch card, or the first creation from the
+ *        sidebar): when the list allows it, the dialog pre-fills the name and turns sharing on in advance.
  */
 export function requestCreateProject(options?: { share?: boolean; demo?: boolean }): void {
   const createDemo = options?.demo === true && demoIsSettledForNewProject();
@@ -292,17 +320,20 @@ export function requestCreateProject(options?: { share?: boolean; demo?: boolean
     createShareDefault: options?.share === true,
     createDemo
   });
-  // 引导与弹窗同一拍开始：都写在这里，同一次 React 提交里就同时出现弹窗与蒙版。
-  // 留给上层的 effect 去启动时，弹窗会先单独渲染一帧——那一帧里它看上去就是一张普通新建弹窗。
-  // 幂等：引导已经 active 时这里什么都不做，上层那个 effect 因此可以保留作兜底。
+  // The guide and the dialog start in the same tick because both are written here, so the dialog and the overlay
+  // appear in one React commit. Leaving it to the caller's effect would render one frame with the dialog alone,
+  // which looks like a plain new-project dialog. This is idempotent: with the guide already active it does
+  // nothing, so the caller's effect can stay as a fallback.
   if (createDemo) startDemoGuideBeforeProject({ force: isDesktopPromptPreview("collabLaunch") });
 }
 
 /**
- * 此刻能不能带着人走六屏：云端名单已经回来、并且说这个人可以。
+ * Whether the six screens can run right now: the cloud list has come back and it says this person may.
  *
- * 名单还没读过（`projects === null`）时不猜：宁可这次按普通新建打开，也不要先露出弹窗再补上蒙版。
- * 开发预览（`?previewPrompt=collabLaunch`）不读本机记录，专门用来在其他机器上看流程，照旧放行。
+ * While the list has never been read (`projects === null`) nothing is guessed: better to open a normal creation
+ * this time than to show the dialog first and add the overlay afterwards. The developer preview
+ * (`?previewPrompt=collabLaunch`) skips the local record so the flow can be reviewed on another machine, and is
+ * still allowed through.
  */
 function demoIsSettledForNewProject(): boolean {
   if (isDesktopPromptPreview("collabLaunch")) return true;
@@ -316,8 +347,9 @@ export function closeCreateProject(): void {
 }
 
 /**
- * 引导在弹窗上被退出（本机从此不再自动演示）：这一次新建改按普通新建处理，
- * 免得同一次弹窗里再点「创建项目」时还带着体验，让云端又重新开一场演示。
+ * The guide was exited on the dialog, after which this machine no longer auto-plays the demo: this creation is
+ * handled as a normal one, so clicking "create project" inside the same dialog does not still carry the demo and
+ * make the cloud start another one.
  */
 export function clearCreateProjectDemo(): void {
   if (!snapshot.createDemo) return;
@@ -325,17 +357,23 @@ export function clearCreateProjectDemo(): void {
 }
 
 /**
- * 侧栏「新建项目」要不要以新手引导的演示模式打开弹窗（两条链路的第二条）。
+ * Whether the sidebar's "new project" should open the dialog in the onboarding guide's demo mode, the second of
+ * the two paths.
  *
- * 五条规则全部为真才进演示，任一条为假都按普通新建打开：
- * 1. `collabEnabled`：协作功能可用——与新建弹窗的 `shareAvailable` 同源，API Key 模式下没有云端账号可共享；
- * 2. 本机没有退出过引导——退出过就不再自动带人走（`collab-demo-guide-store` 里的机器级标记），
- *    这一条同时兼顾「建项目之前就退出」那种云端还来不及记录的情况；
- * 3. 本人名下的在线协作项目数为 0——与看板侧栏同一份 `projects`，只算 `role === "owner"`，加入过别人的项目不影响；
- * 4. 云端在项目列表响应里给出 `demoEligible === true`——旧云端没有这个字段时视为 false，不能因此进演示；
- * 5. 当前没有别的演示在进行，否则第二个演示会把正在走的那一个顶掉。
+ * All five rules must hold to enter the demo; when any is false a normal creation opens:
+ * 1. `collabEnabled`: collaboration is available — the same source as `shareAvailable` in the dialog, since API
+ *    Key mode has no cloud account to share with;
+ * 2. the guide has never been exited on this machine — once exited it no longer takes people through
+ *    automatically (the machine-level marker in `collab-demo-guide-store`), which also covers exiting before the
+ *    project is created, when the cloud has no chance to record it;
+ * 3. the user owns zero online collaboration projects — the same `projects` as the board sidebar, counting only
+ *    `role === "owner"`, so joining someone else's project does not matter;
+ * 4. the cloud returns `demoEligible === true` in the project list response — an old cloud without the field
+ *    counts as false and must not enter the demo;
+ * 5. no other demo is running, otherwise the second one would push out the one in progress.
  *
- * @param options.demoGuideDone 本机是否已经退出过引导；不传时现读本机标记。
+ * @param options.demoGuideDone Whether the guide has already been exited on this machine; reads the local marker
+ *        when omitted.
  */
 export function shouldDemoOnNewProject(options: {
   collabEnabled: boolean;
@@ -360,8 +398,9 @@ export function consumeTaskPickerRequest(): void {
 }
 
 /**
- * 切换到 API Key 模式（或遇到未登录状态）时把共享列表清空：云端项目不再属于当前环境，
- * 侧栏的「已共享」标记与看板的任务都该随之消失，本机项目与任务不受影响。
+ * Clears the shared list when switching to API Key mode or hitting a signed-out state: cloud projects no longer
+ * belong to the current environment, so the sidebar's "shared" marks and the board's tasks should disappear with
+ * them, while local projects and tasks stay untouched.
  */
 export function clearCollabProjects(): void {
   inFlight = null;
@@ -403,8 +442,8 @@ export function resetCollabProjectsStore(): void {
 }
 
 /**
- * 测试里有的客户端仍直接返回项目数组。正式客户端返回 `{ projects, applications? }`，
- * `applications` 缺省表示云端还没有这份列表。
+ * Some test clients still return the project array directly. The real client returns `{ projects, applications? }`,
+ * where a missing `applications` means the cloud has no such list yet.
  */
 function normalizeProjectList(
   listed: {

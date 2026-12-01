@@ -1,15 +1,19 @@
 /**
- * 成员协助的宿主：轮询收件箱、发通知、弹出授权，并把人带到协助所在的地方。
+ * The member assist host: polls the inbox, sends notifications, opens the authorization dialog and takes people to
+ * where the assist lives.
  *
- * 挂在应用根部：协作项目只在账号模式可用，这里也只在同一个条件下工作。执行方的请求每 5 秒查一次——
- * 云端没有推送通道，邀请与审批也是同一个做法。
+ * Mounted at the app root: collaboration projects work only in account mode, so this runs under the same
+ * condition. The executor's requests are polled every 5 seconds — the cloud has no push channel, and invites and
+ * approvals work the same way.
  *
- * 协助放在项目里：由 Memmy 执行时它就是项目里的一条 Memmy 任务，允许后直接进入；由外部 Agent 执行时
- * 打开项目看板并在右侧展开这次协助。通知随请求的状态收起：请求在别处处理掉（另一处点了允许、限时授权自动执行、
- * 对方撤回、过期）后，对应的通知不再留着。
+ * Assist lives in a project: when Memmy executes, it is a Memmy task in that project and the app enters it
+ * directly after approval; when an external agent executes, it opens the project board and expands this assist on
+ * the right. Notifications follow the request state: once a request is handled elsewhere (allowed in another place,
+ * run automatically under a grant, withdrawn, expired), its notification is removed.
  *
- * 发起方也在这里得到通知：从外部 Agent 发出的请求，Agent 常常不在本轮等到结果（比如对方不在线），
- * 结果回来、Agent 还没取走时弹一条通知，告诉发起人回到那个 Agent 取回结果，或者在项目的「协助」里查看。
+ * The requester is notified here too: for requests sent from an external agent, the agent often does not wait
+ * for the result in that round, since the other side may be offline. When the result arrives and the agent has
+ * not taken it, a notification tells the requester to go back to that agent for it, or to check assist in the project.
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { AssistInboxItem, AssistOutcome, CollabClient } from "../api/collab-client.js";
@@ -23,19 +27,21 @@ import { useTranslation } from "../i18n/use-translation.js";
 import { CollabAssistDialog } from "./collab-assist-dialog.js";
 import { assistAgentName } from "./collab-assist-view.js";
 
-/** 收件箱的轮询间隔：与看板一致，够快也不打扰。 */
+/** Inbox polling interval: the same as the board, fast without being intrusive. */
 export const ASSIST_POLL_MS = 5_000;
 
-/** 等她处理的请求：等待授权或等待确认。 */
+/** Requests waiting on her: waiting for authorization or waiting for confirmation. */
 function waitingForHer(item: AssistInboxItem): boolean {
   return item.status === "pending" || item.status === "confirm";
 }
 
 /**
- * 限时授权还在、审查结论却要她看过：她的 Memmy 不会自动执行，得她自己选 Agent 并授权。
+ * The time-limited grant is active but the check verdict still needs her look: her Memmy will not run it
+ * automatically, so she picks an agent and authorizes.
  *
- * <p>要等审查结论落地才算：请求刚到时结论还没出来，这时弹窗只会让她等一次空跑，原因行也没有。
- * 审查没能完成（unavailable）同样要她决定，一起算在这里。</p>
+ * <p>It only counts once the verdict has landed: a request that just arrived has no verdict yet, so a dialog
+ * then would make her sit through an empty run with no reason line. A check that could not complete (unavailable)
+ * needs her too and counts here.</p>
  */
 function needsHerDecision(item: AssistInboxItem): boolean {
   if (item.status !== "pending" || !item.granted || item.autoRun) return false;
@@ -43,7 +49,7 @@ function needsHerDecision(item: AssistInboxItem): boolean {
   return check != null && check.status !== "auto";
 }
 
-/** 发起方收到的结果通知：按结局写标题与正文。 */
+/** The result notification the requester receives: title and body follow the outcome. */
 function outcomeNotice(
   outcome: AssistOutcome,
   t: (key: MessageKey, values?: Record<string, string>) => string
@@ -58,7 +64,7 @@ function outcomeNotice(
         body: t("collab.assist.outcome.doneBody", { title, via: outcome.via, name })
       };
     case "rejected":
-      // 她关闭了接收协助请求时，原因写在 failure 里：照原因说。
+      // When she turned off receiving assist requests, the reason is in failure: state it as given.
       return {
         variant: "warning",
         title: t("collab.assist.outcome.rejectedTitle", { name }),
@@ -85,48 +91,63 @@ function outcomeNotice(
   }
 }
 
-/** 等待确认、上一次由 Memmy 执行且任务还在：确认就在那条任务的底部进行，不另弹窗。 */
+/**
+ * Waiting for confirmation, last run by Memmy and the task still exists: confirmation happens at the bottom of that
+ * task, without a separate dialog.
+ */
 function confirmsInTask(item: AssistInboxItem): boolean {
   return item.status === "confirm" && item.lastAgent === "memmy" && Boolean(item.conversationId);
 }
 
 export function CollabAssistHost(props: {
   collab: CollabClient | null;
-  /** 协作项目可用且处于账号模式；关掉后不再轮询。 */
+  /** Collaboration projects are available in account mode; once off, no more polling. */
   enabled: boolean;
   /**
-   * 打开一条 Memmy 任务：执行方选了 Memmy 时，协助就是项目里的一条真实任务，直接进入它。
-   * 参数是任务的 chat id。
+   * Open a Memmy task: when the executor picked Memmy the assist is a real task in the project, so enter it
+   * directly. The parameter is the task's chat id.
    */
   onOpenTask?: (conversationId: string) => void;
-  /** 打开某个本机项目的看板：由外部 Agent 执行的协助在看板右侧展开详情。 */
+  /**
+   * Open the board of a local project: assists run by an external agent expand their detail on the right of the
+   * board.
+   */
   onOpenBoard?: (localProjectId: string) => void;
 }) {
   const { t } = useTranslation();
   const notifications = useOptionalNotificationCenter();
-  /** 新手引导的当前状态：授权弹窗是亮区，遮罩让给引导；退回上一屏时也要把弹窗收起来。 */
+  /**
+   * The guide's current state: the authorization dialog is the lit area and the scrim yields to the guide; stepping
+   * back also has to close the dialog.
+   */
   const demoGuide = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
   const demoGuideActive = demoGuide.status === "active";
   const demoMemberUserId = demoGuide.memberUserId;
   const { collab, enabled } = props;
-  /** 上层每次渲染都会给新的函数：放在 ref 里，轮询不必因此重启。 */
+  /** The parent passes new functions on every render: keep them in a ref so polling does not restart because of it. */
   const openTaskRef = useRef(props.onOpenTask);
   openTaskRef.current = props.onOpenTask;
   const openBoardRef = useRef(props.onOpenBoard);
   openBoardRef.current = props.onOpenBoard;
   const [inbox, setInbox] = useState<AssistInboxItem[]>([]);
   const [dialogRequest, setDialogRequest] = useState<AssistInboxItem | null>(null);
-  /** 已经提示过的待确认请求 → 通知 id。请求处理掉后收起。 */
+  /** Requests already notified as pending confirmation → notification id. Removed once the request is handled. */
   const announced = useRef(new Map<string, string | null>());
-  /** 已经自动弹过授权弹窗的请求。 */
+  /** Requests whose authorization dialog has already opened automatically. */
   const prompted = useRef(new Set<string>());
-  /** 已经通知过的发起方结果：本机删除失败时也不重复弹。 */
+  /** Requester results already notified: no duplicate even when local deletion fails. */
   const announcedOutcomes = useRef(new Set<string>());
-  /** 引导状态的一份镜像：轮询函数不该因为换屏就重开，所以读这里，不把它放进依赖。 */
+  /**
+   * A mirror of the guide state: the polling function must not reopen on a screen change, so it reads this instead of
+   * listing it as a dependency.
+   */
   const demoQuietRef = useRef({ active: demoGuideActive, memberUserId: demoMemberUserId });
   demoQuietRef.current = { active: demoGuideActive, memberUserId: demoMemberUserId };
 
-  /** 把人带到这次协助：由 Memmy 执行的进入那条任务，其余打开项目看板并展开详情。 */
+  /**
+   * Take the person to this assist: enter that task when Memmy executes, otherwise open the project board and expand
+   * the detail.
+   */
   const openAssist = useCallback((item: { projectId: string; threadId: string; conversationId?: string | null }, viaMemmy: boolean) => {
     if (viaMemmy && item.conversationId && openTaskRef.current) {
       openTaskRef.current(item.conversationId);
@@ -138,7 +159,10 @@ export function CollabAssistHost(props: {
     openBoardRef.current(project.localProjectId);
   }, []);
 
-  /** 确认通知被点开：需要在任务里确认时直接进任务，其余弹授权。 */
+  /**
+   * A confirmation notification was clicked: go into the task when the confirmation belongs there, otherwise open the
+   * authorization dialog.
+   */
   const actOn = useCallback((item: AssistInboxItem) => {
     if (confirmsInTask(item)) {
       openAssist(item, true);
@@ -147,7 +171,10 @@ export function CollabAssistHost(props: {
     setDialogRequest(item);
   }, [openAssist]);
 
-  /** 发起方：外部 Agent 发出的请求有了结果、Agent 还没取走，各通知一次，通知过就从本机删掉。 */
+  /**
+   * Requester side: a request sent by an external agent has a result the agent has not taken yet; notify once per
+   * request and delete the local one afterwards.
+   */
   const announceOutcomes = useCallback(async () => {
     if (!collab?.assistOutcomes || !notifications) return;
     let outcomes: AssistOutcome[];
@@ -181,7 +208,7 @@ export function CollabAssistHost(props: {
       return false;
     }
     setInbox(next);
-    // 请求已经在别处处理掉：开着的授权弹窗不再有意义，直接关掉。
+    // The request was handled elsewhere: the open authorization dialog no longer means anything, so close it.
     setDialogRequest((current) => (
       current && !next.some((item) => item.id === current.id && waitingForHer(item)) ? null : current
     ));
@@ -190,21 +217,23 @@ export function CollabAssistHost(props: {
       prompted.current.add(requested.id);
       setDialogRequest(requested);
     }
-    // 通知随请求状态收起：已经不等她处理的请求，把留着的通知撤掉。
+    // Notifications follow the request state: requests no longer waiting on her lose their notification.
     for (const [id, notificationId] of announced.current) {
       if (next.some((item) => item.id === id && waitingForHer(item))) continue;
       if (notificationId) notifications?.dismiss(notificationId);
       announced.current.set(id, null);
     }
-    // 限时授权还在、审查结论却要她确认：和没有授权的请求一样弹授权弹窗，同一条只自动弹一次。
+    // The grant is active but the verdict needs her confirmation: open the authorization dialog as for a request
+    // without a grant, once per request.
     const asking = next.find((item) => needsHerDecision(item) && !prompted.current.has(item.id));
     if (asking) {
       prompted.current.add(asking.id);
-      // 已经开着一个弹窗时不换人：她正在做的那次选择不能被打断。
+      // Do not switch while a dialog is open: the choice she is making must not be interrupted.
       setDialogRequest((current) => current ?? asking);
     }
     for (const item of next) {
-      // 待授权请求由弹窗和待处理入口承接，审查结论要求确认的限时请求在上面打开。
+      // Pending-authorization requests are covered by the dialog and the pending entry point; time-limited requests
+      // whose verdict needs confirmation open above.
       if (item.status === "pending") {
         if (!item.granted && !prompted.current.has(item.id)) {
           prompted.current.add(item.id);
@@ -214,10 +243,11 @@ export function CollabAssistHost(props: {
       }
       if (item.status !== "confirm") continue;
       if (announced.current.has(item.id)) continue;
-      // 新手引导正讲到这一步时不再另发一条通知：引导卡片已经把「谁请你做什么」说得更清楚，
-      // 通知只会浮在蒙版上多催一次，跳过之后也要单独收。演示成员以外的请求照常提示。
+      // Do not send another notification while the guide is on this step: the guide card already states who asks her to
+      // do what, and a notification would only float over the scrim and nag once more; after skipping it also has to
+      // be removed separately. Requests from members other than the demo member notify as usual.
       const quiet = demoQuietRef.current.active && item.requester.userId === demoQuietRef.current.memberUserId;
-      // 后续协助等待确认时，通过通知进入待确认的位置。
+      // Later assists waiting for confirmation are reached through a notification to the pending spot.
       const notificationId = quiet ? null : notifications?.notify({
         variant: "info",
         title: t("collab.assist.notifyTitle", { name: item.requester.name }),
@@ -241,13 +271,16 @@ export function CollabAssistHost(props: {
   }, [collab, enabled]);
 
   /**
-   * 演示成员那条请求在引导里的开合：该弹的时候弹，离开这一站就立刻收掉。
+   * How the demo member's request opens and closes during the guide: open when it should, close as soon as this stop
+   * is left.
    *
-   * - 「等请求」这一站（含重试与退回）：把「已经弹过」的记录清掉，人重新走到授权这一屏时弹窗还会出来。
-   * - 其余时刻——换了屏、点了「跳过这一步」、退出引导、云端结束——弹窗与那条通知立即收起。
-   *   不收的话要等下一轮收件箱轮询（5 秒）才消失，人看到的是「点了跳过，窗口还挂着」。
-   *
-   * 请求本身不替人拒绝或撤回：拒绝是另一个决定，撤回由引导在「上一步」里做。
+   * The "wait for request" stop (including retry and back) clears the "already opened" record, so the dialog
+   * returns when the person reaches the authorization screen again.
+   * At every other moment — screen change, "skip this step", leaving the guide, the cloud ending it — the dialog
+   * and that notification close immediately. Otherwise they would linger until the next inbox poll (5 seconds), and
+   * the person would see "I clicked skip and the window is still there".
+   * The request itself is not denied or withdrawn on her behalf: denying is a separate decision, and the guide
+   * withdraws it in "back".
    */
   useEffect(() => {
     if (!demoMemberUserId) return;
@@ -263,7 +296,8 @@ export function CollabAssistHost(props: {
       if (item.requester.userId !== demoMemberUserId) continue;
       const notificationId = announced.current.get(item.id);
       if (notificationId) notifications?.dismiss(notificationId);
-      // 记成「已提示过」而不是删掉：演示收场后的一两秒里那条请求还在收件箱，删了会再弹一次。
+      // Record it as "already shown" rather than deleting it: the request stays in the inbox for a second or two
+      // after the demo finishes, and deleting it would open the dialog again.
       announced.current.set(item.id, null);
     }
   }, [demoGuideActive, demoGuide.phase, demoMemberUserId, inbox, notifications]);
@@ -288,7 +322,8 @@ export function CollabAssistHost(props: {
     <CollabAssistDialog
       open={dialogRequest !== null}
       request={dialogRequest}
-      // 审查在弹窗打开之后才完成时，原因行靠这一份出现；request 对象不动，选择不会被重置。
+      // When the check completes after the dialog opened, the reason line relies on this copy; the request object is
+      // untouched, so the choice is not reset.
       safety={inbox.find((item) => item.id === dialogRequest?.id)?.safety ?? dialogRequest?.safety ?? null}
       collab={collab}
       demoAnchor={demoGuideActive}
@@ -299,9 +334,11 @@ export function CollabAssistHost(props: {
         setDialogRequest(null);
         void poll();
         if (decision.action !== "allow") return;
-        // 新手引导里允许之后也进那条任务：演示要让人看到协助 chip、执行过程与「结果已发给谁」，
-        // 与正式逻辑走同一条路，区别只在拿不到任务时按「这一步没有完成」处理，而不是退回看板。
-        // 右侧那张协助详情（技术细节、注入的提示词）不是给人看的，绝不能停在那里。
+        // During the guide, allow also enters that task: the demo has to show the assist chip, the process and "sent
+        // to",
+        // on the same path as production. The only difference is that a missing task counts as "this step did not
+        // finish" instead of falling back to the board. The assist detail on the right (technical detail, injected
+        // prompts) is not meant for people to read and must never stop there.
         if (isDemoGuideActive()) {
           dispatchDemoGuide({ type: "help-decided", allow: true });
           if (decision.agent === "memmy" && openTaskRef.current) {
@@ -310,14 +347,15 @@ export function CollabAssistHost(props: {
               openTaskRef.current(conversationId);
               return;
             }
-            // 15 秒还没有那条任务：这一步算没有完成，引导给出重试与跳过。
+            // 15 seconds without that task: this step counts as unfinished, and the guide offers retry and skip.
             dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.help") });
           }
-          // 由外部 Agent 执行（或没有任务可进）：打开项目看板，在右侧展开这次协助。
+          // Executed by an external agent (or no task to enter): open the project board and expand this assist on the
+          // right.
           openAssist({ projectId: request.projectId, threadId: request.threadId }, false);
           return;
         }
-        // 由 Memmy 执行：等它在项目里建好任务（通常一两秒），直接进入那条任务。
+        // Executed by Memmy: wait for the task to appear in the project (usually a second or two), and enter it.
         if (decision.agent === "memmy" && openTaskRef.current) {
           const conversationId = await waitForMemmyTask(collab, decided.id);
           if (conversationId) {
@@ -325,7 +363,7 @@ export function CollabAssistHost(props: {
             return;
           }
         }
-        // 由外部 Agent 执行：打开项目看板，在右侧展开这次协助。
+        // Executed by an external agent: open the project board and expand this assist on the right.
         openAssist({ projectId: request.projectId, threadId: request.threadId }, false);
       }}
       onClose={() => setDialogRequest(null)}
@@ -333,7 +371,10 @@ export function CollabAssistHost(props: {
   );
 }
 
-/** 由 Memmy 执行时，等它在项目里建好那条任务；最多等 15 秒，等不到就退回看板。 */
+/**
+ * When Memmy executes, wait for it to create that task in the project; wait at most 15 seconds and then fall back to
+ * the board.
+ */
 async function waitForMemmyTask(collab: CollabClient, requestId: string): Promise<string | null> {
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
@@ -342,7 +383,7 @@ async function waitForMemmyTask(collab: CollabClient, requestId: string): Promis
       if (execution?.conversationId) return execution.conversationId;
       if (execution?.status === "failed") return null;
     } catch {
-      // 本机接口短暂不可用：下一次再试。
+      // The local interface is briefly unavailable: try again next time.
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }

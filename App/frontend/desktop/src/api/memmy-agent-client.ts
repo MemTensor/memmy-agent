@@ -949,10 +949,10 @@ export interface MemmyAgentClient {
   readWebuiThread(sessionKey: string): Promise<MemmyAgentWebuiThread>;
   seedWebuiChat(input: {
     userText: string;
-    /** 不传时只写入用户那一句：任务里只有这一句话、这一轮也已结束。 */
+    /** Omitted, only the user's message is written: the task holds just that message and the turn has already ended. */
     assistantText?: string;
     title?: string;
-    /** 挂到哪个本机项目：项目归属与工作目录都用项目的，与在项目里新建的任务一致。 */
+    /** Local project to attach to: ownership and working directory come from it, like a task created in the project. */
     projectId?: string;
   }): Promise<MemmyAgentSeededChat>;
   readLastCompaction(sessionKey: string): Promise<MemmyAgentLastCompaction>;
@@ -1599,10 +1599,10 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
 
   async seedWebuiChat(input: {
     userText: string;
-    /** 不传时只写入用户那一句：任务里只有这一句话、这一轮也已结束。 */
+    /** Omitted, only the user's message is written: the task holds just that message and the turn has already ended. */
     assistantText?: string;
     title?: string;
-    /** 挂到哪个本机项目：项目归属与工作目录都用项目的，与在项目里新建的任务一致。 */
+    /** Local project to attach to: ownership and working directory come from it, like a task created in the project. */
     projectId?: string;
   }): Promise<MemmyAgentSeededChat> {
     const title = input.title?.trim();

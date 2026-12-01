@@ -183,8 +183,9 @@ describe("AgentRunner tool result safety", () => {
 
 describe("AgentRunner assist request marker", () => {
   it("turns the CLI's marker line into a tool event field and keeps it out of the result", async () => {
-    // `memmy-project assist ask` 成功时会在输出末尾带一行标记。界面靠它知道这一轮发过协助请求，
-    // 从而把这一轮的正文归进工作过程；模型不该看到这一行。
+    // A successful `memmy-project assist ask` ends its output with a marker line. The UI relies on it to know this
+    // turn sent an assist request and therefore puts the turn's body under the work process; the model should never
+    // see this line.
     const raw = [
       "已发送协助请求 8DCD3A，等待孙起选择执行的 Agent 并授权。",
       "",
@@ -205,7 +206,8 @@ describe("AgentRunner assist request marker", () => {
   });
 
   it("leaves ordinary tool output alone, including lookalikes", async () => {
-    // 只是讨论协助（grep、--help）不会发请求，也就没有标记：不写字段、不改输出。
+    // Merely discussing assist (grep, --help) sends no request and so leaves no marker: no field is written and the
+    // output is untouched.
     for (const raw of [
       "SKILL.md:  memmy-project assist ask --project x --member y --file z",
       "error: memmy-assist-request 上报失败",

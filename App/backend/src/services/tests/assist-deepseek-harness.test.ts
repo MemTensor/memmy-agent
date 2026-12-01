@@ -22,7 +22,10 @@ function tempRoot(): string {
   return root;
 }
 
-/** 一个假的桌面版：只要 Contents/MacOS 里的可执行文件与 Contents/Resources/app.asar 在，就算桌面版存在。 */
+/**
+ * A fake desktop build: it counts as a desktop build as long as Contents/MacOS holds an executable and
+ * Contents/Resources/app.asar exists.
+ */
 function fakeAppBundle(root: string): string {
   const bundle = join(root, "Applications", "DeepSeek Harness.app");
   mkdirSync(join(bundle, "Contents", "MacOS"), { recursive: true });
@@ -34,7 +37,7 @@ function fakeAppBundle(root: string): string {
   return bundle;
 }
 
-/** 一个只放 dsh 的 PATH 目录，dsh 的 --version 输出给定版本。 */
+/** A PATH directory holding only dsh, whose --version prints the given version. */
 function fakeDsh(root: string, version: string): string {
   const bin = join(root, "bin");
   mkdirSync(bin);
@@ -44,7 +47,10 @@ function fakeDsh(root: string, version: string): string {
   return bin;
 }
 
-/** 桌面版的补丁层：一条默认模型，外加一条 acp profile 里不存在的插件（应当被忽略）。 */
+/**
+ * The desktop build's patch layer: one default model plus a plugin that does not exist in the acp profile (it should
+ * be ignored).
+ */
 function writeDesktopPatch(dshHome: string, options: { model?: boolean } = {}): string {
   const directory = join(dshHome, "profiles", "desktop");
   mkdirSync(directory, { recursive: true });
@@ -74,7 +80,8 @@ describe("resolveDeepSeekHarness", () => {
     expect(resolution.ok).toBe(true);
     if (!resolution.ok) return;
     expect(resolution.via).toBe("desktop");
-    // 桌面版自带完整的 dsh，但只有它自己的 Node 能读 asar：用应用本身当 Node 跑包内入口。
+    // The desktop build ships the complete dsh, but only its own Node can read asar: use the app itself as Node to run
+    // the bundled entry.
     expect(resolution.command).toBe(join(bundle, "Contents", "MacOS", "DeepSeek Harness"));
     expect(resolution.args).toEqual([
       join(bundle, "Contents", "Resources", "app.asar", "dsh", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
@@ -89,16 +96,18 @@ describe("resolveDeepSeekHarness", () => {
       appDirs: [bundle],
       dshHome: "C:\\Users\\alice\\.dsh",
       platform: "win32",
-      // Windows 的路径在 macOS 上打不开：只替换存在性判断。
+      // Windows paths cannot be opened on macOS: stub the existence check only.
       exists: () => true
     });
 
     expect(resolution.ok).toBe(true);
     if (!resolution.ok) return;
     expect(resolution.via).toBe("desktop");
-    // Windows 的桌面版不是 .app：应用本体在目录楺下，asar 在 resources 下。
+    // The Windows desktop build is not a .app: the application itself sits directly in the directory and asar lives
+    // under resources.
     expect(resolution.command).toBe(`${bundle}\\DeepSeek Harness.exe`);
-    // Windows ARM64 实测 0.2.2-rc.5：asar 里这份 bin.js 同样存在，作为参数交给桌面版自己的 Node。
+    // Measured on Windows ARM64 0.2.2-rc.5: this bin.js also exists inside asar and is passed to the desktop build's
+    // own Node as an argument.
     expect(resolution.args).toEqual([
       `${bundle}\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js`
     ]);
@@ -110,7 +119,8 @@ describe("resolveDeepSeekHarness", () => {
     const bin = fakeDsh(root, "0.1.0-rc.6");
     const resolution = resolveDeepSeekHarness({ env: { PATH: bin }, appDirs: [], dshHome: join(root, "dsh") });
 
-    // 0.1.x 执行 --profile acp 会直接报 profile 不存在：当作不能运行，而不是让它失败在界面上。
+    // 0.1.x reports the profile as missing when running --profile acp: treat it as unusable instead of letting it fail
+    // in the UI.
     expect(resolution.ok).toBe(false);
     if (resolution.ok) return;
     expect(resolution.reason).toContain("0.2.0");
@@ -134,7 +144,8 @@ describe("resolveDeepSeekHarness", () => {
     const bin = join(root, "bin");
     mkdirSync(bin);
     const file = join(bin, "dsh");
-    // 读版本失败（脚本报错，或它依赖的 node 不在 PATH 上）：不猜，按不支持处理。
+    // Version read failed (the script errored, or the node it relies on is not on PATH): do not guess, treat it as
+    // unsupported.
     writeFileSync(file, "#!/bin/sh\nexit 1\n");
     chmodSync(file, 0o755);
 
@@ -178,7 +189,9 @@ describe("deepSeekHarnessLaunch", () => {
       "--patch", desktopPatch,
       "--patch", generated
     ]);
-    // acp profile 自带官方模型、读不到桌面版的默认模型：生成一小段补丁把模型换成桌面版在用的那个。
+    // The acp profile ships its own official model and cannot read the desktop build's default: generate a small patch
+    // that
+    // switches the model to the one the desktop build uses.
     expect(parseYaml(readFileSync(generated, "utf8"))).toEqual([
       {
         id: "acp",
@@ -235,8 +248,8 @@ describe("deepSeekHarnessLaunch", () => {
 
 describe("defaultHarnessAppDirs", () => {
   it("looks for the Windows desktop app where its installer puts it", () => {
-    // Windows 是用户级安装：%LOCALAPPDATA%\Programs\DeepSeek Harness（已实测核实）。
-    // 机器级安装才落在 Program Files，作为兜底一并找。
+    // Windows installs per user: %LOCALAPPDATA%\Programs\DeepSeek Harness (verified). Machine-wide installs land in
+    // Program Files, so those are searched as a fallback too.
     expect(defaultHarnessAppDirs("win32", {
       LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
       ProgramFiles: "C:\\Program Files"
@@ -269,7 +282,8 @@ describe("readDefaultModel", () => {
       "    model: deepseek-v4.1-flash-1017",
       ""
     ].join("\n"));
-    // `!!js` 不求值，只当作字符串：读不到就用字符串本身，不够干净时退回 null。
+    // `!!js` is not evaluated but treated as a string: if it cannot be read, use the string itself, and fall back to
+    // null when it is not clean enough.
     expect(readDefaultModel(file)).toEqual({ provider: "process.env.MEMMY_TEST_PROVIDER", model: "deepseek-v4.1-flash-1017" });
   });
 

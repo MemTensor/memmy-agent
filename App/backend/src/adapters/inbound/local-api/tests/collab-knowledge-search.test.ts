@@ -14,8 +14,8 @@ afterEach(async () => {
 });
 
 /**
- * `linked` 是这条会话关联到的项目，`memberOf` 是本人加入的全部项目：两者分开，
- * 才能守住「--project 点名时按成员身份放行，不必先 session add」。
+ * `linked` holds the projects this session is linked to and `memberOf` every project the person joined: keeping them
+ * apart is what lets a project named with --project pass on membership alone, without a prior session add.
  */
 function createApp(linked: unknown[], recall: ReturnType<typeof vi.fn>, memberOf: unknown[] = linked) {
   const projectsForAgentSession = vi.fn().mockResolvedValue(linked);
@@ -46,7 +46,8 @@ describe("collab knowledge search", () => {
     expect(response.json()).toMatchObject({ project: ONE, enabled: true, evidence: [{ title: "需求" }] });
   });
 
-  // 用户报的就是这一条：任务已经在项目里共享，--project 也点名了，却被「未关联项目」挡住。
+  // This is exactly what the user reported: the task is already shared into the project and --project names it, yet
+  // it was blocked as an unlinked project.
   it("lets a named project through even when the session is not linked to it", async () => {
     const recall = vi.fn().mockResolvedValue({ enabled: true, evidence: [{ title: "积分方案", content: "规则" }] });
     const { projectsForAgentSession } = createApp([], recall, [ONE]);
@@ -59,7 +60,7 @@ describe("collab knowledge search", () => {
 
     expect(response.statusCode).toBe(200);
     expect(recall).toHaveBeenCalledWith("积分", "p-1");
-    // 点名项目时不必再去算会话归属，少一次列表与本地链接读取。
+    // Naming the project means the session's ownership need not be resolved, saving one list and local link read.
     expect(projectsForAgentSession).not.toHaveBeenCalled();
   });
 
@@ -72,7 +73,8 @@ describe("collab knowledge search", () => {
 
     expect(ambiguous.statusCode).toBe(409);
     expect(ambiguous.json()).toMatchObject({ error: { code: "conflict" } });
-    // 同名项目只能靠短码区分，所以提示里两个都带上 id 前 8 位。
+    // Projects sharing a name can only be told apart by the short code, so the message carries the first 8 characters
+    // of both ids.
     expect(ambiguous.json().error.message).toContain("MemOS #p-1、产品 #p-2");
     expect(recall).not.toHaveBeenCalled();
 
@@ -80,7 +82,7 @@ describe("collab knowledge search", () => {
     expect(selected.statusCode).toBe(200);
     expect(recall).toHaveBeenCalledWith("属性记忆模板", "p-1");
 
-    // --project 直接给 id 也认：这是同名项目唯一可靠的指定方式。
+    // A raw id given to --project is accepted too: it is the only reliable way to name a project among duplicates.
     const byId = await app!.inject({ method: "POST", url: "/api/collab/knowledge/search", payload: { ...payload, project: "p-2" } });
     expect(byId.statusCode).toBe(200);
     expect(recall).toHaveBeenCalledWith("属性记忆模板", "p-2");
