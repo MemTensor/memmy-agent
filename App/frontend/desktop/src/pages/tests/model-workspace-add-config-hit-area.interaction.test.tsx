@@ -44,7 +44,7 @@ describe("model workspace add configuration hit area", () => {
 
     const dragRegionRule = styles.match(/\.window-drag-region\s*\{[^}]*\}/)?.[0] ?? "";
     const settingsSafeAreaRule = styles.match(
-      /\.settings-page\s*>\s*\.app-frame-page-content\s*\{[^}]*\}/
+      /^\.settings-page\s*>\s*\.app-frame-page-content\s*\{[^}]*\}/m
     )?.[0] ?? "";
     expect(dragRegionRule).toContain("height: var(--codex-toolbar-height);");
     expect(dragRegionRule).toContain("-webkit-app-region: drag;");
@@ -67,6 +67,53 @@ describe("model workspace add configuration hit area", () => {
     expect(addButton).not.toBeNull();
     expect(addButton?.disabled).toBe(false);
     expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+    act(() => addButton!.click());
+
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("添加配置");
+  });
+
+  it("keeps the Windows titlebar settings content below the draggable content toolbar", () => {
+    const pluginToolsLayout = readFileSync(
+      resolve(process.cwd(), "src/pages/plugin-tools-layout.css"),
+      "utf8"
+    );
+    const windowsSettingsSelector =
+      /\.sidebar-shell--windows-titlebar\s+\.settings-page\s*>\s*\.app-frame-page-content/;
+    const rulesTargetingWindowsSettings = [styles, pluginToolsLayout].flatMap((source) =>
+      (source.match(/[^{}]+\{[^}]*\}/g) ?? []).filter((rule) =>
+        windowsSettingsSelector.test(rule.slice(0, rule.indexOf("{")))
+      )
+    );
+
+    // Every Windows settings rule must keep the toolbar safe area, so no rule
+    // may drop the padding to the 24px menu inset under the drag region.
+    expect(rulesTargetingWindowsSettings.length).toBeGreaterThan(0);
+    for (const rule of rulesTargetingWindowsSettings) {
+      expect(rule).toContain("calc(var(--codex-toolbar-height) + 10px)");
+    }
+
+    act(() => {
+      root.render(
+        <div className="sidebar-shell--windows-titlebar">
+          <div className="app-frame-main">
+            <div className="settings-page">
+              <div className="app-frame-page-content max-w-2xl mx-auto py-8">
+                <I18nProvider language="zh-CN">
+                  <ModelWorkspaceSection mode="account" />
+                </I18nProvider>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    });
+
+    const addButton = container.querySelector<HTMLButtonElement>('button[aria-label="添加配置"]');
+    expect(addButton).not.toBeNull();
+    expect(addButton?.disabled).toBe(false);
 
     act(() => addButton!.click());
 
