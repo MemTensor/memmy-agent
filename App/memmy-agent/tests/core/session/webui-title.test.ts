@@ -88,6 +88,7 @@ describe("WebuiTitleService", () => {
     const sessions = new SessionManager(sessionRoot());
     createSession(sessions, "chat-1", "请帮我拆解 UI 53 的标题生成改造");
     const session = sessions.getOrCreate("websocket:chat-1");
+    session.messages[0]!.billing_query_id = "a".repeat(64);
     session.addMessage("assistant", "这里是长回答，不应该进入标题提示词");
     sessions.save(session);
     const provider = titleProvider("UI 标题生成改造");
@@ -102,6 +103,7 @@ describe("WebuiTitleService", () => {
     expect(provider.chatWithRetry).toHaveBeenCalledTimes(1);
     const request = provider.chatWithRetry.mock.calls[0]?.[0];
     expect(request.billingOperation).toBe("GENERATE_TITLE");
+    expect(request.billingTurn).toEqual({ id: "a".repeat(64), query: "请帮我拆解 UI 53 的标题生成改造" });
     expect(request.messages[1].content).toContain("请帮我拆解 UI 53 的标题生成改造");
     expect(request.messages[1].content).not.toContain("这里是长回答");
     expect(recorder.recordAgentChatUsage).toHaveBeenCalledWith(expect.objectContaining({

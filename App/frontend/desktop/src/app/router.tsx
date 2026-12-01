@@ -363,7 +363,7 @@ export function AppRouter(props: { onRetry: () => void }) {
       {creditsExhausted.open && state.bootstrap?.app.userMode === "account" && !isPetWindowContext && (
         <CreditsExhaustedModal
           plan={creditAccount.live ? creditAccount.summary ? creditAccount.summary.plan.code === "PRO" ? "pro" : "free" : null : creditDemo.demo.plan}
-          nextReset={creditAccount.live ? creditAccount.summary ? new Date(creditAccount.summary.plan.cycleEnd) : null : creditCycleWindow(creditDemo.demo, creditDemo.now).end}
+          nextReset={creditAccount.live ? creditAccount.summary?.plan.cycleEnd ? new Date(creditAccount.summary.plan.cycleEnd) : null : creditCycleWindow(creditDemo.demo, creditDemo.now).end}
           onApplyMore={() => {
             dismissCreditsExhausted();
             dispatch(appActions.navigate("/plans"));

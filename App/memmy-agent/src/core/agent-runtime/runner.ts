@@ -424,6 +424,7 @@ export class AgentRunner {
         delete providerMessage.client_request_id;
         delete providerMessage.webui_request_digest;
         delete providerMessage.turn_id;
+        delete providerMessage.billing_query_id;
         delete providerMessage.turn_source;
         delete providerMessage.webui_queue_steer_origin;
         delete providerMessage.webui_queue_steer_recovery;

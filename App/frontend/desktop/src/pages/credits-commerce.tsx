@@ -40,7 +40,8 @@ export function CreditsPlansPage() {
   const currentPrice = intl ? "$0" : "¥0";
   const originalPrice = intl ? "$8.99" : "¥50";
   const pool = describeCreditPool(demo, now);
-  const nextGrant = (summary ? new Date(summary.plan.cycleEnd) : creditCycleWindow(demo, now).end).toLocaleString(language, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const nextGrantDate = account.live ? (summary?.plan.cycleEnd ? new Date(summary.plan.cycleEnd) : null) : creditCycleWindow(demo, now).end;
+  const nextGrant = nextGrantDate?.toLocaleString(language, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) ?? "—";
 
   return <CreditsSettingsShell><div className={`${styles.detailContent} ${styles.commercePage}`}>
     <header className={styles.commerceHeader} aria-busy={account.live && !summary && account.loading}>

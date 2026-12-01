@@ -6,7 +6,7 @@ const stamp = z.string().datetime({ offset: true });
 const id = z.string().regex(/^[1-9]\d*$/);
 export const CreditsSummarySchema = z.object({
   account: z.object({ balance: amount, held: amount, spendable: amount, version: z.number().int().nonnegative() }),
-  plan: z.object({ code: z.enum(["FREE", "PRO"]), cycleStart: stamp, cycleEnd: stamp, nextCycleGrant: amount }),
+  plan: z.object({ code: z.enum(["FREE", "PRO"]), cycleStart: stamp.nullable(), cycleEnd: stamp.nullable(), nextCycleGrant: amount }),
   balanceBySource: z.object({ plan: amount, reward: amount }),
   checkin: z.object({ claimedToday: z.boolean(), reward: amount }),
   knowledgeEntitlement: z.object({ baseLimit: z.number().int(), storageBytes: z.number().int(), membersPerBase: z.number().int() })

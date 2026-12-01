@@ -39,9 +39,11 @@ describe("credit usage projections",()=>{
     const selected=filterUsageCalls(sample,"agent",usageRange("2026-10-10","2026-10-16")!,now);
     const rows=groupUsageCalls(selected);
     expect(rows.length).toBeGreaterThan(10);
-    expect(rows.every(r=>r.calls.length===1 && r.models.length===1)).toBe(true);
-    expect(rows).toHaveLength(selected.length);
-    expect(rows.some(r=>r.operation==="title" && r.credits===0)).toBe(true);
+    const first = rows.find(r => r.calls.some(c => c.id === "sample-agent-0-0-0"))!;
+    expect(first.calls).toHaveLength(4);
+    expect(first.models).toHaveLength(2);
+    expect(first.calls.some(c => c.operation === "title")).toBe(true);
+    expect(rows).toHaveLength(new Set(selected.map(c => c.requestId)).size);
     expect(Math.round(rows.reduce((s,r)=>s+r.credits,0)*100)/100).toBe(usageTotal(selected));
   });
   it("validates calendar dates and excludes future requests",()=>{

@@ -1345,7 +1345,9 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
   }
   memoryServiceControl = memoryControl;
   const desktopInstallFingerprint = app.isPackaged ? await resolveDesktopInstallFingerprint() : undefined;
+  const desktopVersion = resolveDesktopAppVersion();
   localBackend = await createLocalBackend({
+    desktopVersion: desktopVersion === process.versions.electron ? undefined : desktopVersion,
     // databasePath: the desktop-side local SQLite database path.
     databasePath,
     // bootstrapScenario: overrides the first-launch state during development/debugging.
