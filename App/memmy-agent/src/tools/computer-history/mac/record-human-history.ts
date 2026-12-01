@@ -864,7 +864,8 @@ export async function run(
       if (captureAfterNavigation) {
         await new Promise<void>((resolve) => setTimeout(resolve, NAVIGATION_SETTLE_MS));
       }
-      await appendEvent({ ...normalizeKeyBurst([event], args), subjects }, captureAfterNavigation);
+      await appendEvent({ ...normalizeKeyBurst([event], args), subjects,
+        timestamp: args.consentedAt !== undefined ? event.timestamp : undefined }, captureAfterNavigation);
       return;
     }
 
@@ -1040,6 +1041,17 @@ export async function run(
           return;
         }
         if (event.occurredAtMs <= args.consentedAt) return;
+        if (!windows) {
+          // Drag consent uses mouse-down; the finished gesture belongs to mouse-up.
+          const completed = event.kind === "mouse.drag" ? event.completedAtMs : event.occurredAtMs;
+          if (event.kind !== "mouse.drag" || completed !== undefined) {
+            if (!Number.isSafeInteger(completed) || completed < event.occurredAtMs || completed > Date.now()) {
+              health.report("event_processing_error");
+              return;
+            }
+            event.timestamp = new Date(completed).toISOString();
+          }
+        }
       }
       if (event.type === "recorder.capture_gap") {
         const gap = captureGapRecord(event);

@@ -1180,7 +1180,7 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         application: application,
         expectedWindow: context.element,
         expectedUrl: context.payload["url"] as? String,
-        extra: ["mouse": ["origin": ["element": origin.target], "destination": ["element": destination]]]
+        extra: ["completedAtMs": Int64(occurredAt.timeIntervalSince1970 * 1000), "mouse": ["origin": ["element": origin.target], "destination": ["element": destination]]]
       )
     }
   case .keyDown:

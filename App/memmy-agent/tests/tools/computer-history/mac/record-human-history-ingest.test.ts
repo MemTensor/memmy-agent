@@ -605,3 +605,19 @@ test("keeps delayed pre-consent keys out of a post-consent text burst", async ()
   expect(records.filter(event => event.eventType === "text_input").map(event => event.details.text)).toEqual(["after"]);
   expect(JSON.stringify(records)).not.toContain("BEFORE_CONSENT");
 });
+
+test("assigns late Teach actions to their native operation time, using release time for a drag", async () => {
+  const began = Date.now() - 500;
+  const timestamp = new Date().toISOString();
+  helper.events = [
+    { kind: "mouse.click", mouse: { target: { role: "AXButton" } } },
+    { kind: "mouse.drag", completedAtMs: began + 50, mouse: { origin: {}, destination: {} } },
+    { kind: "keyboard.shortcut", keyboard: { keyEquivalent: "s", modifiers: ["cmd"] } },
+    { kind: "keyboard.text_input", keyboard: { text: "sample" } },
+  ].map(event => ({ ...event, app, occurredAtMs: began, timestamp }));
+  const records = await record(undefined, { recorder: runDemonstration,
+    flags: ["--capture-text", "--consented-at", new Date(began - 1).toISOString()] });
+  for (const [type, at] of [["mouse_click", began], ["mouse_drag", began + 50], ["key_press", began], ["text_input", began]] as const) {
+    expect(records.find(row => row.eventType === type)?.timestamp).toBe(new Date(at).toISOString());
+  }
+});
