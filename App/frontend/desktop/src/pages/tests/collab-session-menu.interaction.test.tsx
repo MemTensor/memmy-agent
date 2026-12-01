@@ -147,14 +147,20 @@ describe("collab session row menu", () => {
       .find((entry) => entry.textContent?.trim() === label);
   }
 
-  it("offers continue and delete, without copying a link", async () => {
+  it("copies the task reference and only shows the toast", async () => {
     await openMenu();
-    expect(menuItem("继续任务"), "菜单应提供「继续任务」").toBeTruthy();
-    expect(menuItem("删除"), "菜单应提供「删除」").toBeTruthy();
-    // 链接只在 Agent 里被当成任务引用使用，看板不再提供复制入口（2026-11-16 用户要求）。
-    expect(menuItem("复制链接"), "菜单不应再提供「复制链接」").toBeUndefined();
-    expect(mocks.writeText).not.toHaveBeenCalled();
+    const copy = menuItem("复制链接");
+    expect(copy, "菜单应提供「复制链接」").toBeTruthy();
+
+    await act(async () => copy!.click());
+    await flush();
+
+    // 复制的整句里带标题与任务链接，其他 Agent 拿到就能用 `memmy-project session read` 读全文。
+    expect(mocks.writeText).toHaveBeenCalledWith(session.shareText);
+    expect(document.body.textContent).toContain("链接已复制");
     expect(mocks.readSessionDetail).not.toHaveBeenCalled();
+    // 复制不该把读取面板一起打开：面板是浮在看板上的那块，而不是弹窗。
+    expect(document.querySelector("[data-collab-reader]")).toBeNull();
   });
 
   it("opens the reader when the row itself is clicked", async () => {
@@ -168,6 +174,26 @@ describe("collab session row menu", () => {
     expect(mocks.readSessionDetail).toHaveBeenCalledWith(session.id);
   });
 
+  it("copies the same reference from the reader header", async () => {
+    const title = Array.from(row().querySelectorAll<HTMLElement>("span"))
+      .find((entry) => entry.textContent?.trim() === session.title);
+    await act(async () => title!.click());
+    await flush();
+
+    const panel = document.querySelector<HTMLElement>("[data-collab-reader]");
+    expect(panel, "只读面板应已打开").toBeTruthy();
+    const copy = panel!.querySelector<HTMLElement>('button[aria-label="复制链接"]');
+    expect(copy, "只读面板头部应提供复制链接").toBeTruthy();
+
+    await act(async () => copy!.click());
+    await flush();
+
+    expect(mocks.writeText).toHaveBeenCalledWith(session.shareText);
+    expect(document.body.textContent).toContain("链接已复制");
+    // 复制是面板里的动作：面板不关，读到最后一项时不用退出再找入口。
+    expect(document.querySelector("[data-collab-reader]")).toBeTruthy();
+  });
+
   it("deletes the selected sessions in one batch", async () => {
     mocks.removeSession.mockResolvedValue({ ok: true });
     const buttonByText = (text: string): HTMLElement | undefined =>
@@ -175,14 +201,14 @@ describe("collab session row menu", () => {
 
     await act(async () => buttonByText("多选")!.click());
     await flush();
-    await act(async () => buttonByText("全选本页")!.click());
+    await act(async () => buttonByText("全选")!.click());
     await flush();
     expect(document.body.textContent).toContain("已选 1 个");
     expect(buttonByText("取消全选")).toBeTruthy();
     await act(async () => buttonByText("取消全选")!.click());
     expect(document.body.textContent).toContain("已选 0 个");
-    expect(buttonByText("全选本页")).toBeTruthy();
-    await act(async () => buttonByText("全选本页")!.click());
+    expect(buttonByText("全选")).toBeTruthy();
+    await act(async () => buttonByText("全选")!.click());
 
     await act(async () => buttonByText("删除")!.click());
     await flush();

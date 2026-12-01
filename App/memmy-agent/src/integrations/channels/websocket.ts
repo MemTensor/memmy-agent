@@ -1682,6 +1682,12 @@ export class WebSocketChannel extends BaseChannel {
   /**
    * Seeds a finished WebUI chat from an already-generated user/assistant pair
    * (e.g. onboarding first report) without running the agent again.
+   *
+   * <p>不带 `assistant_text` 时只写用户那一句：新手引导第二步要的是一条“已经有第一句话、但还没有回复”的任务，
+   * 那条请求的卡片就挂在这条任务里。记录里同样以 `turn_end` 收尾，界面把这一轮视为已结束，不显示运行中。</p>
+   *
+   * <p>带 `project_id` 时按 {@link assistRunBinding} 的规则把任务挂到本机项目上：项目归属与工作目录都用项目的，
+   * 与在界面里从项目里新建的任务一致；不传时行为与以前完全一样。</p>
    */
   handleWebuiSeedChat(request: any): HttpLikeResponse {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
@@ -1701,29 +1707,33 @@ export class WebSocketChannel extends BaseChannel {
     const userText = typeof decoded.user_text === "string" ? decoded.user_text.trim() : "";
     const assistantText = typeof decoded.assistant_text === "string" ? decoded.assistant_text.trim() : "";
     const title = typeof decoded.title === "string" ? decoded.title.trim() : "";
-    if (!userText || !assistantText) {
-      return httpError(400, "user_text and assistant_text are required");
+    if (!userText) {
+      return httpError(400, "user_text is required");
     }
+    const projectId = typeof decoded.project_id === "string" && UUID_RE.test(decoded.project_id)
+      ? decoded.project_id
+      : null;
 
-    let cwd: string;
+    let binding: { projectId: string | null; cwd: string };
     try {
-      cwd = this.createStandaloneTaskCwd();
-    } catch {
-      return httpError(422, "workspace_unavailable");
+      binding = this.assistRunBinding(projectId);
+    } catch (error) {
+      const status = error instanceof WebuiProjectError ? error.status : 422;
+      return httpJsonResponse({ error: this.webuiBindingErrorReason(error) }, { status });
     }
 
     const chatId = crypto.randomUUID();
     const sessionKey = `websocket:${chatId}`;
     const session = new Session({ key: sessionKey });
     session.metadata.webui = true;
-    session.metadata[WEBUI_PROJECT_ID_METADATA_KEY] = null;
-    session.metadata[WEBUI_WORKSPACE_CWD_METADATA_KEY] = cwd;
+    session.metadata[WEBUI_PROJECT_ID_METADATA_KEY] = binding.projectId;
+    session.metadata[WEBUI_WORKSPACE_CWD_METADATA_KEY] = binding.cwd;
     if (title) {
       session.metadata.title = title;
       session.metadata.titleUserEdited = true;
     }
     session.addMessage("user", userText);
-    session.addMessage("assistant", assistantText);
+    if (assistantText) session.addMessage("assistant", assistantText);
     this.sessionManager.save(session, { fsync: true });
 
     this.tryAppendWebuiTranscript(chatId, {
@@ -1731,12 +1741,14 @@ export class WebSocketChannel extends BaseChannel {
       chat_id: chatId,
       text: userText,
     });
-    this.tryAppendWebuiTranscript(chatId, {
-      event: "message",
-      chat_id: chatId,
-      text: assistantText,
-      content: assistantText,
-    });
+    if (assistantText) {
+      this.tryAppendWebuiTranscript(chatId, {
+        event: "message",
+        chat_id: chatId,
+        text: assistantText,
+        content: assistantText,
+      });
+    }
     this.tryAppendWebuiTranscript(chatId, {
       event: "turn_end",
       chat_id: chatId,
@@ -1818,6 +1830,20 @@ export class WebSocketChannel extends BaseChannel {
 
     const clientRequestId = crypto.randomUUID();
     const recorder = new AssistRunRecorder({ chatId, clientRequestId });
+    /*
+     * 送回结果（deliver）：这条消息就是界面里这一轮的输入。它必须像用户发的那句话一样进到界面，
+     * 否则界面手里的一轮会“没有输入只是凭空写了一堆东西”——渲染层就只能靠猜哪一轮是协助，
+     * 而猜错的代价是整轮正文被当成过程。
+     *
+     * 必须在把协助订阅接进这条任务之前发：那条内部连接也会收到任务上的广播，它只需要记录这一轮的状态。
+     */
+    if (deliver) {
+      await this.sendTurnPayload(
+        chatId,
+        { event: "user", chat_id: chatId, text: content, client_request_id: clientRequestId },
+        { appendTranscript: false },
+      );
+    }
     const connection = this.assistRunConnection(recorder);
     this.rememberAssistRun(chatId, recorder, connection);
     this.attachConnection(connection, chatId);
@@ -3198,6 +3224,7 @@ export class WebSocketChannel extends BaseChannel {
         throw new WebuiProjectError("project_not_found", 404);
       }
       if (active) {
+        await this.assertProjectNotBoundElsewhere(id);
         store.beginDeleting(id, (projectId) => {
           this.discardInflightForProject(projectId);
         });
@@ -3217,6 +3244,48 @@ export class WebSocketChannel extends BaseChannel {
       });
     } catch (error) {
       return this.projectErrorResponse(error);
+    }
+  }
+
+  /**
+   * 删本机项目之前，看本机还有没有哪个账号的协作项目拴着它。
+   *
+   * 本项目文件不分账号，共享绑定却按账号存（`~/.memmy/projects/<云端项目 id>/links.json` 的 `accountId`）。
+   * 于是换号登进来时，上一个账号共享过的本机项目看着就是一个普通本机项目，界面上的「已共享」徽标和移除
+   * 拦截都只认当前账号的名单，拦不住。删下去云端那条记录就指向一个不存在的本机项目，那个账号回来时
+   * 项目不在侧栏，只剩一条没人认的绑定。
+   *
+   * 所以这里不看当前账号，扫全部账号：只要有一条记录拴着这个本机项目就拒绝，让人先去对应账号停共享。
+   * 正常先停共享再移除的路径不会被拦：停共享会把那条记录的 `localProjectId` 清成 null。
+   */
+  private async assertProjectNotBoundElsewhere(projectId: string): Promise<void> {
+    // 与 collab-service 的 `projectsDir` 同一套解析：MEMMY_HOME 优先，否则 ~/.memmy。
+    const memmyHome = process.env.MEMMY_HOME?.trim() || path.join(os.homedir(), ".memmy");
+    const projectsDir = path.join(memmyHome, "projects");
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
+    } catch {
+      // 本机还没有任何协作项目记录：没什么可挂的。
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      let stored: unknown;
+      try {
+        stored = JSON.parse(await fs.promises.readFile(path.join(projectsDir, entry.name, "links.json"), "utf8"));
+      } catch {
+        // 没写过或写坏了：这条记录挂不住任何项目。
+        continue;
+      }
+      if (!stored || typeof stored !== "object" || Array.isArray(stored)) continue;
+      if ((stored as { localProjectId?: unknown }).localProjectId === projectId) {
+        throw new WebuiProjectError(
+          "project_shared_elsewhere",
+          409,
+          "project is still bound to a shared project",
+        );
+      }
     }
   }
 

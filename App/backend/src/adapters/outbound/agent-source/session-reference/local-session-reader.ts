@@ -3,18 +3,27 @@
  * online project, and reads one session's turns so they can be uploaded to it. It runs in the desktop backend on
  * the backend's own agent adapters, so online projects do not depend on the Memory service.
  */
+import { statSync } from "node:fs";
 import type { SourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
-import type { ConversationMessage, SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { rankLocalSessions } from "./local-session-rank.js";
+import { canReadArchive, readArchivedSession } from "./archived-rollout.js";
 import { readRecentSessionsFromMetadata } from "./session-metadata/index.js";
 import { createSessionGrouper, type LocalSessionGroup, type SessionGrouper } from "./session-group.js";
-import { finishSession, isInternalUserMessage, stripInjectedContext, type SessionBuilder } from "./session-shape.js";
+import { appendMessage, finishSession, type SessionBuilder } from "./session-shape.js";
 import { createStoreDigest, type StoreDigest } from "./store-digest.js";
 
 export type { LocalSessionGroup } from "./session-group.js";
 export { cleanQuestion, isHumanQuestion, isInternalUserMessage, stripInjectedContext } from "./session-shape.js";
 
-const DEFAULT_SESSIONS_PER_SOURCE = 30;
+/**
+ * 每个 Agent 最多列出多少个最近任务。
+ *
+ * <p>这个数字同时决定扫描窗口（`recentScanWindow`）：窗口是它的四倍、封顶 200 个文件。提到 100 不会把窗口再放大
+ * （30 的窗口已经是 120 个文件，100 的窗口是 200），所以多出来的只有「返回更多条」，不是「多读文件」。
+ * 一台机器上会话文件本来就没有那么多时（本机 Claude Code 共 122 个），代价完全不变。</p>
+ */
+const DEFAULT_SESSIONS_PER_SOURCE = 100;
 /**
  * 列表要的是任务数，而窗口按文件算：空记录、后台派生的记录不出现在列表里。凑不满时向前扩大窗口，
  * 直到拿到要求数量的任务或到达这个上限。
@@ -52,6 +61,8 @@ export interface LocalSession {
   group: LocalSessionGroup | null;
   updatedAt: string;
   turns: LocalSessionTurn[];
+  /** 会话只留下了压缩存档：列表照常列出，读正文时解压（解不开才报读不出内容）。 */
+  archived?: boolean;
 }
 
 /** A session as listed in the association picker, without its turns. */
@@ -65,6 +76,8 @@ export interface LocalSessionCandidate {
   group: LocalSessionGroup | null;
   updatedAt: string;
   turnCount: number;
+  /** 会话只留下了压缩存档：照样列出、照样可关联，读取时由后端解压。 */
+  archived?: boolean;
 }
 
 /** The candidate pool, and whether a newer scan is running behind it. */
@@ -94,16 +107,59 @@ export interface LocalSessionReader {
   read(input: { sourceId: string; conversationId: string }): Promise<LocalSession>;
   /**
    * Rereads several sessions of one agent with one pass over its store. Reading them one by one costs a pass each,
-   * since a store is only read whole; `missing` lists the requested sessions it no longer has.
+   * since a store is only read whole; `missing` lists the requested sessions it no longer has, and `archived` the
+   * ones the agent has compressed into an archive the store cannot read back.
    */
-  readMany(input: { sourceId: string; conversationIds: readonly string[] }): Promise<{ sessions: LocalSession[]; missing: string[] }>;
+  readMany(input: { sourceId: string; conversationIds: readonly string[] }): Promise<LocalSessionBatch>;
 }
 
-/** A read the caller can explain: an unknown agent or session, or a batch larger than one read allows. */
+/** What one batch read found: the sessions, the ones gone, and the ones only an archive still holds. */
+export interface LocalSessionBatch {
+  sessions: LocalSession[];
+  missing: string[];
+  /** 会话被 Agent 压成了存档（Codex 的 `.jsonl.zst`）却解不开：列表里看得到，这次读不出正文。 */
+  archived: string[];
+}
+
+/**
+ * A read the caller can explain: an unknown agent or session, a batch larger than one read allows, or a session
+ * whose text only survives in an archive.
+ */
 export class LocalSessionReadError extends Error {
-  constructor(readonly code: "not_found" | "invalid_argument", message: string) {
+  constructor(readonly code: "not_found" | "invalid_argument" | "toolkit_unsupported", message: string) {
     super(message);
     this.name = "LocalSessionReadError";
+  }
+}
+
+/**
+ * 存档解不开时给用户的话：说清是什么、为什么、还能做什么。
+ *
+ * <p>正常情况下存档会被解压读出（见 {@link readArchivedSession}），只有解压或解析失败才提示这一句。</p>
+ */
+export const ARCHIVED_SESSION_TEXT = "这个任务只留下了压缩存档，这次没能解开它的内容。在 Codex 里重新打开它之后可以正常关联。";
+
+/** 一个会话的文件：路径，它是不是压缩存档（只有存档时读不出正文），以及索引记的目录。 */
+export interface LocatedSessionFile {
+  path: string;
+  archived: boolean;
+  /** 索引记的工作目录；解压读取时用它把任务放回原来的分组，否则只能落在「未记录目录」。 */
+  workspacePath?: string | null;
+}
+
+/**
+ * 索引说这份会话只有存档、而现在磁盘上也确实还是存档。
+ *
+ * <p>不能只看索引：在 Codex 里重新打开一个旧会话，它会写下新的明文 rollout，那份就能正常读了。所以再确认一次
+ * 磁盘上的状态，把「已经能读了」的情况让回扫描路径。</p>
+ */
+function stillArchived(located: LocatedSessionFile): boolean {
+  if (!located.archived) return false;
+  try {
+    return statSync(located.path).isFile();
+  } catch {
+    // 索引里有、磁盘上找不到：仍然不是能读的正文。
+    return true;
   }
 }
 
@@ -140,6 +196,13 @@ export interface CreateLocalSessionReaderDeps {
    * 没交出去、或者交出去没读成的源，照旧在本线程读。
    */
   offloadScan?: LocalSessionScanOffload;
+  /**
+   * 某个会话的会话文件，索引已知时由它给出，并说明它是不是压缩存档。
+   *
+   * <p>索引（Codex 的索引库、Cursor 的库）本来就知道文件在哪，因此不必为一条会话扫一遍整份历史。只剩压缩存档
+   * （`.jsonl.zst`）的会话要按这个位置解压，它也让「读不了」与「不存在」两种失败分得开。</p>
+   */
+  locateSessionFile?: (sourceId: string, conversationId: string) => Promise<LocatedSessionFile | null>;
 }
 
 /** Creates the local session reader. */
@@ -263,6 +326,13 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
     return { sessions: await scan(list, digests), refreshing: false };
   }
 
+  /** 该源自己的文件定位；没配置时就是「不知道」，调用方按扫描的结果算。 */
+  async function locateOne(adapter: SourceAdapter, conversationId: string): Promise<LocatedSessionFile | null> {
+    const locate = deps.locateSessionFile;
+    if (!locate) return null;
+    return locate(adapter.descriptor.sourceId, conversationId).catch(() => null);
+  }
+
   return {
     async available(input) {
       const sources = input.sourceIds?.length ? new Set(input.sourceIds) : null;
@@ -282,7 +352,14 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       if (!adapter) {
         throw new LocalSessionReadError("not_found", `Unknown agent source: ${input.sourceId}`);
       }
-      const [session] = await readSessions(adapter, [input.conversationId], sessionsPerSource);
+      // 先看索引怎么说：会话只留了压缩存档时，扫描永远读不到它，要把它解压出来单独读。
+      const located = await locateOne(adapter, input.conversationId);
+      if (located && stillArchived(located)) {
+        const archived = await readArchive(adapter, input.conversationId, located);
+        if (archived) return archived;
+        throw new LocalSessionReadError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
+      }
+      const [session] = (await readSessions(adapter, [input.conversationId], sessionsPerSource)).sessions;
       if (!session) {
         throw new LocalSessionReadError("not_found", `Session not found: ${input.sourceId}/${input.conversationId}`);
       }
@@ -298,11 +375,39 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       if (wanted.length > MAX_READ_MANY) {
         throw new LocalSessionReadError("invalid_argument", `At most ${MAX_READ_MANY} sessions per read`);
       }
-      const sessions = await readSessions(adapter, wanted, sessionsPerSource);
-      const found = new Set(sessions.map((session) => session.conversationId));
-      return { sessions, missing: wanted.filter((id) => !found.has(id)) };
+      // 索引说是压缩存档的那些不必进扫描（扫描永远读不到它们），按需逐个解压；解不开的才单列成读不出内容。
+      const archived: string[] = [];
+      const readable: string[] = [];
+      const decompressed: LocalSession[] = [];
+      for (const conversationId of wanted) {
+        const located = await locateOne(adapter, conversationId);
+        if (!located || !stillArchived(located)) {
+          readable.push(conversationId);
+          continue;
+        }
+        const session = await readArchive(adapter, conversationId, located);
+        if (session) decompressed.push(session);
+        else archived.push(conversationId);
+      }
+      const outcome = await readSessions(adapter, readable, sessionsPerSource);
+      return { sessions: [...outcome.sessions, ...decompressed], missing: outcome.missing, archived };
     }
   };
+
+  /** 解压一份存档并读出正文；解不开时给 null，由调用方按「读不出内容」告知用户。 */
+  async function readArchive(
+    adapter: SourceAdapter,
+    conversationId: string,
+    located: LocatedSessionFile
+  ): Promise<LocalSession | null> {
+    if (!canReadArchive(adapter.descriptor.sourceId)) return null;
+    try {
+      // 索引记着目录时按它归组：压缩文件里没有扫描路径那样现成的目录信息。
+      return await readArchivedSession(adapter, createSessionGrouper(adapter), conversationId, located.path, located.workspacePath ?? null);
+    } catch {
+      return null;
+    }
+  }
 }
 
 /** How one listing reads the stores: through the metadata path, or the full scan it replaces. */
@@ -367,10 +472,19 @@ function recentScanWindow(limit: number): number {
  * Reads the requested conversations in one pass over the recent window, then one wider pass for any that are older.
  * Only requested conversations are built; the others in the window are skipped as they stream past.
  */
-async function readSessions(adapter: SourceAdapter, conversationIds: readonly string[], recentLimit: number): Promise<LocalSession[]> {
+/**
+ * Reads the given conversations: first those whose file is already known, then the rest by walking the recent window.
+ *
+ * @param locate Answers with a conversation's file when an index knows it; the file is then read on its own.
+ */
+async function readSessions(
+  adapter: SourceAdapter,
+  conversationIds: readonly string[],
+  recentLimit: number
+): Promise<LocalSessionBatch> {
   try {
     if (!(await adapter.detect())) {
-      return [];
+      return { sessions: [], missing: [...conversationIds], archived: [] };
     }
     const grouper = createSessionGrouper(adapter);
     const found: LocalSession[] = [];
@@ -395,43 +509,10 @@ async function readSessions(adapter: SourceAdapter, conversationIds: readonly st
       }
       remaining = new Set([...remaining].filter((id) => !builders.has(id)));
     }
-    return found;
+    return { sessions: found, missing: [...remaining], archived: [] };
   } catch {
-    return [];
+    return { sessions: [], missing: [...conversationIds], archived: [] };
   }
-}
-
-function appendMessage(builder: SessionBuilder, message: ConversationMessage): void {
-  builder.workspacePath ??= message.workspacePath;
-  if (message.createdAt > builder.updatedAt) {
-    builder.updatedAt = message.createdAt;
-  }
-  const nativeTitle = message.sessionTitle?.trim();
-  if (nativeTitle) {
-    builder.nativeTitle = nativeTitle;
-  }
-  if (message.role === "system") {
-    return;
-  }
-  if (message.role === "user") {
-    // 宿主与 Agent 自己写进用户消息的东西不算一问：打断标记、工作区说明、技能正文。
-    if (isInternalUserMessage(message.content)) return;
-    builder.turns.push({ question: stripInjectedContext(message.content), reply: "", steps: [], startedAt: message.createdAt });
-    return;
-  }
-  let turn = builder.turns.at(-1);
-  if (!turn) {
-    turn = { question: "", reply: "", steps: [], startedAt: message.createdAt };
-    builder.turns.push(turn);
-  }
-  if (message.role === "assistant") {
-    const text = message.content.trim();
-    if (text) {
-      turn.reply = turn.reply ? `${turn.reply}\n\n${text}` : text;
-    }
-    return;
-  }
-  turn.steps.push(toolName(message));
 }
 
 function toCandidate(session: LocalSession): LocalSessionCandidate {
@@ -444,14 +525,8 @@ function toCandidate(session: LocalSession): LocalSessionCandidate {
     workspacePath: session.workspacePath,
     group: session.group,
     updatedAt: session.updatedAt,
-    turnCount: session.turns.length
+    turnCount: session.turns.length,
+    ...(session.archived ? { archived: true } : {})
   };
 }
 
-function toolName(message: ConversationMessage): string {
-  const fromMeta = message.rawMeta?.toolName;
-  if (typeof fromMeta === "string" && fromMeta.trim()) {
-    return fromMeta.trim();
-  }
-  return /^Tool:\s*(\S+)/u.exec(message.content)?.[1] ?? "tool";
-}

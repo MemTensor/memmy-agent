@@ -1,0 +1,376 @@
+/*
+ * 发起方的协助请求卡片：在他自己的任务里说明「请谁做了什么、现在到哪一步、结果是什么」。
+ * 尺寸与间距照着原型来。
+ */
+
+.card {
+  margin: 4px 0 18px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 80%, transparent);
+  border-radius: 12px;
+  background: #fff;
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(17, 29, 28, 0.04);
+}
+
+.cardWarning {
+  border-color: color-mix(in srgb, #e4b44a 40%, transparent);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 40%, transparent);
+  background: color-mix(in srgb, var(--color-canvas-oat, #f3f8f7) 60%, transparent);
+  /* 整行可点：收起或展开这张卡片 */
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.head:hover .headCaret {
+  color: var(--color-text-ink, #111d1c);
+}
+
+.headCaret {
+  flex: none;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 40%, transparent);
+}
+
+/* 状态只写一句，不做成胶囊 */
+.stateText {
+  flex: none;
+  font-size: 12px;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 45%, transparent);
+}
+
+.stateText[data-collab-assist-state="done"] {
+  color: #1f9e78;
+}
+
+.stateText[data-collab-assist-state="failed"],
+.stateText[data-collab-assist-state="stopped"],
+.stateText[data-collab-assist-state="rejected"],
+.stateText[data-collab-assist-state="expired"] {
+  color: #d2566b;
+}
+
+.cardFlow .head {
+  padding: 2px 0;
+  border-bottom: 0;
+  background: none;
+  font-size: 12.5px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 62%, transparent);
+}
+
+.cardFlow .title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 78%, transparent);
+}
+
+.cardFlow .head:hover .title {
+  color: var(--color-text-ink, #111d1c);
+}
+
+/* 状态跟在标题后面同一行：不带颜色，与过程行的说明同一档灰 */
+.cardFlow .stateText,
+.cardFlow .stateText[data-collab-assist-state="done"],
+.cardFlow .stateText[data-collab-assist-state="failed"],
+.cardFlow .stateText[data-collab-assist-state="stopped"],
+.cardFlow .stateText[data-collab-assist-state="rejected"],
+.cardFlow .stateText[data-collab-assist-state="expired"] {
+  flex: none;
+  margin-left: 0;
+  font-size: 12px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 45%, transparent);
+}
+
+/* 展开后的正文：与过程正文同宽同档，不单独成块 */
+.cardFlow .body {
+  padding: 4px 0 2px 23px;
+  font-size: 13px;
+}
+
+/* 过程里不画竖线：与「要做的事」同一档标签，正文换行回到左边 */
+.cardFlow .reason {
+  margin: 0 0 6px;
+  padding: 0;
+  border: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.cardFlow .reasonKey {
+  display: block;
+  margin: 0 0 2px;
+  font-size: 12px;
+}
+
+/* 展开内容在工具卡片那个框里：与过程正文同档字号，列表照常缩进 */
+.flowCard .key {
+  font-size: 12px;
+}
+
+.flowCard ol,
+.flowCard ul {
+  margin: 0 0 4px;
+  padding-left: 18px;
+  list-style: decimal;
+  font-size: 12.5px;
+  line-height: 1.65;
+  /* 与「背景」下面那段正文同一档颜色，不用正文那么深 */
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 70%, transparent);
+}
+
+.cardWarning .head {
+  background: color-mix(in srgb, #e4b44a 14%, white);
+}
+
+.avatar {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-ink, #111d1c);
+}
+
+.project {
+  font-size: 12px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 50%, transparent);
+}
+
+.grow {
+  flex: 1;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.pillWait {
+  background: #f1f5f4;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 60%, transparent);
+  border-color: #e1e9e7;
+}
+
+.pillRun {
+  background: color-mix(in srgb, var(--color-action-sky, #5cbfae) 12%, white);
+  color: #2f8f7f;
+  border-color: color-mix(in srgb, var(--color-action-sky, #5cbfae) 30%, transparent);
+}
+
+.pillOk {
+  background: #d4f4ea;
+  color: #1f9e78;
+  border-color: color-mix(in srgb, var(--color-status-success, #2dc999) 25%, transparent);
+}
+
+.pillWarn {
+  background: color-mix(in srgb, #e4b44a 14%, white);
+  color: #8a6414;
+  border-color: color-mix(in srgb, #e4b44a 40%, transparent);
+}
+
+.pillErr {
+  background: #fde4e7;
+  color: #d2566b;
+  border-color: color-mix(in srgb, var(--color-status-error, #f87b8e) 25%, transparent);
+}
+
+.body {
+  padding: 10px 14px 4px;
+  font-size: 13px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 80%, transparent);
+}
+
+/*
+ * 排在工作过程里：不画框、不铺底、不加阴影，读起来与「思考」「运行命令」是同一层的东西。
+ * 段头就是一行小字，展开后是缩进正文。
+ */
+.cardFlow {
+  margin: 2px 0 2px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.reason {
+  margin: 0 0 8px;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--color-action-sky, #5cbfae) 60%, transparent);
+  font-size: 12px;
+  line-height: 1.6;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 70%, transparent);
+}
+
+.reasonKey {
+  margin-right: 6px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 40%, transparent);
+}
+
+.key {
+  margin-bottom: 4px;
+  font-size: 11.5px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 40%, transparent);
+}
+
+.body ol {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  line-height: 1.7;
+  list-style: decimal;
+}
+
+/* 对方在协助会话里看得到这一轮：一行小字，与「要做的事」标签同一档颜色 */
+.visibility {
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 48%, transparent);
+}
+
+.results {
+  margin: 6px 0 10px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 40%, transparent);
+  border-radius: 9px;
+  overflow: hidden;
+}
+
+.resultRow {
+  display: flex;
+  gap: 12px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  border-top: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 40%, transparent);
+}
+
+.resultRow:first-child {
+  border-top: 0;
+}
+
+.resultKey {
+  width: 84px;
+  flex: none;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 50%, transparent);
+}
+
+.resultValue {
+  flex: 1;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 80%, transparent);
+}
+
+/* 没有执行的操作：与「要做的事」同一套有序列表，条目下带一行命令。 */
+.skipped {
+  margin: 0 0 10px;
+  padding-left: 18px;
+  line-height: 1.7;
+}
+
+.skippedDetail {
+  display: block;
+  font-size: 11.5px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 48%, transparent);
+  word-break: break-all;
+}
+
+.files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 10px;
+}
+
+.fileChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 40%, transparent);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 12px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 70%, transparent);
+}
+
+.fileSize {
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 40%, transparent);
+}
+
+/* 状态行与上面的正文之间不画分隔线：两者是同一张卡片里的两段，靠留白分层就够了。 */
+.footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 14px 10px;
+  border-top: 0;
+  font-size: 12.5px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 60%, transparent);
+}
+
+.byline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.linkButton {
+  flex-shrink: 0;
+  white-space: nowrap;
+  border: 0;
+  background: none;
+  padding: 0;
+  font-size: 12px;
+  color: var(--color-action-sky-hover, #3aa893);
+  cursor: pointer;
+}
+
+.linkMuted {
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 50%, transparent);
+}
+
+.spin {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--color-action-sky, #5cbfae) 25%, transparent);
+  border-top-color: var(--color-action-sky, #5cbfae);
+  animation: spin 0.8s linear infinite;
+}
+
+.spinGrey {
+  border-color: #e1e9e7;
+  border-top-color: #9fb1ad;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+

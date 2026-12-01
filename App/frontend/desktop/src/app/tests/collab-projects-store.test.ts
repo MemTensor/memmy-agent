@@ -8,6 +8,8 @@ import {
   consumeTaskPickerRequest,
   getCollabProjectsSnapshot,
   loadCollabProjects,
+  markCollabProjectAssistReceiving,
+  projectsWithoutLocalProject,
   removeCollabProject,
   replaceCollabProject,
   requestCreateProject,
@@ -109,12 +111,50 @@ describe("collab projects store", () => {
     expect(getCollabProjectsSnapshot().projects?.[0]?.name).toBe("更名为 A");
   });
 
+  it("keeps the assist receivers when a single-project view writes the project back", async () => {
+    const listed: CollabProject = {
+      ...project("a"),
+      assistReceivers: [{ userId: "8", name: "陈可", mine: false }]
+    };
+    await loadCollabProjects(clientWith(async () => [listed]));
+
+    // 会话列表、改名、保存指令这类回应都不带「谁接收协助请求」：照它们写回不能把这个名单清空。
+    replaceCollabProject({ ...project("a"), sessionCount: 3 });
+
+    expect(getCollabProjectsSnapshot().projects?.[0]?.assistReceivers).toEqual(listed.assistReceivers);
+    expect(getCollabProjectsSnapshot().projects?.[0]?.sessionCount).toBe(3);
+  });
+
   it("finds the cloud record of a local project", () => {
     const projects = [project("a", "a", "local-a"), project("b", "b", null)];
 
     expect(sharedProjectFor(projects, "local-a")?.id).toBe("a");
     expect(sharedProjectFor(projects, "local-b")).toBeNull();
     expect(sharedProjectFor(null, "local-a")).toBeNull();
+  });
+
+  it("treats a binding to a removed local project as no binding at all", () => {
+    // 移除本机项目不会回头改云端记录，于是云端可能绑着一个已经不存在的本机项目。
+    // 自愈只认「没绑过」的话，这种项目两头都不认，就再也不会出现在侧栏。
+    const projects = [
+      project("alive", "alive", "local-alive"),
+      project("orphan", "orphan", "local-removed"),
+      project("never", "never", null)
+    ];
+
+    expect(projectsWithoutLocalProject(projects, ["local-alive"]).map((item) => item.id))
+      .toEqual(["orphan", "never"]);
+    // 本机一个项目都没有时，云端项目全要补；清单没读回来时什么也不能做。
+    expect(projectsWithoutLocalProject(projects, []).map((item) => item.id))
+      .toEqual(["alive", "orphan", "never"]);
+    expect(projectsWithoutLocalProject(null, ["local-alive"])).toEqual([]);
+  });
+
+  it("only trusts the local project list once it has been read", () => {
+    // 清单没读到的时候 projects 是空的，拿它对照会把每个云端项目都当成缺了落脚处，于是重复建一遍。
+    const projects = [project("alive", "alive", "local-alive"), project("never", "never", null)];
+
+    expect(projectsWithoutLocalProject(projects, null).map((item) => item.id)).toEqual(["never"]);
   });
 
   it("keeps the open state until it is closed, for every mounted frame", () => {
@@ -132,7 +172,9 @@ describe("collab projects store", () => {
     expect(getCollabProjectsSnapshot().createOpen).toBe(false);
   });
 
-  it("carries the walkthrough entry through the create request", () => {
+  it("carries the walkthrough entry through the create request", async () => {
+    // 云端名单说这个人可以体验，才有这一次的六屏。
+    await loadCollabProjects(clientWithEligibility([], true));
     // 从新功能大卡点「新建项目」：弹窗要预填名称、提前打开共享，并让引导停在「创建项目」。
     requestCreateProject({ share: true, demo: true });
     expect(getCollabProjectsSnapshot()).toMatchObject({ createOpen: true, createShareDefault: true, createDemo: true });
@@ -184,6 +226,23 @@ describe("collab projects store", () => {
     // 云端给出空列表时就清空，不再一直挂着。
     await loadCollabProjects(clientWith(async () => [project("cloud-1")], [], []));
     expect(getCollabProjectsSnapshot().decisions).toEqual([]);
+  });
+
+  it("records the receiving switch the settings page just flipped", async () => {
+    await loadCollabProjects(clientWith(async () => [{ ...project("a"), acceptAssist: false }]));
+    let notifications = 0;
+    const unsubscribe = subscribeCollabProjects(() => {
+      notifications += 1;
+    });
+
+    markCollabProjectAssistReceiving("a", true);
+    expect(getCollabProjectsSnapshot().projects?.[0]?.acceptAssist).toBe(true);
+    expect(notifications).toBe(1);
+
+    // 值没变就不再通知：看板、侧栏不必重画。
+    markCollabProjectAssistReceiving("a", true);
+    expect(notifications).toBe(1);
+    unsubscribe();
   });
 
   it("stays silent when a reload or a board refresh brings the same content", async () => {

@@ -58,8 +58,13 @@ function activeState(phase: DemoGuideState["phase"]): DemoGuideState {
     memberName: "小饭团",
     copy: DEMO_GUIDE_COPY_FALLBACK,
 error: null,
-    done: { task: false },
-    skipped: { task: false },
+    done: { task: false, ask: false, help: false },
+    skipped: { task: false, ask: false, help: false },
+    taskChatId: null,
+    askSeen: false,
+    askRequestId: null,
+    askThreadId: null,
+    askDelivered: false,
     scan: { status: "idle", count: 0 },
     prefill: null,
     endReason: null,
@@ -299,6 +304,32 @@ describe("demo guide overlay tracking", () => {
     expect(left).toBeGreaterThanOrEqual(336 + 528);
   });
 
+  it("only says the request was sent after the cloud has it", async () => {
+    anchor("conversation", () => rect({ left: 794, top: 74, width: 432, height: 400 }), "section");
+    await mount("ask-waiting");
+    // 还没确认请求建出来：只能说正在发，不能说已经发出去了。
+    expect(cardText()).toContain("正在向小饭团发出协助请求…");
+    expect(cardText()).not.toContain("协助请求已发出");
+
+    await act(async () => {
+      root.render(
+        <I18nProvider language="zh-CN">
+          <CollabDemoGuideOverlay
+            state={{ ...activeState("ask-waiting"), askSeen: true }}
+            onNext={vi.fn()}
+            onSkip={vi.fn()}
+            onExit={vi.fn()}
+            onRetry={vi.fn()}
+            onCloseComplete={vi.fn()}
+            onInvite={vi.fn()}
+          />
+        </I18nProvider>
+      );
+    });
+    await frames(6);
+    expect(cardText()).toContain("协助请求已发出，正在等小饭团返回结果…");
+  });
+
   it("lights the link-a-task button during the tour without ringing it", async () => {    anchor("board-associate", () => rect({ left: 1060, top: 250, width: 92, height: 28 }), "button");
     await mount("tour-associate");
 
@@ -308,8 +339,8 @@ describe("demo guide overlay tracking", () => {
     expect(innerRingOf()).toBeNull();
 
     const text = cardText();
-    // 导览段没有「1 / 1」这种进度，只有一个「介绍」徽章；也没有「跳过这一步」。
-    expect(text).not.toContain("1 / 1");
+    // 导览段没有「1 / 3」这种进度，只有一个「介绍」徽章；也没有「跳过这一步」。
+    expect(text).not.toContain("1 / 3");
     expect(text).toContain("介绍");
     expect(text).not.toContain("跳过这一步");
     expect(text).toContain("下一步");
@@ -427,7 +458,7 @@ describe("demo guide overlay tracking", () => {
             state={{
               ...activeState("complete"),
               status: "complete",
-              done: { task: true },
+              done: { task: true, ask: true, help: true },
               endReason: "finished"
             }}
             onNext={vi.fn()}
@@ -443,11 +474,12 @@ describe("demo guide overlay tracking", () => {
 
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     expect(dialog?.textContent).toContain("体验完成");
-    // 回顾只说做了什么，不再复述剧本内容（内容随云端剧本走，见 copy 测试）。
-    expect(dialog?.textContent).toContain("接续了成员的任务，写一段分享会的通知");
-    // 那段讲机制的话已经不显示了：完成弹窗只列做过的事，再加一句说明与两个按钮。
-    expect(dialog?.textContent).not.toContain("项目协作以项目内的上下文为基础");
-    expect(dialog?.textContent).toContain("成员之间可以直接接着推进");
+    // 只剩一句「接下来做什么」：清单（做过哪几步）与那段共享机制的说明都去掉了。
+    expect(dialog?.textContent).toContain("邀请其他同事进入项目，开启协作吧！");
+    expect(dialog?.textContent).not.toContain("接续了成员的任务");
+    expect(dialog?.textContent).not.toContain("结果回写到任务里");
+    expect(dialog?.textContent).not.toContain("响应了成员的协助请求");
+    expect(dialog?.textContent).not.toContain("成员之间可以直接接着推进");
     expect(dialog?.textContent).not.toContain("{name}");
 
     // 按钮顺序与原型一致：左边是次要的「邀请同事」，右边才是主按钮「完成」。
@@ -536,17 +568,27 @@ describe("demo guide overlay tracking", () => {
   });
 
   it("never prints a raw placeholder on the card", async () => {
-    // 任务页那几句带成员名与剧本内容：渲染出来不能留下任何 { 占位符。
-    anchor("conversation", () => rect({ left: 794, top: 74, width: 432, height: 400 }), "section");
-    await mount("reply-done");
+    // 第三步等请求那一句不带任何占位符：渲染出来不能有 { 。
+    anchor("board-main", () => rect({ left: 100, top: 60, width: 1000, height: 620 }));
+    await mount("help-waiting");
 
-    expect(cardText()).toContain(zhCNMessages["collab.demo.reply.title"]);
+    expect(cardText()).toContain("小饭团");
     expect(cardText()).not.toContain("{");
     expect(document.body.textContent).not.toContain("{name}");
   });
 
-  it("points a breathing arrow at the one control a screen asks people to click", async () => {
-    // 第一步亮的是一整条任务行：箭头从下往上指着行下沿中点，尖钉在边沿上、箭身整个在行外。
+  it("stands in the task itself on the last step and names who gets the result", async () => {
+    anchor("assist-task", () => rect({ left: 100, top: 60, width: 1000, height: 620 }));
+    await mount("help-running");
+
+    // 人在那条任务里，卡片说清结果会发给谁；第三步的亮区就是这个任务页。
+    expect(holeOf()).toEqual({ left: 94, top: 54, right: 1106, bottom: 686 });
+    expect(document.body.textContent).toContain("3 / 3");
+    expect(document.body.textContent).toContain("正在本机执行，完成后结果会回传给小饭团");
+  });
+
+  it("marks the one control a screen asks people to click with a breathing arrow", async () => {
+    // 第一步亮的是一整条任务行：箭尖钉在它的下沿中点，朝上指着它，而不是跑到行外压住时间戳。
     anchor("board-task-row", () => rect({ left: 90, top: 300, width: 1000, height: 100 }));
     await mount("task-row");
 
@@ -577,8 +619,8 @@ describe("demo guide overlay tracking", () => {
     anchor("board-list", () => rect({ left: 90, top: 132, width: 1000, height: 560 }));
     await mount("tour-board");
     expect(document.querySelector("[data-demo-click-hint]")).toBeNull();
-    anchor("conversation", () => rect({ left: 100, top: 60, width: 1000, height: 620 }));
-    await mount("reply-waiting");
+    anchor("assist-task", () => rect({ left: 100, top: 60, width: 1000, height: 620 }));
+    await mount("help-running");
     expect(holeOf()).not.toBeNull();
     expect(document.querySelector("[data-demo-click-hint]")).toBeNull();
   });

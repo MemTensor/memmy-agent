@@ -157,7 +157,10 @@ describe("HomePage", () => {
     expect(source).toContain("selectedComposerCommandsByScope[chatScopeKey] ?? null");
     expect(source).toContain("setSelectedComposerCommandForScope(chatScopeKey, COMPOSER_GOAL_COMMAND);");
     expect(source).toContain('label={t("home.command.goalChip")}');
-    expect(source).toContain('placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}');
+    expect(source).toContain("placeholder={composerPlaceholder}");
+    expect(source).toContain("const composerPlaceholder = assistTarget");
+    expect(source).toContain('t("home.assist.placeholder", { name: assistTarget.name })');
+    expect(source).toContain('? t("home.goal.input") : t("home.input")');
     expect(styles).toContain(".agent-composer-shell--expanded textarea.agent-composer-input--conversation");
   });
 
@@ -570,7 +573,10 @@ describe("HomePage", () => {
     expect(source).toContain("onSend={(prompt) => void sendMessage(prompt)}");
     expect(sendBlock).toContain("const messageInput = suggestedPrompt ?? input;");
     expect(sendBlock).toContain("const submittedAttachments = fromRecommendation ? [] : [...pendingAttachments];");
-    expect(sendBlock).toContain("content: contentWithReferences,");
+    // 从协助页点头像进来时内容后面会追加执行提示；新手引导第二步不在这里发，它由引导直接建请求。
+    expect(sendBlock).toContain("content: contentWithAssist");
+    expect(sendBlock).toContain("await sendDemoGuideAsk();");
+    expect(sendBlock).toContain('t("home.assist.hint", { name: assistTarget.name, project: assistTarget.projectName })');
     expect(sendBlock).toContain("clearComposer: () => { if (!fromRecommendation) stageComposerForSend(sendScopeKey); }");
   });
 
@@ -1744,8 +1750,9 @@ describe("HomePage", () => {
     expect(panel.style.getPropertyValue("--agent-composer-overlay-height")).toBe("223px");
   });
 
-  it("names the task after the sentence the person saw", async () => {
-    // 正文与气泡里显示的文案不一致时，任务标题取气泡里那句话，不从正文取。
+  it("shows only what the person wrote when the wire text carries a reference or a hint", async () => {
+    // 发给 Agent 的正文可能与用户写的那句不同（引用、命令、协助提示）：气泡里只显示人写的那一句，
+    // 任务标题也在发出之后用同一句话显式定下来。
     const sentence = "请小饭团查一下上次分享会一共来了多少人";
     const onMessageSent = vi.fn();
 
@@ -1756,7 +1763,7 @@ describe("HomePage", () => {
         newChat: vi.fn(async () => ({ chatId: "unused-chat", modelPreset: "desktop-openai-gpt-5" })),
         submitMessage: vi.fn(async () => ({ status: "accepted" as const }))
       },
-      content: `${sentence}\n\n补充说明：只统计现场签到的人数`,
+      content: `${sentence}\n\n/Users/sunq/签到表.md`,
       displayContent: sentence,
       pendingAttachments: [],
       uploadAgentMedia: vi.fn(async () => []),

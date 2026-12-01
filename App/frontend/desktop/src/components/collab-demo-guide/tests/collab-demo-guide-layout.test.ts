@@ -10,13 +10,13 @@ import {
   clickHintPlacement,
   DEMO_GUIDE_CARD_WIDTH,
   DEMO_GUIDE_HINT_LENGTH,
-  unionRect,
   demoGuideClickTarget,
   demoGuideTarget,
   maskRects,
   padRect,
   rectVisible,
   rectsIntersect,
+  unionRect,
   type DemoGuideTarget,
   type Rect
 } from "../collab-demo-guide-layout.js";
@@ -134,6 +134,7 @@ describe("demo guide layout", () => {
     expect(demoGuideTarget("task-row")).toEqual({ region: "board-task-row", stroke: "board-task-row", blockRest: false });
     expect(demoGuideTarget("reader").stroke).toBe("reader-continue");
     expect(demoGuideTarget("compose").stroke).toBe("composer-send");
+    expect(demoGuideTarget("help-dialog").stroke).toBe("assist-allow");
   });
 
   it("does not let the settings intro screens be clicked", () => {
@@ -167,15 +168,18 @@ describe("demo guide layout", () => {
       ["create-project", { region: "create-project-submit", stroke: "create-project-submit", blockRest: false, radius: 10, padding: 7, prefer: "right" }],
       ["joined", { region: "board-members", stroke: null, blockRest: false, radius: 10, padding: 7, prefer: "right" }],
       ["tour-board", { region: "board-list", stroke: null, blockRest: true, radius: 14, padding: 6, prefer: "right" }],
+      // 「请求协助」这一站：亮区落在成员段头上那颗按钮上，看板在演示的这一站把它常显。
+      ["tour-tabs", { region: "board-member-ask", stroke: null, blockRest: true, radius: 8, padding: 6, prefer: "right", fallback: "board-list" }],
       ["tour-associate", { region: "board-associate", stroke: null, blockRest: true, radius: 10, padding: 6, prefer: "bottom" }],
       ["tour-associate-pick", { region: "associate-pick", stroke: null, blockRest: true, radius: 16, padding: 6, prefer: "left" }],
-      ["tour-new-task", { region: "sidebar-new-task", stroke: null, blockRest: true, radius: 9, padding: 5, prefer: "bottom" }]
+      // 新建任务这一站亮的是看板工具条上那颗「新建任务」，不是侧栏项目行的「＋」。
+      ["tour-new-task", { region: "board-new-task", stroke: null, blockRest: true, radius: 9, padding: 6, prefer: "bottom", fallback: "board-list" }]
     ];
     for (const [phase, expected] of table) {
       expect(demoGuideTarget(phase), phase).toEqual(expected);
     }
-    // 体验一步与改造前一样：不写圆角与内边距，走默认的 12 / 6，也不指定卡片贴哪边。
-    for (const phase of ["task-row", "reader", "compose", "reply-waiting", "reply-done", "complete"] as const) {
+    // 体验三步与改造前一样：不写圆角与内边距，走默认的 12 / 6，也不指定卡片贴哪边。
+    for (const phase of ["task-row", "reader", "compose", "reply-done", "ask-compose", "help-dialog", "complete"] as const) {
       const target = demoGuideTarget(phase);
       expect(target.radius).toBeUndefined();
       expect(target.padding).toBeUndefined();
@@ -235,12 +239,14 @@ describe("demo guide layout", () => {
     expect(unionRect({ left: 10, top: 10, width: 10, height: 10 }, { left: 30, top: 5, width: 10, height: 30 }))
       .toEqual({ left: 10, top: 5, width: 30, height: 30 });
 
-    // 真的要人点的那几屏都摆箭头：建的按钮、任务行、接续任务、发送。
+    // 真的要人点的那几屏都摆箭头：建的按钮、任务行、接续任务、发送、齿轮、接收开关、允许。
     for (const phase of [
       "create-project",
       "task-row",
       "reader",
-      "compose"
+      "compose",
+      "ask-compose",
+      "help-dialog"
     ] as const) {
       expect(demoGuideClickTarget(demoGuideTarget(phase)), phase).toBe(demoGuideTarget(phase).stroke);
     }
@@ -253,11 +259,18 @@ describe("demo guide layout", () => {
       "join-entry",
       "joined",
       "tour-board",
+      "tour-tabs",
       "tour-associate",
       "tour-associate-pick",
       "tour-new-task",
       "reply-waiting",
       "reply-done",
+      "ask-waiting",
+      "ask-done",
+      "help-waiting",
+      "help-running",
+      "help-done",
+      "help-rejected",
       "complete"
     ] as const) {
       expect(demoGuideClickTarget(demoGuideTarget(phase)), phase).toBeNull();

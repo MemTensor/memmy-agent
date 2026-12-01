@@ -21,6 +21,22 @@ function run(argv: string[], deps: Parameters<typeof runMemmyProject>[1]) {
   return runMemmyProject(argv, deps);
 }
 
+/**
+ * 命令会先把 --project 换成项目 id（同名时要在本地分清楚再发），所以只关心后续请求的用例
+ * 用这个包一层：项目列表统一由这里回答，其余照旧给它自己。
+ */
+function withProjectList(
+  fetcher: (input: string | URL, init?: RequestInit) => Promise<Response>,
+  projects: Array<Record<string, unknown>> = [{ id: "p1", name: "Memmy 内测反馈" }]
+): typeof fetch {
+  return (async (input: string | URL, init?: RequestInit) => {
+    if (new URL(String(input)).pathname === "/api/collab/projects") {
+      return new Response(JSON.stringify({ projects }));
+    }
+    return fetcher(input, init);
+  }) as typeof fetch;
+}
+
 describe("memmy-project", () => {
   it("shows the canonical command groups and rejects ungrouped session operations", async () => {
     for (const args of [[], ["help"], ["--help"], ["session"], ["session", "--help"], ["session", "help"]]) {
@@ -121,6 +137,13 @@ describe("memmy-project", () => {
       .toBe("已加入 2 个协作项目：\nMemmy 开发 · 2 位成员（孙起、孙落） · 32 个任务\n设计评审 · 3 位成员 · 0 个任务");
     expect(paths[0]).toBe("/api/collab/projects");
 
+    // 项目列表带上谁接收协助请求：Agent 据此在对方开启了的项目里发请求。
+    projects = [
+      { id: "p1", name: "Memmy 开发", memberCount: 2, sessionCount: 32, assistReceivers: [{ userId: "2", name: "孙落" }] },
+      { id: "p2", name: "设计评审", memberCount: 3, sessionCount: 0, assistReceivers: [] }
+    ];
+    expect(await run(["list"], { fetch: fetcher, runtimeConfigPath }))
+      .toBe("已加入 2 个协作项目：\nMemmy 开发 · 2 位成员（孙起、孙落） · 接收协助：孙落 · 32 个任务\n设计评审 · 3 位成员 · 接收协助：无人开启 · 0 个任务");
 
     projects = [{ id: "p2", name: "设计评审", memberCount: 3, sessionCount: 0 }];
     expect(await run(["list"], { fetch: fetcher, runtimeConfigPath })).toMatch(/还没有共享的任务，换关键词也找不到/u);
@@ -419,5 +442,520 @@ describe("memmy-project", () => {
     // 坐标本身就是范围，再给一个范围只会让两处说法打架。
     await expect(run(["session", "read", "a1b2c3#12", "--turns", "3-8"], { fetch: fetcher, runtimeConfigPath }))
       .rejects.toThrow(/不要再加 --turns/u);
+  });
+});
+
+describe("memmy-project instructions", () => {
+  /** 一个可写的全文文件：Agent 先把内容写进去再用 --file 交给命令。 */
+  function contentFile(text: string): string {
+    const root = mkdtempSync(join(tmpdir(), "memmy-instructions-"));
+    roots.push(root);
+    const path = join(root, "instructions.md");
+    writeFileSync(path, text, "utf8");
+    return path;
+  }
+
+  function listing(project: Record<string, unknown>) {
+    return (async (input: string | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/collab/projects") return new Response(JSON.stringify({ projects: [project] }));
+      if (path === "/api/collab/projects/p1" && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ project: { ...project, instructions: body.instructions } }));
+      }
+      return new Response(JSON.stringify({ error: { message: "Route not found" } }), { status: 404 });
+    }) as typeof fetch;
+  }
+
+  it("shows the whole text and the role the person has in the project", async () => {
+    const deps = { runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+    const owner = listing({ id: "p1", name: "MemOS", role: "owner", instructions: "接口一律先改文档。" });
+    expect(await run(["instructions", "show", "--project", "MemOS"], { ...deps, fetch: owner }))
+      .toBe("项目「MemOS」的背景与规范（你是所有者）：\n\n接口一律先改文档。");
+
+    const empty = listing({ id: "p1", name: "MemOS", role: "member", instructions: "" });
+    expect(await run(["instructions", "show", "--project", "MemOS"], { ...deps, fetch: empty }))
+      .toBe("项目「MemOS」还没有设定背景与规范（你是成员）。");
+  });
+
+  it("writes the whole text for the owner and says when it takes effect", async () => {
+    const sent: Array<{ path: string; method?: string; body: unknown }> = [];
+    const fetcher = (async (input: string | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      sent.push({ path, method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (path === "/api/collab/projects") {
+        return new Response(JSON.stringify({ projects: [{ id: "p1", name: "MemOS", role: "owner", instructions: "旧的规范。" }] }));
+      }
+      const body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ project: { id: "p1", name: "MemOS", role: "owner", instructions: body.instructions } }));
+    }) as typeof fetch;
+    const deps = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+
+    const output = await run(["instructions", "set", "--project", "MemOS", "--file", contentFile("旧的规范。\n新增：提交信息只用英文。\n")], deps);
+
+    expect(output).toContain("已写入项目「MemOS」的背景与规范（18 字）");
+    expect(output).toContain("这个项目里的任务从下一轮开始按新内容执行");
+    expect(sent.at(-1)).toEqual({ path: "/api/collab/projects/p1", method: "PATCH", body: { instructions: "旧的规范。\n新增：提交信息只用英文。" } });
+  });
+
+  it("refuses anyone but the owner, and explains who can change it", async () => {
+    for (const [role, label] of [["member", "成员"], ["admin", "管理员"]] as const) {
+      const fetcher = listing({ id: "p1", name: "MemOS", role, instructions: "旧的规范。" });
+      const deps = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+      await expect(run(["instructions", "set", "--project", "MemOS", "--file", contentFile("新的规范。")], deps))
+        .rejects.toThrow(new RegExp(`只有项目所有者能修改背景与规范；你在项目「MemOS」里是${label}`, "u"));
+    }
+  });
+
+  it("does not write the same text again, and never guesses the content from the command line", async () => {
+    const paths: string[] = [];
+    const fetcher = (async (input: string | URL, init?: RequestInit) => {
+      paths.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname}`);
+      return new Response(JSON.stringify({ projects: [{ id: "p1", name: "MemOS", role: "owner", instructions: "旧的规范。" }] }));
+    }) as typeof fetch;
+    const deps = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+
+    await expect(run(["instructions", "set", "--project", "MemOS", "--file", contentFile("旧的规范。")], deps))
+      .resolves.toBe("项目「MemOS」的背景与规范没有变化，没有写入。");
+    expect(paths).toEqual(["GET /api/collab/projects"]);
+
+    // 正文不接在命令行上：说得清的都写进 --file 的文件。
+    await expect(run(["instructions", "set", "--project", "MemOS"], deps)).rejects.toThrow(/需要 --file/u);
+    await expect(run(["instructions", "set", "--project", "MemOS", "--file", join(tmpdir(), "不存在-instructions.md")], deps))
+      .rejects.toThrow(/找不到内容文件/u);
+  });
+
+  it("clears the text when the user asks for it, and stops at the cloud limit instead of trimming it itself", async () => {
+    const clears = (async (input: string | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/collab/projects") {
+        return new Response(JSON.stringify({ projects: [{ id: "p1", name: "MemOS", role: "owner", instructions: "旧的规范。" }] }));
+      }
+      const body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ project: { id: "p1", name: "MemOS", role: "owner", instructions: body.instructions } }));
+    }) as typeof fetch;
+    const deps = { fetch: clears, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+    await expect(run(["instructions", "set", "--project", "MemOS", "--file", contentFile("\n")], deps))
+      .resolves.toContain("已清空项目「MemOS」的背景与规范。");
+
+    const fetcher = listing({ id: "p1", name: "MemOS", role: "owner", instructions: "旧的规范。" });
+    const limit = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+    await expect(run(["instructions", "set", "--project", "MemOS", "--file", contentFile("规".repeat(10_001))], limit))
+      .rejects.toThrow(/不超过 10000 字，这一版有 10001 字/u);
+  });
+
+  it("lays out same-named projects by who is in them and what they last worked on", async () => {
+    const two = (async (input: string | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/collab/projects") {
+        return new Response(JSON.stringify({ projects: [
+          { id: "p1a2b3c4", name: "MemOS", role: "owner", memberCount: 3, instructions: "" },
+          { id: "q9z8y7x6", name: "MemOS", role: "member", memberCount: 1, instructions: "" }
+        ] }));
+      }
+      if (path === "/api/collab/projects/p1a2b3c4/members") {
+        return new Response(JSON.stringify({ members: [{ name: "你" }, { name: "李四" }, { name: "王五" }] }));
+      }
+      if (path === "/api/collab/projects/q9z8y7x6/members") {
+        return new Response(JSON.stringify({ members: [{ name: "李四" }] }));
+      }
+      if (path === "/api/collab/projects/p1a2b3c4/sessions") {
+        return new Response(JSON.stringify({ sessions: [
+          { title: "导出接口限流", lastActiveAt: "2026-11-21T02:00:00Z" },
+          { title: "分享弹窗重复提示", lastActiveAt: "2026-11-19T02:00:00Z" }
+        ] }));
+      }
+      return new Response(JSON.stringify({ sessions: [] }));
+    }) as typeof fetch;
+    const deps = { fetch: two, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+
+    // 同名时给用户两样能认出来的东西：里面是谁、最近在聊什么；id 只作为选定后传回去的坐标。
+    const card = await run(["instructions", "show", "--project", "MemOS"], deps).catch((error: Error) => error.message);
+    expect(card).toContain("有 2 个项目叫「MemOS」，请用户选一个：");
+    expect(card).toContain("1. #p1a2b3c4 · 成员：你、李四、王五");
+    expect(card).toContain("最近任务：导出接口限流（11/21");
+    expect(card).toContain("2. #q9z8y7x6 · 成员：李四");
+    expect(card).toContain("最近任务：还没有任务");
+    expect(card).toContain("作为 --project 再运行同一条命令");
+    // 成员与任务都没读到时也一样能选：按云端给的人数与「还没有任务」写。
+    expect(card).not.toContain("role");
+  });
+
+  it("takes the # snippet from the candidate card, or the first characters of an id", async () => {
+    const fetcher = (async (input: string | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/collab/projects") {
+        return new Response(JSON.stringify({ projects: [
+          { id: "p1a2b3c4", name: "MemOS", role: "owner", instructions: "一" },
+          { id: "q9z8y7x6", name: "MemOS", role: "owner", instructions: "二" }
+        ] }));
+      }
+      return new Response(JSON.stringify({ error: { message: "Route not found" } }), { status: 404 });
+    }) as typeof fetch;
+    const deps = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+
+    // 用户会把卡片上的「#p1a2b3c4」原样念回来，也会只念前几位。
+    expect(await run(["instructions", "show", "--project", "#p1a2b3c4"], deps)).toContain("一");
+    expect(await run(["instructions", "show", "--project", "q9z8"], deps)).toContain("二");
+    expect(await run(["instructions", "show", "--project", "q9z8y7x6"], deps)).toContain("二");
+  });
+
+  it("lists the projects it does have when the name matches none", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({ projects: [
+      { id: "p1a2b3c4", name: "MemOS", role: "owner", instructions: "" }
+    ] }))) as typeof fetch;
+    const deps = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+
+    // 名字记错一半时，手里有什么应当顺带说出来，而不是只说「没有」。
+    await expect(run(["instructions", "show", "--project", "设计评审"], deps))
+      .rejects.toThrow(/没有项目「设计评审」[\s\S]*你加入的是：MemOS #p1a2b3c4/u);
+    await expect(run(["instructions", "show"], deps)).rejects.toThrow(/需要 --project/u);
+  });
+});
+
+describe("memmy-project assist", () => {
+  function requestFile(): string {
+    const root = mkdtempSync(join(tmpdir(), "memmy-assist-request-"));
+    roots.push(root);
+    const path = join(root, "request.json");
+    writeFileSync(path, JSON.stringify({
+      title: "收集 Cursor 任务读取相关的信息",
+      reason: "关联任务弹窗里看不到 Cursor 的任务",
+      items: ["查看 Memmy、Cursor 与系统的版本"]
+    }));
+    return path;
+  }
+
+  it("asks a member's computer for help, naming the agent that is asking", async () => {
+    let body: Record<string, unknown> = {};
+    const fetcher = (async (input: string | URL, init?: RequestInit) => {
+      expect(new URL(input).pathname).toBe("/api/collab/assist/requests");
+      body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({ request: { id: "a7f3k111" }, threadId: "t1", text: "已发送协助请求 A7F3K1。" }));
+    }) as typeof fetch;
+
+    const output = await run([
+      "assist", "ask", "--project", "Memmy 内测反馈", "--member", "王雨", "--file", requestFile()
+    ], { fetch: withProjectList(fetcher), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env: { CODEX_THREAD_ID: "thread-1" } });
+
+    // 请求只写要做的事和原因，不指定由哪个 Agent 执行；发起方是哪个 Agent 要带上去，弹窗里才说得清。
+    expect(body).toMatchObject({
+      // 项目名在本地已换成 id：同名时不让云端拿名字去猜。
+      project: "p1",
+      member: "王雨",
+      title: "收集 Cursor 任务读取相关的信息",
+      reason: "关联任务弹窗里看不到 Cursor 的任务",
+      items: ["查看 Memmy、Cursor 与系统的版本"],
+      via: "Codex"
+    });
+    expect(body).not.toHaveProperty("thread");
+    expect(output).toContain("已发送协助请求 A7F3K1。");
+    // 末尾带一行运行时认的标记：界面靠它知道这一轮发过协助请求，不必去猜命令文本。
+    expect(output.trimEnd().endsWith(`memmy-assist-request ${body.request_id ?? "a7f3k111"}`)).toBe(true);
+  });
+
+  it("names DeepSeek Harness as the asking agent and passes its session record to the desktop", async () => {
+    const bodies: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const fetcher = (async (input: string | URL, init?: RequestInit) => {
+      bodies.push({ path: new URL(input).pathname, body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+      if (new URL(input).pathname === "/api/collab/assist/requests") {
+        return new Response(JSON.stringify({ request: { id: "a7f3k111" }, threadId: "t1", text: "已发送协助请求 A7F3K1。" }));
+      }
+      return new Response(JSON.stringify({ text: "还没结束" }));
+    }) as typeof fetch;
+    const env = { DSH_SESSION_ID: "dsh-1", DSH_SESSION_JSONL: "/Users/me/.dsh/sessions/x/session-dsh-1/session.v4.jsonl.zstd" };
+    const deps = { fetch: withProjectList(fetcher), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env };
+
+    await run(["assist", "ask", "--project", "Memmy 内测反馈", "--member", "王雨", "--file", requestFile()], deps);
+    await run(["assist", "wait", "A7F3K1"], deps);
+    await run(["assist", "status", "A7F3K1"], deps);
+
+    const session = { sourceId: "deepseek_harness", sessionId: "dsh-1", recordPath: env.DSH_SESSION_JSONL };
+    expect(bodies[0]!.body).toMatchObject({ via: "DeepSeek Harness", requesterSession: session });
+    expect(bodies[0]!.body).not.toHaveProperty("sourceTask");
+    expect(bodies[1]).toMatchObject({ path: "/api/collab/assist/requests/A7F3K1/wait", body: { requesterSession: session } });
+    expect(bodies[2]).toMatchObject({ path: "/api/collab/assist/requests/A7F3K1/status", body: { requesterSession: session } });
+  });
+
+  it("drops the session and asks again when an older desktop rejects the field", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetcher = (async (_input: string | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      bodies.push(body);
+      if ("requesterSession" in body) {
+        return new Response(JSON.stringify({ error: { code: "invalid_argument", message: "Unrecognized key" } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ request: { id: "a7f3k111" }, threadId: "t1", text: "已发送协助请求 A7F3K1。" }));
+    }) as typeof fetch;
+
+    const output = await run(["assist", "ask", "--project", "p", "--member", "王雨", "--file", requestFile()], {
+      fetch: withProjectList(fetcher, [{ id: "p", name: "p" }]), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env: { DSH_SESSION_ID: "dsh-1" }
+    });
+
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).not.toHaveProperty("requesterSession");
+    expect(output).toContain("已发送协助请求 A7F3K1");
+  });
+
+  it.each([
+    { env: { MEMMY_TASK_ID: "requester-task" }, via: "Memmy" },
+    { env: { CODEX_THREAD_ID: "requester-codex" }, via: "Codex" }
+  ])("continues the same investigation by carrying the thread from $via", async ({ env, via }) => {
+    let body: Record<string, unknown> = {};
+    const fetcher = (async (_input: string | URL, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({ request: { id: "r2" }, threadId: "t1", text: "ok" }));
+    }) as typeof fetch;
+
+    await run([
+      "assist", "ask", "--project", "Memmy 内测反馈", "--member", "王雨", "--file", requestFile(), "--continue", "t1"
+    ], { fetch: withProjectList(fetcher), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env });
+
+    expect(body).toHaveProperty("thread", "t1");
+    // Caller identity is fixture-owned, independent of the agent running the test.
+    expect(body).toHaveProperty("via", via);
+    if (via === "Memmy") expect(body).toHaveProperty("sourceTask", "requester-task");
+    else expect(body).not.toHaveProperty("sourceTask");
+  });
+
+  it("prints where the request stands, including the steps and the result", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({
+      request: {
+        id: "r1",
+        status: "done",
+        agent: "claude_code",
+        executor: { name: "王雨" },
+        steps: [{ text: "运行 sw_vers", output: "macOS 15.6" }],
+        reply: "版本：Memmy 1.2.6",
+        resultItems: [{ key: "版本", value: "Memmy 1.2.6" }]
+      }
+    }))) as typeof fetch;
+
+    const output = await run(["assist", "status", "r1"], { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) });
+
+    expect(output).toContain("已完成：由王雨的 Claude Code 执行。");
+    expect(output).toContain("· 运行 sw_vers → macOS 15.6");
+    expect(output).toContain("版本：Memmy 1.2.6");
+  });
+
+  it("passes on the cloud's explanation when the member does not receive assist requests", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({
+      error: { code: "collab_assist_not_receiving", message: "王雨还没有在「Memmy 内测反馈」中开启接收协助请求" }
+    }), { status: 409 })) as typeof fetch;
+
+    await expect(run([
+      "assist", "ask", "--project", "Memmy 内测反馈", "--member", "王雨", "--file", requestFile()
+    ], { fetch: withProjectList(fetcher), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) }))
+      .rejects.toThrow("王雨还没有在「Memmy 内测反馈」中开启接收协助请求");
+  });
+
+  it("says why a waiting request ended when the member stopped receiving requests", async () => {
+    const fetcher = (async () => new Response(JSON.stringify({
+      request: { id: "r1", status: "rejected", executor: { name: "王雨" }, failure: "王雨已关闭接收协助请求", steps: [] }
+    }))) as typeof fetch;
+
+    const output = await run(["assist", "status", "r1"], { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) });
+
+    expect(output).toBe("王雨已关闭接收协助请求。");
+  });
+
+  it("prints the backend's status text, which is what gets recorded as received", async () => {
+    const paths: string[] = [];
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      paths.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname}`);
+      return new Response(JSON.stringify({ request: { id: "r1", status: "done" }, text: "已完成：王雨的 Memmy 在王雨的电脑上执行（第 1 次）。" }));
+    }) as typeof fetch;
+
+    const output = await run(["assist", "status", "r1"], { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) });
+
+    expect(paths).toEqual(["POST /api/collab/assist/requests/r1/status"]);
+    expect(output).toBe("已完成：王雨的 Memmy 在王雨的电脑上执行（第 1 次）。");
+  });
+
+  it("does not say it waits for permission when her timed permission will run it", async () => {
+    const fetcher = (async (input: string | URL | Request) => new URL(String(input)).pathname.endsWith("/status")
+      ? new Response(JSON.stringify({ error: { code: "not_found", message: "Route not found" } }), { status: 404 })
+      : new Response(JSON.stringify({ request: { id: "r1", status: "pending", autoRun: true, executor: { name: "王雨" }, steps: [] } }))) as typeof fetch;
+
+    const output = await run(["assist", "status", "r1"], { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) });
+
+    expect(output).toBe("按王雨给你的限时授权，等待王雨的 Agent 开始执行。");
+  });
+
+  it("says which of withdrawing and stopping happened, from one command", async () => {
+    const cancelTo = (request: Record<string, unknown>, status = 200) => (async (input: string | URL) => {
+      expect(new URL(input).pathname).toMatch(/\/api\/collab\/assist\/requests\/r1\/cancel$/u);
+      return new Response(JSON.stringify(status === 200
+        ? { request }
+        : { error: { code: "conflict", message: "这次请求已经处理过了" } }), { status });
+    }) as typeof fetch;
+    const deps = (fetcher: typeof fetch) => ({ fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) });
+
+    // 还没开始的撤回。
+    await expect(run(["assist", "cancel", "r1"], deps(cancelTo({ id: "r1", status: "cancelled" }))))
+      .resolves.toBe("已撤回这次协助请求；对方那边的通知随之消失。");
+    // 已经在执行的直接停：说明过程还在，并给出换个要求的写法。
+    const stopped = await run(["assist", "cancel", "r1"], deps(cancelTo({ id: "a7f3k111-1111", status: "stopped", executor: { name: "李四" } })));
+    expect(stopped).toContain("已停止李四那边的执行");
+    expect(stopped).toContain("memmy-project assist ask --continue A7F3K1");
+    // 已经结束的不是故障：没有可撤回或停止的。
+    await expect(run(["assist", "cancel", "r1"], deps(cancelTo({}, 409)))).resolves.toBe("这次请求已经结束，没有可撤回或停止的。");
+  });
+
+  it("picks up the latest request to a member when the Agent no longer has its id", async () => {
+    const asked: string[] = [];
+    const fetcher = (async (input: string | URL) => {
+      const path = new URL(input).pathname;
+      asked.push(path);
+      if (path === "/api/collab/projects") return new Response(JSON.stringify({ projects: [{ id: "p1", name: "Memmy 内测反馈" }] }));
+      if (path === "/api/collab/projects/p1/assist/threads") {
+        return new Response(JSON.stringify({ threads: [
+          { threadId: "t1", requests: [{ id: "old-1", mine: true, status: "done", createdAt: "2026-11-05T01:00:00Z", executor: { name: "李四" } }] },
+          { threadId: "t2", requests: [
+            { id: "new-2", mine: true, status: "done", createdAt: "2026-11-06T03:00:00Z", executor: { name: "李四" } },
+            { id: "other", mine: true, status: "done", createdAt: "2026-11-06T04:00:00Z", executor: { name: "王雨" } },
+            { id: "theirs", mine: false, status: "done", createdAt: "2026-11-06T05:00:00Z", executor: { name: "李四" } }
+          ] }
+        ] }));
+      }
+      if (path === "/api/collab/assist/requests/new-2/status") return new Response(JSON.stringify({ text: "已完成：李四的 Memmy 在李四的电脑上执行。" }));
+      return new Response(JSON.stringify({ error: { code: "not_found", message: "Route not found" } }), { status: 404 });
+    }) as typeof fetch;
+    const deps = { fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) };
+
+    // 换了对话、手里没有请求 ID：取本人最近一次发给李四的请求。
+    await expect(run(["assist", "status", "--project", "Memmy 内测反馈", "--member", "李四"], deps))
+      .resolves.toBe("已完成：李四的 Memmy 在李四的电脑上执行。");
+    expect(asked).toContain("/api/collab/assist/requests/new-2/status");
+  });
+
+  it("finds the request to a member in a project when no id is given", async () => {
+    const listing = (requests: Array<Record<string, unknown>>) => (async (input: string | URL) => {
+      const path = new URL(input).pathname;
+      if (path === "/api/collab/projects") return new Response(JSON.stringify({ projects: [{ id: "p1", name: "Memmy 内测反馈" }] }));
+      if (path === "/api/collab/projects/p1/assist/threads") {
+        return new Response(JSON.stringify({ threads: [{ threadId: "t1", requests }] }));
+      }
+      if (path === "/api/collab/assist/requests/a7f3k111-1111/cancel") {
+        return new Response(JSON.stringify({ request: { id: "a7f3k111-1111", status: "stopped", executor: { name: "李四" } } }));
+      }
+      return new Response(JSON.stringify({ error: { code: "not_found", message: "Route not found" } }), { status: 404 });
+    }) as typeof fetch;
+    const deps = (fetcher: typeof fetch) => ({ fetch: fetcher, runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) });
+    const mine = { id: "a7f3k111-1111", title: "查日志", status: "running", mine: true, executor: { name: "李四" } };
+
+    // 恰好一条：直接停它。
+    await expect(run(["assist", "cancel", "--project", "Memmy 内测反馈", "--member", "李四"], deps(listing([mine]))))
+      .resolves.toContain("已停止李四那边的执行");
+
+    // 多条时列出短 id、标题与状态，让用户指定，不猜。
+    const several = await run(["assist", "cancel", "--project", "Memmy 内测反馈", "--member", "李四"], deps(listing([
+      { ...mine, id: "a7f3k111-1111", title: "查日志", status: "running" },
+      { ...mine, id: "b8e4m222-2222", title: "看磁盘", status: "pending" }
+    ])));
+    expect(several).toContain("有 2 条还没结束");
+    expect(several).toContain("A7F3K1 · 查日志 · 执行中");
+    expect(several).toContain("B8E4M2 · 看磁盘 · 等待对方授权");
+
+    // 没有：说明没有，不报错。
+    await expect(run(["assist", "cancel", "--project", "Memmy 内测反馈", "--member", "李四"], deps(listing([
+      { ...mine, status: "done" }
+    ])))).resolves.toBe("没有你发给李四、还没结束的协助请求。");
+  });
+
+  it("rejects an incomplete ask instead of guessing", async () => {
+    await expect(run(["assist", "ask", "--project", "P"], { runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }) }))
+      .rejects.toThrow(/--member/u);
+    await expect(run(["assist", "nope"], {})).rejects.toThrow(/未知命令/u);
+  });
+});
+
+/**
+ * `assist ask` 的附件：请求文件里列本地路径，这里读成正文与指纹，内联随请求一起提交；
+ * 只收文本与脚本，正文偏长又没带附件时提示一句。
+ */
+describe("memmy-project assist ask 的附件", () => {
+  function workdir(): string {
+    const root = mkdtempSync(join(tmpdir(), "memmy-assist-files-"));
+    roots.push(root);
+    return root;
+  }
+
+  function requestFile(root: string, value: unknown): string {
+    const path = join(root, "request.json");
+    writeFileSync(path, JSON.stringify(value));
+    return path;
+  }
+
+  /** 附件用例只关心请求体：项目列表由 withProjectList 回答，名字叫 P 的那个先给好。 */
+  function askFetcher(seen: { body?: Record<string, unknown> }) {
+    return withProjectList((async (_input: string | URL, init?: RequestInit) => {
+      seen.body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({ request: { id: "abc-1" }, text: "已发送协助请求 abc-1。" }));
+    }) as typeof fetch, [{ id: "p", name: "P" }, { id: "p2", name: "Memmy 内测反馈" }]);
+  }
+
+  it("reads the listed local files into inline attachments with a sha256 and the note", async () => {
+    const root = workdir();
+    const script = join(root, "probe.sh");
+    writeFileSync(script, "#!/bin/sh\necho hi\n");
+    const seen: { body?: Record<string, unknown> } = {};
+    const output = await run(
+      ["assist", "ask", "--project", "Memmy 内测反馈", "--member", "王雨", "--file", requestFile(root, { title: "原样跑一遍", items: ["跑脚本"], attachments: [{ path: script, note: "排查脚本，\n用 sh 运行" }] })],
+      { fetch: askFetcher(seen), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env: {} }
+    );
+
+    expect(output).toContain("已发送协助请求 abc-1");
+    const attachments = seen.body?.attachments as Array<Record<string, string>>;
+    expect(attachments).toHaveLength(1);
+    // 说明压成一行：它写进对方提示词里附件那一行。
+    expect(attachments[0]).toMatchObject({ name: "probe.sh", content: "#!/bin/sh\necho hi\n", note: "排查脚本， 用 sh 运行" });
+    expect(attachments[0]!.sha256).toMatch(/^[a-f0-9]{64}$/u);
+    // 有附件时不再提示「把脚本写进 attachments」。
+    expect(output).not.toContain("这条请求正文较长");
+  });
+
+  it("rejects files that are neither text nor script", async () => {
+    const root = workdir();
+    const slides = join(root, "slides.pptx");
+    writeFileSync(slides, "x");
+    await expect(run(
+      ["assist", "ask", "--project", "P", "--member", "王雨", "--file", requestFile(root, { title: "看材料", items: ["看一遍"], attachments: [{ path: slides, note: "复盘材料" }] })],
+      { fetch: askFetcher({}), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env: {} }
+    )).rejects.toThrow(/附件只收文本与脚本.*不支持 \.pptx/u);
+  });
+
+  it("says a missing attachment file is missing", async () => {
+    const root = workdir();
+    await expect(run(
+      ["assist", "ask", "--project", "P", "--member", "王雨", "--file", requestFile(root, { title: "原样跑一遍", items: ["跑脚本"], attachments: [{ path: join(root, "nope.sh"), note: "排查脚本" }] })],
+      { fetch: askFetcher({}), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env: {} }
+    )).rejects.toThrow(/找不到附件文件/u);
+  });
+
+  it("refuses an attachment without a note and says how to write it", async () => {
+    // 对方的 Agent 只拿到一个目录里的几个文件：不说清是什么、怎么用，它只能按文件名猜。
+    const root = workdir();
+    const script = join(root, "probe.sh");
+    writeFileSync(script, "#!/bin/sh\necho hi\n");
+    for (const attachments of [[script], [{ path: script }], [{ path: script, note: "  " }]]) {
+      await expect(run(
+        ["assist", "ask", "--project", "P", "--member", "王雨", "--file", requestFile(root, { title: "原样跑一遍", items: ["跑脚本"], attachments })],
+        { fetch: askFetcher({}), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env: {} }
+      )).rejects.toThrow(/附件 probe\.sh 缺少 note.*"path".*"note"/u);
+    }
+  });
+
+  it("hints at attachments when the body is long and none were given", async () => {
+    const root = workdir();
+    const seen: { body?: Record<string, unknown> } = {};
+    const output = await run(
+      ["assist", "ask", "--project", "P", "--member", "王雨", "--file", requestFile(root, { title: "长正文", reason: "原".repeat(1_500), items: ["第一条"] })],
+      { fetch: askFetcher(seen), runtimeConfigPath: runtimeFile({ baseUrl: "http://127.0.0.1:62315", localToken: "t" }), env: {} }
+    );
+
+    expect(seen.body?.attachments).toBeUndefined();
+    expect(output).toContain("这条请求正文较长");
+    expect(output).toContain("对方能原样执行、也能核对");
   });
 });

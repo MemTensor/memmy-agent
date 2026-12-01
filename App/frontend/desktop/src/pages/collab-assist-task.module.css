@@ -1,0 +1,395 @@
+/*
+ * 成员协助在 Memmy 任务页上的部分：输入框上方的协助 chip、消息流里的请求与结果卡片、任务底部的确认与「已发给谁」。
+ * 颜色只用现有的薄荷绿主题变量；页面自身的顶栏与输入框沿用产品现有的。
+ */
+
+/* ---------- 输入框上方的协助 chip ---------- */
+
+.chipRow {
+  display: flex;
+  justify-content: flex-start;
+  min-width: 0;
+}
+
+/* 三种状态：进行中薄荷绿并轻轻呼吸，顺利完成保持薄荷绿、静止，只有停下或失败才变红。 */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 5px 11px 5px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+.chipRunning {
+  background: color-mix(in srgb, var(--color-action-sky, #5cbfae) 10%, white);
+  color: var(--color-action-sky-hover, #3aa893);
+  animation: chipBreath 3.2s ease-in-out infinite;
+}
+
+@keyframes chipBreath {
+  0%,
+  100% {
+    background: color-mix(in srgb, var(--color-action-sky, #5cbfae) 9%, white);
+  }
+
+  50% {
+    background: color-mix(in srgb, var(--color-action-sky, #5cbfae) 15%, white);
+  }
+}
+
+/* 已完成：成功的绿，比进行中不透明一点，不呼吸。 */
+.chipDone {
+  background: color-mix(in srgb, var(--color-action-sky, #5cbfae) 12%, white);
+  color: var(--color-action-sky-hover, #3aa893);
+}
+
+.chipStopped {
+  background: color-mix(in srgb, var(--color-status-error, #f87b8e) 10%, white);
+  color: #c4485c;
+}
+
+/* 脉动的三条竖线：与「N 个子 Agent 工作中」同一套语汇；停下之后停止跳动。 */
+.pulse {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 12px;
+  flex: none;
+}
+
+.pulse > i {
+  width: 2px;
+  height: 5px;
+  border-radius: 1px;
+  background: currentColor;
+  animation: chipPulse 1.15s ease-in-out infinite;
+}
+
+.pulse > i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.pulse > i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@keyframes chipPulse {
+  0%,
+  100% {
+    height: 4px;
+    opacity: 0.55;
+  }
+
+  50% {
+    height: 11px;
+    opacity: 1;
+  }
+}
+
+.chipDone .pulse > i,
+.chipStopped .pulse > i {
+  animation: none;
+  height: 4px;
+  opacity: 0.75;
+}
+
+.chipText {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.chipAction {
+  flex: none;
+  padding: 1px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 14%, white);
+  font-size: 12px;
+  line-height: 1.5;
+  color: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.chipAction:hover:not(:disabled) {
+  background: color-mix(in srgb, currentColor 24%, white);
+}
+
+.chipAction:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chipRunning,
+  .pulse > i {
+    animation: none;
+  }
+}
+
+.avatar {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.agentLogo {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-border-stone, #cce0db) 70%, transparent);
+}
+
+.agentLogo img {
+  width: 12px;
+  height: 12px;
+}
+
+.agentMark {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--color-accent-deep, #2f8f7f);
+}
+
+/* ---------- 消息流里的请求与结果卡片 ---------- */
+
+.request {
+  width: 100%;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 80%, transparent);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--color-background-paper, #fff);
+}
+
+.requestHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 14px;
+  background: color-mix(in srgb, var(--color-canvas-oat, #f3f8f7) 60%, transparent);
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 40%, transparent);
+  /* 整行可点：收起或展开这张卡片 */
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 60%, transparent);
+  cursor: pointer;
+}
+
+.headCaret {
+  flex: none;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 40%, transparent);
+}
+
+.requestHead:hover .headCaret {
+  color: var(--color-text-ink, #111d1c);
+}
+
+/* 这次执行的时间：用时与授权方式，排在结果下面、执行过程之前 */
+.ran {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 48%, transparent);
+}
+
+.requestHead strong {
+  color: var(--color-text-ink, #111d1c);
+  font-weight: 600;
+}
+
+.requestBody {
+  padding: 10px 14px 10px;
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 80%, transparent);
+}
+
+.requestBody p {
+  margin: 0;
+  /* 背景可以是多行：保留发起方写的换行。 */
+  white-space: pre-wrap;
+}
+
+/* 背景单独成块：左侧一道竖线，与下方的「要做的事」分开。「背景」是行内标签，正文换行回到左边缘。 */
+.requestBody .requestReason {
+  margin: 0 0 8px;
+  padding: 5px 9px;
+  border-left: 2px solid color-mix(in srgb, var(--color-action-sky, #5cbfae) 50%, transparent);
+  border-radius: 0 7px 7px 0;
+  background: color-mix(in srgb, var(--color-canvas-oat, #f3f8f7) 50%, transparent);
+}
+
+.requestReasonKey {
+  margin-right: 7px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 50%, transparent);
+  font-size: 12px;
+}
+
+.requestKey {
+  margin-top: 6px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 45%, transparent);
+  font-size: 12px;
+}
+
+.requestBody ol {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  list-style: decimal;
+}
+
+/* 一条事项可以多行：正文保留发起方写的换行与缩进。 */
+.requestBody ol li {
+  white-space: pre-wrap;
+}
+
+.resultRows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 2px 0 0;
+}
+
+.resultRows > div {
+  display: grid;
+  grid-template-columns: minmax(72px, auto) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.resultRows dt {
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 55%, transparent);
+}
+
+.resultRows dd {
+  margin: 0;
+  word-break: break-word;
+}
+
+.resultText {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.grow {
+  flex: 1;
+}
+
+/* ---------- 任务底部 ---------- */
+
+.dock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+
+.inlineToggle {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-action-sky-hover, #3aa893);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+/* 任务里的执行过程：请求卡片与已结束条目共用，展开后按行列出说明、思考与工具调用 */
+.process {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--color-border-stone, #cce0db) 45%, transparent);
+}
+
+.processInline {
+  padding-top: 2px;
+  border-top: 0;
+}
+
+.processToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 62%, transparent);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+/* 悬停只把这一行读清楚一点：加深到正文色，不用强调色——它不是一条可执行的行动，
+   只是展开过程的入口，变绿会让它读起来像一个操作按钮。 */
+.processToggle:hover {
+  color: var(--color-text-ink, #111d1c);
+}
+
+.processChevron,
+.processChevronOpen {
+  transition: transform 120ms ease;
+}
+
+.processChevronOpen {
+  transform: rotate(90deg);
+}
+
+.processCount {
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 45%, transparent);
+}
+
+.processBody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+  max-height: min(38vh, 320px);
+  overflow-y: auto;
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+.processNote {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 52%, transparent);
+}
+
+.processSpin {
+  animation: processSpin 1.2s linear infinite;
+}
+
+@keyframes processSpin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .processSpin { animation: none; }
+  .processChevronOpen { transition: none; }
+}

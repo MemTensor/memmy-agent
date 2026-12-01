@@ -1172,7 +1172,12 @@ describe("AppFrame", () => {
     expect(source).not.toContain("appFrame.project.openBoard");
     // Stopping sharing is the only way out of a shared project: removing it locally would orphan the cloud record.
     expect(source).toContain('label={t("appFrame.project.stopSharing")}');
+    // 当前账号共享的项目，菜单里就不给移除。
     expect(source).toContain("canRemove={!sharedLocalProjectIds.has(projectContextMenu.projectId)}");
+    // 换号后看不出别人共享过它，靠后端扫全部账号的绑定拦住；菜单开着时刚变成共享也懒这里。
+    expect(source).toContain("if (sharedLocalProjectIds.has(projectId)) {");
+    // 绑到已移除本机项目的云端项目，要和从未绑过的一样补一个本机项目回来。
+    expect(source).toContain("projectsWithoutLocalProject(collabSnapshot.projects");
   });
 
   it("lets members leave a shared project instead of stopping the owner's share", () => {
@@ -1396,7 +1401,11 @@ describe("AppFrame", () => {
       expect(html).toContain("app-frame-project-row app-frame-project-row--pending");
       expect(html).toContain("灵动栗子的项目");
       expect(html).toContain("申请中");
-      expect(html).toContain("点一下可立即检查");
+      // 提示走应用内的 tooltip，不再用慢且跟主题不搭的原生 title；文案两边统一一句。
+      expect(html).toContain('aria-describedby="app-tooltip-singleton"');
+      expect(html).not.toContain("已提交申请，等待项目成员通过");
+      expect(zhCNMessages["collab.application.pendingHint"]).toBe("已提交申请，等待项目成员通过");
+      expect(zhCNMessages["collab.join.applied"]).toBe("已提交申请，等待项目成员通过");
     } finally {
       resetCollabProjectsStore();
     }

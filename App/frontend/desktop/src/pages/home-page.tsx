@@ -7,18 +7,22 @@ import { useConversationFeatures } from "./conversation-features.js";
 import { applySidebarRecordingAction, sidebarRecordingStatus } from "./recording-entry.js";
 import { pendingAgentQuestion, AgentQuestionCard, AgentQuestionActiveRequestContext } from "./agent-question-card.js";
 /** Home page module. */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type SetStateAction, type UIEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode, type SetStateAction, type UIEvent } from "react";
 import { resolveThinkingEnabled, resolveThinkingLevel, type AgentGatewayStartupIssue } from "@memmy/local-api-contracts";
 import { getRuntimeConfig } from "../api/runtime-config.js";
 import { createHttpCollabClient, type CollabProjectSession } from "../api/collab-client.js";
+import { CollabAssistRequestCard } from "./collab-assist-card.js";
+import { AssistProcessBlock } from "./collab-assist-process.js";
+import { parseAssistEnvelope } from "./collab-assist-message.js";
+import { CollabAssistTaskChip, CollabAssistTaskDock, useAssistTask } from "./collab-assist-task.js";
 import { collabEnabledFor } from "../app/collab-mode.js";
+import { startDemoGuideAsk } from "../app/collab-demo-ask.js";
 import {
+  demoGuideSkipStopsTurn,
   demoGuideWentBack,
   dispatchDemoGuide,
   getDemoGuideState,
-  subscribeDemoGuide,
-  type DemoGuidePhase,
-  type DemoGuideStatus
+  subscribeDemoGuide
 } from "../app/collab-demo-guide-store.js";
 import { mentionEmptyLabelKey } from "./collab-session-mention.js";
 import { CollabShareToggle } from "./collab-share-toggle.js";
@@ -66,7 +70,7 @@ import { ImChannelTitleIcon, imChannelTitleDisplay } from "../integrations/integ
 import { useTaskBus, type TaskBusAgentMessage } from "../lib/task-bus.js";
 import type { AppAction } from "../state/app-actions.js";
 import { agentActions, appActions, createAgentOperationError } from "../state/app-actions.js";
-import { NEW_TASK_MODEL_SCOPE_KEY, type AgentChatMediaAttachment, type AgentChatMessage, type AgentState, type AgentThinkingState, type ComposerMention } from "../state/agent-chat-slice.js";
+import { NEW_TASK_MODEL_SCOPE_KEY, type AgentChatMediaAttachment, type AgentChatMessage, type AgentState, type AgentThinkingState, type AssistTarget, type ComposerMention } from "../state/agent-chat-slice.js";
 import { useAppState } from "../state/app-state.js";
 import { isComposingKeyboardEvent } from "../utils/keyboard.js";
 import {
@@ -130,12 +134,15 @@ import { HomeStarterActions } from "./home-starter-actions.js";
 import { LlmProviderLogo } from "./llm-provider-logo.js";
 import { Mic, Pause, Plus, Send } from "./memory/memory-prototype-icons.js";
 import { resolveWorkspaceEnvironmentScope, useWorkspaceEnvironment } from "./use-workspace-environment.js";
-import { ArrowDown, Check, Folder, MessageSquare, PanelRight, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
+import { ArrowDown, AtSign, Check, Folder, MessageSquare, PanelRight, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
 
 export { agentChatScopeKey, updateComposerDraftForScope };
 export { hydrateAgentThreadInBackground };
 export { isComposingKeyboardEvent } from "../utils/keyboard.js";
 export type { PendingAttachment, PendingAttachmentBase, PendingFileAttachment, PendingImage };
+
+/** 稳定的空数组：会话流用 === 比较插入项，没有请求时不因新数组重画消息。 */
+const EMPTY_ASSIST_INSERTS: ReadonlyArray<{ beforeMessageId: string; node: ReactNode; autoOpen?: boolean }> = [];
 
 const AGENT_WS_SAFE_FRAME_BYTES = 1024 * 1024;
 const COMPOSER_HEIGHT_EPSILON = 2;
@@ -168,6 +175,12 @@ const FIRST_ENCOUNTER_MEMORY_VERIFY_TIMEOUT_MS = 60_000;
 const FIRST_ENCOUNTER_MEMORY_VERIFY_INTERVAL_MS = 2_000;
 /** Definition for stop confirmation grace ms. */
 export const STOP_CONFIRMATION_GRACE_MS = 8000;
+/**
+ * 新手引导第二步：结果已经送回任务、Agent 也空闲这么久之后，就当作这一步做完了。
+ *
+ * 送达之后一般会再起一轮回复，那一轮结束时会自己推进；这里只管「没有下一轮可等」的那一次。
+ */
+const DEMO_ASK_IDLE_SETTLE_MS = 4_000;
 
 export interface ComposerCommandDraft {
   command: typeof COMPOSER_GOAL_COMMAND | null;
@@ -351,7 +364,7 @@ export interface SubmitAgentComposerMessageInput {
   onNewChatMessageSent?: (chatId: string) => void;
   /**
    * 这一条已经发出去了：用来把任务标题显式定下来。
-   * 新手引导第二步给 Agent 的内容里带着执行提示，标题不能取正文，只能在这里写死成用户看到的那句话。
+   * 发给 Agent 的正文可能与用户写的那句不同（引用、命令、协助提示），那时标题要写成用户看到的那句话。
    */
   onMessageSent?: (chatId: string) => void;
   chatSelectionEpoch?: number;
@@ -626,6 +639,35 @@ export function ComposerMentionChip(props: {
           <X size={13} strokeWidth={2.25} aria-hidden="true" className="composer-command-chip__icon composer-command-chip__icon--remove" />
         </button>
         <span className="composer-command-chip__label">{props.label}</span>
+      </div>
+    </Tooltip>
+  );
+}
+
+/**
+ * 会话页输入框左下角的协助目标：`@ 陈可`。它说的是「这次请她」，不是引用一条任务，所以图标用 @；
+ * 样子与接续任务的 chip 一致（常驻无底色，悬停才变胶囊），此时 @ 换成 ×，点一下就取消这次指定，退回给 Memmy 自己。
+ */
+export function ComposerAssistChip(props: {
+  name: string;
+  hint: string;
+  removeLabel: string;
+  onRemove: () => void;
+}) {
+  return (
+    <Tooltip content={props.hint}>
+      <div className="composer-command-chip composer-assist-chip">
+        <button
+          type="button"
+          className="composer-command-chip__leading"
+          aria-label={`${props.removeLabel} ${props.name}`}
+          title={`${props.removeLabel} ${props.name}`}
+          onClick={props.onRemove}
+        >
+          <AtSign size={13} strokeWidth={2} aria-hidden="true" className="composer-command-chip__icon composer-assist-chip__at" />
+          <X size={13} strokeWidth={2.25} aria-hidden="true" className="composer-command-chip__icon composer-command-chip__icon--remove" />
+        </button>
+        <span className="composer-command-chip__label">{props.name}</span>
       </div>
     </Tooltip>
   );
@@ -1105,11 +1147,75 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const collabClient = useMemo(() => (clients ? createHttpCollabClient(clients.runtimeConfig) : null), [clients]);
   const collabProjects = useSyncExternalStore(subscribeCollabProjects, getCollabProjectsSnapshot, getCollabProjectsSnapshot);
+  /**
+   * 成员协助：这条任务是执行方的一次协助（输入框上方的协助 chip、底部确认卡片与「已发给谁」），或者在它里面请成员协助过
+   * （底部请求卡片）。只在账号模式读；普通任务拿到空视图，页面上不多出任何东西。
+   */
+  const assistTask = useAssistTask(
+    collabClient,
+    state.agent.currentChatId,
+    collabEnabledFor(state.bootstrap?.app.userMode) && Boolean(state.account.userId)
+  );
+  /**
+   * 发起方的协助请求排在会话里，不进输入框上方的固定条：与接收方看到的一样，
+   * 按发生顺序是「请求 → 执行 → 结果」。结果消息回来了就插在它前面（结果消息本身属于工作过程，
+   * 插在它前面就等于进了这一轮的过程）；还没回写就挂在最后一个工作过程上。
+   *
+   * 只依赖这两个确定事实：结果消息在不在、请求有没有送达。不从工具调用文本里推断哪一轮发过请求——
+   * `grep assist ask`、`assist ask --help` 这类操作会误判，一旦误判整轮正文都会被当成过程。
+   */
+  const assistFlow = useMemo(() => {
+    const requested = assistTask.view.requested;
+    if (!requested.length) return { inserts: EMPTY_ASSIST_INSERTS, pendingAssist: null as ReactNode, tail: null as ReactNode };
+    // 结果消息的锚点：`<memmy_assist_result request="…">` 里的那个 id 就是请求 id。
+    const anchorOf = new Map<string, string>();
+    for (const message of state.agent.messages) {
+      if (message.role !== "user" || typeof message.content !== "string") continue;
+      const envelope = parseAssistEnvelope(message.content);
+      const requestId = envelope?.kind === "result" ? envelope.attrs.request : null;
+      if (envelope && requestId) anchorOf.set(requestId, message.id);
+    }
+    const inserts: Array<{ beforeMessageId: string; node: ReactNode; autoOpen?: boolean }> = [];
+    const pending: ReactNode[] = [];
+    const tail: ReactNode[] = [];
+    for (const request of requested) {
+      const node = (
+        <div key={request.id} className="min-w-0">
+          <CollabAssistRequestCard
+            request={request}
+            collab={collabClient}
+            variant="flow"
+            onChanged={() => void assistTask.refresh()}
+          />
+          <AssistProcessBlock collab={collabClient} request={request} inline />
+        </div>
+      );
+      // 结果已经回来：排在结果那条消息之前（锚点稳定，消息 id 不会变）。
+      // 还在等：交给 pendingAssist，挂在最后一个工作过程上。
+      const delivered = anchorOf.get(request.id);
+      if (delivered) inserts.push({ beforeMessageId: delivered, node });
+      else if (!request.delivered) pending.push(node);
+      else tail.push(node);
+    }
+    return {
+      inserts,
+      pendingAssist: pending.length ? <>{pending}</> : null,
+      tail: tail.length ? <>{tail}</> : null
+    };
+  }, [assistTask.view.requested, collabClient, state.agent.messages]);
   const mentionQuery = useMemo(
     () => (mentionDismissed ? null : mentionQueryFromInput(composerInput, composerCaret)),
     [composerInput, composerCaret, mentionDismissed]
   );
   const pendingMentions = state.agent.composerMentionsByScope[chatScopeKey] ?? [];
+  const assistTarget = state.agent.assistTargetByScope[chatScopeKey] ?? null;
+  /**
+   * 从协助页点头像进来时，输入框问的就是「给这位成员的请求」；名字带进句子里，
+   * 不再另加一行说明。剩下两种情况照旧：选了 Goal 命令、普通提问。
+   */
+  const composerPlaceholder = assistTarget
+    ? t("home.assist.placeholder", { name: assistTarget.name })
+    : (selectedComposerCommand ? t("home.goal.input") : t("home.input"));
   const pendingAttachments = pendingAttachmentsByScope[chatScopeKey] ?? [];
   const draftTarget = state.agent.draftTargetsByScope[chatScopeKey] ?? { kind: "standalone" as const };
   const selectedDraftProject = draftTarget.kind === "project"
@@ -1431,11 +1537,15 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
    * 用户自己改过的内容不会被再次覆盖。
    */
   const demoGuide = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
+  /** 上一次把引导那句话填进输入框的 nonce：同一个 nonce 只填一次。 */
   const demoPrefillNonceRef = useRef(0);
+  /** 那句话被填进了哪个草稿作用域：换了任务就不再属于它，留给新任务是错的。 */
+  const demoPrefillScopeRef = useRef<string | null>(null);
   useEffect(() => {
     const prefill = demoGuide.prefill;
     if (!prefill || prefill.nonce === demoPrefillNonceRef.current) return;
     demoPrefillNonceRef.current = prefill.nonce;
+    demoPrefillScopeRef.current = chatScopeKey;
     setCurrentComposerDraft(prefill.text);
     window.requestAnimationFrame(() => {
       const element = inputRef.current;
@@ -1443,27 +1553,76 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       resizeComposerInput(element);
       element.focus();
     });
-  }, [demoGuide.prefill]);
+  }, [demoGuide.prefill, chatScopeKey]);
 
   /**
-   * 演示一结束（完成 / 退出 / 离开 / 心跳超时），第一步预填的那句话不该留在任何草稿里：
-   * 之后的空白会话会把一句没发生过的请求带出来。只清与那句话完全相同的那一版，人自己写的照旧留着。
+   * 第二步预填的那句话只在「请求成员协助」这一屏里成立：一旦离开（跳过、退回上一步、进入第三步、
+   * 演示结束），任何草稿里都不该再留着它——不然下次点「新建任务」，一句没发生过的请求会跟着冒出来。
+   *
+   * 只清与那句话完全相同的那一版，用户自己改过的照旧留着。
    */
-  const demoTaskSentenceRef = useRef("");
-  const demoEndedHandledRef = useRef(false);
+  const demoAskSentenceRef = useRef("");
+  const demoAskPhase = demoGuide.status === "active"
+    && (demoGuide.phase === "ask-compose" || demoGuide.phase === "ask-waiting");
+  /**
+   * 第二步的输入框只读：那句话由引导写好，发送前不能改，只有发送可用。
+   *
+   * 改了字就与请求内容、与那条任务的第一句对不上，人也不知道自己改的那句算不算。
+   */
+  const demoAskComposerLocked = demoGuide.status === "active" && demoGuide.phase === "ask-compose";
   useEffect(() => {
-    if (demoGuide.status === "active") {
-      demoTaskSentenceRef.current = t("collab.demo.prefill.task", { name: demoGuide.memberName, next: demoGuide.copy.taskNext });
-      demoEndedHandledRef.current = false;
+    const sentence = demoGuide.status === "active"
+      ? t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence })
+      : "";
+    if (sentence) demoAskSentenceRef.current = sentence;
+    // 还停在第二步的输入与等待：那句话就是这一步要发的内容，留着。
+    if (demoAskPhase) return;
+    clearDraftIfUntouched(demoAskSentenceRef.current || sentence);
+  }, [demoAskPhase, demoGuide.status, demoGuide.memberName, demoGuide.copy, dispatch, t]);
+
+  /**
+   * 换了任务（点「新建任务」、切到别的会话）时，上一张输入框里那句引导写的话要收回来：
+   * 新任务是空的，不该带着还没发生的请求。用户在这期间自己改过的内容不动。
+   */
+  useEffect(() => {
+    const scope = demoPrefillScopeRef.current;
+    if (!scope || scope === chatScopeKey) return;
+    demoPrefillScopeRef.current = null;
+    clearDraftIfUntouched(demoAskSentenceRef.current);
+  }, [chatScopeKey]);
+
+  /** 第二步被跳过时要停住的那一轮 Agent：指向下面的 `stopCurrentTurn`，避免 effect 重建时反复变化。 */
+  const stopTurnForDemoRef = useRef<(() => void) | null>(null);
+
+  /**
+   * 第一步那句话发在哪条任务里：第二步的请求与结果都挂在它上面（`sourceTask`）。
+   *
+   * 新任务要到会话建好之后才有 id（`onChatResolved`），所以发送前先清空、建好后记下。
+   */
+  const demoTaskChatIdRef = useRef<string | null>(null);
+
+  /**
+   * 第二步（请成员协助）一完成就把那句话清掉，不等到整轮结束：下一步是为成员执行任务，
+   * 输入框里不该还留着上一句。用户自己改过的内容不动。
+   */
+  const demoAskClearedRef = useRef(false);
+  useEffect(() => {
+    if (demoGuide.status !== "active" || demoGuide.phase !== "ask-done") {
+      demoAskClearedRef.current = false;
       return;
     }
-    if (demoGuide.status !== "ended" || demoEndedHandledRef.current) return;
-    demoEndedHandledRef.current = true;
-    clearDraftIfUntouched(demoTaskSentenceRef.current);
-  }, [demoGuide.status, demoGuide.memberName, dispatch, t]);
+    if (demoAskClearedRef.current) return;
+    demoAskClearedRef.current = true;
+    clearDraftIfUntouched(t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence }));
+  }, [demoGuide.status, demoGuide.phase, demoGuide.memberName, dispatch, t]);
 
-  /** 第一步骤被跳过时要停住的那一轮 Agent：指向下面的 `stopCurrentTurn`，避免 effect 重建时反复变化。 */
-  const stopTurnForDemoRef = useRef<(() => void) | null>(null);
+  /**
+   * 第二步那句话：进输入框、也作为请求的标题与条目（云端会换成剧本）。
+   * 按当前语言现取，与预填时是同一句。
+   */
+  const demoAssistSentence = demoGuide.status === "active"
+    ? t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence })
+    : "";
 
   /**
    * 一轮回复从「运行中」变回空闲：引导的等待状态据此推进，不靠定时器猜。
@@ -1483,30 +1642,54 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     demoWasRunningRef.current = false;
     const freshError = Boolean(notice) && notice!.id !== demoTurnErrorIdRef.current;
     if (freshError && demoGuide.status === "active") {
-      dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.title") });
+      dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.agent") });
       return;
     }
     dispatchDemoGuide({ type: "agent-settled" });
   }, [isCurrentAgentRunning, state.agent.operationErrorNotice, demoGuide.status, t]);
 
   /**
-   * 人点了「上一步」：那一轮 Agent 还在替这句话干活，必须停下。
+   * 第二步的兜底收尾：结果已经送回那条任务，而这一轮 Agent 已经空闲了几秒。
    *
-   * 退回只把引导挪到另一屏，不会动 Agent：不停的话内容照样会写进对话，人会觉得没听他的。
+   * 正常路径靠上面的 `agent-settled`：送达之后任务里会再起一轮回复，那一轮结束时推进。
+   * 但送达之后未必还有一轮可等（本机送回结果时那条任务本来就是空的）：
+   * 那就等空闲几秒就自己收尾，卡片不会一直停在「已发出」。
+   */
+  useEffect(() => {
+    if (demoGuide.status !== "active" || demoGuide.phase !== "ask-waiting" || !demoGuide.askDelivered) return undefined;
+    // 还有一轮在写：等它结束，那时由 `agent-settled` 推进，不在这里抢。
+    if (isCurrentAgentRunning) return undefined;
+    const timer = setTimeout(() => dispatchDemoGuide({ type: "assist-settled" }), DEMO_ASK_IDLE_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [demoGuide.status, demoGuide.phase, demoGuide.askDelivered, isCurrentAgentRunning]);
+
+  /**
+   * 任何一步被跳过，或者人点了「上一步」：那一轮 Agent 还在替这句话干活，必须停下。
+   *
+   * 跳过与退回都只把引导挪到另一屏，不会动 Agent：不停的话请求照样会发出去、内容照样会写进对话，
+   * 人会觉得没听他的（第一步点了跳过，那条会话还在后面继续写通知）。
    *
    * 顺序很要紧：先让界面把这一屏换掉（这一步在上一层已经 dispatch 完了），再停那一轮。
    * 反过来就会先收到「这一轮结束」，那时候引导还停在原来那一屏上，会被当成「这一步做完了」或者「这一步失败了」。
    */
   const demoPhaseRef = useRef(demoGuide.phase);
+  const demoSkippedRef = useRef(demoGuide.skipped);
   useEffect(() => {
     const previous = demoPhaseRef.current;
+    const skippedBefore = demoSkippedRef.current;
     demoPhaseRef.current = demoGuide.phase;
+    demoSkippedRef.current = demoGuide.skipped;
     if (demoGuide.status !== "active") return;
-    // 退回上一屏：这一屏可能是「等 Agent 写/等 Agent 发」的那两屏，先停住。
+    // 退回上一屏：这一屏可能是「等 Agent 写」的那两屏，先停住。
     if (demoGuideWentBack(previous, demoGuide.phase)) {
       stopTurnForDemoRef.current?.();
+      return;
     }
-  }, [demoGuide.phase, demoGuide.status]);
+    // 任何一步被「跳过这一步」跳掉时，那一轮 Agent 可能还在写（第一步写通知、第二步的结果回复）：先停住，
+    // 别让它接着把内容写进对话。判据见 `demoGuideSkipStopsTurn`。
+    if (!demoGuideSkipStopsTurn(previous, skippedBefore, demoGuide.skipped)) return;
+    stopTurnForDemoRef.current?.();
+  }, [demoGuide.phase, demoGuide.status, demoGuide.skipped]);
 
   const currentTaskCompletedUnseen = state.agent.chatWindowFocused && state.agent.chatViewVisible && !state.agent.blankDraftActive
     ? false
@@ -2253,12 +2436,36 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   }
 
   /**
+   * 新手引导第二步的发送：直接建一条协助请求，不经过用户的 Agent，也不拼执行提示。
+   *
+   * 与卡片上的「再试一次」走同一条路（见 `collab-demo-ask`）；输入框里那句话就是请求的内容。
+   * 发出去了就把那句话从输入框里清掉；没发出去就留着，人可以直接再点一次发送。
+   */
+  async function sendDemoGuideAsk() {
+    if (!collabClient) {
+      dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.request") });
+      return;
+    }
+    const sent = await startDemoGuideAsk({
+      client: collabClient,
+      sentence: demoAssistSentence,
+      failureReason: t("collab.demo.failed.request")
+    });
+    if (sent) clearDraftIfUntouched(demoAssistSentence);
+  }
+
+  /**
    * Sends one round of a live Agent conversation.
    */
   async function sendMessage(suggestedPrompt?: string) {
     const fromRecommendation = suggestedPrompt !== undefined;
     const messageInput = suggestedPrompt ?? input;
     if (fromRecommendation && recommendationSendDisabled) return;
+    // 新手引导第二步：这句话不再交给 Agent，由引导直接向小饭团发协助请求。
+    if (!fromRecommendation && demoGuide.status === "active" && demoGuide.phase === "ask-compose") {
+      await sendDemoGuideAsk();
+      return;
+    }
     if (!fromRecommendation && runExactLocalSlashCommand(input)) {
       return;
     }
@@ -2295,8 +2502,17 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     const contentWithReferences = submittedMentions.length
       ? `${submittedMentions.map((item) => item.reference).join("\n\n")}\n\n${promptedInput}`
       : promptedInput;
+    // 从协助页点头像进来时带着协助目标：把「请谁、在哪个项目」写成执行提示追在后面，
+    // Agent 据此直接发请求，不必再反问；气泡里只显示人自己写的那句（同新手引导的做法）。
+    const assistHint = assistTarget
+      ? t("home.assist.hint", { name: assistTarget.name, project: assistTarget.projectName })
+      : null;
+    const contentWithAssist = assistHint ? `${contentWithReferences}\n\n${assistHint}` : contentWithReferences;
     messageSendLocksRef.current.add(sendScopeKey);
     dispatch(agentActions.messageSendLockUpdated(sendScopeKey, clientRequestId));
+    // 新任务的 id 要到会话建好才知道：发送前先清掉上一次的，由 `onChatResolved` 填。
+    // 第二步不在这里发（它不建任务、不走 Agent），所以只认第一步。
+    if (demoGuide.status === "active" && demoGuide.phase === "compose") demoTaskChatIdRef.current = null;
     dispatch(agentActions.modelSelectionRequestStarted(
       sendScopeKey,
       state.agent.currentChatId,
@@ -2311,10 +2527,10 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         clientRequestId,
         connection,
         ensureChatSubscription,
-        content: contentWithReferences,
+        content: contentWithAssist,
         // With references, a command or a rewritten prompt the wire text differs from what was typed;
         // show the typed part.
-        displayContent: (agentPrompt || submittedCommand || submittedMentions.length) ? messageInput : undefined,
+        displayContent: (agentPrompt || submittedCommand || submittedMentions.length || assistHint) ? messageInput : undefined,
         language,
         pendingAttachments: submittedAttachments,
         uploadAgentMedia: (attachments) => clients!.memmyAgent.uploadAgentMedia(attachments),
@@ -2344,6 +2560,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         ),
         onChatResolved: (chatId) => {
           threadPanel.promoteScope(sendScopeKey, chatId);
+          // 新手引导第一步：记下这条任务，第二步的请求与结果都挂在它上面。
+          if (demoGuide.status === "active" && demoGuide.phase === "compose") demoTaskChatIdRef.current = chatId;
           dispatch(agentActions.modelSelectionRequestStarted(
             sendScopeKey,
             chatId,
@@ -2374,7 +2592,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         dispatch(agentActions.modelSelectionRequestCancelled(clientRequestId));
       } else {
         // 引导在等这一下：发出去了才进入「Agent 正在读取…」。
-        dispatchDemoGuide({ type: "composer-sent" });
+        dispatchDemoGuide({ type: "composer-sent", sourceTask: demoTaskChatIdRef.current ?? state.agent.currentChatId ?? null });
       }
     } catch (error) {
       dispatch(agentActions.modelSelectionRequestCancelled(clientRequestId));
@@ -3107,6 +3325,11 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     dispatch(agentActions.composerMentionsUpdated(scopeKey, existing.filter((item) => item.id !== id)));
   }
 
+  /** 拿掉协助目标：这次不请人，退回给 Memmy 自己；项目不变。 */
+  function clearAssistTarget(scopeKey: string) {
+    dispatch(agentActions.assistTargetUpdated(scopeKey, null));
+  }
+
   function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (isComposingKeyboardEvent(event) && (event.key === "Enter" || event.key === "Tab")) {
       return;
@@ -3555,8 +3778,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                   textareaRef={inputRef}
                   highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
                   value={composerInput}
-                  placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
+                  placeholder={composerPlaceholder}
                   rows={3}
+                  readOnly={demoAskComposerLocked}
                   className="w-full px-5 pt-4 pb-12 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40"
                   onChange={(event) => {
                     setComposerCaret(event.target.selectionStart ?? 0);
@@ -3578,6 +3802,16 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     >
                       <Plus size={15} strokeWidth={2} />
                     </button>
+                    {assistTarget ? (
+                      <div className="composer-mention-chips">
+                        <ComposerAssistChip
+                          name={assistTarget.name}
+                          hint={t("home.assist.chipHint", { name: assistTarget.name })}
+                          removeLabel={t("home.assist.dropTarget")}
+                          onRemove={() => clearAssistTarget(chatScopeKey)}
+                        />
+                      </div>
+                    ) : null}
                     {selectedComposerCommand || pendingMentions.length ? (
                       <div className="composer-mention-chips">
                         {selectedComposerCommand ? (
@@ -3689,6 +3923,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 messages={state.agent.messages}
                 afterMessageId={firstEncounterRelayAnchorMessageId}
                 afterMessageContent={firstEncounterRelayContent}
+                inserts={assistFlow.inserts}
+                pendingAssist={assistFlow.pendingAssist}
+                tail={assistFlow.tail}
                 forceMessageActionsForMessageId={firstEncounterRelayAnswerMessageId}
                 retryWaitStatus={state.agent.currentChatId ? state.agent.retryWaitStatusByChatId[state.agent.currentChatId] ?? null : null}
                 isSending={state.agent.isSending}
@@ -3808,6 +4045,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     {pendingNativeCard ? <AgentQuestionCard key={pendingNativeCard.requestId} card={pendingNativeCard}
                       onSubmit={(response) => answerQuestion(pendingNativeCard, response)} /> : null}
                   </div>
+                  <CollabAssistTaskDock view={assistTask.view} collab={collabClient} onChanged={() => void assistTask.refresh()} />
                   {state.agent.currentChatId && currentGoal ? (
                     <AgentGoalBar
                       chatId={state.agent.currentChatId}
@@ -3817,6 +4055,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                       onControl={(request) => void controlGoal(request)}
                     />
                   ) : null}
+                  {/* 成员协助的 chip 贴着输入框上方：自己的请求跑在哪个任务里，就跟着那条任务走。 */}
+                  <CollabAssistTaskChip view={assistTask.view} collab={collabClient} onChanged={() => void assistTask.refresh()} />
                   <div
                     className="relative agent-composer-shell agent-composer-shell--expanded rounded-card-lg"
                     data-demo-guide="composer"
@@ -3834,8 +4074,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                       textareaRef={inputRef}
                       highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
                       value={composerInput}
-                      placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
+                      placeholder={composerPlaceholder}
                       rows={isComposerSingleLine ? 1 : 3}
+                      readOnly={demoAskComposerLocked}
                       className={`${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm rounded-card-lg bg-background-paper`}
                       onChange={(event) => {
                         setComposerCaret(event.target.selectionStart ?? 0);
@@ -3858,6 +4099,16 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                         </button>
                         {/* 引用任务的 chip 排在共享开关（云图标）右侧，和首页输入框保持一致。 */}
                         {shareToggle}
+                        {assistTarget ? (
+                          <div className="composer-mention-chips">
+                            <ComposerAssistChip
+                              name={assistTarget.name}
+                              hint={t("home.assist.chipHint", { name: assistTarget.name })}
+                              removeLabel={t("home.assist.dropTarget")}
+                              onRemove={() => clearAssistTarget(chatScopeKey)}
+                            />
+                          </div>
+                        ) : null}
                         {pendingMentions.length ? (
                           <div className="composer-mention-chips">
                             {pendingMentions.map((item) => (
@@ -4298,6 +4549,8 @@ const AGENT_OPERATION_ERROR_MESSAGE_KEYS: Record<string, MessageKey> = {
   project_directory_not_empty: "home.error.projectNotEmpty",
   project_limit_reached: "home.error.projectLimit",
   project_registry_corrupt: "home.error.projectRegistry",
+  project_shared: "home.error.projectShared",
+  project_shared_elsewhere: "home.error.projectSharedElsewhere",
   message_request_conflict: "home.error.messageConflict",
   model_selection_unavailable: "home.modelSelector.unavailable",
   result_unknown: "home.error.resultUnknown",

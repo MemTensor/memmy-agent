@@ -31,7 +31,7 @@ export interface DemoGuideTarget {
    * 想往下走只能按卡片上的「下一步」（最后一屏的「创建项目」除外，那一屏要点真实按钮）。
    */
   blockStroke?: boolean;
-  /** 主锚点不在这一页时改用在的那一个。 */
+  /** 主锚点不在这一页时（比如执行中的协助条在任务页，人却在看板上）改用在的这一个。 */
   fallback?: string;
   /**
    * 说明卡往下要留出来的高度：任务页底部那一行「结果已发给谁」与输入框是这一步要看的东西，
@@ -68,20 +68,39 @@ const TARGETS: Record<DemoGuidePhase, DemoGuideTarget> = {
   // 看板导览：纯介绍，只亮区域、不描边、不接点击（`blockRest` 让亮区里也点不动）。
   // 第一站只框任务列表那一片：看板头部与工具条不属于这一步要讲的东西。
   "tour-board": { region: "board-list", stroke: null, blockRest: true, radius: 14, padding: 6, prefer: "right" },
+  // 第二站讲「请成员协助」：亮区落在成员段头上那颗「请求协助」按钮。
+  // 这颗按钮平时只在鼠标悬停时出现，看板在演示的这一站把它常显（否则亮区里空着一块，看不出要讲哪里）。
+  "tour-tabs": { region: "board-member-ask", stroke: null, blockRest: true, radius: 8, padding: 6, prefer: "right", fallback: "board-list" },
   // 「关联任务」这一步只亮给人看：不描边、点了也不打开弹窗、不写任何数据。
   "tour-associate": { region: "board-associate", stroke: null, blockRest: true, radius: 10, padding: 6, prefer: "bottom" },
   // 「关联会话」：整张弹窗作为亮区，亮区里一个控件都不给点（blockRest 且不描边）；
   // 卡片贴到弹窗左边，把扫描出来的列表完整留在右边。
   "tour-associate-pick": { region: "associate-pick", stroke: null, blockRest: true, radius: 16, padding: 6, prefer: "left" },
-  // 侧栏当前项目右侧的「＋」：亮给它，同样点不动。
-  "tour-new-task": { region: "sidebar-new-task", stroke: null, blockRest: true, radius: 9, padding: 5, prefer: "bottom" },
-  // 体验一步：圆角与内边距沿用默认值（12 / 6），与改造前一致。
+  // 工具条右侧的「新建任务」：亮给它，同样点不动。
+  // 用看板上这颗而不是侧栏项目行尾部的「＋」：这里是人真的会看的那一颗，也更醒目。
+  "tour-new-task": { region: "board-new-task", stroke: null, blockRest: true, radius: 9, padding: 6, prefer: "bottom", fallback: "board-list" },
+  // 体验三步：圆角与内边距沿用默认值（12 / 6），与改造前一致。
   "task-row": { region: "board-task-row", stroke: "board-task-row", blockRest: false },
   // 只读面板可以滚动阅读，但只有头部那个「继续任务」能点。
   reader: { region: "reader-panel", stroke: "reader-continue", blockRest: true },
   compose: { region: "composer", stroke: "composer-send", blockRest: true },
   "reply-waiting": { region: "conversation", stroke: null, blockRest: true },
   "reply-done": { region: "conversation", stroke: null, blockRest: true },
+  "ask-compose": { region: "composer", stroke: "composer-send", blockRest: true },
+  "ask-waiting": { region: "conversation", stroke: null, blockRest: true },
+  "ask-done": { region: "conversation", stroke: null, blockRest: true },
+  "help-waiting": { region: "board-main", stroke: null, blockRest: true },
+  "help-dialog": { region: "assist-dialog", stroke: "assist-allow", blockRest: true },
+  // 允许之后人站到那条 Memmy 任务里：亮整个任务页，协助条、执行过程与结果都在里面；人若是留在看板上，改亮那条协助。
+  // 这一步已经办成、只等人看：整块亮区都不接点击（`blockRest`），否则人顺手点「停止」或输入框就把正在跑的这一步打断了。
+  // 底部要留出来：任务页最下面是「结果已发给谁」那一行，正是这一步要看的东西。
+  // 允许之后人就在那条 Memmy 任务里：亮整个任务页，协助条、执行过程与结果都在里面。
+  // 这一步已经办成、只等人看：整块亮区都不接点击，免得人顺手点「停止」或输入框把正在跑的这一步打断。
+  // 底部要留出来：任务页最下面是「结果已发给谁」那一行，正是这一步要看的东西。
+  "help-running": { region: "assist-task", stroke: null, blockRest: true, fallback: "board-main", cardBottomReserve: 150 },
+  "help-done": { region: "assist-task", stroke: null, blockRest: true, fallback: "board-main", cardBottomReserve: 150 },
+  // 拒绝之后没有任务可看：留在看板上，亮整块看板，卡片说这次请求已经结束。
+  "help-rejected": { region: "board-main", stroke: null, blockRest: true },
   complete: { region: "board-main", stroke: null, blockRest: false }
 };
 
@@ -105,7 +124,6 @@ export function demoGuideClickTarget(target: DemoGuideTarget | undefined): strin
   return target.stroke;
 }
 
-/** 呼吸圆点的半径（px）：圆点直径 22，白心 7，外面再一圈 2px 白边。 */
 /** 箭头的视觉尺寸：尖端到箭尾约 18px，两肩之间约 24px（SVG 画在 48×48 的盒子里，尖在正中）。 */
 export const DEMO_GUIDE_HINT_LENGTH = 18;
 export const DEMO_GUIDE_HINT_SPAN = 24;
@@ -136,14 +154,14 @@ function clamp(value: number, low: number, high: number): number {
  *
  * 这里踩过两次坑，规则是这么定下来的：
  *
- * - 最早箭尖取控件右下角外侧，且 SVG 里尖的位置、元素偏移、缩放原点各用一套常数，于是“飘在角上、没对上”；
+ * - 最早箭尖取控件右下角外侧，且 SVG 里尖的位置、元素偏移、缩放原点各用一套常数，于是「飘在角上、没对上」；
  * - 后来改成一律贴边的圆点，但整条任务行的圆点跑到行外，夹在时间戳与说明卡之间，还是看不出在指哪一条。
  *
  * 现在只有一条构造：**箭尖 = 某条边的中点，箭头在那一侧**。所以它总是居中地指着这个控件，
- * 尖与波纹圆心是同一个点，缩放的圆点也在这里——呼吸时只有箭身在杖，尖一毫米不动。
+ * 尖与波纹圆心是同一个点，缩放的圆点也在这里——呼吸时只有箭身在动，尖一毫米不动。
  *
  * 选哪一侧：先试下方（最不容易撞上弹窗自己的按钮与说明卡），然后依次试上、右、左；
- * 四条边都放不下（控件比窗口还大）就取空地最大的那一侧，并整颗夹回窗口里。
+ * 四条边都放不下（控件比窗口还大）就取空地最大的那一侧，并把整颗夹回窗口里。
  */
 export function clickHintPlacement(rect: Rect, viewport: Viewport): ClickHintPlacement {
   const space: Record<DemoGuideHintSide, number> = {
@@ -181,7 +199,7 @@ export function clickHintPlacement(rect: Rect, viewport: Viewport): ClickHintPla
 
 /**
  * 箭头实际占的地方（沿指向 18px、横宽 24px）：说明卡不能压上来，否则就像指着卡片。
- * 只用干避让，不参与渲染。
+ * 只用于避让，不参与渲染。
  */
 export function clickHintBounds(placement: ClickHintPlacement): Rect {
   const span = DEMO_GUIDE_HINT_SPAN;
@@ -257,7 +275,7 @@ export interface CardPlacement {
   arrow: { side: "left" | "right" | "top" | "bottom"; offset: number };
 }
 
-/** 常规说明卡宽：单行放得下「接续成员的任务」这类短标题，不被压成两行。 */
+/** 常规说明卡宽：单行放得下「1 / 3 · 接续成员的任务」这类短标题，不被压成两行。 */
 export const DEMO_GUIDE_CARD_WIDTH = 340;
 /** 带对话或任务示意的说明卡宽一档：示意图不挤。 */
 export const DEMO_GUIDE_CARD_WIDTH_WIDE = 400;
@@ -358,9 +376,12 @@ export function cardPlacement(
     const left = align === "left"
       ? Math.max(EDGE_MARGIN, Math.min(hole.left + 20, viewport.width - width - EDGE_MARGIN))
       : Math.max(EDGE_MARGIN, Math.min(hole.left + hole.width - width - 20, viewport.width - width - EDGE_MARGIN));
-    const top = corner === "bottom"
+    // 上下都要夹回窗口：亮区本身很高（整块看板）时，贴着亮区底边算出来的位置会落到窗口外，
+    // 卡片的下半截与按钮就被切掉了。宁可压在亮区偏上的位置，也不能出窗口。
+    const rawTop = corner === "bottom"
       ? Math.max(EDGE_MARGIN, hole.top + hole.height - height - 20 - reserveBottom)
       : Math.max(EDGE_MARGIN, hole.top + 20);
+    const top = Math.max(EDGE_MARGIN, Math.min(rawTop, viewport.height - height - EDGE_MARGIN));
     return { left, top, arrow: { side: "bottom", offset: arrowHorizontal(left) } };
   };
 

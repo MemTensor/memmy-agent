@@ -1,6 +1,6 @@
 /**
- * 小饭团演示的状态机：看板导览的推进、体验段那一步的进入与推进条件、跳过、退出、出错与重试，
- * 以及心跳上报的步骤。
+ * 小饭团演示的状态机：看板导览的推进、体验段三步的进入与推进条件、跳过、退出、出错与重试、
+ * 三步都跳过，以及心跳上报的步骤。
  *
  * 这些规则都不依赖界面，所以按 reducer 直接断言；界面只负责发事件与画卡片。
  */
@@ -9,13 +9,13 @@ import {
   DEMO_GUIDE_BEFORE_PROJECT_PHASES,
   DEMO_GUIDE_TOUR_PHASES,
   clearDemoGuideDone,
-  demoGuideAcceptsFailure,
   demoGuideHeartbeatStep,
   demoGuideIsBeforeProjectPhase,
   demoGuideIsTourPhase,
   demoGuideNextBeforeProjectPhase,
   demoGuideNextTourPhase,
   demoGuideReducer,
+  demoGuideSkipStopsTurn,
   demoGuideStartsExperience,
   demoGuideStepNumberOf,
   demoGuideTourIndex,
@@ -27,6 +27,7 @@ import {
   readDemoGuideDone,
   resetDemoGuideStore,
   setDemoGuideStorageForTest,
+  startDemoGuide,
   startDemoGuideBeforeProject,
   type DemoGuideEvent,
   type DemoGuideState
@@ -38,6 +39,8 @@ const START = {
   memberUserId: "9001",
   memberName: "小饭团"
 };
+
+const ASK_SENTENCE = "请小饭团查一下上次分享会一共来了多少人";
 
 function raw(): DemoGuideState {
   return { ...({} as DemoGuideState), status: "ended", phase: "complete" };
@@ -53,9 +56,9 @@ function touring(): DemoGuideState {
   return demoGuideReducer(joined(), { type: "joined-confirmed" });
 }
 
-/** 导览走完、点了〔开始协作〕：体验那一步的蒙版。 */
+/** 导览走完、点了〔开始协作〕：体验第一步的蒙版。 */
 function started(): DemoGuideState {
-  // 导览四步一路点「下一步」：最后一步的按钮是「开始协作」，点完就是体验那一步。
+  // 导览五步一路点「下一步」：最后一步的按钮是「开始协作」，点完就是体验第一步。
   // 「关联会话」那一站要等扫描出结果才放行：这里替弹窗报一个数。
   return throughTour(touring());
 }
@@ -78,9 +81,33 @@ function run(state: DemoGuideState, events: DemoGuideEvent[]): DemoGuideState {
 const FIRST_STEP: DemoGuideEvent[] = [
   { type: "task-opened" },
   { type: "task-continued", prefill: "接着小饭团的安排，写一段分享会的通知" },
-  { type: "composer-sent" },
+  { type: "composer-sent", sourceTask: "chat-task" },
   { type: "agent-settled" }
 ];
+
+/** 走到第二步（请成员协助）的输入框。 */
+function atAskCompose(): DemoGuideState {
+  return run(started(), [...FIRST_STEP, { type: "next", prefill: ASK_SENTENCE }]);
+}
+
+/** 走到第二步的结果回到对话。 */
+function atAskDone(): DemoGuideState {
+  return run(atAskCompose(), [
+    { type: "ask-sent", requestId: "req-1", threadId: "thread-1" },
+    { type: "assist-delivered" },
+    { type: "agent-settled" }
+  ]);
+}
+
+/** 走到第三步：第二步做完就直接等小饭团发来请求，中间不再有项目设置那一屏。 */
+function atHelpWaiting(): DemoGuideState {
+  return run(atAskDone(), [{ type: "next" }]);
+}
+
+/** 走到第三步的授权弹窗。 */
+function atHelpDialog(): DemoGuideState {
+  return run(atHelpWaiting(), [{ type: "help-request-seen" }]);
+}
 
 describe("demo guide state machine", () => {
   it("starts on the join notice and opens the board tour once it is dismissed", () => {
@@ -97,10 +124,11 @@ describe("demo guide state machine", () => {
   });
 
   it("walks the board tour one step at a time and hands over to the hands-on experience", () => {
-    // 导览四步：任务列表 → 关联任务 → 关联会话 → 新建任务。
-    // 「项目名与成员」那一站已删掉：看板上本来就看得到。
+    // 导览五步：任务列表 → 协助 → 关联任务 → 关联会话 → 新建任务。
+    // 「项目名与成员」那一步已删掉：它说的东西看板上本来就看得到。
     expect([...DEMO_GUIDE_TOUR_PHASES]).toEqual([
       "tour-board",
+      "tour-tabs",
       "tour-associate",
       "tour-associate-pick",
       "tour-new-task"
@@ -131,8 +159,8 @@ describe("demo guide state machine", () => {
     expect(demoGuideStepNumberOf(experience.phase)).toBe(1);
     // 导览段不预填任何东西，也不写坏任何一项。
     expect(experience.prefill).toBeNull();
-    expect(experience.done).toEqual({ task: false });
-    expect(experience.skipped).toEqual({ task: false });
+    expect(experience.done).toEqual({ task: false, ask: false, help: false });
+    expect(experience.skipped).toEqual({ task: false, ask: false, help: false });
   });
 
   it("waits for the session scan before leaving the link-session step", () => {
@@ -218,81 +246,167 @@ describe("demo guide state machine", () => {
     expect(skipped.endReason).toBe("skipped");
   });
 
-  it("prefills the composer when continuing the member's task, then waits for the agent", () => {
+  it("remembers the task the first step was sent from", () => {
     const state = run(started(), [
       { type: "task-opened" },
       { type: "task-continued", prefill: "接着小饭团的安排，写一段分享会的通知" }
     ]);
     expect(state.phase).toBe("compose");
     expect(state.prefill?.text).toBe("接着小饭团的安排，写一段分享会的通知");
-    const sent = demoGuideReducer(state, { type: "composer-sent" });
+    const sent = demoGuideReducer(state, { type: "composer-sent", sourceTask: "chat-task" });
     expect(sent.phase).toBe("reply-waiting");
+    // 第二步的请求与结果都挂在第一步这条任务上。
+    expect(sent.taskChatId).toBe("chat-task");
     expect(demoGuideReducer(sent, { type: "agent-settled" }).phase).toBe("reply-done");
   });
 
-  it("ends the walkthrough once the member's task is continued", () => {
+  it("goes straight from the first step to asking a member for help", () => {
     const done = run(started(), FIRST_STEP);
     expect(done.phase).toBe("reply-done");
     expect(done.done.task).toBe(true);
-    // 接续成员的任务就是引导的最后一屏：点「完成」就收场，不再有第二段体验。
-    const complete = demoGuideReducer(done, { type: "next" });
+    // 关联任务只是导览里的一句话：体验段没有这一步，直接去请成员协助，并把那句话填进输入框。
+    const asking = demoGuideReducer(done, { type: "next", prefill: ASK_SENTENCE });
+    expect(asking.phase).toBe("ask-compose");
+    expect(asking.prefill?.text).toBe(ASK_SENTENCE);
+  });
+
+  it("only advances the asking step once the assist result is back and the agent settled again", () => {
+    const waiting = demoGuideReducer(atAskCompose(), { type: "ask-sent", requestId: "req-1", threadId: "thread-1" });
+    expect(waiting.phase).toBe("ask-waiting");
+    // 结果还没回来：先来的那一轮 Agent 结束也不能当成做完。
+    const settled = demoGuideReducer(waiting, { type: "agent-settled" });
+    expect(settled.phase).toBe("ask-waiting");
+    expect(settled.done.ask).toBe(false);
+    const delivered = demoGuideReducer(settled, { type: "assist-delivered" });
+    expect(delivered.askDelivered).toBe(true);
+    const done = demoGuideReducer(delivered, { type: "agent-settled" });
+    expect(done.phase).toBe("ask-done");
+    expect(done.done.ask).toBe(true);
+    // 这一步完成就把那句话从状态里清掉：任务页之后再挂载也不会把它填回输入框。
+    expect(done.prefill).toBeNull();
+  });
+
+  it("records which request this attempt sent and only trusts that one", () => {
+    // 首次发送与重试都是引导自己建请求：建出来才算「已发出」，并记下本次只认哪一条。
+    const waiting = demoGuideReducer(atAskCompose(), {
+      type: "ask-sent",
+      requestId: "req-7",
+      threadId: "thread-7",
+      sourceTask: "chat-7"
+    });
+    expect(waiting.askSeen).toBe(true);
+    expect(waiting.askRequestId).toBe("req-7");
+    expect(waiting.askThreadId).toBe("thread-7");
+    expect(waiting.askSourceTask).toBe("chat-7");
+    expect(waiting.askAttempt).toBe(1);
+    // 再发一次就换一条、换一个号：上一条撤回或失败的不再算本次。
+    const resent = demoGuideReducer(waiting, {
+      type: "ask-sent",
+      requestId: "req-8",
+      threadId: "thread-8"
+    });
+    expect(resent.askRequestId).toBe("req-8");
+    expect(resent.askRequestId).not.toBe(waiting.askRequestId);
+    expect(resent.askAttempt).toBe(2);
+    // 任务沿用已经记下的那一条：不传 sourceTask 时不会把它清掉。
+    expect(resent.askSourceTask).toBe("chat-7");
+  });
+
+  it("keeps the task once it is known so a failed send can be retried on it", () => {
+    // 第一步被跳过时，任务由引导新建：先记下来，建请求失败时重试还得挂回这一条。
+    const failed = demoGuideReducer(
+      demoGuideReducer(atAskCompose(), { type: "ask-task", chatId: "chat-9" }),
+      { type: "fail", reason: "协助请求没有发出去。" }
+    );
+    expect(failed.askSourceTask).toBe("chat-9");
+    expect(failed.error).toBe("协助请求没有发出去。");
+    // 发起失败当场就说：这一屏也算「没完成」，会把错误与「再试一次」画出来。
+    expect(failed.phase).toBe("ask-compose");
+  });
+
+  it("walks the last step from the request arriving to the finished assist", () => {
+    // 第二步做完直接就等请求：接收协助默认开着，不再插一屏让人去项目设置里拨开关。
+    const waiting = atHelpWaiting();
+    expect(waiting.phase).toBe("help-waiting");
+    const dialog = demoGuideReducer(waiting, { type: "help-request-seen" });
+    expect(dialog.phase).toBe("help-dialog");
+    const running = demoGuideReducer(dialog, { type: "help-decided", allow: true });
+    expect(running.phase).toBe("help-running");
+    const finished = demoGuideReducer(running, { type: "help-finished" });
+    expect(finished.phase).toBe("help-done");
+    const complete = demoGuideReducer(finished, { type: "next" });
     expect(complete.status).toBe("complete");
-    expect(complete.phase).toBe("complete");
     expect(complete.endReason).toBe("finished");
-    expect(complete.done).toEqual({ task: true });
+    expect(complete.done).toEqual({ task: true, ask: true, help: true });
   });
 
-  it("offers no way back once the reply is in", () => {
-    const replied = run(started(), FIRST_STEP);
-    // 事情已经办成：卡片上不给上一步，reducer 也不动。
-    expect(replied.phase).toBe("reply-done");
-    expect(demoGuideReducer(replied, { type: "back" })).toBe(replied);
+  it("treats a refusal in the authorization dialog as finishing the step", () => {
+    const refused = demoGuideReducer(atHelpDialog(), { type: "help-decided", allow: false });
+    expect(refused.phase).toBe("help-rejected");
+    const complete = demoGuideReducer(refused, { type: "next" });
+    expect(complete.status).toBe("complete");
+    expect(complete.done.help).toBe(false);
+    expect(complete.done.task).toBe(true);
   });
 
-  it("ends without the completion dialog when the only step is skipped", () => {
-    // 体验段只有一步：跳过它就是整轮没做，直接收场，不摆完成弹窗。
-    const ended = demoGuideReducer(started(), { type: "skip" });
-    expect(ended.status).toBe("ended");
-    expect(ended.endReason).toBe("skipped");
-    expect(ended.skipped).toEqual({ task: true });
+  it("skips a single step without touching the others", () => {
+    // 跳过第一步：直接去请成员协助，那句话跟着填上。
+    const skippedTask = demoGuideReducer(started(), { type: "skip", prefill: ASK_SENTENCE });
+    expect(skippedTask.phase).toBe("ask-compose");
+    expect(skippedTask.skipped.task).toBe(true);
+    expect(skippedTask.done.task).toBe(false);
+    expect(skippedTask.prefill?.text).toBe(ASK_SENTENCE);
+
+    // 跳过请成员协助：直接等小饭团发来请求，那句话一并收走。
+    const waiting = demoGuideReducer(skippedTask, { type: "skip" });
+    expect(waiting.phase).toBe("help-waiting");
+    expect(waiting.skipped.ask).toBe(true);
+    expect(waiting.prefill).toBeNull();
   });
 
-  it("gives the step that can fail a way out", () => {
-    // 只剩一步：失败也只可能在「等小饭团回复」那一屏上成立，这里就停在那一屏。
-    const waiting = run(started(), [
-      { type: "task-opened" },
-      { type: "task-continued", prefill: "接着写" },
-      { type: "composer-sent" }
+  it("ends without the completion dialog when every step was skipped", () => {
+    const state = run(started(), [
+      { type: "skip" },
+      { type: "skip" },
+      { type: "skip" }
     ]);
-    expect(waiting.phase).toBe("reply-waiting");
-    expect(demoGuideAcceptsFailure(waiting.phase)).toBe(true);
-    const failed = demoGuideReducer(waiting, { type: "fail", reason: "Agent 没有给出回复。" });
+    expect(state.status).toBe("ended");
+    expect(state.endReason).toBe("skipped");
+    expect(state.skipped).toEqual({ task: true, ask: true, help: true });
+  });
+
+  it("still offers the completion dialog when only the asking step was skipped", () => {
+    const state = run(started(), [
+      ...FIRST_STEP,
+      { type: "next" },
+      { type: "skip" },
+      { type: "help-request-seen" },
+      { type: "help-decided", allow: true },
+      { type: "help-finished" },
+      { type: "next" }
+    ]);
+    expect(state.status).toBe("complete");
+    expect(state.done.ask).toBe(false);
+    expect(state.skipped.ask).toBe(true);
+  });
+
+  it("gives every step a way out of a failure", () => {
+    // 失败只在「等结果」的那几屏上成立：这里停在第一步正在写的那一屏。
+    const failed = demoGuideReducer(
+      run(started(), [{ type: "task-opened" }, { type: "task-continued", prefill: "接着写" }, { type: "composer-sent" }]),
+      { type: "fail", reason: "Agent 没有给出回复。" }
+    );
     expect(failed.error).toBe("Agent 没有给出回复。");
-    // 再试一次：清掉原因，人还停在原处等。
-    const retried = demoGuideReducer(failed, { type: "retry" });
-    expect(retried.error).toBeNull();
-    expect(retried.phase).toBe("reply-waiting");
-    // 不想等就跳过：整轮收场，项目与成员都保留。
-    const skipped = demoGuideReducer(failed, { type: "skip" });
-    expect(skipped.status).toBe("ended");
-    expect(skipped.endReason).toBe("skipped");
-    // 其余屏都不接失败：没在等结果的地方报错就是误报。
-    expect(demoGuideAcceptsFailure("compose")).toBe(false);
-    expect(demoGuideAcceptsFailure("reply-done")).toBe(false);
-    expect(demoGuideAcceptsFailure("complete")).toBe(false);
+    expect(demoGuideReducer(failed, { type: "retry" }).error).toBeNull();
+    expect(demoGuideReducer(failed, { type: "skip" }).phase).toBe("ask-compose");
   });
 
   it("ignores a failure that arrives after the person went back", () => {
-    // 人从「等回复」退回输入框，被叫停的那一轮随后报错：这一句不该落在新的一屏上。
-    const waiting = run(started(), [
-      { type: "task-opened" },
-      { type: "task-continued", prefill: "接着写" },
-      { type: "composer-sent" }
-    ]);
+    // 人点了「上一步」，被停下的那一轮随后报错：这一句不该落在新的一屏上。
+    const waiting = run(started(), [{ type: "task-opened" }, { type: "task-continued", prefill: "接着写" }, { type: "composer-sent" }]);
     expect(waiting.phase).toBe("reply-waiting");
-    const back = demoGuideReducer(waiting, { type: "back" });
+    const back = demoGuideReducer(waiting, { type: "back", prefill: "接着写" });
     expect(back.phase).toBe("compose");
-    expect(demoGuideReducer(back, { type: "fail", reason: "Agent 这一轮没有给出结果。" })).toBe(back);
     expect(demoGuideReducer(back, { type: "fail", reason: "Agent 这一轮没有给出结果。" }).error).toBeNull();
   });
 
@@ -309,19 +423,22 @@ describe("demo guide state machine", () => {
   });
 
   it("maps every phase to a step number and a heartbeat step the cloud accepts", () => {
-    // 建项目之前的六屏、加入那一屏与看板导览都没有进度可讲：卡片上不出现「1 / 1」。
+    // 建项目之前的六屏、加入那一屏与看板导览都没有进度可讲：卡片上不出现「1 / 3」。
     for (const phase of DEMO_GUIDE_BEFORE_PROJECT_PHASES) expect(demoGuideStepNumberOf(phase)).toBeNull();
     expect(demoGuideStepNumberOf("joined")).toBeNull();
     for (const phase of DEMO_GUIDE_TOUR_PHASES) expect(demoGuideStepNumberOf(phase)).toBeNull();
     expect(demoGuideStepNumberOf("task-row")).toBe(1);
     expect(demoGuideStepNumberOf("reply-done")).toBe(1);
-    // 收尾那两屏也不是一步。
-    expect(demoGuideStepNumberOf("complete")).toBeNull();
-    // 云端只接受 1 / 2 / 3 / finish：只剩一步，其余阶段都报 1，收场报 finish。
+    expect(demoGuideStepNumberOf("ask-compose")).toBe(2);
+    expect(demoGuideStepNumberOf("help-dialog")).toBe(3);
+    // 云端只接受 1 / 2 / 3 / finish：三步与这三个值一一对应。
     expect(demoGuideHeartbeatStep("joined")).toBe("1");
     expect(demoGuideHeartbeatStep("tour-board")).toBe("1");
     expect(demoGuideHeartbeatStep("reader")).toBe("1");
-    expect(demoGuideHeartbeatStep("reply-done")).toBe("1");
+    expect(demoGuideHeartbeatStep("ask-done")).toBe("2");
+    expect(demoGuideHeartbeatStep("ask-done")).toBe("2");
+    expect(demoGuideHeartbeatStep("help-waiting")).toBe("3");
+    expect(demoGuideHeartbeatStep("help-running")).toBe("3");
     expect(demoGuideHeartbeatStep("complete")).toBe("finish");
   });
 
@@ -414,34 +531,19 @@ describe("demo guide state machine", () => {
   it("says a failure once instead of on every poll", () => {
     const failed = demoGuideReducer(
       run(started(), [{ type: "task-opened" }, { type: "task-continued", prefill: "接着写" }, { type: "composer-sent" }]),
-      { type: "fail", reason: "Agent 这一轮没有给出结果。" }
+      { type: "fail", reason: "协助请求没有发出去。" }
     );
     // 轮询每拍都会读到同一个失败结果：同一个原因不换新对象，界面不会跟着重画。
-    expect(demoGuideReducer(failed, { type: "fail", reason: "Agent 这一轮没有给出结果。" })).toBe(failed);
+    expect(demoGuideReducer(failed, { type: "fail", reason: "协助请求没有发出去。" })).toBe(failed);
     expect(demoGuideReducer(failed, { type: "fail", reason: "另一个原因" }).error).toBe("另一个原因");
   });
 
-  it("prefills the composer once and refills it when the person goes back", () => {
-    // 引导里只剩这一处预填：接着成员的任务写那句话。
+  it("gives each prefill a new nonce so the composer is filled once per step", () => {
     const first = run(started(), [{ type: "task-opened" }, { type: "task-continued", prefill: "第一句" }]);
-    expect(first.phase).toBe("compose");
-    expect(first.prefill).toMatchObject({ text: "第一句", nonce: 1 });
-    // 退回只读面板这种不写句子的屏：预填清掉，不把旧句子留在状态里。
-    const back = demoGuideReducer(first, { type: "back" });
-    expect(back.phase).toBe("reader");
-    expect(back.prefill).toBeNull();
-    // 再进输入框：句子重新填一次（换一个 prefill 对象，输入框据此再填一遍）。
-    const again = demoGuideReducer(back, { type: "task-continued", prefill: "第一句" });
-    expect(again.phase).toBe("compose");
-    expect(again.prefill?.text).toBe("第一句");
-    expect(again.prefill?.nonce).toBeGreaterThan(0);
-    // 从「等回复」退回输入框：句子同样重新填上，且 nonce 比上一次大。
-    const waiting = demoGuideReducer(again, { type: "composer-sent" });
-    expect(waiting.phase).toBe("reply-waiting");
-    const fromWaiting = demoGuideReducer(waiting, { type: "back", prefill: "第一句" });
-    expect(fromWaiting.phase).toBe("compose");
-    expect(fromWaiting.prefill?.text).toBe("第一句");
-    expect(fromWaiting.prefill!.nonce).toBeGreaterThan(again.prefill!.nonce);
+    expect(first.prefill?.nonce).toBe(1);
+    // 做完第一步才换下一句：请成员协助时那句是新的一句。
+    const asked = demoGuideReducer({ ...first, phase: "reply-done" }, { type: "next", prefill: "第二句" });
+    expect(asked.prefill).toMatchObject({ text: "第二句", nonce: 2 });
   });
 
   it("goes back one screen at a time, not one step at a time", () => {
@@ -454,6 +556,53 @@ describe("demo guide state machine", () => {
     expect(intro.phase).toBe("intro");
     // 已经是第一屏：再点也不动。
     expect(demoGuideReducer(intro, { type: "back" })).toBe(intro);
+  });
+
+  it("refuses to go back once a step has actually happened", () => {
+    // 第一步拿到回复、第二步拿到结果、第三步已经开始在本机跑：这些屏都没有上一步。
+    const replied = run(started(), FIRST_STEP);
+    expect(replied.phase).toBe("reply-done");
+    expect(demoGuideReducer(replied, { type: "back" })).toBe(replied);
+    const askDone = atAskDone();
+    expect(askDone.phase).toBe("ask-done");
+    expect(demoGuideReducer(askDone, { type: "back" })).toBe(askDone);
+    const running = run(atHelpDialog(), [{ type: "help-decided", allow: true }]);
+    expect(running.phase).toBe("help-running");
+    expect(demoGuideReducer(running, { type: "back" })).toBe(running);
+  });
+
+  it("backs the third step to the done screen of the asking step", () => {
+    // 授权弹窗已经在收件箱里了：退回「等请求」会立刻又被轮询发现、再弹一次，来回跳。
+    expect(demoGuideReducer(atHelpDialog(), { type: "back" }).phase).toBe("ask-done");
+    // 「等请求」那一屏退回第二步完成的卡片：接收协助默认开着，退回去不必再让人开一次。
+    expect(demoGuideReducer(atHelpWaiting(), { type: "back" }).phase).toBe("ask-done");
+  });
+
+  it("refills the sentence when going back to a screen that asks for one", () => {
+    // 退回第一步的输入框：那句话重新填上，nonce 接着往上走。
+    const waiting = run(started(), [{ type: "task-opened" }, { type: "task-continued", prefill: "第一句" }, { type: "composer-sent" }]);
+    const back = demoGuideReducer(waiting, { type: "back", prefill: "第一句" });
+    expect(back.phase).toBe("compose");
+    expect(back.prefill?.text).toBe("第一句");
+    expect(back.prefill?.nonce).toBe(2);
+    // 退回只读面板这种不需要输入的屏：预填清掉，不把旧句子留在状态里。
+    const reader = demoGuideReducer(back, { type: "back" });
+    expect(reader.phase).toBe("reader");
+    expect(reader.prefill).toBeNull();
+  });
+
+  it("lands on the real entry of a step that was skipped instead of its done screen", () => {
+    // 跳过第二步 → 停在「等小饭团发来请求」。再退回该看见「请小饭团协助」的输入框，而不是一张
+    // 「第二步已完成」的卡片——他根本没做过。
+    const skipped = run(atAskCompose(), [{ type: "skip", prefill: ASK_SENTENCE }]);
+    expect(skipped.phase).toBe("help-waiting");
+    expect(skipped.skipped.ask).toBe(true);
+    expect(demoGuideReducer(skipped, { type: "back" }).phase).toBe("ask-compose");
+    // 连第一步也跳过时，从第二步输入框再退就要退到任务行，而不是一张「第一步完成」的卡片。
+    const bothSkipped = run(started(), [{ type: "skip", prefill: ASK_SENTENCE }]);
+    expect(bothSkipped.phase).toBe("ask-compose");
+    expect(bothSkipped.skipped.task).toBe(true);
+    expect(demoGuideReducer(bothSkipped, { type: "back" }).phase).toBe("task-row");
   });
 
   it("scans again when the person goes back to the link-session step", () => {
@@ -476,6 +625,19 @@ describe("demo guide state machine", () => {
     expect(relocked.scan).toEqual({ status: "locked", count: 0 });
   });
 
+  it("stops treating a step as skipped once it is really done again", () => {
+    // 跳过第二步、又退回去重做并做成了：完成弹窗该算他做过。
+    const skipped = run(atAskCompose(), [{ type: "skip", prefill: ASK_SENTENCE }]);
+    const redone = run(skipped, [
+      { type: "back" },
+      { type: "ask-sent", requestId: "req-1", threadId: "thread-1" },
+      { type: "assist-delivered" },
+      { type: "agent-settled" }
+    ]);
+    expect(redone.phase).toBe("ask-done");
+    expect(redone.done.ask).toBe(true);
+    expect(redone.skipped.ask).toBe(false);
+  });
 });
 
 /** 一个最小的内存存储：退出标记跨重启保留这件事只跟存储有关，不必真用 localStorage。 */
@@ -572,5 +734,136 @@ describe("a walkthrough that ended stays ended on this machine", () => {
     markDemoGuideDone(storage);
     startDemoGuideBeforeProject();
     expect(getDemoGuideState().status).toBe("ended");
+  });
+});
+
+describe("accepting assistance needs no screen of its own", () => {
+  it("goes from the asking step straight to waiting for the request", () => {
+    const state = started();
+    const waiting = demoGuideReducer({ ...state, phase: "ask-done" }, { type: "next" });
+    expect(waiting.phase).toBe("help-waiting");
+    expect(waiting.status).toBe("active");
+    // 中间没有「去项目设置」那一屏：第三步只有等请求、授权弹窗、执行与结果。
+    expect(demoGuideStepNumberOf(waiting.phase)).toBe(3);
+  });
+});
+
+describe("skipping a step", () => {
+  const untouched = { task: false, ask: false, help: false };
+
+  it("stops the running Agent when the skipped screen had one working", () => {
+    // 第一步在等回复、第二步在等结果：这两屏被跳过都要停掉那一轮，否则内容会继续写进对话。
+    for (const phase of ["reply-waiting", "ask-waiting"] as const) {
+      expect(demoGuideSkipStopsTurn(phase, untouched, { ...untouched, task: true }), phase).toBe(true);
+      expect(demoGuideSkipStopsTurn(phase, untouched, { ...untouched, ask: true }), phase).toBe(true);
+    }
+  });
+
+  it("leaves the Agent alone on screens with nothing running", () => {
+    // 只是输入框里预填了一句话（`compose`、`ask-compose`——后者由引导直接发请求，本机没有 Agent 在跑）、
+    // 已经办成（`reply-done` / `ask-done`）、以及跑在对方电脑上的第三步（`help-running`）都不该停本机这一轮。
+    for (const phase of ["compose", "ask-compose", "reply-done", "ask-done", "help-running", "help-dialog", "tour-board"] as const) {
+      expect(demoGuideSkipStopsTurn(phase, untouched, { ...untouched, ask: true }), phase).toBe(false);
+    }
+  });
+
+  it("does nothing when no step was skipped", () => {
+    expect(demoGuideSkipStopsTurn("reply-waiting", untouched, untouched)).toBe(false);
+    // 完成一步也抹掉过 skipped 标记，但那不是跳过：标记从有到无同样不该触发停止。
+    expect(demoGuideSkipStopsTurn("reply-waiting", { ...untouched, task: true }, untouched)).toBe(false);
+  });
+});
+
+describe("the asking step once the cloud replays the result", () => {
+  it("keeps the scripted copy the cloud sent with the demo", () => {
+    // 云端下发的剧本要从这里进到界面：漏了它，卡片永远说兜底那一套。
+    const copy = {
+      taskTitle: "季度复盘会",
+      taskNext: "写一段复盘通知",
+      askSentence: "查一下上次复盘会的出席人数",
+      helpSentence: "确认 Node 版本"
+    };
+    resetDemoGuideStore();
+    startDemoGuide({ ...START, copy, client: {} as never });
+    expect(getDemoGuideState().copy).toEqual(copy);
+    resetDemoGuideStore();
+  });
+
+  it("remembers which task the request was sent from and counts each attempt", () => {
+    const waiting = demoGuideReducer(atAskCompose(), {
+      type: "ask-sent",
+      requestId: "req-7",
+      threadId: "thread-7",
+      sourceTask: "chat-7"
+    });
+    expect(waiting.askSourceTask).toBe("chat-7");
+    // 第一次发送是第 1 次尝试；重发一次就换一个号，之前那几条排查不再算本次。
+    expect(waiting.askAttempt).toBe(1);
+    const resent = demoGuideReducer({ ...atAskCompose(), askAttempt: 1 }, {
+      type: "ask-sent",
+      requestId: "req-8",
+      threadId: "thread-8",
+      sourceTask: "chat-7"
+    });
+    expect(resent.askAttempt).toBe(2);
+    // 没带任务 id 时不清掉已经记下的那条：重试新建的请求仍要送回同一条任务。
+    expect(demoGuideReducer(atAskCompose(), { type: "ask-sent", requestId: "req-9", threadId: "thread-9" }).askSourceTask).toBeNull();
+  });
+
+  it("starts a fresh attempt when the person retries the asking step", () => {
+    const waiting = demoGuideReducer(atAskCompose(), {
+      type: "ask-sent",
+      requestId: "req-1",
+      threadId: "thread-1",
+      sourceTask: "chat-7"
+    });
+    const failed = demoGuideReducer(waiting, { type: "fail", reason: "协助请求没有发出去。" });
+    const retried = demoGuideReducer(failed, { type: "retry" });
+    // 重试只把错误收起来：新请求建出来时才算新一次，任务仍是同一条。
+    expect(retried.error).toBeNull();
+    expect(retried.phase).toBe("ask-waiting");
+    expect(retried.askAttempt).toBe(1);
+    expect(retried.askSourceTask).toBe("chat-7");
+    const resent = demoGuideReducer(retried, { type: "ask-sent", requestId: "req-2", threadId: "thread-2" });
+    expect(resent.askAttempt).toBe(2);
+    expect(resent.askRequestId).toBe("req-2");
+    expect(resent.askDelivered).toBe(false);
+    expect(resent.askSourceTask).toBe("chat-7");
+  });
+
+  it("fills the sentence again after the guide opens that task", () => {
+    // 进第二步时先打开那条任务：换任务会把已经填好的句子收回去，所以打开之后再填一次。
+    const asking = demoGuideReducer(atAskCompose(), { type: "refill" });
+    expect(asking.phase).toBe("ask-compose");
+    expect(asking.prefill?.text).toBe(ASK_SENTENCE);
+    expect(asking.prefill?.nonce).toBeGreaterThan(atAskCompose().prefill?.nonce ?? 0);
+    // 已经发出去了（等结果）就不再往输入框里塞。
+    const waiting = demoGuideReducer(atAskCompose(), { type: "ask-sent", requestId: "req-1", threadId: "thread-1" });
+    expect(demoGuideReducer(waiting, { type: "refill" })).toBe(waiting);
+  });
+
+  it("does not repeat a delivery it has already recorded", () => {
+    const delivered = demoGuideReducer(
+      demoGuideReducer(atAskCompose(), { type: "ask-sent", requestId: "req-1", threadId: "thread-1" }),
+      { type: "assist-delivered" }
+    );
+    expect(delivered.askDelivered).toBe(true);
+    // 轮询每拍都读到同一条已送达的请求：不换状态对象，订阅方不必跟着重画。
+    expect(demoGuideReducer(delivered, { type: "assist-delivered" })).toBe(delivered);
+  });
+
+  it("closes the step on the idle fallback only once the result is in the task", () => {
+    const waiting = demoGuideReducer(atAskCompose(), { type: "ask-sent", requestId: "req-1", threadId: "thread-1" });
+    // 结果还没回来：兜底也不能把这一步当成做完了。
+    expect(demoGuideReducer(waiting, { type: "assist-settled" }).phase).toBe("ask-waiting");
+
+    const delivered = demoGuideReducer(waiting, { type: "assist-delivered" });
+    const done = demoGuideReducer(delivered, { type: "assist-settled" });
+    // 送达之后未必还有一轮可等：空闲几秒就收尾。
+    expect(done.phase).toBe("ask-done");
+    expect(done.done.ask).toBe(true);
+    expect(done.prefill).toBeNull();
+    // 已经不在这一屏时什么也不做：第三步与完成之后收到它不能倒着走。
+    expect(demoGuideReducer(atHelpWaiting(), { type: "assist-settled" }).phase).toBe("help-waiting");
   });
 });

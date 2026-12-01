@@ -11,7 +11,7 @@ import { dirname, join, posix, win32 } from "node:path";
 import { loadCollabAgents, submittedConversationId } from "./collab-added-agents.js";
 import { locateRecordFile, readRecordFile, type RecordBinding } from "./collab-record-file.js";
 import type { ApiErrorCode } from "./error-envelope.js";
-import { LocalSessionReadError, type LocalSessionReader } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
+import { ARCHIVED_SESSION_TEXT, LocalSessionReadError, type LocalSessionReader } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import {
   formatAdded,
   formatAlready,
@@ -75,15 +75,18 @@ async function locateWithinDeadline(input: Parameters<typeof locateRecordFile>[0
 const READ_MANY_CHUNK = 20;
 const LINKS_FILE = "links.json";
 /**
- * 每名成员在一个项目内最多保留的任务数（云端 `CollabLimits.MAX_SESSIONS_PER_MEMBER`），
- * 新建的 Memmy 任务与关联的 Agent 任务共用。超出这个数量的任务不上传：云端本来就会按最近交互挤掉。
+ * 每名成员在一个项目内可共享的任务数，云端随项目列表下发（`collab.limits.sessions-per-member`）。
+ * 缺省值与云端 CollabLimits 一致，只在旧云端不返回时使用。新建的 Memmy 任务与关联的 Agent 任务共用同一份额度：
+ * 超出后按最近交互自动替换，所以上传时也只取最近交互的这么多条，更早的传上去同样会被云端清理掉。
  */
-const SESSIONS_PER_MEMBER = 20;
+const DEFAULT_SESSIONS_PER_MEMBER = 100;
 /** Matches the cloud limits so an upload is never rejected for size. */
 const MAX_UPLOAD_TURNS = 300;
 const MAX_QUESTION_CHARS = 4_000;
 const MAX_REPLY_CHARS = 8_000;
 const MAX_STEPS_PER_TURN = 40;
+/** 会话标题缺失时的兜底：Agent 写回会话的完成通知不算人问的事，跳过它们取第一条真问题。 */
+const NOTIFICATION_TURN_PREFIXES = ["<timestamp>", "<system_notification>", "<task>"];
 const SESSION_ID_PATTERN = /^[A-Za-z0-9-]{1,36}$/u;
 /** Marks the sessions of Memmy's own tasks, which are not one of the external agent sources. */
 export const MEMMY_SOURCE_ID = "memmy";
@@ -142,6 +145,12 @@ export interface CollabServiceOptions {
   projectsDir?: string;
   /** Memmy's own task sessions; ~/.memmy/workspace/sessions by default. */
   agentSessionsDir?: string;
+  /**
+   * 侧栏的状态文件（`webui/sidebar-state.json`）：里面记着哪几条任务被归档、哪几条被改过名。
+   * 归档只是这个人本机的视图，所以它只影响「选择要同步的任务」列哪些，不影响共享。
+   * 默认按 memmy-agent 的数据目录推导。
+   */
+  sidebarStatePath?: string;
   fetcher?: typeof fetch;
   now?: () => Date;
   /** Codex 的状态库目录，用来把关联的 Codex 项目换算成它覆盖的根；默认 ~/.codex。 */
@@ -192,6 +201,13 @@ export interface CollabProject {
   localProjectId: string | null;
   /** 项目指令全文；成员只读。未设定时为空串。 */
   instructions: string;
+  /** 本人在这个项目里是否接收协助请求；旧云端不返回时为 false。 */
+  acceptAssist: boolean;
+  /**
+   * 开启了接收协助请求的成员（含本人）。只有项目列表带这一项，单个项目的接口不带，此时为空数组。
+   * 发起方的 Agent 据此知道在哪个项目里请谁。
+   */
+  assistReceivers: Array<{ userId: string; name: string; mine: boolean }>;
   /**
    * 新手引导的演示：只有演示进行中的项目带它。云端给 null / 不返回时按普通项目处理，
    * 桌面端不自己判断「是不是演示项目」，也不认任何写死的账号或昵称。
@@ -213,6 +229,8 @@ export interface CollabKnowledgeBase {
   name: string;
   /** 这个库是本机用户关联的：本人可以解除，别人的只有所有者与管理员能解除。 */
   mine: boolean;
+  /** 关联人的昵称：别的成员关联的库界面要说清是谁关联的；旧云端不返回时为 null。 */
+  addedByName: string | null;
 }
 
 /** 项目配置里的知识库卡片：列表加一条「还能加几个」。 */
@@ -239,7 +257,7 @@ export interface CollabProjectSession {
   trimmed: boolean;
   /** The link a member pastes into another agent. */
   link: string;
-  /** What「复制链接」puts on the clipboard. */
+  /** What「复制链接」puts on the clipboard: `【Memmy】共享任务「<任务名>」 <链接>`. */
   shareText: string;
   /**
    * 本人在这台电脑上用 Memmy 建的这条任务的对话 id（= 会话文件名里的 chatId），其他成员的任务、
@@ -289,6 +307,8 @@ export interface LocalAgentSession {
   group: LocalSessionGroup | null;
   updatedAt: string;
   turnCount: number;
+  /** 正文只存在压缩存档里：列得出来，但不能关联（读不出内容）。 */
+  archived?: boolean;
 }
 
 /** A whole group associated with a project, sessions that appear in it later included. */
@@ -346,6 +366,8 @@ export interface CollabMember {
   /** The signed-in person, labelled「（你）」. */
   mine: boolean;
   joinedAt: string | null;
+  /** 这位成员是否在这个项目里接收协助请求；旧云端不返回时为 false。 */
+  acceptAssist: boolean;
   /** 演示成员那一行为 true：成员列表据此显示「官方」标记，不认 userId 或昵称。 */
   demo: boolean;
 }
@@ -459,7 +481,13 @@ interface UploadOutcome {
 }
 
 /** A session read ahead in its agent's batch: the record, gone from the agent, or not read ahead. */
-type PreloadedSession = Record<string, unknown> | "missing" | null;
+/**
+ * 预读的结果：会话正文、本机已经找不到、只在压缩存档里、或者没有预读到（要单独读一次）。
+ *
+ * <p>「存档」与「找不到」必须分开：前者是 Codex 把旧会话压成了 `.jsonl.zst`，任务还在、只是读不出内容，
+ * 告诉用户「找不到」会让人以为任务没了。</p>
+ */
+type PreloadedSession = Record<string, unknown> | "missing" | "archived" | null;
 
 export interface CollabSessionReference {
   session: CollabProjectSession;
@@ -735,6 +763,11 @@ export interface ProjectTaskSession {
   included: boolean;
   /** Already uploaded at least once. */
   synced: boolean;
+  /**
+   * 侧栏已经归档。归档只是本机视图：这些任务不在「选择要同步的任务」里列出来，
+   * 但共享状态、云端副本与项目的同步统计仍把它们算在内。
+   */
+  archived: boolean;
 }
 
 /** 一条 Memmy 任务在该项目里的共享状态；`synced` 表示云端已经有它的副本。 */
@@ -766,6 +799,36 @@ export function linkedSessionKeys(links: CollabLinks, candidates: readonly LinkC
   return keys;
 }
 
+/**
+ * 一条 Memmy 任务是否共享给了这个项目：本人手动开启的、或这一版之前已经上传过的，都算。
+ * 删除过的任务不再共享，哪怕它之前上传过。
+ */
+export function isTaskShared(stored: Pick<StoredLinks, "removedSessions" | "sharedSessions" | "synced">, conversationId: string): boolean {
+  if (stored.removedSessions.includes(conversationId)) return false;
+  return stored.sharedSessions.includes(conversationId)
+    || Boolean(stored.synced[sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId })]);
+}
+
+/**
+ * 一条会话是否属于这个项目。这是 share / add / knowledge 三处共用的唯一判定：
+ * Memmy 自己的任务看共享名单（开了共享就算在项目里，不必再写进会话关联），
+ * 其他 Agent 的会话看单独关联或所在目录的分组。两边各写一套就会出现
+ * 「share 说已在项目中共享、knowledge 却说未关联项目」。
+ */
+export function sessionInProject(
+  links: StoredLinks,
+  identity: { sourceId: string; conversationId: string; groupId?: string | null }
+): boolean {
+  const key = sessionKey(identity);
+  const covered = linkedSessionKeys(links, [{
+    sourceId: identity.sourceId,
+    conversationId: identity.conversationId,
+    groupId: identity.groupId ?? null
+  }]);
+  if (covered.has(key)) return true;
+  return identity.sourceId === MEMMY_SOURCE_ID && isTaskShared(links, identity.conversationId);
+}
+
 /** Extracts a session ID from a pasted Memmy session link, the copied share text, or a bare ID. */
 export function parseSessionReference(reference: string): string | null {
   const trimmed = reference.trim();
@@ -773,6 +836,25 @@ export function parseSessionReference(reference: string): string | null {
     return trimmed;
   }
   return SESSION_LINK_PATTERN.exec(trimmed)?.[1] ?? null;
+}
+
+/**
+ * 分享文案里的任务名。任务标题就是成员当时的第一句话，常是指令句（「查询本机 codex 版本」）；
+ * 分享文案把它写成「共享任务「…」」，读的人和其他 Agent 才看得出这是这条任务的名字，不是要它执行的一件事。
+ * 标题里的「」换成『』、换行与连续空白压成一个空格，否则会把外面那层引号截断。
+ */
+export function shareTaskName(title: string): string {
+  return (title ?? "")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .replace(/「/gu, "『")
+    .replace(/」/gu, "』");
+}
+
+/** 复制链接时放在剪贴板上的那一句：任务名在前、链接在后，名字套在「」里，与用户自己补的要求分开。 */
+export function shareTextFor(title: string, link: string): string {
+  const name = shareTaskName(title);
+  return name ? `【Memmy】共享任务「${name}」 ${link}` : `【Memmy】共享任务 ${link}`;
 }
 
 /** Extracts the code from a pasted invite link, the copied invite text, or a bare code. */
@@ -853,6 +935,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   /** Working directories for online projects that did not choose a folder, next to the project links. */
   const onlineWorkdirRoot = join(dirname(projectsDir), "online-projects");
   const agentSessionsDir = options.agentSessionsDir ?? join(memmyHome, "workspace", "sessions");
+  const sidebarStatePath = options.sidebarStatePath ?? join(resolveAgentDataDir(memmyHome), "webui", "sidebar-state.json");
   const linkBase = (options.linkBaseUrl?.trim() || safeOrigin(options.cloudBaseUrl)).replace(/\/+$/u, "");
   const cloud = createCollabCloudRequest(options);
 
@@ -931,6 +1014,15 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   /** Upload progress per project, kept in memory: the board polls it while sessions arrive. */
   const syncProgress = new Map<string, CollabSyncProgress>();
 
+  /** 每名成员在一个项目内可共享的任务数，云端随项目列表下发；旧云端不返回时用缺省值。 */
+  let sessionsPerMember = DEFAULT_SESSIONS_PER_MEMBER;
+
+  /** 记下云端下发的额度；旧云端不带这个字段时沿用上一次的值，不影响上传继续跑。 */
+  function noteSessionsPerMember(data: Record<string, unknown>): void {
+    const value = data.sessionsPerMember;
+    if (typeof value === "number" && Number.isFinite(value) && value >= 1) sessionsPerMember = Math.floor(value);
+  }
+
   function reportProgress(projectId: string, patch: Partial<CollabSyncProgress>): void {
     const current = syncProgress.get(projectId) ?? { running: false, total: 0, completed: 0, failed: 0 };
     syncProgress.set(projectId, { ...current, ...patch });
@@ -965,16 +1057,6 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     const run = syncLane.then(task, task);
     syncLane = run.catch(() => undefined);
     return run;
-  }
-
-  /**
-   * 一条 Memmy 任务是否共享给了这个项目：本人手动开启的、或这一版之前已经上传过的，都算。
-   * 删除过的任务不再共享，哪怕它之前上传过。
-   */
-  function isTaskShared(stored: StoredLinks, conversationId: string): boolean {
-    if (stored.removedSessions.includes(conversationId)) return false;
-    return stored.sharedSessions.includes(conversationId)
-      || Boolean(stored.synced[sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId })]);
   }
 
   /** 一条任务在项目里的共享状态，给输入框旁的开关读。 */
@@ -1032,7 +1114,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   }
 
   /**
-   * 要上传的任务：在本项目范围内、且首次上传或内容变了的那几条。只取最近交互的前 20 条，
+   * 要上传的任务：在本项目范围内、且首次上传或内容变了的那几条。只取最近交互的前 N 条（N 为云端下发的额度），
    * 更早的传上去也会被云端清理掉。Memmy 自己的任务还要本人开启共享，未开启的只留在本机。
    */
   function sessionsToUpload(stored: StoredLinks, local: readonly LocalAgentSession[]): LocalAgentSession[] {
@@ -1041,8 +1123,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       ? isTaskShared(stored, session.conversationId)
       : covered.has(sessionKey(session)));
     return inScope
+      // 存档里的会话也在内：上传前会按需解压读出正文（见 local-session-reader 的存档读取）。
       .sort((left, right) => (Date.parse(right.updatedAt) || 0) - (Date.parse(left.updatedAt) || 0))
-      .slice(0, SESSIONS_PER_MEMBER)
+      .slice(0, sessionsPerMember)
       .filter((session) => {
         const synced = stored.synced[sessionKey(session)];
         // A retitled session needs a new upload even when its turns did not change: the board shows the title.
@@ -1199,14 +1282,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         for (const id of chunk) chunkOf.set(sessionKey({ sourceId, conversationId: id }), chunk);
       }
     }
-    const loads = new Map<string[], Promise<Map<string, Record<string, unknown>> | null>>();
+    const loads = new Map<string[], Promise<Map<string, PreloadedSession> | null>>();
     return async (session) => {
       const chunk = chunkOf.get(sessionKey(session));
       if (!chunk) return null;
       let load = loads.get(chunk);
       if (!load) {
         load = readLocal((reader) => reader.readMany({ sourceId: session.sourceId, conversationIds: chunk }))
-          .then((data) => new Map(data.sessions.map((raw) => [raw.conversationId, record(raw)] as const)))
+          .then((data) => {
+            const byId = new Map<string, PreloadedSession>(data.sessions.map((raw) => [raw.conversationId, record(raw)] as const));
+            // 没有 archived 字段的实现（云端 memory 服务）就不报存档，按原来的 missing 处理。
+            for (const conversationId of data.archived ?? []) byId.set(conversationId, "archived");
+            return byId;
+          })
           // A failed batch: its sessions are read one by one instead.
           .catch(() => null);
         loads.set(chunk, load);
@@ -1230,6 +1318,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     }
     if (preloaded === "missing") {
       throw new CollabError("not_found", "本机已找不到该任务");
+    }
+    if (preloaded === "archived") {
+      throw new CollabError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
     }
     const local = preloaded
       ?? record(await readLocal((reader) => reader.read({ sourceId: session.sourceId, conversationId: session.conversationId })));
@@ -1268,6 +1359,37 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   /** The Memmy tasks of the bound project, when this project has one. */
   async function projectTaskSessions(stored: StoredLinks): Promise<LocalAgentSession[]> {
     return stored.localProjectId ? listMemmyTaskSessions(stored.localProjectId) : [];
+  }
+
+  /**
+   * 侧栏里这条任务的样子：是否归档、改成了什么名字。
+   *
+   * <p>归档与重命名只写在这个人本机的 `sidebar-state.json`，不写回会话文件，所以读会话文件的
+   * 「选择要同步的任务」看不到它们；不读这里，弹窗会列出侧栏已经藏起来的任务，标题也还是旧的那个。
+   * 文件缺失、读不动、格式不对都按「没有归档、没有改名」处理：最坏结果是弹窗里多列几条、标题旧一点。</p>
+   */
+  async function readSidebarTaskView(): Promise<{ archived: Set<string>; titles: Map<string, string> }> {
+    const raw = await readFile(sidebarStatePath, "utf8").catch(() => null);
+    if (!raw) return { archived: new Set(), titles: new Map() };
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = record(JSON.parse(raw));
+    } catch {
+      return { archived: new Set(), titles: new Map() };
+    }
+    const conversationIdOf = (key: unknown) => text(key).startsWith("websocket:") ? text(key).slice("websocket:".length) : "";
+    const archived = new Set<string>();
+    for (const key of list(parsed.archived_keys)) {
+      const conversationId = conversationIdOf(key);
+      if (conversationId) archived.add(conversationId);
+    }
+    const titles = new Map<string, string>();
+    for (const [key, value] of Object.entries(record(parsed.title_overrides))) {
+      const conversationId = conversationIdOf(key);
+      const title = text(value).trim();
+      if (conversationId && title) titles.set(conversationId, title);
+    }
+    return { archived, titles };
   }
 
   async function readMemmyTask(conversationId: string): Promise<{ title: string; updatedAt: string; turns: CollabSessionTurn[] }> {
@@ -1541,6 +1663,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     if (!projects.length) return projects;
     const data = await cloud("/projects").catch(() => null);
     if (!data) return projects;
+    noteSessionsPerMember(record(data));
     const joined = new Set(list(data.projects).map((project) => text(record(project).id)));
     const kept: StoredLinks[] = [];
     for (const stored of projects) {
@@ -1571,7 +1694,11 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     const session = record(raw);
     const id = text(session.id);
     const title = text(session.title);
-    const link = `${linkBase}/s/${id}`;
+    // 链接指向云服务的落地页（{@code <origin>/api/s/<id>}）：`/api` 是后端的 context-path，
+    // 少了它请求落不到页面，看链接的人只能看到 Tomcat 的 404。页面上写的是怎么用
+    // `memmy-project session read` 读这条任务，正文本身不出网页；Agent 不该打开它，
+    // 而是按技能里的规则从 `/api/s/` 后面取 ID 去读。
+    const link = `${linkBase}/api/s/${id}`;
     const mine = session.mine === true;
     return {
       id,
@@ -1587,7 +1714,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       lastActiveAt: nullableText(session.lastActiveAt),
       trimmed: session.trimmed === true,
       link,
-      shareText: `【Memmy】${title} ${link}`
+      shareText: shareTextFor(title, link)
     };
   }
 
@@ -1910,6 +2037,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     async listProjects() {
       const account = requireAccount();
       const data = await cloud("/projects");
+      // 额度随项目列表一起下发：每次列项目都记一下，不必等到下一次全量同步。
+      noteSessionsPerMember(record(data));
       const projects = list(data.projects).map(toProject);
       // Each project's local working project is recorded on this computer, next to its session links.
       const bound = await Promise.all(projects.map(async (project) => {
@@ -2048,7 +2177,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const session = needsGroup ? await sessionByIdentity(sourceId, conversationId, { needGroup: true }) : null;
       return records.filter(({ links }) => {
         const groupId = session?.group?.id ?? links.synced[key]?.groupId ?? null;
-        return linkedSessionKeys(links, [{ sourceId, conversationId, groupId }]).has(key);
+        return sessionInProject(links, { sourceId, conversationId, groupId });
       }).map(({ project }) => project);
     },
 
@@ -2153,18 +2282,22 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const account = requireAccount();
       const stored = await readLinks(projectId, account.accountId);
       const tasks = await projectTaskSessions(stored);
+      // 归档的任务照样返回，只带上 `archived`：弹窗据此不列它们，而同步统计仍按项目里的全部任务算。
+      const sidebar = await readSidebarTaskView();
       return {
         tasks: [...tasks]
           .sort((left, right) => (right.updatedAt ?? "").localeCompare(left.updatedAt ?? ""))
           .map((task) => ({
             conversationId: task.conversationId,
-            title: task.title,
+            // 侧栏显示的是改过的名字；会话文件里还是原来的第一句。
+            title: sidebar.titles.get(task.conversationId) ?? task.title,
             lastQuestion: task.lastQuestion,
             updatedAt: task.updatedAt,
             turnCount: task.turnCount,
             // 本人开启过共享（含新建时默认开启）、或这一版之前已上传过的任务才算在内；没有记录的不算。
             included: isTaskShared(stored, task.conversationId),
-            synced: Boolean(stored.synced[sessionKey(task)])
+            synced: Boolean(stored.synced[sessionKey(task)]),
+            archived: sidebar.archived.has(task.conversationId)
           }))
       };
     },
@@ -2174,17 +2307,22 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       return exclusive(async () => {
         const stored = await readLinks(projectId, account.accountId);
         const tasks = await projectTaskSessions(stored);
+        // 归档的任务不出现在弹窗里，勾选结果里也就没有它们：保存时把它们当作「没被改动」，
+        // 既不删云端副本，也不改共享名单——归档是本机视图，改了它不该让别人那边少一条任务。
+        const sidebar = await readSidebarTaskView();
+        const isArchived = (conversationId: string) => sidebar.archived.has(conversationId);
+        const shown = tasks.filter((task) => !isArchived(task.conversationId));
         const keep = new Set(included);
         const onDisk = new Set(tasks.map((task) => task.conversationId));
         // Exclusions for sessions that are gone stay as they were; the ones here follow this selection.
         const nextRemovedSessions = [
-          ...stored.removedSessions.filter((conversationId) => !onDisk.has(conversationId)),
-          ...tasks.filter((task) => !keep.has(task.conversationId)).map((task) => task.conversationId)
+          ...stored.removedSessions.filter((conversationId) => !onDisk.has(conversationId) || isArchived(conversationId)),
+          ...shown.filter((task) => !keep.has(task.conversationId)).map((task) => task.conversationId)
         ];
 
         let removed = 0;
         const listing = createListingReader(projectId);
-        for (const task of tasks) {
+        for (const task of shown) {
           if (keep.has(task.conversationId)) continue;
           const key = sessionKey(task);
           const synced = stored.synced[key];
@@ -2198,8 +2336,10 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
         stored.removedSessions = nextRemovedSessions;
         // The selection is the shared list itself: what is checked here is what the project holds.
+        // 归档任务不在勾选结果里，原样留在名单上（原来共享的仍然共享）。
         stored.sharedSessions = tasks
-          .filter((task) => keep.has(task.conversationId))
+          .filter((task) => keep.has(task.conversationId)
+            || (isArchived(task.conversationId) && stored.sharedSessions.includes(task.conversationId)))
           .map((task) => task.conversationId);
         // Saved before any upload, so closing the board or the app never loses the choice.
         const pending = sessionsToUpload(stored, tasks);
@@ -2559,12 +2699,12 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
       const account = requireAccount();
       const stored = await readLinks(matched.project.id, account.accountId);
-      const covered = linkedSessionKeys(stored, [{
+      const inProject = sessionInProject(stored, {
         sourceId: session.sourceId,
         conversationId: session.conversationId,
         groupId: session.group?.id ?? null
-      }]);
-      if (covered.has(sessionKey(session))) {
+      });
+      if (inProject) {
         const groupId = session.group?.id ?? "";
         const viaGroup = stored.groups.some((group) =>
           group.sourceId === session.sourceId && group.groupId === groupId && !group.excluded.includes(session.conversationId));
@@ -2884,6 +3024,39 @@ interface MemmySessionRecords {
 }
 
 /**
+ * memmy-agent 的数据目录，与它的 `getDataDir()` 用同一套环境变量：显式指定的数据目录、配置文件的目录，
+ * 最后才是 Memmy 的主目录（`~/.memmy`）。侧栏状态与它自己的会话文件都在这个目录下。
+ */
+function resolveAgentDataDir(memmyHome: string): string {
+  const explicit = process.env.MEMMY_AGENT_DATA_DIR?.trim();
+  if (explicit) return explicit;
+  const configPath = process.env.MEMMY_CONFIG?.trim();
+  if (configPath) return dirname(configPath);
+  return memmyHome;
+}
+
+export function isAssistResult(content: string): boolean {
+  return /^\s*<memmy_assist_result\b/u.test(content);
+}
+
+/**
+ * 协助结果那一轮在共享任务里的「提问」。
+ *
+ * 结果内容来自执行方的电脑，只有协助双方该看到，所以整段不带给全体成员；但这一轮的提问本身不是秘密——
+ * 请了谁、查什么，本来就在请求卡片和协助记录里写着。所以这里写成一句正常的话（「请孙起协助：查看版本」），
+ * 而不是一句解释可见性的注释：看板用它当预览，注释读起来像占位符。
+ */
+export function assistResultPreview(content: string): string {
+  const opening = /^\s*<memmy_assist_result\b([^>]*)>/u.exec(content)?.[1] ?? "";
+  const attr = (name: string) => new RegExp(`\\b${name}="([^"]*)"`, "u").exec(opening)?.[1]?.trim() ?? "";
+  const executor = attr("from");
+  const title = attr("title");
+  if (executor && title) return `请${executor}协助：${title}`;
+  if (executor) return `请${executor}协助`;
+  return title ? `请成员协助：${title}` : "请成员协助";
+}
+
+/**
  * 一个 Memmy 任务文件的会话 id：`key` 里带着时用它，否则按文件名推（`websocket_xxx.jsonl` → `xxx`）。
  * 取末段必须用 `basename`：Windows 上这个路径是全反斜杠的，按 `/` 切分会把整串路径当成文件名。
  * `platform` 只为让测试能在 macOS 上验证 Windows 的取法，实际调用都用本机平台。
@@ -2893,6 +3066,12 @@ export function conversationIdFor(key: string, path: string, platform: NodeJS.Pl
   if (fromKey) return fromKey;
   const paths = platform === "win32" ? win32 : posix;
   return paths.basename(path).replace(/^websocket_/u, "").replace(/\.jsonl$/u, "");
+}
+
+/** 这一轮是人问的问题，还是 Agent 写回会话的完成通知。 */
+function isNotificationTurn(question: string): boolean {
+  const head = question.trim().toLowerCase();
+  return NOTIFICATION_TURN_PREFIXES.some((prefix) => head.startsWith(prefix));
 }
 
 /**
@@ -2908,6 +3087,7 @@ async function readSessionRecords(path: string): Promise<MemmySessionRecords | n
   let title = "";
   let workspacePath: string | null = null;
   let updatedAt = "";
+  let firstQuestion = "";
   let lastQuestion = "";
   const turns: CollabSessionTurn[] = [];
   let current: CollabSessionTurn | null = null;
@@ -2938,8 +3118,14 @@ async function readSessionRecords(path: string): Promise<MemmySessionRecords | n
     const role = text(raw.role);
     if (role === "user") {
       if (current) turns.push(current);
-      const question = text(raw.content);
-      lastQuestion = question;
+      // 协助结果送回发起方任务的那条消息：结果内容来自执行方的电脑，只有协助双方看得到，共享时整段不带过去；
+      // 这一轮的提问换成一句正常的「请谁协助：查什么」，看板预览读起来才是任务本身而不是注释。
+      const rawContent = text(raw.content);
+      const question = isAssistResult(rawContent) ? assistResultPreview(rawContent) : rawContent;
+      if (!isAssistResult(text(raw.content))) {
+        lastQuestion = question;
+        if (!firstQuestion && !isNotificationTurn(question)) firstQuestion = question;
+      }
       current = { question, reply: "", steps: [], startedAt: timestamp };
       continue;
     }
@@ -2960,7 +3146,8 @@ async function readSessionRecords(path: string): Promise<MemmySessionRecords | n
   return {
     conversationId,
     projectId,
-    title: title || lastQuestion,
+    // 没有生成标题时用第一句问题，和首页的会话列表一致；最新一句问题只当摘要，不能顶替标题。
+    title: title || firstQuestion || lastQuestion,
     lastQuestion,
     workspacePath,
     updatedAt,
@@ -3099,7 +3286,12 @@ function toProject(raw: unknown): CollabProject {
     localProjectId: null,
     // A cloud from before instructions existed omits the field; the board then shows the empty state.
     instructions: text(project.instructions).trim(),
-    demo: toDemo(project.demo)
+    acceptAssist: project.acceptAssist === true,
+    demo: toDemo(project.demo),
+    assistReceivers: list(project.assistReceivers).map((raw) => {
+      const member = record(raw);
+      return { userId: text(member.userId), name: text(member.name), mine: member.mine === true };
+    }).filter((member) => member.userId)
   };
 }
 
@@ -3139,6 +3331,7 @@ function toMember(raw: unknown): CollabMember {
     role: toRole(member.role),
     mine: member.mine === true,
     joinedAt: nullableText(member.joinedAt),
+    acceptAssist: member.acceptAssist === true,
     demo: member.demo === true
   };
 }
@@ -3150,7 +3343,12 @@ function toKnowledge(raw: unknown): CollabKnowledgeView {
     maxBases: typeof view.maxBases === "number" ? view.maxBases : 10,
     bases: list(view.bases).map((value) => {
       const base = record(value);
-      return { id: text(base.id), name: text(base.name), mine: base.mine === true };
+      return {
+        id: text(base.id),
+        name: text(base.name),
+        mine: base.mine === true,
+        addedByName: nullableText(base.addedByName)
+      };
     })
   };
 }
@@ -3200,7 +3398,8 @@ function toLocalSession(raw: unknown): LocalAgentSession {
     workspacePath: nullableText(session.workspacePath),
     group: toGroup(session.group),
     updatedAt: text(session.updatedAt),
-    turnCount: number(session.turnCount)
+    turnCount: number(session.turnCount),
+    ...(session.archived === true ? { archived: true } : {})
   };
 }
 
@@ -3214,9 +3413,23 @@ function toTurn(raw: unknown): CollabSessionTurn {
   return {
     question: text(turn.question),
     reply: text(turn.reply),
-    steps: list(turn.steps).filter((step): step is string => typeof step === "string"),
+    steps: list(turn.steps).flatMap((step) => {
+      const name = toolStepName(step);
+      return name ? [name] : [];
+    }),
     startedAt: text(turn.startedAt)
   };
+}
+
+/**
+ * 一步的工具名：字符串原样保留。开发期间有一版把步骤存成对象（工具名 + 入参与输出摘要），测试环境里还留着
+ * 这样的副本，只取其中非空的 `name`；两者都不是的步骤没有可显示的内容，丢掉。
+ */
+function toolStepName(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
+  const name = text(record(raw).name);
+  return name.trim() ? name : "";
 }
 
 function toUploadTurn(raw: unknown): CollabSessionTurn {
@@ -3243,6 +3456,11 @@ function summarizeSteps(steps: readonly string[]): string {
 const LOCAL_CODE_BY_CLOUD_CODE: Readonly<Record<number, ApiErrorCode>> = Object.freeze({
   /** 云端 ErrorCode.COLLAB_QUOTA：每人可创建的在线项目数量达到上限。 */
   41004: "collab_quota_exceeded",
+  /**
+   * 云端 ErrorCode.COLLAB_ASSIST_NOT_RECEIVING：对方没有在这个项目里开启接收协助请求。
+   * 消息原样保留（「李四还没有在「某项目」中开启接收协助请求」），命令行与界面直接给人看。
+   */
+  41005: "collab_assist_not_receiving"
 });
 
 function errorCode(status: number): ApiErrorCode {

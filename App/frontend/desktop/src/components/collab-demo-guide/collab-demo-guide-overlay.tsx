@@ -9,7 +9,6 @@
  * 底部左边是「退出引导」、右边是「上一步」与主按钮；「跳过这一步」是次要动作，放在正文下面一行。
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Check } from "lucide-react";
 import { Memmy, type MemmyPose } from "../mascot/memmy.js";
 import {
   DEMO_GUIDE_COPY_FALLBACK,
@@ -29,6 +28,7 @@ import {
   cardPlacement,
   clickHintBounds,
   clickHintPlacement,
+  unionRect,
   DEMO_GUIDE_CARD_WIDTH,
   DEMO_GUIDE_CARD_WIDTH_WIDE,
   DEMO_GUIDE_HOLE_PADDING,
@@ -38,7 +38,6 @@ import {
   padRect,
   rectsIntersect,
   rectVisible,
-  unionRect,
   type CardPlacement,
   type Rect,
   type Viewport
@@ -47,10 +46,16 @@ import styles from "./collab-demo-guide.module.css";
 
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string;
 
+/** 正文的一段：`strong` 为真时用重字，其余照普通正文排。 */
+export interface DemoGuideBodyPart {
+  text: string;
+  strong?: boolean;
+}
+
 export interface DemoGuideCard {
-  /** 体验段是第几步：只有不止一步时头部才写进度（如「1 / 2」）。导览段与建项目之前没有进度，为 null。 */
-  step: 1 | null;
-  /** 头部那一行左边的徽章：进度或「介绍」。没有徽章时这一行只剩步骤名，两者都没有时整行不出现。 */
+  /** 体验段是第几步：进度写「1 / 3」。导览段与建项目之前没有进度，为 null。 */
+  step: 1 | 2 | 3 | null;
+  /** 头部那一行左边的徽章：「1 / 3」或「介绍」。没有徽章时这一行只剩步骤名，两者都没有时整行不出现。 */
   badge: string | null;
   /** 头部那一行右边的步骤名。 */
   stepName: string | null;
@@ -60,6 +65,12 @@ export interface DemoGuideCard {
   wide: boolean;
   title: string | null;
   body: string;
+  /**
+   * 正文里带加重的句子：给了它就不再印 `body`，而按段渲染（重词用 `strong`）。
+   *
+   * `body` 仍然要写全：测试与无障碍读的是那一份，`bodyParts` 只是把它拆开好上样式。
+   */
+  bodyParts?: DemoGuideBodyPart[];
   status: string | null;
   /** `grant`：这一屏要先授权（关联会话还没授权），主按钮写「授权并查看」。 */
   action: "next" | "start" | "done" | "grant" | null;
@@ -76,7 +87,7 @@ export interface DemoGuideCard {
 }
 
 /** 体验段一共几步：进度徽章与心跳都按它算。 */
-export const DEMO_GUIDE_STEPS = [1] as const;
+export const DEMO_GUIDE_STEPS = [1, 2, 3] as const;
 
 /**
  * 每一步探出的姿势：动作与卡上说的是同一件事。
@@ -94,11 +105,19 @@ const POSES: Partial<Record<DemoGuidePhase, MemmyPose>> = {
   reader: "read",
   compose: "chat",
   "reply-waiting": "think",
-  "reply-done": "celebrate"
+  "reply-done": "celebrate",
+  "ask-compose": "chat",
+  "ask-waiting": "think",
+  "ask-done": "celebrate",
+  "help-waiting": "peek",
+  "help-dialog": "shield",
+  "help-running": "work",
+  "help-done": "celebrate",
+  "help-rejected": "sad"
 };
 
 /** 导览段的各步各用哪个姿势：按 {@link demoGuideTourIndex} 的顺序。 */
-const TOUR_POSES: MemmyPose[] = ["point", "connect", "read", "chat"];
+const TOUR_POSES: MemmyPose[] = ["point", "peek", "connect", "read", "chat"];
 
 /**
  * 每个子状态卡片上写什么：文案就是产品定稿的那几句，`{name}` 换成本次演示成员的昵称。
@@ -112,10 +131,9 @@ export function demoGuideCard(state: DemoGuideState, t: Translate): DemoGuideCar
   // 卡片只说「这件事」是项目协作里的哪一步，不自己另讲一套内容。
   // 取不到时退回缺省剧本：卡片宁可说旧内容，也不该整片崩掉。
   const copy = state.copy ?? DEMO_GUIDE_COPY_FALLBACK;
-  const base = (step: 1 | null, body: string, extra: Partial<DemoGuideCard> = {}): DemoGuideCard => ({
+  const base = (step: 1 | 2 | 3 | null, body: string, extra: Partial<DemoGuideCard> = {}): DemoGuideCard => ({
     step,
-    // 只有一步时进度（「1 / 1」）没有任何信息量：这一段就这一件事，头部只留步骤名。
-    badge: step === null || DEMO_GUIDE_STEPS.length <= 1
+    badge: step === null
       ? null
       : t("collab.demo.progress", { step: String(step), total: String(DEMO_GUIDE_STEPS.length) }),
     stepName: step === null ? null : t(("collab.demo.stepName." + String(step)) as MessageKey),
@@ -188,11 +206,35 @@ export function demoGuideCard(state: DemoGuideState, t: Translate): DemoGuideCar
     case "reply-waiting":
       return base(1, "", { status: t("collab.demo.reply.waiting", { name }) });
     case "reply-done":
-      return base(1, t("collab.demo.reply.body", { name, next: copy.taskNext }), { title: t("collab.demo.reply.title"), action: "done" });
-
+      return base(1, t("collab.demo.reply.body", { name, next: copy.taskNext }), { title: t("collab.demo.reply.title"), action: "next" });
+    case "ask-compose":
+      return base(2, t("collab.demo.ask.compose", { name, ask: copy.askSentence }));
+    case "ask-waiting":
+      // 请求在云端出现之前不说「已发出」：Agent 还在准备那次调用时，人看到「已发出」会以为对方在跑。
+      return base(2, "", {
+        status: state.askDelivered
+          ? t("collab.demo.ask.returned", { name })
+          : state.askSeen
+            ? t("collab.demo.ask.sent", { name })
+            : t("collab.demo.ask.sending", { name })
+      });
+    case "ask-done":
+      return base(2, t("collab.demo.ask.body", { name }), { title: t("collab.demo.ask.title"), action: "next" });
+    case "help-waiting":
+      return base(3, "", { status: t("collab.demo.help.incoming", { name }) });
+    case "help-dialog":
+      // 授权弹窗这一步：标题写「谁发来的请求」，正文说他要这台电脑做什么。
+      return base(3, t("collab.demo.dialog.body", { help: copy.helpSentence }), { title: t("collab.demo.dialog.title") });
+    case "help-running":
+      return base(3, "", { status: t("collab.demo.running", { name }) });
+    case "help-done":
+      return base(3, t("collab.demo.help.body", { name, help: copy.helpSentence }), { title: t("collab.demo.help.title"), action: "done" });
+    case "help-rejected":
+      // 拒绝之后没有标题：定稿这一屏只有一句「你拒绝了这次请求。」和「完成」。
+      return base(3, t("collab.demo.rejected.body"), { action: "done" });
     case "complete":
     default:
-      return base(null, "");
+      return base(3, "");
   }
 }
 
@@ -200,8 +242,25 @@ export function demoGuideCard(state: DemoGuideState, t: Translate): DemoGuideCar
  * 导览段的卡片：纯介绍，头部是「介绍」徽章 + 步骤名，没有「跳过这一步」，最后一步的按钮是「开始协作」。
  * 形状由结构那边决定，这里只决定第几步说什么。
  */
+/**
+ * 「请求协助」那一站的正文：拆成几段，其中「请求协助」用重字（它说的就是那颗按钮上写的字）。
+ *
+ * 装成数组是为了让加粗只落在那一处，整句仍由这几段拼出来，不另写一份。
+ */
+const ASSIST_SENTENCE_PARTS: Array<
+  [MessageKey, boolean]
+> = [
+  ["collab.demo.tour.body.2.beforeAction", false],
+  ["collab.demo.tour.body.2.action", true],
+  ["collab.demo.tour.body.2.trail", false]
+];
+
 export function demoGuideTourCard(index: number, t: Translate): DemoGuideCard {
-  const key = String(index + 1) as "1" | "2" | "3" | "4";
+  const key = String(index + 1) as "1" | "2" | "3" | "4" | "5";
+  // 第二站（请求协助）用那句短的：讲清「在哪点、点完怎样」，不再一口气说四件事。
+  const assistParts = index === 1
+    ? ASSIST_SENTENCE_PARTS.map(([messageKey, strong]) => ({ text: t(messageKey), strong }))
+    : null;
   return {
     step: null,
     badge: t("collab.demo.tour.label"),
@@ -209,7 +268,10 @@ export function demoGuideTourCard(index: number, t: Translate): DemoGuideCard {
     pose: TOUR_POSES[index] ?? "hum",
     wide: false,
     title: null,
-    body: t(("collab.demo.tour.body." + key) as MessageKey),
+    body: assistParts
+      ? assistParts.map((part) => part.text).join("")
+      : t(("collab.demo.tour.body." + key) as MessageKey),
+    ...(assistParts ? { bodyParts: assistParts } : {}),
     status: null,
     action: null,
     // 导览第一屏前面只有「已加入」提示窗，没有可退的一屏；由调用方按阶段再算一次。
@@ -227,7 +289,7 @@ export function demoGuideSkippable(phase: DemoGuidePhase): boolean {
   if (phase === "tour-associate-pick") return true;
   // 看板导览其余各站是纯介绍，只留「下一步」与「跳过引导」：没有「跳过这一步」。
   if (demoGuideIsTourPhase(phase)) return false;
-  return phase !== "reply-done" && phase !== "complete";
+  return phase !== "reply-done" && phase !== "ask-done" && phase !== "help-done" && phase !== "help-rejected" && phase !== "complete";
 }
 
 /**
@@ -245,12 +307,13 @@ const DEMO_GUIDE_HOLE_RADIUS = 12;
 /**
  * 亮区里再点一个控件时，第二圈描边的圆角。
  *
- * `layout` 的 `stroke` 只描述锚点名、不描述圆角，而控件的形状又和它所在的区块不一样：
+ * `layout` 的 `stroke` 只描述锚点名、不描述圆角，而这两个控件的形状又和它所在的区块不一样：
  * 圆角跟着控件自己的形状走：输入框里的发送按钮是胶囊（`.composer-action-submit` 的 `border-radius: 999px`）。
  * 所以在这里按阶段直写；其余控件用 {@link INNER_RING_RADIUS_DEFAULT}。
  */
 const INNER_RING_RADIUS: Partial<Record<DemoGuidePhase, number>> = {
-  compose: 999
+  compose: 999,
+  "ask-compose": 999
 };
 const INNER_RING_RADIUS_DEFAULT = 999;
 
@@ -350,20 +413,25 @@ export function CollabDemoGuideOverlay(props: {
   /** 窗口缩放、滚动、动画结束都会让它加一：测量随之一并重跑。 */
   const [measureTick, setMeasureTick] = useState(0);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  /**
+   * 最近一帧量到的位置。
+   *
+   * 切页时新锚点要等页面渲染好才出现（授权弹窗等云端把请求读回来、任务页等打开那条会话），
+   * 这几百毫秒里沿用这一份，蒙版与说明卡都不消失。
+   */
+  const lastLayoutRef = useRef<{ hole: Rect; stroke: Rect | null; viewport: Viewport } | null>(null);
   /** 上一次把锚点滚进视野的时间：锚点没露出就隔一会儿再滚一次，不跟每帧的测量抢。 */
   const scrolledPhaseRef = useRef(0);
   /** 蒙版自己铺满整个窗口：视口尺寸量它，而不是问 window——两处在截图与内嵌环境里可能不一致。 */
   const rootRef = useRef<HTMLDivElement | null>(null);
-  // 阶段表里没有这一屏（例如某个阶段的锚点被移除后忘了同步更新）时，不画蒙版也不崩：
-  // 宁可这一屏退回「只压说明卡」，也不要整块引导白屏。
   const target = demoGuideTarget(state.phase);
-  const visible = state.status === "active" && state.phase !== "complete" && target !== undefined;
+  const visible = state.status === "active" && state.phase !== "complete";
   /** 要画亮区与说明卡的阶段：加入项目那一屏也走蒙版，收尾弹窗自己带底。 */
   const masking = visible && state.phase !== "complete";
 
   /** 量一次亮区与描边，`key` 用来判断位置有没有变。 */
   const measure = useCallback((): { layout: { hole: Rect; stroke: Rect | null; viewport: Viewport } | null; key: string } => {
-    if (typeof window === "undefined" || typeof document === "undefined" || !target) {
+    if (typeof window === "undefined" || typeof document === "undefined") {
       return { layout: null, key: "none" };
     }
     const rootRect = rootRef.current?.getBoundingClientRect() ?? null;
@@ -371,7 +439,7 @@ export function CollabDemoGuideOverlay(props: {
       ? { width: rootRect.width, height: rootRect.height }
       : { width: window.innerWidth, height: window.innerHeight };
     const region = document.querySelector<HTMLElement>(`[data-demo-guide="${target.region}"]`)
-      // 主锚点不在这一页（比如人停在看板上，而任务里的锚点只在对话页）时改用在的那一个。
+      // 主锚点不在这一页（比如人在看板上，而执行中的协助条在任务页）时改用在的那一个。
       ?? (target.fallback ? document.querySelector<HTMLElement>(`[data-demo-guide="${target.fallback}"]`) : null);
     if (!region) return { layout: null, key: "none" };
     const regionRect = region.getBoundingClientRect();
@@ -396,13 +464,30 @@ export function CollabDemoGuideOverlay(props: {
       : "-");
     const key = `${rectKey(hole)}|${rectKey(strokeRect)}|${viewport.width}x${viewport.height}`;
     return { layout: { hole, stroke: strokeRect, viewport }, key };
-  }, [target?.region, target?.stroke, target?.fallback, target?.padding, state.phase]);
+  }, [target.region, target.stroke, target.fallback, target.padding, state.phase]);
 
   /**
    * 跟着目标走：侧滑、缩放、居中补高这些入场过程里每帧位置都不一样，只量一次必然画偏。
    * 所以只要引导在屏上就每帧量一次，位置变了才重画；窗口缩放、滚动、内容重排、动画结束都因此自动跟上，
    * 元素晚一步出现也一样，下一帧就画出来。
    */
+  /**
+   * 首帧就同步量一次：蒙版与弹窗在同一次提交里出现，弹窗 DOM 此刻已经在文档里。
+   *
+   * 只靠下面那个 rAF 循环的话，第一帧是「弹窗已可见、蒙版还是空的」（`layout` 为 null 时只渲染一个空 root），
+   * 那一帧里人能看到、也能点到一张没有压暗的弹窗。`useLayoutEffect` 在浏览器绘制之前执行，
+   * 这里量到的位置就直接用在首帧的绘制上，用户第一眼看到的就是蒙版已经盖好。
+   */
+  useLayoutEffect(() => {
+    if (!masking || typeof window === "undefined") return;
+    setLayout(measure().layout);
+  }, [masking, measure, state.phase]);
+
+  // 记住最近一帧的有效位置：切页那几帧里锚点还没出现，用它顶上，蒙版不会整块消失。
+  useEffect(() => {
+    if (layout) lastLayoutRef.current = layout;
+  }, [layout]);
+
   useEffect(() => {
     if (!masking) {
       setLayout(null);
@@ -449,7 +534,7 @@ export function CollabDemoGuideOverlay(props: {
     if (!element) return;
     const height = element.getBoundingClientRect().height;
     if (height > 0 && Math.abs(height - cardHeight) > 1) setCardHeight(height);
-  }, [cardHeight, state.phase, state.error, confirming]);
+  }, [cardHeight, state.phase, state.error, state.askDelivered, confirming]);
 
   // 换步骤时把确认块收起来，别让「退出引导？」跟着进入下一步。
   useEffect(() => {
@@ -492,21 +577,19 @@ export function CollabDemoGuideOverlay(props: {
   }, [state.phase, state.status]);
 
   const card = useMemo(() => demoGuideCard(state, t), [state, t]);
-  // 完成弹窗也讲剧本里做过的那件事：与卡片用同一份文案，取不到时同样退回缺省。
-  const copy = state.copy ?? DEMO_GUIDE_COPY_FALLBACK;
 
+  /**
+   * 完成弹窗只留一句「接下来做什么」。
+   *
+   * 早先这里列了这一步做过哪几件事、再补一段共享与协助的说明；但人刚亲手做完，清单只是重复一遍，
+   * 说明也该由前面的导览承担。现在只写下一步：把同事请进项目。
+   */
   if (state.status === "complete") {
     return (
       <div className={styles.completeLayer} role="dialog" aria-modal="true" aria-label={t("collab.demo.complete.title")}>
         <div className={styles.complete}>
           <h2 className={styles.completeTitle}>{t("collab.demo.complete.title")}</h2>
-          <ul className={styles.doneList}>
-            <li className={styles.doneItem}>
-              <Check size={15} className={styles.doneMark} aria-hidden="true" />
-              <span>{t("collab.demo.complete.task", { name: state.memberName, next: copy.taskNext })}</span>
-            </li>
-          </ul>
-          <p className={styles.left}>{t("collab.demo.complete.left")}</p>
+          <p className={styles.completeLead}>{t("collab.demo.complete.lead")}</p>
           <div className={styles.completeFoot}>
             <button type="button" className={styles.actionGhost} onClick={props.onInvite}>
               {t("collab.demo.complete.invite")}
@@ -520,14 +603,25 @@ export function CollabDemoGuideOverlay(props: {
     );
   }
 
-  if (!visible || !target) return null;
+  if (!visible) return null;
 
-  if (!layout) {
-    // 锚点还没到位或还没量出位置：先只摆一个空的容器，量尺寸用的就是它。
-    return <div ref={rootRef} className={styles.root} />;
+  /**
+   * 切页的瞬间锚点还没渲染出来（授权弹窗要等云端把请求读回来、任务页要等打开那条会话）。
+   *
+   * 以前这里直接返回一个空的容器，于是那几帧里蒙版、说明卡一起消失，页面亮着还能点——
+   * 人看到的就是「引导闪没了」。改成先沿用上一帧的位置，锚点一到位再换过去；
+   * 连上一帧都没有（刚进引导）时至少压一层暗色，页面不会被误点。
+   */
+  const shown = layout ?? lastLayoutRef.current;
+  if (!shown) {
+    return (
+      <div ref={rootRef} className={styles.root}>
+        <div className={styles.pendingScrim} onClick={bump} aria-hidden="true" />
+      </div>
+    );
   }
 
-  const { hole, stroke, viewport } = layout;
+  const { hole, stroke, viewport } = shown;
   // 窄窗口下卡片收窄到窗口以内，绝不横向溢出。
   const fullCardWidth = Math.min(card.wide ? DEMO_GUIDE_CARD_WIDTH_WIDE : DEMO_GUIDE_CARD_WIDTH, viewport.width - 24);
   // 亮区左右两侧各剩多少：放得下整张卡片时按原宽度，放不下但收窄后能放下就用收窄的宽度。
@@ -542,7 +636,6 @@ export function CollabDemoGuideOverlay(props: {
   // 第二圈描边只在「控件比亮区小、它在亮区里」时才画：亮区与控件是同一个锚点的阶段（体验第一步、建项目前的六屏）
   // 外面已经有一圈，再套一圈就成了两条并排的圆角线。
   const innerRing = stroke && target.stroke !== target.region ? stroke : null;
-  // 这一屏要人点的那个控件旁边再摆一枚呼吸箭头：只画一圈线时，人常常不知道那圈线是「点这里」的意思。
   // 箭尖钉在控件某条边的中点上、整个箭头在控件外朝里指（见 `clickHintPlacement`），本身不接点击。
   const clickHint = demoGuideClickTarget(target) && stroke ? clickHintPlacement(stroke, viewport) : null;
   // 说明卡同时避让「唯一可点的控件」与「指着它的箭头」，否则箭头指着卡片就不像话了。
@@ -571,7 +664,8 @@ export function CollabDemoGuideOverlay(props: {
   // 描边那一圈的意思是「这里可以点」：出场那屏（`clean`）、没有可点控件的阶段（看板导览、加入、等结果），
   // 以及建项目之前那几屏「只介绍、不让人动手」（`blockStroke`）都只压暗。
   const quietRing = target.clean === true || target.stroke === null || target.blockStroke === true;
-  // 箭头朝控件指：尖在正上方（SVG 中心），靠整体旋转朝四个方向。
+  // 这一屏要人点的那个控件旁边再摆一个呼吸箭头：只画一圈线时，人常常不知道那圈线是「点这里」的意思。
+  // 箭头朝控件指：尖钉在某条边的中点上（SVG 中心），靠整体旋转朝四个方向。
   const hintTurn = !clickHint
     ? "0deg"
     : clickHint.side === "bottom"
@@ -729,7 +823,15 @@ export function CollabDemoGuideOverlay(props: {
         ) : (
           <>
             {card.title ? <p className={styles.title}>{card.title}</p> : null}
-            {card.body ? <p className={styles.body}>{card.body}</p> : null}
+            {card.body ? (
+              <p className={styles.body}>
+                {card.bodyParts
+                  ? card.bodyParts.map((part, index) => (part.strong
+                    ? <strong key={index} className={styles.bodyStrong}>{part.text}</strong>
+                    : <span key={index}>{part.text}</span>))
+                  : card.body}
+              </p>
+            ) : null}
             {card.status ? <p className={styles.status}>{card.status}</p> : null}
             {confirming ? (
               <div className={styles.confirm}>
