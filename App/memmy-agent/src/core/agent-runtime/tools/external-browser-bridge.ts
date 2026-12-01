@@ -397,6 +397,7 @@ export class ExternalBrowserBridge {
     const intent = this.browserHistoryIntent();
     try {
       client.socket.send(JSON.stringify({ type: "browser_history_intent", enabled: intent.enabled === true,
+        ...(this.teachingBrowserGeneration ? { teachingGeneration: this.teachingBrowserGeneration } : {}),
         generation: intent.enabled ? intent.generation : null, captureText: intent.enabled && intent.captureText,
         expiresAt: Date.now() + BROWSER_HISTORY_CONFIG_TTL_MS }));
     } catch { /* The content sensor also stops when its short authorization expires. */ }
@@ -539,7 +540,7 @@ export class ExternalBrowserBridge {
         const config = context ? browserHistoryConfiguration(this.browserHistoryIntent(), context)
           : { enabled: false, generation: null, expiresAt: Date.now(), captureText: false };
         socket.send(JSON.stringify({ type: "browser_history_config", id: message.id, ...config }));
-      } else if (message.type === "browser_history") {
+      } else if (message.type === "browser_history" || message.type === "browser_teaching_history") {
         if (!client.capabilities.has("browserHistory")) return;
         const context = this.browserHistoryContext(client, connectionId, message);
         const intent = this.browserHistoryIntent();
@@ -553,11 +554,20 @@ export class ExternalBrowserBridge {
             context.actorEvidence = { kind: "memmy_command", commandId: evidence.commandId };
           }
         }
-        for (const listener of this.browserHistoryListeners) {
-          try { listener(message.payload, context); } catch { /* Optional recording cannot interrupt page control. */ }
+        if (message.type === "browser_history") {
+          for (const listener of this.browserHistoryListeners) {
+            try { listener(message.payload, context); } catch { /* Optional recording cannot interrupt page control. */ }
+          }
+        }
+        let teachingContext = context;
+        if (message.teachingGeneration !== undefined || message.type === "browser_teaching_history") {
+          if (!this.teachingBrowserGeneration || message.teachingGeneration !== this.teachingBrowserGeneration
+            || typeof message.leaseStartedAt !== "number" || !Number.isSafeInteger(message.leaseStartedAt)
+            || message.leaseStartedAt <= 0 || message.leaseStartedAt > Date.now()) return;
+          teachingContext = { ...context, teachingLeaseStartedAt: message.leaseStartedAt };
         }
         for (const listener of this.teachingBrowserHistoryListeners) {
-          try { listener.onEvent(message.payload, context); } catch { /* An optional Teach channel cannot interrupt History. */ }
+          try { listener.onEvent(message.payload, teachingContext); } catch { /* An optional Teach channel cannot interrupt History. */ }
         }
       } else if (message.type === "playwright_event") {
         const tabId = message.tabId;

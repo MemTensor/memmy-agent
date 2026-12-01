@@ -41,6 +41,8 @@ export interface BrowserSemanticHistoryEvent {
 }
 /** Constructed by the authenticated bridge using browser APIs, never page payload fields. */
 export interface BrowserHistoryTrustedContext {
+  /** Set only for Teach by the authenticated bridge after matching the active subscription. */
+  teachingLeaseStartedAt?: number;
   connectionId: string;
   browser: "chrome" | "edge";
   tabId: number;
@@ -137,7 +139,10 @@ export function prepareBrowserHistoryEvent(payload: unknown, context: BrowserHis
     || !id(payload.eventId) || !id(payload.documentId) || payload.documentId !== context.documentId
     || payload.generation !== intent.generation || !ACTIONS.has(payload.action as BrowserHistoryAction)
     || typeof payload.observedAt !== "number" || !Number.isFinite(payload.observedAt)
-    || payload.observedAt > now + 1000 || payload.observedAt < now - 15_000
+    || payload.observedAt > now + 1000
+    || (context.teachingLeaseStartedAt === undefined ? payload.observedAt < now - 15_000
+      : typeof payload.firstObservedAt !== "number" || !Number.isSafeInteger(payload.firstObservedAt)
+        || payload.firstObservedAt < context.teachingLeaseStartedAt || payload.firstObservedAt > payload.observedAt)
     || !validTarget(payload.target) || !validState(payload.before) || !validState(payload.after)
     || !boundedString(payload.key, 80) || !id(context.connectionId)
     || !["chrome", "edge"].includes(context.browser) || !Number.isSafeInteger(context.tabId) || context.tabId < 0

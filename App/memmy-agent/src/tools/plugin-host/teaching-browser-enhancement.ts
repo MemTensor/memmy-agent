@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { EventCaptureSubscription } from "../computer-history/core/event-capture-source.js";
+import { BROWSER_HISTORY_CONFIG_TTL_MS } from "../computer-history/browser-history-bridge.js";
 import { prepareBrowserHistoryEvent, type BrowserHistoryCaptureIntent,
   type BrowserHistoryTrustedContext } from "../computer-history/browser-semantic-history.js";
 
@@ -14,7 +15,7 @@ export interface TeachingBrowserBridge {
 /** Optional, session-local browser evidence. It never writes into a History segment. */
 export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) {
   return {
-    async acquire(sessionId: string, directory: string, consentedAt: number): Promise<EventCaptureSubscription> {
+    async acquire(sessionId: string, directory: string, consentedAt: number, isOpen = () => true): Promise<EventCaptureSubscription> {
       const file = path.join(directory, "browser-enhancement.jsonl");
       const fd = fs.openSync(file, "wx", 0o600);
       const seen = new Set<string>();
@@ -22,14 +23,15 @@ export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) 
       const contributors = new Set<string>();
       let disconnected = false, timingUnavailable = false;
       const unsubscribe = bridge.subscribeTeachingBrowserHistory((payload, context) => {
-        if (closed || failed) return;
+        if (closed || failed || !isOpen()) return;
         const prepared = prepareBrowserHistoryEvent(payload, context, bridge.teachingBrowserCaptureIntent());
         if (!prepared || seen.has(prepared.deduplicationKey)) return;
         const observedAt = Date.parse(prepared.event.timestamp);
         if (observedAt <= consentedAt) return;
         // Older sensors timestamped timer callbacks. Their events cannot prove consent.
         const first = (payload as { firstObservedAt?: number }).firstObservedAt;
-        if (typeof first !== "number" || !Number.isSafeInteger(first) || first <= 0 || first > observedAt) {
+        const unverifiedDelay = context.teachingLeaseStartedAt === undefined && Date.now() - observedAt > BROWSER_HISTORY_CONFIG_TTL_MS;
+        if (unverifiedDelay || typeof first !== "number" || !Number.isSafeInteger(first) || first <= 0 || first > observedAt) {
           timingUnavailable = true;
           return;
         }
@@ -51,7 +53,7 @@ export function createTeachingBrowserEnhancement(bridge: TeachingBrowserBridge) 
           }
         } catch { failed = true; }
       }, (connectionId, lastConnection) => {
-        if (contributors.delete(connectionId) || lastConnection) disconnected = true;
+        if (isOpen() && (contributors.delete(connectionId) || lastConnection)) disconnected = true;
       });
       return {
         async checkpoint() {

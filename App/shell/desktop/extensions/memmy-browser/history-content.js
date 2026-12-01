@@ -20,17 +20,19 @@
       || !Number.isFinite(value.expiresAt) || value.expiresAt <= Date.now()
       || value.expiresAt > Date.now() + 1_500 || typeof value.captureText !== "boolean") { stop(); return; }
     const sameSensor = configuration?.generation === value.generation && configuration?.documentId === value.documentId
-      && configuration?.captureText === value.captureText;
+      && configuration.leaseId === value.leaseId && configuration.expiresAt > Date.now()
+      && configuration.captureText === value.captureText;
     configuration = value;
     clearTimeout(expiryTimer);
     expiryTimer = setTimeout(stop, Math.max(0, value.expiresAt - Date.now()));
     if (sameSensor) return;
     globalThis.__memmyInstallBrowserHistorySensor?.({ generation: value.generation,
       documentId: value.documentId, captureText: value.captureText }, payload => {
-      if (!configuration || configuration.expiresAt <= Date.now() || configuration.generation !== payload.generation) { stop(); return; }
-      const dispatchedLease = configuration.leaseId;
+      if (configuration?.leaseId !== value.leaseId) return;
+      if (configuration.expiresAt <= Date.now() || configuration.generation !== payload.generation) { stop(); return; }
+      const dispatchedLease = value.leaseId;
       // Only this isolated world can call the extension runtime. There is no window message bridge.
-      void chrome.runtime.sendMessage({ type: "memmy_history_event", leaseId: configuration.leaseId, payload })
+      void chrome.runtime.sendMessage({ type: "memmy_history_event", leaseId: dispatchedLease, payload })
         .then(result => { if (result?.accepted !== true && configuration?.leaseId === dispatchedLease) stop(); })
         .catch(() => { if (configuration?.leaseId === dispatchedLease) stop(); });
     });

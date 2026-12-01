@@ -257,6 +257,29 @@ describe("isolated passive browser History transport", () => {
     expect(stop.mock.calls.length).toBeGreaterThan(beforeExpiry + 1);
   });
 
+  it("binds delayed sensor callbacks to the original lease across replacement", async () => {
+    vi.useFakeTimers();
+    let leaseId = "first";
+    const events: any[] = [];
+    const install = vi.fn<(config: any, publish: (event: any) => void) => void>();
+    const chrome = { runtime: { onMessage: { addListener: vi.fn() }, sendMessage: async (message: any) => {
+      if (message.type === "memmy_history_event") { events.push(message); return { accepted: true }; }
+      return { enabled: true, generation: "shared", documentId: "doc", leaseId, captureText: true, expiresAt: Date.now() + 1500 };
+    } } };
+    const sandbox = vm.createContext({ chrome, Date, setTimeout, clearTimeout, addEventListener: vi.fn(),
+      __memmyInstallBrowserHistorySensor: install, __memmyBrowserHistorySensor: { stop: vi.fn() } });
+    vm.runInContext(fs.readFileSync(path.join(extension, "history-content.js"), "utf8"), sandbox);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(install).toHaveBeenCalledTimes(1);
+    leaseId = "second";
+    await vi.advanceTimersByTimeAsync(600);
+    expect(install).toHaveBeenCalledTimes(2);
+    const payload = { generation: "shared" };
+    install.mock.calls[0]![1](payload);
+    install.mock.calls[1]![1](payload);
+    expect(events.map(message => message.leaseId)).toEqual(["second"]);
+  });
+
   it("reports the browser's ancestor frame origins with its lease request without reading the DOM", () => {
     const request = vi.fn(() => Promise.resolve({ enabled: false, idle: true }));
     const domRead = vi.fn(() => { throw new Error("Unauthorized DOM read"); });

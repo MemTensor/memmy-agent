@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
+import vm from "node:vm";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +11,7 @@ import { browserHistorySensorScript } from "../../../../src/tools/computer-histo
 import type { BrowserSemanticHistoryEvent } from "../../../../src/tools/computer-history/browser-semantic-history.js";
 import { getPlaywrightBrowsersPath } from "../../../../src/core/agent-runtime/tools/browser-setup.js";
 import { reusableHumanActions } from "../../../../src/tools/computer-history/mac/summarize-history.js";
+import { PluginEventSessions } from "../../../../src/tools/plugin-host/event-sessions.js";
 import { createTeachingBrowserEnhancement } from "../../../../src/tools/plugin-host/teaching-browser-enhancement.js";
 
 const resources: Array<() => Promise<unknown> | unknown> = [];
@@ -208,6 +210,102 @@ describe("browser History bridge to canonical event stream", () => {
       limitations: [expect.stringContaining("disconnected during teaching")] }));
   });
 
+  it("routes delayed input through the shipped worker, bridge and Teach file only during a continuous grant", async () => {
+    const h = await harness();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-teach-late-"));
+    resources.push(() => fs.rmSync(directory, { recursive: true, force: true }));
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    resources.push(() => { clock.mockRestore(); });
+    let dispatch!: (message: any, sender: any, respond: (reply: any) => void) => void;
+    const listener = { addListener() {} };
+    const tab = { id: 7, windowId: 8, active: true, incognito: false, status: "complete", url: h.context.topUrl };
+    const window = { id: 8, focused: true, incognito: false, type: "normal" };
+    const chrome = { runtime: { id: "fixture", onMessage: { addListener(fn: typeof dispatch) { dispatch = fn; } } },
+      windows: { get: async () => window, getLastFocused: async () => window, onFocusChanged: listener },
+      tabs: { get: async () => tab, query: async () => [tab], sendMessage: async () => ({ active: true }),
+        onActivated: listener, onUpdated: listener, onRemoved: listener } };
+    const sandbox = vm.createContext({ chrome, URL, Date, setTimeout, clearTimeout });
+    const script = new URL("../../../../../shell/desktop/extensions/memmy-browser/browser-history-background.js", import.meta.url);
+    vm.runInContext(fs.readFileSync(script, "utf8"), sandbox);
+    const worker = sandbox.installMemmyBrowserHistoryBackground({ chrome, isConnected: () => true,
+      browserName: () => "chrome", isProtected: async () => false, send: h.send });
+    const receive = (wire: unknown) => worker.receive(JSON.parse(String(wire)));
+    h.socket.on("message", receive);
+    resources.push(() => { h.socket.off("message", receive); worker.close(); });
+    const sender = { id: "fixture", tab, frameId: 0, documentId: h.context.documentId,
+      documentLifecycle: "active", url: tab.url };
+    const invoke = (message: any) => new Promise<any>(resolve => dispatch(message, sender, resolve));
+    async function renew() {
+      const broadcast = nextSocketMessage(h.socket, message => message.type === "browser_history_intent");
+      h.connection.refresh(); await broadcast;
+      const config = await invoke({ type: "memmy_history_config", ancestorOrigins: [] });
+      expect(config.enabled).toBe(true);
+      return config.leaseId as string;
+    }
+    const emit = (leaseId: string, id: string, at: number) => invoke({ type: "memmy_history_event", leaseId,
+      payload: { ...h.payload(id), action: "input", firstObservedAt: at, observedAt: at } });
+    const barrier = async () => {
+      const pong = nextSocketMessage(h.socket, message => message.type === "pong");
+      h.send({ type: "ping" }); await pong;
+    };
+
+    const lease = await renew(), before = now;
+    now += 1;
+    let finishDesktop!: () => void;
+    const desktopFence = new Promise<void>(resolve => { finishDesktop = resolve; });
+    const sessions = new PluginEventSessions({ dataRoot: directory, now: () => now,
+      permissions: async () => ({ supported: true, accessibility: true, inputMonitoring: true }),
+      browserEnhancement: createTeachingBrowserEnhancement(h.bridge),
+      source: { acquireEventCapture: async () => ({
+        async checkpoint(range) {
+          if (range?.through) await desktopFence;
+          return { running: true, complete: true, streams: [], limitations: [] };
+        }, async release() {},
+      }) },
+    });
+    resources.push(async () => { finishDesktop(); await sessions.close(); });
+    const session = await sessions.start("teach-mode", "chat", "Delayed input", true);
+    const file = path.join(directory, "teach-mode", "event-sessions", session.id, "browser-enhancement.jsonl");
+    const ids = () => fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line).details.eventId);
+    const after = ++now;
+    async function advanceContinuously(ms: number) {
+      for (let left = ms; left > 0; left -= 600) {
+        now += Math.min(left, 600);
+        expect(await renew()).toBe(lease);
+      }
+    }
+    await advanceContinuously(1800);
+    expect(await emit(lease, "before", before)).toEqual({ accepted: true });
+    expect(await emit(lease, "after", after)).toEqual({ accepted: true });
+    await barrier();
+    expect(ids()).toEqual(["after"]);
+    expect(h.records()).toHaveLength(0);
+
+    await advanceContinuously(14_400);
+    expect(await emit(lease, "over-15s", after)).toEqual({ accepted: true });
+    expect(await emit(lease, "fresh", now)).toEqual({ accepted: true });
+    await barrier();
+    expect(ids()).toEqual(["after", "over-15s", "fresh"]);
+    expect(h.records().map(row => row.details.eventId)).toEqual(["fresh"]);
+
+    const beforeBreak = now;
+    now += 1800;
+    const replacement = await renew();
+    expect(replacement).not.toBe(lease);
+    expect(await emit(lease, "expired", beforeBreak)).toEqual({ accepted: false });
+    expect(await emit(replacement, "regranted", beforeBreak)).toEqual({ accepted: false });
+    const beforeStop = ++now;
+    const stopped = sessions.stop("teach-mode", "chat", session.id);
+    for (let i = 0; i < 3; i++) { now += 600; expect(await renew()).toBe(replacement); }
+    expect(await emit(replacement, "stopped", beforeStop)).toEqual({ accepted: true });
+    await barrier();
+    expect(ids()).toEqual(["after", "over-15s", "fresh"]);
+    expect(h.records()).toHaveLength(1);
+    finishDesktop();
+    expect(await stopped).toMatchObject({ state: "ready", eventCount: 3 });
+  });
+
   it("uses DOM input times even when callbacks run after consent", async () => {
     const h = await harness();
     const page = await syntheticPage();
@@ -245,13 +343,15 @@ describe("browser History bridge to canonical event stream", () => {
     expect((await teaching.checkpoint()).complete).toBe(true);
   });
 
-  it("reports missing timing from an older sensor and keeps its History event", async () => {
+  it.each(["missing operation time", "delayed without lease evidence"])("reports %s from an older sensor and keeps its History event", async scenario => {
     const h = await harness();
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-teach-legacy-"));
     resources.push(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("legacy", directory, Date.now() - 1000);
+    const teaching = await createTeachingBrowserEnhancement(h.bridge).acquire("legacy", directory, Date.now() - 5000);
     resources.push(() => teaching.release());
-    h.emit({ ...h.payload("legacy"), firstObservedAt: undefined });
+    const observedAt = Date.now() - 1800;
+    h.emit(scenario === "missing operation time" ? { ...h.payload("legacy"), firstObservedAt: undefined }
+      : { ...h.payload("legacy"), firstObservedAt: observedAt, observedAt });
     await vi.waitFor(() => expect(h.records()).toHaveLength(1));
     expect(await teaching.checkpoint()).toMatchObject({ complete: false, streams: [{ size: 0 }],
       limitations: [expect.stringContaining("timing could not be verified")] });
