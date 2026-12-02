@@ -376,6 +376,33 @@ describe("执行方的协助任务", () => {
     }
   });
 
+  it("确认请求到达时任务底部出现确认卡，渲染不因 Hook 顺序变化而崩溃", async () => {
+    const collab = client();
+    const second = request({ id: "r2", status: "confirm", attempt: 2 });
+    const first = request({ status: "done", agent: "memmy", scope: "once" });
+    const withConfirm: AssistTaskView = {
+      executing: { thread: thread({ agent: "memmy", scope: "once" }, [second, first]), confirm: { ...inbox, ...second, lastAgent: "memmy", conversationId: "chat-1" } },
+      requested: []
+    };
+    // The task page mounts the dock on its first render, when no request is waiting for confirmation yet; the request
+    // only arrives later through the inbox poll. The hook order has to stay the same across both renders, otherwise
+    // React error #310 takes down the whole page on arrival.
+    await act(async () => root.render(
+      <I18nProvider language="zh-CN">
+        <CollabAssistTaskDock view={{ executing: null, requested: [] }} collab={collab} onChanged={() => undefined} />
+      </I18nProvider>
+    ));
+    expect(document.querySelector("[data-collab-assist-dock]")).toBeNull();
+
+    await act(async () => root.render(
+      <I18nProvider language="zh-CN">
+        <CollabAssistTaskDock view={withConfirm} collab={collab} onChanged={() => undefined} />
+      </I18nProvider>
+    ));
+    expect(document.body.textContent).toContain("孙起发来第 2 次请求，需要你确认");
+    expect(collab.assistAgents).toHaveBeenCalledWith("p1", REQUESTER.userId);
+  });
+
   it("同一次排查的第二次请求在任务底部确认，沿用上一次的执行 Agent", async () => {
     const collab = client();
     const second = request({ id: "r2", status: "confirm", attempt: 2 });
