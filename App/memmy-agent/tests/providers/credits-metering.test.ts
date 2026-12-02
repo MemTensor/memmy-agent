@@ -1,3 +1,5 @@
+import { billingScope, inboundBillingTurn } from "../../src/providers/billing-turn.js";
+import { InboundMessage } from "../../src/core/runtime-messages/events.js";
 import { describe, expect, it, vi } from "vitest";
 import { OpenAICompatProvider } from "../../src/providers/openai-compat-provider.js";
 import { LLMProvider } from "../../src/providers/base.js";
@@ -48,6 +50,21 @@ describe("credits transport", () => {
     expect(result.errorCode).toBe("credit_call_interrupted");
     expect(result.partialContent).toBe("partial answer");
     expect(LLMProvider.isTransientResponse(result)).toBe(false);
+  });
+  it("attributes only account requests to the originating message across concurrent turns", async () => {
+    const message = new InboundMessage({ channel: "websocket", senderId: "user", content: "同一句话" });
+    const account = new OpenAICompatProvider({ spec, apiKey: "fake" });
+    const byok = new OpenAICompatProvider({ spec: { name: "openai" }, apiKey: "fake" });
+    const args = { messages: [{ role: "user", content: "internal context" }] };
+    const turns = ["first", "second"].map(id => inboundBillingTurn(message, "chat", id)!);
+    expect(turns[0]!.id).not.toBe(turns[1]!.id);
+    await Promise.all(turns.map(turn => billingScope.run({ turn }, async () => {
+      await Promise.resolve();
+      expect(account.buildKwargs(args).billingTurn).toEqual(turn);
+      expect(byok.buildKwargs(args)).not.toHaveProperty("billingTurn");
+      expect(account.buildKwargs({ ...args, billingOperation: "SESSION_DAG", billingTurn: turns[0] }).billingTurn).toEqual(turns[0]);
+    })));
+    expect(inboundBillingTurn(message, "heartbeat", "third")).toBeUndefined();
   });
   it.each(["GENERATE_TITLE", "SESSION_DAG"] as const)("labels %s only for the account gateway", billingOperation => {
     const args = { messages: [{ role: "user", content: "title input" }], billingOperation };

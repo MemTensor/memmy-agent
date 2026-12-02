@@ -1,4 +1,5 @@
 import { chatExceptions, protocolScope, protocolPreferenceKey, rejectsProtocol, responsesState } from "./protocol-preference.js";
+import { billingScope } from "./billing-turn.js";
 import { requestTiming } from "../utils/request-timing.js";
 import crypto from "crypto";
 import OpenAI from "openai";
@@ -664,7 +665,12 @@ export class OpenAICompatProvider extends LLMProvider {
       messages: this.sanitizeMessages(messages, modelName),
     };
 
-    if (specName(this.spec) === "memmy_account" && args.billingOperation) kwargs.billingOperation = args.billingOperation;
+    if (specName(this.spec) === "memmy_account") {
+      if (args.billingOperation) kwargs.billingOperation = args.billingOperation;
+      // Delayed title and DAG jobs use the persisted source message, even on a later worker.
+      const turn = args.billingOperation ? args.billingTurn : billingScope.getStore()?.turn;
+      if (turn) kwargs.billingTurn = turn;
+    }
 
     if (OpenAICompatProvider.supportsTemperature(modelName, reasoningEffort))
       kwargs.temperature = temperature;

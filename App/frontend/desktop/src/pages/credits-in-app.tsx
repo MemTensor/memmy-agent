@@ -161,7 +161,7 @@ export function CreditSourceDetails(props: { source: CreditSource; buckets: Cred
   </article>;
 }
 
-function CreditSourceSummary(props: { source: CreditSource; buckets: CreditBucket[]; grants?: CreditsGrant[]; nextGrant: string }) {
+function CreditSourceSummary(props: { source: CreditSource; buckets: CreditBucket[]; grants?: CreditsGrant[]; nextGrant: string | null }) {
   const { t, language } = useTranslation();
   const { dispatch } = useAppState();
   const buckets = creditDisplayBuckets(props.buckets, props.grants);
@@ -171,7 +171,7 @@ function CreditSourceSummary(props: { source: CreditSource; buckets: CreditBucke
   const usedPercent = creditUsagePercent(used, granted);
   const expiring = buckets.filter(b => b.remaining > 0 && b.expiresAt).sort((a, b) => Date.parse(a.expiresAt!) - Date.parse(b.expiresAt!));
   const expiry = expiring[0]?.expiresAt;
-  const note = props.source === "plan" ? t("credits.detail.nextRefresh", { time: creditDate(props.nextGrant, language) })
+  const note = props.source === "plan" ? (props.nextGrant ? t("credits.detail.nextRefresh", { time: creditDate(props.nextGrant, language) }) : "")
     : expiry ? t("credits.detail.nearestExpiry", { time: creditDate(expiry, language) })
     : remaining > 0 ? t("credits.source.noExpiry") : t("credits.detail.noRewards");
   return <article className={usageStyles.sourceSummary} aria-label={t(`credits.source.${props.source}`)}>
@@ -289,7 +289,7 @@ export function CreditsSettingsPanel(props: { invitationContent?: ReactNode }) {
   const pool = describeCreditPool(demo, now);
   const low = account.live ? !!account.summary && creditMinor(account.summary.account.spendable) * 10n < creditMinor(account.summary.plan.nextCycleGrant) : isCreditLow(pool);
   const plan = account.live ? account.summary?.plan.code.toLowerCase() : demo.plan;
-  const resetAt = account.summary?.plan.cycleEnd ?? creditCycleWindow(demo, now).end.toISOString();
+  const resetAt = account.live ? account.summary?.plan.cycleEnd ?? null : creditCycleWindow(demo, now).end.toISOString();
   const activeGrants = account.grants.filter(grant => grant.status !== "EXPIRED" && grant.status !== "REVOKED");
 
 
