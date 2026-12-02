@@ -1,3 +1,4 @@
+import type { BillingTurn } from "./billing-turn.js";
 import { redactBrowserAuthArguments, redactBrowserAuthMetadata } from "../utils/browser-auth-privacy.js";
 import {
   classifyImageInputUnsupported,
@@ -280,6 +281,7 @@ export abstract class LLMProvider {
   }
 
   abstract chat(args: {
+    billingTurn?: BillingTurn;
     billingOperation?: "GENERATE_TITLE" | "SESSION_DAG";
     messages: Record<string, any>[];
     tools?: Record<string, any>[] | null;
