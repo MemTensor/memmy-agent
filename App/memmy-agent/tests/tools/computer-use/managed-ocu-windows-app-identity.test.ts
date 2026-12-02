@@ -1,3 +1,4 @@
+import { createNativeSurfaceActionHandler } from '../../../src/tools/computer-use/native-surface-control.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -227,6 +228,34 @@ describe('Windows localized application identity and approval dispatch', () => {
     expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps', 'get_app_state', 'list_apps', 'click']);
     expect(f.callTool.mock.calls[3][1]).toMatchObject({ app: '3001', window_id: 3002,
       observation_id: 'weixin-observation', _memmy_expected_app_id: 'Weixin' });
+  });
+
+  it('scrolls the window returned by a named launch when another Notepad process is running', async () => {
+    const app = { platform: 'win32', appId: 'notepad', displayName: 'Notepad' };
+    const f = fixture(undefined, true, vi.fn().mockResolvedValue(app));
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYIIA=';
+    const opened = { content: [{ type: 'image', mimeType: 'image/png', data: png }],
+      _meta: { memmyComputerUse: { targetWindowID: 52, pid: 20, observationID: 'notepad-document' } } };
+    let launched = false;
+    f.callTool.mockImplementation(async name => {
+      if (name === 'list_apps') return { content: [], _meta: { memmyComputerUse: { runningApps: { version: 1,
+        apps: launched ? [20, 21].map(pid => ({ ...app, processName: 'notepad', pid })) : [] } } } };
+      launched = true;
+      return opened;
+    });
+    const result = await f.owner.invoke('get_app_state', { app: 'Notepad' }, 30, context);
+    const { pid, targetWindowID } = result._meta.memmyComputerUse;
+    const identity = { sessionKey: 'test', channel: 'gui', chatId: 'test', targetId: 'notepad-document' };
+    const handle = createNativeSurfaceActionHandler({ managed: f.owner, context, timeout: 30, platform: 'win32',
+      appName: 'Notepad', identity, initialFrame: { url: `data:image/png;base64,${png}`, width: 1, height: 1,
+        targetPid: pid, targetWindowId: targetWindowID } });
+    f.callTool.mockClear();
+    await handle({ ...identity, type: 'memmy:computer-use-surface:action', surface: 'computer', action: 'scroll',
+      deltaY: 120, x: 0.5, y: 0.5, frameMode: 'live', frameWidth: 1, frameHeight: 1 });
+    const calls = f.callTool.mock.calls.filter(([name]) => name !== 'list_apps');
+    expect(calls.map(([name]) => name)).toEqual(['get_app_state', 'scroll', 'get_app_state']);
+    for (const [, args] of calls) expect(args).toMatchObject({ app: '20', window_id: 52, _memmy_expected_app_id: 'notepad' });
+    expect(f.resolver).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a numeric installed identity separate from the selector when opening a closed app', async () => {

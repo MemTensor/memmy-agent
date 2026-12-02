@@ -83,14 +83,17 @@ export function createNativeSurfaceActionHandler(options: {
         ? { targetAssociatedWindowIds: frame.targetAssociatedWindowIds ?? [] } : {}),
     });
   };
-  const invoke = (name: string, args: Record<string, unknown>) => managed.invoke(name,
-    { ...args, ...((platform === 'darwin' || platform === 'win32') && frame.targetWindowId !== undefined
+  const invoke = (name: string, args: Record<string, unknown> = {}) => managed.invoke(name,
+    { ...args, app: platform === 'win32' ? String(frame.targetPid) : appName, ...((platform === 'darwin' || platform === 'win32') && frame.targetWindowId !== undefined
       ? { window_id: frame.targetWindowId } : {}) }, timeout, context, signal);
   const handle = async (action: ComputerUseSurfaceAction): Promise<void> => {
     if (signal?.aborted) return;
     if (action.action === 'scroll' && action.deltaY === 0) return;
     const key = action.action === 'key' ? nativeSurfaceKey(action.key ?? '') : null;
     if (action.action === 'key' && !key) { show(`${appName} · 不支持该按键`); return; }
+    if (platform === 'win32' && (frame.targetPid === undefined || frame.targetWindowId === undefined)) {
+      show(`${appName} · 无法确认原目标窗口，请重新观察`); return;
+    }
     if (action.targetWindowId !== undefined && frame.targetWindowId !== undefined
         && action.targetWindowId !== frame.targetWindowId) {
       show(`${appName} · 小窗目标已变化，请重新操作`); return;
@@ -107,7 +110,7 @@ export function createNativeSurfaceActionHandler(options: {
         show(revealed ? `${appName} · 已接管应用窗口` : `${appName} · 无法接管应用窗口`);
         return;
       }
-      const currentResult = await invoke('get_app_state', { app: appName });
+      const currentResult = await invoke('get_app_state');
       if (signal?.aborted) return;
       const targetPid = ['darwin', 'win32'].includes(platform) ? mcpTargetPid(currentResult) : undefined;
       if (['darwin', 'win32'].includes(platform) && frame.targetPid !== undefined && targetPid !== frame.targetPid) {
@@ -131,11 +134,7 @@ export function createNativeSurfaceActionHandler(options: {
           show(`${appName} · 无法确认原目标窗口，请重新观察`);
           return;
         }
-        if (platform === 'win32' && currentWindowId !== expectedWindowId && !canVerifyHidden) {
-          show(`${appName} · 无法确认原目标窗口，请重新观察`); return;
-        }
-        const revealed = pid && (platform === 'darwin' ? await revealNativeWindow(pid, expectedWindowId!, signal)
-          : platform === 'win32' ? await revealWindowsWindow(pid, expectedWindowId!, signal) : false);
+        const revealed = pid && platform === 'darwin' && await revealNativeWindow(pid, expectedWindowId!, signal);
         show(revealed ? `${appName} · 已接管应用窗口` : `${appName} · 无法接管应用窗口`);
         return;
       }
@@ -163,12 +162,12 @@ export function createNativeSurfaceActionHandler(options: {
       const x = Math.min(current.width - 1, Math.round((action.x ?? 0) * current.width));
       const y = Math.min(current.height - 1, Math.round((action.y ?? 0) * current.height));
       const args = action.action === 'click'
-        ? { app: appName, x, y,
+        ? { x, y,
           click_method: platform === 'darwin' ? 'sky_click' : platform === 'win32' ? 'app_post' : 'auto' }
         : action.action === 'scroll'
-          ? { app: appName, x, y, direction: (action.deltaY ?? 0) > 0 ? 'down' : 'up',
+          ? { x, y, direction: (action.deltaY ?? 0) > 0 ? 'down' : 'up',
             pages: Math.min(3, Math.max(1 / 12, Math.abs(action.deltaY ?? 0) / 120)) }
-          : { app: appName, key: key! };
+          : { key: key! };
       const observationID = currentResult?._meta?.memmyComputerUse?.observationID;
       if ((platform === 'darwin' || platform === 'win32') && typeof observationID === 'string')
         Object.assign(args, { observation_id: observationID });
@@ -177,7 +176,7 @@ export function createNativeSurfaceActionHandler(options: {
       const outcome = await invoke(tool, args);
       if (signal?.aborted) return;
       if (outcome?.isError === true) { show(`${appName} · 操作未完成`); return; }
-      const refreshed = await invoke('get_app_state', { app: appName });
+      const refreshed = await invoke('get_app_state');
       if (signal?.aborted) return;
       const next = mcpPreviewImage(refreshed, platform);
       if (refreshed?.isError === true || !next?.width || !next.height) {
