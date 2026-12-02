@@ -81,22 +81,21 @@ function windowsAppCandidates(listResult: unknown): WindowsAppCandidate[] | null
   return [...candidates.values()];
 }
 
-/** Resolve a tool's app argument to the native helper's own stable app identifier. */
-export function resolveNativeAppIdentity(listResult: unknown, target: string,
-  platform: 'darwin' | 'win32'): ResolvedNativeApp | null {
+/** Return the distinct running targets that match the selector in this discovery result. */
+export function findRunningAppMatches(listResult: unknown, target: string,
+  platform: 'darwin' | 'win32'): ResolvedNativeApp[] {
   const blocks = (listResult as { content?: unknown })?.content;
-  if (!Array.isArray(blocks) || (listResult as { isError?: unknown })?.isError === true) return null;
+  if (!Array.isArray(blocks) || (listResult as { isError?: unknown })?.isError === true) return [];
   const wanted = target.trim().toLocaleLowerCase();
-  if (!wanted || target.length > 256) return null;
+  if (!wanted || target.length > 256) return [];
   if (platform === 'win32') {
     const candidates = windowsAppCandidates(listResult);
     // Presence of the new native protocol is authoritative. A malformed
     // response must not downgrade to human-readable text or window titles.
     if (candidates !== undefined) {
-      if (!candidates) return null;
-      const matches = candidates.filter(({ app, selectors }) => app.runtimeSelector === wanted
-        || selectors.includes(wanted));
-      return matches.length === 1 ? matches[0].app : null;
+      if (!candidates) return [];
+      return candidates.filter(({ app, selectors }) => app.runtimeSelector === wanted
+        || selectors.includes(wanted)).map(({ app }) => app);
     }
   }
   const wantedProcess = platform === 'win32' ? wanted.replace(/\.exe$/, '') : wanted;
@@ -126,7 +125,13 @@ export function resolveNativeAppIdentity(listResult: unknown, target: string,
   // Localized name aliases come from installed bundle metadata through the
   // read-only lookup, never from guessing the last segment of a bundle ID.
   const unique = new Map(matches.map(app => [app.runtimeSelector ?? app.appId.toLowerCase(), app]));
-  return unique.size === 1 ? [...unique.values()][0] : null;
+  return [...unique.values()];
+}
+
+export function resolveNativeAppIdentity(listResult: unknown, target: string,
+  platform: 'darwin' | 'win32'): ResolvedNativeApp | null {
+  const matches = findRunningAppMatches(listResult, target, platform);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export type InstalledAppLookupFailure = 'not-found' | 'ambiguous' | 'blocked' | 'unavailable'

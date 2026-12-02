@@ -7,7 +7,7 @@ import { computerUsePermissionError } from './mac-permission-settings.js';
 import { OcuUserIntervened, OcuUserYielded, waitForMacTargetIdle, withMacFocusGuard } from './mac-focus-guard.js';
 import { replaceOccludedWindowsFrame, WINDOWS_MAX_CAPTURE_DIMENSION, windowsCapturedPngMatchesSize, windowsWindowCaptureClient, type WindowsWindowCaptureClient } from './windows-window-capture.js';
 import { NativeAppApprovalDenied, NativeAppApprovalGate,
-  resolveNativeAppIdentity, resolveInstalledAppIdentity, InstalledAppIdentityLookupError } from './native-app-approvals.js';
+  findRunningAppMatches, resolveInstalledAppIdentity, InstalledAppIdentityLookupError } from './native-app-approvals.js';
 import { NativeConnectionStageError, recordNativeFailure, type NativeDiagnosticStage } from './native-diagnostics.js';
 import { NativeAxDiffPresenter } from './native-ax-diff.js';
 import { mcpTargetWindowId } from './surface-preview.js';
@@ -485,7 +485,13 @@ export class ManagedOcuSession {
           try { listing = await this.callNativeTool('list_apps', {}, timeout, signal); }
           catch (error) { signal.throwIfAborted(); throw new NativeConnectionStageError('list-apps', error); }
           if ((listing as { isError?: unknown })?.isError === true) throw new NativeConnectionStageError('list-apps', new Error('Application discovery failed'));
-          let app = resolveNativeAppIdentity(listing, target, this.platform);
+          const matches = findRunningAppMatches(listing, target, this.platform);
+          if (this.platform === 'win32' && matches.length > 1) {
+            const pids = matches.map(app => app.runtimeSelector).join(', ');
+            return { isError: true, _meta: { memmyComputerUse: { noActionDispatched: true } },
+              content: [{ type: 'text', text: `找到多个匹配的运行进程（PID：${pids}）。尚未请求应用授权或发送输入。请用 get_app_state 按 PID 观察候选窗口，确认目标文档后再操作。` }] };
+          }
+          let app = matches.length === 1 ? matches[0] : null;
           if (!app) {
             stage = 'installed-app-lookup';
             try { app = await this.appIdentityResolver(target, this.platform, signal); }

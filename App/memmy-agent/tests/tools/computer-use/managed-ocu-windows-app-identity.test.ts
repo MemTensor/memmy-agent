@@ -50,7 +50,7 @@ describe('Windows localized application identity and approval dispatch', () => {
     const tool = new MCPToolWrapper({}, 'memmy-computer-use', { name: 'get_app_state' }, 30, undefined, f.owner);
     tool.setContext(context);
     const stopTurn = vi.fn();
-    const unresolved = await tool.execute({ app: 'Calculator' }, { stopTurn });
+    const unresolved = await tool.execute({ app: 'Installed alias' }, { stopTurn });
     expect(unresolved).toContain('list_apps');
     expect(unresolved).toContain('尚未请求应用授权');
     expect(stopTurn).not.toHaveBeenCalled();
@@ -63,6 +63,47 @@ describe('Windows localized application identity and approval dispatch', () => {
     expect(f.ask).toHaveBeenCalledExactlyOnceWith(identity);
     expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps', 'list_apps', 'list_apps', 'get_app_state']);
     expect(f.callTool.mock.calls.at(-1)![1]).toMatchObject({ app: '2049', _memmy_expected_app_id: APP_ID });
+  });
+
+  it('returns the PIDs of same-name portable editors and sends input only to the observed target', async () => {
+    const f = fixture(); // The installed-app lookup has no entry for either process.
+    const editors = [901, 902].map(pid => ({
+      appId: 'acmeedit', processName: 'acmeedit', displayName: 'Acme Editor', pid, aliases: [],
+    }));
+    const documents = new Map([[901, 'Control document'], [902, 'Target document']]);
+    f.callTool.mockImplementation(async (name, args) => {
+      if (name === 'list_apps') return { content: [], _meta: { memmyComputerUse: {
+        runningApps: { version: 1, apps: editors },
+      } } };
+      const pid = Number(args.app);
+      if (!documents.has(pid)) throw new Error('Expected an exact editor PID');
+      if (name === 'type_text') documents.set(pid, documents.get(pid) + String(args.text));
+      return { content: [{ type: 'text', text: documents.get(pid)! }], _meta: { memmyComputerUse: {
+        targetWindowID: pid + 1000, pid, observationID: `observation-${pid}`,
+      } } };
+    });
+    const observe = new MCPToolWrapper({}, 'memmy-computer-use', { name: 'get_app_state' }, 30, undefined, f.owner);
+    const input = new MCPToolWrapper({}, 'memmy-computer-use', { name: 'type_text' }, 30, undefined, f.owner);
+    observe.setContext(context);
+    input.setContext(context);
+    const stopTurn = vi.fn();
+    const result = await observe.execute({ app: 'Acme Editor' }, { stopTurn });
+    expect(result).toContain('901');
+    expect(result).toContain('902');
+    expect(stopTurn).not.toHaveBeenCalled();
+    expect(f.resolver).not.toHaveBeenCalled();
+    expect(f.ask).not.toHaveBeenCalled();
+    expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps']);
+
+    expect(await observe.execute({ app: '901' })).toContain('Control document');
+    expect(await observe.execute({ app: '902' })).toContain('Target document');
+    expect(f.ask).toHaveBeenCalledWith({ platform: 'win32', appId: 'acmeedit', displayName: 'Acme Editor' });
+    await input.execute({ app: '902', text: ' edited' });
+    expect(f.callTool.mock.calls.at(-1)?.[1]).toMatchObject({
+      app: '902', window_id: 1902, observation_id: 'observation-902', _memmy_expected_app_id: 'acmeedit',
+    });
+    expect(documents.get(901)).toBe('Control document');
+    expect(documents.get(902)).toBe('Target document edited');
   });
 
   it('still ends the turn after an actual Windows app approval refusal', async () => {
