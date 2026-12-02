@@ -6,7 +6,7 @@
  * <p>默认只在草稿上生效。已有任务没有记录时一律按「不共享」处理（本机后端的规则），不会因为这里的默认值
  * 被改成共享；由系统新建的任务（例如「添加 Agent 支持」）不经过 `handOffDraftShare`，同样不共享。</p>
  */
-import type { CollabClient } from "../api/collab-client.js";
+import type { CollabClient, CollabTaskSharing } from "../api/collab-client.js";
 
 /** 已共享项目里的新建任务默认共享给成员。 */
 const DRAFT_SHARE_DEFAULT = true;
@@ -15,7 +15,7 @@ const DRAFT_SHARE_DEFAULT = true;
 const draftIntents = new Map<string, boolean>();
 
 /** Let the composer and its switch wait for the same automatic share. */
-const pendingShares = new Map<string, Promise<boolean>>();
+const pendingShares = new Map<string, Promise<CollabTaskSharing | null>>();
 
 /** 这张草稿当前是否共享：没动过开关时取默认值。 */
 export function draftShareIntent(draftScopeKey: string): boolean {
@@ -37,14 +37,14 @@ export function takeDraftShareIntent(draftScopeKey: string, inSharedProject: boo
   return inSharedProject && shared;
 }
 
-export function pendingDraftShare(conversationId: string): Promise<boolean> | undefined {
+export function pendingDraftShare(conversationId: string): Promise<CollabTaskSharing | null> | undefined {
   return pendingShares.get(conversationId);
 }
 
 /**
  * 新会话建立时调用：按草稿的选择决定是否共享，需要共享就写入本机记录。草稿不在已共享的项目里、
  * 没有协作客户端、或用户在草稿里关掉了开关时什么都不做，返回 null。
- * Returns whether the new task is shared after the attempt.
+ * Returns the saved sharing state, including whether the backend queued an upload.
  */
 export function handOffDraftShare(input: {
   collab: Pick<CollabClient, "setTaskSharing" | "taskSharing"> | null;
@@ -52,14 +52,14 @@ export function handOffDraftShare(input: {
   onlineProjectId: string | null;
   draftScopeKey: string;
   chatId: string;
-}): Promise<boolean> | null {
+}): Promise<CollabTaskSharing | null> | null {
   const { collab, onlineProjectId, draftScopeKey, chatId } = input;
   const inSharedProject = Boolean(onlineProjectId && collab);
   if (!takeDraftShareIntent(draftScopeKey, inSharedProject) || !onlineProjectId || !collab) return null;
   // A request can fail after the backend has saved the setting. Read it back before showing an error.
   const pending = collab.setTaskSharing(onlineProjectId, chatId, true)
     .catch(() => collab.taskSharing(onlineProjectId, chatId))
-    .then((state) => state.shared, () => false)
+    .catch(() => null)
     .finally(() => {
       if (pendingShares.get(chatId) === pending) pendingShares.delete(chatId);
     });

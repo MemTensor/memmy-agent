@@ -50,7 +50,7 @@ describe("collab share intent", () => {
     expect(collab.setTaskSharing).toHaveBeenCalledWith("cloud-1", "chat-3", true);
     // 本机记录写好之前，开关按「已共享」显示。
     expect(pendingDraftShare("chat-3")).toBe(handed);
-    await expect(handed).resolves.toBe(true);
+    await expect(handed).resolves.toEqual({ shared: true, synced: false, started: 0 });
     expect(pendingDraftShare("chat-3")).toBeUndefined();
     expect(collab.taskSharing).not.toHaveBeenCalled();
   });
@@ -78,7 +78,7 @@ describe("collab share intent", () => {
     const collab = client(vi.fn().mockRejectedValue(new Error("cloud down")));
     const handed = handOffDraftShare({ collab, onlineProjectId: "cloud-1", draftScopeKey: "draft-7", chatId: "chat-7" });
     expect(pendingDraftShare("chat-7")).toBe(handed);
-    await expect(handed).resolves.toBe(false);
+    await expect(handed).resolves.toEqual({ shared: false, synced: false, started: 0 });
     expect(collab.taskSharing).toHaveBeenCalledWith("cloud-1", "chat-7");
     expect(pendingDraftShare("chat-7")).toBeUndefined();
   });
@@ -89,6 +89,6 @@ describe("collab share intent", () => {
 
     await expect(handOffDraftShare({
       collab, onlineProjectId: "cloud-1", draftScopeKey: "draft-8", chatId: "chat-8"
-    })).resolves.toBe(true);
+    })).resolves.toMatchObject({ shared: true });
   });
 });

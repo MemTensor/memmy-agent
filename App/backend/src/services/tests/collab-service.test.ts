@@ -909,6 +909,40 @@ describe("collab service", () => {
     expect(uploadedIds(calls)).toEqual(["task-1"]);
   });
 
+  it("syncs a saved share once the first message is written, without other agent access", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-collab-home-"));
+    roots.push(root);
+    const agentSessions = join(root, "workspace", "sessions");
+    mkdirSync(agentSessions, { recursive: true });
+    const project = { id: "p-9", name: "测试项目" };
+    const boardSessions: Array<typeof cloudSession> = [];
+    const { fetcher, calls } = fakeFetch({
+      "PUT /api/collab/projects/p-9/sessions": () => {
+        boardSessions.push({ ...cloudSession, id: "id-task-1", projectId: "p-9", source: "memmy", title: "新任务" });
+        return { code: 0, data: { sessions: boardSessions } };
+      },
+      "GET /api/collab/projects/p-9/sessions": () => ({ code: 0, data: { project, sessions: boardSessions } })
+    });
+    const svc = service(fetcher, {
+      projectsDir: join(root, "projects"), agentSessionsDir: agentSessions,
+      agentAccess: async () => ({ granted: false, disabledAgents: [] })
+    });
+    await svc.bindLocalProject("p-9", "local-9");
+
+    expect(await svc.setTaskSharing("p-9", "task-1", true)).toEqual({ shared: true, synced: false, started: 0 });
+    expect(uploadedIds(calls)).toEqual([]);
+    expect((await svc.listSessions("p-9")).sessions).toEqual([]);
+    writeMemmyTask(agentSessions, "task-1", "local-9", "新任务", [
+      { role: "user", content: "首条消息", timestamp: "2026-10-22T05:00:00.000Z" }
+    ]);
+
+    expect(await svc.syncProjectTasks("p-9")).toEqual({ uploaded: 1, removed: 0, failed: 0 });
+    expect(uploadedIds(calls)).toEqual(["task-1"]);
+    expect(await svc.getTaskSharing("p-9", "task-1")).toEqual({ shared: true, synced: true });
+    expect((await svc.listSessions("p-9")).sessions).toMatchObject([{ id: "id-task-1", title: "新任务" }]);
+    expect(calls.some((call) => call.url.includes("/agent-sessions/"))).toBe(false);
+  });
+
   it("titles a task without a generated title by its first question, not by the latest one", async () => {
     const root = mkdtempSync(join(tmpdir(), "memmy-collab-home-"));
     roots.push(root);

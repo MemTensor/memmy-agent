@@ -49,10 +49,10 @@ export function CollabShareToggle(props: CollabShareToggleProps) {
     setLoaded(false);
     if (!collab) return;
     let cancelled = false;
-    const sharing = pending ?? collab.taskSharing(projectId, conversationId).then((state) => state.shared, () => false);
-    void sharing.then((shared) => {
+    const sharing = pending ?? collab.taskSharing(projectId, conversationId).catch(() => null);
+    void sharing.then((state) => {
       if (cancelled) return;
-      setShared(shared);
+      setShared(state?.shared ?? false);
       setLoaded(true);
     });
     return () => {

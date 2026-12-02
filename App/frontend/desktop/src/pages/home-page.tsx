@@ -1251,20 +1251,23 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     return (collabProjects.projects ?? []).find((project) => project.localProjectId === composerLocalProjectId) ?? null;
   }, [composerLocalProjectId, collabProjects]);
   const shareDraftTask = useCallback((draftScopeKey: string, chatId: string) => {
+    const projectId = sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null;
     const sharing = handOffDraftShare({
       collab: collabClient,
-      onlineProjectId: sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null,
+      onlineProjectId: projectId,
       draftScopeKey,
       chatId
     });
-    void sharing?.then((shared) => {
-      if (shared) return;
+    if (!sharing || !projectId) return null;
+    void sharing.then((state) => {
+      if (state?.shared) return;
       dispatch(agentActions.operationFailed("chat", createAgentOperationError({
         source: "send",
         message: "collab.share.autoFailed",
         chatId
       })));
     });
+    return { projectId, sharing };
   }, [collabClient, composerLocalProjectId, dispatch]);
   const shareToggle = sharedOnlineProject && collabClient ? (
     <CollabShareToggle
@@ -2535,6 +2538,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       resolvedConversationModel.candidateId
     ));
     const target: WebuiSessionTarget | null = state.agent.currentChatId ? null : draftTarget;
+    let draftShare: ReturnType<typeof shareDraftTask> = null;
     try {
       const submitted = await submitAgentComposerMessage({
         chatId: state.agent.currentChatId,
@@ -2585,11 +2589,21 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           ));
           // A task created in an already shared project is shared with members by default, and one whose draft turned it off is not: the local record is written as soon as the session exists and counts from then on.
           // Even if the send that follows fails, only an empty task was shared and other tasks are unaffected.
-          shareDraftTask(sendScopeKey, chatId);
+          draftShare = shareDraftTask(sendScopeKey, chatId);
         },
         onNewChatMessageSent: clients?.memmyAgent
           ? (chatId) => {
             rememberFirstEncounterRelayChatIfArmed(chatId);
+            if (collabClient && draftShare) {
+              const { projectId, sharing } = draftShare;
+              // Acceptance follows the first message write. If sharing was saved before that file existed,
+              // sync this project's own tasks now instead of waiting for the board or the periodic scan.
+              void sharing.then((state) => {
+                if (state?.shared && !state.synced && state.started === 0) {
+                  return collabClient.syncSessions({ tasksOnly: true, projectId });
+                }
+              }).catch(() => undefined);
+            }
             taskStateCoordinator.refreshTaskState({
               expectedChatId: chatId,
               reason: "new-chat",

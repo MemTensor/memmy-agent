@@ -151,15 +151,9 @@ describe("HomePage empty screen title", () => {
     expect(document.activeElement).not.toBe(composerInput());
   });
 
-  it("shows an automatic sharing failure above the new task's composer and clears it on retry", async () => {
+  async function renderSharedProject(collab: Partial<collabApi.CollabClient>) {
     vi.stubGlobal("crypto", webcrypto);
-    const setTaskSharing = vi.fn()
-      .mockRejectedValueOnce(new Error("not_found"))
-      .mockResolvedValueOnce({ shared: true, synced: false, started: 1 });
-    const taskSharing = vi.fn().mockResolvedValue({ shared: false, synced: false, started: 0 });
-    vi.spyOn(collabApi, "createHttpCollabClient").mockReturnValue({
-      setTaskSharing, taskSharing
-    } as unknown as collabApi.CollabClient);
+    vi.spyOn(collabApi, "createHttpCollabClient").mockReturnValue(collab as collabApi.CollabClient);
     await render("zh-CN", { kind: "project", projectId: PROJECT.id });
 
     const preset = upsertByokPreset(createModelWorkspace(), {
@@ -180,13 +174,24 @@ describe("HomePage empty screen title", () => {
       app.dispatch(agentActions.wsEventReceived({ event: "ready", connection_generation: 1 }));
       app.dispatch(agentActions.recoveryFinished(1));
     });
+  }
 
+  async function sendFirstMessage() {
     const input = composerInput();
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "首条消息");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+  }
+
+  it("shows an automatic sharing failure above the new task's composer and clears it on retry", async () => {
+    const setTaskSharing = vi.fn()
+      .mockRejectedValueOnce(new Error("not_found"))
+      .mockResolvedValueOnce({ shared: true, synced: false, started: 1 });
+    const taskSharing = vi.fn().mockResolvedValue({ shared: false, synced: false, started: 0 });
+    await renderSharedProject({ setTaskSharing, taskSharing });
+    await sendFirstMessage();
 
     expect(runtime.connection.submitMessage).toHaveBeenCalledWith(expect.objectContaining({ chatId: "chat-new", content: "首条消息" }), 1);
     expect(setTaskSharing).toHaveBeenNthCalledWith(1, "cloud-project", "chat-new", true);
@@ -201,5 +206,26 @@ describe("HomePage empty screen title", () => {
     expect(runtime.connection.submitMessage).toHaveBeenCalledOnce();
     expect(share.getAttribute("aria-checked")).toBe("true");
     expect(container.querySelector(".agent-operation-error-toast")).toBeNull();
+  });
+
+  it.each([0, 1])("syncs after the first message is accepted when %i uploads were queued", async (started) => {
+    const setTaskSharing = vi.fn().mockResolvedValue({ shared: true, synced: false, started });
+    const syncSessions = vi.fn().mockResolvedValue({ uploaded: 1, removed: 0, failed: 0 });
+    let acceptMessage!: () => void;
+    const pendingMessage = new Promise<void>((resolve) => { acceptMessage = resolve; });
+    runtime.connection.submitMessage.mockReturnValueOnce(pendingMessage);
+    await renderSharedProject({ setTaskSharing, syncSessions });
+    await sendFirstMessage();
+
+    expect(setTaskSharing).toHaveBeenCalledWith("cloud-project", "chat-new", true);
+    expect(syncSessions).not.toHaveBeenCalled();
+    await act(async () => acceptMessage());
+
+    if (started === 0) {
+      expect(syncSessions).toHaveBeenCalledExactlyOnceWith({ tasksOnly: true, projectId: "cloud-project" });
+    } else {
+      expect(syncSessions).not.toHaveBeenCalled();
+    }
+    expect(runtime.connection.submitMessage).toHaveBeenCalledOnce();
   });
 });
