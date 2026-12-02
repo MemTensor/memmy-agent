@@ -7,7 +7,7 @@
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
@@ -89,10 +89,54 @@ describe("codex index listing", () => {
     expect(sessions?.map((session) => session.conversationId)).toEqual(["compressed"]);
     await expect(codexSessionFileFor(adapter, "compressed")).resolves.toEqual({
       path: join(root, "sessions", "2026", "11", "24", "rollout-old.jsonl.zst"),
-      archived: true,
+      compressed: true,
       workspacePath: "/repo"
     });
     await expect(codexSessionFileFor(adapter, "gone")).resolves.toBeNull();
+  });
+
+  it("refuses to locate a session the person archived, so it is never read or shared", async () => {
+    const { adapter } = setup({
+      threads: [
+        thread({ id: "kept", name: "留着的", cwd: "/repo", rolloutPath: join("sessions", "2026", "11", "24", "rollout-kept.jsonl") }),
+        // Archived the way Codex does it: the marker is set and the file has been moved into `archived_sessions/`.
+        thread({
+          id: "put-away",
+          name: "收起来的",
+          cwd: "/repo",
+          archived: 1,
+          rolloutPath: join("archived_sessions", "rollout-put-away.jsonl")
+        })
+      ]
+    });
+    writeFileSync(join(tempDir!, "sessions", "2026", "11", "24", "rollout-kept.jsonl.zst"), Buffer.from("KLUv/QRogQAAeyJhIjoxfQp7ImIiOjJ9ChNHLg==", "base64"));
+    mkdirSync(join(tempDir!, "archived_sessions"), { recursive: true });
+    writeFileSync(join(tempDir!, "archived_sessions", "rollout-put-away.jsonl.zst"), Buffer.from("KLUv/QRogQAAeyJhIjoxfQp7ImIiOjJ9ChNHLg==", "base64"));
+
+    // Listed: an archived session is already excluded from the list.
+    const sessions = await listCodexIndexSessions(adapter, 100);
+    expect(sessions?.map((session) => session.conversationId)).toEqual(["kept"]);
+
+    // Read: refused rather than decompressed, even though its file is still on disk.
+    await expect(codexSessionFileFor(adapter, "put-away")).resolves.toEqual({ blocked: "userArchived" });
+    await expect(codexSessionFileFor(adapter, "kept")).resolves.toEqual({
+      path: join(tempDir!, "sessions", "2026", "11", "24", "rollout-kept.jsonl.zst"),
+      compressed: true,
+      workspacePath: "/repo"
+    });
+  });
+
+  it("treats a file under archived_sessions as archived even when the index marker is not set", async () => {
+    const { adapter } = setup({
+      threads: [
+        // A restore or a manual move can leave the marker at 0 while the file already sits in `archived_sessions/`.
+        thread({ id: "moved", name: "移过去的", cwd: "/repo", archived: 0, rolloutPath: join("archived_sessions", "rollout-moved.jsonl") })
+      ]
+    });
+    mkdirSync(join(tempDir!, "archived_sessions"), { recursive: true });
+    writeFileSync(join(tempDir!, "archived_sessions", "rollout-moved.jsonl.zst"), Buffer.from("KLUv/QRogQAAeyJhIjoxfQp7ImIiOjJ9ChNHLg==", "base64"));
+
+    await expect(codexSessionFileFor(adapter, "moved")).resolves.toEqual({ blocked: "userArchived" });
   });
 
   it("answers null when this Codex keeps no index, so the caller can scan the files instead", async () => {
@@ -144,9 +188,10 @@ function setup(options: { threads: ThreadSeed[]; projectRoots?: Array<[string, s
   }
   for (const seed of options.threads) {
     const file = seed.rolloutPath === undefined ? join("sessions", "2026", "11", "24", `rollout-${seed.id}.jsonl`) : seed.rolloutPath;
-    // Plaintext session files are created here; the compressed one is written by the test itself, and the missing one
-    // is deliberately left out.
+    // Session files are created here, so every seeded thread has one on disk unless the test writes its own later
+    // (the compressed one) or wants it missing on purpose (the gone one).
     if (seed.id !== "gone" && seed.id !== "compressed") {
+      mkdirSync(dirname(join(root, file)), { recursive: true });
       writeFileSync(join(root, file), "");
     }
     database.prepare(`
