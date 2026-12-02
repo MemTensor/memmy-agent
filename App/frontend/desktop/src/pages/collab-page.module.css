@@ -511,9 +511,25 @@
   outline-offset: 2px;
 }
 
+/* Select-all with only part of the rows checked: a dash, like the knowledge base list */
+.rowCheck:indeterminate {
+  border-color: var(--color-action-sky, #5cbfae);
+  background-color: var(--color-action-sky, #5cbfae);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6h7' fill='none' stroke='%23fff' stroke-width='1.9' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+.rowCheck:disabled {
+  border-color: color-mix(in srgb, var(--collab-ink) 12%, #fff);
+  cursor: default;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .row,
   .rowCheck {
+    transition: none;
+  }
+
+  .assistRecordsList .row {
     transition: none;
   }
 
@@ -838,20 +854,7 @@
   left: 14px;
 }
 
-/* Rows in the assist history dialog do not have this whitespace: the checkbox takes part in layout, ahead of the title */
-.assistRecordsList .rowCheckSlot {
-  flex: none;
-  animation: collabCheckFade 180ms ease-out both;
-}
-
-@keyframes collabCheckFade {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
+/* Assist history overrides the slot further down, where the row makes room for the checkbox instead of overlaying it. */
 
 /* "Show the other N": expands in place, no paging and no jumping */
 /*
@@ -1232,10 +1235,12 @@
   line-height: 1.6;
 }
 
-/* Assist history dialog: history grows to dozens of entries, so the dialog caps its own height and only the list scrolls, with header and toolbar fixed. */
+/* Assist history is wider than the settings tier: one record carries a title, a background and a route line.
+   640 px is fixed, not adaptive — the main window never gets narrower than 1024 px, so it always fits with ≥192 px on each side, and nothing inside the dialog may ever be scrolled sideways. */
 :global(.modal).createModal.settingsModal.assistRecordsModal {
   display: flex;
   flex-direction: column;
+  width: 640px;
   max-height: calc(100dvh - 96px);
 }
 
@@ -1249,10 +1254,31 @@
   overflow: hidden;
 }
 
-/* The toolbar sits against the title bar and does not reuse the gap the board keeps above its list */
+/* Keep search and selection controls above the scrolling list. A filtered selection can wrap below search. */
 .assistRecordsToolbar {
   flex: none;
   margin-top: 0;
+}
+
+.assistRecordsToolbar .searchBox {
+  flex: 1 1 min(140px, 100%);
+  min-width: 0;
+  max-width: 300px;
+}
+
+.assistRecordsToolbar .iconAction {
+  margin-inline-start: auto;
+}
+
+/* Selection mode starts on the same line as the title column: select-all, then the count, then cancel, with delete pushed to the right edge. */
+.assistRecordsToolbar .selectActions {
+  flex: 1 1 100%;
+  justify-content: flex-start;
+  margin-inline-start: 0;
+}
+
+.assistRecordsToolbar .selectActions .dangerGhost {
+  margin-inline-start: auto;
 }
 
 .assistRecordsScroll {
@@ -1260,16 +1286,84 @@
   flex: 1 1 auto;
   flex-direction: column;
   min-height: 0;
+  /* The scroller owns the dialog's side padding, so a row can take its 16 px of hover room into it instead of overflowing: the text still sits on the same line as the search box, and nothing extends past the dialog. */
+  margin-inline: -24px;
+  padding-inline: 24px;
+  /* The list never scrolls sideways */
+  overflow-x: hidden;
   overflow-y: auto;
 }
 
-/* The "..." menu at the end of a row opens downward: while it is open the bottom leaves room so the last rows stay clickable */
+/* The "..." menu at the end of a row opens downward: while it is open the bottom leaves room so the last rows stay clickable. */
 .assistRecordsScrollMenu {
   padding-bottom: 40px;
 }
 
 .assistRecordsList {
   margin-top: 14px;
+}
+
+/* The board lets rows hang out of the page gutter. Here the text must line up with the search box on the left and the route line with the toolbar's right edge, so the row carries an equal 16 px on both sides — room for the hover surface and for the checkbox — instead of pushing the text inwards. */
+.assistRecordsList .row {
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 -16px;
+  padding: 10px 16px;
+  /* Like the knowledge base file list, multi-select widens the leading column instead of dropping a checkbox on top of the title: the whole line slides 28 px right and the checkbox fades in inside that new room. */
+  transition: padding-left 200ms cubic-bezier(0.2, 0.75, 0.3, 1), background-color 160ms ease;
+}
+
+.assistRecordsList .rowSelecting {
+  padding-left: 44px;
+}
+
+/* The checkbox sits on the line that the title used to start on, so the select-all box above and every row below align on one vertical line */
+.assistRecordsList .rowCheckSlot {
+  position: absolute;
+  top: 12px;
+  left: 16px;
+  width: 16px;
+  animation: collabCheckIn 200ms cubic-bezier(0.2, 0.75, 0.3, 1) both;
+}
+
+/* The title keeps at least 40% of the row even next to a long route line, so scanning the list never turns into reading fragments. */
+.assistRecordsList .rowText {
+  flex: 1 1 auto;
+  min-width: 40%;
+}
+
+/* The route line stays on the right of the row like the board, and gives way to the title when names are long: it ellipsises rather than widening the row. Its right edge is the toolbar's right edge. */
+.assistRecordsList .meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 58%;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+}
+
+.assistRecordsList .rowOpenable:hover {
+  background: var(--collab-surface);
+  box-shadow: none;
+}
+
+.assistRecordsList .rowSelected + .rowSelected {
+  box-shadow: none;
+}
+
+/* The "..." replaces the route line on hover, exactly as the board's rows do: the swap must not let both share the space or the route line would jump inwards. Its right edge lands on the same line as the route line. */
+.assistRecordsList .moreButton {
+  position: absolute;
+  top: 50%;
+  right: 16px;
+  translate: 0 -50%;
+}
+
+.assistRecordsList .menu {
+  top: 38px;
+  right: 16px;
+  min-width: min(148px, calc(100% - 32px));
+  max-width: calc(100% - 32px);
 }
 
 .assistRecordsEmpty {

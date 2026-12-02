@@ -2338,7 +2338,8 @@ const CollabBoard = memo(function CollabBoard(props: {
 });
 
 /**
- * A row of assist on the board: an "assist" tag plus what is to be done, with the end of the row stating who asked whom, which Agent executes it and the current state.
+ * A row in assist history: title and background first, followed by who asked whom, which Agent executes it and the current state.
+ * The action and the selection checkbox sit outside the text column.
  *
  * Like the task row, the "..." menu on the right can delete it and multi-select can check it. Deleting only removes it from your own list and the other side still sees it; an unfinished assist
  * cannot be deleted (withdraw or stop it first), has no menu and cannot be checked in multi-select. Without {@code onDelete} no menu appears.
@@ -2368,8 +2369,7 @@ export function AssistBoardRow(props: {
     agent,
     thread.attempt > 1 && assistIsOpen(thread.status)
       ? `${t("collab.assist.attemptLabel", { attempt: String(thread.attempt) })} ${status}`
-      : status,
-    stampLabel(taskStamp(thread.lastActiveAt), t)
+      : status
   ].filter(Boolean).join(" · ");
   const summary = thread.requests[0]?.reason ?? "";
   return (
@@ -2386,26 +2386,29 @@ export function AssistBoardRow(props: {
         if (deletable) props.onToggle?.();
       }}
     >
-      {props.selecting && deletable ? (
+      {props.selecting ? (
         <span className={styles.rowCheckSlot}>
-          <input
-            type="checkbox"
-            className={styles.rowCheck}
-            checked={Boolean(props.selected)}
-            aria-label={thread.title}
-            onClick={(event) => event.stopPropagation()}
-            onChange={() => props.onToggle?.()}
-          />
+          {deletable ? (
+            <input
+              type="checkbox"
+              className={styles.rowCheck}
+              checked={Boolean(props.selected)}
+              aria-label={thread.title}
+              onClick={(event) => event.stopPropagation()}
+              onChange={() => props.onToggle?.()}
+            />
+          ) : null}
         </span>
       ) : null}
       <div className={styles.rowText}>
-        <span className={styles.rowTitle}>
+        <span className={styles.rowTitle} title={thread.title}>
           <span className={styles.assistTag}>{t("collab.assist.tag")}</span>
           {thread.title}
         </span>
-        {summary ? <span className={styles.rowSummary}>{summary}</span> : null}
+        {summary ? <span className={styles.rowSummary} title={summary}>{summary}</span> : null}
       </div>
-      <span className={`${styles.meta} ${assistIsOpen(thread.status) ? styles.assistMetaOpen : ""}`}>{meta}</span>
+      {/* The route, the executing Agent and the state stay on the row's right; the time it last moved is not shown here */}
+      <span className={`${styles.meta} ${assistIsOpen(thread.status) ? styles.assistMetaOpen : ""}`} title={meta}>{meta}</span>
       {props.selecting || !deletable ? null : (
         <button
           type="button"
@@ -2481,6 +2484,7 @@ export function AssistRecordsDialog(props: {
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   // Closing clears everything: the next open is a complete history without the previous search term and checks.
   useEffect(() => {
@@ -2539,6 +2543,11 @@ export function AssistRecordsDialog(props: {
   const selectableIds = rows.filter((thread) => !assistIsOpen(thread.status)).map((thread) => thread.threadId);
   const allSelected = selectableIds.length > 0 && selectableIds.every((id) => selected.has(id));
   const chosen = rows.filter((thread) => selected.has(thread.threadId));
+
+  // Checking part of the rows shows the select-all box in the half-state rather than as unchecked.
+  useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = selected.size > 0 && !allSelected;
+  }, [selected, allSelected]);
   const emptyText = props.threads.length === 0
     ? t("collab.assist.recordsEmpty")
     : query && rows.length === 0 ? t("collab.assist.searchEmpty", { query }) : "";
@@ -2604,15 +2613,22 @@ export function AssistRecordsDialog(props: {
                 ) : null}
               </label>
             )}
-            <span className={styles.grow} />
             {selecting ? (
               <span className={styles.selectActions}>
+                {/* Select-all sits on the same vertical line as the checkbox of every row below */}
+                <input
+                  ref={selectAllRef}
+                  type="checkbox"
+                  className={styles.rowCheck}
+                  checked={allSelected}
+                  disabled={!selectableIds.length || bulkDeleting}
+                  aria-label={t(allSelected ? "collab.sessions.deselectAll" : "collab.sessions.selectAll")}
+                  title={t(allSelected ? "collab.sessions.deselectAll" : "collab.sessions.selectAll")}
+                  onChange={toggleAll}
+                />
                 <span className={styles.selectCount}>
                   {t("collab.sessions.selectedCount", { count: String(selected.size) })}
                 </span>
-                <Button size="sm" variant="ghost" disabled={!selectableIds.length || bulkDeleting} onClick={toggleAll}>
-                  {t(allSelected ? "collab.sessions.deselectAll" : "collab.sessions.selectAll")}
-                </Button>
                 <Button size="sm" variant="ghost" disabled={bulkDeleting} onClick={() => setSelecting(false)}>
                   {t("collab.cancel")}
                 </Button>
