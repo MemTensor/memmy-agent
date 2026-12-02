@@ -11,8 +11,8 @@ export const session = z.object({
 });
 export const index = session.extend({ size: z.number().int().min(1).max(50).default(8) });
 export const search = session.extend({
-  turn_id: id, query: z.string().trim().min(1), domains: z.array(id).nonempty().optional(),
-  limit: z.number().int().min(1).max(25).default(9),
+  turn_id: id, query: z.string().trim().min(1),
+  limit: z.number().int().min(1).max(30).default(10),
   include_index: z.boolean().optional()
 }).strict();
 const message = z.object({

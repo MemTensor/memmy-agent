@@ -10,6 +10,7 @@ const error = (code: string, message: string) => Object.assign(new Error(message
 const codeOf = (e: unknown) => e instanceof Error && "code" in e ? String(e.code) : "memory_layer_unavailable";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const rows = (value: unknown) => records.parse(value ?? []);
+const PROJECT_GROUPS = ["topics", "decisions", "experiences", "timelines", "episodes", "messages"] as const;
 const conversationId = (s: Session) => s.conversation_id.startsWith(s.source + ":") ? s.conversation_id : s.source + ":" + s.conversation_id;
 const segment = (id: string) => {
   if (id === "." || id === "..") throw error("invalid_argument", "Invalid resource ID");
@@ -62,7 +63,7 @@ export class ProjectMemoryService {
     return { projects: result.lists.projects!, degraded: result.degraded };
   }
 
-  private async readBatches(a: Account, s: Session, ids: string[], path: string, body: Data, fields: string[], turn?: string) {
+  private async readBatches(a: Account, s: Session, ids: string[], path: string, body: Data, fields: readonly string[], turn?: string) {
     const batches: string[][] = [];
     for (let i = 0; i < ids.length; i += 20) batches.push(ids.slice(i, i + 20));
     type Result = { lists: Record<string, Data[]>; degraded: unknown[] };
@@ -71,8 +72,9 @@ export class ProjectMemoryService {
     const read = async (project_ids: string[]): Promise<Result> => {
       try {
         const data = await this.request(a, path, { ...body, project_ids });
+        const groups = path === "search" ? record.parse(data.project_mem) : data;
         const lists = Object.fromEntries(fields.map(field => [field,
-          rows(data[field]).filter(row => project_ids.includes(String(row.project_id)))]));
+          rows(groups[field]).filter(row => project_ids.includes(String(row.project_id)))]));
         return { lists, degraded: Array.isArray(data.degraded) ? data.degraded : [] };
       } catch (e) {
         const code = codeOf(e);
@@ -96,24 +98,25 @@ export class ProjectMemoryService {
     const ids = this.scope.projects(a.id, s, s.turn_id, true);
     const wantIndex = s.include_index && this.scope.needsIndex(a.id, s);
     const [found, index] = await Promise.all([
-      this.readBatches(a, s, ids, "search", { conversation_id: conversationId(s), query: s.query, domains: s.domains,
-        limit: s.limit, project_result_format: "topic" }, ["topic_detail_list", "project_evidence_list"], s.turn_id),
+      this.readBatches(a, s, ids, "search", { conversation_id: conversationId(s), query: s.query,
+        limit: s.limit }, PROJECT_GROUPS, s.turn_id),
       wantIndex ? this.index(a, s, 8, s.turn_id) : { projects: [], degraded: [] }
     ]);
     if (wantIndex && ids.length && !index.degraded.length) this.scope.markIndex(a.id, s, false);
     const current = this.scope.projects(a.id, s, s.turn_id);
     const visible = (list: Data[]) => list.filter(item => this.current()?.id === a.id && current.includes(String(item.project_id)));
-    const topics = visible(found.lists.topic_detail_list!).slice(0, s.limit);
-    const evidence = visible(found.lists.project_evidence_list!).slice(0, s.limit);
+    const projectMemory = Object.fromEntries(PROJECT_GROUPS.map(group => [
+      group, visible(found.lists[group]!).slice(0, s.limit)
+    ]));
     const remember = this.db.prepare(`INSERT OR IGNORE INTO project_memory_references
       (account,source,conversation,turn,project,memory,origin,kind) VALUES(?,?,?,?,?,?,?,?)`);
-    for (const item of evidence) {
-      if (typeof item.window_key !== "string" || typeof item.conversation_key !== "string") continue;
+    for (const item of projectMemory.messages!) {
+      if (typeof item.message_id !== "string" || typeof item.conversation_id !== "string") continue;
       remember.run(a.id, s.source, s.conversation_id, s.turn_id,
-        String(item.project_id), item.window_key, item.conversation_key, "window");
+        String(item.project_id), item.message_id, item.conversation_id, "message");
     }
     return {
-      topic_detail_list: topics, project_evidence_list: evidence,
+      project_mem: projectMemory,
       ...(wantIndex ? { projects: visible(index.projects) } : {}), degraded: [...found.degraded, ...index.degraded]
     };
   }
@@ -243,7 +246,7 @@ export class ProjectMemoryService {
 
   async readTurnItem(a: Account, s: Session & { turn_id: string; project_id: string; memory_id: string; source_read?: SourceRead }) {
     const refs = this.db.prepare(`SELECT origin,kind FROM project_memory_references
-      WHERE account=? AND source=? AND conversation=? AND turn=? AND project=? AND memory=? LIMIT 2`)
+      WHERE account=? AND source=? AND conversation=? AND turn=? AND project=? AND memory=? AND kind='window' LIMIT 2`)
       .all(a.id, s.source, s.conversation_id, s.turn_id, s.project_id, s.memory_id);
     if (refs.length > 1) throw error("conflict", "Ambiguous project reference; specify the source conversation and kind");
     const ref = refs[0];

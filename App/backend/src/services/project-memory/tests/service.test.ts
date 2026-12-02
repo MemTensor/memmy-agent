@@ -14,12 +14,15 @@ const add = { ...origin, turn_id: "t", submission_id: "submission", messages: [{
   { role: "assistant", content: "<memmy_memory_context>other project's note</memmy_memory_context>Fixed" }] };
 let account: string | null, db: DatabaseSync, app: ReturnType<typeof Fastify>, svc: ProjectMemoryService;
 const gateway = vi.fn();
+const projectMemory = (topics: object[] = [], messages: object[] = []) => ({
+  project_mem: { topics, decisions: [] as object[], experiences: [], timelines: [], episodes: [], messages }
+});
 beforeEach(() => {
   db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE app_settings(active_uuid TEXT);" + schema);
   account = "alice";
   gateway.mockReset().mockImplementation(async (_auth, _method, path, body) => {
-    if (path === "search") return { topic_detail_list: [...body.project_ids, "foreign"].map(id => ({ project_id: id, id })) };
+    if (path === "search") return projectMemory([...body.project_ids, "foreign"].map(id => ({ project_id: id, id })));
     if (path === "index") return { projects: body.project_ids.map(id => ({ project_id: id, topics: [] })) };
     if (path === "add") return { status: "running", task_id: "task-" + body.project_ids[0] };
     return {};
@@ -38,7 +41,7 @@ it.each(["memmy-agent", "codex", "hermes", "claude-code"])("pins %s to its launc
   bind("A"); bind("B", ["/work/repo/src"]); bind("C", ["/work/repo-old"]);
   const response = await post("search", { ...query, source, include_index: true });
   expect(response.statusCode).toBe(200);
-  expect(response.json().topic_detail_list.map(t => t.id)).toEqual(["A", "B"]);
+  expect(response.json().project_mem.topics.map(t => t.id)).toEqual(["A", "B"]);
   expect(response.json().projects).toHaveLength(2);
   expect(gateway.mock.calls.every(call => !JSON.stringify(call[3]).includes("/work"))).toBe(true);
   bind("D"); bind("B", []);
@@ -49,22 +52,22 @@ it.each(["memmy-agent", "codex", "hermes", "claude-code"])("pins %s to its launc
   expect(writes).toHaveLength(1);
   expect(writes[0]![3].messages[1]).toMatchObject({ content: "Fixed", id: expect.any(String), chat_time: expect.any(String) });
   expect((await post("add", { ...body, messages: [{ role: "user", content: "different" }] })).statusCode).toBe(409);
-  expect((await post("search", { ...query, source, cwd: "/work/repo-old", turn_id: "next" })).json().topic_detail_list.map(t => t.id)).toEqual(["A","D"]);
+  expect((await post("search", { ...query, source, cwd: "/work/repo-old", turn_id: "next" })).json().project_mem.topics.map(t => t.id)).toEqual(["A","D"]);
 });
 
 it("isolates accounts, unbound folders and workspaces, including a binding removed while reading", async () => {
   bind("A"); bind("B", [], ["ws"]);
   for (const cwd of ["/work/repo-old", undefined]) {
     const session = { ...query, conversation_id: String(cwd), cwd };
-    expect((await post("search", session)).json().topic_detail_list).toEqual([]);
+    expect((await post("search", session)).json().project_mem.topics).toEqual([]);
     expect((await post("add", { ...add, ...session, query: undefined })).json().submissions).toEqual([]);
   }
   expect(gateway).not.toHaveBeenCalled();
-  expect((await post("search", { ...query, workspace_id: "ws" })).json().topic_detail_list).toHaveLength(2);
-  gateway.mockImplementationOnce(async () => { bind("A", []); return { topic_detail_list: [{ project_id: "A", id: "private" }] }; });
-  expect((await post("search", query)).json().topic_detail_list).toEqual([]);
+  expect((await post("search", { ...query, workspace_id: "ws" })).json().project_mem.topics).toHaveLength(2);
+  gateway.mockImplementationOnce(async () => { bind("A", []); return projectMemory([{ project_id: "A", id: "private" }]); });
+  expect((await post("search", query)).json().project_mem.topics).toEqual([]);
   account = "bob";
-  expect((await post("search", query)).json().topic_detail_list).toEqual([]);
+  expect((await post("search", query)).json().project_mem.topics).toEqual([]);
   account = null;
   expect((await post("search", query)).statusCode).toBe(401);
   expect((await app.inject({ url: "/api/project-memory/bindings?project_id=A" })).statusCode).toBe(401);
@@ -80,7 +83,7 @@ it("accepts a startup folder on the first prompt and keeps that scope on later p
     await post("sessions/open", s);
     await post("search", { ...query, ...s, cwd: firstFolder });
     const later = await post("search", { ...query, ...s, cwd: laterFolder, turn_id: "next" });
-    expect(later.json().topic_detail_list.map(t => t.id)).toEqual(expected);
+    expect(later.json().project_mem.topics.map(t => t.id)).toEqual(expected);
   }
 });
 
@@ -146,39 +149,37 @@ it("retains readable projects when the gateway denies a multi-project batch", as
   bind("A"); bind("B");
   gateway.mockImplementation(async (_a,_m,_p,b) => {
     if (b.project_ids.includes("B")) throw Object.assign(new Error("private"), { code: "forbidden" });
-    return { topic_detail_list: [{ id: "1", project_id: "A" }] };
+    return projectMemory([{ id: "1", project_id: "A" }]);
   });
   const result = (await post("search", query)).json();
-  expect(result.topic_detail_list).toEqual([{ id: "1", project_id: "A" }]);
+  expect(result.project_mem.topics).toEqual([{ id: "1", project_id: "A" }]);
   expect(result.degraded).toEqual([{ project_id: "B", code: "forbidden" }]);
 });
 
-it("forwards the source conversation when reading a window and reports ambiguous references", async () => {
+it("forwards the search fields and records message provenance without caching contents", async () => {
   bind("A");
-  const hit = { project_id: "A", window_key: "w7", conversation_key: "source-1", source_refs: [] };
-  gateway.mockResolvedValueOnce({ project_evidence_list: [hit, { ...hit, project_id: "private" }] });
+  const hit = { project_id: "A", message_id: "m7", conversation_id: "source-1", content: "first", relativity: 1 };
+  const second = { ...hit, conversation_id: "source-2" };
+  const result = projectMemory([], [hit, second, { ...hit, project_id: "private" }]);
+  result.project_mem.decisions.push({ id: "d1", project_id: "A" });
+  gateway.mockResolvedValueOnce(result);
   const response = await post("search", query);
-  expect(response.json().project_evidence_list).toEqual([hit]);
-  expect(gateway.mock.lastCall![3].project_result_format).toBe("topic");
-  gateway.mockResolvedValueOnce({ project_id: "A", memory_id: hit.window_key, kind: "window", content: hit });
-  const target = { ...origin, turn_id: query.turn_id, project_id: "A", memory_id: hit.window_key };
-  expect((await post("read", target)).json().content).toEqual(hit);
-  const params = new URLSearchParams(gateway.mock.lastCall![2].split("?")[1]);
-  expect(params.get("source_conversation_id")).toBe(hit.conversation_key);
-  expect(params.get("kind")).toBe("window");
-  gateway.mockResolvedValueOnce({ project_id: "A", memory_id: hit.window_key, kind: "window", content: hit });
-  expect((await post("read", { ...target, source_read: { message_id: "other", source_path: "/content" } })).statusCode).toBe(404);
-  expect(gateway.mock.lastCall![2]).toMatch(/^items\//);
-  gateway.mockResolvedValueOnce({ project_evidence_list: [{ ...hit, conversation_key: "source-2" }] });
-  await post("search", query);
-  expect((await post("read", target)).statusCode).toBe(409);
+  expect(response.json().project_mem).toEqual({ ...result.project_mem, messages: [hit, second] });
+  expect(gateway.mock.lastCall![3]).toEqual({
+    project_ids: ["A"], conversation_id: "codex:s", query: query.query, limit: 10
+  });
+  expect(db.prepare("SELECT project,memory,origin,kind FROM project_memory_references ORDER BY origin").all()).toEqual([
+    { project: "A", memory: "m7", origin: "source-1", kind: "message" },
+    { project: "A", memory: "m7", origin: "source-2", kind: "message" }
+  ]);
+  expect((await post("search", { ...query, limit: 31 })).statusCode).toBe(400);
 });
 
 it("interleaves project ranks across batches of at most twenty bindings", async () => {
   for (let i = 0; i < 21; i++) bind("p" + String(i).padStart(2, "0"));
-  gateway.mockImplementation(async (_a, _m, _path, body) => ({ topic_detail_list:
-    [1, 2].map(rank => ({ id: body.project_ids[0] + "-" + rank, project_id: body.project_ids[0] })) }));
+  gateway.mockImplementation(async (_a, _m, _path, body) => projectMemory(
+    [1, 2].map(rank => ({ id: body.project_ids[0] + "-" + rank, project_id: body.project_ids[0] }))));
   const response = await post("search", { ...query, limit: 3 });
   expect(gateway.mock.calls.map(call => call[3].project_ids.length)).toEqual([20, 1]);
-  expect(response.json().topic_detail_list.map(item => item.id)).toEqual(["p00-1", "p20-1", "p00-2"]);
+  expect(response.json().project_mem.topics.map(item => item.id)).toEqual(["p00-1", "p20-1", "p00-2"]);
 });

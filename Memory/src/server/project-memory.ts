@@ -13,6 +13,12 @@ const logger = createMemoryLogger("project-memory");
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value.filter((r): r is Row => !!r && typeof r === "object") : [];
 const string = (value: unknown) => typeof value === "string" ? value : "";
 const join = (parts: string[]) => parts.join("\n\n");
+const PROJECT_GROUPS = ["topics", "decisions", "experiences", "timelines", "episodes", "messages"] as const;
+
+function projectRows(result: Row) {
+  const project = result.project_mem as Row | undefined;
+  return PROJECT_GROUPS.flatMap(group => rows(project?.[group]).map(item => ({ group, item })));
+}
 
 export class DesktopProjectMemory {
   async call(path: string, body: Row, required = false): Promise<Row> {
@@ -92,7 +98,7 @@ export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row>
   const settled = local.then(value => ({ value }), error => ({ error }));
   const project = cloud.catch((): Row => ({ degraded: ["desktop_unavailable"] })).then(found => ({
     found,
-    hasEvidence: rows(found.topic_detail_list).length > 0 || rows(found.project_evidence_list).length > 0 ||
+    hasEvidence: projectRows(found).length > 0 ||
       rows(found.projects).some(p => rows(p.topics).length > 0)
   }));
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -146,48 +152,45 @@ function* evidenceRenderings(item: Row, key: string) {
 type Section = InjectedContext["sections"][number];
 type Ranked = { key: string; parts: () => Iterable<string>; rank: number; project: boolean; exact: boolean; section?: Section };
 
-function* topicRenderings(topic: Row, key: string) {
-  const entries = (field: string): Row[] => rows(topic[field]).map(item => ({
-    ...item, ...(typeof item.id === "string" ? { id: reference(string(topic.project_id), item.id) } : {})
-  }));
-  const history = entries("decisions").map(d => ({ ...d, ...(Array.isArray(d.history) ? { history: [...d.history] } : {}) }));
-  const experiences = entries("experiences");
-  const timeline = entries("timeline");
-  const heading = [key, string(topic.topic_name), string(topic.topic_summary), string(topic.topic_description)].filter(Boolean);
-  for (;;) {
-    yield [...heading, ...[history, experiences, timeline].filter(a => a.length).map(a => JSON.stringify(a))].join("\n");
-    if (timeline.length) timeline.pop();
-    else if (experiences.length) experiences.pop();
-    else {
-      const oldest = history.filter(d => Array.isArray(d.history) && d.history.length)
-        .sort((a, b) => String(a.history?.[0]?.time ?? "").localeCompare(String(b.history?.[0]?.time ?? "")))[0];
-      if (!oldest) return;
-      oldest.history!.shift();
-    }
+function* structuredRenderings(item: Row, key: string) {
+  const heading = [key, string(item.topic_name), string(item.content), string(item.topic_description)]
+    .filter(Boolean).join("\n");
+  const details = ["history", "conflicts", "sources"].flatMap(field =>
+    rows(item[field]).map(detail => ({ field, detail }))
+  );
+  while (details.length) {
+    yield heading + "\n" + details.map(({ field, detail }) => field + ": " + JSON.stringify(detail)).join("\n");
+    details.pop();
   }
+  yield* evidenceRenderings({ content: heading.slice(key.length).trimStart() }, key);
 }
 
 // Local retrieval's hits establish rank. Sections are the indivisible pieces actually shown to the model.
 export function mixProjectRecall(local: { injectedContext: InjectedContext; hits: RecallHit[]; sourceMemoryIds: string[] }, cloud: Row, query: string, budget = 3000) {
-  const topics = rows(cloud.topic_detail_list);
-  const evidence = rows(cloud.project_evidence_list);
-  const indices: Row[] = rows(cloud.projects).flatMap(p => rows(p.topics).map(t => ({
-    ...t, project_id: p.project_id, topic_description: t.latest_progress ?? t.topic_description
+  const indices: ReturnType<typeof projectRows> = rows(cloud.projects).flatMap(p => rows(p.topics).map(t => ({
+    group: "topics" as const,
+    item: { ...t, project_id: p.project_id, content: t.topic_summary,
+      topic_description: t.latest_progress ?? t.topic_description }
   })));
   const seen = new Set<string>();
   const anchors = [...query.matchAll(/`([^`]+)`|\b(\d{3})\b|\b([A-Za-z_][\w]*[._/][\w./]+)\b/g)]
     .map(m => ({ text: m[1] ?? m[2] ?? m[3]!, numeric: !!m[2] }));
   const exact = (text: string) => anchors.some(a => a.numeric ? new RegExp("\\b" + a.text + "\\b").test(text) : text.includes(a.text));
   const candidates: Ranked[] = [];
-  for (const item of [...topics, ...evidence, ...indices]) {
-    const project = string(item.project_id), id = string(item.window_key ?? item.id ?? item.topic_id);
-    if (!project || !id) continue;
-    const key = reference(project, id);
-    const isTopic = !("window_key" in item);
-    const identity = JSON.stringify([key, item.conversation_key, isTopic]);
-    if (seen.has(identity)) continue;
-    seen.add(identity);
-    const parts = () => isTopic ? topicRenderings(item, key) : evidenceRenderings(item, key);
+  for (const { group, item } of [...projectRows(cloud), ...indices]) {
+    const project = string(item.project_id);
+    const message = group === "messages";
+    const id = string(message ? item.message_id : item.id ?? item.topic_id);
+    const conversation = string(item.conversation_id);
+    if (!project || !id || (message && !conversation)) continue;
+    const key = message
+      ? "project-message:" + [project, conversation, id].map(encodeURIComponent).join(":")
+      : reference(project, id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const parts = () => message || group === "episodes"
+      ? evidenceRenderings(item, key)
+      : structuredRenderings(item, key);
     candidates.push({ key, rank: candidates.length + 1, exact: exact(parts().next().value ?? ""), project: true, parts });
   }
   if (!candidates.length) return { injectedContext: local.injectedContext, sourceMemoryIds: local.sourceMemoryIds, degraded: cloud.degraded ?? [] };
