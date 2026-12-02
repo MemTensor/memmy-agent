@@ -99,10 +99,10 @@ describe("ComputerHistoryTool", () => {
   it("resolves retained child streams for a rollup and reports partial coverage", async () => {
     const rollup = { ...history, id: "rollup", sourceType: "rollup", eventStreamPath: null, coveredHistoryIds: [history.id, "expired", "missing"] };
     const searchHistories = vi.fn(() => [{ history: rollup, score: 5, matchedTerms: [] }]);
-    const snapshot = vi.fn(() => ({ histories: [rollup, history, { ...history, id: "expired", eventStreamPath: null }] }));
-    const result = JSON.parse(await new ComputerHistoryTool({ searchHistories, snapshot } as any).execute({ query: "today" }));
+    const timelineSnapshot = vi.fn(() => ({ histories: [rollup, history, { ...history, id: "expired", eventStreamPath: null }] }));
+    const result = JSON.parse(await new ComputerHistoryTool({ searchHistories, timelineSnapshot } as any).execute({ query: "today" }));
 
-    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(timelineSnapshot).toHaveBeenCalledTimes(1);
     expect(result.matches[0]).toMatchObject({
       event_stream_path: null,
       covered_history_ids: [history.id, "expired", "missing"],
@@ -138,7 +138,7 @@ describe("ComputerHistoryTool", () => {
     const rollup = { ...history, sourceType: "rollup", eventStreamPath: null, coveredHistoryIds: ids, markdown: frontmatter + body };
     const result = JSON.parse(await new ComputerHistoryTool({
       searchHistories: () => [{ history: rollup, score: 5, matchedTerms: ["milestone"] }],
-      snapshot: () => ({ histories: [] }),
+      timelineSnapshot: () => ({ histories: [] }),
     } as any).execute({ query: "milestone" }));
 
     expect(result.matches[0].summary).toBe(body);

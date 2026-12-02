@@ -1,3 +1,4 @@
+import { legacyHistoryUsageRecovery } from "../../../integrations/byok-token-usage/register.js";
 import type { EventCaptureSubscription, CaptureCheckpoint, CaptureRange } from "../core/event-capture-source.js";
 import { CaptureCoverageGaps } from "../core/coverage-gaps.js";
 import { checkpointWriter, type RecorderFence } from "../core/writer-checkpoint.js";
@@ -11,23 +12,22 @@ import {
 } from "./settings-store.js";
 import {
   DEFAULT_OBSERVATION_SETTINGS,
+  SENSITIVE_MESSAGE_APP_BUNDLE_IDS,
   evaluateObservation,
   parseObservationSettings,
   type ObservationSettings,
 } from "./observation-settings.js";
 import {
   applicationsFromMarkdown,
-  applyNarrative,
   compactEventEvidence,
   isNarrated,
-  writeSegmentNarrative,
   type WeChatNameMap,
 } from "./summary-writer.js";
-import type { LLMRuntimeResolver } from "../../../utils/llm-runtime.js";
-import { discoverMemmyOutputLanguage, type MemmyOutputLanguage } from "../../../memmy-memory/discovery.js";
 import { readHistoryPermissions, openHistoryPermission, type HistoryPermissions, type HistoryPermission } from "./permissions.js";
 import {
+  frontmatterValue as readFrontmatterValue,
   alignedId,
+  instantId,
   SIX_HOUR_MS,
   isLocalSixHourWindow,
   isSixHourWindowClosed,
@@ -48,7 +48,8 @@ import { ApplicationIconReader } from "./application-icon.js";
 import { WindowsApplicationIconReader } from "../win/application-icon.js";
 import { isPersonalWeChatHistorySupported } from "../platform.js";
 import { isWindows11, listWindowsApplications } from "../win/win11.js";
-import { HistoryMemoryAdapter, type HistoryEvidence, type HistorySkillGroup } from "../memory-adapter.js";
+import { HistoryMemoryAdapter, type ChatSource, type HistoryEvidence, type LinkedL1Summary, type HistorySkillGroup } from "../memory-adapter.js";
+import { markdownEvidenceHash, sourceMarkdown, withL1Summary } from "./l1-markdown.js";
 import { historyEvidenceSummary } from "../memory-evidence-summary.js";
 import { isCaptureInterruptionRecord, renderSummary } from "./summarize-history.js";
 import { writeWorkflowCandidate } from "../../computer-use/extract-workflow-candidate.js";
@@ -125,7 +126,7 @@ export interface ComputerHistoryEntry {
   markdown: string;
   filePath: string;
   /** Whether the readable account covers the latest available source version. */
-  summaryStatus?: "ready" | "pending";
+  summaryStatus?: "ready" | "pending" | "skipped";
   replayPlan?: ComputerHistoryReplayPlan | null;
 }
 
@@ -217,8 +218,6 @@ const RECORDER_RECONNECT_DELAYS_MS = [500, 1_500, 5_000] as const;
 const RECORDER_RECONNECT_STABLE_MS = 60_000;
 const RECORDER_EXIT_DRAIN_MS = 1_000;
 const SEGMENTS_DIRECTORY_NAME = "segments";
-// Enough of a stream that a summary of it says something.
-const LIVE_NARRATION_MIN_BYTES = 4_000;
 const CAPTURE_HEARTBEAT_TIMEOUT_MS = 60_000;
 const CAPTURE_ISSUE_RECOVERY_MS = 30_000;
 const RECORDER_HEALTH_PREFIX = "[recorder-health] ";
@@ -255,20 +254,17 @@ function completeRawEvidence(raw: Buffer): string {
   // treating a truncated line as a complete source version.
   return compactEventEvidence(text.split("\n"), { purpose: "retention" });
 }
-// How many preceding windows the model is shown, so it can relate this one to them.
-const PRIOR_SUMMARY_COUNT = 2;
 // Reads retry every poll; only this many failures in a row ask the user to reconnect.
 const WECHAT_READ_FAILURES_BEFORE_ERROR = 4;
 // The saved keys no longer open the databases, so retrying cannot recover.
 const WECHAT_KEY_FAILURES = new Set(["database_key_rejected", "database_key_missing", "invalid_database_key"]);
 // A pinned segment keeps its raw events past the retention window.
 const PIN_MARKER = ".pinned";
-
-// Six-hour rollups reuse completed ten-minute summaries, but are narrated only
-// after the whole local window closes.
-
+const SUMMARY_MODEL_UNAVAILABLE = "Computer History summary model is unavailable. Configure a Memory summary model in Memmy settings.";
 
 interface MarkdownEntry {
+  sourceDigest: string;
+  revision: string;
   id: string;
   title: string;
   description: string | null;
@@ -334,6 +330,7 @@ function entryInstant(id: string, markdown: string, modifiedAt: Date): string {
 
 /** Whether this summary is one the machine produced and the model must write. */
 interface CachedEntry {
+  ctimeMs: number;
   mtimeMs: number;
   size: number;
   entry: MarkdownEntry;
@@ -357,6 +354,13 @@ export function clientSnapshot(snapshot: ComputerHistorySnapshot): ComputerHisto
       return sent as ComputerHistoryEntry;
     }),
   };
+}
+
+function capturedEvidenceBody(markdown: string): string {
+  const body = markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/u, "")
+    .split(/^## Citations[ \t]*$/mu)[0].replace(/^## Memory summary[ \t]*$/mu, "")
+    .replace(/<!-- skipped malformed JSONL lines:[^>]*-->/gu, "").trim();
+  return body === "（尚未生成）" ? "" : body;
 }
 
 function isMachineSummary(sourceType: ComputerHistorySourceType): boolean {
@@ -616,25 +620,11 @@ export class ComputerHistoryDemoService {
   private readonly skillGroupCache = new Map<string, { revision: string; group: HistorySkillGroup | null }>();
   private readonly applicationIcons: ApplicationIconReader;
   private readonly windowsApplicationIcons: WindowsApplicationIconReader;
-  private llmRuntime: LLMRuntimeResolver | null = null;
-  private readonly summaryLanguage: () => MemmyOutputLanguage | undefined;
-  /** Coalesce only an active pass, so failures remain eligible for retry. */
-  private backfill: Promise<number> | null = null;
-  private summaryRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private shuttingDown = false;
-  /** A deletion or a newer input invalidates every older model response. */
-  private readonly summaryVersions = new Map<string, number>();
-  private readonly summaryJobs = new Map<string, {
-    version: number;
-    runtime: LLMRuntimeResolver;
-    language: MemmyOutputLanguage | undefined;
-    promise: Promise<boolean>;
-  }>();
+  private stopWatchingFirstActivity?: () => void;
+  private maintenanceTimer: ReturnType<typeof setInterval> | undefined;
   private narrationError: string | null = null;
-  private narrationErrorCategory: "quota_exhausted" | null = null;
   private modelSource: "account" | "byok" | null = null;
-  /** Coalesce open-segment narration without suppressing later input versions. */
-  private readonly narratedOpenSegments = new Set<string>();
   private readonly markdownCache = new Map<string, Map<string, CachedEntry>>();
   private permissions: HistoryPermissions | undefined;
   private readonly permissionReader: typeof readHistoryPermissions;
@@ -676,8 +666,6 @@ export class ComputerHistoryDemoService {
     observationSettingsFile?: string;
     weChatConsentFile?: string;
     permissionReader?: typeof readHistoryPermissions;
-    /** Read at request and commit time so App language changes need no recorder restart. */
-    summaryLanguage?: () => MemmyOutputLanguage | undefined;
   } = {}) {
     this.recorderScript = input.recorderScript ?? moduleFile("record-human-history.js");
     const memmyHome = process.env.MEMMY_HOME?.trim() || path.join(os.homedir(), ".memmy");
@@ -693,7 +681,6 @@ export class ComputerHistoryDemoService {
     this.applicationIcons = new ApplicationIconReader();
     this.windowsApplicationIcons = new WindowsApplicationIconReader();
     this.permissionReader = input.permissionReader ?? readHistoryPermissions;
-    this.summaryLanguage = input.summaryLanguage ?? discoverMemmyOutputLanguage;
     this.liveSummaryIntervalMs = boundedInterval(
       process.env.MEMMY_COMPUTER_HISTORY_LIVE_SUMMARY_INTERVAL_MS,
       60_000,
@@ -703,7 +690,10 @@ export class ComputerHistoryDemoService {
     this.memoryAdapter = new HistoryMemoryAdapter({
       historyDirectory: this.historyDirectory,
       enabled: () => true,
-      listEvidence: () => this.memoryEvidence(),
+      listEvidence: onError => this.memoryEvidence(onError),
+      chatConsentId: () => this.weChatConsent.read().consentId,
+      onSummaries: (items, consentAtRequest, page) => this.applyL1Summaries(items, consentAtRequest, page),
+      mayUpload: item => !item.requiresWeChatConsent || this.weChatConsent.read().consentId === item.requiresWeChatConsent,
       listSkillGroups: () => this.memorySkillGroups(),
       onSkillCandidate: (group, skillId, previousSkillId) => this.updateSkillGroupLinks(group, skillId, previousSkillId),
     });
@@ -1079,7 +1069,7 @@ export class ComputerHistoryDemoService {
         throw error;
       }
       if (this.observationState === "running") this.startWeChatPolling();
-      if (this.llmRuntime) this.retrySummariesInBackground();
+      this.memoryAdapter.schedule();
     } else {
       this.weChatConsent.revoke();
       this.clearWeChatPolling();
@@ -1207,10 +1197,9 @@ export class ComputerHistoryDemoService {
       const appended = appendWeChatMessagesToHistory(this.segmentsDirectory,
         segment.eventsFile, batch.messages);
       reader.acknowledge(batch.nextCursor, batch.consentId);
-      // Refreshing the name map can repair an earlier raw id, so re-narrate the
-      // segment when names improved even if no new message was appended.
+      // Refresh the evidence when the reader resolves a previously unknown name.
       const namesChanged = this.persistWeChatNames(batch.names);
-      if (appended || namesChanged) this.invalidateSummary(segment.historyFile);
+      if (appended || namesChanged) this.liveSummarySignature = null;
       this.weChatError = null;
       this.weChatReadFailures = 0;
     } catch (error) {
@@ -1252,34 +1241,6 @@ export class ComputerHistoryDemoService {
     this.weChatPollTimer = null;
   }
 
-  /**
-   * The summaries immediately before this one, oldest first.
-   *
-   * Without them the model has nothing to relate a window to, and any account
-   * of what preceded it would be invention.
-   */
-  private priorSummaries(historyId: string): string[] {
-    let names: string[];
-    try {
-      names = fs.readdirSync(this.historyDirectory);
-    } catch {
-      return [];
-    }
-    return names
-      .filter((name) => name.endsWith("-10min-summary.md") && name < `${historyId}.md`)
-      .sort()
-      .slice(-PRIOR_SUMMARY_COUNT)
-      .map((name) => {
-        try {
-          return fs.readFileSync(path.join(this.historyDirectory, name), "utf8");
-        } catch {
-          return "";
-        }
-      })
-      .filter((markdown) => markdown && isNarrated(markdown)
-        && (this.weChatConsent.read().enabled || !markdown.includes("com.tencent.xinWeChat")));
-  }
-
   /** An application's icon for the timeline, as a data URL. */
   applicationIcon(bundleId: string): Promise<string | null> {
     return isWindows11()
@@ -1307,46 +1268,238 @@ export class ComputerHistoryDemoService {
     }
   }
 
-  private memoryEvidence(): HistoryEvidence[] {
-    return this.readMarkdownDirectory(this.historyDirectory)
-      .filter((entry) => isNarrated(entry.markdown) && (
-        (entry.summaryWindow === "10min"
-          && readSourceType(entry.markdown) === "captured"
-          && readFrontmatterValue(entry.markdown, "status") === "completed")
-        || (entry.summaryWindow === "6h"
-          && readSourceType(entry.markdown) === "rollup"
-          && entry.coveredHistoryIds.length > 0
-          && instantFromId(entry.id) !== null
-          && isSixHourWindowClosed(instantFromId(entry.id)!))
-      ))
+  private isClosedEvidence(file: string, markdown: string): boolean {
+    if (file.endsWith("-10min-summary.md")) return !!canonicalSegmentId(path.basename(file, ".md")) && readSourceType(markdown) === "captured"
+      && readFrontmatterValue(markdown, "status") === "completed";
+    const at = instantFromId(path.basename(file));
+    return file.endsWith("-6h-summary.md") && readSourceType(markdown) === "rollup" && at !== null && isSixHourWindowClosed(at)
+      && rollupCoveredHistoryIds(markdown, path.basename(file, ".md")).length > 0;
+  }
+
+  private isClosedHistoryEntry(entry: MarkdownEntry): boolean {
+    if (this.isClosedEvidence(entry.filePath, entry.markdown)) return true;
+    // Early captures could outlive their raw directory without a status field.
+    // Their standing body can still reach L1 once the original time bucket is over.
+    if (!canonicalSegmentId(entry.id) || readSourceType(entry.markdown) !== "captured"
+      || readFrontmatterValue(entry.markdown, "status") !== null) return false;
+    const start = instantFromId(entry.id);
+    return start !== null && start.getTime() + SEGMENT_DURATION_MS <= Date.now()
+      && this.segmentDirectoryFor(entry.id) === null && !fs.existsSync(entry.filePath + ".staging");
+  }
+
+  /** Read a newer finalization without replacing the readable Markdown beside it. */
+  private evidenceEntry(entry: MarkdownEntry): MarkdownEntry & { staged?: boolean } {
+    const staged = entry.filePath + ".staging";
+    const prepared = fs.existsSync(staged) ? readText(staged) : null;
+    let markdown = sourceMarkdown(entry.markdown);
+    let revision = entry.revision;
+    let fromStage = false;
+    if (prepared && evidenceSourceId(entry.id, prepared) === evidenceSourceId(entry.id, entry.markdown)
+      && this.isClosedEvidence(entry.filePath, prepared) && this.preservesRollupCoverage(entry.filePath, prepared)) {
+      const at = fs.statSync(staged).mtime.toISOString();
+      if (at > revision) { markdown = prepared; revision = at; fromStage = true; }
+    }
+    const original = markdown;
+    if (entry.summaryWindow === "10min" && readFrontmatterValue(markdown, "status") === "completed"
+      && markdown.includes("（尚未生成）") && !capturedEvidenceBody(markdown)) {
+      const retained = this.readRetentionCheckpoint(entry.id);
+      if (retained?.evidence && retained.rawSha256 === readFrontmatterValue(markdown, "summary_input_sha256")) {
+        markdown = markdown.replace(/^（尚未生成）[ \t]*$/mu, () => retained.evidence.slice(0, 16_000));
+      }
+    }
+    const sourceDigest = fromStage || markdown !== original ? markdownEvidenceHash(markdown) : entry.sourceDigest;
+    revision = this.memoryAdapter.evidenceRevision(evidenceSourceId(entry.id, markdown), revision, sourceDigest);
+    if (markdown === entry.markdown) return { ...entry, revision, sourceDigest, staged: fromStage };
+    return { ...entry, markdown, revision, sourceDigest, staged: fromStage, title: readFrontmatterValue(markdown, "title") ?? entry.id,
+      applications: applicationsFromMarkdown(markdown), description: nullableFrontmatterValue(markdown, "description"),
+      coveredHistoryIds: rollupCoveredHistoryIds(markdown, entry.id) };
+  }
+
+  private applyL1Summaries(items: ReadonlyMap<string, LinkedL1Summary>, consentAtRequest: string | null = null,
+    pageRevisions: ReadonlyMap<string, string> = new Map()): void {
+    const entries = this.readMarkdownDirectory(this.historyDirectory);
+    const byId = new Map(entries.map(entry => [entry.id, entry]));
+    const chatAllowed = !!consentAtRequest && this.weChatConsent.read().consentId === consentAtRequest;
+    const errors: string[] = [];
+    // Everything after status retrieval is synchronous with recorder finalization and deletion.
+    for (const [id, summary] of items) {
+      try {
+        const entry = byId.get(historyIdForSource(id));
+        if (!entry || evidenceSourceId(entry.id, entry.markdown) !== id || entry.filePath === this.segment?.historyFile || fs.existsSync(entry.filePath + ".deleted")) continue;
+        const evidence = this.evidenceEntry(entry);
+        if (!this.isClosedHistoryEntry(evidence) || evidence.revision !== summary.revision) continue;
+        const staged = entry.filePath + ".staging";
+        const fromStage = evidence.staged;
+        if (!fromStage && readFrontmatterValue(readText(staged) ?? "", "status") === "incomplete") continue;
+        const access = this.evidenceAccess(evidence, parent => {
+          const source = byId.get(parent);
+          return source && this.evidenceEntry(source);
+        }, "writeback", summary.parentRevisions, pageRevisions);
+        if (!access || (access.requiresChat && !chatAllowed)) continue;
+        if (!fromStage && readFrontmatterValue(entry.markdown, "evidence_revision") === summary.revision
+          && readFrontmatterValue(entry.markdown, "l1_memory_id") === summary.memoryId && entry.title === summary.title && entry.description === summary.text) continue;
+        if (!this.evidenceStillCurrent(evidence)) continue;
+        const text = withL1Summary(evidence.markdown, summary);
+        atomicWriteText(entry.filePath, text, Math.max(Date.parse(summary.revision), fs.statSync(entry.filePath).mtime.getTime() + 1));
+        if (fromStage) fs.unlinkSync(staged);
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (errors.length) throw new Error(errors.join("; "));
+  }
+
+  private evidenceAccess(entry: MarkdownEntry, parentFor: (id: string) => MarkdownEntry | undefined,
+    mode: "upload" | "writeback", remoteParents?: Array<[string, string]>, pageRevisions?: ReadonlyMap<string, string>):
+    { requiresChat: boolean; source: ChatSource } | undefined {
+    const source = this.chatSource(entry);
+    let requiresChat = source === "wechat";
+    if (entry.summaryWindow !== "6h") return { requiresChat, source };
+    const expected = readFrontmatterValue(entry.markdown, "parent_revision_hash");
+    const savedIds = readFrontmatterValue(entry.markdown, "memory_parent_source_ids")?.split(",");
+    if (!entry.coveredHistoryIds.length || (savedIds && savedIds.length !== entry.coveredHistoryIds.length)) return;
+    if (remoteParents !== undefined && (!Array.isArray(remoteParents) || remoteParents.length !== entry.coveredHistoryIds.length)) return;
+    const versions: string[][] = [];
+    for (const [index, parent] of entry.coveredHistoryIds.entries()) {
+      const file = path.join(this.historyDirectory, parent + ".md");
+      if (this.segment?.historyFile === file) return;
+      const current = parentFor(parent);
+      const currentId = current && evidenceSourceId(parent, current.markdown);
+      const sourceId = savedIds?.[index] ?? currentId ?? parent;
+      if (historyIdForSource(sourceId) !== parent || (currentId && currentId !== sourceId)) return;
+      if (current) {
+        if (!this.isClosedHistoryEntry(current) || !this.evidenceStillCurrent(current)) return;
+      } else if (fs.lstatSync(file, { throwIfNoEntry: false }) || fs.lstatSync(file + ".staging", { throwIfNoEntry: false })) return;
+      const local = current && { revision: current.revision, source: this.chatSource(current),
+        rawDigest: readFrontmatterValue(current.markdown, "summary_input_sha256") ?? undefined };
+      // The upload loop confirms local parents before it posts the rollup.
+      const version = local && mode === "upload" ? local : this.memoryAdapter.rollupParent(sourceId, local);
+      if (!current && !this.missingParentRecordingMatches(parent, sourceId, version?.rawDigest)) return;
+      if (!version) {
+        // Legacy prose may be uploaded with consent; writing new prose needs a comparable local version.
+        if (expected || mode === "writeback") return;
+        requiresChat = true;
+        continue;
+      }
+      // A hashless historical account cannot cover a parent revised after that account was saved.
+      if (!expected && Date.parse(version.revision) > Date.parse(entry.revision)) return;
+      if (mode === "writeback") {
+        // Older Memory versions can prove a parent only if its terminal revision came in this same response.
+        const pair = remoteParents?.[index];
+        if (remoteParents ? !Array.isArray(pair) || pair[0] !== sourceId || pair[1] !== version.revision
+          : pageRevisions?.get(sourceId) !== version.revision) return;
+      }
+      if ((!current && !expected) || version.source !== "other") requiresChat = true;
+      versions.push([sourceId + ".md", version.revision]);
+    }
+    if (expected && expected !== hashText(JSON.stringify(versions))) return;
+    return { requiresChat, source };
+  }
+
+  private missingParentRecordingMatches(id: string, sourceId: string, digest?: string): boolean {
+    const dir = path.join(this.segmentsDirectory, canonicalSegmentId(id)!);
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return true;
+    if (this.segmentDirectoryFor(id) !== dir) return false;
+    const metadataFile = path.join(dir, "metadata.json");
+    // Early recordings used the time bucket itself as identity and had no metadata file.
+    const metadataStat = fs.lstatSync(metadataFile, { throwIfNoEntry: false });
+    if (metadataStat && !metadataStat.isFile()) return false;
+    const metadata = metadataStat ? JSON.parse(fs.readFileSync(metadataFile, "utf8")) : {};
+    if ((metadata.state !== undefined && metadata.state !== "closed") || (metadata.memorySourceRecordId ?? id) !== sourceId) return false;
+    const events = path.join(dir, "events.jsonl");
+    const stat = fs.lstatSync(events, { throwIfNoEntry: false });
+    return !stat || (stat.isFile() && !!digest && /^[a-f0-9]{64}$/u.test(digest) && hashBytes(fs.readFileSync(events)) === digest);
+  }
+
+  private evidenceStillCurrent(entry: MarkdownEntry): boolean {
+    const segmentId = canonicalSegmentId(entry.id);
+    if (!segmentId) return true; // A rollup is checked through its parents.
+    const dir = path.join(this.segmentsDirectory, segmentId);
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return true;
+    if (this.segmentDirectoryFor(entry.id) !== dir) return false;
+    // Retention may remove the stream. A permission error must reach the per-record error handler.
+    const raw = path.join(dir, "events.jsonl");
+    const stat = fs.lstatSync(raw, { throwIfNoEntry: false });
+    if (!stat) return true;
+    if (!stat.isFile()) throw new Error("Computer History event stream is not a regular file");
+    const digest = readFrontmatterValue(entry.markdown, "summary_input_sha256");
+    return !digest || hashBytes(fs.readFileSync(raw)) === digest;
+  }
+
+  private memoryEvidence(onError?: (error: unknown) => void): HistoryEvidence[] {
+    const consent = this.weChatConsent.read();
+    const entries = this.readMarkdownDirectory(this.historyDirectory).flatMap(entry => {
+      try { return [this.evidenceEntry(entry)]; }
+      catch (error) { onError?.(error); return []; }
+    });
+    const sources = new Map(entries.map(entry => [entry.id, evidenceSourceId(entry.id, entry.markdown)]));
+    const byId = new Map(entries.map(entry => [entry.id, entry]));
+    return entries.filter(entry => entry.filePath !== this.segment?.historyFile && this.isClosedHistoryEntry(entry))
       .flatMap((entry) => {
+        let access;
+        try {
+          access = this.evidenceAccess(entry, id => byId.get(id), "upload");
+        } catch (error) {
+          onError?.(error);
+          return [];
+        }
+        if (!access || (access.requiresChat && !consent.consentId)) return [];
         const start = instantFromId(entry.id);
         if (!start) return [];
-        const content = entry.markdown.replace(/^---\n[\s\S]*?\n---\n/u, "").trim().slice(0, 16_000);
+        const legacy = isNarrated(entry.markdown);
+        const activity = capturedEvidenceBody(entry.markdown);
+        if (entry.summaryWindow === "10min" && !activity) return [];
+        const content = legacy ? entry.markdown.replace(/^---\n[\s\S]*?\n---\n/u, "").trim()
+          : entry.summaryWindow === "6h" ? `Activity window with ${entry.coveredHistoryIds.length} captured segments.`
+          : activity;
         if (!content) return [];
         const windowMs = entry.summaryWindow === "6h" ? SIX_HOUR_MS : SEGMENT_DURATION_MS;
-        return [{ id: entry.id, title: entry.title.slice(0, 160),
-          summary: historyEvidenceSummary(entry.markdown, entry.description), content,
-          revision: fs.statSync(entry.filePath).mtime.toISOString(),
-          startedAt: start.toISOString(), endedAt: new Date(start.getTime() + windowMs).toISOString(),
-          applications: entry.applications,
-          summaryWindow: entry.summaryWindow ?? "10min",
-          parentSourceRecordIds: entry.coveredHistoryIds }];
+        const storedParents = readFrontmatterValue(entry.markdown, "memory_parent_source_ids")?.split(",");
+        const parents = entry.coveredHistoryIds.map((id, index) => {
+          const saved = storedParents?.[index];
+          return saved && historyIdForSource(saved) === id ? saved : sources.get(id) ?? id;
+        });
+        return [{ id: sources.get(entry.id)!, historyId: entry.id, sourceDigest: entry.sourceDigest, title: entry.title.slice(0, 160), content: content.slice(0, 16_000),
+          ...(entry.summaryWindow === "10min" ? { chatSource: access.source,
+            rawDigest: readFrontmatterValue(entry.markdown, "summary_input_sha256") ?? undefined } : {}),
+          ...(access.requiresChat && consent.consentId ? { requiresWeChatConsent: consent.consentId } : {}),
+          summary: legacy ? historyEvidenceSummary(entry.markdown, entry.description) : undefined,
+          summarySource: legacy ? "model_narrated_computer_history" as const : "computer_history_evidence" as const,
+          revision: entry.revision, startedAt: start.toISOString(), endedAt: new Date(start.getTime() + windowMs).toISOString(),
+          applications: entry.applications, summaryWindow: entry.summaryWindow ?? "10min", parentSourceRecordIds: parents }];
       })
       .sort((left, right) => Number(left.summaryWindow === "6h") - Number(right.summaryWindow === "6h")
         || left.startedAt.localeCompare(right.startedAt));
   }
 
+  private chatSource(entry: MarkdownEntry): ChatSource {
+    const declared = readFrontmatterValue(entry.markdown, "applications");
+    if (declared) {
+      try {
+        const apps: unknown = JSON.parse(declared);
+        if (Array.isArray(apps)) {
+          if (apps.some(app => typeof app === "string" && SENSITIVE_MESSAGE_APP_BUNDLE_IDS.has(app.toLowerCase()))) return "wechat";
+          if (apps.length && apps.every(app => typeof app === "string" && app.toLowerCase() !== "unknown"
+            && /^[\w-]+(?:\.[\w-]+)*$/u.test(app))) return "other";
+        }
+      } catch { /* Older files can lack a usable list. */ }
+    }
+    // Plain prose can retain a WeChat marker, but cannot prove its absence.
+    return /com\.tencent\.(?:xinwechat|wechat)|win32\.(?:wechat|weixin)|^ +WeChat message:/imu.test(entry.markdown)
+      ? "wechat" : "unknown";
+  }
+
   private memorySkillGroups(): HistorySkillGroup[] {
-    const entries = this.readMarkdownDirectory(this.historyDirectory);
+    const entries = this.readMarkdownDirectory(this.historyDirectory).map(entry => this.evidenceEntry(entry));
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
     return entries.filter((entry) => entry.summaryWindow === "6h"
-      && readSourceType(entry.markdown) === "rollup" && isNarrated(entry.markdown)
+      && readSourceType(entry.markdown) === "rollup"
       && entry.coveredHistoryIds.length >= 2)
       .flatMap((rollup) => {
         const at = instantFromId(rollup.id);
         if (!at || !isSixHourWindowClosed(at)) return [];
-        const revision = fs.statSync(rollup.filePath).mtime.toISOString();
+        const revision = rollup.revision;
+        const sourceId = evidenceSourceId(rollup.id, rollup.markdown);
         const cached = this.skillGroupCache.get(rollup.id);
         if (cached?.revision === revision) return cached.group ? [cached.group] : [];
         const allSources = rollup.coveredHistoryIds.flatMap((id) => {
@@ -1357,7 +1510,7 @@ export class ComputerHistoryDemoService {
           if (entry.applications.some((application) => ["com.tencent.xinwechat", "com.tencent.wechat",
             "win32.wechat", "win32.weixin"].includes(application.toLowerCase()))) return [];
           const steps = this.deriveSteps(id).slice(0, 8);
-          return steps.length >= 2 ? [{ id, steps }] : [];
+          return steps.length >= 2 ? [{ id: evidenceSourceId(id, entry.markdown), steps }] : [];
         });
         const sources = allSources.length <= 11 ? allSources : Array.from({ length: 11 }, (_, index) =>
           allSources[Math.round(index * (allSources.length - 1) / 10)]!);
@@ -1365,7 +1518,7 @@ export class ComputerHistoryDemoService {
           sourceRecordId: source.id, text: text.slice(0, 300)
         }))).slice(0, 60);
         const group: HistorySkillGroup | null = sources.length >= 2 && actions.length >= 4
-          ? { id: rollup.id, revision, sourceRecordIds: [rollup.id, ...sources.map((source) => source.id)], actions }
+          ? { id: sourceId, revision, sourceRecordIds: [sourceId, ...sources.map((source) => source.id)], actions }
           : null;
         this.skillGroupCache.set(rollup.id, { revision, group });
         return group ? [group] : [];
@@ -1375,7 +1528,10 @@ export class ComputerHistoryDemoService {
   private updateSkillGroupLinks(group: HistorySkillGroup, skillId: string | null, previousSkillId?: string): void {
     const links = this.readSkillLinks();
     let changed = false;
-    for (const id of group.sourceRecordIds) {
+    for (const sourceId of group.sourceRecordIds) {
+      const id = historyIdForSource(sourceId);
+      const standing = readText(path.join(this.historyDirectory, id + ".md"));
+      if (standing && evidenceSourceId(id, standing) !== sourceId) continue;
       const existing = links[id] ?? [];
       const next = existing.filter((candidate) => candidate !== previousSkillId);
       if (skillId && validSkillMemoryId(skillId)
@@ -1387,126 +1543,59 @@ export class ComputerHistoryDemoService {
     if (changed) atomicWriteText(this.skillLinksFile, JSON.stringify(links));
   }
 
-  /** Supplies the model used to narrate finalized segments. */
-  setLlmRuntime(
-    llmRuntime: LLMRuntimeResolver | null,
-    source: "account" | "byok" | null = null,
-    unavailableReason: string | null = null,
-  ): void {
+  setSummaryModelSource(source: "account" | "byok" | null): void {
     this.modelSource = source;
-    if (this.llmRuntime !== llmRuntime) {
-      this.backfill = null;
-      this.summaryJobs.clear();
-      this.narratedOpenSegments.clear();
-      this.setNarrationError(null);
-    }
-    this.llmRuntime = llmRuntime;
-    if (!llmRuntime && unavailableReason) this.setNarrationError(unavailableReason);
-    if (this.summaryRetryTimer) clearTimeout(this.summaryRetryTimer);
-    this.summaryRetryTimer = null;
-    if (!llmRuntime || this.shuttingDown) return;
-    // Realign first so the rebuilt rollups are among what the backfill writes.
-    this.realignRollups();
-    this.retrySummariesInBackground();
-    if (this.segment && this.observationState === "running") this.writeLiveSummary(this.segment);
+    const unavailable = SUMMARY_MODEL_UNAVAILABLE;
+    if (!source) this.setNarrationError(unavailable);
+    else if (this.narrationError === unavailable) this.setNarrationError(null);
   }
 
-  private setNarrationError(reason: string | null, category?: "quota_exhausted"): void {
+  private setNarrationError(reason: string | null): void {
     this.narrationError = reason;
-    this.narrationErrorCategory = category ?? null;
   }
 
-  private retrySummariesInBackground(): void {
-    if (!this.llmRuntime || this.shuttingDown) return;
-    void this.backfillUnwrittenSummaries().catch((error) => {
-      this.setNarrationError(error instanceof Error ? error.message : String(error));
-    }).finally(() => {
-      if (!this.llmRuntime || this.shuttingDown || this.summaryRetryTimer) return;
-      this.summaryRetryTimer = setTimeout(() => {
-        this.summaryRetryTimer = null;
-        this.retrySummariesInBackground();
-      }, 60_000);
-      this.summaryRetryTimer.unref();
-    });
-  }
-
-  /**
-   * Writes every machine summary the model never got to.
-   *
-   * A summary is only shown once written, so one the model never reached is not
-   * merely plainer — it is absent from the timeline. That covers summaries from
-   * before narration wrote the whole body, and any left behind by a model that
-   * was unreachable at the time. Runs when the runtime arrives, one at a time,
-   * so a backlog does not go out as a burst of concurrent requests.
-   */
-  async backfillUnwrittenSummaries(): Promise<number> {
-    if (!this.llmRuntime) return 0;
-    if (this.backfill) return this.backfill;
-    const pending = this.writeUnwrittenSummaries();
-    this.backfill = pending;
-    try {
-      return await pending;
-    } finally {
-      if (this.backfill === pending) this.backfill = null;
-    }
-  }
-
-  private async writeUnwrittenSummaries(): Promise<number> {
-    this.recoverInterruptedSegments();
-    let written = 0;
-    const runtime = this.llmRuntime;
-    const entries = this.readMarkdownDirectory(this.historyDirectory).reverse();
-    // A failed replacement keeps its full evidence beside the standing entry.
-    // Include those files after a restart as well as ordinary pending entries.
-    const pending = new Map(entries.map((entry) => [entry.filePath, entry.filePath]));
-    if (fs.existsSync(this.historyDirectory)) {
-      for (const name of fs.readdirSync(this.historyDirectory)) {
-        if (!name.endsWith(".md.staging")) continue;
-        const staged = path.join(this.historyDirectory, name);
-        pending.set(staged.slice(0, -".staging".length), staged);
+  /** Called on gateway startup and on the existing one-minute maintenance cadence. */
+  startHistoryMaintenance(): void {
+    if (this.maintenanceTimer || this.shuttingDown) return;
+    const recoverUsage = legacyHistoryUsageRecovery();
+    const maintain = () => {
+      recoverUsage();
+      try {
+        this.cleanupExpiredRecordings();
+        this.recoverStagedEvidence();
+        this.realignRollups();
+      } catch (error) {
+        this.setNarrationError(error instanceof Error ? error.message : String(error));
       }
-    }
-    // Finish ten-minute evidence before deriving its six-hour account.
-    const files = [...pending.entries()].sort(([left], [right]) => (
-      Number(left.endsWith("-6h-summary.md")) - Number(right.endsWith("-6h-summary.md"))
-        || left.localeCompare(right)
-    ));
-    const rollups = new Map<string, string>();
-    for (const [destination, file] of files) {
-      if (this.shuttingDown || this.llmRuntime !== runtime) break;
-      const id = path.basename(destination, ".md");
-      if (id.endsWith("-6h-summary")) {
-        rollups.set(destination, file);
+    };
+    maintain();
+    this.maintenanceTimer = setInterval(maintain, 60_000);
+    this.maintenanceTimer.unref();
+  }
+
+  private recoverStagedEvidence(): void {
+    if (!fs.existsSync(this.historyDirectory)) return;
+    for (const name of fs.readdirSync(this.historyDirectory)) {
+      if (!/-(10min|6h)-summary\.md\.staging$/u.test(name)) continue;
+      const staged = path.join(this.historyDirectory, name);
+      const file = staged.slice(0, -".staging".length);
+      if (file === this.segment?.historyFile) continue;
+      const standing = readText(file);
+      const markdown = readText(staged);
+      if (!markdown) continue;
+      const id = path.basename(file, ".md");
+      if (fs.existsSync(file + ".deleted") || (standing && (evidenceSourceId(id, markdown) !== evidenceSourceId(id, standing)
+        || fs.statSync(staged).mtimeMs <= (Date.parse(readFrontmatterValue(standing, "evidence_revision") ?? "") || fs.statSync(file).mtimeMs)
+        || !this.preservesRollupCoverage(file, markdown)))) {
+        fs.rmSync(staged, { force: true });
         continue;
       }
-      const markdown = readText(file);
-      if (!markdown) continue;
-      const entry = { id, filePath: destination, markdown };
-      if (isCodexSkysightCopy(entry.id)) continue;
-      if (!isMachineSummary(readSourceType(entry.markdown))) continue;
-      if (file === destination && isNarrated(entry.markdown)) continue;
-      // The open segment is still being written to; it is narrated in place.
-      if (entry.filePath === this.segment?.historyFile) continue;
-      if (await this.writeSummaryWith(file, "10min", this.eventStreamPathFor(entry.id))) {
-        written += 1;
-      }
+      // An incomplete orphan can still be recovered from raw activity. A newer
+      // complete stage beside readable prose is the durable source for its next L1.
+      if (!this.isClosedEvidence(file, markdown)
+        || (name.endsWith("-10min-summary.md.staging") && !capturedEvidenceBody(markdown))) continue;
+      if (!standing || !isNarrated(standing)) fs.renameSync(staged, file);
     }
-    if (this.shuttingDown || this.llmRuntime !== runtime) return written;
-    // Include windows whose ten-minute entries were already ready before this
-    // process started. Retrying only newly narrated entries left missing and
-    // legacy rollups stranded forever. Stable input hashes avoid model churn.
-    for (const file of this.prepareRollups()) {
-      rollups.set(file.replace(/\.staging$/u, ""), file);
-    }
-    for (const [destination, file] of rollups) {
-      if (this.shuttingDown || this.llmRuntime !== runtime) break;
-      const markdown = readText(file);
-      if (!markdown || !isMachineSummary(readSourceType(markdown))) continue;
-      if (file === destination && isNarrated(markdown)) continue;
-      if (await this.writeSummaryWith(file, "6h", null)) written += 1;
-    }
-    this.removeSupersededRollups();
-    return written;
   }
 
   /** Lightweight status for the menu bar; avoids reading summaries and Skill links. */
@@ -1522,6 +1611,24 @@ export class ComputerHistoryDemoService {
       const error = this.writeSegmentSummary(this.segment);
       if (error) this.setNarrationError(error);
     }
+    return this.readSnapshot();
+  }
+
+  async timelineSnapshot(): Promise<ComputerHistorySnapshot> {
+    const segment = this.segment;
+    // Native writes and preview preparation can straddle the first desktop GET.
+    // Let the recorder publish its already-observed activity before handing
+    // the shell the Markdown path. Ordinary polls complete synchronously.
+    if (segment && this.stopWatchingFirstActivity && !fs.existsSync(segment.historyFile) && segmentHasActivity(segment.eventsFile)) {
+      const deadline = performance.now() + 500;
+      while (this.segment === segment && !fs.existsSync(segment.historyFile) && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    return this.readSnapshot();
+  }
+
+  private readSnapshot(): ComputerHistorySnapshot {
     const snapshotAt = new Date();
     const historyEntries = this.readMarkdownDirectory(this.historyDirectory);
     const currentId = this.segment ? `${this.segment.id}-10min-summary` : null;
@@ -1537,32 +1644,54 @@ export class ComputerHistoryDemoService {
         segmentStartedAt: this.segment?.startedAt ?? null,
         error: this.observationError,
         narrationError: this.narrationError,
-        narrationErrorCategory: this.narrationErrorCategory,
+        narrationErrorCategory: null,
         modelSource: this.modelSource,
         ...(this.permissions ? { permissions: this.permissions } : {}),
         captureHealth: this.captureHealth(),
       },
       histories: [
-        ...historyEntries.map((entry) => {
+        ...historyEntries.flatMap((entry): Omit<ComputerHistoryEntry, "eventStreamPath">[] => {
           const sourceType = readSourceType(entry.markdown);
           const hasRawEvents = this.segmentDirectoryFor(entry.id) !== null;
           const skillMemoryIds = skillIdsByHistory[entry.id] ?? [];
-          const memoryId = this.memoryAdapter.memoryIdFor(entry.id);
-          return { ...entry, skillMemoryIds, ...(memoryId ? { memoryId } : {}),
-            ...(isMachineSummary(sourceType) ? { summaryStatus: this.storedSummaryIsPending(entry)
-              ? "pending" as const : "ready" as const } : {}),
-            sourceType, replayPlan: replayPlanFor(entry, sourceType, hasRawEvents) };
+          const sourceId = evidenceSourceId(entry.id, entry.markdown);
+          const memoryId = this.memoryAdapter.memoryIdFor(sourceId);
+          const machine = isMachineSummary(sourceType);
+          const hasStage = machine && fs.existsSync(entry.filePath + ".staging");
+          // Most rows can reuse the parsed file digest on each desktop poll.
+          // A placeholder or a stage can refer to evidence outside that file.
+          const externalInput = hasStage || (sourceType === "captured" && entry.markdown.includes("（尚未生成）"));
+          const evidence = externalInput ? this.evidenceEntry(entry) : entry;
+          const revision = externalInput ? evidence.revision : this.memoryAdapter.evidenceRevision(sourceId, entry.revision, entry.sourceDigest);
+          const raw = sourceType === "captured" ? this.eventStreamPathFor(entry.id) : null;
+          const bytes = readFrontmatterValue(evidence.markdown, "summary_input_bytes");
+          const stat = raw ? fs.statSync(raw, { throwIfNoEntry: false }) : undefined;
+          const checkpoint = stat && bytes !== null ? this.readRetentionCheckpoint(entry.id) : null;
+          const changed = !!stat && bytes !== null && (Number(bytes) !== stat.size
+            || (!!checkpoint && checkpoint.rawMtimeMs !== stat.mtimeMs && !this.evidenceStillCurrent(evidence)));
+          const materialized = readFrontmatterValue(entry.markdown, "evidence_revision");
+          const relinked = !!memoryId && !!materialized && readFrontmatterValue(entry.markdown, "l1_memory_id") !== memoryId;
+          const stale = !!materialized && (entry.id === currentId || changed || revision !== materialized || relinked);
+          const skipped = machine && entry.id !== currentId && !changed && this.memoryAdapter.isSkipped(sourceId, revision);
+          if (machine && !isNarrated(entry.markdown)) {
+            if (sourceType !== "captured") return [];
+            const visible = entry.id === currentId ? currentRaw !== null : this.hasStoredRawActivity(entry.id);
+            if (!visible && !(skipped && capturedEvidenceBody(evidence.markdown))) return [];
+          }
+          const preview = stale && !externalInput ? this.evidenceEntry(entry) : evidence;
+          const { revision: _revision, sourceDigest: _digest, ...stored } = entry;
+          // The first local L1 format had no input digest or linked ID. Keep
+          // its readable prose while synchronization verifies the current revision.
+          const legacyDisplay = !!materialized && !readFrontmatterValue(entry.markdown, "l1_evidence_hash")
+            && entry.id !== currentId && !changed && !hasStage;
+          const pending = machine && (stale || entry.id === currentId || changed || this.storedSummaryIsPending(entry, revision));
+          return [{ ...stored, skillMemoryIds, ...(memoryId ? { memoryId } : {}),
+            ...(machine ? { summaryStatus: skipped ? "skipped" as const : pending ? "pending" as const : "ready" as const } : {}),
+            ...(stale && !legacyDisplay ? { title: preview.title, description: preview.description } : {}),
+            sourceType, replayPlan: replayPlanFor(entry, sourceType, hasRawEvents) }];
         }),
         ...(currentRaw && !standingCurrent ? [currentRaw.history] : []),
       ]
-        // An entry appears once it has been written. Showing the placeholder
-        // would put the mechanical wording in front of the reader, which is the
-        // thing the written summary exists to avoid. Rollups are machine
-        // generated too: read as "imported", they slipped past this gate and
-        // put a templated body on the timeline.
-        .filter((entry) => !isMachineSummary(entry.sourceType) || isNarrated(entry.markdown)
-          || (entry.sourceType === "captured" && (entry.id === currentId ? currentRaw !== null
-            : this.hasStoredRawActivity(entry.id))))
         // Hide partial accounts left by the former incremental implementation.
         // They remain on disk so the closed-window pass can safely replace or
         // retain them, but they are not final history while the window is open.
@@ -1657,7 +1786,7 @@ export class ComputerHistoryDemoService {
     return alignedId(at, SEGMENT_DURATION_MS);
   }
 
-  private openSegment(): SegmentState {
+  private openSegment(watchFirstActivity = true): SegmentState {
     const now = new Date();
     const id = this.segmentId(now);
     const directory = path.join(this.segmentsDirectory, id);
@@ -1676,14 +1805,21 @@ export class ComputerHistoryDemoService {
         && this.segmentId(new Date(previous.startedAt)) === id) startedAt = previous.startedAt;
     } catch { /* A missing or invalid older timestamp does not prevent recording. */ }
     const historyFile = path.join(this.historyDirectory, `${id}-10min-summary.md`);
-    this.invalidateSummary(historyFile);
-    fs.rmSync(`${historyFile}.staging`, { force: true });
+    const historyId = id + "-10min-summary";
+    const standing = readText(historyFile) ?? readText(historyFile + ".staging");
+    let sourceId = recordingSourceId(historyId, metadataFile);
+    if (!sourceId) {
+      const existing = standing !== null || priorMetadata !== null || fs.existsSync(eventsFile);
+      sourceId = existing ? evidenceSourceId(historyId, standing ?? "") : this.memoryAdapter.newSourceId(historyId);
+    }
+    // A complete stage may be the only durable copy of the previous revision.
+    // Reopening hides its L1 immediately; normal finalization writes the next revision.
     fs.writeFileSync(
       metadataFile,
-      `${JSON.stringify({ id, startedAt, eventsPath: eventsFile, state: "open" }, null, 2)}\n`,
+      `${JSON.stringify({ id, startedAt, eventsPath: eventsFile, state: "open", memorySourceRecordId: sourceId }, null, 2)}\n`,
       { encoding: "utf8", mode: 0o600 },
     );
-    return {
+    const segment: SegmentState = {
       child: null,
       id,
       directory,
@@ -1694,6 +1830,33 @@ export class ComputerHistoryDemoService {
       output: "",
       stoppedByUser: false,
     };
+    if (watchFirstActivity) this.watchFirstActivity(segment);
+    return segment;
+  }
+
+  private watchFirstActivity(segment: SegmentState): void {
+    const { historyFile, eventsFile } = segment;
+    // The Markdown button must have a file from the first real activity, even
+    // before the minute timer. Prepare it on recorder output, outside UI reads.
+    this.stopWatchingFirstActivity?.();
+    this.stopWatchingFirstActivity = undefined;
+    if (!fs.existsSync(historyFile)) {
+      const prepare = () => {
+        // During continuous rotation the new file can receive activity before
+        // the native writer acknowledges the switch to this segment.
+        if (this.segment !== segment) return;
+        if (!fs.existsSync(historyFile)) {
+          if (!segmentHasActivity(eventsFile)) return;
+          this.writeLiveSummary(segment);
+        }
+        fs.unwatchFile(eventsFile, prepare);
+        if (this.stopWatchingFirstActivity === stop) this.stopWatchingFirstActivity = undefined;
+      };
+      const stop = () => fs.unwatchFile(eventsFile, prepare);
+      this.stopWatchingFirstActivity = stop;
+      fs.watchFile(eventsFile, { interval: 100, persistent: false }, prepare);
+      queueMicrotask(prepare);
+    }
   }
 
   private spawnRecorder(segment: SegmentState): void {
@@ -1971,14 +2134,14 @@ export class ComputerHistoryDemoService {
     if (!current()) return;
     if (!permissions.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
     if (!permissions.accessibility || !permissions.inputMonitoring) {
-      void this.finalizeSegment(previous);
+      this.finalizeSegment(previous);
       this.completeObservationStop();
       return;
     }
     this.ensureObservationSettings();
     this.assertObservesSomething();
     if (previous.id !== this.segmentId(new Date())) {
-      void this.finalizeSegment(previous);
+      this.finalizeSegment(previous);
       this.segment = null;
       this.segment = this.openSegment();
     }
@@ -2001,7 +2164,7 @@ export class ComputerHistoryDemoService {
       const finalize = () => {
         // Finalization writes the closed evidence before its first await. A
         // fresh same-bucket open then invalidates any pending model response.
-        void this.finalizeSegment(segment);
+        this.finalizeSegment(segment);
         if (this.segment === segment) this.segment = null;
       };
       if (child?.pid && child.exitCode === null && child.signalCode === null) {
@@ -2096,184 +2259,36 @@ export class ComputerHistoryDemoService {
     }
   }
 
-  /**
-   * Summarizes a closed segment and leaves it behind as searchable history.
-   *
-   * A segment narrated while it was open already stands on the timeline, and
-   * regenerating it in place would put the placeholder back over that account
-   * until the model caught up — an entry that blinks out and returns, or, if
-   * the model is unreachable, never returns at all. So the fuller summary is
-   * built beside the standing one and swapped in only once it is written.
-   * Nothing on disk ever says less than it did a moment ago.
-   */
-  private async finalizeSegment(segment: SegmentState): Promise<void> {
+  private finalizeSegment(segment: SegmentState): void {
     if (!segmentHasActivity(segment.eventsFile)) return;
-    this.invalidateSummary(segment.historyFile);
-    const staging = `${segment.historyFile}.staging`;
-    const destination = isSummaryWritten(segment.historyFile) ? staging : segment.historyFile;
+    const destination = isSummaryWritten(segment.historyFile) ? segment.historyFile + ".staging" : segment.historyFile;
     const error = this.writeSegmentSummary(segment, destination, true);
-    if (error) {
-      this.observationError = error;
-      fs.rmSync(staging, { force: true });
-      return;
+    if (error) { this.observationError = error; return; }
+    const at = instantFromId(segment.id);
+    if (at && isSixHourWindowClosed(sixHourWindowStart(at))) {
+      this.writeRollupFor(sixHourWindowStart(at), this.storedTenMinuteSummaries(segment.historyFile));
     }
-    this.narratedOpenSegments.delete(segment.id);
-    const summaryId = path.basename(segment.historyFile, ".md");
-    const written = await this.writeSummaryWith(destination, "10min", segment.eventsFile, summaryId);
-    // Failed replacements remain staged for the next pass. A deleted or
-    // superseded request returns false and must not create a derived rollup.
-    if (written) this.writeSixHourRollup(segment.id);
+    this.memoryAdapter.schedule();
   }
 
-  /**
-   * Rewrites a finished summary's title and description with a model-written
-   * account of the window.
-   *
-   * Deliberately fire-and-forget: the mechanical summary is already on disk, so
-   * a slow or unreachable model delays the better wording, never the recording.
-   */
-  private narrateSummary(file: string, window: "10min" | "6h", eventsFile: string | null): void {
-    void this.writeSummaryWith(file, window, eventsFile).catch((error) => {
-      this.setNarrationError(error instanceof Error ? error.message : String(error));
-    });
-  }
-
-  private invalidateSummary(file: string): void {
-    this.summaryVersions.set(file, (this.summaryVersions.get(file) ?? 0) + 1);
-  }
-
-  /** Never replace the only written account of a source that is no longer available. */
   private preservesRollupCoverage(destination: string, candidate: string): boolean {
-    const standing = readText(destination);
-    if (!standing || !isNarrated(standing)) return true;
     const id = path.basename(destination, ".md");
+    const standing = readText(destination);
+    if (!standing || !id.endsWith("-6h-summary")) return true;
     const proposed = new Set(rollupCoveredHistoryIds(candidate, id));
-    if (rollupCoveredHistoryIds(standing, id).every((source) => proposed.has(source))) return true;
-    // This path may already be queued or at the model. Invalidate its response
-    // and remove the unsafe replacement while retaining the standing account.
-    this.invalidateSummary(destination);
-    fs.rmSync(`${destination}.staging`, { force: true });
-    return false;
+    return rollupCoveredHistoryIds(sourceMarkdown(standing), id).every((source) => proposed.has(source));
   }
 
-  /** Share a request only while its input version, runtime, and output language match. */
-  private writeSummaryWith(
-    file: string,
-    window: "10min" | "6h",
-    eventsFile: string | null,
-    summaryId?: string,
-  ): Promise<boolean> {
-    const llmRuntime = this.llmRuntime;
-    if (!llmRuntime || this.shuttingDown) {
-      if (!llmRuntime && !this.shuttingDown && !this.narrationError) {
-        this.setNarrationError("Computer History summary is pending: no model runtime is available");
-      }
-      return Promise.resolve(false);
-    }
-    const destination = file.endsWith(".staging") ? file.slice(0, -".staging".length) : file;
-    if (window === "6h") {
-      const windowStart = instantFromId(path.basename(destination, ".md"));
-      // Existing pending files from the former incremental implementation can
-      // survive an upgrade. Keep them off the model path until the complete
-      // window is available, just like newly prepared rollups.
-      if (!windowStart || !isSixHourWindowClosed(windowStart)) return Promise.resolve(false);
-    }
-    const version = this.summaryVersions.get(destination) ?? 0;
-    const language = this.summaryLanguage();
-    const active = this.summaryJobs.get(destination);
-    if (active?.version === version && active.runtime === llmRuntime && active.language === language) return active.promise;
-    const markdown = readText(file);
-    if (!markdown) return Promise.resolve(false);
-    const containsWeChat = markdown.includes("com.tencent.xinWeChat");
-    const weChatConsentId = this.weChatConsent.read().consentId;
-    if (containsWeChat && !weChatConsentId) return Promise.resolve(false);
-    if (window === "6h" && !this.preservesRollupCoverage(destination, markdown)) return Promise.resolve(false);
-    const isCurrent = () => !this.shuttingDown
-      && this.llmRuntime === llmRuntime
-      && this.summaryLanguage() === language
-      && (!containsWeChat || this.weChatConsent.read().consentId === weChatConsentId)
-      && (this.summaryVersions.get(destination) ?? 0) === version
-      && readText(file) === markdown;
-    const promise = this.narratePreparedSummary(
-      file, destination, window, eventsFile, summaryId, markdown, llmRuntime, language, isCurrent,
-    ).finally(() => {
-      if (this.summaryJobs.get(destination)?.promise === promise) this.summaryJobs.delete(destination);
-    });
-    this.summaryJobs.set(destination, { version, runtime: llmRuntime, language, promise });
-    return promise;
-  }
-
-  private async narratePreparedSummary(
-    file: string,
-    destination: string,
-    window: "10min" | "6h",
-    eventsFile: string | null,
-    summaryId: string | undefined,
-    markdown: string,
-    llmRuntime: LLMRuntimeResolver,
-    language: MemmyOutputLanguage | undefined,
-    isCurrent: () => boolean,
-  ): Promise<boolean> {
-    // A segment is narrated from its own event stream, compacted into activity
-    // arcs. A rollup has no stream of its own and is narrated from the
-    // ten-minute summaries it already gathered.
-    let evidence = markdown.replace(/^---\n[\s\S]*?\n---\n/u, "");
-    if (eventsFile) {
-      try {
-        const compacted = compactEventEvidence(fs.readFileSync(eventsFile, "utf8").split("\n"),
-          { weChatNames: this.weChatNameMap() });
-        if (compacted) evidence = compacted;
-      } catch {
-        // Fall back to the mechanical summary body.
-      }
-    } else if (window === "10min") {
-      const retained = this.readRetentionCheckpoint(path.basename(destination, ".md"));
-      if (retained) evidence = retained.evidence;
-    }
-    const narrative = await writeSegmentNarrative(llmRuntime, {
-      applications: applicationsFromMarkdown(markdown),
-      evidence,
-      window,
-      language,
-      priorSummaries: this.priorSummaries(summaryId ?? path.basename(destination, ".md")),
-      onError: (reason, category) => {
-        // Narration is best effort, but a silent no-op is indistinguishable
-        // from a feature that was never wired, so say why it produced nothing.
-        if (!isCurrent()) return;
-        this.setNarrationError(reason, category);
-        console.warn(`[computer-history] summary narration skipped: ${reason}`);
-      },
-    });
-    if (!narrative || !isCurrent()) return false;
-    try {
-      // Recheck at commit too: another writer may have supplied a fuller
-      // standing account while this candidate was being narrated.
-      if (window === "6h" && !this.preservesRollupCoverage(destination, markdown)) return false;
-      // The body must describe exactly the evidence sent to the model. Never
-      // combine an old response with a file another pass has since rewritten.
-      atomicWriteText(destination, applyNarrative(markdown, narrative));
-      if (file !== destination) fs.rmSync(file, { force: true });
-      this.setNarrationError(null);
-      if (window === "10min") this.memoryAdapter.schedule();
-      return true;
-    } catch (error) {
-      this.setNarrationError(error instanceof Error ? error.message : String(error));
-      return false;
-    }
-  }
-
-  /** Builds the final six-hour summary once the segment closes its whole window. */
-  private writeSixHourRollup(segmentId: string): void {
-    const at = instantFromId(segmentId);
-    if (!at) return;
-    const rollupFile = this.writeRollupFor(sixHourWindowStart(at));
-    if (rollupFile) this.narrateSummary(rollupFile, "6h", null);
-  }
-
-  private storedTenMinuteSummaries(): SummaryInput[] {
+  private storedTenMinuteSummaries(finalizedFile?: string): SummaryInput[] {
     return this.readMarkdownDirectory(this.historyDirectory)
-      .filter((entry) => canonicalSegmentId(entry.id) !== null)
-      .map((entry) => ({ name: `${entry.id}.md`, markdown: entry.markdown }));
+      .filter((entry) => canonicalSegmentId(entry.id) !== null && (entry.filePath !== this.segment?.historyFile || entry.filePath === finalizedFile))
+      .map(entry => this.evidenceEntry(entry))
+      .filter(entry => this.isClosedHistoryEntry(entry) && capturedEvidenceBody(entry.markdown))
+      .map(entry => ({ name: `${entry.id}.md`, revision: entry.revision,
+        // status-less, expired legacy captures have already passed the same
+        // closure check as uploads. Normalize only the rollup builder's input.
+        markdown: readFrontmatterValue(entry.markdown, "status") ? entry.markdown
+          : entry.markdown.replace(/^---\r?\n/u, "---\nstatus: completed\n") }));
   }
 
   /** One preparation per eligible local window, including already-ready history. */
@@ -2290,13 +2305,12 @@ export class ComputerHistoryDemoService {
       .filter((file): file is string => file !== null);
   }
 
-  /** Writes the mechanical six-hour summary for a closed window; the model writes it later. */
+  /** Persist the exact parent set used by Memory for a closed window. */
   private writeRollupFor(windowStart: Date, summaries = this.storedTenMinuteSummaries()): string | null {
     // Ten-minute summaries provide the live view while this window is open.
     // Preparing a partial rollup here used to trigger up to 36 model rewrites
     // for one final account and made its meaning change every ten minutes.
     if (!isSixHourWindowClosed(windowStart)) return null;
-    if (this.hasPendingTenMinuteSummary(windowStart)) return null;
     const rollup = buildSixHourSummary(summaries, windowStart);
     if (!rollup) return null;
     const rollupFile = path.join(this.historyDirectory, rollup.fileName);
@@ -2304,52 +2318,56 @@ export class ComputerHistoryDemoService {
     // build. Its sources remain readable without recreating the deleted item.
     if (fs.existsSync(`${rollupFile}.deleted`)) return null;
     if (!this.preservesRollupCoverage(rollupFile, rollup.markdown)) return null;
+    const sources = new Map(summaries.map(input => [input.name, evidenceSourceId(input.name.slice(0, -3), input.markdown)]));
+    const parents = rollup.citedSummaries.map(name => sources.get(name)!);
+    const revisions = new Map(summaries.map(input => [input.name, input.revision]));
+    const parentHash = hashText(JSON.stringify(rollup.citedSummaries.map(name => [sources.get(name) + ".md", revisions.get(name)])));
+    // Recognize existing rollups by the original content digest. New rollups
+    // additionally track parent revisions, including changes outside the excerpt.
     const inputHash = hashText(rollup.markdown);
     const standing = readText(rollupFile);
     const staged = `${rollupFile}.staging`;
     const pending = readText(staged);
-    const matchesInput = (markdown: string) => (
+    const matchesInput = (markdown: string, file: string) => (
       readFrontmatterValue(markdown, "summary_input_hash") === inputHash
+      && (readFrontmatterValue(markdown, "parent_revision_hash")
+        ? readFrontmatterValue(markdown, "parent_revision_hash") === parentHash
+        : rollup.citedSummaries.every(name => (revisions.get(name) ?? "") <=
+          (readFrontmatterValue(markdown, "evidence_revision") ?? fs.statSync(file).mtime.toISOString())))
       && JSON.stringify(rollupCoveredHistoryIds(markdown, rollup.id + "-6h-summary")) === JSON.stringify(rollup.coveredHistoryIds)
     );
-    if (standing && isNarrated(standing) && matchesInput(standing)) {
+    const standingTime = fs.statSync(rollupFile, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    // A newer, complete stage can be the last record of a parent whose file
+    // has expired. Keep its membership until a replacement covers it too.
+    if (pending && this.isClosedEvidence(rollupFile, pending) && fs.statSync(staged).mtimeMs >= standingTime
+      && rollupCoveredHistoryIds(pending, rollup.fileName).some(id => !rollup.coveredHistoryIds.includes(id))) return null;
+    const sameLegacyCoverage = standing && isNarrated(standing) && !readFrontmatterValue(standing, "summary_input_hash")
+      && JSON.stringify(rollupCoveredHistoryIds(standing, rollup.fileName)) === JSON.stringify(rollup.coveredHistoryIds)
+      && rollup.coveredHistoryIds.every(id => {
+        const sourceFile = path.join(this.historyDirectory, id + ".md");
+        return !fs.existsSync(sourceFile + ".staging") && Date.parse(revisions.get(id + ".md") ?? "") <= (Date.parse(readFrontmatterValue(standing, "evidence_revision") ?? "") || Math.round(standingTime));
+      });
+    if (standing && (matchesInput(standing, rollupFile) || sameLegacyCoverage)) {
       // A completed account wins over any abandoned replacement. Otherwise a
       // staging path queued earlier in the pass could overwrite current prose
       // with older membership even though this preparation needs no new work.
       if (pending !== null) {
-        this.invalidateSummary(rollupFile);
         fs.rmSync(staged, { force: true });
       }
       return null;
     }
-    if (pending && matchesInput(pending)) return staged;
+    if (pending && matchesInput(pending, staged)) return staged;
     const destination = standing && isNarrated(standing) ? staged : rollupFile;
-    const markdown = rollup.markdown.replace(/^---\n/u, `---\nsummary_input_hash: ${inputHash}\n`);
+    const id = rollup.fileName.slice(0, -3);
+    const previous = standing ?? pending;
+    const sourceId = previous !== null ? evidenceSourceId(id, previous) : this.memoryAdapter.newSourceId(id);
+    const identities = sourceIdentityHeader(id, sourceId) + (parents.some((parent, index) => parent !== rollup.coveredHistoryIds[index])
+      ? `memory_parent_source_ids: ${parents.join(",")}\n` : "");
+    const markdown = rollup.markdown.replace(/^---\n/u, `---\n${identities}summary_input_hash: ${inputHash}\nparent_revision_hash: ${parentHash}\n`);
     if (readText(destination) !== markdown) {
-      this.invalidateSummary(rollupFile);
-      atomicWriteText(destination, markdown);
+      writeEvidenceMarkdown(destination, markdown);
     }
     return destination;
-  }
-
-  /** Wait until every captured source in the closed window has finished narration. */
-  private hasPendingTenMinuteSummary(windowStart: Date): boolean {
-    if (!fs.existsSync(this.historyDirectory)) return false;
-    const start = windowStart.getTime();
-    const end = start + SIX_HOUR_MS;
-    return fs.readdirSync(this.historyDirectory).some((name) => {
-      const destinationName = name.endsWith(".md.staging") ? name.slice(0, -".staging".length) : name;
-      if (!destinationName.endsWith("-10min-summary.md")) return false;
-      const id = destinationName.slice(0, -3);
-      const at = instantFromId(id)?.getTime();
-      if (at === undefined || at < start || at >= end) return false;
-      const markdown = readText(path.join(this.historyDirectory, name));
-      if (!markdown) return false;
-      const source = readFrontmatterValue(markdown, "source_type");
-      return (source === "captured" || source === "human_computer_history")
-        && readFrontmatterValue(markdown, "status") === "completed"
-        && !isNarrated(markdown);
-    });
   }
 
   /**
@@ -2375,11 +2393,10 @@ export class ComputerHistoryDemoService {
     for (const name of misaligned) {
       const file = path.join(this.historyDirectory, name);
       const standing = readText(file);
-      if (!standing || !isNarrated(standing)) {
+      if (!standing || (!isNarrated(standing) && !rollupCoveredHistoryIds(standing, name).length)) {
         this.removeStoredHistory(name.slice(0, -3));
         removed += 1;
       } else if (fs.existsSync(`${file}.staging`)) {
-        this.invalidateSummary(file);
         fs.rmSync(`${file}.staging`, { force: true });
       }
     }
@@ -2389,7 +2406,7 @@ export class ComputerHistoryDemoService {
 
   private removeSupersededRollups(): number {
     const rollups = this.readMarkdownDirectory(this.historyDirectory)
-      .filter((entry) => entry.summaryWindow === "6h" && isNarrated(entry.markdown));
+      .filter((entry) => entry.summaryWindow === "6h" && (isNarrated(entry.markdown)));
     const replaced = new Set(rollups.filter((entry) => {
       const at = instantFromId(entry.id);
       return at && isLocalSixHourWindow(at);
@@ -2418,7 +2435,7 @@ export class ComputerHistoryDemoService {
         }
         let next: SegmentState;
         try {
-          next = this.openSegment();
+          next = this.openSegment(false);
           next.recorderStartedAtByte = fs.existsSync(next.eventsFile) ? fs.statSync(next.eventsFile).size : 0;
         } catch {
           this.startRotationTimer(2_000);
@@ -2440,13 +2457,14 @@ export class ComputerHistoryDemoService {
           // possible destinations before allowing another writer to use either.
           if (this.segment !== previous || previous.child !== child || child.exitCode !== null || child.signalCode !== null) return;
           await this.detachRecorder(previous);
-          void this.finalizeSegment(previous);
+          this.finalizeSegment(previous);
           if (previous.stoppedByUser) {
-            void this.finalizeSegment(next);
+            this.finalizeSegment(next);
             this.completeObservationStop();
             return;
           }
           this.segment = next;
+          this.watchFirstActivity(next);
           if (!this.shuttingDown && this.observationState === "running") {
             this.spawnRecorder(next);
             this.startRotationTimer();
@@ -2460,14 +2478,13 @@ export class ComputerHistoryDemoService {
         next.child = child;
         this.recorderSegments.set(child, next);
         this.segment = next;
-        void this.finalizeSegment(previous);
+        this.watchFirstActivity(next);
+        this.finalizeSegment(previous);
         if (this.observationState === "running" && !this.shuttingDown) this.startRotationTimer();
         return;
       }
       await this.detachRecorder(previous);
-      // Not awaited: the entry already on the timeline stays right while the
-      // model writes the fuller one, so nothing is held up waiting for it.
-      void this.finalizeSegment(previous);
+      this.finalizeSegment(previous);
       if (previous.stoppedByUser && this.segment === previous) {
         this.completeObservationStop();
         return;
@@ -2503,7 +2520,7 @@ export class ComputerHistoryDemoService {
     this.assertObservesSomething();
     this.cleanupExpiredRecordings();
     if (this.segment && this.segment.id !== this.segmentId(new Date())) {
-      void this.finalizeSegment(this.segment);
+      this.finalizeSegment(this.segment);
       this.segment = null;
     }
     const segment = this.segment ?? this.openSegment();
@@ -2554,7 +2571,7 @@ export class ComputerHistoryDemoService {
     if (!status.accessibility || !status.inputMonitoring) {
       this.observationError = null;
       if (this.observationState === "failed") {
-        if (this.segment) void this.finalizeSegment(this.segment);
+        if (this.segment) this.finalizeSegment(this.segment);
         this.completeObservationStop();
       }
       return this.snapshot();
@@ -2639,7 +2656,7 @@ export class ComputerHistoryDemoService {
       const segment = this.segment;
       if (segment) await this.detachRecorder(segment);
       if (segment?.stoppedByUser) {
-        void this.finalizeSegment(segment);
+        this.finalizeSegment(segment);
         this.completeObservationStop();
         return;
       }
@@ -2697,8 +2714,7 @@ export class ComputerHistoryDemoService {
     await this.trackRecorderTransition(async () => {
       if (segment) {
         await this.detachRecorder(segment);
-        // Stopping should not wait on the model; the swap happens when it lands.
-        void this.finalizeSegment(segment);
+        this.finalizeSegment(segment);
       }
       await Promise.all([...this.recorderChildren].map((child) => this.stopRecorderChild(child)));
       this.completeObservationStop();
@@ -2720,8 +2736,8 @@ export class ComputerHistoryDemoService {
     this.cancelRecorderReconnect();
     if (this.weChatConnectionChild) this.weChatConsent.revoke();
     this.clearWeChatPolling();
-    if (this.summaryRetryTimer) clearTimeout(this.summaryRetryTimer);
-    this.summaryRetryTimer = null;
+    clearInterval(this.maintenanceTimer);
+    this.stopWatchingFirstActivity?.();
     try {
       if (this.recorderTransition || this.observationState !== "stopped") await this.stopObservation();
     } catch {
@@ -2748,7 +2764,6 @@ export class ComputerHistoryDemoService {
   }
 
   private writeLiveSummary(segment: SegmentState): void {
-    if (this.summaryJobs.has(segment.historyFile)) return;
     let stat: fs.Stats;
     try {
       stat = fs.statSync(segment.eventsFile);
@@ -2769,24 +2784,10 @@ export class ComputerHistoryDemoService {
     if (standing && isNarrated(standing) && !prepared
       && Number(readFrontmatterValue(standing, "summary_input_bytes")) === stat.size) return;
     if (signature !== this.liveSummarySignature || !prepared) {
-      this.invalidateSummary(segment.historyFile);
       const error = this.writeSegmentSummary(segment, destination);
       if (error) { this.setNarrationError(error); return; }
       this.liveSummarySignature = signature;
-    }
-
-    // Narrate an open segment once it has enough to say. Waiting for the
-    // segment to close left the entry reading mechanically for the whole ten
-    // minutes someone is most likely to look at it.
-    if (stat.size >= LIVE_NARRATION_MIN_BYTES && !this.narratedOpenSegments.has(segment.id)) {
-      this.narratedOpenSegments.add(segment.id);
-      void this.writeSummaryWith(destination, "10min", segment.eventsFile).catch((error) => {
-        this.setNarrationError(error instanceof Error ? error.message : String(error));
-      }).finally(() => {
-        // A failed live request can try again on the next tick, even if the
-        // user has not generated another event in the meantime.
-        this.narratedOpenSegments.delete(segment.id);
-      });
+      if (this.narrationError !== SUMMARY_MODEL_UNAVAILABLE) this.setNarrationError(null);
     }
   }
 
@@ -2827,7 +2828,7 @@ export class ComputerHistoryDemoService {
           startedAt: new Date(segmentAgeMs(directory)).toISOString(),
           child: null, output: "", stoppedByUser: false,
         };
-        this.invalidateSummary(historyFile);
+
         const error = this.writeSegmentSummary(segment, standing && isNarrated(standing) ? staging : historyFile, true);
         if (error) this.setNarrationError(error);
       } catch (error) {
@@ -2845,19 +2846,20 @@ export class ComputerHistoryDemoService {
       const raw = source.toString("utf8");
       const retained = closed ? completeRawEvidence(source) : null;
       const interrupted = closed && !recordingEnded(raw);
+      const id = segment.id + "-10min-summary";
+      const sourceId = recordingSourceId(id, segment.metadataFile) ?? evidenceSourceId(id, readText(segment.historyFile) ?? "");
       const markdown = renderSummary({ file: segment.eventsFile, ...parsedRawRecords(raw), title: `Computer History ${segment.id}` })
         .replace(/^source_type:\s*human_computer_history\s*$/m, "source_type: captured")
         .replace(/^status:.*$/m, `status: ${closed ? "completed" : "incomplete"}`)
         .replace(/^---\n/, "---\ncapture_policy: accessibility_events_and_page_urls_no_screenshots\n"
-          + `capture_complete: ${closed}\nsummary_input_bytes: ${source.length}\nsummary_input_sha256: ${hashBytes(source)}\n`
+          + sourceIdentityHeader(id, sourceId) + `capture_complete: ${closed}\nsummary_input_bytes: ${source.length}\nsummary_input_sha256: ${hashBytes(source)}\n`
           + (interrupted ? "capture_end_reason: interrupted\n" : ""));
-      // Retention can remove raw files while the model is offline. Keep the
-      // bounded, distilled input with the pending summary so a later retry
-      // still has evidence. applyNarrative replaces it on success.
+      // Keep the bounded extraction input available after raw-event retention expires.
       const evidence = compactEventEvidence(raw.split("\n"), { weChatNames: this.weChatNameMap() });
-      const pending = evidence ? markdown.replace("（尚未生成）", evidence) : markdown;
+      const pending = evidence ? markdown.replace("（尚未生成）", () => evidence) : markdown;
       fs.mkdirSync(path.dirname(destination), { recursive: true });
-      atomicWriteText(destination, pending);
+      const prior = readText(destination) ?? (destination.endsWith(".staging") ? readText(segment.historyFile) : null);
+      if (!prior || sourceMarkdown(prior) !== pending) writeEvidenceMarkdown(destination, pending);
       if (closed) {
         const currentStat = fs.statSync(segment.eventsFile);
         if (currentStat.size !== source.length || currentStat.mtimeMs !== sourceStat.mtimeMs) {
@@ -2929,8 +2931,10 @@ export class ComputerHistoryDemoService {
     } catch { return true; }
   }
 
-  private storedSummaryIsPending(entry: MarkdownEntry): boolean {
-    if (!isNarrated(entry.markdown) || fs.existsSync(`${entry.filePath}.staging`)) return true;
+  private storedSummaryIsPending(entry: MarkdownEntry, revision: string): boolean {
+    if (!isNarrated(entry.markdown)) return true;
+    if (fs.existsSync(entry.filePath + ".staging") && (revision !== entry.revision
+      || readFrontmatterValue(readText(entry.filePath + ".staging") ?? "", "status") === "incomplete")) return true;
     if (readSourceType(entry.markdown) !== "captured") return false;
     const raw = this.eventStreamPathFor(entry.id);
     if (!raw) return false;
@@ -2952,7 +2956,7 @@ export class ComputerHistoryDemoService {
       const stat = fs.statSync(segment.eventsFile);
       const signature = `${segment.eventsFile}:${stat.size}:${stat.mtimeMs}`;
       const stage = `${segment.historyFile}.staging`;
-      const filePath = fs.existsSync(stage) ? stage : fs.existsSync(segment.historyFile) ? segment.historyFile : segment.eventsFile;
+      const filePath = fs.existsSync(segment.historyFile) ? segment.historyFile : fs.existsSync(stage) ? stage : segment.eventsFile;
       if (this.currentRawCache?.signature === signature) {
         return { history: { ...this.currentRawCache.history, filePath }, raw: this.currentRawCache.raw };
       }
@@ -2963,12 +2967,12 @@ export class ComputerHistoryDemoService {
         .replace(/^status:.*$/mu, "status: incomplete")
         .replace(/^---\n/u, `---\ncapture_complete: false\nsummary_input_bytes: ${Buffer.byteLength(raw, "utf8")}\n`);
       const evidence = compactEventEvidence(raw.split("\n"));
-      const markdown = evidence ? pending.replace("（尚未生成）", evidence) : pending;
+      const markdown = evidence ? pending.replace("（尚未生成）", () => evidence) : pending;
       // A candidate can be constructed before its first timer tick. In that
       // case the existing source file is raw, and the body explicitly stays pending.
       const history: ComputerHistoryEntry = { id: `${segment.id}-10min-summary`,
         title: readFrontmatterValue(markdown, "title") || `Computer History ${segment.id}`,
-        description: null, applications: applicationsFromMarkdown(markdown), summaryWindow: "10min", coveredHistoryIds: [],
+        description: nullableFrontmatterValue(markdown, "description"), applications: applicationsFromMarkdown(markdown), summaryWindow: "10min", coveredHistoryIds: [],
         pinned: this.isPinned(`${segment.id}-10min-summary`), eventStreamPath: segment.eventsFile,
         sourceType: "captured", createdAt: instantFromId(segment.id)!.toISOString(), markdown, filePath, summaryStatus: "pending" };
       this.currentRawCache = { signature, history, raw };
@@ -3130,11 +3134,13 @@ export class ComputerHistoryDemoService {
     return this.snapshot();
   }
 
-  /** Invalidate first: a model response may already be waiting to commit. */
+  /** Revoke the Memory link before removing the local evidence. */
   private removeStoredHistory(id: string): void {
-    this.memoryAdapter.remove(id);
     const file = path.join(this.historyDirectory, `${id}.md`);
-    this.invalidateSummary(file);
+    const segmentId = canonicalSegmentId(id);
+    const rawId = segmentId ? recordingSourceId(id, path.join(this.segmentsDirectory, segmentId, "metadata.json")) : undefined;
+    this.memoryAdapter.remove(rawId ?? evidenceSourceId(id, readText(file) ?? readText(file + ".staging") ?? ""));
+    this.skillGroupCache.delete(id);
     fs.rmSync(file, { force: true });
     fs.rmSync(`${file}.staging`, { force: true });
     const checkpoint = this.retentionCheckpointPath(id);
@@ -3167,15 +3173,22 @@ export class ComputerHistoryDemoService {
   private removeRollupsContaining(historyId: string): void {
     if (!historyId.endsWith("-10min-summary")) return;
     const at = instantFromId(historyId);
-    for (const entry of this.readMarkdownDirectory(this.historyDirectory)) {
-      if (entry.summaryWindow !== "6h") continue;
-      const start = instantFromId(entry.id);
-      // Older rollups did not declare membership. Their time window is the
-      // conservative boundary for removing derived copies of deleted text.
-      if (entry.coveredHistoryIds.includes(historyId)
-        || (at && start && at >= start && at.getTime() < start.getTime() + 6 * 60 * 60_000)) {
-        this.removeStoredHistory(entry.id);
-      }
+    if (!fs.existsSync(this.historyDirectory)) return;
+    const ids = new Set(fs.readdirSync(this.historyDirectory, { withFileTypes: true })
+      .filter(entry => entry.isFile() && /-6h-summary\.md(?:\.staging)?$/u.test(entry.name))
+      .map(entry => entry.name.replace(/\.md(?:\.staging)?$/u, "")));
+    for (const id of ids) {
+      const file = path.join(this.historyDirectory, id + ".md");
+      const start = instantFromId(id);
+      const inWindow = at && start && at >= start && at.getTime() < start.getTime() + SIX_HOUR_MS;
+      // Either copy may be the last one after a crash. Old windows with no
+      // membership list use the time range to avoid retaining deleted text.
+      const includesParent = [readText(file), readText(file + ".staging")].some(markdown => {
+        if (markdown === null) return false;
+        const parents = rollupCoveredHistoryIds(sourceMarkdown(markdown), id);
+        return parents.includes(historyId) || (!parents.length && inWindow);
+      });
+      if (includesParent) this.removeStoredHistory(id);
     }
   }
 
@@ -3201,7 +3214,6 @@ export class ComputerHistoryDemoService {
           this.recorderReconnectAttempts = 0;
           this.clearLiveSummaryTimer();
           this.clearRotationTimer();
-          this.invalidateSummary(previous.historyFile);
           // Wait for the native writer to exit before deleting its files. Do not
           // finalize this segment: the user has asked to discard its evidence.
           await this.detachRecorder(previous);
@@ -3228,15 +3240,12 @@ export class ComputerHistoryDemoService {
             if (includes(entry.name, segmentAgeMs(path.join(this.recordingDirectory, entry.name)))) ids.add(entry.name);
           }
         }
+        this.memoryAdapter.recordClear(this.segmentId(now) + "-10min-summary", instantId(sixHourWindowStart(now)) + "-6h-summary");
         for (const id of ids) this.removeStoredHistory(id);
         for (const id of ids) this.removeRollupsContaining(id);
         if (previous) {
           this.segment = null;
           this.resetCaptureHealth();
-          this.narratedOpenSegments.delete(previous.id);
-          // Invalidated model responses cannot commit, and must not block the
-          // first summary of fresh activity in the same ten-minute bucket.
-          this.summaryJobs.delete(previous.historyFile);
           if (previous.stoppedByUser || this.shuttingDown || this.observationState === "stopping") {
             this.completeObservationStop();
           } else if (this.observationState === "running" || this.observationState === "paused") {
@@ -3289,17 +3298,15 @@ export class ComputerHistoryDemoService {
 
   searchHistories(query: string, limit = 5, options: { historyId?: string | null } = {}): ComputerHistoryMatch[] {
     const terms = queryTerms(query);
-    const segment = this.segment;
-    if (segment && (!options.historyId || options.historyId === `${segment.id}-10min-summary`)) this.writeLiveSummary(segment);
-    const snapshot = this.snapshot();
+    const snapshot = this.readSnapshot();
     const current = this.currentRawHistory();
     const byId = new Map(snapshot.histories.map((history) => [history.id, history]));
     const rawById = new Map<string, string>();
     for (const history of snapshot.histories) {
-      if (history.summaryStatus !== "pending" || history.id === current?.history.id
+      if ((history.summaryStatus !== "pending" && history.summaryStatus !== "skipped") || history.id === current?.history.id
         || (options.historyId && history.id !== options.historyId)) continue;
       const pending = this.pendingHistoryForSearch(history);
-      if (pending) { byId.set(history.id, pending.history); rawById.set(history.id, pending.raw); }
+      if (pending) { byId.set(history.id, { ...pending.history, summaryStatus: history.summaryStatus }); rawById.set(history.id, pending.raw); }
     }
     if (current && this.activeSummaryIsPending(byId.get(current.history.id)?.markdown ?? "")) byId.set(current.history.id, current.history);
     if (current) rawById.set(current.history.id, current.raw);
@@ -3349,17 +3356,33 @@ export class ComputerHistoryDemoService {
       .map((entry) => {
         const filePath = path.join(directory, entry.name);
         present.add(filePath);
-        const stat = fs.statSync(filePath);
+        const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+        if (!stat) return null;
         const cached = cache.get(filePath);
-        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.entry;
-        const markdown = fs.readFileSync(filePath, "utf8");
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs && cached.size === stat.size) return cached.entry;
+        const markdown = readText(filePath);
+        if (markdown === null) return null;
         const id = entry.name.slice(0, -3);
+        const original = sourceMarkdown(markdown);
+        const sourceDigest = markdownEvidenceHash(original);
+        const declared = readFrontmatterValue(markdown, "evidence_revision");
+        const savedRevision = declared && Number.isFinite(Date.parse(declared)) ? declared : null;
+        const evidenceChanged = savedRevision && readFrontmatterValue(markdown, "l1_evidence_hash") !== sourceDigest;
+        let revision = evidenceChanged ? new Date(Math.max(stat.mtime.getTime(), Date.parse(savedRevision) + 1)).toISOString()
+          : savedRevision ?? stat.mtime.toISOString();
+        // Materializing recovered checkpoint evidence replaces a placeholder
+        // on disk while preserving the exact version already sent to Memory.
+        if ((!savedRevision || evidenceChanged) && cached && revision <= cached.entry.revision && cached.entry.sourceDigest !== sourceDigest) {
+          revision = new Date(Date.parse(cached.entry.revision) + 1).toISOString();
+        }
         const parsed: MarkdownEntry = {
+          revision, sourceDigest,
           id,
           title: readFrontmatterValue(markdown, "title") || id,
-          description: nullableFrontmatterValue(markdown, "description"),
+          description: readFrontmatterValue(markdown, "evidence_revision")
+            ? readFrontmatterValue(markdown, "description") : nullableFrontmatterValue(markdown, "description"),
           applications: applicationsFromMarkdown(markdown),
-          coveredHistoryIds: rollupCoveredHistoryIds(markdown, id),
+          coveredHistoryIds: rollupCoveredHistoryIds(original, id),
           pinned: false,
           summaryWindow: id.endsWith("-10min-summary")
             ? ("10min" as const)
@@ -3375,9 +3398,10 @@ export class ComputerHistoryDemoService {
           markdown,
           filePath,
         };
-        cache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, entry: parsed });
+        cache.set(filePath, { ctimeMs: stat.ctimeMs, mtimeMs: stat.mtimeMs, size: stat.size, entry: parsed });
         return parsed;
       })
+      .filter((entry): entry is MarkdownEntry => entry !== null)
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
     for (const filePath of cache.keys()) if (!present.has(filePath)) cache.delete(filePath);
     return entries;
@@ -3429,6 +3453,28 @@ function readText(file: string): string | null {
   }
 }
 
+// A generation only changes the external Memory key. Timeline IDs, paths and
+// window arithmetic keep the original canonical bucket names.
+function historyIdForSource(source: string): string {
+  return source.replace(/~[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=-(?:10min|6h)-summary$)/u, "");
+}
+
+function evidenceSourceId(id: string, markdown: string): string {
+  const saved = readFrontmatterValue(markdown, "memory_source_record_id");
+  return saved && historyIdForSource(saved) === id ? saved : id;
+}
+
+function sourceIdentityHeader(id: string, source: string): string {
+  return source === id ? "" : `memory_source_record_id: ${source}\n`;
+}
+
+function recordingSourceId(id: string, metadataFile: string): string | undefined {
+  try {
+    const value = JSON.parse(readText(metadataFile) ?? "{}").memorySourceRecordId;
+    return typeof value === "string" && historyIdForSource(value) === id ? value : undefined;
+  } catch { return undefined; }
+}
+
 function canonicalSegmentId(historyId: string): string | null {
   const match = historyId.match(/^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)-10min-summary$/u);
   if (!match) return null;
@@ -3436,10 +3482,23 @@ function canonicalSegmentId(historyId: string): string | null {
   return at && alignedId(at, SEGMENT_DURATION_MS) === match[1] ? match[1] : null;
 }
 
-function atomicWriteText(file: string, text: string): void {
+/** ISO mtime is the existing evidence revision. Preserve its strict ordering even
+ * for same-millisecond rewrites or when replacing an older narrated file via staging. */
+function writeEvidenceMarkdown(file: string, text: string): void {
+  const previous = fs.statSync(file, { throwIfNoEntry: false })?.mtime.getTime() ?? 0;
+  const standing = file.endsWith(".staging")
+    ? fs.statSync(file.slice(0, -".staging".length), { throwIfNoEntry: false })?.mtime.getTime() ?? 0 : 0;
+  atomicWriteText(file, text, Math.max(previous, standing) + 1);
+}
+
+function atomicWriteText(file: string, text: string, minimumMtime?: number): void {
   const temporary = `${file}.${crypto.randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, text, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    if (minimumMtime && fs.statSync(temporary).mtime.getTime() < minimumMtime) {
+      const at = new Date(minimumMtime);
+      fs.utimesSync(temporary, at, at);
+    }
     fs.renameSync(temporary, file);
   } finally {
     fs.rmSync(temporary, { force: true });
@@ -3463,7 +3522,7 @@ function hashBytes(value: Buffer): string {
  * contain a section listing actions.
  */
 function replayPlanFor(
-  entry: MarkdownEntry,
+  entry: Omit<MarkdownEntry, "revision">,
   sourceType: ComputerHistorySourceType,
   hasRawEvents: boolean,
 ): ComputerHistoryReplayPlan | null {
@@ -3670,12 +3729,6 @@ function readSourceType(markdown: string): ComputerHistorySourceType {
   const value = readFrontmatterValue(markdown, "source_type");
   if (value === "captured" || value === "rollup" || value === "demo_fixture") return value;
   return "imported";
-}
-
-function readFrontmatterValue(markdown: string, key: string): string | null {
-  const match = markdown.match(new RegExp(`^${key}:\\s*(.+?)\\s*$`, "m"));
-  if (!match) return null;
-  return match[1].replace(/^['"]|['"]$/g, "").trim() || null;
 }
 
 function nullableFrontmatterValue(markdown: string, key: string): string | null {

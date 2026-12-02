@@ -2,7 +2,6 @@ import { agentTaskActivity } from "../../core/agent-runtime/task-activity.js";
 import { invokeNativePluginService, shutdownNativePlugins } from "../../tools/plugin-host/native-services.js";
 import { SkillsLoader } from "../../core/agent-runtime/skills.js";
 import { PluginUpdateLease } from "../../core/agent-runtime/plugin-update-lease.js";
-import { historySummaryRuntime } from "../../providers/history-summary-runtime.js";
 import crypto from "node:crypto";
 import * as childProcess from "node:child_process";
 import fs from "node:fs";
@@ -866,7 +865,7 @@ export class WebSocketChannel extends BaseChannel {
   runtimeModelName: RuntimeModelNameResolver = null;
   runtimeToolNames: RuntimeToolNamesResolver = null;
   private readonly runtimeReady: (() => boolean) | null;
-  private computerHistoryModelSignature: string | null = null;
+  private computerHistoryModelSource: "account" | "byok" | "unavailable" | null = null;
   private computerHistoryModelTimer: ReturnType<typeof setInterval> | null = null;
   modelSelectionResolver: WebSocketChannelOptions["modelSelectionResolver"] = null;
   workspacePath: string;
@@ -942,6 +941,7 @@ export class WebSocketChannel extends BaseChannel {
     this.standaloneTaskRoot = standaloneTaskRoot ? path.resolve(String(standaloneTaskRoot)) : null;
     this.computerHistory = getComputerHistoryDemoService();
     if (process.env.MEMMY_COMPUTER_HISTORY !== "0" && isComputerHistorySupported()) {
+      this.computerHistory.startHistoryMaintenance();
       void this.computerHistory.restoreObservationOnLaunch();
     }
   }
@@ -960,21 +960,15 @@ export class WebSocketChannel extends BaseChannel {
     try {
       const selection = this.modelSelectionResolver?.({ capability: "memory_summary" });
       if (!selection) throw new Error("summary_model_selection_unavailable");
-      // Include credentials through the provider signature, retaining only a
-      // digest so unchanged polling does not restart summaries or expose keys.
-      const signature = crypto.createHash("sha256").update(JSON.stringify([
-        selection.presetId, selection.source, selection.ownerAccountId, selection.snapshot.signature,
-      ])).digest("hex");
-      if (signature !== this.computerHistoryModelSignature) {
-        this.computerHistory.setLlmRuntime(historySummaryRuntime(selection), selection.source);
-        this.computerHistoryModelSignature = signature;
+      if (selection.source !== this.computerHistoryModelSource) {
+        this.computerHistory.setSummaryModelSource(selection.source);
+        this.computerHistoryModelSource = selection.source;
       }
       return true;
     } catch {
-      if (this.computerHistoryModelSignature !== "unavailable") {
-        this.computerHistory.setLlmRuntime(null, null,
-          "Computer History summary model is unavailable. Configure a Memory summary model in Memmy settings.");
-        this.computerHistoryModelSignature = "unavailable";
+      if (this.computerHistoryModelSource !== "unavailable") {
+        this.computerHistory.setSummaryModelSource(null);
+        this.computerHistoryModelSource = "unavailable";
       }
       return false;
     }
@@ -3874,7 +3868,7 @@ export class WebSocketChannel extends BaseChannel {
     const method = (request.method ?? "GET").toUpperCase();
     if (action === "snapshot") {
       return method === "GET"
-        ? httpJsonResponse(clientSnapshot(this.computerHistory.snapshot()) as unknown as Record<string, any>)
+        ? httpJsonResponse(clientSnapshot(await this.computerHistory.timelineSnapshot()) as unknown as Record<string, any>)
         : httpError(405, "method not allowed");
     }
     if (action === "observation-status") {
