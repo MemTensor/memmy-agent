@@ -2903,7 +2903,7 @@ export class ComputerHistoryDemoService {
           + (interrupted ? "capture_end_reason: interrupted\n" : ""));
       // Keep the bounded extraction input available after raw-event retention expires.
       const evidence = compactEventEvidence(raw.split("\n"), { weChatNames: this.weChatNameMap() });
-      const pending = evidence ? markdown.replace("（尚未生成）", evidence) : markdown;
+      const pending = evidence ? markdown.replace("（尚未生成）", () => evidence) : markdown;
       fs.mkdirSync(path.dirname(destination), { recursive: true });
       const prior = readText(destination) ?? (destination.endsWith(".staging") ? readText(segment.historyFile) : null);
       if (!prior || sourceMarkdown(prior) !== pending) writeEvidenceMarkdown(destination, pending);
@@ -3014,7 +3014,7 @@ export class ComputerHistoryDemoService {
         .replace(/^status:.*$/mu, "status: incomplete")
         .replace(/^---\n/u, `---\ncapture_complete: false\nsummary_input_bytes: ${Buffer.byteLength(raw, "utf8")}\n`);
       const evidence = compactEventEvidence(raw.split("\n"));
-      const markdown = evidence ? pending.replace("（尚未生成）", evidence) : pending;
+      const markdown = evidence ? pending.replace("（尚未生成）", () => evidence) : pending;
       // A candidate can be constructed before its first timer tick. In that
       // case the existing source file is raw, and the body explicitly stays pending.
       const history: ComputerHistoryEntry = { id: `${segment.id}-10min-summary`,
