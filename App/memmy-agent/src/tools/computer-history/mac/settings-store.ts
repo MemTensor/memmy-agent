@@ -14,6 +14,30 @@ export function defaultSettingsFile(): string {
   return path.join(home, "computer-history", "observation-settings.json");
 }
 
+export function readRecorderPolicy(file: string | undefined, occurredAt?: number): ObservationSettings {
+  if (!file) return DEFAULT_OBSERVATION_SETTINGS;
+  try {
+    if (occurredAt === undefined) return parseObservationSettings(JSON.parse(fs.readFileSync(file, "utf8")));
+    const fd = fs.openSync(file, "r");
+    try {
+      // Settings are published by rename. A newer policy cannot authorize
+      // a WeChat observation that was already in flight when the rule changed.
+      if (Math.ceil(fs.fstatSync(fd).mtimeMs) >= occurredAt) {
+        throw new Error("Observation policy changed after the event");
+      }
+      return parseObservationSettings(JSON.parse(fs.readFileSync(fd, "utf8")));
+    } finally { fs.closeSync(fd); }
+  } catch {
+    // An explicit policy that is temporarily unreadable must not revert to
+    // recording everything. The next event retries the current file.
+    return { memory: { syncEnabled: false }, observation: {
+      defaultApplicationBehavior: "do_not_observe",
+      defaultURLBehavior: "do_not_observe",
+      rules: [],
+    } };
+  }
+}
+
 /**
  * Persists the observation policy.
  *

@@ -50,12 +50,64 @@ func applicationPayload(_ application: NSRunningApplication? = NSWorkspace.share
   ]
 }
 
-// Both the window observer and the database reader use this one consent file.
-// When it is absent or invalid, stop before querying AX or keyboard focus.
+// Host controls select a subscriber. Teach also needs the matching live manifest
+// written by the Host after recording preflight has completed.
+private let foregroundScopeLock = NSLock()
+private var sharedHistorySubscriber = true
+private var teachForegroundSession = ""
+
+public func setHistoryForegroundScope(history: Bool, teach: String) {
+  foregroundScopeLock.lock()
+  sharedHistorySubscriber = history
+  teachForegroundSession = UUID(uuidString: teach)?.uuidString.lowercased() == teach ? teach : ""
+  foregroundScopeLock.unlock()
+}
+
+private func activeTeachManifest(_ id: String) -> Bool {
+  guard !id.isEmpty else { return false }
+  let fm = FileManager.default
+  let home = fm.homeDirectoryForCurrentUser
+  emitLock.lock()
+  let nonce = historyNativeSessionId
+  emitLock.unlock()
+  let binding = home.appendingPathComponent(".memmy/computer-history/foreground-streams/\(nonce)")
+  guard let raw = privateForegroundFile(binding, limit: 8192),
+        let directory = String(data: raw, encoding: .utf8), directory.hasPrefix("/") else { return false }
+  let folder = URL(fileURLWithPath: directory)
+  guard folder.lastPathComponent == id,
+        let data = privateForegroundFile(folder.appendingPathComponent("session.json"), limit: 200_000),
+        let session = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+  return session["id"] as? String == id && session["pluginId"] as? String == "teach-mode"
+    && session["state"] as? String == "recording" && session["endedAt"] is NSNull
+}
+
+private func privateForegroundFile(_ file: URL, limit: Int) -> Data? {
+  let fm = FileManager.default
+  guard let attrs = try? fm.attributesOfItem(atPath: file.path),
+        attrs[.type] as? FileAttributeType == .typeRegular,
+        (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+        let mode = attrs[.posixPermissions] as? NSNumber, mode.intValue & 0o077 == 0,
+        let bytes = attrs[.size] as? NSNumber, bytes.intValue <= limit,
+        (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return nil }
+  return try? Data(contentsOf: file)
+}
+
+private func weChatRecipients() -> [String: String] {
+  foregroundScopeLock.lock()
+  let history = sharedHistorySubscriber, teach = teachForegroundSession
+  foregroundScopeLock.unlock()
+  var recipients: [String: String] = [:]
+  if activeTeachManifest(teach) { recipients["weChatTeachSession"] = teach }
+  if history, let consent = historyWeChatConsent() { recipients["weChatHistoryConsent"] = consent }
+  return recipients
+}
+
 func excludesUnconsentedWeChat(_ application: [String: Any]) -> Bool {
-  guard let bundleId = application["bundleId"] as? String,
-        separatelyAuthorizedSourceBundleIds.contains(bundleId.lowercased())
-  else { return false }
+  guard let id = application["bundleId"] as? String, separatelyAuthorizedSourceBundleIds.contains(id.lowercased()) else { return false }
+  return weChatRecipients().isEmpty
+}
+
+private func historyWeChatConsent() -> String? {
   let file = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent(".memmy/computer-history/wechat/consent.json")
   guard (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
@@ -66,10 +118,10 @@ func excludesUnconsentedWeChat(_ application: [String: Any]) -> Bool {
         let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         state["version"] as? Int == 1,
         state["enabled"] as? Bool == true,
-        state["consentId"] as? String != nil,
+        let consentId = state["consentId"] as? String, !consentId.isEmpty,
         state["consentedAt"] as? String != nil
-  else { return true }
-  return false
+  else { return nil }
+  return consentId
 }
 
 func timestamp() -> String {
@@ -697,7 +749,9 @@ func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: An
   let session = (Thread.current.threadDictionary[historyWorkSessionKey] as? NSNumber)?.uint64Value ?? historySessionId
   emitLock.unlock()
   let source = application ?? applicationPayload()
-  guard !excludesUnconsentedWeChat(source) else { return }
+  let isWeChat = separatelyAuthorizedSourceBundleIds.contains((source["bundleId"] as? String ?? "").lowercased())
+  let recipients = isWeChat ? weChatRecipients() : [:]
+  guard !isWeChat || !recipients.isEmpty else { return }
   let at = timestamp()
   let capture = {
     guard !excludesUnconsentedWeChat(source) else { return }
@@ -743,6 +797,12 @@ func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: An
       resetAXSamplingCache()
       return
     }
+    if isWeChat {
+      let current = weChatRecipients()
+      let allowed = recipients.filter { current[$0.key] == $0.value }
+      guard !allowed.isEmpty else { return }
+      for (key, value) in allowed { payload[key] = value }
+    }
     emit(payload, expectedSession: session)
   }
   if DispatchQueue.getSpecific(key: enrichmentQueueKey) == true { capture() }
@@ -773,6 +833,8 @@ func currentWindow(pid: pid_t, bundleId: String) -> (payload: [String: Any], ele
 }
 
 func refreshFocusedElement(pid: pid_t) {
+  let foreground = applicationPayload()
+  guard foreground["pid"] as? pid_t == pid, !excludesUnconsentedWeChat(foreground) else { return }
   let app = AXUIElementCreateApplication(pid)
   AXUIElementSetMessagingTimeout(app, 0.2)
   var ref: CFTypeRef?
@@ -1246,9 +1308,10 @@ func historySamplingTick(expectedSession: UInt64? = nil) {
   emitEvent(kind: "sampling.changed", application: application, extra: [:])
 }
 
-public func startHistoryRecorder(output: @escaping (String) -> Void) throws {
+public func startHistoryRecorder(shared: Bool = false, output: @escaping (String) -> Void) throws {
   guard eventTap == nil else { throw NSError(domain: "MemmyComputerHistory", code: 1,
     userInfo: [NSLocalizedDescriptionKey: "Computer History is already recording."]) }
+  setHistoryForegroundScope(history: !shared, teach: "")
   guard CGPreflightListenEventAccess() else {
     throw NSError(domain: "MemmyComputerHistory", code: 2,
       userInfo: [NSLocalizedDescriptionKey: "Input Monitoring permission is required for Memmy Computer Use."])
@@ -1270,7 +1333,9 @@ public func startHistoryRecorder(output: @escaping (String) -> Void) throws {
   historyNativeSessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
   historyNativeSequence = 0
   historyEventSink = output
+  let nonce = historyNativeSessionId
   emitLock.unlock()
+  if shared { emit(["kind": "foreground.challenge", "nonce": nonce]) }
   enrichmentScheduler.cancelPending()
   inputMonitoringWasReady = nil
   diagnosticLock.lock()
@@ -1364,14 +1429,15 @@ public func checkpointHistoryRecorder(id: String) {
 public final class HistoryControlInput: @unchecked Sendable {
   private let source: DispatchSourceRead
   private let descriptor: Int32
+  private let scope: @Sendable (Bool, String) -> Void
   private let checkpoint: @Sendable (String) -> Void
   private let end: @Sendable () -> Void
   private var bytes: [UInt8] = []
   private var overflow = false
 
-  public init(fileDescriptor: Int32, onCheckpoint: @escaping @Sendable (String) -> Void,
+  public init(fileDescriptor: Int32, onScope: @escaping @Sendable (Bool, String) -> Void = { _, _ in }, onCheckpoint: @escaping @Sendable (String) -> Void,
               onEnd: @escaping @Sendable () -> Void, onClose: @escaping @Sendable () -> Void = {}) {
-    descriptor = fileDescriptor; checkpoint = onCheckpoint; end = onEnd
+    descriptor = fileDescriptor; scope = onScope; checkpoint = onCheckpoint; end = onEnd
     source = DispatchSource.makeReadSource(fileDescriptor: fileDescriptor,
       queue: DispatchQueue(label: "human-recorder.controls"))
     source.setEventHandler { [weak self] in self?.readControls() }
@@ -1391,8 +1457,12 @@ public final class HistoryControlInput: @unchecked Sendable {
     for byte in input.prefix(count) {
       if byte == 10 {
         if !overflow, let request = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
-           request["kind"] as? String == "checkpoint", let id = request["id"] as? String,
-           UUID(uuidString: id)?.uuidString.lowercased() == id { checkpoint(id) }
+           let kind = request["kind"] as? String {
+          if kind == "checkpoint", let id = request["id"] as? String,
+             UUID(uuidString: id)?.uuidString.lowercased() == id { checkpoint(id) }
+          if kind == "foreground.scope", let history = request["history"] as? Bool, let teach = request["teach"] as? String,
+             teach.isEmpty || UUID(uuidString: teach)?.uuidString.lowercased() == teach { scope(history, teach) }
+        }
         bytes.removeAll(keepingCapacity: true); overflow = false
       } else if bytes.count >= 512 { overflow = true }
       else if !overflow { bytes.append(byte) }

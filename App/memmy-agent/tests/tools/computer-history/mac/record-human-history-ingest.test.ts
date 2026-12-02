@@ -49,6 +49,12 @@ vi.mock("node:child_process", async () => {
   };
 });
 
+// Reuse the synthetic native stream for both standalone and subscribed writers.
+vi.mock("../../../../src/tools/desktop-capture/native-observer-input.js", async () => {
+  const { spawn } = await import("node:child_process");
+  return { subscribeNativeObserver: () => spawn("fixture") };
+});
+
 import { runDemonstration } from "../../../../src/tools/plugin-host/record-demonstration.js";
 import { run } from "../../../../src/tools/computer-history/mac/record-human-history.js";
 
@@ -620,4 +626,19 @@ test("assigns late Teach actions to their native operation time, using release t
   for (const [type, at] of [["mouse_click", began], ["mouse_drag", began + 50], ["key_press", began], ["text_input", began]] as const) {
     expect(records.find(row => row.eventType === type)?.timestamp).toBe(new Date(at).toISOString());
   }
+});
+
+test("writes only this Teach session's authorized foreground WeChat content without CH consent", async () => {
+  vi.stubEnv("MEMMY_HOME", directory);
+  const at = Date.now() - 10;
+  helper.events = [path.basename(directory), "previous-session", undefined].map((id, i) => ({
+    kind: "window.changed", app: { bundleIdentifier: "com.tencent.xinWeChat" },
+    weChatTeachSession: id, occurredAtMs: at, timestamp: new Date(at).toISOString(),
+    ax: { ...full, text: "CHAT_WINDOW_" + i },
+  }));
+  const flags = ["--shared-observer", "--consented-at", new Date(at - 1).toISOString()];
+  const output = JSON.stringify(await record(undefined, { recorder: runDemonstration, flags }));
+  expect(output).toContain("CHAT_WINDOW_0");
+  expect(output).not.toMatch(/CHAT_WINDOW_[12]/);
+  expect(fs.existsSync(path.join(directory, "computer-history/wechat/consent.json"))).toBe(false);
 });

@@ -89,3 +89,73 @@ it.each(["observer_ready", "observer_notifications_unavailable"])("replays %s af
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("routes foreground WeChat before writer IPC and binds Teach to its live session", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "teach-wechat-routing-"));
+  const home = vi.spyOn(os, "homedir").mockReturnValue(root);
+  const session = "c361db28-20d0-423c-8d96-d80224d45360";
+  const nonce = "d73925943f997a56bc887a340d753f99";
+  const binding = path.join(root, ".memmy/computer-history/foreground-streams", nonce);
+  const directory = path.join(root, session);
+  const file = path.join(root, "writer.cjs");
+  fs.writeFileSync(file, `
+    const received = [];
+    process.on('message', m => {
+      if (m.type !== 'event') return;
+      const event = JSON.parse(m.data);
+      if (event.kind === 'session.checkpoint') process.send(received.splice(0));
+      else received.push(event.ax?.text);
+    });
+    process.send('observe');
+  `);
+  const native = spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { stdio: "pipe" });
+  const observer = new NativeObserver(async () => native);
+  let consent: string | null = null, allowApp = true, end = Infinity;
+  const since = Date.now() - 1000, at = since + 100;
+  const history = startEventWriter(file, [], { observer, recipient: { kind: "history", since,
+    permits: (_subject, grant) => allowApp && consent === grant } });
+  const teach = startEventWriter(file, [], { observer, recipient: { kind: "teach", directory, session, since, until: () => end } });
+  const emit = (value: unknown) => native.stdin.write(JSON.stringify(value) + "\n");
+  async function check(ch: string[], demo: string[]) {
+    const messages = Promise.all([once(history, "message"), once(teach, "message")]);
+    emit({ kind: "session.checkpoint", id: "marker" });
+    expect((await messages).map(([received]) => received)).toEqual([ch, demo]);
+  }
+  function event(text: string, bundleIdentifier: string, teachId = session, grant?: string, occurredAtMs = at) {
+    emit({ kind: "window.changed", occurredAtMs, timestamp: new Date(occurredAtMs).toISOString(), app: { bundleIdentifier },
+      ax: { text }, weChatTeachSession: teachId, weChatHistoryConsent: grant });
+  }
+  try {
+    await Promise.all([once(history, "message"), once(teach, "message")]);
+    emit({ kind: "foreground.challenge", nonce });
+    await vi.waitFor(() => expect(fs.readFileSync(binding, "utf8")).toBe(directory));
+    event("ONLY_TEACH", "com.tencent.xinWeChat");
+    event("WINDOWS_CHILD", "win32.wechatappex");
+    event("UNKNOWN_SOURCE", "unknown");
+    event("OTHER_SESSION", "win32.weixin", "previous");
+    event("BEFORE_START", "win32.weixin", session, undefined, since);
+    await check([], ["ONLY_TEACH", "WINDOWS_CHILD"]);
+    consent = "current";
+    event("CAPTURED_BEFORE_GRANT", "win32.wechat");
+    event("BOTH", "win32.wechat", session, "current");
+    await check(["BOTH"], ["CAPTURED_BEFORE_GRANT", "BOTH"]);
+    allowApp = false;
+    event("APP_EXCLUDED", "win32.weixin", session, "current");
+    await check([], ["APP_EXCLUDED"]);
+    consent = null; allowApp = true;
+    event("REVOKED_IN_FLIGHT", "com.tencent.wechat", session, "current");
+    await check([], ["REVOKED_IN_FLIGHT"]);
+    end = at;
+    event("AFTER_STOP", "win32.weixin", session, "current", at + 1);
+    event("ORDINARY", "com.apple.Notes");
+    await check(["ORDINARY"], ["ORDINARY"]);
+    const closed = once(teach, "close");
+    teach.kill();
+    await closed;
+    await vi.waitFor(() => expect(fs.existsSync(binding)).toBe(false));
+  } finally {
+    history.kill(); teach.kill(); native.kill();
+    home.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

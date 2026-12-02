@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -124,7 +125,7 @@ func diagnosticCount(code string, count int) {
 	_ = emit(map[string]any{"type": "recorder.diagnostic", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "code": code, "count": count})
 }
 
-func observe(parent int, consent string) error {
+func observe(parent int, consent string, shared bool) error {
 	if parent <= 0 {
 		return errors.New("parent pid required")
 	}
@@ -141,8 +142,22 @@ func observe(parent int, consent string) error {
 		ID      string `json:"id"`
 		From    string `json:"from"`
 		Through string `json:"through"`
+		History bool   `json:"history"`
+		Teach   string `json:"teach"`
 	}
 	checkpoints := make(chan checkpointRequest, 16)
+	history, teach := !shared, ""
+	nonce := ""
+	if shared {
+		var challenge [16]byte
+		if _, err := rand.Read(challenge[:]); err != nil {
+			return err
+		}
+		nonce = fmt.Sprintf("%x", challenge)
+		if err := emit(map[string]any{"kind": "foreground.challenge", "nonce": nonce}); err != nil {
+			return err
+		}
+	}
 	// EOF is a lifetime signal as well as an explicit stop. No untrusted stdin
 	// instruction can disable native consent checks or introduce typed text.
 	go func() {
@@ -154,7 +169,7 @@ func observe(parent int, consent string) error {
 				cancel()
 				return
 			}
-			if command.Kind == "checkpoint" && checkpointID.MatchString(command.ID) {
+			if (command.Kind == "checkpoint" && checkpointID.MatchString(command.ID)) || (shared && command.Kind == "foreground.scope" && (command.Teach == "" || checkpointID.MatchString(command.Teach))) {
 				select {
 				case checkpoints <- command:
 				case <-ctx.Done():
@@ -244,6 +259,10 @@ func observe(parent int, consent string) error {
 		case <-ctx.Done():
 			return nil
 		case request := <-checkpoints:
+			if request.Kind == "foreground.scope" {
+				history, teach = request.History, request.Teach
+				continue
+			}
 			at := time.Now()
 			from, through := processStarted, at
 			ranged := false
@@ -299,7 +318,7 @@ func observe(parent int, consent string) error {
 			}
 			sequence++
 			requestCtx, requestCancel := context.WithTimeout(ctx, workerDeadline)
-			result, readErr := current.request(requestCtx, workerRequest{ID: sequence, Action: a, Full: full, ConsentPath: consent})
+			result, readErr := current.request(requestCtx, workerRequest{ID: sequence, Action: a, Full: full, ConsentPath: consent, History: history, Teach: teach, Nonce: nonce})
 			requestCancel()
 			if snapshotFailed(full, result, readErr) {
 				diagnostic("ax_snapshot_failed")
@@ -387,6 +406,7 @@ func observe(parent int, consent string) error {
 
 func main() {
 	self := flag.Bool("self-test", false, "pure protocol/scheduler check; never access desktop")
+	shared := flag.Bool("shared-observer", false, "receive Host subscriber updates")
 	observeFlag := flag.Bool("observe", false, "record foreground accessibility and actions")
 	parent := flag.Int("parent-pid", 0, "owning Node process PID")
 	consent := flag.String("wechat-consent", "", "live version 1 WeChat consent file")
@@ -404,7 +424,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "--observe or --self-test required")
 		os.Exit(2)
 	}
-	if err := observe(*parent, *consent); err != nil {
+	if err := observe(*parent, *consent, *shared); err != nil {
 		fmt.Fprintln(os.Stderr, "Windows History observer unavailable")
 		os.Exit(1)
 	}

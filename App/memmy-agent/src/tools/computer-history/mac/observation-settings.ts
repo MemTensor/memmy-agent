@@ -88,6 +88,10 @@ export const SENSITIVE_MESSAGE_APP_BUNDLE_IDS = new Set([
   "win32.wechat", "win32.weixin",
 ]);
 
+export function isWeChatApplication(id: string): boolean {
+  return SENSITIVE_MESSAGE_APP_BUNDLE_IDS.has(id.toLowerCase()) || /^win32\.(wechat|weixin)/iu.test(id);
+}
+
 export const BROWSER_BUNDLE_IDS = new Set([
   "com.google.chrome", "com.google.chrome.canary", "com.apple.safari",
   "com.apple.safaritechnologypreview", "company.thebrowser.browser",
@@ -153,7 +157,7 @@ export function evaluateObservation(
   settings: ObservationSettings,
   subject: ObservationSubject,
 ): ObservationDecision {
-  if (subject.bundleId && SENSITIVE_MESSAGE_APP_BUNDLE_IDS.has(subject.bundleId.toLowerCase())
+  if (subject.bundleId && isWeChatApplication(subject.bundleId)
     && subject.weChatChatAccess !== true) {
     return { observe: false, reason: "wechat_consent_required" };
   }

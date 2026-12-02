@@ -171,11 +171,11 @@ export class PluginEventSessions {
         if (!grants.accessibility || !grants.inputMonitoring) throw new Error("capture_permission_required");
         if (!source) throw new Error("Host event-sessions/v1 is unavailable; update the desktop Host");
         const consentedAt = Date.parse(session.startedAt);
-        subscription = await source.acquireEventCapture(this.folder(owner, session.id), consentedAt);
+        const endTime = () => controller.signal.aborted ? -Infinity : session?.endedAt ? Date.parse(session.endedAt) : Infinity;
+        subscription = await source.acquireEventCapture(this.folder(owner, session.id), consentedAt, endTime);
         if (owner === "teach-mode" && this.options.browserEnhancement) {
           try {
-            const enhancement = await this.options.browserEnhancement.acquire(session.id, this.folder(owner, session.id), consentedAt,
-              () => controller.signal.aborted ? -Infinity : session?.endedAt ? Date.parse(session.endedAt) : Infinity);
+            const enhancement = await this.options.browserEnhancement.acquire(session.id, this.folder(owner, session.id), consentedAt, endTime);
             subscription = withBrowserEnhancement(subscription, enhancement);
           } catch {
             session.limitations.push("Browser enhancement is unavailable; desktop recording continues.");

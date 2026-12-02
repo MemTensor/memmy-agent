@@ -203,6 +203,9 @@ type workerRequest struct {
 	Action      action `json:"action"`
 	Full        bool   `json:"full"`
 	ConsentPath string `json:"consentPath,omitempty"`
+	History     bool   `json:"history"`
+	Teach       string `json:"teach,omitempty"`
+	Nonce       string `json:"nonce,omitempty"`
 }
 type workerResult struct {
 	ID                uint64         `json:"id"`
