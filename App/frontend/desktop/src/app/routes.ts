@@ -31,6 +31,18 @@ export type AppRoutePath =
   | "/limits"
   | "/settings";
 
+const SETTINGS_ROUTES = new Set<AppRoutePath>([
+  "/settings",
+  "/credit-purchase-details",
+  "/credit-reward-details",
+  "/credit-packs",
+  "/redeem",
+  "/credit-checkout",
+  "/plans",
+  "/checkin",
+  "/limits"
+]);
+
 const CURRENT_ROUTE_STORAGE_KEY = "memmy.currentRoute";
 export const FOCUSED_AGENT_CHAT_STORAGE_KEY = "memmy.focusSessionId";
 /** Definition for token exhausted dismissed storage key. */
@@ -750,8 +762,12 @@ function isAppRoutePath(value: string | null): value is AppRoutePath {
   return Boolean(value && value in routeTable);
 }
 
+export function resolveSettingsExitRoute(history: readonly AppRoutePath[]): AppRoutePath {
+  return history.slice().reverse().find((path) => !SETTINGS_ROUTES.has(path)) ?? "/main";
+}
+
 function isRestorableRoute(path: AppRoutePath): boolean {
-  return path === "/main" || path === "/pet" || path === "/tools" || path === "/memory" || path === "/memory-sources" || path === "/credit-purchase-details" || path === "/credit-reward-details" || path === "/credit-packs" || path === "/redeem" || path === "/credit-checkout" || path === "/plans" || path === "/checkin" || path === "/limits" || path === "/settings";
+  return path === "/main" || path === "/pet" || path === "/tools" || path === "/memory" || path === "/memory-sources" || SETTINGS_ROUTES.has(path);
 }
 
 function isPostOnboardingRoute(path: AppRoutePath): boolean {

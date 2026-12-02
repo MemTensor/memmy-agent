@@ -9,7 +9,7 @@ import {
 } from "../app/product-tour.js";
 import { PRODUCT_TOUR_CHAT_CONTENT_ANCHOR, PRODUCT_TOUR_MEMORY_NAV_ANCHOR, PRODUCT_TOUR_TOOLS_NAV_ANCHOR } from "../app/product-tour-layout.js";
 import type { AppRoutePath } from "../app/routes.js";
-import { clearFocusedAgentTarget, clearProductTourStep, readGuidanceCompleted, routeTable, writeDeferredGuidanceStep } from "../app/routes.js";
+import { clearFocusedAgentTarget, clearProductTourStep, readGuidanceCompleted, resolveSettingsExitRoute, routeTable, writeDeferredGuidanceStep } from "../app/routes.js";
 import { useGuidanceProgress } from "../app/use-guidance-progress.js";
 import { isWorkspacePromptSessionReady, isWorkspacePromptSurfaceReady } from "../app/workspace-prompt-readiness.js";
 import { isDesktopPromptPreview } from "../app/desktop-prompt-preview.js";
@@ -1006,9 +1006,8 @@ export function AppFrame(props: AppFrameProps) {
   }
 
   function openSettingsFromSidebar() {
-    if (state.navigation.currentPath === "/settings") {
-      const prev = state.navigation.history.slice().reverse().find((p) => p !== "/settings");
-      dispatch(appActions.navigate(prev ?? "/main"));
+    if (props.settingsNav || state.navigation.currentPath === "/settings") {
+      dispatch(appActions.navigate(resolveSettingsExitRoute(state.navigation.history)));
       return;
     }
 
