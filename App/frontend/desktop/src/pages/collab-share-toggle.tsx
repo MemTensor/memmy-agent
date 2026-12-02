@@ -9,9 +9,8 @@ import { Cloud, CloudOff } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { CollabClient } from "../api/collab-client.js";
 import {
-  clearSharePending,
   draftShareIntent,
-  isSharePending,
+  pendingDraftShare,
   setDraftShareIntent
 } from "../app/collab-share-intent.js";
 import { Tooltip } from "../components/tooltip.js";
@@ -27,12 +26,13 @@ export type CollabShareToggleProps = {
   draftScopeKey: string;
   /** 保存失败时通知页面；文案由页面按语言取。 */
   onError: () => void;
+  onShared?: () => void;
 };
 
 export function CollabShareToggle(props: CollabShareToggleProps) {
   const { t } = useTranslation();
-  const { collab, projectId, conversationId, draftScopeKey, onError } = props;
-  const [shared, setShared] = useState(() => (conversationId ? isSharePending(conversationId) : draftShareIntent(draftScopeKey)));
+  const { collab, projectId, conversationId, draftScopeKey, onError, onShared } = props;
+  const [shared, setShared] = useState(() => (conversationId ? Boolean(pendingDraftShare(conversationId)) : draftShareIntent(draftScopeKey)));
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -44,30 +44,24 @@ export function CollabShareToggle(props: CollabShareToggleProps) {
       setLoaded(true);
       return;
     }
-    const pending = isSharePending(conversationId);
-    setShared(pending);
+    const pending = pendingDraftShare(conversationId);
+    setShared(Boolean(pending));
+    setLoaded(false);
     if (!collab) return;
     let cancelled = false;
-    setLoaded(false);
-    collab.taskSharing(projectId, conversationId)
-      .then((state) => {
-        if (cancelled) return;
-        setShared(pending || state.shared);
-        setLoaded(true);
-      })
-      .catch(() => {
-        // 读不到就按「未共享」显示：开关仍可点，写成功后再以返回值纠正。
-        if (cancelled) return;
-        setShared(pending);
-        setLoaded(true);
-      });
+    const sharing = pending ?? collab.taskSharing(projectId, conversationId).then((state) => state.shared, () => false);
+    void sharing.then((shared) => {
+      if (cancelled) return;
+      setShared(shared);
+      setLoaded(true);
+    });
     return () => {
       cancelled = true;
     };
   }, [collab, conversationId, draftScopeKey, projectId]);
 
   const toggle = useCallback(async () => {
-    if (saving) return;
+    if (saving || (conversationId && !loaded)) return;
     const next = !shared;
     if (!conversationId) {
       setDraftShareIntent(draftScopeKey, next);
@@ -77,18 +71,17 @@ export function CollabShareToggle(props: CollabShareToggleProps) {
     if (!collab) return;
     setSaving(true);
     setShared(next);
-    // 用户在会话里动了开关，草稿交过来的临时状态不再需要。
-    clearSharePending(conversationId);
     try {
       const state = await collab.setTaskSharing(projectId, conversationId, next);
       setShared(state.shared);
+      if (state.shared) onShared?.();
     } catch {
       setShared(!next);
       onError();
     } finally {
       setSaving(false);
     }
-  }, [collab, conversationId, draftScopeKey, onError, projectId, saving, shared]);
+  }, [collab, conversationId, draftScopeKey, loaded, onError, onShared, projectId, saving, shared]);
 
   // 草稿还没有共享任何内容，所以不写「已共享」，开关的开合由图标颜色表示。
   const label = shared && conversationId ? t("collab.share.shared") : t("collab.share.label");

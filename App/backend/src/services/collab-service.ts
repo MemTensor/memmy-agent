@@ -1179,15 +1179,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   ): Promise<TaskSharing & { started: number }> {
     return exclusive(async () => {
       const stored = await readLinks(projectId, accountId);
-      const tasks = await projectTaskSessions(stored);
+      const localProjectId = stored.localProjectId;
+      if (!localProjectId) throw new CollabError("not_found", "这个项目里没有这条任务");
+
+      const tasks = await listMemmyTaskSessions(localProjectId);
       const key = sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId });
       if (!tasks.some((task) => task.conversationId === conversationId)) {
-        // A freshly created task has no session file yet: accept it when the local project matches, and after being
-        // listed it joins with the first message.
+        // The first message may write the session after the directory listing. Include it in this upload if it
+        // belongs to the project. If it has not been written yet, keep the choice for the next sync.
         const records = await readSessionRecords(join(agentSessionsDir, `websocket_${conversationId}.jsonl`));
-        if (records || !stored.localProjectId) {
+        if (records && (records.projectId !== localProjectId || records.conversationId !== conversationId)) {
           throw new CollabError("not_found", "这个项目里没有这条任务");
         }
+        if (records) tasks.push(toMemmyTaskSession(records));
       }
 
       if (shared) {
@@ -1452,17 +1456,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const records = await readSessionRecords(path);
       if (!records) continue;
       if (records.projectId !== localProjectId) continue;
-      sessions.push({
-        sourceId: MEMMY_SOURCE_ID,
-        agentName: "Memmy",
-        conversationId: records.conversationId,
-        title: records.title,
-        lastQuestion: records.lastQuestion,
-        workspacePath: records.workspacePath,
-        group: null,
-        updatedAt: records.updatedAt,
-        turnCount: records.turns.length
-      });
+      sessions.push(toMemmyTaskSession(records));
     }
     return sessions;
   }
@@ -3209,6 +3203,20 @@ interface MemmySessionRecords {
   workspacePath: string | null;
   updatedAt: string;
   turns: CollabSessionTurn[];
+}
+
+function toMemmyTaskSession(records: MemmySessionRecords): LocalAgentSession {
+  return {
+    sourceId: MEMMY_SOURCE_ID,
+    agentName: "Memmy",
+    conversationId: records.conversationId,
+    title: records.title,
+    lastQuestion: records.lastQuestion,
+    workspacePath: records.workspacePath,
+    group: null,
+    updatedAt: records.updatedAt,
+    turnCount: records.turns.length
+  };
 }
 
 /**

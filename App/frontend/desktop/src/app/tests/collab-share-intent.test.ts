@@ -3,18 +3,17 @@
  * 不在已共享项目里的草稿、以及已有任务都不受这个默认值影响。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CollabClient } from "../../api/collab-client.js";
 import {
   draftShareIntent,
   handOffDraftShare,
-  isSharePending,
+  pendingDraftShare,
   resetShareIntents,
   setDraftShareIntent,
   takeDraftShareIntent
 } from "../collab-share-intent.js";
 
 function client(setTaskSharing = vi.fn().mockResolvedValue({ shared: true, synced: false, started: 0 })) {
-  return { setTaskSharing } as unknown as Pick<CollabClient, "setTaskSharing"> & { setTaskSharing: typeof setTaskSharing };
+  return { setTaskSharing, taskSharing: vi.fn().mockResolvedValue({ shared: false, synced: false, started: 0 }) };
 }
 
 describe("collab share intent", () => {
@@ -50,9 +49,10 @@ describe("collab share intent", () => {
     expect(handed).not.toBeNull();
     expect(collab.setTaskSharing).toHaveBeenCalledWith("cloud-1", "chat-3", true);
     // 本机记录写好之前，开关按「已共享」显示。
-    expect(isSharePending("chat-3")).toBe(true);
-    await handed;
-    expect(isSharePending("chat-3")).toBe(false);
+    expect(pendingDraftShare("chat-3")).toBe(handed);
+    await expect(handed).resolves.toBe(true);
+    expect(pendingDraftShare("chat-3")).toBeUndefined();
+    expect(collab.taskSharing).not.toHaveBeenCalled();
   });
 
   it("keeps a session unshared when the person turned the draft off", () => {
@@ -60,7 +60,7 @@ describe("collab share intent", () => {
     setDraftShareIntent("draft-4", false);
     expect(handOffDraftShare({ collab, onlineProjectId: "cloud-1", draftScopeKey: "draft-4", chatId: "chat-4" })).toBeNull();
     expect(collab.setTaskSharing).not.toHaveBeenCalled();
-    expect(isSharePending("chat-4")).toBe(false);
+    expect(pendingDraftShare("chat-4")).toBeUndefined();
   });
 
   it("does nothing for a local project or without collaboration", () => {
@@ -74,11 +74,21 @@ describe("collab share intent", () => {
     expect(draftShareIntent("draft-5")).toBe(true);
   });
 
-  it("drops the pending state when saving fails", async () => {
+  it("reports an unshared task and clears the pending state when saving fails", async () => {
     const collab = client(vi.fn().mockRejectedValue(new Error("cloud down")));
     const handed = handOffDraftShare({ collab, onlineProjectId: "cloud-1", draftScopeKey: "draft-7", chatId: "chat-7" });
-    expect(isSharePending("chat-7")).toBe(true);
-    await expect(handed).resolves.toBeUndefined();
-    expect(isSharePending("chat-7")).toBe(false);
+    expect(pendingDraftShare("chat-7")).toBe(handed);
+    await expect(handed).resolves.toBe(false);
+    expect(collab.taskSharing).toHaveBeenCalledWith("cloud-1", "chat-7");
+    expect(pendingDraftShare("chat-7")).toBeUndefined();
+  });
+
+  it("reports sharing as enabled if the backend saved it before the request failed", async () => {
+    const collab = client(vi.fn().mockRejectedValue(new Error("request interrupted")));
+    collab.taskSharing.mockResolvedValue({ shared: true, synced: false, started: 0 });
+
+    await expect(handOffDraftShare({
+      collab, onlineProjectId: "cloud-1", draftScopeKey: "draft-8", chatId: "chat-8"
+    })).resolves.toBe(true);
   });
 });

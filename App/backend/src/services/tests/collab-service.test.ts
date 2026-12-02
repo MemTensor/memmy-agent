@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalSessionReadError, type LocalSessionReader } from "../../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import {
   assistResultPreview,
@@ -15,8 +15,30 @@ import {
   type LocalAgentSession
 } from "../collab-service.js";
 
+const sessionListing = vi.hoisted(() => ({
+  directory: "",
+  afterRead: null as (() => void) | null
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    readdir: async (path: string, options: { withFileTypes: true }) => {
+      const entries = await fs.readdir(path, options);
+      if (path === sessionListing.directory && sessionListing.afterRead) {
+        const afterRead = sessionListing.afterRead;
+        sessionListing.afterRead = null;
+        afterRead();
+      }
+      return entries;
+    }
+  };
+});
+
 const roots: string[] = [];
 afterEach(() => {
+  sessionListing.afterRead = null;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -857,6 +879,34 @@ describe("collab service", () => {
     expect(upload.sessions[0]!.turns).toEqual([
       { question: "帮我看下部署", reply: "已确认可以部署。", steps: ["read_file"], startedAt: "2026-10-22T03:00:00.000Z" }
     ]);
+  });
+
+  it("shares a new task whose session file appears after listing the project's tasks", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-collab-home-"));
+    roots.push(root);
+    const agentSessions = join(root, "workspace", "sessions");
+    mkdirSync(agentSessions, { recursive: true });
+    const { fetcher, calls } = fakeFetch({
+      "PUT /api/collab/projects/p-9/sessions": () => ({ code: 0, data: { sessions: [{ id: "id-task-1" }] } })
+    });
+    const svc = service(fetcher, { projectsDir: join(root, "projects"), agentSessionsDir: agentSessions });
+    await svc.bindLocalProject("p-9", "local-9");
+    sessionListing.directory = agentSessions;
+    sessionListing.afterRead = () => writeMemmyTask(agentSessions, "task-1", "local-9", "新任务", [
+      { role: "user", content: "首条消息", timestamp: "2026-10-22T05:00:00.000Z" }
+    ]);
+
+    expect(await svc.setTaskSharing("p-9", "task-1", true)).toMatchObject({ shared: true, started: 1 });
+    expect(sessionListing.afterRead).toBeNull();
+    await waitForUploads(svc, "p-9");
+    expect(uploadedIds(calls)).toEqual(["task-1"]);
+    expect(await svc.getTaskSharing("p-9", "task-1")).toEqual({ shared: true, synced: true });
+
+    sessionListing.afterRead = () => writeMemmyTask(agentSessions, "task-2", "other-project", "其他项目的任务", []);
+    await expect(svc.setTaskSharing("p-9", "task-2", true)).rejects.toMatchObject({ code: "not_found" });
+    expect(sessionListing.afterRead).toBeNull();
+    expect(await svc.getTaskSharing("p-9", "task-2")).toEqual({ shared: false, synced: false });
+    expect(uploadedIds(calls)).toEqual(["task-1"]);
   });
 
   it("titles a task without a generated title by its first question, not by the latest one", async () => {

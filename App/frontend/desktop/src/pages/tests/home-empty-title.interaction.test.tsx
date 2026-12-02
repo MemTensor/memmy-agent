@@ -4,19 +4,24 @@
  * 空白会话页的标题与焦点。草稿目标是一个项目时，标题带出项目名（悬停看完整路径），输入框直接获得焦点；
  * 纯本机草稿保持原来的标题与行为。
  */
+import { webcrypto } from "node:crypto";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppClients } from "../../api/client-types.js";
+import * as collabApi from "../../api/collab-client.js";
+import { addCollabProject, resetCollabProjectsStore } from "../../app/collab-projects-store.js";
 import { AppProviders, useApiClients, type ApiClientsContextValue } from "../../app/providers.js";
 import { agentActions, appActions } from "../../state/app-actions.js";
 import { useAppState, type AppStateContextValue } from "../../state/app-state.js";
+import { assignCatalogPreset, createModelWorkspace, upsertByokPreset } from "../../state/model-workspace.js";
 import { HomePage } from "../home-page.js";
 import { mockBootstrap } from "./fixtures/bootstrap.js";
 
 const runtime = vi.hoisted(() => ({
   connection: {
     getReadyGeneration: vi.fn(() => 1),
+    newChat: vi.fn(() => Promise.resolve({ chatId: "chat-new", modelPreset: "test-preset" })),
     submitMessage: vi.fn(() => Promise.resolve()),
     onStatusResult: vi.fn(() => () => undefined),
     onHistoryDagResult: vi.fn(() => () => undefined),
@@ -103,6 +108,8 @@ describe("HomePage empty screen title", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    resetCollabProjectsStore();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.body.replaceChildren();
   });
@@ -142,5 +149,57 @@ describe("HomePage empty screen title", () => {
 
     // 其他进入 /main 的场景保持原样：焦点不自己跑。
     expect(document.activeElement).not.toBe(composerInput());
+  });
+
+  it("shows an automatic sharing failure above the new task's composer and clears it on retry", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const setTaskSharing = vi.fn()
+      .mockRejectedValueOnce(new Error("not_found"))
+      .mockResolvedValueOnce({ shared: true, synced: false, started: 1 });
+    const taskSharing = vi.fn().mockResolvedValue({ shared: false, synced: false, started: 0 });
+    vi.spyOn(collabApi, "createHttpCollabClient").mockReturnValue({
+      setTaskSharing, taskSharing
+    } as unknown as collabApi.CollabClient);
+    await render("zh-CN", { kind: "project", projectId: PROJECT.id });
+
+    const preset = upsertByokPreset(createModelWorkspace(), {
+      presetId: "test-preset", provider: "openai", endpoint: "https://model.example.test/v1",
+      protocol: "openai-chat-completions", model: "test-model", capabilities: ["agent"]
+    });
+    const workspace = assignCatalogPreset(preset.workspace, "byok", "agent", preset.presetId);
+    await act(async () => {
+      addCollabProject({
+        id: "cloud-project", name: PROJECT.name, localProjectId: PROJECT.id, role: "owner",
+        createdAt: PROJECT.createdAt, memberCount: 2, sessionCount: 0, instructions: "",
+        acceptAssist: false, assistReceivers: [], demo: null
+      });
+      app.dispatch(appActions.modelConfigUpdated({ catalog: workspace.catalog }));
+      app.dispatch(agentActions.modelCatalogLoaded([
+        { name: preset.presetId, provider: "openai", model: "test-model", is_default: true, available: true }
+      ], preset.presetId));
+      app.dispatch(agentActions.wsEventReceived({ event: "ready", connection_generation: 1 }));
+      app.dispatch(agentActions.recoveryFinished(1));
+    });
+
+    const input = composerInput();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "首条消息");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+
+    expect(runtime.connection.submitMessage).toHaveBeenCalledWith(expect.objectContaining({ chatId: "chat-new", content: "首条消息" }), 1);
+    expect(setTaskSharing).toHaveBeenNthCalledWith(1, "cloud-project", "chat-new", true);
+    expect(taskSharing).toHaveBeenCalledWith("cloud-project", "chat-new");
+    expect(container.querySelector(".agent-operation-error-toast")?.textContent).toBe("共享会话失败，可打开共享开关重试");
+    const share = container.querySelector<HTMLButtonElement>(".composer-share-chip")!;
+    expect(share.getAttribute("aria-checked")).toBe("false");
+    expect(share.disabled).toBe(false);
+
+    await act(async () => share.click());
+    expect(setTaskSharing).toHaveBeenNthCalledWith(2, "cloud-project", "chat-new", true);
+    expect(runtime.connection.submitMessage).toHaveBeenCalledOnce();
+    expect(share.getAttribute("aria-checked")).toBe("true");
+    expect(container.querySelector(".agent-operation-error-toast")).toBeNull();
   });
 });
