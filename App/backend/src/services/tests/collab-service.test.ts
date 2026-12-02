@@ -686,6 +686,74 @@ describe("collab service", () => {
     expect((await svc.listProjects()).projects[0]).toMatchObject({ id: "p-9", localProjectId: "local-9" });
   });
 
+  it("clears the links of a project the cloud no longer lists, so a member removed by the owner can remove it", async () => {
+    // Being removed by the owner, stopping the share on another computer, or an interrupted unshare leaves this
+    // computer pointing at a project the cloud no longer has. The sidebar then shows the local project as a plain
+    // one; without clearing the leftover, the removal guard reads it and refuses, naming a "stop sharing" entry the
+    // interface does not show.
+    const root = mkdtempSync(join(tmpdir(), "memmy-collab-"));
+    roots.push(root);
+    const projectsDir = join(root, "projects");
+    mkdirSync(join(projectsDir, "p-9"), { recursive: true });
+    const linksPath = join(projectsDir, "p-9", "links.json");
+    writeFileSync(linksPath, JSON.stringify({
+      projectId: "p-9",
+      accountId: "u-b",
+      localProjectId: "local-9",
+      sharedSessions: [],
+      removedSessions: [],
+      workingDirectory: "/tmp/local-9",
+      directoryChosen: true,
+      groups: [],
+      sessions: [],
+      synced: {}
+    }), "utf8");
+
+    const { fetcher } = fakeFetch({
+      "GET /api/collab/projects": () => ({ code: 0, data: { projects: [] } })
+    });
+    const svc = service(fetcher, { projectsDir });
+
+    expect(await svc.listProjects()).toEqual({ projects: [] });
+    const cleared = JSON.parse(readFileSync(linksPath, "utf8")) as Record<string, unknown>;
+    expect(cleared.localProjectId).toBeNull();
+    expect(cleared.sessions).toEqual([]);
+    // The folder stays remembered, so rejoining the same project runs there again.
+    expect(cleared.workingDirectory).toBe("/tmp/local-9");
+  });
+
+  it("keeps the links of a project the cloud still lists", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-collab-"));
+    roots.push(root);
+    const projectsDir = join(root, "projects");
+    mkdirSync(join(projectsDir, "p-9"), { recursive: true });
+    const linksPath = join(projectsDir, "p-9", "links.json");
+    writeFileSync(linksPath, JSON.stringify({
+      projectId: "p-9",
+      accountId: "u-b",
+      localProjectId: "local-9",
+      sharedSessions: [],
+      removedSessions: [],
+      workingDirectory: "/tmp/local-9",
+      directoryChosen: true,
+      groups: [],
+      sessions: [],
+      synced: {}
+    }), "utf8");
+
+    const { fetcher } = fakeFetch({
+      "GET /api/collab/projects": () => ({
+        code: 0,
+        data: { projects: [{ id: "p-9", name: "Memmy 开发", role: "member", memberCount: 2, sessionCount: 0, createdAt: null }] }
+      })
+    });
+    const svc = service(fetcher, { projectsDir });
+
+    expect((await svc.listProjects()).projects[0]).toMatchObject({ id: "p-9", localProjectId: "local-9" });
+    const kept = JSON.parse(readFileSync(linksPath, "utf8")) as Record<string, unknown>;
+    expect(kept.localProjectId).toBe("local-9");
+  });
+
   it("passes pending applications through, and leaves them out when the cloud does not know them", async () => {
     const { fetcher } = fakeFetch({
       "GET /api/collab/projects": () => ({

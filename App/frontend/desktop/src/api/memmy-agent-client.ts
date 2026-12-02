@@ -1073,16 +1073,35 @@ export interface WebSocketLike {
   close(code?: number, reason?: string): void;
 }
 
+/** An account on this machine that still shares the local project being removed. */
+export type SharedProjectAccount = {
+  accountId: string;
+  nickname: string | null;
+  /** Masked phone number or email, already formatted for display. */
+  identifier: string | null;
+};
+
+/** Which other accounts still bind the local project being removed. */
+export type SharedProjectElsewhere = {
+  accounts: SharedProjectAccount[];
+};
+
+export type MemmyAgentRequestErrorData = {
+  sidebarState?: MemmyAgentSidebarState;
+  worktreePath?: string;
+  sharedProject?: SharedProjectElsewhere;
+};
+
 export class MemmyAgentRequestError extends Error {
   readonly status: number;
   readonly code: string | null;
-  readonly data?: { sidebarState?: MemmyAgentSidebarState; worktreePath?: string };
+  readonly data?: MemmyAgentRequestErrorData;
 
   constructor(
     message: string,
     status: number,
     code: string | null = null,
-    data?: { sidebarState?: MemmyAgentSidebarState; worktreePath?: string }
+    data?: MemmyAgentRequestErrorData
   ) {
     super(message);
     this.name = "MemmyAgentRequestError";
@@ -3530,7 +3549,7 @@ async function errorMessage(response: Response): Promise<string> {
 async function parseRequestError(response: Response): Promise<{
   message: string;
   code: string | null;
-  data?: { sidebarState?: MemmyAgentSidebarState; worktreePath?: string };
+  data?: MemmyAgentRequestErrorData;
 }> {
   try {
     const body = await response.json();
@@ -3551,6 +3570,12 @@ async function parseRequestError(response: Response): Promise<{
       if (code === "workspace_branch_in_use" && typeof record.worktreePath === "string") {
         return { message, code, data: { worktreePath: record.worktreePath } };
       }
+      if (code === "project_shared_elsewhere" || code === "project_shared_stale") {
+        const sharedProject = parseSharedProjectElsewhere(record.data);
+        if (sharedProject) {
+          return { message, code, data: { sharedProject } };
+        }
+      }
       return { message, code };
     }
   } catch {
@@ -3560,4 +3585,30 @@ async function parseRequestError(response: Response): Promise<{
     message: `memmy-agent request failed with status ${response.status}`,
     code: null
   };
+}
+
+/**
+ * Reads which accounts still bind the project out of a failed removal response, tolerating missing fields.
+ *
+ * @param value The response's `data` field.
+ * @returns Parsed accounts, or null when there is nothing usable.
+ */
+function parseSharedProjectElsewhere(value: unknown): SharedProjectElsewhere | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const rawAccounts = Array.isArray(record.accounts) ? record.accounts : [];
+  const accounts: SharedProjectAccount[] = [];
+  for (const raw of rawAccounts) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const account = raw as Record<string, unknown>;
+    const accountId = typeof account.accountId === "string" ? account.accountId.trim() : "";
+    if (!accountId) continue;
+    accounts.push({
+      accountId,
+      nickname: typeof account.nickname === "string" && account.nickname.trim() ? account.nickname.trim() : null,
+      identifier: typeof account.identifier === "string" && account.identifier.trim() ? account.identifier.trim() : null
+    });
+  }
+  if (accounts.length === 0) return null;
+  return { accounts };
 }

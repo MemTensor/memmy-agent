@@ -1779,18 +1779,21 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
    * computer drops the links, stops syncing and clears caches left by older versions; the local projects, tasks
    * and files are kept. Rejoining does not restore the deleted tasks automatically.
    */
-  async function stillJoined(projects: StoredLinks[]): Promise<StoredLinks[]> {
-    if (!projects.length) return projects;
-    const data = await cloud("/projects").catch(() => null);
-    if (!data) return projects;
-    noteSessionsPerMember(record(data));
-    const joined = new Set(list(data.projects).map((project) => text(record(project).id)));
-    const kept: StoredLinks[] = [];
-    for (const stored of projects) {
-      if (joined.has(stored.projectId)) {
-        kept.push(stored);
-        continue;
-      }
+  /**
+   * Drops the links of projects a listing no longer has for this account.
+   *
+   * Being removed by the owner, stopping the share on another computer, or an interrupted unshare leaves this
+   * computer pointing at a project the cloud no longer has. The sidebar then lists the local project as a plain one
+   * (the badge comes from the cloud list) while the removal guard reads the leftover and refuses to remove it,
+   * naming a "stop sharing" entry the interface does not show. Every successful listing passes its ids here, so the
+   * leftover is cleared as soon as the list is read, whatever the agent-access setting is.
+   *
+   * @param accountId The account whose stray links are cleared.
+   * @param joinedIds Project ids the cloud still lists for that account.
+   */
+  async function pruneLeftProjects(accountId: string, joinedIds: ReadonlySet<string>): Promise<void> {
+    for (const stored of await readAllLinks(accountId)) {
+      if (joinedIds.has(stored.projectId)) continue;
       try {
         await releaseBinding(stored.projectId, stored.accountId, "leave");
         await forgetInstructions(stored.projectId);
@@ -1799,7 +1802,17 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         console.warn(`Project links not cleared after leaving ${stored.projectId}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    return kept;
+  }
+
+  async function stillJoined(projects: StoredLinks[], accountId: string): Promise<StoredLinks[]> {
+    if (!projects.length) return projects;
+    const data = await cloud("/projects").catch(() => null);
+    // A failed listing must not look like being removed everywhere: keep every project and clear nothing.
+    if (!data) return projects;
+    noteSessionsPerMember(record(data));
+    const joined = new Set(list(data.projects).map((project) => text(record(project).id)));
+    await pruneLeftProjects(accountId, joined);
+    return projects.filter((stored) => joined.has(stored.projectId));
   }
 
   function requireInviteCode(reference: string): string {
@@ -2171,6 +2184,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       // The quota arrives with the project list: it is recorded on every listing, so a full sync does not wait for it.
       noteSessionsPerMember(record(data));
       const projects = list(data.projects).map(toProject);
+      // The same listing tells this computer which shared projects it is no longer in; clearing them here keeps the
+      // sidebar from listing a leftover as a plain local project that cannot be removed.
+      await pruneLeftProjects(account.accountId, new Set(projects.map((project) => project.id)));
       // Each project's local working project is recorded on this computer, next to its session links.
       const bound = await Promise.all(projects.map(async (project) => {
         const stored = await readLinks(project.id, account.accountId);
@@ -2704,7 +2720,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         const projects = await readAllLinks(account.accountId);
         // One board only waits for its own project: syncing the others first is what made opening a board slow.
         // A board only opens on a project the person is in, so only the full sync checks membership.
-        const scoped = projectId ? projects.filter((stored) => stored.projectId === projectId) : await stillJoined(projects);
+        const scoped = projectId
+          ? projects.filter((stored) => stored.projectId === projectId)
+          : await stillJoined(projects, account.accountId);
         for (const stored of scoped) {
           const tasks = await projectTaskSessions(stored);
           if (!tasks.length) continue;
@@ -2726,7 +2744,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         // already in a project is touched.
         const access = await (options.agentAccess?.() ?? PERMISSIVE_AGENT_ACCESS);
         if (!access.granted) return total;
-        const projects = await stillJoined(await readAllLinks(account.accountId));
+        const projects = await stillJoined(await readAllLinks(account.accountId), account.accountId);
         if (!projects.length) return total;
         // The Memory service only holds the other agents' sessions; Memmy's own tasks must still sync without it.
         // A cached list is enough here: forcing a rescan every minute would re-walk every agent's history.
