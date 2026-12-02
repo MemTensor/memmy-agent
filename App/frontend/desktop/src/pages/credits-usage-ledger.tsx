@@ -283,7 +283,7 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
               : row.operation === "AGENT_TURN" && row.requestContent
                 ? <CreditRequestHover content={row.requestContent} />
                 : <span>{t("credits.live.contentUnavailable")}</span>}
-            </td><td className={styles.model}>{tab === "agent" ? agentModelLabel : row.model || t("credits.live.severalModels")}</td><td className={styles.amount}>{formatCreditAmount(row.chargedCredits, language)}</td>
+            </td><td className={styles.model}>{tab === "agent" ? agentModelLabel : row.model}</td><td className={styles.amount}>{formatCreditAmount(row.chargedCredits, language)}</td>
           </tr>)}</tbody>
         </table>
         {(live ? !liveUsage.data?.items.length && !liveUsage.loading && !liveUsage.error : !visible.length) && <p className={styles.empty}>{t("credits.ledger.empty")}</p>}
