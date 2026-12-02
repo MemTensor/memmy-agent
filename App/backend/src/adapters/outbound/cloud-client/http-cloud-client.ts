@@ -92,6 +92,7 @@ export interface CreateHttpCloudClientOptions {
   fetchImpl?: typeof fetch;
   /** Installation-scoped identifier attached only to authentication requests. */
   deviceId?: string;
+  desktopVersion?: string;
 }
 
 /** Creates create http cloud client. */
@@ -279,6 +280,7 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
     async getAccountInfo(input: GetAccountInfoInput): Promise<CloudAccountProfile> {
       const data = await requestCloudData<Record<string, unknown>>(fetchImpl, baseUrl, timeoutMs, "/api/agentUser/info", {
         method: "GET",
+        desktopVersion: options.desktopVersion,
         lang: "zh",
         bearerCredential: input.uuid
       });
@@ -553,6 +555,7 @@ interface CloudRequestOptions {
   bearerCredential?: string;
   composioMachineToken?: string;
   deviceId?: string;
+  desktopVersion?: string;
   toError?: (status: number, envelope: CloudEnvelope) => Error;
 }
 
@@ -611,6 +614,7 @@ async function requestCloudData<T>(
       ...(options.bearerCredential ? { authorization: `Bearer ${options.bearerCredential}` } : {}),
       ...(options.composioMachineToken ? { "x-memmy-composio-token": options.composioMachineToken } : {}),
       ...(options.deviceId ? { "x-memmy-device-id": options.deviceId } : {}),
+      ...(options.desktopVersion ? { "x-memmy-desktop-version": options.desktopVersion } : {}),
       "x-agent-region": normalizeAgentRegion(process.env.MEMMY_APP_EDITION)
     },
     body: options.body instanceof FormData ? options.body : options.body === undefined ? undefined : JSON.stringify(options.body),
