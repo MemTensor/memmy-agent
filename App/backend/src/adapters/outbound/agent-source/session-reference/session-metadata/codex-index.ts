@@ -2,12 +2,14 @@
  * The Codex session list reads Codex's own index database instead of scanning the session files under
  * `~/.codex/sessions`.
  *
- * <p>Codex compresses a session into `rollout-*.jsonl.zst` as soon as it stops writing, and on a typical machine
- * almost all history takes that shape (696 of 700 files on this machine are compressed). A compressed stream
- * cannot be read at random: decompressing tens of megabytes just to get a title and a directory for one list row
- * is not worth it. The `threads` table of the index database `state_<N>.sqlite` happens to carry every field the
- * list needs — title, directory, last activity time, session file path — so one query covers it; measured at
- * 1 ms for 100 rows and 2 ms for 200 rows, essentially independent of row count.</p>
+ * <p>Codex compresses older sessions into `rollout-*.jsonl.zst`, and on a typical machine most of the history
+ * takes that shape: 696 of 711 files on this machine are compressed, every one of them older than 2026-11-14,
+ * while everything newer is still a plain `.jsonl`. Compression happens in batches rather than the moment a
+ * session stops being written. A compressed stream cannot be read at random: decompressing tens of megabytes
+ * just to get a title and a directory for one list row is not worth it. The `threads` table of the index
+ * database `state_<N>.sqlite` happens to carry every field the list needs — title, directory, last activity time,
+ * session file path — so one query covers it; measured at 1 ms for 100 rows and 2 ms for 200 rows,
+ * essentially independent of row count.</p>
  *
  * <p>The table holds several kinds of sessions a person did not start: `guardian_review` is Codex's own
  * automatic review, and `subagent` records are spawned by subagents (410 of 740 rows on this machine). They
@@ -23,7 +25,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { createSessionGrouper } from "../session-group.js";
 import { finishSession, type SessionBuilder } from "../session-shape.js";
-import type { LocatedSessionFile, LocalSession } from "../local-session-reader.js";
+import type { BlockedSession, LocatedSessionFile, LocalSession } from "../local-session-reader.js";
 
 /** Sessions a person started: outside these three sources plus realtime voice, every record is one Codex initiated itself. */
 const HUMAN_THREAD_SOURCES = ["user", "vscode", "automation", "realtime_voice"] as const;
@@ -134,8 +136,9 @@ function selectThreads(index: OpenIndex, limit: number): ThreadRow[] {
 /**
  * Session list of local Codex, ordered by last activity time descending.
  *
- * <p>Only sessions whose file still exists are listed: once a file is archived or deleted, a row that fails on
- * open is worse than no row at all. This probe runs only for the page that was read (one stat per row) and does
+ * <p>Only sessions whose file still exists are listed, and sessions the person archived in Codex are left out
+ * entirely: the query filters on `archived`, the same way Codex stops showing them. Once a file is deleted,
+ * a row that fails on open is worse than no row at all. This probe runs only for the page that was read (one stat per row) and does
  * not affect the query itself.</p>
  *
  * @returns Session list; null when the index database cannot be read, and the caller falls back to the file scan.
@@ -168,9 +171,9 @@ export async function listCodexIndexSessions(adapter: SourceAdapter, limit: numb
         nativeTitle: named || typed
       };
       const session = finishSession(adapter, grouper, row.id, builder);
-      // Sessions that exist only as a compressed archive are listed and flagged as archived: the body reader
+      // A session that only survives as a compressed archive is listed and flagged as compressed: the body reader
       // decompresses from this location.
-      if (session) sessions.push(file.archived ? { ...session, archived: true } : session);
+      if (session) sessions.push(file.compressed ? { ...session, compressed: true } : session);
     }
     return sessions;
   } catch {
@@ -181,14 +184,22 @@ export async function listCodexIndexSessions(adapter: SourceAdapter, limit: numb
 }
 
 /**
- * The session file of one session, and whether it is a compressed archive.
+ * The session file of one session, and whether it is compressed.
  *
- * <p>The index records `.jsonl`, while Codex compresses it into `.jsonl.zst` and deletes the original once it is
- * done. So the case of "the file exists but only as an archive" is reported separately: the caller learns which
- * copy to decompress, and that a failed decompress means "content unreadable" rather than "task does not
+ * <p>The index records `.jsonl`, while Codex may have compressed it into `.jsonl.zst` and removed the original.
+ * So the case of "the file exists but only as a compressed archive" is reported separately: the caller learns
+ * which copy to decompress, and that a failed decompress means "content unreadable" rather than "task does not
  * exist".</p>
+ *
+ * <p>A session the person archived in Codex is reported as blocked instead: it is not listed and its body is not
+ * read, which matches what Codex itself shows. Compression and archiving are unrelated — Codex compresses older
+ * sessions in batches and keeps recent ones as plain files, while an archived session is one moved into
+ * `archived_sessions/` and marked in the index.</p>
  */
-export async function codexSessionFileFor(adapter: SourceAdapter, conversationId: string): Promise<LocatedSessionFile | null> {
+export async function codexSessionFileFor(
+  adapter: SourceAdapter,
+  conversationId: string
+): Promise<LocatedSessionFile | BlockedSession | null> {
   if (!conversationId.trim()) return null;
   const sessionsRoot = adapter.descriptor.dataPath;
   const codexHome = dirname(sessionsRoot);
@@ -197,17 +208,43 @@ export async function codexSessionFileFor(adapter: SourceAdapter, conversationId
   try {
     if (!index.columns.has("rollout_path")) return null;
     const hasCwd = index.columns.has("cwd");
-    const row = index.database.prepare(`SELECT rollout_path${hasCwd ? ", cwd" : ""} FROM threads WHERE id = ? LIMIT 1`).get(conversationId) as
-      | { rollout_path?: unknown; cwd?: unknown }
-      | undefined;
-    const located = existingSessionFile(codexHome, sessionsRoot, text(row?.rollout_path));
+    const row = index.database.prepare(
+      `SELECT rollout_path${hasCwd ? ", cwd" : ""} FROM threads WHERE id = ? LIMIT 1`
+    ).get(conversationId) as { rollout_path?: unknown; cwd?: unknown } | undefined;
+    if (!row) return null;
+    const recorded = text(row.rollout_path);
+    if (isUserArchived(index, conversationId, recorded)) return { blocked: "userArchived" };
+    const located = existingSessionFile(codexHome, sessionsRoot, recorded);
     // The directory is only needed when reading through decompression: a plain path already carries the cwd from `session_meta`.
-    return located && hasCwd ? { ...located, workspacePath: text(row?.cwd) } : located;
+    return located && hasCwd ? { ...located, workspacePath: text(row.cwd) } : located;
   } catch {
     return null;
   } finally {
     index.database.close();
   }
+}
+
+/**
+ * Whether the person archived this session in Codex.
+ *
+ * <p>Two independent signals say so, and either one is enough: the index marks it archived, or the recorded file
+ * path lives in `archived_sessions/`. Checking both keeps a session out of view when the marker and the file
+ * location disagree, which happens after a restore or a manual move.</p>
+ */
+function isUserArchived(index: OpenIndex, conversationId: string, recordedPath: string | null): boolean {
+  if (index.columns.has("archived")) {
+    try {
+      const row = index.database.prepare("SELECT archived FROM threads WHERE id = ? LIMIT 1").get(conversationId) as
+        | { archived?: unknown }
+        | undefined;
+      if (Number(row?.archived ?? 0) === 1) return true;
+    } catch {
+      // An unreadable marker falls through to the path check.
+    }
+  }
+  if (!recordedPath) return false;
+  // The recorded path may be absolute or relative to the Codex home, so the segment is matched anywhere in it.
+  return recordedPath.replace(/\\/gu, "/").split("/").includes("archived_sessions");
 }
 
 /**
@@ -225,9 +262,9 @@ function existingSessionFile(codexHome: string, sessionsRoot: string, recordedPa
   const bases = isAbsolute(recordedPath) ? [recordedPath] : [resolve(codexHome, recordedPath), resolve(sessionsRoot, recordedPath)];
   for (const base of bases) {
     // Plain text takes precedence: once Codex reopened an old session, the newest content is the plain file it wrote on.
-    for (const [candidate, archived] of [[`${base}.zst`, true], [`${base}.zstd`, true], [base, false]] as const) {
+    for (const [candidate, compressed] of [[`${base}.zst`, true], [`${base}.zstd`, true], [base, false]] as const) {
       try {
-        if (statSync(candidate).isFile()) return { path: candidate, archived };
+        if (statSync(candidate).isFile()) return { path: candidate, compressed };
       } catch {
         // Try the next suffix, then the next base directory.
       }

@@ -114,7 +114,7 @@ const LocalAgentSessionSchema = z.object({
   turnCount: z.number(),
   /** The session only left the Agent's compressed archive, decompressed on read, failing at upload only when it
   * cannot be opened. Old backends have no such field. */
-  archived: z.boolean().optional()
+  compressed: z.boolean().optional()
 });
 
 const LinksSchema = z.object({

@@ -68,7 +68,7 @@ export interface LocalSession {
    * The session only left a compressed archive: it is still listed, and reading its body decompresses it (the content
    * is reported unreadable only when decompression fails).
    */
-  archived?: boolean;
+  compressed?: boolean;
 }
 
 /** A session as listed in the association picker, without its turns. */
@@ -85,7 +85,7 @@ export interface LocalSessionCandidate {
   /**
    * The session only left a compressed archive: still listed and still linkable; the backend decompresses it on read.
    */
-  archived?: boolean;
+  compressed?: boolean;
 }
 
 /** The candidate pool, and whether a newer scan is running behind it. */
@@ -115,7 +115,7 @@ export interface LocalSessionReader {
   read(input: { sourceId: string; conversationId: string }): Promise<LocalSession>;
   /**
    * Rereads several sessions of one agent with one pass over its store. Reading them one by one costs a pass each,
-   * since a store is only read whole; `missing` lists the requested sessions it no longer has, and `archived` the
+   * since a store is only read whole; `missing` lists the requested sessions it no longer has, and `unreadable` the
    * ones the agent has compressed into an archive the store cannot read back.
    */
   readMany(input: { sourceId: string; conversationIds: readonly string[] }): Promise<LocalSessionBatch>;
@@ -129,7 +129,7 @@ export interface LocalSessionBatch {
    * The agent compressed this session into an archive (Codex's `.jsonl.zst`) that cannot be opened: it shows in the
    * list, but its body cannot be read this time.
    */
-  archived: string[];
+  unreadable: string[];
 }
 
 /**
@@ -152,17 +152,33 @@ export class LocalSessionReadError extends Error {
 export const ARCHIVED_SESSION_TEXT = "这个任务只留下了压缩存档，这次没能解开它的内容。在 Codex 里重新打开它之后可以正常关联。";
 
 /**
- * One session's file: its path, whether it is a compressed archive (only archived sessions have no readable body),
+ * One session's file: its path, and whether it is compressed (a compressed file may have no readable body),
  * and the directory the index recorded.
  */
 export interface LocatedSessionFile {
   path: string;
-  archived: boolean;
+  compressed: boolean;
   /**
    * The working directory the index recorded; a decompressed read uses it to put the task back in its original group,
    * otherwise it can only land in the "unrecorded directory" group.
    */
   workspacePath?: string | null;
+}
+
+/**
+ * A session the agent still holds but the person archived in it.
+ *
+ * <p>Codex archives a session when somebody asks it to, which moves the file into `archived_sessions/` and marks it
+ * in the index. Codex itself stops showing it, so listing, reading and sharing all leave it out instead of
+ * publishing a task the person put away.</p>
+ */
+export interface BlockedSession {
+  blocked: "userArchived";
+}
+
+/** Narrows a locate result to the case where the session exists but must not be read. */
+export function isBlockedSession(value: LocatedSessionFile | BlockedSession): value is BlockedSession {
+  return "blocked" in value;
 }
 
 /**
@@ -172,8 +188,8 @@ export interface LocatedSessionFile {
  * reads normally. So the disk state is checked once more, letting the "already readable" case fall back to the scan
  * path.</p>
  */
-function stillArchived(located: LocatedSessionFile): boolean {
-  if (!located.archived) return false;
+function stillCompressed(located: LocatedSessionFile): boolean {
+  if (!located.compressed) return false;
   try {
     return statSync(located.path).isFile();
   } catch {
@@ -224,7 +240,7 @@ export interface CreateLocalSessionReaderDeps {
    * require scanning its whole history. A session that only left a compressed archive (`.jsonl.zst`) is decompressed
    * at that location, which also tells "cannot be read" apart from "does not exist".</p>
    */
-  locateSessionFile?: (sourceId: string, conversationId: string) => Promise<LocatedSessionFile | null>;
+  locateSessionFile?: (sourceId: string, conversationId: string) => Promise<LocatedSessionFile | BlockedSession | null>;
 }
 
 /** Creates the local session reader. */
@@ -355,7 +371,7 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   }
 
   /** This source's own file lookup; without it the answer is "unknown" and the caller relies on the scan result. */
-  async function locateOne(adapter: SourceAdapter, conversationId: string): Promise<LocatedSessionFile | null> {
+  async function locateOne(adapter: SourceAdapter, conversationId: string): Promise<LocatedSessionFile | BlockedSession | null> {
     const locate = deps.locateSessionFile;
     if (!locate) return null;
     return locate(adapter.descriptor.sourceId, conversationId).catch(() => null);
@@ -383,7 +399,11 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       // Ask the index first: a session that only left a compressed archive never shows up in a scan, so it has to be
       // decompressed and read on its own.
       const located = await locateOne(adapter, input.conversationId);
-      if (located && stillArchived(located)) {
+      if (located && isBlockedSession(located)) {
+        // Archived in Codex: the task exists, but showing it would publish something the person put away.
+        throw new LocalSessionReadError("not_found", `Session not found: ${input.sourceId}/${input.conversationId}`);
+      }
+      if (located && stillCompressed(located)) {
         const archived = await readArchive(adapter, input.conversationId, located);
         if (archived) return archived;
         throw new LocalSessionReadError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
@@ -406,21 +426,31 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
       }
       // Sessions the index reports as archive-only need no scan (a scan never reads them); each is decompressed on
       // demand, and only the ones that cannot be opened are listed separately as unreadable.
-      const archived: string[] = [];
+      const unreadable: string[] = [];
+      const blocked: string[] = [];
       const readable: string[] = [];
       const decompressed: LocalSession[] = [];
       for (const conversationId of wanted) {
         const located = await locateOne(adapter, conversationId);
-        if (!located || !stillArchived(located)) {
+        if (located && isBlockedSession(located)) {
+          // Archived in Codex counts as gone here, the same way the list leaves it out.
+          blocked.push(conversationId);
+          continue;
+        }
+        if (!located || !stillCompressed(located)) {
           readable.push(conversationId);
           continue;
         }
         const session = await readArchive(adapter, conversationId, located);
         if (session) decompressed.push(session);
-        else archived.push(conversationId);
+        else unreadable.push(conversationId);
       }
       const outcome = await readSessions(adapter, readable, sessionsPerSource);
-      return { sessions: [...outcome.sessions, ...decompressed], missing: outcome.missing, archived };
+      return {
+        sessions: [...outcome.sessions, ...decompressed],
+        missing: [...outcome.missing, ...blocked],
+        unreadable
+      };
     }
   };
 
@@ -521,7 +551,7 @@ async function readSessions(
 ): Promise<LocalSessionBatch> {
   try {
     if (!(await adapter.detect())) {
-      return { sessions: [], missing: [...conversationIds], archived: [] };
+      return { sessions: [], missing: [...conversationIds], unreadable: [] };
     }
     const grouper = createSessionGrouper(adapter);
     const found: LocalSession[] = [];
@@ -546,9 +576,9 @@ async function readSessions(
       }
       remaining = new Set([...remaining].filter((id) => !builders.has(id)));
     }
-    return { sessions: found, missing: [...remaining], archived: [] };
+    return { sessions: found, missing: [...remaining], unreadable: [] };
   } catch {
-    return { sessions: [], missing: [...conversationIds], archived: [] };
+    return { sessions: [], missing: [...conversationIds], unreadable: [] };
   }
 }
 
@@ -563,7 +593,7 @@ function toCandidate(session: LocalSession): LocalSessionCandidate {
     group: session.group,
     updatedAt: session.updatedAt,
     turnCount: session.turns.length,
-    ...(session.archived ? { archived: true } : {})
+    ...(session.compressed ? { compressed: true } : {})
   };
 }
 

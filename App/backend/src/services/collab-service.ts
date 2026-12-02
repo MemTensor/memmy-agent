@@ -350,8 +350,8 @@ export interface LocalAgentSession {
   group: LocalSessionGroup | null;
   updatedAt: string;
   turnCount: number;
-  /** The body exists only in a compressed archive: it can be listed but not linked (its content cannot be read). */
-  archived?: boolean;
+  /** The body exists only in a compressed archive: it can be listed, and its body is decompressed on read. */
+  compressed?: boolean;
 }
 
 /** A whole group associated with a project, sessions that appear in it later included. */
@@ -529,16 +529,16 @@ interface UploadOutcome {
   synced: Record<string, SyncedSession>;
 }
 
-/** A session read ahead in its agent's batch: the record, gone from the agent, or not read ahead. */
 /**
  * The result of reading a session ahead of time: the body, gone from this computer, only in a compressed archive,
  * or not read ahead (a separate read is needed).
  *
- * <p>"Archived" and "missing" have to stay apart: the former means Codex compressed an old session into
- * `.jsonl.zst`, so the task is still there and only its content cannot be read, and telling the user "not found"
- * makes them think the task is gone.</p>
+ * <p>"Unreadable" and "missing" have to stay apart: the former means Codex compressed an old session into
+ * `.jsonl.zst` that cannot be opened, so the task is still there and only its content cannot be read, and telling
+ * the user "not found" makes them think the task is gone. A session the person archived in Codex is reported as
+ * missing instead, because Codex itself stops showing it.</p>
  */
-type PreloadedSession = Record<string, unknown> | "missing" | "archived" | null;
+type PreloadedSession = Record<string, unknown> | "missing" | "unreadable" | null;
 
 export interface CollabSessionReference {
   session: CollabProjectSession;
@@ -1224,8 +1224,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       ? isTaskShared(stored, session.conversationId)
       : covered.has(sessionKey(session)));
     return inScope
-      // Sessions in the archive are included: the body is decompressed on demand before the upload (see the archive
-      // reading in local-session-reader).
+      // Sessions that survive only compressed are included: the body is decompressed on demand before the upload (see
+      // the compressed reading in local-session-reader). Sessions the person archived in Codex never reach this list,
+      // and an already shared one keeps its cloud copy instead of being uploaded again.
       .sort((left, right) => (Date.parse(right.updatedAt) || 0) - (Date.parse(left.updatedAt) || 0))
       .slice(0, sessionsPerMember)
       .filter((session) => {
@@ -1396,9 +1397,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         load = readLocal((reader) => reader.readMany({ sourceId: session.sourceId, conversationIds: chunk }))
           .then((data) => {
             const byId = new Map<string, PreloadedSession>(data.sessions.map((raw) => [raw.conversationId, record(raw)] as const));
-            // An implementation without the archived field (the cloud memory service) reports nothing archived and
-            // falls back to the old missing handling.
-            for (const conversationId of data.archived ?? []) byId.set(conversationId, "archived");
+            // An implementation without the unreadable field (the cloud memory service) reports nothing unreadable
+            // and falls back to the old missing handling.
+            for (const conversationId of data.unreadable ?? []) byId.set(conversationId, "unreadable");
             return byId;
           })
           // A failed batch: its sessions are read one by one instead.
@@ -1428,7 +1429,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     if (preloaded === "missing") {
       throw new CollabError("not_found", "本机已找不到该任务");
     }
-    if (preloaded === "archived") {
+    if (preloaded === "unreadable") {
       throw new CollabError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
     }
     const local = preloaded
@@ -3595,7 +3596,7 @@ function toLocalSession(raw: unknown): LocalAgentSession {
     group: toGroup(session.group),
     updatedAt: text(session.updatedAt),
     turnCount: number(session.turnCount),
-    ...(session.archived === true ? { archived: true } : {})
+    ...(session.compressed === true ? { compressed: true } : {})
   };
 }
 

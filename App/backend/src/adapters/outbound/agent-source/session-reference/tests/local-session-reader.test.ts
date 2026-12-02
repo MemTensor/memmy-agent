@@ -205,11 +205,18 @@ describe("local session reader", () => {
     const reader = createLocalSessionReader({
       registry: createSourceRegistry([adapter]),
       snapshotTtlMs: 0,
-      // The index knows this one only has a compressed archive; the "missing" one answers null.
+      // The index knows this one only has a compressed archive, this one was archived in Codex, and the "missing"
+      // one answers null.
       locateSessionFile: async (sourceId, conversationId) => {
         if (sourceId !== "codex") return null;
-        return conversationId === "c-old" ? { path: "/does/not/matter.jsonl.zst", archived: true } : null;
+        if (conversationId === "c-put-away") return { blocked: "userArchived" };
+        return conversationId === "c-old" ? { path: "/does/not/matter.jsonl.zst", compressed: true } : null;
       }
+    });
+
+    // Archived in Codex: reading it says it is not there, the same way the list leaves it out. It never decompresses.
+    await expect(reader.read({ sourceId: "codex", conversationId: "c-put-away" })).rejects.toMatchObject({
+      code: "not_found"
     });
 
     // The archive cannot be opened (the file is gone): it says the compressed archive has no readable content rather
@@ -219,8 +226,9 @@ describe("local session reader", () => {
     });
     // A batch read lists the archives it cannot open separately and reads the rest as usual; an archive need not
     // enter the scan, which could never read it anyway.
-    const batch = await reader.readMany({ sourceId: "codex", conversationIds: ["c-old", "c-live"] });
-    expect(batch.archived).toEqual(["c-old"]);
+    const batch = await reader.readMany({ sourceId: "codex", conversationIds: ["c-old", "c-live", "c-put-away"] });
+    expect(batch.unreadable).toEqual(["c-old"]);
+    expect(batch.missing).toEqual(["c-put-away"]);
     expect(batch.sessions.map((session) => session.conversationId)).toEqual(["c-live"]);
     expect(scanned).toEqual([100]);
   });
@@ -242,7 +250,7 @@ describe("local session reader", () => {
         registry: createSourceRegistry([adapter]),
         snapshotTtlMs: 0,
         locateSessionFile: async (sourceId, id) => sourceId === "codex" && id === conversationId
-          ? { path: archivePath, archived: true, workspacePath: "/repo" }
+          ? { path: archivePath, compressed: true, workspacePath: "/repo" }
           : null
       });
 
@@ -258,7 +266,7 @@ describe("local session reader", () => {
 
       // A batch read picks it up too, so it is no longer listed as having no readable content.
       const batch = await reader.readMany({ sourceId: "codex", conversationIds: [conversationId] });
-      expect(batch.archived).toEqual([]);
+      expect(batch.unreadable).toEqual([]);
       expect(batch.sessions.map((item) => item.conversationId)).toEqual([conversationId]);
     } finally {
       await rm(directory, { recursive: true, force: true });
