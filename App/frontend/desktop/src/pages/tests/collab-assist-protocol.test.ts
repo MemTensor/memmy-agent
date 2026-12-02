@@ -63,8 +63,8 @@ describe("readAssistRequestBody", () => {
   });
 
   it("读得懂新的「背景：」，也读得懂旧消息里的「起因：」", () => {
-    // The writer now emits the `背景：` marker, while messages already written into tasks still use `起因：`;
-    // both must stay readable.
+    // The writer now emits the current background marker, while messages already written into tasks still carry
+    // the older cause marker; both must stay readable.
     expect(readAssistRequestBody(["背景：孙起本机复现不了", "要做的事：看版本", "- 跑脚本"]).reason)
       .toBe("孙起本机复现不了");
     expect(readAssistRequestBody(["起因：孙起本机复现不了", "要做的事：看版本", "- 跑脚本"]).reason)

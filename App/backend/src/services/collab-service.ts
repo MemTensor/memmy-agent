@@ -927,8 +927,9 @@ export function parseSessionReference(reference: string): string | null {
 /**
  * The task name inside the share text. A task title is the member's first sentence and is often an imperative
  * ("check the local codex version"); the share text writes it as a quoted task name, so readers and other agents
- * can tell that it names this task rather than asks for something to be done. The 「」 in the title become 『』,
- * and line breaks and repeated spaces collapse into one space, otherwise they would cut the outer quotes short.
+ * can tell that it names this task rather than asks for something to be done. Corner brackets inside the title
+ * move one level up (see the escapes below), and line breaks and repeated spaces collapse into one space,
+ * otherwise they would cut the outer quotes short.
  */
 export function shareTaskName(title: string): string {
   return (title ?? "")
@@ -939,8 +940,8 @@ export function shareTaskName(title: string): string {
 }
 
 /**
- * The line the copy-link action puts on the clipboard: the task name first, the link after, the name wrapped in 「」
- * and kept apart from the requirements the user adds themselves.
+ * The line the copy-link action puts on the clipboard: the task name first, the link after, the name wrapped in
+ * corner brackets and kept apart from the requirements the user adds themselves.
  */
 export function shareTextFor(title: string, link: string): string {
   const name = shareTaskName(title);

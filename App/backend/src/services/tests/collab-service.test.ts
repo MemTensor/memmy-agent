@@ -112,11 +112,12 @@ describe("collab service", () => {
   });
 
   it("quotes the task name so a pasted title does not read as an instruction", () => {
-    // The task title is the member's first sentence and is often an imperative. The share text wraps it as
-    // "shared task 「…」", so an agent on the other end sees it as the task name and does not run it locally again.
+    // The task title is the member's first sentence and is often an imperative. The share text wraps it in corner
+    // brackets after a "shared task" label, so an agent on the other end sees it as the task name and does not run
+    // it locally again.
     const link = `https://memmy.example/api/s/${cloudSession.id}`;
     expect(shareTextFor("查询本机 codex 版本", link)).toBe(`【Memmy】共享任务「查询本机 codex 版本」 ${link}`);
-    // The 「」 and line breaks in the title must not cut off the outer quotes.
+    // Corner brackets and line breaks inside the title must not cut off the outer quotes.
     expect(shareTextFor("重复分享返回「409」\n怎么办", "l")).toBe("【Memmy】共享任务「重复分享返回『409』 怎么办」 l");
     expect(shareTextFor("   ", "l")).toBe("【Memmy】共享任务 l");
     // The new text can still be handed straight to read and yields the task id.
