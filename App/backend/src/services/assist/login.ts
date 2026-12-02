@@ -62,6 +62,8 @@ export interface AssistSignInLookupOptions {
    * node), using the same adapter copy as execution.
    */
   adapterEntry?: string | null;
+  /** Codex engine already selected for this assist so login and retry use the same executable. */
+  codexExecutable?: string;
   /** QwenWork app bundle locations; injectable in tests. */
   qwenWorkAppDirs?: readonly string[];
 }
@@ -74,7 +76,7 @@ export interface AssistSignInLookupOptions {
  *   <li>Claude Code: the adapter's {@code --cli auth login --claudeai} (arguments forwarded to the CLI the
  *       adapter ships with); without an adapter, {@code claude auth login --claudeai} on PATH. Both write
  *       {@code ~/.claude}.</li>
- *   <li>Codex: the {@code codex login} the adapter installed, falling back to {@code codex login} on PATH.</li>
+ *   <li>Codex: {@code codex login} using the executable selected for this assist, when known.</li>
  *   <li>QwenWork: {@code qoderclicn login} inside the app bundle.</li>
  * </ul>
  */
@@ -103,11 +105,7 @@ export function assistLoginCommand(
     return cli ? { command: cli, args: ["auth", "login", "--claudeai"] } : null;
   }
   if (sourceId === "codex") {
-    // The adapter installs codex inside its own node_modules: prefer that copy, which is the same engine used for
-    // execution.
-    const bundled = bundledCodexExecutable(options.home, env);
-    if (bundled) return { command: bundled, args: ["login"] };
-    const cli = findExecutable("codex", env);
+    const cli = options.codexExecutable ?? bundledCodexExecutable(options.home, env);
     return cli ? { command: cli, args: ["login"] } : null;
   }
   if (sourceId === "qwenwork") {
@@ -296,6 +294,7 @@ function pickLookup(options: AssistSignInLookupOptions): AssistSignInLookupOptio
     ...(options.home === undefined ? {} : { home: options.home }),
     ...(options.adapterExecutable === undefined ? {} : { adapterExecutable: options.adapterExecutable }),
     ...(options.adapterEntry === undefined ? {} : { adapterEntry: options.adapterEntry }),
+    ...(options.codexExecutable === undefined ? {} : { codexExecutable: options.codexExecutable }),
     ...(options.qwenWorkAppDirs === undefined ? {} : { qwenWorkAppDirs: options.qwenWorkAppDirs })
   };
 }

@@ -10,7 +10,7 @@
  * callers never have to think about the platform.</p>
  */
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 
@@ -390,12 +390,35 @@ export interface FindExecutableOptions {
   readRegistry?: RegistryReader;
 }
 
+/** Prefer the CLI inside the macOS desktop app so assist uses the engine the app updates. */
+function macDesktopCodex(env: NodeJS.ProcessEnv, options: FindExecutableOptions): string | undefined {
+  const userApplications = posix.join(envValue(env, "HOME") ?? homedir(), "Applications");
+  const bundles = [
+    "/Applications/ChatGPT.app",
+    posix.join(userApplications, "ChatGPT.app"),
+    "/Applications/Codex.app",
+    posix.join(userApplications, "Codex.app")
+  ];
+  const executable = ["Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex"];
+  return bundles.map((bundle) => posix.join(bundle, ...executable)).find(options.exists ?? isExecutableFile);
+}
+
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Finds an executable in PATH and the common directories; returns null when nothing matches.
  *
  * <p>`command` can be a command name (`cursor-agent`) or a path (an engine inside an app bundle). A path is only
  * tested for existence and never resolved through PATH — the engines referenced by recipes live inside app bundles,
- * which only absolute paths can express.</p>
+ * which only absolute paths can express. On macOS, a Codex command prefers the desktop app's engine.</p>
  */
 export function findExecutable(
   command: string,
@@ -410,6 +433,10 @@ export function findExecutable(
   // Relative forms with a directory (`./bin/tool`) also go to the filesystem: the original implementation treated them
   // as paths, and that must not change into a PATH lookup.
   if (/[\\/]/u.test(command)) return exists(command) ? command : null;
+  if (platform === "darwin" && command === "codex") {
+    const desktopEngine = macDesktopCodex(env, options);
+    if (desktopEngine) return desktopEngine;
+  }
   // The whole PATH is not sanitized: POSIX directory names may contain spaces, and the splitting step handles the
   // platform differences.
   const dirs = [
