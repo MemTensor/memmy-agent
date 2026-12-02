@@ -7,7 +7,7 @@ import { computerUsePermissionError } from './mac-permission-settings.js';
 import { OcuUserIntervened, OcuUserYielded, waitForMacTargetIdle, withMacFocusGuard } from './mac-focus-guard.js';
 import { replaceOccludedWindowsFrame, WINDOWS_MAX_CAPTURE_DIMENSION, windowsCapturedPngMatchesSize, windowsWindowCaptureClient, type WindowsWindowCaptureClient } from './windows-window-capture.js';
 import { NativeAppApprovalDenied, NativeAppApprovalGate,
-  findRunningAppMatches, resolveInstalledAppIdentity, InstalledAppIdentityLookupError } from './native-app-approvals.js';
+  resolveNativeAppIdentity, resolveInstalledAppIdentity, InstalledAppIdentityLookupError } from './native-app-approvals.js';
 import { NativeConnectionStageError, recordNativeFailure, type NativeDiagnosticStage } from './native-diagnostics.js';
 import { NativeAxDiffPresenter } from './native-ax-diff.js';
 import { mcpTargetWindowId } from './surface-preview.js';
@@ -29,6 +29,11 @@ const MAC_FOCUS_GUARD_YIELD_AFTER = 'MAC_FOCUS_GUARD_YIELD_AFTER_DISPATCH: ';
 type WindowsImageObservation = { targetKey: string; windowID: number; pid: number;
   generation: number; desktopCapture: boolean };
 type NativeTurn = { targetKeys: Set<string> };
+
+function windowsPidRequired() {
+  return { isError: true, _meta: { memmyComputerUse: { noActionDispatched: true } },
+    content: [{ type: 'text', text: '请调用 list_apps 获取当前进程列表，再用目标进程的 PID 调用 get_app_state。尚未请求应用授权或发送输入。' }] };
+}
 
 function nativeTurnKey(context: RequestContext | null): string | null {
   const scope = [context?.sessionKey, context?.channel, context?.chatId];
@@ -485,13 +490,9 @@ export class ManagedOcuSession {
           try { listing = await this.callNativeTool('list_apps', {}, timeout, signal); }
           catch (error) { signal.throwIfAborted(); throw new NativeConnectionStageError('list-apps', error); }
           if ((listing as { isError?: unknown })?.isError === true) throw new NativeConnectionStageError('list-apps', new Error('Application discovery failed'));
-          const matches = findRunningAppMatches(listing, target, this.platform);
-          if (this.platform === 'win32' && matches.length > 1) {
-            const pids = matches.map(app => app.runtimeSelector).join(', ');
-            return { isError: true, _meta: { memmyComputerUse: { noActionDispatched: true } },
-              content: [{ type: 'text', text: `找到多个匹配的运行进程（PID：${pids}）。尚未请求应用授权或发送输入。请用 get_app_state 按 PID 观察候选窗口，确认目标文档后再操作。` }] };
-          }
-          let app = matches.length === 1 ? matches[0] : null;
+          let app = resolveNativeAppIdentity(listing, target, this.platform);
+          if (this.platform === 'win32' && !app && (/^\d+$/.test(target.trim()) || name !== 'get_app_state'))
+            return windowsPidRequired();
           if (!app) {
             stage = 'installed-app-lookup';
             try { app = await this.appIdentityResolver(target, this.platform, signal); }
@@ -502,15 +503,12 @@ export class ManagedOcuSession {
               const label = code === 'not-found' ? '未找到这个已安装应用'
                 : code === 'ambiguous' ? '找到多个匹配应用，无法确定操作对象'
                   : code === 'blocked' ? '这个应用不允许通过电脑操作使用' : '未能读取已安装应用的身份';
-              // A Windows name can match several running processes. No target
-              // operation or permission decision has occurred: allow discovery
-              // with list_apps and an exact PID instead of ending the user turn.
-              if (this.platform === 'win32' && code === 'ambiguous') return {
-                isError: true, _meta: { memmyComputerUse: { noActionDispatched: true } },
-                content: [{ type: 'text', text: `${label}，本次应用操作未执行，尚未请求应用授权。请调用 list_apps，使用返回的准确进程 ID 观察候选窗口并确认目标文档；不要猜测当前前台窗口或发送输入。诊断编号：${diagnostic.id}。` }],
-              };
+              if (this.platform === 'win32' && (code === 'ambiguous' || code === 'not-found'))
+                return windowsPidRequired();
               throw new NativeAppApprovalDenied(`${label}，本次应用操作未执行。诊断编号：${diagnostic.id}。`);
             }
+            // Only an installed app without a window can be opened by name.
+            if (this.platform === 'win32' && app?.runtimeSelector) return windowsPidRequired();
           }
           if (!app) {
             const diagnostic = recordNativeFailure('installed-app-lookup', null, context);
@@ -521,7 +519,9 @@ export class ManagedOcuSession {
           if (signal?.aborted || this.closed) throw new OcuBlocked({ state: 'unknown' });
           resolvedApp = app;
           const key = typeof args.app === 'string' ? 'app' : typeof args.app_name === 'string' ? 'app_name' : 'application';
-          authorizedArgs = { ...args, [key]: app.runtimeSelector ?? app.appId };
+          // A numeric Start menu identity would be interpreted as a PID by the runtime.
+          const launchSelector = this.platform === 'win32' && /^\d+$/.test(app.appId) ? target : app.appId;
+          authorizedArgs = { ...args, [key]: app.runtimeSelector ?? launchSelector };
           if (this.platform === 'win32') { authorizedAppId = app.appId; opensByIdentity = !app.runtimeSelector; }
         }
       } catch (error) {

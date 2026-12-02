@@ -93,7 +93,7 @@ func TestScrollSchemaSupportsScreenshotCoordinates(t *testing.T) {
 
 func TestScrollCoordinatesFailClosedBeforeWindowsRuntime(t *testing.T) {
 	s := newService()
-	s.snapshots["notepad"] = &appSnapshot{WindowBounds: &frame{Width: 200, Height: 100}, ScreenshotPNGBase64: "cG5n"}
+	s.rememberSnapshot(&appSnapshot{App: appDescriptor{PID: 234, Name: "Notepad"}, WindowBounds: &frame{Width: 200, Height: 100}, ScreenshotPNGBase64: "cG5n"})
 	x, y := 10.0, 20.0
 	for _, test := range []struct {
 		name  string
@@ -108,7 +108,7 @@ func TestScrollCoordinatesFailClosedBeforeWindowsRuntime(t *testing.T) {
 		{"negative image", "", ptrFloat(-1), &y, "scroll coordinates are outside the current app screenshot"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			result := s.scroll("Notepad", "down", test.index, test.x, test.y, 1)
+			result := s.scroll("234", "down", test.index, test.x, test.y, 1)
 			if !result.IsError || result.Content[0].Text != test.want {
 				t.Fatalf("scroll result = %#v, want %q", result, test.want)
 			}

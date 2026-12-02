@@ -788,7 +788,7 @@ function Set-TargetUnavailable([long]$windowID, [int]$processId) {
     $script:requestedWindowID = $windowID
     $script:requestedPID = $processId
     $script:availableWindows = @(Get-AvailableWindows $processId)
-    throw "The observed target window is unavailable. Choose an available window with get_app_state; no action was retargeted."
+    throw "The observed target window is unavailable. Choose an available window with get_app_state, or run list_apps to select a current PID."
 }
 
 function Assert-TargetWindow([IntPtr]$hwnd, [int]$processId) {
@@ -1372,40 +1372,20 @@ function Resolve-App([string]$query, [int]$expectedPID = 0) {
         return $exact
     }
     $normalized = $query.Trim()
-    $processQuery = $normalized
-    if ($processQuery.EndsWith(".exe", [System.StringComparison]::OrdinalIgnoreCase)) {
-        $processQuery = $processQuery.Substring(0, $processQuery.Length - 4)
-    }
-    $processes = @(Get-WindowedProcesses)
-    $pidValue = 0
-    if ([int]::TryParse($normalized, [ref]$pidValue)) {
-        $match = $processes | Where-Object { $_.Id -eq $pidValue } | Select-Object -First 1
-        if ($null -ne $match) {
-            Assert-ExpectedAppIdentity $match ([string]$operation.expected_app_id)
-            return $match
+    if ($normalized -match '^[0-9]+$') {
+        $pidValue = 0
+        if ([int]::TryParse($normalized, [ref]$pidValue) -and $pidValue -gt 0) {
+            $match = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+            if ($null -ne $match -and (Test-DiscoverableProcess $match) -and (Get-AppWindow $match) -ne [IntPtr]::Zero) {
+                Assert-ExpectedAppIdentity $match ([string]$operation.expected_app_id)
+                return $match
+            }
         }
+        throw "PID unavailable. Run list_apps and select a current PID."
     }
 
-    $matchedProcesses = @($processes | Where-Object {
-        $_.ProcessName -ieq $processQuery -or
-        "$($_.ProcessName).exe" -ieq $normalized
-    })
-    if ($matchedProcesses.Count -eq 0) {
-        $installed = @(Get-InstalledApps)
-        $matchedProcesses = @($processes | Where-Object {
-            $identity = Get-RunningAppIdentity $_ $installed
-            $null -ne $identity -and ($identity.appId -ieq $normalized -or $identity.displayName -ieq $normalized -or
-                @($identity.aliases | Where-Object { $_ -ieq $normalized }).Count -gt 0)
-        })
-    }
-    if ($matchedProcesses.Count -gt 1) { throw "The app selector matches multiple running processes. Select the exact process ID; no action was sent." }
-    if ($matchedProcesses.Count -eq 1) {
-        Assert-ExpectedAppIdentity $matchedProcesses[0] ([string]$operation.expected_app_id)
-        return $matchedProcesses[0]
-    }
-
-    # No window to act on: open the Start menu entry as the user would. A
-    # running app without a window shows it again when opened this way.
+    # An installed name is only for opening an app that has no window yet.
+    $installed = @(Get-InstalledApps)
     $entries = @($installed | Where-Object { $_.appId -ieq $normalized -or $_.displayName -ieq $normalized -or $_.launchId -ieq $normalized })
     if ($entries.Count -eq 0) {
         $entries = @($installed | Where-Object { @(Get-InstalledAppAliases $_) -contains $normalized })
@@ -1413,9 +1393,15 @@ function Resolve-App([string]$query, [int]$expectedPID = 0) {
     if (@($entries | ForEach-Object { $_.appId.ToLowerInvariant() } | Sort-Object -Unique).Count -gt 1) {
         throw "The app selector matches multiple installed apps. Use the exact app identifier; nothing was opened."
     }
-    if ($entries.Count -gt 0) { return Open-InstalledApp $entries[0] }
+    if ($entries.Count -gt 0) {
+        $appId = $entries[0].appId
+        if (@(Get-WindowedProcesses | Where-Object { (Get-ProcessNativeAppId $_) -ieq $appId }).Count -gt 0) {
+            throw "App already has a window. Run list_apps and use its PID."
+        }
+        return Open-InstalledApp $entries[0]
+    }
 
-    throw "appNotFound(`"$query`")"
+    throw "App not found. Run list_apps and select a current PID."
 }
 
 function Get-WindowedProcesses {
@@ -1434,7 +1420,8 @@ function Open-InstalledApp($entry) {
         Start-Sleep -Milliseconds 250
         $opened = @(Get-Process | Where-Object { (Test-DiscoverableProcess $_) -and (Get-ProcessNativeAppId $_) -ieq $entry.appId -and
             (Get-AppWindow $_) -ne [IntPtr]::Zero })
-        if ($opened.Count -gt 0) {
+        if ($opened.Count -gt 1) { throw "Multiple processes opened. Run list_apps and select the target PID." }
+        if ($opened.Count -eq 1) {
             Assert-ExpectedAppIdentity $opened[0] $expected
             return $opened[0]
         }
@@ -1455,24 +1442,22 @@ function Start-InstalledApp([string]$launchId) {
 # when its Start menu entry can show it again.
 function Resolve-AppIdentity([string]$query) {
     $wanted = $query.Trim()
-    $processQuery = $wanted
-    if ($processQuery.EndsWith(".exe", [System.StringComparison]::OrdinalIgnoreCase)) {
-        $processQuery = $processQuery.Substring(0, $processQuery.Length - 4)
+    if ($wanted -match '^[0-9]+$') {
+        $pidValue = 0
+        if (-not [int]::TryParse($wanted, [ref]$pidValue) -or $pidValue -le 0) { return [pscustomobject]@{ status = "not-found" } }
+        $process = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+        if ($null -eq $process -or -not (Test-DiscoverableProcess $process) -or (Get-AppWindow $process) -eq [IntPtr]::Zero) {
+            return [pscustomobject]@{ status = "not-found" }
+        }
+        $app = Get-RunningAppIdentity $process @(Get-InstalledApps)
+        if ($null -eq $app -or -not (Test-AllowedAppId $app.appId)) { return [pscustomobject]@{ status = "blocked" } }
+        return [pscustomobject]@{ status = "resolved"; app = [pscustomobject]@{ appId = $app.appId; displayName = $app.displayName }; pid = $pidValue }
     }
     $installed = @(Get-InstalledApps)
-    $running = @(Get-Process | Where-Object { Test-DiscoverableProcess $_ })
     $ids = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($process in $running) {
-        $appId = Get-ProcessNativeAppId $process
-        if ($process.ProcessName -ine $processQuery -and [string]$process.Id -ne $wanted -and $appId -ine $wanted) { continue }
-        if ((Get-AppWindow $process) -ne [IntPtr]::Zero -or @($installed | Where-Object { $_.appId -ieq $appId }).Count -gt 0) {
-            [void]$ids.Add($appId)
-        }
-    }
-    if ($ids.Count -eq 0) {
-        foreach ($app in $installed) {
-            if ($app.displayName -ieq $wanted -or $app.appId -ieq $wanted -or $app.launchId -ieq $wanted) { [void]$ids.Add($app.appId) }
-        }
+    foreach ($app in $installed) {
+        if ($app.displayName -ieq $wanted -or $app.appId -ieq $wanted -or $app.launchId -ieq $wanted -or
+            "$($app.appId).exe" -ieq $wanted) { [void]$ids.Add($app.appId) }
     }
     if ($ids.Count -eq 0) {
         foreach ($app in $installed) {
@@ -1483,7 +1468,7 @@ function Resolve-AppIdentity([string]$query) {
     if ($ids.Count -gt 1) { return [pscustomobject]@{ status = "ambiguous" } }
     $appId = @($ids)[0]
     if (-not (Test-AllowedAppId $appId)) { return [pscustomobject]@{ status = "blocked" } }
-    $windowed = @($running | Where-Object { (Get-ProcessNativeAppId $_) -ieq $appId -and (Get-AppWindow $_) -ne [IntPtr]::Zero })
+    $windowed = @(Get-WindowedProcesses | Where-Object { (Get-ProcessNativeAppId $_) -ieq $appId })
     if ($windowed.Count -gt 1) { return [pscustomobject]@{ status = "ambiguous" } }
     $names = @($installed | Where-Object { $_.appId -ieq $appId } | ForEach-Object { $_.displayName })
     $displayName = if ($names.Count -gt 0) { $names[0] } else { $appId }

@@ -403,21 +403,18 @@ Case "Desktop aliases use executable metadata and never a spoofed window title" 
     $app = Get-RunningAppIdentity $process @([pscustomobject]@{ appId = 'notepad'; displayName = "Injected`napp" })
     Assert ($app.displayName -eq 'Notepad') "A malformed installed app name displaced the executable metadata"
 }
-Case "Native app selectors resolve the unique installed name AUMID process name or PID" {
+Case "Only an exact PID selects a running window" {
     $script:operation = [pscustomobject]@{ expected_app_id = ''; window_id = 123 }
     $script:testAppIds = @{ 711 = 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' }
     $script:testVersionNames = @{ 711 = @('Calculator', 'Microsoft Calculator') }
     $localizedName = ([string][char]0x8ba1 + [char]0x7b97 + [char]0x5668)
     $script:testInstalledEntries = @([pscustomobject]@{ launchId = $script:testAppIds[711]; name = $localizedName })
     $script:testProcesses = @([pscustomobject]@{ ProcessName = 'CalculatorApp'; Id = 711; MainWindowHandle = 123; MainWindowTitle = 'spoofed document title' })
-    foreach ($selector in @($script:testAppIds[711], $localizedName, 'Calculator', 'CalculatorApp', 'CalculatorApp.exe', '711')) {
-        $resolved = Resolve-App $selector
-        Assert ($resolved.Id -eq 711) "A listed exact selector did not resolve its running process: $selector"
-    }
-    foreach ($selector in @('spoofed document title', 'Calculat')) {
+    Assert ((Resolve-App '711').Id -eq 711) "Exact PID did not select the running process"
+    foreach ($selector in @($script:testAppIds[711], $localizedName, 'Calculator', 'CalculatorApp', 'CalculatorApp.exe', 'spoofed document title', 'Calculat')) {
         $rejected = $false
         try { [void](Resolve-App $selector) } catch { $rejected = $true }
-        Assert $rejected "A document title or substring became an app selector"
+        Assert $rejected "A name selected a running window: $selector"
     }
     $script:testProcesses += [pscustomobject]@{ ProcessName = 'CalculatorApp'; Id = 714; MainWindowHandle = 124; MainWindowTitle = 'other' }
     $script:testAppIds[714] = $script:testAppIds[711]
@@ -500,6 +497,19 @@ function Set-InstalledAppFixture {
         [pscustomobject]@{ ProcessName = 'svchost'; Id = 4 },
         [pscustomobject]@{ ProcessName = 'notepad'; Id = 901; MainWindowHandle = 77 })
 }
+Case "Numeric app metadata never substitutes for a current or exited PID" {
+    Set-InstalledAppFixture
+    $script:testProcesses = @(
+        [pscustomobject]@{ ProcessName = 'acmeedit'; Id = 2048; MainWindowHandle = 71 },
+        [pscustomobject]@{ ProcessName = 'acmeedit'; Id = 8140; MainWindowHandle = 72 },
+        [pscustomobject]@{ ProcessName = '2048'; Id = 6080; MainWindowHandle = 73 })
+    $script:testInstalledEntries = @([pscustomobject]@{ name = '2048'; launchId = 'C:\Apps\2048.exe' })
+    Assert ((Resolve-App '2048').Id -eq 2048 -and (Resolve-AppIdentity '2048').pid -eq 2048) "Numeric name displaced the selected PID"
+    $script:testProcesses = @($script:testProcesses | Where-Object { $_.Id -ne 2048 })
+    $rejected = $false
+    try { [void](Resolve-App '2048') } catch { $rejected = $_.Exception.Message.Contains('list_apps') }
+    Assert ($rejected -and (Resolve-AppIdentity '2048').status -eq 'not-found' -and $script:launched.Count -eq 0) "A missing PID selected or opened its namesake"
+}
 Case "Installed entries carry the identity their opened process reports" {
     Assert ((Get-InstalledAppIdentity 'Microsoft.Paint_8wekyb3d8bbwe!App' $null) -eq 'Microsoft.Paint_8wekyb3d8bbwe!App') "A packaged app lost its AUMID"
     Assert ((Get-InstalledAppIdentity '{6D809377-6AF0-444B-8957-A3773F02200E}\Tencent\Weixin\Weixin.exe' $null) -eq 'Weixin') "A desktop program path did not name its process"
@@ -575,7 +585,9 @@ Case "Installed apps also resolve by the names their own package or executable g
     Assert ($opened.Id -eq 902 -and $script:launched.Count -eq 1 -and $script:launched[0] -eq $calculatorId) "The app was not opened through the Start entry its metadata name selects"
     $app = @((List-Apps).runningApps.apps | Where-Object { $_.pid -eq 902 })[0]
     Assert ($app.displayName -eq $calculatorName -and $app.aliases -contains 'Calculator') "The running app lost the name its package gives it"
-    Assert ((Resolve-App 'Calculator').Id -eq 902 -and $script:launched.Count -eq 1) "A running app was opened again instead of selected by its metadata name"
+    $rejected = $false
+    try { [void](Resolve-App 'Calculator') } catch { $rejected = $_.Exception.Message.Contains('PID') }
+    Assert ($rejected -and (Resolve-App '902').Id -eq 902 -and $script:launched.Count -eq 1) "Running app accepted an alias or opened a second time"
 }
 Case "App windows exclude the shell desktop, owned windows and tool windows such as the taskbar" {
     Assert ([OCUWin32]::IsAppWindowStyle($true, [IntPtr]::Zero, 0x100, $false)) "An ordinary top-level window was rejected"

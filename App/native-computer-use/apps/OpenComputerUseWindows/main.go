@@ -24,7 +24,7 @@ var clickMethodValues = []string{"auto", "accessibility", "app_post", "sky_click
 //go:embed runtime.ps1
 var windowsRuntimeScript string
 
-const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value. `list_apps` only lists running processes with top-level windows, not recently used apps. Choose its exact app identifier, installed app name, process name or PID for the app argument; window and document titles are not app identity. `get_app_state` also accepts an installed app name and opens it from the Start menu when it is not running or has no window.\n\nPrefer element-targeted UI Automation interactions over coordinate clicks when an index for the targeted element is available. Coordinate clicks, drags, scrolling, and typing use verified target window messages without activating the target or moving the physical pointer. Window messages do not reach Chromium pages, carry text only into native edit controls, and carry no modifier state. The one exception is click, type_text and press_key with foreground=true: it waits for a pause in the user's input, brings the target window to the front, sends real input, then returns the previous window (and, for a click, the pointer). Choose it when background input cannot reach the target; it briefly takes the user's foreground. Unsupported background input returns an error. Temporary user input yields; re-observe before continuing, and never replay an uncertain action. Screenshots come from the target window, including when another window covers it; an unavailable capture is not replaced by a screen copy. Window, element and image changes require a fresh observation before acting. The Windows runtime does not perform SetFocus or use UIA text fallback by default."
+const serverInstructions = "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value. `list_apps` only lists running processes with top-level windows, not recently used apps. Use its exact PID for every running window. If the PID disappears, call list_apps again. `get_app_state` also accepts an installed app name and opens it from the Start menu when it is not running or has no window.\n\nPrefer element-targeted UI Automation interactions over coordinate clicks when an index for the targeted element is available. Coordinate clicks, drags, scrolling, and typing use verified target window messages without activating the target or moving the physical pointer. Window messages do not reach Chromium pages, carry text only into native edit controls, and carry no modifier state. The one exception is click, type_text and press_key with foreground=true: it waits for a pause in the user's input, brings the target window to the front, sends real input, then returns the previous window (and, for a click, the pointer). Choose it when background input cannot reach the target; it briefly takes the user's foreground. Unsupported background input returns an error. Temporary user input yields; re-observe before continuing, and never replay an uncertain action. Screenshots come from the target window, including when another window covers it; an unavailable capture is not replaced by a screen copy. Window, element and image changes require a fresh observation before acting. The Windows runtime does not perform SetFocus or use UIA text fallback by default."
 
 type toolDefinition struct {
 	Name        string         `json:"name"`
@@ -687,7 +687,7 @@ func clickObservationNote(before, after *appSnapshot, foreground bool) string {
 }
 
 func (s *service) currentSnapshot(app string) *appSnapshot {
-	last := s.snapshots[strings.ToLower(app)]
+	last := s.snapshots[app]
 	if s.binding.ObservationID != "" {
 		observed := s.observations[s.binding.ObservationID]
 		if observed != nil && last != nil && observed.App.PID == last.App.PID &&
@@ -727,7 +727,9 @@ func (s *service) refreshSnapshot(app string, request psRequest) (*appSnapshot, 
 	if snapshot == nil {
 		return nil, textResult("Windows runtime did not return an app snapshot.", true)
 	}
-	if request.WindowID > 0 && snapshot.TargetWindowID != request.WindowID ||
+	selectedPID, _ := strconv.Atoi(app)
+	if selectedPID > 0 && snapshot.App.PID != selectedPID ||
+		request.WindowID > 0 && snapshot.TargetWindowID != request.WindowID ||
 		request.ExpectedPID > 0 && snapshot.App.PID != request.ExpectedPID {
 		return nil, textResult("The Windows runtime returned a different target window or process. Its state was discarded; no action was replayed.", true)
 	}
@@ -738,7 +740,7 @@ func (s *service) refreshSnapshot(app string, request psRequest) (*appSnapshot, 
 	snapshot.ObservationID = token
 	snapshot.pointerDelivery, snapshot.foregroundClick = response.PointerDelivery, response.ForegroundClick
 	snapshot.renderRequest = psRequest{TextLimit: request.TextLimit, MaxTreeNodes: request.MaxTreeNodes, MaxTreeDepth: request.MaxTreeDepth}
-	s.rememberSnapshot(app, snapshot)
+	s.rememberSnapshot(snapshot)
 	if response.FocusChangedByApp {
 		result := snapshot.result()
 		result.IsError = true
@@ -795,7 +797,7 @@ func powerShellErrorResult(response *psResponse) toolCallResult {
 	return result
 }
 
-func (s *service) rememberSnapshot(query string, snapshot *appSnapshot) {
+func (s *service) rememberSnapshot(snapshot *appSnapshot) {
 	if snapshot.ObservationID != "" {
 		s.observations[snapshot.ObservationID] = snapshot
 		for index, prior := range s.observationOrder {
@@ -839,13 +841,7 @@ func (s *service) rememberSnapshot(query string, snapshot *appSnapshot) {
 			}
 		}
 	}
-	keys := []string{query, snapshot.App.Name, snapshot.App.BundleIdentifier, strconv.Itoa(snapshot.App.PID)}
-	for _, key := range keys {
-		key = strings.ToLower(strings.TrimSpace(key))
-		if key != "" {
-			s.snapshots[key] = snapshot
-		}
-	}
+	s.snapshots[strconv.Itoa(snapshot.App.PID)] = snapshot
 }
 
 func lookupElement(snapshot *appSnapshot, elementIndex string) (*elementRecord, error) {
@@ -1129,7 +1125,7 @@ func toolDefinitions() []toolDefinition {
 			Description: "Click an element by index or pixel coordinates from screenshot. This tool is part of plugin `Computer Use`.",
 			Annotations: defaultAnnotations(),
 			InputSchema: objectSchema(map[string]any{
-				"app":           stringProperty("Exact app identifier, installed app name, process name, or process ID returned by list_apps"),
+				"app":           stringProperty("Exact process ID returned by list_apps"),
 				"element_index": stringProperty("Element index to click"),
 				"x":             numberProperty("X coordinate in screenshot pixel coordinates"),
 				"y":             numberProperty("Y coordinate in screenshot pixel coordinates"),
@@ -1144,7 +1140,7 @@ func toolDefinitions() []toolDefinition {
 			Description: "Drag from one point to another using pixel coordinates. This tool is part of plugin `Computer Use`.",
 			Annotations: defaultAnnotations(),
 			InputSchema: objectSchema(map[string]any{
-				"app":    stringProperty("Exact app identifier, installed app name, process name, or process ID returned by list_apps"),
+				"app":    stringProperty("Exact process ID returned by list_apps"),
 				"from_x": numberProperty("Start X coordinate"),
 				"from_y": numberProperty("Start Y coordinate"),
 				"to_x":   numberProperty("End X coordinate"),
@@ -1156,7 +1152,7 @@ func toolDefinitions() []toolDefinition {
 			Description: "Get the state of an app's key window and return a screenshot and accessibility tree. An installed app that is not running, or has no window open, is opened from its Start menu entry first. This must be called once per assistant turn before interacting with the app. This tool is part of plugin `Computer Use`.",
 			Annotations: readOnlyAnnotations(),
 			InputSchema: objectSchema(map[string]any{
-				"app":            stringProperty("Exact app identifier, installed app name, process name, or process ID returned by list_apps"),
+				"app":            stringProperty("Exact process ID returned by list_apps, or an installed app name to open an app without a window"),
 				"text_limit":     textLimitProperty("Maximum text characters to return. Use \"max\" for full text. Defaults to 500."),
 				"max_tree_nodes": positiveIntegerProperty("Maximum accessibility tree nodes to render. Defaults to 1200."),
 				"max_tree_depth": positiveIntegerProperty("Maximum accessibility tree depth to render. Defaults to 64."),
@@ -1173,7 +1169,7 @@ func toolDefinitions() []toolDefinition {
 			Description: "Invoke a secondary accessibility action exposed by an element. This tool is part of plugin `Computer Use`.",
 			Annotations: defaultAnnotations(),
 			InputSchema: objectSchema(map[string]any{
-				"app":           stringProperty("Exact app identifier, installed app name, process name, or process ID returned by list_apps"),
+				"app":           stringProperty("Exact process ID returned by list_apps"),
 				"element_index": stringProperty("Element identifier"),
 				"action":        stringProperty("Secondary accessibility action name"),
 			}, []string{"app", "element_index", "action"}),
@@ -1183,7 +1179,7 @@ func toolDefinitions() []toolDefinition {
 			Description: "Send a key or key combination to the target Windows app. In the background it is sent as window messages, which carry no modifier state. Supported modifiers are ctrl, shift, alt, and win (also super or cmd). Examples: \"a\", \"Return\", \"Tab\", \"ctrl+c\", \"Up\", \"KP_0\". This tool is part of plugin `Computer Use`.",
 			Annotations: defaultAnnotations(),
 			InputSchema: objectSchema(map[string]any{
-				"app":        stringProperty("Exact app identifier, installed app name, process name, or process ID returned by list_apps"),
+				"app":        stringProperty("Exact process ID returned by list_apps"),
 				"key":        stringProperty("Key or key-combination to press"),
 				"foreground": booleanProperty(foregroundKeyboardDescription),
 			}, []string{"app", "key"}),
@@ -1193,7 +1189,7 @@ func toolDefinitions() []toolDefinition {
 			Description: "Scroll an element or screenshot coordinate in a direction by a number of pages. Coordinate scrolling posts directly to the target app and does not move the system pointer. This tool is part of plugin `Computer Use`.",
 			Annotations: defaultAnnotations(),
 			InputSchema: objectSchema(map[string]any{
-				"app":           stringProperty("Exact app identifier, installed app name, process name, or process ID returned by list_apps"),
+				"app":           stringProperty("Exact process ID returned by list_apps"),
 				"direction":     stringProperty("Scroll direction: up, down, left, or right"),
 				"element_index": stringProperty("Element identifier"),
 				"x":             numberProperty("X coordinate in screenshot pixel coordinates, used with y instead of element_index"),
@@ -1206,7 +1202,7 @@ func toolDefinitions() []toolDefinition {
 			Description: "Set the value of a settable accessibility element. This tool is part of plugin `Computer Use`.",
 			Annotations: defaultAnnotations(),
 			InputSchema: objectSchema(map[string]any{
-				"app":           stringProperty("Exact app identifier, installed app name, process name, or process ID returned by list_apps"),
+				"app":           stringProperty("Exact process ID returned by list_apps"),
 				"element_index": stringProperty("Element identifier"),
 				"value":         stringProperty("Value to assign"),
 			}, []string{"app", "element_index", "value"}),
@@ -1216,7 +1212,7 @@ func toolDefinitions() []toolDefinition {
 			Description: "Insert literal text into the target Windows app. In the background it reaches only native Edit/RichEdit controls; documents such as Word's, and web page fields, take it with foreground=true. This tool is part of plugin `Computer Use`.",
 			Annotations: defaultAnnotations(),
 			InputSchema: objectSchema(map[string]any{
-				"app":        stringProperty("Exact app identifier, installed app name, process name, or process ID returned by list_apps"),
+				"app":        stringProperty("Exact process ID returned by list_apps"),
 				"text":       stringProperty("Literal text to type"),
 				"foreground": booleanProperty(foregroundKeyboardDescription),
 			}, []string{"app", "text"}),
@@ -1462,13 +1458,13 @@ func parseSnapshotArgs(args []string) (string, *textLimit, *int, *int, error) {
 				return "", nil, nil, nil, fmt.Errorf("unknown snapshot option: %s", arg)
 			}
 			if app != "" {
-				return "", nil, nil, nil, errors.New("snapshot accepts exactly one installed app name, app identifier, process name, or pid")
+				return "", nil, nil, nil, errors.New("snapshot accepts exactly one PID or installed app name for launch")
 			}
 			app = arg
 		}
 	}
 	if app == "" {
-		return "", nil, nil, nil, errors.New("snapshot requires an installed app name, app identifier, process name, or pid")
+		return "", nil, nil, nil, errors.New("snapshot requires a PID or installed app name for launch")
 	}
 	return app, textLimit, maxTreeNodes, maxTreeDepth, nil
 }

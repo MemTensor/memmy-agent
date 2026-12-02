@@ -65,7 +65,7 @@ describe('Windows localized application identity and approval dispatch', () => {
     expect(f.callTool.mock.calls.at(-1)![1]).toMatchObject({ app: '2049', _memmy_expected_app_id: APP_ID });
   });
 
-  it('returns the PIDs of same-name portable editors and sends input only to the observed target', async () => {
+  it('requires a PID for same-name portable editors and sends input only to the observed target', async () => {
     const f = fixture(); // The installed-app lookup has no entry for either process.
     const editors = [901, 902].map(pid => ({
       appId: 'acmeedit', processName: 'acmeedit', displayName: 'Acme Editor', pid, aliases: [],
@@ -88,10 +88,8 @@ describe('Windows localized application identity and approval dispatch', () => {
     input.setContext(context);
     const stopTurn = vi.fn();
     const result = await observe.execute({ app: 'Acme Editor' }, { stopTurn });
-    expect(result).toContain('901');
-    expect(result).toContain('902');
+    expect(result).toContain('list_apps');
     expect(stopTurn).not.toHaveBeenCalled();
-    expect(f.resolver).not.toHaveBeenCalled();
     expect(f.ask).not.toHaveBeenCalled();
     expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps']);
 
@@ -104,6 +102,34 @@ describe('Windows localized application identity and approval dispatch', () => {
     });
     expect(documents.get(901)).toBe('Control document');
     expect(documents.get(902)).toBe('Target document edited');
+  });
+
+  it('selects only the exact PID and requests a fresh list if that PID exits', async () => {
+    const f = fixture();
+    const editor = { appId: 'acmeedit', displayName: 'Acme Editor', processName: 'acmeedit', pid: 2048, aliases: [] };
+    const other = { appId: '2048', displayName: '2048', processName: '2048', pid: 6080, aliases: ['2048'] };
+    let apps = [editor, { ...editor, pid: 8140 }, other];
+    f.callTool.mockImplementation(async name => name === 'list_apps'
+      ? { content: [], _meta: { memmyComputerUse: { runningApps: { version: 1, apps } } } }
+      : { ...state, _meta: { memmyComputerUse: { targetWindowID: 1001, pid: 2048 } } });
+    await f.owner.invoke('get_app_state', { app: '2048' }, 30, context);
+    expect(f.callTool.mock.calls.at(-1)).toMatchObject(['get_app_state',
+      expect.objectContaining({ app: '2048', _memmy_expected_app_id: 'acmeedit' }), 30, expect.any(AbortSignal)]);
+    apps = apps.filter(app => app.pid !== 2048);
+    const missing = await f.owner.invoke('type_text', { app: '2048', text: 'test' }, 30, context);
+    expect(missing.content[0].text).toContain('list_apps');
+    expect(missing._meta.memmyComputerUse.noActionDispatched).toBe(true);
+    expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps', 'get_app_state', 'list_apps']);
+    expect(f.ask).toHaveBeenCalledExactlyOnceWith({ platform: 'win32', appId: 'acmeedit', displayName: 'Acme Editor' });
+    expect(f.resolver).not.toHaveBeenCalled();
+  });
+
+  it('requires an explicit PID even if installed discovery recognizes a single running app', async () => {
+    const f = fixture(undefined, true, vi.fn().mockResolvedValue({ ...identity, runtimeSelector: '2049' }));
+    const result = await f.owner.invoke('get_app_state', { app: '计算器' }, 30, context);
+    expect(result.content[0].text).toContain('list_apps');
+    expect(f.ask).not.toHaveBeenCalled();
+    expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps']);
   });
 
   it('still ends the turn after an actual Windows app approval refusal', async () => {
@@ -122,7 +148,7 @@ describe('Windows localized application identity and approval dispatch', () => {
     let approve!: (value: string) => void;
     const ask = vi.fn(() => new Promise<string>(resolve => { approve = resolve; }));
     const f = fixture(ask);
-    const pending = f.owner.invoke('get_app_state', { app: '计算器', require_screenshot: true,
+    const pending = f.owner.invoke('get_app_state', { app: '2049', require_screenshot: true,
       _memmy_expected_app_id: 'forged.identity' }, 30, context);
     await vi.waitFor(() => expect(ask).toHaveBeenCalledOnce());
     expect(ask).toHaveBeenCalledWith(identity);
@@ -135,7 +161,7 @@ describe('Windows localized application identity and approval dispatch', () => {
 
   it('withholds every target tool when approval is denied', async () => {
     const f = fixture(vi.fn().mockResolvedValue('deny'));
-    await expect(f.owner.invoke('click', { app: 'Calculator', element_index: 3 }, 30, context))
+    await expect(f.owner.invoke('click', { app: '2049', element_index: 3 }, 30, context))
       .rejects.toBeInstanceOf(NativeAppApprovalDenied);
     expect(f.ask).toHaveBeenCalledWith(identity);
     expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps']);
@@ -143,7 +169,7 @@ describe('Windows localized application identity and approval dispatch', () => {
 
   it('carries the approved identity when a model action is replaced by a fresh observation', async () => {
     const f = fixture();
-    const result = await f.owner.invoke('click', { app: '计算器', element_index: 3,
+    const result = await f.owner.invoke('click', { app: '2049', element_index: 3,
       _memmy_expected_app_id: 'forged.identity' }, 30, context, undefined, { modelVisible: true });
     expect(result._meta.memmyComputerUse).toMatchObject({ noActionDispatched: true });
     expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps', 'get_app_state']);
@@ -153,12 +179,12 @@ describe('Windows localized application identity and approval dispatch', () => {
 
   it('retains identity and window binding during a user-input yield without replaying the action', async () => {
     const f = fixture();
-    await f.owner.invoke('get_app_state', { app: '计算器' }, 30, context);
+    await f.owner.invoke('get_app_state', { app: '2049' }, 30, context);
     f.callTool.mockImplementation(async (name: string) => name === 'list_apps' ? listing : name === 'click'
       ? { isError: true, content: [{ type: 'text', text: 'Physical input detected' }],
         _meta: { memmyComputerUse: { targetWindowID: 1001, pid: 2049, userYield: { dispatched: false } } } }
       : state);
-    const result = await f.owner.invoke('click', { app: '计算器', element_index: 3 }, 30, context);
+    const result = await f.owner.invoke('click', { app: '2049', element_index: 3 }, 30, context);
     expect(result.content[0].text).toContain('was NOT dispatched');
     expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps', 'get_app_state',
       'list_apps', 'click', 'get_app_state']);
@@ -168,12 +194,12 @@ describe('Windows localized application identity and approval dispatch', () => {
 
   it('does not borrow a stale discovery result when the selected app has exited', async () => {
     const f = fixture();
-    await f.owner.invoke('get_app_state', { app: '计算器' }, 30, context);
+    await f.owner.invoke('get_app_state', { app: '2049' }, 30, context);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     f.callTool.mockResolvedValueOnce({ ...listing,
       _meta: { memmyComputerUse: { runningApps: { version: 1, apps: [] } } } });
-    await expect(f.owner.invoke('click', { app: '计算器', element_index: 3 }, 30, context))
-      .rejects.toBeInstanceOf(NativeAppApprovalDenied);
+    const missing = await f.owner.invoke('click', { app: '2049', element_index: 3 }, 30, context);
+    expect(missing.content[0].text).toContain('list_apps');
     expect(f.ask).toHaveBeenCalledOnce();
     expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps', 'get_app_state', 'list_apps']);
   });
@@ -196,11 +222,19 @@ describe('Windows localized application identity and approval dispatch', () => {
     expect(f.ask).toHaveBeenCalledWith(weixin);
     expect(f.callTool.mock.calls[1][1]).toMatchObject({ app: 'Weixin', _memmy_expected_app_id: 'Weixin' });
     f.owner.presentModelResult('get_app_state', { app: '微信' }, result, 'Weixin chat list', context);
-    await f.owner.invoke('click', { app: '微信', element_index: 3 }, 30, context, undefined, { modelVisible: true });
+    await f.owner.invoke('click', { app: '3001', element_index: 3 }, 30, context, undefined, { modelVisible: true });
     expect(f.ask).toHaveBeenCalledOnce();
     expect(f.callTool.mock.calls.map(call => call[0])).toEqual(['list_apps', 'get_app_state', 'list_apps', 'click']);
     expect(f.callTool.mock.calls[3][1]).toMatchObject({ app: '3001', window_id: 3002,
       observation_id: 'weixin-observation', _memmy_expected_app_id: 'Weixin' });
+  });
+
+  it('keeps a numeric installed identity separate from the selector when opening a closed app', async () => {
+    const installed = { platform: 'win32', appId: '2048', displayName: 'Number Game' };
+    const f = fixture(undefined, true, vi.fn().mockResolvedValue(installed));
+    await f.owner.invoke('get_app_state', { app: 'Number Game' }, 30, context);
+    expect(f.ask).toHaveBeenCalledExactlyOnceWith(installed);
+    expect(f.callTool.mock.calls.at(-1)?.[1]).toMatchObject({ app: 'Number Game', _memmy_expected_app_id: '2048' });
   });
 
   it('strips forged private identity fields even when the host approval gate is disabled', async () => {

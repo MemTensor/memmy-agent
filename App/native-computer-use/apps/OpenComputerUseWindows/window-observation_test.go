@@ -45,6 +45,19 @@ func fixtureSnapshot(t *testing.T, windowID int64) *appSnapshot {
 
 func cloneSnapshot(value *appSnapshot) *appSnapshot { copy := *value; return &copy }
 
+func TestSnapshotCacheIsKeyedOnlyByProcessID(t *testing.T) {
+	s := newService()
+	target := fixtureSnapshot(t, 345)
+	target.App.PID = 2048
+	other := fixtureSnapshot(t, 346)
+	other.App = appDescriptor{PID: 6080, Name: "2048", BundleIdentifier: "2048"}
+	s.rememberSnapshot(target)
+	s.rememberSnapshot(other)
+	if s.currentSnapshot("2048") != target || s.currentSnapshot("6080") != other || s.currentSnapshot("WPS") != nil {
+		t.Fatal("a name or app identifier displaced a PID in the snapshot cache")
+	}
+}
+
 func TestObservationBindingRejectsLossyWindowAndTokenValues(t *testing.T) {
 	for _, value := range []any{nil, 0, -1, 1.5, "123", float64(maxWindowID) + 1, json.Number("9007199254740992")} {
 		if _, err := parseObservationBinding(map[string]any{"window_id": value}); err == nil {
@@ -70,7 +83,7 @@ func dispatchAfter(t *testing.T, change snapshotChange, act func(*service) toolC
 	fresh := cloneSnapshot(cached)
 	fresh.Elements = append([]elementRecord{}, cached.Elements...)
 	s := newService()
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	s.binding = observationBinding{WindowID: 345, ObservationID: cached.ObservationID}
 	change(s, fresh)
 	calls := 0
@@ -85,10 +98,10 @@ func dispatchAfter(t *testing.T, change snapshotChange, act func(*service) toolC
 }
 
 func clickElement(s *service) toolCallResult {
-	return s.click("WPS", "1", nil, nil, 1, "left", "auto", false)
+	return s.click("234", "1", nil, nil, 1, "left", "auto", false)
 }
 func clickPoint(s *service) toolCallResult {
-	return s.click("WPS", "", ptrNumber(10), ptrNumber(20), 1, "left", "auto", false)
+	return s.click("234", "", ptrNumber(10), ptrNumber(20), 1, "left", "auto", false)
 }
 
 func liveAppChurn() map[string]snapshotChange {
@@ -176,14 +189,14 @@ func TestCoordinateActionCarriesNativePopupGeometryProof(t *testing.T) {
 	cached := fixtureSnapshot(t, 345)
 	cached.RelatedWindowIDs = []int64{346}
 	cached.CaptureGroupProof = `[{"id":345,"processId":234},{"id":346,"owner":345,"left":120}]`
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	s.runner = func(request psRequest) (*psResponse, error) {
 		if request.Tool != "get_app_state" {
 			t.Fatalf("prepareAction dispatched unexpected tool: %s", request.Tool)
 		}
 		return &psResponse{OK: true, Snapshot: cloneSnapshot(cached)}, nil
 	}
-	request, result := s.prepareAction("WPS", psRequest{Tool: "click", X: ptrNumber(50), Y: ptrNumber(40)})
+	request, result := s.prepareAction("234", psRequest{Tool: "click", X: ptrNumber(50), Y: ptrNumber(40)})
 	if request == nil || result.IsError || request.ObservedCaptureGroupProof != cached.CaptureGroupProof || len(request.RelatedWindowIDs) != 1 || request.RelatedWindowIDs[0] != 346 {
 		t.Fatalf("native popup image geometry lost before dispatch: %+v %+v", request, result)
 	}
@@ -213,7 +226,7 @@ func TestOwnedPopupMetadataSurvivesNativeJSONAndExplicitlyClearsOnClose(t *testi
 func TestTransportFailureAfterActionAttemptNeverPromisesNoDispatch(t *testing.T) {
 	s := newService()
 	cached := fixtureSnapshot(t, 345)
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	calls := 0
 	s.runner = func(request psRequest) (*psResponse, error) {
 		calls++
@@ -222,7 +235,7 @@ func TestTransportFailureAfterActionAttemptNeverPromisesNoDispatch(t *testing.T)
 		}
 		return nil, fmt.Errorf("native response timed out")
 	}
-	result := s.click("WPS", "1", nil, nil, 1, "left", "auto", false)
+	result := s.click("234", "1", nil, nil, 1, "left", "auto", false)
 	if calls != 2 || !result.IsError || result.Meta["memmyComputerUse"].(map[string]any)["noReplay"] != true || !strings.Contains(result.Content[0].Text, "may already have been sent") {
 		t.Fatalf("uncertain action accepted %+v", result)
 	}
@@ -231,7 +244,7 @@ func TestTransportFailureAfterActionAttemptNeverPromisesNoDispatch(t *testing.T)
 func TestSharedDeadlinePreventsMutationAfterSlowObservation(t *testing.T) {
 	s := newService()
 	cached := fixtureSnapshot(t, 345)
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	calls := 0
 	s.runner = func(request psRequest) (*psResponse, error) {
 		calls++
@@ -241,7 +254,7 @@ func TestSharedDeadlinePreventsMutationAfterSlowObservation(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		return &psResponse{OK: true, Snapshot: cloneSnapshot(cached)}, nil
 	}
-	result := s.callTool("click", map[string]any{"app": "WPS", "window_id": 345, "observation_id": "observed", "element_index": 1, "_host_deadline_epoch_ms": time.Now().Add(15 * time.Millisecond).UnixMilli()})
+	result := s.callTool("click", map[string]any{"app": "234", "window_id": 345, "observation_id": "observed", "element_index": 1, "_host_deadline_epoch_ms": time.Now().Add(15 * time.Millisecond).UnixMilli()})
 	if calls != 1 || !result.IsError || !strings.Contains(result.Content[0].Text, "deadline expired") {
 		t.Fatalf("expired action accepted %+v", result)
 	}
@@ -252,7 +265,7 @@ func TestMCPStopCancelsPreflightBeforeMutation(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			s := newService()
 			cached := fixtureSnapshot(t, 345)
-			s.rememberSnapshot("WPS", cached)
+			s.rememberSnapshot(cached)
 			input, writer := io.Pipe()
 			defer input.Close()
 			defer writer.Close()
@@ -273,7 +286,7 @@ func TestMCPStopCancelsPreflightBeforeMutation(t *testing.T) {
 			}
 			var output bytes.Buffer
 			go func() { finished <- runMCPService(input, &output, s) }()
-			if err := json.NewEncoder(writer).Encode(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "click", "arguments": map[string]any{"app": "WPS", "window_id": 345, "observation_id": "observed", "element_index": 1}}}); err != nil {
+			if err := json.NewEncoder(writer).Encode(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "click", "arguments": map[string]any{"app": "234", "window_id": 345, "observation_id": "observed", "element_index": 1}}}); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -308,7 +321,7 @@ func TestKeyboardReceiverObservationIsForwardedUnchanged(t *testing.T) {
 	cached.KeyboardReceiverID = 777
 	cached.KeyboardReceiverRuntimeID = []int{11, 77}
 	cached.KeyboardReceiverState = "selection:3,3"
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	calls := 0
 	s.runner = func(request psRequest) (*psResponse, error) {
 		calls++
@@ -317,7 +330,7 @@ func TestKeyboardReceiverObservationIsForwardedUnchanged(t *testing.T) {
 		}
 		return &psResponse{OK: true, Snapshot: cloneSnapshot(cached)}, nil
 	}
-	if result := s.typeText("WPS", "text", false); result.IsError || calls != 2 {
+	if result := s.typeText("234", "text", false); result.IsError || calls != 2 {
 		t.Fatalf("keyboard binding result %+v", result)
 	}
 }
@@ -328,13 +341,13 @@ func TestCoordinateROIRejectsChangedTargetButAllowsRemoteAnimation(t *testing.T)
 		dispatch func(*service) toolCallResult
 	}{
 		{"click", func(s *service) toolCallResult {
-			return s.click("WPS", "", ptrNumber(10), ptrNumber(20), 1, "left", "auto", false)
+			return s.click("234", "", ptrNumber(10), ptrNumber(20), 1, "left", "auto", false)
 		}},
 		{"scroll", func(s *service) toolCallResult {
-			return s.scroll("WPS", "down", "", ptrNumber(10), ptrNumber(20), 1)
+			return s.scroll("234", "down", "", ptrNumber(10), ptrNumber(20), 1)
 		}},
 		{"drag", func(s *service) toolCallResult {
-			return s.drag("WPS", ptrNumber(10), ptrNumber(20), ptrNumber(60), ptrNumber(20))
+			return s.drag("234", ptrNumber(10), ptrNumber(20), ptrNumber(60), ptrNumber(20))
 		}},
 	} {
 		t.Run(action.name, func(t *testing.T) {
@@ -353,7 +366,7 @@ func TestCoordinateROIRejectsChangedTargetButAllowsRemoteAnimation(t *testing.T)
 					fresh.Elements = append(append([]elementRecord{}, cached.Elements...), elementRecord{Index: 2, RuntimeID: []int{42, 2}, Name: "new banner", ControlType: "Text", Frame: &frame{X: 150, Y: 70, Width: 50, Height: 30}})
 					fresh.ScreenshotPNGBase64 = fixturePNG(t, 200, 100, test.changed)
 					s := newService()
-					s.rememberSnapshot("WPS", cached)
+					s.rememberSnapshot(cached)
 					s.binding = observationBinding{WindowID: 345, ObservationID: "observed"}
 					calls := 0
 					s.runner = func(request psRequest) (*psResponse, error) {
@@ -405,9 +418,9 @@ func TestCoordinatesNeedNeitherACompleteTreeNorUnchangedDocuments(t *testing.T) 
 				fresh.Elements = append(fresh.Elements, elementRecord{Index: 9, RuntimeID: []int{42, 9}, Name: "animated sidebar"})
 			}
 			s := newService()
-			s.rememberSnapshot("WPS", cached)
+			s.rememberSnapshot(cached)
 			s.runner = func(request psRequest) (*psResponse, error) { return &psResponse{OK: true, Snapshot: fresh}, nil }
-			prepared, result := s.prepareAction("WPS", psRequest{Tool: "click", X: ptrNumber(10), Y: ptrNumber(20)})
+			prepared, result := s.prepareAction("234", psRequest{Tool: "click", X: ptrNumber(10), Y: ptrNumber(20)})
 			if prepared == nil || result.IsError {
 				t.Fatalf("unchanged coordinate target was withheld: %+v %+v", prepared, result)
 			}
@@ -436,9 +449,9 @@ func TestKeyboardActionsAreSentAcrossTreeAndReceiverStateChurn(t *testing.T) {
 					fresh.KeyboardReceiverID, fresh.KeyboardReceiverRuntimeID, fresh.KeyboardReceiverState = 0, nil, ""
 				}
 				s := newService()
-				s.rememberSnapshot("WPS", cached)
+				s.rememberSnapshot(cached)
 				s.runner = func(request psRequest) (*psResponse, error) { return &psResponse{OK: true, Snapshot: fresh}, nil }
-				prepared, result := s.prepareAction("WPS", psRequest{Tool: tool})
+				prepared, result := s.prepareAction("234", psRequest{Tool: tool})
 				if prepared == nil || result.IsError {
 					t.Fatalf("keyboard input withheld: %+v %+v", prepared, result)
 				}
@@ -461,9 +474,9 @@ func TestElementActionsResolveObservedIdentityThroughUnrelatedChurn(t *testing.T
 			fresh.TreeLines = []string{"1: Text rotating banner", "7: Button New"}
 			fresh.Elements = []elementRecord{{Index: 1, RuntimeID: []int{42, 99}, Name: "rotating banner"}, target}
 			s := newService()
-			s.rememberSnapshot("WPS", cached)
+			s.rememberSnapshot(cached)
 			s.runner = func(request psRequest) (*psResponse, error) { return &psResponse{OK: true, Snapshot: fresh}, nil }
-			prepared, result := s.prepareAction("WPS", psRequest{Tool: tool, Element: &cached.Elements[0]})
+			prepared, result := s.prepareAction("234", psRequest{Tool: tool, Element: &cached.Elements[0]})
 			if prepared == nil || result.IsError || prepared.Element.Index != 7 || prepared.Element.RuntimeID[1] != 1 {
 				t.Fatalf("target was not safely rebound through reindex: %+v %+v", prepared, result)
 			}
@@ -503,9 +516,9 @@ func TestElementActionFollowsTheSameUIAObjectThroughStateChanges(t *testing.T) {
 				fresh.Elements = append(fresh.Elements, repeat)
 			}
 			s := newService()
-			s.rememberSnapshot("WPS", cached)
+			s.rememberSnapshot(cached)
 			s.runner = func(request psRequest) (*psResponse, error) { return &psResponse{OK: true, Snapshot: fresh}, nil }
-			prepared, result := s.prepareAction("WPS", psRequest{Tool: "click", Element: &cached.Elements[0]})
+			prepared, result := s.prepareAction("234", psRequest{Tool: "click", Element: &cached.Elements[0]})
 			if prepared == nil || result.IsError || prepared.Element.Index != 1 ||
 				prepared.Element.Name != fresh.Elements[0].Name || prepared.Element.Frame != fresh.Elements[0].Frame {
 				t.Fatalf("same UIA object was not followed to its fresh record: %+v %+v", prepared, result)
@@ -524,7 +537,7 @@ func TestAnimatedCoordinateTargetIsSentWhenChosenAgain(t *testing.T) {
 			cached := fixtureSnapshot(t, 345)
 			frames := []string{fixturePNG(t, 200, 100, image.Rect(0, 0, 200, 60)), cached.ScreenshotPNGBase64}
 			s := newService()
-			s.rememberSnapshot("WPS", cached)
+			s.rememberSnapshot(cached)
 			s.binding = observationBinding{WindowID: 345, ObservationID: cached.ObservationID}
 			reads, dispatched := 0, 0
 			s.runner = func(request psRequest) (*psResponse, error) {
@@ -544,7 +557,7 @@ func TestAnimatedCoordinateTargetIsSentWhenChosenAgain(t *testing.T) {
 				t.Fatalf("covered target was not withheld once: %+v", withheld)
 			}
 			s.binding.ObservationID = meta["observationID"].(string)
-			result := s.click("WPS", "", ptrNumber(retry.x), ptrNumber(20), 1, "left", "auto", false)
+			result := s.click("234", "", ptrNumber(retry.x), ptrNumber(20), 1, "left", "auto", false)
 			if result.IsError || (dispatched == 1) != retry.dispatched {
 				t.Fatalf("retry dispatched=%d result=%+v", dispatched, result)
 			}
@@ -572,7 +585,7 @@ func TestDesktopFallbackNeverAuthorizesUncalibratedCoordinates(t *testing.T) {
 	cached.ScreenshotPNGBase64 = ""
 	cached.ScreenshotIsolated = false
 	s := newService()
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	s.binding = observationBinding{WindowID: 345, ObservationID: "observed"}
 	calls := 0
 	s.runner = func(request psRequest) (*psResponse, error) {
@@ -582,7 +595,7 @@ func TestDesktopFallbackNeverAuthorizesUncalibratedCoordinates(t *testing.T) {
 		}
 		return &psResponse{OK: true, Snapshot: cloneSnapshot(cached)}, nil
 	}
-	if result := s.click("WPS", "", ptrNumber(10), ptrNumber(20), 1, "left", "auto", false); result.IsError || calls != 1 || result.Meta["memmyComputerUse"].(map[string]any)["noActionDispatched"] != true {
+	if result := s.click("234", "", ptrNumber(10), ptrNumber(20), 1, "left", "auto", false); result.IsError || calls != 1 || result.Meta["memmyComputerUse"].(map[string]any)["noActionDispatched"] != true {
 		t.Fatalf("calls=%d result=%+v", calls, result)
 	}
 }
@@ -594,7 +607,7 @@ func TestUnreliableOrResizedScreenshotsDoNotSendCoordinateInput(t *testing.T) {
 		fresh := cloneSnapshot(cached)
 		fresh.ScreenshotPNGBase64 = pair[1]
 		s := newService()
-		s.rememberSnapshot("WPS", cached)
+		s.rememberSnapshot(cached)
 		s.binding = observationBinding{WindowID: 345, ObservationID: "observed"}
 		calls := 0
 		s.runner = func(request psRequest) (*psResponse, error) {
@@ -604,7 +617,7 @@ func TestUnreliableOrResizedScreenshotsDoNotSendCoordinateInput(t *testing.T) {
 			}
 			return &psResponse{OK: true, Snapshot: fresh}, nil
 		}
-		result := s.click("WPS", "", ptrNumber(10), ptrNumber(20), 1, "left", "auto", false)
+		result := s.click("234", "", ptrNumber(10), ptrNumber(20), 1, "left", "auto", false)
 		if calls != 1 || result.Meta["memmyComputerUse"].(map[string]any)["noActionDispatched"] != true {
 			t.Fatalf("bad image dispatched: %+v", result)
 		}
@@ -616,7 +629,7 @@ func TestDragVerifiesTheMiddleOfThePathBeforeAnyInput(t *testing.T) {
 	fresh := cloneSnapshot(cached)
 	fresh.ScreenshotPNGBase64 = fixturePNG(t, 200, 100, image.Rect(70, 20, 130, 80))
 	s := newService()
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	s.binding = observationBinding{WindowID: 345, ObservationID: "observed"}
 	calls := 0
 	s.runner = func(request psRequest) (*psResponse, error) {
@@ -626,7 +639,7 @@ func TestDragVerifiesTheMiddleOfThePathBeforeAnyInput(t *testing.T) {
 		}
 		return &psResponse{OK: true, Snapshot: fresh}, nil
 	}
-	result := s.drag("WPS", ptrNumber(5), ptrNumber(50), ptrNumber(195), ptrNumber(50))
+	result := s.drag("234", ptrNumber(5), ptrNumber(50), ptrNumber(195), ptrNumber(50))
 	if calls != 1 || result.Meta["memmyComputerUse"].(map[string]any)["noActionDispatched"] != true {
 		t.Fatalf("changed path accepted: %+v", result)
 	}
@@ -635,7 +648,7 @@ func TestDragVerifiesTheMiddleOfThePathBeforeAnyInput(t *testing.T) {
 func TestClosedWindowListsChoicesWithoutSelectingANewDocument(t *testing.T) {
 	s := newService()
 	cached := fixtureSnapshot(t, 345)
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	s.binding = observationBinding{WindowID: 345, ObservationID: "observed"}
 	calls := 0
 	s.runner = func(request psRequest) (*psResponse, error) {
@@ -645,7 +658,7 @@ func TestClosedWindowListsChoicesWithoutSelectingANewDocument(t *testing.T) {
 		}
 		return &psResponse{TargetWindowUnavailable: true, RequestedWindowID: 345, PID: 234, Error: "closed target", AvailableWindows: []observedWindow{{WindowID: 346, Title: "New presentation"}}}, nil
 	}
-	result := s.click("WPS", "1", nil, nil, 1, "left", "auto", false)
+	result := s.click("234", "1", nil, nil, 1, "left", "auto", false)
 	meta := result.Meta["memmyComputerUse"].(map[string]any)
 	if !result.IsError || calls != 1 || meta["requestedWindowID"] != int64(345) || len(meta["availableWindows"].([]observedWindow)) != 1 {
 		t.Fatalf("closed target accepted: %+v", result)
@@ -655,7 +668,7 @@ func TestClosedWindowListsChoicesWithoutSelectingANewDocument(t *testing.T) {
 func TestDialogClosedByForegroundKeyReportsTheSentAction(t *testing.T) {
 	s := newService()
 	cached := fixtureSnapshot(t, 345)
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	s.binding = observationBinding{WindowID: 345, ObservationID: cached.ObservationID}
 	calls := 0
 	s.runner = func(request psRequest) (*psResponse, error) {
@@ -666,7 +679,7 @@ func TestDialogClosedByForegroundKeyReportsTheSentAction(t *testing.T) {
 		return &psResponse{TargetWindowUnavailable: true, Dispatched: true, RequestedWindowID: 345, PID: 234,
 			Error: "closed target", AvailableWindows: []observedWindow{{WindowID: 346, Title: "Document"}}}, nil
 	}
-	result := s.pressKey("WPS", "Escape", true)
+	result := s.pressKey("234", "Escape", true)
 	meta := result.Meta["memmyComputerUse"].(map[string]any)
 	if result.IsError || calls != 2 || meta["closedAfterAction"] != true ||
 		!strings.Contains(result.Content[0].Text, "window_id=346") {
@@ -678,10 +691,10 @@ func TestExactWindowCacheAndProcessRejection(t *testing.T) {
 	s := newService()
 	first := fixtureSnapshot(t, 345)
 	second := fixtureSnapshot(t, 346)
-	s.rememberSnapshot("WPS", first)
-	s.rememberSnapshot("WPS", second)
+	s.rememberSnapshot(first)
+	s.rememberSnapshot(second)
 	s.binding.WindowID = 345
-	if s.currentSnapshot("WPS") != first {
+	if s.currentSnapshot("234") != first {
 		t.Fatal("same-process window silently substituted")
 	}
 	s.runner = func(psRequest) (*psResponse, error) {
@@ -689,12 +702,12 @@ func TestExactWindowCacheAndProcessRejection(t *testing.T) {
 		copy.App.PID = 999
 		return &psResponse{OK: true, Snapshot: copy}, nil
 	}
-	result := s.click("WPS", "1", nil, nil, 1, "left", "auto", false)
-	if !result.IsError || s.currentSnapshot("WPS") != first {
+	result := s.click("234", "1", nil, nil, 1, "left", "auto", false)
+	if !result.IsError || s.currentSnapshot("234") != first {
 		t.Fatalf("wrong owner accepted: %+v", result)
 	}
 	for id := int64(1000); id < 1065; id++ {
-		s.rememberSnapshot("window-"+strings.Repeat("x", int(id-1000)), fixtureSnapshot(t, id))
+		s.rememberSnapshot(fixtureSnapshot(t, id))
 	}
 	if len(s.windows) != 64 || len(s.windowOrder) != 64 {
 		t.Fatalf("unbounded window cache %d", len(s.windows))
@@ -709,12 +722,12 @@ func TestExactWindowCacheAndProcessRejection(t *testing.T) {
 func TestPiPRefreshDoesNotInvalidateUnchangedModelObservation(t *testing.T) {
 	s := newService()
 	model := fixtureSnapshot(t, 345)
-	s.rememberSnapshot("WPS", model)
+	s.rememberSnapshot(model)
 	pip := cloneSnapshot(model)
 	pip.ObservationID = "pip-current"
-	s.rememberSnapshot("WPS", pip)
+	s.rememberSnapshot(pip)
 	s.binding = observationBinding{WindowID: 345, ObservationID: "observed"}
-	if s.currentSnapshot("WPS") != model {
+	if s.currentSnapshot("234") != model {
 		t.Fatal("preview refresh replaced model observation")
 	}
 	calls := 0
@@ -722,7 +735,7 @@ func TestPiPRefreshDoesNotInvalidateUnchangedModelObservation(t *testing.T) {
 		calls++
 		return &psResponse{OK: true, Snapshot: cloneSnapshot(pip)}, nil
 	}
-	result := s.click("WPS", "1", nil, nil, 1, "left", "auto", false)
+	result := s.click("234", "1", nil, nil, 1, "left", "auto", false)
 	if result.IsError || calls != 2 {
 		t.Fatalf("unchanged model action suppressed by PiP: %+v, calls=%d", result, calls)
 	}
