@@ -316,6 +316,15 @@ it("exposes the cloud credit account version without requiring retired token fie
   await expect(client.getTokenUsage({ uuid: "uuid-1" })).resolves.toMatchObject({ totalTokens: 0, remainingTokens: 0 });
 });
 
+it("reports the installed desktop version with the authenticated profile refresh", async () => {
+  const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ data: { id: "7", userName: "Member" } })));
+  const client = createHttpCloudClient({ baseUrl: "https://cloud.test", fetchImpl, desktopVersion: "1.2.9" });
+  await client.getAccountInfo({ uuid: "session-token" });
+  expect(fetchImpl).toHaveBeenCalledWith("https://cloud.test/api/agentUser/info", expect.objectContaining({
+    headers: expect.objectContaining({ authorization: "Bearer session-token", "x-memmy-desktop-version": "1.2.9" })
+  }));
+});
+
 it("reports unconfigured improvement rewards without fetching account info or reporting success", async () => {
   const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ code: "REWARD_NOT_CONFIGURED", message: "configure first" }), { status: 503 }));
   const client = createHttpCloudClient({ baseUrl: "https://cloud.test", fetchImpl: fetchImpl as typeof fetch });

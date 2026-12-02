@@ -461,6 +461,7 @@ export class AgentRunner {
         delete providerMessage.client_request_id;
         delete providerMessage.webui_request_digest;
         delete providerMessage.turn_id;
+        delete providerMessage.billing_query_id;
         delete providerMessage.turn_source;
         delete providerMessage.memmy_prompt;
         delete providerMessage.internal_context;

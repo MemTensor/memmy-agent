@@ -1,5 +1,4 @@
 // @vitest-environment happy-dom
-import { CreditRequestHover } from "../credit-request-hover.js";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,41 +26,23 @@ describe("usage list interaction",()=>{
     click(button('30 天'));expect(date.textContent).toBe('2026-09-16 – 2026-10-16');
   });
 
-  it("loads authorized full content inside the existing hover without a new modal", async()=>{
-    const loadContent=vi.fn(async()=>"owner full request");
-    await act(async()=>root.render(<AppProviders><CreditRequestHover content="redacted preview" requestId="call-local" loadContent={loadContent}/></AppProviders>));
-    const trigger=host.querySelector<HTMLElement>('span[tabindex="0"]')!;
-    await act(async()=>trigger.focus());
-    expect(loadContent).toHaveBeenCalledTimes(1);
-    expect(document.querySelector('[role="region"]')?.textContent).toContain("owner full request");
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-  });
-  it("does not present a preview as full content when retained content is unavailable", async()=>{
-    await act(async()=>root.render(<AppProviders><CreditRequestHover content="old preview" requestId="expired" loadContent={async()=>null}/></AppProviders>));
-    await act(async()=>host.querySelector<HTMLElement>('span[tabindex="0"]')!.focus());
-    expect(document.querySelector('[role="region"]')?.textContent).toContain("请求内容不可用");
-    expect(document.querySelector('[role="region"]')?.textContent).not.toContain("old preview");
-  });
-  it("keeps the request hover card open for multiline content and copying its ID",async()=>{
-    const copy=vi.spyOn(navigator.clipboard,'writeText').mockResolvedValue();
+  it("shows only the original multiline query on hover or keyboard focus",async()=>{
     const row=rows()[0]!;
     expect(row.querySelector('button')).toBeNull();
     const trigger=row.querySelector<HTMLElement>('[tabindex="0"]')!;
     act(()=>trigger.dispatchEvent(new MouseEvent('mouseover',{bubbles:true})));
-    const panel=document.querySelector<HTMLElement>('[role="region"][aria-label="请求"]')!;
+    const panel=document.querySelector<HTMLElement>('[role="tooltip"]')!;
     expect(panel.textContent).toContain('帮我整理这份会议记录');
     expect(panel.textContent).toContain('仍有分歧、需要继续确认的问题');
-    expect(panel.textContent).toContain('sample-agent-0-0-0');
+    expect(panel.textContent).toBe(trigger.textContent);
+    expect(panel.querySelector('button')).toBeNull();
     act(()=>{trigger.dispatchEvent(new MouseEvent('mouseout',{bubbles:true}));panel.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));vi.advanceTimersByTime(200);});
     expect(panel.isConnected).toBe(true);
-    await act(async()=>button('复制',panel).click());
-    expect(copy).toHaveBeenCalledWith('sample-agent-0-0-0');
-    expect(button('已复制',panel)).toBeDefined();
     expect(host.querySelector('[role="dialog"]')).toBeNull();
     act(()=>window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'})));
     expect(panel.isConnected).toBe(false);
-    act(()=>trigger.focus());expect(document.querySelector('[role="region"][aria-label="请求"]')).not.toBeNull();
-    act(()=>{trigger.blur();vi.advanceTimersByTime(200);});expect(document.querySelector('[role="region"][aria-label="请求"]')).toBeNull();
+    act(()=>trigger.focus());expect(document.querySelector('[role="tooltip"]')).not.toBeNull();
+    act(()=>{trigger.blur();vi.advanceTimersByTime(200);});expect(document.querySelector('[role="tooltip"]')).toBeNull();
   });
 
   it("paginates both tabs while keeping date selection",()=>{
@@ -70,7 +51,7 @@ describe("usage list interaction",()=>{
     click(button('下一页'));expect(rows()).toHaveLength(10);expect(button('选择日期').textContent).toBe(range);
     click(button('记忆服务'));expect(host.querySelector('[aria-live="polite"]')?.textContent).toBe('1 / 4');expect(rows()).toHaveLength(10);
     click(button('今天'));expect(rows()).toHaveLength(5);
-    click(button('Agent 任务'));expect(rows()).toHaveLength(6);expect(button('今天').getAttribute('aria-pressed')).toBe('true');
+    click(button('Agent 任务'));expect(rows()).toHaveLength(3);expect(button('今天').getAttribute('aria-pressed')).toBe('true');
     click(button('30 天'));change(host.querySelector('select')!,'20');expect(rows()).toHaveLength(20);
   });
   it("keeps memory summaries flat, separates model changes, and refreshes without resetting the page",()=>{
