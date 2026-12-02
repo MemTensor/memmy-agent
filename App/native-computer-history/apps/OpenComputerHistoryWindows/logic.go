@@ -65,6 +65,8 @@ func rememberOrigin(event map[string]any) {
 // No typed characters, scan codes or raw printable virtual-key codes cross
 // this boundary. A burst is a count plus a small non-text action category.
 type action struct {
+	// Host-only lower bound for all inputs contributing to a coalesced action.
+	firstObservedAt time.Time
 	Kind            string   `json:"kind"`
 	Window          string   `json:"window"`
 	PID             uint32   `json:"pid"`
@@ -115,6 +117,9 @@ type scheduler struct {
 }
 
 func (s *scheduler) add(a action, at time.Time) {
+	if a.Timestamp == "" && a.firstObservedAt.IsZero() {
+		a.firstObservedAt = at // scheduler-generated foreground sample
+	}
 	if a.Kind == "focus.changed" {
 		if s.typing != nil {
 			s.noteDrop(*s.typing, at)
@@ -182,6 +187,7 @@ func (s *scheduler) next(now time.Time) (action, bool, bool) {
 			return a, false, false
 		}
 		a.Kind = "probe"
+		a.firstObservedAt = now
 	}
 	full := now.Sub(s.lastFull) >= fullTreeInterval &&
 		(a.Kind != "probe" || now.Sub(s.lastFull) >= idleInterval)

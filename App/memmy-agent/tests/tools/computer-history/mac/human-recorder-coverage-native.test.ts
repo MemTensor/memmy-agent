@@ -315,7 +315,7 @@ func emitRecorderDiagnostic(code: String, count: Int? = nil, minimumInterval: Ti
 func applicationPayload() -> [String: Any] { ["pid": pid_t(1)] }
 func isSeparatelyAuthorizedSource(_ application: [String: Any]) -> Bool { excluded }
 func observeApplication(pid: pid_t, refreshFocus: Bool = true) { observed.append(pid) }
-func emitEvent(kind: String, application: [String: Any]? = nil, extra: [String: Any]) { samples.append(["kind": kind]) }
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, extra: [String: Any]) { samples.append(["kind": kind]) }
 ${production("let samplingLock =", "let callback:")}
 ${production("var historySamplingTimer:", "public func startHistoryRecorder(")}
 currentSession = 2; historySamplingTick(expectedSession: 1)

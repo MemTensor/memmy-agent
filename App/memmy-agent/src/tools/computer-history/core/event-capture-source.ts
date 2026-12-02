@@ -1,4 +1,4 @@
-/** The recorder remains owned by Computer History; consumers own subscriptions. */
+/** Each consumer owns a subscription and its persisted positions. */
 export interface CaptureRange { from: string; through?: string }
 export interface CaptureCheckpoint {
   streams: Array<{ id: string; file: string; size: number }>;
@@ -16,5 +16,5 @@ export interface EventCaptureSubscription {
   release(): Promise<void>;
 }
 export interface EventCaptureSource {
-  acquireEventCapture(): Promise<EventCaptureSubscription>;
+  acquireEventCapture(directory: string, consentedAt: number): Promise<EventCaptureSubscription>;
 }

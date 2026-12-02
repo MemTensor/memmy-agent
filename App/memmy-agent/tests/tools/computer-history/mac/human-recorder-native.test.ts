@@ -92,6 +92,7 @@ struct CGPoint { var x: Double; var y: Double }
 enum EventType { case leftMouseDown, rightMouseDown, leftMouseUp, keyDown, scrollWheel, tapDisabledByTimeout, tapDisabledByUserInput, other }
 enum EventField { case mouseEventClickState, keyboardEventKeycode }
 final class CGEvent {
+  let timestamp = DispatchTime.now().uptimeNanoseconds
   let location: CGPoint
   let keyCode: Int64
   let text: String
@@ -104,9 +105,9 @@ final class CGEvent {
 typealias CGEventTapCallBack = (Int, EventType, CGEvent, Any?) -> Unmanaged<CGEvent>?
 let enrichmentQueue = DispatchQueue(label: "native-event-test.enrichment")
 func enqueueEnrichment(key: String? = nil, _ work: @escaping () -> Void) { enrichmentQueue.async(execute: work) }
-func requestScrollSample(application: [String: Any]) {}
+func requestScrollSample(application: [String: Any], occurredAt: Date = Date()) {}
 var eventTap: Int? = nil
-var dragOrigin: (point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
+var dragOrigin: (occurredAt: Date, point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
 typealias AXUIElement = String
 func CFEqual(_ lhs: String, _ rhs: String) -> Bool { lhs == rhs }
 var frontPid: pid_t = 1
@@ -145,8 +146,8 @@ func modifierList(_ event: CGEvent) -> [String] { [] }
 func applicationPayload() -> [String: Any] { ["pid": frontPid] }
 func secureInputActive() -> Bool { false }
 func characters(from event: CGEvent) -> String { event.text }
-func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
-  var payload = extra; payload["kind"] = kind; emitted.append(payload)
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
+  var payload = extra; payload["kind"] = kind; payload["occurredAt"] = occurredAt.timeIntervalSince1970; emitted.append(payload)
 }
 ${sourcePolicy}
 func excludesUnconsentedWeChat(_ application: [String: Any]) -> Bool { false }
@@ -227,12 +228,14 @@ DispatchQueue(label: "native-event-test.tap").async {
   tapReturned.signal()
 }
 let returnedWhileBlocked = tapReturned.wait(timeout: .now() + 1) == .success
+Thread.sleep(forTimeInterval: 0.02)
+let consentTime = Date().timeIntervalSince1970
 release.signal()
 if !returnedWhileBlocked { tapReturned.wait() }
 enrichmentQueue.sync {}
 let result: [String: Any] = [
   "targeting": targeting, "keyboardHitTests": keyboardHitTests,
-  "dragEvents": emitted, "dragOriginCleared": dragOrigin == nil,
+  "dragEvents": emitted, "dragOriginCleared": dragOrigin == nil, "consentTime": consentTime,
   "untrustedHits": untrustedHits, "changedDragContexts": changedDragContexts,
   "callbackReturnedWhileBlocked": returnedWhileBlocked,
 ]
@@ -254,6 +257,7 @@ print(String(data: try JSONSerialization.data(withJSONObject: result), encoding:
     assert.deepEqual(parsed.dragEvents.map((event: any) => event.kind), [
       "mouse.click", "mouse.drag", "mouse.click", "mouse.drag", "mouse.click",
     ]);
+    assert.ok(parsed.dragEvents.every((event: any) => event.occurredAt > 0 && event.occurredAt < parsed.consentTime));
     const drags = parsed.dragEvents.filter((event: any) => event.kind === "mouse.drag");
     assert.deepEqual(drags.map((event: any) => [event.mouse.origin.element.title, event.mouse.destination.element.title]), [
       ["Hit 0,0", "Hit 50,50"], ["Hit 60,60", "Hit 100,100"],

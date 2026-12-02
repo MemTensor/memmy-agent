@@ -6,7 +6,7 @@ import type { EventCaptureSource, EventCaptureSubscription, CaptureCheckpoint } 
 import { compactEventEvidence } from "../computer-history/mac/summary-writer.js";
 import { redactSensitive } from "../computer-history/mac/redaction.js";
 import { writeJsonAtomic } from "../../utils/atomic-json.js";
-import { readHistoryPermissions, type HistoryPermission, type HistoryPermissions } from "../computer-history/mac/permissions.js";
+import type { HistoryPermission, HistoryPermissions } from "../computer-history/mac/permissions.js";
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const controls = /^recording_(?:started|stopped|paused|resumed|checkpoint|gap)$/;
@@ -26,7 +26,7 @@ function withBrowserEnhancement(desktop: EventCaptureSubscription, browser: Even
       const primary = await desktop.checkpoint(range);
       let additional: CaptureCheckpoint;
       try { additional = await browser.checkpoint(range); }
-      catch { return { ...primary, limitations: [...primary.limitations, "Browser enhancement checkpoint failed; desktop recording continues."] }; }
+      catch { return { ...primary, complete: false, limitations: [...primary.limitations, "Browser enhancement checkpoint failed; desktop recording continues."] }; }
       return { ...primary, streams: [...primary.streams, ...additional.streams],
         complete: primary.complete === false || additional.complete === false ? false : primary.complete,
         limitations: [...primary.limitations, ...additional.limitations] };
@@ -49,9 +49,9 @@ export class PluginEventSessions {
   private polling: Promise<void> | null = null;
   private readonly timer: ReturnType<typeof setInterval>;
   private closing = false;
-  constructor(private readonly options: { dataRoot: string; source: EventCaptureSource;
-    browserEnhancement?: { acquire(sessionId: string, directory: string): Promise<EventCaptureSubscription> };
-    permissions?: () => Promise<HistoryPermissions>; now?: () => number }) {
+  constructor(private readonly options: { dataRoot: string; source?: EventCaptureSource;
+    browserEnhancement?: { acquire(sessionId: string, directory: string, consentedAt: number, endTime: () => number): Promise<EventCaptureSubscription> };
+    permissions: () => Promise<HistoryPermissions>; now?: () => number }) {
     fs.mkdirSync(options.dataRoot, { recursive: true });
     // A Host crash never resumes acquisition. Keep the partial evidence.
     for (const owner of fs.readdirSync(options.dataRoot, { withFileTypes: true })) {
@@ -61,6 +61,7 @@ export class PluginEventSessions {
       for (const folder of fs.readdirSync(root)) {
         try {
           const session = this.read(owner.name, folder);
+          fs.rmSync(path.join(this.folder(owner.name, session.id), "desktop-input.jsonl"), { force: true });
           if (["starting", "recording", "finalizing"].includes(session.state)) {
             session.state = "failed"; session.availability = "partial"; session.error = "capture_interrupted";
             session.endedAt = this.now(); this.save(session);
@@ -145,7 +146,7 @@ export class PluginEventSessions {
       try { return [this.read(owner, id)]; } catch { return []; }
     }).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }
-  start(owner: string, conversationId: string, goal: string, consent: boolean) {
+  start(owner: string, conversationId: string, goal: string, consent: boolean, source = this.options.source) {
     return this.serial(async () => {
       if (this.closing) throw new Error("capture_shutting_down");
       if (consent !== true || !goal.trim() || goal.length > 2_000) throw new Error("capture_goal_and_consent_required");
@@ -164,10 +165,17 @@ export class PluginEventSessions {
           availability: "pending", eventsSha256: null, limitations: [], error: null, ranges: [] };
         fs.mkdirSync(this.folder(owner, session.id), { recursive: true, mode: 0o700 });
         this.starting.set(session.id, { session, controller }); this.save(session);
-        subscription = await this.options.source.acquireEventCapture();
-        if (this.options.browserEnhancement) {
+        const grants = await this.options.permissions();
+        controller.signal.throwIfAborted();
+        if (!grants.supported) throw new Error("Computer History recording requires macOS or Windows 11");
+        if (!grants.accessibility || !grants.inputMonitoring) throw new Error("capture_permission_required");
+        if (!source) throw new Error("Host event-sessions/v1 is unavailable; update the desktop Host");
+        const consentedAt = Date.parse(session.startedAt);
+        subscription = await source.acquireEventCapture(this.folder(owner, session.id), consentedAt);
+        if (owner === "teach-mode" && this.options.browserEnhancement) {
           try {
-            const enhancement = await this.options.browserEnhancement.acquire(session.id, this.folder(owner, session.id));
+            const enhancement = await this.options.browserEnhancement.acquire(session.id, this.folder(owner, session.id), consentedAt,
+              () => controller.signal.aborted ? -Infinity : session?.endedAt ? Date.parse(session.endedAt) : Infinity);
             subscription = withBrowserEnhancement(subscription, enhancement);
           } catch {
             session.limitations.push("Browser enhancement is unavailable; desktop recording continues.");
@@ -456,16 +464,11 @@ export class PluginEventSessions {
     const nextOffset = offset + events.length < records.length ? offset + events.length : null;
     return { session, events, nextOffset };
   }
-  /** Reads the same TCC grants the recorder needs; Windows needs no per-app grants. */
-  private permissions(): Promise<HistoryPermissions> {
-    if (process.platform === "win32") return Promise.resolve({ supported: true, accessibility: true, inputMonitoring: true });
-    return (this.options.permissions ?? readHistoryPermissions)();
-  }
-  async invoke(owner: string, conversationId: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (input.action === "permissions") return { ...(await this.permissions()) };
+  async invoke(owner: string, conversationId: string, input: Record<string, unknown>, source = this.options.source): Promise<Record<string, unknown>> {
+    if (input.action === "permissions") return { ...(await this.options.permissions()) };
     if (input.action === "permission-alert") {
       if (input.pending !== true) { this.permissionAlerts.delete(conversationId); return { pending: false }; }
-      const permissions = await this.permissions();
+      const permissions = await this.options.permissions();
       const required = (["accessibility", "inputMonitoring"] as const).filter(permission => !permissions[permission]);
       // force: start already failed for lack of a grant, so keep the prompt even when
       // the fresh check passes; the user then needs Quit & Reopen.
@@ -474,7 +477,7 @@ export class PluginEventSessions {
       this.permissionAlerts.set(conversationId, alert);
       return { pending: true, ...alert };
     }
-    if (input.action === "start") return this.start(owner, conversationId, String(input.goal ?? ""), input.consent === true);
+    if (input.action === "start") return this.start(owner, conversationId, String(input.goal ?? ""), input.consent === true, source);
     if (input.action === "status" || input.action === "list") return {
       sessions: this.list(owner, conversationId),
       active: input.action === "status" ? this.activeFor(owner) : null,

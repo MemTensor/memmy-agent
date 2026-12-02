@@ -49,6 +49,7 @@ vi.mock("node:child_process", async () => {
   };
 });
 
+import { runDemonstration } from "../../../../src/tools/plugin-host/record-demonstration.js";
 import { run } from "../../../../src/tools/computer-history/mac/record-human-history.js";
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -68,6 +69,7 @@ afterEach(() => {
       if (!original.includes(listener)) process.removeListener(signal, listener);
     }
   }
+  vi.unstubAllEnvs();
   Object.defineProperty(process, "platform", platform);
   fs.rmSync(directory, { recursive: true, force: true });
 });
@@ -81,7 +83,7 @@ const third = { mode: "diffFromPrevious", windowKey: full.windowKey, text: "+ AX
 const firstTree = { ...full, text: `${full.text}\n${first.text.slice(2)}` };
 const secondTree = { ...full, text: `${firstTree.text}\n${second.text.slice(2)}` };
 const thirdTree = { ...full, text: `${secondTree.text}\n${third.text.slice(2)}` };
-async function record(policy?: unknown, { screenshots = false, flags = [] as string[] } = {}) {
+async function record(policy?: unknown, { screenshots = false, flags = [] as string[], recorder = run } = {}) {
   const output = path.join(directory, "events.jsonl");
   const args = ["node", "test", "--out", output, ...flags];
   if (!screenshots) args.push("--no-screenshots");
@@ -90,7 +92,7 @@ async function record(policy?: unknown, { screenshots = false, flags = [] as str
     fs.writeFileSync(settingsFile, JSON.stringify(policy));
     args.push("--observation-settings", settingsFile);
   }
-  await run(args);
+  await recorder(args);
   return fs.readFileSync(output, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 }
 
@@ -546,4 +548,76 @@ test.each([
   expect(rows(old)).toEqual([{ click: "before" }, { browser: "before reservation" }, { browser: "during repair" },
     { click: "after failure" }, expect.objectContaining({ eventType: "recording_stopped" })]);
   expect(rows(next)).toEqual([{ title: "next" }, expect.objectContaining({ eventType: "recording_started" }), { click: "after retry" }]);
+});
+
+test.each([false, true])("filters the two consumers before their first event write (demonstration=%s)", async demonstration => {
+  vi.stubEnv("MEMMY_HOME", directory);
+  helper.events = [
+    ["com.alibaba.DingTalkMac", "dingfixture"],
+    ["com.microsoft.VSCode", "editorfixture"],
+    ["test.explicitly-excluded", "excludedfixture"],
+    ["com.tencent.xinWeChat", "unconsentedfixture"],
+  ].map(([bundleIdentifier, marker]) => ({ kind: "mouse.click", app: { ...app, bundleIdentifier },
+    mouse: { target: { role: "AXButton", title: marker } } }));
+  helper.events.push({ kind: "mouse.click", app: { ...app, bundleIdentifier: "com.google.Chrome" },
+    window: { browser: true, url: "https://excluded.example/" }, mouse: { target: { role: "AXButton", title: "websitefixture" } } });
+  const policy = { observation: { defaultApplicationBehavior: "do_not_observe", defaultURLBehavior: "observe", rules: [
+    { scope: "app", bundleID: "com.alibaba.DingTalkMac", behavior: "observe" },
+    { scope: "app", bundleID: "test.explicitly-excluded", behavior: "do_not_observe" },
+    { scope: "app", bundleID: "com.google.Chrome", behavior: "observe" },
+    { scope: "url", urlDomain: "excluded.example", behavior: "do_not_observe" },
+  ] } };
+  const now = Date.now();
+  helper.events.forEach(event => { event.occurredAtMs = now; });
+  const records = await record(policy, { recorder: demonstration ? runDemonstration : run,
+    flags: demonstration ? ["--consented-at", new Date(now - 1).toISOString()] : [] });
+  const apps = records.filter(e => e.eventType === "mouse_click").map(e => e.application.bundleId);
+  expect(apps).toEqual(demonstration ? ["com.alibaba.DingTalkMac", "com.microsoft.VSCode", "test.explicitly-excluded", "com.google.Chrome"] : ["com.alibaba.DingTalkMac"]);
+  expect(JSON.stringify(records).includes("websitefixture")).toBe(demonstration);
+  expect(JSON.stringify(records)).not.toContain("unconsentedfixture");
+});
+
+test("excludes late, unproven and same-millisecond inputs before the first Teach write", async () => {
+  const consent = Date.now() - 100;
+  const cases = [["old", consent - 1], ["equal", consent], ["unknown", undefined],
+    ["bad", "invalid"], ["after", consent + 1]] as const;
+  helper.events = cases.map(([marker, occurredAtMs]) => ({ kind: "mouse.click", app,
+    timestamp: new Date().toISOString(), occurredAtMs, mouse: { target: { role: "AXButton", title: marker } } }));
+  const output = path.join(directory, "events.jsonl");
+  const observed: string[] = [];
+  helper.afterEvent = () => { observed.push(fs.readFileSync(output, "utf8")); };
+  await expect(record(undefined, { recorder: runDemonstration })).rejects.toThrow("consent time");
+  await record(undefined, { recorder: runDemonstration, flags: ["--consented-at", new Date(consent).toISOString()] });
+  expect(observed).toHaveLength(cases.length);
+  for (const content of observed) {
+    for (const [marker] of cases.slice(0, -1)) expect(content).not.toContain(JSON.stringify(marker));
+  }
+  expect(observed.at(-1)).toContain('"after"');
+});
+
+test("keeps delayed pre-consent keys out of a post-consent text burst", async () => {
+  const consent = Date.now() - 100;
+  const target = { role: "AXTextArea", description: "Editor" };
+  helper.events = [["BEFORE_CONSENT", consent - 1], ["after", consent + 1]].map(([text, occurredAtMs]) =>
+    ({ kind: "keyboard.text_input", app, timestamp: new Date().toISOString(), occurredAtMs, keyboard: { text, target } }));
+  const records = await record(undefined, { recorder: runDemonstration,
+    flags: ["--capture-text", "--consented-at", new Date(consent).toISOString()] });
+  expect(records.filter(event => event.eventType === "text_input").map(event => event.details.text)).toEqual(["after"]);
+  expect(JSON.stringify(records)).not.toContain("BEFORE_CONSENT");
+});
+
+test("assigns late Teach actions to their native operation time, using release time for a drag", async () => {
+  const began = Date.now() - 500;
+  const timestamp = new Date().toISOString();
+  helper.events = [
+    { kind: "mouse.click", mouse: { target: { role: "AXButton" } } },
+    { kind: "mouse.drag", completedAtMs: began + 50, mouse: { origin: {}, destination: {} } },
+    { kind: "keyboard.shortcut", keyboard: { keyEquivalent: "s", modifiers: ["cmd"] } },
+    { kind: "keyboard.text_input", keyboard: { text: "sample" } },
+  ].map(event => ({ ...event, app, occurredAtMs: began, timestamp }));
+  const records = await record(undefined, { recorder: runDemonstration,
+    flags: ["--capture-text", "--consented-at", new Date(began - 1).toISOString()] });
+  for (const [type, at] of [["mouse_click", began], ["mouse_drag", began + 50], ["key_press", began], ["text_input", began]] as const) {
+    expect(records.find(row => row.eventType === type)?.timestamp).toBe(new Date(at).toISOString());
+  }
 });

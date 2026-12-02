@@ -1,3 +1,4 @@
+import { subscribeNativeObserver, type ObserverInput } from "../../desktop-capture/native-observer-input.js";
 import { recorderCheckpoints } from "./recorder-checkpoints.js";
 import { persistMacCheckpoint } from "./persisted-checkpoint.js";
 import { createRecorderWriter } from "../core/recorder-writer.js";
@@ -59,6 +60,8 @@ export interface RecorderArgs {
   observationSettings?: string;
   /** Windows only: authoritative browser tab state from the extension bridge. */
   browserAuthority?: string;
+  consentedAt?: number;
+  sharedObserver?: boolean;
   help?: boolean;
 }
 
@@ -142,6 +145,11 @@ export function parseArgs(argv: string[]): RecorderArgs {
     else if (key === "--allow-app") args.allowApps.push(value());
     else if (key === "--only-app") args.onlyApps.push(value());
     else if (key === "--observation-settings") args.observationSettings = value();
+    else if (key === "--consented-at") {
+      const boundary = value();
+      args.consentedAt = Date.parse(boundary);
+      if (!Number.isFinite(args.consentedAt) || new Date(args.consentedAt).toISOString() !== boundary) throw new Error("Invalid recording consent time");
+    } else if (key === "--shared-observer") args.sharedObserver = true;
     else if (key === "--browser-authority") args.browserAuthority = value();
     else if (key === "--no-screenshots") args.screenshots = false;
     else if (key === "--help" || key === "-h") args.help = true;
@@ -527,12 +535,15 @@ async function captureScreenshot(file: string, width: number): Promise<string> {
 
 export async function run(
   argv: string[] = process.argv,
+  readPolicy = loadObservationSettings,
+  requireConsentTime = false,
 ): Promise<{ output: string; recordingId: string; events: number } | null> {
   const args = parseArgs(argv);
   if (args.help) {
     usage();
     return null;
   }
+  if (requireConsentTime && args.consentedAt === undefined) throw new Error("Demonstration recording requires a consent time");
   const windows = process.platform === "win32";
   if (windows && !isWindows11()) throw new Error("Computer History requires Windows 11 build 22000 or later");
   if (!windows && process.platform !== "darwin") throw new Error("Computer History requires macOS or Windows 11");
@@ -570,7 +581,7 @@ export async function run(
     captureSearchText: args.captureSearchText,
     allowedApplications: args.allowApps,
     captureScopeApplications: args.onlyApps,
-    ...(contextUrl && shouldObserve(loadObservationSettings(args.observationSettings), { browser: true, url: contextUrl })
+    ...(contextUrl && shouldObserve(readPolicy(args.observationSettings), { browser: true, url: contextUrl })
       ? { contextUrl } : {}),
     privacy: "Text is retained from observed applications when enabled, except in password fields. An explicit allow-app narrows text capture. Excluded applications and sites are skipped; credential patterns are redacted.",
   });
@@ -630,7 +641,7 @@ export async function run(
       invalidateObservation();
       return false;
     }
-    const settings = loadObservationSettings(args.observationSettings);
+    const settings = readPolicy(args.observationSettings);
     const version = JSON.stringify(settings);
     if (version !== observationPolicyVersion) {
       invalidateObservation();
@@ -753,7 +764,6 @@ export async function run(
 
   const ingest = async (event: HelperEvent) => {
     const application = appFrom(event);
-    if (event.kind === "session.ended") return;
     if (args.onlyApps.length && !appAllowed(application, args.onlyApps)) {
       invalidateObservation();
       return;
@@ -854,7 +864,8 @@ export async function run(
       if (captureAfterNavigation) {
         await new Promise<void>((resolve) => setTimeout(resolve, NAVIGATION_SETTLE_MS));
       }
-      await appendEvent({ ...normalizeKeyBurst([event], args), subjects }, captureAfterNavigation);
+      await appendEvent({ ...normalizeKeyBurst([event], args), subjects,
+        timestamp: args.consentedAt !== undefined ? event.timestamp : undefined }, captureAfterNavigation);
       return;
     }
 
@@ -965,7 +976,7 @@ export async function run(
   };
 
   if (windows) command.args.push("--wechat-consent", defaultWeChatConsentFile());
-  const helper = spawn(command.binary, command.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+  const helper: ObserverInput = args.sharedObserver ? subscribeNativeObserver() : spawn(command.binary, command.args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
     ...(command.env ? { env: command.env } : {}) });
   helper.stdin?.on("error", () => { /* A closed stop pipe is covered by the child-exit handler. */ });
   if (!helper.stdout || !helper.stderr) throw new Error("history observer pipes are unavailable");
@@ -1020,6 +1031,27 @@ export async function run(
         }));
         else health.report("helper_parse_error");
         return;
+      }
+      // Delayed native observations can arrive after a Teach writer attaches.
+      // Check occurrence time before buffering keys, updating AX state, or writing any payload.
+      if (event.kind === "session.ended") return;
+      if (args.consentedAt !== undefined) {
+        if (!Number.isSafeInteger(event.occurredAtMs) || event.occurredAtMs <= 0 || event.occurredAtMs > Date.now()) {
+          health.report("event_processing_error");
+          return;
+        }
+        if (event.occurredAtMs <= args.consentedAt) return;
+        if (!windows) {
+          // Drag consent uses mouse-down; the finished gesture belongs to mouse-up.
+          const completed = event.kind === "mouse.drag" ? event.completedAtMs : event.occurredAtMs;
+          if (event.kind !== "mouse.drag" || completed !== undefined) {
+            if (!Number.isSafeInteger(completed) || completed < event.occurredAtMs || completed > Date.now()) {
+              health.report("event_processing_error");
+              return;
+            }
+            event.timestamp = new Date(completed).toISOString();
+          }
+        }
       }
       if (event.type === "recorder.capture_gap") {
         const gap = captureGapRecord(event);

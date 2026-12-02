@@ -1,6 +1,8 @@
 import type { EventCaptureSubscription, CaptureCheckpoint, CaptureRange } from "../core/event-capture-source.js";
 import { CaptureCoverageGaps } from "../core/coverage-gaps.js";
-import { persistedCheckpoint, type PersistedCheckpoint } from "../core/recorder-checkpoint.js";
+import { checkpointWriter, type RecorderFence } from "../core/writer-checkpoint.js";
+import { CAPTURE_ISSUE_CODES } from "./recorder-health.js";
+import { startEventWriter } from "../../desktop-capture/native-observer.js";
 import { CONTINUOUS_RECORDER_CAPABILITY, RECORDER_MARKER_REPAIR_EXIT, RecorderRotationDeclined, rotateRecorderOutput } from "../core/recorder-rotation.js";
 import { computerHistoryPermissionError } from "../../computer-use/mac-permission-settings.js";
 import { isMacNativeRuntimeSupported } from "../../computer-use/mac-native-runtime-support.js";
@@ -203,14 +205,6 @@ interface SegmentState {
   recorderStartedAtByte?: number;
 }
 
-interface RecorderFence {
-  complete: boolean;
-  rangeEvaluated: boolean;
-  through: string;
-  watermark?: PersistedCheckpoint["watermark"];
-  issues?: string[];
-}
-
 /**
  * `paused` keeps the current segment open but stops writing to it, so the user
  * can step away from recording without losing the arc they were in the middle
@@ -228,12 +222,6 @@ const LIVE_NARRATION_MIN_BYTES = 4_000;
 const CAPTURE_HEARTBEAT_TIMEOUT_MS = 60_000;
 const CAPTURE_ISSUE_RECOVERY_MS = 30_000;
 const RECORDER_HEALTH_PREFIX = "[recorder-health] ";
-const CAPTURE_ISSUE_CODES = new Set([
-  "observer_unavailable", "observer_notifications_unavailable", "ax_snapshot_budget_exceeded",
-  "ax_snapshot_failed",
-  "enrichment_backlog", "helper_parse_error", "event_processing_error", "input_monitoring_unavailable",
-]);
-
 interface RetainedSegmentEvidence {
   version: 1;
   segmentId: string;
@@ -572,38 +560,7 @@ export class ComputerHistoryDemoService {
     if (!requests) { requests = new Map(); this.captureCheckpoints.set(child, requests); }
     const key = range ? `${range.from}/${range.through ?? "live"}` : "latest";
     const existing = requests.get(key); if (existing) return existing;
-    const id = crypto.randomUUID();
-    const request = new Promise<RecorderFence>(resolve => {
-      let buffered = "", done = false;
-      const finish = (complete: boolean, rangeEvaluated = false, durable?: PersistedCheckpoint) => {
-        if (done) return; done = true; clearTimeout(timer);
-        child.stdout.off("data", onData); child.off("exit", failed); child.off("error", failed);
-        resolve({ complete, rangeEvaluated, through, ...(durable ? { watermark: durable.watermark, issues: durable.issues } : {}) });
-      };
-      const failed = () => finish(false);
-      const onData = (chunk: Buffer) => {
-        buffered += chunk.toString("utf8");
-        if (buffered.length > 32_768) buffered = buffered.slice(-16_384);
-        let end: number;
-        while ((end = buffered.indexOf("\n")) >= 0) {
-          const line = buffered.slice(0, end); buffered = buffered.slice(end + 1);
-          if (!line.startsWith("[recorder-checkpoint] ")) continue;
-          try {
-            const result = JSON.parse(line.slice(22));
-            if (result.id !== id) continue;
-            if (result.watermark !== undefined) {
-              const durable = persistedCheckpoint.parse(result);
-              if (range && durable.through !== through) return failed();
-              finish(durable.complete, durable.rangeEvaluated, durable);
-            } else finish(result.complete === true, result.rangeEvaluated === true);
-          } catch { /* Only the requested checkpoint is accepted. */ }
-        }
-      };
-      const timer = setTimeout(failed, 12_000); timer.unref();
-      child.stdout.on("data", onData); child.once("exit", failed); child.once("error", failed);
-      if (!child.stdin.writable || child.exitCode !== null || child.signalCode !== null) return failed();
-      child.stdin.write(`${JSON.stringify({ kind: "checkpoint", id, ...(range ? { ...range, through } : {}) })}\n`, error => { if (error) failed(); });
-    });
+    const request = checkpointWriter(child, range, through);
     requests.set(key, request);
     void request.finally(() => { if (requests!.get(key) === request) requests!.delete(key); });
     return request;
@@ -1745,8 +1702,7 @@ export class ComputerHistoryDemoService {
     segment.recorderStartedAtByte = fs.existsSync(segment.eventsFile) ? fs.statSync(segment.eventsFile).size : 0;
     segment.stoppedByUser = false;
     segment.output = "";
-    const child = spawn(process.execPath, [
-      recorder,
+    const child = startEventWriter(recorder, [
       "--title", `Computer History ${segment.id}`,
       "--out", segment.eventsFile,
       "--no-screenshots",
@@ -1758,10 +1714,7 @@ export class ComputerHistoryDemoService {
       // Windows requires native window proof; filtered extension focus adds a
       // corroboration/veto rather than granting permission to unknown windows.
       ...(process.platform === "win32" ? ["--browser-authority", this.browserAuthorityPath] : []),
-    ], {
-      env: { ...process.env, MEMMY_HISTORY_CONTINUOUS_OUTPUT: "1", ELECTRON_RUN_AS_NODE: "1" },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    ], { continuousOutput: true });
     segment.child = child;
     this.recorderSegments.set(child, segment);
     // A failed write reports via both its callback and the stream's error

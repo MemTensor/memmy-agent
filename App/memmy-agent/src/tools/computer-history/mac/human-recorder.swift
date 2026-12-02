@@ -692,7 +692,7 @@ func applicationEnvelope(_ application: [String: Any]? = nil) -> [String: Any] {
   return payload
 }
 
-func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
   emitLock.lock()
   let session = (Thread.current.threadDictionary[historyWorkSessionKey] as? NSNumber)?.uint64Value ?? historySessionId
   emitLock.unlock()
@@ -712,7 +712,7 @@ func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: 
             window["url"] as? String == expectedUrl else { return }
     }
     var payload: [String: Any] = [
-      "kind": kind, "id": nextEventId(), "timestamp": at,
+      "kind": kind, "id": nextEventId(), "timestamp": at, "occurredAtMs": Int64(occurredAt.timeIntervalSince1970 * 1000),
       "app": applicationEnvelope(source), "window": window,
     ]
     // Read the URL from this event's actual window, including same-tab
@@ -793,7 +793,7 @@ func refreshFocusedElement(pid: pid_t) {
 
 // Selected text is the single highest-volume semantic signal: it reports what
 // the user is actually reading or editing without any coordinate involved.
-func emitSelectionChanged(_ element: AXUIElement) {
+func emitSelectionChanged(_ element: AXUIElement, occurredAt: Date = Date()) {
   let application = applicationPayload()
   enqueueEnrichment {
     guard !secureInputActive(), !excludesUnconsentedWeChat(application),
@@ -830,7 +830,7 @@ func emitSelectionChanged(_ element: AXUIElement) {
     if target.isEmpty { target = ["role": "AXUnknown"] }
     selection["target"] = target
     guard latest.payload["url"] as? String == context.payload["url"] as? String else { return }
-    emitEvent(kind: "selection.changed", application: application, expectedWindow: window,
+    emitEvent(kind: "selection.changed", occurredAt: occurredAt, application: application, expectedWindow: window,
       expectedUrl: context.payload["url"] as? String, extra: ["selection": selection])
   }
 }
@@ -919,6 +919,7 @@ func axSnapshot(window: AXUIElement, windowKey: String, deduplicate: Bool = fals
 }
 
 let axObserverCallback: AXObserverCallback = { _, element, notification, _ in
+  let occurredAt = Date()
   guard !excludesUnconsentedWeChat(applicationPayload()) else { return }
   let name = notification as String
   switch name {
@@ -932,7 +933,7 @@ let axObserverCallback: AXObserverCallback = { _, element, notification, _ in
     focusedElementGeneration &+= 1
     axStateLock.unlock()
   case kAXSelectedTextChangedNotification:
-    emitSelectionChanged(element)
+    emitSelectionChanged(element, occurredAt: occurredAt)
   case kAXValueChangedNotification:
     // Only the foreground focused control may trigger a fresh window snapshot.
     // Background controls and password fields cannot cause their contents to
@@ -949,7 +950,7 @@ let axObserverCallback: AXObserverCallback = { _, element, notification, _ in
             focusSnapshotIsCurrent(focus, pid: pid),
             accessibilityString(element, kAXRoleAttribute as CFString) != "AXSecureTextField",
             accessibilityString(element, kAXSubroleAttribute as CFString) != "AXSecureTextField" else { return }
-      emitEvent(kind: "accessibility.changed", extra: [:])
+      emitEvent(kind: "accessibility.changed", occurredAt: occurredAt, extra: [:])
     }
   case kAXFocusedWindowChangedNotification, kAXWindowMovedNotification:
     var pid: pid_t = 0
@@ -962,7 +963,7 @@ let axObserverCallback: AXObserverCallback = { _, element, notification, _ in
     if name == kAXFocusedWindowChangedNotification {
       enqueueEnrichment(key: "focus-refresh") { refreshFocusedElement(pid: pid) }
     }
-    emitEvent(kind: "window.changed", extra: [:])
+    emitEvent(kind: "window.changed", occurredAt: occurredAt, extra: [:])
   default:
     break
   }
@@ -1084,7 +1085,7 @@ let eventMask = (1 << CGEventType.leftMouseDown.rawValue)
 
 var eventTap: CFMachPort?
 // Read and written only on enrichmentQueue, in the order tap events arrive.
-var dragOrigin: (point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
+var dragOrigin: (occurredAt: Date, point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
 
 // Mouse targets come from the event position. A previously focused editor can
 // remain focused while a button or another non-focusable control is clicked.
@@ -1105,7 +1106,7 @@ func modifierList(_ event: CGEvent) -> [String] {
 let samplingLock = NSLock()
 var lastScrollSampleAt: Date?
 
-func requestScrollSample(application: [String: Any]) {
+func requestScrollSample(application: [String: Any], occurredAt: Date = Date()) {
   let now = Date()
   samplingLock.lock()
   if let last = lastScrollSampleAt, now.timeIntervalSince(last) < 0.5 {
@@ -1113,10 +1114,14 @@ func requestScrollSample(application: [String: Any]) {
   }
   lastScrollSampleAt = now
   samplingLock.unlock()
-  emitEvent(kind: "sampling.changed", application: application, extra: [:])
+  emitEvent(kind: "sampling.changed", occurredAt: occurredAt, application: application, extra: [:])
 }
 
 let callback: CGEventTapCallBack = { _, type, event, _ in
+  // CGEvent timestamps are nanoseconds since boot. Preserve the input time
+  // across callback delivery and the subsequent accessibility enrichment.
+  let deliveryAge = ProcessInfo.processInfo.systemUptime - Double(event.timestamp) / 1_000_000_000
+  let occurredAt = event.timestamp > 0 && deliveryAge >= 0 ? Date(timeIntervalSinceNow: -deliveryAge) : Date.distantPast
   // WeChat has a separate message-source consent flow. Do not enrich its
   // keyboard or pointer events through the general screen recorder.
   if isSeparatelyAuthorizedSource(applicationPayload()) { return Unmanaged.passUnretained(event) }
@@ -1136,13 +1141,14 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
       var target: [String: Any] = [:]
       if let window = context.element {
         target = resolveTarget(at: point, pid: pid, window: window)
-        if type == .leftMouseDown { dragOrigin = (point, target, pid, window, context.payload["url"] as? String) }
+        if type == .leftMouseDown { dragOrigin = (occurredAt, point, target, pid, window, context.payload["url"] as? String) }
       } else if type == .leftMouseDown { dragOrigin = nil }
       if target.isEmpty { target = ["role": "AXUnknown"] }
       var mouse: [String: Any] = ["button": button, "clickCount": clickCount, "target": target]
       if !modifiers.isEmpty { mouse["modifiers"] = modifiers }
       emitEvent(
         kind: type == .rightMouseDown ? "mouse.context_menu" : "mouse.click",
+        occurredAt: occurredAt,
         application: application,
         expectedWindow: context.element,
         expectedUrl: context.payload["url"] as? String,
@@ -1170,10 +1176,11 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
       if destination.isEmpty { destination = ["role": "AXUnknown"] }
       emitEvent(
         kind: "mouse.drag",
+        occurredAt: origin.occurredAt,
         application: application,
         expectedWindow: context.element,
         expectedUrl: context.payload["url"] as? String,
-        extra: ["mouse": ["origin": ["element": origin.target], "destination": ["element": destination]]]
+        extra: ["completedAtMs": Int64(occurredAt.timeIntervalSince1970 * 1000), "mouse": ["origin": ["element": origin.target], "destination": ["element": destination]]]
       )
     }
   case .keyDown:
@@ -1194,13 +1201,13 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
             var keyboard = classified["keyboard"] as? [String: Any]
       else { return }
       keyboard["target"] = target
-      emitEvent(kind: kind, application: application, expectedWindow: context.element,
+      emitEvent(kind: kind, occurredAt: occurredAt, application: application, expectedWindow: context.element,
         expectedUrl: context.payload["url"] as? String, extra: ["keyboard": keyboard])
     }
   case .tapDisabledByTimeout, .tapDisabledByUserInput:
     if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
   case .scrollWheel:
-    requestScrollSample(application: applicationPayload())
+    requestScrollSample(application: applicationPayload(), occurredAt: occurredAt)
   default:
     break
   }

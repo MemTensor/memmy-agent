@@ -9,6 +9,7 @@ import type { CaptureCheckpoint, EventCaptureSource } from "../../../src/tools/c
 
 const roots: string[] = [], services: PluginEventSessions[] = [];
 afterEach(async () => { await Promise.all(services.splice(0).map(service => service.close())); roots.splice(0).forEach(root => fs.rmSync(root, { recursive: true, force: true })); });
+const granted = async () => ({ supported: true, accessibility: true, inputMonitoring: true });
 function fixture(options: { permissions?: () => Promise<{ supported: boolean; accessibility: boolean; inputMonitoring: boolean }>;
   browserEnhancement?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "event-fragment-")); roots.push(root);
@@ -19,16 +20,17 @@ function fixture(options: { permissions?: () => Promise<{ supported: boolean; ac
   const checkpoint = vi.fn(async (): Promise<CaptureCheckpoint> => ({ running, complete: true, limitations: ["Authorized UI events only"],
     streams: streams.map(source => ({ ...source, size: fs.statSync(source.file).size })) }));
   const release = vi.fn(async () => undefined), source: EventCaptureSource = { acquireEventCapture: vi.fn(async () => ({ checkpoint, release })) };
+  const browserCheckpoint = vi.fn(async () => ({ running: true, complete: true, limitations: [],
+    streams: [{ id: "browser:fixture", file: browserStream, size: fs.statSync(browserStream).size }] }));
   const dataRoot = path.join(root, "data"), service = new PluginEventSessions({ dataRoot, source, now: () => time,
     ...(options.browserEnhancement ? { browserEnhancement: { acquire: async () => ({
-      checkpoint: async () => ({ running: true, complete: true, limitations: [],
-        streams: [{ id: "browser:fixture", file: browserStream, size: fs.statSync(browserStream).size }] }),
+      checkpoint: browserCheckpoint,
       release: async () => undefined,
     }) } } : {}),
-    ...(options.permissions ? { permissions: options.permissions } : {}) }); services.push(service);
+    permissions: options.permissions ?? granted }); services.push(service);
   function event(value: string, at = time, file = stream) { fs.appendFileSync(file, JSON.stringify({ recordType: "human_event", sequence: 1,
     eventType: "text_changed", timestamp: new Date(at).toISOString(), application: { name: "Any authorized app" }, details: { value } }) + "\n"); }
-  return { root, stream, browserStream, streams, source, release, checkpoint, service, dataRoot, event,
+  return { root, stream, browserStream, browserCheckpoint, streams, source, release, checkpoint, service, dataRoot, event,
     advance: (amount: number) => { time += amount; }, stopped: () => { running = false; } };
 }
 describe("conversation event fragments", () => {
@@ -41,6 +43,23 @@ describe("conversation event fragments", () => {
     expect(session).not.toHaveProperty("browserCapture");
     expect(session).toMatchObject({ state: "recording" });
   });
+
+  it.each(["poll", "stop"])("keeps desktop evidence partial after a browser checkpoint fails at %s", async phase => {
+    const f = fixture({ browserEnhancement: true });
+    const session = await f.service.start("teach-mode", "chat", "Test recording", true);
+    f.advance(1);
+    f.event("desktop action");
+    f.event("browser action", undefined, f.browserStream);
+    f.browserCheckpoint.mockRejectedValueOnce(new Error("fixture checkpoint failure"));
+    if (phase === "poll") {
+      await vi.waitFor(() => expect(f.service.activeFor("teach-mode")?.availability).toBe("partial"), { timeout: 3000 });
+    }
+    const ended = await f.service.stop("teach-mode", "chat", session.id);
+    expect(ended).toMatchObject({ state: "ready", availability: "partial", eventCount: phase === "poll" ? 2 : 1 });
+    expect(ended.limitations).toContainEqual(expect.stringContaining("Browser enhancement checkpoint failed"));
+    expect(JSON.stringify(f.service.readEvents("teach-mode", "chat", session.id))).toContain("desktop action");
+  });
+
   it("publishes byte-identical evidence with relative metadata, isolation and restricted file access", async () => {
     const f = fixture(), session = await f.service.start("test.capture", "original-chat", "Selection", true);
     f.advance(1); f.event("selected workflow content");
@@ -202,15 +221,15 @@ describe("conversation event fragments", () => {
   });
   it("keeps optional browser and desktop events in timestamp order in one session", async () => {
     const f = fixture({ browserEnhancement: true });
-    const session = await f.service.start("test.capture", "chat-a", "Use Chrome and desktop", true);
+    const session = await f.service.start("teach-mode", "chat-a", "Use Chrome and desktop", true);
     f.advance(20);
     f.event("desktop later", Date.parse(session.startedAt) + 15);
     fs.appendFileSync(f.browserStream, JSON.stringify({ recordType: "human_event", sequence: 1,
       eventType: "browser_action", timestamp: new Date(Date.parse(session.startedAt) + 5).toISOString(),
       application: { name: "Google Chrome" }, details: { action: "click" } }) + "\n");
-    const ended = await f.service.stop("test.capture", "chat-a", session.id);
+    const ended = await f.service.stop("teach-mode", "chat-a", session.id);
     expect(ended).toMatchObject({ state: "ready", eventCount: 2, endReason: "recording_controls_stopped" });
-    expect(f.service.readEvents("test.capture", "chat-a", session.id).events).toMatchObject([
+    expect(f.service.readEvents("teach-mode", "chat-a", session.id).events).toMatchObject([
       { index: 0, source: { stream: "browser:fixture" }, event: { eventType: "browser_action" } },
       { index: 1, source: { stream: "first" }, event: { details: { value: "desktop later" } } },
     ]);
@@ -219,17 +238,17 @@ describe("conversation event fragments", () => {
     vi.useFakeTimers();
     try {
       const f = fixture({ browserEnhancement: true });
-      const session = await f.service.start("test.capture", "chat-a", "Late browser event", true);
+      const session = await f.service.start("teach-mode", "chat-a", "Late browser event", true);
       f.advance(20);
       f.event("desktop arrived first", Date.parse(session.startedAt) + 15);
       await vi.advanceTimersByTimeAsync(1_000);
-      expect(f.service.list("test.capture", "chat-a")[0]?.eventCount).toBe(1);
+      expect(f.service.list("teach-mode", "chat-a")[0]?.eventCount).toBe(1);
       fs.appendFileSync(f.browserStream, JSON.stringify({ recordType: "human_event", sequence: 1,
         eventType: "browser_action", timestamp: new Date(Date.parse(session.startedAt) + 5).toISOString(),
         application: { name: "Google Chrome" }, details: { action: "click" } }) + "\n");
-      const ended = await f.service.stop("test.capture", "chat-a", session.id);
+      const ended = await f.service.stop("teach-mode", "chat-a", session.id);
       expect(ended.eventCount).toBe(2);
-      expect(f.service.readEvents("test.capture", "chat-a", session.id).events).toMatchObject([
+      expect(f.service.readEvents("teach-mode", "chat-a", session.id).events).toMatchObject([
         { index: 0, source: { stream: "browser:fixture" } },
         { index: 1, source: { stream: "first" } },
       ]);
@@ -256,7 +275,8 @@ describe("conversation event fragments", () => {
     expect((await f.service.invoke("test.capture", "chat-a", { action: "status" })).permissionAlert).toMatchObject({ required: [] });
   });
   it("clears the alert when recording actually starts", async () => {
-    const f = fixture({ permissions: async () => ({ supported: true, accessibility: false, inputMonitoring: true }) });
+    const permissions = vi.fn(granted).mockResolvedValueOnce({ supported: true, accessibility: false, inputMonitoring: true });
+    const f = fixture({ permissions });
     await f.service.invoke("test.capture", "chat-a", { action: "permission-alert", pending: true });
     await f.service.start("test.capture", "chat-a", "Save a note", true);
     expect((await f.service.invoke("test.capture", "chat-a", { action: "status" })).permissionAlert).toBeNull();
@@ -434,7 +454,7 @@ describe("conversation event fragments", () => {
     expect(f.release).toHaveBeenCalledOnce();
     const manifest = path.join(f.dataRoot, "test.capture", "event-sessions", session.id, "session.json");
     const interrupted = JSON.parse(fs.readFileSync(manifest, "utf8")); interrupted.state = "recording"; fs.writeFileSync(manifest, JSON.stringify(interrupted));
-    const recovered = new PluginEventSessions({ dataRoot: f.dataRoot, source: f.source }); services.push(recovered);
+    const recovered = new PluginEventSessions({ dataRoot: f.dataRoot, source: f.source, permissions: granted }); services.push(recovered);
     expect(recovered.list("test.capture", "chat-a")[0]).toMatchObject({ state: "failed", error: "capture_interrupted" });
     expect(f.source.acquireEventCapture).toHaveBeenCalledOnce();
   });

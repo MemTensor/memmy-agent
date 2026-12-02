@@ -40,6 +40,9 @@ func TestTypingSettlesOnceWithoutPerKeyTreeReads(t *testing.T) {
 	if !ok || !full || a.Kind != "keyboard.keydown" || a.Count != 30 || s.typing != nil {
 		t.Fatalf("invalid burst: %+v", a)
 	}
+	if !a.firstObservedAt.Equal(now) {
+		t.Fatal("typing burst lost its earliest occurrence time")
+	}
 	if len(s.pending) != 0 {
 		t.Fatal("burst emitted twice")
 	}
@@ -89,9 +92,9 @@ func TestAccessibilityAndScrollStormsRemainBounded(t *testing.T) {
 		t.Fatalf("change queue unbounded: %d", len(s.pending))
 	}
 	for i := 0; i < 100; i++ {
-		s.add(action{Kind: "mouse.scroll", Window: "1", PID: 1, Delta: 120}, now)
+		s.add(action{Kind: "mouse.scroll", Window: "1", PID: 1, Delta: 120}, now.Add(time.Duration(i)*time.Millisecond))
 	}
-	if len(s.pending) != 2 || s.pending[1].Delta != 12000 {
+	if len(s.pending) != 2 || s.pending[1].Delta != 12000 || !s.pending[1].firstObservedAt.Equal(now) {
 		t.Fatal("scroll events not coalesced")
 	}
 	for i := 0; i < 50; i++ {

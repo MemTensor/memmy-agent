@@ -24,6 +24,7 @@ struct CGPoint { var x: Double; var y: Double }
 enum EventType { case leftMouseDown, rightMouseDown, leftMouseUp, keyDown, scrollWheel, tapDisabledByTimeout, tapDisabledByUserInput, other }
 enum EventField { case mouseEventClickState, keyboardEventKeycode }
 final class CGEvent {
+  let timestamp = DispatchTime.now().uptimeNanoseconds
   let location = CGPoint(x: 0, y: 0)
   let text: String
   init(_ text: String) { self.text = text }
@@ -43,7 +44,7 @@ let kAXWindowMovedNotification = "move"
 let kAXRoleAttribute = "role", kAXSubroleAttribute = "subrole"
 enum AXResult { case success }
 func AXUIElementGetPid(_ element: AXUIElement, _ pid: inout pid_t) -> AXResult { pid = 1; return .success }
-func emitSelectionChanged(_ element: AXUIElement) {}
+func emitSelectionChanged(_ element: AXUIElement, occurredAt: Date = Date()) {}
 func refreshFocusedElement(pid: pid_t) {}
 let axStateLock = NSLock()
 var observedPid: pid_t? = 1
@@ -80,11 +81,11 @@ func secureInputActive() -> Bool { false }
 func characters(from event: CGEvent) -> String { event.text }
 let enrichmentQueue = DispatchQueue(label: "native-privacy-fixture.enrichment")
 func enqueueEnrichment(key: String? = nil, _ work: @escaping () -> Void) { enrichmentQueue.async(execute: work) }
-func requestScrollSample(application: [String: Any]) {}
+func requestScrollSample(application: [String: Any], occurredAt: Date = Date()) {}
 var eventTap: Int? = nil
-var dragOrigin: (point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
+var dragOrigin: (occurredAt: Date, point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
 var emitted: [[String: Any]] = []
-func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
   var value = extra; value["kind"] = kind; emitted.append(value)
 }
 let currentFixtureWindow = AXUIElement("Current window", "AXWindow")
