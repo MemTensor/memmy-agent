@@ -183,3 +183,27 @@ it("interleaves project ranks across batches of at most twenty bindings", async 
   expect(gateway.mock.calls.map(call => call[3].project_ids.length)).toEqual([20, 1]);
   expect(response.json().project_mem.topics.map(item => item.id)).toEqual(["p00-1", "p20-1", "p00-2"]);
 });
+
+it("reads a topic page and direct details forwarded by the authorized gateway", async () => {
+  const topic = { project_id: "A", id: "topic_1", space_id: "s", topic_name: "release",
+    decisions: [], experiences: [], timeline: [], sources: [] };
+  gateway.mockResolvedValueOnce({ total: 1, topic_detail_list: [topic] });
+  const listing = await svc.topics(svc.account(), { project_id: "A", page: 1, size: 10 });
+  expect(listing).toEqual({ topics: [topic], total: 1, page: 1, size: 10 });
+
+  const entry = { id: "d1", project_id: "A", space_id: "s", topic_id: topic.id,
+    topic_name: topic.topic_name, content: "roll back", time: "2026-11-30", user_ids: [] };
+  for (const [kind, detail] of [
+    ["topic", topic], ["decision", { ...entry, source: {} }],
+    ["experience", { ...entry, card: {}, sources: [] }], ["timeline", entry]
+  ] as const) {
+    gateway.mockResolvedValueOnce(detail);
+    expect(await svc.item(svc.account(), "A", detail.id)).toEqual({
+      project_id: "A", memory_id: detail.id, kind, content: detail
+    });
+  }
+  gateway.mockResolvedValueOnce({ ...topic, project_id: "B" });
+  await expect(svc.item(svc.account(), "A", topic.id)).rejects.toThrow();
+  gateway.mockResolvedValueOnce({ ...topic, id: "other" });
+  await expect(svc.item(svc.account(), "A", topic.id)).rejects.toThrow();
+});

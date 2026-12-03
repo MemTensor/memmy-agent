@@ -24,7 +24,7 @@ export function createMockProjectGateway() {
         if (existing) { data = existing.data; break; }
         const first = b.messages[0], last = b.messages.at(-1);
         const topic = {
-          project_id: projects[0], space_id: "space_" + projects[0], domain: b.domains?.[0] ?? "default",
+          project_id: projects[0], space_id: "space_" + projects[0],
           id: "topic_" + b.submission_id, topic_name: Array.from(first.content).slice(0, 20).join(""),
           topic_summary: Array.from(last.content).slice(0, 80).join(""), topic_description: "",
           decisions: [], experiences: [], timeline: [], create_time: first.chat_time, update_time: last.chat_time,
@@ -62,9 +62,21 @@ export function createMockProjectGateway() {
       case "index": data = { projects: projects.map(project_id => ({ project_id, topics: visible.filter(t => t.project_id === project_id).slice(0,b.size) })) }; break;
       case "search": {
         data = {
-          topic_detail_list: visible.filter(t => (t.topic_name + t.topic_summary).includes(b.query)).slice(0,b.limit)
-            .map(({ create_time, sources, ...topic }) => ({ ...topic, relativity: 1 })),
-          project_evidence_list: state.windows.filter(w => projects.includes(w.project_id) && w.content.includes(b.query)).slice(0,b.limit),
+          project_mem: {
+            topics: visible.filter(t => (t.topic_name + t.topic_summary).includes(b.query)).slice(0, b.limit)
+              .map(t => ({
+                id: t.id, project_id: t.project_id, space_id: t.space_id, topic_name: t.topic_name,
+                topic_description: t.topic_description, content: t.topic_summary,
+                create_time: t.create_time, update_time: t.update_time, relativity: 1,
+                user_ids: [...new Set(t.sources.flatMap(s => s.user_id))],
+                sources: t.sources.map(({ conversation_id }) => ({ conversation_id })),
+              })),
+            decisions: [], experiences: [], timelines: [], episodes: [],
+            messages: state.messages.filter(m => projects.includes(m.project_id) &&
+              m.role !== "system" && m.content?.includes(b.query)).slice(0, b.limit)
+              .map(m => ({ project_id: m.project_id, conversation_id: m.conversation_key,
+                message_id: m.id, content: m.content, relativity: 1 })),
+          },
         };
         break;
       }
@@ -72,7 +84,7 @@ export function createMockProjectGateway() {
         if (id) data = state.topics.find(t => t.project_id === q.project_id && t.id === id);
         else {
           const topics = state.topics.filter(t => t.project_id === b.project_id);
-          data = { topics: topics.slice((b.page-1)*b.size,b.page*b.size), total: topics.length, page: b.page, size: b.size };
+          data = { topic_detail_list: topics.slice((b.page-1)*b.size,b.page*b.size), total: topics.length };
         }
         break;
       }
@@ -93,7 +105,9 @@ export function createMockProjectGateway() {
           (!q.source_conversation_id || q.source_conversation_id === w.conversation_key));
         if (windows.length > 1) return res.code(409).send({ code: 409, message: "Ambiguous window" });
         const item = q.kind === "window" ? windows[0] : topic ?? windows[0];
-        if (item) data = { project_id: q.project_id, memory_id: id, kind: item.window_key ? "window" : "topic", content: item };
+        if (item) data = item.window_key
+          ? { project_id: q.project_id, memory_id: id, kind: "window", content: item }
+          : item;
         break;
       }
     }
