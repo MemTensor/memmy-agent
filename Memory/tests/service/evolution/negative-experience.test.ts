@@ -3,7 +3,7 @@ import { NegativeExperiencePipeline } from "../../../src/service/evolution/negat
 import { Repositories } from "../../../src/storage/repositories.js";
 import { assignedEpisodeId, settleCaptureAssignments } from "../../fixtures/memory-service-fixture.js";
 import { LEGACY_TEST_CONFIG } from "../../fixtures/memory-service-fixture.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { type LlmClient } from "../../../src/index.js";
 import {
   createCapturingEmbedder,
@@ -643,87 +643,109 @@ describe("MemoryService / evolution / negative experience", () => {
     db.close();
   });
 
-  it("recalls negative policies written under another user id", async () => {
-    const { db, service } = createTestService({
-      llm: createCountingLlm([]),
-      skillLlm: createCountingLlm([]),
-      config: {
-        ...LEGACY_TEST_CONFIG,
-        algorithm: {
-          ...LEGACY_TEST_CONFIG.algorithm,
-          enableQueryRewrite: false,
-          capture: {
-            ...LEGACY_TEST_CONFIG.algorithm.capture,
-            embedAfterCapture: false,
-            synthReflection: false
-          },
-          feedback: {
-            ...LEGACY_TEST_CONFIG.algorithm.feedback,
-            useLlm: false,
-            attachToPolicy: false
-          },
-          l2Induction: {
-            ...LEGACY_TEST_CONFIG.algorithm.l2Induction,
-            useLlm: false
-          }
-        }
-      }
-    });
-    const turns: Array<Awaited<ReturnType<typeof service.completeTurn>>> = [];
-    for (let index = 0; index < 25; index += 1) {
-      const namespace = {
-        source: "codex",
-        profileId: "candidate-isolation",
+  describe("with 24 prior feedback sessions", () => {
+    const fixture = createMemoryServiceFixture();
+    let history: ReturnType<typeof fixture.createTestService>;
+    type Turn = Awaited<ReturnType<typeof history.service.completeTurn>>;
+
+    async function capture(index: number) {
+      const session = history.service.openSession({ namespace: {
+        source: "codex", profileId: "candidate-isolation",
         userId: index === 24 ? "negative-target-user" : `negative-other-user-${index}`
-      };
-      const session = service.openSession({ namespace });
-      turns.push(await service.completeTurn(`negative-candidate-turn-${index}`, {
+      } });
+      return history.service.completeTurn(`negative-candidate-turn-${index}`, {
         sessionId: session.sessionId,
         episodeId: `negative-candidate-episode-${index}`,
         query: "Verify TLS certificate rotation.",
         answer: "Skipped TLS certificate verification."
-      }));
+      });
     }
-    // Each owner has an independent session. Settle all real assignments once,
-    // then submit each feedback against its actual persisted Episode.
-    await settleCaptureAssignments(service);
-    for (const [index, turn] of turns.entries()) {
-      await service.feedback({
+
+    async function recordFeedback(turn: Turn, index: number) {
+      await history.service.feedback({
         sessionId: turn.sessionId,
-        episodeId: assignedEpisodeId(service, turn),
+        episodeId: assignedEpisodeId(history.service, turn),
         l1MemoryId: turn.l1MemoryId,
         channel: "explicit",
         polarity: "negative",
         magnitude: 1,
         rationale: `TLS_ROTATION_GUARD_${index} verify certificate rotation before completion.`
       });
-      service.closeSession(turn.sessionId);
+      history.service.closeSession(turn.sessionId);
     }
-    await service.runWorkerOnce(1000);
-    await service.runWorkerOnce(1000);
-    await service.runWorkerOnce(1000);
-    await service.runWorkerOnce(1000);
-    const crossUserPolicy = db.db.prepare(
-      `SELECT id
-       FROM memories
-       WHERE memory_layer = 'L2'
-         AND deleted_at IS NULL
-       LIMIT 1`
-    ).get() as { id: string } | undefined;
-    expect(crossUserPolicy?.id).toBeTruthy();
 
-    const reader = service.openSession({ namespace: {
-      source: "codex",
-      profileId: "candidate-isolation",
-      userId: "negative-new-reader"
-    } });
-    const result = await service.search({
-      sessionId: reader.sessionId,
-      query: "TLS port verification",
-      layers: ["L2"],
-      limit: 5
+    async function finishEvolution() {
+      for (let round = 0; round < 4; round++) {
+        if (!(await history.service.runWorkerOnce(1000)).leased) break;
+      }
+    }
+
+    // Build prior users' actual persisted histories before timing the target
+    // user's capture, feedback, evolution, and the new reader's lookup.
+    beforeAll(async () => {
+      history = fixture.createTestService({
+        llm: createCountingLlm([]),
+        skillLlm: createCountingLlm([]),
+        config: {
+          ...LEGACY_TEST_CONFIG,
+          algorithm: {
+            ...LEGACY_TEST_CONFIG.algorithm,
+            enableQueryRewrite: false,
+            capture: {
+              ...LEGACY_TEST_CONFIG.algorithm.capture,
+              embedAfterCapture: false,
+              synthReflection: false
+            },
+            feedback: {
+              ...LEGACY_TEST_CONFIG.algorithm.feedback,
+              useLlm: false,
+              attachToPolicy: false
+            },
+            l2Induction: {
+              ...LEGACY_TEST_CONFIG.algorithm.l2Induction,
+              useLlm: false
+            }
+          }
+        }
+      });
+      const priorTurns: Turn[] = [];
+      for (let i = 0; i < 24; i++) priorTurns.push(await capture(i));
+      await settleCaptureAssignments(history.service);
+      for (const [i, turn] of priorTurns.entries()) await recordFeedback(turn, i);
+      await finishEvolution();
     });
-    expect(result.hits.some((hit) => hit.id === crossUserPolicy?.id)).toBe(true);
-    db.close();
+    afterAll(() => fixture.cleanup());
+
+    it("recalls negative policies written under another user id", async () => {
+      const { service, db } = history;
+      const target = await capture(24);
+      await settleCaptureAssignments(service);
+      await recordFeedback(target, 24);
+      await finishEvolution();
+      expect(db.db.prepare("SELECT COUNT(DISTINCT session_id) AS n FROM feedback WHERE polarity='negative'")
+        .get()).toEqual({ n: 25 });
+      const crossUserPolicy = db.db.prepare(
+        `SELECT id FROM memories WHERE memory_layer = 'L2' AND deleted_at IS NULL LIMIT 1`
+      ).get() as { id: string } | undefined;
+      expect(crossUserPolicy?.id).toBeTruthy();
+      // Current writes share the device owner. Recreate an older per-account
+      // policy row so that the cross-owner assertion exercises a real boundary.
+      db.db.prepare("UPDATE memories SET user_id=? WHERE id=?").run("historical-policy-writer", crossUserPolicy!.id);
+      const persisted = db.db.prepare("SELECT user_id AS owner FROM memories WHERE id=?")
+        .get(crossUserPolicy!.id) as { owner: string };
+      expect(persisted.owner).toBe("historical-policy-writer");
+
+      const reader = service.openSession({ namespace: {
+        source: "codex", profileId: "candidate-isolation", userId: "negative-new-reader"
+      } });
+      expect(reader.userId).not.toBe(persisted.owner);
+      const result = await service.search({
+        sessionId: reader.sessionId,
+        query: "TLS port verification",
+        layers: ["L2"],
+        limit: 5
+      });
+      expect(result.hits.some(hit => hit.id === crossUserPolicy?.id)).toBe(true);
+    });
   });
 });
