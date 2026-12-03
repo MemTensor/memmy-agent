@@ -1283,8 +1283,14 @@ function isKimiImmutableTemperatureModel(modelName: string): boolean {
     slug.includes("kimi-k2.6") ||
     slug.includes("k2.6-code-preview") ||
     slug.startsWith("kimi-k2.7-code") ||
-    slug.startsWith("kimi-k3")
+    isKimiK3Model(slug)
   );
+}
+
+// Kimi K3 models only accept temperature=1. Match both the `kimi-k3*` names and the
+// bare `k3*` ids served by the Kimi coding endpoint (e.g. `k3.1-pro-highspeed`).
+function isKimiK3Model(slug: string): boolean {
+  return /^(?:kimi-)?k3(?:[.-]|$)/.test(slug);
 }
 
 export function modelThinkingStyle(modelName: string): string {
