@@ -669,7 +669,7 @@ describe("MemoryService / evolution / negative experience", () => {
         }
       }
     });
-    let targetSessionId = "";
+    const turns: Array<Awaited<ReturnType<typeof service.completeTurn>>> = [];
     for (let index = 0; index < 25; index += 1) {
       const namespace = {
         source: "codex",
@@ -677,15 +677,19 @@ describe("MemoryService / evolution / negative experience", () => {
         userId: index === 24 ? "negative-target-user" : `negative-other-user-${index}`
       };
       const session = service.openSession({ namespace });
-      const turn = (await service.completeTurn(`negative-candidate-turn-${index}`, {
+      turns.push(await service.completeTurn(`negative-candidate-turn-${index}`, {
         sessionId: session.sessionId,
         episodeId: `negative-candidate-episode-${index}`,
         query: "Verify TLS certificate rotation.",
         answer: "Skipped TLS certificate verification."
       }));
-      await settleCaptureAssignments(service);
-    await service.feedback({
-        sessionId: session.sessionId,
+    }
+    // Each owner has an independent session. Settle all real assignments once,
+    // then submit each feedback against its actual persisted Episode.
+    await settleCaptureAssignments(service);
+    for (const [index, turn] of turns.entries()) {
+      await service.feedback({
+        sessionId: turn.sessionId,
         episodeId: assignedEpisodeId(service, turn),
         l1MemoryId: turn.l1MemoryId,
         channel: "explicit",
@@ -693,8 +697,7 @@ describe("MemoryService / evolution / negative experience", () => {
         magnitude: 1,
         rationale: `TLS_ROTATION_GUARD_${index} verify certificate rotation before completion.`
       });
-      service.closeSession(session.sessionId);
-      if (index === 24) targetSessionId = session.sessionId;
+      service.closeSession(turn.sessionId);
     }
     await service.runWorkerOnce(1000);
     await service.runWorkerOnce(1000);
