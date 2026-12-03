@@ -52,14 +52,24 @@ describe("REST panel contract", () => {
       await fetch(`${endpoint}/api/v1/health`, {headers: statsHeaders});
       expect(warmOverview).not.toHaveBeenCalled();
       expect(warmAnalysis).not.toHaveBeenCalled();
-      service.startPanelWarmup();
-      await vi.waitFor(() => expect(warmAnalysis).toHaveBeenCalledExactlyOnceWith({},true));
-      let overviewStats;
-      await vi.waitFor(async () => {
+      const readPanel = vi.spyOn(service, "readPanel");
+      const requestOverview = async () => {
         const response = await fetch(`${endpoint}/api/v1/panel/overview-stats`, {headers: statsHeaders});
         expect(response.status).toBe(200);
-        overviewStats = await response.json() as {status: string; data?: unknown; generatedAt?: string};
-        expect(overviewStats.status).toBe("ready");
+        return await response.json() as {status: string; data?: unknown; generatedAt?: string};
+      };
+      expect((await requestOverview()).status).toBe("preparing");
+      service.startPanelWarmup();
+      await vi.waitFor(() => expect(warmAnalysis).toHaveBeenCalledExactlyOnceWith({},true));
+      // The cold response starts a real worker. Observe its initial cache lookup
+      // before checking that the REST endpoint publishes the completed snapshot.
+      const loadIndex = readPanel.mock.calls.findIndex(([method, args]) => method === "statsLoad" && args[0] === "overview");
+      expect(loadIndex).toBeGreaterThanOrEqual(0);
+      await readPanel.mock.results[loadIndex]!.value;
+      const overviewStats = await vi.waitFor(async () => {
+        const snapshot = await requestOverview();
+        expect(snapshot.status).toBe("ready");
+        return snapshot;
       });
       expect(overviewStats).toHaveProperty("generatedAt");
       expect(overviewStats).toHaveProperty("data.counts.memories", 0);
