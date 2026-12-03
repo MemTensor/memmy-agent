@@ -1,3 +1,4 @@
+import { cachedStatement } from "./cached-statement.js";
 import {
   agentSkillInstallationsKey,
   agentSkillConnectionKey,
@@ -706,8 +707,7 @@ export class MemoryRepository {
 
   private insertRow(memory: MemoryRow): MemoryRow {
     const prepared = prepareMemoryForStorage({ ...memory, userId: DEVICE_MEMORY_OWNER });
-    this.db
-      .prepare(
+    cachedStatement(this.db,
         `INSERT INTO memories (
           id, timeline, user_id, conversation_id, session_id, agent_id, app_id,
           memory_type, status, visibility, memory_key, memory_value,
@@ -955,8 +955,7 @@ export class MemoryRepository {
   }
 
   getByKey(memoryLayer: MemoryLayer, key: string): MemoryRow | undefined {
-    const row = this.db
-      .prepare(
+    const row = cachedStatement(this.db,
         `SELECT *
          FROM memories
          WHERE memory_layer = ?
@@ -970,8 +969,7 @@ export class MemoryRepository {
   }
 
   getByKeyIncludingDeleted(memoryLayer: MemoryLayer, key: string): MemoryRow | undefined {
-    const row = this.db
-      .prepare(
+    const row = cachedStatement(this.db,
         `SELECT * FROM memories
          WHERE memory_layer = ? AND memory_key = ?
          ORDER BY updated_at DESC, id DESC LIMIT 1`
@@ -2553,7 +2551,7 @@ export class MemoryProcessingRepository {
   }
 
   get(memoryId: string): MemoryProcessingRecord | undefined {
-    const row = this.db.prepare(
+    const row = cachedStatement(this.db,
       `SELECT memory_processing_state.*,
               ${AUTO_RETRY_SCHEDULED_SQL}
        FROM memory_processing_state
@@ -2592,7 +2590,7 @@ export class MemoryProcessingRepository {
 
   save(record: MemoryProcessingRecord): MemoryProcessingRecord {
     const { autoRetryScheduled: _derived, ...storedRecord } = record;
-    this.db.prepare(
+    cachedStatement(this.db,
       `INSERT INTO memory_processing_state (
          memory_id, state, stage, active_job_id, attempt_count, manual_retry_count,
          retry_action, error_code, error_message, failed_at, updated_at

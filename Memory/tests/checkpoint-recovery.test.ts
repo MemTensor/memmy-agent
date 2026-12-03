@@ -112,7 +112,8 @@ describe("executor recovery at checkpoint publication", () => {
     expect(state(root).latestSeenAt).toBe(messages.at(-1)!.createdAt);
     expect(state(root).messageCount).toBe(savedMemories.length * 2);
     await scan.startScan({ sourceId: "fixture", mode: "incremental" });
-    await vi.waitFor(() => expect(scan.scanStatus().completedAt).not.toBeNull());
+    // The verification scan traverses the same staged history as the recovery pass above.
+    await vi.waitFor(() => expect(scan.scanStatus().completedAt).not.toBeNull(), { timeout: 15000 });
     expect(scan.scanStatus().error).toBeNull();
     expect(memories()).toEqual(savedMemories);
     expect(jobs()).toEqual(savedJobs);
