@@ -1,3 +1,4 @@
+import { SitModelAttempt } from "./sit-model-attempt.js";
 import { chatExceptions, protocolScope, protocolPreferenceKey, rejectsProtocol, responsesState } from "./protocol-preference.js";
 import { requestTiming } from "../utils/request-timing.js";
 import crypto from "crypto";
@@ -743,6 +744,7 @@ export class OpenAICompatProvider extends LLMProvider {
         if (result.finishReason === "error" && (attempt.accepted || index === 1)) result.errorShouldRetry = false;
         return result;
       } catch (error) {
+        SitModelAttempt.current(args)?.error(error);
         if (isProviderAbortError(error)) throw error;
         if (automatic && !chatOnlyParameters && !pinned && !attempt.accepted && index === 0 && !args.signal?.aborted && rejectsProtocol(error, useResponses)) {
           if (!useResponses) chatExceptions.forget(key);
@@ -1121,11 +1123,13 @@ export class OpenAICompatProvider extends LLMProvider {
       const body = responses ? this.buildResponsesBody(args) : flattenChatExtraBody(this.buildKwargs(args));
       const options = this.requestOptions(args);
       const api = responses ? this.client.responses : this.client.chat.completions;
+      SitModelAttempt.current(args)?.event("http_start");
       const pending = options ? api.create(body, options) : api.create(body);
       // APIPromise resolves only after parsing the body. Record acceptance at headers,
       // so a subsequent body-read failure cannot replay an already accepted generation.
       if (typeof pending.asResponse === "function") {
-        await pending.asResponse();
+        const headers = await pending.asResponse();
+        SitModelAttempt.current(args)?.event("http_headers", { httpStatus: headers?.status ?? null });
         attempt.accepted = true;
       }
       const response = await pending;
@@ -1147,8 +1151,10 @@ export class OpenAICompatProvider extends LLMProvider {
       if (responses) {
         const body = { ...this.buildResponsesBody(args), stream: true };
         const options = this.requestOptions(args);
+        SitModelAttempt.current(args)?.event("http_start");
         const stream = options ? await this.client.responses.create(body, options) : await this.client.responses.create(body);
         attempt.accepted = true;
+        SitModelAttempt.current(args)?.event("http_headers");
         const [content, toolCalls, finishReason, usage, reasoningContent, items] =
           await consumeSdkStream(timedAsyncIterable(stream, idleTimeoutS), {
             onContentDelta, onThinkingDelta, onToolCallDelta, signal: args.signal ?? null,
@@ -1167,11 +1173,13 @@ export class OpenAICompatProvider extends LLMProvider {
       if (args.signal?.aborted) throw createProviderAbortError();
       const options = this.requestOptions(args);
       requestTiming("model.http_start");
+      SitModelAttempt.current(args)?.event("http_start");
       const stream = options
         ? await this.client.chat.completions.create(kwargs as any, options as any)
         : await this.client.chat.completions.create(kwargs as any);
       attempt.accepted = true;
       requestTiming("model.http_headers");
+      SitModelAttempt.current(args)?.event("http_headers");
       const chunks: any[] = [];
       for await (const chunk of timedAsyncIterable(stream, idleTimeoutS)) {
         requestTiming("model.first_chunk", true);
