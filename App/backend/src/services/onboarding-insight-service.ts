@@ -2133,9 +2133,16 @@ function isMoonshotKimiImmutableTemperatureModel(
       model.includes("kimi-k2.5") ||
       model.includes("kimi-k2.6") ||
       model.includes("k2.6-code-preview") ||
-      model.startsWith("kimi-k2.7-code")
+      model.startsWith("kimi-k2.7-code") ||
+      isKimiK3Model(model.split("/").at(-1) ?? model)
     )
   );
+}
+
+// Kimi K3 models only accept temperature=1. Match both the `kimi-k3*` names and the
+// bare `k3*` ids served by the Kimi coding endpoint (e.g. `k3.1-pro-highspeed`).
+function isKimiK3Model(slug: string): boolean {
+  return /^(?:kimi-)?k3(?:[.-]|$)/.test(slug);
 }
 
 function extractLlmReport(body: unknown): string | null {

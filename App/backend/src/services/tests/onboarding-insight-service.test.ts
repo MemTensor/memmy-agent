@@ -1311,6 +1311,27 @@ describe("onboarding insight service", () => {
     expect(body.thinking).toEqual({ type: "disabled" });
   });
 
+  it.each(["kimi-k3", "k3.1-pro-highspeed", "moonshotai/kimi-k3.1"])(
+    "omits immutable temperature for Moonshot Kimi K3 model %s in first-login report generation",
+    async (model) => {
+      const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
+        choices: [{ message: { content: "kimi report" } }]
+      }), { status: 200 }));
+      const generator = createOpenAiCompatibleOnboardingInsightReportGenerator({
+        providerName: "moonshot",
+        baseUrl: "https://api.kimi.ai/coding/v1",
+        apiKey: "moonshot-key",
+        model,
+        fetch: fetchImpl
+      });
+
+      await expect(generator.generateReport(generationInput())).resolves.toBe("kimi report");
+
+      const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+      expect(body).not.toHaveProperty("temperature");
+    }
+  );
+
   it("uses Anthropic messages API when the resolved agent task model is Anthropic", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
       content: [{ type: "text", text: "这是 Claude 生成的报告。" }]
