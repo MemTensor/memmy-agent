@@ -58,10 +58,29 @@ export function projectSharedElsewhereMessage(
   if (!sharedProject || sharedProject.accounts.length === 0) {
     return null;
   }
-  const accounts = formatSharedProjectAccounts(sharedProject.accounts, t);
   // Only the other accounts are named: a project the current account still shares has no "remove" entry in the
   // sidebar at all, so this message only ever appears when the current account no longer shares it.
-  return t("home.error.projectSharedElsewhere", { accounts });
+  const named = sharedProject.accounts.filter(hasReadableLabel);
+  const unnamed = sharedProject.accounts.length - named.length;
+  if (named.length === 0) {
+    // The profile this machine cached for that account is gone, so there is no name to show. A user id means
+    // nothing to the person, so the message only says that another account is involved and what to do about it.
+    return t("home.error.projectSharedElsewhereUnknown");
+  }
+  const accounts = formatSharedProjectAccounts(named, t);
+  return unnamed > 0
+    ? t("home.error.projectSharedElsewhereMixed", { accounts })
+    : t("home.error.projectSharedElsewhere", { accounts });
+}
+
+/**
+ * Whether an account can be named the way the account row in settings reads it.
+ *
+ * @param account Account reported by the agent gateway.
+ * @returns True when at least a nickname or a masked identifier is known.
+ */
+function hasReadableLabel(account: SharedProjectAccount): boolean {
+  return Boolean(account.nickname?.trim() || account.identifier?.trim());
 }
 
 /**
@@ -80,9 +99,8 @@ export function formatSharedProjectAccounts(
       const nickname = account.nickname?.trim() ?? "";
       const identifier = account.identifier?.trim() ?? "";
       if (nickname && identifier) return `${nickname} ${identifier}`;
-      if (nickname) return nickname;
-      if (identifier) return identifier;
-      return t("home.error.sharedAccountUnknown", { id: account.accountId });
+      return nickname || identifier;
     })
+    .filter((label) => label.length > 0)
     .join(t("plugin.ui.format.separator"));
 }
