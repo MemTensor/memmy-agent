@@ -66,7 +66,7 @@ function fixture(platform: 'darwin' | 'win32' = 'darwin') {
   }
   async function dispatch(message: InboundMessage) {
     responses.push(new LLMResponse({ content: null, toolCalls: [new ToolCallRequest({ id: 'observe', name: tool.name,
-      arguments: { app: 'WPS Office' } })] }), new LLMResponse({ content: 'done' }));
+      arguments: { app: platform === 'win32' ? '4812' : 'WPS Office' } })] }), new LLMResponse({ content: 'done' }));
     await loop.dispatchMessage(message);
   }
   async function startGoal(channel = 'websocket') {

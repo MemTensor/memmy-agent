@@ -12,7 +12,7 @@ func clickService(t *testing.T, after func(*appSnapshot), report psResponse) (*s
 	t.Helper()
 	cached := fixtureSnapshot(t, 345)
 	s := newService()
-	s.rememberSnapshot("WPS", cached)
+	s.rememberSnapshot(cached)
 	s.binding = observationBinding{WindowID: 345, ObservationID: cached.ObservationID}
 	var dispatched psRequest
 	s.runner = func(request psRequest) (*psResponse, error) {
@@ -59,8 +59,8 @@ func TestWindowsTypingAndKeysOfferAForegroundBoolean(t *testing.T) {
 		tool string
 		args map[string]any
 	}{
-		{"type_text", map[string]any{"app": "WPS", "window_id": 345, "text": "你好上海", "foreground": true}},
-		{"press_key", map[string]any{"app": "WPS", "window_id": 345, "key": "ctrl+n", "foreground": true}},
+		{"type_text", map[string]any{"app": "234", "window_id": 345, "text": "你好上海", "foreground": true}},
+		{"press_key", map[string]any{"app": "234", "window_id": 345, "key": "ctrl+n", "foreground": true}},
 	} {
 		s, dispatched := clickService(t, nil, psResponse{ForegroundClick: "returned"})
 		result := s.callTool(test.tool, test.args)
@@ -72,7 +72,7 @@ func TestWindowsTypingAndKeysOfferAForegroundBoolean(t *testing.T) {
 		}
 	}
 	s, _ := clickService(t, nil, psResponse{})
-	if result := s.callTool("type_text", map[string]any{"app": "WPS", "text": "a", "foreground": "yes"}); !result.IsError {
+	if result := s.callTool("type_text", map[string]any{"app": "234", "text": "a", "foreground": "yes"}); !result.IsError {
 		t.Fatalf("non-boolean foreground was accepted: %#v", result)
 	}
 }
@@ -87,6 +87,11 @@ func TestADialogThatClosesAfterTheActionIsAResult(t *testing.T) {
 	unsent := powerShellErrorResult(&psResponse{TargetWindowUnavailable: true, Error: "The observed target window is unavailable."})
 	if !unsent.IsError || unsent.Content[0].Text != "The observed target window is unavailable." {
 		t.Fatalf("unsent unavailable result = %#v", unsent)
+	}
+	available := powerShellErrorResult(&psResponse{TargetWindowUnavailable: true, RequestedWindowID: 345,
+		Error: "The observed target window is unavailable.", AvailableWindows: []observedWindow{{WindowID: 101, Title: "PowerPoint"}}})
+	if !available.IsError || !strings.Contains(available.Content[0].Text, "- window_id=101 PowerPoint") {
+		t.Fatalf("unavailable observation hid the available window IDs = %#v", available)
 	}
 }
 
@@ -104,11 +109,11 @@ func TestAClickThatOpensADialogPointsToItsWindow(t *testing.T) {
 
 func TestForegroundMustBeABooleanAndNeverAnAccessibilityClick(t *testing.T) {
 	s, dispatched := clickService(t, nil, psResponse{})
-	result := s.callTool("click", map[string]any{"app": "WPS", "window_id": 345, "element_index": "1", "foreground": "yes"})
+	result := s.callTool("click", map[string]any{"app": "234", "window_id": 345, "element_index": "1", "foreground": "yes"})
 	if !result.IsError || result.Content[0].Text != "foreground must be a boolean" || dispatched.Tool != "" {
 		t.Fatalf("non-boolean foreground = %#v, dispatched %+v", result, dispatched)
 	}
-	result = s.click("WPS", "1", nil, nil, 1, "left", "accessibility", true)
+	result = s.click("234", "1", nil, nil, 1, "left", "accessibility", true)
 	if !result.IsError || result.Content[0].Text != "foreground=true sends a pointer click; use click_method auto or app_post" || dispatched.Tool != "" {
 		t.Fatalf("accessibility foreground = %#v, dispatched %+v", result, dispatched)
 	}
@@ -117,7 +122,7 @@ func TestForegroundMustBeABooleanAndNeverAnAccessibilityClick(t *testing.T) {
 func TestForegroundClickReachesTheRuntimeAndReportsTheHandBack(t *testing.T) {
 	s, dispatched := clickService(t, func(state *appSnapshot) { state.TreeLines = []string{"1: Editor"} },
 		psResponse{PointerDelivery: "foreground_input", ForegroundClick: "returned"})
-	result := s.callTool("click", map[string]any{"app": "WPS", "window_id": 345, "x": 50.0, "y": 40.0, "foreground": true})
+	result := s.callTool("click", map[string]any{"app": "234", "window_id": 345, "x": 50.0, "y": 40.0, "foreground": true})
 	if result.IsError || dispatched.Tool != "click" || !dispatched.Foreground {
 		t.Fatalf("foreground click was not sent as such: %#v %+v", result, dispatched)
 	}
@@ -131,7 +136,7 @@ func TestForegroundClickReachesTheRuntimeAndReportsTheHandBack(t *testing.T) {
 // unchanged click is no evidence that background input was ignored.
 func TestBackgroundWindowMessageClickThatChangesNothingDoesNotSuggestTheForeground(t *testing.T) {
 	s, dispatched := clickService(t, nil, psResponse{PointerDelivery: "window_message"})
-	result := s.click("WPS", "", ptrNumber(50), ptrNumber(40), 1, "left", "auto", false)
+	result := s.click("234", "", ptrNumber(50), ptrNumber(40), 1, "left", "auto", false)
 	if result.IsError || dispatched.Foreground {
 		t.Fatalf("background click = %#v %+v", result, dispatched)
 	}

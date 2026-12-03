@@ -39,10 +39,10 @@ describe('native app approval', () => {
     const result = { content: [{ type: 'text', text:
       'notepad -- notepad [running, pid=4812, window=Untitled - Notepad]\n' +
       'calc -- calc [running, pid=2049, window=Calculator]' }] };
-    expect(resolveNativeAppIdentity(result, 'notepad', 'win32')).toEqual({ platform: 'win32',
+    expect(resolveNativeAppIdentity(result, '4812', 'win32')).toEqual({ platform: 'win32',
       appId: 'notepad', displayName: 'notepad', runtimeSelector: '4812' });
     expect(resolveNativeAppIdentity(result, '4812', 'win32')?.appId).toBe('notepad');
-    expect(resolveNativeAppIdentity(result, 'notepad.exe', 'win32')?.appId).toBe('notepad');
+    expect(resolveNativeAppIdentity(result, 'notepad.exe', 'win32')).toBeNull();
     expect(resolveNativeAppIdentity({ content: [{ type: 'text', text:
       'notepad -- notepad [running, pid=4812, window=One]\n' +
       'notepad -- notepad [running, pid=4813, window=Two]' }] }, 'notepad', 'win32')).toBeNull();
@@ -58,16 +58,17 @@ describe('native app approval', () => {
   const resolvedWindowsCalculator = { platform: 'win32', appId: windowsCalculator.appId,
     displayName: '计算器', runtimeSelector: '2049' };
 
-  it('resolves a localized Windows app from native installed names while retaining its exact PID and package identity', () => {
+  it('uses only the PID for Windows and retains its localized name and package identity', () => {
     const listing = windowsListing([windowsCalculator]);
-    for (const target of ['计算器', 'Calculator', 'CalculatorApp', 'calculatorapp.exe', windowsCalculator.appId, '2049'])
-      expect(resolveNativeAppIdentity(listing, target, 'win32')).toEqual(resolvedWindowsCalculator);
+    expect(resolveNativeAppIdentity(listing, '2049', 'win32')).toEqual(resolvedWindowsCalculator);
+    for (const target of ['计算器', 'Calculator', 'CalculatorApp', 'calculatorapp.exe', windowsCalculator.appId])
+      expect(resolveNativeAppIdentity(listing, target, 'win32')).toBeNull();
     expect(resolveNativeAppIdentity(listing, 'calc', 'win32')).toBeNull();
     expect(resolveNativeAppIdentity(listing, '私人文档', 'win32')).toBeNull();
     expect(resolveNativeAppIdentity(listing, 'notepad', 'win32')).toBeNull();
   });
 
-  it('keeps same-named Windows apps and separate instances ambiguous until an exact ID or PID is supplied', () => {
+  it('keeps same-named Windows apps and separate instances ambiguous until an exact PID is supplied', () => {
     const twoInstances = windowsListing([windowsCalculator, { ...windowsCalculator, pid: 2050 }]);
     expect(resolveNativeAppIdentity(twoInstances, '计算器', 'win32')).toBeNull();
     expect(resolveNativeAppIdentity(twoInstances, windowsCalculator.appId, 'win32')).toBeNull();
@@ -75,9 +76,9 @@ describe('native app approval', () => {
     const sameAlias = windowsListing([windowsCalculator,
       { ...windowsCalculator, appId: 'example.other', processName: 'OtherCalculator', pid: 2050 }]);
     expect(resolveNativeAppIdentity(sameAlias, 'Calculator', 'win32')).toBeNull();
-    expect(resolveNativeAppIdentity(sameAlias, windowsCalculator.appId, 'win32')).toEqual(resolvedWindowsCalculator);
+    expect(resolveNativeAppIdentity(sameAlias, windowsCalculator.appId, 'win32')).toBeNull();
     expect(resolveNativeAppIdentity(windowsListing([windowsCalculator, windowsCalculator]),
-      '计算器', 'win32')).toEqual(resolvedWindowsCalculator);
+      '2049', 'win32')).toEqual(resolvedWindowsCalculator);
   });
 
   it('rejects inconsistent identity metadata for the same PID instead of choosing one label', () => {
@@ -98,9 +99,9 @@ describe('native app approval', () => {
       { ...windowsCalculator, aliases: Array(17).fill('Calculator') }, null,
     ];
     for (const invalid of invalidApps)
-      expect(resolveNativeAppIdentity(windowsListing([invalid]), 'notepad', 'win32')).toBeNull();
+      expect(resolveNativeAppIdentity(windowsListing([invalid]), '2049', 'win32')).toBeNull();
     for (const discovery of [{ version: 2 }, { apps: 'notepad' }, { apps: Array(1025).fill(windowsCalculator) }])
-      expect(resolveNativeAppIdentity(windowsListing([], discovery), 'notepad', 'win32')).toBeNull();
+      expect(resolveNativeAppIdentity(windowsListing([], discovery), '4812', 'win32')).toBeNull();
     expect(resolveNativeAppIdentity(windowsListing([]), 'notepad', 'win32')).toBeNull();
   });
 
@@ -117,7 +118,7 @@ describe('native app approval', () => {
     expect(resolveNativeAppIdentity({ content: [{ type: 'text', text: 'Memmy — cn.memtensor.memmy [running]' }] },
       'Memmy', 'darwin')).toEqual(memmy);
     expect(resolveNativeAppIdentity(windowsListing([{ appId: 'cn.memtensor.memmy', displayName: 'Memmy',
-      processName: 'Memmy', pid: 3001 }]), 'Memmy', 'win32')).toEqual({ platform: 'win32',
+      processName: 'Memmy', pid: 3001 }]), '3001', 'win32')).toEqual({ platform: 'win32',
       appId: 'cn.memtensor.memmy', displayName: 'Memmy', runtimeSelector: '3001' });
     const ask = vi.fn().mockResolvedValue('allow-once');
     await new NativeAppApprovalGate(store(), ask).authorize(memmy, turn('first'));

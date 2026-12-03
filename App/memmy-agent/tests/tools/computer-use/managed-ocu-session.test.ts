@@ -82,7 +82,7 @@ describe('Memmy Computer Use connection owner', () => {
       sessions[0].session.callTool.mockImplementation((name: string) => name === 'list_apps'
         ? { content: [{ type: 'text', text: 'notepad -- notepad [running, pid=4812, window=Untitled - Notepad]' }] }
         : { content: [{ type: 'text', text: 'done' }] });
-      await owner.invoke('click', { app: 'notepad', element_index: 2 }, 30, turn('win'));
+      await owner.invoke('click', { app: '4812', element_index: 2 }, 30, turn('win'));
       expect(ask).toHaveBeenCalledWith({ platform: 'win32', appId: 'notepad', displayName: 'notepad' });
       expect(sessions[0].session.callTool.mock.calls[1]).toEqual(['click',
         expect.objectContaining({ app: '4812', element_index: 2, _host_deadline_epoch_ms: expect.any(Number) }), 30, expect.any(AbortSignal)]);
