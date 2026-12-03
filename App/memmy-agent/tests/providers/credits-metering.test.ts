@@ -66,6 +66,18 @@ describe("credits transport", () => {
     })));
     expect(inboundBillingTurn(message, "heartbeat", "third")).toBeUndefined();
   });
+  it.each([
+    { sessionKey: "cron:reminder", metadata: {} },
+    { sessionKey: "websocket:chat-1", metadata: { automatedCreditUsage: true } },
+  ])("omits user-turn attribution for a scheduled reminder in $sessionKey", ({ sessionKey, metadata }) => {
+    const reminder = new InboundMessage({ channel: "websocket", chatId: "chat-1", content: "Scheduled reminder", metadata });
+    const turn = inboundBillingTurn(reminder, sessionKey, "previous-user-turn");
+    const account = new OpenAICompatProvider({ spec, apiBase: "http://127.0.0.1/v1", apiKey: "fake" });
+    const body = billingScope.run({ turn }, () => account.buildKwargs({
+      messages: [{ role: "user", content: reminder.content }],
+    }));
+    expect(body).not.toHaveProperty("billingTurn");
+  });
   it.each(["GENERATE_TITLE", "SESSION_DAG"] as const)("labels %s only for the account gateway", billingOperation => {
     const args = { messages: [{ role: "user", content: "title input" }], billingOperation };
     const account = new OpenAICompatProvider({ spec, apiBase: "http://127.0.0.1/v1", apiKey: "fake" });
