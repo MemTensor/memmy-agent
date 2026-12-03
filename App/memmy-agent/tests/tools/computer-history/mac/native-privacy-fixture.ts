@@ -11,7 +11,7 @@ export function nativePrivacyFixture(directory: string): Record<string, any> {
   )), "utf8");
   const sourcePolicy = source.slice(source.indexOf("let separatelyAuthorizedSourceBundleIds:"), source.indexOf("func emit("));
   const classifier = source.slice(source.indexOf("let keyNames:"), source.indexOf("func characters("));
-  const weChatConsent = source.slice(source.indexOf("func excludesUnconsentedWeChat("), source.indexOf("func timestamp()"));
+  const weChatConsent = source.slice(source.indexOf("private let foregroundScopeLock"), source.indexOf("func timestamp()"));
   const focus = source.slice(source.indexOf("struct FocusSnapshot"), source.indexOf("func applicationEnvelope("));
   const resolver = source.slice(source.indexOf("func resolveTarget("), source.indexOf("func modifierList("));
   const callback = source.slice(source.indexOf("let callback:"), source.indexOf("// MARK: - Entry point"));
@@ -102,6 +102,8 @@ var fixtureLines: [String] = []
 func axTreeLines(window: AXUIElement) -> [String] { fixtureLines }
 ${sourcePolicy}
 ${classifier}
+let emitLock = NSLock()
+let historyNativeSessionId = "fixture"
 ${weChatConsent}
 ${focus}
 ${resolver}

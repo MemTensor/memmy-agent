@@ -180,6 +180,8 @@ func copyAXAttribute(_ app: AXUIElement, _ attribute: String, _ value: inout Any
 }
 func axElement(_ value: Any?) -> AXUIElement? { value as? AXUIElement }
 func CFEqual(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool { lhs === rhs }
+func applicationPayload() -> [String: Any] { ["pid": pid_t(1)] }
+func excludesUnconsentedWeChat(_ application: [String: Any]) -> Bool { false }
 ${production("func refreshFocusedElement(", "// Selected text is")}
 refreshFocusedElement(pid: 1)
 let stable = focusedElementGeneration == 5 && focusedElementCache === first

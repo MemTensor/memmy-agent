@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { redactSensitive } from "./redaction.js";
 import { captureGapRecord, nativeRecorderDiagnostic, recorderHealthReporter } from "./recorder-health.js";
 import { historyNativeCommand } from "./native-helper.js";
+import { readRecorderPolicy } from "./settings-store.js";
 import { WeChatHistoryConsentStore, defaultWeChatConsentFile } from "./wechat-consent.js";
 import { isWindows11, windowsObserverCommand } from "../win/win11.js";
 import { readBrowserAuthority } from "../browser-privacy.js";
@@ -24,9 +25,8 @@ import { applyWindowsBrowserPrivacy, normalizeWindowsKeyboardAction, previousCon
 import {
   BROWSER_BUNDLE_IDS,
   DEFAULT_OBSERVATION_SETTINGS,
-  SENSITIVE_MESSAGE_APP_BUNDLE_IDS,
+  isWeChatApplication,
   evaluateObservation,
-  parseObservationSettings,
   type ObservationSettings,
   type ObservationSubject,
 } from "./observation-settings.js";
@@ -364,28 +364,12 @@ function prepareAuthorizedAxSnapshot(ax: unknown, previous: AxBaseline | null): 
 // to infer printability from modifiers: a keyboard.text_input event is text by
 // construction, and secure-input windows never produce one.
 
-// The recorder decides with the same policy the service and the agent tools
-// describe. It used to carry a copy, because as a standalone script it could
-// not import one, and the copy drifted: it lacked the unconditional
-// exclusions, and read a missing default as "record nothing".
-function loadObservationSettings(file: string | undefined): ObservationSettings {
-  if (!file) return DEFAULT_OBSERVATION_SETTINGS;
-  try {
-    return parseObservationSettings(JSON.parse(fs.readFileSync(file, "utf8")));
-  } catch {
-    // An explicit policy that is temporarily unreadable must not revert to
-    // recording everything. The next event retries the current file.
-    return { memory: { syncEnabled: false }, observation: {
-      defaultApplicationBehavior: "do_not_observe",
-      defaultURLBehavior: "do_not_observe",
-      rules: [],
-    } };
-  }
-}
+type RecorderSubject = ObservationSubject & { teachSession?: string; historyConsent?: string };
 
-function observationSubject(event: HelperEvent): ObservationSubject {
+function observationSubject(event: HelperEvent): RecorderSubject {
   return {
     bundleId: appFrom(event).bundleId,
+    teachSession: event.weChatTeachSession, historyConsent: event.weChatHistoryConsent,
     browser: event.window?.browser === true,
     url: typeof event.window?.url === "string" ? event.window.url : null,
   };
@@ -535,7 +519,7 @@ async function captureScreenshot(file: string, width: number): Promise<string> {
 
 export async function run(
   argv: string[] = process.argv,
-  readPolicy = loadObservationSettings,
+  readPolicy = readRecorderPolicy,
   requireConsentTime = false,
 ): Promise<{ output: string; recordingId: string; events: number } | null> {
   const args = parseArgs(argv);
@@ -633,8 +617,9 @@ export async function run(
   let observationEpoch = 0;
   const invalidateObservation = () => { axBaseline = null; observationEpoch += 1; };
   const weChatConsent = new WeChatHistoryConsentStore();
+  const teachSession = requireConsentTime && args.sharedObserver ? path.basename(recordingDir) : undefined;
   let observationPolicyVersion: string | null = null;
-  const canObserve = (subject: ObservationSubject) => {
+  const canObserve = (subject: RecorderSubject) => {
     // Exclusions and the separate WeChat consent are keyed by app identity.
     // The native Mac helper uses "unknown" when it cannot resolve that key.
     if (!subject.bundleId || subject.bundleId.trim().toLowerCase() === "unknown") {
@@ -647,11 +632,15 @@ export async function run(
       invalidateObservation();
       observationPolicyVersion = version;
     }
-    const allowed = shouldObserve(settings, {
-      ...subject,
-      ...(subject.bundleId && SENSITIVE_MESSAGE_APP_BUNDLE_IDS.has(subject.bundleId.toLowerCase())
-        ? { weChatChatAccess: weChatConsent.read().enabled } : {}),
-    });
+    let weChatChatAccess = false;
+    if (isWeChatApplication(subject.bundleId)) {
+      if (teachSession) weChatChatAccess = subject.teachSession === teachSession;
+      else {
+        const consent = weChatConsent.read();
+        weChatChatAccess = consent.enabled && (!args.sharedObserver || consent.consentId === subject.historyConsent);
+      }
+    }
+    const allowed = shouldObserve(settings, { ...subject, weChatChatAccess });
     if (!allowed) invalidateObservation();
     return allowed;
   };

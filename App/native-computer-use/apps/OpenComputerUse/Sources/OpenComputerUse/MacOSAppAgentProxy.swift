@@ -72,10 +72,10 @@ enum MacOSAppAgentProxy {
             FileHandle.standardOutput.write(data + Data([10]))
             return EXIT_SUCCESS
         }
-        guard arguments.isEmpty else {
+        guard arguments.isEmpty || arguments == ["--shared-observer"] else {
             throw OpenComputerUseCLIError(message: "Unknown Memmy Computer History argument")
         }
-        try client.streamHistory()
+        try client.streamHistory(shared: !arguments.isEmpty)
         return EXIT_SUCCESS
     }
 
@@ -345,7 +345,7 @@ private final class AppAgentConnection: @unchecked Sendable {
         while let line = readAgentLine(file) {
             if let request = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                request["kind"] as? String == "historyObserve" {
-                runHistoryStream(file: file)
+                runHistoryStream(file: file, shared: request["shared"] as? Bool == true)
                 return
             }
             let response = handle(requestLine: line)
@@ -415,7 +415,7 @@ private final class AppAgentConnection: @unchecked Sendable {
         }
     }
 
-    private func runHistoryStream(file: UnsafeMutablePointer<FILE>) {
+    private func runHistoryStream(file: UnsafeMutablePointer<FILE>, shared: Bool) {
         guard let output = fdopen(dup(fileno(file)), "w") else {
             writeAgentLine(["error": "Could not open the History event stream"], to: file)
             return
@@ -426,7 +426,7 @@ private final class AppAgentConnection: @unchecked Sendable {
         // stops or its host dies, EOF tears down the event tap immediately.
         let startError: Error? = DispatchQueue.main.sync {
             do {
-                try startHistoryRecorder(output: writer.event)
+                try startHistoryRecorder(shared: shared, output: writer.event)
                 return nil
             } catch { return error }
         }
@@ -438,7 +438,12 @@ private final class AppAgentConnection: @unchecked Sendable {
         while let line = readAgentLine(file) {
             guard line.utf8.count <= 512,
                   let request = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  request["kind"] as? String == "checkpoint", let id = request["id"] as? String,
+                  let kind = request["kind"] as? String else { continue }
+            if shared, kind == "foreground.scope", let history = request["history"] as? Bool, let teach = request["teach"] as? String {
+                setHistoryForegroundScope(history: history, teach: teach)
+                continue
+            }
+            guard kind == "checkpoint", let id = request["id"] as? String,
                   UUID(uuidString: id)?.uuidString.lowercased() == id else { continue }
             DispatchQueue.main.sync { checkpointHistoryRecorder(id: id) }
         }
@@ -664,8 +669,8 @@ private final class AppAgentSocketClient: @unchecked Sendable {
         return processStartTime + 0.5 >= modifiedAt.timeIntervalSince1970
     }
 
-    func streamHistory() throws {
-        writeAgentLine(["kind": "historyObserve"], to: file)
+    func streamHistory(shared: Bool) throws {
+        writeAgentLine(["kind": "historyObserve", "shared": shared], to: file)
         guard let line = readAgentLine(file),
               let response = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
         else {
@@ -681,8 +686,9 @@ private final class AppAgentSocketClient: @unchecked Sendable {
         // blocking event reader and controls travelling over the same socket.
         let controlFD = dup(fileno(file))
         guard controlFD >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        let controls = HistoryControlInput(fileDescriptor: STDIN_FILENO, onCheckpoint: { id in
-            let data = Data(("{\"kind\":\"checkpoint\",\"id\":\"\(id)\"}\n").utf8)
+        @Sendable func sendControl(_ value: [String: Any]) {
+            guard let line = try? JSONSerialization.data(withJSONObject: value) else { return }
+            let data = line + Data([10])
             data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 var position = 0
@@ -693,7 +699,10 @@ private final class AppAgentSocketClient: @unchecked Sendable {
                     position += count
                 }
             }
-        }, onEnd: { _ = shutdown(controlFD, SHUT_WR) }, onClose: { _ = Darwin.close(controlFD) })
+        }
+        let controls = HistoryControlInput(fileDescriptor: STDIN_FILENO, onScope: { history, teach in
+            if shared { sendControl(["kind": "foreground.scope", "history": history, "teach": teach]) }
+        }, onCheckpoint: { id in sendControl(["kind": "checkpoint", "id": id]) }, onEnd: { _ = shutdown(controlFD, SHUT_WR) }, onClose: { _ = Darwin.close(controlFD) })
         defer { controls.cancel() }
         while let eventLine = readAgentLine(file) {
             FileHandle.standardOutput.write(Data((eventLine + "\n").utf8))

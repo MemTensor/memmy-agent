@@ -8,11 +8,11 @@ import { CONTINUOUS_RECORDER_CAPABILITY, RECORDER_MARKER_REPAIR_EXIT, RecorderRo
 import { computerHistoryPermissionError } from "../../computer-use/mac-permission-settings.js";
 import { isMacNativeRuntimeSupported } from "../../computer-use/mac-native-runtime-support.js";
 import {
-  ObservationSettingsStore,
+  ObservationSettingsStore, readRecorderPolicy,
 } from "./settings-store.js";
 import {
   DEFAULT_OBSERVATION_SETTINGS,
-  SENSITIVE_MESSAGE_APP_BUNDLE_IDS,
+  isWeChatApplication,
   evaluateObservation,
   parseObservationSettings,
   type ObservationSettings,
@@ -1478,7 +1478,7 @@ export class ComputerHistoryDemoService {
       try {
         const apps: unknown = JSON.parse(declared);
         if (Array.isArray(apps)) {
-          if (apps.some(app => typeof app === "string" && SENSITIVE_MESSAGE_APP_BUNDLE_IDS.has(app.toLowerCase()))) return "wechat";
+          if (apps.some(app => typeof app === "string" && isWeChatApplication(app))) return "wechat";
           if (apps.length && apps.every(app => typeof app === "string" && app.toLowerCase() !== "unknown"
             && /^[\w-]+(?:\.[\w-]+)*$/u.test(app))) return "other";
         }
@@ -1877,7 +1877,11 @@ export class ComputerHistoryDemoService {
       // Windows requires native window proof; filtered extension focus adds a
       // corroboration/veto rather than granting permission to unknown windows.
       ...(process.platform === "win32" ? ["--browser-authority", this.browserAuthorityPath] : []),
-    ], { continuousOutput: true });
+    ], { continuousOutput: true, recipient: { kind: "history", since: Date.now(), permits: (subject, consentId, occurredAt) => {
+      const consent = this.weChatConsent.read();
+      return consent.enabled && consent.consentId === consentId && occurredAt > Date.parse(consent.consentedAt ?? "")
+        && evaluateObservation(readRecorderPolicy(this.observationSettings.filePath, occurredAt), { ...subject, weChatChatAccess: true }).observe;
+    } } });
     segment.child = child;
     this.recorderSegments.set(child, segment);
     // A failed write reports via both its callback and the stream's error

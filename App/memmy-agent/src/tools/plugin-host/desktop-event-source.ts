@@ -10,12 +10,15 @@ import { CaptureCoverageGaps } from "../computer-history/core/coverage-gaps.js";
 import { defaultSettingsFile } from "../computer-history/mac/settings-store.js";
 
 export const desktopEventSource: EventCaptureSource = {
-  async acquireEventCapture(directory, consentedAt) {
+  async acquireEventCapture(directory, consentedAt, endTime) {
     const file = path.join(directory, "desktop-input.jsonl");
     const script = fileURLToPath(new URL("./record-demonstration.js", import.meta.url));
     const child = startEventWriter(script, ["--out", file, "--no-screenshots", "--capture-search-text", "--capture-text",
       "--consented-at", new Date(consentedAt).toISOString(),
-      ...(process.platform === "win32" ? ["--browser-authority", path.join(path.dirname(defaultSettingsFile()), "browser-authority.json")] : [])]);
+      ...(process.platform === "win32" ? ["--browser-authority", path.join(path.dirname(defaultSettingsFile()), "browser-authority.json")] : [])], { recipient: {
+        kind: "teach", directory, session: path.basename(directory), since: consentedAt,
+        until: endTime ?? (() => Infinity),
+      } });
     child.stderr.resume();
     let alive = true, ready = false, heartbeat = 0;
     const closed = new Promise<void>(resolve => child.once("close", () => { alive = false; resolve(); }));
