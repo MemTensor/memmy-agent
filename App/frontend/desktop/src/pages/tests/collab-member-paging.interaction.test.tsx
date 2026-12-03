@@ -180,6 +180,70 @@ describe("collab board member paging", () => {
     expect(button("展开更多成员任务")).toBeTruthy();
   });
 
+  it("shows only members included in the loaded task windows, including members with zero tasks", async () => {
+    const project = { ...CLOUD_PROJECT, memberCount: 51 };
+    const members = Array.from({ length: 51 }, (_, index) => ({
+      userId: String(index + 1), name: `自测成员 ${index + 1}`, mine: index === 0
+    }));
+    const firstTask = task("s-mine", 1, "自测成员 1", true, "2026-10-23T03:00:00.000Z");
+    const lastTask = task("s-last", 51, "自测成员 51", false, "2026-10-21T03:00:00.000Z");
+    mocks.listMembers.mockResolvedValue({ canManage: false, members, requests: [] });
+    mocks.listSessions.mockImplementation(async (_id: string, options: { offsetMembers?: number } = {}) =>
+      options.offsetMembers === 50
+        ? { project, sessions: [lastTask], total: 1, memberCounts: { "51": 1 }, membersLoaded: 51, membersTotal: 51 }
+        : {
+            project,
+            sessions: [firstTask],
+            total: 1,
+            memberCounts: Object.fromEntries(members.slice(0, 50).map((member) => [member.userId, member.mine ? 1 : 0])),
+            membersLoaded: 50,
+            membersTotal: 51
+          }
+    );
+    const group = (name: string) => container.querySelector(`[data-collab-member-group="member:${name}"]`);
+
+    await renderBoard();
+
+    expect(container.querySelectorAll("[data-collab-member-group]")).toHaveLength(50);
+    expect(group("自测成员 50")?.textContent).toContain("暂无任务");
+    expect(group("自测成员 51")).toBeNull();
+
+    await act(async () => button("展开更多成员任务")!.click());
+
+    expect(container.querySelectorAll("[data-collab-member-group]")).toHaveLength(51);
+    expect(group("自测成员 51")?.textContent).toContain("任务 s-last");
+    expect(button("展开更多成员任务")).toBeNull();
+  });
+
+  it("continues after the last loaded member when polling rereads only the first window", async () => {
+    const project = { ...CLOUD_PROJECT, memberCount: 111 };
+    const firstTask = task("s-mine", 7, "我", true, "2026-10-23T03:00:00.000Z");
+    mocks.listSessions.mockImplementation(async (_id: string, options: { offsetMembers?: number; members?: number } = {}) => ({
+      project,
+      sessions: options.offsetMembers ? [] : [firstTask],
+      total: options.offsetMembers ? 0 : 1,
+      memberCounts: options.offsetMembers ? {} : { "7": 1 },
+      membersLoaded: Math.min(111, (options.offsetMembers ?? 0) + (options.members ?? 50)),
+      membersTotal: 111
+    }));
+    await renderBoard();
+    for (let index = 0; index < 6; index += 1) {
+      await act(async () => button("展开更多成员任务")!.click());
+    }
+
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    try {
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(mocks.listSessions).toHaveBeenLastCalledWith(CLOUD_PROJECT.id, { members: 50, perMember: 5 });
+    } finally {
+      hidden.mockRestore();
+    }
+
+    await act(async () => button("展开更多成员任务")!.click());
+    expect(mocks.listSessions).toHaveBeenLastCalledWith(CLOUD_PROJECT.id, { offsetMembers: 110, members: 10, perMember: 5 });
+    expect(button("展开更多成员任务")).toBeNull();
+  });
+
   it("refreshes the member count during sync and on completion with the same five rows", async () => {
     vi.useFakeTimers();
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);

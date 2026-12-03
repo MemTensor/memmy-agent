@@ -763,9 +763,9 @@ const CollabBoard = memo(function CollabBoard(props: {
    */
   const applyPage = useCallback((next: CollabSessionPage) => {
     setPage((current) => (sameSessionPage(current, next) ? current : next));
-    // How many members this window carried: the first read says 50, a section reload keeps what was already there,
-    // and "show more members" replaces it with the new total.
-    if (typeof next.membersLoaded === "number") setLoadedMembers(next.membersLoaded);
+    // A bounded poll can reread the first window after more members have already been loaded.
+    const membersLoaded = next.membersLoaded;
+    if (typeof membersLoaded === "number") setLoadedMembers((current) => Math.max(current, membersLoaded));
     replaceCollabProject(next.project);
   }, []);
 
@@ -1144,6 +1144,7 @@ const CollabBoard = memo(function CollabBoard(props: {
     // all belong to the board that was open before.
     setExtraMembers(EMPTY_EXTRA_MEMBERS);
     setLoadedMembers(0);
+    setLoadingMembers(false);
     setSectionRows(NO_SESSIONS);
     setLoadingSections(new Set());
     setRevealedRows(new Map());
@@ -1300,6 +1301,7 @@ const CollabBoard = memo(function CollabBoard(props: {
     () => (page?.memberCounts === undefined ? extraMembers.counts : { ...extraMembers.counts, ...page.memberCounts }),
     [page, extraMembers.counts]
   );
+  const hasMemberWindow = page?.memberCounts !== undefined;
   /**
    * Whether members beyond the loaded windows exist, from the two numbers the cloud sends: members carried so
    * far, and the project's member total.
@@ -1400,8 +1402,10 @@ const CollabBoard = memo(function CollabBoard(props: {
    * The decided order is kept in a ref so polls during this visit do not reorder it; only newly appearing people are appended. Recomputed when the project changes.
    */
   const memberGroups = useMemo<MemberGroup[]>(() => {
-    // Do not add empty sections while searching: a search returns a batch of tasks, and giving every unmatched member a "0" row would dilute the result.
-    const groups = groupByMember(sessions ?? [], query ? [] : boardMembers);
+    // The full roster also powers membership controls. Only a loaded task window confirms a member's zero-task state.
+    const members = query || sessions === null ? [] : boardMembers.filter((member) =>
+      !hasMemberWindow || Object.hasOwn(memberCounts, member.userId));
+    const groups = groupByMember(sessions ?? [], members);
     const scope = sharedId ?? project?.id ?? "";
     if (groupOrderRef.current.scope !== scope) {
       groupOrderRef.current = { scope, order: new Map() };
@@ -1413,7 +1417,7 @@ const CollabBoard = memo(function CollabBoard(props: {
       if (!order.has(group.key)) order.set(group.key, order.size);
     }
     return ranked.sort((left, right) => (order.get(left.key) ?? 0) - (order.get(right.key) ?? 0));
-  }, [boardMembers, project?.id, query, sessions, sharedId]);
+  }, [boardMembers, hasMemberWindow, memberCounts, project?.id, query, sessions, sharedId]);
 
   /** Whether any section on the board has tasks: with none, the toolbar needs no collapse entry. */
   const groupsWithTasks = useMemo(() => memberGroups.some((group) => group.sessions.length > 0), [memberGroups]);
@@ -1952,17 +1956,19 @@ const CollabBoard = memo(function CollabBoard(props: {
         members: MEMBER_WINDOW_STEP,
         perMember: MEMBER_GROUP_ROWS
       });
+      if (sessionViewRef.current.sharedId !== sharedId) return;
       setExtraMembers((current) => ({
         sessions: mergeLoadedSessions([current.sessions, page.sessions]),
         counts: { ...current.counts, ...(page.memberCounts ?? {}) }
       }));
       // The cloud reports the members carried by this request, skipped included; a backend that does not send it
       // still advanced by one window.
-      setLoadedMembers(page.membersLoaded ?? loadedMembers + MEMBER_WINDOW_STEP);
+      const membersLoaded = page.membersLoaded ?? loadedMembers + MEMBER_WINDOW_STEP;
+      setLoadedMembers((current) => Math.max(current, membersLoaded));
     } catch (cause) {
-      showToast(messageOf(cause));
+      if (sessionViewRef.current.sharedId === sharedId) showToast(messageOf(cause));
     } finally {
-      setLoadingMembers(false);
+      if (sessionViewRef.current.sharedId === sharedId) setLoadingMembers(false);
     }
   }
 
