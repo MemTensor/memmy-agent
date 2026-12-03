@@ -24,7 +24,8 @@ it.each(["turns/start", "memory/search"])("starts local and project recall in pa
   const remote = vi.spyOn(projects, "call").mockImplementation(async path => {
     if (path !== "search") return {};
     await running;
-    return { project_evidence_list: [{ project_id: "A", window_key: "w1", content: "restored-v1" }] };
+    return { project_mem: { topics: [], decisions: [], experiences: [], timelines: [], episodes: [],
+      messages: [{ project_id: "A", conversation_id: "conv", message_id: "m1", content: "restored-v1", relativity: 1 }] } };
   });
   const { url, server } = await listenMemoryHttpServer({ service, projectMemory: projects, apiKey: "memory-test", port: 0, startAgentSourceAutomation: false });
   const post = (path: string, body: object) => fetch(`${url}/api/v1/${path}`, {
@@ -122,9 +123,18 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     expect((await post("memory/search", input)).injectedContext).toContain("HTTP 409");
     expect((await post("project-memory/item", { ...input, memory_id: recall.projectMemory.selectedIds.find(id => id.startsWith("project:A:")).split(":")[2], project_id: "A" })).content.topic_summary).toBe(answer);
     const toolSearch = await post("memory/search", { ...input, query: "restored-v1", verbose: true });
-    expect(toolSearch.injectedContext).toContain("rollback");
-    const ref = toolSearch.debug.projectMemory.selectedIds.find(id => id.startsWith("project:A:"));
-    const detail = await post("project-memory/item", { ...input, project_id: "A", memory_id: ref.split(":")[2] });
+    expect(toolSearch.injectedContext).toContain("restored-v1");
+    const messageRef = toolSearch.debug.projectMemory.selectedIds.find(id => id.startsWith("project-message:A:"));
+    const [, , sourceConversation, messageId] = messageRef.split(":").map(decodeURIComponent);
+    expect(sourceConversation).toBe("memmy-agent:memmy-1");
+    expect(state.db.prepare("SELECT origin FROM project_memory_references WHERE project=? AND memory=? AND kind='message'")
+      .get("A", messageId)?.origin).toBe(sourceConversation);
+
+    // A turn recorded by an older client can still open its scoped window reference.
+    const windowId = "w-" + messageId;
+    state.db.prepare("INSERT INTO project_memory_references(account,source,conversation,turn,project,memory,origin,kind) VALUES(?,?,?,?,?,?,?,?)")
+      .run("test", input.source, input.sessionId, input.turnId, "A", windowId, sourceConversation, "window");
+    const detail = await post("project-memory/item", { ...input, project_id: "A", memory_id: windowId });
     expect(detail.kind).toBe("window");
     expect(detail.content.content).toContain("rollback");
     expect(detail.content.content).toContain("restored-v1");
@@ -133,7 +143,7 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     ]);
     const inputSource = detail.content.source_refs[0];
     const inputPage = await post("project-memory/item", {
-      ...input, project_id: "A", memory_id: ref.split(":")[2],
+      ...input, project_id: "A", memory_id: windowId,
       source_read: { message_id: inputSource.message_id, source_path: inputSource.source_path, limit: 64 }
     });
     expect(inputPage.kind).toBe("source");
@@ -145,11 +155,7 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
       expect(implicitTurn.turnId).toMatch(/^turn_/);
       expect(implicitTurn.status).toContain("local_unavailable");
       expect(implicitTurn.injectedContext.markdown).toContain("restored-v1");
-      const selectedRef = implicitTurn.projectMemory.selectedIds.find(id => id.startsWith("project:A:"));
-      const recovered = await post("project-memory/item", {
-        ...input, turnId: implicitTurn.turnId, project_id: "A", memory_id: selectedRef.split(":")[2]
-      });
-      expect(recovered.content.content).toContain("restored-v1");
+      expect(implicitTurn.projectMemory.selectedIds).toContain(messageRef);
     } finally {
       startTurn.mockRestore();
     }

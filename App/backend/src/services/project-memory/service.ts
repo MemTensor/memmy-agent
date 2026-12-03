@@ -232,9 +232,10 @@ export class ProjectMemoryService {
 
   async topics(a: Account, input: { project_id: string; page: number; size: number }) {
     const data = await this.request(a, "topics", input);
-    const topics = rows(data.topics);
+    const { topic_detail_list, ...page } = data;
+    const topics = records.parse(topic_detail_list ?? data.topics);
     if (topics.some(t => t.project_id !== input.project_id)) throw error("not_found", "Project mismatch");
-    return { ...data, topics };
+    return { page: input.page, size: input.size, ...page, topics };
   }
 
   async detail(a: Account, type: "topics" | "status", id: string, project?: string) {
@@ -274,10 +275,22 @@ export class ProjectMemoryService {
     if (origin) params.set("source_conversation_id", origin);
     if (kind) params.set("kind", kind);
     const data = await this.request(a, "items/" + segment(id) + "?" + params);
+    if (data.project_id !== project) throw error("not_found", "Project memory item unavailable");
+    // The gateway adds project_id after authorizing the algorithm's single detail object.
+    if (data.id === id && !origin && !kind && data.space_id && !data.memory_id) {
+      let detailKind: string;
+      if (Array.isArray(data.decisions)) detailKind = "topic";
+      else if (typeof data.topic_id === "string" && typeof data.time === "string") {
+        if (data.card) detailKind = "experience";
+        else if (data.source) detailKind = "decision";
+        else detailKind = "timeline";
+      } else throw error("memory_layer_unavailable", "Invalid project memory detail");
+      return { project_id: project, memory_id: id, kind: detailKind, content: data };
+    }
     const content = record.safeParse(data.content);
     const source = data.conversation_key ?? (content.success ? content.data.conversation_key : undefined);
     if ((origin && origin !== source) || (kind && data.kind !== kind)) throw error("not_found", "Project evidence mismatch");
-    if (data.memory_id !== id || data.project_id !== project) throw error("not_found", "Project memory item unavailable");
+    if (data.memory_id !== id) throw error("not_found", "Project memory item unavailable");
     if (!("content" in data)) throw error("memory_layer_unavailable", "Missing project memory content");
     return data;
   }
