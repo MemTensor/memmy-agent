@@ -263,6 +263,28 @@ describe("PluginService", () => {
     );
   });
 
+  it("rejects invalid email formats in plugin configuration", async () => {
+    const emailRelease: PluginRelease = { manifest: {
+      ...release.manifest,
+      id: "com.example.email-config",
+      configSchema: {
+        type: "object",
+        required: ["contactEmail"],
+        properties: { contactEmail: { type: "string", format: "email" } },
+        additionalProperties: false
+      }
+    } };
+    const { service } = createContext([emailRelease]);
+    await service.install(emailRelease.manifest.id);
+
+    expect(() => service.configure(emailRelease.manifest.id, {
+      config: { contactEmail: "not-an-email" }
+    })).toThrow(/Invalid plugin config/);
+    expect(service.configure(emailRelease.manifest.id, {
+      config: { contactEmail: "user@example.com" }
+    }).config).toEqual({ contactEmail: "user@example.com" });
+  });
+
   it("installs, configures, approves, enables, disables, and uninstalls", async () => {
     const { service, runtimeHost, artifactManager, skillManager } = createContext();
     expect((await service.install(release.manifest.id)).state).toBe("pending_approval");

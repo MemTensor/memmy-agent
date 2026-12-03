@@ -92,8 +92,10 @@ describe("conversation feature integration", () => {
     } }]);
     await act(async () => render(language));
     expect(features.commandItems).toEqual([{
-      command: "/literature-review", title, description, argHint, icon: "activity", synthetic: true
+      command: "/literature-review", title, description, argHint, icon: "activity", synthetic: true, group: "plugin",
+      skillName: "literature-review"
     }]);
+    expect(features.commandSkillIds).toEqual(["literature-review"]);
   });
 
   it("keeps legal shortcuts out of empty and unrelated conversations", async () => {

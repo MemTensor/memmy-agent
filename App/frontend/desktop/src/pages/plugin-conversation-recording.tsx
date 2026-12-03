@@ -10,15 +10,22 @@ import { Button } from "../components/button.js";
 import { TeachModePermissionPrompt } from "./teach-mode-permission-prompt.js";
 import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { TEACH_MODE_PLUGIN_ID } from "../lib/teach-mode-plugin.js";
+import { deliverTeachRecordingFinish, pendingTeachRecordingFinish, TEACH_RECORDING_FINISHED_EVENT } from "../lib/teach-recording-finished.js";
 import type { MemmyAgentClient } from "../api/memmy-agent-client.js";
 
-export function PluginConversationRecording({ client, agentClient, config, plugins, conversationId: currentConversationId, onPrompt }: {
-  client?: PluginsClient; agentClient?: MemmyAgentClient; config?: RuntimeConfig; plugins: InstalledPlugin[]; conversationId: string | null; onPrompt: (text: string) => void;
+export function PluginConversationRecording({ client, agentClient, config, plugins, conversationId: currentConversationId,
+  onPrompt, agentBusy = false, autoDeliveryReady = true }: {
+  client?: PluginsClient; agentClient?: MemmyAgentClient; config?: RuntimeConfig; plugins: InstalledPlugin[]; conversationId: string | null;
+  onPrompt: (text: string, clientRequestId?: string) => Promise<boolean>;
+  /** The agent is already working in this conversation, for example after the user said they were done. */
+  agentBusy?: boolean;
+  /** Hidden HomePage surfaces do not send for a chat the person is not viewing. */
+  autoDeliveryReady?: boolean;
 }) {
   const { t } = useTranslation();
   const conversationId = currentConversationId?.replace(/^websocket:/, "") ?? null;
   const [sessions, setSessions] = useState<Array<{ plugin: InstalledPlugin; session: EventCaptureSession; presentation?: PluginConversationPresentation }>>([]);
-  const [permissionAlert, setPermissionAlert] = useState<{ plugin: InstalledPlugin; required: string[] } | null>(null);
+  const [permissionAlert, setPermissionAlert] = useState<{ plugin: InstalledPlugin; required: string[]; restartRequired: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false), [notice, setNotice] = useState("");
   const [endingAt, setEndingAt] = useState<number | null>(null);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
@@ -28,6 +35,38 @@ export function PluginConversationRecording({ client, agentClient, config, plugi
   const mutationEpoch = useRef(0);
   const busyRef = useRef(false);
   const key = plugins.filter(p => p.state === "active" && p.manifest.conversation).map(p => `${p.id}:${p.version}`).join("|");
+  const latest = useRef({ onPrompt, agentBusy });
+  latest.current = { onPrompt, agentBusy };
+  // Endings are stored before the event is raised. Replay when this conversation
+  // returns to the main page and its Agent can accept a new message.
+  useEffect(() => {
+    if (!conversationId || agentBusy || !autoDeliveryReady) return;
+    let live = true, sending = false, failures = 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const flush = async () => {
+      if (!live || sending || latest.current.agentBusy) return;
+      const item = pendingTeachRecordingFinish(conversationId);
+      if (!item) return;
+      sending = true;
+      const accepted = await deliverTeachRecordingFinish(item, latest.current.onPrompt);
+      sending = false;
+      if (!live) return;
+      if (accepted) { failures = 0; retry = setTimeout(() => void flush(), 0); }
+      else {
+        // A disconnected or rejected send stays queued. Focus or a state
+        // change retries promptly; the timer backs off to avoid error spam.
+        failures += 1;
+        retry = setTimeout(() => void flush(), Math.min(5 * 60_000, 15_000 * 2 ** Math.min(failures - 1, 5)));
+      }
+    };
+    const onFinished = () => { if (retry) clearTimeout(retry); void flush(); };
+    window.addEventListener(TEACH_RECORDING_FINISHED_EVENT, onFinished);
+    window.addEventListener('focus', onFinished);
+    void flush();
+    return () => { live = false; if (retry) clearTimeout(retry);
+      window.removeEventListener(TEACH_RECORDING_FINISHED_EVENT, onFinished);
+      window.removeEventListener('focus', onFinished); };
+  }, [conversationId, agentBusy, autoDeliveryReady]);
   useEffect(() => { setNotice(""); setConfirmingDiscard(false); }, [conversationId]);
   useEffect(() => {
     let active = true, pending = false;
@@ -44,10 +83,10 @@ export function PluginConversationRecording({ client, agentClient, config, plugi
             { conversationId, input: { action: "status" }, origin: "user", background: true });
           if (response.event.type === "error") { notifyPluginChange(); throw new Error(response.event.message); }
           const output = response.event.type === "result" ? response.event.output as { sessions?: unknown[]; permissionAlert?: unknown } : {};
-          const alert = output.permissionAlert as { required?: unknown } | null | undefined;
+          const alert = output.permissionAlert as { required?: unknown; restartRequired?: unknown } | null | undefined;
           return { sessions: (output.sessions ?? []).map(raw => ({ plugin, session: EventCaptureSessionSchema.parse(raw), presentation: PluginConversationPresentationSchema.optional().parse((raw as { presentation?: unknown }).presentation) })),
             alert: alert && Array.isArray(alert.required)
-              ? { plugin, required: alert.required.filter((value): value is string => typeof value === "string") } : null };
+              ? { plugin, required: alert.required.filter((value): value is string => typeof value === "string"), restartRequired: alert.restartRequired === true } : null };
         }));
         if (active && epoch === mutationEpoch.current) {
           setSessions(results.flatMap(result => result.sessions).filter(item => item.session.conversationId === conversationId));
@@ -76,12 +115,15 @@ export function PluginConversationRecording({ client, agentClient, config, plugi
     return () => { active = false; clearInterval(timer); connection?.close(); window.removeEventListener("memmy:plugins-changed", changed); };
   }, [client, config, conversationId, key]);
   const resumeAfterPermission = async (plugin: InstalledPlugin) => {
-    setPermissionAlert(null);
     if (!client || !conversationId) return;
-    await client.invoke(plugin.id, plugin.manifest.conversation!.recordingCapabilityId,
-      { conversationId, origin: "user", input: { action: "permission-alert", pending: false } }).catch(() => undefined);
-    // The Agent owns the recording tool call, so it resumes the turn instead of the user.
-    onPrompt(t("plugins.teachPermission.resumePrompt"));
+    try {
+      const response = await client.invoke(plugin.id, plugin.manifest.conversation!.recordingCapabilityId,
+        { conversationId, origin: "user", input: { action: "dismiss-permission" } });
+      if (response.event.type === "error") throw new Error(response.event.message);
+      setPermissionAlert(null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
   };
   const selected = sessions.filter(item => item.plugin.id !== TEACH_MODE_PLUGIN_ID && item.session.conversationId === conversationId).sort((a, b) => Number(["starting", "recording", "finalizing"].includes(b.session.state)) - Number(["starting", "recording", "finalizing"].includes(a.session.state))
     || b.session.startedAt.localeCompare(a.session.startedAt))[0];
@@ -118,6 +160,7 @@ export function PluginConversationRecording({ client, agentClient, config, plugi
   }
   if (permissionAlert && agentClient) return <TeachModePermissionPrompt
     client={agentClient}
+    restartRequired={permissionAlert.restartRequired}
     onDismiss={() => void resumeAfterPermission(permissionAlert.plugin)} />;
   if (!selected) return error || notice ? <div className="mx-4 my-2 text-sm" role={error ? "alert" : "status"}>{error ?? notice}</div> : null;
   const { session, presentation } = selected, recording = session.state === "recording";

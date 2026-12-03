@@ -88,6 +88,7 @@ const CLOUD_COMPOSIO_TOOLKIT_UNSUPPORTED_CODE = 60021;
 const CLOUD_EMAIL_VERIFICATION_CODE_START = 40110;
 const CLOUD_EMAIL_VERIFICATION_CODE_END = 40120;
 const CLOUD_EMAIL_RATE_LIMIT_CODES = new Set([40112, 40113, 40114, 40115]);
+const PHONE_VERIFICATION_PATH = "/api/agentUser/sendPhoneVerification";
 
 export interface CreateHttpCloudClientOptions {
   /** Base url. */
@@ -129,7 +130,7 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
     },
 
     async sendPhoneCode(input: SendPhoneCodeInput): Promise<void> {
-      await requestBoolean(fetchImpl, baseUrl, timeoutMs, "/api/agentUser/sendPhoneVerification", {
+      await requestBoolean(fetchImpl, baseUrl, timeoutMs, PHONE_VERIFICATION_PATH, {
         body: {
           phoneNumber: input.phoneNumber,
           zhEnv: input.zhEnv
@@ -518,8 +519,21 @@ async function requestBoolean(
 ): Promise<void> {
   const data = await requestCloudData<boolean>(fetchImpl, baseUrl, timeoutMs, path, options);
   if (data !== true) {
+    logPhoneVerificationFailure(path, "unexpected_data", null, 0);
     throw new Error("Cloud verification response was not true");
   }
+}
+
+function logPhoneVerificationFailure(
+  path: string,
+  stage: "transport" | "response" | "unexpected_data",
+  httpStatus: number | null,
+  cloudCode: number | null,
+): void {
+  if (path !== PHONE_VERIFICATION_PATH) return;
+  // The phone number, request body, device ID, and cloud message must never
+  // enter logs, even when the upstream includes them in an error response.
+  console.warn("[account] phone verification send failed", { stage, httpStatus, cloudCode });
 }
 
 /**
@@ -552,10 +566,15 @@ async function requestCloudData<T>(
     },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
     signal: AbortSignal.timeout(timeoutMs)
+  }).catch(error => {
+    logPhoneVerificationFailure(path, "transport", null, null);
+    throw error;
   });
   const envelope = await readCloudEnvelope(response);
 
   if (!response.ok || envelope.code !== 0) {
+    logPhoneVerificationFailure(path, "response", response.status,
+      Number.isSafeInteger(envelope.code) ? envelope.code : null);
     throw options.toError?.(response.status, envelope) ?? new Error(envelope.message || `Cloud request failed with HTTP ${response.status}`);
   }
 

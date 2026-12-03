@@ -793,8 +793,14 @@ export function AgentThreadPanel(props: {
                   ? <PluginRecordingPage session={props.pluginRecordingSession} onClose={props.onClosePluginRecording} /> : null
                 : props.recordingAuthenticated || (props.recordingSession && props.recordingSession.status !== "idle")
                   ? props.recordingSession ? <RecordingEntryPage session={props.recordingSession} /> : null
-                  : <div className="recording-sign-in"><LockKeyhole size={24} /><p>{t("recording.page.signInTitle")}</p>
-                    <button type="button" onClick={props.onRecordingSignIn}>{t("recording.page.signIn")}</button></div>
+                  : <div className="recording-sign-in">
+                    <div className="recording-sign-in__icon" aria-hidden="true">
+                      <AudioLines size={32} />
+                      <LockKeyhole className="recording-sign-in__lock" size={16} />
+                    </div>
+                    <h2>{t("recording.page.signInTitle")}</h2>
+                    {props.onRecordingSignIn ? <button type="button" onClick={props.onRecordingSignIn}>{t("recording.page.signIn")}</button> : null}
+                  </div>
               : <ThreadTabPreview key={activeTab.id} tab={activeTab} context={props.previewContext} />}
           </div>
         ) : null}

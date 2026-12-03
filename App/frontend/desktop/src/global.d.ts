@@ -136,6 +136,7 @@ declare global {
       updateTeachingRecordingControls?(state: { id: string; startedAt: string; state: 'starting' | 'recording' | 'finalizing'; conversationId: string; pluginId?: string; capabilityId?: string; labels: { stop: string; discard: string; drag: string; error?: string; confirmTitle?: string; confirmMessage?: string; confirmDiscard?: string; confirmCancel?: string } } | null): Promise<void>;
       onTeachingRecordingControlAction?(callback: (action: { id: string; action: 'stop' | 'cancel' }) => void): () => void;
       onTeachingRecordingControlsVisibility?(callback: (visible: boolean) => void): () => void;
+      onTeachingRecordingFinished?(callback: (finished: { id: string; conversationId: string; state: 'finalizing' | 'ready' | 'failed'; endReason: string | null; eventCount: number | null; source: 'control' | 'limit' | 'interruption' | 'conversation' }) => boolean): () => void;
       onMainWindowActionRequest(
         callback: (request: { id: string; action: "close" | "minimize" }) => void
       ): () => void;

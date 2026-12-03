@@ -67,6 +67,7 @@ import {
   type ToolTraceCategory,
 } from "../state/agent-tool-traces.js";
 import { AgentAttachmentCard, splitAgentAttachmentName } from "./agent-file-attachment-chip.js";
+import { CommandTokenText } from "./command-token.js";
 import { ErrorNoticeDetail } from "./error-notice-detail.js";
 import {
   formatAgentModelError,
@@ -661,7 +662,7 @@ const SingleMessage = memo(function SingleMessage(props: SingleMessageProps) {
                 className="agent-chat-bubble agent-chat-bubble--user max-w-full min-w-0 overflow-hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
                 data-agent-search-root=""
               >
-                {visibleContent}
+                <CommandTokenText text={visibleContent} />
               </div>
               {props.recallEvidenceTurnId && props.memoryRuntimeClient ? (
                 <TurnRecallEvidence

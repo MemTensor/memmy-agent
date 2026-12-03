@@ -172,6 +172,9 @@ export class AskQuestionTool extends Tool {
       "Use this instead of asking a plain-text multiple-choice question. Each question needs at least two options. " +
       "For each question, decide whether more than one option can apply and set allow_multiple accordingly. " +
       "Use true for lists such as which categories to add, and false for mutually exclusive choices. " +
+      "The card shows each prompt as its heading, so write the prompt as one short, direct question " +
+      "(about 30 Chinese characters or 15 English words at most). " +
+      "Put background, findings or a recap in your reply text before calling this tool, not in the prompt. " +
       "Only add option descriptions when they distinguish choices in a way the short labels cannot; omit repetitive or obvious descriptions. " +
       "This tool waits for the user's card response and returns the structured answers; continue the current task after it returns. " +
       "Do not use it for rhetorical questions, information you can discover yourself, or routine confirmations."
@@ -186,7 +189,7 @@ export class AskQuestionTool extends Tool {
           type: "string",
           minLength: 1,
           maxLength: 120,
-          description: "Optional concise heading for the question card.",
+          description: "Optional short topic of a few words, used by workflow cards and plain-text channels. The generic card shows the question prompt as its heading, so do not repeat the question here.",
         },
         context: {
           type: "object",
@@ -202,7 +205,12 @@ export class AskQuestionTool extends Tool {
             type: "object",
             properties: {
               id: { type: "string", minLength: 1, maxLength: 64 },
-              prompt: { type: "string", minLength: 1, maxLength: 500 },
+              prompt: {
+                type: "string",
+                minLength: 1,
+                maxLength: 500,
+                description: "The question itself, shown as the card heading. One short, direct question (about 30 Chinese characters or 15 English words at most); no background, findings or recap.",
+              },
               options: {
                 type: "array",
                 minItems: 2,

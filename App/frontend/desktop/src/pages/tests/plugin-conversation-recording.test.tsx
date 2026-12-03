@@ -4,12 +4,16 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InstalledPlugin, EventCaptureSession } from "@memmy/local-api-contracts";
 import type { PluginsClient } from "../../api/plugins-client.js";
+import type { MemmyAgentClient } from "../../api/memmy-agent-client.js";
 import { ApiRequestError } from "../../api/http.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
+import { dispatchTeachRecordingFinished, pendingTeachRecordingFinish,
+  resetTeachRecordingFinishQueueForTests, type TeachRecordingFinishSource } from "../../lib/teach-recording-finished.js";
 import { PluginConversationRecording } from "../plugin-conversation-recording.js";
 
 let node: HTMLDivElement, root: Root;
-beforeEach(() => { (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true; node = document.createElement("div"); document.body.appendChild(node); root = createRoot(node); });
+beforeEach(() => { resetTeachRecordingFinishQueueForTests(); (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  node = document.createElement("div"); document.body.appendChild(node); root = createRoot(node); });
 afterEach(async () => { await act(async () => root.unmount()); node.remove(); vi.useRealTimers(); });
 function fixture(pluginId = "fixture.capture") {
   const plugin = { id: pluginId, version: "0.2.0", state: "active", manifest: { name: "Capture Plugin",
@@ -18,21 +22,103 @@ function fixture(pluginId = "fixture.capture") {
   let session: EventCaptureSession = { schemaVersion: 1, id: "ba1142db-f861-4dca-8bff-f602d492d8db", pluginId, conversationId: "chat-a",
     goal: "记录实际操作", state: "recording", startedAt: new Date(Date.now() - 65_000).toISOString(), endedAt: null, eventCount: 0,
     eventTypes: {}, applications: [], eventsSha256: null, availability: "pending", limitations: [], error: null, ranges: [] };
-  const onPrompt = vi.fn(), invoke = vi.fn(async (_pluginId: string, _capability: string, input: any) => {
+  let permissionAlert: { required: string[]; restartRequired?: boolean } | null = null;
+  const onPrompt = vi.fn(async () => true), invoke = vi.fn(async (_pluginId: string, _capability: string, input: any) => {
     const action = input.input.action;
     if (action === "stop" || action === "cancel") session = { ...session, state: action === "stop" ? "ready" : "cancelled", endedAt: new Date().toISOString(),
       eventCount: 3, availability: "available", eventsSha256: "a".repeat(64) };
     const result = { ...session, ...(session.state === "ready" ? { presentation: { message: "插件提供的下一步说明", actions: [{ id: "continue", label: "继续处理", prompt: "$next-step " + session.id }] } } : {}) };
-    return { callId: "call", event: { type: "result", output: action === "status" ? { sessions: [result] } : result } };
+    return { callId: "call", event: { type: "result", output: action === "status" ? { sessions: [result], permissionAlert } : result } };
   });
   const client = { invoke, disable: vi.fn(async () => ({ ...plugin, state: "disabled" })) } as unknown as PluginsClient;
-  const render = (conversationId = "chat-a", list: InstalledPlugin[] = [plugin]) => act(async () => root.render(<I18nProvider language="zh-CN"><PluginConversationRecording
-    client={client} plugins={list} conversationId={conversationId} onPrompt={onPrompt} /></I18nProvider>));
+  const render = (conversationId = "chat-a", list: InstalledPlugin[] = [plugin], agentClient?: MemmyAgentClient) => act(async () => root.render(<I18nProvider language="zh-CN"><PluginConversationRecording
+    client={client} agentClient={agentClient} plugins={list} conversationId={conversationId} onPrompt={onPrompt} /></I18nProvider>));
   const click = async (label: string) => act(async () => [...node.querySelectorAll("button")].find(button => button.textContent === label)!.click());
   const refresh = (patch: Partial<EventCaptureSession>) => act(async () => { session = { ...session, ...patch }; window.dispatchEvent(new Event("memmy:plugins-changed")); });
-  return { plugin, client, invoke, onPrompt, render, click, refresh };
+  return { plugin, client, invoke, onPrompt, render, click, refresh,
+    setPermissionAlert: (next: typeof permissionAlert) => { permissionAlert = next; } };
 }
+describe("continuing after a Teach Mode recording ends", () => {
+  const finish = (id: string, conversationId = "chat-a", state: "finalizing" | "ready" | "failed" = "ready",
+    endReason = "recording_controls_stopped", source: TeachRecordingFinishSource = "control") => act(async () => {
+    dispatchTeachRecordingFinished({ id, conversationId, state, endReason, eventCount: 3, source },
+      state === 'failed' && source === 'interruption' ? '录制中断，检查原因和已录内容' : '录制结束，生成技能');
+  });
+  it("sends the next message once, and only in the conversation that recorded", async () => {
+    const f = fixture("teach-mode"); await f.render();
+    await finish("5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a", "chat-b");
+    expect(f.onPrompt).not.toHaveBeenCalled();
+    const id = "6d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
+    await finish(id);
+    await finish(id);
+    expect(f.onPrompt.mock.calls).toEqual([["录制结束，生成技能", id]]);
+  });
+  it("does not continue a recording that never started", async () => {
+    const f = fixture("teach-mode"); await f.render();
+    await finish("55c5c931-e21d-4125-9bc4-aa9cef14b603", "chat-a", "failed", "start_failed");
+    expect(f.onPrompt).not.toHaveBeenCalled();
+  });
+  it("asks the Agent to inspect a recording interrupted after capture began", async () => {
+    const f = fixture("teach-mode"); await f.render();
+    const id = "c5d80646-9a6c-4f46-97ed-8f2438f3d8fe";
+    await finish(id, "chat-a", "failed", "capture_failed", "interruption");
+    expect(f.onPrompt.mock.calls).toEqual([["录制中断，检查原因和已录内容", id]]);
+  });
+  it("continues while saving and does not send a second prompt if saving then fails", async () => {
+    const f = fixture("teach-mode"); await f.render();
+    const id = "48de47de-3669-477b-9de5-290a322224fb";
+    await finish(id, "chat-a", "finalizing");
+    await finish(id, "chat-a", "failed", "capture_failed");
+    expect(f.onPrompt.mock.calls).toEqual([["录制结束，生成技能", id]]);
+  });
+  it("does not add a second message when the Agent stopped the recording in conversation", async () => {
+    const f = fixture("teach-mode");
+    await act(async () => root.render(<I18nProvider language="zh-CN"><PluginConversationRecording
+      client={f.client} plugins={[f.plugin]} conversationId="chat-a" agentBusy onPrompt={f.onPrompt} /></I18nProvider>));
+    await finish("9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d", "chat-a", "finalizing", "recording_controls_stopped", "conversation");
+    expect(f.onPrompt).not.toHaveBeenCalled();
+  });
+  it("holds a control-bar ending while another Agent turn is busy, then sends it once", async () => {
+    const f = fixture("teach-mode"), id = "8a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+    await act(async () => root.render(<I18nProvider language="zh-CN"><PluginConversationRecording
+      client={f.client} plugins={[f.plugin]} conversationId="chat-a" agentBusy onPrompt={f.onPrompt} /></I18nProvider>));
+    await finish(id);
+    expect(f.onPrompt).not.toHaveBeenCalled();
+    expect(pendingTeachRecordingFinish('chat-a')?.id).toBe(id);
+    await f.render();
+    expect(f.onPrompt).toHaveBeenCalledExactlyOnceWith('录制结束，生成技能', id);
+  });
+  it("replays an ending after returning to its original conversation", async () => {
+    const f = fixture("teach-mode"), id = "7a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+    await f.render('chat-b');
+    await finish(id);
+    expect(f.onPrompt).not.toHaveBeenCalled();
+    await f.render('chat-a');
+    expect(f.onPrompt).toHaveBeenCalledExactlyOnceWith('录制结束，生成技能', id);
+  });
+  it("keeps an ending while the original chat is hidden on another page", async () => {
+    const f = fixture("teach-mode"), id = "6a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+    await act(async () => root.render(<I18nProvider language="zh-CN"><PluginConversationRecording
+      client={f.client} plugins={[f.plugin]} conversationId="chat-a" autoDeliveryReady={false} onPrompt={f.onPrompt} /></I18nProvider>));
+    await finish(id);
+    expect(f.onPrompt).not.toHaveBeenCalled();
+    await f.render();
+    expect(f.onPrompt).toHaveBeenCalledExactlyOnceWith('录制结束，生成技能', id);
+  });
+});
 describe("conversation-owned recording", () => {
+  it("closes a Teach permission card by signaling the pending tool, without forging a user message", async () => {
+    const f = fixture("teach-mode");
+    f.setPermissionAlert({ required: ["accessibility"] });
+    const agentClient = { checkComputerHistoryPermissions: vi.fn(async () =>
+      ({ supported: true, accessibility: false, inputMonitoring: true })) } as unknown as MemmyAgentClient;
+    await f.render("chat-a", [f.plugin], agentClient);
+    await vi.waitFor(() => expect(document.body.textContent).toContain("辅助功能"));
+    await act(async () => [...document.querySelectorAll("button")].find(button => button.textContent === "关闭")!.click());
+    await vi.waitFor(() => expect(f.invoke).toHaveBeenCalledWith("teach-mode", "capture",
+      expect.objectContaining({ conversationId: "chat-a", input: { action: "dismiss-permission" } })));
+    expect(f.onPrompt).not.toHaveBeenCalled();
+  });
   it("does not render Teach Mode's old conversation recording box", async () => {
     const f = fixture('teach-mode'); await f.render();
     expect(node.querySelector('[data-recording-session]')).toBeNull();

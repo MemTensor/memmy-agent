@@ -1699,6 +1699,31 @@ describe("WebSocket HTTP route helpers", () => {
     expect(afterDiskChange).toContain("/dream");
   });
 
+  it("lists the workspace skills a person can start from the command palette", () => {
+    const root = tmpRoot();
+    const workspacePath = path.join(root, "workspace");
+    const skillDir = path.join(workspacePath, "skills", "weekly-report");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: weekly-report\ndescription: 把本周工作整理成周报。\n---\n\n# 整理周报\n",
+      "utf8",
+    );
+    const channel = makeChannel({ workspacePath });
+    vi.spyOn(channel as any, "checkApiToken").mockReturnValue(true);
+
+    const body = responseJson((channel as any).handleCommands({}));
+
+    expect(body.commands.map((entry: any) => entry.command)).toContain("/new");
+    expect(body.skills).toContainEqual({
+      name: "weekly-report",
+      title: "整理周报",
+      description: "把本周工作整理成周报。",
+      source: "workspace",
+    });
+    expect(body.skills.map((skill: any) => skill.name)).not.toContain("agent-memory-onboarding");
+  });
+
   it("purges expired API tokens while keeping live tokens", () => {
     const channel = makeChannel({ sessionManager: seedSession(tmpRoot()) });
     const now = Date.now() / 1000;

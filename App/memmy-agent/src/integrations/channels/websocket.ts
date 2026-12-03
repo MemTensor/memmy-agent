@@ -1660,7 +1660,18 @@ export class WebSocketChannel extends BaseChannel {
         sessionDagEnabled,
         fileMemoryEnabled: this.fileMemoryEnabled,
       }),
+      skills: this.userInvocableSkills(),
     });
+  }
+
+  /** Skills the composer can offer; a broken skills folder must not hide the commands. */
+  private userInvocableSkills(): Array<{ name: string; title: string; description: string; source: string }> {
+    try {
+      return new SkillsLoader(this.workspacePath).listUserInvocableSkills();
+    } catch (error) {
+      console.warn("[websocket] skills unavailable for the command palette", error);
+      return [];
+    }
   }
 
   handleWebuiSidebarState(request: any): HttpLikeResponse {

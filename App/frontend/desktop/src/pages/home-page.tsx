@@ -1,4 +1,5 @@
-import { ComposerHighlightedTextarea } from "./composer-highlighted-textarea.js";
+import { ComposerHighlightedTextarea, type ComposerLeadingToken } from "./composer-highlighted-textarea.js";
+import { CommandTokenCatalogContext } from "./command-token.js";
 import { useQuestionDockLayout } from "./use-question-dock-layout.js";
 import { PluginCapabilityLabelsContext } from "./plugin-tool-activity.js";
 import { useSharedRowWidth } from "./sidebar-resize.js";
@@ -62,10 +63,14 @@ import {
 } from "../lib/agent-attachment.js";
 import { encodeAgentImage, type AgentImageMime } from "../lib/agent-image-encode.js";
 import { formatConversationTitleForDisplay } from "../lib/format-conversation-title.js";
+import { pluginStarterPrompt } from "../lib/plugin-starter-prompt.js";
 import { ImChannelTitleIcon, imChannelTitleDisplay } from "../integrations/integration-meta.js";
 import { useTaskBus, type TaskBusAgentMessage } from "../lib/task-bus.js";
 import type { AppAction } from "../state/app-actions.js";
 import { agentActions, appActions, createAgentOperationError } from "../state/app-actions.js";
+import { shouldCreateNewAgentDraft } from "../state/agent-composer-state.js";
+import { toolsSectionHash } from "./tools-page.js";
+import { AgentContextUsageCard, contextUsageSlashCommand, parseAgentContextUsage, type AgentContextUsage } from "./agent-context-usage.js";
 import { NEW_TASK_MODEL_SCOPE_KEY, type AgentChatMediaAttachment, type AgentChatMessage, type AgentState, type AgentThinkingState, type ComposerMention } from "../state/agent-chat-slice.js";
 import { useAppState } from "../state/app-state.js";
 import { isComposingKeyboardEvent } from "../utils/keyboard.js";
@@ -86,11 +91,20 @@ import {
 } from "./collab-session-mention.js";
 import {
   AgentCommandPalette,
+  buildCommandTokenCatalog,
+  buildSentMessageTokenCatalog,
+  buildSkillSlashPrompt,
   buildVisibleSlashCommands,
-  defaultSlashCommandIndex,
+  commandTokenCatalogSignature,
+  composeSlashCommands,
+  isCommandTokenEntry,
   filterSlashCommands,
   localizeSlashCommands,
+  leadingCommandToken,
+  NO_SELECTED_COMMAND,
   readRecentSlashCommands,
+  replaceSlashQuery,
+  slashQueryMatch,
   slashQueryFromInput,
   updateRecentSlashCommands,
   writeRecentSlashCommands,
@@ -152,7 +166,7 @@ export function updateAgentComposerOverlayHeight(
 }
 const COMPOSER_SINGLE_LINE_HEIGHT_PX = 76;
 const COMPOSER_GOAL_COMMAND = "/goal" as const;
-const GOAL_MODE_AUXILIARY_COMMANDS = new Set(["/status", "/history-dag", "/last-compaction"]);
+const GOAL_MODE_AUXILIARY_COMMANDS = new Set(["/status"]);
 const AGENT_CONVERSATION_BOTTOM_EPSILON_PX = 4;
 const SLASH_COMMAND_RETRY_DELAYS_MS = [300, 1000, 2500];
 /**
@@ -210,10 +224,10 @@ export function filterGoalModeSlashCommands(
   commands: SlashCommandPaletteItem[],
   hasActiveConversation: boolean
 ): SlashCommandPaletteItem[] {
+  // Listed with the conversation commands so a bare slash still shows them.
   return commands.filter((command) => (
-    GOAL_MODE_AUXILIARY_COMMANDS.has(command.command)
-    && (hasActiveConversation || command.command === "/last-compaction")
-  ));
+    hasActiveConversation && GOAL_MODE_AUXILIARY_COMMANDS.has(command.command)
+  )).map((command) => ({ ...command, group: "chat" as const }));
 }
 const TRANSLATABLE_AGENT_ERROR_KEYS = new Set<MessageKey>([
   "home.media.error.sendUnsupported",
@@ -300,22 +314,6 @@ export interface RequestAgentStatusInput {
   connection: Pick<MemmyAgentWebSocketConnection, "status"> | null;
   failedMessage: string;
   setStatusPanel: (state: StatusPanelState) => void;
-}
-
-export interface RequestNewSessionResetInput {
-  chatId: string | null;
-  connection: {
-    getReadyGeneration(): number | null;
-    sendMessage(
-      ...args: Parameters<MemmyAgentWebSocketConnection["sendMessage"]>
-    ): ReturnType<MemmyAgentWebSocketConnection["sendMessage"]> | void;
-  } | null;
-  canSubmitOrdinaryMessage: boolean;
-  ensureChatSubscription?: (chatId: string) => void;
-  clearInput: () => void;
-  clearPendingMedia: () => void;
-  dismissSlashMenu: () => void;
-  focusInput?: () => void;
 }
 
 export interface SubmitAgentComposerMessageInput {
@@ -631,6 +629,19 @@ export function ComposerMentionChip(props: {
   );
 }
 
+/** The `/status` panel: a context usage card when the reply can be read, otherwise the reply as text. */
+export function AgentStatusPopover(props: { state: StatusPanelState; t: (key: MessageKey, values?: MessageValues) => string; onClose: () => void }) {
+  const usage = props.state.open && !props.state.loading && !props.state.error ? parseAgentContextUsage(props.state.content) : null;
+  if (usage && props.state.open) {
+    return (
+      <div style={{ width: "min(448px, 100%)" }}>
+        <AgentContextUsageCard usage={usage} raw={props.state.content} t={props.t} onClose={props.onClose} />
+      </div>
+    );
+  }
+  return <AgentStatusPanel state={props.state} closeLabel={props.t("common.close")} loadingLabel={props.t("home.contextUsage.loading")} onClose={props.onClose} />;
+}
+
 export function AgentStatusPanel(props: { state: StatusPanelState; closeLabel: string; loadingLabel: string; onClose: () => void }) {
   if (!props.state.open) {
     return null;
@@ -712,27 +723,6 @@ export function requestAgentStatusPanel(input: RequestAgentStatusInput): boolean
   }
   input.setStatusPanel({ open: true, loading: true, content: "", error: null });
   input.connection.status(input.chatId);
-  return true;
-}
-
-export function requestNewSessionReset(input: RequestNewSessionResetInput): boolean {
-  const generation = input.connection?.getReadyGeneration() ?? null;
-  if (!input.canSubmitOrdinaryMessage || !input.chatId || !input.connection || generation === null) {
-    input.focusInput?.();
-    return false;
-  }
-
-  try {
-    input.connection.sendMessage({ chatId: input.chatId, content: "/new" }, generation);
-  } catch {
-    input.focusInput?.();
-    return false;
-  }
-  input.ensureChatSubscription?.(input.chatId);
-  input.clearInput();
-  input.clearPendingMedia();
-  input.dismissSlashMenu();
-  input.focusInput?.();
   return true;
 }
 
@@ -992,14 +982,19 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const slashCommandsRetryTimerRef = useRef<number | null>(null);
   const slashCommandsAttemptRef = useRef(0);
   const [slashMenuDismissed, setSlashMenuDismissed] = useState(false);
-  const [selectedCommandIndex, setSelectedCommandIndex] = useState(0);
+  // Nothing is highlighted when the palette opens: the first ↑/↓ or a click picks a row.
+  const [selectedCommandIndex, setSelectedCommandIndex] = useState(NO_SELECTED_COMMAND);
   const [selectedComposerCommandsByScope, setSelectedComposerCommandsByScope] = useState<Record<string, typeof COMPOSER_GOAL_COMMAND>>({});
   const [recentSlashCommands, setRecentSlashCommands] = useState<string[]>(() => readRecentSlashCommands());
   const [statusPanel, setStatusPanel] = useState<StatusPanelState>({ open: false });
+  // Context usage per conversation, read from `/status` replies; `messageCount` marks how current it is.
+  const [contextUsageByChat, setContextUsageByChat] = useState<Record<string, { usage: AgentContextUsage; messageCount: number }>>({});
   const [lastCompactionPanel, setLastCompactionPanel] = useState<StatusPanelState>({ open: false });
   const [historyDagPanel, setHistoryDagPanel] = useState<HistoryDagPanelState>({ open: false });
   const [isCreatingChat, setIsCreatingChat] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  // Each increase opens the model list from the slash menu.
+  const [modelMenuSignal, setModelMenuSignal] = useState(0);
   const [firstEncounterRelayChatId, setFirstEncounterRelayChatId] = useState<string | null>(() => (
     readFirstEncounterRelayChat(typeof window === "undefined" ? undefined : window.sessionStorage)
   ));
@@ -1010,6 +1005,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerDrafts = state.agent.composerDraftsByScope;
   const pendingAttachmentsByScope = state.agent.composerPendingAttachmentsByScope;
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const requestedComposerCaretRef = useRef<{ value: string; caret: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [workspaceLayoutRef, workspaceRowWidth] = useSharedRowWidth<HTMLDivElement>();
@@ -1018,6 +1014,10 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerOverlayRef = useRef<HTMLDivElement | null>(null);
   const [questionDockTarget, setQuestionDockTarget] = useState<HTMLDivElement | null>(null);
   const pendingStatusChatRef = useRef<string | null>(null);
+  // A `/status` request sent only to fill the usage shown in the slash menu.
+  const statusPrefetchRef = useRef<{ chatId: string; messageCount: number } | null>(null);
+  const messageCountRef = useRef(0);
+  messageCountRef.current = state.agent.messages.length;
   const pendingLastCompactionChatRef = useRef<string | null>(null);
   const pendingHistoryDagChatRef = useRef<string | null>(null);
   const lastCompactionRequestIdRef = useRef(0);
@@ -1100,6 +1100,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerInput = composerCommandDraft.text;
   // The @ menu: the caret decides which mention is being typed, so it is tracked with the text.
   const [composerCaret, setComposerCaret] = useState(0);
+  const [composerSelectionEnd, setComposerSelectionEnd] = useState(0);
 
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
@@ -1294,13 +1295,15 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       threadPanel.openTab({ id: "recording:main", type: "recording", name: t("recording.page.title") });
     },
     onEnsureConversation: ensurePluginConversation,
-    onSend: (text, files = []) => submitAgentComposerMessage({
+    onSend: (text, files = [], clientRequestId, automatic = false) => submitAgentComposerMessage({
       chatId: state.agent.currentChatId, target: state.agent.currentChatId ? null : draftTarget,
       scopeKey: chatScopeKey,
+      ...(clientRequestId ? { clientRequestId } : {}),
       onChatResolved: (chatId) => threadPanel.promoteScope(chatScopeKey, chatId),
-      connection, ensureChatSubscription, content: text, pendingAttachments: files.map(uploadedMediaToPendingAttachment), language,
+      connection, ensureChatSubscription, content: text, pendingAttachments: files.map(uploadedMediaToPendingAttachment),
+      ...(automatic ? {} : { language }),
       dispatch, track, uploadAgentMedia: (files) => clients!.memmyAgent.uploadAgentMedia(files), clearComposer: () => {},
-      setCreatingChat: setIsCreatingChat, modelPreset: resolvedConversationModel.candidateId ?? undefined,
+      setCreatingChat: setIsCreatingChat, modelPreset: automatic ? undefined : resolvedConversationModel.candidateId ?? undefined,
       chatSelectionEpoch: state.agent.chatSelectionEpoch, getChatSelectionEpoch: () => chatSelectionEpochRef.current,
     }),
   });
@@ -1349,19 +1352,16 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       || requestId <= handledRecordingRequestRef.current) return;
     handledRecordingRequestRef.current = requestId;
     dispatch(appActions.recordingRequestHandled(requestId));
-    if (!features.recordingAuthenticated) {
-      features.signIn();
-      return;
-    }
     setBlankThreadPanelEnabled(true);
     features.openRecording();
+    if (!features.recordingAuthenticated) return;
     if (state.navigation.recordingRequestAction === "open"
       && (features.recording.session.live?.status === "ready" || features.recording.session.live?.status === "failed")) {
       features.recording.session.open(features.recording.session.live);
     }
     applySidebarRecordingAction(features.recording.session, state.navigation.recordingRequestAction);
   }, [state.navigation.currentPath, state.navigation.recordingRequestId, state.navigation.recordingHandledId,
-    state.navigation.recordingRequestAction, dispatch, features.recordingAuthenticated, features.signIn,
+    state.navigation.recordingRequestAction, dispatch, features.recordingAuthenticated,
     features.openRecording, features.recording.session]);
   const pendingNativeCard = state.agent.currentChatId && state.agent.stopInFlightByChatId[state.agent.currentChatId]
     ? null : pendingAgentQuestion(state.agent.messages, currentActiveTurnId);
@@ -1967,6 +1967,13 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     }
 
     return connection.onStatusResult((chatId, content) => {
+      const prefetch = statusPrefetchRef.current?.chatId === chatId ? statusPrefetchRef.current : null;
+      if (prefetch) statusPrefetchRef.current = null;
+      const usage = chatId === state.agent.currentChatId ? parseAgentContextUsage(content) : null;
+      if (usage) {
+        const messageCount = prefetch?.messageCount ?? messageCountRef.current;
+        setContextUsageByChat((current) => ({ ...current, [chatId]: { usage, messageCount } }));
+      }
       if (!shouldAcceptAgentStatusResult({
         pendingStatusChatId: pendingStatusChatRef.current,
         subscribedChatId: state.agent.currentChatId,
@@ -1978,6 +1985,31 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       setStatusPanel({ open: true, loading: false, content, error: null });
     });
   }, [connection, state.agent.currentChatId]);
+
+  // Reads the usage once the slash menu opens, so its context usage entry can show a percentage. It is
+  // read again only after the conversation changes, and not while a reply is streaming.
+  const slashMenuRequested = !slashMenuDismissed && composerCaret === composerSelectionEnd
+    && slashQueryMatch(composerInput, composerCaret) != null;
+  useEffect(() => {
+    const chatId = state.agent.currentChatId;
+    if (!slashMenuRequested || !chatId || !connection || isCurrentAgentRunning) return;
+    if (state.agent.connectionStatus !== "connected" || state.agent.recoveringGeneration !== null) return;
+    const messageCount = state.agent.messages.length;
+    if (contextUsageByChat[chatId]?.messageCount === messageCount) return;
+    const inFlight = statusPrefetchRef.current;
+    if (inFlight?.chatId === chatId && inFlight.messageCount === messageCount) return;
+    statusPrefetchRef.current = { chatId, messageCount };
+    connection.status(chatId);
+  }, [
+    slashMenuRequested,
+    state.agent.currentChatId,
+    state.agent.messages.length,
+    state.agent.connectionStatus,
+    state.agent.recoveringGeneration,
+    connection,
+    isCurrentAgentRunning,
+    contextUsageByChat
+  ]);
 
   useEffect(() => {
     if (!connection) {
@@ -2058,26 +2090,70 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     argHint: "",
     synthetic: true
   };
-  const lastCompactionSlashCommand: SlashCommandPaletteItem = {
-    command: "/last-compaction",
-    title: t("home.command.lastCompactionTitle"),
-    description: t("home.command.lastCompactionDescription"),
-    icon: "book-open",
+  const projectSlashCommand: SlashCommandPaletteItem = {
+    command: "/project",
+    title: t("home.command.projectTitle"),
+    description: t("home.command.projectDescription"),
+    icon: "workflow",
     argHint: "",
     synthetic: true
   };
-  const slashQuery = slashMenuDismissed ? null : slashQueryFromInput(composerInput);
-  const localizedSlashCommands = localizeSlashCommands(slashCommands, language, t);
-  const slashCommandsWithLocal = [
-    ...features.commandItems,
-    lastCompactionSlashCommand,
-    ...localizedSlashCommands.filter((command) => command.command !== "/last-compaction")
-  ];
+  const toolsSlashCommand: SlashCommandPaletteItem = {
+    command: "/tools",
+    title: t("home.command.toolsTitle"),
+    description: t("home.command.toolsDescription"),
+    icon: "workflow",
+    argHint: "",
+    synthetic: true
+  };
+  const activeSlashQuery = slashMenuDismissed || composerCaret !== composerSelectionEnd
+    ? null : slashQueryMatch(composerInput, composerCaret);
+  const slashQuery = activeSlashQuery?.query ?? null;
+  const currentContextUsage = state.agent.currentChatId ? contextUsageByChat[state.agent.currentChatId]?.usage ?? null : null;
+  const localizedSlashCommands = localizeSlashCommands(slashCommands, language, t)
+    // Context usage belongs to an open conversation; a blank composer has none to show.
+    .filter((command) => command.command !== "/status" || Boolean(state.agent.currentChatId))
+    .map((command) => command.command === "/status" ? contextUsageSlashCommand(command, currentContextUsage, t) : command);
+  const slashCommandsWithLocal = composeSlashCommands(
+    features.commandItems,
+    [...(state.agent.currentChatId ? [] : [projectSlashCommand]), toolsSlashCommand, ...localizedSlashCommands],
+    features.commandSkillIds
+  );
+  // Rebuilt only when a name or icon changes, so sent messages are not redrawn on every keystroke.
+  const commandTokenSignature = commandTokenCatalogSignature(slashCommandsWithLocal);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const commandTokenCatalog = useMemo(() => buildCommandTokenCatalog(slashCommandsWithLocal), [commandTokenSignature]);
+  // A sent skill keeps its name after the live command list or plugin changes.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const sentMessageTokenCatalog = useMemo(() => buildSentMessageTokenCatalog(slashCommandsWithLocal, t), [commandTokenSignature, language]);
+  // A chosen skill or plugin command reads as its icon and name at the start of the text.
+  const composerLeading = selectedComposerCommand ? null : leadingCommandToken(composerInput, commandTokenCatalog);
+  const composerLeadingToken: ComposerLeadingToken | null = composerLeading
+    ? { prefix: composerLeading.prefix, label: composerLeading.info.title, icon: composerLeading.info.icon }
+    : null;
+  useLayoutEffect(() => {
+    const request = requestedComposerCaretRef.current;
+    const field = inputRef.current;
+    if (!request || request.value !== composerInput || !field) return;
+    requestedComposerCaretRef.current = null;
+    const visibleTokenLength = composerLeading
+      ? composerLeading.info.title.length + composerLeading.prefix.slice(composerLeading.info.command.length).length
+      : 0;
+    const caret = composerLeading && request.caret >= composerLeading.prefix.length
+      ? request.caret - composerLeading.prefix.length + visibleTokenLength
+      : request.caret;
+    field.focus();
+    field.setSelectionRange(caret, caret);
+  }, [composerInput, composerLeading]);
+  // With a chosen command the token itself says what happens next; no hint text beside it.
+  const composerPlaceholder = selectedComposerCommand
+    ? t("home.goal.input")
+    : composerLeadingToken ? undefined : t("home.input");
   const visibleSlashCommands = buildVisibleSlashCommands(slashCommandsWithLocal, state.agent.isSending, stopSlashCommand, slashQuery ?? "");
   const modeVisibleSlashCommands = selectedComposerCommand
     ? filterGoalModeSlashCommands(visibleSlashCommands, Boolean(state.agent.currentChatId))
     : visibleSlashCommands;
-  const filteredSlashCommands = slashQuery == null ? [] : filterSlashCommands(modeVisibleSlashCommands, slashQuery, recentSlashCommands);
+  const filteredSlashCommands = slashQuery == null ? [] : filterSlashCommands(modeVisibleSlashCommands, slashQuery, recentSlashCommands, t);
   const slashMenuOpen = filteredSlashCommands.length > 0;
   const displayConnectionStatus = state.agent.recoveryKind === "initial"
     ? "connecting"
@@ -2127,7 +2203,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const composerSubmitDisabled = composerPrimaryAction === "stop" ? composerStopDisabled : composerSendDisabled;
 
   useEffect(() => {
-    setSelectedCommandIndex(defaultSlashCommandIndex(slashQuery, filteredSlashCommands.length));
+    // A new query or a shorter list drops the highlight instead of guessing an entry.
+    setSelectedCommandIndex(NO_SELECTED_COMMAND);
   }, [slashQuery, filteredSlashCommands.length]);
 
   useEffect(() => {
@@ -2289,7 +2366,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     const submittedCommand = fromRecommendation ? null : selectedComposerCommand;
     const submittedMentions = fromRecommendation ? [] : [...pendingMentions];
     // A conversation feature may rewrite what the agent receives; references are added on top of that.
-    const agentPrompt = features.agentPrompt(messageInput);
+    const routedPrompt = features.agentPrompt(messageInput) ?? messageInput;
+    const agentPrompt = buildSkillSlashPrompt(routedPrompt, slashCommandsWithLocal)
+      ?? (routedPrompt === messageInput ? null : routedPrompt);
     const promptedInput = agentPrompt ?? messageInput;
     // The agent needs the file paths; the bubble shows only what the person wrote.
     const contentWithReferences = submittedMentions.length
@@ -2527,16 +2606,22 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   function runExactLocalSlashCommand(command: string): boolean {
     if (!pendingAttachments.length && features.runCommand(command)) { setCurrentComposerDraft(""); return true; }
     const normalized = command.trim().toLowerCase();
+    if (normalized === "/new" || normalized === "/model") {
+      // Typed in full and sent, these do what picking them from the menu does.
+      const entry = slashCommandsWithLocal.find((item) => item.command === normalized);
+      if (entry) {
+        selectSlashCommand(entry);
+        return true;
+      }
+    }
     if (pendingAttachments.length > 0) return false;
     if (normalized === "/last-compaction") {
-      rememberSlashCommand("/last-compaction");
       setCurrentComposerDraft("");
       requestLastCompactionPanel();
       inputRef.current?.focus();
       return true;
     }
     if (normalized === "/history-dag") {
-      rememberSlashCommand("/history-dag");
       setCurrentComposerDraft("");
       requestHistoryDagPanel();
       inputRef.current?.focus();
@@ -2700,14 +2785,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
    *
    * @param value The latest input box content.
    */
-  function updateComposerInput(value: string) {
+  function updateComposerInput(value: string, caret = value.length) {
     setCurrentComposerDraft(buildComposerCommandDraft(selectedComposerCommand, value));
     // Typing again reopens the @ menu after an escape.
     setMentionDismissed(false);
     setMentionIndex(0);
     setSlashMenuDismissed(false);
     if (
-      slashQueryFromInput(value) != null &&
+      slashQueryFromInput(value, caret) != null &&
       clients?.memmyAgent &&
       slashCommandsRef.current.length === 0 &&
       !slashCommandsInFlightRef.current
@@ -2721,7 +2806,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     setSelectedComposerCommandForScope(chatScopeKey, null);
     setCurrentComposerDraft(composerInput);
     setSlashMenuDismissed(true);
-    setSelectedCommandIndex(0);
+    setSelectedCommandIndex(NO_SELECTED_COMMAND);
     inputRef.current?.focus();
   }
 
@@ -2731,15 +2816,15 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
    * @param element The textarea whose height should be adjusted.
    */
   function resizeComposerInput(element: HTMLTextAreaElement) {
+    const scrollTop = element.scrollTop;
     element.style.height = "auto";
     const isSingleLine = isSingleLineComposerInput(element);
     setIsComposerSingleLine(isSingleLine);
     element.style.height = isSingleLine
       ? `${COMPOSER_SINGLE_LINE_HEIGHT_PX}px`
       : `${element.scrollHeight}px`;
-    requestAnimationFrame(() => {
-      element.scrollTop = element.scrollHeight;
-    });
+    // Resizing a draft must not scroll away from an edit in the middle.
+    element.scrollTop = scrollTop;
   }
 
   useLayoutEffect(() => {
@@ -2827,7 +2912,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
 
   function resetTransientConversationUi() {
     setSlashMenuDismissed(true);
-    setSelectedCommandIndex(0);
+    setSelectedCommandIndex(NO_SELECTED_COMMAND);
     setStatusPanel({ open: false });
     closeLastCompactionPanel();
     setHistoryDagPanel({ open: false });
@@ -2951,7 +3036,46 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
    * @param command The command item the user selected.
    */
   function clearAuxiliarySlashQuery() {
-    setCurrentComposerDraft(buildComposerCommandDraft(selectedComposerCommand, ""));
+    const match = activeSlashQuery;
+    if (!match) return;
+    const before = composerInput.slice(0, match.start);
+    const remainder = composerInput.slice(match.end);
+    const after = (!before || /[ \t]$/u.test(before)) && /^[ \t]/u.test(remainder)
+      ? remainder.slice(1) : remainder;
+    setComposerDraftAtCaret(`${before}${after}`, before.length);
+  }
+
+  function setComposerDraftAtCaret(value: string, caret: number, command = selectedComposerCommand) {
+    requestedComposerCaretRef.current = { value, caret };
+    setCurrentComposerDraft(buildComposerCommandDraft(command, value));
+    setComposerCaret(caret);
+    setComposerSelectionEnd(caret);
+    setSlashMenuDismissed(true);
+  }
+
+  /** Returns to the blank composer for a new conversation, as the sidebar's new task button does. */
+  function startNewConversation() {
+    setCurrentComposerDraft("");
+    setSlashMenuDismissed(true);
+    if (threadPanel.tabState.tabs.some((tab) => tab.id === "recording:main")) {
+      threadPanel.closeTab("recording:main");
+    }
+    const createDraft = shouldCreateNewAgentDraft(state.agent);
+    const draftScopeKey = agentChatScopeKey(null, createDraft ? state.agent.newChatRequestId + 1 : state.agent.newChatRequestId);
+    clearFocusedAgentTarget(
+      typeof window === "undefined" ? undefined : window.sessionStorage,
+      typeof window === "undefined" ? undefined : window.location,
+      typeof window === "undefined" ? undefined : window.history
+    );
+    if (createDraft) {
+      dispatch(agentActions.newChatRequested());
+    } else if (!state.agent.blankDraftActive) {
+      dispatch(agentActions.blankDraftReopened());
+    }
+    if (!(draftScopeKey in state.agent.draftTargetsByScope)) {
+      dispatch(agentActions.draftTargetUpdated(draftScopeKey, { kind: "standalone" }));
+    }
+    inputRef.current?.focus();
   }
 
   function selectSlashCommand(command: SlashCommandPaletteItem) {
@@ -2959,8 +3083,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       if (state.agent.isSending) {
         stopCurrentTurn();
       }
-      setCurrentComposerDraft("");
-      setSlashMenuDismissed(true);
+      clearAuxiliarySlashQuery();
       return;
     }
 
@@ -2972,51 +3095,64 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       return;
     }
 
-    if (command.command === "/last-compaction") {
-      rememberSlashCommand(command.command);
-      clearAuxiliarySlashQuery();
-      requestLastCompactionPanel();
-      inputRef.current?.focus();
-      return;
-    }
-
-    if (command.command === "/history-dag") {
-      rememberSlashCommand(command.command);
-      clearAuxiliarySlashQuery();
-      requestHistoryDagPanel();
-      inputRef.current?.focus();
-      return;
-    }
-
     if (command.command === COMPOSER_GOAL_COMMAND) {
       rememberSlashCommand(command.command);
       setSelectedComposerCommandForScope(chatScopeKey, COMPOSER_GOAL_COMMAND);
-      setCurrentComposerDraft(`${COMPOSER_GOAL_COMMAND} `);
-      setSlashMenuDismissed(true);
-      inputRef.current?.focus();
+      const match = activeSlashQuery;
+      const value = match
+        ? `${composerInput.slice(0, match.start)}${composerInput.slice(match.end)}`
+        : composerInput;
+      setComposerDraftAtCaret(value, match?.start ?? 0, COMPOSER_GOAL_COMMAND);
       return;
     }
 
     if (command.command === "/new") {
       rememberSlashCommand(command.command);
-      requestNewSessionReset({
-        chatId: state.agent.currentChatId,
-        connection,
-        canSubmitOrdinaryMessage: state.agent.connectionStatus === "connected"
-          && state.agent.recoveringGeneration === null,
-        ensureChatSubscription,
-        clearInput: () => setCurrentComposerDraft(""),
-        clearPendingMedia: clearPendingAttachments,
-        dismissSlashMenu: () => setSlashMenuDismissed(true),
-        focusInput: () => inputRef.current?.focus()
-      });
+      startNewConversation();
+      return;
+    }
+
+    if (command.command === "/model") {
+      rememberSlashCommand(command.command);
+      clearAuxiliarySlashQuery();
+      setModelMenuSignal((value) => value + 1);
+      return;
+    }
+
+    if (command.command === "/project") {
+      rememberSlashCommand(command.command);
+      clearAuxiliarySlashQuery();
+      setProjectPickerOpen(true);
+      return;
+    }
+
+    if (command.command === "/tools") {
+      rememberSlashCommand(command.command);
+      clearAuxiliarySlashQuery();
+      if (typeof window !== "undefined") {
+        window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}${toolsSectionHash("plugins")}`);
+      }
+      dispatch(appActions.navigate("/tools"));
+      return;
+    }
+
+    if (command.group === "plugin" && !command.skillName && activeSlashQuery?.start) {
+      rememberSlashCommand(command.command);
+      clearAuxiliarySlashQuery();
+      features.runCommand(command.command);
       return;
     }
 
     rememberSlashCommand(command.command);
-    setCurrentComposerDraft(command.argHint ? `${command.command} ` : command.command);
-    setSlashMenuDismissed(true);
-    inputRef.current?.focus();
+    // A skill or plugin command waits for the request it should work on; the space turns it into a token.
+    // A plugin command that hands its text to the Agent also starts the request with the plugin's own sentence.
+    const replacement = command.group === "plugin" && command.skillName
+      ? `${command.command}  ${pluginStarterPrompt(command.skillName, command.title, t)}`
+      : command.argHint || isCommandTokenEntry(command) ? `${command.command} ` : command.command;
+    const edit = activeSlashQuery
+      ? replaceSlashQuery(composerInput, activeSlashQuery, replacement)
+      : { value: replacement, caret: replacement.length };
+    setComposerDraftAtCaret(edit.value, edit.caret);
   }
 
   /**
@@ -3044,7 +3180,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       const transcript = await asrRecorder.finishAndTranscribe();
       setCurrentComposerDraft((current) => mergeVoiceTranscript(current, transcript.text));
       setSlashMenuDismissed(false);
-      setSelectedCommandIndex(0);
+      setSelectedCommandIndex(NO_SELECTED_COMMAND);
       window.requestAnimationFrame(() => {
         if (inputRef.current) {
           resizeComposerInput(inputRef.current);
@@ -3147,24 +3283,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       }
       if (event.key === "ArrowUp") {
         event.preventDefault();
-        setSelectedCommandIndex((index) => (index - 1 + filteredSlashCommands.length) % filteredSlashCommands.length);
+        setSelectedCommandIndex((index) => (index <= 0 ? filteredSlashCommands.length - 1 : index - 1));
         return;
       }
-      if (event.key === "Enter" || event.key === "Tab") {
+      // With nothing highlighted, Enter and Tab keep their usual meaning.
+      if ((event.key === "Enter" || event.key === "Tab") && selectedCommandIndex >= 0) {
         event.preventDefault();
-        const command = filteredSlashCommands[selectedCommandIndex] ?? filteredSlashCommands[0];
-        if (command) {
-          const isExactModelCommand = (command.command === "/model" || command.command === "/model list")
-            && composerInput.trim() === command.command;
-          if (event.key === "Enter" && !event.shiftKey && isExactModelCommand
-            && composerPrimaryAction === "send" && !composerSendDisabled) {
-            rememberSlashCommand(command.command);
-            setSlashMenuDismissed(true);
-            void sendMessage();
-          } else {
-            selectSlashCommand(command);
-          }
-        }
+        const command = filteredSlashCommands[selectedCommandIndex];
+        if (command) selectSlashCommand(command);
         return;
       }
       if (event.key === "Escape") {
@@ -3535,8 +3661,14 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                   </div>
                 )}
                 {slashMenuOpen && (
-                  <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                  <div className="absolute left-0 bottom-full mb-3 z-40 w-full">
                     <AgentCommandPalette commands={filteredSlashCommands} heading={t("home.commandPalette.commands")} selectedIndex={selectedCommandIndex} onSelect={selectSlashCommand} />
+                  </div>
+                )}
+                {/* A conversation with no messages yet still uses this composer, and its usage can be opened. */}
+                {statusPanel.open && !slashMenuOpen && (
+                  <div className="absolute left-0 bottom-full mb-3 z-30 w-full" style={{ right: 0 }}>
+                    <AgentStatusPopover state={statusPanel} t={t} onClose={() => setStatusPanel({ open: false })} />
                   </div>
                 )}
                 {lastCompactionPanel.open && !slashMenuOpen && (
@@ -3555,13 +3687,19 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                   textareaRef={inputRef}
                   highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
                   value={composerInput}
-                  placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
+                  placeholder={composerPlaceholder}
+                  leadingToken={composerLeadingToken}
                   rows={3}
                   className="w-full px-5 pt-4 pb-12 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40"
                   onChange={(event) => {
                     setComposerCaret(event.target.selectionStart ?? 0);
-                    updateComposerInput(event.target.value);
-                    resizeComposerInput(event.target);
+                    setComposerSelectionEnd(event.target.selectionEnd ?? 0);
+                    updateComposerInput(event.target.value, event.target.selectionStart ?? 0);
+                    if (inputRef.current) resizeComposerInput(inputRef.current);
+                  }}
+                  onSelectionChange={(start, end) => {
+                    setComposerCaret(start);
+                    setComposerSelectionEnd(end);
                   }}
                   onKeyDown={handleComposerKeyDown}
                   onPaste={handleComposerPaste}
@@ -3606,6 +3744,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     disabled={isCurrentAgentRunning || isCreatingChat || messageSendInFlight}
                     seedConfig={state.modelConfig}
                     onDefaultModelSelected={persistDefaultModel}
+                    openSignal={modelMenuSignal}
                   />
                   <button
                     type="button"
@@ -3681,6 +3820,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
               )}
               <AgentQuestionActiveRequestContext.Provider value={pendingNativeCard?.requestId ?? null}>
               <PluginCapabilityLabelsContext.Provider value={features.capabilityLabels}>
+              <CommandTokenCatalogContext.Provider value={sentMessageTokenCatalog}>
               <AgentThreadMessages
                 key={chatScopeKey}
                 onAnswerQuestion={answerQuestion}
@@ -3701,6 +3841,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 onOpenActivityFile={openActivityFileInPanel}
                 memoryRuntimeClient={clients?.memoryRuntime ?? null}
               />
+              </CommandTokenCatalogContext.Provider>
               </PluginCapabilityLabelsContext.Provider>
               </AgentQuestionActiveRequestContext.Provider>
             </div>
@@ -3720,7 +3861,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
             <div className="agent-conversation-content agent-conversation-content--composer agent-conversation-column">
               <div className="agent-composer-flow">
                 {mentionOpen && (
-                  <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                  <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
                     <CollabSessionMentionMenu
                       sessions={mentionCandidates}
                       selectedIndex={mentionIndex}
@@ -3730,6 +3871,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     />
                   </div>
                 )}
+                <CommandTokenCatalogContext.Provider value={sentMessageTokenCatalog}>
                 <AgentQueuedMessageList
                   items={currentQueuedMessages}
                   label={t("home.queue.label")}
@@ -3758,16 +3900,18 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     }
                     : undefined}
                 />
+                </CommandTokenCatalogContext.Provider>
                 <div className="conversation-feature-cards agent-confirmation-dock">{features.cards}</div>
                 {features.shortcuts}
+                {/* The palette scrolls itself; a scrolling wrapper here would clip its shadow. */}
                 {slashMenuOpen && (
-                  <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                  <div className="absolute left-0 bottom-full mb-3 z-40 w-full">
                     <AgentCommandPalette commands={filteredSlashCommands} heading={t("home.commandPalette.commands")} selectedIndex={selectedCommandIndex} onSelect={selectSlashCommand} />
                   </div>
                 )}
                 {statusPanel.open && !slashMenuOpen && (
                   <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-30 w-full" style={{ right: 0 }}>
-                    <AgentStatusPanel state={statusPanel} closeLabel={t("common.close")} loadingLabel={t("home.agent.connecting")} onClose={() => setStatusPanel({ open: false })} />
+                    <AgentStatusPopover state={statusPanel} t={t} onClose={() => setStatusPanel({ open: false })} />
                   </div>
                 )}
                 {lastCompactionPanel.open && !statusPanel.open && !slashMenuOpen && (
@@ -3834,13 +3978,19 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                       textareaRef={inputRef}
                       highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
                       value={composerInput}
-                      placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
+                      placeholder={composerPlaceholder}
                       rows={isComposerSingleLine ? 1 : 3}
+                      leadingToken={composerLeadingToken}
                       className={`${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm rounded-card-lg bg-background-paper`}
                       onChange={(event) => {
                         setComposerCaret(event.target.selectionStart ?? 0);
-                        updateComposerInput(event.target.value);
-                        resizeComposerInput(event.target);
+                        setComposerSelectionEnd(event.target.selectionEnd ?? 0);
+                        updateComposerInput(event.target.value, event.target.selectionStart ?? 0);
+                        if (inputRef.current) resizeComposerInput(inputRef.current);
+                      }}
+                      onSelectionChange={(start, end) => {
+                        setComposerCaret(start);
+                        setComposerSelectionEnd(end);
                       }}
                       onKeyDown={handleComposerKeyDown}
                       onPaste={handleComposerPaste}
@@ -3887,6 +4037,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                           disabled={isCurrentAgentRunning || isCreatingChat || messageSendInFlight}
                           seedConfig={state.modelConfig}
                           onDefaultModelSelected={persistDefaultModel}
+                          openSignal={modelMenuSignal}
                         />
                         <button
                           type="button"

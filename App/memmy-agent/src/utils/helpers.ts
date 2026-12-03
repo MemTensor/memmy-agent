@@ -473,6 +473,8 @@ function formatContextStatus(context: RuntimeStatusSnapshot["context"]): string 
 export function buildStatusContent(
   input: string[] | RuntimeStatusSnapshot,
 ): string {
+  // The desktop app reads the Model, Last run tokens, Context and Conversation lines to show context
+  // usage (frontend/desktop `pages/agent-context-usage.tsx`); change both sides together.
   if (Array.isArray(input)) return input.filter(Boolean).join("\n");
   const conversationUserTurns = normalizeStatusInteger(input.conversationUserTurns);
   const lines = [

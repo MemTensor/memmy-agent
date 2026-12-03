@@ -22,8 +22,8 @@ describe("plugin and connection catalog localization", () => {
   });
 
   it.each([
-    ["zh-CN", "任务插件", "搜索任务插件", "安装用户插件", "用户插件的使用示例", "生成一篇关于 AI Memory 的文献综述"],
-    ["en-US", "Task plugins", "Search task plugins", "Install 用户插件", "Examples of using 用户插件", "Generate a literature review on AI Memory"]
+    ["zh-CN", "插件", "搜索插件", "安装用户插件", "用户插件的使用示例", "生成一篇关于 AI Memory 的文献综述"],
+    ["en-US", "Plugins", "Search plugins", "Install 用户插件", "Examples of using 用户插件", "Generate a literature review on AI Memory"]
   ])("localizes labels and examples while preserving supplied plugin names in %s", (language, title, search, install, caption, example) => {
     const html = renderToString(<I18nProvider language={language}>
       <PluginMarketplaceSection plugins={[{ id: "custom", name: "用户插件", description: "Supplied by the host", category: "research", installable: true }]}
@@ -77,7 +77,7 @@ describe("plugin and connection catalog localization", () => {
     const rendered = document.createElement("div");
     rendered.innerHTML = html;
     expect(rendered.querySelector(".plugin-marketplace-name")?.textContent).toBe(name);
-    expect(rendered.querySelector(".plugin-marketplace-icon-button")?.getAttribute("aria-label"))
+    expect(rendered.querySelector(".plugin-marketplace-action")?.getAttribute("aria-label"))
       .toBe(language === "zh-CN" ? `安装${name}` : `Install ${name}`);
   });
 });

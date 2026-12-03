@@ -28,6 +28,7 @@ const options = { action: 'help', skipBuild: false, watch: false, profile: path.
 const valueOptions = new Map([
   ['--profile', 'profile'], ['--port-base', 'portBase'], ['--edition', 'edition'],
   ['--runtime-node', 'runtimeNode'], ['--source-config', 'sourceConfig'], ['--source-db', 'sourceDb'],
+  ['--browser-extension', 'browserExtension'],
 ]);
 for (let index = 2; index < process.argv.length; index++) {
   const arg = process.argv[index];
@@ -41,6 +42,8 @@ for (let index = 2; index < process.argv.length; index++) {
     options[valueOptions.get(arg)] = value;
   } else throw new Error(`Unknown argument: ${arg}`);
 }
+if (options.browserExtension !== undefined && options.browserExtension !== 'dev')
+  throw new Error('--browser-extension only accepts "dev"');
 // An explicit development opt-in takes precedence; otherwise acceptance stays stable.
 const stableRenderer = options.watch || process.env.MEMMY_STABLE_ELECTRON_DEMO?.trim() === '0' ? '0' : '1';
 
@@ -78,6 +81,22 @@ function readConfig(file) {
   } catch { throw new Error(`Config cannot be read as a YAML object: ${file}. Its contents were not logged.`); }
 }
 function log(message) { process.stdout.write(`[dev-self-test] ${message}\n`); }
+// The isolated Host listens on portBase + 5, but the extension source only probes the
+// installed app's ports. This copy connects only to the dev Host so a restart cannot
+// silently send the browser to the installed app. The extension ID is unchanged.
+function stageDevBrowserExtension(profile, bridgePort) {
+  const source = path.join(repo, 'App', 'shell', 'desktop', 'extensions', 'memmy-browser');
+  const destination = path.join(profile, 'browser-extension');
+  if (fs.lstatSync(destination, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`Dev browser extension is a symbolic link: ${destination}`);
+  fs.rmSync(destination, { recursive: true, force: true });
+  fs.cpSync(source, destination, { recursive: true });
+  const background = path.join(destination, 'background.js');
+  const script = fs.readFileSync(background, 'utf8');
+  const ports = /^const BRIDGE_PORTS = \[47321, 47322, 47323\];$/m;
+  if (!ports.test(script)) throw new Error('Cannot stage the dev browser extension: BRIDGE_PORTS changed in background.js');
+  fs.writeFileSync(background, script.replace(ports, `const BRIDGE_PORTS = [${bridgePort}];`));
+  return destination;
+}
 let leasePath;
 function acquireLease(file) {
   if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Launcher lock cannot be a symbolic link');
@@ -295,6 +314,8 @@ async function start(paths) {
   for (let offset = 0; offset < 6; offset++) if (!await portIsFree(options.portBase + offset))
     throw new Error(`Port ${options.portBase + offset} is already occupied; no process was stopped. Use another --port-base.`);
   const config = readConfig(paths.config);
+  const devBrowserExtension = options.browserExtension === 'dev' ? stageDevBrowserExtension(paths.root, options.portBase + 5) : null;
+  if (devBrowserExtension) log(`Dev browser extension (connects only to port ${options.portBase + 5}): ${devBrowserExtension}`);
   const env = { ...process.env, MEMMY_HOME: paths.runtime, MEMMY_CONFIG: paths.config,
     MEMMY_AGENT_DATA_DIR: paths.runtime, MEMMY_AGENT_WORKSPACE: paths.workspace, MEMMY_AGENT_TASKS_DIR: paths.tasks,
     MEMMY_MEMORY_HOME: paths.memoryHome, MEMORY_SERVICE_HOME: paths.memoryHome,
@@ -303,6 +324,7 @@ async function start(paths) {
     MEMMY_MEMORY_TOKEN: config.memmyMemory.storage.token, MEMORY_SERVICE_TOKEN: config.memmyMemory.storage.token,
     MEMMY_MEMORY_LAYER_URL: `http://127.0.0.1:${options.portBase}`, MEMMY_MEMORY_LAYER_TOKEN: config.memmyMemory.storage.token,
     MEMMY_EXTERNAL_BROWSER_BRIDGE_PORT: String(options.portBase + 5),
+    ...(devBrowserExtension ? { MEMMY_DEV_BROWSER_EXTENSION_DIR: devBrowserExtension } : {}),
     MEMMY_RUNTIME_NODE_PATH: options.runtimeNode, MEMMY_RUNTIME_CONFIG_PATH: path.join(paths.runtime, 'runtime.json'),
     VITE_MEMMY_AGENT_WEBUI_URL: `http://127.0.0.1:${options.portBase + 2}`,
     MEMMY_RENDERER_URL: `http://127.0.0.1:${options.portBase + 3}`,
@@ -415,6 +437,8 @@ if (options.action === 'help') {
     `--start builds the local native helper (ad hoc signature), runtime, and desktop unless\n` +
     `--skip-build is passed, then runs Vite and the full Electron app.\n` +
     `Stable acceptance mode is the default (MEMMY_STABLE_ELECTRON_DEMO=1).\n` +
+    `--browser-extension dev stages <profile>/browser-extension, an extension copy that connects\n` +
+    `only to this profile's browser bridge (port-base + 5); load it in Chrome once.\n` +
     `--watch enables source hot updates and overrides the environment; explicit\n` +
     `MEMMY_STABLE_ELECTRON_DEMO=0 also enables watching. Hot updates can destroy\n` +
     `current browser tab connections; use stable mode for acceptance.\n` +

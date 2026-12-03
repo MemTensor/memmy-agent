@@ -1,7 +1,7 @@
 ---
 name: computer-use
 description: Choose Memmy browser, desktop Computer Use, or a structured connector for a live task on macOS or Windows 11; keep Computer History retrieval separate from UI actions.
-metadata: {"memmy":{"emoji":"🖥️"}}
+metadata: {"memmy":{"emoji":"🖥️","userInvocable":false}}
 ---
 
 # Computer Use
