@@ -12,6 +12,7 @@ import { readJsonlObjects } from "@memmy/agent-source-readers/adapters/jsonl-lin
 import { readJsonlSessionTitle } from "@memmy/agent-source-readers/adapters/jsonl-session-title";
 import { stat } from "node:fs/promises";
 import type { FileTitleCache } from "./file-facts-cache.js";
+import { claudeQuestionText } from "../claude-question.js";
 import { extractWorkbuddyMessage } from "@memmy/agent-source-readers/adapters/workbuddy/history-reader";
 import { discoverWorkbuddySessions } from "@memmy/agent-source-readers/adapters/workbuddy/session-discovery";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
@@ -203,8 +204,9 @@ const CLAUDE_IGNORED_ROW_TYPES = new Set([
 ]);
 
 /**
- * Claude Code writes one row per event; a row is a question only when Claude marked its origin as human, because a
- * tool result is also written as a `type: user` row.
+ * Claude Code writes one row per event, and a tool result is also a `type: user` row. Whether a row is a question is
+ * decided by {@link claudeQuestionText}: an explicit non-human origin is skipped, a missing one still counts when the
+ * row reads like something a person typed, which is the case for every file written before Claude marked prompts.
  */
 function createClaudeObserver(_filePath: string, context: ObserverContext): RowObserver {
   let conversationId = context.seedConversationId;
@@ -216,16 +218,28 @@ function createClaudeObserver(_filePath: string, context: ObserverContext): RowO
   return (record, sink) => {
     conversationId = text(record.sessionId) || conversationId;
     const type = text(record.type);
-    if (!type || CLAUDE_IGNORED_ROW_TYPES.has(type) || record.isSidechain === true) {
+    if (!type || record.isSidechain === true) {
       return;
     }
     // A turn_duration row closes a turn; it carries no message of its own.
     if (type === "system") {
       return;
     }
+    const createdAt = iso(record.timestamp);
+    // A prompt typed while the agent was working is written as an attachment; it is still a question.
+    const question = type === "attachment" ? claudeQuestionText(record) : "";
+    if (question) {
+      open = true;
+      if (conversationId) {
+        sink.user(conversationId, redactSecrets(question), createdAt);
+      }
+      return;
+    }
+    if (CLAUDE_IGNORED_ROW_TYPES.has(type)) {
+      return;
+    }
     const message = isRecord(record.message) ? record.message : undefined;
     const blocks = Array.isArray(message?.content) ? message.content.filter(isRecord) : [];
-    let userText = typeof message?.content === "string" ? message.content : "";
     let assistantText = "";
     let hasTool = false;
     for (const block of blocks) {
@@ -233,22 +247,19 @@ function createClaudeObserver(_filePath: string, context: ObserverContext): RowO
       if (kind === "text" && type === "assistant") {
         const value = text(block.text);
         assistantText = assistantText ? `${assistantText}\n${value}` : value;
-      } else if (kind === "text" && type === "user") {
-        const value = text(block.text);
-        userText = userText ? `${userText}\n${value}` : value;
       } else if (kind === "tool_use" || kind === "tool_result") {
         hasTool = true;
       }
     }
-    const createdAt = iso(record.timestamp);
-    const fromHuman = text(isRecord(record.origin) ? record.origin.kind : undefined) === "human";
-    const isHuman = type === "user" && fromHuman && Boolean(userText.trim());
-    if (isHuman) {
-      open = true;
-      if (conversationId) {
-        sink.user(conversationId, redactSecrets(userText), createdAt);
+    if (type === "user") {
+      const userQuestion = claudeQuestionText(record);
+      if (userQuestion) {
+        open = true;
+        if (conversationId) {
+          sink.user(conversationId, redactSecrets(userQuestion), createdAt);
+        }
+        return;
       }
-      return;
     }
     if (open && conversationId && (assistantText || hasTool)) {
       sink.message(conversationId, createdAt);

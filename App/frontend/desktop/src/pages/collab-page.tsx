@@ -96,12 +96,26 @@ export { memberColor };
 /** How long a one-off notice stays (for example after the sharing scope is saved): the copy is short and the time is enough to read it. */
 const TOAST_MS = 3_000;
 /**
- * How many rows each member section shows at first. Within one project a person keeps at most the number of tasks the cloud sends down (100 by default),
- * and five is only a start: first see clearly who is doing what, then expand the section when needed.
+ * How many rows each member section shows at first.
+ * A section keeps at most the number of tasks that member shared (the cloud caps it, 100 by default); five is only
+ * a start, so first see clearly who is doing what, then expand the section when needed.
  */
 const MEMBER_GROUP_ROWS = 5;
-/** How many more rows one "show the other N" reveals. Ten at a time: two or three expansions cover a typical section without a screen jumping too far. */
+/** How many more rows one section loads per click, from that member's own next page. */
 const MEMBER_GROUP_STEP = 10;
+/**
+ * Members carried by the first window. The board pages by member, not by task: fifty members with five rows each
+ * are at most 250 summaries, where the old list pulled every task of the project (500 of them) in one request.
+ */
+const MEMBER_WINDOW_ROWS = 50;
+/** How many more members one "show other members' tasks" click loads, again five rows each. */
+const MEMBER_WINDOW_STEP = 10;
+/**
+ * Past this many loaded members the poll keeps re-reading the first window only.
+ * Otherwise expanding towards hundreds of members would make every five seconds fetch the whole board again, which
+ * is the cost this paging was meant to remove.
+ */
+const POLLED_MEMBER_LIMIT = 100;
 /**
  * Number of turns the reader panel renders synchronously on its first screen; later turns are placeholders first and expand when scrolled near.
  * The same reasoning as the immediate render count on the chat page: the turns inside the panel's height must have content right away.
@@ -441,7 +455,14 @@ function sessionSignature(session: CollabProjectSession): string {
  * Only the fields actually used on screen are compared, which is enough and cheaper than comparing whole JSON strings.
  */
 function sameSessionPage(current: CollabSessionPage | null, next: CollabSessionPage): boolean {
-  if (!current || current.total !== next.total) return false;
+  if (!current || current.total !== next.total
+    || current.membersTotal !== next.membersTotal
+    || current.sessionsPerMember !== next.sessionsPerMember) return false;
+  // The first five rows can stay the same while older tasks arrive and change the member's total.
+  const currentCounts = Object.entries(current.memberCounts ?? {});
+  const nextCounts = next.memberCounts ?? {};
+  if (currentCounts.length !== Object.keys(nextCounts).length
+    || currentCounts.some(([memberId, count]) => nextCounts[memberId] !== count)) return false;
   if (current.sessions.length !== next.sessions.length) return false;
   for (let index = 0; index < current.sessions.length; index += 1) {
     const left = current.sessions[index];
@@ -461,9 +482,35 @@ function sameSyncProgress(current: CollabSyncProgress | null, next: CollabSyncPr
     && current.failed === next.failed;
 }
 
+/**
+ * Rows arriving from several windows (first window, extra member windows, a section's own rows), deduplicated by id.
+ * The first occurrence wins, so the freshest read of a task is kept instead of the copy a poll already had.
+ */
+function mergeLoadedSessions(windows: readonly (readonly CollabProjectSession[])[]): CollabProjectSession[] {
+  const byId = new Map<string, CollabProjectSession>();
+  for (const window of windows) for (const session of window) if (!byId.has(session.id)) byId.set(session.id, session);
+  return [...byId.values()];
+}
+
+/**
+ * How many members the poll re-reads: everything loaded so far, until that would exceed {@link POLLED_MEMBER_LIMIT}.
+ * Past that the poll settles for the first window, so expanding towards hundreds of members does not turn every
+ * five seconds into a full board read.
+ */
+function polledMembers(loaded: number): number {
+  return loaded > 0 && loaded <= POLLED_MEMBER_LIMIT ? loaded : MEMBER_WINDOW_ROWS;
+}
+
 /** Empty value constant: the wrapper reads global state every time, and a freshly built empty array would drop the memo. */
 const NO_PROJECTS: MemmyAgentProject[] = [];
 const NO_TASKS: AgentTaskView[] = [];
+const NO_SESSIONS: CollabProjectSession[] = [];
+/** Rows and counts of the member windows loaded beyond the first one; how many that is lives in `loadedMembers`. */
+interface ExtraMembers {
+  sessions: CollabProjectSession[];
+  counts: Record<string, number>;
+}
+const EMPTY_EXTRA_MEMBERS: ExtraMembers = { sessions: [], counts: {} };
 /** Empty list before any other Agent is linked: a constant empty array that does not drop the board's memo. */
 const NO_ADDED_AGENTS: AddedAgent[] = [];
 
@@ -577,6 +624,28 @@ const CollabBoard = memo(function CollabBoard(props: {
   const [revealedRows, setRevealedRows] = useState<Map<string, number>>(new Map());
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   /**
+   * The member windows loaded beyond the first one.
+   * "Show other members' tasks" appends one small window at a time instead of re-reading the whole board: the point
+   * of paging by member is that opening the board never pulls every task of the project.
+   */
+  const [extraMembers, setExtraMembers] = useState<ExtraMembers>(EMPTY_EXTRA_MEMBERS);
+  /**
+   * Members carried so far, first window included: the next "show other members" click starts here, and comparing
+   * it against the project's member total decides whether that footer exists at all.
+   * Its own state rather than a sum of `page` and `extraMembers`, so a poll that carries a smaller window does not
+   * make the board forget how far it was expanded.
+   */
+  const [loadedMembers, setLoadedMembers] = useState(0);
+  /** The poll reads the latest count through a ref: putting it in the timer dependencies would restart it on every expand. */
+  const loadedMembersRef = useRef(0);
+  loadedMembersRef.current = loadedMembers;
+  /** Sections loading their next rows, so a second click does not send the same page twice. */
+  const [loadingSections, setLoadingSections] = useState<Set<string>>(new Set());
+  /** The next member window is on its way: the footer button waits for it instead of sending the same request twice. */
+  const [loadingMembers, setLoadingMembers] = useState(false);
+  /** Rows loaded per section beyond the first five. */
+  const [sectionRows, setSectionRows] = useState<CollabProjectSession[]>(NO_SESSIONS);
+  /**
    * Section order: you always come first, the rest follow the order of first appearance.
    * The 5 second poll must not reorder them, otherwise the section being read is pushed away as soon as another member uploads. Recomputed when the project changes.
    */
@@ -687,6 +756,9 @@ const CollabBoard = memo(function CollabBoard(props: {
    */
   const applyPage = useCallback((next: CollabSessionPage) => {
     setPage((current) => (sameSessionPage(current, next) ? current : next));
+    // How many members this window carried: the first read says 50, a section reload keeps what was already there,
+    // and "show more members" replaces it with the new total.
+    if (typeof next.membersLoaded === "number") setLoadedMembers(next.membersLoaded);
     replaceCollabProject(next.project);
   }, []);
 
@@ -925,7 +997,8 @@ const CollabBoard = memo(function CollabBoard(props: {
     setKnowledge(await collab.removeKnowledge(sharedId, baseId));
   }
 
-  // Read back the tasks of the whole project at once: the cloud already returns them as a whole, so paging would only slice on the client and cut one section into two.
+  // Read the first member window: fifty members with five rows each. Paging is by member, so opening the board never
+  // pulls every task of the project; more members and more rows are asked for on demand.
   useEffect(() => {
     if (!collab || !sharedId) {
       setPage(null);
@@ -946,7 +1019,7 @@ const CollabBoard = memo(function CollabBoard(props: {
             .catch(() => undefined);
         }
         const result = await collab.listSessions(sharedId, {
-          ...(query ? { query } : {})
+          ...(query ? { query } : { members: MEMBER_WINDOW_ROWS, perMember: MEMBER_GROUP_ROWS })
         });
         if (cancelled) return;
         applyPage(result);
@@ -967,7 +1040,7 @@ const CollabBoard = memo(function CollabBoard(props: {
   const refreshAfterUploadRef = useRef<() => void>(() => undefined);
   const refreshAfterUpload = useCallback(() => {
     if (!collab || !sharedId) return;
-    void collab.listSessions(sharedId, { ...(query ? { query } : {}) })
+    void collab.listSessions(sharedId, { ...(query ? { query } : { members: MEMBER_WINDOW_ROWS, perMember: MEMBER_GROUP_ROWS }) })
       .then((result) => applyPage(result))
       .catch(() => undefined);
   }, [applyPage, collab, sharedId, query]);
@@ -977,7 +1050,7 @@ const CollabBoard = memo(function CollabBoard(props: {
   const refreshSessions = useCallback(async (projectId: string) => {
     if (!collab) return;
     try {
-      const result = await collab.listSessions(projectId, { ...(query ? { query } : {}) });
+      const result = await collab.listSessions(projectId, { ...(query ? { query } : { members: MEMBER_WINDOW_ROWS, perMember: MEMBER_GROUP_ROWS }) });
       applyPage(result);
     } catch {
       // A failed refresh keeps the last list; the next poll retries.
@@ -1004,10 +1077,14 @@ const CollabBoard = memo(function CollabBoard(props: {
         schedule(uploading);
         return;
       }
-      const [next, listing] = await Promise.all([
-        collab.getSyncProgress(sharedId).catch(() => null),
-        collab.listSessions(sharedId, { ...(query ? { query } : {}) }).catch(() => null)
-      ]);
+      // Read the list after checking progress so the final refresh sees the finished upload.
+      const next = await collab.getSyncProgress(sharedId).catch(() => null);
+      if (cancelled) return;
+      const listing = await collab.listSessions(sharedId, {
+        ...(query
+          ? { query }
+          : { members: polledMembers(loadedMembersRef.current), perMember: MEMBER_GROUP_ROWS })
+      }).catch(() => null);
       if (cancelled) return;
       if (listing) applyPage(listing);
       setProgress((current) => (sameSyncProgress(current, next) ? current : next));
@@ -1046,6 +1123,14 @@ const CollabBoard = memo(function CollabBoard(props: {
   useEffect(() => {
     setPendingRequests(0);
     setBoardMembers([]);
+    // Another project starts from the first window again: the extra members, per-section rows and expansion state
+    // all belong to the board that was open before.
+    setExtraMembers(EMPTY_EXTRA_MEMBERS);
+    setLoadedMembers(0);
+    setSectionRows(NO_SESSIONS);
+    setLoadingSections(new Set());
+    setRevealedRows(new Map());
+    setCollapsedGroups(new Set());
   }, [sharedId]);
 
   /**
@@ -1183,7 +1268,30 @@ const CollabBoard = memo(function CollabBoard(props: {
     setPickOpen(false);
   }, [demoPickPhase]);
 
-  const sessions = page?.sessions ?? null;
+  /**
+   * Every row loaded so far: the first window, the extra member windows, and the rows a section loaded for itself.
+   * Deduplicated by id and kept in the cloud's order, so a poll that re-reads the first window does not duplicate
+   * what an expanded section already holds.
+   */
+  const sessions = useMemo(
+    () => (page === null ? null : mergeLoadedSessions([page.sessions, extraMembers.sessions, sectionRows])),
+    [page, extraMembers.sessions, sectionRows]
+  );
+  /** Keep counts for extra members, using the latest poll where its window includes them. */
+  const memberCounts = useMemo(
+    () => (page?.memberCounts === undefined ? extraMembers.counts : { ...extraMembers.counts, ...page.memberCounts }),
+    [page, extraMembers.counts]
+  );
+  /**
+   * Whether members beyond the loaded windows exist, from the two numbers the cloud sends: members carried so
+   * far, and the project's member total.
+   * A project with twelve members fills the first window, so the footer never appears; loading the last member
+   * makes the two numbers equal and the footer goes away again. An old backend that does not page omits the
+   * total, and then nothing is offered.
+   */
+  const hasMoreMembers = page !== null
+    && typeof page.membersTotal === "number"
+    && loadedMembers < page.membersTotal;
   const filtering = Boolean(query);
 
   /**
@@ -1242,10 +1350,10 @@ const CollabBoard = memo(function CollabBoard(props: {
     return sessions.map((session) => ({ kind: "session" as const, at: session.lastActiveAt ?? "", session }));
   }, [sessions]);
   const assistDetail = assistDetailId ? assistThreads.find((thread) => thread.threadId === assistDetailId) ?? null : null;
-  /** What multi-select can check: your own tasks on this page. */
+  /** What multi-select can check: your own tasks loaded so far, not only the first window's rows. */
   const selectableIds = useMemo(
-    () => (page?.sessions ?? []).filter((session) => session.mine).map((session) => session.id),
-    [page]
+    () => (sessions ?? []).filter((session) => session.mine).map((session) => session.id),
+    [sessions]
   );
   const allPageSelected = selectableIds.length > 0 && selectableIds.every((id) => selected.has(id));
 
@@ -1483,8 +1591,26 @@ const CollabBoard = memo(function CollabBoard(props: {
   }
 
   /**
+   * The board footer: ten more members per click, five rows each. Hidden while searching, since a search spans the
+   * whole project already, and when the cloud says there is nobody further.
+   */
+  const membersFooter = hasMoreMembers && !query ? (
+    <div className={styles.boardMore}>
+      <button
+        type="button"
+        className={styles.groupMore}
+        disabled={loadingMembers}
+        onClick={() => void revealMoreMembers()}
+      >
+        {t(loadingMembers ? "collab.sessions.membersLoading" : "collab.sessions.membersMore")}
+      </button>
+    </div>
+  ) : null;
+
+  /**
    * One section per member: the header carries the name and count, the section can be collapsed as a whole and sticks while scrolling.
-   * A section shows `MEMBER_GROUP_ROWS` rows by default and ten more per click; "collapse" on the right returns to the latest five only.
+   * A section shows `MEMBER_GROUP_ROWS` rows by default and ten more per click, asking the cloud for that member's next page;
+   * "collapse" on the right returns to the latest five only.
    * Collapse state is ignored while searching: with a match collapsed, a search amounts to no result.
    */
   function renderMemberGroup(group: MemberGroup) {
@@ -1492,7 +1618,11 @@ const CollabBoard = memo(function CollabBoard(props: {
     // A few more rows are shown; while searching the whole section is expanded and this limit does not apply.
     const extra = query ? Number.MAX_SAFE_INTEGER : (revealedRows.get(group.key) ?? 0);
     const shown = group.sessions.slice(0, MEMBER_GROUP_ROWS + extra);
-    const rest = group.sessions.length - shown.length;
+    // What remains counts the cloud's total, not only the rows loaded so far: a section says "N more" before those
+    // rows were ever fetched.
+    const total = memberTotalOf(group);
+    const rest = Math.max(0, (total ?? group.sessions.length) - shown.length);
+    const loadingRows = loadingSections.has(group.key);
     const expanded = !query && extra > 0;
     const name = group.name || t("collab.session.you");
     // Someone invited who has not shared a task still gets a section: the header says "no tasks yet" instead of counting "0 tasks".
@@ -1546,12 +1676,14 @@ const CollabBoard = memo(function CollabBoard(props: {
             {Array.from(name)[0] ?? "?"}
           </span>
           <span className={styles.groupHeadName} data-collab-member-name="">{name}</span>
-          <span className={styles.groupHeadCount} data-collab-member-count={group.sessions.length}>
+          {/* The count is the member's total in the project, not the rows loaded so far: a section says "12 tasks"
+              while only five of them are on screen. */}
+          <span className={styles.groupHeadCount} data-collab-member-count={total ?? group.sessions.length}>
             {query
               ? t("collab.sessions.groupMatches", { count: String(group.sessions.length) })
               : noTasks
                 ? t("collab.sessions.groupEmpty")
-                : t("collab.sessions.groupCount", { count: String(group.sessions.length) })}
+                : t("collab.sessions.groupCount", { count: String(total ?? group.sessions.length) })}
           </span>
           <span className={styles.grow} />
           {receiver ? (
@@ -1593,9 +1725,10 @@ const CollabBoard = memo(function CollabBoard(props: {
                   <button
                     type="button"
                     className={styles.groupMore}
-                    onClick={() => revealMoreRows(group.key)}
+                    onClick={() => void revealMoreRows(group)}
+                    disabled={loadingRows}
                   >
-                    {t("collab.sessions.groupMore", { count: String(rest) })}
+                    {t(loadingRows ? "collab.sessions.groupLoading" : "collab.sessions.groupMore", { count: String(rest) })}
                   </button>
                 ) : null}
                 {/* Collapse is offered only after expanding: collapsing means going back to the latest five rows. */}
@@ -1706,13 +1839,87 @@ const CollabBoard = memo(function CollabBoard(props: {
     setSelected(new Set());
   }, [query, selecting]);
 
-  /** Reveal the remaining tasks of a section: ten more per click, and no more once everything is shown. */
-  function revealMoreRows(key: string) {
-    setRevealedRows((current) => {
+  /** That section's task total in the project, from the cloud's per-member counts; null when neither side knows it. */
+  function memberTotalOf(group: MemberGroup): number | null {
+    for (const session of group.sessions) {
+      if (session.memberId === null) continue;
+      const count = memberCounts[session.memberId];
+      if (typeof count === "number") return count;
+    }
+    const owner = group.mine
+      ? boardMembers.find((member) => member.mine)
+      : boardMembers.find((member) => !member.mine && member.name === group.name);
+    const count = owner === undefined ? undefined : memberCounts[owner.userId];
+    return typeof count === "number" ? count : null;
+  }
+
+  /** Show ten more rows of this section, loading that member's next page first when the board does not hold them yet. */
+  async function revealMoreRows(group: MemberGroup) {
+    const key = group.key;
+    const bump = () => setRevealedRows((current) => {
       const next = new Map(current);
       next.set(key, (next.get(key) ?? 0) + MEMBER_GROUP_STEP);
       return next;
     });
+    const shown = MEMBER_GROUP_ROWS + (revealedRows.get(key) ?? 0);
+    const total = memberTotalOf(group);
+    // Already loaded but merely hidden by the row limit, or nothing left on the cloud: just show more, no request.
+    if (group.sessions.length > shown || (total !== null && group.sessions.length >= total)) {
+      bump();
+      return;
+    }
+    const owner = group.sessions.find((session) => session.memberId !== null)?.memberId ?? null;
+    // An old backend has no member id and sent the whole project anyway: fall back to showing more rows locally.
+    if (owner === null || !collab || !sharedId || loadingSections.has(key)) {
+      bump();
+      return;
+    }
+    setLoadingSections((current) => new Set(current).add(key));
+    try {
+      const page = await collab.listSessions(sharedId, {
+        memberId: owner,
+        offset: group.sessions.length,
+        limit: MEMBER_GROUP_STEP
+      });
+      setSectionRows((current) => mergeLoadedSessions([current, page.sessions]));
+      bump();
+    } catch (cause) {
+      showToast(messageOf(cause));
+    } finally {
+      setLoadingSections((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
+  }
+
+  /**
+   * Load the next window of members: ten more people with five rows each, appended to what the board already holds.
+   * Appending rather than re-reading the board is the point of paging by member: opening the board pulls one window,
+   * and every further click pulls only what it adds.
+   */
+  async function revealMoreMembers() {
+    if (!collab || !sharedId || loadingMembers) return;
+    setLoadingMembers(true);
+    try {
+      const page = await collab.listSessions(sharedId, {
+        offsetMembers: loadedMembers,
+        members: MEMBER_WINDOW_STEP,
+        perMember: MEMBER_GROUP_ROWS
+      });
+      setExtraMembers((current) => ({
+        sessions: mergeLoadedSessions([current.sessions, page.sessions]),
+        counts: { ...current.counts, ...(page.memberCounts ?? {}) }
+      }));
+      // The cloud reports the members carried by this request, skipped included; a backend that does not send it
+      // still advanced by one window.
+      setLoadedMembers(page.membersLoaded ?? loadedMembers + MEMBER_WINDOW_STEP);
+    } catch (cause) {
+      showToast(messageOf(cause));
+    } finally {
+      setLoadingMembers(false);
+    }
   }
 
   /** Collapse within a section: back to the latest five rows, as when the project was first opened. */
@@ -1783,7 +1990,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                 {/* Only shared projects depend on the cloud; a local project reports no cloud error and waits for sharing to be enabled. */}
                 {shared !== null && snapshot.error !== null ? (
                   <div className={styles.cloudNotice} role="status">
-                    <span>{t("collab.cloudUnavailable", { message: snapshot.error })}</span>
+                    <span>{t("collab.cloudUnavailable", { message: sentence(snapshot.error) })}</span>
                     <Button size="sm" variant="ghost" onClick={() => collab && void loadCollabProjects(collab)}>
                       {t("collab.retry")}
                     </Button>
@@ -2034,6 +2241,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                         ) : (
                           <div className={styles.memberBoard} data-demo-guide="board-list">
                             {memberGroups.map(renderMemberGroup)}
+                            {membersFooter}
                           </div>
                         )
                       ) : boardRows.length === 0 ? (
@@ -2076,6 +2284,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                         /* The first step of the tour frames exactly this block: the member sections themselves, without the tab row and toolbar above. */
                         <div className={styles.memberBoard} data-demo-guide="board-list">
                           {memberGroups.map(renderMemberGroup)}
+                          {membersFooter}
                         </div>
                       )}
                     </div>
@@ -4028,11 +4237,7 @@ export function AssociateSessionsModal(props: {
       // Display mode has no footer: no buttons and no explanatory text, since the guide card on the left carries the state.
       footer={demoGuide ? undefined : (
         <>
-          {error ? <span className={styles.error} role="alert">{error}</span> : selectedCount > sessionsPerMember ? (
-            <span className={styles.pickLimit} role="status">
-              {t("collab.pick.limitHint", { limit: String(sessionsPerMember) })}
-            </span>
-          ) : <span />}
+          {error ? <span className={styles.error} role="alert">{error}</span> : <span />}
           <span className={styles.footerButtons}>
             {/* Cancel keeps its frame: same position and same look as in the project creation dialog, not mixed in with the body */}
             <Button variant="secondary" className={styles.pickFooterButton} disabled={busy} onClick={props.onClose}>
@@ -4154,6 +4359,16 @@ export function AssociateSessionsModal(props: {
     />
     </>
   );
+}
+
+/**
+ * A reason placed inside a sentence of its own: the cloud's error text may or may not end with punctuation, and the
+ * sentence that follows starts right after it. Without this, "请稍后重试" runs straight into "共享内容…".
+ */
+function sentence(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  return /[。！？.!?]$/u.test(trimmed) ? trimmed : `${trimmed}。`;
 }
 
 function messageOf(cause: unknown): string {

@@ -4,10 +4,13 @@
  * the backend's own agent adapters, so online projects do not depend on the Memory service.
  */
 import { statSync } from "node:fs";
+import { basename } from "node:path";
+import { discoverClaudeCodeSessions } from "@memmy/agent-source-readers/adapters/claude-code/project-discovery";
 import type { SourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { rankLocalSessions } from "./local-session-rank.js";
 import { canReadArchive, readArchivedSession } from "./archived-rollout.js";
+import { readClaudeSessionFile } from "./claude-transcript.js";
 import { readRecentSessionsFromMetadata } from "./session-metadata/index.js";
 import { createSessionGrouper, type LocalSessionGroup, type SessionGrouper } from "./session-group.js";
 import { appendMessage, finishSession, type SessionBuilder } from "./session-shape.js";
@@ -43,6 +46,9 @@ const DEFAULT_AVAILABLE_LIMIT = 50;
 const MAX_AVAILABLE_LIMIT = 500;
 /** Sessions one batch read may ask for; their turns all travel in one response. */
 export const MAX_READ_MANY = 50;
+
+/** Claude Code's source id, used where its store needs a reader of its own. */
+const CLAUDE_CODE_SOURCE_ID = "claude_code";
 
 /** One question and everything the agent did until the next question. */
 export interface LocalSessionTurn {
@@ -576,10 +582,46 @@ async function readSessions(
       }
       remaining = new Set([...remaining].filter((id) => !builders.has(id)));
     }
+    // Claude Code only marks a prompt as human in files written from 2.1.183 on; an older task reads as empty in the
+    // scan, yet it still exists in the agent and can be opened there. Reading it here keeps it listable and
+    // uploadable instead of reporting it as gone.
+    if (remaining.size && adapter.descriptor.sourceId === CLAUDE_CODE_SOURCE_ID) {
+      const relisted = await readClaudeSessionsDirectly(adapter, grouper, [...remaining], recentLimit);
+      found.push(...relisted);
+      const readIds = new Set(relisted.map((session) => session.conversationId));
+      remaining = new Set([...remaining].filter((id) => !readIds.has(id)));
+    }
     return { sessions: found, missing: [...remaining], unreadable: [] };
   } catch {
     return { sessions: [], missing: [...conversationIds], unreadable: [] };
   }
+}
+
+/**
+ * Reads the sessions the scan could not open straight from their own files.
+ *
+ * <p>Discovery uses the same function the scan does, so the file it opens is exactly the one Claude Code would.</p>
+ */
+async function readClaudeSessionsDirectly(
+  adapter: SourceAdapter,
+  grouper: SessionGrouper,
+  conversationIds: readonly string[],
+  recentLimit: number
+): Promise<LocalSession[]> {
+  const files = await discoverClaudeCodeSessions({
+    root: adapter.descriptor.dataPath,
+    order: "recent_first",
+    maxSessions: recentScanWindow(recentLimit)
+  }).catch(() => []);
+  const byId = new Map(files.map((file) => [basename(file.sessionFilePath, ".jsonl"), file.sessionFilePath]));
+  const sessions: LocalSession[] = [];
+  for (const conversationId of conversationIds) {
+    const filePath = byId.get(conversationId);
+    if (!filePath) continue;
+    const session = await readClaudeSessionFile(adapter, grouper, conversationId, filePath);
+    if (session) sessions.push(session);
+  }
+  return sessions;
 }
 
 function toCandidate(session: LocalSession): LocalSessionCandidate {

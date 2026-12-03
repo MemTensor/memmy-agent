@@ -80,6 +80,11 @@ const ProjectSessionSchema = z.object({
   title: z.string(),
   lastQuestion: z.string(),
   memberName: z.string(),
+  /**
+   * Account id of the member who shared this task, as a string: snowflake ids exceed the safe integer range and a
+   * number would lose digits. An old backend omits it and a section then cannot load more.
+   */
+  memberId: z.union([z.string(), z.number()]).nullish().transform((value) => (value === undefined || value === null ? null : String(value))),
   mine: z.boolean(),
   source: z.string(),
   turnCount: z.number(),
@@ -162,8 +167,18 @@ export const DEFAULT_SESSIONS_PER_MEMBER = 100;
 const ProjectSessionsResponseSchema = z.object({
   project: ProjectSchema,
   sessions: z.array(ProjectSessionSchema),
-  /** Every session matching the query, which may be more than this page. */
+  /** Sessions in this window, which may be fewer than the project holds. */
   total: z.number().optional(),
+  /** Sessions each member has in the project, keyed by userId: the board shows "N more" from this. */
+  memberCounts: z.record(z.string(), z.number()).optional(),
+  /** Members carried so far, and the project's member total: the next "more members" ask starts at `membersLoaded`. */
+  membersLoaded: z.number().optional(),
+  membersTotal: z.number().optional(),
+  hasMoreMembers: z.boolean().optional(),
+  /** One member's section: that person's total and whether rows remain. */
+  memberTotal: z.number().optional(),
+  hasMore: z.boolean().optional(),
+  sessionsPerMemberRow: z.number().optional(),
   /**
    * The quota, adjustable by operations and sent with the list. An old backend that omits it falls back to the
    * default, which must not make the whole list unreadable.
@@ -360,6 +375,7 @@ export type CollabSessionTurn = z.infer<typeof SessionTurnSchema>;
 export interface CollabSessionPage {
   project: CollabProject;
   sessions: CollabProjectSession[];
+  /** Sessions in this window. */
   total: number;
   /**
    * Sessions each member may share in one project, sent by the cloud with the list as
@@ -368,6 +384,17 @@ export interface CollabSessionPage {
    * another number.
    */
   sessionsPerMember: number;
+  /** Sessions each member has in this project, keyed by userId: the board turns this into "N more". */
+  memberCounts?: Record<string, number>;
+  /** Members carried so far (skipped included): the next "more members" ask starts here. */
+  membersLoaded?: number;
+  membersTotal?: number;
+  hasMoreMembers?: boolean;
+  /** One member's section: that person's total and whether rows remain after this page. */
+  memberTotal?: number;
+  hasMore?: boolean;
+  /** Rows per member the cloud used, so the board does not assume five. */
+  sessionsPerMemberRow?: number;
 }
 export type CollabSyncProgress = z.infer<typeof SyncProgressSchema>;
 /** A Memmy session of this project's local folder, and whether the project includes it. */
@@ -769,8 +796,20 @@ export interface CollabClient {
    * `chosen` means the person picked the folder, which may already hold their own files and projects.
    */
   ensureWorkingDirectory(projectId: string, name?: string): Promise<{ localDirectory: string; chosen: boolean }>;
-  /** One page of a project's sessions, newest activity first; `total` counts every match. */
-  listSessions(projectId: string, options?: { query?: string; member?: "me" | "others"; offset?: number; limit?: number }): Promise<CollabSessionPage>;
+  /**
+   * One window of a project's sessions: so many members with a few rows each, newest activity first.
+   * `memberId` reads one person's own section, `offsetMembers` moves past members already loaded.
+   */
+  listSessions(projectId: string, options?: {
+    query?: string;
+    member?: "me" | "others";
+    offset?: number;
+    limit?: number;
+    members?: number;
+    perMember?: number;
+    offsetMembers?: number;
+    memberId?: string;
+  }): Promise<CollabSessionPage>;
   /** A session and its turns, for reading it in the app. */
   readSessionDetail(sessionId: string): Promise<{ session: CollabProjectSession; turns: CollabSessionTurn[] }>;
   /**
@@ -1053,6 +1092,10 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       if (options?.member) query.set("member", options.member);
       if (options?.offset !== undefined) query.set("offset", String(options.offset));
       if (options?.limit !== undefined) query.set("limit", String(options.limit));
+      if (options?.members !== undefined) query.set("members", String(options.members));
+      if (options?.perMember !== undefined) query.set("perMember", String(options.perMember));
+      if (options?.offsetMembers !== undefined) query.set("offsetMembers", String(options.offsetMembers));
+      if (options?.memberId !== undefined) query.set("memberId", options.memberId);
       const suffix = query.toString();
       const result = await requestJson({
         config,

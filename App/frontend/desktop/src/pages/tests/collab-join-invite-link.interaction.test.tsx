@@ -4,6 +4,7 @@
  * 浏览器里的邀请链接经 memmy://invite/<code> 拉起桌面端后，加入弹窗带着邀请码打开：
  * 直接预填并预览，用户点开链接就是想加入，不必再粘贴一次。
  */
+import type { ComponentProps } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -48,7 +49,13 @@ describe("join dialog opened from an invite link", () => {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
-    await act(async () => {
+    await renderJoin();
+    await flush();
+  });
+
+  /** Renders the dialog again with overrides; the same root is reused so state starts fresh. */
+  function renderJoin(extra: Partial<ComponentProps<typeof JoinProjectModal>> = {}) {
+    return act(async () => {
       root.render(
         <I18nProvider language="zh-CN">
           <JoinProjectModal
@@ -57,12 +64,22 @@ describe("join dialog opened from an invite link", () => {
             initialReference={CODE}
             onClose={onClose}
             onJoined={onJoined}
+            {...extra}
           />
         </I18nProvider>
       );
     });
-    await flush();
-  });
+  }
+
+  async function typeNickname(value: string) {
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="修改昵称（可选）"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    return input;
+  }
 
   afterEach(async () => {
     await act(async () => root.unmount());
@@ -100,6 +117,44 @@ describe("join dialog opened from an invite link", () => {
     await act(async () => button("加入项目")!.click());
     await flush();
     expect(collab.joinProject).toHaveBeenCalledWith(CODE, undefined, "张三");
+  });
+
+  /**
+   * 加入时改的名字要写回账号本身。本机显示的昵称（侧栏、看板头像、@ 菜单）读的是本地账号资料，
+   * 只交给云端加入接口，界面上看着改了、重启就回到旧名字。
+   */
+  it("writes a typed nickname into the account and only then reports it changed", async () => {
+    const persistNickname = vi.fn(async () => ({ nickname: "张三" }));
+    const onNicknameChanged = vi.fn();
+    collab.joinProject.mockResolvedValue({ status: "joined", projectId: "cloud-1", project: { id: "cloud-1", name: "Memmy 开发" } });
+    await renderJoin({ persistNickname, onNicknameChanged });
+    await flush();
+
+    await typeNickname("张三");
+    await act(async () => button("加入项目")!.click());
+    await flush();
+
+    expect(persistNickname).toHaveBeenCalledWith("张三");
+    expect(onNicknameChanged).toHaveBeenCalledWith("张三");
+    // 写入成功时结果卡只报告结果，不提供名字没存上的提示。
+    expect(document.body.textContent).toContain("已加入");
+    expect(document.body.textContent).not.toContain("昵称没有保存");
+  });
+
+  it("does not claim the name changed when it could not be saved", async () => {
+    const persistNickname = vi.fn(async () => { throw new Error("offline"); });
+    const onNicknameChanged = vi.fn();
+    collab.joinProject.mockResolvedValue({ status: "joined", projectId: "cloud-1", project: { id: "cloud-1", name: "Memmy 开发" } });
+    await renderJoin({ persistNickname, onNicknameChanged });
+    await flush();
+
+    await typeNickname("张三");
+    await act(async () => button("加入项目")!.click());
+    await flush();
+
+    // 加入本身已经成功，昵称没写进去只报在结果卡上，也不把界面改成与云端不一致的名字。
+    expect(onNicknameChanged).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("昵称没有保存");
   });
 
   /** 重名被云端拦下时，原因写在字段下面，而不是只把弹窗关掉或弹一个不相干的错误。 */

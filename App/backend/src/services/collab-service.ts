@@ -38,6 +38,8 @@ const SLOW_DELETE_MS = 2_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
 /** Enough for every agent's recent sessions, so association sees the same pool as the picker. */
 const MAX_LOCAL_SESSIONS = 500;
+/** Sessions one cloud listing read returns at most, matching the cloud's own cap. */
+const LISTED_SESSIONS_LIMIT = 500;
 /**
  * The default used when no authorization is wired up: only assemblies and tests that do not involve authorization
  * reach it.
@@ -285,6 +287,11 @@ export interface CollabProjectSession {
   title: string;
   lastQuestion: string;
   memberName: string;
+  /**
+   * Account id of the member who shared this task. A section loads more rows of one person by this id rather than
+   * by nickname, which two members can share. Null when an old cloud does not send it.
+   */
+  memberId: string | null;
   mine: boolean;
   source: string;
   turnCount: number;
@@ -310,20 +317,48 @@ export interface CollabProjectSession {
 }
 
 export interface SessionListOptions {
+  /**
+   * A keyword search runs over the whole project, not the members already loaded: the board pages members, so a
+   * filter over the current window would miss hits further down.
+   */
   query?: string;
   /** "All members" / "You" / "Other members": who shared the session decides what the page contains. */
   member?: "me" | "others";
-  /** Zero-based index of the first session to return. */
+  /** Zero-based index of the first session to return; used when a section loads more rows of one member. */
   offset?: number;
-  /** Page size; the board asks for ten. */
+  /** Page size for one member's section. */
   limit?: number;
+  /** How many members one window carries: the board asks for 50 first and 10 more per click. */
+  members?: number;
+  /** Rows per member in that window; the board shows five. */
+  perMember?: number;
+  /** Members to skip, in the same order the cloud returns them (you first, then most recent). */
+  offsetMembers?: number;
+  /** One member's own section: when set, only this person's sessions are read, from `offset` for `limit`. */
+  memberId?: string;
+  /** The project's most recent N sessions, not five per member: used where the caller needs one ordered list. */
+  recent?: number;
 }
 
 export interface CollabSessionPage {
   project: CollabProject;
-  /** The page only; `total` counts every session matching the query. */
+  /** The page only; `total` counts the sessions in this page. */
   sessions: CollabProjectSession[];
   total: number;
+  /** Sessions each member has in this project, keyed by userId; the board turns this into "N more". */
+  memberCounts?: Record<string, number>;
+  /** Members carried so far (skipped plus this window): the next "more members" ask starts here. */
+  membersLoaded?: number;
+  membersTotal?: number;
+  /** Whether members beyond the window still exist. */
+  hasMoreMembers?: boolean;
+  /** One member's section: that person's total and whether rows remain after this page. */
+  memberTotal?: number;
+  hasMore?: boolean;
+  /** Rows per member the cloud used for this window, so the board does not assume five. */
+  sessionsPerMemberRow?: number;
+  /** The cloud quota for the board's hints, sent with the list; an old cloud omits it and the page keeps its fallback. */
+  limits?: { sessionsPerMember?: number };
 }
 
 export interface CollabSessionTurn {
@@ -1067,16 +1102,88 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     return AGENT_ACCESS_REQUIRED_TEXT;
   }
 
-  /** One page of a project's sessions, shared by the board and the @ menu so both read the same list. */
+  /**
+   * One window of a project's sessions, shared by the board and the @ menu.
+   *
+   * <p>The cloud pages by member: a window carries so many members with a few rows each, and a section asks again
+   * for its own next rows. Nothing is sliced here: the old code fetched every session and filtered locally, which
+   * made the cloud's window pointless.</p>
+   */
   async function listSessions(projectId: string, options: SessionListOptions = {}): Promise<CollabSessionPage> {
     const account = requireAccount();
-    const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions`);
-    // The board reuses this project to refresh the sidebar, so the binding has to come with it.
     const stored = await readLinks(projectId, account.accountId);
+    if (options.query) return searchInProject(projectId, options.query, stored);
+    const params = new URLSearchParams();
+    if (options.members !== undefined) params.set("members", String(options.members));
+    if (options.perMember !== undefined) params.set("perMember", String(options.perMember));
+    if (options.offsetMembers !== undefined) params.set("offsetMembers", String(options.offsetMembers));
+    if (options.memberId !== undefined) params.set("member", options.memberId);
+    if (options.recent !== undefined) params.set("recent", String(options.recent));
+    if (options.offset !== undefined) params.set("offset", String(options.offset));
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    const suffix = params.toString();
+    const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions${suffix ? `?${suffix}` : ""}`);
+    // The board reuses this project to refresh the sidebar, so the binding has to come with it.
+    const sessions = list(data.sessions).map((raw) => withLocalConversation(stored, withLink(raw)));
     return {
       project: { ...toProject(data.project), localProjectId: stored.localProjectId },
-      ...pageOf(list(data.sessions).map((raw) => withLocalConversation(stored, withLink(raw))), options)
+      sessions,
+      total: sessions.length,
+      ...(isRecord(data.memberCounts) ? { memberCounts: memberCountsOf(data.memberCounts) } : {}),
+      ...(typeof data.membersLoaded === "number" ? { membersLoaded: data.membersLoaded } : {}),
+      ...(typeof data.membersTotal === "number" ? { membersTotal: data.membersTotal } : {}),
+      ...(typeof data.hasMoreMembers === "boolean" ? { hasMoreMembers: data.hasMoreMembers } : {}),
+      ...(typeof data.memberTotal === "number" ? { memberTotal: data.memberTotal } : {}),
+      ...(typeof data.hasMore === "boolean" ? { hasMore: data.hasMore } : {}),
+      ...(typeof data.sessionsPerMemberRow === "number" ? { sessionsPerMemberRow: data.sessionsPerMemberRow } : {}),
+      ...(isRecord(data.limits) ? { limits: data.limits } : {})
     };
+  }
+
+  /**
+   * Keyword search inside one project. The range is the whole project rather than the members already loaded, so a
+   * hit on a member below the window still shows up. An old cloud ignores `projectId`, so the result is filtered here
+   * as well, and the project is read separately when the reply does not carry it.
+   */
+  async function searchInProject(projectId: string, query: string, stored: StoredLinks): Promise<CollabSessionPage> {
+    const params = new URLSearchParams();
+    params.set("q", searchKeywords(query).join(" "));
+    params.set("projectId", projectId);
+    params.set("limit", String(CLOUD_SEARCH_LIMIT));
+    const data = await cloud(`/sessions/search?${params.toString()}`);
+    const found = list(data.sessions)
+      .map((raw) => withLocalConversation(stored, withLink(raw)))
+      .filter((session) => session.projectId === projectId);
+    const project = data.project === undefined
+      ? await projectOf(projectId, stored)
+      : { ...toProject(data.project), localProjectId: stored.localProjectId };
+    return {
+      project,
+      sessions: found,
+      total: found.length,
+      ...(isRecord(data.limits) ? { limits: data.limits } : {})
+    };
+  }
+
+  /** The project for a page whose reply did not carry it: read once from the list instead of a second sessions call. */
+  async function projectOf(projectId: string, stored: StoredLinks): Promise<CollabProject> {
+    const data = await cloud("/projects");
+    const listed = list(data.projects).map(toProject).find((project) => project.id === projectId);
+    if (!listed) throw new CollabError("not_found", "这个项目不在云端列表里。");
+    return { ...listed, localProjectId: stored.localProjectId };
+  }
+
+  /** Member totals arrive as an object keyed by the numeric userId; validate each entry rather than trusting it. */
+  function memberCountsOf(raw: Record<string, unknown>): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const [memberId, value] of Object.entries(raw)) {
+      if (typeof value === "number" && Number.isFinite(value)) counts[memberId] = value;
+    }
+    return counts;
+  }
+
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
   }
 
   async function addedCollabAgents(): Promise<Array<{ sourceId: string; name: string; skillDirectory: string }>> {
@@ -1532,7 +1639,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   }
 
   async function readCloudSessionListing(projectId: string): Promise<CloudSessionListing | null> {
-    const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions`);
+    // One flat list of the project's most recent sessions, not the board's member window: `complete` is decided by
+    // comparing this against `project.sessionCount`, and a window of five rows per member would never match.
+    const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions?recent=${LISTED_SESSIONS_LIMIT}`);
     const project = record(data.project);
     if (text(project.id) !== projectId || !Array.isArray(data.sessions)) return null;
     const listed = data.sessions.map((item) => text(record(item).id));
@@ -1837,6 +1946,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       lastQuestion: text(session.lastQuestion),
       // On your own sessions your nickname is what other members see, so show the same name here.
       memberName: (mine ? options.getAccount()?.memberName?.trim() : "") || text(session.memberName),
+      // Account ids are strings throughout: snowflake ids do not survive a round trip through a JS number.
+      memberId: session.memberId === undefined || session.memberId === null ? null : String(session.memberId),
       mine,
       source: text(session.source),
       turnCount: number(session.turnCount),
@@ -2341,13 +2452,18 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     listSessions,
 
     async candidateSessions(projectId, input = {}) {
-      // The same page the board reads, so the @ menu can only offer what this project holds.
-      const { sessions } = await listSessions(projectId, {
-        ...(input.query ? { query: input.query } : {}),
-        offset: 0,
-        limit: input.limit ?? CANDIDATE_LIMIT
-      });
-      return { sessions };
+      const limit = input.limit ?? CANDIDATE_LIMIT;
+      // A keyword here searches the whole project, not the member window the board loaded; take the first `limit`.
+      if (input.query) {
+        const page = await listSessions(projectId, { query: input.query, limit });
+        return { sessions: page.sessions.slice(0, limit) };
+      }
+      // Without a keyword the @ menu wants the project's most recent tasks, not five per member: this reads
+      // straight in that order instead of going through the member window.
+      const account = requireAccount();
+      const stored = await readLinks(projectId, account.accountId);
+      const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions?recent=${limit}`);
+      return { sessions: list(data.sessions).map((raw) => withLocalConversation(stored, withLink(raw))) };
     },
 
     async readSessionDetail(sessionId) {

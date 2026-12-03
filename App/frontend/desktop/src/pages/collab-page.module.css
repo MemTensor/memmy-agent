@@ -870,6 +870,17 @@
   margin: 2px 0 0 40px;
 }
 
+/*
+ * The board footer "show more members' tasks": one plain text button after the last section.
+ * It keeps the same 48px left edge as section footers and leaves the same quiet weight, since it is an optional way
+ * to reach further members rather than a primary action.
+ */
+.boardMore {
+  display: flex;
+  align-items: center;
+  margin: 6px 0 0 40px;
+}
+
 .groupMore {
   display: inline-flex;
   align-items: center;
@@ -895,6 +906,11 @@
   font-size: 12.5px;
   cursor: pointer;
   transition: color 120ms ease;
+}
+
+.groupMore:disabled {
+  cursor: default;
+  opacity: 0.65;
 }
 
 .groupMore:hover,
@@ -2041,17 +2057,6 @@
   margin: 8px 0 0;
   color: var(--color-status-error, #c4413b);
   font-size: 12.5px;
-}
-
-/* Notice when the selected sessions exceed the cloud quota: secondary text color, not a warning that floods the screen */
-.pickLimit {
-  color: var(--collab-ter, #8a9a96);
-  font-size: 13px;
-  line-height: 1.5;
-  /* Said in one line: the copy is short, and when the dialog narrows it is truncated rather than wrapped onto two lines and pushing the buttons down. */
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* Notice that the cloud is unavailable: the project is on this machine, so the local board keeps working */
