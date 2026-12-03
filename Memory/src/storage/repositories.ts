@@ -41,6 +41,7 @@ import { sameEmbeddingIdentity, vectorEmbeddingIdentity, type EmbeddingIdentity 
 import { effectiveEpisodeMemoryIds, maintainMemoryRelations, ownedEpisodeMemoryIds, ownedTaskSpanIds, RAW_SOURCE_SQL, resolveL1Source, turnMigrationMemoryIds } from "./memory-relations.js";
 import { invalidatePanelViews } from "./panel-security.js";
 import type Database from "better-sqlite3";
+import { cachedStatement } from "./cached-statement.js";
 import {
   canonicalJson,
   renderL3WorldModelFields,
@@ -705,8 +706,7 @@ export class MemoryRepository {
 
   private insertRow(memory: MemoryRow): MemoryRow {
     const prepared = prepareMemoryForStorage({ ...memory, userId: DEVICE_MEMORY_OWNER });
-    this.db
-      .prepare(
+    cachedStatement(this.db,
         `INSERT INTO memories (
           id, timeline, user_id, conversation_id, session_id, agent_id, app_id,
           memory_type, status, visibility, memory_key, memory_value,
@@ -954,8 +954,7 @@ export class MemoryRepository {
   }
 
   getByKey(memoryLayer: MemoryLayer, key: string): MemoryRow | undefined {
-    const row = this.db
-      .prepare(
+    const row = cachedStatement(this.db,
         `SELECT *
          FROM memories
          WHERE memory_layer = ?
@@ -969,8 +968,7 @@ export class MemoryRepository {
   }
 
   getByKeyIncludingDeleted(memoryLayer: MemoryLayer, key: string): MemoryRow | undefined {
-    const row = this.db
-      .prepare(
+    const row = cachedStatement(this.db,
         `SELECT * FROM memories
          WHERE memory_layer = ? AND memory_key = ?
          ORDER BY updated_at DESC, id DESC LIMIT 1`
@@ -2552,7 +2550,7 @@ export class MemoryProcessingRepository {
   }
 
   get(memoryId: string): MemoryProcessingRecord | undefined {
-    const row = this.db.prepare(
+    const row = cachedStatement(this.db,
       `SELECT memory_processing_state.*,
               ${AUTO_RETRY_SCHEDULED_SQL}
        FROM memory_processing_state
@@ -2591,7 +2589,7 @@ export class MemoryProcessingRepository {
 
   save(record: MemoryProcessingRecord): MemoryProcessingRecord {
     const { autoRetryScheduled: _derived, ...storedRecord } = record;
-    this.db.prepare(
+    cachedStatement(this.db,
       `INSERT INTO memory_processing_state (
          memory_id, state, stage, active_job_id, attempt_count, manual_retry_count,
          retry_action, error_code, error_message, failed_at, updated_at
@@ -2713,8 +2711,7 @@ export class RuntimeRepository {
   }
 
   getKv(key: string): { value: unknown; updatedAt: string } | undefined {
-    const row = this.db
-      .prepare(`SELECT value_json, updated_at FROM runtime_kv WHERE key = ?`)
+    const row = cachedStatement(this.db, `SELECT value_json, updated_at FROM runtime_kv WHERE key = ?`)
       .get(key) as { value_json: string; updated_at: string } | undefined;
     return row
       ? { value: parseJson(row.value_json, undefined), updatedAt: row.updated_at }
@@ -2722,9 +2719,7 @@ export class RuntimeRepository {
   }
 
   setKv(key: string, value: unknown, at = nowIso()): void {
-    this.db
-      .prepare(
-        `INSERT INTO runtime_kv (key, value_json, updated_at)
+    cachedStatement(this.db, `INSERT INTO runtime_kv (key, value_json, updated_at)
          VALUES (?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET
            value_json = excluded.value_json,
@@ -4652,9 +4647,7 @@ export class RuntimeRepository {
       const updatedAt = job.updatedAt ?? nowIso();
       const payload = mergeJobPayload(existing.payload, job.payload);
       const manualRetry = existing.status === "failed" && job.payload.source === "memory.processing.manual_retry";
-      this.db
-        .prepare(
-          `UPDATE evolution_jobs
+      cachedStatement(this.db, `UPDATE evolution_jobs
            SET status = CASE WHEN @manualRetry = 1 THEN 'queued' ELSE status END,
                attempts = CASE WHEN @manualRetry = 1 THEN 0 ELSE attempts END,
                failure_count = CASE WHEN @manualRetry = 1 THEN 0 ELSE failure_count END,
@@ -4690,9 +4683,7 @@ export class RuntimeRepository {
         status: existing.status
       };
     }
-    this.db
-      .prepare(
-        `INSERT INTO evolution_jobs (
+    cachedStatement(this.db, `INSERT INTO evolution_jobs (
           id, job_type, status, dedupe_key, user_id, session_id, episode_id, target_memory_id,
           scope_key, scope_seq, payload_json, attempts, max_attempts, leased_until, last_error,
           created_at, updated_at
@@ -4888,24 +4879,20 @@ export class RuntimeRepository {
     const futureIso = future === undefined ? undefined : new Date(future).toISOString();
     // A job its scope still holds back is not a reason to wake, neither by its runAfter nor by its lease running out.
     const mainParams = [nowIso(), ...jobTypeParams, ...(targets ?? []), ...(futureIso ? [futureIso] : [])];
-    const queuedJob = this.db
-      .prepare(`SELECT ${MAIN_DEADLINE} AS run_after
+    const queuedJob = cachedStatement(this.db, `SELECT ${MAIN_DEADLINE} AS run_after
         FROM evolution_jobs INDEXED BY worker_main_deadline
         WHERE ${MAIN_TIMED} AND ${scopedJobReadySql()} ${jobTypeFilter} ${excludeFilter} ${targetFilter}
           ${futureIso ? `AND ${MAIN_DEADLINE} > ?` : ""}
         ORDER BY ${MAIN_DEADLINE} ASC LIMIT 1`)
       .get(...mainParams) as { run_after: string } | undefined;
-    const leasedJob = this.db
-      .prepare(`SELECT leased_until FROM evolution_jobs INDEXED BY worker_main_lease_deadline
+    const leasedJob = cachedStatement(this.db, `SELECT leased_until FROM evolution_jobs INDEXED BY worker_main_lease_deadline
         WHERE ${MAIN_LEASED} AND ${scopedJobReadySql()} ${jobTypeFilter} ${excludeFilter} ${targetFilter}
           ${futureIso ? "AND leased_until > ?" : ""}
         ORDER BY leased_until ASC LIMIT 1`)
       .get(...mainParams) as { leased_until: string } | undefined;
     const includeEmbeddingRetries = options?.includeEmbeddingRetries !== false;
     const pendingEmbedding = includeEmbeddingRetries
-      ? this.db
-        .prepare(
-          `SELECT next_attempt_at
+      ? cachedStatement(this.db, `SELECT next_attempt_at
            FROM embedding_retry_queue
            WHERE status = 'pending'
              ${retryTargetFilter}
@@ -4916,9 +4903,7 @@ export class RuntimeRepository {
         .get(...(targets ?? []), ...(future === undefined ? [] : [future])) as { next_attempt_at: number } | undefined
       : undefined;
     const inProgressEmbedding = includeEmbeddingRetries
-      ? this.db
-        .prepare(
-          `SELECT ${RETRY_DEADLINE} AS run_at
+      ? cachedStatement(this.db, `SELECT ${RETRY_DEADLINE} AS run_at
            FROM embedding_retry_queue INDEXED BY worker_retry_lease_deadline
            WHERE ${RETRY_LEASED}
              ${retryTargetFilter}
@@ -4938,8 +4923,7 @@ export class RuntimeRepository {
   }
 
   getJob(id: string): EvolutionJobRecord | undefined {
-    const row = this.db
-      .prepare(`SELECT * FROM evolution_jobs WHERE id = ?`)
+    const row = cachedStatement(this.db, `SELECT * FROM evolution_jobs WHERE id = ?`)
       .get(id) as SqlJobRow | undefined;
     return row ? jobFromSql(row) : undefined;
   }
@@ -5158,7 +5142,7 @@ export class RuntimeRepository {
     const leaseUntil = new Date(Date.parse(at) + (input.leaseSeconds ?? 60) * 1000).toISOString();
     const eligibility = mainQueueEligibility(at, input);
     return this.db.transaction(() => {
-      const row = this.db.prepare(`UPDATE evolution_jobs SET
+      const row = cachedStatement(this.db, `UPDATE evolution_jobs SET
           attempts = attempts + CASE WHEN status = 'leased' THEN 0 ELSE 1 END,
           lease_recovery_count = lease_recovery_count + CASE WHEN status = 'leased' THEN 1 ELSE 0 END,
           status = 'leased', leased_until = ?, lease_owner = ?, lease_token = ?,
@@ -5180,7 +5164,7 @@ export class RuntimeRepository {
   isJobLeaseHeld(job: EvolutionJobRecord, at = nowIso()): boolean {
     if (!job.leaseOwner || !job.leaseToken) return false;
     const claim = this.jobClaimWhere(job, at);
-    return Boolean(this.db.prepare(`SELECT 1 FROM evolution_jobs WHERE id = ? AND ${claim.sql}`)
+    return Boolean(cachedStatement(this.db, `SELECT 1 FROM evolution_jobs WHERE id = ? AND ${claim.sql}`)
       .get(job.id, ...claim.params));
   }
 
@@ -5195,7 +5179,7 @@ export class RuntimeRepository {
 
   completeJob(id: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
     const where = this.jobClaimWhere(claim, at);
-    const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'succeeded',
+    const result = cachedStatement(this.db, `UPDATE evolution_jobs SET status = 'succeeded',
       payload_json = json_remove(payload_json, '$.modelSteps'),
       leased_until = NULL, lease_owner = NULL, lease_token = NULL,
       available_at = NULL, blocked_reason = NULL, updated_at = ?
