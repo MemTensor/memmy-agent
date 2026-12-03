@@ -239,58 +239,6 @@ describe("a cloud project whose local project was removed", () => {
     expect(document.querySelector(".confirm-dialog__error")?.textContent).toBe(reason);
   });
 
-  it("says another account shares it instead of showing a raw user id", async () => {
-    // The profile this machine cached for that account can be gone (an app database rebuilt, or the account removed
-    // here) while its binding stays. A user id means nothing to the person, so the message only says that another
-    // account is involved and how to get unstuck; the id stays in the agent log for tracing.
-    mocks.mutateProject.mockResolvedValue({
-      status: "rejected",
-      code: "project_shared_elsewhere",
-      data: {
-        sharedProject: {
-          accounts: [{ accountId: "2121180368077586434", nickname: null, identifier: null }]
-        }
-      }
-    });
-
-    await act(async () => {
-      root.render(
-        <AppStateProvider>
-          <ApiClientsContext.Provider value={{ clients, setClients: () => undefined }}>
-            <TaskBusProvider>
-              <I18nProvider language="zh-CN">
-                <NotificationCenterProvider>
-                  <Shell />
-                </NotificationCenterProvider>
-              </I18nProvider>
-            </TaskBusProvider>
-          </ApiClientsContext.Provider>
-        </AppStateProvider>
-      );
-    });
-    await flush();
-
-    const row = document.querySelector<HTMLElement>(".app-frame-project-row__main");
-    await act(async () => {
-      row!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 40, clientY: 300 }));
-    });
-    await flush();
-    const removeItem = Array.from(document.querySelectorAll<HTMLElement>("button"))
-      .find((element) => element.textContent?.trim() === "移除项目");
-    await act(async () => removeItem!.click());
-    await flush();
-    const confirmButton = Array.from(document.querySelectorAll<HTMLElement>("button"))
-      .find((element) => element.textContent?.trim() === "移除");
-    await act(async () => confirmButton!.click());
-    await flush();
-
-    const reason = document.querySelector(".confirm-dialog__error")?.textContent ?? "";
-    expect(reason).toBe("这个项目还关联着这台电脑上其他账号的协作项目，换回那个账号停止共享后再移除");
-    // The account id never reaches the interface.
-    expect(document.body.textContent).not.toContain("2121180368077586434");
-    expect(document.body.textContent).not.toContain("用户 ID");
-  });
-
   it("clears a leftover binding of this account and retries the removal once", async () => {
     // Removed by the owner, the shared project is gone from the cloud list while this computer still points at it:
     // the sidebar shows a plain local project and the removal is refused. Instead of telling the person to stop

@@ -113,14 +113,6 @@ export function readSharedProjectAccounts(
       };
     });
 
-    // A binding can outlive the profile this machine cached for its account (an app database rebuilt, or the account
-    // removed here while its links stay). The id is logged so a report can still be traced; it is never shown to the
-    // person, to whom it means nothing.
-    const unnamed = accounts.filter((account) => !account.nickname && !account.identifier);
-    if (unnamed.length > 0) {
-      console.warn(`Shared project accounts without a cached profile: ${unnamed.map((account) => account.accountId).join(", ")}`);
-    }
-
     return {
       accounts,
       currentBound: accounts.some((account) => account.current)
