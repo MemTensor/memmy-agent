@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
   knowledge: vi.fn(),
   listSessions: vi.fn(),
   readSessionDetail: vi.fn(),
-  removeSession: vi.fn(),
+  removeSessions: vi.fn(),
   syncSessions: vi.fn(),
   getSyncProgress: vi.fn(),
   writeText: vi.fn()
@@ -197,7 +197,8 @@ describe("collab session row menu", () => {
   });
 
   it("deletes the selected sessions in one batch", async () => {
-    mocks.removeSession.mockResolvedValue({ ok: true });
+    let finishDeletion!: (result: { removed: string[]; failed: [] }) => void;
+    mocks.removeSessions.mockImplementation(() => new Promise((resolve) => { finishDeletion = resolve; }));
     const buttonByText = (text: string): HTMLElement | undefined =>
       Array.from(document.querySelectorAll<HTMLElement>("button")).find((entry) => entry.textContent?.trim() === text);
 
@@ -220,8 +221,14 @@ describe("collab session row menu", () => {
     await act(async () => confirm!.click());
     await flush();
 
-    expect(mocks.removeSession).toHaveBeenCalledWith("p-1", "s-1");
+    expect(mocks.removeSessions).toHaveBeenCalledWith("p-1", ["s-1"]);
+    expect(container.textContent).toContain("正在删除…");
+    expect(container.textContent).not.toContain(session.title);
+    expect(buttonByText("新建任务")).toBeTruthy();
+
+    await act(async () => finishDeletion({ removed: ["s-1"], failed: [] }));
     expect(document.body.textContent).toContain("已删除 1 个任务");
+    expect(container.textContent).not.toContain(session.title);
   });
 
   it("renders a session as a question and a markdown answer, without tool steps", async () => {

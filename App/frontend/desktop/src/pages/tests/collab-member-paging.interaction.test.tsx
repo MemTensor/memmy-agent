@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   knowledge: vi.fn(),
   listMembers: vi.fn(),
   listSessions: vi.fn(),
+  removeSessions: vi.fn(),
   getSyncProgress: vi.fn(),
   syncSessions: vi.fn(),
   createProject: vi.fn(),
@@ -220,6 +221,75 @@ describe("collab board member paging", () => {
       hidden.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it("advances upload progress while a board list request is still in flight", async () => {
+    vi.useFakeTimers();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    try {
+      mocks.getSyncProgress.mockResolvedValue({ running: true, total: 98, completed: 10, failed: 0 });
+      await renderBoard();
+      expect(container.textContent).toContain("正在同步任务 10/98");
+
+      const listCallCount = mocks.listSessions.mock.calls.length;
+      mocks.listSessions.mockImplementationOnce(() => new Promise(() => {}));
+      await act(async () => vi.advanceTimersByTimeAsync(1_200));
+      expect(mocks.listSessions).toHaveBeenCalledTimes(listCallCount + 1);
+
+      mocks.getSyncProgress.mockResolvedValue({ running: true, total: 98, completed: 15, failed: 0 });
+      await act(async () => vi.advanceTimersByTimeAsync(400));
+      expect(container.textContent).toContain("正在同步任务 15/98");
+      expect(mocks.listSessions).toHaveBeenCalledTimes(listCallCount + 1);
+    } finally {
+      hidden.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("updates expanded rows and member totals, restoring only the failed deletion", async () => {
+    let tasks = Array.from({ length: 8 }, (_, index) =>
+      task(`s-${index + 1}`, 7, "我", true, `2026-10-23T03:${String(30 - index).padStart(2, "0")}:00.000Z`));
+    mocks.listSessions.mockImplementation(async (_projectId: string, options: { memberId?: number; offset?: number } = {}) => ({
+      project: { ...CLOUD_PROJECT, memberCount: 1, sessionCount: tasks.length },
+      sessions: options.memberId ? tasks.slice(options.offset) : tasks.slice(0, 5),
+      total: options.memberId ? tasks.length - (options.offset ?? 0) : 5,
+      memberCounts: { "7": tasks.length },
+      membersLoaded: 1,
+      membersTotal: 1
+    }));
+    let finishDeletion!: (result: { removed: string[]; failed: { id: string; message: string }[] }) => void;
+    mocks.removeSessions.mockImplementationOnce(() => new Promise((resolve) => { finishDeletion = resolve; }));
+    await renderBoard();
+    await act(async () => button("展开其余 3 个")!.click());
+    await act(async () => {
+      Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+        .find((item) => item.getAttribute("aria-label") === "多选")!.click();
+    });
+    const row = (id: string) => Array.from(container.querySelectorAll("li"))
+      .find((item) => item.querySelector("span")?.textContent === `任务 ${id}` || item.textContent?.includes(`任务 ${id}`));
+    await act(async () => {
+      row("s-2")!.click();
+      row("s-7")!.click();
+    });
+    await act(async () => button("删除")!.click());
+    await act(async () => {
+      Array.from(document.querySelectorAll<HTMLButtonElement>(".modal button"))
+        .find((item) => item.textContent?.trim() === "删除")!.click();
+    });
+
+    expect(mocks.removeSessions).toHaveBeenCalledWith(CLOUD_PROJECT.id, ["s-2", "s-7"]);
+    expect(container.textContent).toContain("6 个任务");
+    expect(row("s-2")).toBeUndefined();
+    expect(row("s-7")).toBeUndefined();
+    expect(row("s-8")).toBeTruthy();
+
+    tasks = tasks.filter((item) => item.id !== "s-7");
+    await act(async () => finishDeletion({ removed: ["s-7"], failed: [{ id: "s-2", message: "暂时不可用" }] }));
+    expect(container.textContent).toContain("7 个任务");
+    expect(document.body.textContent).toContain("已删除 1 个，1 个未能删除");
+    expect(row("s-2")).toBeTruthy();
+    expect(row("s-7")).toBeUndefined();
+    expect(row("s-8")).toBeTruthy();
   });
 
   it("hides the members footer when the first window already holds everyone", async () => {

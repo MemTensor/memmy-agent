@@ -401,6 +401,12 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     return reply.send(await options.collab.removeSession(ProjectIdSchema.parse(params.projectId), ProjectIdSchema.parse(params.sessionId)));
   }));
 
+  app.post<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/sessions/remove", guard, withErrorEnvelope(async (request, reply) => {
+    const projectId = ProjectIdSchema.parse((request.params as { projectId: string }).projectId);
+    const { sessionIds } = z.object({ sessionIds: z.array(ProjectIdSchema).min(1) }).strict().parse(request.body);
+    return reply.send(await options.collab.removeSessions(projectId, sessionIds));
+  }));
+
   // Opening a board syncs first, so a task finished a moment ago is already in its project's session list.
   // `tasks` keeps it to Memmy's own tasks, which needs no agent scan and returns in milliseconds.
   app.post("/api/collab/sync", guard, withErrorEnvelope(async (request, reply) => {

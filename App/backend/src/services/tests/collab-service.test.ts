@@ -426,6 +426,39 @@ describe("collab service", () => {
     expect(await svc.getLinks("p-1")).toEqual({ groups: [], sessions: [] });
   });
 
+  it("removes a batch concurrently and only unlinks confirmed removals", async () => {
+    const local = [
+      localSession("claude_code", "a1", "/repo", "2026-10-22T01:00:00.000Z"),
+      localSession("claude_code", "a2", "/repo", "2026-10-22T01:00:00.000Z")
+    ];
+    let releaseFirst!: () => void;
+    const first = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const { fetcher, calls } = fakeFetch({
+      "POST /api/v1/agent-sessions/available": () => ({ sessions: local, refreshing: false }),
+      "POST /api/v1/agent-sessions/read": () => ({ session: { title: "会话", turns: [] } }),
+      "PUT /api/collab/projects/p-1/sessions": (call) => ({
+        code: 0, data: { sessions: [{ id: `id-${(call.body as { sessions: Array<{ sourceSessionId: string }> }).sessions[0]!.sourceSessionId}` }] }
+      }),
+      "DELETE /api/collab/projects/p-1/sessions/id-a1": async () => {
+        await first;
+        return { code: 0, data: null };
+      },
+      "DELETE /api/collab/projects/p-1/sessions/id-a2": () => {
+        releaseFirst();
+        return new Response("{}", { status: 503 });
+      }
+    });
+    const svc = service(fetcher);
+    await svc.saveLinks("p-1", { groups: [{ sourceId: "claude_code", groupId: "/repo", excluded: [] }], sessions: [] });
+    await waitForUploads(svc, "p-1");
+
+    const result = await svc.removeSessions("p-1", ["id-a1", "id-a2", "id-a1"]);
+    expect(result.removed).toEqual(["id-a1"]);
+    expect(result.failed.map((failure) => failure.id)).toEqual(["id-a2"]);
+    expect(calls.filter((call) => call.method === "DELETE")).toHaveLength(2);
+    expect(await svc.getLinks("p-1")).toEqual({ groups: [{ sourceId: "claude_code", groupId: "/repo", excluded: ["a1"] }], sessions: [] });
+  });
+
   it("retries only the failed unlink after a partial cloud deletion", async () => {
     const local = [
       localSession("claude_code", "a1", "/repo", "2026-10-22T01:00:00.000Z"),

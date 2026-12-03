@@ -268,6 +268,10 @@ const SyncProgressSchema = z.object({
   completed: z.number(),
   failed: z.number()
 });
+const SessionDeletionSchema = z.object({
+  removed: z.array(z.string()),
+  failed: z.array(z.object({ id: z.string(), message: z.string() }))
+});
 /** One Memmy session of the project's local folder, as the sync picker lists it. */
 const ProjectTaskSchema = z.object({
   conversationId: z.string(),
@@ -859,6 +863,7 @@ export interface CollabClient {
   setTaskSharing(projectId: string, conversationId: string, shared: boolean): Promise<CollabTaskSharing>;
   getSyncProgress(projectId: string): Promise<CollabSyncProgress>;
   removeSession(projectId: string, sessionId: string): Promise<void>;
+  removeSessions(projectId: string, sessionIds: readonly string[]): Promise<z.infer<typeof SessionDeletionSchema>>;
   /**
    * Uploads newly finished Memmy tasks. `tasks` keeps it to those, which needs no agent scan and is what a board
    * opening can afford; the full sync also covers sessions associated from other agents. `projectId` limits the
@@ -1270,6 +1275,15 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
         path: `/api/collab/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}`,
         schema: OkResponseSchema,
         init: { method: "DELETE" }
+      });
+    },
+
+    async removeSessions(projectId, sessionIds) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/sessions/remove`,
+        schema: SessionDeletionSchema,
+        body: { sessionIds }
       });
     },
 

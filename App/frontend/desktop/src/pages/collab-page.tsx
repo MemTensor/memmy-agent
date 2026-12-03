@@ -132,8 +132,9 @@ const BOARD_NOTICE_MS = 6_000;
  */
 const NARROW_BOARD_PX = 860;
 
-/** How often the board refreshes while an association uploads. */
-const PROGRESS_POLL_MS = 1_200;
+/** The upload counter comes from the local backend. The cloud list can be refreshed less often. */
+const PROGRESS_POLL_MS = 400;
+const UPLOADING_LIST_POLL_MS = 1_200;
 /** Refresh interval while the board is open: when another member links a session it shows without changing any filter. */
 const BOARD_POLL_MS = 5_000;
 const MAX_PROJECT_NAME_CHARS = 20;
@@ -511,6 +512,10 @@ interface ExtraMembers {
   counts: Record<string, number>;
 }
 const EMPTY_EXTRA_MEMBERS: ExtraMembers = { sessions: [], counts: {} };
+interface SessionDeletion {
+  ids: ReadonlySet<string>;
+  memberTotal: number | null;
+}
 /** Empty list before any other Agent is linked: a constant empty array that does not drop the board's memo. */
 const NO_ADDED_AGENTS: AddedAgent[] = [];
 
@@ -704,8 +709,10 @@ const CollabBoard = memo(function CollabBoard(props: {
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
-  /** "Stop all": after parallel execution the executor may have several running, so confirm once and stop them all. */
-  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [sessionDeletions, setSessionDeletions] = useState<ReadonlyMap<string, SessionDeletion>>(new Map());
+  const [removedSessionIds, setRemovedSessionIds] = useState<ReadonlySet<string>>(new Set());
+  /** Responses requested before a deletion settled may still contain rows and counts from before the deletion. */
+  const sessionListRevision = useRef(0);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   /** Upload progress of a queued association; the list grows while it runs. */
   const [progress, setProgress] = useState<CollabSyncProgress | null>(null);
@@ -792,6 +799,9 @@ const CollabBoard = memo(function CollabBoard(props: {
   // In local mode the shared list is not loaded: even if the record of a previous sign-in is still in memory, it is ignored here.
   const shared = collabEnabled ? sharedProjectFor(snapshot.projects, project?.id) : null;
   const sharedId = shared?.id ?? null;
+  const sessionDeletion = sharedId ? sessionDeletions.get(sharedId) : undefined;
+  const sessionViewRef = useRef({ sharedId, query });
+  sessionViewRef.current = { sharedId, query };
   /**
    * "People you can ask right now": the cloud only reports members who turned on "receive assist requests" in the project list.
    * You are not listed here even when you receive requests, since nobody asks themselves for assist.
@@ -1018,10 +1028,11 @@ const CollabBoard = memo(function CollabBoard(props: {
             .then(() => refreshAfterUploadRef.current())
             .catch(() => undefined);
         }
+        const revision = sessionListRevision.current;
         const result = await collab.listSessions(sharedId, {
           ...(query ? { query } : { members: MEMBER_WINDOW_ROWS, perMember: MEMBER_GROUP_ROWS })
         });
-        if (cancelled) return;
+        if (cancelled || revision !== sessionListRevision.current) return;
         applyPage(result);
       } catch (cause) {
         if (!cancelled) showToast(messageOf(cause));
@@ -1038,79 +1049,85 @@ const CollabBoard = memo(function CollabBoard(props: {
    * up without the board having waited for it.
    */
   const refreshAfterUploadRef = useRef<() => void>(() => undefined);
-  const refreshAfterUpload = useCallback(() => {
-    if (!collab || !sharedId) return;
-    void collab.listSessions(sharedId, { ...(query ? { query } : { members: MEMBER_WINDOW_ROWS, perMember: MEMBER_GROUP_ROWS }) })
-      .then((result) => applyPage(result))
-      .catch(() => undefined);
-  }, [applyPage, collab, sharedId, query]);
-  refreshAfterUploadRef.current = refreshAfterUpload;
 
   /** Re-reads the list without blanking it, so rows arrive instead of the board flickering. */
   const refreshSessions = useCallback(async (projectId: string) => {
-    if (!collab) return;
+    const view = sessionViewRef.current;
+    if (!collab || projectId !== view.sharedId) return;
+    const revision = sessionListRevision.current;
     try {
-      const result = await collab.listSessions(projectId, { ...(query ? { query } : { members: MEMBER_WINDOW_ROWS, perMember: MEMBER_GROUP_ROWS }) });
-      applyPage(result);
+      const result = await collab.listSessions(projectId, {
+        ...(view.query ? { query: view.query } : { members: polledMembers(loadedMembersRef.current), perMember: MEMBER_GROUP_ROWS })
+      });
+      if (projectId === sessionViewRef.current.sharedId && view.query === sessionViewRef.current.query
+        && revision === sessionListRevision.current) applyPage(result);
     } catch {
       // A failed refresh keeps the last list; the next poll retries.
     }
-  }, [applyPage, collab, query]);
+  }, [applyPage, collab]);
+  refreshAfterUploadRef.current = () => { if (sharedId) void refreshSessions(sharedId); };
 
-  // While the board is open, keep the list current. An upload polls quickly; otherwise a slower pass picks up
-  // a session another member associated, without waiting for a search.
+  // The local progress counter can advance while a cloud list request is still loading.
   useEffect(() => {
     if (!collab || !sharedId) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    /** Whether uploading was seen last time, used to decide how soon to check again after the window comes back from the background. */
+    let checkingProgress = false;
     let uploading = false;
+    let listRequest = 0;
+    let listLoading = false;
+    let lastListRead = Date.now();
 
-    const schedule = (running: boolean) => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => void tick(), running ? PROGRESS_POLL_MS : BOARD_POLL_MS);
-    };
-
-    const tick = async () => {
-      // Nobody can see the result while the window is in the background: skip the read and the write, and catch up when it returns.
-      if (document.hidden) {
-        schedule(uploading);
-        return;
+    const readList = async () => {
+      const request = ++listRequest;
+      const revision = sessionListRevision.current;
+      listLoading = true;
+      lastListRead = Date.now();
+      try {
+        const result = await collab.listSessions(sharedId, {
+          ...(query ? { query } : { members: polledMembers(loadedMembersRef.current), perMember: MEMBER_GROUP_ROWS })
+        });
+        if (!cancelled && request === listRequest && revision === sessionListRevision.current) applyPage(result);
+      } catch {
+        // Keep the list on screen until the next read succeeds.
+      } finally {
+        if (request === listRequest) listLoading = false;
       }
-      // Read the list after checking progress so the final refresh sees the finished upload.
-      const next = await collab.getSyncProgress(sharedId).catch(() => null);
-      if (cancelled) return;
-      const listing = await collab.listSessions(sharedId, {
-        ...(query
-          ? { query }
-          : { members: polledMembers(loadedMembersRef.current), perMember: MEMBER_GROUP_ROWS })
-      }).catch(() => null);
-      if (cancelled) return;
-      if (listing) applyPage(listing);
+    };
+
+    const updateProgress = (next: CollabSyncProgress) => {
       setProgress((current) => (sameSyncProgress(current, next) ? current : next));
-      uploading = Boolean(next?.running);
-      schedule(uploading);
     };
 
-    // Read once immediately when the window comes back, so the polls skipped in the background do not leave the old list on screen.
-    const refreshNow = () => {
-      if (cancelled || document.hidden) return;
+    const tick = async (refreshList = false) => {
+      if (cancelled || checkingProgress) return;
       if (timer) clearTimeout(timer);
-      void tick();
-    };
-    document.addEventListener("visibilitychange", refreshNow);
-
-    // Opening the board joins an upload that started earlier, and keeps refreshing after it stops.
-    void collab.getSyncProgress(sharedId)
-      .then((current) => {
+      checkingProgress = true;
+      try {
+        if (document.hidden) return;
+        const next = await collab.getSyncProgress(sharedId).catch(() => null);
         if (cancelled) return;
-        uploading = current.running;
-        setProgress((previous) => (sameSyncProgress(previous, current) ? previous : current));
-        schedule(current.running);
-      })
-      .catch(() => {
-        if (!cancelled) schedule(false);
-      });
+        const finished = uploading && next?.running === false;
+        uploading = next?.running ?? uploading;
+        if (finished) {
+          // Supersede any list started before the upload ended, and keep the bar until the final read settles.
+          if (next.total > 0) updateProgress({ ...next, running: true });
+          await readList();
+          if (!cancelled) updateProgress(next);
+        } else {
+          if (next) updateProgress(next);
+          const listInterval = uploading ? UPLOADING_LIST_POLL_MS : BOARD_POLL_MS;
+          if (refreshList || (!listLoading && Date.now() - lastListRead >= listInterval)) void readList();
+        }
+      } finally {
+        checkingProgress = false;
+        if (!cancelled) timer = setTimeout(() => void tick(), uploading ? PROGRESS_POLL_MS : BOARD_POLL_MS);
+      }
+    };
+
+    const refreshNow = () => { if (!document.hidden) void tick(true); };
+    document.addEventListener("visibilitychange", refreshNow);
+    void tick();
 
     return () => {
       cancelled = true;
@@ -1274,8 +1291,9 @@ const CollabBoard = memo(function CollabBoard(props: {
    * what an expanded section already holds.
    */
   const sessions = useMemo(
-    () => (page === null ? null : mergeLoadedSessions([page.sessions, extraMembers.sessions, sectionRows])),
-    [page, extraMembers.sessions, sectionRows]
+    () => (page === null ? null : mergeLoadedSessions([page.sessions, extraMembers.sessions, sectionRows])
+      .filter((session) => !removedSessionIds.has(session.id) && !sessionDeletion?.ids.has(session.id))),
+    [page, extraMembers.sessions, sectionRows, removedSessionIds, sessionDeletion]
   );
   /** Keep counts for extra members, using the latest poll where its window includes them. */
   const memberCounts = useMemo(
@@ -1578,7 +1596,7 @@ const CollabBoard = memo(function CollabBoard(props: {
               {session.mine ? (
                 <>
                   <div className={styles.menuSeparator} role="separator" />
-                  <button type="button" role="menuitem" className={`${styles.menuItem} ${styles.menuItemDanger}`} onClick={() => { setOpenMenuId(null); setDeleting(session); }}>
+                  <button type="button" role="menuitem" className={`${styles.menuItem} ${styles.menuItemDanger}`} disabled={!!sessionDeletion} onClick={() => { setOpenMenuId(null); setDeleting(session); }}>
                     {t("collab.session.delete")}
                   </button>
                 </>
@@ -1620,13 +1638,17 @@ const CollabBoard = memo(function CollabBoard(props: {
     const shown = group.sessions.slice(0, MEMBER_GROUP_ROWS + extra);
     // What remains counts the cloud's total, not only the rows loaded so far: a section says "N more" before those
     // rows were ever fetched.
-    const total = memberTotalOf(group);
+    const memberTotal = memberTotalOf(group);
+    const deletion = group.mine ? sessionDeletion : undefined;
+    const total = deletion && deletion.memberTotal !== null
+      ? Math.max(0, Math.min(memberTotal ?? deletion.memberTotal, deletion.memberTotal - deletion.ids.size))
+      : memberTotal;
     const rest = Math.max(0, (total ?? group.sessions.length) - shown.length);
     const loadingRows = loadingSections.has(group.key);
     const expanded = !query && extra > 0;
     const name = group.name || t("collab.session.you");
     // Someone invited who has not shared a task still gets a section: the header says "no tasks yet" instead of counting "0 tasks".
-    const noTasks = group.sessions.length === 0;
+    const noTasks = (total ?? group.sessions.length) === 0;
     /**
      * Rehearsal row for assist kickoff: drawn as the row looks with the mouse resting on it.
      *
@@ -1726,7 +1748,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                     type="button"
                     className={styles.groupMore}
                     onClick={() => void revealMoreRows(group)}
-                    disabled={loadingRows}
+                    disabled={loadingRows || (group.mine && !!sessionDeletion)}
                   >
                     {t(loadingRows ? "collab.sessions.groupLoading" : "collab.sessions.groupMore", { count: String(rest) })}
                   </button>
@@ -1750,16 +1772,10 @@ const CollabBoard = memo(function CollabBoard(props: {
   }
 
   async function confirmDelete() {
-    if (!collab || !sharedId || !deleting) return;
-    const session = deleting;
+    if (!deleting) return;
+    const id = deleting.id;
     setDeleting(null);
-    try {
-      await collab.removeSession(sharedId, session.id);
-      showToast(t("collab.session.deleted"));
-      await refreshSessions(sharedId);
-    } catch (cause) {
-      showToast(messageOf(cause));
-    }
+    await removeBoardSessions([id], true);
   }
 
   /** Remove one assist from your own list; when the other side has removed it too, the cloud deletes the record. */
@@ -1812,26 +1828,54 @@ const CollabBoard = memo(function CollabBoard(props: {
   }
 
   async function deleteSelected() {
-    if (!collab || !sharedId || !selected.size) return;
-    const ids = [...selected];
+    const ids = selectableIds.filter((id) => selected.has(id));
     setConfirmBulkDelete(false);
-    setBulkDeleting(true);
-    let failed = 0;
-    for (const id of ids) {
-      try {
-        await collab.removeSession(sharedId, id);
-      } catch {
-        failed += 1;
-      }
-    }
-    setBulkDeleting(false);
     setSelected(new Set());
     setSelecting(false);
-    const deleted = ids.length - failed;
-    showToast(failed
-      ? t("collab.sessions.bulkDeletePartial", { deleted: String(deleted), failed: String(failed) })
-      : t("collab.sessions.bulkDeleted", { count: String(deleted) }));
-    await refreshSessions(sharedId);
+    await removeBoardSessions(ids, false);
+  }
+
+  async function removeBoardSessions(ids: readonly string[], single: boolean) {
+    if (!collab || !sharedId || !ids.length || sessionDeletion) return;
+    const mine = memberGroups.find((group) => group.mine);
+    const memberId = mine?.sessions.find((session) => session.memberId)?.memberId;
+    const memberTotal = mine ? memberTotalOf(mine) : null;
+    setSessionDeletions((current) => new Map(current).set(sharedId, { ids: new Set(ids), memberTotal }));
+    try {
+      const result = await collab.removeSessions(sharedId, ids);
+      if (result.removed.length) {
+        sessionListRevision.current += 1;
+        const removed = new Set(result.removed);
+        const remaining = (rows: CollabProjectSession[]) => rows.filter((row) => !removed.has(row.id));
+        setRemovedSessionIds((current) => new Set([...current, ...removed]));
+        setSectionRows(remaining);
+        setExtraMembers((current) => ({ ...current, sessions: remaining(current.sessions) }));
+        setPage((current) => {
+          if (!current || current.project.id !== sharedId) return current;
+          const sessions = remaining(current.sessions);
+          const count = memberId ? current.memberCounts?.[memberId] : undefined;
+          const memberCounts = memberId && typeof count === "number" && memberTotal !== null
+            ? { ...current.memberCounts, [memberId]: Math.max(0, Math.min(count, memberTotal - removed.size)) }
+            : current.memberCounts;
+          return { ...current, sessions, total: sessions.length, memberCounts };
+        });
+      }
+      if (sessionViewRef.current.sharedId === sharedId) {
+        if (single) showToast(result.failed[0]?.message ?? t("collab.session.deleted"));
+        else showToast(result.failed.length
+          ? t("collab.sessions.bulkDeletePartial", { deleted: String(result.removed.length), failed: String(result.failed.length) })
+          : t("collab.sessions.bulkDeleted", { count: String(result.removed.length) }));
+      }
+    } catch (cause) {
+      if (sessionViewRef.current.sharedId === sharedId) showToast(messageOf(cause));
+    } finally {
+      setSessionDeletions((current) => {
+        const next = new Map(current);
+        next.delete(sharedId);
+        return next;
+      });
+      void refreshSessions(sharedId);
+    }
   }
 
   useEffect(() => {
@@ -2104,10 +2148,10 @@ const CollabBoard = memo(function CollabBoard(props: {
                             <span className={styles.selectCount}>
                               {t("collab.sessions.selectedCount", { count: String(selected.size) })}
                             </span>
-                            <Button size="sm" variant="ghost" disabled={!selectableIds.length || bulkDeleting} onClick={selectAllMine}>
+                            <Button size="sm" variant="ghost" disabled={!selectableIds.length} onClick={selectAllMine}>
                               {t(allPageSelected ? "collab.sessions.deselectAll" : "collab.sessions.selectAll")}
                             </Button>
-                            <Button size="sm" variant="ghost" disabled={bulkDeleting} onClick={() => setSelecting(false)}>
+                            <Button size="sm" variant="ghost" onClick={() => setSelecting(false)}>
                               {t("collab.cancel")}
                             </Button>
                             {/* The destructive action keeps the alert color but uses a text button instead of a red block in the toolbar */}
@@ -2115,11 +2159,11 @@ const CollabBoard = memo(function CollabBoard(props: {
                               size="sm"
                               variant="ghost"
                               className={styles.dangerGhost}
-                              disabled={!selected.size || bulkDeleting}
+                              disabled={!selected.size || !!sessionDeletion}
                               onClick={() => setConfirmBulkDelete(true)}
                             >
                               <Trash2 size={14} aria-hidden="true" />
-                              {bulkDeleting ? t("collab.sessions.deleting") : t("collab.session.delete")}
+                              {t("collab.session.delete")}
                             </Button>
                           </span>
                         ) : (
@@ -2179,6 +2223,9 @@ const CollabBoard = memo(function CollabBoard(props: {
                           </>
                         )}
                       </div>
+                      {sessionDeletion ? (
+                        <p className={styles.deleteStatus} role="status">{t("collab.sessions.deleting")}</p>
+                      ) : null}
 
                       {/* Sync progress is about tasks, and the member notice is on this page as well */}
                       {progress?.running ? (() => {
@@ -2195,7 +2242,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                             <span className={styles.syncBar} aria-hidden="true">
                               <span
                                 className={`${styles.syncBarFill} ${pending ? styles.syncBarFillPending : ""}`}
-                                style={{ width: `${cappedTotal ? Math.round((cappedDone / cappedTotal) * 100) : 0}%` }}
+                                style={{ transform: `scaleX(${cappedTotal ? cappedDone / cappedTotal : 0})` }}
                               />
                             </span>
                           </div>

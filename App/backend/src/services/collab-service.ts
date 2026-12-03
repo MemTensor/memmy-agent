@@ -60,6 +60,7 @@ export const SESSION_PAGE_SIZE = 10;
  * sessions take seconds — so a bounded pool keeps a bulk association from taking minutes.
  */
 const UPLOAD_CONCURRENCY = 4;
+const SESSION_DELETE_CONCURRENCY = 6;
 /**
  * How long locating the record file may take; without an answer it stays unbound and the search continues in the
  * background.
@@ -433,6 +434,11 @@ export interface CollabSyncProgress {
   failed: number;
 }
 
+export interface CollabSessionDeletion {
+  removed: string[];
+  failed: { id: string; message: string }[];
+}
+
 export type CollabRole = "owner" | "admin" | "member";
 /** Who gets in with a link: anyone at once, or after an owner or admin approves. */
 export type CollabJoinMode = "direct" | "approval";
@@ -774,6 +780,7 @@ export interface CollabService {
    */
   syncProjectTasks(projectId?: string): Promise<CollabSyncResult>;
   removeSession(projectId: string, sessionId: string): Promise<{ ok: true }>;
+  removeSessions(projectId: string, sessionIds: readonly string[]): Promise<CollabSessionDeletion>;
   /**
    * Sessions of every project the person is in that match an agent's keywords. A session shared to several
    * projects is listed once with all their names; `sinceMs` keeps the ones active within that window.
@@ -1234,16 +1241,22 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     syncProgress.set(projectId, { ...current, ...patch });
   }
 
-  /**
-   * Uploads run on their own per-project chain, so saving the next selection never waits for the last upload.
-   * One chain per project keeps a session from being uploaded twice.
-   */
-  const uploadChains = new Map<string, Promise<unknown>>();
+  /** Serialize a project's uploads and board deletions so an in-flight upload cannot recreate a removed task. */
+  const projectSessionWrites = new Map<string, Promise<unknown>>();
+
+  function writeProjectSessions<T>(projectId: string, task: () => Promise<T>): Promise<T> {
+    const previous = projectSessionWrites.get(projectId) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    projectSessionWrites.set(projectId, run);
+    const cleanUp = () => {
+      if (projectSessionWrites.get(projectId) === run) projectSessionWrites.delete(projectId);
+    };
+    void run.then(cleanUp, cleanUp);
+    return run;
+  }
 
   function enqueueUpload(projectId: string, task: () => Promise<void>): void {
-    const previous = uploadChains.get(projectId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(task).catch(() => undefined);
-    uploadChains.set(projectId, next);
+    void writeProjectSessions(projectId, task).catch(() => undefined);
   }
 
   /** Saving links and reading them back take this lock; one at a time keeps the file consistent. */
@@ -1687,6 +1700,28 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       });
       if (!current?.complete || current.ids.has(cloudSessionId)) throw error;
     }
+  }
+
+  /** Clear confirmed removals in one links write so the next sync keeps them out of the project. */
+  async function forgetRemovedSessions(projectId: string, accountId: string, sessionIds: ReadonlySet<string>): Promise<void> {
+    if (!sessionIds.size) return;
+    await exclusive(async () => {
+      const stored = await readLinks(projectId, accountId);
+      const entries = Object.entries(stored.synced).filter(([, synced]) => sessionIds.has(synced.cloudSessionId));
+      if (!entries.length) return;
+      const removedKeys = new Set(entries.map(([key]) => key));
+      stored.sessions = stored.sessions.filter((link) => !removedKeys.has(sessionKey(link)));
+      for (const [key, synced] of entries) {
+        const { sourceId, conversationId } = parseSessionKey(key);
+        delete stored.synced[key];
+        if (sourceId === MEMMY_SOURCE_ID && !stored.removedSessions.includes(conversationId)) {
+          stored.removedSessions.push(conversationId);
+        }
+        const group = stored.groups.find((link) => link.sourceId === sourceId && link.groupId === synced.groupId);
+        if (group && !group.excluded.includes(conversationId)) group.excluded.push(conversationId);
+      }
+      await writeLinks(stored);
+    });
   }
 
   function linksPath(projectId: string): string {
@@ -2835,13 +2870,16 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         const scoped = projectId
           ? projects.filter((stored) => stored.projectId === projectId)
           : await stillJoined(projects, account.accountId);
-        for (const stored of scoped) {
-          const tasks = await projectTaskSessions(stored);
-          if (!tasks.length) continue;
-          const { result, synced } = await uploadPending(stored, tasks);
-          await recordUploaded(stored.projectId, account.accountId, synced);
-          total.uploaded += result.uploaded;
-          total.failed += result.failed;
+        for (const { projectId: id } of scoped) {
+          await writeProjectSessions(id, async () => {
+            const stored = await readLinks(id, account.accountId);
+            const tasks = await projectTaskSessions(stored);
+            if (!tasks.length) return;
+            const { result, synced } = await uploadPending(stored, tasks);
+            await recordUploaded(id, account.accountId, synced);
+            total.uploaded += result.uploaded;
+            total.failed += result.failed;
+          });
         }
         return total;
       });
@@ -2865,41 +2903,50 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         const local = await listLocalSessions({ limit: MAX_LOCAL_SESSIONS })
           .then((listing) => listing.sessions)
           .catch(() => []);
-        for (const stored of projects) {
-          // Tasks of an agent the user added follow its local record file: when the file changed it is updated from
-          // the file first and then goes through the normal upload.
-          const bound = await syncBoundRecords(stored.projectId, account.accountId, access.disabledAgents);
-          const { result, synced } = await uploadPending(stored, [...local, ...await projectTaskSessions(stored)]);
-          await recordUploaded(stored.projectId, account.accountId, synced);
-          total.uploaded += result.uploaded + bound.uploaded;
-          total.failed += result.failed + bound.failed;
+        for (const { projectId } of projects) {
+          await writeProjectSessions(projectId, async () => {
+            const bound = await syncBoundRecords(projectId, account.accountId, access.disabledAgents);
+            const stored = await readLinks(projectId, account.accountId);
+            const { result, synced } = await uploadPending(stored, [...local, ...await projectTaskSessions(stored)]);
+            await recordUploaded(projectId, account.accountId, synced);
+            total.uploaded += result.uploaded + bound.uploaded;
+            total.failed += result.failed + bound.failed;
+          });
         }
         return total;
       });
     },
 
-    async removeSession(projectId, sessionId) {
-      await deleteCloudSession(projectId, sessionId);
+    removeSession(projectId, sessionId) {
       const account = options.getAccount();
-      if (account) {
-        // Otherwise the next sync would upload it again: drop the session link, or exclude it from its group.
-        await exclusive(async () => {
-          const stored = await readLinks(projectId, account.accountId);
-          const entry = Object.entries(stored.synced).find(([, synced]) => synced.cloudSessionId === sessionId);
-          if (!entry) return;
-          const [key, synced] = entry;
-          const { sourceId, conversationId } = parseSessionKey(key);
-          delete stored.synced[key];
-          if (sourceId === MEMMY_SOURCE_ID && !stored.removedSessions.includes(conversationId)) {
-            stored.removedSessions.push(conversationId);
+      return writeProjectSessions(projectId, async () => {
+        await deleteCloudSession(projectId, sessionId);
+        if (account) await forgetRemovedSessions(projectId, account.accountId, new Set([sessionId]));
+        return { ok: true };
+      });
+    },
+
+    removeSessions(projectId, sessionIds) {
+      const account = requireAccount();
+      return writeProjectSessions(projectId, async () => {
+        const ids = [...new Set(sessionIds)];
+        const result: CollabSessionDeletion = { removed: [], failed: [] };
+        let next = 0;
+        const workers = Array.from({ length: Math.min(SESSION_DELETE_CONCURRENCY, ids.length) }, async () => {
+          while (next < ids.length) {
+            const id = ids[next++]!;
+            try {
+              await deleteCloudSession(projectId, id);
+              result.removed.push(id);
+            } catch (error) {
+              result.failed.push({ id, message: error instanceof Error ? error.message : String(error) });
+            }
           }
-          stored.sessions = stored.sessions.filter((link) => sessionKey(link) !== key);
-          const group = stored.groups.find((link) => link.sourceId === sourceId && link.groupId === synced.groupId);
-          if (group && !group.excluded.includes(conversationId)) group.excluded.push(conversationId);
-          await writeLinks(stored);
         });
-      }
-      return { ok: true };
+        await Promise.all(workers);
+        await forgetRemovedSessions(projectId, account.accountId, new Set(result.removed));
+        return result;
+      });
     },
 
     async searchSessions(input) {
