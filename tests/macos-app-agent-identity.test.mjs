@@ -15,7 +15,7 @@ it.skipIf(process.platform !== 'darwin')('rejects stale helpers after overwrite 
     expect(endAt).toBeGreaterThan(startAt);
     return source.slice(startAt, endAt);
   };
-  const identity = between('    func isCurrentAgent(for appURL: URL)', '    func streamHistory()');
+  const identity = between('    func isCurrentAgent(for appURL: URL)', '    func streamHistory(');
   const launch = between('    @MainActor\n    private static func connectOrLaunchAgent(', '    private static func proxyMCP(').replace('private static func', 'static func');
   const reply = between('            case "agentInfo":', '            case "terminate":').replace('            case "agentInfo":', '');
   const revision = source.match(/^private let appAgentProtocolRevision = \d+$/m)?.[0];
