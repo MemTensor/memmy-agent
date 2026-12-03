@@ -119,6 +119,27 @@ describe("PluginRuntimeHost", () => {
     }))).toEqual([expect.objectContaining({ type: "error", code: "plugin_invalid" })]);
   });
 
+  it("rejects malformed UUIDs in capability input", async () => {
+    const runtimeAdapter = adapter([{ type: "result", output: { text: "done" } }]);
+    const installed = plugin();
+    installed.manifest.capabilities[0]!.inputSchema = {
+      type: "object",
+      required: ["session_id"],
+      properties: { session_id: { type: "string", format: "uuid" } }
+    };
+    const host = createPluginRuntimeHost(new PluginAdapterRegistry([runtimeAdapter]));
+    await host.activate(installed, {});
+
+    expect(await collect(host.invoke({
+      callId: "invalid-uuid", pluginId: installed.id, capabilityId: "echo",
+      conversationId: "conversation-1", input: { session_id: "invalid" }
+    }))).toEqual([expect.objectContaining({ type: "error", code: "plugin_invalid" })]);
+    expect(await collect(host.invoke({
+      callId: "valid-uuid", pluginId: installed.id, capabilityId: "echo",
+      conversationId: "conversation-1", input: { session_id: "119c0d62-1f82-43f6-88b3-9281fa5eb0f8" }
+    }))).toEqual([{ type: "result", output: { text: "done" } }]);
+  });
+
   it("rejects invalid plugin output", async () => {
     const host = createPluginRuntimeHost(new PluginAdapterRegistry([
       adapter([{ type: "result", output: { text: 42 } }])

@@ -18,7 +18,7 @@ type Active = { session: EventCaptureSession; subscription: EventCaptureSubscrip
   /** Set once the evidence file is full; later events are not read and the recording ends normally. */
   sizeLimited?: boolean;
   stopping?: Promise<EventCaptureSession> };
-type PermissionAlert = { required: HistoryPermission[]; permissions: HistoryPermissions; at: string };
+type PermissionAlert = { required: HistoryPermission[]; permissions: HistoryPermissions; at: string; restartRequired?: boolean };
 
 function withBrowserEnhancement(desktop: EventCaptureSubscription, browser: EventCaptureSubscription): EventCaptureSubscription {
   return {
@@ -352,8 +352,17 @@ export class PluginEventSessions {
     const active = this.active.get(id);
     if (!active) return Promise.resolve(saved);
     if (active.stopping) return active.stopping;
+    const beforeStop = { state: active.session.state, endedAt: active.session.endedAt, endReason: active.session.endReason };
     active.session.endedAt ??= this.now(); active.session.state = "finalizing"; active.session.endReason = reason;
-    this.save(active.session);
+    try { this.save(active.session); }
+    catch (error) {
+      // A failed boundary write never reached the recorder. Keep it live so
+      // status cannot falsely announce an ended capture and the bar may retry.
+      active.session.state = beforeStop.state;
+      active.session.endedAt = beforeStop.endedAt;
+      active.session.endReason = beforeStop.endReason;
+      return Promise.reject(error);
+    }
     const stopping = this.serial(async () => {
       if (!this.active.has(id)) return this.read(owner, id);
       if (cancel) {
@@ -467,15 +476,16 @@ export class PluginEventSessions {
   async invoke(owner: string, conversationId: string, input: Record<string, unknown>, source = this.options.source): Promise<Record<string, unknown>> {
     if (input.action === "permissions") return { ...(await this.options.permissions()) };
     if (input.action === "permission-alert") {
-      if (input.pending !== true) { this.permissionAlerts.delete(conversationId); return { pending: false }; }
+      if (input.pending !== true) { this.permissionAlerts.delete(conversationId); return { pending: false, conversationId }; }
       const permissions = await this.options.permissions();
       const required = (["accessibility", "inputMonitoring"] as const).filter(permission => !permissions[permission]);
       // force: start already failed for lack of a grant, so keep the prompt even when
       // the fresh check passes; the user then needs Quit & Reopen.
-      if (!required.length && input.force !== true) { this.permissionAlerts.delete(conversationId); return { pending: false, permissions }; }
-      const alert = { required: [...required], permissions, at: this.now() };
+      if (!required.length && input.force !== true) { this.permissionAlerts.delete(conversationId); return { pending: false, permissions, conversationId }; }
+      const alert: PermissionAlert = { required: [...required], permissions, at: this.now(),
+        ...(input.force === true ? { restartRequired: true } : {}) };
       this.permissionAlerts.set(conversationId, alert);
-      return { pending: true, ...alert };
+      return { pending: true, conversationId, ...alert };
     }
     if (input.action === "start") return this.start(owner, conversationId, String(input.goal ?? ""), input.consent === true, source);
     if (input.action === "status" || input.action === "list") return {
@@ -490,9 +500,13 @@ export class PluginEventSessions {
     throw new Error("capture_unknown_action");
   }
   private async fail(active: Active, error: unknown, reason: CaptureEndReason = "capture_failed") {
+    // Once a stop has fixed the capture boundary, retain why capture ended.
+    // A later save failure belongs in `error`; replacing the end reason would
+    // make an Agent-initiated stop look like an unexpected recorder interruption.
+    const stopReason = active.session.state === "finalizing" ? active.session.endReason : undefined;
     active.session.state = "failed"; active.session.availability = "partial"; active.session.endedAt ??= this.now();
     active.session.error = error instanceof Error ? error.message : "capture_failed";
-    active.session.endReason = reason;
+    active.session.endReason = stopReason ?? reason;
     this.failed.set(active.session.id, structuredClone(active.session));
     this.active.delete(active.session.id);
     try {

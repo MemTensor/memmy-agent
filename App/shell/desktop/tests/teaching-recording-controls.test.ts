@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ windows: [] as any[], handles: new Map<string, (...args: any[]) => unknown>(), main: null as any,
   cursor: { x: 200, y: 200 },
-  displays: [{ id: 1, workArea: { x: 0, y: 0, width: 1200, height: 900 } }] as Array<{ id: number; workArea: { x: number; y: number; width: number; height: number } }>,
+  displays: [{ id: 1, bounds: { x: 0, y: 0, width: 1200, height: 950 }, workArea: { x: 0, y: 0, width: 1200, height: 900 } }] as Array<{ id: number;
+    bounds: { x: number; y: number; width: number; height: number }; workArea: { x: number; y: number; width: number; height: number } }>,
   displayEvents: null as any }));
 vi.mock('electron', async () => {
   const { EventEmitter } = await import('node:events');
@@ -15,11 +16,13 @@ vi.mock('electron', async () => {
     visible = false;
     minimized = false;
     bounds: { x: number; y: number; width: number; height: number };
+    options: any;
     webContents = Object.assign(new EventEmitter(), { mainFrame: {}, send: vi.fn(), setWindowOpenHandler: vi.fn(),
       isLoading: () => false, on: vi.fn() });
-    constructor(options: any) { super(); this.bounds = options; mocks.windows.push(this); }
+    constructor(options: any) { super(); this.bounds = options; this.options = options; mocks.windows.push(this); }
     setMenu() {}
-    setAlwaysOnTop() {}
+    setAlwaysOnTop = vi.fn();
+    setIgnoreMouseEvents = vi.fn();
     setVisibleOnAllWorkspaces = vi.fn();
     getBounds() { return this.bounds; }
     setBounds = vi.fn((bounds: any) => { this.bounds = bounds; });
@@ -39,6 +42,7 @@ vi.mock('electron', async () => {
     && point.y >= display.workArea.y && point.y < display.workArea.y + display.workArea.height;
   return { BrowserWindow: Window, ipcMain, screen: {
     getCursorScreenPoint: () => mocks.cursor,
+    getAllDisplays: () => mocks.displays,
     getDisplayNearestPoint: (point: { x: number; y: number }) => mocks.displays.find(display => inside(display, point)) ?? mocks.displays[0],
     getDisplayMatching: (rect: { x: number; y: number; width: number; height: number }) =>
       mocks.displays.find(display => inside(display, rect)) ?? mocks.displays[0],
@@ -46,7 +50,8 @@ vi.mock('electron', async () => {
     removeListener: (name: string, listener: (...args: any[]) => void) => displayEvents.removeListener(name, listener) } };
 });
 import { ipcMain } from 'electron';
-import { recordingBarFocusable, registerTeachingRecordingControls, resolveFollowDecision, unregisterTeachingRecordingControls } from '../src/main/teaching-recording-controls.js';
+import { recordingBarFocusable, recordingControlsTitle, registerTeachingRecordingControls, resolveFollowDecision, unregisterTeachingRecordingControls } from '../src/main/teaching-recording-controls.js';
+import { recordingFrameTitle } from '../src/main/teaching-recording-frame.js';
 
 const channel = 'memmy:teaching-recording-controls';
 const session = { id: 'ba1142db-f861-4dca-8bff-f602d492d8db', conversationId: 'chat-a',
@@ -56,8 +61,12 @@ const session = { id: 'ba1142db-f861-4dca-8bff-f602d492d8db', conversationId: 'c
 beforeEach(() => {
   mocks.windows.length = 0; mocks.handles.clear();
   mocks.cursor = { x: 200, y: 200 };
-  mocks.displays = [{ id: 1, workArea: { x: 0, y: 0, width: 1200, height: 900 } }];
-  mocks.main = { webContents: Object.assign(new EventEmitter(), { mainFrame: {}, send: vi.fn() }), isDestroyed: () => false,
+  mocks.displays = [{ id: 1, bounds: { x: 0, y: 0, width: 1200, height: 950 }, workArea: { x: 0, y: 0, width: 1200, height: 900 } }];
+  const webContents = Object.assign(new EventEmitter(), { mainFrame: {}, send: vi.fn((name: string, value: any) => {
+    if (name === `${channel}:finished`) queueMicrotask(() => ipcMain.emit(`${channel}:finished-ack`,
+      { sender: webContents, senderFrame: webContents.mainFrame }, value.id));
+  }) });
+  mocks.main = { webContents, isDestroyed: () => false,
     minimized: true, visible: false, isMinimized() { return this.minimized; }, isVisible() { return this.visible; },
     restore: vi.fn(function (this: any) { this.minimized = false; this.visible = true; }),
     showInactive: vi.fn(function (this: any) { this.visible = true; }) };
@@ -99,20 +108,94 @@ describe('independent Teach Mode panel', () => {
     expect(fetcher.mock.calls.some(([, init]) => JSON.parse(String(init.body)).input.action === 'stop')).toBe(true);
     vi.unstubAllGlobals();
   });
-  it('reports a failed stop and leaves the control available for retry', async () => {
-    const fetcher = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ ok: true,
-      json: async () => ({ event: { type: 'result', output: { ...session, state: 'ready' } } }) });
-    vi.stubGlobal('fetch', fetcher);
+  it('brings the bar back with the error when the stop never reaches the Host', async () => {
+    let stopFails = true;
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init: RequestInit) => {
+      const action = (JSON.parse(String(init.body)) as { input: { action: string } }).input.action;
+      if (action === 'stop' && stopFails) { stopFails = false; throw new Error('offline'); }
+      return { ok: true, json: async () => ({ event: { type: 'result', output: action === 'status'
+        ? { sessions: [session] } : { ...session, state: 'ready' } } }) };
+    }));
     registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
     mocks.handles.get(`${channel}:update`)!({ sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame }, session);
-    const panel = mocks.windows.at(-1)!, from = { sender: panel.webContents, senderFrame: panel.webContents.mainFrame };
+    const first = mocks.windows.at(-1)!;
+    ipcMain.emit(`${channel}:action`, { sender: first.webContents, senderFrame: first.webContents.mainFrame },
+      { id: session.id, action: 'stop' });
+    expect(first.destroyed).toBe(true);
+    // The Host still records this session, so the stop did not take effect.
+    await vi.waitFor(() => expect(mocks.windows.at(-1)).not.toBe(first));
+    const second = mocks.windows.at(-1)!, from = { sender: second.webContents, senderFrame: second.webContents.mainFrame };
+    await mocks.handles.get(`${channel}:ready`)!(from);
+    expect(second.webContents.send).toHaveBeenCalledWith(`${channel}:feedback`,
+      { busy: false, error: expect.stringContaining('try again') });
     ipcMain.emit(`${channel}:action`, from, { id: session.id, action: 'stop' });
-    await vi.waitFor(() => expect(panel.webContents.send).toHaveBeenCalledWith(`${channel}:feedback`,
-      { busy: false, error: expect.stringContaining('try again') }));
-    expect(panel.destroyed).toBe(false);
-    ipcMain.emit(`${channel}:action`, from, { id: session.id, action: 'stop' });
-    await vi.waitFor(() => expect(panel.destroyed).toBe(true));
+    await vi.waitFor(() => expect(second.destroyed).toBe(true));
     vi.unstubAllGlobals();
+  });
+  it('tells the conversation as soon as the Host has stopped capturing, while it still saves', async () => {
+    let finishStop: (value: unknown) => void = () => undefined;
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init: RequestInit) => {
+      const action = (JSON.parse(String(init.body)) as { input: { action: string } }).input.action;
+      if (action === 'stop') return new Promise(resolve => { finishStop = resolve; });
+      return { ok: true, json: async () => ({ event: { type: 'result',
+        output: { sessions: [{ ...session, state: 'finalizing' }] } } }) };
+    }));
+    registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+    const update = mocks.handles.get(`${channel}:update`)!;
+    const fromMain = { sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame };
+    update(fromMain, session);
+    const panel = mocks.windows.at(-1)!;
+    ipcMain.emit(`${channel}:action`, { sender: panel.webContents, senderFrame: panel.webContents.mainFrame },
+      { id: session.id, action: 'stop' });
+    expect(panel.destroyed).toBe(true);
+    expect(mocks.windows.filter(window => window.options?.title === recordingFrameTitle && !window.destroyed)).toHaveLength(0);
+    // While the Host saves, the conversation window still reports the recording; the bar stays closed.
+    const created = mocks.windows.length;
+    update(fromMain, session);
+    update(fromMain, { ...session, state: 'finalizing' });
+    expect(mocks.windows).toHaveLength(created);
+    // The conversation continues while the Host is still saving; the agent waits for the result itself.
+    const finished = () => mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`);
+    await vi.waitFor(() => expect(finished()).toEqual([[`${channel}:finished`,
+      { id: session.id, conversationId: 'chat-a', state: 'finalizing', endReason: null, eventCount: null, source: 'control' }]]));
+    finishStop({ ok: true, json: async () => ({ event: { type: 'result',
+      output: { ...session, state: 'failed', endReason: 'capture_failed', eventCount: 5 } } }) });
+    // Saving failed after capture stopped; the already-sent continuation remains valid.
+    await vi.waitFor(() => expect(finished()).toHaveLength(1));
+    vi.unstubAllGlobals();
+  });
+  it('stays closed when the stop request gives up while the Host is still saving', async () => {
+    vi.useFakeTimers();
+    try {
+      let hostState = 'finalizing';
+      vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init: RequestInit) => {
+        const action = (JSON.parse(String(init.body)) as { input: { action: string } }).input.action;
+        // As on 12-02: the request timed out although the Host had already ended capture.
+        if (action === 'stop') return { ok: false, status: 500, json: async () => ({}) };
+        return { ok: true, json: async () => ({ event: { type: 'result', output: { sessions: [{ ...session, state: hostState,
+          ...(hostState === 'ready' ? { endReason: 'recording_controls_stopped', eventCount: 4 } : {}) }] } } }) };
+      }));
+      registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+      mocks.handles.get(`${channel}:update`)!({ sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame }, session);
+      const panel = mocks.windows.at(-1)!;
+      ipcMain.emit(`${channel}:action`, { sender: panel.webContents, senderFrame: panel.webContents.mainFrame },
+        { id: session.id, action: 'stop' });
+      expect(panel.destroyed).toBe(true);
+      const bars = () => mocks.windows.filter(window => window.options?.title === recordingControlsTitle);
+      const finished = () => mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`);
+      await vi.advanceTimersByTimeAsync(0);
+      // No bar comes back with an error: the Host had already ended capture, so the conversation continues.
+      expect(bars()).toEqual([panel]);
+      expect(finished()).toEqual([[`${channel}:finished`,
+        { id: session.id, conversationId: 'chat-a', state: 'finalizing', endReason: null, eventCount: null, source: 'control' }]]);
+      hostState = 'ready';
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(bars()).toEqual([panel]);
+      expect(finished()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
   it('asks before discarding and restores the bar when the user keeps recording', async () => {
     const fetcher = vi.fn(async (_url: unknown, init: RequestInit) => {
@@ -136,6 +219,152 @@ describe('independent Teach Mode panel', () => {
     expect(panel.getBounds().height).toBeGreaterThan(bar.height);
     await vi.waitFor(() => expect(panel.destroyed).toBe(true));
     vi.unstubAllGlobals();
+  });
+  it('tells the conversation once when the bar finishes a recording', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init: RequestInit) => {
+      const action = (JSON.parse(String(init.body)) as { input: { action: string } }).input.action;
+      return { ok: true, json: async () => ({ event: { type: 'result', output: action === 'status'
+        ? { sessions: [{ ...session, state: 'ready', endReason: 'recording_controls_stopped', eventCount: 3 }] }
+        : { ...session, state: 'ready', endReason: 'recording_controls_stopped', eventCount: 3 } } }) };
+    }));
+    registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+    mocks.handles.get(`${channel}:update`)!({ sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame }, session);
+    const panel = mocks.windows.at(-1)!;
+    ipcMain.emit(`${channel}:action`, { sender: panel.webContents, senderFrame: panel.webContents.mainFrame },
+      { id: session.id, action: 'stop' });
+    await vi.waitFor(() => expect(panel.destroyed).toBe(true));
+    const finished = () => mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`);
+    // The bar leaves at once and the conversation hears about it as soon as the Host reports the ending.
+    await vi.waitFor(() => expect(finished()).toEqual([[`${channel}:finished`,
+      { id: session.id, conversationId: 'chat-a', state: 'ready', endReason: 'recording_controls_stopped', eventCount: 3, source: 'control' }]]));
+    vi.unstubAllGlobals();
+  });
+  it('tells the conversation when the Host ends a recording at its limit, but not after a discard', async () => {
+    vi.useFakeTimers();
+    try {
+      const limited = { ...session, id: '6f2b8a0e-61f4-4c55-9a43-0f1a3e2b7c11' };
+      const discarded = { ...session, id: '0c9e7d52-2f1a-4b8e-8d3c-5a6b7c8d9e01' };
+      let output: Record<string, unknown> = { sessions: [limited] };
+      vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init: RequestInit) => {
+        const action = (JSON.parse(String(init.body)) as { input: { action: string } }).input.action;
+        return { ok: true, json: async () => ({ event: { type: 'result', output: action === 'status'
+          ? output : { ...discarded, state: 'cancelled', endReason: 'recording_controls_cancelled' } } }) };
+      }));
+      registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+      const update = mocks.handles.get(`${channel}:update`)!;
+      const fromMain = { sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame };
+      update(fromMain, limited);
+      output = { sessions: [{ ...limited, state: 'ready', endReason: 'max_duration', eventCount: 12 }] };
+      await vi.advanceTimersByTimeAsync(1_500);
+      const finished = () => mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`);
+      expect(finished()).toEqual([[`${channel}:finished`,
+        { id: limited.id, conversationId: 'chat-a', state: 'ready', endReason: 'max_duration', eventCount: 12, source: 'limit' }]]);
+
+      update(fromMain, discarded);
+      output = { sessions: [discarded] };
+      const panel = mocks.windows.at(-1)!;
+      ipcMain.emit(`${channel}:action`, { sender: panel.webContents, senderFrame: panel.webContents.mainFrame },
+        { id: discarded.id, action: 'cancel' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(panel.destroyed).toBe(true);
+      expect(finished()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+  it('does not send a second message when the Agent stops a recording in conversation', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ event: { type: 'result',
+      output: { sessions: [{ ...session, state: 'finalizing', endReason: 'recording_controls_stopped' }] } } }) })));
+    registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+    const update = mocks.handles.get(`${channel}:update`)!;
+    const fromMain = { sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame };
+    update(fromMain, session);
+    update(fromMain, { ...session, state: 'finalizing', endReason: 'recording_controls_stopped' });
+    expect(mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`)).toEqual([]);
+    vi.unstubAllGlobals();
+  });
+  it('uses a renderer finalizing end reason to continue a size-limited recording', () => {
+    registerTeachingRecordingControls(() => mocks.main, () => null);
+    const update = mocks.handles.get(`${channel}:update`)!;
+    const fromMain = { sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame };
+    update(fromMain, session);
+    update(fromMain, { ...session, state: 'finalizing', endReason: 'max_size' });
+    expect(mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`)).toEqual([
+      [`${channel}:finished`, { id: session.id, conversationId: 'chat-a', state: 'finalizing',
+        endReason: 'max_size', eventCount: null, source: 'limit' }]]);
+  });
+  it('retains an ended recording until a recreated main window acknowledges it', async () => {
+    vi.useFakeTimers();
+    try {
+      let hostState = 'recording';
+      const scopedSession = { ...session };
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ event: { type: 'result',
+        output: { sessions: [{ ...scopedSession, state: hostState, endReason: 'max_duration', eventCount: 4 }] } } }) })));
+      registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+      const originalMain = mocks.main;
+      mocks.handles.get(`${channel}:update`)!({ sender: originalMain.webContents,
+        senderFrame: originalMain.webContents.mainFrame }, scopedSession);
+      mocks.main = null;
+      hostState = 'ready';
+      await vi.advanceTimersByTimeAsync(1_500);
+      const sent = () => originalMain.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`);
+      expect(sent()).toEqual([]);
+      mocks.main = originalMain;
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sent()).toEqual([[`${channel}:finished`, { id: session.id, conversationId: 'chat-a',
+        state: 'ready', endReason: 'max_duration', eventCount: 4, source: 'limit' }]]);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sent()).toHaveLength(1); // renderer ACK removed it from native pending
+    } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
+  });
+  it('waits for an unknown finalizing reason before deciding whether to auto continue', async () => {
+    vi.useFakeTimers();
+    try {
+      let endReason: string | null = null;
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ event: { type: 'result',
+        output: { sessions: [{ ...session, state: 'finalizing', endReason }] } } }) })));
+      registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+      const update = mocks.handles.get(`${channel}:update`)!;
+      const fromMain = { sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame };
+      update(fromMain, session);
+      update(fromMain, { ...session, state: 'finalizing', endReason: null });
+      const finished = () => mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(finished()).toEqual([]);
+      endReason = 'max_duration';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(finished()).toEqual([[`${channel}:finished`, { id: session.id, conversationId: 'chat-a',
+        state: 'finalizing', endReason: 'max_duration', eventCount: null, source: 'limit' }]]);
+    } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
+  });
+  it('never reports a failed start as an ended recording', () => {
+    registerTeachingRecordingControls(() => mocks.main, () => null);
+    const update = mocks.handles.get(`${channel}:update`)!;
+    const fromMain = { sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame };
+    update(fromMain, { ...session, state: 'starting' });
+    // A failed start is not a valid floating-control state and cannot trigger
+    // the completion path without a recorded capture.
+    update(fromMain, { ...session, state: 'failed', endReason: 'start_failed' });
+    expect(mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`)).toEqual([]);
+  });
+  it('reports a recorder that fails after capture began', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ event: { type: 'result',
+        output: { sessions: [{ ...session, state: 'failed', endReason: 'capture_failed', eventCount: 2 }] } } }) })));
+      registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+      mocks.handles.get(`${channel}:update`)!({ sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame }, session);
+      const panel = mocks.windows.at(-1)!;
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(panel.destroyed).toBe(true);
+      expect(mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`)).toEqual([
+        [`${channel}:finished`, { id: session.id, conversationId: 'chat-a', state: 'failed',
+          endReason: 'capture_failed', eventCount: 2, source: 'interruption' }]]);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
   it('starts at the same screen anchor after dragging and closes without moving back', async () => {
     const fetcher = vi.fn(async () => ({ ok: true, json: async () => ({ event: { type: 'result', output: { state: 'ready' } } }) }));
@@ -164,7 +393,7 @@ describe('independent Teach Mode panel', () => {
 
 describe('recording bar display following', () => {
   const fromMain = () => ({ sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame });
-  const secondDisplay = { id: 2, workArea: { x: 1200, y: 0, width: 1600, height: 900 } };
+  const secondDisplay = { id: 2, bounds: { x: 1200, y: 0, width: 1600, height: 950 }, workArea: { x: 1200, y: 0, width: 1600, height: 900 } };
 
   /** Registers the controls with a live session and returns the created panel plus a cleanup. */
   function startRecording() {
@@ -264,6 +493,85 @@ describe('recording bar display following', () => {
       vi.useRealTimers();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('recording frame', () => {
+  const fromMain = () => ({ sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame });
+  const secondDisplay = { id: 2, bounds: { x: 1200, y: -100, width: 1600, height: 1000 }, workArea: { x: 1200, y: -75, width: 1600, height: 950 } };
+  const frames = () => mocks.windows.filter(window => window.options?.title === recordingFrameTitle && !window.destroyed);
+
+  it('shows the bar and frames every display only once capture runs, without taking clicks or covering the bar', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.displays.push(secondDisplay);
+      let hostState = 'recording';
+      vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init: RequestInit) => {
+        const action = (JSON.parse(String(init.body)) as { input: { action: string } }).input.action;
+        return { ok: true, json: async () => ({ event: { type: 'result', output: action === 'status'
+          ? { sessions: [{ ...session, state: hostState }] } : { ...session, state: 'ready' } } }) };
+      }));
+      registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+      // While the Host is still starting nothing is recorded: no bar, no frame.
+      const before = mocks.windows.length;
+      mocks.handles.get(`${channel}:update`)!(fromMain(), { ...session, state: 'starting' });
+      expect(mocks.windows).toHaveLength(before);
+      expect(frames()).toHaveLength(0);
+
+      mocks.handles.get(`${channel}:update`)!(fromMain(), { ...session, state: 'recording' });
+      const panel = mocks.windows.find(window => window.options?.title === recordingControlsTitle)!;
+      expect(panel).toBeDefined();
+      expect(panel.setAlwaysOnTop).toHaveBeenCalledWith(true, 'screen-saver', 1);
+      // Both Teach windows carry their own title, unlike the main window ("Memmy"), and share one prefix.
+      expect(recordingFrameTitle.startsWith('Memmy Teach recording ')).toBe(true);
+      expect(recordingControlsTitle.startsWith('Memmy Teach recording ')).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(frames().map(frame => frame.getBounds())).toEqual([
+        expect.objectContaining(mocks.displays[0]!.bounds), expect.objectContaining(secondDisplay.bounds)]);
+      for (const frame of frames()) {
+        expect(frame.options).toMatchObject({ focusable: false, transparent: true, show: false });
+        expect(frame.setIgnoreMouseEvents).toHaveBeenCalledWith(true);
+        expect(frame.setAlwaysOnTop).toHaveBeenCalledWith(true, 'screen-saver');
+        frame.emit('ready-to-show');
+        expect(frame.visible).toBe(true);
+      }
+
+      // Ended from the conversation: the bar and frame leave while the Host is still saving.
+      hostState = 'finalizing';
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(frames()).toHaveLength(0);
+      expect(panel.destroyed).toBe(true);
+      hostState = 'ready';
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(mocks.main.webContents.send.mock.calls.filter(([name]: [string]) => name === `${channel}:finished`)).toEqual([]);
+      expect(frames()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('redraws the frames when a display is connected during a recording', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ event: { type: 'result',
+      output: { ...session, state: 'ready' } } }) })));
+    registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
+    mocks.handles.get(`${channel}:update`)!(fromMain(), session);
+    const panel = mocks.windows.at(-1)!, first = frames();
+    expect(first).toHaveLength(1);
+    mocks.displays.push(secondDisplay);
+    mocks.displayEvents.emit('display-added', {}, secondDisplay);
+    expect(first[0]!.destroyed).toBe(true);
+    expect(frames().map(frame => frame.getBounds())).toEqual([
+      expect.objectContaining(mocks.displays[0]!.bounds), expect.objectContaining(secondDisplay.bounds)]);
+    ipcMain.emit(`${channel}:action`, { sender: panel.webContents, senderFrame: panel.webContents.mainFrame },
+      { id: session.id, action: 'stop' });
+    await vi.waitFor(() => expect(panel.destroyed).toBe(true));
+    expect(frames()).toHaveLength(0);
+    // The frame stops following displays once the recording is over.
+    mocks.displayEvents.emit('display-added', {}, secondDisplay);
+    expect(frames()).toHaveLength(0);
+    vi.unstubAllGlobals();
   });
 });
 

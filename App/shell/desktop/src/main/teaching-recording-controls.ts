@@ -1,12 +1,23 @@
 import { BrowserWindow, ipcMain, screen, type Display, type Rectangle } from 'electron';
 import { join } from 'node:path';
+import { syncRecordingFrame } from './teaching-recording-frame.js';
 
 export type TeachingRecordingControlState = { id: string; startedAt: string; state: 'starting' | 'recording' | 'finalizing';
-  conversationId: string; pluginId?: string; capabilityId?: string; labels: { stop: string; discard: string; drag: string;
+  conversationId: string; endReason?: string | null; pluginId?: string; capabilityId?: string; labels: { stop: string; discard: string; drag: string;
     error?: string; confirmTitle?: string; confirmMessage?: string; confirmDiscard?: string; confirmCancel?: string } };
 export type TeachingRecordingControlAction = { id: string; action: 'stop' | 'cancel' };
+/** Sent to the main window once the Host has stopped capturing, before it finishes saving. */
+export type TeachingRecordingFinished = { id: string; conversationId: string; state: 'finalizing' | 'ready' | 'failed';
+  endReason: string | null; eventCount: number | null; source: 'control' | 'limit' | 'interruption' | 'conversation' };
 
 const channel = 'memmy:teaching-recording-controls';
+/**
+ * Fixed window title for the floating bar. The main window is also titled
+ * "Memmy", so without this the bar cannot be told apart in accessibility data.
+ * It shares the "Memmy Teach recording" prefix with the recording frame, so a
+ * recorder can recognise both Teach Mode windows by that prefix.
+ */
+export const recordingControlsTitle = 'Memmy Teach recording controls';
 const width = 154, height = 46;
 // Discarding deletes the recording, so it is confirmed in a popover above the bar (as in Codex).
 // The window has to be wider than the panel itself: the 12px CSS shadow is drawn
@@ -17,6 +28,76 @@ let current: TeachingRecordingControlState | null = null;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
 let collapsedBounds: Rectangle | null = null;
 let reportVisibility: (visible: boolean) => void = () => undefined;
+let reportFinished: (value: TeachingRecordingFinished) => void = () => undefined;
+// The renderer ACKs only after persisting a finish for its original account.
+// Keep a finish while the main window is closed, loading, or being recreated.
+const pendingFinished = new Map<string, TeachingRecordingFinished>();
+let finishDeliveryTimer: ReturnType<typeof setInterval> | null = null;
+// The bar's own stop and the status sync can both see the same ending; tell the window once.
+const finishedReported = new Set<string>();
+// Remember sessions whose capture ran. A failed start can leave a failed
+// session in the Host, but it is not a recording to continue.
+const recordingSeen = new Set<string>();
+// Recordings whose capture has ended. The Host keeps reporting them as
+// finalizing while it saves the evidence; the bar must not come back for them.
+const endedSessions = new Set<string>();
+// Bumped on unregister so background follow-ups of ended recordings stop.
+let followGeneration = 0;
+// Enquiries that confirm an ending; each recording has at most one at a time.
+const confirming = new Set<string>();
+// How often to ask whether the Host has stopped capturing, and for how long.
+const confirmTickMs = 500;
+const maxConfirmTicks = 240;
+
+function findSession(output: Record<string, unknown>, id: string): Record<string, unknown> | undefined {
+  const candidates = [output.active, ...(Array.isArray(output.sessions) ? output.sessions : [])];
+  return candidates.find(value => value && typeof value === 'object'
+    && (value as { id?: unknown }).id === id) as Record<string, unknown> | undefined;
+}
+
+function savedOrGone(state: unknown): boolean {
+  return ['ready', 'cancelled', 'failed'].includes(String(state));
+}
+
+/**
+ * The Host stops capturing as soon as it accepts the request and reports the
+ * recording as finalizing while it saves; that is the moment to let the
+ * conversation continue, so saving and the agent's turn run side by side.
+ *
+ * @param state The state the Host reports for the recording.
+ */
+function endedForAnnounce(state: unknown): state is TeachingRecordingFinished['state'] {
+  return state === 'finalizing' || state === 'ready' || state === 'failed';
+}
+
+/** A direct bar stop is distinct from the Agent stopping a recording in conversation. */
+function finishSource(output: Record<string, unknown>, directControl: boolean): TeachingRecordingFinished['source'] {
+  if (directControl) return 'control';
+  if (output.endReason === 'max_duration' || output.endReason === 'max_size') return 'limit';
+  if (output.endReason === 'recording_controls_stopped') return 'conversation';
+  return output.state === 'failed' ? 'interruption' : 'conversation';
+}
+
+/** Tells the original conversation about bar, limit and interruption endings. */
+function announceFinished(session: TeachingRecordingControlState, output: Record<string, unknown>, directControl = false): boolean {
+  // Finalizing itself proves the Host accepted capture and is saving it. A
+  // failed or ready status needs the bar's earlier recording observation, so
+  // an old failed start cannot be mistaken for a completed demonstration.
+  if (!endedForAnnounce(output.state)
+    || (output.state !== 'finalizing' && !recordingSeen.has(session.id))
+    || output.endReason === 'start_failed') return false;
+  if (finishedReported.has(session.id)) return true;
+  const source = finishSource(output, directControl);
+  // Do not consume a finalizing status with no end reason. The next Host status
+  // identifies whether a limit or a conversation stop caused it.
+  if (!directControl && source === 'conversation' && output.state === 'finalizing' && !output.endReason) return false;
+  finishedReported.add(session.id);
+  if (source === 'conversation') return true;
+  reportFinished({ id: session.id, conversationId: session.conversationId, state: output.state,
+    endReason: typeof output.endReason === 'string' ? output.endReason : null,
+    eventCount: typeof output.eventCount === 'number' ? output.eventCount : null, source });
+  return true;
+}
 let syncFromHost: () => Promise<void> = async () => undefined;
 
 // The bar follows the display the person is working on. Electron only reports
@@ -123,6 +204,7 @@ function validState(value: unknown): value is TeachingRecordingControlState {
     && typeof state.startedAt === 'string' && Number.isFinite(Date.parse(state.startedAt))
     && typeof state.conversationId === 'string' && state.conversationId.length > 0 && state.conversationId.length <= 500
     && (state.state === 'starting' || state.state === 'recording' || state.state === 'finalizing')
+    && (state.endReason === undefined || state.endReason === null || (typeof state.endReason === 'string' && state.endReason.length <= 80))
     && [state.pluginId, state.capabilityId].every(id => id === undefined
       || (typeof id === 'string' && /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(id)))
     && Boolean(state.labels && typeof state.labels === 'object'
@@ -158,13 +240,23 @@ function setConfirming(open: boolean) {
   }
 }
 
-function dispose() {
+/**
+ * Closes the bar and frame.
+ *
+ * @param reportClosed Whether to tell the main window the bar is gone. A recording
+ * whose capture ended is still listed as finalizing while the Host saves it; telling
+ * the window then would make it show its in-window stand-in bar for that recording.
+ * The window learns the bar is gone once the recording is no longer active.
+ */
+function dispose(reportClosed = true) {
   console.info('[teach-panel] dispose');
   if (syncTimer) clearInterval(syncTimer);
   syncTimer = null;
   detachDisplayWatchers();
-  if (panel && !panel.isDestroyed()) panel.destroy();
+  // Clear the reference first so the window's own 'closed' handler leaves the reporting to us.
+  const closing = panel;
   panel = null;
+  if (closing && !closing.isDestroyed()) closing.destroy();
   current = null;
   collapsedBounds = null;
   followedDisplayId = null;
@@ -172,7 +264,8 @@ function dispose() {
   pendingSamples = 0;
   userPositioned = false;
   lastAppliedBounds = null;
-  reportVisibility(false);
+  syncRecordingFrame(false);
+  if (reportClosed) reportVisibility(false);
 }
 
 /**
@@ -199,7 +292,7 @@ function createPanel() {
   const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   console.info('[teach-panel] create display', display.id, JSON.stringify(targetBounds(display)));
   const window = new BrowserWindow({
-    ...targetBounds(display), type: 'panel', frame: false, transparent: true, backgroundColor: '#00000000',
+    ...targetBounds(display), title: recordingControlsTitle, type: 'panel', frame: false, transparent: true, backgroundColor: '#00000000',
     resizable: false, minimizable: false, maximizable: false, skipTaskbar: true, hasShadow: false,
     focusable: recordingBarFocusable(), acceptFirstMouse: true, show: false,
     webPreferences: { preload: join(import.meta.dirname, '../preload/teaching-recording-controls-preload.cjs'),
@@ -212,7 +305,8 @@ function createPanel() {
   userPositioned = false;
   attachDisplayWatchers();
   window.setMenu(null);
-  window.setAlwaysOnTop(true, 'screen-saver');
+  // One level above the recording frame, so the frame never covers the bar.
+  window.setAlwaysOnTop(true, 'screen-saver', 1);
   // Without skipTransformProcessType Electron switches the whole app to
   // UIElementApplication when this is called: Memmy's window and Dock icon
   // disappear for a moment and the foreground falls back to the previous app
@@ -228,7 +322,7 @@ function createPanel() {
     if (byUs) return;
     userPositioned = true;
   });
-  window.on('closed', () => { if (panel === window) { panel = null; current = null; detachDisplayWatchers(); reportVisibility(false); } });
+  window.on('closed', () => { if (panel === window) { panel = null; current = null; detachDisplayWatchers(); syncRecordingFrame(false); reportVisibility(false); } });
   window.once('ready-to-show', () => {
     if (panel !== window) return;
     console.info('[teach-panel] shown', JSON.stringify(window.getBounds()));
@@ -260,15 +354,81 @@ async function invokeRecording(config: { baseUrl: string; localToken: string }, 
 /** Removes only Teach's panel and IPC wiring during desktop shutdown. */
 export function unregisterTeachingRecordingControls(): void {
   dispose();
+  if (finishDeliveryTimer) clearInterval(finishDeliveryTimer);
+  finishDeliveryTimer = null;
+  pendingFinished.clear();
+  finishedReported.clear();
+  recordingSeen.clear();
+  confirming.clear();
+  endedSessions.clear();
+  followGeneration++;
   for (const name of ['update', 'ready']) ipcMain.removeHandler(`${channel}:${name}`);
-  for (const name of ['confirm', 'action']) ipcMain.removeAllListeners(`${channel}:${name}`);
+  for (const name of ['confirm', 'action', 'finished-ack']) ipcMain.removeAllListeners(`${channel}:${name}`);
 }
 
 export function registerTeachingRecordingControls(getMainWindow: () => BrowserWindow | null,
   getRuntimeConfig: () => { baseUrl: string; localToken: string } | null): void {
-  let syncing = false, controlling = false;
+  let syncing = false;
   let controlError: string | null = null;
   let mutationEpoch = 0;
+  const sendPendingFinishes = () => {
+    const main = getMainWindow();
+    if (!main || main.isDestroyed() || main.webContents.isDestroyed?.() || main.webContents.isLoading?.()) return;
+    for (const value of pendingFinished.values()) {
+      try { main.webContents.send(`${channel}:finished`, value); }
+      catch { return; /* Teardown raced the send; keep the pending finish. */ }
+    }
+  };
+  if (finishDeliveryTimer) clearInterval(finishDeliveryTimer);
+  finishDeliveryTimer = setInterval(sendPendingFinishes, 1_500);
+  finishDeliveryTimer.unref?.();
+  /**
+   * Asks the Host whether it has stopped capturing and tells the conversation as
+   * soon as it has, without waiting for the recording to be saved. The first
+   * question goes out at once, so the conversation continues about a second
+   * after the person ends the recording.
+   *
+   * @param session The recording the bar asked the Host to end.
+   */
+  const confirmEnded = async (session: TeachingRecordingControlState, directControl = true) => {
+    const config = getRuntimeConfig(), generation = followGeneration;
+    if (!config || confirming.has(session.id)) return;
+    confirming.add(session.id);
+    try {
+      for (let tick = 0; tick < maxConfirmTicks && generation === followGeneration; tick++) {
+        if (tick) await new Promise(resolve => setTimeout(resolve, confirmTickMs).unref?.());
+        if (generation !== followGeneration) return;
+        const output = await invokeRecording(config, session.conversationId, { action: 'status' },
+          { pluginId: session.pluginId, capabilityId: session.capabilityId }).catch(() => null);
+        const match = output ? findSession(output, session.id) : undefined;
+        if (!match) continue;
+        if (endedForAnnounce(match.state) && announceFinished(session, match, directControl)) return;
+        if (!['starting', 'recording', 'finalizing'].includes(String(match.state))) return;
+      }
+    } finally { confirming.delete(session.id); }
+  };
+  /**
+   * Capture has ended and the Host is saving the recording. As in Doubao, the bar
+   * and frame leave right away and the conversation continues now; the agent waits
+   * for the saved recording when it calls the recording tool.
+   *
+   * @param session The recording that ended.
+   * @param observed The state the Host reported for it, which is finalizing.
+   */
+  const leaveForEnding = (session: TeachingRecordingControlState, observed: Record<string, unknown> = { state: 'finalizing' }) => {
+    endedSessions.add(session.id);
+    if (!current || current.id === session.id) dispose(false);
+    if (!announceFinished(session, observed)) void confirmEnded(session, false);
+  };
+  /** The request never reached the Host, which is still recording: bring the bar back with the error. */
+  const reopenWithError = (session: TeachingRecordingControlState) => {
+    endedSessions.delete(session.id);
+    if (current) return;
+    current = { ...session, state: 'recording' };
+    controlError = session.labels.error ?? 'Recording control failed. Please try again.';
+    syncRecordingFrame(true);
+    createPanel();
+  };
   const keepMainWindowVisible = () => {
     const main = getMainWindow();
     if (!main || main.isDestroyed()) return;
@@ -281,7 +441,7 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
   };
   syncFromHost = async () => {
     const session = current, config = getRuntimeConfig();
-    if (!session || !config || syncing || controlling) return;
+    if (!session || !config || syncing) return;
     syncing = true;
     const epoch = mutationEpoch;
     try {
@@ -291,10 +451,17 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
       const candidates = [output.active, ...(Array.isArray(output.sessions) ? output.sessions : [])];
       const match = candidates.find(value => value && typeof value === 'object'
         && (value as { id?: unknown }).id === session.id) as { state?: string; startedAt?: string } | undefined;
-      if (!match || !['starting', 'recording', 'finalizing'].includes(match.state ?? '')) { dispose(); return; }
+      if (!match || !['starting', 'recording', 'finalizing'].includes(match.state ?? '')) {
+        // Covers endings the bar did not request: the time or size limit, or a stop from the conversation.
+        if (match) announceFinished(session, match as Record<string, unknown>);
+        dispose(); return;
+      }
+      // Ended from the conversation or by a limit: leave now and tell the conversation.
+      if (match.state === 'finalizing') { leaveForEnding(session, match as Record<string, unknown>); return; }
       if (match.state !== current.state || match.startedAt !== current.startedAt) {
         current = { ...current, state: match.state as TeachingRecordingControlState['state'],
           startedAt: match.startedAt ?? current.startedAt };
+        syncRecordingFrame(current.state === 'recording');
         panel?.webContents.send(`${channel}:state`, current);
       }
     } catch { /* Keep the control usable during a temporary Host interruption. */ }
@@ -304,6 +471,17 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
     const main = getMainWindow();
     if (main && !main.isDestroyed()) main.webContents.send(`${channel}:visible`, visible);
   };
+  reportFinished = value => {
+    pendingFinished.set(value.id, value);
+    sendPendingFinishes();
+  };
+  ipcMain.removeAllListeners(`${channel}:finished-ack`);
+  ipcMain.on(`${channel}:finished-ack`, (event, id: unknown) => {
+    const main = getMainWindow();
+    if (!main || main.isDestroyed() || event.sender !== main.webContents
+      || event.senderFrame !== main.webContents.mainFrame || typeof id !== 'string') return;
+    pendingFinished.delete(id);
+  });
   ipcMain.handle(`${channel}:update`, (event, value: unknown) => {
     if (BrowserWindow.fromWebContents(event.sender) !== getMainWindow()
       || event.senderFrame !== event.sender.mainFrame) return;
@@ -311,16 +489,31 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
     // recording. The Host owns its terminal state; verify it independently.
     if (value === null) { void syncFromHost(); return; }
     if (!validState(value)) return;
+    // This recording's capture already ended; the Host may still list it as finalizing.
+    if (endedSessions.has(value.id)) return;
+    if (value.state === 'finalizing') { leaveForEnding(value, { state: 'finalizing', endReason: value.endReason }); return; }
+    // The bar stands for capture that is already under way. While the Host is
+    // still starting the recorder nothing is recorded, so neither the bar nor
+    // the frame appears yet; the window sends the recording again once it runs.
+    if (value.state === 'starting') return;
+    recordingSeen.add(value.id);
     if (current?.id !== value.id) { dispose(); controlError = null; }
     current = value;
     keepMainWindowVisible();
+    // The frame marks capture itself and goes once finalizing begins.
+    syncRecordingFrame(true);
     if (!panel) createPanel();
     if (panel && !panel.isDestroyed() && !panel.webContents.isLoading()) panel.webContents.send(`${channel}:state`, value);
     if (panel?.isVisible()) reportVisibility(true);
   });
   ipcMain.handle(`${channel}:ready`, event => {
-    if (panel && event.sender === panel.webContents && event.senderFrame === panel.webContents.mainFrame && current)
-      panel.webContents.send(`${channel}:state`, current);
+    if (!panel || event.sender !== panel.webContents || event.senderFrame !== panel.webContents.mainFrame || !current) return;
+    panel.webContents.send(`${channel}:state`, current);
+    // A bar reopened after a failed request shows why.
+    if (controlError) {
+      panel.webContents.send(`${channel}:feedback`, { busy: false, error: controlError });
+      setConfirming(true);
+    }
   });
   ipcMain.on(`${channel}:confirm`, (event, open: unknown) => {
     if (!panel || event.sender !== panel.webContents || event.senderFrame !== panel.webContents.mainFrame) return;
@@ -331,35 +524,35 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
       || !current || !action || typeof action !== 'object') return;
     const value = action as Record<string, unknown>;
     if (value.id !== current.id || (value.action !== 'stop' && value.action !== 'cancel')) return;
-    if (controlling) return;
-    const session = current, config = getRuntimeConfig();
+    const session = current, config = getRuntimeConfig(), requested = value.action;
     if (!config) return;
-    controlling = true;
+    const target = { pluginId: session.pluginId, capabilityId: session.capabilityId };
     mutationEpoch++;
     controlError = null;
-    panel.webContents.send(`${channel}:feedback`, { busy: true, error: null });
-    void invokeRecording(config, session.conversationId,
-      { action: value.action, session_id: session.id },
-      { pluginId: session.pluginId, capabilityId: session.capabilityId }).then(output => {
-        if (current?.id !== session.id) return;
+    // The request's response waits for saving, which can take minutes; the bar does not.
+    endedSessions.add(session.id);
+    dispose(false);
+    // A stop is confirmed by asking the Host whether capture has stopped, not by the response.
+    if (requested === 'stop') void confirmEnded(session);
+    void invokeRecording(config, session.conversationId, { action: requested, session_id: session.id }, target)
+      .then(output => {
         if (!['starting', 'recording', 'finalizing', 'ready', 'cancelled', 'failed'].includes(String(output.state)))
           throw new Error('Teach Mode returned an invalid recording state');
-        if (['ready', 'cancelled', 'failed'].includes(String(output.state))) { dispose(); return; }
-        current = { ...current, state: output.state as TeachingRecordingControlState['state'] };
-        panel?.webContents.send(`${channel}:state`, current);
-      }).catch(() => {
-        if (current?.id !== session.id) return;
-        controlError = session.labels.error ?? 'Recording control failed. Please try again.';
-        setConfirming(true);
-      }).finally(() => {
-        controlling = false;
-        if (current?.id === session.id) panel?.webContents.send(`${channel}:feedback`, { busy: false, error: controlError });
+        // Only an ending counts: a discard removes the recording instead.
+        if (requested === 'stop' && endedForAnnounce(output.state)) announceFinished(session, output, true);
+        if (!savedOrGone(output.state) && output.state !== 'finalizing') void confirmEnded(session);
+      })
+      .catch(async () => {
+        const output = await invokeRecording(config, session.conversationId, { action: 'status' }, target).catch(() => null);
+        const match = output ? findSession(output, session.id) : undefined;
+        if (!output || match?.state === 'starting' || match?.state === 'recording') { reopenWithError(session); return; }
+        if (match && requested === 'stop') announceFinished(session, match, true);
       });
   });
 }
 
 function html(): string {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"><style>
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${recordingControlsTitle}</title><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"><style>
   *{box-sizing:border-box;-webkit-user-select:none;user-select:none}html,body{margin:0;height:100%;background:transparent;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;color:#fff}body{padding:3px;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:8px}
   .bar{width:148px;height:40px;flex:none;border:1px solid #3b3b3b;border-radius:20px;background:#505050;box-shadow:0 2px 4px #0003;display:flex;align-items:stretch;overflow:hidden}
   button{border:0;color:inherit;cursor:pointer;background:transparent;font:inherit;-webkit-app-region:no-drag}button:disabled{opacity:.45;cursor:default}

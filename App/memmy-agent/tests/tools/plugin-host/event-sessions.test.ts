@@ -106,6 +106,24 @@ describe("conversation event fragments", () => {
     fs.truncateSync(path.join(folder, "events.jsonl"), 64 * 1024 * 1024 + 1);
     expect(() => f.service.publishEvidence("test.capture", "chat", session.id, workspace)).toThrow("capture_evidence_invalid");
   });
+  it("keeps the accepted stop reason when final evidence saving fails", async () => {
+    const f = fixture(), session = await f.service.start("teach-mode", "chat", "Demonstration", true);
+    f.advance(1); f.event("captured before stop");
+    f.checkpoint.mockRejectedValueOnce(new Error("final checkpoint failed"));
+    const failed = await f.service.stop("teach-mode", "chat", session.id);
+    expect(failed).toMatchObject({ state: "failed", endReason: "recording_controls_stopped",
+      error: "final checkpoint failed" });
+    expect(await f.service.stop("teach-mode", "chat", session.id)).toEqual(failed);
+  });
+  it("does not report finalizing when the initial stop boundary could not be saved", async () => {
+    const f = fixture(), session = await f.service.start("teach-mode", "chat", "Demonstration", true);
+    const save = vi.spyOn(f.service as any, "save").mockImplementationOnce(() => { throw new Error("disk unavailable"); });
+    try {
+      await expect(f.service.stop("teach-mode", "chat", session.id)).rejects.toThrow("disk unavailable");
+      expect(f.service.activeFor("teach-mode")).toMatchObject({ id: session.id, state: "recording", endedAt: null });
+      expect(await f.service.stop("teach-mode", "chat", session.id)).toMatchObject({ state: "ready" });
+    } finally { save.mockRestore(); }
+  });
   it("rejects non-ready evidence and symlink publication paths", async () => {
     const f = fixture(), workspace = path.join(f.root, "workspace"); fs.mkdirSync(workspace);
     const session = await f.service.start("test.capture", "chat", "Recording", true);
@@ -259,11 +277,12 @@ describe("conversation event fragments", () => {
     expect(await f.service.invoke("test.capture", "chat-a", { action: "permissions" }))
       .toEqual({ supported: true, accessibility: false, inputMonitoring: true });
     const pending = await f.service.invoke("test.capture", "chat-a", { action: "permission-alert", pending: true });
-    expect(pending).toMatchObject({ pending: true, required: ["accessibility"] });
+    expect(pending).toMatchObject({ pending: true, conversationId: "chat-a", required: ["accessibility"] });
     expect((await f.service.invoke("test.capture", "chat-a", { action: "status" })).permissionAlert)
       .toMatchObject({ required: ["accessibility"] });
     expect((await f.service.invoke("test.capture", "chat-b", { action: "status" })).permissionAlert).toBeNull();
-    await f.service.invoke("test.capture", "chat-a", { action: "permission-alert", pending: false });
+    expect(await f.service.invoke("test.capture", "chat-a", { action: "permission-alert", pending: false }))
+      .toMatchObject({ pending: false, conversationId: "chat-a" });
     expect((await f.service.invoke("test.capture", "chat-a", { action: "status" })).permissionAlert).toBeNull();
   });
   it("keeps a forced alert when the grants read as present but the recorder still lacks them", async () => {
@@ -271,8 +290,8 @@ describe("conversation event fragments", () => {
     expect(await f.service.invoke("test.capture", "chat-a", { action: "permission-alert", pending: true }))
       .toMatchObject({ pending: false });
     expect(await f.service.invoke("test.capture", "chat-a", { action: "permission-alert", pending: true, force: true }))
-      .toMatchObject({ pending: true, required: [] });
-    expect((await f.service.invoke("test.capture", "chat-a", { action: "status" })).permissionAlert).toMatchObject({ required: [] });
+      .toMatchObject({ pending: true, required: [], restartRequired: true });
+    expect((await f.service.invoke("test.capture", "chat-a", { action: "status" })).permissionAlert).toMatchObject({ required: [], restartRequired: true });
   });
   it("clears the alert when recording actually starts", async () => {
     const permissions = vi.fn(granted).mockResolvedValueOnce({ supported: true, accessibility: false, inputMonitoring: true });

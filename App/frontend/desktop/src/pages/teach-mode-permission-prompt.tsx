@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, X } from "lucide-react";
 import type { MemmyAgentClient } from "../api/memmy-agent-client.js";
 import type { ComputerHistoryPermission, ComputerHistoryPermissions } from "../api/computer-history-contract.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { Button } from "../components/button.js";
+import { Modal } from "../components/modal.js";
 import { BrowserInstallDemo } from "./external-browser-settings.js";
-import styles from "./external-browser-settings.module.css";
+import chromeIcon from "../assets/google-chrome.svg";
+import edgeIcon from "../assets/microsoft-edge.svg";
 import memmyIcon from "../assets/memmy-app-icon.png";
 import "./teach-mode-permission-prompt.css";
 
@@ -33,11 +36,13 @@ async function readExtensions(): Promise<Record<Browser, ExtensionState>> {
  *
  * Grants are opened from the process that installs the History tap. The browser
  * extension is optional: it only makes web interactions more precise, so it can
- * be installed for Chrome or Edge, or skipped by closing the prompt.
+ * be installed for Chrome or Edge, or skipped by closing the prompt. Closing the
+ * prompt (header close, Skip or Close) hands control back to the recording flow.
  */
 export function TeachModePermissionPrompt(props: {
   client: MemmyAgentClient;
   onDismiss: () => void;
+  restartRequired?: boolean;
 }) {
   const { t } = useTranslation();
   const [status, setStatus] = useState<ComputerHistoryPermissions | null>(null);
@@ -46,13 +51,21 @@ export function TeachModePermissionPrompt(props: {
   const [guiding, setGuiding] = useState(false);
   const [inputMonitoringGuided, setInputMonitoringGuided] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [extensionOpen, setExtensionOpen] = useState(false);
   const mounted = useRef(true);
   const active = useRef(false);
   const guideActive = useRef(false);
+  const checkGeneration = useRef(0);
 
   const check = useCallback(async () => {
     if (active.current) return;
     active.current = true;
+    const generation = ++checkGeneration.current;
+    // The connection is reported by this Host. It remains authoritative when
+    // macOS cannot read Chrome's installation metadata.
+    const liveConnection = typeof props.client.getExternalBrowserStatus === "function"
+      ? Promise.resolve().then(() => props.client.getExternalBrowserStatus()).catch(() => null)
+      : Promise.resolve(null);
     try {
       const [next, installed] = await Promise.all([
         props.client.checkComputerHistoryPermissions(),
@@ -63,6 +76,14 @@ export function TeachModePermissionPrompt(props: {
       setStatus(next);
       if (installed) setExtensions(installed);
       setError(null);
+      void liveConnection.then(connection => {
+        if (!mounted.current || checkGeneration.current !== generation || !connection?.connected.length) return;
+        setExtensions(current => {
+          const nextExtensions = { ...current };
+          for (const browser of connection.connected) nextExtensions[browser] = "enabled";
+          return nextExtensions;
+        });
+      });
     } catch (cause) {
       if (mounted.current) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -83,6 +104,42 @@ export function TeachModePermissionPrompt(props: {
       document.removeEventListener("visibilitychange", focus);
     };
   }, [check]);
+
+  useEffect(() => {
+    if (typeof props.client.getExternalBrowserStatus !== "function") return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refreshConnection = () => {
+      void props.client.getExternalBrowserStatus().then(connection => {
+        if (!live || !connection.connected.length) return;
+        setExtensions(current => {
+          const next = { ...current };
+          let changed = false;
+          for (const browser of connection.connected) {
+            if (next[browser] !== "enabled") { next[browser] = "enabled"; changed = true; }
+          }
+          return changed ? next : current;
+        });
+      }).catch(() => undefined).finally(() => {
+        if (live) timer = setTimeout(refreshConnection, 3_000);
+      });
+    };
+    // The first permission check also reads the connection. Keep this poll
+    // separate so a later extension handshake updates the badge without
+    // repeatedly launching the native permission helper.
+    timer = setTimeout(refreshConnection, 3_000);
+    return () => { live = false; if (timer) clearTimeout(timer); };
+  }, [props.client]);
+
+  useLayoutEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = overflow;
+      if (previous?.isConnected) previous.focus();
+    };
+  }, []);
 
   const openPermission = async (permission: ComputerHistoryPermission) => {
     if (guideActive.current) return;
@@ -123,42 +180,54 @@ export function TeachModePermissionPrompt(props: {
     } finally { if (mounted.current) setBusy(false); }
   };
 
-  const authorized = Boolean(status?.supported && status.accessibility && (status.inputMonitoring || inputMonitoringGuided));
+  const ready = Boolean(status?.supported && status.accessibility && status.inputMonitoring);
+  // Restart is only offered while Input Monitoring waits for a new process.
+  const restartPending = (inputMonitoringGuided && !status?.inputMonitoring) || (props.restartRequired === true && ready);
   const extensionEnabled = extensions.chrome === "enabled" || extensions.edge === "enabled";
   const blocked = busy || guiding;
-  return <section className="teach-permission-card" role="group"
-    aria-label={t(authorized ? "plugins.teachPermission.restartTitle" : "plugins.teachPermission.title")}>
-    <div className="teach-permission-card__header">
-      <strong>{t(authorized ? "plugins.teachPermission.restartTitle" : "plugins.teachPermission.title")}</strong>
-      <button type="button" aria-label={t("common.close")} disabled={blocked}
-        onClick={() => { if (!guideActive.current) props.onDismiss(); }}><X size={16} aria-hidden="true" /></button>
-    </div>
-    <p className="teach-permission-card__description">{t("plugins.teachPermission.description")}</p>
-    {status?.supported === false ? <p role="status">{t("computerHistory.permissions.macOnly")}</p> : <div className="teach-permission-card__list">
-      {permissions.map(permission =>
-        <div className="teach-permission-card__row" key={permission}>
-          <span>{t(permission === "accessibility" ? "plugins.teachPermission.accessibility" : "plugins.teachPermission.inputMonitoring")}</span>
-          {!status ? <span role="status">{t("plugins.teachPermission.checking")}</span>
-            : status[permission] ? <span className="teach-permission-card__granted" role="status"><Check size={16} aria-hidden="true" />{t("plugins.teachPermission.granted")}</span>
-              : permission === "inputMonitoring" && inputMonitoringGuided
-                ? <span className="teach-permission-card__granted" role="status">{t("plugins.teachPermission.pendingRestart")}</span>
-                : <Button type="button" variant="primary" className="teach-permission-card__open" size="sm" disabled={blocked}
-                  onClick={() => void openPermission(permission)}>{t("plugins.teachPermission.open")}</Button>}
-        </div>)}
-      <ExtensionRow extensions={extensions} extensionEnabled={extensionEnabled}
-        t={t} blocked={blocked} onCheck={() => void check()} />
-    </div>}
-    {inputMonitoringGuided && !status?.inputMonitoring
-      ? <p className="teach-permission-card__description" role="status">{t("plugins.teachPermission.restartRequired")}</p> : null}
-    {error ? <p role="alert" className="teach-permission-card__error">{t("computerHistory.permissions.checkFailed", { error })}</p> : null}
-    <div className="teach-permission-card__footer">
-      <Button type="button" variant="ghost" size="sm" disabled={blocked} onClick={() => void check()}>{t("plugins.teachPermission.recheck")}</Button>
-      <Button type="button" variant="ghost" size="sm" disabled={blocked} onClick={() => { if (!guideActive.current) props.onDismiss(); }}>{t("plugins.teachPermission.start")}</Button>
-      {authorized ? <Button type="button" variant="primary" size="sm"
+  const dismiss = () => { if (!guideActive.current) props.onDismiss(); };
+  // Reuses the Computer History permission dialog: same modal, width, rows and buttons.
+  return createPortal(<div className="ch-recording-confirmation"><Modal
+    open
+    title={t("plugins.teachPermission.title")}
+    className="confirm-dialog confirm-dialog--titled ch__permission-dialog teach-permission-dialog"
+    bodyClassName="confirm-dialog__body"
+    footerClassName="confirm-dialog__footer"
+    style={{ width: extensionOpen ? 600 : 440, maxWidth: "calc(100vw - 32px)" }}
+    closeLabel={t("common.close")}
+    closeContent={<X size={16} aria-hidden="true" />}
+    closeDisabled={blocked}
+    onClose={dismiss}
+    footer={<>
+      <Button type="button" variant="ghost" size="sm" disabled={blocked} onClick={dismiss}>
+        {t(ready && !extensionEnabled ? "plugins.teachPermission.skip" : "common.close")}</Button>
+      {restartPending ? <Button type="button" variant="primary" size="sm"
         disabled={blocked || !window.memmy?.restartForComputerHistoryPermissions} onClick={() => void restart()}>
         {t("computerHistory.permissions.restart")}</Button> : null}
+    </>}
+  >
+    <div className="confirm-dialog__message confirm-dialog__message--no-icon">
+      <p className="ch__permission-description">{t(restartPending
+        ? "plugins.teachPermission.restartDescription" : "plugins.teachPermission.description")}</p>
+      {status?.supported === false ? <p role="status">{t("computerHistory.permissions.macOnly")}</p> : <div className="ch__permission-list">
+        {permissions.map(permission =>
+          <div className="ch__permission-row" key={permission}>
+            <span>{t(permission === "accessibility" ? "plugins.teachPermission.accessibility" : "plugins.teachPermission.inputMonitoring")}</span>
+            {!status ? <span role="status">{t("plugins.teachPermission.checking")}</span>
+              : status[permission] ? <span className="ch__permission-granted" role="status"><Check size={16} aria-hidden="true" />{t("plugins.teachPermission.granted")}</span>
+                : permission === "inputMonitoring" && inputMonitoringGuided
+                  ? <span className="ch__permission-pending" role="status">{t("plugins.teachPermission.pendingRestart")}</span>
+                  : <Button type="button" variant="primary" className="ch__permission-open" size="sm" disabled={blocked}
+                    onClick={() => void openPermission(permission)}>{t("plugins.teachPermission.open")}</Button>}
+          </div>)}
+        <ExtensionRow extensions={extensions} extensionEnabled={extensionEnabled}
+          t={t} blocked={blocked} onCheck={() => void check()} onOpenChange={setExtensionOpen} />
+      </div>}
+      {error ? <div role="alert" className="ch__error"><p>{t("computerHistory.permissions.checkFailed", { error })}</p>
+        <Button type="button" variant="ghost" size="sm" disabled={blocked} onClick={() => void check()}>{t("computerHistory.permissions.retry")}</Button>
+      </div> : null}
     </div>
-  </section>;
+  </Modal></div>, document.body);
 }
 
 function ExtensionRow(props: {
@@ -167,22 +236,58 @@ function ExtensionRow(props: {
   t: ReturnType<typeof useTranslation>["t"];
   blocked: boolean;
   onCheck: () => void;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const { t, extensions, extensionEnabled, blocked, onCheck } = props;
+  const extensionInstalled = extensionEnabled || extensions.chrome === "disabled" || extensions.edge === "disabled";
   const [open, setOpen] = useState(false);
+  const onOpenChange = props.onOpenChange;
+  useEffect(() => { onOpenChange?.(open); }, [open, onOpenChange]);
+
+  return <div className="ch__extension-item">
+    <div className="ch__permission-row ch__extension-summary">
+      <div className="ch__extension-label-group"><span>{t("plugins.teachPermission.extension")}</span>
+        {extensionInstalled ? <button type="button" className="ch__browser-manage" disabled={blocked}
+          aria-expanded={open} aria-controls="teach-permission-extension"
+          onClick={() => { setOpen(value => !value); onCheck(); }}>
+          {t(open ? "plugins.teachPermission.extensionCollapse" : "plugins.teachPermission.extensionManage")}
+        </button> : null}
+      </div>
+      <div className="ch__extension-row-actions">
+        {!extensionInstalled ? <Button type="button" variant="primary" size="sm" disabled={blocked}
+          className="ch__permission-open"
+          aria-expanded={open} aria-controls="teach-permission-extension"
+          onClick={() => { setOpen(value => !value); onCheck(); }}>
+          {t(open ? "plugins.teachPermission.extensionCollapse" : "plugins.teachPermission.extensionInstall")}
+        </Button> : null}
+        {extensionEnabled ? <span className="ch__permission-granted" role="status" aria-label={t("plugins.teachPermission.extensionInstalledAndEnabled")}>
+          <Check size={16} aria-hidden="true" />{t("plugins.teachPermission.extensionInstalled")}</span> : null}
+        {extensionInstalled && !extensionEnabled ? <span className="ch__permission-pending" role="status">{t("plugins.teachPermission.extensionDisabled")}</span> : null}
+      </div>
+    </div>
+    {open ? <div id="teach-permission-extension"><ExtensionSetup t={t} extensions={extensions} /></div> : null}
+  </div>;
+}
+
+function ExtensionSetup({ t, extensions }: {
+  t: ReturnType<typeof useTranslation>["t"];
+  extensions: Record<Browser, ExtensionState>;
+}) {
   const [selected, setSelected] = useState<Browser | null>(null);
   const [prepared, setPrepared] = useState<Browser | null>(null);
   const [preparing, setPreparing] = useState<Browser | null>(null);
-  const [demo, setDemo] = useState(false);
+  const [showDemo, setShowDemo] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const demoButton = useRef<HTMLButtonElement>(null);
   const preparingRef = useRef(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const closeDemo = () => { setShowDemo(false); requestAnimationFrame(() => demoButton.current?.focus()); };
 
   const prepare = async (browser: Browser) => {
     if (preparingRef.current) return;
     preparingRef.current = true;
-    setSelected(browser); setPreparing(browser); setPrepared(null); setDemo(false); setError(null);
+    setSelected(browser); setPreparing(browser); setPrepared(null); setShowDemo(false); setError(null);
     try {
       const result = await window.memmy?.prepareBrowserExtension?.(browser, false);
       if (result?.status !== "browser-opened" || !result.directory) throw new Error();
@@ -195,51 +300,41 @@ function ExtensionRow(props: {
     }
   };
 
-  const stateLabel = (state: ExtensionState) => t(state === "enabled" ? "plugins.teachPermission.extensionEnabled"
-    : state === "disabled" ? "plugins.teachPermission.extensionDisabled"
-      : state === "checking" ? "plugins.teachPermission.checking" : "plugins.teachPermission.extensionMissing");
-  const name = selected ? browserName(selected) : "";
+  const stateLabel = (state: ExtensionState) => t(state === "disabled" ? "plugins.teachPermission.extensionDisabled"
+      : state === "checking" ? "plugins.teachPermission.checking"
+        : state === "unknown" ? "plugins.teachPermission.extensionUnknown" : "plugins.teachPermission.extensionMissing");
+  const extension = selected ? extensions[selected] : null;
+  const values = { browser: selected ? browserName(selected) : "" };
 
-  return <div className="teach-permission-card__extension">
-    <div className="teach-permission-card__row">
-      <span>{t("plugins.teachPermission.extension")}</span>
-      <div className="teach-permission-card__extension-actions">
-        {extensionEnabled ? <span className="teach-permission-card__granted" role="status"><Check size={16} aria-hidden="true" />{t("plugins.teachPermission.extensionEnabled")}</span> : null}
-        <Button type="button" variant={extensionEnabled ? "ghost" : "primary"} size="sm" disabled={blocked}
-          aria-expanded={open} aria-controls="teach-permission-extension"
-          onClick={() => { setOpen(value => !value); onCheck(); }}>
-          {t(open ? "plugins.teachPermission.extensionCollapse" : extensionEnabled ? "plugins.teachPermission.extensionManage" : "plugins.teachPermission.extensionInstall")}
-        </Button>
-      </div>
-    </div>
-    {open ? <div id="teach-permission-extension" className="teach-permission-card__extension-body">
-      <p className="teach-permission-card__extension-hint">{t("plugins.teachPermission.extensionHint")}</p>
-      <div className="teach-permission-card__browsers">{browsers.map(browser => {
-        const state = extensions[browser];
-        const active = selected === browser;
-        return <button type="button" key={browser} disabled={preparing !== null}
-          className={`teach-permission-card__browser${active ? " is-selected" : ""}`}
-          aria-expanded={active} aria-controls="teach-permission-extension-steps"
-          onClick={() => {
-            if (state === "enabled") { setSelected(browser); setError(null); setDemo(false); }
-            else void prepare(browser);
-          }}>
-          <span className="teach-permission-card__browser-copy"><strong>{browser === "chrome" ? "Google Chrome" : "Microsoft Edge"}</strong>
-            <small className={state === "enabled" ? "is-enabled" : ""}>{stateLabel(state)}</small></span>
-          <span className="teach-permission-card__browser-action">
-            {t(preparing === browser ? "plugins.teachPermission.extensionOpening"
-              : state === "enabled" ? "plugins.teachPermission.extensionEnabled"
-                : state === "disabled" ? "plugins.teachPermission.extensionEnable" : "plugins.teachPermission.extensionInstall")}
-          </span>
-        </button>;
-      })}</div>
-      {selected ? <div id="teach-permission-extension-steps" className="teach-permission-card__steps">
-        {demo ? <BrowserInstallDemo key={selected} browser={selected} onClose={() => setDemo(false)} labels={{
+  return <section className="ch__browser-install" aria-label={t("plugins.teachPermission.extension")}>
+    <p className="ch__browser-intro">{t("plugins.teachPermission.extensionHint")}</p>
+    <div className="ch__browser-options">{browsers.map(browser => {
+      const state = extensions[browser];
+      const active = selected === browser;
+      return <button type="button" key={browser} disabled={preparing !== null}
+        className={`ch__browser-option${active ? " is-selected" : ""}`}
+        aria-expanded={active} aria-controls="teach-permission-extension-steps"
+        onClick={() => {
+          if (state === "enabled") { setSelected(browser); setError(null); setShowDemo(false); }
+          else void prepare(browser);
+        }}>
+        <img src={browser === "chrome" ? chromeIcon : edgeIcon} alt="" />
+        <span className="ch__browser-copy"><strong>{browser === "chrome" ? "Google Chrome" : "Microsoft Edge"}</strong>
+          {state !== "enabled" ? <small>{stateLabel(state)}</small> : null}</span>
+        {state === "enabled"
+          ? <span className="ch__browser-check" aria-label={t("plugins.teachPermission.extensionInstalledAndEnabled")}><Check size={16} aria-hidden="true" />{t("plugins.teachPermission.extensionInstalled")}</span>
+          : <span className="ch__browser-action">{t(preparing === browser ? "plugins.teachPermission.extensionOpening"
+            : state === "disabled" ? "plugins.teachPermission.extensionEnable" : "plugins.teachPermission.extensionInstall")}</span>}
+      </button>;
+    })}</div>
+    {selected ? <div id="teach-permission-extension-steps" className="ch__browser-steps">
+      {showDemo ? <div className="ch__animation-guide">
+        <BrowserInstallDemo key={selected} browser={selected} onClose={closeDemo} labels={{
           chrome: "Google Chrome", edge: "Microsoft Edge",
           demoTitle: t("plugins.teachPermission.extensionDemoTitle"),
           demoBack: t("settings.computerUse.extensionDemoBack"),
-          demoInstruction: t("plugins.teachPermission.extensionDemoInstruction", { browser: name }),
-          demoDescription: t("plugins.teachPermission.extensionDemoInstruction", { browser: name }),
+          demoInstruction: t("plugins.teachPermission.extensionDemoInstruction", values),
+          demoDescription: t("plugins.teachPermission.extensionDemoInstruction", values),
           dragCardTitle: t("settings.computerUse.extensionDragCardTitle"),
           demoExtensionsHeading: t("plugins.teachPermission.extension"),
           demoDeveloperMode: t("plugins.teachPermission.extensionDeveloperMode"),
@@ -247,38 +342,49 @@ function ExtensionRow(props: {
           demoDragging: t("plugins.teachPermission.extensionDemoDragging"),
           demoRelease: t("plugins.teachPermission.extensionDemoRelease"),
           demoReplay: t("settings.computerUse.extensionDemoReplay"),
-        }} /> : <>
-          <ol className="teach-permission-card__instructions">
-            <li>{t("plugins.teachPermission.extensionStepPrefix")}{" "}
-              <button type="button" className="teach-permission-card__page-link" disabled={preparing !== null}
-                onClick={() => void prepare(selected)}>{t("plugins.teachPermission.extensionPage", { browser: name })}</button>{" "}
-              {t("plugins.teachPermission.extensionStepSuffix")}</li>
-            <li>{t("plugins.teachPermission.extensionStepTwo")}</li>
+        }} />
+      </div> : <>
+        {error ? <div role="alert" className="ch__error"><p>{error}</p>
+          <Button type="button" variant="ghost" size="sm" disabled={preparing !== null} onClick={() => void prepare(selected)}>{t("computerHistory.permissions.retry")}</Button>
+        </div>
+          : extension === "enabled" ? <p className="ch__browser-success" role="status"><Check size={16} aria-hidden="true" />{t("plugins.teachPermission.extensionInstalledHint", values)}</p>
+            : extension === "disabled" ? <p className="ch__browser-instruction">{t("plugins.teachPermission.extensionDisabledHint", values)}</p>
+              : <>
+                <ol className="ch__browser-instructions">
+                  <li>{t("plugins.teachPermission.extensionStepPrefix")}{" "}
+                    <button type="button" className="ch__browser-page-link" disabled={preparing !== null}
+                      onClick={() => void prepare(selected)}>{t("plugins.teachPermission.extensionPage", values)}</button>{" "}
+                    {t("plugins.teachPermission.extensionStepSuffix")}</li>
+                  <li>{t("plugins.teachPermission.extensionStepTwo")}</li>
+                </ol>
+                <div className="ch__memmy-drag" draggable={prepared === selected} aria-disabled={prepared !== selected}
+                  role="img" aria-label={t("settings.computerUse.extensionDragCardHint")}
+                  onDragStart={event => {
+                    if (prepared !== selected) { event.preventDefault(); return; }
+                    // The native directory drag must start synchronously inside dragstart.
+                    event.preventDefault();
+                    try {
+                      if (!window.memmy?.dragBrowserExtension || !window.memmy.dragBrowserExtension()) setError(t("plugins.teachPermission.extensionDragFailed"));
+                    } catch { setError(t("plugins.teachPermission.extensionDragFailed")); }
+                  }}>
+                  <img src={memmyIcon} alt="" draggable={false} />
+                  <div><strong>{t("settings.computerUse.extensionDragCardTitle")}</strong>
+                    <small>{t("settings.computerUse.extensionDragCardHint")}</small></div>
+                  <span aria-hidden="true">⠿</span>
+                </div>
+              </>}
+        {!error && extension !== "enabled" && extension !== "disabled" ? <div className="ch__browser-tools">
+          <button ref={demoButton} type="button" aria-expanded={showDemo} onClick={() => setShowDemo(true)}>{t("settings.computerUse.extensionDemo")}</button>
+        </div> : null}
+        {!error && extension !== "enabled" ? <details className="ch__browser-help">
+          <summary>{t("settings.computerUse.extensionManualGuide")}</summary>
+          <ol>
+            <li>{t("plugins.teachPermission.extensionHelpOpen", values)} <code>{selected}://extensions</code></li>
+            <li>{t("plugins.teachPermission.extensionHelpLoad")}</li>
+            <li>{t("plugins.teachPermission.extensionHelpFolder")}</li>
           </ol>
-          {extensions[selected] === "disabled"
-            ? <p className="teach-permission-card__description">{t("plugins.teachPermission.extensionDisabledHint", { browser: name })}</p>
-            : <div className={`${styles.dragCard} teach-permission-card__drag`} draggable={prepared === selected}
-              role="img" aria-label={t("settings.computerUse.extensionDragCardHint")}
-              onDragStart={event => {
-                if (prepared !== selected) { event.preventDefault(); return; }
-                // The native directory drag must start synchronously inside dragstart.
-                event.preventDefault();
-                try {
-                  if (!window.memmy?.dragBrowserExtension || !window.memmy.dragBrowserExtension()) setError(t("plugins.teachPermission.extensionDragFailed"));
-                } catch { setError(t("plugins.teachPermission.extensionDragFailed")); }
-              }}>
-              <img src={memmyIcon} alt="" draggable={false} />
-              <div className={styles.dragCardCopy}><strong>{t("settings.computerUse.extensionDragCardTitle")}</strong>
-                <small>{t("settings.computerUse.extensionDragCardHint")}</small></div>
-            </div>}
-          <div className="teach-permission-card__extension-tools">
-            <Button type="button" variant="ghost" size="sm" disabled={preparing !== null}
-              onClick={() => void prepare(selected)}>{t("settings.computerUse.extensionOpenPage")}</Button>
-            <button type="button" className="teach-permission-card__demo" onClick={() => setDemo(true)}>{t("settings.computerUse.extensionDemo")}</button>
-          </div>
-        </>}
-        {error ? <p role="alert" className="teach-permission-card__error">{error}</p> : null}
-      </div> : null}
+        </details> : null}
+      </>}
     </div> : null}
-  </div>;
+  </section>;
 }

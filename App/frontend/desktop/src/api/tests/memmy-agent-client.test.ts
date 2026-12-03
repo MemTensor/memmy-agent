@@ -465,6 +465,26 @@ describe("memmy-agent client", () => {
     expect(paths).toEqual(["/webui/bootstrap"]);
   });
 
+  it("offers the agent's skills as slash entries after its commands", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/webui/bootstrap") return json(bootstrap);
+      if (url.pathname === "/api/commands") {
+        return json({
+          commands: [{ command: "/new", title: "New", description: "New chat", icon: "square-pen", arg_hint: "" }],
+          skills: [{ name: "weekly-report", title: "整理周报", description: "把本周工作整理成周报。", source: "workspace" }]
+        });
+      }
+      return json({ error: "not found" }, 404);
+    });
+    const client = createMemmyAgentClient({ baseUrl: "http://127.0.0.1:18980", clientId: "frontend-test", fetchFn: fetchMock as typeof fetch });
+
+    await expect(client.listSlashCommands()).resolves.toEqual([
+      { command: "/new", title: "New", description: "New chat", icon: "square-pen", argHint: "" },
+      { command: "/weekly-report", title: "整理周报", description: "把本周工作整理成周报。", icon: "wand", argHint: "", kind: "skill", skillName: "weekly-report", source: "workspace" }
+    ]);
+  });
+
   it("lists all server-supported slash commands with bearer token and camelCase mapping", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));

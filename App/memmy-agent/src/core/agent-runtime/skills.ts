@@ -19,6 +19,21 @@ function isBuiltinComputerHistoryUnavailable(name: string): boolean {
 
 export type SkillEntry = { name: string; path: string; source: string };
 
+/** A skill the person can pick from the composer, described in their terms. */
+export type UserInvocableSkill = { name: string; title: string; description: string; source: string };
+
+// Only names the explicit `$name` reference can reach are offered to people.
+const INVOCABLE_SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_SKILL_TITLE_LENGTH = 64;
+const MAX_SKILL_DESCRIPTION_LENGTH = 300;
+
+function singleLine(value: unknown, limit: number): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+}
+
 export class SkillsLoader {
   workspace: string;
   workspaceSkills: string;
@@ -172,6 +187,37 @@ export class SkillsLoader {
         return !memmy.manualOnly && Boolean(memmy.always || meta.always);
       })
       .map((entry) => entry.name);
+  }
+
+  /**
+   * Lists the skills a person may start directly, with a readable title.
+   *
+   * Manual-only skills are left out because a GUI flow starts them with its
+   * own context; `userInvocable: false` marks skills that only guide the agent.
+   * The title prefers `metadata.memmy.displayName`, then the first heading of
+   * the body, so a skill written in the person's language reads that way.
+   */
+  listUserInvocableSkills(): UserInvocableSkill[] {
+    const result: UserInvocableSkill[] = [];
+    for (const entry of this.listSkills(true)) {
+      if (!INVOCABLE_SKILL_NAME_RE.test(entry.name)) continue;
+      const content = this.loadSkill(entry.name) ?? "";
+      const frontmatter = this.getSkillMetadata(entry.name) ?? {};
+      const memmy = this.parseMemmyMetadata(frontmatter.metadata);
+      if (memmy.manualOnly === true || memmy.userInvocable === false || frontmatter["user-invocable"] === false) continue;
+      const heading = this.stripFrontmatter(content).match(/^#[ \t]+(.+)$/m)?.[1];
+      result.push({
+        name: entry.name,
+        title: singleLine(memmy.displayName, MAX_SKILL_TITLE_LENGTH)
+          ?? singleLine(heading, MAX_SKILL_TITLE_LENGTH)
+          ?? entry.name,
+        description: singleLine(memmy.shortDescription, MAX_SKILL_DESCRIPTION_LENGTH)
+          ?? singleLine(frontmatter.description, MAX_SKILL_DESCRIPTION_LENGTH)
+          ?? "",
+        source: entry.source,
+      });
+    }
+    return result;
   }
 
   findExplicitSkillNames(text: string): string[] {

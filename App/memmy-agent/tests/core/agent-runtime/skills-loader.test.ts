@@ -446,6 +446,49 @@ describe("SkillsLoader manual-only skills", () => {
   });
 });
 
+describe("SkillsLoader user-invocable skills", () => {
+  function writeRaw(base: string, name: string, frontmatter: string[], body: string): void {
+    fs.mkdirSync(path.join(base, name), { recursive: true });
+    fs.writeFileSync(path.join(base, name, "SKILL.md"), ["---", ...frontmatter, "---", "", body].join("\n"), "utf8");
+  }
+
+  it("offers readable titles and leaves out agent-only and manual-only skills", () => {
+    const { workspace, builtin } = makeWorkspace();
+    const skills = path.join(workspace, "skills");
+    writeRaw(skills, "weekly-report", ["name: weekly-report", "description: 把本周工作整理成周报。"], "# 整理周报\n\nSteps.");
+    writeRaw(skills, "named", [
+      "name: named",
+      "description: Long trigger text written for the model.",
+      `metadata: ${JSON.stringify({ memmy: { displayName: "导出报表", shortDescription: "把表格导出成 PDF。" } })}`,
+    ], "# Named Skill");
+    writeRaw(skills, "plain", ["name: plain", "description: |\n  Multi\n  line text"], "No heading here.");
+    writeRaw(skills, "agent-guide", ["name: agent-guide", "description: Agent only.", `metadata: ${JSON.stringify({ memmy: { userInvocable: false } })}`], "# Guide");
+    writeRaw(skills, "claude-style", ["name: claude-style", "description: Hidden.", "user-invocable: false"], "# Hidden");
+    writeRaw(builtin, "button-guide", ["name: button-guide", "description: Button only.", `metadata: ${JSON.stringify({ memmy: { manualOnly: true } })}`], "# Button");
+    writeRaw(skills, "Bad_Name", ["name: Bad_Name", "description: Unreachable by $name."], "# Bad");
+    writeRaw(skills, "needs-bin", ["name: needs-bin", "description: Missing binary.", `metadata: ${JSON.stringify({ memmy: { requires: { bins: ["memmy-test-nonexistent-bin-xyz"] } } })}`], "# Needs");
+
+    const loader = new SkillsLoader(workspace, builtin, null, { includePlugins: false });
+
+    expect(loader.listUserInvocableSkills()).toEqual([
+      { name: "named", title: "导出报表", description: "把表格导出成 PDF。", source: "workspace" },
+      { name: "plain", title: "plain", description: "Multi line text", source: "workspace" },
+      { name: "weekly-report", title: "整理周报", description: "把本周工作整理成周报。", source: "workspace" },
+    ]);
+  });
+
+  it("keeps the agent-only builtin skills out of the composer menu", () => {
+    const { workspace } = makeWorkspace();
+    const names = new SkillsLoader(workspace, null, null, { includePlugins: false })
+      .listUserInvocableSkills().map((skill) => skill.name);
+
+    expect(names).toEqual(expect.arrayContaining(["cron", "skill-creator", "weather"]));
+    for (const hidden of ["agent-memory-onboarding", "computer-use", "tmux", "update-setup"]) {
+      expect(names).not.toContain(hidden);
+    }
+  });
+});
+
 describe("SkillsLoader YAML metadata", () => {
   it("parses folded descriptions in buildSkillsSummary", () => {
     const { workspace, builtin } = makeWorkspace();

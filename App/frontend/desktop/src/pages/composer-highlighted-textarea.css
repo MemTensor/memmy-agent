@@ -31,6 +31,20 @@
     4px 0 0 color-mix(in srgb, var(--color-accent-neon-mint) 34%, var(--color-background-paper)),
     -4px 0 0 color-mix(in srgb, var(--color-accent-neon-mint) 34%, var(--color-background-paper));
 }
+/* The icon is decorative; the token name is an ordinary character sequence in the textarea. */
+.composer-command-token {
+  white-space: pre;
+}
+.composer-command-token__icon-wrap {
+  display: inline-block;
+  /* A 14px glyph on this baseline sits 1.5px above the text's optical centre; drop it onto it. */
+  vertical-align: -1.5px;
+  margin-right: 0.25em;
+}
+.composer-command-token__icon-wrap .command-token__icon {
+  margin-right: 0;
+  vertical-align: baseline;
+}
 .composer-rich-input__field--highlighted {
   position: relative;
   z-index: 2;

@@ -15,6 +15,7 @@ import {
 } from "@memmy/local-api-contracts";
 import { pluginEligibility } from "./plugin-rules.js";
 import { Ajv } from "ajv";
+import addFormats, { type FormatsPlugin } from "ajv-formats";
 import { fileURLToPath } from "node:url";
 import type { PluginRegistry } from "../adapters/outbound/plugin-registry/index.js";
 import type { PluginArtifactManager } from "../adapters/outbound/plugin-artifact/index.js";
@@ -782,7 +783,9 @@ export function compareVersions(left: string, right: string): number {
 
 function validateConfig(plugin: PluginRecord, config: Record<string, unknown>): void {
   if (!plugin.manifest.configSchema) return;
-  const validate = new Ajv({ allErrors: true, strict: false }).compile(plugin.manifest.configSchema);
+  const ajv = new Ajv({ allErrors: true, strict: false });
+  (addFormats as unknown as FormatsPlugin)(ajv);
+  const validate = ajv.compile(plugin.manifest.configSchema);
   if (!validate(config)) {
     throw pluginError("plugin_invalid", `Invalid plugin config: ${validate.errors?.[0]?.message ?? "unknown error"}`);
   }

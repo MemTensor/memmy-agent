@@ -9355,6 +9355,31 @@ body.memmy-platform-windows:not(.memmy-window-fullscreen) .memmy-notification-st
   padding-top: 3px;
 }
 
+.banner__dismiss {
+  display: inline-flex;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  margin: -2px -4px -2px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.55;
+  cursor: pointer;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+
+.banner__dismiss:hover { opacity: 1; background: rgb(0 0 0 / 5%); }
+.banner__dismiss:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; opacity: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  .banner__dismiss { transition: none; }
+}
+
 .banner-success {
   border: 1px solid color-mix(in srgb, var(--color-status-success) 22%, transparent);
   background: color-mix(in srgb, var(--color-status-success-soft) 52%, var(--color-background-paper));

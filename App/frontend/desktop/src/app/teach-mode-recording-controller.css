@@ -31,3 +31,11 @@
 .teach-recording-control__handle { display: grid; place-items: center; width: 24px; height: 100%; border-left: .5px solid #ffffff26; cursor: grab; touch-action: none; }
 .teach-recording-control__handle svg { width: 10px; height: 14px; stroke: #a0a0a0; fill: none; stroke-width: 1.2; stroke-linecap: round; }
 .teach-recording-control__error { position: absolute; bottom: 50px; left: 0; right: 0; padding: 6px 10px; border-radius: 8px; background: #202426; color: #ffb061; }
+.teach-recording-extension-notice { position: fixed; z-index: 100001; left: 50%; bottom: 76px; transform: translateX(-50%); display: flex; align-items: flex-start; gap: 16px; width: min(440px, calc(100vw - 32px)); padding: 14px 16px; border: 1px solid #f0d5b2; border-radius: 12px; background: #fff8ed; color: #664d29; box-shadow: 0 12px 36px #20262624; font-size: 13px; line-height: 1.6; }
+.teach-recording-extension-notice__body { flex: 1; min-width: 0; }
+.teach-recording-extension-notice strong { font-weight: 650; }
+.teach-recording-extension-notice p { margin: 3px 0 0; }
+.teach-recording-extension-notice button { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.teach-recording-extension-notice__action { margin-top: 6px; padding: 0; text-decoration: underline; text-underline-offset: 2px; }
+.teach-recording-extension-notice__dismiss { flex: none; padding: 0; line-height: 1; }
+.teach-recording-extension-notice button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }

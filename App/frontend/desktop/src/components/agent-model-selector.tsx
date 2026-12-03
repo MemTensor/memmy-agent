@@ -32,6 +32,8 @@ export interface AgentModelSelectorProps {
   locked?: boolean;
   lockReason?: string;
   forcedPresetId?: string | null;
+  /** Opens the model list when this number changes, e.g. from the slash menu. */
+  openSignal?: number;
 }
 
 /** Per-chat catalog preset picker. Selection lives in Agent state, never browser storage. */
@@ -123,6 +125,7 @@ export function AgentModelSelector(props: AgentModelSelectorProps) {
           : t("home.modelSelector.empty")}
         options={options}
         onValueChange={selectModel}
+        openSignal={props.openSignal}
         disabled={props.disabled || locked}
         title={locked ? lockReason : undefined}
         className="select-control--compact select-control--subtle agent-model-selector__control"

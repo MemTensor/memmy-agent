@@ -6,10 +6,12 @@ import {
   type CapabilityEvent
 } from "@memmy/local-api-contracts";
 import { Ajv } from "ajv";
+import addFormats, { type FormatsPlugin } from "ajv-formats";
 import { PluginAdapterRegistry } from "./registry.js";
 import type { PluginAdapter, PluginRuntimeHost, PluginRuntimeRecord, PluginSession } from "./types.js";
 
 const ajv = new Ajv({ allErrors: true, strict: false, addUsedSchema: false });
+(addFormats as unknown as FormatsPlugin)(ajv);
 
 interface ActivePlugin {
   plugin: PluginRuntimeRecord;

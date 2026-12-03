@@ -35,6 +35,8 @@ export interface SelectProps {
   menuFooter?: (api: { close: () => void }) => ReactNode;
   /** Optional panel shown beside the menu while an option is hovered or focused. */
   optionAside?: (option: SelectOption) => ReactNode;
+  /** Opens the menu each time this number changes to a positive value, so a caller can open it without a click. */
+  openSignal?: number;
 }
 
 /** Handles select. */
@@ -45,6 +47,7 @@ export function Select(props: SelectProps) {
   const labelId = `${controlId}-label`;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
   const [open, setOpen] = useState(false);
   const [activeValue, setActiveValue] = useState(props.value);
   const [hoveredValue, setHoveredValue] = useState<string | null>(null);
@@ -55,6 +58,19 @@ export function Select(props: SelectProps) {
   const activeOption = props.options.find((option) => option.value === activeValue && !option.disabled);
   const hoveredOption = props.options.find((option) => option.value === hoveredValue && !option.disabled);
   const aside = hoveredOption ? props.optionAside?.(hoveredOption) : null;
+  // Starts at the value the select mounted with, so a remount never opens the menu by itself.
+  const seenOpenSignal = useRef(props.openSignal ?? 0);
+
+  useEffect(() => {
+    const signal = props.openSignal ?? 0;
+    if (signal === seenOpenSignal.current) return;
+    seenOpenSignal.current = signal;
+    if (signal > 0 && !props.disabled) {
+      setOpen(true);
+      // Arrow keys and Enter then move through the options, as after a click on the trigger.
+      buttonRef.current?.focus();
+    }
+  }, [props.openSignal, props.disabled]);
 
   useEffect(() => {
     if (!open) {
@@ -149,6 +165,7 @@ export function Select(props: SelectProps) {
       )}
       {props.name && <input type="hidden" name={props.name} value={props.value} />}
       <button
+        ref={buttonRef}
         id={controlId}
         type="button"
         className={`select-control__button ${

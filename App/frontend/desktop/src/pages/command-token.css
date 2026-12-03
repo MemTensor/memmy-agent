@@ -1,0 +1,17 @@
+/*
+ * A chosen skill or plugin command, in the composer and in the sent message:
+ * its icon and name in the accent color, with no fill, so it reads as part of the sentence.
+ */
+:root {
+  --command-token-color: color-mix(in srgb, var(--color-action-sky-hover) 76%, var(--color-text-ink));
+}
+/* Same size and weight as the text around it; only the color and the icon set it apart. */
+.command-token {
+  color: var(--command-token-color);
+  white-space: nowrap;
+}
+.command-token__icon {
+  display: inline-block;
+  margin-right: 0.25em;
+  vertical-align: -0.17em;
+}

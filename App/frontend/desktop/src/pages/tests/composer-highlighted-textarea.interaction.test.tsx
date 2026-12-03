@@ -2,7 +2,8 @@
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
-import { ComposerHighlightedTextarea, composerHighlightSegments, removeHighlightedCommandAtCaret } from "../composer-highlighted-textarea.js";
+import { Hammer } from "lucide-react";
+import { ComposerHighlightedTextarea, atomicCommandSelection, composerHighlightSegments, removeHighlightedCommandAtCaret } from "../composer-highlighted-textarea.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 it("highlights known commands without changing the submitted text or matching prefixes", () => {
@@ -16,6 +17,15 @@ it("preserves the 1.2.5 command deletion behavior", () => {
   expect(removeHighlightedCommandAtCaret(`${command} topic`, [command], command.length + 1, "Backspace"))
     .toEqual({ value: "topic", caret: 0 });
   expect(removeHighlightedCommandAtCaret(`${command}-extra`, [command], command.length, "Backspace")).toBeNull();
+});
+it("expands any partial command selection to the whole name", () => {
+  expect(atomicCommandSelection("/literature-review topic", ["/literature-review"], 0, 2, 5))
+    .toEqual({ start: 0, end: "/literature-review".length });
+  expect(atomicCommandSelection("创建技能 帮我写", [], 4, 1, 3))
+    .toEqual({ start: 0, end: 4 });
+  expect(atomicCommandSelection("创建技能 帮我写", [], 4, 2, 6))
+    .toEqual({ start: 0, end: 6 });
+  expect(atomicCommandSelection("创建技能 帮我写", [], 4, 7, 9)).toBeNull();
 });
 it("keeps the native textarea editable while displaying an inaccessible backdrop", async () => {
   const container = document.createElement("div"); document.body.append(container); const root = createRoot(container);
@@ -31,9 +41,78 @@ it("keeps the native textarea editable while displaying an inaccessible backdrop
     expect(textarea.value).toBe("/literature-review topic");
     expect(container.querySelector(".composer-slash-chip")?.textContent).toBe("/literature-review");
     expect(container.querySelector(".composer-rich-input__backdrop")?.getAttribute("aria-hidden")).toBe("true");
+    textarea.setSelectionRange(2, 5);
+    await act(async () => textarea.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(textarea.value.slice(textarea.selectionStart, textarea.selectionEnd)).toBe("/literature-review");
     textarea.setSelectionRange(19, 19);
     await act(async () => textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true })));
     expect(changed).toHaveBeenCalledWith("topic");
     expect(textarea.value).toBe("topic");
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+it("deletes a selected inline capability with one adjacent space", async () => {
+  const container = document.createElement("div"); document.body.append(container); const root = createRoot(container);
+  function Harness() {
+    const [value, setValue] = useState("hello /weather world");
+    return <ComposerHighlightedTextarea value={value} highlightedCommands={["/weather"]}
+      onChange={(event) => setValue(event.target.value)} />;
+  }
+  try {
+    await act(async () => root.render(<Harness />));
+    const textarea = container.querySelector("textarea")!;
+    textarea.setSelectionRange("hello ".length, "hello /weather".length);
+    await act(async () => textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true })));
+    expect(textarea.value).toBe("hello world");
+    expect([textarea.selectionStart, textarea.selectionEnd]).toEqual(["hello ".length, "hello ".length]);
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+it("selects the whole visible capability name beside its decorative icon", async () => {
+  const container = document.createElement("div"); document.body.append(container); const root = createRoot(container);
+  const changed = vi.fn();
+  const token = { prefix: "/skill-creator ", label: "创建技能", icon: Hammer };
+  function Harness() {
+    const [value, setValue] = useState("/skill-creator 帮我写");
+    return <ComposerHighlightedTextarea value={value} leadingToken={token} highlightedCommands={["/skill-creator"]}
+      onChange={(event) => { setValue(event.target.value); changed(event.target.value, event.target.selectionStart); }} />;
+  }
+  try {
+    await act(async () => root.render(<Harness />));
+    const textarea = container.querySelector("textarea")!;
+    expect(textarea.value).toBe("创建技能 帮我写");
+    const shown = container.querySelector(".composer-command-token");
+    expect(shown?.textContent).toBe("创建技能");
+    expect(shown?.querySelector("svg.lucide-hammer")).not.toBeNull();
+    expect(container.querySelector(".composer-rich-input__backdrop")?.textContent).not.toContain("/skill-creator");
+
+    textarea.setSelectionRange(1, 3);
+    await act(async () => textarea.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(textarea.value.slice(textarea.selectionStart, textarea.selectionEnd)).toBe("创建技能");
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(textarea, "创建技能 帮我写一个");
+      textarea.setSelectionRange("创建技能 ".length + 5, "创建技能 ".length + 5);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(changed).toHaveBeenLastCalledWith("/skill-creator 帮我写一个", "/skill-creator ".length + 5);
+  } finally { await act(async () => root.unmount()); container.remove(); }
+});
+
+it("supports native select-all and includes the entire command when selecting across its boundary", async () => {
+  const container = document.createElement("div"); document.body.append(container); const root = createRoot(container);
+  function Harness() {
+    const [value, setValue] = useState("/skill-creator 帮我写");
+    return <ComposerHighlightedTextarea value={value} highlightedCommands={["/skill-creator"]}
+      leadingToken={{ prefix: "/skill-creator ", label: "创建技能", icon: Hammer }}
+      onChange={(event) => setValue(event.target.value)} />;
+  }
+  try {
+    await act(async () => root.render(<Harness />));
+    const textarea = container.querySelector("textarea")!;
+    textarea.select();
+    expect(textarea.value.slice(textarea.selectionStart, textarea.selectionEnd)).toBe("创建技能 帮我写");
+    textarea.setSelectionRange(2, 6);
+    await act(async () => textarea.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(textarea.value.slice(textarea.selectionStart, textarea.selectionEnd)).toBe("创建技能 帮");
   } finally { await act(async () => root.unmount()); container.remove(); }
 });
