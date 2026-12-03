@@ -20,6 +20,10 @@
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
     },
+    "./kimi-model": {
+      "types": "./dist/src/kimi-model.d.ts",
+      "default": "./dist/src/kimi-model.js"
+    },
     "./memory-connection": {
       "types": "./dist/src/memory-connection.d.ts",
       "default": "./dist/src/memory-connection.js"
