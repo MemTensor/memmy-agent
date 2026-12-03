@@ -1,3 +1,4 @@
+import { billingScope, savedBillingTurn, type BillingTurn } from "../../../src/providers/billing-turn.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -85,6 +86,7 @@ describe.each([
     const canonicalWorkspace = fs.realpathSync(workspace);
     const sessions = new SessionManager(path.join(workspace, "sessions"));
     const bus = new MessageBus();
+    const billingTurns: (BillingTurn | undefined)[] = [];
     const modelCalls: string[] = [];
     const streamedModelCalls: string[] = [];
     const provider = {
@@ -95,11 +97,13 @@ describe.each([
         if (input.includes("You write short, neutral chat titles")) {
           return new LLMResponse({ content: "Sync task" });
         }
+        billingTurns.push(billingScope.getStore()?.turn);
         modelCalls.push(input);
         return new LLMResponse({ content: expectedAnswer(input) });
       }),
       chatStreamWithRetry: vi.fn(async (args: any) => {
         const input = JSON.stringify(args.messages);
+        billingTurns.push(billingScope.getStore()?.turn);
         streamedModelCalls.push(input);
         const answer = expectedAnswer(input);
         await args.onContentDelta(answer.slice(0, 4));
@@ -193,6 +197,12 @@ describe.each([
       ["assistant", "answer C"],
       ["user", goalCommand],
       ["assistant", goalReply.content],
+    ]);
+    expect(billingTurns.map(turn => turn?.query)).toEqual(["IM A", "GUI B", "IM C"]);
+    expect(new Set(billingTurns.map(turn => turn?.id)).size).toBe(3);
+    expect(session?.messages.filter(m => m.role === "user").map(savedBillingTurn)).toEqual([
+      ...billingTurns,
+      { id: expect.stringMatching(/^[a-f0-9]{64}$/), query: goalCommand },
     ]);
     expect(modelCalls).toHaveLength(2);
     expect(modelCalls[1]).toContain("GUI B");

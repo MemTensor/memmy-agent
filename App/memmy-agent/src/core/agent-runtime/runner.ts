@@ -461,6 +461,7 @@ export class AgentRunner {
         delete providerMessage.client_request_id;
         delete providerMessage.webui_request_digest;
         delete providerMessage.turn_id;
+        delete providerMessage.billing_query_id;
         delete providerMessage.turn_source;
         delete providerMessage.memmy_prompt;
         delete providerMessage.internal_context;
@@ -2087,6 +2088,7 @@ export class AgentRunner {
         finalContent = clean || spec.errorMessage || DEFAULT_ERROR_MESSAGE;
         stopReason = "error";
         error = finalContent;
+        if (response.partialContent) AgentRunner.appendFinalMessage(messages, response.partialContent);
         AgentRunner.appendModelErrorPlaceholder(messages);
         context.finalContent = finalContent;
         context.error = error;

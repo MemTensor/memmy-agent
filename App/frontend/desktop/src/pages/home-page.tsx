@@ -1,3 +1,6 @@
+import { HomeCheckinCard } from "./credits-in-app.js";
+import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
+import { requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
 import { ComposerHighlightedTextarea } from "./composer-highlighted-textarea.js";
 import { useQuestionDockLayout } from "./use-question-dock-layout.js";
 import { PluginCapabilityLabelsContext } from "./plugin-tool-activity.js";
@@ -982,6 +985,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const { state, dispatch } = useAppState();
   const modelWorkspace = createModelWorkspace(state.modelConfig);
   const { language, t } = useTranslation();
+  const creditsPreview = isCreditsPreviewMode();
+  const showHomeCheckin = state.bootstrap?.app.userMode === "account";
   const { track } = useAnalytics();
   const { syncAgentConversation } = useTaskBus();
   const { connection, ensureChatSubscription, taskStateCoordinator } = useAgentRuntimeBridge();
@@ -2304,15 +2309,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       })));
       return;
     }
-    if (
-      resolvedConversationModel.candidate?.source === "platform"
-      && isAccountTokenQuotaExhausted(state.bootstrap)
-    ) {
-      dispatch(agentActions.operationFailed("chat", createAgentOperationError({
-        source: "send",
-        message: "agent.error.quotaExceeded",
-        ...(state.agent.currentChatId ? { chatId: state.agent.currentChatId } : { scopeKey: chatScopeKey })
-      })));
+    if (creditsPreview && resolvedConversationModel.candidate?.source === "platform"
+      && isAccountTokenQuotaExhausted(state.bootstrap)) {
+      requestCreditsExhaustedPrompt();
       return;
     }
     const sendScopeKey = chatScopeKey;
@@ -3467,6 +3466,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         }
       }}
       ownsOverlays={props.hiddenSurface !== true}
+      sidebarFooterPopover={showHomeCheckin ? <HomeCheckinCard dismissible /> : null}
       topBar={hasConversationShell ? (
         <AgentThreadToolbar
           key={chatScopeKey}

@@ -1,3 +1,4 @@
+import { isCreditModelError } from "../../model/http.js";
 import { revisionInputHash } from "./episode-revision.js";
 import { initialPolicyContributions, readPolicyContributions, revisePolicySources, type PolicySourceValues } from "./episode-contributions.js";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
@@ -587,6 +588,7 @@ export class PolicyInductionEngine<D extends PolicyEvidenceDeps = PolicyInductio
         reason: lastInvalidReason ?? "llm-failed: l2.induction.invalid: unknown"
       };
     } catch (error) {
+      if (isCreditModelError(error)) throw error;
       return {
         ok: false,
         reason: `llm-failed: ${errorMessageFromUnknown(error) ?? "unknown"}`

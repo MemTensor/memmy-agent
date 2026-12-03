@@ -11,6 +11,7 @@ import type { CollabAgentAccessService } from "../../../services/collab-agent-ac
 import type { ProjectDirectoryService } from "../../../services/project-directory-service.js";
 import { registerAccountRoutes } from "./routes/account.js";
 import { registerCollabRoutes } from "./routes/collab.js";
+import { registerCreditsRoutes } from "./routes/credits.js";
 import { registerTokenQuotaRoutes } from "./routes/token-quota.js";
 import { registerAppConfigRoutes } from "./routes/app-config.js";
 import { registerAgentSourceRoutes } from "./routes/agent-sources.js";
@@ -147,6 +148,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     appConfig: options.services.appConfig,
     authenticateRuntimeToken
   });
+  registerCreditsRoutes(app, { credits: options.services.credits, authenticateRuntimeToken });
   registerTokenQuotaRoutes(app, {
     tokenQuota: options.services.tokenQuota,
     authenticateRuntimeToken

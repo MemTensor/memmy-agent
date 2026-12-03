@@ -20,6 +20,7 @@ export function mainQueueEligibility(at: string, options: QueueEligibilityOption
               ${options.includeDueFailed ? "OR status = 'failed'" : ""}
               OR (status = 'leased' AND (leased_until IS NULL OR leased_until <= ?)))
              AND failure_count < max_attempts
+             AND COALESCE(json_extract(payload_json, '$.creditState'), '') != 'PAUSED_CREDIT'
              AND (available_at IS NULL OR available_at <= ?)
              AND (blocked_reason IS NULL OR blocked_reason != 'configuration')
              AND ${includeDependencyBlocked ? "1=1" : `NOT (
@@ -185,6 +186,7 @@ export function retryQueueEligibility(now: number, targetMemoryIds?: readonly st
   return {
     sql: `(q.status = 'pending' OR (q.status = 'in_progress' AND (q.claimed_by IS NULL OR q.lease_until IS NULL OR q.lease_until <= ?)))
       AND q.next_attempt_at <= ?
+      AND COALESCE(q.last_error, '') != 'PAUSED_CREDIT'
       ${targetMemoryIds ? `AND q.target_id IN (${targetMemoryIds.map(() => "?").join(", ")})` : ""}`,
     params: [now, now, ...(targetMemoryIds ?? [])]
   };

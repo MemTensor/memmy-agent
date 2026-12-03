@@ -630,6 +630,14 @@ export function classifyProcessingError(error: unknown): {
   if (error instanceof EmbeddingInputLimitError) {
     return { code: "model_input_too_long", retryAction: "none" };
   }
+  const creditCode = error instanceof ModelHttpError ? error.errorCode?.toUpperCase() : undefined;
+  if (creditCode === "CREDIT_BALANCE_RESERVED") return { code: creditCode, retryAction: "retry" };
+  if (creditCode === "CREDIT_CALL_UNCERTAIN") return { code: creditCode, retryAction: "none" };
+  if (creditCode === "CREDIT_INSUFFICIENT" || (error instanceof ModelHttpError &&
+      (creditCode === "40308" || creditCode === "40309") &&
+      (error.actualModelContext?.source === "account" || /memory_evolution/i.test(error.detail)))) {
+    return { code: "PAUSED_CREDIT", retryAction: "retry" };
+  }
   const providerCode = error instanceof ModelHttpError ? error.errorCode?.toLowerCase().replace(/[\s_-]/g, "") : undefined;
   const providerType = error instanceof ModelHttpError ? error.errorType?.toLowerCase().replace(/[\s_-]/g, "") : undefined;
   if (error instanceof ModelHttpError) {
@@ -658,6 +666,9 @@ export function classifyProcessingError(error: unknown): {
     ? `${error.message}\n${error.detail}`
     : error instanceof Error ? error.message : String(error);
   const normalized = message.toLowerCase();
+  if (!hasStructuredCode && /\bcredit_call_uncertain\b/.test(normalized)) return { code: "CREDIT_CALL_UNCERTAIN", retryAction: "none" };
+  if (!hasStructuredCode && /\bcredit_balance_reserved\b/.test(normalized)) return { code: "CREDIT_BALANCE_RESERVED", retryAction: "retry" };
+  if (!hasStructuredCode && /\bcredit_insufficient\b/.test(normalized)) return { code: "PAUSED_CREDIT", retryAction: "retry" };
   if (!hasStructuredCode && /\b(?:40308|40309)\b/.test(normalized)) {
     return { code: QUOTA_PROCESSING_ERROR_CODE, retryAction: "open_settings" };
   }

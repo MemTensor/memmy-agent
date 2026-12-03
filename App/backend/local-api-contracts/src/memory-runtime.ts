@@ -322,6 +322,7 @@ export type MemoryModelsStatus = z.infer<typeof MemoryModelsStatusSchema>;
 /** Schema for memory health snapshot. */
 export const MemoryHealthSnapshotSchema = z.object({
   ok: z.boolean(),
+  creditPaused: z.boolean().optional(),
   serviceVersion: NonEmptyStringSchema.optional(),
   protocolVersion: z.number().int().positive().optional(),
   viewerVersion: NonEmptyStringSchema.optional(),
@@ -1120,6 +1121,8 @@ export type PanelJobsOutput = z.infer<typeof PanelJobsOutputSchema>;
 
 /** Schema for api error code. */
 export const ApiErrorCodeSchema = z.enum([
+  "CREDIT_INSUFFICIENT",
+  "CREDIT_BALANCE_RESERVED",
   "invalid_argument",
   "unauthorized",
   "forbidden",
@@ -1142,7 +1145,26 @@ export const ApiErrorCodeSchema = z.enum([
   "model_config_changed",
   "config_write_busy",
   "account_model_preset_conflict",
-  "collab_quota_exceeded",
+  "BUSINESS_REQUEST_REUSED",
+  "CHECKIN_ALREADY_CLAIMED",
+  "VERIFY_CODE_INVALID",
+  "INVITATION_CODE_INVALID",
+  "EXPORT_FAILED",
+  "EXPORT_TOO_LARGE",
+  "EXPORT_RANGE_TOO_LARGE",
+  "USAGE_DATE_RANGE_TOO_LARGE",
+  "OAUTH_PROVIDER_UNSUPPORTED",
+  "REDIRECT_URI_NOT_ALLOWED",
+  "VOUCHER_INVALID",
+  "VOUCHER_ALREADY_REDEEMED",
+  "VOUCHER_EXPIRED",
+  "VOUCHER_EXHAUSTED",
+  "VOUCHER_INELIGIBLE",
+  "USAGE_FORBIDDEN",
+  "USAGE_NOT_FOUND",
+  "ASR_FORMAT_UNSUPPORTED",
+  "RATE_LIMITED",
+  "REWARD_RATE_LIMITED",
   "plugin_invalid",
   "plugin_incompatible",
   "plugin_adapter_unsupported",
@@ -1152,7 +1174,14 @@ export const ApiErrorCodeSchema = z.enum([
   "plugin_runtime_error",
   "plugin_timeout",
   "plugin_unavailable",
-  "plugin_interaction_invalid"
+  "plugin_interaction_invalid",
+  "collab_quota_exceeded",
+  "ALREADY_PRO",
+  "INVALID_APPLICATION",
+  "ACCOUNT_NOT_REGISTERED",
+  "LEGACY_QUOTA_RETIRED",
+  "PLAN_APPLICATION_NOT_ELIGIBLE",
+  "REWARD_NOT_CONFIGURED"
 ]);
 export type ApiErrorCode = z.infer<typeof ApiErrorCodeSchema>;
 

@@ -846,13 +846,13 @@ describe("HomePage", () => {
     expect(threadBlock).not.toContain("accountMode=");
   });
 
-  it("prechecks platform quota only for the resolved account-sourced candidate", () => {
+  it("uses the platform quota precheck only in credits preview", () => {
     const source = readFileSync(homePageSourcePath, "utf8");
     const sendBlock = source.slice(source.indexOf("async function sendMessage("), source.indexOf("async function removeQueuedMessage"));
 
-    expect(sendBlock).toContain('resolvedConversationModel.candidate?.source === "platform"');
     expect(sendBlock).toContain("isAccountTokenQuotaExhausted(state.bootstrap)");
-    expect(sendBlock).toContain('message: "agent.error.quotaExceeded"');
+    expect(sendBlock).toContain('if (creditsPreview && resolvedConversationModel.candidate?.source === "platform"');
+    expect(sendBlock).toContain("requestCreditsExhaustedPrompt()");
   });
 
   it("keeps background run lifecycle events intact for reducer completion semantics", () => {

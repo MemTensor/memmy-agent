@@ -1,3 +1,4 @@
+import { creditCheckpoint, withCreditCheckpoints } from "../../model/credit-checkpoint.js";
 import { finishStartupSteps, type StartupSteps } from "./startup-reconciliation.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
 import { ModelHttpError } from "../../model/http.js";
@@ -162,6 +163,7 @@ export interface WorkerRunnerDeps {
   memoryBudgetNextWakeAtMs: () => number;
   memoryBudgetNextReconcileAtMs?: () => number | undefined;
   summaryModelConfigured: () => boolean;
+  canResumeCredits?: (jobType: string) => Promise<boolean>;
   configurationFingerprint?: () => string;
   beforeRun?: (request?: { targetMemoryIds?: readonly string[] }) => Promise<void>;
   maintenanceNextRunAtMs?: () => number | undefined;
@@ -229,6 +231,7 @@ export class WorkerRunner {
   private readonly schedulingShadow: WorkerSchedulingShadow;
   private readonly concurrency: WorkerConcurrencyController;
   private readonly wakeListeners = new Set<() => void>();
+  private nextCreditCheckAt = 0;
   private wakeVersion = 0;
   private stopping = false;
   private readonly unsubscribeConcurrency: () => void;
@@ -249,6 +252,9 @@ export class WorkerRunner {
     }
     this.refreshConfigurationBlockedJobs();
     const reconcileAt = this.deps.memoryBudgetNextReconcileAtMs?.();
+    const creditCheckAt = this.deps.canResumeCredits &&
+      (this.deps.repos.runtime.creditPausedJobs(1).length || this.deps.repos.runtime.creditPausedEmbeddingRetries(1).length)
+      ? Math.max(this.nowMs(), this.nextCreditCheckAt) : undefined;
     // Wake only for jobs leasing would actually take, or a held job's runAfter spins the worker.
     const heldJobs = this.excludedLeaseJobTypes();
     if (this.deps.memoryBudgetPaused()) {
@@ -260,13 +266,13 @@ export class WorkerRunner {
         includeEmbeddingRetries: !this.deps.memoryBudgetJobConsumes("embedding")
       });
       const midnight = this.deps.memoryBudgetNextWakeAtMs();
-      const times = [allowedAt, midnight, reconcileAt].filter((time): time is number => Number.isFinite(time));
+      const times = [allowedAt, midnight, reconcileAt, creditCheckAt].filter((time): time is number => Number.isFinite(time));
       return times.length > 0 ? Math.min(...times) : undefined;
     }
     const scheduled = this.deps.repos.runtime.nextWorkerRunAt(
       heldJobs ? { excludedJobTypes: heldJobs } : undefined
     );
-    const times = [scheduled, reconcileAt].filter((time): time is number => Number.isFinite(time));
+    const times = [scheduled, reconcileAt, creditCheckAt].filter((time): time is number => Number.isFinite(time));
     return times.length > 0 ? Math.min(...times) : undefined;
   }
 
@@ -588,6 +594,29 @@ export class WorkerRunner {
   ): Promise<WorkerRunSummary> {
     if (!this.deps.memoryAddEnabled()) {
       return this.deps.runWorkerNoWrite(request);
+    }
+    if (this.deps.canResumeCredits && this.nowMs() >= this.nextCreditCheckAt) {
+      this.nextCreditCheckAt = this.nowMs() + 30_000;
+      const readiness = new Map<string, boolean>();
+      let afterId = "";
+      while (true) {
+        const jobs = this.deps.repos.runtime.creditPausedJobs(100, afterId);
+        if (!jobs.length) break;
+        for (const job of jobs) {
+          if (!readiness.has(job.jobType)) readiness.set(job.jobType, await this.deps.canResumeCredits(job.jobType));
+          if (!readiness.get(job.jobType)) continue;
+          const resumed = this.deps.repos.runtime.resumeCreditJob(job.id, this.deps.nowIso());
+          if (resumed) this.deps.appendJobChange(resumed, "queued", job);
+        }
+        afterId = jobs[jobs.length - 1]!.id;
+      }
+      const pausedRetries = this.deps.repos.runtime.creditPausedEmbeddingRetries();
+      if (pausedRetries.length && await this.deps.canResumeCredits("embedding")) {
+        for (const retry of pausedRetries) {
+          const resumed = this.deps.repos.runtime.resumeCreditEmbeddingRetry(retry.id, this.nowMs());
+          if (resumed) this.deps.appendEmbeddingRetryChange(resumed, "queued", retry);
+        }
+      }
     }
     const options = resolveWorkerSchedulingOptions(this.deps.scheduling);
     const normalizedLimit = Math.max(1, Math.floor(limit));
@@ -1007,7 +1036,7 @@ export class WorkerRunner {
     try {
       if (job.queueLane === "unregistered") throw new UnknownJobPolicyError(job.jobType);
       this.captureExecutionConfiguration(job);
-      await this.withJobLease(job, () => this.deps.jobHandlers.processJob(job));
+      await this.runWithJobCheckpoints(job, () => this.deps.jobHandlers.processJob(job));
       return this.completeLeasedWorkerJob(job);
     } catch (error) {
       if (error instanceof JobLeaseLostError) return this.lostLeaseResult(job);
@@ -1062,6 +1091,12 @@ export class WorkerRunner {
       }
       const role = batch[0]!.role;
 
+      // Keep paid requests attached to their durable job, including across a restart.
+      if (this.deps.embedder.config?.actualModelContext?.source === "account" || batch.some(item => item.job.payload.modelSteps)) {
+        for (const item of batch) results.push(await this.runLeasedEmbeddingItem(item, true));
+        continue;
+      }
+
       try {
         for (const item of batch) this.captureExecutionConfiguration(item.job);
         const vectors = await this.deps.embedder.embed(batch.map((item) => item.text || "(empty)"), role);
@@ -1087,7 +1122,7 @@ export class WorkerRunner {
     return results;
   }
 
-  async runLeasedEmbeddingItem(item: PreparedEmbeddingJob): Promise<WorkerJobRunResult> {
+  async runLeasedEmbeddingItem(item: PreparedEmbeddingJob, checkpointed = false): Promise<WorkerJobRunResult> {
     if (this.deps.memoryBudgetPaused() && this.deps.memoryBudgetJobConsumes("embedding")) {
       return this.holdPreparedEmbeddingJobs([item])[0]!;
     }
@@ -1096,12 +1131,33 @@ export class WorkerRunner {
       if (!current) return this.completeLeasedWorkerJob(item.job);
       item = current;
       this.captureExecutionConfiguration(item.job);
-      const vector = await this.deps.embedder.embedOne(item.text || "(empty)", item.role);
+      const vector = checkpointed
+        ? await this.runWithJobCheckpoints(item.job, () => this.embedWithCreditCheckpoint(item.text || "(empty)", item.role))
+        : await this.deps.embedder.embedOne(item.text || "(empty)", item.role);
       this.withJobLease(item.job, () => this.deps.embeddingJobs.applyEmbeddingVector(item, vector));
       return this.completeLeasedWorkerJob(item.job);
     } catch (error) {
-      return this.finishFailedEmbeddingItem(item, error);
+      // Keep a paid vector with this job so a local write failure can reuse it.
+      return checkpointed ? this.failLeasedWorkerJob(item.job, error) : this.finishFailedEmbeddingItem(item, error);
     }
+  }
+
+  private runWithJobCheckpoints<T>(job: EvolutionJobRecord, run: () => Promise<T>): Promise<T> {
+    return this.withJobLease(job, () => withCreditCheckpoints(
+      key => (this.deps.repos.runtime.getJob(job.id)?.payload.modelSteps as Record<string, unknown> | undefined)?.[key],
+      (key, value) => this.deps.repos.runtime.saveModelStep(job.id, key, value, this.deps.nowIso(), job),
+      run
+    ));
+  }
+
+  private async embedWithCreditCheckpoint(text: string, role: "document" | "query"): Promise<number[]> {
+    const checkpoint = creditCheckpoint("embedding.vector", { text, role });
+    const completed = checkpoint?.read();
+    if (completed !== undefined) return completed as number[];
+    const vector = await this.deps.embedder.embedOne(text, role);
+    // Cache hits also need a durable result before a later local write can fail.
+    checkpoint?.save(vector);
+    return vector;
   }
 
   private refreshImportedEmbeddingItem(item: PreparedEmbeddingJob): PreparedEmbeddingJob | null {
@@ -1146,7 +1202,12 @@ export class WorkerRunner {
   completeLeasedWorkerJob(job: EvolutionJobRecord): WorkerJobRunResult {
     const completed = this.deps.repos.runtime.completeJob(job.id, this.deps.nowIso(), job);
     if (!completed) return this.lostLeaseResult(job);
-    this.deps.appendJobChange(completed, "succeeded", job);
+    try {
+      this.deps.appendJobChange(completed, "succeeded", job);
+    } catch (error) {
+      // The lease-fenced completion already committed. Retrying the job would replay a paid request.
+      workerLogger.warn("job.success_notification_failed", { ...workerJobLogFields(completed), ...memoryErrorFields(error) });
+    }
     workerLogger.info("job.succeeded", workerJobLogFields(completed));
     this.observeWork({ queue: "main", job }, "finished", "succeeded");
     return {
@@ -1174,12 +1235,31 @@ export class WorkerRunner {
       this.observeWork({ queue: "main", job }, "finished", "released");
       return { succeeded: 0, failed: 0, ref: { ...jobToRef(deferred), status: "queued" } };
     }
+    const classification = classifyProcessingError(error);
+    if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+      const at = this.deps.nowIso();
+      const paused = classification.code === "PAUSED_CREDIT";
+      const queued = paused
+        ? this.deps.repos.runtime.pauseForCredits(job.id, at, job)
+        : this.deps.repos.runtime.deferProcessingJob(job.id, new Date(Date.parse(at) + 30_000).toISOString(), at, job);
+      if (!queued) return this.lostLeaseResult(job);
+      const stage = processingStageForJob(job.jobType);
+      if (stage && job.targetMemoryId) {
+        this.deps.repos.processing.update(job.targetMemoryId, {
+          state: stage === "summary" ? "summary_pending" : "embedding_pending", stage,
+          errorCode: paused ? "PAUSED_CREDIT" : null, errorMessage: paused ? "积分不足，补足后自动继续" : null,
+          failedAt: null, retryAction: "retry", attemptCount: queued.attempts, updatedAt: at
+        }, stage === "summary" ? ["summarizing", "summary_pending"] : ["embedding", "embedding_pending"]);
+      }
+      this.deps.appendJobChange(queued, "queued", job);
+      this.observeWork({ queue: "main", job }, "finished", "released");
+      return { succeeded: 0, failed: 0, ref: jobToRef(queued) };
+    }
     const l3Handling = l3FailureHandling(job, error);
-    if (l3Handling.kind === "retry_later" || l3Handling.kind === "suspend") return this.rescheduleFailedL3Job(job, error, l3Handling);
+    if (classification.code !== "CREDIT_CALL_UNCERTAIN" && (l3Handling.kind === "retry_later" || l3Handling.kind === "suspend")) return this.rescheduleFailedL3Job(job, error, l3Handling);
     const errorMessage = processingStageForJob(job.jobType)
       ? sanitizeProcessingError(error)
       : error instanceof Error ? error.message : String(error);
-    const classification = classifyProcessingError(error);
     const quotaExhausted = isQuotaProcessingErrorCode(classification.code);
     const configurationBlocked = classification.retryAction === "open_settings" && !quotaExhausted;
     const forceDeadLetter = l3Handling.kind === "dead_letter" || quotaExhausted
@@ -1271,7 +1351,7 @@ export class WorkerRunner {
       stage,
       activeJobId: job.id,
       attemptCount: job.attempts,
-      ...(processing?.errorCode === OBSERVATION_SUMMARY_MODEL_UNCONFIGURED.errorCode
+      ...((processing?.errorCode === OBSERVATION_SUMMARY_MODEL_UNCONFIGURED.errorCode || processing?.errorCode === "PAUSED_CREDIT")
         ? { retryAction: "retry" as const, errorCode: null, errorMessage: null, failedAt: null }
         : {}),
       updatedAt: this.deps.nowIso()
@@ -1362,6 +1442,12 @@ export class WorkerRunner {
           continue;
         }
 
+        if (this.deps.embedder.config?.actualModelContext?.source === "account" ||
+            batch.some(item => this.deps.repos.runtime.getEmbeddingRetryModelSteps(item.retry.id))) {
+          for (const item of batch) results.push(await this.runClaimedEmbeddingRetryItem(item.retry, item.claim, item.attemptNo));
+          continue;
+        }
+
         try {
           for (const item of batch) this.observeWork({ queue: "embedding_retry", retry: item.retry }, "started");
           for (const item of batch) this.captureExecutionConfiguration(item.claim);
@@ -1413,7 +1499,10 @@ export class WorkerRunner {
       if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
       this.observeWork({ queue: "embedding_retry", retry }, "started");
       this.captureExecutionConfiguration(claim);
-      const vector = await this.deps.embedder.embedOne(retry.sourceText || "(empty)", retry.embedRole);
+      const vector = await withCreditCheckpoints(
+        key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
+        (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
+        () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole));
       return this.applyEmbeddingRetryVector(retry, claim, vector);
     } catch (error) {
       return this.failClaimedEmbeddingRetry(retry, claim, attemptNo, error);
@@ -1546,6 +1635,16 @@ export class WorkerRunner {
       if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
       const message = sanitizeProcessingError(error);
       const classification = classifyProcessingError(error);
+      if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
+        const now = this.nowMs();
+        const deferred = this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
+          ...claim, attempts: retry.attempts, now, error: classification.code,
+          nextAttemptAt: classification.code === "PAUSED_CREDIT" ? 253402300799000 : now + 30_000
+        });
+        if (deferred) this.deps.appendEmbeddingRetryChange(deferred, "retry", retry);
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", deferred ? "released" : "fenced");
+        return { succeeded: 0, failed: 0, item: deferred ? embeddingRetryToRunItem(deferred) : null };
+      }
       const configurationBlocked = classification.retryAction === "open_settings" &&
         !isQuotaProcessingErrorCode(classification.code);
       const terminal = classification.retryAction !== "retry" || attemptNo >= retry.maxAttempts;

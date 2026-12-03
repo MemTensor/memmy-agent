@@ -91,6 +91,7 @@ export interface CreateLocalBackendOptions {
   memoryReady?: Promise<void>;
   /** Desktop install fingerprint. */
   desktopInstallFingerprint?: string;
+  desktopVersion?: string;
   /** Login channel supported by the current desktop package. */
   accountChannel?: AccountChannel;
   /** Running Agent Gateway client; when present, refreshes MCP after startup config writes. */
@@ -182,7 +183,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     const cloudConfig = resolveCloudClientConfig(process.env);
     const cloudClient = options.cloudClient ?? createDefaultCloudClient(
       cloudConfig,
-      tryGetInstallationId(appStateStore)
+      tryGetInstallationId(appStateStore),
+      options.desktopVersion
     );
     const agentAdapterRegistry =
       options.agentAdapterRegistry ??
@@ -539,11 +541,12 @@ async function reloadAgentMcp(client: MemmyAgentAdminClient | undefined): Promis
  * @param config the Cloud HTTP configuration.
  * @returns an HTTP CloudClient pointing at the real cloud account service.
  */
-function createDefaultCloudClient(config: CloudClientConfig, deviceId?: string): CloudClient {
+function createDefaultCloudClient(config: CloudClientConfig, deviceId?: string, desktopVersion?: string): CloudClient {
   return createHttpCloudClient({
     baseUrl: config.baseUrl,
     timeoutMs: config.timeoutMs,
-    deviceId
+    deviceId,
+    desktopVersion
   });
 }
 

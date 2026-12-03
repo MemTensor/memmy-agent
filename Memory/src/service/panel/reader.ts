@@ -30,7 +30,9 @@ export class PanelReader {
   run<T>(method: string, args: unknown[], priority = 0, signal?: AbortSignal): Promise<Result<T>> {
     if (this.closed) return Promise.reject(new Error("Panel reader stopped"));
     if (signal?.aborted) return Promise.reject(abortError());
-    const interruptStats = isStatisticsMethod(this.active?.method) && priority < this.active!.priority;
+    // Cache I/O from one statistics snapshot must not restart the worker computing another.
+    const interruptStats = method !== "statsLoad" && method !== "statsSave"
+      && isStatisticsMethod(this.active?.method) && priority < this.active!.priority;
     if (this.pending.length + (interruptStats ? 1 : 0) >= 32)
       return Promise.reject(new MemoryServiceError("rate_limited", "Panel reader is busy"));
     return new Promise<Result<unknown>>((resolve, reject) => {

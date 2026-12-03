@@ -2,9 +2,12 @@ import {readMemoryPanelDetail} from "../../api/memory-runtime-client.js";
 import { usePanelReadGuard, usePanelVisible, usePanelVisibilityLifecycle } from "./panel-visibility.js";
 import { canPreservePanelResult } from "./panel-view-status.js";
 import { usePanelViewStatus } from "./panel-view-status.js";
-import { useEffect, useRef, useState, type ReactNode } from "react";
 import { usePanelLoad } from "./use-panel-load.js";
 import { usePanelPoll } from "./use-panel-poll.js";
+import { useAppState } from "../../state/app-state.js";
+import { useCreditRefresh } from "../../app/use-credit-refresh.js";
+import { MemoryCreditsPausedNotice } from "../credits-status-notice.js";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { GetMemoryOutput, MemoryProcessingRecord, PanelItemsInput, PanelItemsOutput } from "@memmy/local-api-contracts";
 import type { MemoryRuntimeClient } from "../../api/memory-runtime-client.js";
 import { formatUserDateTime } from "../../lib/user-time-zone.js";
@@ -119,6 +122,9 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
   const visible = usePanelVisible();
   const { t } = useTranslation();
   const { track } = useAnalytics();
+  const { state: appState } = useAppState();
+  const readHealth = useCallback((signal: AbortSignal) => props.client!.health(signal), [props.client, appState.account.userId]);
+  const health = useCreditRefresh(readHealth, visible && !!props.client, appState.account.userId);
   const memoriesFilterLayer = (sourceAgent = "") => buildMemoryUiFilterLayer("L1", sourceAgent || undefined);
   const [query, setQuery] = useState("");
   const [sourceAgent, setSourceAgent] = useState("");
@@ -461,6 +467,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
 
   return (
     <MemoriesSubPageView
+      notice={health.data?.creditPaused ? <MemoryCreditsPausedNotice /> : undefined}
       state={state.status === "ready" ? { ...state, detail } : state}
       detail={detail}
       query={query}
@@ -470,8 +477,9 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
       onSearch={runSearch}
       onPageChange={changePage}
       onRefresh={async () => {
+        health.refresh();
         props.client?.refreshPanelView?.("L1");
-        const data = await refresh(page, sourceAgent, { useCache: false, preserve:true });
+        const data = await refresh(page, sourceAgent, { useCache: false, preserve: true });
         if (data) {
           track(buildMemoryUiPanelRefreshedEvent({
             subPage: "memories",
@@ -499,6 +507,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
 }
 
 export interface MemoriesSubPageViewProps {
+  notice?: ReactNode;
   state: RemoteData<PanelItemsOutput> | ({ status: "ready"; data: PanelItemsOutput; detail: DetailState });
   detail?: DetailState;
   query: string;
@@ -534,6 +543,7 @@ export function MemoriesSubPageView(props: MemoriesSubPageViewProps) {
         </div>
         <MemoryRefreshButton onClick={props.onRefresh} />
       </div>
+      {props.notice}
       <div className="memory-toolbar">
         <div className="memory-source-search-control">
           <label className="memory-search">
@@ -842,6 +852,7 @@ function MemoryProcessingFailureCard(props: {
   const feedback = props.retryFeedback?.memoryId === props.item.id ? props.retryFeedback : null;
   const retryError = feedback?.status === "error" ? feedback : null;
   const displayedErrorMessage = retryError?.message ?? processing?.errorMessage ?? null;
+  const callUncertain = processing?.errorCode === "CREDIT_CALL_UNCERTAIN";
   const settingsRequired = processing?.retryAction === "open_settings" && processing.state !== "ready" && processing.state !== "ready_text_only";
   // Background processing keeps its normal progress indicator, even when a
   // previous attempt failed. Only an explicit manual retry needs this feedback.
@@ -860,6 +871,7 @@ function MemoryProcessingFailureCard(props: {
 
   const retryDisabled = retryInProgress || feedback?.status === "succeeded";
   const showRetryAction = Boolean(
+    !callUncertain &&
     props.onRetryProcessing &&
     ((processing?.state === "failed" && processing.retryAction !== "none") ||
       retryInProgress ||
@@ -868,6 +880,8 @@ function MemoryProcessingFailureCard(props: {
   );
   const title = feedback?.status === "succeeded"
     ? t("memory.memories.processing.retrySucceeded")
+    : callUncertain
+      ? t("memory.memories.processing.creditsUncertain")
     : retryInProgress
       ? t("memory.memories.processing.retrying")
       : quotaExhausted
