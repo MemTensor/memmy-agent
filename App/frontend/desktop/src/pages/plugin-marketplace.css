@@ -219,9 +219,9 @@
   font-size: 12px;
   line-height: 18px;
 }
-.plugin-marketplace-row-actions { display: flex; flex: none; align-items: center; justify-content: center; width: 92px; }
+.plugin-marketplace-row-actions { display: flex; flex: none; align-items: center; justify-content: flex-end; }
 
-/* One fixed-size primary action stays aligned across installed and installable cards. */
+/* Each card action keeps its size; the action slot follows its content. */
 .plugin-marketplace-action {
   display: inline-flex;
   align-items: center;
@@ -242,7 +242,8 @@
   transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 .plugin-marketplace-action--install {
-  width: 64px;
+  width: 52px;
+  padding-inline: 6px;
   border-color: #dedede;
   background: var(--color-background-paper);
   color: #454949;
