@@ -7,13 +7,10 @@ import { CREDIT_GRANTS, creditCycleWindow, describeCreditPool } from "../app/cre
 import { CreditApplicationModal } from "./credit-application-modal.js";
 import { useCreditAccount } from "../app/use-credit-account.js";
 import { formatCreditAmount } from "../app/credit-display.js";
-import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
 import { useCreditDemo } from "../app/use-credit-demo.js";
 import { useAppState } from "../state/app-state.js";
 import { appActions } from "../state/app-actions.js";
 import { CreditsSettingsShell } from "./credits-in-app.js";
-import { CreditInfo } from "./credits-info.js";
-import { CreditsRedeemForm } from "./credits-redeem-form.js";
 import styles from "./settings-token-usage.module.css";
 
 const PLAN_KNOWLEDGE_BENEFITS = {
@@ -132,15 +129,5 @@ export function CreditsPlansPage() {
     </section>}
     {applicationOwner === (state.account.userId ?? "preview") && <CreditApplicationModal key={`${applicationOwner}:${formType}`} formType={formType} live={account.live}
       onClose={() => setApplicationOwner(null)} onSuccess={() => { setApplicationOwner(null); setApplicationSuccess(state.account.userId); account.reload(); }} />}
-  </div></CreditsSettingsShell>;
-}
-
-export function CreditsRedeemPage() {
-  const { state } = useAppState();
-  const live = !isCreditsPreviewMode() && state.bootstrap?.app.userMode === "account";
-  const { t } = useTranslation();
-  return <CreditsSettingsShell><div className={`${styles.detailContent} ${styles.commercePage}`}>
-    <header className={styles.commerceHeader}><h1>{t("credits.redeem.title")}</h1><CreditInfo label={t("credits.info.redeemLabel")} content={t("credits.redeem.lead")} /></header>
-    <CreditsRedeemForm available={!live} />
   </div></CreditsSettingsShell>;
 }
