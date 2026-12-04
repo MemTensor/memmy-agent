@@ -239,10 +239,13 @@ it("animates a manual plan refresh until it completes and allows retry after fai
   try {
     const request = Promise.withResolvers<typeof summary>();
     client.summary.mockReturnValueOnce(request.promise);
+    const header = host.querySelector("h1")!.closest("header")!;
+    const originalText = header.textContent;
     await click("刷新权益");
 
-    const button = host.querySelector<HTMLButtonElement>('button[aria-label="刷新中"]')!;
+    const button = host.querySelector<HTMLButtonElement>('button[aria-label="刷新权益"]')!;
     expect(button.disabled).toBe(true);
+    expect(header.textContent).toBe(originalText);
     expect(button.getAttribute("aria-busy")).toBe("true");
     expect(button.querySelector("svg")?.getAttribute("class")).toContain("creditsRefreshSpin");
     await act(async () => {
@@ -255,19 +258,14 @@ it("animates a manual plan refresh until it completes and allows retry after fai
     await act(async () => { request.reject(new Error("offline")); });
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(button.disabled).toBe(false);
-    expect(host.textContent).toContain("套餐刷新失败，请重试。");
+    expect(header.textContent).toBe(originalText);
 
     await click("刷新权益");
     expect(button.disabled).toBe(true);
-    expect(host.textContent).not.toContain("已刷新当前权益");
     await act(async () => { await vi.advanceTimersByTimeAsync(450); });
     expect(button.disabled).toBe(false);
     expect(button.querySelector("svg")?.getAttribute("class")).not.toContain("creditsRefreshSpin");
-    expect(host.textContent).toContain("已刷新当前权益");
-    await act(async () => { await vi.advanceTimersByTimeAsync(2999); });
-    expect(host.textContent).toContain("已刷新当前权益");
-    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-    expect(host.textContent).not.toContain("已刷新当前权益");
+    expect(header.textContent).toBe(originalText);
   } finally {
     vi.useRealTimers();
   }

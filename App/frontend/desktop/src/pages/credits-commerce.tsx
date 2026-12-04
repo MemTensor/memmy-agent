@@ -2,7 +2,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { BookOpen, Brain, HardDrive, RefreshCw, Sparkles, Users } from "lucide-react";
 import { Button } from "../components/button.js";
-import type { MessageKey } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { CREDIT_GRANTS, creditCycleWindow, describeCreditPool } from "../app/credits-preview-quota.js";
 import { CreditApplicationModal } from "./credit-application-modal.js";
@@ -42,11 +41,9 @@ export function CreditsPlansPage() {
     userId: string | null;
     previousCompletion: Date | null;
     startedAt: number;
-    result: MessageKey | null;
   } | null>(null);
-  const currentRefresh = refresh?.userId === userId ? refresh : null;
-  const refreshing = currentRefresh !== null && !currentRefresh.result;
-  const refreshLabel = t(refreshing ? "credits.refreshing" : "credits.application.refresh");
+  const refreshing = refresh !== null && refresh.userId === userId;
+  const refreshLabel = t("credits.application.refresh");
 
   useEffect(() => {
     if (!refresh) return;
@@ -54,36 +51,20 @@ export function CreditsPlansPage() {
       setRefresh(null);
       return;
     }
-    if (refresh.result) return;
     if (account.live && (account.loading || !account.completedAt || account.completedAt === refresh.previousCompletion)) return;
 
     const remaining = Math.max(0, MIN_PLAN_REFRESH_MS - (performance.now() - refresh.startedAt));
-    const result = account.live && account.error
-      ? account.error === "auth" ? "credits.live.auth" : "credits.application.refreshFailed"
-      : "credits.application.refreshed";
-    const timeout = window.setTimeout(() => {
-      setRefresh({ ...refresh, result });
-    }, remaining);
+    const timeout = window.setTimeout(() => setRefresh(null), remaining);
     return () => window.clearTimeout(timeout);
-  }, [account.completedAt, account.error, account.live, account.loading, refresh, userId]);
-
-  useEffect(() => {
-    if (currentRefresh?.result !== "credits.application.refreshed") return;
-    const timeout = window.setTimeout(() => setRefresh(null), 3000);
-    return () => window.clearTimeout(timeout);
-  }, [currentRefresh]);
+  }, [account.completedAt, account.live, account.loading, refresh, userId]);
 
   function refreshPlan() {
     if (refreshing) return;
     setApplicationSuccess(null);
-    setRefresh({ userId, previousCompletion: account.completedAt, startedAt: performance.now(), result: null });
+    setRefresh({ userId, previousCompletion: account.completedAt, startedAt: performance.now() });
     if (account.live) account.reload();
     else reload();
   }
-
-  const refreshStatus = currentRefresh?.result ? t(currentRefresh.result)
-    : applicationSuccess && applicationSuccess === userId
-      ? t("credits.application.activated") : "";
 
   const intl = import.meta.env.MEMMY_APP_EDITION === "intl";
   const formType = `${intl ? "INTL" : "CN"}_${language === "en-US" ? "EN" : "ZH"}` as const;
@@ -97,7 +78,7 @@ export function CreditsPlansPage() {
     <header className={styles.commerceHeader} aria-busy={account.live && !summary && account.loading}>
       <h1>{t("credits.plans.title")}</h1>
       <div className={styles.planStatus}>
-        <p role="status">{refreshing ? refreshLabel : refreshStatus}</p>
+        {applicationSuccess && applicationSuccess === userId && <p role="status">{t("credits.application.activated")}</p>}
         {planCode && <>
           <p>{t("credits.plans.currentLabel", { plan: t(planCode === "pro" ? "plan.pro.name" : "plan.free.name") })}</p>
           <button type="button" className={styles.balanceRefresh} aria-label={refreshLabel} title={refreshLabel} disabled={refreshing} aria-busy={refreshing} onClick={refreshPlan}>
