@@ -16,6 +16,7 @@ import { useTranslation } from "../i18n/use-translation.js";
 import { appActions, loadToolConnectionRecords, toolsActions } from "../state/app-actions.js";
 import { useAppState } from "../state/app-state.js";
 import { selectConnectionForIntegration, selectStatusPrioritizedIntegrations, selectVisibleIntegrations, type ToolsState } from "../state/tools-slice.js";
+import { isWindowsDesktopPlatform } from "../utils/window-fullscreen.js";
 import { AppFrame } from "./app-frame.js";
 import { PluginMarketplace } from "./plugin-marketplace.js";
 import { ConnectionCatalogSection } from "./connection-catalog-section.js";
@@ -239,7 +240,7 @@ export function ToolsPageView(props: ToolsPageViewProps) {
       && deriveIntegrationState(selectConnectionForIntegration(props.tools, item)) === "connected").length;
 
   return (
-    <AppFrame title={t("tools.hubTitle")} topBarInset={true} topBarInsetOffsetPx={-20}>
+    <AppFrame title={t("tools.hubTitle")} topBarInset={!isWindowsDesktopPlatform()} topBarInsetOffsetPx={-20}>
       <div
         className="app-frame-page-content h-full overflow-y-auto tools-page-content"
         style={{ paddingBottom: 24 }}
