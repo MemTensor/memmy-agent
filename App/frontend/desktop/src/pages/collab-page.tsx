@@ -3587,7 +3587,7 @@ export function ProjectBoardSettingsDialog(props: {
   const confirmTitle = confirm === "leave" ? t("collab.leave.title") : t("collab.settings.stopTitle");
   const confirmBody = confirm === "leave"
     ? t("collab.leave.message", { name: props.project.name })
-    : t("appFrame.project.stopSharingMessage", { name: props.project.name });
+    : t("collab.settings.stopMessage");
   // The confirmation block fills the footer; normally the left holds the destructive action (or one in progress) and the right holds "done".
   const footer = confirm ? (
     <section className={styles.settingsConfirm} role="alertdialog" aria-label={confirmTitle}>
