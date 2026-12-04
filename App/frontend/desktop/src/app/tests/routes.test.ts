@@ -88,7 +88,7 @@ const baseBootstrap = AppBootstrapResponseSchema.parse({
 describe("desktop route table", () => {
   it("returns from settings to the page before settings and credit details", () => {
     expect(resolveSettingsExitRoute(["/main", "/settings", "/credit-reward-details", "/settings"])).toBe("/main");
-    expect(resolveSettingsExitRoute(["/main", "/memory", "/settings", "/plans"])).toBe("/memory");
+    expect(resolveSettingsExitRoute(["/main", "/memory", "/settings", "/plans", "/redeem"])).toBe("/memory");
     expect(resolveSettingsExitRoute(["/credit-reward-details", "/settings"])).toBe("/main");
   });
 
@@ -112,6 +112,7 @@ describe("desktop route table", () => {
       "/credit-purchase-details",
       "/credit-reward-details",
       "/credit-packs",
+      "/redeem",
       "/credit-checkout",
       "/plans",
       "/checkin",

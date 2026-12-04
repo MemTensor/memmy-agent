@@ -21,7 +21,7 @@ const content: DesktopContent = { locale: "zh-CN", agreements: [{ agreementCode:
 function Harness({ data }: { data?: DesktopContent }) {
   const { state, dispatch } = useAppState();
   useEffect(() => { dispatch(appActions.bootstrapLoaded({ ...mockBootstrap, app: { ...mockBootstrap.app, language: "zh-CN" }, desktopContent: data }, "/settings")); }, [data, dispatch]);
-  return <><CreditsPublishedContent onOpenRedemption={vi.fn()} /><output data-route>{state.navigation.currentPath}</output></>;
+  return <><CreditsPublishedContent /><output data-route>{state.navigation.currentPath}</output></>;
 }
 async function render(data?: DesktopContent) { await act(async () => root.render(<AppProviders><Harness data={data} /></AppProviders>)); }
 beforeEach(() => {
