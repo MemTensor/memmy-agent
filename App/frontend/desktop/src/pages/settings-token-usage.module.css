@@ -1199,6 +1199,9 @@ button.creditsAction:hover:not(:disabled) {
 
 .entitlementCard button.planAction:not(:disabled) { color:var(--color-action-sky); border-color:var(--color-action-sky); background:transparent; }
 
-.commerceHeader .planStatus { display:flex; align-items:center; flex-wrap:nowrap; gap:4px; }
+.commerceHeader .planStatus { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:4px; }
+@media (prefers-reduced-motion: reduce) {
+  .planStatus .creditsRefreshSpin { animation:none; }
+}
 .planStatus p[role="alert"] { color:var(--usage-muted); }
 .planOpenError { margin:12px 0 0; font-size:var(--codex-text-sm); line-height:1.5; }
