@@ -9,7 +9,7 @@ import type { AppRoutePath } from "../app/routes.js";
 import styles from "./settings-token-usage.module.css";
 
 /** Only server-published content is shown. An absent configuration creates no legal or reward promises. */
-export function CreditsPublishedContent() {
+export function CreditsPublishedContent({ onOpenRedemption }: { onOpenRedemption: () => void }) {
   const { state, dispatch } = useAppState();
   const { t, language } = useTranslation();
   const [now, setNow] = useState(Date.now);
@@ -25,8 +25,12 @@ export function CreditsPublishedContent() {
       .map(page => ({ code: page.pageCode, title: page.title, url: page.contentUrl, version: page.version }))];
   const promotions = content.promotions.filter(item => Date.parse(item.startAt) <= now && Date.parse(item.endAt) > now);
   const navigate = (target: string) => {
+    if (target === "memmy://credits/redemptions") {
+      onOpenRedemption();
+      return;
+    }
     const routes: Record<string, AppRoutePath> = { "memmy://credits": "/settings", "memmy://credits/check-in": "/checkin",
-      "memmy://credits/invitations": "/settings", "memmy://credits/redemptions": "/redeem", "memmy://credits/plans": "/plans" };
+      "memmy://credits/invitations": "/settings", "memmy://credits/plans": "/plans" };
     const route = routes[target];
     if (route) {
       if (route === "/settings") writeSettingsTabHash("tokens");

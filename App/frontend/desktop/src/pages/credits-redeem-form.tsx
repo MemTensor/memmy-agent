@@ -6,11 +6,11 @@ import { useCreditAccount } from "../app/use-credit-account.js";
 import { useAppState } from "../state/app-state.js";
 import styles from "./settings-token-usage.module.css";
 
-export function CreditsRedeemForm({ available = true }: { available?: boolean }) {
+export function CreditsRedeemForm() {
   const { state } = useAppState();
-  return <RedeemForm key={state.account.userId ?? "preview"} available={available} />;
+  return <RedeemForm key={state.account.userId ?? "preview"} />;
 }
-function RedeemForm({ available }: { available: boolean }) {
+function RedeemForm() {
   const { t } = useTranslation();
   const { clients } = useOptionalApiClients();
   const { state } = useAppState();
@@ -21,7 +21,7 @@ function RedeemForm({ available }: { available: boolean }) {
   const [failed, setFailed] = useState(false);
   const pending = useRef<{ code: string; id: string } | null>(null);
   async function submit() {
-    if (!available || !code.trim() || busy) return;
+    if (!code.trim() || busy) return;
     if (!account.live) { setMessage(t("credits.redeem.pending")); return; }
     if (!clients?.credits) return;
     if (pending.current?.code !== code) pending.current = { code, id: crypto.randomUUID() };
@@ -38,8 +38,8 @@ function RedeemForm({ available }: { available: boolean }) {
   return <form className={styles.redeemInline} onSubmit={event => { event.preventDefault(); void submit(); }}>
     <label htmlFor="credit-redemption-code">{t("credits.redeem.label")}</label>
     <input id="credit-redemption-code" value={code} disabled={busy} onChange={event => { setCode(event.target.value); setMessage(null); }} placeholder={t("credits.redeem.placeholder")} autoComplete="off" maxLength={128} />
-    <Button type="submit" size="sm" variant="primary" disabled={!available || busy || !code.trim()}>{t("credits.redeem.action")}</Button>
-    <p className={styles.redeemNote}>{t(available ? "credits.redeem.lead" : "credits.live.redeemUnavailable")}</p>
+    <Button type="submit" size="sm" variant="primary" disabled={busy || !code.trim()}>{t("credits.redeem.action")}</Button>
+    <p className={styles.redeemNote}>{t("credits.redeem.lead")}</p>
     {message && <p role={failed ? "alert" : "status"} className={styles.redeemPending}>{message}</p>}
   </form>;
 }

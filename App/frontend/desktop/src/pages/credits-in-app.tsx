@@ -299,6 +299,11 @@ export function CreditsSettingsPanel(props: { invitationContent?: ReactNode }) {
     setDismissedCycle(cycleKey);
   }
 
+  function openRedemption() {
+    setRedeemOpen(true);
+    window.requestAnimationFrame(() => document.getElementById("credit-redemption-code")?.focus());
+  }
+
   function refreshBalance() {
     if (refreshing) return;
     if (account.live) {
@@ -381,7 +386,7 @@ export function CreditsSettingsPanel(props: { invitationContent?: ReactNode }) {
       </section>
 
       <CreditsUsageLedger live={account.live} />
-      {account.live && <CreditsPublishedContent />}
+      {account.live && <CreditsPublishedContent onOpenRedemption={openRedemption} />}
     </div>
   );
 }

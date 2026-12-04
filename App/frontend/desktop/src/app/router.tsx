@@ -72,7 +72,7 @@ import { StartupScreen } from "../pages/startup-screen.js";
 import { TokenDetailPage } from "../pages/token-detail-page.js";
 import { WelcomePage } from "../pages/welcome-page.js";
 import { CreditsCheckinPage, CreditsSourceDetailPage } from "../pages/credits-in-app.js";
-import { CreditsPlansPage, CreditsRedeemPage } from "../pages/credits-commerce.js";
+import { CreditsPlansPage } from "../pages/credits-commerce.js";
 import { creditErrorScenario, isCreditsPreviewMode } from "./credits-preview-mode.js";
 import { useCreditsExhaustedPrompt, hasCreditsExhaustedPreview } from "./credits-exhausted-prompt.js";
 import { useCreditDemo } from "./use-credit-demo.js";
@@ -435,8 +435,6 @@ function renderRoute(path: AppRoutePath, creditsEnabled: boolean) {
       return creditsEnabled ? <CreditsSourceDetailPage source="reward" /> : <SettingsPage />;
     case "/credit-packs":
       return creditsEnabled ? <CreditsPlansPage /> : <SettingsPage />;
-    case "/redeem":
-      return creditsEnabled ? <CreditsRedeemPage /> : <SettingsPage />;
     case "/credit-checkout":
       return creditsEnabled ? <CreditsPlansPage /> : <SettingsPage />;
     case "/plans":

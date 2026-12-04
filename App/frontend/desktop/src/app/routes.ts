@@ -24,7 +24,6 @@ export type AppRoutePath =
   | "/credit-purchase-details"
   | "/credit-reward-details"
   | "/credit-packs"
-  | "/redeem"
   | "/credit-checkout"
   | "/plans"
   | "/checkin"
@@ -36,7 +35,6 @@ const SETTINGS_ROUTES = new Set<AppRoutePath>([
   "/credit-purchase-details",
   "/credit-reward-details",
   "/credit-packs",
-  "/redeem",
   "/credit-checkout",
   "/plans",
   "/checkin",
@@ -83,7 +81,6 @@ export const routeTable: Record<AppRoutePath, AppRouteDefinition> = {
   "/credit-purchase-details": { path: "/credit-purchase-details", navKey: "credits.plans.title", requiresBootstrap: true },
   "/credit-reward-details": { path: "/credit-reward-details", navKey: "credits.detail.rewardTitle", requiresBootstrap: true },
   "/credit-packs": { path: "/credit-packs", navKey: "credits.plans.title", requiresBootstrap: true },
-  "/redeem": { path: "/redeem", navKey: "credits.redeem.title", requiresBootstrap: true },
   "/credit-checkout": { path: "/credit-checkout", navKey: "credits.plans.title", requiresBootstrap: true },
   "/plans": { path: "/plans", navKey: "credits.plans.title", requiresBootstrap: true },
   "/checkin": { path: "/checkin", navKey: "credits.checkin.title", requiresBootstrap: true },

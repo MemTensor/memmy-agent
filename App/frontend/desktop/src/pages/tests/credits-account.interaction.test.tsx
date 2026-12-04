@@ -2,7 +2,7 @@
 import { act, useEffect, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { CreditsGrant } from "@memmy/local-api-contracts";
+import type { CreditsGrant, DesktopContent } from "@memmy/local-api-contracts";
 import type { AppClients } from "../../api/client-types.js";
 import type { CreditsClient } from "../../api/credits-client.js";
 import { AppProviders, useApiClients } from "../../app/providers.js";
@@ -35,15 +35,15 @@ function fixture() {
     grants: vi.fn(async () => ({ items: [reward, { ...reward, grantId: "2", sourceType: "PLAN" as const, sourceName: "Free", granted: "1000.00", remaining: "1000.00", reserved: "0.00" }], hasMore: false, nextCursor: null as string | null })),
     ledger: vi.fn(async () => ({ items: [], hasMore: false, nextCursor: null })) } satisfies CreditsClient;
 }
-function Harness({ client, home = false, language = "zh-CN" }: { client: CreditsClient; home?: boolean; language?: "zh-CN" | "en-US" }) {
+function Harness({ client, desktopContent, home = false, language = "zh-CN" }: { client: CreditsClient; desktopContent?: DesktopContent; home?: boolean; language?: "zh-CN" | "en-US" }) {
   const { state, dispatch } = useAppState(); const { setClients } = useApiClients();
   switchAccount = id => dispatch(appActions.accountUpdated({ userId: id }));
   openPlans = () => dispatch(appActions.navigate("/plans"));
   useEffect(() => {
     setClients({ credits: client } as AppClients);
-    dispatch(appActions.bootstrapLoaded({ ...mockBootstrap, app: { ...mockBootstrap.app, userMode: "account", language } }, "/settings"));
+    dispatch(appActions.bootstrapLoaded({ ...mockBootstrap, desktopContent, app: { ...mockBootstrap.app, userMode: "account", language } }, "/settings"));
     switchAccount("100001");
-  }, [client, dispatch, language, setClients]);
+  }, [client, desktopContent, dispatch, language, setClients]);
   if (state.bootstrap?.app.userMode !== "account") return null;
   if (state.navigation.currentPath === "/credit-reward-details") return <CreditsSourceDetailPage source="reward" />;
   if (state.navigation.currentPath === "/plans") return <CreditsPlansPage />;
@@ -532,6 +532,26 @@ it("shows a failed read inside the account menu balance field", async () => {
   expect(menu?.querySelector(".app-frame-sidebar-menu__quota-status")).toBeNull();
   await click("重试读取积分");
   expect(menu?.textContent).toContain("1,214.56");
+});
+it("opens the balance redemption form from a promotion and keeps it open on a second click", async () => {
+  const client = fixture();
+  const now = Date.now();
+  const desktopContent: DesktopContent = { locale: "zh-CN", pages: [], agreements: [], promotions: [{
+    promotionId: "voucher", title: "兑换活动", description: "活动说明", targetUrl: "memmy://credits/redemptions",
+    startAt: new Date(now - 60_000).toISOString(), endAt: new Date(now + 60_000).toISOString(),
+    rewardRule: { type: "VOUCHER", amount: "20.00", validDays: null },
+  }] };
+  await act(async () => root.render(<AppProviders><Harness client={client} desktopContent={desktopContent} /></AppProviders>));
+  expect(host.querySelector("#credits-redeem-panel")).toBeNull();
+  await click("兑换活动");
+  const input = host.querySelector<HTMLInputElement>("#credits-balance #credit-redemption-code")!;
+  expect(input).toBeTruthy();
+  await vi.waitFor(() => expect(document.activeElement).toBe(input));
+  await click("兑换活动");
+  expect(host.querySelector("#credit-redemption-code")).toBe(input);
+  expect(client.redeem).not.toHaveBeenCalled();
+  await click("兑换码");
+  expect(host.querySelector("#credits-redeem-panel")).toBeNull();
 });
 it("retries a live redemption with the same request ID and displays its actual result", async () => {
   const client = fixture();
