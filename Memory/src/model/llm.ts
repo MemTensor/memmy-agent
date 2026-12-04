@@ -1,5 +1,6 @@
 import { get_encoding } from "tiktoken";
 import { randomUUID } from "node:crypto";
+import { isKimiK3ImmutableTemperatureModel, type KimiModelContext } from "@memmy/agent-source-core/kimi-model";
 import { openCodeGoLlmHeaders } from "./opencode-go.js";
 import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -373,7 +374,10 @@ class HttpLlmClient implements LlmClient {
     });
     const model = this.config.model ?? "";
     const usesEnableThinking = memmyAccount || thinkingUsesEnableThinking(this.config.vendor ?? "", base, model);
-    const omitTemperature = isKimiImmutableTemperatureModel(model) ||
+    const omitTemperature = isKimiImmutableTemperatureModel(model, {
+      provider: this.config.vendor || this.config.sourceProvider,
+      apiBase: base
+    }) ||
       (thinking.enabled && !memmyAccount && shouldOmitOpenAiCompatibleTemperature(this.config.vendor ?? "", base, model));
     const omitJsonMode = thinking.enabled && (usesEnableThinking || isAlibabaCompatibleEndpoint(base));
     const thinkingBudget = thinking.enabled && usesEnableThinking
@@ -1160,13 +1164,14 @@ function resolveThinkingEnabled(
   return configured;
 }
 
-function isKimiImmutableTemperatureModel(model: string): boolean {
+function isKimiImmutableTemperatureModel(model: string, context: KimiModelContext): boolean {
   const slug = modelSlug(model);
   return (
     slug.includes("kimi-k2.5") ||
     slug.includes("kimi-k2.6") ||
     slug.includes("k2.6-code-preview") ||
-    slug.startsWith("kimi-k2.7-code")
+    slug.startsWith("kimi-k2.7-code") ||
+    isKimiK3ImmutableTemperatureModel(model, context)
   );
 }
 

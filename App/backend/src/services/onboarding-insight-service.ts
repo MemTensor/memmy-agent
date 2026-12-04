@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { homedir, userInfo } from "node:os";
 import {
+  isKimiK3ImmutableTemperatureModel,
   OnboardingInsightReportResponseSchema,
   type OnboardingInsightReportInput,
   type OnboardingInsightReportResponse,
@@ -2124,6 +2125,10 @@ export function openAiCompatibleTemperatureFields(
 function isMoonshotKimiImmutableTemperatureModel(
   options: Pick<OpenAiCompatibleOnboardingInsightGeneratorOptions, "providerName" | "baseUrl" | "model">
 ): boolean {
+  // K3 has its own provider/host scoping in the shared helper; keep it outside the legacy K2 gate.
+  if (isKimiK3ImmutableTemperatureModel(options.model, { provider: options.providerName, apiBase: options.baseUrl })) {
+    return true;
+  }
   const model = options.model.toLowerCase();
   const provider = (options.providerName ?? "").toLowerCase();
   const baseUrl = options.baseUrl.toLowerCase();

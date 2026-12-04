@@ -2,6 +2,7 @@ import { chatExceptions, protocolScope, protocolPreferenceKey, rejectsProtocol, 
 import { requestTiming } from "../utils/request-timing.js";
 import crypto from "crypto";
 import OpenAI from "openai";
+import { isKimiK3ImmutableTemperatureModel, type KimiModelContext } from "@memmy/local-api-contracts";
 import {
   type AccountImageTextFallbackArgs,
   createProviderAbortError,
@@ -593,11 +594,19 @@ export class OpenAICompatProvider extends LLMProvider {
     return LLMProvider.enforceRoleAlternation(expanded);
   }
 
-  static supportsTemperature(modelName: string, reasoningEffort: string | null = null): boolean {
+  static supportsTemperature(
+    modelName: string,
+    reasoningEffort: string | null = null,
+    kimiContext: KimiModelContext = {},
+  ): boolean {
     if (reasoningEffort && reasoningEffort.toLowerCase() !== "none") return false;
     const name = modelName.toLowerCase();
-    if (isKimiImmutableTemperatureModel(name)) return false;
+    if (isKimiImmutableTemperatureModel(name, kimiContext)) return false;
     return !["gpt-5", "gpt-6", "o1", "o3", "o4"].some((token) => name.includes(token));
+  }
+
+  private kimiModelContext(): KimiModelContext {
+    return { provider: specName(this.spec), apiBase: this.apiBase || resolveDefaultApiBase(this.spec) };
   }
 
   buildKwargs(args: ChatArgs): Record<string, any> {
@@ -627,7 +636,7 @@ export class OpenAICompatProvider extends LLMProvider {
       messages: this.sanitizeMessages(messages, modelName),
     };
 
-    if (OpenAICompatProvider.supportsTemperature(modelName, reasoningEffort))
+    if (OpenAICompatProvider.supportsTemperature(modelName, reasoningEffort, this.kimiModelContext()))
       kwargs.temperature = temperature;
     const useMaxCompletionTokens = Boolean(this.spec?.supportsMaxCompletionTokens)
       || (specName(this.spec) === "custom" && customModelUsesMaxCompletionTokens(modelName));
@@ -777,7 +786,7 @@ export class OpenAICompatProvider extends LLMProvider {
       store: false,
       stream: false,
     };
-    if (OpenAICompatProvider.supportsTemperature(modelName, reasoningEffort))
+    if (OpenAICompatProvider.supportsTemperature(modelName, reasoningEffort, this.kimiModelContext()))
       body.temperature = args.temperature ?? this.generation.temperature;
     body.include = ["reasoning.encrypted_content"];
     if (reasoningEffort) body.reasoning = { effort: reasoningEffort };
@@ -1276,14 +1285,14 @@ export function modelSlug(modelName: string): string {
   return modelName.toLowerCase().split("/").at(-1) ?? modelName.toLowerCase();
 }
 
-function isKimiImmutableTemperatureModel(modelName: string): boolean {
+function isKimiImmutableTemperatureModel(modelName: string, kimiContext: KimiModelContext): boolean {
   const slug = modelSlug(modelName);
   return (
     slug.includes("kimi-k2.5") ||
     slug.includes("kimi-k2.6") ||
     slug.includes("k2.6-code-preview") ||
     slug.startsWith("kimi-k2.7-code") ||
-    slug.startsWith("kimi-k3")
+    isKimiK3ImmutableTemperatureModel(slug, kimiContext)
   );
 }
 

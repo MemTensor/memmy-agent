@@ -568,6 +568,65 @@ describe("memory LLM thinking configuration", () => {
     expect(requestBody(fetchMock)).not.toHaveProperty("temperature");
   });
 
+  it.each(["kimi-k3", "k3.1-pro-highspeed", "k3-256k", "moonshotai/kimi-k3.1"])(
+    "omits immutable temperature for Kimi K3 model %s",
+    async (model) => {
+      const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse({
+        choices: [{ message: { content: "ok" } }]
+      }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      await createLlmClient(llmConfig({
+        vendor: "kimi",
+        endpoint: "https://api.kimi.ai/coding/v1",
+        model,
+        temperature: 0.2
+      })).complete([{ role: "user", content: "summarize" }], {
+        operation: "test.kimi-k3",
+        temperature: 0
+      });
+
+      expect(requestBody(fetchMock)).toMatchObject({ model });
+      expect(requestBody(fetchMock)).not.toHaveProperty("temperature");
+    }
+  );
+
+  it("keeps temperature for bare k3 ids served by non-Kimi providers", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse({
+      choices: [{ message: { content: "ok" } }]
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createLlmClient(llmConfig({
+      endpoint: "https://compatible.example/v1",
+      model: "k3.1-pro-highspeed",
+      temperature: 0.2
+    })).complete([{ role: "user", content: "summarize" }], {
+      operation: "test.bare-k3-non-kimi",
+      temperature: 0
+    });
+
+    expect(requestBody(fetchMock)).toMatchObject({ temperature: 0 });
+  });
+
+  it("keeps temperature for models that only resemble Kimi K3 ids", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse({
+      choices: [{ message: { content: "ok" } }]
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createLlmClient(llmConfig({
+      endpoint: "https://compatible.example/v1",
+      model: "k30-chat",
+      temperature: 0.2
+    })).complete([{ role: "user", content: "summarize" }], {
+      operation: "test.not-k3",
+      temperature: 0
+    });
+
+    expect(requestBody(fetchMock)).toMatchObject({ temperature: 0 });
+  });
+
   it("maps Gemini controls and keeps non-disableable Gemini models thinking", async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse({
       candidates: [{ content: { parts: [{ text: "ok" }] } }]

@@ -487,6 +487,13 @@ describe("OpenAI-compatible request kwargs", () => {
     expect(OpenAICompatProvider.supportsTemperature("kimi-k2.5")).toBe(false);
     expect(OpenAICompatProvider.supportsTemperature("moonshotai/kimi-k2.6")).toBe(false);
     expect(OpenAICompatProvider.supportsTemperature("kimi-k3")).toBe(false);
+    expect(OpenAICompatProvider.supportsTemperature("kimi-k3.1")).toBe(false);
+    expect(OpenAICompatProvider.supportsTemperature("k3.1-pro-highspeed", null, { provider: "moonshot" })).toBe(false);
+    expect(OpenAICompatProvider.supportsTemperature("k3-256k", null, { apiBase: "https://api.kimi.ai/coding/v1" })).toBe(false);
+    // Bare k3 ids are only Kimi K3 on a Kimi provider / endpoint.
+    expect(OpenAICompatProvider.supportsTemperature("k3.1-pro-highspeed")).toBe(true);
+    expect(OpenAICompatProvider.supportsTemperature("k3.1-pro-highspeed", null, { provider: "openai" })).toBe(true);
+    expect(OpenAICompatProvider.supportsTemperature("k30", null, { provider: "moonshot" })).toBe(true);
 
     const kwargs = providerFor("openai", "gpt-5-chat").buildKwargs({
       messages: [{ role: "user", content: "hello" }],
@@ -764,6 +771,8 @@ describe("OpenAI-compatible request kwargs", () => {
     });
     expect(buildKwargsFor("moonshot", "kimi-k2.6", null)).not.toHaveProperty("temperature");
     expect(buildKwargsFor("moonshot", "kimi-k3", null)).not.toHaveProperty("temperature");
+    expect(buildKwargsFor("moonshot", "k3.1-pro-highspeed", null)).not.toHaveProperty("temperature");
+    expect(buildKwargsFor("openai", "k3.1-pro-highspeed", null)).toHaveProperty("temperature");
     expect(buildKwargsFor("openrouter", "moonshotai/kimi-k2.5", null)).not.toHaveProperty("extra_body");
     expect(buildKwargsFor("moonshot", "k2.6-code-preview", "high").extra_body).toEqual({ thinking: { type: "enabled" } });
     expect(buildKwargsFor("moonshot", "k2.6-code-preview", null)).not.toHaveProperty("temperature");
