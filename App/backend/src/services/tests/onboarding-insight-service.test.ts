@@ -1332,6 +1332,48 @@ describe("onboarding insight service", () => {
     }
   );
 
+  it.each([
+    ["k3.1-pro-highspeed", "custom", "https://api.kimi.com/coding/v1"],
+    ["kimi-k3", "openrouter", "https://openrouter.ai/api/v1"]
+  ])(
+    "omits immutable temperature for Kimi K3 model %s outside the legacy Moonshot provider gate (%s)",
+    async (model, providerName, baseUrl) => {
+      const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
+        choices: [{ message: { content: "kimi report" } }]
+      }), { status: 200 }));
+      const generator = createOpenAiCompatibleOnboardingInsightReportGenerator({
+        providerName,
+        baseUrl,
+        apiKey: "key",
+        model,
+        fetch: fetchImpl
+      });
+
+      await expect(generator.generateReport(generationInput())).resolves.toBe("kimi report");
+
+      const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+      expect(body).not.toHaveProperty("temperature");
+    }
+  );
+
+  it("keeps temperature for a bare k3 id on a non-Kimi provider", async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: "report" } }]
+    }), { status: 200 }));
+    const generator = createOpenAiCompatibleOnboardingInsightReportGenerator({
+      providerName: "custom",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "key",
+      model: "k3.1-pro-highspeed",
+      fetch: fetchImpl
+    });
+
+    await expect(generator.generateReport(generationInput())).resolves.toBe("report");
+
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+    expect(body).toHaveProperty("temperature");
+  });
+
   it("uses Anthropic messages API when the resolved agent task model is Anthropic", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
       content: [{ type: "text", text: "这是 Claude 生成的报告。" }]
