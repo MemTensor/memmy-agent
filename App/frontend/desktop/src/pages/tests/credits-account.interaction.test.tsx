@@ -231,6 +231,48 @@ it("opens both complete plans using fixed benefits and the shared account summar
   expect(client.latestApplication).not.toHaveBeenCalled();
 });
 
+it("animates a manual plan refresh until it completes and allows retry after failure", async () => {
+  const client = fixture();
+  await mount(client);
+  await act(async () => openPlans());
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    const request = Promise.withResolvers<typeof summary>();
+    client.summary.mockReturnValueOnce(request.promise);
+    await click("刷新权益");
+
+    const button = host.querySelector<HTMLButtonElement>('button[aria-label="刷新中"]')!;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    expect(button.querySelector("svg")?.getAttribute("class")).toContain("creditsRefreshSpin");
+    await act(async () => {
+      button.click();
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(button.disabled).toBe(true);
+    expect(client.summary).toHaveBeenCalledTimes(2);
+
+    await act(async () => { request.reject(new Error("offline")); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(button.disabled).toBe(false);
+    expect(host.textContent).toContain("套餐刷新失败，请重试。");
+
+    await click("刷新权益");
+    expect(button.disabled).toBe(true);
+    expect(host.textContent).not.toContain("已刷新当前权益");
+    await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+    expect(button.disabled).toBe(false);
+    expect(button.querySelector("svg")?.getAttribute("class")).not.toContain("creditsRefreshSpin");
+    expect(host.textContent).toContain("已刷新当前权益");
+    await act(async () => { await vi.advanceTimersByTimeAsync(2999); });
+    expect(host.textContent).toContain("已刷新当前权益");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(host.textContent).not.toContain("已刷新当前权益");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("opens a local questionnaire, keeps failed answers and retry ID, then refreshes the real Pro plan", async () => {
   const client = fixture(); const openExternal = vi.fn(); const previous=window.memmy;
   Object.defineProperty(window,"memmy",{value:{openExternal}, configurable:true});

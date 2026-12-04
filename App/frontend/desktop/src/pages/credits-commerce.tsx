@@ -1,7 +1,8 @@
 /** Plan benefits and the authenticated upgrade questionnaire. */
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { BookOpen, Brain, HardDrive, RefreshCw, Sparkles, Users } from "lucide-react";
 import { Button } from "../components/button.js";
+import type { MessageKey } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { CREDIT_GRANTS, creditCycleWindow, describeCreditPool } from "../app/credits-preview-quota.js";
 import { CreditApplicationModal } from "./credit-application-modal.js";
@@ -21,6 +22,8 @@ const PLAN_KNOWLEDGE_BENEFITS = {
   pro: { bases: 50, storageGiB: 50, membersPerBase: 10 },
 };
 
+const MIN_PLAN_REFRESH_MS = 450;
+
 function Benefit(props: { icon: ReactNode; children: ReactNode }) {
   return <li><span className={styles.benefitIcon}>{props.icon}</span><span>{props.children}</span></li>;
 }
@@ -32,9 +35,56 @@ export function CreditsPlansPage() {
   const summary = account.summary;
   const { demo, now, reload } = useCreditDemo(!account.live);
   const planCode = account.live ? summary?.plan.code.toLowerCase() : demo.plan;
+  const userId = state.account.userId;
   const [applicationOwner, setApplicationOwner] = useState<string | null>(null);
   const [applicationSuccess, setApplicationSuccess] = useState<string | null>(null);
-  const [refreshed, setRefreshed] = useState(false);
+  const [refresh, setRefresh] = useState<{
+    userId: string | null;
+    previousCompletion: Date | null;
+    startedAt: number;
+    result: MessageKey | null;
+  } | null>(null);
+  const currentRefresh = refresh?.userId === userId ? refresh : null;
+  const refreshing = currentRefresh !== null && !currentRefresh.result;
+  const refreshLabel = t(refreshing ? "credits.refreshing" : "credits.application.refresh");
+
+  useEffect(() => {
+    if (!refresh) return;
+    if (refresh.userId !== userId) {
+      setRefresh(null);
+      return;
+    }
+    if (refresh.result) return;
+    if (account.live && (account.loading || !account.completedAt || account.completedAt === refresh.previousCompletion)) return;
+
+    const remaining = Math.max(0, MIN_PLAN_REFRESH_MS - (performance.now() - refresh.startedAt));
+    const result = account.live && account.error
+      ? account.error === "auth" ? "credits.live.auth" : "credits.application.refreshFailed"
+      : "credits.application.refreshed";
+    const timeout = window.setTimeout(() => {
+      setRefresh({ ...refresh, result });
+    }, remaining);
+    return () => window.clearTimeout(timeout);
+  }, [account.completedAt, account.error, account.live, account.loading, refresh, userId]);
+
+  useEffect(() => {
+    if (currentRefresh?.result !== "credits.application.refreshed") return;
+    const timeout = window.setTimeout(() => setRefresh(null), 3000);
+    return () => window.clearTimeout(timeout);
+  }, [currentRefresh]);
+
+  function refreshPlan() {
+    if (refreshing) return;
+    setApplicationSuccess(null);
+    setRefresh({ userId, previousCompletion: account.completedAt, startedAt: performance.now(), result: null });
+    if (account.live) account.reload();
+    else reload();
+  }
+
+  const refreshStatus = currentRefresh?.result ? t(currentRefresh.result)
+    : applicationSuccess && applicationSuccess === userId
+      ? t("credits.application.activated") : "";
+
   const intl = import.meta.env.MEMMY_APP_EDITION === "intl";
   const formType = `${intl ? "INTL" : "CN"}_${language === "en-US" ? "EN" : "ZH"}` as const;
   const currentPrice = intl ? "$0" : "¥0";
@@ -46,19 +96,23 @@ export function CreditsPlansPage() {
   return <CreditsSettingsShell><div className={`${styles.detailContent} ${styles.commercePage}`}>
     <header className={styles.commerceHeader} aria-busy={account.live && !summary && account.loading}>
       <h1>{t("credits.plans.title")}</h1>
-      {planCode && <div className={styles.planStatus}>
-        <p>{t("credits.plans.currentLabel", { plan: t(planCode === "pro" ? "plan.pro.name" : "plan.free.name") })}</p>
-        <button type="button" className={styles.balanceRefresh} aria-label={t("credits.application.refresh")} title={t("credits.application.refresh")} onClick={() => { if (account.live) account.reload(); else reload(); setRefreshed(true); }}><RefreshCw size={15} aria-hidden="true" /></button>
-        <span className={styles.balanceLive} role="status">{applicationSuccess && applicationSuccess === state.account.userId ? t("credits.application.activated") : refreshed ? t("credits.application.refreshed") : ""}</span>
-      </div>}
-      {account.live && !summary && <div className={styles.planStatus}>
-        <p role={account.error && !account.loading ? "alert" : "status"} title={account.error ? t(account.error === "auth" ? "credits.live.auth" : "credits.live.error") : undefined}>
-          {t(account.loading ? "credits.plans.currentLoading" : "credits.plans.currentUnavailable")}
-        </p>
-        <button type="button" className={styles.balanceRefresh} aria-label={t("credits.balance.retry")} title={t("credits.balance.retry")} disabled={account.loading} onClick={account.reload}>
-          <RefreshCw size={15} className={account.loading ? styles.creditsRefreshSpin : undefined} aria-hidden="true" />
-        </button>
-      </div>}
+      <div className={styles.planStatus}>
+        <p role="status">{refreshing ? refreshLabel : refreshStatus}</p>
+        {planCode && <>
+          <p>{t("credits.plans.currentLabel", { plan: t(planCode === "pro" ? "plan.pro.name" : "plan.free.name") })}</p>
+          <button type="button" className={styles.balanceRefresh} aria-label={refreshLabel} title={refreshLabel} disabled={refreshing} aria-busy={refreshing} onClick={refreshPlan}>
+            <RefreshCw size={15} className={refreshing ? styles.creditsRefreshSpin : undefined} aria-hidden="true" />
+          </button>
+        </>}
+        {account.live && !summary && <>
+          <p role={account.error && !account.loading ? "alert" : "status"} title={account.error ? t(account.error === "auth" ? "credits.live.auth" : "credits.live.error") : undefined}>
+            {t(account.loading ? "credits.plans.currentLoading" : "credits.plans.currentUnavailable")}
+          </p>
+          <button type="button" className={styles.balanceRefresh} aria-label={t("credits.balance.retry")} title={t("credits.balance.retry")} disabled={account.loading || refreshing} onClick={refreshPlan}>
+            <RefreshCw size={15} className={account.loading || refreshing ? styles.creditsRefreshSpin : undefined} aria-hidden="true" />
+          </button>
+        </>}
+      </div>
     </header>
     <div className={styles.entitlementGrid} aria-label={t("credits.plans.title")}>
       {(["free", "pro"] as const).map(plan => {
@@ -76,7 +130,7 @@ export function CreditsPlansPage() {
             {pro && <s className={styles.planOriginalPrice}>{t("credits.plan.originalPrice", { price: originalPrice })}</s>}
           </div>
           {pro && (planCode === "free" || (account.live && !summary && !!account.error))
-            ? <Button className={styles.planAction} onClick={() => { setApplicationSuccess(null); setApplicationOwner(state.account.userId ?? "preview"); }}>{t("credits.application.open")}</Button>
+            ? <Button className={styles.planAction} onClick={() => { setApplicationSuccess(null); setRefresh(null); setApplicationOwner(state.account.userId ?? "preview"); }}>{t("credits.application.open")}</Button>
             : !pro && planCode === "free" && <Button className={styles.planAction} variant="secondary" onClick={() => dispatch(appActions.navigate("/main"))}>{t("credits.plan.useNow")}</Button>}
 
           <ul className={styles.benefitList}>
