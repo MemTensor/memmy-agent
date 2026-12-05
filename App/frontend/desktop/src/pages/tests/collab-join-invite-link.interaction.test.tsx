@@ -120,8 +120,9 @@ describe("join dialog opened from an invite link", () => {
   });
 
   /**
-   * 加入时改的名字要写回账号本身。本机显示的昵称（侧栏、看板头像、@ 菜单）读的是本地账号资料，
-   * 只交给云端加入接口，界面上看着改了、重启就回到旧名字。
+   * A name typed while joining is written into the account itself. Every nickname the app shows locally (the sidebar,
+   * the board's initials, the @ menu) reads the local account profile, so handing it only to the cloud's join call
+   * would look changed until the next restart.
    */
   it("writes a typed nickname into the account and only then reports it changed", async () => {
     const persistNickname = vi.fn(async () => ({ nickname: "张三" }));
@@ -136,7 +137,7 @@ describe("join dialog opened from an invite link", () => {
 
     expect(persistNickname).toHaveBeenCalledWith("张三");
     expect(onNicknameChanged).toHaveBeenCalledWith("张三");
-    // 写入成功时结果卡只报告结果，不提供名字没存上的提示。
+    // When the write succeeds the card reports the join only; it has nothing to say about a name that was not saved.
     expect(document.body.textContent).toContain("已加入");
     expect(document.body.textContent).not.toContain("昵称没有保存");
   });
@@ -152,7 +153,8 @@ describe("join dialog opened from an invite link", () => {
     await act(async () => button("加入项目")!.click());
     await flush();
 
-    // 加入本身已经成功，昵称没写进去只报在结果卡上，也不把界面改成与云端不一致的名字。
+    // The join itself succeeded, so a nickname that could not be saved only appears on the result card; the UI must
+    // not show a name the cloud does not have.
     expect(onNicknameChanged).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("昵称没有保存");
   });

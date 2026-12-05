@@ -662,7 +662,7 @@ export const zhCNMessages = {
   "collab.sessions.groupMore": "展开其余 {count} 个",
   "collab.sessions.groupLoading": "正在加载…",
   "collab.sessions.groupLess": "收起",
-  /* 板底：一次多加载十个成员的任务，每个成员五条，不必把整个项目的任务一次拉完 */
+  /* The board's footer: load ten more members' tasks at a time, five each, rather than pulling a whole project in one go */
   "collab.sessions.membersMore": "展开更多成员任务",
   "collab.sessions.membersLoading": "正在加载成员任务…",
   "collab.sessions.filterEmpty.search.title": "没有匹配「{query}」的任务",

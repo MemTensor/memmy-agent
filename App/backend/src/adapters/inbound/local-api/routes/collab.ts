@@ -61,7 +61,8 @@ const SessionListSchema = z.object({
   /** Members already loaded, so the next ask starts past them. */
   offsetMembers: z.coerce.number().int().min(0).max(10_000).optional(),
   /** One member's own section. */
-  // 账号 id 按字符串收：雪花 id 超出 JS 的安全整数范围，当成数字会丢精度、也会被 int() 拒掉。
+  // The account id arrives as a string: a snowflake id exceeds the safe integer range, so a number would lose
+  // digits and be rejected by int().
   memberId: z.string().regex(/^[1-9][0-9]{0,18}$/u).optional(),
   /** The project's most recent N sessions in one flat list, for callers that need an ordered list rather than sections. */
   recent: z.coerce.number().int().min(1).max(500).optional()
