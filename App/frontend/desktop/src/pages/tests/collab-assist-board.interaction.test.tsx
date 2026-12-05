@@ -354,9 +354,13 @@ describe("assists on the project board", () => {
     // A row that has not finished has no checkbox and does not count toward select-all.
     const runningRow = records().find((row) => row.textContent?.includes("还在跑"))!;
     expect(runningRow.querySelector("input[type='checkbox']")).toBeNull();
-    clickText("全选");
+    // Select all is a checkbox on the left of the toolbar, on the same line as the rows' own checkboxes.
+    const selectAll = document.querySelector<HTMLInputElement>("[role='dialog'] input[type='checkbox'][aria-label='全选']");
+    expect(selectAll).toBeTruthy();
+    act(() => selectAll!.click());
     await flush();
     expect(document.body.textContent).toContain("已选 2 个");
+    expect(document.querySelector<HTMLInputElement>("[role='dialog'] input[type='checkbox'][aria-label='取消全选']")?.checked).toBe(true);
 
     mocks.assistThreads.mockResolvedValue({ threads: [running], open: 1, retentionDays: 30, maxThreads: 100, prunedAt: null });
     clickTextIn("[role='dialog']", "删除");

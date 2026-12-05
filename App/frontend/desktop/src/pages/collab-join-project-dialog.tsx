@@ -33,7 +33,15 @@ export function CollabJoinProjectDialog(props: {
   const { clients } = useOptionalApiClients();
   const collab = useMemo(() => (clients ? createHttpCollabClient(clients.runtimeConfig) : null), [clients]);
   if (!collab) return null;
-  return <JoinProjectModal {...props} collab={collab} />;
+  return (
+    <JoinProjectModal
+      {...props}
+      collab={collab}
+      // The name this computer shows comes from the local account profile, so a nickname typed while joining has to
+      // be written back into the account and not only into the membership row in the cloud.
+      persistNickname={(nickname) => clients!.account.updateProfile({ nickname })}
+    />
+  );
 }
 
 /**
@@ -57,6 +65,11 @@ export function JoinProjectModal(props: {
    * should not paste it again.
    */
   initialReference?: string;
+  /**
+   * Saves the nickname into the signed-in account: the cloud join call renames the member, while everything shown on
+   * this computer reads the local account profile. Without this step the two disagree until the next sign-in.
+   */
+  persistNickname?: (nickname: string) => Promise<unknown>;
 }) {
   const { t } = useTranslation();
   const [reference, setReference] = useState("");
@@ -111,6 +124,21 @@ export function JoinProjectModal(props: {
     await loadInvite(reference);
   }
 
+  /**
+   * Writes the nickname into the account. A failure does not undo the join, which the cloud has already accepted:
+   * it is reported on the result card instead, and the name can be changed in Settings.
+   */
+  async function saveNickname(value: string): Promise<boolean> {
+    // A caller without an account client (previews and tests) has nothing to write to.
+    if (!props.persistNickname) return true;
+    try {
+      await props.persistNickname(value);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function chooseDirectory() {
     const picked = await window.memmy?.selectProjectDirectory?.().catch(() => null);
     if (picked && !picked.canceled) setDirectory(picked.path);
@@ -124,22 +152,24 @@ export function JoinProjectModal(props: {
     try {
       const wanted = nickname.trim();
       const result = await props.collab.joinProject(reference.trim(), directory ?? undefined, wanted || undefined);
-      // The nickname is already written in the cloud: update the local account state first, so the name changes
-      // without waiting for a refresh.
-      if (wanted) props.onNicknameChanged?.(wanted);
+      // The cloud already holds the new name; this computer has to hold it too, or the sidebar, the board and the
+      // avatars keep the old one.
+      const saved = wanted ? await saveNickname(wanted) : true;
+      if (wanted && saved) props.onNicknameChanged?.(wanted);
+      const nameNote = saved ? t("collab.join.joinedBody") : t("collab.join.nicknameNotSaved");
       if (result.status === "pending") {
         props.onApplied?.({ projectId: result.projectId, projectName: preview.projectName });
         props.onClose();
-        setResult({ tone: "success", title: t("collab.join.applied") });
+        setResult(saved
+          ? { tone: "success", title: t("collab.join.applied") }
+          : { tone: "warning", title: t("collab.join.applied"), body: nameNote });
         return;
       }
       if (result.project) {
         props.onClose();
-        setResult({
-          tone: "success",
-          title: t("collab.join.joined", { name: result.project.name }),
-          body: t("collab.join.joinedBody")
-        });
+        setResult(saved
+          ? { tone: "success", title: t("collab.join.joined", { name: result.project.name }), body: t("collab.join.joinedBody") }
+          : { tone: "warning", title: t("collab.join.joined", { name: result.project.name }), body: nameNote });
         props.onJoined(result.project);
       }
     } catch (cause) {

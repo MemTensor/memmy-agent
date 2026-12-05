@@ -1,4 +1,5 @@
 import { agentTaskActivity } from "../../../src/core/agent-runtime/task-activity.js";
+import Database from "better-sqlite3";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,6 +43,7 @@ const tmpDirs: string[] = [];
 const originalMemmyAgentConfig = process.env.MEMMY_CONFIG;
 const originalMemmyAgentDataDir = process.env.MEMMY_AGENT_DATA_DIR;
 const originalMemmyHome = process.env.MEMMY_HOME;
+const originalAppDatabase = process.env.MEMMY_APP_DATABASE;
 
 afterEach(async () => {
   await Promise.all(running.splice(0).map((channel) => channel.stop()));
@@ -57,6 +59,8 @@ afterEach(async () => {
   else process.env.MEMMY_AGENT_DATA_DIR = originalMemmyAgentDataDir;
   if (originalMemmyHome === undefined) delete process.env.MEMMY_HOME;
   else process.env.MEMMY_HOME = originalMemmyHome;
+  if (originalAppDatabase === undefined) delete process.env.MEMMY_APP_DATABASE;
+  else process.env.MEMMY_APP_DATABASE = originalAppDatabase;
 });
 
 describe("WebSocket HTTP route helpers", () => {
@@ -1887,6 +1891,20 @@ describe("WebSocket HTTP route helpers", () => {
     const deleteRoute = `/api/projects/${encodeURIComponent(project.id)}`;
     const linksDir = path.join(root, "projects", "online-project-1");
     fs.mkdirSync(linksDir, { recursive: true });
+    // The profile this machine cached at that account's last login, which is how the refusal names it.
+    const appDatabase = path.join(root, "app.sqlite");
+    process.env.MEMMY_APP_DATABASE = appDatabase;
+    {
+      const db = new Database(appDatabase);
+      db.exec(`
+        CREATE TABLE app_settings (id TEXT PRIMARY KEY, active_uuid TEXT);
+        CREATE TABLE cloud_accounts (user_id TEXT, nickname TEXT, phone TEXT, email TEXT);
+      `);
+      db.prepare("INSERT INTO app_settings (id, active_uuid) VALUES ('default', ?)").run("current-account");
+      db.prepare("INSERT INTO cloud_accounts (user_id, nickname, phone, email) VALUES (?, ?, ?, ?)")
+        .run("another-account", "孙落", "19921483685", null);
+      db.close();
+    }
 
     fs.writeFileSync(path.join(linksDir, "links.json"), JSON.stringify({
       projectId: "online-project-1",
@@ -1896,7 +1914,13 @@ describe("WebSocket HTTP route helpers", () => {
 
     const blocked = await channel.dispatchHttp(localConnection, { path: deleteRoute, method: "DELETE", headers });
     expect(blocked?.status).toBe(409);
-    expect(responseJson(blocked!)).toMatchObject({ code: "project_shared_elsewhere" });
+    expect(responseJson(blocked!)).toMatchObject({
+      code: "project_shared_elsewhere",
+      // The person is told which account to sign in, in the same shape as the account row in settings.
+      data: {
+        accounts: [{ accountId: "another-account", nickname: "孙落", identifier: "199****3685" }]
+      }
+    });
     // Being blocked means nothing was removed: the project is still in the local list.
     expect(projectStore.listActive().map((item) => item.id)).toContain(project.id);
 
@@ -1910,6 +1934,59 @@ describe("WebSocket HTTP route helpers", () => {
     const removed = await channel.dispatchHttp(localConnection, { path: deleteRoute, method: "DELETE", headers });
     expect(removed?.status).toBe(200);
     expect(projectStore.listActive().map((item) => item.id)).not.toContain(project.id);
+  });
+
+  it("reports a leftover binding of the current account so the desktop can clear it and retry", async () => {
+    // The sidebar hides "remove" for projects the current account still shares, and being removed by the owner
+    // leaves this computer pointing at a cloud project that no longer exists. Reaching the guard with only this
+    // account's binding therefore means a leftover: it is reported separately so the desktop re-reads the list
+    // (which releases it) instead of pointing at a "stop sharing" entry the interface does not show.
+    const root = tmpRoot();
+    process.env.MEMMY_AGENT_DATA_DIR = root;
+    process.env.MEMMY_HOME = root;
+    const projectFolder = path.join(root, "left-project");
+    fs.mkdirSync(projectFolder, { recursive: true });
+    const projectStore = new ProjectStore({ filePath: path.join(root, "webui", "projects.json") });
+    const project = projectStore.add(projectFolder, "blank", "被移出后的项目");
+    const channel = makeChannel({ projectStore });
+    channel.setSessionDeletionServices({
+      cronService: { removeWebuiJobsForSessionKeys: async () => undefined },
+    } as never);
+    const headers = withApiToken(channel);
+    const deleteRoute = `/api/projects/${encodeURIComponent(project.id)}`;
+
+    const appDatabase = path.join(root, "app.sqlite");
+    process.env.MEMMY_APP_DATABASE = appDatabase;
+    {
+      const db = new Database(appDatabase);
+      db.exec(`
+        CREATE TABLE app_settings (id TEXT PRIMARY KEY, active_uuid TEXT);
+        CREATE TABLE cloud_accounts (user_id TEXT, nickname TEXT, phone TEXT, email TEXT);
+      `);
+      db.prepare("INSERT INTO app_settings (id, active_uuid) VALUES ('default', ?)").run("current-account");
+      db.prepare("INSERT INTO cloud_accounts (user_id, nickname, phone, email) VALUES (?, ?, ?, ?)")
+        .run("current-account", "孙起", "15996303138", null);
+      db.close();
+    }
+
+    const linksDir = path.join(root, "projects", "online-project-2");
+    fs.mkdirSync(linksDir, { recursive: true });
+    fs.writeFileSync(path.join(linksDir, "links.json"), JSON.stringify({
+      projectId: "online-project-2",
+      accountId: "current-account",
+      localProjectId: project.id,
+    }), "utf8");
+
+    const blocked = await channel.dispatchHttp(localConnection, { path: deleteRoute, method: "DELETE", headers });
+    expect(blocked?.status).toBe(409);
+    expect(responseJson(blocked!)).toMatchObject({
+      code: "project_shared_stale",
+      data: {
+        accounts: [{ accountId: "current-account", nickname: "孙起", identifier: "159****3138" }]
+      }
+    });
+    // Still refused: the record is only cleared once the cloud list is read again.
+    expect(projectStore.listActive().map((item) => item.id)).toContain(project.id);
   });
 
   it("enforces bootstrap secrets even for localhost connections", () => {

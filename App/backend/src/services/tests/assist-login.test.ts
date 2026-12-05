@@ -46,6 +46,17 @@ describe("各 Agent 的登录命令", () => {
       .toEqual({ command: join(binDir, "codex"), args: ["login"] });
   });
 
+  it("signs in with the Codex executable already chosen for the assist", () => {
+    const home = workdir();
+    const binDir = join(adaptersDirectory(home), "node_modules", ".bin");
+    mkdirSync(binDir, { recursive: true });
+    script(binDir, "codex", "#!/bin/sh\nexit 0\n");
+    const codexExecutable = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+
+    expect(assistLoginCommand("codex", { home, codexExecutable }))
+      .toEqual({ command: codexExecutable, args: ["login"] });
+  });
+
   it("uses QwenWork's engine from the app bundle", () => {
     const root = workdir();
     const bundle = join(root, "QwenWorkCN.app");

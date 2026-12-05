@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalSessionReadError, type LocalSessionReader } from "../../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import {
   assistResultPreview,
@@ -15,8 +15,30 @@ import {
   type LocalAgentSession
 } from "../collab-service.js";
 
+const sessionListing = vi.hoisted(() => ({
+  directory: "",
+  afterRead: null as (() => void) | null
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    readdir: async (path: string, options: { withFileTypes: true }) => {
+      const entries = await fs.readdir(path, options);
+      if (path === sessionListing.directory && sessionListing.afterRead) {
+        const afterRead = sessionListing.afterRead;
+        sessionListing.afterRead = null;
+        afterRead();
+      }
+      return entries;
+    }
+  };
+});
+
 const roots: string[] = [];
 afterEach(() => {
+  sessionListing.afterRead = null;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -112,11 +134,12 @@ describe("collab service", () => {
   });
 
   it("quotes the task name so a pasted title does not read as an instruction", () => {
-    // The task title is the member's first sentence and is often an imperative. The share text wraps it as
-    // "shared task 「…」", so an agent on the other end sees it as the task name and does not run it locally again.
+    // The task title is the member's first sentence and is often an imperative. The share text wraps it in corner
+    // brackets after a "shared task" label, so an agent on the other end sees it as the task name and does not run
+    // it locally again.
     const link = `https://memmy.example/api/s/${cloudSession.id}`;
     expect(shareTextFor("查询本机 codex 版本", link)).toBe(`【Memmy】共享任务「查询本机 codex 版本」 ${link}`);
-    // The 「」 and line breaks in the title must not cut off the outer quotes.
+    // Corner brackets and line breaks inside the title must not cut off the outer quotes.
     expect(shareTextFor("重复分享返回「409」\n怎么办", "l")).toBe("【Memmy】共享任务「重复分享返回『409』 怎么办」 l");
     expect(shareTextFor("   ", "l")).toBe("【Memmy】共享任务 l");
     // The new text can still be handed straight to read and yields the task id.
@@ -341,6 +364,31 @@ describe("collab service", () => {
     expect(calls.find((call) => call.url.endsWith("/agent-sessions/available"))?.body).not.toMatchObject({ fresh: true });
   });
 
+  it.each([undefined, 1])("refreshes an older Claude share revision (%s) once, even without new activity", async (revision) => {
+    const at = "2026-10-22T01:00:00.000Z";
+    const claude = localSession("claude_code", "a1", "/repo", at);
+    const codex = localSession("codex", "c1", "/repo", at);
+    const { fetcher, calls } = linkFetch([claude, codex]);
+    const projectsDir = mkdtempSync(join(tmpdir(), "memmy-claude-resync-"));
+    roots.push(projectsDir);
+    const dir = join(projectsDir, "p-1");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "links.json"), JSON.stringify({
+      projectId: "p-1", accountId: "u-b", groups: [],
+      sessions: [claude, codex].map(({ sourceId, conversationId }) => ({ sourceId, conversationId })),
+      synced: Object.fromEntries([claude, codex].map((session) => [sessionKey(session), {
+        cloudSessionId: `id-${session.conversationId}`, groupId: "/repo", title: session.title, updatedAt: at,
+        ...(session.sourceId === "claude_code" ? { claudeTranscriptRevision: revision } : {})
+      }]))
+    }));
+    const svc = service(fetcher, { projectsDir });
+    expect(await svc.syncLinkedSessions()).toEqual({ uploaded: 1, removed: 0, failed: 0 });
+    expect(uploadedIds(calls)).toEqual(["a1"]);
+    calls.length = 0;
+    expect(await svc.syncLinkedSessions()).toEqual({ uploaded: 0, removed: 0, failed: 0 });
+    expect(uploadedIds(calls)).toEqual([]);
+  });
+
   it("re-uploads a session whose title changed, even when its turns did not", async () => {
     const local: LocalAgentSession[] = [
       { ...localSession("claude_code", "a1", "/repo", "2026-10-22T01:00:00.000Z"), title: "关于MemOS项目记忆这部分内容，算法这边提出了疑问" }
@@ -401,6 +449,39 @@ describe("collab service", () => {
     expect(await svc.syncLinkedSessions()).toEqual({ uploaded: 0, removed: 0, failed: 0 });
     expect(uploadedIds(calls)).toEqual([]);
     expect(await svc.getLinks("p-1")).toEqual({ groups: [], sessions: [] });
+  });
+
+  it("removes a batch concurrently and only unlinks confirmed removals", async () => {
+    const local = [
+      localSession("claude_code", "a1", "/repo", "2026-10-22T01:00:00.000Z"),
+      localSession("claude_code", "a2", "/repo", "2026-10-22T01:00:00.000Z")
+    ];
+    let releaseFirst!: () => void;
+    const first = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const { fetcher, calls } = fakeFetch({
+      "POST /api/v1/agent-sessions/available": () => ({ sessions: local, refreshing: false }),
+      "POST /api/v1/agent-sessions/read": () => ({ session: { title: "会话", turns: [] } }),
+      "PUT /api/collab/projects/p-1/sessions": (call) => ({
+        code: 0, data: { sessions: [{ id: `id-${(call.body as { sessions: Array<{ sourceSessionId: string }> }).sessions[0]!.sourceSessionId}` }] }
+      }),
+      "DELETE /api/collab/projects/p-1/sessions/id-a1": async () => {
+        await first;
+        return { code: 0, data: null };
+      },
+      "DELETE /api/collab/projects/p-1/sessions/id-a2": () => {
+        releaseFirst();
+        return new Response("{}", { status: 503 });
+      }
+    });
+    const svc = service(fetcher);
+    await svc.saveLinks("p-1", { groups: [{ sourceId: "claude_code", groupId: "/repo", excluded: [] }], sessions: [] });
+    await waitForUploads(svc, "p-1");
+
+    const result = await svc.removeSessions("p-1", ["id-a1", "id-a2", "id-a1"]);
+    expect(result.removed).toEqual(["id-a1"]);
+    expect(result.failed.map((failure) => failure.id)).toEqual(["id-a2"]);
+    expect(calls.filter((call) => call.method === "DELETE")).toHaveLength(2);
+    expect(await svc.getLinks("p-1")).toEqual({ groups: [{ sourceId: "claude_code", groupId: "/repo", excluded: ["a1"] }], sessions: [] });
   });
 
   it("retries only the failed unlink after a partial cloud deletion", async () => {
@@ -686,6 +767,74 @@ describe("collab service", () => {
     expect((await svc.listProjects()).projects[0]).toMatchObject({ id: "p-9", localProjectId: "local-9" });
   });
 
+  it("clears the links of a project the cloud no longer lists, so a member removed by the owner can remove it", async () => {
+    // Being removed by the owner, stopping the share on another computer, or an interrupted unshare leaves this
+    // computer pointing at a project the cloud no longer has. The sidebar then shows the local project as a plain
+    // one; without clearing the leftover, the removal guard reads it and refuses, naming a "stop sharing" entry the
+    // interface does not show.
+    const root = mkdtempSync(join(tmpdir(), "memmy-collab-"));
+    roots.push(root);
+    const projectsDir = join(root, "projects");
+    mkdirSync(join(projectsDir, "p-9"), { recursive: true });
+    const linksPath = join(projectsDir, "p-9", "links.json");
+    writeFileSync(linksPath, JSON.stringify({
+      projectId: "p-9",
+      accountId: "u-b",
+      localProjectId: "local-9",
+      sharedSessions: [],
+      removedSessions: [],
+      workingDirectory: "/tmp/local-9",
+      directoryChosen: true,
+      groups: [],
+      sessions: [],
+      synced: {}
+    }), "utf8");
+
+    const { fetcher } = fakeFetch({
+      "GET /api/collab/projects": () => ({ code: 0, data: { projects: [] } })
+    });
+    const svc = service(fetcher, { projectsDir });
+
+    expect(await svc.listProjects()).toEqual({ projects: [] });
+    const cleared = JSON.parse(readFileSync(linksPath, "utf8")) as Record<string, unknown>;
+    expect(cleared.localProjectId).toBeNull();
+    expect(cleared.sessions).toEqual([]);
+    // The folder stays remembered, so rejoining the same project runs there again.
+    expect(cleared.workingDirectory).toBe("/tmp/local-9");
+  });
+
+  it("keeps the links of a project the cloud still lists", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-collab-"));
+    roots.push(root);
+    const projectsDir = join(root, "projects");
+    mkdirSync(join(projectsDir, "p-9"), { recursive: true });
+    const linksPath = join(projectsDir, "p-9", "links.json");
+    writeFileSync(linksPath, JSON.stringify({
+      projectId: "p-9",
+      accountId: "u-b",
+      localProjectId: "local-9",
+      sharedSessions: [],
+      removedSessions: [],
+      workingDirectory: "/tmp/local-9",
+      directoryChosen: true,
+      groups: [],
+      sessions: [],
+      synced: {}
+    }), "utf8");
+
+    const { fetcher } = fakeFetch({
+      "GET /api/collab/projects": () => ({
+        code: 0,
+        data: { projects: [{ id: "p-9", name: "Memmy 开发", role: "member", memberCount: 2, sessionCount: 0, createdAt: null }] }
+      })
+    });
+    const svc = service(fetcher, { projectsDir });
+
+    expect((await svc.listProjects()).projects[0]).toMatchObject({ id: "p-9", localProjectId: "local-9" });
+    const kept = JSON.parse(readFileSync(linksPath, "utf8")) as Record<string, unknown>;
+    expect(kept.localProjectId).toBe("local-9");
+  });
+
   it("passes pending applications through, and leaves them out when the cloud does not know them", async () => {
     const { fetcher } = fakeFetch({
       "GET /api/collab/projects": () => ({
@@ -788,6 +937,68 @@ describe("collab service", () => {
     expect(upload.sessions[0]!.turns).toEqual([
       { question: "帮我看下部署", reply: "已确认可以部署。", steps: ["read_file"], startedAt: "2026-10-22T03:00:00.000Z" }
     ]);
+  });
+
+  it("shares a new task whose session file appears after listing the project's tasks", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-collab-home-"));
+    roots.push(root);
+    const agentSessions = join(root, "workspace", "sessions");
+    mkdirSync(agentSessions, { recursive: true });
+    const { fetcher, calls } = fakeFetch({
+      "PUT /api/collab/projects/p-9/sessions": () => ({ code: 0, data: { sessions: [{ id: "id-task-1" }] } })
+    });
+    const svc = service(fetcher, { projectsDir: join(root, "projects"), agentSessionsDir: agentSessions });
+    await svc.bindLocalProject("p-9", "local-9");
+    sessionListing.directory = agentSessions;
+    sessionListing.afterRead = () => writeMemmyTask(agentSessions, "task-1", "local-9", "新任务", [
+      { role: "user", content: "首条消息", timestamp: "2026-10-22T05:00:00.000Z" }
+    ]);
+
+    expect(await svc.setTaskSharing("p-9", "task-1", true)).toMatchObject({ shared: true, started: 1 });
+    expect(sessionListing.afterRead).toBeNull();
+    await waitForUploads(svc, "p-9");
+    expect(uploadedIds(calls)).toEqual(["task-1"]);
+    expect(await svc.getTaskSharing("p-9", "task-1")).toEqual({ shared: true, synced: true });
+
+    sessionListing.afterRead = () => writeMemmyTask(agentSessions, "task-2", "other-project", "其他项目的任务", []);
+    await expect(svc.setTaskSharing("p-9", "task-2", true)).rejects.toMatchObject({ code: "not_found" });
+    expect(sessionListing.afterRead).toBeNull();
+    expect(await svc.getTaskSharing("p-9", "task-2")).toEqual({ shared: false, synced: false });
+    expect(uploadedIds(calls)).toEqual(["task-1"]);
+  });
+
+  it("syncs a saved share once the first message is written, without other agent access", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-collab-home-"));
+    roots.push(root);
+    const agentSessions = join(root, "workspace", "sessions");
+    mkdirSync(agentSessions, { recursive: true });
+    const project = { id: "p-9", name: "测试项目" };
+    const boardSessions: Array<typeof cloudSession> = [];
+    const { fetcher, calls } = fakeFetch({
+      "PUT /api/collab/projects/p-9/sessions": () => {
+        boardSessions.push({ ...cloudSession, id: "id-task-1", projectId: "p-9", source: "memmy", title: "新任务" });
+        return { code: 0, data: { sessions: boardSessions } };
+      },
+      "GET /api/collab/projects/p-9/sessions": () => ({ code: 0, data: { project, sessions: boardSessions } })
+    });
+    const svc = service(fetcher, {
+      projectsDir: join(root, "projects"), agentSessionsDir: agentSessions,
+      agentAccess: async () => ({ granted: false, disabledAgents: [] })
+    });
+    await svc.bindLocalProject("p-9", "local-9");
+
+    expect(await svc.setTaskSharing("p-9", "task-1", true)).toEqual({ shared: true, synced: false, started: 0 });
+    expect(uploadedIds(calls)).toEqual([]);
+    expect((await svc.listSessions("p-9")).sessions).toEqual([]);
+    writeMemmyTask(agentSessions, "task-1", "local-9", "新任务", [
+      { role: "user", content: "首条消息", timestamp: "2026-10-22T05:00:00.000Z" }
+    ]);
+
+    expect(await svc.syncProjectTasks("p-9")).toEqual({ uploaded: 1, removed: 0, failed: 0 });
+    expect(uploadedIds(calls)).toEqual(["task-1"]);
+    expect(await svc.getTaskSharing("p-9", "task-1")).toEqual({ shared: true, synced: true });
+    expect((await svc.listSessions("p-9")).sessions).toMatchObject([{ id: "id-task-1", title: "新任务" }]);
+    expect(calls.some((call) => call.url.includes("/agent-sessions/"))).toBe(false);
   });
 
   it("titles a task without a generated title by its first question, not by the latest one", async () => {

@@ -1,6 +1,6 @@
 /**
- * The member assist host: polls the inbox, sends notifications, opens the authorization dialog and takes people to
- * where the assist lives.
+ * The member assist host: polls the inbox, opens the authorization dialog and takes people to where the assist
+ * lives.
  *
  * Mounted at the app root: collaboration projects work only in account mode, so this runs under the same
  * condition. The executor's requests are polled every 5 seconds — the cloud has no push channel, and invites and
@@ -8,8 +8,9 @@
  *
  * Assist lives in a project: when Memmy executes, it is a Memmy task in that project and the app enters it
  * directly after approval; when an external agent executes, it opens the project board and expands this assist on
- * the right. Notifications follow the request state: once a request is handled elsewhere (allowed in another place,
- * run automatically under a grant, withdrawn, expired), its notification is removed.
+ * the right. Requests that need her decision are put in front of her through the dialog itself, so nothing floats
+ * over the window for them; once a request is handled elsewhere (allowed in another place, run automatically under
+ * a grant, withdrawn, expired), the open dialog closes by itself.
  *
  * The requester is notified here too: for requests sent from an external agent, the agent often does not wait
  * for the result in that round, since the other side may be offline. When the result arrives and the agent has
@@ -25,7 +26,6 @@ import { useOptionalNotificationCenter } from "../components/notification-center
 import type { MessageKey } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { CollabAssistDialog } from "./collab-assist-dialog.js";
-import { assistAgentName } from "./collab-assist-view.js";
 
 /** Inbox polling interval: the same as the board, fast without being intrusive. */
 export const ASSIST_POLL_MS = 5_000;
@@ -36,15 +36,23 @@ function waitingForHer(item: AssistInboxItem): boolean {
 }
 
 /**
- * The time-limited grant is active but the check verdict still needs her look: her Memmy will not run it
- * automatically, so she picks an agent and authorizes.
+ * Whether this request has to be put in front of her in the authorization dialog right now.
  *
- * <p>It only counts once the verdict has landed: a request that just arrived has no verdict yet, so a dialog
- * then would make her sit through an empty run with no reason line. A check that could not complete (unavailable)
- * needs her too and counts here.</p>
+ * <p>Two cases, both decided by the cloud and neither needing an extra announcement:</p>
+ * <ul>
+ *   <li>{@code pending}: either no grant is in effect, or the grant is valid but the check verdict says she should
+ *       look first. The verdict case only counts once the verdict has landed — a request that just arrived has none,
+ *       and a dialog then would make her sit through an empty run with no reason line. A check that could not
+ *       complete (unavailable) counts here as well.</li>
+ *   <li>{@code confirm}: the same investigation asks again after a one-off grant, with no time-limited grant in
+ *       effect. When Memmy ran it and the task still exists the confirmation lives at the bottom of that task
+ *       instead, so only the rest opens the dialog.</li>
+ * </ul>
  */
-function needsHerDecision(item: AssistInboxItem): boolean {
-  if (item.status !== "pending" || !item.granted || item.autoRun) return false;
+function needsHerDecisionHere(item: AssistInboxItem): boolean {
+  if (item.status === "confirm") return !confirmsInTask(item);
+  if (item.status !== "pending" || item.autoRun) return false;
+  if (!item.granted) return true;
   const check = item.safety?.executor;
   return check != null && check.status !== "auto";
 }
@@ -131,18 +139,10 @@ export function CollabAssistHost(props: {
   openBoardRef.current = props.onOpenBoard;
   const [inbox, setInbox] = useState<AssistInboxItem[]>([]);
   const [dialogRequest, setDialogRequest] = useState<AssistInboxItem | null>(null);
-  /** Requests already notified as pending confirmation → notification id. Removed once the request is handled. */
-  const announced = useRef(new Map<string, string | null>());
   /** Requests whose authorization dialog has already opened automatically. */
   const prompted = useRef(new Set<string>());
   /** Requester results already notified: no duplicate even when local deletion fails. */
   const announcedOutcomes = useRef(new Set<string>());
-  /**
-   * A mirror of the guide state: the polling function must not reopen on a screen change, so it reads this instead of
-   * listing it as a dependency.
-   */
-  const demoQuietRef = useRef({ active: demoGuideActive, memberUserId: demoMemberUserId });
-  demoQuietRef.current = { active: demoGuideActive, memberUserId: demoMemberUserId };
 
   /**
    * Take the person to this assist: enter that task when Memmy executes, otherwise open the project board and expand
@@ -158,18 +158,6 @@ export function CollabAssistHost(props: {
     requestAssistFocus({ projectId: item.projectId, threadId: item.threadId });
     openBoardRef.current(project.localProjectId);
   }, []);
-
-  /**
-   * A confirmation notification was clicked: go into the task when the confirmation belongs there, otherwise open the
-   * authorization dialog.
-   */
-  const actOn = useCallback((item: AssistInboxItem) => {
-    if (confirmsInTask(item)) {
-      openAssist(item, true);
-      return;
-    }
-    setDialogRequest(item);
-  }, [openAssist]);
 
   /**
    * Requester side: a request sent by an external agent has a result the agent has not taken yet; notify once per
@@ -217,54 +205,23 @@ export function CollabAssistHost(props: {
       prompted.current.add(requested.id);
       setDialogRequest(requested);
     }
-    // Notifications follow the request state: requests no longer waiting on her lose their notification.
-    for (const [id, notificationId] of announced.current) {
-      if (next.some((item) => item.id === id && waitingForHer(item))) continue;
-      if (notificationId) notifications?.dismiss(notificationId);
-      announced.current.set(id, null);
-    }
-    // The grant is active but the verdict needs her confirmation: open the authorization dialog as for a request
-    // without a grant, once per request.
-    const asking = next.find((item) => needsHerDecision(item) && !prompted.current.has(item.id));
+    // Requests that need her decision all go through the same dialog, once each: a first request waiting for
+    // authorization, the same investigation asking again after a one-off grant, and a time-limited grant whose
+    // verdict demands a look. No separate announcement tells her to come and look, because the dialog already is
+    // that announcement.
+    const asking = next.find((item) => needsHerDecisionHere(item) && !prompted.current.has(item.id));
     if (asking) {
       prompted.current.add(asking.id);
       // Do not switch while a dialog is open: the choice she is making must not be interrupted.
       setDialogRequest((current) => current ?? asking);
     }
-    for (const item of next) {
-      // Pending-authorization requests are covered by the dialog and the pending entry point; time-limited requests
-      // whose verdict needs confirmation open above.
-      if (item.status === "pending") {
-        if (!item.granted && !prompted.current.has(item.id)) {
-          prompted.current.add(item.id);
-          setDialogRequest((current) => current ?? item);
-        }
-        continue;
-      }
-      if (item.status !== "confirm") continue;
-      if (announced.current.has(item.id)) continue;
-      // Do not send another notification while the guide is on this step: the guide card already states who asks her to
-      // do what, and a notification would only float over the scrim and nag once more; after skipping it also has to
-      // be removed separately. Requests from members other than the demo member notify as usual.
-      const quiet = demoQuietRef.current.active && item.requester.userId === demoQuietRef.current.memberUserId;
-      // Later assists waiting for confirmation are reached through a notification to the pending spot.
-      const notificationId = quiet ? null : notifications?.notify({
-        variant: "info",
-        title: t("collab.assist.notifyTitle", { name: item.requester.name }),
-        body: t("collab.assist.notifyConfirmBody", {
-          agent: assistAgentName(item.lastAgent ?? item.agent ?? item.grantAgent, t("collab.assist.executorFallback")),
-          issue: item.reason || item.title
-        }),
-        actionLabel: t("collab.assist.notifyConfirmAction"),
-        onAction: () => actOn(item)
-      }) ?? null;
-      announced.current.set(item.id, notificationId);
-    }
+    // Confirmation after a one-off grant, when Memmy ran the investigation and that task still exists: the
+    // confirmation belongs at the bottom of that task, so she is not pulled out of what she is doing. Opening that
+    // task shows the card; the board's waiting strip states it as well.
     return Boolean(requested);
-  }, [collab, enabled, notifications, t, actOn, announceOutcomes]);
+  }, [collab, enabled, announceOutcomes]);
 
   useEffect(() => {
-    announced.current.clear();
     prompted.current.clear();
     setInbox([]);
     setDialogRequest(null);
@@ -277,8 +234,8 @@ export function CollabAssistHost(props: {
    * The "wait for request" stop (including retry and back) clears the "already opened" record, so the dialog
    * returns when the person reaches the authorization screen again.
    * At every other moment — screen change, "skip this step", leaving the guide, the cloud ending it — the dialog
-   * and that notification close immediately. Otherwise they would linger until the next inbox poll (5 seconds), and
-   * the person would see "I clicked skip and the window is still there".
+   * closes immediately. Otherwise it would linger until the next inbox poll (5 seconds), and the person would see
+   * "I clicked skip and the window is still there".
    * The request itself is not denied or withdrawn on her behalf: denying is a separate decision, and the guide
    * withdraws it in "back".
    */
@@ -294,13 +251,11 @@ export function CollabAssistHost(props: {
     setDialogRequest((current) => (current && current.requester.userId === demoMemberUserId ? null : current));
     for (const item of inbox) {
       if (item.requester.userId !== demoMemberUserId) continue;
-      const notificationId = announced.current.get(item.id);
-      if (notificationId) notifications?.dismiss(notificationId);
       // Record it as "already shown" rather than deleting it: the request stays in the inbox for a second or two
       // after the demo finishes, and deleting it would open the dialog again.
-      announced.current.set(item.id, null);
+      prompted.current.add(item.id);
     }
-  }, [demoGuideActive, demoGuide.phase, demoMemberUserId, inbox, notifications]);
+  }, [demoGuideActive, demoGuide.phase, demoMemberUserId, inbox]);
 
   useEffect(() => {
     registerAssistInboxRefresh(poll);

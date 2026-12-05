@@ -183,7 +183,15 @@ describe("a cloud project whose local project was removed", () => {
   it("tells the person why removing a project failed instead of doing nothing", async () => {
     // The board has no place to show an operation error: if a failed delete is not announced separately,
     // all the person sees is a click that did nothing.
-    mocks.mutateProject.mockResolvedValue({ status: "rejected", code: "project_shared_elsewhere" });
+    mocks.mutateProject.mockResolvedValue({
+      status: "rejected",
+      code: "project_shared_elsewhere",
+      data: {
+        sharedProject: {
+          accounts: [{ accountId: "2117953314485960706", nickname: "孙落", identifier: "199****3685" }]
+        }
+      }
+    });
 
     await act(async () => {
       root.render(
@@ -224,11 +232,68 @@ describe("a cloud project whose local project was removed", () => {
     expect(mocks.mutateProject).toHaveBeenCalledWith({ kind: "delete", projectId: ALIVE_PROJECT.id });
     // The reason is written next to the confirmation and the dialog stays open: the person already confirmed
     // once and must not be pushed back to the page to hunt for the reason elsewhere.
-    expect(document.body.textContent).toContain("先在共享它的账号里停止共享");
+    const reason = "这个项目还关联着「孙落 199****3685」的协作项目，先在这个账号里停止共享";
+    expect(document.body.textContent).toContain(reason);
     expect(document.body.textContent).toContain("磁盘上的文件夹不会被删除");
-    expect(document.querySelector(".confirm-dialog__error")?.textContent).toBe(
-      "这个项目还关联着协作项目，先在共享它的账号里停止共享"
-    );
+    // The account is named the way the account row in settings reads: nickname plus the masked phone.
+    expect(document.querySelector(".confirm-dialog__error")?.textContent).toBe(reason);
+  });
+
+  it("clears a leftover binding of this account and retries the removal once", async () => {
+    // Removed by the owner, the shared project is gone from the cloud list while this computer still points at it:
+    // the sidebar shows a plain local project and the removal is refused. Instead of telling the person to stop
+    // sharing something the interface does not show, the dialog re-reads the list (which releases the leftover) and
+    // retries once.
+    cloudProjects = [];
+    mocks.mutateProject
+      .mockResolvedValueOnce({
+        status: "rejected",
+        code: "project_shared_stale",
+        data: {
+          sharedProject: {
+            accounts: [{ accountId: "account-1", nickname: "孙起", identifier: "159****3138" }]
+          }
+        }
+      })
+      .mockResolvedValueOnce({ status: "committed", project: null, deletedSessionKeys: [] });
+
+    await act(async () => {
+      root.render(
+        <AppStateProvider>
+          <ApiClientsContext.Provider value={{ clients, setClients: () => undefined }}>
+            <TaskBusProvider>
+              <I18nProvider language="zh-CN">
+                <NotificationCenterProvider>
+                  <Shell />
+                </NotificationCenterProvider>
+              </I18nProvider>
+            </TaskBusProvider>
+          </ApiClientsContext.Provider>
+        </AppStateProvider>
+      );
+    });
+    await flush();
+
+    const row = document.querySelector<HTMLElement>(".app-frame-project-row__main");
+    expect(row, "侧栏应已渲染项目行").toBeTruthy();
+    await act(async () => {
+      row!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 40, clientY: 300 }));
+    });
+    await flush();
+    const removeItem = Array.from(document.querySelectorAll<HTMLElement>("button"))
+      .find((element) => element.textContent?.trim() === "移除项目");
+    await act(async () => removeItem!.click());
+    await flush();
+    const confirmButton = Array.from(document.querySelectorAll<HTMLElement>("button"))
+      .find((element) => element.textContent?.trim() === "移除");
+    await act(async () => confirmButton!.click());
+    await flush();
+
+    // Two attempts at most, and the second one removed the project: the dialog is gone and no reason is shown.
+    expect(mocks.mutateProject).toHaveBeenCalledTimes(2);
+    const titles = Array.from(document.querySelectorAll<HTMLElement>("h3, h2, [role=dialog]"))
+      .map((element) => element.textContent ?? "");
+    expect(titles.some((title) => title.includes("移除项目"))).toBe(false);
   });
 
   it("leaves a project alone while its local project is still there", async () => {

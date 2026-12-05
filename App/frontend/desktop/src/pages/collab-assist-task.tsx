@@ -174,12 +174,20 @@ export function CollabAssistTaskDock(props: { view: AssistTaskView; collab: Coll
   const executing = view.executing;
   const thread = executing?.thread ?? null;
   const pendingConfirm = executing?.confirm ?? null;
+  // The candidate list has to be requested on every render: this dock is mounted from the very first render of the
+  // task page and only shows its card once a request is waiting for confirmation, so a hook called after the early
+  // return below would change the number of hooks between renders and throw React error #310 on arrival.
+  const choice = useAssistAgentChoice(
+    collab,
+    pendingConfirm?.projectId ?? null,
+    pendingConfirm?.requester.userId ?? null,
+    pendingConfirm !== null
+  );
   if (!thread || !pendingConfirm) return null;
   // No more switching after this screen: the closure works on the same request.
   const confirm = pendingConfirm;
   // Who executes on confirm: the same candidates as the authorization dialog — reuse the previous agent if it can
   // still run, otherwise the default one.
-  const choice = useAssistAgentChoice(collab, confirm.projectId, confirm.requester.userId, true);
   const confirmAgent = pickAssistAgent(choice, confirm.lastAgent ?? thread.agent ?? null);
 
   async function decide(decision: ConfirmDecision) {

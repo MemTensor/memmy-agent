@@ -259,7 +259,7 @@
 .row[data-busy="true"] { opacity: 0.6; }
 .row[data-busy="true"] .checkbox { cursor: progress; }
 
-/* 已关联的行不随容量变灰：它是当前状态，不是选不动的候选。 */
+/* A linked row does not grey out with the capacity count: it is the current state, not a choice that cannot be picked. */
 .row[data-linked="true"][data-disabled="true"] { opacity: 1; }
 .row[data-linked="true"]:hover:not([data-disabled="true"]) {
   background: color-mix(in srgb, var(--color-text-ink) 3%, var(--color-background-paper));

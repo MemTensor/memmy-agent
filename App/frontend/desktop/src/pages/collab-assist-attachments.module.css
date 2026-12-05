@@ -1,4 +1,4 @@
-/* 协助请求附件的列表：一行一个文件，展开后是该文件的只读原文。 */
+/* Attachment list of an assist request: one file per row, expanding to that file's read-only source text. */
 
 .list {
   display: flex;
