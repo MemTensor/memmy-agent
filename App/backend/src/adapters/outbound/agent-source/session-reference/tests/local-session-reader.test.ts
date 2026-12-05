@@ -90,13 +90,13 @@ describe("local session reader", () => {
         message("codex", "new-other", "user", "别的仓库的分享", "2026-10-21T10:00:00.000Z", "/elsewhere"),
         message("codex", "old-here", "user", "同仓库旧会话", "2026-10-19T10:00:00.000Z", "/repo/App")
       ]),
-      fakeAdapter("claude_code", "Claude Code", [message("claude_code", "new-here", "user", "同仓库新会话", "2026-10-21T09:00:00.000Z", "/repo")])
+      fakeAdapter("pi", "Pi", [message("pi", "new-here", "user", "同仓库新会话", "2026-10-21T09:00:00.000Z", "/repo")])
     ]);
 
     expect((await reader.available({ cwd: "/repo" })).sessions.map((session) => session.conversationId))
       .toEqual(["new-here", "old-here", "new-other"]);
     expect((await reader.available({ query: "分享" })).sessions.map((session) => session.conversationId)).toEqual(["new-other"]);
-    expect((await reader.available({ sourceIds: ["claude_code"] })).sessions.map((session) => session.conversationId)).toEqual(["new-here"]);
+    expect((await reader.available({ sourceIds: ["pi"] })).sessions.map((session) => session.conversationId)).toEqual(["new-here"]);
   });
 
   it("keeps listing other agents when one source fails", async () => {
@@ -141,15 +141,15 @@ describe("local session reader", () => {
   });
 
   it("reads one session's turns with replies and tool steps, without injected context", async () => {
-    const reader = readerWith([fakeAdapter("claude_code", "Claude Code", [
-      message("claude_code", "s-1", "user", "<memmy_memory_context>旧记忆</memmy_memory_context>修复权限弹窗卡死", "2026-10-21T07:00:00.000Z", "/repo"),
-      message("claude_code", "s-1", "tool", "Tool: Bash\n\nInput: ls", "2026-10-21T07:00:01.000Z", "/repo", { toolName: "Bash" }),
-      message("claude_code", "s-1", "tool", "Tool: Edit\n\nInput: {}", "2026-10-21T07:00:03.000Z", "/repo"),
-      message("claude_code", "s-1", "assistant", "检测请求加了超时。", "2026-10-21T07:00:04.000Z", "/repo"),
-      message("claude_code", "s-2", "user", "别的会话", "2026-10-21T08:00:00.000Z", "/repo")
+    const reader = readerWith([fakeAdapter("pi", "Pi", [
+      message("pi", "s-1", "user", "<memmy_memory_context>旧记忆</memmy_memory_context>修复权限弹窗卡死", "2026-10-21T07:00:00.000Z", "/repo"),
+      message("pi", "s-1", "tool", "Tool: Bash\n\nInput: ls", "2026-10-21T07:00:01.000Z", "/repo", { toolName: "Bash" }),
+      message("pi", "s-1", "tool", "Tool: Edit\n\nInput: {}", "2026-10-21T07:00:03.000Z", "/repo"),
+      message("pi", "s-1", "assistant", "检测请求加了超时。", "2026-10-21T07:00:04.000Z", "/repo"),
+      message("pi", "s-2", "user", "别的会话", "2026-10-21T08:00:00.000Z", "/repo")
     ])]);
 
-    const session = await reader.read({ sourceId: "claude_code", conversationId: "s-1" });
+    const session = await reader.read({ sourceId: "pi", conversationId: "s-1" });
 
     expect(session.title).toBe("修复权限弹窗卡死");
     expect(session.turns).toEqual([{
@@ -158,7 +158,7 @@ describe("local session reader", () => {
       steps: ["Bash", "Edit"],
       startedAt: "2026-10-21T07:00:00.000Z"
     }]);
-    await expect(reader.read({ sourceId: "claude_code", conversationId: "missing" })).rejects.toThrow(/Session not found/u);
+    await expect(reader.read({ sourceId: "pi", conversationId: "missing" })).rejects.toThrow(/Session not found/u);
     await expect(reader.read({ sourceId: "nope", conversationId: "s-1" })).rejects.toThrow(/Unknown agent source/u);
   });
 
@@ -304,15 +304,15 @@ describe("local session reader", () => {
   });
 
   it("uses the title the agent generated, not the first sentence the person typed", async () => {
-    const reader = readerWith([fakeAdapter("claude_code", "Claude Code", [
-      message("claude_code", "s-1", "user", "关于MemOS项目记忆这部分内容，算法这边提出了疑问，也是我心中的疑问", "2026-10-21T07:00:00.000Z", "/repo"),
-      message("claude_code", "s-1", "assistant", "先看写入时机。", "2026-10-21T07:00:04.000Z", "/repo", {}, "Memmy项目协作记忆方案"),
-      message("claude_code", "s-1", "user", "那 conversation_id 呢？", "2026-10-21T07:05:00.000Z", "/repo", {}, "Memmy项目协作记忆方案")
+    const reader = readerWith([fakeAdapter("pi", "Pi", [
+      message("pi", "s-1", "user", "关于MemOS项目记忆这部分内容，算法这边提出了疑问，也是我心中的疑问", "2026-10-21T07:00:00.000Z", "/repo"),
+      message("pi", "s-1", "assistant", "先看写入时机。", "2026-10-21T07:00:04.000Z", "/repo", {}, "Memmy项目协作记忆方案"),
+      message("pi", "s-1", "user", "那 conversation_id 呢？", "2026-10-21T07:05:00.000Z", "/repo", {}, "Memmy项目协作记忆方案")
     ])]);
 
     const listed = (await reader.available({})).sessions;
     expect(listed[0]?.title).toBe("Memmy项目协作记忆方案");
-    expect((await reader.read({ sourceId: "claude_code", conversationId: "s-1" })).title).toBe("Memmy项目协作记忆方案");
+    expect((await reader.read({ sourceId: "pi", conversationId: "s-1" })).title).toBe("Memmy项目协作记忆方案");
   });
 
   it("keeps the last title the agent wrote, and falls back when it wrote none", async () => {

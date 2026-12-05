@@ -12,6 +12,7 @@ import { dirname, join, posix, win32 } from "node:path";
 import { loadCollabAgents, submittedConversationId } from "./collab-added-agents.js";
 import { locateRecordFile, readRecordFile, type RecordBinding } from "./collab-record-file.js";
 import type { ApiErrorCode } from "./error-envelope.js";
+import { CLAUDE_CODE_SOURCE_ID } from "../adapters/outbound/agent-source/session-reference/claude-session-file.js";
 import { ARCHIVED_SESSION_TEXT, LocalSessionReadError, type LocalSessionReader } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import {
   formatAdded,
@@ -90,6 +91,8 @@ async function locateWithinDeadline(input: Parameters<typeof locateRecordFile>[0
  */
 const READ_MANY_CHUNK = 20;
 const LINKS_FILE = "links.json";
+/** Older Claude snapshots may mix files or omit the fork's copied history. */
+const CLAUDE_TRANSCRIPT_REVISION = 2;
 /**
  * The number of tasks each member can share within a project, delivered by the cloud with the project list
  * (`collab.limits.sessions-per-member`). The default matches the cloud's CollabLimits and is used only when an
@@ -533,6 +536,8 @@ interface SyncedSession {
    * from the agent itself, which is what makes the next sync refresh them.
    */
   title?: string;
+  /** Revision of the Claude collaboration reader used to produce this snapshot. */
+  claudeTranscriptRevision?: number;
 }
 
 interface StoredLinks extends CollabLinks {
@@ -1356,8 +1361,10 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       .slice(0, sessionsPerMember)
       .filter((session) => {
         const synced = stored.synced[sessionKey(session)];
+        const staleClaudeSnapshot = session.sourceId === CLAUDE_CODE_SOURCE_ID
+          && (synced?.claudeTranscriptRevision ?? 0) < CLAUDE_TRANSCRIPT_REVISION;
         // A retitled session needs a new upload even when its turns did not change: the board shows the title.
-        return !synced || isNewer(session.updatedAt, synced.updatedAt) || session.title !== synced.title;
+        return !synced || staleClaudeSnapshot || isNewer(session.updatedAt, synced.updatedAt) || session.title !== synced.title;
       });
   }
 
@@ -1393,7 +1400,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
             updatedAt: session.updatedAt,
             groupId: session.group?.id ?? null,
             // The listed title is what the next sync compares against, so a retitled session uploads once more.
-            title: session.title
+            title: session.title,
+            ...(session.sourceId === CLAUDE_CODE_SOURCE_ID ? { claudeTranscriptRevision: CLAUDE_TRANSCRIPT_REVISION } : {})
           };
           result.uploaded += 1;
         } catch (error) {
@@ -3546,6 +3554,7 @@ function parseStoredLinks(content: string): StoredLinks | null {
         updatedAt: text(entry.updatedAt),
         groupId: nullableText(entry.groupId),
         ...(nullableText(entry.title) === null ? {} : { title: text(entry.title) }),
+        ...(typeof entry.claudeTranscriptRevision === "number" ? { claudeTranscriptRevision: entry.claudeTranscriptRevision } : {}),
         // A task bound to a local record file must survive a read, otherwise the next sync stops following the file.
         ...(sourcePath && text(source.reader)
           ? {

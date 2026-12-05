@@ -4,12 +4,11 @@
  * the backend's own agent adapters, so online projects do not depend on the Memory service.
  */
 import { statSync } from "node:fs";
-import { basename } from "node:path";
-import { discoverClaudeCodeSessions } from "@memmy/agent-source-readers/adapters/claude-code/project-discovery";
 import type { SourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { rankLocalSessions } from "./local-session-rank.js";
 import { canReadArchive, readArchivedSession } from "./archived-rollout.js";
+import { CLAUDE_CODE_SOURCE_ID, discoverClaudeSessionFiles } from "./claude-session-file.js";
 import { readClaudeSessionFile } from "./claude-transcript.js";
 import { readRecentSessionsFromMetadata } from "./session-metadata/index.js";
 import { createSessionGrouper, type LocalSessionGroup, type SessionGrouper } from "./session-group.js";
@@ -46,9 +45,6 @@ const DEFAULT_AVAILABLE_LIMIT = 50;
 const MAX_AVAILABLE_LIMIT = 500;
 /** Sessions one batch read may ask for; their turns all travel in one response. */
 export const MAX_READ_MANY = 50;
-
-/** Claude Code's source id, used where its store needs a reader of its own. */
-const CLAUDE_CODE_SOURCE_ID = "claude_code";
 
 /** One question and everything the agent did until the next question. */
 export interface LocalSessionTurn {
@@ -508,6 +504,17 @@ export async function readRecentSessions(
     }
     const grouper = createSessionGrouper(adapter);
     const window = recentScanWindow(limit);
+    if (adapter.descriptor.sourceId === CLAUDE_CODE_SOURCE_ID) {
+      // Do not fall back to the shared scan: it can make a fork containing only inherited rows look like its parent.
+      const files = await discoverClaudeSessionFiles(adapter.descriptor.dataPath, window);
+      const sessions: LocalSession[] = [];
+      for (const file of files.values()) {
+        const session = await readClaudeSessionFile(adapter, grouper, file.sessionFilePath, file.workspacePath);
+        if (session) sessions.push(session);
+        if (sessions.length >= limit) break;
+      }
+      return sessions;
+    }
     const builders = new Map<string, SessionBuilder>();
     for await (const message of adapter.scan({ order: "recent_first", maxScanTargets: window, maxConversations: window, fullHistory: true })) {
       let builder = builders.get(message.conversationId);
@@ -541,25 +548,30 @@ function recentScanWindow(limit: number): number {
   return Math.min(WIDE_SESSIONS_PER_SOURCE, limit * RECENT_SCAN_FACTORS[RECENT_SCAN_FACTORS.length - 1]!);
 }
 
-/**
- * Reads the requested conversations in one pass over the recent window, then one wider pass for any that are older.
- * Only requested conversations are built; the others in the window are skipped as they stream past.
- */
-/**
- * Reads the given conversations: first those whose file is already known, then the rest by walking the recent window.
- *
- * @param locate Answers with a conversation's file when an index knows it; the file is then read on its own.
- */
+/** Reads only the requested conversations, by file for Claude and by scanning the recent window for other agents. */
 async function readSessions(
   adapter: SourceAdapter,
   conversationIds: readonly string[],
   recentLimit: number
 ): Promise<LocalSessionBatch> {
   try {
-    if (!(await adapter.detect())) {
+    if (!conversationIds.length || !(await adapter.detect())) {
       return { sessions: [], missing: [...conversationIds], unreadable: [] };
     }
     const grouper = createSessionGrouper(adapter);
+    if (adapter.descriptor.sourceId === CLAUDE_CODE_SOURCE_ID) {
+      // Choose the owner file before parsing its contents; the shared scan can conflate rows from multiple files.
+      const byId = await discoverClaudeSessionFiles(adapter.descriptor.dataPath, WIDE_SESSIONS_PER_SOURCE);
+      const sessions: LocalSession[] = [];
+      const missing: string[] = [];
+      for (const id of conversationIds) {
+        const file = byId.get(id);
+        const session = file && await readClaudeSessionFile(adapter, grouper, file.sessionFilePath, file.workspacePath);
+        if (session) sessions.push(session);
+        else missing.push(id);
+      }
+      return { sessions, missing, unreadable: [] };
+    }
     const found: LocalSession[] = [];
     let remaining = new Set(conversationIds);
     for (const limit of [recentLimit, WIDE_SESSIONS_PER_SOURCE]) {
@@ -582,46 +594,10 @@ async function readSessions(
       }
       remaining = new Set([...remaining].filter((id) => !builders.has(id)));
     }
-    // Claude Code only marks a prompt as human in files written from 2.1.183 on; an older task reads as empty in the
-    // scan, yet it still exists in the agent and can be opened there. Reading it here keeps it listable and
-    // uploadable instead of reporting it as gone.
-    if (remaining.size && adapter.descriptor.sourceId === CLAUDE_CODE_SOURCE_ID) {
-      const relisted = await readClaudeSessionsDirectly(adapter, grouper, [...remaining], recentLimit);
-      found.push(...relisted);
-      const readIds = new Set(relisted.map((session) => session.conversationId));
-      remaining = new Set([...remaining].filter((id) => !readIds.has(id)));
-    }
     return { sessions: found, missing: [...remaining], unreadable: [] };
   } catch {
     return { sessions: [], missing: [...conversationIds], unreadable: [] };
   }
-}
-
-/**
- * Reads the sessions the scan could not open straight from their own files.
- *
- * <p>Discovery uses the same function the scan does, so the file it opens is exactly the one Claude Code would.</p>
- */
-async function readClaudeSessionsDirectly(
-  adapter: SourceAdapter,
-  grouper: SessionGrouper,
-  conversationIds: readonly string[],
-  recentLimit: number
-): Promise<LocalSession[]> {
-  const files = await discoverClaudeCodeSessions({
-    root: adapter.descriptor.dataPath,
-    order: "recent_first",
-    maxSessions: recentScanWindow(recentLimit)
-  }).catch(() => []);
-  const byId = new Map(files.map((file) => [basename(file.sessionFilePath, ".jsonl"), file.sessionFilePath]));
-  const sessions: LocalSession[] = [];
-  for (const conversationId of conversationIds) {
-    const filePath = byId.get(conversationId);
-    if (!filePath) continue;
-    const session = await readClaudeSessionFile(adapter, grouper, conversationId, filePath);
-    if (session) sessions.push(session);
-  }
-  return sessions;
 }
 
 function toCandidate(session: LocalSession): LocalSessionCandidate {

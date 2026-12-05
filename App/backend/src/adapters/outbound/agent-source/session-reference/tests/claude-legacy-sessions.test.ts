@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import { createClaudeCodeSourceAdapter } from "@memmy/agent-source-readers/adapters/claude-code/index";
 import { claudeQuestionText } from "../claude-question.js";
 import { readClaudeSessionFile } from "../claude-transcript.js";
 import { createSourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
-import { createLocalSessionReader } from "../local-session-reader.js";
+import { createLocalSessionReader, readRecentSessions } from "../local-session-reader.js";
 import { createSessionGrouper } from "../session-group.js";
 import { listJsonlSessions } from "../session-metadata/jsonl-facts.js";
 import { planJsonlSessions } from "../session-metadata/jsonl-sources.js";
@@ -117,18 +118,16 @@ describe("claude sessions written before prompts were marked", () => {
     }
   });
 
-  it("answers an upload for a task the scan itself cannot open", async () => {
+  it("reads an old task directly for upload", async () => {
     const root = await mkdtemp(join(tmpdir(), "claude-legacy-batch-"));
     try {
       const project = join(root, "-repo-saas");
       await mkdir(project, { recursive: true });
       await writeFile(join(project, "session-1.jsonl"), [
-        legacyUser("saas 方案 review", "2026-11-10T09:00:00.000Z"),
+        { ...legacyUser("saas 方案 review", "2026-11-10T09:00:00.000Z"), sessionId: undefined },
         assistant("已经读过两份文档", "2026-11-10T09:01:00.000Z")
       ].map((row) => JSON.stringify(row)).join("\n"));
 
-      // The scan is the memory module's reader, which opens nothing in this file: the batch read has to fall back
-      // to the collaboration side's own reader instead of reporting the task as gone.
       const reader = createLocalSessionReader({
         registry: createSourceRegistry([adapterAt(root)]),
         snapshotTtlMs: 0
@@ -159,7 +158,7 @@ describe("claude sessions written before prompts were marked", () => {
       ].map((row) => JSON.stringify(row)).join("\n"));
 
       const adapter = adapterAt(root);
-      const session = await readClaudeSessionFile(adapter, createSessionGrouper(adapter), "session-1", filePath);
+      const session = await readClaudeSessionFile(adapter, createSessionGrouper(adapter), filePath);
       expect(session).not.toBeNull();
       expect(session!.title).toBe("saas 方案 review");
       expect(session!.lastQuestion).toBe("顺便看下管理端技术方案");
@@ -169,5 +168,103 @@ describe("claude sessions written before prompts were marked", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+/** A desktop fork copies the record objects as-is, including their IDs and title metadata. */
+async function withForkedSessions(run: (root: string, parentFile: string) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "claude-fork-"));
+  try {
+    const project = join(root, "-repo-saas");
+    await mkdir(project, { recursive: true });
+    const copied = Array.from({ length: 301 }, (_, index) => {
+      const time = new Date(Date.UTC(2026, 10, 10, 9, index)).toISOString();
+      return [markedUser(`Parent history ${index + 1}`, time), assistant(`Parent reply ${index + 1}`, time)];
+    }).flat();
+    const inherited = [...copied, { type: "custom-title", sessionId: "session-1", customTitle: "Parent title" }];
+    const parentFile = join(project, "session-1.jsonl");
+    await writeFile(parentFile, jsonl(inherited));
+    // Including a draft with only copied history verifies that the fallback must not list it as a real task.
+    const forkFile = join(project, "session-2.jsonl");
+    await writeFile(forkFile, jsonl([
+      ...inherited,
+      { ...markedUser("Fork question", "2026-12-01T09:01:00.000Z"), sessionId: "session-2" },
+      { ...assistant("Fork reply", "2026-12-01T09:02:00.000Z"), sessionId: "session-2" },
+      { type: "ai-title", sessionId: "session-2", aiTitle: "Fork title" },
+      markedUser("Foreign row after the fork", "2026-12-02T09:01:00.000Z"),
+      assistant("Foreign reply after the fork", "2026-12-02T09:02:00.000Z")
+    ]));
+    await writeFile(join(project, "session-3.jsonl"), jsonl(inherited));
+    await utimes(forkFile, 1796000001, 1796000001);
+    await utimes(parentFile, 1796000002, 1796000002);
+    await run(root, parentFile);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+function jsonl(rows: object[]): string {
+  return rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
+}
+
+function createClaudeReader(root: string) {
+  const adapter = createClaudeCodeSourceAdapter({ projectsRoot: root });
+  const reader = createLocalSessionReader({ registry: createSourceRegistry([adapter]), snapshotTtlMs: 0 });
+  return { adapter, reader };
+}
+
+describe("Claude desktop forks", () => {
+  it("uses each file's own questions and title in the picker, including after an append", async () => {
+    await withForkedSessions(async (root, parentFile) => {
+      const { adapter, reader } = createClaudeReader(root);
+      const sourceIds = ["claude_code"];
+      const { sessions } = await reader.available({ sourceIds, fresh: true });
+      expect(sessions).toHaveLength(2);
+      expect(sessions.find((item) => item.conversationId === "session-1")).toMatchObject({
+        title: "Parent title", lastQuestion: "Parent history 301", turnCount: 301
+      });
+      expect(sessions.find((item) => item.conversationId === "session-2")).toMatchObject({
+        title: "Fork title", lastQuestion: "Fork question", turnCount: 302
+      });
+      const fallback = await readRecentSessions(adapter, 100, { preferMetadata: false });
+      expect(fallback.map((item) => [item.conversationId, item.title]).sort()).toEqual([
+        ["session-1", "Parent title"], ["session-2", "Fork title"]
+      ]);
+
+      await appendFile(parentFile, jsonl([
+        assistant("A late reply", "2026-12-03T09:00:00.000Z"),
+        { type: "ai-title", sessionId: "session-1", aiTitle: "Lower priority title" }
+      ]));
+      const updated = await reader.available({ sourceIds, fresh: true });
+      expect(updated.sessions.find((item) => item.conversationId === "session-1")).toMatchObject({
+        title: "Parent title", lastQuestion: "Parent history 301", updatedAt: "2026-12-03T09:00:00.000Z"
+      });
+      expect(updated.sessions.find((item) => item.conversationId === "session-2")?.updatedAt)
+        .toBe("2026-12-01T09:02:00.000Z");
+    });
+  });
+
+  it("keeps the copied prefix only in the fork and the newest parent turn in the upload window", async () => {
+    await withForkedSessions(async (root, parentFile) => {
+      const { reader } = createClaudeReader(root);
+      await appendFile(parentFile, jsonl([
+        markedUser("Continue on the parent", "2026-12-03T09:02:00.000Z"),
+        assistant("Parent continuation", "2026-12-03T09:03:00.000Z")
+      ]));
+      const batch = await reader.readMany({ sourceId: "claude_code", conversationIds: ["session-1", "session-2", "session-3"] });
+      expect(batch.missing).toEqual(["session-3"]);
+      const parent = batch.sessions.find((item) => item.conversationId === "session-1");
+      expect(parent?.title).toBe("Parent title");
+      expect(parent?.turns).toHaveLength(302);
+      expect(parent?.turns.slice(-300).at(-1)).toMatchObject({ question: "Continue on the parent", reply: "Parent continuation" });
+      const fork = await reader.read({ sourceId: "claude_code", conversationId: "session-2" });
+      expect(fork.title).toBe("Fork title");
+      expect(fork.turns).toHaveLength(302);
+      expect(fork.turns[0]).toMatchObject({ question: "Parent history 1", reply: "Parent reply 1" });
+      expect(fork.turns[300]).toMatchObject({ question: "Parent history 301", reply: "Parent reply 301" });
+      expect(fork.turns.at(-1)).toMatchObject({ question: "Fork question", reply: "Fork reply" });
+      expect(fork.turns.some((turn) => turn.question === "Continue on the parent")).toBe(false);
+      expect(parent?.turns.some((turn) => turn.question === "Fork question")).toBe(false);
+    });
   });
 });

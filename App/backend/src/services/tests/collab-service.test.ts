@@ -364,6 +364,31 @@ describe("collab service", () => {
     expect(calls.find((call) => call.url.endsWith("/agent-sessions/available"))?.body).not.toMatchObject({ fresh: true });
   });
 
+  it.each([undefined, 1])("refreshes an older Claude share revision (%s) once, even without new activity", async (revision) => {
+    const at = "2026-10-22T01:00:00.000Z";
+    const claude = localSession("claude_code", "a1", "/repo", at);
+    const codex = localSession("codex", "c1", "/repo", at);
+    const { fetcher, calls } = linkFetch([claude, codex]);
+    const projectsDir = mkdtempSync(join(tmpdir(), "memmy-claude-resync-"));
+    roots.push(projectsDir);
+    const dir = join(projectsDir, "p-1");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "links.json"), JSON.stringify({
+      projectId: "p-1", accountId: "u-b", groups: [],
+      sessions: [claude, codex].map(({ sourceId, conversationId }) => ({ sourceId, conversationId })),
+      synced: Object.fromEntries([claude, codex].map((session) => [sessionKey(session), {
+        cloudSessionId: `id-${session.conversationId}`, groupId: "/repo", title: session.title, updatedAt: at,
+        ...(session.sourceId === "claude_code" ? { claudeTranscriptRevision: revision } : {})
+      }]))
+    }));
+    const svc = service(fetcher, { projectsDir });
+    expect(await svc.syncLinkedSessions()).toEqual({ uploaded: 1, removed: 0, failed: 0 });
+    expect(uploadedIds(calls)).toEqual(["a1"]);
+    calls.length = 0;
+    expect(await svc.syncLinkedSessions()).toEqual({ uploaded: 0, removed: 0, failed: 0 });
+    expect(uploadedIds(calls)).toEqual([]);
+  });
+
   it("re-uploads a session whose title changed, even when its turns did not", async () => {
     const local: LocalAgentSession[] = [
       { ...localSession("claude_code", "a1", "/repo", "2026-10-22T01:00:00.000Z"), title: "关于MemOS项目记忆这部分内容，算法这边提出了疑问" }

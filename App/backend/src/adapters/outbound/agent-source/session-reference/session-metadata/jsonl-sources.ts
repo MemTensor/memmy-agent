@@ -6,10 +6,9 @@
  * functions the scan uses, so both paths see the same files in the same order.</p>
  */
 import { basename, dirname, join } from "node:path";
-import { discoverClaudeCodeSessions } from "@memmy/agent-source-readers/adapters/claude-code/project-discovery";
+import { CLAUDE_CODE_SOURCE_ID, claudeFileSessionId, discoverClaudeSessionFiles, trackClaudeFileScope, trackClaudeFileTitle } from "../claude-session-file.js";
 import { discoverCodexSessions } from "@memmy/agent-source-readers/adapters/codex/session-discovery";
 import { readJsonlObjects } from "@memmy/agent-source-readers/adapters/jsonl-lines";
-import { readJsonlSessionTitle } from "@memmy/agent-source-readers/adapters/jsonl-session-title";
 import { stat } from "node:fs/promises";
 import type { FileTitleCache } from "./file-facts-cache.js";
 import { claudeQuestionText } from "../claude-question.js";
@@ -20,7 +19,6 @@ import { iso, redactSecrets, text } from "@memmy/agent-source-core";
 import { readLastLineWhere } from "./file-window.js";
 import type { FactSink, JsonlMetadataSource, JsonlSessionFile, ObserverContext, RowObserver } from "./jsonl-facts.js";
 
-const CLAUDE_CODE_SOURCE_ID = "claude_code";
 const WORKBUDDY_SOURCE_ID = "workbuddy";
 const CODEX_SOURCE_ID = "codex";
 
@@ -42,7 +40,7 @@ export async function planJsonlSessions(
 ): Promise<JsonlMetadataPlan | null> {
   switch (adapter.descriptor.sourceId) {
     case CLAUDE_CODE_SOURCE_ID:
-      return planClaudeCode(adapter, window, titles);
+      return planClaudeCode(adapter, window);
     case WORKBUDDY_SOURCE_ID:
       return planWorkbuddy(adapter, window, titles);
     case CODEX_SOURCE_ID:
@@ -52,58 +50,19 @@ export async function planJsonlSessions(
   }
 }
 
-/**
- * Session titles, cached by the state of the file they were read from.
- *
- * <p>The title sits at the end of the session file (Claude Code writes `custom-title`, WorkBuddy writes
- * `ai-title`), and reading it once means scrolling up to 1MB; re-reading that for 122 files on every scan is over
- * a hundred megabytes. An unchanged file keeps its title — titles are appended as well.</p>
- */
-async function readTitleCached(filePath: string, titles: FileTitleCache | undefined): Promise<string | null> {
-  if (!titles) return readJsonlSessionTitle(filePath);
-  let size = 0;
-  let mtimeMs = 0;
-  try {
-    const info = await stat(filePath);
-    if (!info.isFile()) return readJsonlSessionTitle(filePath);
-    size = info.size;
-    mtimeMs = info.mtimeMs;
-  } catch {
-    return readJsonlSessionTitle(filePath);
-  }
-  const cached = titles.get(filePath);
-  if (cached && cached.size === size && cached.mtimeMs === mtimeMs) {
-    return cached.title;
-  }
-  const title = await readJsonlSessionTitle(filePath);
-  titles.set(filePath, { size, mtimeMs, title });
-  return title;
-}
+// Claude titles are read alongside the questions so inherited titles are filtered and cached with the same file.
+const CLAUDE_METADATA_TYPE = /"type"\s*:\s*"(?:user|assistant|custom-title|ai-title|agent-name)"/u;
+const CLAUDE_QUEUED_TYPE = /"type"\s*:\s*"queued_command"/u;
 
-async function planClaudeCode(adapter: SourceAdapter, window: number, titles?: FileTitleCache): Promise<JsonlMetadataPlan> {
-  const sessions = await discoverClaudeCodeSessions({
-    root: adapter.descriptor.dataPath,
-    order: "recent_first",
-    maxSessions: window
-  });
-  const files = await Promise.all(sessions.map(async (session) => ({
-    sessionFilePath: session.sessionFilePath,
-    workspacePath: session.workspacePath,
-    // The name a person sees in Claude Code lives in its own title record, read the way the scan reads it.
-    title: await readTitleCached(session.sessionFilePath, titles)
-  })));
+async function planClaudeCode(adapter: SourceAdapter, window: number): Promise<JsonlMetadataPlan> {
+  const sessions = await discoverClaudeSessionFiles(adapter.descriptor.dataPath, window);
   return {
     source: {
       sourceId: CLAUDE_CODE_SOURCE_ID,
       createObserver: createClaudeObserver,
-      // A question a person asked needs its content; assistant rows and turn-ending rows decide the last activity
-      // time and are parsed too (the full scan only updates time for the messages they produce). Attachment, request,
-      // bookkeeping and title rows produce no message in the full scan at all, so they are neither parsed nor timed.
-      wantsParse: (line) => line.includes('"type":"user"') || line.includes('"type": "user"')
-        || line.includes('"type":"assistant"') || line.includes('"type": "assistant"')
-        || line.includes('"type":"system"') || line.includes('"type": "system"')
+      wantsParse: (line) => CLAUDE_METADATA_TYPE.test(line) || CLAUDE_QUEUED_TYPE.test(line)
     },
-    files
+    files: [...sessions.values()]
   };
 }
 
@@ -195,76 +154,43 @@ async function planCodex(adapter: SourceAdapter, window: number): Promise<JsonlM
   };
 }
 
-/**
- * Rows Claude Code writes for its own bookkeeping. `last-prompt` in particular is only a snapshot of the latest
- * input, so it must never be read as a question.
- */
-const CLAUDE_IGNORED_ROW_TYPES = new Set([
-  "attachment", "file-history-snapshot", "mode", "permission-mode", "atis-latch", "last-prompt", "cost-state"
-]);
-
-/**
- * Claude Code writes one row per event, and a tool result is also a `type: user` row. Whether a row is a question is
- * decided by {@link claudeQuestionText}: an explicit non-human origin is skipped, a missing one still counts when the
- * row reads like something a person typed, which is the case for every file written before Claude marked prompts.
- */
-function createClaudeObserver(_filePath: string, context: ObserverContext): RowObserver {
-  let conversationId = context.seedConversationId;
-  /**
-   * Claude stages rows only once a turn is open, so rows before the file's first question belong to no
-   * conversation. A tail read starts after that question, so everything it sees is staged.
-   */
-  let open = context.backward;
-  return (record, sink) => {
-    conversationId = text(record.sessionId) || conversationId;
-    const type = text(record.type);
-    if (!type || record.isSidechain === true) {
-      return;
-    }
-    // A turn_duration row closes a turn; it carries no message of its own.
-    if (type === "system") {
-      return;
-    }
+function createClaudeObserver(filePath: string, context: ObserverContext): RowObserver {
+  const conversationId = claudeFileSessionId(filePath);
+  const resume = isRecord(context.resume) ? context.resume : undefined;
+  const titles = trackClaudeFileTitle(resume?.title);
+  const scope = trackClaudeFileScope(conversationId, resume?.scope);
+  // A cached append may contain only the reply to a question already seen in the previous scan.
+  let open = context.backward || context.seedConversationId === conversationId;
+  const observe: RowObserver = (record, sink) => {
+    const question = claudeQuestionText(record);
+    const rowScope = scope.observe(record, Boolean(question));
+    if (rowScope === "skip") return;
     const createdAt = iso(record.timestamp);
-    // A prompt typed while the agent was working is written as an attachment; it is still a question.
-    const question = type === "attachment" ? claudeQuestionText(record) : "";
+    if (rowScope === "inherited") {
+      if (question) sink.inheritedUser(conversationId, redactSecrets(question), createdAt);
+      return;
+    }
+    const title = titles.observe(record);
+    if (title) sink.title(conversationId, title);
+
+    const type = text(record.type);
     if (question) {
       open = true;
-      if (conversationId) {
-        sink.user(conversationId, redactSecrets(question), createdAt);
-      }
+      sink.user(conversationId, redactSecrets(question), createdAt);
       return;
     }
-    if (CLAUDE_IGNORED_ROW_TYPES.has(type)) {
-      return;
-    }
+    if (!open || (type !== "user" && type !== "assistant")) return;
     const message = isRecord(record.message) ? record.message : undefined;
     const blocks = Array.isArray(message?.content) ? message.content.filter(isRecord) : [];
-    let assistantText = "";
-    let hasTool = false;
-    for (const block of blocks) {
+    const hasReplyOrStep = blocks.some((block) => {
       const kind = text(block.type);
-      if (kind === "text" && type === "assistant") {
-        const value = text(block.text);
-        assistantText = assistantText ? `${assistantText}\n${value}` : value;
-      } else if (kind === "tool_use" || kind === "tool_result") {
-        hasTool = true;
-      }
-    }
-    if (type === "user") {
-      const userQuestion = claudeQuestionText(record);
-      if (userQuestion) {
-        open = true;
-        if (conversationId) {
-          sink.user(conversationId, redactSecrets(userQuestion), createdAt);
-        }
-        return;
-      }
-    }
-    if (open && conversationId && (assistantText || hasTool)) {
-      sink.message(conversationId, createdAt);
-    }
+      return (type === "assistant" && kind === "text" && Boolean(text(block.text)))
+        || kind === "tool_use" || kind === "tool_result";
+    });
+    if (hasReplyOrStep) sink.message(conversationId, createdAt);
   };
+  observe.resume = () => ({ title: titles.current(), scope: scope.current() });
+  return observe;
 }
 
 /** WorkBuddy writes roles, tool events and its own title record into one file; the extractor is the scan's own. */
