@@ -1355,20 +1355,20 @@
   animation: collabCheckIn 200ms cubic-bezier(0.2, 0.75, 0.3, 1) both;
 }
 
-/* The title keeps at least 40% of the row even next to a long route line, so scanning the list never turns into reading fragments. */
+/* The text column takes the leftover room and ellipsises first: the title and the background are a preview, while the
+   route line is the only place that says who asked whom, so it must never be cut. */
 .assistRecordsList .rowText {
-  flex: 1 1 auto;
-  min-width: 40%;
+  flex: 1 1 0;
+  min-width: 0;
 }
 
-/* The route line stays on the right of the row like the board, and gives way to the title when names are long: it ellipsises rather than widening the row. Its right edge is the toolbar's right edge. */
+/* The route line stays on the right of the row at its own width and does not shrink: names are short, and dropping
+   a name to "j..." loses the one thing the row cannot say anywhere else. Its right edge is the toolbar's right edge. */
 .assistRecordsList .meta {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 58%;
-  overflow: hidden;
+  flex: 0 0 auto;
+  max-width: none;
+  white-space: nowrap;
   text-align: right;
-  text-overflow: ellipsis;
 }
 
 .assistRecordsList .rowOpenable:hover {
