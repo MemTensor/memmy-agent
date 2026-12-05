@@ -206,6 +206,8 @@ describe("项目设置弹窗", () => {
     const confirmBlock = document.querySelector("[role='alertdialog']")!;
     expect(confirmBlock.closest(".modal-footer")).toBeTruthy();
     expect(confirmBlock.textContent).toContain("停止共享这个项目？");
+    expect(confirmBlock.querySelector("p")?.textContent)
+      .toBe("删除云端项目、任务和引用，保留本机项目、任务、文件及背景与规范");
     // While the confirmation area is visible the footer button is hidden, so one sentence cannot be clicked twice.
     expect(Array.from(confirmBlock.querySelectorAll("button")).map((node) => node.textContent))
       .toEqual(["取消", "停止共享"]);

@@ -394,10 +394,12 @@
 
 .syncBarFill {
   display: block;
+  width: 100%;
   height: 100%;
   border-radius: 2px;
   background: var(--collab-accent-deep);
-  transition: width 320ms ease;
+  transform-origin: left center;
+  transition: transform 440ms ease-out;
 }
 
 /* The real upload beyond the quota is still running: the bar is already full, so a slow pulse shows the work continues */
@@ -408,6 +410,17 @@
 @keyframes collabSyncPulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.55; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .syncBarFill { transition: none; }
+  .syncBarFillPending { animation: none; }
+}
+
+.deleteStatus {
+  margin: 8px 0 0;
+  color: var(--collab-muted);
+  font-size: 12.5px;
 }
 
 /* Fade-in when a session row appears, so sessions synced from the background enter the list naturally */
@@ -511,9 +524,25 @@
   outline-offset: 2px;
 }
 
+/* Select-all with only part of the rows checked: a dash, like the knowledge base list */
+.rowCheck:indeterminate {
+  border-color: var(--color-action-sky, #5cbfae);
+  background-color: var(--color-action-sky, #5cbfae);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6h7' fill='none' stroke='%23fff' stroke-width='1.9' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+.rowCheck:disabled {
+  border-color: color-mix(in srgb, var(--collab-ink) 12%, #fff);
+  cursor: default;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .row,
   .rowCheck {
+    transition: none;
+  }
+
+  .assistRecordsList .row {
     transition: none;
   }
 
@@ -838,20 +867,7 @@
   left: 14px;
 }
 
-/* Rows in the assist history dialog do not have this whitespace: the checkbox takes part in layout, ahead of the title */
-.assistRecordsList .rowCheckSlot {
-  flex: none;
-  animation: collabCheckFade 180ms ease-out both;
-}
-
-@keyframes collabCheckFade {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
+/* Assist history overrides the slot further down, where the row makes room for the checkbox instead of overlaying it. */
 
 /* "Show the other N": expands in place, no paging and no jumping */
 /*
@@ -865,6 +881,17 @@
   align-items: center;
   gap: 16px;
   margin: 2px 0 0 40px;
+}
+
+/*
+ * The board footer "show more members' tasks": one plain text button after the last section.
+ * It keeps the same 48px left edge as section footers and leaves the same quiet weight, since it is an optional way
+ * to reach further members rather than a primary action.
+ */
+.boardMore {
+  display: flex;
+  align-items: center;
+  margin: 6px 0 0 40px;
 }
 
 .groupMore {
@@ -892,6 +919,11 @@
   font-size: 12.5px;
   cursor: pointer;
   transition: color 120ms ease;
+}
+
+.groupMore:disabled {
+  cursor: default;
+  opacity: 0.65;
 }
 
 .groupMore:hover,
@@ -1232,10 +1264,12 @@
   line-height: 1.6;
 }
 
-/* Assist history dialog: history grows to dozens of entries, so the dialog caps its own height and only the list scrolls, with header and toolbar fixed. */
+/* Assist history is wider than the settings tier: one record carries a title, a background and a route line.
+   640 px is fixed, not adaptive — the main window never gets narrower than 1024 px, so it always fits with ≥192 px on each side, and nothing inside the dialog may ever be scrolled sideways. */
 :global(.modal).createModal.settingsModal.assistRecordsModal {
   display: flex;
   flex-direction: column;
+  width: 640px;
   max-height: calc(100dvh - 96px);
 }
 
@@ -1249,10 +1283,31 @@
   overflow: hidden;
 }
 
-/* The toolbar sits against the title bar and does not reuse the gap the board keeps above its list */
+/* Keep search and selection controls above the scrolling list. A filtered selection can wrap below search. */
 .assistRecordsToolbar {
   flex: none;
   margin-top: 0;
+}
+
+.assistRecordsToolbar .searchBox {
+  flex: 1 1 min(140px, 100%);
+  min-width: 0;
+  max-width: 300px;
+}
+
+.assistRecordsToolbar .iconAction {
+  margin-inline-start: auto;
+}
+
+/* Selection mode starts on the same line as the title column: select-all, then the count, then cancel, with delete pushed to the right edge. */
+.assistRecordsToolbar .selectActions {
+  flex: 1 1 100%;
+  justify-content: flex-start;
+  margin-inline-start: 0;
+}
+
+.assistRecordsToolbar .selectActions .dangerGhost {
+  margin-inline-start: auto;
 }
 
 .assistRecordsScroll {
@@ -1260,16 +1315,84 @@
   flex: 1 1 auto;
   flex-direction: column;
   min-height: 0;
+  /* The scroller owns the dialog's side padding, so a row can take its 16 px of hover room into it instead of overflowing: the text still sits on the same line as the search box, and nothing extends past the dialog. */
+  margin-inline: -24px;
+  padding-inline: 24px;
+  /* The list never scrolls sideways */
+  overflow-x: hidden;
   overflow-y: auto;
 }
 
-/* The "..." menu at the end of a row opens downward: while it is open the bottom leaves room so the last rows stay clickable */
+/* The "..." menu at the end of a row opens downward: while it is open the bottom leaves room so the last rows stay clickable. */
 .assistRecordsScrollMenu {
   padding-bottom: 40px;
 }
 
 .assistRecordsList {
   margin-top: 14px;
+}
+
+/* The board lets rows hang out of the page gutter. Here the text must line up with the search box on the left and the route line with the toolbar's right edge, so the row carries an equal 16 px on both sides — room for the hover surface and for the checkbox — instead of pushing the text inwards. */
+.assistRecordsList .row {
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 -16px;
+  padding: 10px 16px;
+  /* Like the knowledge base file list, multi-select widens the leading column instead of dropping a checkbox on top of the title: the whole line slides 28 px right and the checkbox fades in inside that new room. */
+  transition: padding-left 200ms cubic-bezier(0.2, 0.75, 0.3, 1), background-color 160ms ease;
+}
+
+.assistRecordsList .rowSelecting {
+  padding-left: 44px;
+}
+
+/* The checkbox sits on the line that the title used to start on, so the select-all box above and every row below align on one vertical line */
+.assistRecordsList .rowCheckSlot {
+  position: absolute;
+  top: 12px;
+  left: 16px;
+  width: 16px;
+  animation: collabCheckIn 200ms cubic-bezier(0.2, 0.75, 0.3, 1) both;
+}
+
+/* The text column takes the leftover room and ellipsises first: the title and the background are a preview, while the
+   route line is the only place that says who asked whom, so it must never be cut. */
+.assistRecordsList .rowText {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* The route line stays on the right of the row at its own width and does not shrink: names are short, and dropping
+   a name to "j..." loses the one thing the row cannot say anywhere else. Its right edge is the toolbar's right edge. */
+.assistRecordsList .meta {
+  flex: 0 0 auto;
+  max-width: none;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.assistRecordsList .rowOpenable:hover {
+  background: var(--collab-surface);
+  box-shadow: none;
+}
+
+.assistRecordsList .rowSelected + .rowSelected {
+  box-shadow: none;
+}
+
+/* The "..." replaces the route line on hover, exactly as the board's rows do: the swap must not let both share the space or the route line would jump inwards. Its right edge lands on the same line as the route line. */
+.assistRecordsList .moreButton {
+  position: absolute;
+  top: 50%;
+  right: 16px;
+  translate: 0 -50%;
+}
+
+.assistRecordsList .menu {
+  top: 38px;
+  right: 16px;
+  min-width: min(148px, calc(100% - 32px));
+  max-width: calc(100% - 32px);
 }
 
 .assistRecordsEmpty {
@@ -1840,6 +1963,10 @@
   width: min(460px, calc(100vw - 32px));
 }
 
+.membersModal > :global(.modal-header) > :global(.button) {
+  align-self: flex-start;
+}
+
 .footerButtons {
   display: flex;
   gap: 8px;
@@ -1947,17 +2074,6 @@
   margin: 8px 0 0;
   color: var(--color-status-error, #c4413b);
   font-size: 12.5px;
-}
-
-/* Notice when the selected sessions exceed the cloud quota: secondary text color, not a warning that floods the screen */
-.pickLimit {
-  color: var(--collab-ter, #8a9a96);
-  font-size: 13px;
-  line-height: 1.5;
-  /* Said in one line: the copy is short, and when the dialog narrows it is truncated rather than wrapped onto two lines and pushing the buttons down. */
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* Notice that the cloud is unavailable: the project is on this machine, so the local board keeps working */
@@ -3007,13 +3123,14 @@
 }
 
 /* Project members: copy invite link, people holding the link, join requests and member rows */
-.inviteButton {
+.membersModal .inviteButton {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
   width: 100%;
   min-height: 42px;
+  font-weight: 400;
 }
 
 .joinModeRow {

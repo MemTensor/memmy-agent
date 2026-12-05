@@ -1,10 +1,11 @@
-/* 协助请求「要做的事」的列表与折叠行：样式随页面主题走，密度与各处的正文一致。 */
+/* The "what to do" list of an assist request and its collapsed rows: the style follows the page theme and
+   matches the body text density used elsewhere. */
 
 .items {
   margin: 2px 0 0;
   padding-left: 18px;
   list-style: decimal;
-  /* 每条事项可以多行：保留发起方写的换行与缩进。 */
+  /* Each item may span lines: the requester's own breaks and indentation are kept. */
   white-space: pre-wrap;
 }
 

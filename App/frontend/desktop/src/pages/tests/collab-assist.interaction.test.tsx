@@ -376,6 +376,33 @@ describe("执行方的协助任务", () => {
     }
   });
 
+  it("确认请求到达时任务底部出现确认卡，渲染不因 Hook 顺序变化而崩溃", async () => {
+    const collab = client();
+    const second = request({ id: "r2", status: "confirm", attempt: 2 });
+    const first = request({ status: "done", agent: "memmy", scope: "once" });
+    const withConfirm: AssistTaskView = {
+      executing: { thread: thread({ agent: "memmy", scope: "once" }, [second, first]), confirm: { ...inbox, ...second, lastAgent: "memmy", conversationId: "chat-1" } },
+      requested: []
+    };
+    // The task page mounts the dock on its first render, when no request is waiting for confirmation yet; the request
+    // only arrives later through the inbox poll. The hook order has to stay the same across both renders, otherwise
+    // React error #310 takes down the whole page on arrival.
+    await act(async () => root.render(
+      <I18nProvider language="zh-CN">
+        <CollabAssistTaskDock view={{ executing: null, requested: [] }} collab={collab} onChanged={() => undefined} />
+      </I18nProvider>
+    ));
+    expect(document.querySelector("[data-collab-assist-dock]")).toBeNull();
+
+    await act(async () => root.render(
+      <I18nProvider language="zh-CN">
+        <CollabAssistTaskDock view={withConfirm} collab={collab} onChanged={() => undefined} />
+      </I18nProvider>
+    ));
+    expect(document.body.textContent).toContain("孙起发来第 2 次请求，需要你确认");
+    expect(collab.assistAgents).toHaveBeenCalledWith("p1", REQUESTER.userId);
+  });
+
   it("同一次排查的第二次请求在任务底部确认，沿用上一次的执行 Agent", async () => {
     const collab = client();
     const second = request({ id: "r2", status: "confirm", attempt: 2 });
@@ -1346,6 +1373,69 @@ describe("成员协助的宿主", () => {
     }
   });
 
+  it("只授权过这一次的后续请求直接弹授权面板，不再发通知卡", async () => {
+    vi.useFakeTimers();
+    try {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+      // The same investigation asks a second time with no time-limited grant in effect: the cloud puts it in
+      // CONFIRM, and Memmy is not the executor, so nothing can be confirmed inside a task.
+      const again = {
+        ...inbox,
+        status: "confirm" as const,
+        attempt: 2,
+        granted: false,
+        lastAgent: "claude_code",
+        conversationId: null,
+        reason: "上一次查到一半，需要再跑一次"
+      };
+      await act(async () => root.render(
+        <I18nProvider language="zh-CN">
+          <NotificationCenterProvider>
+            <CollabAssistHost collab={client({ assistInbox: vi.fn().mockResolvedValue({ requests: [again] }) })} enabled />
+          </NotificationCenterProvider>
+        </I18nProvider>
+      ));
+
+      // The dialog itself is the announcement: nothing floats over the window.
+      expect(document.body.textContent).toContain("孙起请求你的电脑协助");
+      expect(button("允许这一次")).toBeDefined();
+      expect(document.querySelector(".memmy-notification-stack")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("后续请求由 Memmy 执行时不再弹面板，确认留在那条任务里", async () => {
+    vi.useFakeTimers();
+    try {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+      // Memmy ran it last time and that task still exists: confirming belongs at the bottom of the task, so
+      // neither a dialog nor a notification pulls her out of what she is doing.
+      const again = {
+        ...inbox,
+        status: "confirm" as const,
+        attempt: 2,
+        granted: false,
+        lastAgent: "memmy",
+        conversationId: "chat-1",
+        reason: "上一次查到一半，需要再跑一次"
+      };
+      await act(async () => root.render(
+        <I18nProvider language="zh-CN">
+          <NotificationCenterProvider>
+            <CollabAssistHost collab={client({ assistInbox: vi.fn().mockResolvedValue({ requests: [again] }) })} enabled />
+          </NotificationCenterProvider>
+        </I18nProvider>
+      ));
+
+      expect(document.body.textContent).not.toContain("孙起请求你的电脑协助");
+      expect(button("允许这一次")).toBeUndefined();
+      expect(document.querySelector(".memmy-notification-stack")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("请求在别处处理掉之后，开着的授权弹窗自己关上", async () => {
     vi.useFakeTimers();
     try {
@@ -1397,11 +1487,13 @@ describe("成员协助的宿主", () => {
     resetCollabProjectsStore();
   });
 
-  it("后续协助仍提示确认，在别处处理后通知自动收起", async () => {
+  it("后续协助直接弹出面板，在别处处理后面板自己关上", async () => {
     vi.useFakeTimers();
     try {
+      // CONFIRM with no task behind it: the dialog is opened on the spot, and once the request is handled
+      // elsewhere it closes on the next inbox read. No notification is involved either way.
       const assistInbox = vi.fn()
-        .mockResolvedValueOnce({ requests: [{ ...inbox, status: "confirm", lastAgent: "memmy" }], dailyLimit: 20 })
+        .mockResolvedValueOnce({ requests: [{ ...inbox, status: "confirm", lastAgent: "memmy", conversationId: null }], dailyLimit: 20 })
         .mockResolvedValue({ requests: [], dailyLimit: 20 });
       Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
       await act(async () => root.render(
@@ -1411,12 +1503,13 @@ describe("成员协助的宿主", () => {
           </NotificationCenterProvider>
         </I18nProvider>
       ));
-      expect(button("查看并确认")).toBeDefined();
+      expect(button("允许这一次")).toBeDefined();
+      expect(document.querySelector(".memmy-notification-stack")).toBeNull();
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(5_000);
       });
-      expect(button("查看并确认")).toBeUndefined();
+      expect(button("允许这一次")).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }

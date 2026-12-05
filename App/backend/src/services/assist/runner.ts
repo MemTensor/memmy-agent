@@ -13,9 +13,12 @@
  * <p>Not being signed in no longer fails outright: Memmy first opens a browser on her computer with this Agent engine's
  * own login command (see ./login), and reruns with the same arguments once she has signed in — one retry only.</p>
  */
+import { execFile } from "node:child_process";
+
 import { ACP_TIMEOUT_MS, AcpError, runAcpAgent, type AcpRunOptions } from "./acp-client.js";
 import { adapterFor, adapterLaunch, ensureAdapter } from "./adapters.js";
 import { DEEPSEEK_HARNESS_SOURCE_ID, deepSeekHarnessLaunch } from "./deepseek-harness.js";
+import { shellLaunch } from "./executables.js";
 import { signIn, type AssistSignInOutcome } from "./login.js";
 import { MEMMY_SOURCE_ID, assistAgentName, assistRecipe, findExecutable, qwenWorkEngine } from "./recipes.js";
 import { assistEnv } from "./shell-env.js";
@@ -133,31 +136,31 @@ export function createAcpAssistRunner(options: AcpAssistRunnerOptions = {}): Ass
         };
       };
 
-      const runOnce = async () => {
-        const current = launch();
-        return await runAcpAgent({
-          command: current.command,
-          args: current.args,
-          cwd: input.cwd,
-          // The corrected PATH goes along when launching the Agent too: the Agent's own tools rely on it to find node,
-          // git and the like.
-          env: mergedEnv(env, current.env),
-          prompt: input.prompt,
-          agentName: name,
-          ...(current.sessionConfig ? { sessionConfig: current.sessionConfig } : {}),
-          ...(current.sessionMode ? { sessionMode: { ...current.sessionMode } } : {}),
-          // Whether this run started automatically (deny) or after she approved it (allow): when unavailable it is
-          // treated as denied.
-          approval: input.approval ?? "deny",
-          ...(input.onSkipped ? { onSkipped: input.onSkipped } : {}),
-          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-          onStep: input.onStep,
-          ...(input.onTranscript ? { onTranscript: input.onTranscript } : {}),
-          onSession: input.onSession,
-          signal: input.signal,
-          timeoutMs
-        });
-      };
+      const current = launch();
+      // The Agent inherits the corrected PATH so its tools can find node, git and other commands.
+      const runtimeEnv = mergedEnv(env, current.env);
+      const codexExecutable = input.agent === "codex" ? current.env?.CODEX_PATH : undefined;
+      if (codexExecutable && !input.signal.aborted) logCodexEngine(codexExecutable, input.cwd, runtimeEnv, input.signal);
+      const runOnce = () => runAcpAgent({
+        command: current.command,
+        args: current.args,
+        cwd: input.cwd,
+        env: runtimeEnv,
+        prompt: input.prompt,
+        agentName: name,
+        ...(current.sessionConfig ? { sessionConfig: current.sessionConfig } : {}),
+        ...(current.sessionMode ? { sessionMode: { ...current.sessionMode } } : {}),
+        // Whether this run started automatically (deny) or after she approved it (allow): when unavailable it is
+        // treated as denied.
+        approval: input.approval ?? "deny",
+        ...(input.onSkipped ? { onSkipped: input.onSkipped } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        onStep: input.onStep,
+        ...(input.onTranscript ? { onTranscript: input.onTranscript } : {}),
+        onSession: input.onSession,
+        signal: input.signal,
+        timeoutMs
+      });
 
       try {
         return await runOnce();
@@ -175,6 +178,7 @@ export function createAcpAssistRunner(options: AcpAssistRunnerOptions = {}): Ass
           ...(options.qwenWorkAppDirs === undefined ? {} : { qwenWorkAppDirs: options.qwenWorkAppDirs }),
           ...(adapter?.executable ? { adapterExecutable: adapter.executable } : {}),
           ...(adapter?.entry ? { adapterEntry: adapter.entry } : {}),
+          ...(codexExecutable ? { codexExecutable } : {}),
           ...(options.loginTimeoutMs === undefined ? {} : { timeoutMs: options.loginTimeoutMs })
         });
         if (outcome === "cancelled") throw new AcpError("执行已停止", "cancelled");
@@ -199,6 +203,24 @@ function agentEngineEnv(sourceId: string, env: NodeJS.ProcessEnv): Record<string
   if (sourceId !== "codex") return {};
   const engine = findExecutable("codex", env);
   return engine ? { CODEX_PATH: engine } : {};
+}
+
+/** Record the selected binary and its CLI version in the local log without delaying ACP startup. */
+function logCodexEngine(executable: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): void {
+  const launch = shellLaunch(executable, ["--version"], { env });
+  execFile(launch.command, launch.args, {
+    cwd,
+    env,
+    signal,
+    encoding: "utf8",
+    maxBuffer: 4_096,
+    timeout: 2_000,
+    windowsHide: true,
+    ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
+  }, (error, stdout) => {
+    const version = error ? null : /^codex(?:-cli)?\s+(\d+\.\d+\.\d+[\w.+-]*)/mu.exec(stdout)?.[1];
+    console.info("Codex assist engine", JSON.stringify({ executable, version: version ?? "unknown" }));
+  });
 }
 
 /**
