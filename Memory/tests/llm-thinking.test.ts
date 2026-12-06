@@ -4,6 +4,7 @@ import { join } from "node:path";
 import YAML from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadMemmyConfig, type LlmConfig } from "../src/config/index.js";
+import { syncMemoryModelCatalog } from "../src/config/model-catalog.js";
 import { createLlmClient } from "../src/model/llm.js";
 
 const roots: string[] = [];
@@ -30,6 +31,42 @@ describe("memory LLM thinking configuration", () => {
       }));
 
       expect(loadMemmyConfig(file).config.summary.provider).toBe(provider);
+    }
+  );
+
+  it.each(["sglang", "vllm"] as const)(
+    "keeps %s thinking in the chat template after saving the account evolution model",
+    async (provider) => {
+      const folder = mkdtempSync(join(tmpdir(), "memmy-catalog-thinking-"));
+      roots.push(folder);
+      const file = join(folder, "config.yaml");
+      const evolution = {
+        provider,
+        endpoint: `https://${provider}.example.test/v1`,
+        model: "qwen3-8b",
+        extraBody: { chat_template_kwargs: { tokenizer_option: "preserved" } }
+      };
+      const memory = { roleRouting: { evolution: "fixed" }, evolution };
+      const root = {
+        app: { userMode: "account", userId: "owner" },
+        modelAssignments: { account: { ownerAccountId: "owner" } },
+        memmyMemory: memory
+      };
+      syncMemoryModelCatalog(root, memory, { evolution });
+      writeFileSync(file, YAML.stringify(root));
+
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const effective = loadMemmyConfig(file).config.evolution;
+      await createLlmClient(effective).complete([{ role: "user", content: "evolve" }], {
+        operation: "evolution.induction",
+        thinkingMode: "disabled"
+      });
+      expect(requestBody(fetchMock)).toMatchObject({
+        chat_template_kwargs: { enable_thinking: false, tokenizer_option: "preserved" }
+      });
+      expect(requestBody(fetchMock)).not.toHaveProperty("enable_thinking");
+      expect(effective.provider).toBe(provider);
     }
   );
 
