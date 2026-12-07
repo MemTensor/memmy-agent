@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AcpError } from "../assist/acp-client.js";
 import { AcpTranscriptCollector } from "../assist/acp-client.js";
 import { ASSIST_TRANSCRIPT_BYTES, ASSIST_TRANSCRIPT_PART_BYTES, fitTranscript, withoutFinalReply } from "../assist/transcript.js";
@@ -1221,7 +1221,12 @@ describe("when the executor is offline", () => {
     expect(created.text).toContain("assist wait");
   });
 
-  it("explains that a timed permission only runs if she comes online before it ends", async () => {
+  it.each([
+    { localTime: "2026-11-06T10:00:00", deadline: "10:30" },
+    { localTime: "2026-11-06T23:45:00", deadline: "11/7 00:15" }
+  ])("shows the offline executor's permission deadline at $localTime", async ({ localTime, deadline }) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(localTime) });
+    onTestFinished(() => { vi.useRealTimers(); });
     const { cloud } = fakeCloud((path) => {
       if (path === "/projects") return { projects: [{ id: "p1", name: "Memmy 内测反馈" }] };
       return { ...request(OFFLINE), activeGrant: { agent: "claude_code", remainingSeconds: 1800, expiresAt: "2026-11-06T07:30:00Z" } };
@@ -1230,8 +1235,7 @@ describe("when the executor is offline", () => {
 
     const created = await service.createRequest({ project: "Memmy 内测反馈", member: "孙起", title: "查日志", items: ["看日志"], via: "Codex" });
 
-    // The expiry is computed from the local clock plus the remaining seconds the cloud reported.
-    expect(created.text).toMatch(/孙起给你的限时授权到 (\d{2}:\d{2})，但孙起目前不在线：孙起在 \1 前打开 Memmy，孙起的 Claude Code 会直接执行；之后打开则需要孙起重新授权。/u);
+    expect(created.text).toContain(`孙起给你的限时授权到 ${deadline}，但孙起目前不在线：孙起在 ${deadline} 前打开 Memmy，孙起的 Claude Code 会直接执行；之后打开则需要孙起重新授权。`);
   });
 
   it("keeps the Agent waiting during the first five minutes she is offline", async () => {
