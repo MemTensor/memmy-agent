@@ -1,4 +1,4 @@
-import { DesktopProjectMemory, awaitLocalRecall, hasProjectRecall, mixProjectRecall, prepareProjectRecall } from "./project-memory.js";
+import { DesktopProjectMemory, EvaluationProjectMemoryWriter, awaitLocalRecall, hasProjectRecall, mixProjectRecall, prepareProjectRecall } from "./project-memory.js";
 import type { ProjectRecallSnapshot } from "../service/retrieval/retrieval-service.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
 import { assertLocalAgentSourceRequest, isAgentSourceScanPath, routeAgentSourceScan } from "./agent-source-api.js";
@@ -296,7 +296,9 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         agentSources,
         requestId,
         controller.signal,
-        principal.kind === "local" ? projectMemory : undefined
+        principal.kind === "local" ? projectMemory : undefined,
+        principal.kind === "local" || (principal.kind === "anonymous" &&
+          /^(?:127\.[\d.]+|::1|::ffff:127\.[\d.]+)$/u.test(request.socket.remoteAddress ?? ""))
       );
       if (request.method === "POST" && url.pathname === "/api/v1/admin/shutdown") {
         response.once("finish", () => options.onShutdownRequested?.());
@@ -609,12 +611,14 @@ async function routeRequest(
   agentSources: AgentSourceExecutor,
   requestId: string,
   signal?: AbortSignal,
-  projects?: DesktopProjectMemory
+  projects?: DesktopProjectMemory,
+  allowProjectEvaluation = false
 ): Promise<unknown> {
   const localPanel=principal.kind==="local"||principal.kind==="anonymous"||principal.kind==="viewer";
   const panelEnvelope=localPanelRequest({namespace:principal.namespace,timeZone:principal.timeZone},localPanel);
   const readPanel = (method:string,args:unknown[]) => service.readPanel(method,args,signal);
   const path = url.pathname;
+  const evaluationConfig = allowProjectEvaluation ? service.projectMemoryEvaluationConfig() : undefined;
 
   if (method === "GET" && (path === "/health" || path === "/api/v1/health")) {
     // Local cache preparation starts with the ready service, without a login or
@@ -809,6 +813,8 @@ async function routeRequest(
     const request = strictEnvelopeWithPrincipal({ ...input, namespace }, scopedPrincipal) as unknown as SourceTurnCompleteRequest;
     requireStringField(request, "query", "source-turn.complete");
     requireStringField(request, "answer", "source-turn.complete");
+    const evaluation = evaluationConfig && request.channel === "hook" && request.status !== "cancelled"
+      ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
     const completeSourceTurn = () => service.completeSourceTurn({
       namespace: request.namespace, timeZone: request.timeZone, source: request.source,
       sourceTurn: request.sourceTurn, channel: request.channel, workspacePath: request.workspacePath,
@@ -836,7 +842,10 @@ async function routeRequest(
       )
       : await completeSourceTurn();
     if (result.result) scheduleAutoWorkerForEvolution(result.result, autoWorker);
-    if (projects && service.memoryAddEnabled() && request.channel === "hook" && request.sessionId && request.status !== "cancelled"
+    if (evaluation && result.result && (result.status === "stored" || result.status === "existing")) {
+      return { ...result, projectMemory: await evaluation.captureTurn(service.storedTurnForProjectMemory(result.result.rawTurnId)) };
+    }
+    if (!evaluation && projects && service.memoryAddEnabled() && request.channel === "hook" && request.sessionId && request.status !== "cancelled"
         && (result.status === "stored" || result.status === "existing")) {
       const startId = typeof input.recallTurnId === "string" ? input.recallTurnId : request.sourceTurn.turnId;
       const project = await projects.capture({ ...request, sessionId: request.sessionId }, startId, request.sourceTurn);
@@ -853,6 +862,8 @@ async function routeRequest(
     requireStringField(request, "query", "turn.complete");
     requireStringField(request, "answer", "turn.complete");
     const turnId = decodeMatchSegment(turnComplete, 1);
+    const evaluation = evaluationConfig && request.status !== "cancelled"
+      ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
     const publicRequest: TurnCompleteRequest = {
       ...(typeof request.recallApplied === "boolean" ? { recallApplied: request.recallApplied } : {}),
       requestId: request.requestId,
@@ -886,6 +897,12 @@ async function routeRequest(
     );
     scheduleAutoWorkerForEvolution(result, autoWorker);
     const response = publicCompleteTurnResponse(result);
+    if (evaluation) {
+      if (!result.l1MemoryIds.length) {
+        throw new MemoryServiceError("conflict", "The turn did not produce a local L1 memory for evaluation dual write");
+      }
+      return { ...response, projectMemory: await evaluation.captureTurn(service.storedTurnForProjectMemory(result.rawTurnId)) };
+    }
     if (projects && request.status !== "cancelled" && service.memoryAddEnabled()) {
       const added = await projects.capture(request, turnId);
       if (added.submissions || added.degraded) return { ...response, projectMemory: added };
@@ -997,6 +1014,8 @@ async function routeRequest(
       sourceSkillVersion: typeof request.sourceSkillVersion === "string" ? request.sourceSkillVersion : undefined,
       sourceContentHash: typeof request.sourceContentHash === "string" ? request.sourceContentHash : undefined
     };
+    const evaluation = evaluationConfig && (publicRequest.layer ?? "L1") === "L1"
+      ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
     const idempotency = memoryAddIdempotency(publicRequest, path);
     const result = await trackStoredExternalMemoryAdd(
       pluginRuntimeAnalytics,
@@ -1008,6 +1027,12 @@ async function routeRequest(
     );
     if (!publicRequest.deferProcessing) {
       autoWorker.schedule();
+    }
+    if (evaluation) {
+      const source = publicRequest.source?.trim() || publicRequest.namespace?.source?.trim() || "memmy-agent";
+      const sessionId = publicRequest.sessionId || publicRequest.namespace?.sessionKey || result.id;
+      return { ...result, projectMemory: await evaluation.submit(source, sessionId, result.id, result.createdAt,
+        [{ role: "user", content: publicRequest.content }]) };
     }
     return result;
   }
