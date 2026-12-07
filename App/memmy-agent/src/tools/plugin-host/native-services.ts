@@ -63,6 +63,8 @@ export function createNativePluginServices(options: {
           permissions: options.permissions ?? (windowsSupported
             ? async () => ({ supported: true, accessibility: true, inputMonitoring: true })
             : readHistoryPermissions),
+          browserExtensionPrompt: windowsSupported,
+          browserExtensionConnected: () => externalBrowserBridge.hasBrowserHistoryConnection(),
           browserEnhancement: createTeachingBrowserEnhancement(externalBrowserBridge) });
       }
       if (input.action === "evidence-files") {

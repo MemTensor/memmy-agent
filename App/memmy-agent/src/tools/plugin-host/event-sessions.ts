@@ -18,7 +18,8 @@ type Active = { session: EventCaptureSession; subscription: EventCaptureSubscrip
   /** Set once the evidence file is full; later events are not read and the recording ends normally. */
   sizeLimited?: boolean;
   stopping?: Promise<EventCaptureSession> };
-type PermissionAlert = { required: HistoryPermission[]; permissions: HistoryPermissions; at: string; restartRequired?: boolean };
+type PermissionAlert = { required: HistoryPermission[]; permissions: HistoryPermissions; at: string;
+  restartRequired?: boolean; browserExtension?: boolean };
 
 function withBrowserEnhancement(desktop: EventCaptureSubscription, browser: EventCaptureSubscription): EventCaptureSubscription {
   return {
@@ -51,6 +52,7 @@ export class PluginEventSessions {
   private closing = false;
   constructor(private readonly options: { dataRoot: string; source?: EventCaptureSource;
     browserEnhancement?: { acquire(sessionId: string, directory: string, consentedAt: number, endTime: () => number): Promise<EventCaptureSubscription> };
+    browserExtensionPrompt?: boolean; browserExtensionConnected?: () => boolean;
     permissions: () => Promise<HistoryPermissions>; now?: () => number }) {
     fs.mkdirSync(options.dataRoot, { recursive: true });
     // A Host crash never resumes acquisition. Keep the partial evidence.
@@ -479,11 +481,16 @@ export class PluginEventSessions {
       if (input.pending !== true) { this.permissionAlerts.delete(conversationId); return { pending: false, conversationId }; }
       const permissions = await this.options.permissions();
       const required = (["accessibility", "inputMonitoring"] as const).filter(permission => !permissions[permission]);
+      // Windows has no macOS grants. Ask the desktop shell to check the browser
+      // installation before capture; it can skip the card when already enabled.
+      const browserExtension = owner === "teach-mode" && this.options.browserExtensionPrompt === true
+        && input.browserExtension === true && !this.options.browserExtensionConnected?.();
       // force: start already failed for lack of a grant, so keep the prompt even when
       // the fresh check passes; the user then needs Quit & Reopen.
-      if (!required.length && input.force !== true) { this.permissionAlerts.delete(conversationId); return { pending: false, permissions, conversationId }; }
+      if (!required.length && input.force !== true && !browserExtension) { this.permissionAlerts.delete(conversationId); return { pending: false, permissions, conversationId }; }
       const alert: PermissionAlert = { required: [...required], permissions, at: this.now(),
-        ...(input.force === true ? { restartRequired: true } : {}) };
+        ...(input.force === true ? { restartRequired: true } : {}),
+        ...(browserExtension ? { browserExtension: true } : {}) };
       this.permissionAlerts.set(conversationId, alert);
       return { pending: true, conversationId, ...alert };
     }
