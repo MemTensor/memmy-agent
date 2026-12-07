@@ -487,6 +487,9 @@ export function mapModelProtocol(provider: ModelProvider): ModelProtocolProjecti
   switch (provider) {
     case "openai_compatible":
       return { agentProvider: "openai", agentApiType: "chatCompletions", memoryProvider: "openai_compatible" };
+    case "sglang":
+    case "vllm":
+      return { agentProvider: provider, agentApiType: "chatCompletions", memoryProvider: provider };
     case "anthropic":
       return { agentProvider: "anthropic", agentApiType: "auto", memoryProvider: "anthropic" };
     case "google":
