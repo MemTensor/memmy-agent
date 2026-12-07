@@ -56,23 +56,26 @@ describe("assistRunnable", () => {
     return root;
   }
 
-  it("treats Claude Code and Codex as usable once their adapter is there", () => {
-    // The adapters bundle their own engine (each depends on the claude / codex executable package), so neither has to
-    // be on PATH:
-    // people who only installed the Claude or Codex app have neither command on their command line.
-    expect(assistRunnable("claude_code", { PATH: "/usr/bin:/bin" } as NodeJS.ProcessEnv, {
-      home: homeWithAdapter("claude-agent-acp")
-    })).toBe(true);
-    expect(assistRunnable("codex", { PATH: "/usr/bin:/bin" } as NodeJS.ProcessEnv, {
-      home: homeWithAdapter("codex-acp")
-    })).toBe(true);
+  it.each([
+    { source: "claude_code", adapter: "claude-agent-acp" },
+    { source: "codex", adapter: "codex-acp" }
+  ])("uses the installed $source adapter without a separate engine", ({ source, adapter }) => {
+    const home = homeWithAdapter(adapter);
+    const env = { PATH: "", MEMMY_ASSIST_ADAPTERS_DIR: join(home, "bundled") };
+    expect(assistRunnable(source, env, { home, platform: "linux", exists: () => false })).toBe(true);
   });
 
-  it("treats Claude Code and Codex as usable when npm and node are there to install the adapter", () => {
-    const bin = binWith("npm", "node");
-    const env = { PATH: bin } as NodeJS.ProcessEnv;
-    expect(assistRunnable("claude_code", env, { home: tempHome() })).toBe(true);
-    expect(assistRunnable("codex", env, { home: tempHome() })).toBe(true);
+  it.each([
+    { commands: ["node", "npm"], claude: false, codex: false },
+    { commands: ["claude"], claude: true, codex: false },
+    { commands: ["codex"], claude: false, codex: true }
+  ])("detects the matching engine with only $commands available and no adapter", ({ commands, claude, codex }) => {
+    const home = tempHome();
+    const env = { PATH: "/test-bin", MEMMY_ASSIST_ADAPTERS_DIR: join(home, "bundled") };
+    const executables = commands.map((command) => `${env.PATH}/${command}`);
+    const exists = (file: string) => executables.includes(file);
+    expect(assistRunnable("claude_code", env, { home, platform: "linux", exists })).toBe(claude);
+    expect(assistRunnable("codex", env, { home, platform: "linux", exists })).toBe(codex);
   });
 
   it("finds Codex where its Windows installer puts it, without npm or node", () => {
