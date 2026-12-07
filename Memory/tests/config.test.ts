@@ -77,6 +77,7 @@ describe("memmy memory config", () => {
     }));
 
     expect(loadMemmyConfig(configPath).config.algorithm.enableMemoryAdd).toBe(true);
+    expect(loadMemmyConfig(configPath).config.projectMemory?.evaluationDualWrite).toBe(false);
     expect(loadMemmyConfig(configPath).config.algorithm.enableMemorySearch).toBe(true);
     expect(loadMemmyConfig(configPath).config.algorithm.enableUserMemoryRecall).toBe(false);
     expect(loadMemmyConfig(configPath).config.algorithm.enableQueryRewrite).toBe(false);
@@ -104,6 +105,17 @@ describe("memmy memory config", () => {
       dailyLimitM: 10,
       totalLimitM: 500
     });
+  });
+
+  it("validates the target for standalone project-memory evaluation writes", () => {
+    const configPath = join(tempRoot(), "config.yaml");
+    const projectMemory = { evaluationDualWrite: true, projectId: "evaluation-project", gatewayUrl: "http://127.0.0.1:4198" };
+    writeFileSync(configPath, YAML.stringify({ memmyMemory: { projectMemory } }));
+    expect(loadMemmyConfig(configPath).config.projectMemory).toEqual(projectMemory);
+    writeFileSync(configPath, YAML.stringify({ memmyMemory: { projectMemory: { ...projectMemory, projectId: "" } } }));
+    expect(() => loadMemmyConfig(configPath)).toThrow("requires projectMemory.projectId");
+    writeFileSync(configPath, YAML.stringify({ memmyMemory: { projectMemory, algorithm: { enableMemoryAdd: false } } }));
+    expect(() => loadMemmyConfig(configPath)).toThrow("requires local SQLite and enabled memory writes");
   });
 
   it.each([undefined, null, "true", 1, {}, false, true])(

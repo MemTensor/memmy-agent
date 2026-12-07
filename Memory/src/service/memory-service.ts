@@ -1194,6 +1194,18 @@ export class MemoryService {
     return this.config.algorithm.enableMemoryAdd;
   }
 
+  projectMemoryEvaluationConfig(): MemmyConfig["projectMemory"] {
+    return this.config.projectMemory?.evaluationDualWrite ? this.config.projectMemory : undefined;
+  }
+
+  storedTurnForProjectMemory(rawTurnId: string): RawTurnRecord & { source: string } {
+    const turn = this.requireRawTurn(rawTurnId);
+    if (turn.deletedAt || turn.redactedAt) {
+      throw new MemoryServiceError("not_found", "The recorded turn is no longer available for project memory");
+    }
+    return { ...turn, source: this.requireSession(turn.sessionId).source };
+  }
+
   private projectEnvironmentScanEnabled(): boolean {
     return this.mode !== "cloud" &&
       this.memoryAddEnabled() &&

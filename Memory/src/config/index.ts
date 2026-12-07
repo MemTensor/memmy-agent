@@ -287,6 +287,12 @@ export interface AlgorithmConfig {
 /** A canonical, concrete BCP 47 locale validated when host configuration is loaded. */
 export type MemoryLanguage = string;
 
+export interface ProjectMemoryConfig {
+  evaluationDualWrite: boolean;
+  gatewayUrl?: string;
+  projectId?: string;
+}
+
 export interface MemmyConfig {
   version: 1;
   domain: MemoryDomainName;
@@ -304,6 +310,7 @@ export interface MemmyConfig {
   embedding: EmbeddingConfig;
   agentAccess: AgentAccessConfig;
   algorithm: AlgorithmConfig;
+  projectMemory?: ProjectMemoryConfig;
   tokenBudget: {
     dailyLimitM: number;
     totalLimitM: number;
@@ -379,6 +386,7 @@ export const DEFAULT_MEMMY_CONFIG: MemmyConfig = {
     watchFileChanges: true,
     autoInjectSkill: false
   },
+  projectMemory: { evaluationDualWrite: false },
   tokenBudget: {
     dailyLimitM: 10,
     totalLimitM: 500
@@ -700,6 +708,7 @@ function normalizeConfig(input: Record<string, unknown>): MemmyConfig {
   const embedding = normalizeEmbedding(asRecord(input.embedding));
   const agentAccess = normalizeAgentAccess(asRecord(input.agentAccess));
   const algorithm = normalizeAlgorithm(asRecord(input.algorithm));
+  const projectMemory = normalizeProjectMemory(asRecord(input.projectMemory), storage, algorithm);
   const language = normalizeMemoryLanguage(input.language);
   return {
     version: 1,
@@ -713,8 +722,40 @@ function normalizeConfig(input: Record<string, unknown>): MemmyConfig {
     embedding,
     agentAccess,
     algorithm,
+    projectMemory,
     tokenBudget: normalizeTokenBudget(asRecord(input.tokenBudget))
   };
+}
+
+function normalizeProjectMemory(
+  input: Record<string, unknown>, storage: StorageConfig, algorithm: AlgorithmConfig
+): ProjectMemoryConfig {
+  const evaluationDualWrite = booleanValue(input.evaluationDualWrite, false);
+  const gatewayUrl = optionalString(input.gatewayUrl) ?? optionalString(process.env.MEMMY_PROJECT_MEMORY_GATEWAY_URL);
+  const projectId = optionalString(input.projectId);
+  if (evaluationDualWrite) {
+    if (storage.backend !== "sqlite" || storage.mode === "cloud" || !algorithm.enableMemoryAdd) {
+      throw new Error("Project memory evaluation dual write requires local SQLite and enabled memory writes");
+    }
+    if (!projectId || !gatewayUrl) {
+      throw new Error("Project memory evaluation dual write requires projectMemory.projectId and projectMemory.gatewayUrl");
+    }
+    projectMemoryGatewayUrl(gatewayUrl);
+  }
+  return { evaluationDualWrite, gatewayUrl, projectId };
+}
+
+export function projectMemoryGatewayUrl(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("projectMemory.gatewayUrl must be an absolute HTTP or HTTPS base URL");
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error("projectMemory.gatewayUrl must be an HTTP or HTTPS base URL without credentials, query or fragment");
+  }
+  return url.href.replace(/\/+$/u, "");
 }
 
 function normalizeTokenBudget(input: Record<string, unknown>): MemmyConfig["tokenBudget"] {

@@ -166,6 +166,88 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
   }
 });
 
+it("writes evaluation messages locally and to the configured project without a desktop or directory binding", async () => {
+  const gateway = createMockProjectGateway();
+  const submissions: Array<{ project_ids: string[]; submission_id: string; messages: Array<{ role: string; content: string }> }> = [];
+  let dropFirstReceipt = true;
+  gateway.addHook("preHandler", async request => {
+    expect(request.headers.authorization).toBe("Bearer evaluation-token");
+    submissions.push(request.body as typeof submissions[number]);
+  });
+  gateway.addHook("onSend", async (_request, reply, payload) => {
+    if (!dropFirstReceipt) return payload;
+    dropFirstReceipt = false;
+    reply.code(503);
+    return JSON.stringify({ code: 503, message: "Receipt temporarily unavailable" });
+  });
+  const gatewayUrl = await gateway.listen({ host: "127.0.0.1", port: 0 });
+  const { service, root, db } = fixture.createTestService({ config: {
+    ...LEGACY_TEST_CONFIG,
+    projectMemory: { evaluationDualWrite: true, gatewayUrl, projectId: "evaluation-project" }
+  } });
+  vi.stubEnv("MEMMY_PROJECT_MEMORY_GATEWAY_TOKEN", "evaluation-token");
+  vi.stubEnv("MEMMY_RUNTIME_CONFIG_PATH", join(root, "unavailable-desktop.json"));
+  const { url, server } = await listenMemoryHttpServer({ service, startAgentSourceAutomation: false });
+  const post = (path: string, body: object) => fetch(`${url}/api/v1/${path}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
+  });
+  try {
+    const source = "memmy-agent";
+    const session = await post("sessions/open", { source, sessionId: "evaluation" });
+    const { sessionId } = await session.json();
+    const turn = { source, sessionId, query: "What is the evaluation result?", answer: "Passed." };
+    const missingReceipt = await post("turns/turn-1/complete", turn);
+    expect(missingReceipt.status).toBe(500);
+    expect((await missingReceipt.json()).error.message).toContain("Local memory was saved");
+    expect(db.db.prepare("SELECT count(*) AS count FROM raw_turns WHERE session_id=? AND turn_id=?")
+      .get(sessionId, "turn-1")?.count).toBe(1);
+
+    const retried = await post("turns/turn-1/complete", turn);
+    const stored = await retried.json();
+    expect(retried.status, JSON.stringify(stored)).toBe(200);
+    expect(stored.l1MemoryId).toBeTruthy();
+    expect(stored.projectMemory.submissions).toEqual([expect.objectContaining({
+      project_id: "evaluation-project", task_id: expect.any(String)
+    })]);
+    expect(submissions).toHaveLength(2);
+    expect(submissions[0]).toEqual(submissions[1]);
+    expect(submissions[0]).toMatchObject({ project_ids: ["evaluation-project"], messages: [
+      { role: "user", content: turn.query }, { role: "assistant", content: turn.answer }
+    ] });
+
+    const add = { source, sessionId, content: "A single evaluation message", adapterId: "evaluation", requestId: "message-1" };
+    const direct = await post("memory/add", add);
+    const directMemory = await direct.json();
+    expect(direct.status, JSON.stringify(directMemory)).toBe(200);
+    expect(directMemory.memoryLayer).toBe("L1");
+    expect(directMemory.projectMemory.submissions[0].task_id).toBeTruthy();
+    expect((await (await post("memory/add", add)).json()).projectMemory).toEqual(directMemory.projectMemory);
+    expect(submissions[2]).toEqual(submissions[3]);
+    expect(submissions[2]!.messages).toMatchObject([{ role: "user", content: add.content }]);
+    const cancelled = await post("turns/cancelled/complete", { ...turn, status: "cancelled" });
+    expect(cancelled.status).toBe(400);
+    expect(submissions).toHaveLength(4);
+
+    const namespace = { source: "codex", profileId: "default", sessionKey: "native-evaluation" };
+    const nativeSession = await post("sessions/open", { source: "codex", namespace });
+    const native = await post("source-turns/complete", {
+      source: "codex", namespace, sessionId: (await nativeSession.json()).sessionId, channel: "hook",
+      query: "A native evaluation question", answer: "A native evaluation answer",
+      sourceTurn: { ...namespace, conversationId: namespace.sessionKey, turnId: "native-turn",
+        startedAt: "2099-01-01T10:00:00.000Z", completedAt: "2099-01-01T10:01:00.000Z",
+        sequence: 1, completionEvidence: "final_answer:native-turn" }
+    });
+    const nativeResult = await native.json();
+    expect(native.status, JSON.stringify(nativeResult)).toBe(200);
+    expect(nativeResult.status).toBe("stored");
+    expect(nativeResult.projectMemory.submissions[0].project_id).toBe("evaluation-project");
+    expect(submissions).toHaveLength(5);
+  } finally {
+    await closeMemoryHttpServer(server);
+    await gateway.close();
+  }
+});
+
 it("captures a Memmy turn, recalls it from Codex, and routes a native completion to both projects", async () => {
   const { service, root } = fixture.createTestService({
     config: LEGACY_TEST_CONFIG,

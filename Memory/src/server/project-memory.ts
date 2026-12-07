@@ -8,6 +8,10 @@ import { createMemoryLogger } from "../logging/logger.js";
 import { FOLLOW_UP_MEMORY_TOOLS, RECALLED_HISTORICAL_EVIDENCE, parallelMemoryLaneLimit, type ProjectRecallPreparation } from "../service/retrieval/retrieval-service.js";
 
 import { normalizeOpenMemToolCalls, toolCallIdFromResult } from "../client/openmem-cloud-client.js";
+import { projectMemoryGatewayUrl, type ProjectMemoryConfig } from "../config/index.js";
+import type { RawTurnRecord } from "../storage/repositories.js";
+import { stableHash } from "../utils/id.js";
+import { sanitizeMemmyProtocolText } from "../utils/memmy-context-tags.js";
 
 type Row = Record<string, unknown>;
 const logger = createMemoryLogger("project-memory");
@@ -89,6 +93,72 @@ export class DesktopProjectMemory {
       ...this.session(request, request.sessionId), turn_id: turnId, query: request.query,
       cwd: isAbsolute(cwd) ? cwd : undefined, include_index: true, limit
     });
+  }
+}
+
+type ProjectWriteMessage = { role: string; content: string; tool_calls?: unknown; tool_call_id?: string };
+
+/** A standalone evaluator writes to one explicitly configured project through the cloud gateway. */
+export class EvaluationProjectMemoryWriter {
+  private readonly endpoint: string;
+  private readonly projectId: string;
+  private readonly credential: string;
+
+  constructor(config: ProjectMemoryConfig) {
+    const credential = process.env.MEMMY_PROJECT_MEMORY_GATEWAY_TOKEN?.trim();
+    if (!config.gatewayUrl || !config.projectId || !credential) {
+      throw new MemoryServiceError("invalid_argument",
+        "Project memory evaluation writes require gatewayUrl, projectId and MEMMY_PROJECT_MEMORY_GATEWAY_TOKEN");
+    }
+    this.endpoint = projectMemoryGatewayUrl(config.gatewayUrl) + "/api/memmy/project-memory/add";
+    this.projectId = config.projectId;
+    this.credential = credential;
+  }
+
+  captureTurn(turn: RawTurnRecord & { source: string }) {
+    return this.submit(turn.source, turn.sessionId, turn.id, turn.createdAt, [
+      { role: "user", content: turn.userText ?? "" },
+      ...projectToolMessages(turn.toolCalls, turn.toolResults),
+      { role: "assistant", content: turn.assistantText ?? "" }
+    ]);
+  }
+
+  async submit(source: string, sessionId: string, recordId: string, chatTime: string, input: ProjectWriteMessage[]) {
+    const projectId = this.projectId;
+    const conversationId = sessionId.startsWith(source + ":") ? sessionId : `${source}:${sessionId}`;
+    const submissionId = stableHash(["evaluation", projectId, source, sessionId, recordId]);
+    const messages = input.map((message, index) => ({
+      ...message,
+      content: sanitizeMemmyProtocolText(message.content),
+      id: stableHash(["evaluation", source, sessionId, recordId, index]),
+      chat_time: chatTime
+    })).filter(message => message.content || message.role === "tool" || message.tool_calls);
+    if (!messages.length) {
+      throw new MemoryServiceError("invalid_argument", "No captured dialogue is available for project memory");
+    }
+
+    const failed = (detail?: string) => new MemoryServiceError("internal",
+      `Local memory was saved, but the project memory gateway did not confirm the submission${detail ? ` (${detail})` : ""}. Retry the same write.`);
+    let response: Response;
+    let payload: Row;
+    try {
+      response = await fetch(this.endpoint, {
+        method: "POST",
+        headers: { authorization: `Bearer ${this.credential}`, "content-type": "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({ project_ids: [projectId], source, conversation_id: conversationId, submission_id: submissionId, messages })
+      });
+      payload = await response.json() as Row;
+    } catch {
+      throw failed();
+    }
+    if (!response.ok || payload?.code !== 0) throw failed(`HTTP ${response.status}`);
+    const data = payload.data as Row | undefined;
+    const taskId = string(data?.task_id).trim();
+    if (!taskId) throw failed();
+    return { submissions: [{ project_id: projectId, submission_id: submissionId,
+      task_id: taskId, status: string(data?.status) || "running" }] };
   }
 }
 

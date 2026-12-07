@@ -21,6 +21,24 @@ Backend 按启动目录及其上级目录查找绑定。例如，只把 `/repo/a
 
 按 ID 读取时，本机每次向网关请求正文并核验当前身份。SQLite 保存绑定、轮次范围、引用定位和待确认提交状态。
 
+## CLI 评测双写
+
+评测可在 Memory 服务的 `config.yaml` 中启用以下配置。`projectId` 填云端网关里的项目 ID，凭证账号需要拥有该项目的写权限。
+
+```yaml
+memmyMemory:
+  projectMemory:
+    evaluationDualWrite: true
+    gatewayUrl: https://your-memmy-cloud.example
+    projectId: your-evaluation-project-id
+```
+
+启动 Memory 服务的进程需要设置 `MEMMY_PROJECT_MEMORY_GATEWAY_TOKEN` 为云端网关的 Bearer token。`gatewayUrl` 也可以由 `MEMMY_PROJECT_MEMORY_GATEWAY_URL` 提供。这个开关默认关闭，开启时需要启用本地 SQLite 和 `algorithm.enableMemoryAdd`。
+
+开启后，`/api/v1/turns/:turnId/complete` 和原生 Hook 的完成接口将已保存的用户消息、助手回复及工具记录提交到指定项目。`/api/v1/memory/add` 写入 L1 时将 `content` 作为一条用户消息提交。同一会话的写入可以使用 `sessionId` 关联。这个模式直接调用云端网关的 `/api/memmy/project-memory/add`，无需桌面 Backend 或目录绑定，写入目标固定为配置中的项目。
+
+响应中的 `projectMemory.submissions[].task_id` 表示云端已受理。网关未确认时本地写入保留，接口返回错误，评测脚本可以重试同一请求。重试轮次时保持 `sessionId` 和 `turnId`，重试单条写入时保持 `adapterId`、`requestId` 和请求内容。主题、决策等项目记忆由云端后台整理。
+
 ## 宿主与轮次事件
 
 已接入 Memory 的宿主继续使用现有的 `/api/v1/sessions/open`、`/api/v1/turns/start` 和完成事件。打开会话时用 `meta.launchFolder` 传启动目录，只有工作区目录列表时传 `meta.workspaceRoots`。部分宿主要到首条提问时才能读到启动目录，可以在该轮的 `contextHints.workspaceDir` 中补传。首轮检索后，会话位置固定。
@@ -51,7 +69,7 @@ Memmy 的 `memmy_memory_search` 返回混排结果。主题、决策、经验和
 
 `/api/v1/turns/start` 的 `injectedContext.markdown` 是宿主本轮收到的文本。混排时 `projectMemory.selectedIds` 和 `blocks` 采用 LLM 排序，`header` 是开头的历史证据使用说明，`followUp` 保存取详情和补搜提示，`tokenEstimate` 包含正文和两处提示。`sourceMemoryIds` 记录本地记忆。统一评测可以按轮次将这些字段与宿主的实际提示、回答和用量关联。
 
-内置 Agent 和 upstream/main 一样，把当轮召回放进一个 Markdown 块。混排正文只在当前轮发送一次，按 LLM 顺序排列，工具提示位于正文末尾。旧混排正文由客户端省略。每次仍核对当前授权，同一会话的查询、候选顺序、正文和模型配置完全相同时才复用排序结果。第三方宿主使用每轮返回的完整文本。[用户消息对照示例](project-memory-role-user-example.md)
+内置 Agent 和 upstream/main 一样，把当轮召回放进一个 Markdown 块。混排正文只在当前轮发送一次，按 LLM 顺序排列，工具提示位于正文末尾。旧混排正文由客户端省略。每次仍核对当前授权，同一会话的查询、候选顺序、正文和模型配置完全相同时才复用排序结果。第三方宿主使用每轮返回的完整文本。
 
 ## 网关联调
 
