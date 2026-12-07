@@ -1,4 +1,5 @@
 import type { BillingTurn } from "./billing-turn.js";
+import { SitModelAttempt } from "./sit-model-attempt.js";
 import { redactBrowserAuthArguments, redactBrowserAuthMetadata } from "../utils/browser-auth-privacy.js";
 import {
   classifyImageInputUnsupported,
@@ -578,12 +579,22 @@ export abstract class LLMProvider {
     const retryMode = args.retryMode ?? "standard";
     const onRetryWait = args.onRetryWait;
     const requestArgs = this.buildRetryArgs(args) as TArgs;
+    const trace = SitModelAttempt.forCall(requestArgs);
     let identicalErrors = 0;
     let lastError = "";
     let attempt = 0;
 
     while (true) {
-      const response = await operation(requestArgs);
+      trace?.start();
+      let response: LLMResponse;
+      try {
+        response = await operation(requestArgs);
+      } catch (err) {
+        trace?.event("attempt_threw");
+        throw err;
+      }
+      trace?.event("attempt_end", { result: response.finishReason === "error" ? "error" : "success",
+        httpStatus: response.errorStatusCode ?? null });
 
       if (response.finishReason !== "error") return response;
       if (response.errorCategory === "quota_exhausted") return response;
@@ -611,6 +622,7 @@ export abstract class LLMProvider {
           ? Math.min(LLMProvider.PERSISTENT_MAX_DELAY, LLMProvider.CHAT_RETRY_DELAYS[Math.min(attempt, LLMProvider.CHAT_RETRY_DELAYS.length - 1)])
           : LLMProvider.CHAT_RETRY_DELAYS[attempt]);
 
+      trace?.event("retry_scheduled", { nextDelayMs: Math.round(delay * 1000) });
       const retryAttempt = attempt + 1;
       await onRetryWait?.(`Model request failed, retrying attempt ${retryAttempt} in ${delay}s...`);
       await this.sleepWithHeartbeat(delay, (message) => onRetryWait?.(`Retry attempt ${retryAttempt}: ${message}`));
