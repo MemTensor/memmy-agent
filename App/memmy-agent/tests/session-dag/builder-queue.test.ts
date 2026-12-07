@@ -133,6 +133,28 @@ describe("Session DAG builder and queue", () => {
     }
   });
 
+  it("attributes an assistant-only subagent result to its owner even with a newer user message", async () => {
+    const root = tmpRoot();
+    oldDagDir = process.env.MEMMY_AGENT_SESSION_DAG_DIR;
+    process.env.MEMMY_AGENT_SESSION_DAG_DIR = path.join(root, "dag");
+    const key = "cli:subagent-owner";
+    const { sessions, session } = makeSession(root, key);
+    const owner = { id: "a".repeat(64), query: "origin" };
+    session.addMessage("user", owner.query, { billing_query_id: owner.id });
+    session.addMessage("user", "later", { billing_query_id: "b".repeat(64) });
+    const start = session.messages.length;
+    session.addMessage("assistant", "done", { billing_query_id: owner.id });
+    sessions.save(session);
+    const store = new SessionDagStore({ sessionKey: key });
+    const provider = { chatWithRetry: vi.fn(async (_args: unknown) => ({ content: '{"ops":[]}' })) };
+    try {
+      store.upsertTurn({ turn_id: "result", message_start: start, message_end: session.messages.length });
+      const builder = new SessionDagBuilder({ sessionKey: key, sessions, store, provider, model: "test", maxBuilderContextNodes: 40 });
+      await builder.buildAndApply(store.getTurn("result")!);
+      expect(provider.chatWithRetry).toHaveBeenCalledWith(expect.objectContaining({ billingTurn: owner }));
+    } finally { store.close(); }
+  });
+
   it("builds a patch from turn messages and DAG context", async () => {
     const root = tmpRoot();
     oldDagDir = process.env.MEMMY_AGENT_SESSION_DAG_DIR;

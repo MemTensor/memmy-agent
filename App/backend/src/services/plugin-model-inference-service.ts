@@ -114,7 +114,7 @@ export function createPluginModelInferenceService(options: CreatePluginModelInfe
             deadlineTimeout(call, options.timeoutMs ?? attemptInput.timeoutMs ?? DEFAULT_TIMEOUT_MS),
             attemptInput.timeoutMs ?? DEFAULT_TIMEOUT_MS
           );
-          return await infer(resolved, attemptInput, input.responseFormat, fetchImpl, timeoutMs, call.signal, call.pluginId === "literature-review");
+          return await infer(resolved, attemptInput, input.responseFormat, fetchImpl, timeoutMs, call);
         } catch (error) {
           lastError = error;
           // Some OpenAI-compatible gateways occasionally return an empty choice
@@ -169,9 +169,9 @@ async function infer(
   requestedFormat: z.output<typeof ModelInferenceInputSchema>["responseFormat"],
   fetchImpl: typeof fetch,
   timeoutMs: number,
-  callerSignal?: AbortSignal,
-  literatureReview = false
+  call: PluginHostServiceCall
 ): Promise<PluginModelInferenceResult> {
+  const callerSignal = call.signal;
   const protocol = resolved.context.protocol;
   const maxTokens = input.maxOutputTokens ?? DEFAULT_OUTPUT_TOKENS;
   const controller = new AbortController();
@@ -180,7 +180,7 @@ async function infer(
   callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
   try {
     throwIfCallerAborted(callerSignal);
-    const request = requestForProtocol(resolved, input, maxTokens, controller.signal, literatureReview);
+    const request = requestForProtocol(resolved, input, maxTokens, controller.signal, call);
     // AbortSignal alone does not settle a transport that ignores cancellation.
     const response = await raceWithAbort(fetchImpl(request.url, request.init), controller.signal);
     if (!response.ok) {
@@ -275,11 +275,12 @@ function requestForProtocol(
   input: z.output<typeof ModelInferenceInputSchema>,
   maxTokens: number,
   signal: AbortSignal,
-  literatureReview = false
+  call: PluginHostServiceCall
 ): { url: string; init: RequestInit } {
   const { context, provider } = resolved;
+  const { billingTurn } = call;
   const headers = { "content-type": "application/json", ...(provider.extraHeaders ?? {}),
-    ...(literatureReview && context.protocol === "memmy-account" && context.model === "agent_chat"
+    ...(call.pluginId === "literature-review" && context.protocol === "memmy-account" && context.model === "agent_chat"
       ? { "X-Agent-Task": "literature-review" } : {}) };
   const common = { method: "POST", signal };
   const disableThinking = input.thinkingMode === "disabled";
@@ -372,7 +373,8 @@ function requestForProtocol(
     init: { ...common, headers: { ...headers, authorization: `Bearer ${provider.apiKey ?? ""}` }, body: JSON.stringify({
       model: context.model, messages: input.messages, ...tokenLimits,
       ...(!isOpenAiReasoningModel(modelSlug(context.model)) ? { temperature: input.temperature ?? 0.2 } : {}),
-      ...(input.responseFormat === "json" ? { response_format: { type: "json_object" } } : {}), ...extraBody
+      ...(input.responseFormat === "json" ? { response_format: { type: "json_object" } } : {}), ...extraBody,
+      ...(context.protocol === "memmy-account" && billingTurn ? { billingTurn } : {})
     }) }
   };
 }

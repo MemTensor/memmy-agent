@@ -408,7 +408,10 @@ describe("CommandPluginAdapter", () => {
 
   it("brokers approved Host-service requests over the private NDJSON channel", async () => {
     const adapter = createCommandPluginAdapter({
-      hostServices: { invoke: async (call) => ({ content: `model:${call.conversationId}:${call.modelPreset}` }) },
+      hostServices: { invoke: async (call) => {
+        expect(call.billingTurn).toEqual({ id: "a".repeat(64), query: "private question" });
+        return { content: `model:${call.conversationId}:${call.modelPreset}` };
+      } },
       buildLaunch: async (_context, config) => ({
         command: process.execPath,
         args: ["-e", `
@@ -416,7 +419,7 @@ describe("CommandPluginAdapter", () => {
           let first=true;
           rl.on('line', line => {
             const value=JSON.parse(line);
-            if(first){ first=false; console.log(JSON.stringify({type:'host-service-request',requestId:'model-1',service:'model-inference',input:{messages:[{role:'user',content:'hello'}]}})); }
+            if(first){ if(line.includes('private question')) process.exit(2); first=false; console.log(JSON.stringify({type:'host-service-request',requestId:'model-1',service:'model-inference',input:{messages:[{role:'user',content:'hello'}]}})); }
             else { console.log(JSON.stringify({type:'result',output:{host:value.response}})); process.exit(0); }
           });
         `, ...config.args],
@@ -431,7 +434,7 @@ describe("CommandPluginAdapter", () => {
     const session = await adapter.activate(pluginContext);
     expect(await collect(adapter.invoke(session, {
       callId: "call-1", pluginId: pluginContext.plugin.id, capabilityId: "run", conversationId: "conversation-1",
-      modelPreset: "account-deepseek-v4.1-flash", input: {}
+      modelPreset: "account-deepseek-v4.1-flash", billingTurn: { id: "a".repeat(64), query: "private question" }, input: {}
     }))).toEqual([{ type: "result", output: { host: { content: "model:conversation-1:account-deepseek-v4.1-flash" } } }]);
   });
 
