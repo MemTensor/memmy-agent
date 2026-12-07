@@ -152,11 +152,14 @@ const EMPTY_PROJECT_INSTRUCTIONS: ProjectInstructions = {
  * Nickname rather than userId is the key, the same convention as avatar color (`memberColor`): one name has the same color in a section header and in the @ menu.
  */
 interface MemberGroup {
-  /** `me` or `member:<nickname>`. */
+  /** `me`, `member:<account id>`, or `member-name:<nickname>` for old responses without an account id. */
   key: string;
-  /** Name written in the section header; your own section uses the nickname from the cloud and falls back to "you" only when it is missing. */
+  /** Name written in the section header; it is not an identity. */
   name: string;
   mine: boolean;
+  userId: string | null;
+  /** An ID-less task cannot be assigned to one of several members with the same nickname. */
+  nameIsAmbiguous?: boolean;
   sessions: CollabProjectSession[];
   /** Most recent activity of this section: members are ordered by it when the board first opens. */
   latestAt: string;
@@ -172,54 +175,90 @@ interface BoardMember {
   userId: string;
   name: string;
   mine: boolean;
+  /** Fallback for backends whose session responses do not yet carry assist receivers. */
+  acceptAssist: boolean;
 }
 
 /** Keep the old array while the member list is unchanged, so the board does not redraw on every poll. */
 function sameMembers(left: readonly BoardMember[], right: readonly BoardMember[]): boolean {
   return left.length === right.length
-    && left.every((member, index) => member.userId === right[index]?.userId && member.name === right[index]?.name && member.mine === right[index]?.mine);
+    && left.every((member, index) => member.userId === right[index]?.userId && member.name === right[index]?.name
+      && member.mine === right[index]?.mine && member.acceptAssist === right[index]?.acceptAssist);
 }
 
-/**
- * Turn the tasks read once into sections by person, then add members who have joined but shared nothing yet.
- * Deriving sections from tasks alone would make an invited member who is still watching disappear from the board, leaving no sign of who is in the project.
- * Section order is not decided here; the board fixes it once as "you first, the rest by first appearance".
- */
-function groupByMember(sessions: readonly CollabProjectSession[], members: readonly BoardMember[] = []): MemberGroup[] {
-  const mine: CollabProjectSession[] = [];
-  const others = new Map<string, CollabProjectSession[]>();
+/** Group by account ID and add empty sections only for members in the loaded window. */
+function groupByMember(
+  sessions: readonly CollabProjectSession[],
+  roster: readonly BoardMember[],
+  visibleMembers: readonly BoardMember[]
+): MemberGroup[] {
+  const rosterById = new Map(roster.map((member) => [member.userId, member]));
+  const myMember = roster.find((member) => member.mine);
+  const idsByName = new Map<string, string | null>();
+  function remember(name: string, id: string) {
+    const previous = idsByName.get(name);
+    if (previous !== id) idsByName.set(name, previous === undefined ? id : null);
+  }
+  // Only old sessions lack an ID. Resolve their nickname only when all known accounts with that name agree.
+  for (const member of roster) if (!member.mine) remember(member.name, member.userId);
   for (const session of sessions) {
-    if (session.mine) {
-      mine.push(session);
-      continue;
-    }
+    if (!session.mine && session.memberId) remember(session.memberName || "", session.memberId);
+  }
+
+  const groups = new Map<string, MemberGroup>();
+  for (const session of sessions) {
     const name = session.memberName || "";
-    const list = others.get(name);
-    if (list) list.push(session);
-    else others.set(name, [session]);
-  }
-  const groups: MemberGroup[] = [];
-  if (mine.length) {
-    const sorted = [...mine].sort(byRecentActivity);
-    groups.push({ key: "me", name: sorted[0]!.memberName || "", mine: true, sessions: sorted, latestAt: sorted[0]!.lastActiveAt ?? "" });
-  }
-  for (const [name, list] of others) {
-    const sorted = [...list].sort(byRecentActivity);
-    groups.push({ key: `member:${name}`, name, mine: false, sessions: sorted, latestAt: sorted[0]!.lastActiveAt ?? "" });
-  }
-  // Members who have joined but have no tasks yet still get a section (with 0 tasks), yourself included.
-  for (const member of members) {
-    if (member.mine) {
-      if (!groups.some((group) => group.mine)) {
-        groups.push({ key: "me", name: member.name, mine: true, sessions: [], latestAt: "" });
-      }
-      continue;
+    const legacyId = idsByName.get(name);
+    const userId = session.mine ? myMember?.userId ?? session.memberId ?? null : session.memberId || legacyId || null;
+    const key = session.mine ? "me" : userId ? `member:${userId}` : `member-name:${name}`;
+    const group = groups.get(key);
+    if (group) {
+      group.sessions.push(session);
+      if (group.mine && !group.userId) group.userId = userId;
+    } else {
+      groups.set(key, {
+        key, name, mine: session.mine, userId,
+        nameIsAmbiguous: userId === null && legacyId === null,
+        sessions: [session], latestAt: ""
+      });
     }
-    const name = member.name || "";
-    if (groups.some((group) => !group.mine && group.name === name)) continue;
-    groups.push({ key: `member:${name}`, name, mine: false, sessions: [], latestAt: "" });
   }
-  return groups;
+  for (const member of visibleMembers) {
+    const key = member.mine ? "me" : `member:${member.userId}`;
+    if (!groups.has(key)) {
+      groups.set(key, { key, name: member.name, mine: member.mine, userId: member.userId, sessions: [], latestAt: "" });
+    }
+  }
+  for (const group of groups.values()) {
+    group.sessions.sort(byRecentActivity);
+    const latest = group.sessions[0];
+    if (!latest) continue;
+    const member = group.userId ? rosterById.get(group.userId) : undefined;
+    group.name = member?.name || latest.memberName || "";
+    group.latestAt = latest.lastActiveAt ?? "";
+  }
+  return [...groups.values()];
+}
+
+type AssistReceivers = NonNullable<CollabProject["assistReceivers"]>;
+
+function assistReceiverForGroup(
+  group: MemberGroup,
+  sessionReceivers: AssistReceivers | undefined,
+  roster: readonly BoardMember[],
+  projectReceivers: AssistReceivers | undefined
+): AssistReceivers[number] | null {
+  if (group.mine || group.nameIsAmbiguous) return null;
+  // A session response is authoritative, including an empty array. Consult the roster only on older backends.
+  if (sessionReceivers === undefined && group.userId) {
+    const member = roster.find((member) => member.userId === group.userId);
+    if (member?.acceptAssist !== undefined) return member.acceptAssist ? member : null;
+  }
+  const receivers = sessionReceivers ?? projectReceivers ?? [];
+  if (group.userId) return receivers.find((member) => !member.mine && member.userId === group.userId) ?? null;
+  if (!group.name) return null;
+  const matches = receivers.filter((member) => !member.mine && member.name === group.name);
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 /**
@@ -442,6 +481,7 @@ function sessionSignature(session: CollabProjectSession): string {
     session.title,
     session.lastQuestion,
     session.memberName,
+    session.memberId ?? "",
     session.mine ? "1" : "0",
     session.source,
     String(session.turnCount),
@@ -456,9 +496,15 @@ function sessionSignature(session: CollabProjectSession): string {
  * Only the fields actually used on screen are compared, which is enough and cheaper than comparing whole JSON strings.
  */
 function sameSessionPage(current: CollabSessionPage | null, next: CollabSessionPage): boolean {
-  if (!current || current.total !== next.total
+  if (!current || current.project.id !== next.project.id || current.total !== next.total
     || current.membersTotal !== next.membersTotal
     || current.sessionsPerMember !== next.sessionsPerMember) return false;
+  // A receiver can change without any task or count changing. Missing and empty have different meanings.
+  const before = current.project.assistReceivers;
+  const after = next.project.assistReceivers;
+  if (before !== after && (!before || !after || before.length !== after.length
+    || before.some((member, index) => member.userId !== after[index]?.userId
+      || member.name !== after[index]?.name || member.mine !== after[index]?.mine))) return false;
   // The first five rows can stay the same while older tasks arrive and change the member's total.
   const currentCounts = Object.entries(current.memberCounts ?? {});
   const nextCounts = next.memberCounts ?? {};
@@ -802,14 +848,8 @@ const CollabBoard = memo(function CollabBoard(props: {
   const sessionDeletion = sharedId ? sessionDeletions.get(sharedId) : undefined;
   const sessionViewRef = useRef({ sharedId, query });
   sessionViewRef.current = { sharedId, query };
-  /**
-   * "People you can ask right now": the cloud only reports members who turned on "receive assist requests" in the project list.
-   * You are not listed here even when you receive requests, since nobody asks themselves for assist.
-   */
-  const assistReceivers = useMemo(
-    () => (shared?.assistReceivers ?? []).filter((member) => !member.mine),
-    [shared]
-  );
+  // Restrict the authoritative receiver list to the session response for the currently selected project.
+  const sessionReceivers = page?.project.id === sharedId ? page?.project.assistReceivers : undefined;
   const projectId = project?.id ?? null;
   /** Whether the demo is pinned on this project: if so, the grant prompt, the in-place notice and leaving the guide all take their own path. */
   const demoActive = demoGuide.status === "active" && projectId !== null && demoGuide.localProjectId === projectId;
@@ -1171,8 +1211,9 @@ const CollabBoard = memo(function CollabBoard(props: {
         setPendingRequests(view.canManage ? view.requests.length : 0);
         // Member list and badge read back in the same request: the board uses them to keep a row for people without tasks.
         setBoardMembers((current) => (sameMembers(current, view.members) ? current : view.members));
-        // Without owner or admin rights there is nothing to review, and once that is known this window stops asking.
-        if (!view.canManage) return;
+        // Owners and admins still poll the join-request badge. Ordinary members only need ongoing roster reads
+        // on older backends: current backends include receivers in every project view, including session polls.
+        if (!view.canManage && view.project?.assistReceivers !== undefined) return;
       } catch {
         // The cloud is temporarily unavailable: try again on the next round and keep the previous badge result.
       }
@@ -1405,7 +1446,7 @@ const CollabBoard = memo(function CollabBoard(props: {
     // The full roster also powers membership controls. Only a loaded task window confirms a member's zero-task state.
     const members = query || sessions === null ? [] : boardMembers.filter((member) =>
       !hasMemberWindow || Object.hasOwn(memberCounts, member.userId));
-    const groups = groupByMember(sessions ?? [], members);
+    const groups = groupByMember(sessions ?? [], boardMembers, members);
     const scope = sharedId ?? project?.id ?? "";
     if (groupOrderRef.current.scope !== scope) {
       groupOrderRef.current = { scope, order: new Map() };
@@ -1416,7 +1457,11 @@ const CollabBoard = memo(function CollabBoard(props: {
     for (const group of ranked) {
       if (!order.has(group.key)) order.set(group.key, order.size);
     }
-    return ranked.sort((left, right) => (order.get(left.key) ?? 0) - (order.get(right.key) ?? 0));
+    // The recorded order only settles the order between other members. "You first" is applied again in the final
+    // sort: right after joining, the session window often arrives before the member window, so your own section is a
+    // new key then and would otherwise be appended behind everyone already recorded.
+    return ranked.sort((left, right) => Number(right.mine) - Number(left.mine)
+      || (order.get(left.key) ?? 0) - (order.get(right.key) ?? 0));
   }, [boardMembers, hasMemberWindow, memberCounts, project?.id, query, sessions, sharedId]);
 
   /** Whether any section on the board has tasks: with none, the toolbar needs no collapse entry. */
@@ -1666,8 +1711,7 @@ const CollabBoard = memo(function CollabBoard(props: {
      * and it would be unclear what the stop is about. It is drawn like the hover state, with the hover fill and the button shown, so hovering for real does not make it jump.
      */
     const revealAsk = demoActive && demoGuide.phase === "tour-tabs";
-    // Who can be asked for assist: the button appears only for other members who are actually receiving requests right now; asking yourself makes no sense.
-    const listed = group.mine ? null : assistReceivers.find((member) => member.name === group.name) ?? null;
+    const listed = assistReceiverForGroup(group, sessionReceivers, boardMembers, shared?.assistReceivers);
     // Preview and this stop of the tour: the button is drawn even when she does not receive requests, but only as appearance, not clickable and not in the tab order,
     // so pressing it cannot create a draft with an invented userId.
     const receiver = listed ?? (revealAsk ? { userId: `intro-${group.key}`, name: group.name, mine: false } : null);
@@ -1842,7 +1886,7 @@ const CollabBoard = memo(function CollabBoard(props: {
   async function removeBoardSessions(ids: readonly string[], single: boolean) {
     if (!collab || !sharedId || !ids.length || sessionDeletion) return;
     const mine = memberGroups.find((group) => group.mine);
-    const memberId = mine?.sessions.find((session) => session.memberId)?.memberId;
+    const memberId = mine?.userId;
     const memberTotal = mine ? memberTotalOf(mine) : null;
     setSessionDeletions((current) => new Map(current).set(sharedId, { ids: new Set(ids), memberTotal }));
     try {
@@ -1889,15 +1933,7 @@ const CollabBoard = memo(function CollabBoard(props: {
 
   /** That section's task total in the project, from the cloud's per-member counts; null when neither side knows it. */
   function memberTotalOf(group: MemberGroup): number | null {
-    for (const session of group.sessions) {
-      if (session.memberId === null) continue;
-      const count = memberCounts[session.memberId];
-      if (typeof count === "number") return count;
-    }
-    const owner = group.mine
-      ? boardMembers.find((member) => member.mine)
-      : boardMembers.find((member) => !member.mine && member.name === group.name);
-    const count = owner === undefined ? undefined : memberCounts[owner.userId];
+    const count = group.userId === null ? undefined : memberCounts[group.userId];
     return typeof count === "number" ? count : null;
   }
 
@@ -1916,8 +1952,8 @@ const CollabBoard = memo(function CollabBoard(props: {
       bump();
       return;
     }
-    const owner = group.sessions.find((session) => session.memberId !== null)?.memberId ?? null;
-    // An old backend has no member id and sent the whole project anyway: fall back to showing more rows locally.
+    const owner = group.userId;
+    // Without an account ID, an old backend's complete list can only be expanded locally.
     if (owner === null || !collab || !sharedId || loadingSections.has(key)) {
       bump();
       return;

@@ -154,7 +154,7 @@ describe("the project board with no tasks", () => {
     // and the two toolbar actions are not explained again.
     expect(text).not.toContain("项目中还没有任务，可以");
     const groups = [...container.querySelectorAll("[data-collab-member-group]")];
-    expect(groups.map((group) => group.getAttribute("data-collab-member-group"))).toEqual(["me", "member:小饭团"]);
+    expect(groups.map((group) => group.getAttribute("data-collab-member-group"))).toEqual(["me", "member:u-2"]);
     expect(groups[0]?.querySelector("[data-collab-member-name]")?.textContent).toBe("孙起");
     for (const group of groups) {
       expect(group.querySelector("[data-collab-member-count]")?.textContent).toBe("暂无任务");

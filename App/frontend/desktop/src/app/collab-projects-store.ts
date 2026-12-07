@@ -128,14 +128,29 @@ export function projectsWithoutLocalProject(
 /**
  * Both write points of the shared store receive new objects with identical content (polling, a re-read after
  * switching back to the window); comparing the fields one by one decides whether subscribers need notifying.
- * The values are strings and numbers, so a shallow comparison is enough.
+ *
+ * <p>Values are strings and numbers, but a project also carries the receivers as an array. That array is rebuilt on
+ * every read, so a shallow comparison would report a change every five seconds and repaint the sidebar for nothing;
+ * elements are compared field by field instead.</p>
  */
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    if (left.length !== right.length) return false;
+    return left.every((item, index) => sameValue(item, right[index]));
+  }
+  if (left !== null && right !== null && typeof left === "object" && typeof right === "object") {
+    return sameRecord(left as Record<string, unknown>, right as Record<string, unknown>);
+  }
+  return false;
+}
+
 function sameRecord(left: object, right: object): boolean {
   const a = left as Record<string, unknown>;
   const b = right as Record<string, unknown>;
   const keys = Object.keys(a);
   if (keys.length !== Object.keys(b).length) return false;
-  return keys.every((key) => a[key] === b[key]);
+  return keys.every((key) => sameValue(a[key], b[key]));
 }
 
 function sameRecords(left: readonly object[], right: readonly object[]): boolean {
@@ -242,14 +257,16 @@ export function addCollabProject(project: CollabProject): void {
 export function replaceCollabProject(project: CollabProject): void {
   if (!snapshot.projects) return;
   const current = snapshot.projects.find((entry) => entry.id === project.id);
-  // "Who receives assist requests" is carried only by the project list; neither the single-project response nor
-  // the session list has it. Writing those responses back would empty the settable members and the row of avatars
-  // in the assist header would disappear with them; once the list has a set of receivers, keep it and replace it
-  // only when a new response really provides one.
-  const listedReceivers = current?.assistReceivers?.length ? current.assistReceivers : null;
+  // Every project view now carries who receives assist requests, including the session window the board polls. The
+  // response is therefore authoritative: writing it back keeps the settable members and the "request assist" buttons
+  // in step within one poll instead of waiting for the whole list to be reloaded. Only an older backend that omits
+  // the field falls back to the last known set; an empty array means nobody receives right now and must be kept, or a
+  // button would stay on screen after the last person switched it off.
   const merged = {
     ...project,
-    ...(listedReceivers && !project.assistReceivers?.length ? { assistReceivers: listedReceivers } : {}),
+    ...(project.assistReceivers === undefined && current?.assistReceivers !== undefined
+      ? { assistReceivers: current.assistReceivers }
+      : {}),
     // "Whether I receive assist requests" is likewise only accurate in the project list and the toggle endpoint:
     // responses for renaming or saving instructions do not carry it, and writing them back would draw the toggle
     // as off the next time it opens. The locally recorded copy wins, and a list reload updates it naturally.

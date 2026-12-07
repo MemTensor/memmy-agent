@@ -200,18 +200,18 @@ describe("collab board member paging", () => {
             membersTotal: 51
           }
     );
-    const group = (name: string) => container.querySelector(`[data-collab-member-group="member:${name}"]`);
+    const group = (userId: string) => container.querySelector(`[data-collab-member-group="member:${userId}"]`);
 
     await renderBoard();
 
     expect(container.querySelectorAll("[data-collab-member-group]")).toHaveLength(50);
-    expect(group("自测成员 50")?.textContent).toContain("暂无任务");
-    expect(group("自测成员 51")).toBeNull();
+    expect(group("50")?.textContent).toContain("暂无任务");
+    expect(group("51")).toBeNull();
 
     await act(async () => button("展开更多成员任务")!.click());
 
     expect(container.querySelectorAll("[data-collab-member-group]")).toHaveLength(51);
-    expect(group("自测成员 51")?.textContent).toContain("任务 s-last");
+    expect(group("51")?.textContent).toContain("任务 s-last");
     expect(button("展开更多成员任务")).toBeNull();
   });
 

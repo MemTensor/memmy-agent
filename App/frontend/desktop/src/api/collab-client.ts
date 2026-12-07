@@ -24,15 +24,18 @@ const ProjectSchema = z.object({
    */
   acceptAssist: z.boolean().nullish().transform((value) => value ?? false),
   /**
-   * Members who turned receiving assist requests on, including the user: they can be asked right now, which is why
-   * the assist page lists their avatars as clickable.
-   * The single-project endpoint omits it and an empty array results.
+   * Members who turned receiving assist requests on, including the user: they can be asked right now.
+   *
+   * <p>Every endpoint that returns a project view now carries this field, so a window opened right after joining sees
+   * the same set as the project list. The difference between "missing" and "empty" matters: missing means an older
+   * backend that never sent it (the client keeps the last known set), while an empty array means nobody receives
+   * requests right now and must be believed, or a button would stay on screen after the last person switched it off.</p>
    */
   assistReceivers: z.array(z.object({
     userId: z.string(),
     name: z.string(),
     mine: z.boolean().nullish().transform((value) => value ?? false)
-  })).nullish().transform((value) => value ?? []),
+  })).nullish().transform((value) => value ?? undefined),
   /**
    * The onboarding demo, carried only by projects with a demo in progress. A `null` or missing value counts as an
    * ordinary project,
@@ -302,6 +305,11 @@ const MemberSchema = z.object({
   /** The signed-in person, labelled "(you)". */
   mine: z.boolean(),
   joinedAt: z.string().nullable(),
+  /**
+   * Whether this member receives assist requests in this project. The cloud has always sent it with the member list;
+   * the board reads it here because that list polls every few seconds, far sooner than the project list.
+   */
+  acceptAssist: z.boolean().nullish().transform((value) => value ?? false),
   /** True on the demo member's row, which the member list marks as official without trusting any userId or nickname. */
   demo: z.boolean().nullish().transform((value) => value ?? false)
 });

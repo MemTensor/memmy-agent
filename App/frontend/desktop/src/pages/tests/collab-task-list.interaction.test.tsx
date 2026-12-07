@@ -122,11 +122,11 @@ function groupHead(name: string): HTMLElement {
   return head;
 }
 
-/** A whole member group. The person is stored as `me` and everyone else by nickname. */
+/** Read a section by its visible name; only the person's own section is selected by its `me` key. */
 function groupSection(name: string): HTMLElement {
-  const wanted = name === "me" ? "me" : `member:${name}`;
-  const section = document.querySelector<HTMLElement>(`[data-collab-member-group="${wanted}"]`)
-    ?? [...document.querySelectorAll<HTMLElement>("[data-collab-member-group]")]
+  const section = name === "me"
+    ? document.querySelector<HTMLElement>('[data-collab-member-group="me"]')
+    : [...document.querySelectorAll<HTMLElement>("[data-collab-member-group]")]
       .find((node) => node.querySelector("[data-collab-member-name]")?.textContent === name);
   if (!section) throw new Error(`看板里没有「${name}」这一段`);
   return section;

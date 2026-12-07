@@ -120,7 +120,11 @@ function thread(latest: AssistRequest, overrides: Partial<AssistThread> = {}): A
 
 async function flush(): Promise<void> {
   for (let index = 0; index < 8; index += 1) {
-    await act(async () => new Promise((resolve) => window.setTimeout(resolve, 0)));
+    if (vi.isFakeTimers()) {
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+    } else {
+      await act(async () => new Promise((resolve) => window.setTimeout(resolve, 0)));
+    }
   }
 }
 
@@ -423,7 +427,7 @@ describe("assists on the project board", () => {
     consumeAssistFocus();
   });
 
-  /** A member group header, looked up by group key: `me` or `member:<nickname>`. */
+  /** A member group header, looked up by its stable identity key. */
   function memberHead(key: string): HTMLElement {
     const head = document.querySelector<HTMLElement>(`[data-collab-member-toggle='${key}']`);
     if (!head) throw new Error(`没有找到段头「${key}」`);
@@ -451,10 +455,10 @@ describe("assists on the project board", () => {
 
     // The task list is split by member: Sun Qi has a task so her group exists, and the person's own group
     // has no action to offer.
-    expect(askButton("member:孙起")?.textContent).toBe("请求协助");
+    expect(askButton("member-name:孙起")?.textContent).toBe("请求协助");
     expect(askButton("me")).toBeNull();
 
-    act(() => askButton("member:孙起")!.click());
+    act(() => askButton("member-name:孙起")!.click());
     await flush();
 
     // Create the draft, set the project, carry whom this request is for, then return to the session page;
@@ -477,14 +481,172 @@ describe("assists on the project board", () => {
     expect(document.querySelector("[data-collab-ask-member]")).toBeNull();
   });
 
+  it("reads who takes requests from the member list, so the button shows up right after joining", async () => {
+    // The project view is stale on purpose: it is the state right after joining, before the whole project list was
+    // read again. The member list polls every few seconds and already knows she takes requests, so the button must be
+    // decided by it rather than wait for a list reload that may never happen while the board stays open.
+    mocks.listProjects.mockResolvedValue([{ ...project, assistReceivers: [] }]);
+    mocks.listMembers.mockResolvedValue({
+      project, joinMode: "approval", canManage: false, requests: [],
+      members: [
+        { userId: ME.userId, name: ME.name, role: "member", mine: true, joinedAt: null, acceptAssist: false, demo: false },
+        { userId: REQUESTER.userId, name: REQUESTER.name, role: "member", mine: false, joinedAt: null, acceptAssist: true, demo: false }
+      ]
+    });
+    mocks.listSessions.mockResolvedValue({
+      project,
+      sessions: [session, { ...session, id: "s-2", title: "我自己的任务", memberName: "王雨", mine: true, memberId: ME.userId }],
+      total: 2
+    });
+    await renderBoard([]);
+    await flush();
+
+    expect(askButton(`member:${REQUESTER.userId}`)?.textContent).toBe("请求协助");
+    expect(askButton("me")).toBeNull();
+  });
+
+  it("takes the button away when the member list says she stopped taking requests", async () => {
+    // The receivers carried by the project view still list her while the member list already says she turned it off:
+    // the roster wins, which is what keeps a button from lingering until the next whole-list reload.
+    mocks.listProjects.mockResolvedValue([{ ...project, assistReceivers: [ME, { userId: REQUESTER.userId, name: REQUESTER.name, mine: false }] }]);
+    mocks.listMembers.mockResolvedValue({
+      project, joinMode: "approval", canManage: false, requests: [],
+      members: [
+        { userId: ME.userId, name: ME.name, role: "member", mine: true, joinedAt: null, acceptAssist: false, demo: false },
+        { userId: REQUESTER.userId, name: REQUESTER.name, role: "member", mine: false, joinedAt: null, acceptAssist: false, demo: false }
+      ]
+    });
+    await renderBoard([]);
+    await flush();
+
+    expect(document.querySelector("[data-collab-ask-member]")).toBeNull();
+  });
+
+  it("lets an ordinary member see both switch changes through session polling even when the roster stays stale", async () => {
+    vi.useFakeTimers();
+    try {
+      const off = { ...project, assistReceivers: [] };
+      const on = { ...project, assistReceivers: [REQUESTER] };
+      const sessions = [{ ...session, memberId: REQUESTER.userId }];
+      mocks.listProjects.mockResolvedValue([off]);
+      mocks.listSessions.mockResolvedValue({ project: off, sessions, total: 1 });
+      mocks.listMembers.mockResolvedValue({
+        project: off, joinMode: "approval", canManage: false, requests: [],
+        members: [{ ...REQUESTER, role: "member", joinedAt: null, acceptAssist: false, demo: false }]
+      });
+      await renderBoard([]);
+      const ask = () => document.querySelector(`[data-collab-ask-member='${REQUESTER.userId}']`);
+      expect(ask()).toBeNull();
+      const memberReads = mocks.listMembers.mock.calls.length;
+      expect(memberReads).toBeGreaterThan(0);
+
+      mocks.listSessions.mockResolvedValue({ project: on, sessions, total: 1 });
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(ask()?.textContent).toBe("请求协助");
+
+      mocks.listSessions.mockResolvedValue({ project: off, sessions, total: 1 });
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(ask()).toBeNull();
+      expect(mocks.listMembers).toHaveBeenCalledTimes(memberReads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes an ordinary member's roster if the older project view omits the receivers", async () => {
+    vi.useFakeTimers();
+    try {
+      let accepting = false;
+      mocks.listMembers.mockImplementation(async () => ({
+        project, joinMode: "approval", canManage: false, requests: [],
+        members: [{ ...REQUESTER, role: "member", joinedAt: null, acceptAssist: accepting, demo: false }]
+      }));
+      await renderBoard([]);
+      const ask = () => document.querySelector(`[data-collab-ask-member='${REQUESTER.userId}']`);
+      expect(ask()).toBeNull();
+      accepting = true;
+      await act(async () => vi.advanceTimersByTimeAsync(4_000));
+      expect(ask()).not.toBeNull();
+      accepting = false;
+      await act(async () => vi.advanceTimersByTimeAsync(4_000));
+      expect(ask()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the tasks, counts and assist recipient separate for accounts with the same nickname", async () => {
+    const other = { userId: "9", name: REQUESTER.name, mine: false };
+    const shared = { ...project, memberCount: 3, assistReceivers: [other] };
+    mocks.listProjects.mockResolvedValue([shared]);
+    mocks.listMembers.mockResolvedValue({
+      project: shared, joinMode: "approval", canManage: false, requests: [],
+      members: [
+        { ...REQUESTER, role: "member", joinedAt: null, acceptAssist: false, demo: false },
+        { ...other, role: "member", joinedAt: null, acceptAssist: true, demo: false }
+      ]
+    });
+    mocks.listSessions.mockResolvedValue({
+      project: shared,
+      sessions: [
+        { ...session, memberId: REQUESTER.userId },
+        { ...session, id: "s-same-name", memberId: other.userId, title: "同名账号的另一条任务" }
+      ],
+      total: 2,
+      memberCounts: { [REQUESTER.userId]: 2, [other.userId]: 1 }
+    });
+    await renderBoard([]);
+
+    const firstGroup = [...document.querySelectorAll("[data-collab-member-group]")]
+      .find((group) => group.textContent?.includes(session.title));
+    const secondGroup = [...document.querySelectorAll("[data-collab-member-group]")]
+      .find((group) => group.textContent?.includes("同名账号的另一条任务"));
+    expect(firstGroup).not.toBe(secondGroup);
+    expect(firstGroup?.querySelector("[data-collab-member-count]")?.textContent).toBe("2 个任务");
+    expect(secondGroup?.querySelector("[data-collab-member-count]")?.textContent).toBe("1 个任务");
+    expect(firstGroup?.querySelector("[data-collab-ask-member]")).toBeNull();
+    const ask = secondGroup?.querySelector<HTMLButtonElement>(`[data-collab-ask-member='${other.userId}']`);
+    expect(ask).not.toBeNull();
+    act(() => ask!.click());
+    expect(mocks.dispatch).toHaveBeenCalledWith({
+      type: "agent/assistTargetUpdated", scopeKey: expect.any(String),
+      target: { userId: other.userId, name: other.name, projectName: project.name }
+    });
+  });
+
+  it("puts your own section first even when the session window arrives before the member list", async () => {
+    // Right after joining there are no tasks of your own, and the session window often comes back first: your section
+    // is then a new key and used to be appended behind everyone already recorded. "You first" has to be applied in the
+    // final order, not only while assigning the first appearance.
+    mocks.listProjects.mockResolvedValue([{ ...project, assistReceivers: [] }]);
+    mocks.listSessions.mockResolvedValue({ project, sessions: [session], total: 1 });
+    mocks.listMembers.mockImplementation(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 40));
+      return {
+        project, joinMode: "approval", canManage: false, requests: [],
+        members: [
+          { userId: ME.userId, name: ME.name, role: "member", mine: true, joinedAt: null, acceptAssist: false, demo: false },
+          { userId: REQUESTER.userId, name: REQUESTER.name, role: "member", mine: false, joinedAt: null, acceptAssist: true, demo: false }
+        ]
+      };
+    });
+    await renderBoard([]);
+    await flush();
+    await act(async () => new Promise((resolve) => window.setTimeout(resolve, 60)));
+    await flush();
+
+    const groups = [...document.querySelectorAll<HTMLElement>("[data-collab-member-group]")];
+    expect(groups[0]?.getAttribute("data-collab-member-group")).toBe("me");
+  });
+
   it("folds and unfolds a member's section from the row itself", async () => {
     await renderBoard([]);
-    const head = memberHead("member:孙起");
+    const head = memberHead("member-name:孙起");
     expect(head.getAttribute("aria-expanded")).toBe("true");
 
     act(() => head.click());
     await flush();
-    expect(memberHead("member:孙起").getAttribute("aria-expanded")).toBe("false");
+    expect(memberHead("member-name:孙起").getAttribute("aria-expanded")).toBe("false");
     expect(document.body.textContent).not.toContain("分享弹窗的排查记录");
   });
 });
