@@ -3,7 +3,7 @@ import { estimatePromptTokens } from "../../utils/helpers.js";
 type Definition = Record<string, any>;
 const SEARCH_NAME = "tool_search";
 const RESIDENT_TOOLS = new Set(["read_file", "exec", "write_stdin", "message"]);
-export const TOOL_DEFINITION_TOKEN_BUDGET = 8_192;
+export const TOOL_DEFINITION_TOKEN_BUDGET = 16_384;
 const MAX_SOURCE_CHARS = 4_096;
 
 export function definitionName(definition: Definition): string {
