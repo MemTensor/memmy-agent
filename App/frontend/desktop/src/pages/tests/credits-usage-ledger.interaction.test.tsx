@@ -60,8 +60,7 @@ describe("usage list interaction",()=>{
     expect(host.querySelector('tbody button')).toBeNull();
     const summaries=[...rows()].filter(row=>row.textContent?.includes('记忆摘要'));
     expect(summaries).toHaveLength(2);
-    expect(summaries.map(row=>row.textContent).join(' ')).toContain('DeepSeek-V3');
-    expect(summaries.map(row=>row.textContent).join(' ')).toContain('Qwen3-32B');
+    expect(summaries.map(row=>row.cells[2]?.textContent)).toEqual(['Memmy Platform · 记忆摘要', 'Memmy Platform · 记忆摘要']);
     expect(host.textContent).not.toContain('今天 · 截至');
     click(button('7 天'));click(button('下一页'));
     const first=rows()[0]!.textContent;

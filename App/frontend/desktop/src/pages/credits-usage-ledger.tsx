@@ -156,7 +156,22 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
   const prompt=(call:UsageCall)=>english?call.promptEn:call.prompt;
   const title=(row:UsageRow)=>row.source==="memory" ? operation(row.calls[0]!) : prompt(row.calls[0]!);
   const agentModelLabel = t("home.modelSelector.platformAgent");
-  const model = (row: UsageRow) => row.source === "agent" ? agentModelLabel : row.models[0];
+  // The credits endpoint contains platform bills. BYOK usage is recorded separately on this device.
+  function platformMemoryModelLabel(operation: string, model: string) {
+    switch (operation.toUpperCase()) {
+      case "SUMMARY":
+      case "MEMORY_SUMMARY":
+        return `${t("settings.modelWorkspace.platformName")} · ${t("settings.modelWorkspace.capability.memorySummary")}`;
+      case "EVOLUTION":
+      case "MEMORY_EVOLUTION":
+        return `${t("settings.modelWorkspace.platformName")} · ${t("settings.modelWorkspace.capability.memoryEvolution")}`;
+      case "EMBEDDING":
+        return t("settings.modelWorkspace.platformEmbedding");
+      default:
+        return model;
+    }
+  }
+  const model = (row: UsageRow) => row.source === "agent" ? agentModelLabel : platformMemoryModelLabel(row.operation, row.models[0] ?? "");
   const dateLabel=(row:UsageRow)=>row.source==="agent" ? stamp(row.at) : row.date===formatDayKey(now) ? stamp(now.toISOString()) : new Date(row.at).toLocaleDateString(language,{month:"2-digit",day:"2-digit"});
   const reset=()=>{setPage(1);setCursors([undefined]);setListStatus("");};
   function refreshUsage() {
@@ -216,7 +231,7 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
               : row.operation === "AGENT_TURN" && row.requestContent
                 ? <CreditRequestHover content={row.requestContent} />
                 : <span>{t("credits.live.contentUnavailable")}</span>}
-            </td><td className={styles.model}>{tab === "agent" ? agentModelLabel : row.model}</td><td className={styles.amount}>{formatCreditAmount(row.chargedCredits, language)}</td>
+            </td><td className={styles.model}>{tab === "agent" ? agentModelLabel : platformMemoryModelLabel(row.operation, row.model)}</td><td className={styles.amount}>{formatCreditAmount(row.chargedCredits, language)}</td>
           </tr>)}</tbody>
         </table>
         {(live ? !liveUsage.data?.items.length && !liveUsage.loading && !liveUsage.error : !visible.length) && <p className={styles.empty}>{t("credits.ledger.empty")}</p>}

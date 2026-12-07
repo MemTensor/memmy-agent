@@ -398,7 +398,7 @@ it("renders real usage in the original table without new detail or balance panel
   client.usage.mockResolvedValue({ items: [usageRow], hasMore: false, nextCursor: null, total: 11 } as never);
   await mount(client);
   expect(host.querySelector("tbody td:nth-child(3)")?.textContent).toBe("Memmy Agent 模型"); expect(host.textContent).toContain("1.01");
-  expect(host.textContent).toContain("请求内容不可用（未保存或已过保留期）");
+  expect(host.querySelector("#usage-list tbody td:nth-child(2)")?.textContent).toBe("后台执行或已归档");
   expect(host.querySelector('tbody button')).toBeNull();
   expect(host.textContent).not.toContain("余额变动流水");
   const pagination = host.querySelector('nav[aria-label="消耗明细分页"]');
@@ -429,7 +429,7 @@ it("shows daily memory totals with today's refresh time and historical dates per
     const amounts = () => [...host.querySelectorAll("#usage-list tbody td:last-child")].map(cell => cell.textContent);
     expect(dates()).toEqual([expect.stringMatching(/11\/19.*11:13/), "2026-11-18"]);
     expect(amounts()).toEqual(["0.59", "0.30"]);
-    expect(host.querySelector("tbody td:nth-child(3)")?.textContent).toBe(memoryRow.model);
+    expect(host.querySelector("tbody td:nth-child(3)")?.textContent).toBe("Memmy Platform · 记忆摘要");
     expect(host.textContent).toContain("共 2 条");
     expect(host.querySelector("#usage-list th")?.textContent).toBe("日期");
     vi.setSystemTime(new Date(2026, 10, 19, 12, 25));
@@ -439,6 +439,18 @@ it("shows daily memory totals with today's refresh time and historical dates per
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("labels platform memory bills by operation and preserves unrecognized model names", async () => {
+  const client = fixture();
+  const items = ["MEMORY_SUMMARY", "MEMORY_EVOLUTION", "EMBEDDING", "OTHER"].map(operation => ({
+    ...usageRow, callId: null, domain: "memory", operation, model: "same-downstream-model"
+  }));
+  client.usage.mockResolvedValue({ items, total: items.length, hasMore: false, nextCursor: null } as never);
+  await mount(client);
+  await click("记忆服务");
+  expect([...host.querySelectorAll("#usage-list tbody td:nth-child(3)")].map(cell => cell.textContent))
+    .toEqual(["Memmy Platform · 记忆摘要", "Memmy Platform · 技能进化", "Memmy Platform 云端 Embedding", "same-downstream-model"]);
 });
 
 it("holds the previous height only while loading, then fits the actual rows", async () => {
