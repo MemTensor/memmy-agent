@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, ReceiptText, RefreshCw } from "lucide-react";
 import { Button } from "../components/button.js";
 import { useOptionalNotificationCenter } from "../components/notification-center.js";
 import { CreditRequestHover } from "./credit-request-hover.js";
@@ -200,7 +200,7 @@ export function CreditsUsageLedger({ live = false }: { live?: boolean }) {
     setDraftEnd(day);setPickingEnd(false);
   }
   return <section className={styles.section} aria-label={t("credits.ledger.title")}>
-    <h2>{t("credits.ledger.title")}</h2>
+    <h2><ReceiptText size={16} className="text-text-ink/60" aria-hidden="true" />{t("credits.ledger.title")}</h2>
     <div className={styles.tabs} role="tablist" aria-label={t("usage.category")}>
       {(["agent","memory"] as const).map(value=><button id={`usage-tab-${value}`} key={value} role="tab" aria-selected={tab===value} aria-controls="usage-list" tabIndex={tab===value?0:-1} onClick={()=>{setTab(value);reset();}} onKeyDown={e=>{
         if(["ArrowLeft","ArrowRight","Home","End"].includes(e.key)){e.preventDefault();const next=e.key==="Home"?"agent":e.key==="End"?"memory":value==="agent"?"memory":"agent";setTab(next);reset();document.getElementById(`usage-tab-${next}`)?.focus();}

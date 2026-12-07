@@ -112,7 +112,7 @@ import {
   Wand2
 } from "./memory/memory-prototype-icons.js";
 import { AppContentTopbar } from "./app-content-topbar.js";
-import { SETTINGS_BROWSER_EXTENSION_EVENT, SETTINGS_EXCEL_CONNECTION_EVENT, SETTINGS_NAV_ITEMS, writeSettingsMemoryBudgetFocus, writeSettingsTabHash, type SettingsTabId } from "./settings-nav.js";
+import { SETTINGS_BROWSER_EXTENSION_EVENT, SETTINGS_EXCEL_CONNECTION_EVENT, settingsNavItemsForMode, writeSettingsMemoryBudgetFocus, writeSettingsTabHash, type SettingsTabId } from "./settings-nav.js";
 import { ArrowDown, ArrowUpRight, Check, CheckCheck, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CloudOff, Folder, FolderOpen, FolderPlus, ListFilter, LogOut, Mic, MoreHorizontal, MousePointer2, Pencil, Play, Plus, RotateCcw, UserPlus, Users } from "lucide-react";
 
 export interface SettingsSidebarNav {
@@ -1694,7 +1694,7 @@ export function AppFrame(props: AppFrameProps) {
             </div>
             <div className="app-frame-settings-nav flex-1 min-h-0 pb-4 overflow-y-auto" aria-label={t("settings.title")}>
               <nav className="space-y-1" aria-label={t("settings.title")}>
-                {SETTINGS_NAV_ITEMS.map((item) => {
+                {settingsNavItemsForMode(state.bootstrap?.app.userMode).map((item) => {
                   const active = props.settingsNav?.activeTab === item.id;
                   const icon = item.id === "account"
                     ? <User size={16} />

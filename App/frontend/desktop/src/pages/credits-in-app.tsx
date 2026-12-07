@@ -1,6 +1,6 @@
 /** Credits balance, plans, and check-in, using the settings usage visual language. */
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Coins, Gift, Info, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Coins, Gift, Info, List, RefreshCw, X } from "lucide-react";
 import { Button } from "../components/button.js";
 import { useOptionalNotificationCenter } from "../components/notification-center.js";
 import { useTranslation } from "../i18n/use-translation.js";
@@ -367,7 +367,7 @@ export function CreditsSettingsPanel(props: { invitationContent?: ReactNode }) {
 
       <section className={usageStyles.usageSection}>
         <div className={usageStyles.sectionHead}>
-          <h2>{t("credits.detail.title")}</h2>
+          <h2><List size={16} className="text-text-ink/60" aria-hidden="true" />{t("credits.detail.title")}</h2>
           <Button type="button" size="sm" variant="secondary" aria-expanded={redeemOpen} aria-controls="credits-redeem-panel" onClick={() => setRedeemOpen(open => !open)}>{t("credits.redeem.title")}</Button>
         </div>
         {redeemOpen && <div id="credits-redeem-panel"><CreditsRedeemForm /></div>}

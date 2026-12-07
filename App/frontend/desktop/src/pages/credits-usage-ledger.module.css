@@ -1,5 +1,6 @@
 .section { margin-top:24px; font-size:var(--codex-text-base); color:var(--color-text-ink); }
-.section h2 { margin:0 0 16px; font-size:var(--codex-text-base); font-weight:600; }
+.section h2 { display:flex; align-items:center; gap:8px; margin:0 0 16px; font-size:var(--codex-text-base); font-weight:600; }
+.section h2 svg { flex:0 0 auto; }
 .tabs { display:flex; gap:24px; border-bottom:1px solid var(--color-border-stone); margin-bottom:16px; }
 .tabs button { border:0; border-bottom:2px solid transparent; padding:0 0 12px; background:transparent; color:var(--usage-muted); font:inherit; cursor:pointer; }
 .tabs button[aria-selected="true"] { color:var(--usage-ink); border-bottom-color:var(--color-action-sky); font-weight:500; }

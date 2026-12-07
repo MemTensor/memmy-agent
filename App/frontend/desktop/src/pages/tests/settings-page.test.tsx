@@ -27,6 +27,7 @@ import {
   writeLogLevel
 } from "../settings-page.js";
 import { enUSMessages, formatMessage, zhCNMessages } from "../../i18n/messages.js";
+import { settingsNavItemsForMode, settingsTabForMode } from "../settings-nav.js";
 import {
   availableConnectionProtocols,
   catalogProviderForEditor,
@@ -287,6 +288,15 @@ describe("resolveSettingsTabFromHash", () => {
     expect(resolveSettingsTabFromHash("#about")).toBe("about");
     expect(resolveSettingsTabFromHash("#plugins")).toBeNull();
     expect(resolveSettingsTabFromHash("#unknown")).toBeNull();
+  });
+});
+
+describe("BYOK settings navigation", () => {
+  it("removes the separate Token page while keeping the account credits page", () => {
+    expect(settingsNavItemsForMode("byok").some((item) => item.id === "tokens")).toBe(false);
+    expect(settingsTabForMode("tokens", "byok")).toBe("model");
+    expect(settingsNavItemsForMode("account").some((item) => item.id === "tokens")).toBe(true);
+    expect(settingsTabForMode("tokens", "account")).toBe("tokens");
   });
 });
 

@@ -36,10 +36,14 @@ function RedeemForm({ available }: { available: boolean }) {
     finally { setBusy(false); }
   }
   return <form className={styles.redeemInline} onSubmit={event => { event.preventDefault(); void submit(); }}>
-    <label htmlFor="credit-redemption-code">{t("credits.redeem.label")}</label>
-    <input id="credit-redemption-code" value={code} disabled={busy} onChange={event => { setCode(event.target.value); setMessage(null); }} placeholder={t("credits.redeem.placeholder")} autoComplete="off" maxLength={128} />
-    <Button type="submit" size="sm" variant="primary" disabled={!available || busy || !code.trim()}>{t("credits.redeem.action")}</Button>
-    <p className={styles.redeemNote}>{t(available ? "credits.redeem.lead" : "credits.live.redeemUnavailable")}</p>
+    <div className={styles.redeemHeading}>
+      <label htmlFor="credit-redemption-code">{t("credits.redeem.label")}</label>
+      <p className={styles.redeemNote}>{t(available ? "credits.redeem.lead" : "credits.live.redeemUnavailable")}</p>
+    </div>
+    <div className={styles.redeemControls}>
+      <input id="credit-redemption-code" value={code} disabled={busy} onChange={event => { setCode(event.target.value); setMessage(null); }} placeholder={t("credits.redeem.placeholder")} autoComplete="off" maxLength={128} />
+      <Button type="submit" size="sm" variant="primary" disabled={!available || busy || !code.trim()}>{t("credits.redeem.action")}</Button>
+    </div>
     {message && <p role={failed ? "alert" : "status"} className={styles.redeemPending}>{message}</p>}
   </form>;
 }

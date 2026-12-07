@@ -7,6 +7,7 @@ import { I18nProvider } from "../../i18n/i18n-provider.js";
 import type { ByokTokenUsageSummary, MemoryTokenBudgetDto, ModelConfigView, TokenUsageDto } from "@memmy/local-api-contracts";
 import { appActions } from "../../state/app-actions.js";
 import { appReducer, createInitialAppState } from "../../state/app-reducer.js";
+import type { CreditsClient } from "../../api/credits-client.js";
 import { commitMemoryByokLimitDraft, memoryBudgetUsageFill, MemoryTokenBudgetRow, SettingsPageView, UsageDetails } from "../settings-page.js";
 import { scrollSettingsSectionIntoView, writeSettingsMemoryBudgetFocus, type SettingsTabId } from "../settings-nav.js";
 import { mockBootstrap } from "./fixtures/bootstrap.js";
@@ -333,6 +334,117 @@ describe("SettingsPage platform scene quota details", () => {
     await renderTab("account");
     window.dispatchEvent(new Event("focus"));
     expect(getSummary).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows own-key Token usage in the model tab for a signed-in credits account", async () => {
+    const state = appReducer(
+      appReducer(createInitialAppState(), appActions.bootstrapLoaded({
+        ...mockBootstrap,
+        app: { ...mockBootstrap.app, userMode: "account" }
+      }, "/settings")),
+      appActions.accountUpdated({
+        nickname: "测试账户",
+        email: "tester@example.com",
+        phoneNumber: null,
+        registeredAt: "2026-04-12T00:00:00.000Z"
+      })
+    );
+    const getSummary = vi.fn(async () => ({
+      inputTokens: 38,
+      outputTokens: 16,
+      totalTokens: 54,
+      cachedInputTokens: 8,
+      cacheCreationInputTokens: 0,
+      updatedAt: "2026-08-31T02:00:00.000Z",
+      byKind: [byKind("agent_chat", 38, 16, 54, 8)],
+      byProvider: [],
+      byModel: [byModel("preset-openai", "openai", "own-model", "agent", 38, 16, 54, 8)]
+    } satisfies ByokTokenUsageSummary));
+
+    await act(async () => {
+      root.render(
+        <I18nProvider language="zh-CN">
+          <SettingsPageView
+            state={state}
+            dispatch={vi.fn()}
+            activeTab="model"
+            creditsClient={{} as CreditsClient}
+            byokTokenUsageClient={{ getSummary, getMemoryBudget: vi.fn(async () => memoryBudgetFixture()) }}
+            update={{
+              appVersion: "1.0.4",
+              phase: "idle",
+              preparedUpdatePath: null,
+              downloadProgress: null,
+              feedback: null,
+              requestInlineAction: vi.fn(async () => undefined),
+              requestPrimaryAction: vi.fn(async () => undefined)
+            }}
+          />
+        </I18nProvider>
+      );
+    });
+
+    expect(container.querySelector("#model-tab-manage")?.textContent).toBe("模型管理");
+    expect(container.querySelector("#model-tab-usage")?.textContent).toBe("Token 用量");
+    expect(getSummary).not.toHaveBeenCalled();
+    expect(container.querySelector("#token-usage")?.hasAttribute("hidden")).toBe(true);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("#model-tab-usage")?.click();
+      await Promise.resolve();
+    });
+
+    expect(getSummary).toHaveBeenCalledTimes(1);
+    expect(container.querySelector<HTMLElement>("#model-panel-usage")?.hidden).toBe(false);
+    expect(container.querySelector("#model-panel-usage")?.textContent).toContain("本机累计54Token");
+    expect(container.querySelector("#model-panel-usage")?.textContent).toContain("输入38Token输出16Token缓存命中8Token");
+  });
+
+  it("opens old BYOK Token links in the model usage tab without rendering the separate page", async () => {
+    const state = appReducer(createInitialAppState(), appActions.bootstrapLoaded({
+      ...mockBootstrap,
+      app: { ...mockBootstrap.app, userMode: "byok" }
+    }, "/settings"));
+    const getSummary = vi.fn(async () => ({
+      inputTokens: 4,
+      outputTokens: 2,
+      totalTokens: 6,
+      cachedInputTokens: 0,
+      cacheCreationInputTokens: 0,
+      updatedAt: "2026-08-31T02:00:00.000Z",
+      byKind: [byKind("agent_chat", 4, 2, 6, 0)],
+      byProvider: [],
+      byModel: []
+    } satisfies ByokTokenUsageSummary));
+
+    await act(async () => {
+      root.render(
+        <I18nProvider language="zh-CN">
+          <SettingsPageView
+            state={state}
+            dispatch={vi.fn()}
+            activeTab="tokens"
+            byokTokenUsageClient={{ getSummary, getMemoryBudget: vi.fn(async () => memoryBudgetFixture()) }}
+            update={{
+              appVersion: "1.0.4",
+              phase: "idle",
+              preparedUpdatePath: null,
+              downloadProgress: null,
+              feedback: null,
+              requestInlineAction: vi.fn(async () => undefined),
+              requestPrimaryAction: vi.fn(async () => undefined)
+            }}
+          />
+        </I18nProvider>
+      );
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector("#settings-panel-tokens")).toBeNull();
+    expect(container.querySelector<HTMLElement>("#settings-panel-model")?.hidden).toBe(false);
+    expect(container.querySelector("#model-tab-usage")?.getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector("#model-panel-usage")?.textContent).toContain("本机累计6Token");
+    expect(getSummary).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -790,6 +902,55 @@ describe("memory token budget limit inputs", () => {
     expect(card?.className).toMatch(/budgetCardFlash/);
     expect(scrollIntoView).not.toHaveBeenCalled();
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  });
+
+  it("opens the model usage budget from an old BYOK memory-budget link", async () => {
+    const state = appReducer(createInitialAppState(), appActions.bootstrapLoaded({
+      ...mockBootstrap,
+      app: { ...mockBootstrap.app, userMode: "byok" }
+    }, "/settings"));
+    const previousUrl = window.location.href;
+
+    function Harness() {
+      const [tab, setTab] = useState<SettingsTabId>("account");
+      return <SettingsPageView
+        state={state}
+        dispatch={vi.fn()}
+        activeTab={tab}
+        onActiveTabChange={setTab}
+        byokTokenUsageClient={{
+          getSummary: vi.fn(async () => ({
+            inputTokens: 0, outputTokens: 0, totalTokens: 0,
+            cachedInputTokens: 0, cacheCreationInputTokens: 0,
+            updatedAt: null, byKind: [], byProvider: [], byModel: []
+          })),
+          getMemoryBudget: vi.fn(async () => memoryBudgetFixture())
+        }}
+        update={{
+          appVersion: "1.0.4",
+          phase: "idle",
+          preparedUpdatePath: null,
+          downloadProgress: null,
+          feedback: null,
+          requestInlineAction: vi.fn(async () => undefined),
+          requestPrimaryAction: vi.fn(async () => undefined)
+        }}
+      />;
+    }
+
+    await act(async () => {
+      root.render(<I18nProvider language="zh-CN"><Harness /></I18nProvider>);
+    });
+    await act(async () => {
+      writeSettingsMemoryBudgetFocus();
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector("#settings-panel-tokens")).toBeNull();
+    expect(container.querySelector<HTMLElement>("#settings-panel-model")?.hidden).toBe(false);
+    expect(container.querySelector("#model-tab-usage")?.getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector("#model-token-usage-memory-budget [class*='budgetCardFlash']")).not.toBeNull();
+    window.history.replaceState(window.history.state, "", previousUrl);
   });
 
   it("keeps settings section scroll inside the settings pane below the titlebar", () => {

@@ -47,6 +47,7 @@ import {
   resolveSettingsTabFromHash,
   resetSettingsOuterScroll,
   scrollSettingsSectionIntoView,
+  settingsTabForMode,
   shouldFocusBrowserExtensionFromHash,
   shouldFocusExcelConnectionFromHash,
   shouldFocusMemoryBudgetFromHash,
@@ -245,6 +246,7 @@ export function SettingsPage() {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(() => {
     return readInitialSettingsTab(typeof window === "undefined" ? undefined : window.location.hash);
   });
+  const visibleTab = settingsTabForMode(activeTab, state.bootstrap?.app.userMode);
 
   function selectSettingsTab(tab: SettingsTabId) {
     setActiveTab(tab);
@@ -255,7 +257,7 @@ export function SettingsPage() {
     <AppFrame
       title={t("settings.title")}
       settingsNav={{
-        activeTab,
+        activeTab: visibleTab,
         onSelectTab: selectSettingsTab
       }}
     >
@@ -397,12 +399,18 @@ export function SettingsPageView(props: SettingsPageViewProps) {
   const [activeTabState, setActiveTabState] = useState<SettingsTabId>(() => {
     return readInitialSettingsTab(typeof window === "undefined" ? undefined : window.location.hash);
   });
+  const [modelTab, setModelTab] = useState<"manage" | "usage">(() => {
+    const hash = typeof window === "undefined" ? "" : window.location.hash;
+    return state.bootstrap?.app.userMode === "byok" && resolveSettingsTabFromHash(hash) === "tokens"
+      ? "usage" : "manage";
+  });
   const [memoryBudgetFocusNonce, setMemoryBudgetFocusNonce] = useState(0);
   const [browserExtensionFocusNonce, setBrowserExtensionFocusNonce] = useState(() =>
     typeof window !== "undefined" && shouldFocusBrowserExtensionFromHash(window.location.hash) ? 1 : 0);
   const [excelConnectionFocusNonce, setExcelConnectionFocusNonce] = useState(() =>
     typeof window !== "undefined" && shouldFocusExcelConnectionFromHash(window.location.hash) ? 1 : 0);
-  const activeTab = activeTabProp ?? activeTabState;
+  const requestedTab = activeTabProp ?? activeTabState;
+  const activeTab = settingsTabForMode(requestedTab, state.bootstrap?.app.userMode);
 
   function setActiveTab(tab: SettingsTabId) {
     if (onActiveTabChange) {
@@ -440,6 +448,10 @@ export function SettingsPageView(props: SettingsPageViewProps) {
   const persistedMenuBarIconEnabled = appSettings?.menuBarIconEnabled;
   const isAccountMode = appSettings?.userMode === "account";
   const workspaceMode: ModelWorkspaceMode = isByokMode ? "byok" : "account";
+
+  useEffect(() => {
+    if (isByokMode && requestedTab === "tokens") setModelTab("usage");
+  }, [isByokMode, requestedTab]);
   const setupReturnRoute = readSettingsAddModelReturnRoute(
     typeof window === "undefined" ? undefined : window.sessionStorage
   );
@@ -750,7 +762,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       };
     }
 
-    if (activeTab !== "tokens") {
+    if (activeTab !== "tokens" && !(activeTab === "model" && modelTab === "usage")) {
       return () => {
         cancelled = true;
       };
@@ -795,7 +807,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       window.removeEventListener("focus", onWindowFocus);
       window.removeEventListener("memmy:memory-token-budget-updated", onBudgetUpdated);
     };
-  }, [activeTab, byokTokenUsageClient]);
+  }, [activeTab, modelTab, byokTokenUsageClient]);
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -832,7 +844,8 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     }
 
     const requestMemoryBudgetFocus = () => {
-      setActiveTab("tokens");
+      if (isByokMode) setModelTab("usage");
+      setActiveTab(isByokMode ? "model" : "tokens");
       setMemoryBudgetFocusNonce((current) => current + 1);
     };
 
@@ -841,7 +854,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     }
     window.addEventListener(SETTINGS_MEMORY_BUDGET_EVENT, requestMemoryBudgetFocus);
     return () => window.removeEventListener(SETTINGS_MEMORY_BUDGET_EVENT, requestMemoryBudgetFocus);
-  }, []);
+  }, [isByokMode]);
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -869,11 +882,11 @@ export function SettingsPageView(props: SettingsPageViewProps) {
   }, []);
 
   useEffect(() => {
-    if (memoryBudgetFocusNonce === 0 || activeTab !== "tokens" || typeof document === "undefined") {
+    if (memoryBudgetFocusNonce === 0 || activeTab !== (isByokMode ? "model" : "tokens") || typeof document === "undefined") {
       return undefined;
     }
 
-    const section = document.getElementById(MEMORY_TOKEN_BUDGET_SECTION_ID);
+    const section = document.getElementById(isByokMode ? "model-token-usage-memory-budget" : MEMORY_TOKEN_BUDGET_SECTION_ID);
     const card = section?.querySelector<HTMLElement>(`.${usageStyles.budgetPanel}`) ?? null;
     const flashClass = usageStyles.budgetCardFlash;
     if (!section || !card || !flashClass) {
@@ -889,7 +902,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       alignCard();
       window.requestAnimationFrame(alignCard);
     });
-    const panel = document.getElementById("settings-panel-tokens");
+    const panel = document.getElementById(isByokMode ? "settings-panel-model" : "settings-panel-tokens");
     const observer = typeof ResizeObserver !== "undefined" && panel
       ? new ResizeObserver(alignCard)
       : null;
@@ -906,7 +919,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       window.clearTimeout(timer);
       card.classList.remove(flashClass);
     };
-  }, [memoryBudgetFocusNonce, activeTab]);
+  }, [memoryBudgetFocusNonce, activeTab, isByokMode]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !canApplyMoreByPromotion || quotaApplicationBlocked) {
@@ -1741,7 +1754,31 @@ export function SettingsPageView(props: SettingsPageViewProps) {
           aria-labelledby="settings-tab-model"
           hidden={activeTab !== "model"}
         >
-        <div id="model-config">
+        <div id="model-config" className={usageStyles.detailContent}>
+          <div className={usageStyles.modelUsageTabs} role="tablist" aria-label={t("settings.model")}>
+            {(["manage", "usage"] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                id={`model-tab-${tab}`}
+                aria-selected={modelTab === tab}
+                aria-controls={`model-panel-${tab}`}
+                tabIndex={modelTab === tab ? 0 : -1}
+                onClick={() => setModelTab(tab)}
+                onKeyDown={(event) => {
+                  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                  event.preventDefault();
+                  const next = event.key === "Home" ? "manage" : event.key === "End" ? "usage" : tab === "manage" ? "usage" : "manage";
+                  setModelTab(next);
+                  document.getElementById(`model-tab-${next}`)?.focus();
+                }}
+              >
+                {t(tab === "manage" ? "settings.model.managementTab" : "settings.model.usageTab")}
+              </button>
+            ))}
+          </div>
+          <div id="model-panel-manage" role="tabpanel" aria-labelledby="model-tab-manage" hidden={modelTab !== "manage"}>
           <ModelWorkspaceSection
             mode={workspaceMode}
             seedConfig={state.modelConfig}
@@ -1760,10 +1797,36 @@ export function SettingsPageView(props: SettingsPageViewProps) {
               setupReturnRoute === "/main"
             }
           />
+          </div>
+          <div id="model-panel-usage" role="tabpanel" aria-labelledby="model-tab-usage" hidden={modelTab !== "usage"}>
+            <div className={usageStyles.modelUsageUpdated}>
+              <UsageStatusLabel status={byokUsageStatus} updatedAt={byokUsage.updatedAt} />
+            </div>
+            <UsageDetails
+              showPlatform={false}
+              platformUsage={tokenUsage}
+              byokUsage={byokUsage}
+              byokUsageStatus={byokUsageStatus}
+              modelCatalog={state.modelConfig.catalog}
+            />
+            <MemoryTokenBudgetCard
+              sectionId="model-token-usage-memory-budget"
+              dailyLimitDraft={dailyLimitDraft}
+              totalLimitDraft={totalLimitDraft}
+              budget={memoryBudget}
+              fallbackDailyLimitM={appSettings?.memoryByokDailyLimitM ?? 10}
+              fallbackTotalLimitM={appSettings?.memoryByokTotalLimitM ?? 500}
+              saveError={budgetSaveError}
+              onDailyDraftChange={setDailyLimitDraft}
+              onTotalDraftChange={setTotalLimitDraft}
+              onCommitDaily={(value) => persistSettings({ memoryByokDailyLimitM: value })}
+              onCommitTotal={(value) => persistSettings({ memoryByokTotalLimitM: value })}
+            />
+          </div>
         </div>
         </div>
 
-        <div
+        {!isByokMode && <div
           id="settings-panel-tokens"
           role="tabpanel"
           aria-labelledby="settings-tab-tokens"
@@ -1830,7 +1893,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
         </div>
 
         {!creditsPreview && !(isAccountMode && creditsClient) && invitationCard}
-        </div>
+        </div>}
 
         <div
           id="settings-panel-preferences"
@@ -2143,6 +2206,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
  * - byokUsageStatus: The local usage loading status.
  */
 interface MemoryTokenBudgetCardProps {
+  sectionId?: string;
   dailyLimitDraft: string;
   totalLimitDraft: string;
   budget: MemoryTokenBudgetDto | null;
@@ -2163,7 +2227,7 @@ function MemoryTokenBudgetCard(props: MemoryTokenBudgetCardProps) {
   const lifetimeUsed = props.budget?.lifetimeUsed ?? 0;
 
   return (
-    <section id={MEMORY_TOKEN_BUDGET_SECTION_ID} className={`${usageStyles.detailContent} ${usageStyles.usageSection} ${usageStyles.budgetSection}`}>
+    <section id={props.sectionId ?? MEMORY_TOKEN_BUDGET_SECTION_ID} className={`${usageStyles.detailContent} ${usageStyles.usageSection} ${usageStyles.budgetSection}`}>
       <div className={usageStyles.sectionHead}>
         <h2>
           <Gauge size={16} className="text-text-ink/60" aria-hidden="true" />
