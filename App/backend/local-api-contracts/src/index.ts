@@ -1,18 +1,22 @@
 /** Memmy local API contract. */
 import { z } from "zod";
+import { ApiErrorCodeSchema } from "./memory-runtime.js";
 import { ModelThinkingConfigSchema } from "./model-thinking-levels.js";
 import { PluginCapabilityEventPayloadSchema } from "./plugin.js";
 export * from "@memmy/agent-source-core/scan-state";
+export { resolveMemoryConnection, sameHttpOrigin } from "@memmy/agent-source-core/memory-connection";
 
 export const ScanVersionSchema = z.object({ generation: z.number().int().nonnegative(), sequence: z.number().int().nonnegative() });
 export const ScanLifecycleSchema = z.enum(["idle", "running", "paused", "completed", "failed", "cancelled"]);
 export const ScanControlInputSchema = z.object({ expectedExecution: z.object({ jobId: z.string().min(1), attemptId: z.string().optional() }).optional(), expectedVersion: ScanVersionSchema.optional() });
 import { normalizeOutputLanguage } from "./output-language.js";
+import { DesktopContentSchema } from "./desktop-content.js";
 
 export { normalizeOutputLanguage } from "./output-language.js";
 
 export * from "./model-catalog-resolver.js";
 export * from "./model-thinking-levels.js";
+export { anthropicRequestModelId } from "./anthropic-model-id.js";
 
 export * from "./memory-runtime.js";
 export * from "./memory-canonical-json.js";
@@ -20,8 +24,11 @@ export * from "./memory-workspace-identity.js";
 export * from "./memory-l3-world-model.js";
 export * from "./endpoints.js";
 export * from "./cloud-service.js";
+export * from "./credits.js";
+export * from "./desktop-content.js";
 export * from "./desktop-runtime-manifest.js";
 export * from "./plugin.js";
+export * from "./plugin-version.js";
 export * from "./computer-use-surface.js";
 export * from "./browser-profile-control.js";
 export * from "./embedded-browser-control.js";
@@ -670,6 +677,8 @@ export const PromotionFlagsSchema = z.object({
     loginBanner: z.boolean(),
     improvementGift: z.boolean(),
     improvementGiftRewardTokens: z.number().int().nonnegative().default(0),
+    improvementGiftRewardCredits: z.string().regex(/^\d+\.\d{2}$/).nullable().optional(),
+    improvementGiftValidDays: z.number().int().positive().nullable().optional(),
     applyMore: z.boolean(),
     agentChatTokenTotal: z.number().int().nonnegative(),
     invitation: PromotionInvitationSchema.optional()
@@ -738,6 +747,7 @@ export const AppBootstrapResponseSchema = z.object({
     }),
     // Legal.
     legal: LegalAgreementUrlsSchema.optional(),
+    desktopContent: DesktopContentSchema.optional(),
     // Src module.
     // Promotions.
     promotions: PromotionFlagsSchema.optional(),
@@ -1250,7 +1260,18 @@ export const ASR_MAX_AUDIO_BYTES = 15 * 1024 * 1024;
 /** Base64 inflates by 4/3; the route needs headroom for that plus the JSON envelope. */
 export const ASR_MAX_REQUEST_BYTES = Math.ceil(ASR_MAX_AUDIO_BYTES * 4 / 3) + 64 * 1024;
 
+/** Opaque platform realtime session, valid for three hours and released after capture. */
+export const AsrSessionHandleSchema = z.object({ sessionId: z.string().uuid() });
+/** BYOK keeps the existing HTTP path without creating a realtime session. */
+export const AsrSessionSchema = z.discriminatedUnion("transport", [
+    AsrSessionHandleSchema.extend({ transport: z.literal("websocket") }),
+    z.object({ transport: z.literal("http"), sessionId: z.undefined().optional() })
+]);
+export type AsrSession = z.infer<typeof AsrSessionSchema>;
+
 export const AsrTranscriptionInputSchema = z.object({
+    /** Present only for the HTTP fallback of a prepared platform realtime input. */
+    sessionId: z.string().uuid().optional(),
     audioBase64: z.string().min(1).max(Math.ceil(ASR_MAX_AUDIO_BYTES * 4 / 3)),
     mimeType: z.string().min(1),
     durationMs: z.number().int().nonnegative().optional(),
@@ -1275,6 +1296,7 @@ export type AsrTranscriptSegment = z.infer<typeof AsrTranscriptSegmentSchema>;
 
 /** Schema for asr transcription response. */
 export const AsrTranscriptionResponseSchema = z.object({
+    creditSettlement: z.object({ userId: z.string(), callId: z.string(), accountVersion: z.number().int().nonnegative() }).optional(),
     text: z.string(),
     modelId: z.string().trim().min(1),
     provider: CatalogProviderIdSchema,
@@ -1292,8 +1314,8 @@ export type AsrTranscriptionResponse = z.infer<typeof AsrTranscriptionResponseSc
  * JSON text frames back. `partial` is a provisional reading of the sentence
  * being spoken; a later frame with the same `sentenceId` replaces it, and
  * `sentence` is the final text for that id. Speaker attribution is never
- * present here: the realtime model does not separate speakers, so labels come
- * only from the diarized pass over the finished recording.
+ * present here: voice input uses the realtime text; recording workflows may
+ * request a separate diarized transcription of the finished recording.
  */
 export const AsrStreamEventSchema = z.discriminatedUnion("type", [
     z.object({
@@ -1303,8 +1325,9 @@ export const AsrStreamEventSchema = z.discriminatedUnion("type", [
         beginMs: z.number().int().nonnegative(),
         endMs: z.number().int().nonnegative().optional()
     }),
+    z.object({ type: z.literal("ready") }),
     z.object({ type: z.literal("finished") }),
-    z.object({ type: z.literal("error"), message: z.string() })
+    z.object({ type: z.literal("error"), message: z.string(), code: ApiErrorCodeSchema.optional().catch(undefined) })
 ]);
 export type AsrStreamEvent = z.infer<typeof AsrStreamEventSchema>;
 
@@ -1385,8 +1408,17 @@ export const UpdateAccountProfileInputSchema = z.object({
 });
 export type UpdateAccountProfileInput = z.infer<typeof UpdateAccountProfileInputSchema>;
 
+/** Lightweight credit state; optional while older cloud login responses remain supported. */
+export const CreditAccountStateSchema = z.object({
+    currentPlan: z.enum(["FREE", "PRO"]).optional(),
+    creditAccountInitialized: z.boolean().optional(),
+    creditAccountVersion: z.number().int().nonnegative().optional()
+});
+export type CreditAccountState = z.infer<typeof CreditAccountStateSchema>;
+
 /** Schema for account profile view. */
 export const AccountProfileViewSchema = z.object({
+    ...CreditAccountStateSchema.shape,
     userId: z.string().min(1),
     email: z.string().email().nullable(),
     phoneNumber: z.string().min(3).nullable(),
@@ -1416,7 +1448,8 @@ export type AccountSessionView = z.infer<typeof AccountSessionViewSchema>;
 export const InvitationResultSchema = z.discriminatedUnion("status", [
     z.object({
         status: z.literal("success"),
-        inviteeRewardTokens: z.number().int().nonnegative()
+        inviteeRewardTokens: z.number().int().nonnegative(),
+        inviteeRewardCredits: z.string().regex(/^\d+\.\d{2}$/).optional()
     }),
     z.object({
         status: z.enum(["not_provided", "invalid", "not_new_user", "pending"])
@@ -1440,22 +1473,20 @@ export const StartSocialLoginInputSchema = z.object({
 });
 export type StartSocialLoginInput = z.infer<typeof StartSocialLoginInputSchema>;
 
-/** Opaque credentials used by the desktop client to poll a social-login flow. */
-export const StartSocialLoginResponseSchema = z.object({
-    flowId: z.string().min(16),
-    pollToken: z.string().min(32),
+/** Identifies a flow; the credential pair is retained for older cloud servers. */
+export const SocialLoginStatusInputSchema = z.union([
+    z.object({ state: z.string().min(1).max(385) }),
+    z.object({ flowId: z.string().min(16), pollToken: z.string().min(32) })
+]);
+export type SocialLoginStatusInput = z.infer<typeof SocialLoginStatusInputSchema>;
+
+/** Opaque credentials and timing returned when starting social login. */
+export const StartSocialLoginResponseSchema = SocialLoginStatusInputSchema.and(z.object({
     authorizationUrl: z.string().url(),
     expiresInSec: z.number().int().positive().max(1800),
     pollIntervalSec: z.number().int().positive().max(30)
-});
+}));
 export type StartSocialLoginResponse = z.infer<typeof StartSocialLoginResponseSchema>;
-
-/** Identifies a previously started social-login flow. */
-export const SocialLoginStatusInputSchema = z.object({
-    flowId: z.string().min(16),
-    pollToken: z.string().min(32)
-});
-export type SocialLoginStatusInput = z.infer<typeof SocialLoginStatusInputSchema>;
 
 /** Current state of a browser-based social-login flow. */
 export const SocialLoginStatusResponseSchema = z.discriminatedUnion("status", [
@@ -1824,15 +1855,25 @@ export const SseEventSchema = z.discriminatedUnion("type", [
 export type SseEvent = z.infer<typeof SseEventSchema>;
 
 // Schema for request token quota input.
-export const RequestTokenQuotaInputSchema = z.object({
+export const RequestTokenQuotaInputSchema = z.union([z.object({
     reason: z.string().trim().min(20).max(1000)
-});
+}), z.object({
+    requestId: z.string().regex(/^[A-Za-z0-9_:-]{1,128}$/),
+    region: z.enum(["CN", "INTL"]).optional(),
+    language: z.enum(["zh-CN", "en-US"]).optional()
+})]);
 export type RequestTokenQuotaInput = z.infer<typeof RequestTokenQuotaInputSchema>;
 
-export const TokenQuotaApplyResultSchema = z.object({
+export const TokenQuotaApplyResultSchema = z.union([z.object({
+    accepted: z.literal(true),
+    deprecated: z.literal(true),
+    formType: z.enum(["CN_ZH", "CN_EN", "INTL_ZH", "INTL_EN"]),
+    formUrl: z.url().refine(value => new URL(value).protocol === "https:"),
+    latestApplicationApi: z.literal("/api/credits/v1/plan-applications/latest")
+}), z.object({
     requestId: z.string().min(1),
     status: z.enum(["pending", "approved", "rejected"])
-});
+})]);
 export type TokenQuotaApplyResult = z.infer<typeof TokenQuotaApplyResultSchema>;
 
 /** Token quota eligibility states exposed by the local API. */
@@ -1845,7 +1886,13 @@ export const TokenQuotaEligibilityStateSchema = z.enum([
 export type TokenQuotaEligibilityState = z.infer<typeof TokenQuotaEligibilityStateSchema>;
 
 /** Token quota eligibility for the current account. */
-export const TokenQuotaEligibilitySchema = z.object({
+export const TokenQuotaEligibilitySchema = z.union([z.object({
+    eligible: z.boolean(),
+    deprecated: z.literal(true),
+    plansApi: z.literal("/api/credits/v1/plans"),
+    latestApplicationApi: z.literal("/api/credits/v1/plan-applications/latest"),
+    compatibilityEndAt: z.iso.datetime({ offset: true }).nullable()
+}), z.object({
     /** Current eligibility state. */
     state: TokenQuotaEligibilityStateSchema,
     /** Number of successfully created requests, capped at five. */
@@ -1858,7 +1905,7 @@ export const TokenQuotaEligibilitySchema = z.object({
     latestRequestStatus: z.enum(["pending", "approved", "rejected"]).nullable(),
     /** Rejection note for the latest request; null when unavailable or not rejected. */
     latestReviewNote: z.string().nullable()
-});
+})]);
 export type TokenQuotaEligibility = z.infer<typeof TokenQuotaEligibilitySchema>;
 export * from './desktop-screen-capture.js';
 export * from './computer-use-onboarding.js';

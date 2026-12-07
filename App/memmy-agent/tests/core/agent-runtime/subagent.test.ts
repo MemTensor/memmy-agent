@@ -5,8 +5,10 @@ import { describe, expect, it, vi } from "vitest";
 import { AgentHookContext } from "../../../src/core/agent-runtime/hook.js";
 import { AgentRunResult } from "../../../src/core/agent-runtime/runner.js";
 import { SubagentManager, SubagentStatus, SubagentHook } from "../../../src/core/agent-runtime/subagent.js";
+import { OutputDelivery } from "../../../src/core/agent-runtime/tools/output-location.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
 import { LLMProvider, LLMResponse, ToolCallRequest } from "../../../src/providers/base.js";
+import { billingScope, type BillingTurn } from "../../../src/providers/billing-turn.js";
 import { DEFAULT_MAX_TOKENS } from "../../../src/token-budget.js";
 
 function tmpDir(): string {
@@ -112,9 +114,11 @@ describe("SubagentManager", () => {
       release = resolve;
     });
     let seenSpec: any = null;
+    let seenBillingTurn: BillingTurn | undefined;
     sm.runner.run = vi.fn(async (spec) => {
       seenSpec = spec;
       await blocker;
+      seenBillingTurn = billingScope.getStore()?.turn;
       return new AgentRunResult({ finalContent: "done", messages: [], stopReason: "completed" });
     });
     sm.announceResult = vi.fn(async () => undefined) as any;
@@ -130,17 +134,23 @@ describe("SubagentManager", () => {
       capabilities: ["agent" as const],
     };
 
-    const out = await sm.spawn({
+    const originalTurn = { id: "a".repeat(64), query: "Parent request" };
+    const parentScope = { turn: originalTurn };
+    const outputLocation = new OutputDelivery({}, sm.workspace);
+    const forChild = vi.spyOn(outputLocation, "forChild");
+    const out = await billingScope.run(parentScope, () => sm.spawn({
       task: "A long task that needs a short display label",
       sessionKey: "cli:direct",
       temperature: 0.9,
       actualModelContext,
-    });
+      outputLocation,
+    }));
     expect(out).toContain("started");
     expect(sm.getRunningCount()).toBe(1);
     expect(sm.getRunningCountBySession("cli:direct")).toBe(1);
     expect([...sm.taskStatuses.values()][0].label).toBe("A long task that needs a short...");
 
+    parentScope.turn = { id: "b".repeat(64), query: "Follow-up request" };
     release();
     await Promise.all([...sm.runningTasks.values()]);
     expect(seenSpec.maxIterations).toBe(37);
@@ -156,6 +166,9 @@ describe("SubagentManager", () => {
     expect(seenSpec.sessionKey).toBe("cli:direct");
     expect(seenSpec.llmTimeoutS).toBe(0);
     expect(seenSpec.abortSignal).toBeInstanceOf(AbortSignal);
+    expect(forChild).toHaveBeenCalledTimes(1);
+    expect(seenSpec.outputLocation).toBe(forChild.mock.results[0]?.value);
+    expect(seenBillingTurn).toEqual(originalTurn);
     expect(seenSpec.checkpointCallback).toBeTypeOf("function");
     expect(seenSpec.actualModelContext).toEqual(actualModelContext);
     expect(Object.isFrozen(seenSpec.actualModelContext)).toBe(true);

@@ -1,5 +1,6 @@
 import { SitModelAttempt } from "./sit-model-attempt.js";
 import { chatExceptions, protocolScope, protocolPreferenceKey, rejectsProtocol, responsesState } from "./protocol-preference.js";
+import { billingScope } from "./billing-turn.js";
 import { requestTiming } from "../utils/request-timing.js";
 import crypto from "crypto";
 import OpenAI from "openai";
@@ -75,7 +76,7 @@ export function openaiCompatTimeoutS(): number {
   return floatEnv("MEMMY_AGENT_OPENAI_COMPAT_TIMEOUT_S", OPENAI_COMPAT_REQUEST_TIMEOUT_S);
 }
 
-type ProtocolAttempt = { accepted: boolean; completed: boolean };
+type ProtocolAttempt = { accepted: boolean; completed: boolean; partialContent?: string };
 
 type ChatArgs = Parameters<LLMProvider["chat"]>[0] & {
   onContentDelta?: (delta: string) => Promise<void> | void;
@@ -98,6 +99,43 @@ function visibleAssistantToolCallContent(content: unknown): string | null {
 }
 
 export class OpenAICompatProvider extends LLMProvider {
+  // Only transport retries share this args object; a user continuation gets a new call.
+  private readonly creditRetries = new WeakMap<object, { callId: string; resumeToken: string; seen: number; partial?: string }>();
+
+  private readCreditFrame(args: ChatArgs, value: any, seen: number): void {
+    if (specName(this.spec) !== "memmy_account") return;
+    if (typeof value?.callId === "string" && typeof value?.resumeToken === "string") {
+      const previous = this.creditRetries.get(args);
+      this.creditRetries.set(args, { callId: value.callId, resumeToken: value.resumeToken, seen,
+        partial: previous && previous.callId === value.callId ? previous.partial : undefined });
+    }
+  }
+
+  private creditRetryError(args: ChatArgs, error: LLMResponse): LLMResponse {
+    if (specName(this.spec) !== "memmy_account") return error;
+    const retry = this.creditRetries.get(args);
+    if (error.errorCode === "credit_balance_reserved") {
+      // Admission was denied before a paid call; wait for an explicit user continuation.
+      error.errorShouldRetry = false;
+      if (!/CREDIT_BALANCE_RESERVED/i.test(error.content ?? "")) {
+        error.content = `Error calling LLM: CREDIT_BALANCE_RESERVED: ${error.content ?? ""}`;
+      }
+    } else if (error.errorCode === "credit_call_in_progress" && retry) {
+      error.errorShouldRetry = true; error.errorRetryAfterS = null;
+    } else if (!retry) {
+      // The provider may have accepted a lost request; never silently issue a second paid call.
+      error.errorShouldRetry = false;
+    }
+    error.partialContent ??= retry?.partial;
+    return error;
+  }
+
+  private static settlement(value: any): LLMResponse["creditSettlement"] {
+    return typeof value?.userId === "string" && typeof value?.callId === "string"
+      && Number.isSafeInteger(value?.accountVersion)
+      ? { userId: value.userId, callId: value.callId, accountVersion: value.accountVersion } : undefined;
+  }
+
   model: string | null = null;
   defaultModel: string;
   spec: any = null;
@@ -222,11 +260,14 @@ export class OpenAICompatProvider extends LLMProvider {
       OpenAICompatProvider.maybeMapping(data?.base_resp) ??
       OpenAICompatProvider.maybeMapping(error.base_resp) ??
       {};
+    const canonicalMemmyCode = provider?.trim().toLowerCase() === "memmy_account"
+      ? error.memmy_code ?? data?.memmy_code
+      : null;
     return {
       provider,
       httpStatus,
       errorType: LLMProvider.normalizeErrorToken(error.type ?? data?.type),
-      errorCode: LLMProvider.normalizeErrorToken(error.code ?? data?.code),
+      errorCode: LLMProvider.normalizeErrorToken(canonicalMemmyCode ?? error.code ?? data?.code),
       metadataErrorType: LLMProvider.normalizeErrorToken(metadata.error_type),
       baseRespStatusCode: LLMProvider.normalizeErrorToken(baseResp.status_code),
     };
@@ -625,6 +666,13 @@ export class OpenAICompatProvider extends LLMProvider {
       messages: this.sanitizeMessages(messages, modelName),
     };
 
+    if (specName(this.spec) === "memmy_account") {
+      if (args.billingOperation) kwargs.billingOperation = args.billingOperation;
+      // Delayed title and DAG jobs use the persisted source message, even on a later worker.
+      const turn = args.billingOperation ? args.billingTurn : billingScope.getStore()?.turn;
+      if (turn) kwargs.billingTurn = turn;
+    }
+
     if (OpenAICompatProvider.supportsTemperature(modelName, reasoningEffort))
       kwargs.temperature = temperature;
     const useMaxCompletionTokens = Boolean(this.spec?.supportsMaxCompletionTokens)
@@ -756,8 +804,9 @@ export class OpenAICompatProvider extends LLMProvider {
           result.content = `Error calling LLM: stream stalled for more than ${Number(process.env.MEMMY_AGENT_STREAM_IDLE_TIMEOUT_S ?? "90")} seconds`;
           result.errorKind = "timeout";
         }
-        if (attempt.accepted || index === 1) result.errorShouldRetry = false;
-        return result;
+        if ((attempt.accepted || index === 1) && !this.creditRetries.has(args)) result.errorShouldRetry = false;
+        result.partialContent = attempt.partialContent;
+        return this.creditRetryError(args, result);
       }
     }
     throw new Error("Unreachable protocol attempt");
@@ -938,6 +987,14 @@ export class OpenAICompatProvider extends LLMProvider {
         );
     }
 
+    const creditFailure = specName(this.spec) === "memmy_account"
+      ? OpenAICompatProvider.parseStructuredError(response, this.spec) : null;
+    if (creditFailure?.errorCode === "credit_insufficient") {
+      creditFailure.partialContent = content ?? undefined;
+      creditFailure.reasoningContent = reasoningContent;
+      creditFailure.usage = OpenAICompatProvider.extractUsage(response);
+      return creditFailure;
+    }
     return new LLMResponse({
       content,
       toolCalls: parseToolCalls(rawToolCalls),
@@ -969,6 +1026,8 @@ export class OpenAICompatProvider extends LLMProvider {
     let finishReason = "stop";
     let usage: Record<string, any> = {};
     let protocolState: Record<string, any> | null = null;
+    let failure: LLMResponse | null = null;
+    let settlement: LLMResponse["creditSettlement"];
 
     const accumToolCall = (toolCall: any, idxHint: number) => {
       const index = Number(getValue(toolCall, "index") ?? idxHint);
@@ -1003,11 +1062,16 @@ export class OpenAICompatProvider extends LLMProvider {
         continue;
       }
       const chunkMap = OpenAICompatProvider.maybeMapping(chunk);
+      if (chunkMap?.type === "usage.started") continue;
+      if (chunkMap?.type === "usage.settled") {
+        settlement = OpenAICompatProvider.settlement(chunkMap);
+        continue;
+      }
       const choices = chunkMap?.choices ?? chunk?.choices ?? [];
       if (!Array.isArray(choices) || choices.length === 0) {
         const structuredError = OpenAICompatProvider.parseStructuredError(chunk, spec);
-        if (structuredError) return structuredError;
-        usage = OpenAICompatProvider.extractUsage(chunk) || usage;
+        if (structuredError) { failure = structuredError; continue; }
+        if (chunkMap?.usage) usage = OpenAICompatProvider.extractUsage(chunk);
         const text = OpenAICompatProvider.extractTextContent(
           chunkMap?.content ?? chunkMap?.output_text,
         );
@@ -1027,10 +1091,16 @@ export class OpenAICompatProvider extends LLMProvider {
       for (const [idx, toolCall] of (delta.tool_calls ?? []).entries())
         accumToolCall(toolCall, idx);
       accumLegacyFunctionCall(delta.function_call);
-      usage = OpenAICompatProvider.extractUsage(chunk) || usage;
+      if (chunkMap?.usage) usage = OpenAICompatProvider.extractUsage(chunk);
     }
 
     const seen = new Set<string>();
+    if (failure) {
+      failure.partialContent = contentParts.join("") || undefined;
+      failure.reasoningContent = reasoningParts.join("") || null;
+      failure.usage = usage; failure.creditSettlement = settlement;
+      return failure;
+    }
     const toolCalls = [...toolBuffers.values()].map((buf) => {
       let id = buf.id || shortToolId();
       if (seen.has(id)) id = shortToolId();
@@ -1044,7 +1114,7 @@ export class OpenAICompatProvider extends LLMProvider {
         functionProviderSpecificFields: buf.functionProviderSpecific ?? null,
       });
     });
-    return new LLMResponse({
+    const result = new LLMResponse({
       content: contentParts.join("") || null,
       toolCalls,
       finishReason,
@@ -1052,6 +1122,8 @@ export class OpenAICompatProvider extends LLMProvider {
       reasoningContent: reasoningParts.join("") || null,
       protocolState,
     });
+    result.creditSettlement = settlement;
+    return result;
   }
 
   async ensureClient(): Promise<any> {
@@ -1122,6 +1194,8 @@ export class OpenAICompatProvider extends LLMProvider {
     return this.negotiate(args, false, async (responses, attempt) => {
       const body = responses ? this.buildResponsesBody(args) : flattenChatExtraBody(this.buildKwargs(args));
       const options = this.requestOptions(args);
+      const retry = this.creditRetries.get(args);
+      if (!responses && retry) Object.assign(body, { callId: retry.callId, resumeToken: retry.resumeToken });
       const api = responses ? this.client.responses : this.client.chat.completions;
       SitModelAttempt.current(args)?.event("http_start");
       const pending = options ? api.create(body, options) : api.create(body);
@@ -1138,7 +1212,12 @@ export class OpenAICompatProvider extends LLMProvider {
       attempt.completed = Array.isArray(response?.choices) && response.choices.length > 0
         && response.choices.every((choice: any) => ["stop", "tool_calls", "function_call"].includes(choice.finish_reason))
         && !response.error;
-      return this.parseResponse(response);
+      const result = this.parseResponse(response);
+      if (specName(this.spec) === "memmy_account") {
+        result.creditSettlement = OpenAICompatProvider.settlement(response);
+        this.creditRetries.delete(args);
+      }
+      return result;
     });
   }
 
@@ -1167,6 +1246,8 @@ export class OpenAICompatProvider extends LLMProvider {
         stream: true,
         stream_options: { include_usage: true },
       });
+      const retry = this.creditRetries.get(args);
+      if (retry) Object.assign(kwargs, { callId: retry.callId, resumeToken: retry.resumeToken });
       if (specName(this.spec) === "zhipu" && args.tools?.length && onToolCallDelta) {
         kwargs.extra_body = { ...(kwargs.extra_body ?? {}), tool_stream: true };
       }
@@ -1181,45 +1262,62 @@ export class OpenAICompatProvider extends LLMProvider {
       requestTiming("model.http_headers");
       SitModelAttempt.current(args)?.event("http_headers");
       const chunks: any[] = [];
-      for await (const chunk of timedAsyncIterable(stream, idleTimeoutS)) {
-        requestTiming("model.first_chunk", true);
-        if (args.signal?.aborted) throw createProviderAbortError();
-        chunks.push(chunk);
-        const choice =
-          OpenAICompatProvider.maybeMapping(
-            (OpenAICompatProvider.maybeMapping(chunk)?.choices ?? chunk?.choices ?? [])[0],
-          ) ?? {};
-        const delta = OpenAICompatProvider.maybeMapping(choice.delta) ?? {};
-        const text = OpenAICompatProvider.extractTextContent(delta.content);
-        if (text && !args.signal?.aborted) await onContentDelta?.(text);
-        const reasoning = OpenAICompatProvider.extractTextContent(
-          delta.reasoning_content ?? delta.reasoning,
-        );
-        if (reasoning && !args.signal?.aborted) await onThinkingDelta?.(reasoning);
-        if (onToolCallDelta) {
-          for (const [idx, toolDelta] of (delta.tool_calls ?? []).entries()) {
-            if (args.signal?.aborted) throw createProviderAbortError();
-            const fn = getValue(toolDelta, "function");
-            const index = getValue(toolDelta, "index");
-            await onToolCallDelta({
-              index: index ?? idx,
-              call_id: String(getValue(toolDelta, "id") ?? ""),
-              name: fn ? String(getValue(fn, "name") ?? "") : "",
-              arguments_delta: fn ? String(getValue(fn, "arguments") ?? "") : "",
-            });
-          }
-          const functionCall = delta.function_call;
-          if (functionCall) {
-            if (args.signal?.aborted) throw createProviderAbortError();
-            await onToolCallDelta({
-              index: 0,
-              call_id: "",
-              name: String(getValue(functionCall, "name") ?? ""),
-              arguments_delta: String(getValue(functionCall, "arguments") ?? ""),
-            });
+      const replayedFrames = retry?.seen ?? 0;
+      try {
+        for await (const chunk of timedAsyncIterable(stream, idleTimeoutS)) {
+          requestTiming("model.first_chunk", true);
+          if (args.signal?.aborted) throw createProviderAbortError();
+          chunks.push(chunk);
+          const seen = chunks.length;
+          this.readCreditFrame(args, chunk, Math.max(replayedFrames, seen));
+          const saved = this.creditRetries.get(args);
+          if (saved) saved.seen = Math.max(saved.seen, seen);
+          if (seen <= replayedFrames) continue;
+          const choice =
+            OpenAICompatProvider.maybeMapping(
+              (OpenAICompatProvider.maybeMapping(chunk)?.choices ?? chunk?.choices ?? [])[0],
+            ) ?? {};
+          const delta = OpenAICompatProvider.maybeMapping(choice.delta) ?? {};
+          const text = OpenAICompatProvider.extractTextContent(delta.content);
+          if (text && !args.signal?.aborted) await onContentDelta?.(text);
+          const reasoning = OpenAICompatProvider.extractTextContent(
+            delta.reasoning_content ?? delta.reasoning,
+          );
+          if (reasoning && !args.signal?.aborted) await onThinkingDelta?.(reasoning);
+          if (onToolCallDelta) {
+            for (const [idx, toolDelta] of (delta.tool_calls ?? []).entries()) {
+              if (args.signal?.aborted) throw createProviderAbortError();
+              const fn = getValue(toolDelta, "function");
+              const index = getValue(toolDelta, "index");
+              await onToolCallDelta({
+                index: index ?? idx,
+                call_id: String(getValue(toolDelta, "id") ?? ""),
+                name: fn ? String(getValue(fn, "name") ?? "") : "",
+                arguments_delta: fn ? String(getValue(fn, "arguments") ?? "") : "",
+              });
+            }
+            const functionCall = delta.function_call;
+            if (functionCall) {
+              if (args.signal?.aborted) throw createProviderAbortError();
+              await onToolCallDelta({
+                index: 0,
+                call_id: "",
+                name: String(getValue(functionCall, "name") ?? ""),
+                arguments_delta: String(getValue(functionCall, "arguments") ?? ""),
+              });
+            }
           }
         }
+      } catch (error) {
+        const saved = this.creditRetries.get(args);
+        if (specName(this.spec) === "memmy_account") {
+          const partial = OpenAICompatProvider.parseChunks(chunks, this.spec);
+          attempt.partialContent = partial.partialContent || partial.content || saved?.partial;
+          if (saved) saved.partial = attempt.partialContent;
+        }
+        throw error;
       }
+      this.creditRetries.delete(args);
       const result = OpenAICompatProvider.parseChunks(chunks, this.spec);
       attempt.completed = chunks.some(chunk => chunk?.choices?.some((choice: any) =>
         ["stop", "tool_calls", "function_call"].includes(choice.finish_reason)));

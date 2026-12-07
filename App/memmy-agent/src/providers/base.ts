@@ -1,3 +1,4 @@
+import type { BillingTurn } from "./billing-turn.js";
 import { SitModelAttempt } from "./sit-model-attempt.js";
 import { redactBrowserAuthArguments, redactBrowserAuthMetadata } from "../utils/browser-auth-privacy.js";
 import {
@@ -61,7 +62,11 @@ export class ToolCallRequest {
   }
 }
 
+export type CreditSettlement = { userId: string; accountVersion: number; callId: string };
+
 export class LLMResponse {
+  partialContent?: string;
+  creditSettlement?: CreditSettlement;
   content: string | null;
   toolCalls: ToolCallRequest[];
   finishReason: string;
@@ -290,6 +295,8 @@ export abstract class LLMProvider {
   abstract chat(args: {
     /** Host task context, consumed only by the account gateway transport. */
     taskType?: "literature-review";
+    billingTurn?: BillingTurn;
+    billingOperation?: "GENERATE_TITLE" | "SESSION_DAG";
     messages: Record<string, any>[];
     tools?: Record<string, any>[] | null;
     model?: string | null;

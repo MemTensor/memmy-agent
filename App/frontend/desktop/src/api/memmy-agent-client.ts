@@ -1,3 +1,4 @@
+import { isAgentCreditsError, requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
 /**
  * memmy-agent WebUI gateway client.
  *
@@ -126,6 +127,7 @@ export type ComputerHistorySnapshot = {
     error: string | null;
     narrationError: string | null;
     narrationErrorCategory?: "quota_exhausted" | null;
+    retentionDeferred?: boolean;
     modelSource?: "account" | "byok" | null;
     permissions?: ComputerHistoryPermissions;
     captureHealth?: ComputerHistoryCaptureHealth;
@@ -3311,6 +3313,16 @@ class MemmyAgentWebSocketSession implements MemmyAgentWebSocketConnection {
   }
 
   private emitEvent(event: MemmyAgentWsEvent): void {
+    if (event.event === "message" && !event.replayed && isAgentCreditsError(event.content ?? event.text ?? "", event.model_error)) {
+      requestCreditsExhaustedPrompt();
+    }
+    if (event.event === "credits.changed") {
+      const detail = event.metadata?.creditSettlement as { userId?: unknown; accountVersion?: unknown } | undefined;
+      if (typeof window !== "undefined" && typeof detail?.userId === "string" && Number.isSafeInteger(detail.accountVersion)) {
+        window.dispatchEvent(new CustomEvent("credits.changed", { detail }));
+      }
+      return;
+    }
     this.input.onEvent?.(event);
   }
 }

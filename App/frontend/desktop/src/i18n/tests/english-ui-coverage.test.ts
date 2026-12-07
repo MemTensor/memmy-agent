@@ -33,6 +33,11 @@ const allowedSourceFiles = new Set([
   // The opening markers of the guide's execution note (both Chinese and English), used to strip the note out of the
   // body when displaying it: protocol text, not UI copy.
   "lib/demo-guide-hint.ts",
+  // Credits preview fixtures carry paired Chinese and English example content.
+  "app/credit-usage-ledger.ts",
+  "app/credit-usage-mock-inputs.ts",
+  "app/credits-error-preview-bootstrap.ts",
+  "pages/credits-error-previews.tsx",
   // The default name of a project created by the guide: the same data as the project name in the cloud script, and
   // the UI only prefills the input from it.
   "pages/collab-create-project-dialog.tsx",

@@ -239,7 +239,8 @@ describe("plugin MCP bridge", () => {
       arguments: { topic: "Agent Memory" },
       _meta: {
         "memmy.dev/session-key": "desktop:conversation-1",
-        "memmy.dev/model-preset": "account-deepseek-v4.1-flash"
+        "memmy.dev/model-preset": "account-deepseek-v4.1-flash",
+        "memmy.dev/ui-language": "en-US"
       }
     });
 
@@ -249,6 +250,7 @@ describe("plugin MCP bridge", () => {
       capabilityId: "run",
       conversationId: "desktop:conversation-1",
       modelPreset: "account-deepseek-v4.1-flash",
+      uiLanguage: "en-US",
       input: { topic: "Agent Memory" }
     }));
     expect(events).toHaveLength(2);

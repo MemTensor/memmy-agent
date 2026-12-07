@@ -24,6 +24,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 function context(outputMode: "json" | "ndjson" = "json"): PluginRuntimeContext {
@@ -74,6 +75,19 @@ async function collect(iterable: AsyncIterable<CapabilityEvent>): Promise<Capabi
 }
 
 describe("CommandPluginAdapter", () => {
+  it("passes the desktop language to the command runtime", async () => {
+    const adapter = createCommandPluginAdapter({ buildLaunch: async () => ({ command: process.execPath, args: ["-e", `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      rl.once('line', line => { const call = JSON.parse(line); console.log(JSON.stringify({ type: 'result', output: { uiLanguage: call.uiLanguage } })); rl.close(); });
+    `], cwd: root! }) });
+    const ctx = context("ndjson");
+    const session = await adapter.activate(ctx);
+    try {
+      const events = await collect(adapter.invoke(session, { callId: "locale", pluginId: ctx.plugin.id, capabilityId: "run", conversationId: "v", uiLanguage: "en-US", input: {} }));
+      expect(events).toContainEqual({ type: "result", output: { uiLanguage: "en-US" } });
+    } finally { await adapter.deactivate(session); }
+  });
+
   it.each(["linux", "darwin", "win32"] as const)("passes only approved canonical input roots on %s", async platform => {
     const ctx = context();
     const uploads = join(root!, "uploads"); mkdirSync(uploads);
@@ -886,6 +900,7 @@ describe("CommandPluginAdapter", () => {
   });
 
   it.each(["cancel", "deactivate", "deadline"])("does not spawn a renderer after %s while TeX is downloading", async action => {
+    if (action === "deadline") vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const f = deferredTexContext();
     const spawnFn = vi.fn(spawn);
     const adapter = createCommandPluginAdapter({ spawnFn, buildLaunch: async () => ({ command: process.execPath, args: [], cwd: root! }) });
@@ -895,7 +910,11 @@ describe("CommandPluginAdapter", () => {
     expect((await iterator.next()).value).toMatchObject({ type: "progress" });
     if (action === "cancel") await adapter.cancel!(session, "waiting");
     if (action === "deactivate") await adapter.deactivate(session);
-    await expect(iterator.next()).rejects.toMatchObject({ code: action === "deadline" ? "plugin_timeout" : "plugin_cancelled" });
+    const termination = expect(iterator.next()).rejects.toMatchObject({
+      code: action === "deadline" ? "plugin_timeout" : "plugin_cancelled"
+    });
+    if (action === "deadline") await vi.advanceTimersByTimeAsync(50);
+    await termination;
     expect(spawnFn).not.toHaveBeenCalled();
     f.finish();
     await adapter.deactivate(session);

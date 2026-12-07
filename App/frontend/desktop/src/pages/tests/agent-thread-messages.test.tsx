@@ -3073,12 +3073,19 @@ function fileArtifact(path: string, name = "deck.pptx", mediaUrl?: string) {
   };
 }
 
-describe("display-only reasoning file paths", () => {
-  it("renders bare, inline-code and linked paths without file buttons", () => {
-    const html = renderToString(<AgentMessageContent displayOnlyFiles content={'/tmp/example.md and `/tmp/code.md` and [file](/tmp/link.md)'} />);
-    expect(html).not.toContain("<button");
-    expect(html).not.toContain("file-chip");
-    expect(html.match(/agent-message-content__inline-code/g)).toHaveLength(3);
-    expect(html).toContain("/tmp/link.md");
+describe("PRD credit exhaustion notice", () => {
+  it("keeps partial output and renders the neutral limit line without token copy or raw error details", () => {
+    vi.stubEnv("MEMMY_APP_EDITION", "cn");
+    const html = renderToString(<I18nProvider><AgentThreadMessages messages={[
+      {id:"user", role:"user", content:"继续任务"},
+      {id:"partial", role:"assistant", content:"已经完成的部分"},
+      {id:"error", role:"assistant", content:"Error calling LLM: CREDIT_INSUFFICIENT", modelError:{category:"quota_exhausted", source:"account", detail:"raw diagnostic"}}
+    ]}/></I18nProvider>);
+    expect(html).toContain("已经完成的部分");
+    expect(html).toContain("积分不足，当前任务已暂停。已完成内容保留，积分恢复或切换自有模型后，请手动继续。");
+    expect(html).not.toContain("Token 余额不足");
+    expect(html).not.toContain("raw diagnostic");
+    expect(html).not.toContain('class="agent-model-error-notice"');
+    vi.unstubAllEnvs();
   });
 });

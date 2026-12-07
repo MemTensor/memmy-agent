@@ -4,6 +4,7 @@ import { Repositories } from "../../src/storage/repositories.js";
 import { panelSafetyToken } from "../../src/storage/panel-security.js";
 import { createLocalOwnerFixture } from "../fixtures/panel-local-owners.js";
 import { PanelBrowse } from "../../src/service/panel/browse.js";
+import { SCHEMA_VERSION } from "../../src/storage/schema.js";
 import { MemoryDb } from "../../src/storage/db.js";
 const ownerFixture=createMemoryServiceFixture();
 const { cleanup, createTestService } = ownerFixture;
@@ -94,7 +95,7 @@ describe("panel safety generations", () => {
     const safety = panelSafetyToken(db.db);
     const reopened = new MemoryDb({ path: db.path });
     reopened.close();
-    expect(db.schemaVersion().version).toBe(15);
+    expect(db.schemaVersion().version).toBe(SCHEMA_VERSION);
     expect(panelSafetyToken(db.db)).toBe(safety);
     repos.runtime.bindRawTurnEpisode(pending.id, episode.id, episode.updatedAt);
     expect(panelSafetyToken(db.db)).toBe(safety);

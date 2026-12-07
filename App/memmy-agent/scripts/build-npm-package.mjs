@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
+import { parsePackFilename } from "./npm-pack-metadata.mjs";
 import { vendoredManifest } from "./vendor-manifest.mjs";
 
 const scriptRoot = dirname(fileURLToPath(import.meta.url));
@@ -101,9 +102,7 @@ async function vendorSource(packageRoot) {
 
 async function pack(packageRoot, destination) {
   const result = await run("npm", ["pack", packageRoot, "--pack-destination", destination, "--ignore-scripts", "--json"], repoRoot);
-  const metadata = JSON.parse(result.stdout).at(-1);
-  if (!metadata?.filename) throw new Error(`npm pack did not return a filename for ${packageRoot}`);
-  return metadata.filename;
+  return parsePackFilename(result.stdout, packageRoot);
 }
 
 async function exists(path) {

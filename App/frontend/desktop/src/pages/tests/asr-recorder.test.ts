@@ -96,7 +96,7 @@ describe("ASR recorder duration", () => {
       expect(await recorder.finishAndTranscribe({ onRecordingReady })).toMatchObject({ durationMs: 1_250 });
     });
     expect(onRecordingReady).toHaveBeenCalledWith(expect.any(Blob), "audio/webm", 1_250);
-    expect(transcribe).toHaveBeenCalledWith(expect.objectContaining({ durationMs: 1_250 }));
+    expect(transcribe).toHaveBeenCalledWith(expect.objectContaining({ durationMs: 1_250 }), undefined);
   });
 });
 
