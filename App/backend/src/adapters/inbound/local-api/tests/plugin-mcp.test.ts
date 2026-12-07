@@ -88,11 +88,14 @@ describe("plugin MCP bridge", () => {
 
   it("forwards tool and turn provenance for migrated process records", async () => {
     const events: unknown[] = [];
-    const { service } = createPlugins();
+    const { service, invoke } = createPlugins();
     const client = await connect(service, (event) => events.push(event));
     const tools = await client.listTools();
     await client.callTool({ name: tools.tools[0]!.name, arguments: { topic: "Questions" },
-      _meta: { "memmy.dev/session-key": "websocket:c1", "memmy.dev/tool-call-id": "tool-42", "memmy.dev/turn-id": "turn-7" } });
+      _meta: { "memmy.dev/session-key": "websocket:c1", "memmy.dev/tool-call-id": "tool-42", "memmy.dev/turn-id": "turn-7",
+        "memmy.dev/billing-turn-id": "a".repeat(64), "memmy.dev/billing-query": "original" } });
+    expect((invoke.mock.calls as unknown[][])[0]?.[0]).toMatchObject({ billingTurn: { id: "a".repeat(64), query: "original" } });
+    expect(JSON.stringify(events)).not.toContain("original");
     expect(events.length).toBeGreaterThan(0);
     for (const event of events) expect(event).toMatchObject({
       conversationId: "websocket:c1", agentToolCallId: "tool-42", turnId: "turn-7"

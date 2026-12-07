@@ -950,6 +950,7 @@ export interface MemmyAgentClient {
   ): Promise<{ moved: number }>;
   readWebuiThread(sessionKey: string): Promise<MemmyAgentWebuiThread>;
   seedWebuiChat(input: {
+    billingTurnId?: string;
     userText: string;
     assistantText: string;
     title?: string;
@@ -1597,6 +1598,7 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
   }
 
   async seedWebuiChat(input: {
+    billingTurnId?: string;
     userText: string;
     assistantText: string;
     title?: string;
@@ -1606,6 +1608,7 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
       method: "POST",
       body: {
         user_text: input.userText,
+        ...(input.billingTurnId ? { billing_turn_id: input.billingTurnId } : {}),
         assistant_text: input.assistantText,
         ...(title ? { title } : {})
       }

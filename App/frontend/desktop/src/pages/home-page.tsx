@@ -1875,6 +1875,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
             }
           : await memmyAgent.seedWebuiChat({
               userText: pendingLaunch.prompt,
+              billingTurnId: pendingLaunch.billingTurnId,
               assistantText: pendingLaunch.assistantContent!,
               title: t("onboarding.report.title")
             });
