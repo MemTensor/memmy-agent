@@ -179,7 +179,7 @@ export function buildPluginMcpServer(
         if (event.type === "artifact") artifacts.push(event.artifact);
         if (event.type === "result") {
           terminal = true;
-          const visible = modelVisiblePluginResult(event.output, publishedFiles);
+          const visible = modelVisiblePluginResult(event.output, publishedFiles, plugins, tool.plugin.id);
           const output = artifacts.length
             ? visible && typeof visible === "object" && !Array.isArray(visible)
               ? { ...visible as Record<string, unknown>, artifacts } : { output: visible, artifacts }
@@ -219,16 +219,33 @@ export function buildPluginMcpServer(
   return server;
 }
 
-/** Preserve the plugin result while exposing its produced files to the main Agent. */
+/** Enrich the model's copy only. UI events retain the plugin's original capability IDs. */
 function modelVisiblePluginResult(
   output: unknown,
-  publishedFiles: Array<{ name: string; path: string; mediaType: string }>
+  publishedFiles: Array<{ name: string; path: string; mediaType: string }>,
+  plugins: PluginMcpService,
+  pluginId: string
 ): unknown {
-  if (!publishedFiles.length) return output;
-  const value: Record<string, unknown> = output && typeof output === "object" && !Array.isArray(output)
-    ? { ...output as Record<string, unknown> }
-    : { output };
-  return { ...value, publishedFiles };
+  if (!output || typeof output !== "object" || Array.isArray(output)) {
+    return publishedFiles.length ? { output, publishedFiles } : output;
+  }
+  const value = { ...output } as Record<string, unknown>;
+  if (publishedFiles.length) value.publishedFiles = publishedFiles;
+  if (Array.isArray(value.suggestedNextTools) && value.suggestedNextTools.length) {
+    const names = new Map<string, string>();
+    for (const tool of capabilityTools(plugins)) {
+      if (tool.plugin.id === pluginId) {
+        // capabilityToolName bounds the MCP name to 52 characters. Agent registration also collapses underscores.
+        names.set(tool.capability.id, `mcp_plugins_${tool.name}`.replace(/_+/g, "_"));
+      }
+    }
+    value.suggestedNextTools = value.suggestedNextTools.map((suggestion: unknown) => {
+      if (!suggestion || typeof suggestion !== "object" || !("toolName" in suggestion) || typeof suggestion.toolName !== "string") return suggestion;
+      const toolSearchQuery = names.get(suggestion.toolName);
+      return toolSearchQuery ? { ...suggestion, toolSearchQuery } : suggestion;
+    });
+  }
+  return value;
 }
 
 export function registerPluginMcpRoutes(app: FastifyInstance, options: RegisterPluginMcpRoutesOptions): void {
