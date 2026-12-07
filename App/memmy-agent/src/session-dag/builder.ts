@@ -1,3 +1,4 @@
+import { savedBillingTurn } from "../providers/billing-turn.js";
 import { jsonrepair } from "jsonrepair";
 import type { Session, SessionManager } from "../core/session/manager.js";
 import type { LLMResponse } from "../providers/base.js";
@@ -65,6 +66,8 @@ export class SessionDagBuilder {
     const turnMessages = this.readTurnMessages(session, turn);
     const dagContext = this.store.readBuilderContext(this.maxBuilderContextNodes);
     const request = this.buildPatchRequest(turn, turnMessages, dagContext);
+    const original = session.messages.slice(turn.message_start, turn.message_end).find(message => message.billing_query_id);
+    request.chatArgs.billingTurn = savedBillingTurn(original);
     const auditRecord: SessionDagBuildAuditRecord = {
       version: 1,
       sessionKey: this.sessionKey,
@@ -284,6 +287,7 @@ export class SessionDagBuilder {
       systemPrompt: DAG_BUILDER_SYSTEM_PROMPT,
       userPayload: payload,
       chatArgs: {
+        billingOperation: "SESSION_DAG",
         model: this.model,
         messages: [
           { role: "system", content: DAG_BUILDER_SYSTEM_PROMPT },

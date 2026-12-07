@@ -11,6 +11,7 @@ import type { CollabAgentAccessService } from "../../../services/collab-agent-ac
 import type { ProjectDirectoryService } from "../../../services/project-directory-service.js";
 import { registerAccountRoutes } from "./routes/account.js";
 import { registerCollabRoutes } from "./routes/collab.js";
+import { registerCreditsRoutes } from "./routes/credits.js";
 import { registerTokenQuotaRoutes } from "./routes/token-quota.js";
 import { registerAppConfigRoutes } from "./routes/app-config.js";
 import { registerAgentSourceRoutes } from "./routes/agent-sources.js";
@@ -126,12 +127,17 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
   });
 
   registerAgentSourceRoutes(app, {
+    isScanAllowed: () => options.services.appConfig?.isScanAllowed?.() ?? true,
     agentSources: options.services.agentSources,
     agentSourceAutoInject: options.services.agentSourceAutoInject,
     progressBus: options.services.progressBus,
     permissionManager: options.permissionManager,
     authenticateRuntimeToken,
     scanClient: options.services.memoryClient?.agentSources
+  });
+  options.services.appConfig?.setScanPermissionReconciler?.(async () => {
+    // Memory reload owns scan cancellation; the backend only drains automatic integration.
+    await options.services.agentSourceAutoInject.reconcilePermission?.();
   });
   registerAppConfigRoutes(app, {
     appConfig: options.services.appConfig,
@@ -142,6 +148,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     appConfig: options.services.appConfig,
     authenticateRuntimeToken
   });
+  registerCreditsRoutes(app, { credits: options.services.credits, authenticateRuntimeToken });
   registerTokenQuotaRoutes(app, {
     tokenQuota: options.services.tokenQuota,
     authenticateRuntimeToken
@@ -325,6 +332,7 @@ function applyCorsHeaders(
   }
 
   reply.header("access-control-allow-origin", origin);
+  reply.header("access-control-expose-headers", "Retry-After");
   return true;
 }
 
