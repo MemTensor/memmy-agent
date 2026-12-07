@@ -251,6 +251,7 @@ export function createCommandPluginAdapter(options: CreateCommandPluginAdapterOp
         input: call.input,
         deadline: call.deadline,
         config: session.pluginConfig,
+        uiLanguage: call.uiLanguage,
         hostServiceBudget: { maxRequests: MAX_HOST_SERVICE_REQUESTS_PER_CALL }
       });
       const args = launch.args.map((arg) => applyPlaceholders(arg, call));

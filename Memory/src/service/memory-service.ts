@@ -1,3 +1,4 @@
+import { accountHasCredits } from "../model/credit-checkpoint.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
 import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
 import { PolicyEvidenceMaintenance, type PolicyEvidenceRecovery } from "./evolution/policy-evidence-maintenance.js";
@@ -73,6 +74,7 @@ import {
 } from "../model/task-routing.js";
 import {
   jobTypeConsumesMemoryBudget,
+  jobTypeBudgetRoles,
   type MemoryBudgetModelSources
 } from "@memmy/agent-source-core";
 import {
@@ -788,6 +790,13 @@ export class MemoryService {
         if (this.config.algorithm.enableMemoryAdd) await this.embeddingMaintenance().upgradeProgress();
         this.reconcileAutomaticHistorySkills(nowIso());
       },
+      canResumeCredits: async (jobType) => {
+        const configs = jobTypeBudgetRoles(jobType).map(role => role === "memory_summary" ? this.config.summary
+          : role === "memory_evolution" ? resolveEvolutionConfig(this.config) : this.config.embedding);
+        const platform = configs.filter(config => config.actualModelContext?.source === "account");
+        if (!platform.length) return true;
+        return accountHasCredits(platform[0]!);
+      },
       nowIso,
       encodeChangeCursor: this.encodeChangeCursor.bind(this),
       namespaceIdFromMemory,
@@ -1401,6 +1410,7 @@ export class MemoryService {
     return {
       ok: schema.version > 0 && ![summary, evolution, embedding].some((model) => Boolean(model.lastError)),
       status: "ready",
+      creditPaused: this.repos.runtime.creditPausedJobs(1).length > 0 || this.repos.runtime.creditPausedEmbeddingRetries(1).length > 0,
       serviceVersion: PROJECT_VERSION,
       ...(MEMORY_RUNTIME_BUILD_ID ? { buildId: MEMORY_RUNTIME_BUILD_ID } : {}),
       protocolVersion: MEMORY_PROTOCOL_VERSION,

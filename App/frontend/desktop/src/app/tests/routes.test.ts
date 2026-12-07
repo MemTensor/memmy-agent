@@ -27,6 +27,7 @@ import {
   resolvePostOnboardingRoute,
   resolvePreferredLaunchMode,
   resolveReloadedInitialView,
+  resolveSettingsExitRoute,
   shouldExitPetLaunchForRoute,
   shouldShowFirstEncounterReport,
   shouldShowTokenExhaustedModal,
@@ -85,6 +86,12 @@ const baseBootstrap = AppBootstrapResponseSchema.parse({
 });
 
 describe("desktop route table", () => {
+  it("returns from settings to the page before settings and credit details", () => {
+    expect(resolveSettingsExitRoute(["/main", "/settings", "/credit-reward-details", "/settings"])).toBe("/main");
+    expect(resolveSettingsExitRoute(["/main", "/memory", "/settings", "/plans", "/redeem"])).toBe("/memory");
+    expect(resolveSettingsExitRoute(["/credit-reward-details", "/settings"])).toBe("/main");
+  });
+
   it("keeps every product route addressable", () => {
     expect(Object.keys(routeTable)).toEqual([
       "/welcome",
@@ -102,6 +109,14 @@ describe("desktop route table", () => {
       "/collab",
       "/memory-sources",
       "/plugin",
+      "/credit-purchase-details",
+      "/credit-reward-details",
+      "/credit-packs",
+      "/redeem",
+      "/credit-checkout",
+      "/plans",
+      "/checkin",
+      "/limits",
       "/settings"
     ]);
   });

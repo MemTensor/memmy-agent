@@ -99,6 +99,7 @@ export function buildPluginMcpServer(
     const callId = randomUUID();
     const conversationId = metaString(extra._meta, "memmy.dev/session-key") ?? `mcp:${callId}`;
     const modelPreset = metaString(extra._meta, "memmy.dev/model-preset");
+    const uiLanguage = metaString(extra._meta, "memmy.dev/ui-language");
     const input = tool.wrapsInput ? request.params.arguments?.input : (request.params.arguments ?? {});
     const call: CapabilityCall = {
       callId,
@@ -106,6 +107,7 @@ export function buildPluginMcpServer(
       capabilityId: tool.capability.id,
       conversationId,
       ...(modelPreset ? { modelPreset } : {}),
+      ...(uiLanguage === "zh-CN" || uiLanguage === "en-US" ? { uiLanguage } : {}),
       input
     };
     const provenance = {
