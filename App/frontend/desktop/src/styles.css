@@ -2402,6 +2402,11 @@ body.memmy-thread-panel-fullscreen .sidebar-restore-button {
   grid-template-columns: minmax(0, 1fr) minmax(0, max-content) minmax(max-content, 1fr);
 }
 
+/* The Windows titlebar is separate and this strip overlaps the credits back button. */
+.sidebar-shell--windows-titlebar .credits-settings-topbar {
+  -webkit-app-region: no-drag;
+}
+
 .app-frame-content-topbar__start,
 .app-frame-content-topbar__center,
 .app-frame-content-topbar__end {

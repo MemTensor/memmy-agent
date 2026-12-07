@@ -61,6 +61,7 @@ export function CreditsSettingsShell(props: { children: ReactNode; backRoute?: A
   return (
     <AppFrame
       title={t("settings.title")}
+      topBarClassName="credits-settings-topbar"
       settingsNav={{
         activeTab: "tokens",
         onSelectTab: (tab) => openSettingsTab(dispatch, tab)
