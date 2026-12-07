@@ -12,13 +12,13 @@ const MEMORY_CONTEXT_TAGS = [
 export type MemmyMemoryReplaySnapshot = { turnId: string; content: Record<string, any>[] };
 
 /** Bound to one runner invocation, never persisted as conversation history. */
-export type RecallBlock = { fingerprint: string; text: string };
 export type MemmyMemoryTurnContext = {
   turnId: string;
   requestOnlyContext?: string;
   recall?: {
-    generation: string;
-    blocks: RecallBlock[];
+    blocks: string[];
+    header?: string;
+    followUp?: string;
     invalidate: () => void;
     refresh: () => Promise<void>;
     compacted?: boolean;
@@ -60,20 +60,21 @@ export function withMemmyMemoryTurnContext(
   if (!context) return messages;
   const declaration = `<memmy_runtime_context active_turn_id="${escapeAttribute(context.turnId)}" />`;
   const projected: Record<string, any>[] = [];
-  const visible = new Map<string, string>();
-  const blocks = new Map(context.recall?.blocks.map(block => [block.fingerprint, block.text]));
+  const recallPacket = renderMixedRecall(context);
+  let activeRecallRendered = false;
   for (const message of messages) {
     let next = projectMemmyMemoryPrompt(message);
-    if (next.role === "user" && Array.isArray(next.content) && next.content.some(b => b?.memmyRecall)) {
-      const content = next.content.flatMap((block: Record<string, any>) => {
-        if (!block.memmyRecall) return [block];
-        const { fingerprint, owner, generation } = block.memmyRecall;
-        const text = blocks.get(fingerprint);
-        if (!text || generation !== context.recall?.generation || visible.has(fingerprint)) return [];
-        visible.set(fingerprint, owner);
-        return [{ type: "text", text: renderMemmyMemoryContext(text, "turn_start", owner).replace(" source=", ` fingerprint="${fingerprint}" source=`) }];
-      });
-      next = { ...next, content };
+    if (next.role === "user" && Array.isArray(next.content)) {
+      const activeRequest = (message.memmy_prompt?.kind === "user_request" && message.memmy_prompt.turnId === context.turnId) ||
+        next.content.some(block => block?.text === `<${CURRENT_USER_REQUEST_TAG}${turnIdAttribute(context.turnId)}>`);
+      const content = next.content.filter(block => !block?.memmyRecall &&
+        !(context.recall && !activeRequest && block?.type === "text" &&
+          /^<memmy_memory_context source="turn_start"/u.test(block.text)));
+      if (recallPacket && activeRequest && !activeRecallRendered) {
+        content.unshift({ type: "text", text: recallPacket });
+        activeRecallRendered = true;
+      }
+      if (content.length !== next.content.length || activeRequest) next = { ...next, content };
     }
     const previous = projected.at(-1);
     // Providers may otherwise replace adjacent multimodal user messages. Merge
@@ -87,13 +88,7 @@ export function withMemmyMemoryTurnContext(
   // The changing scope belongs at the request tail, after all user/tool data.
   // System instructions and retained history must remain a reusable prefix.
   // Background recall has no user owner and stays in this request-only suffix.
-  const references = (context.recall?.blocks ?? []).flatMap(block => {
-    const owner = visible.get(block.fingerprint);
-    if (!owner) return [renderMemmyMemoryContext(block.text, "turn_start", context.turnId)];
-    if (owner === context.turnId) return [];
-    return [`<memmy_memory_ref${turnIdAttribute(context.turnId)} from_turn="${escapeAttribute(owner)}" fingerprint="${block.fingerprint}" />`];
-  });
-  const suffix = [context.requestOnlyContext, ...references, declaration].filter(Boolean).join("\n\n");
+  const suffix = [context.requestOnlyContext, activeRecallRendered ? "" : recallPacket, declaration].filter(Boolean).join("\n\n");
   const last = projected.at(-1);
   if (last?.role === "user") {
     // Preserve multimodal content without introducing adjacent user messages.
@@ -105,6 +100,18 @@ export function withMemmyMemoryTurnContext(
     projected.push({ role: "user", content: suffix });
   }
   return projected;
+}
+
+function renderMixedRecall(context: MemmyMemoryTurnContext): string {
+  const evidence = [...new Set((context.recall?.blocks ?? []).map(block => block.trim()).filter(Boolean))];
+  if (!evidence.length) return "";
+  const parts = evidence.map(body => body
+    .replace(/^([ \t]*)## Follow-up memory tools[ \t]*$/gim, "$1&#35;# Follow-up memory tools")
+    .replace(/<\/?(?:memmy_memory_context|memmy_runtime_context|memmy_internal_prompt|memmy_memory_ref|memmy_memory_status|current_user_request)(?=[\s/>])/gi,
+      tag => "&lt;" + tag.slice(1)));
+  if (context.recall?.header) parts.unshift(context.recall.header);
+  if (context.recall?.followUp) parts.push(context.recall.followUp);
+  return renderMemmyMemoryContext(parts.join("\n\n"), "turn_start", context.turnId);
 }
 
 function appendContent(left: any, right: any): string | Record<string, any>[] {

@@ -1,4 +1,5 @@
-import { DesktopProjectMemory, awaitLocalRecall, mixProjectRecall } from "./project-memory.js";
+import { DesktopProjectMemory, awaitLocalRecall, hasProjectRecall, mixProjectRecall, prepareProjectRecall } from "./project-memory.js";
+import type { ProjectRecallSnapshot } from "../service/retrieval/retrieval-service.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
 import { assertLocalAgentSourceRequest, isAgentSourceScanPath, routeAgentSourceScan } from "./agent-source-api.js";
 import {PanelLogsInputSchema} from "../contracts/memory-runtime.js";
@@ -24,10 +25,12 @@ import type {
   ExternalEvidenceSyncRequest,
   ExternalEvidenceStatusRequest,
   ExternalEvidenceSkillSuggestionRequest,
+  InjectedContext,
   MemoryGovernanceRequest,
   MemoryLayer,
   MemoryReloadConfigRequest,
   MemorySearchRequest,
+  RecallHit,
   RequestEnvelope,
   RuntimeNamespace,
   SessionOpenRequest,
@@ -40,6 +43,7 @@ import { MemoryService } from "../service/memory-service.js";
 import { withoutWorkerSchedulerContext } from "../service/worker/worker-scheduler.js";
 import { MemoryServiceError, statusForCode } from "../utils/error.js";
 import { newId, stableHash } from "../utils/id.js";
+import { sanitizeMemmyProtocolText } from "../utils/memmy-context-tags.js";
 import { resolveTimeZone } from "../utils/time.js";
 import { readDesktopAnalyticsIdentity } from "./desktop-analytics-identity.js";
 import {
@@ -751,32 +755,38 @@ async function routeRequest(
       sessionId: request.sessionId,
       query: request.query,
       turnId: request.turnId,
+      limit: recallRequestLimit(request.limit),
       layers: normalizeLayerSelection(request.layers),
       contextHints: request.contextHints,
       contextBudget: request.contextBudget
     };
-    const recall = (turnId: string) => projects?.searchTurn(request, turnId);
-    const turnId = request.turnId ?? (projects ? newId("turn") : undefined);
-    let cloud: ReturnType<typeof recall>;
-    const local = trackExternalHookRecall(pluginRuntimeAnalytics, request, () =>
-      service.idempotent("turn.start", publicRequest, { request: publicRequest }, () => {
+    return trackExternalHookRecall(pluginRuntimeAnalytics, request, async () => {
+      const limit = projectRecallLimit(publicRequest.limit ?? service.recallLimit("turn_start"));
+      const recall = (turnId: string) => projects?.searchTurn(request, turnId, limit);
+      const turnId = request.turnId ?? (projects ? newId("turn") : undefined);
+      const parallel: { cloud?: ReturnType<typeof recall>; prepared?: ReturnType<typeof prepareProjectRecall> } = {};
+      const local = service.idempotent("turn.start", publicRequest, { request: publicRequest }, () => {
         // Fresh turns start both recalls here. Replays reuse the recorded turn ID below.
-        if (turnId) cloud = recall(turnId);
-        return service.startTurn({ ...publicRequest, turnId });
-      })
-    );
-    const { local: result, found: parallel } = await awaitLocalRecall(local, cloud);
-    if (!result) {
-      const fallback = { injectedContext: { markdown: "", sections: [] }, sourceMemoryIds: [], hits: [] };
-      return { ...fallback, turnId, sessionId: request.sessionId, status: ["local_unavailable"],
-        contextPacketId: "project:" + turnId, searchEventId: "project:" + turnId, serverTime: new Date().toISOString(),
-        ...mixProjectRecall(fallback, parallel!, request.query, request.contextBudget) };
-    }
-    scheduleAutoWorkerForEvolution(result, autoWorker);
-    const found = parallel ?? await recall(result.turnId);
-    const response = publicStartTurnResponse(result);
-    if (!found || !Object.keys(found).length) return response;
-    return { ...response, ...mixProjectRecall(result, found, request.query, request.contextBudget) };
+        if (turnId) parallel.cloud = recall(turnId);
+        if (parallel.cloud) parallel.prepared = prepareProjectRecall(parallel.cloud);
+        return service.startTurn({ ...publicRequest, turnId, prepareProjectRecall: parallel.prepared?.preparation });
+      });
+      const { local: result, found } = await awaitLocalRecall(local, parallel.cloud, parallel.prepared?.ready);
+      if (!result) {
+        const fallback = { injectedContext: { markdown: "", sections: [] }, sourceMemoryIds: [], hits: [],
+          projectRecallSnapshot: [], turnId, sessionId: request.sessionId, status: ["local_unavailable"],
+          contextPacketId: "project:" + turnId, searchEventId: "project:" + turnId, serverTime: new Date().toISOString(),
+        };
+        return publicStartTurnResponse(await finishProjectRecall(service, fallback, found, request, limit, request.contextBudget));
+      }
+      scheduleAutoWorkerForEvolution(result, autoWorker);
+      const projectResult = found ?? await recall(result.turnId);
+      const ranked = await finishProjectRecall(service, result, projectResult, request, limit, request.contextBudget,
+        available => service.startTurn({
+          ...publicRequest, turnId: result.turnId, recordEvent: false, prepareProjectRecall: { available: Promise.resolve(available) }
+        }));
+      return publicStartTurnResponse(ranked);
+    });
   }
 
   if (method === "POST" && path === "/api/v1/source-turns/complete") {
@@ -898,30 +908,36 @@ async function routeRequest(
       turnId: request.turnId,
       layers: normalizeLayers(request.layers),
       tags: Array.isArray(request.tags) ? request.tags.filter((tag): tag is string => typeof tag === "string") : undefined,
-      limit: typeof request.limit === "number" && Number.isFinite(request.limit)
-        ? Math.max(1, Math.trunc(request.limit))
-        : undefined,
+      limit: recallRequestLimit(request.limit),
       contextBudget: typeof request.contextBudget === "number" && Number.isFinite(request.contextBudget)
         ? Math.max(0, Math.trunc(request.contextBudget))
         : undefined,
       includeInjectedContext: typeof request.includeInjectedContext === "boolean" ? request.includeInjectedContext : undefined,
       verbose: request.verbose === true
     };
-    const cloud = projects && request.sessionId && request.turnId ? projects.call("search", {
-      ...projects.session(request, request.sessionId), query: request.query, turn_id: request.turnId
-    }) : undefined;
-    const localSearch = trackExternalToolCall(
+    const mixed = await trackExternalToolCall(
       pluginRuntimeAnalytics,
       { ...request, toolName: "memmy_memory_search" },
-      () =>
-        service.idempotent("memory.search", publicRequest, { path, request: publicRequest }, () =>
-          service.search(publicRequest)
-        ),
+      async () => {
+        const limit = projectRecallLimit(publicRequest.limit ?? service.recallLimit("search"));
+        const cloud = projects && request.sessionId && request.turnId ? projects.call("search", {
+          ...projects.session(request, request.sessionId), query: request.query, turn_id: request.turnId, limit
+        }) : undefined;
+        const prepared = cloud && prepareProjectRecall(cloud);
+        const search = service.idempotent("memory.search", publicRequest, { path, request: publicRequest }, () =>
+          service.search({ ...publicRequest, prepareProjectRecall: prepared?.preparation })
+        );
+        const { local: retrieved, found } = await awaitLocalRecall(search, cloud, prepared?.ready);
+        const local = retrieved ?? { searchEventId: "project:" + request.turnId, serverTime: new Date().toISOString(),
+          hits: [], sourceMemoryIds: [], injectedContext: { markdown: "", sections: [] }, projectRecallSnapshot: [],
+          verbose: publicRequest.verbose, status: ["local_unavailable"] };
+        return finishProjectRecall(service, local, found, request, limit, publicRequest.contextBudget,
+          available => service.search({
+            ...publicRequest, recordEvent: false, prepareProjectRecall: { available: Promise.resolve(available) }
+          }));
+      },
       (result) => ({ hit_count: hitCountFromSearchResponse(result) }),
     );
-    const { local: retrieved, found } = await awaitLocalRecall(localSearch, cloud);
-    const local = retrieved ?? { searchEventId: "project:" + request.turnId, serverTime: new Date().toISOString(), hits: [], sourceMemoryIds: [], injectedContext: { markdown: "", sections: [] }, verbose: publicRequest.verbose, status: ["local_unavailable"] };
-    const mixed = found ? { ...local, ...mixProjectRecall(local, found, request.query, request.contextBudget) } : local;
     return publicSearchResponse(mixed);
   }
 
@@ -1364,6 +1380,58 @@ function publicCompleteTurnResponse(result: unknown): Record<string, unknown> {
   };
 }
 
+type LocalRecallResult = {
+  searchEventId: string;
+  injectedContext: InjectedContext;
+  sourceMemoryIds: string[];
+  hits: RecallHit[];
+  status: string[];
+  projectRecallSnapshot?: ProjectRecallSnapshot;
+};
+
+function recallRequestLimit(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(1, Math.trunc(value)) : undefined;
+}
+
+function projectRecallLimit(limit: number): number {
+  return Math.min(30, Math.max(1, Math.trunc(limit)));
+}
+
+async function finishProjectRecall<T extends LocalRecallResult>(
+  service: MemoryService,
+  local: T,
+  found: Record<string, unknown> | undefined,
+  request: RequestEnvelope & { query: string; sessionId?: string },
+  limit: number,
+  budget: number | undefined,
+  refresh?: (available: boolean) => Promise<LocalRecallResult>
+) {
+  const available = !!found && hasProjectRecall(found);
+  let result = local;
+  // An idempotent replay rechecks project scope. Its cached local packet may
+  // have been prepared for a different project availability.
+  const refreshed = refresh && available !== (local.projectRecallSnapshot !== undefined) ? await refresh(available) : undefined;
+  if (refreshed) {
+    result = {
+      ...local,
+      hits: refreshed.hits, injectedContext: refreshed.injectedContext, sourceMemoryIds: refreshed.sourceMemoryIds,
+      status: refreshed.status, projectRecallSnapshot: refreshed.projectRecallSnapshot
+    };
+  }
+  if (!found || !available) {
+    if (refreshed) await service.recordProjectRecallSelection(result.searchEventId, result.injectedContext.sections, result.hits);
+    return { ...result, ...(found && Object.keys(found).length ? { degraded: found.degraded ?? [] } : {}) };
+  }
+  const snapshot = result.projectRecallSnapshot;
+  const currentQuery = sanitizeMemmyProtocolText(request.query);
+  const { rankingStatus, ...mixed } = await mixProjectRecall(result, found, currentQuery, {
+    budget, limit, rank: descriptions => service.rankProjectRecall(request, currentQuery, descriptions),
+    currentLocalIds: snapshot && (() => service.currentProjectRecallMemoryIds(snapshot))
+  });
+  await service.recordProjectRecallSelection(result.searchEventId, mixed.injectedContext.sections, mixed.hits);
+  return { ...result, ...mixed, status: [...result.status, ...rankingStatus] };
+}
+
 function publicStartTurnResponse(result: unknown): Record<string, unknown> {
   const record = responseRecord(result);
   return {
@@ -1375,6 +1443,8 @@ function publicStartTurnResponse(result: unknown): Record<string, unknown> {
     sourceMemoryIds: record.sourceMemoryIds,
     hits: record.hits,
     status: record.status,
+    ...(record.projectMemory ? { projectMemory: record.projectMemory } : {}),
+    ...(record.degraded ? { degraded: record.degraded } : {}),
     serverTime: record.serverTime
   };
 }

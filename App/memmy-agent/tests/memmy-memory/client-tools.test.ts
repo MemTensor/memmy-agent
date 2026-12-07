@@ -248,6 +248,7 @@ describe("memmy memory tools", () => {
 
     const searchResult = await registry.get("memmy_memory_search")!.execute({
       query: "previous task",
+      limit: 5,
       layers: ["L1"]
     });
     const getResult = await registry.get("memmy_memory_get")!.execute({ id: "trace_123" });
@@ -267,11 +268,38 @@ describe("memmy memory tools", () => {
       sessionId: "memmy-agent::cli:direct",
       episodeId: "ep-1",
       turnId: "turn-1",
+      limit: 5,
       layers: ["L1"]
     });
     expect(body).not.toHaveProperty("requestId");
     expect(body).not.toHaveProperty("adapterId");
     expect(calls[1].url).toBe("http://memory.test/api/v1/memory/trace_123");
+  });
+
+  it("routes raw structured project IDs and unprefixed project evidence by the current turn", async () => {
+    const fetch = vi.fn(async (url: string, _init?: RequestInit) =>
+      new URL(url).pathname === "/api/v1/project-memory/item"
+        ? response({ memory_id: "decision_a", content: "project detail" })
+        : response({ id: "trace_123", body: "local detail" }));
+    const client = new MemmyMemoryClient({ baseUrl: "http://memory.test", timeoutMs: 1000 }, fetch as unknown as typeof globalThis.fetch);
+    const get = MEMOS_MEMORY_TOOL_SPECS.find(spec => spec.name === "memmy_memory_get")!;
+    const runtime: MemmyMemoryToolRuntime = {
+      requestEnvelope: () => ({ source: "memmy-agent" }),
+      currentSessionId: () => "session_1",
+      currentTurnId: () => "turn_1",
+      currentEpisodeId: () => null,
+      currentUserText: () => null
+    };
+    for (const id of ["topic_a", "decision_a", "experience_a", "timeline_a", "9f9a1916-ec2d-42ee-8c01-c8b5c3626b55", "9".repeat(64)]) {
+      await get.execute(client, { id }, runtime, null);
+      const [url, init] = fetch.mock.lastCall!;
+      expect(new URL(url).pathname).toBe("/api/v1/project-memory/item");
+      expect(JSON.parse(String(init?.body))).toEqual({
+        source: "memmy-agent", sessionId: "session_1", turnId: "turn_1", memory_id: id
+      });
+    }
+    await get.execute(client, { id: "trace_123" }, runtime, null);
+    expect(new URL(fetch.mock.lastCall![0]).pathname).toBe("/api/v1/memory/trace_123");
   });
 
   it("formats memory get tool output as compact agent context", async () => {

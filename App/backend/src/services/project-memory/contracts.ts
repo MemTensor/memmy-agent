@@ -29,6 +29,10 @@ export const sourceRead = z.object({
   start: z.number().int().min(0).default(0), limit: z.number().int().min(1).max(8192).default(1024)
 }).strict();
 export type SourceRead = z.infer<typeof sourceRead>;
+export const turnRead = session.extend({
+  turn_id: id, memory_id: id, project_id: id.optional(), source_read: sourceRead.optional()
+});
+export type TurnRead = z.infer<typeof turnRead>;
 export const add = session.extend({
   turn_id: id, submission_id: id, messages: z.array(message.refine(validMessage, "Invalid project message")).nonempty(), domains: z.array(id).nonempty().optional()
 }).strict();

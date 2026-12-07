@@ -5,6 +5,7 @@ import { readRuntimeConfig, resolveDefaultRuntimeConfigPath } from "../model/tok
 import { countSummaryTokens } from "../model/llm.js";
 import type { InjectedContext, RecallHit, SessionOpenRequest, TurnStartRequest, TurnCompleteRequest, SourceTurnIdentity, RequestEnvelope } from "../types.js";
 import { createMemoryLogger } from "../logging/logger.js";
+import { FOLLOW_UP_MEMORY_TOOLS, RECALLED_HISTORICAL_EVIDENCE, parallelMemoryLaneLimit, type ProjectRecallPreparation } from "../service/retrieval/retrieval-service.js";
 
 import { normalizeOpenMemToolCalls, toolCallIdFromResult } from "../client/openmem-cloud-client.js";
 
@@ -15,9 +16,9 @@ const string = (value: unknown) => typeof value === "string" ? value : "";
 const join = (parts: string[]) => parts.join("\n\n");
 const PROJECT_GROUPS = ["topics", "decisions", "experiences", "timelines", "episodes", "messages"] as const;
 
-function projectRows(result: Row) {
+function projectRows(result: Row): Array<{ group: (typeof PROJECT_GROUPS)[number]; item: Row; recentTopic: boolean }> {
   const project = result.project_mem as Row | undefined;
-  return PROJECT_GROUPS.flatMap(group => rows(project?.[group]).map(item => ({ group, item })));
+  return PROJECT_GROUPS.flatMap(group => rows(project?.[group]).map(item => ({ group, item, recentTopic: false })));
 }
 
 export class DesktopProjectMemory {
@@ -82,39 +83,67 @@ export class DesktopProjectMemory {
     });
   }
 
-  searchTurn(request: TurnStartRequest, turnId: string) {
+  searchTurn(request: TurnStartRequest, turnId: string, limit: number) {
     const cwd = string(request.contextHints?.workspaceDir);
     return this.call("search", {
       ...this.session(request, request.sessionId), turn_id: turnId, query: request.query,
-      cwd: isAbsolute(cwd) ? cwd : undefined, include_index: true
+      cwd: isAbsolute(cwd) ? cwd : undefined, include_index: true, limit
     });
   }
 }
 
 // When the gateway has usable evidence, a slow local retriever must not consume the host's whole recall budget.
-export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row> | undefined) {
+export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row> | undefined, localReady?: Promise<void>) {
   if (!cloud) return { local: await local, found: undefined };
 
   const settled = local.then(value => ({ value }), error => ({ error }));
   const project = cloud.catch((): Row => ({ degraded: ["desktop_unavailable"] })).then(found => ({
     found,
-    hasEvidence: projectRows(found).length > 0 ||
-      rows(found.projects).some(p => rows(p.topics).length > 0)
+    hasEvidence: hasProjectRecall(found)
   }));
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const startedAt = Date.now();
   // Both searches are in flight. Measure the local deadline from the start of their joint wait.
   const deadline = new Promise<{ error: Error }>(resolve => {
     timer = setTimeout(() => resolve({ error: new Error("local_timeout") }), 1500);
   });
+  const readyInTime = localReady && Promise.race([localReady.then(() => true), deadline.then(() => false)]);
+  let finishTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const [{ found, hasEvidence }, result] = await Promise.all([
       project,
-      project.then(({ hasEvidence }) => hasEvidence ? Promise.race([settled, deadline]) : settled)
+      project.then(async ({ hasEvidence }) => {
+        if (!hasEvidence) return settled;
+        // Local retrieval may have finished and paused for the gateway's candidates.
+        const ready = readyInTime && await Promise.race([settled, readyInTime]);
+        if (ready && typeof ready !== "boolean") return ready;
+        if (ready) {
+          const finish = new Promise<{ error: Error }>(resolve => {
+            const remaining = Math.max(500, 1500 - (Date.now() - startedAt));
+            finishTimer = setTimeout(() => resolve({ error: new Error("local_timeout") }), remaining);
+          });
+          return Promise.race([settled, finish]);
+        }
+        return Promise.race([settled, deadline]);
+      })
     ]);
     if ("value" in result) return { local: result.value, found };
     if (!hasEvidence || (result.error instanceof MemoryServiceError && result.error.status < 500)) throw result.error;
     return { local: undefined, found: { ...found, degraded: [...(Array.isArray(found.degraded) ? found.degraded : []), "local_unavailable"] } };
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(finishTimer);
+  }
+}
+
+export function prepareProjectRecall(cloud: Promise<Row>) {
+  let localReady!: () => void;
+  const ready = new Promise<void>(resolve => { localReady = resolve; });
+  const preparation: ProjectRecallPreparation = {
+    available: cloud.then(hasProjectRecall, () => false),
+    localReady
+  };
+  return { preparation, ready };
 }
 
 function projectToolMessages(inputs: unknown, outputs: unknown) {
@@ -134,10 +163,6 @@ function projectToolMessages(inputs: unknown, outputs: unknown) {
   });
 }
 
-function reference(project: string, id: string) {
-  return "project:" + encodeURIComponent(project) + ":" + encodeURIComponent(id);
-}
-
 function* evidenceRenderings(item: Row, key: string) {
   const header = key;
   const content = Array.from(string(item.content));
@@ -150,10 +175,10 @@ function* evidenceRenderings(item: Row, key: string) {
 }
 
 type Section = InjectedContext["sections"][number];
-type Ranked = { key: string; parts: () => Iterable<string>; rank: number; project: boolean; exact: boolean; section?: Section };
+type Candidate = { key: string; parts: () => Iterable<string>; label: string; section?: Section; recentTopic?: boolean };
 
 function* structuredRenderings(item: Row, key: string) {
-  const heading = [key, string(item.topic_name), string(item.content), string(item.topic_description)]
+  const heading = [key, string(item.topic_name), string(item.content ?? item.topic_summary), string(item.topic_description)]
     .filter(Boolean).join("\n");
   const details = ["history", "conflicts", "sources"].flatMap(field =>
     rows(item[field]).map(detail => ({ field, detail }))
@@ -165,51 +190,99 @@ function* structuredRenderings(item: Row, key: string) {
   yield* evidenceRenderings({ content: heading.slice(key.length).trimStart() }, key);
 }
 
-// Local retrieval's hits establish rank. Sections are the indivisible pieces actually shown to the model.
-export function mixProjectRecall(local: { injectedContext: InjectedContext; hits: RecallHit[]; sourceMemoryIds: string[] }, cloud: Row, query: string, budget = 3000) {
+function projectRecallCandidates(cloud: Row): Candidate[] {
   const indices: ReturnType<typeof projectRows> = rows(cloud.projects).flatMap(p => rows(p.topics).map(t => ({
     group: "topics" as const,
+    recentTopic: true,
     item: { ...t, project_id: p.project_id, content: t.topic_summary,
       topic_description: t.latest_progress ?? t.topic_description }
   })));
+  const originsById = new Map<string, Set<string>>();
   const seen = new Set<string>();
-  const anchors = [...query.matchAll(/`([^`]+)`|\b(\d{3})\b|\b([A-Za-z_][\w]*[._/][\w./]+)\b/g)]
-    .map(m => ({ text: m[1] ?? m[2] ?? m[3]!, numeric: !!m[2] }));
-  const exact = (text: string) => anchors.some(a => a.numeric ? new RegExp("\\b" + a.text + "\\b").test(text) : text.includes(a.text));
-  const candidates: Ranked[] = [];
-  for (const { group, item } of [...projectRows(cloud), ...indices]) {
+  const candidates: Candidate[] = [];
+  for (const { group, item, recentTopic } of [...projectRows(cloud), ...indices]) {
     const project = string(item.project_id);
     const message = group === "messages";
     const id = string(message ? item.message_id : item.id ?? item.topic_id);
-    const conversation = string(item.conversation_id);
+    const conversation = string(item.conversation_key ?? item.conversation_id);
     if (!project || !id || (message && !conversation)) continue;
-    const key = message
-      ? "project-message:" + [project, conversation, id].map(encodeURIComponent).join(":")
-      : reference(project, id);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const origin = JSON.stringify(message ? [project, conversation] : [project]);
+    const origins = originsById.get(id) ?? new Set<string>();
+    origins.add(origin);
+    originsById.set(id, origins);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const header = `id: ${id}`;
     const parts = () => message || group === "episodes"
-      ? evidenceRenderings(item, key)
-      : structuredRenderings(item, key);
-    candidates.push({ key, rank: candidates.length + 1, exact: exact(parts().next().value ?? ""), project: true, parts });
+      ? evidenceRenderings(item, header)
+      : structuredRenderings(item, header);
+    candidates.push({ key: id, label: "PROJECT " + group.toUpperCase(), parts, recentTopic });
   }
-  if (!candidates.length) return { injectedContext: local.injectedContext, sourceMemoryIds: local.sourceMemoryIds, degraded: cloud.degraded ?? [] };
+  // An ID alone cannot distinguish evidence with the same ID from different origins.
+  return candidates.filter(candidate => originsById.get(candidate.key)?.size === 1);
+}
+
+export function hasProjectRecall(cloud: Row): boolean {
+  return projectRecallCandidates(cloud).length > 0;
+}
+
+type LocalRecall = { injectedContext: InjectedContext; hits: RecallHit[]; sourceMemoryIds: string[] };
+type MixOptions = {
+  limit: number;
+  budget?: number;
+  rank?: (descriptions: string[]) => Promise<{ indices: number[]; status: string[] }>;
+  currentLocalIds?: () => ReadonlySet<string>;
+};
+
+export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: string, options: MixOptions) {
+  const projects = projectRecallCandidates(cloud);
+  const degraded = cloud.degraded ?? [];
+  if (!projects.length) return { ...local, degraded, rankingStatus: [] };
+  const anchors = [...query.matchAll(/`([^`]+)`|\b(\d{3})\b|\b([A-Za-z_][\w]*[._/][\w./]+)\b/g)]
+    .map(m => ({ text: m[1] ?? m[2] ?? m[3]!, numeric: !!m[2] }));
+  const exact = (value: string) => anchors.some(a => a.numeric ? new RegExp("\\b" + a.text + "\\b").test(value) : value.includes(a.text));
   const ranks = new Map<string, number>();
   local.hits.forEach((hit, i) => [hit.id, ...(hit.memberMemoryIds ?? [])].forEach(id => { if (!ranks.has(id)) ranks.set(id, i); }));
   const sections = [...local.injectedContext.sections].sort((a, b) =>
     Math.min(...a.memoryIds.map(id => ranks.get(id) ?? Infinity)) - Math.min(...b.memoryIds.map(id => ranks.get(id) ?? Infinity)));
-  for (const [i, section] of sections.entries()) {
-    if (!section.content || seen.has(section.id)) continue;
+  const seen = new Set<string>();
+  const initialIds = options.currentLocalIds?.();
+  const locals = sections.flatMap((section): Candidate[] => {
+    if (!section.content || seen.has(section.id) || (initialIds && section.memoryIds.some(id => !initialIds.has(id)))) return [];
     seen.add(section.id);
-    candidates.push({ key: section.id, rank: i + 1, project: false, exact: exact(section.content), section, parts: () => [section.content] });
-  }
-  // With independent source IDs, equal-weight reciprocal rank orders each branch by its rank.
-  candidates.sort((a,b) => Number(b.exact) - Number(a.exact) || a.rank - b.rank || Number(b.project) - Number(a.project) || a.key.localeCompare(b.key));
-  const selected: Ranked[] = [], blocks: string[] = [];
-  for (const candidate of candidates) {
-    if (selected.length === 5) break;
+    const id = section.id.startsWith("memory-") ? section.id.slice("memory-".length) : undefined;
+    const needsId = id && section.memoryLayer !== "UserMemory" && !section.content.startsWith("id: ");
+    const body = needsId ? `id: ${id}\n${section.content}` : section.content;
+    return [{ key: section.id, section, label: `LOCAL ${section.memoryLayer} ${section.kind}`, parts: () => [body] }];
+  });
+  const describe = (items: Candidate[]) => items.map(candidate => {
+    const body = candidate.parts()[Symbol.iterator]().next().value ?? "";
+    return { candidate, body, exact: exact(body) };
+  });
+  // Rank the grouped candidate lists together, then keep the model's index order.
+  const priority = (a: { exact: boolean }, b: { exact: boolean }) => Number(b.exact) - Number(a.exact);
+  const bodies = new Set<string>();
+  const candidates = [
+    ...describe(projects).sort((a, b) => Number(!!a.candidate.recentTopic) - Number(!!b.candidate.recentTopic) || priority(a, b))
+      .slice(0, options.limit),
+    ...describe(locals.slice(0, parallelMemoryLaneLimit(options.limit)))
+  ].sort(priority).filter(({ body }) => {
+    const text = body.trim();
+    if (bodies.has(text)) return false;
+    bodies.add(text);
+    return true;
+  });
+  const ranking = options.rank
+    ? await options.rank(candidates.map(({ candidate, body }) => `[${candidate.label}] ${body.replace(/\r?\n/g, "\n   ")}`))
+    : { indices: candidates.map((_, i) => i), status: [] };
+  const currentIds = options.currentLocalIds?.();
+  const selected: Candidate[] = [], blocks: string[] = [];
+  for (const i of ranking.indices.slice(0, options.limit)) {
+    const candidate = candidates[i]!.candidate;
+    if (currentIds && candidate.section?.memoryIds.some(id => !currentIds.has(id))) continue;
     for (const block of candidate.parts()) {
-      if (countSummaryTokens(join([...blocks, block])) > Math.min(3000, budget)) continue;
+      const proposed = join([RECALLED_HISTORICAL_EVIDENCE, ...blocks, block, FOLLOW_UP_MEMORY_TOOLS]);
+      if (countSummaryTokens(proposed) > Math.min(3000, options.budget ?? 3000)) continue;
       blocks.push(block);
       selected.push(candidate);
       break;
@@ -217,9 +290,15 @@ export function mixProjectRecall(local: { injectedContext: InjectedContext; hits
   }
   const retained = selected.flatMap(x => x.section ? [x.section] : []);
   const localIds = [...new Set(retained.flatMap(s => s.memoryIds))];
+  const hitById = new Map(local.hits.flatMap(hit => (hit.memberMemoryIds ?? [hit.id]).map(id => [id, hit] as const)));
+  const hits = [...new Set(localIds.flatMap(id => hitById.get(id) ?? []))];
+  const header = blocks.length ? RECALLED_HISTORICAL_EVIDENCE : undefined;
+  const followUp = blocks.length ? FOLLOW_UP_MEMORY_TOOLS : undefined;
+  const markdown = join([header, ...blocks, followUp].filter((part): part is string => part !== undefined));
+  const tokenEstimate = countSummaryTokens(markdown);
   return {
-    injectedContext: { markdown: join(blocks), sections: retained, tokenEstimate: countSummaryTokens(join(blocks)) },
-    sourceMemoryIds: localIds, degraded: cloud.degraded ?? [],
-    projectMemory: { selectedIds: selected.map(c => c.key), blocks, tokenEstimate: countSummaryTokens(join(blocks)) }
+    hits, injectedContext: { markdown, sections: retained, tokenEstimate },
+    sourceMemoryIds: localIds, degraded, rankingStatus: ranking.status,
+    projectMemory: { selectedIds: selected.map(c => c.key), blocks, header, followUp, tokenEstimate }
   };
 }

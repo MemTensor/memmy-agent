@@ -3871,6 +3871,13 @@ export class RuntimeRepository {
     return this.getRecallEvent(id);
   }
 
+  updateRecallEventSelection(id: string, injectedIds: string[], hitIds: string[], evidence: unknown): void {
+    this.db.prepare(`UPDATE recall_events
+      SET injected_memory_ids_json = ?, hit_memory_ids_json = ?,
+          request_json = json_set(request_json, '$.recallEvidence', json(?))
+      WHERE id = ?`).run(toJson(injectedIds), toJson(hitIds), toJson(evidence), id);
+  }
+
   updateRecallEventOutcome(
     id: string,
     outcome: NonNullable<RecallEventRecord["outcome"]>

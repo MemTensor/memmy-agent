@@ -427,6 +427,7 @@ export const StartTurnInputSchema = RuntimeRequestFieldsSchema.extend({
   sessionId: NonEmptyStringSchema,
   query: NonEmptyStringSchema,
   turnId: NonEmptyStringSchema.optional(),
+  limit: z.number().int().positive().optional(),
   contextHints: UnknownRecordSchema.optional(),
   contextBudget: z.number().int().nonnegative().optional()
 });
@@ -435,8 +436,13 @@ export type StartTurnInput = z.infer<typeof StartTurnInputSchema>;
 export const ProjectRecallSchema = z.object({
   selectedIds: z.array(NonEmptyStringSchema),
   blocks: z.array(z.string()),
+  header: z.string().optional(),
+  followUp: z.string().optional(),
   tokenEstimate: z.number().int().nonnegative()
 });
+export function isStructuredProjectMemoryId(id: string): boolean {
+  return /^(?:topic|decision|experience|timeline)_.+$/u.test(id);
+}
 const ProjectDegradationSchema = z.array(z.union([z.string(), UnknownRecordSchema]));
 export const ProjectCaptureSchema = z.object({
   submissions: z.array(z.object({
@@ -539,6 +545,7 @@ export const SearchInputSchema = RuntimeRequestFieldsSchema.extend({
   sessionId: z.string().optional(),
   episodeId: z.string().optional(),
   turnId: z.string().optional(),
+  limit: z.number().int().positive().optional(),
   layers: z.array(MemoryLayerSchema).optional(),
   verbose: z.boolean().optional()
 });

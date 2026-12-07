@@ -169,10 +169,29 @@ it("forwards the search fields and records message provenance without caching co
     project_ids: ["A"], conversation_id: "codex:s", query: query.query, limit: 10
   });
   expect(db.prepare("SELECT project,memory,origin,kind FROM project_memory_references ORDER BY origin").all()).toEqual([
+    { project: "A", memory: "d1", origin: "", kind: "item" },
     { project: "A", memory: "m7", origin: "source-1", kind: "message" },
     { project: "A", memory: "m7", origin: "source-2", kind: "message" }
   ]);
+  expect((await post("read", { ...query, memory_id: "m7" })).statusCode).toBe(409);
   expect((await post("search", { ...query, limit: 31 })).statusCode).toBe(400);
+});
+
+it("resolves raw project IDs using only the active turn's authorized projects", async () => {
+  bind("A"); bind("B");
+  const item = { project_id: "B", memory_id: "decision_1", kind: "decision", content: { content: "Do a rollback" } };
+  gateway.mockResolvedValueOnce({ ...projectMemory(), project_mem: {
+    ...projectMemory().project_mem, decisions: [{ project_id: "B", id: item.memory_id }]
+  } });
+  await post("search", query);
+  gateway.mockResolvedValueOnce(item);
+  expect((await post("read", { ...query, memory_id: item.memory_id })).json()).toEqual(item);
+  expect(gateway.mock.lastCall?.slice(1)).toEqual(["GET", "items/decision_1?project_id=B", undefined]);
+
+  bind("B", []);
+  gateway.mockRejectedValueOnce(Object.assign(new Error("missing"), { code: "not_found" }));
+  expect((await post("read", { ...query, memory_id: item.memory_id })).statusCode).toBe(404);
+  expect(gateway.mock.lastCall?.[2]).toBe("items/decision_1?project_id=A");
 });
 
 it("interleaves project ranks across batches of at most twenty bindings", async () => {

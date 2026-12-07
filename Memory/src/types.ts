@@ -363,6 +363,7 @@ export interface TurnStartRequest extends RequestEnvelope {
   layers?: MemoryLayer[];
   contextHints?: Record<string, unknown>;
   contextBudget?: number;
+  limit?: number;
 }
 
 export interface TurnCompleteRequest extends RequestEnvelope {

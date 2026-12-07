@@ -105,13 +105,11 @@ import type {
   MemoryReloadConfigRequest,
   MemoryReloadConfigResponse,
   MemoryRow,
-  MemorySearchRequest,
   RawTurnRedactRequest,
   RecallHit,
   RecallMemoryLayer,
   RepairSuggestionRequest,
   RequestEnvelope,
-  RetrievalMode,
   RuntimeNamespace,
   UserMemoryRecord,
   SessionCompactRequest,
@@ -188,6 +186,9 @@ import {
 } from "./read-model/skill.js";
 import {
   RetrievalService,
+  recallCandidateRevision,
+  type InternalMemorySearchRequest,
+  type ProjectRecallSnapshot,
   memoryLayersForIntent,
   memoryMatchesTags,
   readableMemoryIdKind,
@@ -196,6 +197,7 @@ import {
 } from "./retrieval/retrieval-service.js";
 import {
   SessionTurnService,
+  type InternalTurnStartRequest,
   rawTurnSummary as sessionRawTurnSummary,
   repairEvidenceValueDiff as sessionRepairEvidenceValueDiff
 } from "./session/session-turn-service.js";
@@ -274,22 +276,6 @@ interface DecisionRepairSummary {
   reason?: string;
   attachedPolicyIds?: string[];
 }
-
-type InternalMemorySearchRequest = MemorySearchRequest & {
-  episodeId?: string;
-  turnId?: string;
-  tags?: string[];
-  limit?: number;
-  contextBudget?: number;
-  includeInjectedContext?: boolean;
-  retrievalMode?: RetrievalMode;
-  targetSkillId?: string;
-  contextHints?: Record<string, unknown>;
-  injectedContextQuery?: string;
-  turnIntentDecision?: unknown;
-  routeProposal?: unknown;
-  recordEvent?: boolean;
-};
 
 function requireMemoryDb(options: MemoryServiceOptions): MemoryDb {
   if (!options.db) {
@@ -387,6 +373,7 @@ export class MemoryService {
     return this.panelBrowse.release(input.viewId,filter);
   }
   private readonly retrieval: RetrievalService;
+  private readonly projectRecallRanks = new Map<string, ReturnType<RetrievalService["rankProjectRecall"]>>();
   private readonly sessionTurns: SessionTurnService;
   private readonly skillReadModel: SkillReadModel;
   private readonly workerHandlers: ReturnType<typeof createWorkerJobHandlers>;
@@ -1227,6 +1214,10 @@ export class MemoryService {
     return Math.max(1, retrieval.tier1TopK + retrieval.tier2TopK);
   }
 
+  recallLimit(mode: "turn_start" | "search"): number {
+    return this.retrieval.defaultRetrievalLimit(mode);
+  }
+
   /** Set after the HTTP server binds, including when an ephemeral port is used. */
   setViewerEndpoint(endpoint: string): void {
     this.viewerEndpoint = endpoint;
@@ -1361,6 +1352,7 @@ export class MemoryService {
     const reloadedAt = nowIso();
 
     this.config = nextConfig;
+    if (changed) this.projectRecallRanks.clear();
     this.tokenBudgetLedger.setLimits(this.config.tokenBudget);
     this.appBudgetReconcile.succeeded = false;
     this.appBudgetReconcile.nextAttemptAtMs = 0;
@@ -1662,7 +1654,7 @@ export class MemoryService {
     )));
   }
 
-  async startTurn(request: TurnStartRequest & Record<string, unknown>): Promise<{
+  async startTurn(request: InternalTurnStartRequest): Promise<{
     contextPacketId: string;
     turnId: string;
     sessionId: string;
@@ -1679,6 +1671,7 @@ export class MemoryService {
     }>;
     status: string[];
     serverTime: string;
+    projectRecallSnapshot?: ProjectRecallSnapshot;
   }> {
     return this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)));
   }
@@ -1806,10 +1799,65 @@ export class MemoryService {
     status: string[];
     verbose: boolean;
     serverTime: string;
+    projectRecallSnapshot?: ProjectRecallSnapshot;
   }> {
     return this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)));
   }
 
+  rankProjectRecall(scope: RequestEnvelope & { sessionId?: string }, query: string, descriptions: string[]) {
+    return this.withModelTaskContext(() => {
+      if (!scope.sessionId) return this.retrieval.rankProjectRecall(query, descriptions);
+      // Reuse the order only after the current searches have independently returned the same evidence.
+      const policy = this.config.algorithm.retrieval;
+      const modelRoute = [this.llm.config, this.skillLlm.config].map(config =>
+        [config.provider, config.endpoint, config.model, config.actualModelContext, config.selectionError]);
+      const fingerprint = stableHash([scope.sessionId, scope.source, scope.namespace,
+        query, descriptions, modelRoute, policy.llmFilterEnabled, policy.llmFilterMinCandidates,
+        policy.llmFilterCandidateBodyChars]);
+      const cached = this.projectRecallRanks.get(fingerprint);
+      if (cached) {
+        this.projectRecallRanks.delete(fingerprint);
+        this.projectRecallRanks.set(fingerprint, cached);
+        return cached;
+      }
+      const ranking = this.retrieval.rankProjectRecall(query, descriptions);
+      this.projectRecallRanks.set(fingerprint, ranking);
+      if (this.projectRecallRanks.size > 128) {
+        this.projectRecallRanks.delete(this.projectRecallRanks.keys().next().value!);
+      }
+      const discard = () => {
+        if (this.projectRecallRanks.get(fingerprint) === ranking) this.projectRecallRanks.delete(fingerprint);
+      };
+      void ranking.then(result => {
+        if (!result.status.some(status => status.startsWith("llm_filter:llm_") && !status.includes("fallback"))) discard();
+      }, discard);
+      return ranking;
+    });
+  }
+
+  currentProjectRecallMemoryIds(snapshot: ProjectRecallSnapshot): Set<string> {
+    const revisions = new Map(snapshot);
+    const ids = [...revisions.keys()];
+    const memories = this.repos.memories.getMany(ids);
+    const users = this.repos.userMemories.getMany(ids);
+    return new Set([...memories, ...users]
+      .filter(memory => revisions.get(memory.id) === recallCandidateRevision(memory))
+      .map(memory => memory.id));
+  }
+
+  async recordProjectRecallSelection(eventId: string, sections: InjectedContext["sections"], hits: RecallHit[]): Promise<void> {
+    if (!this.memoryAddEnabled()) return;
+    const injectedIds = new Set(sections.flatMap(section => section.memoryIds));
+    const evidence = hits.flatMap(hit => {
+      const ids = (hit.memberMemoryIds ?? [hit.id]).filter(id => injectedIds.has(id));
+      if (!ids.length) return [];
+      return [{ ...hit, memberMemoryIds: ids,
+        ...(hit.members ? { members: hit.members.filter(member => injectedIds.has(member.id)) } : {}) }];
+    });
+    await this.panelWrites.run(async () => this.repos.runtime.updateRecallEventSelection(
+      eventId, [...injectedIds], evidence.flatMap(hit => hit.memberMemoryIds), { sections, hits: evidence }
+    ));
+  }
 
   private isMemoryReadyForRetrieval(memory: MemoryRow): boolean {
     return this.retrieval.isMemoryReadyForRetrieval(memory);
@@ -3759,7 +3807,7 @@ export class MemoryService {
   }
 
   private async startTurnNoWrite(
-    request: TurnStartRequest & Record<string, unknown>
+    request: InternalTurnStartRequest
   ): ReturnType<MemoryService["startTurn"]> {
     const turnId = request.turnId ?? newId("turn");
     const contextHints = turnStartContextHints(request);
@@ -3773,12 +3821,13 @@ export class MemoryService {
       turnId,
       query: buildSearchQuery({ ...request, contextHints }, this.config.domain),
       layers: requestedLayers,
-      limit: this.turnStartRetrievalLimit(),
+      limit: request.limit ?? this.turnStartRetrievalLimit(),
       contextBudget: typeof request.contextBudget === "number" ? request.contextBudget : undefined,
       includeInjectedContext: true,
       retrievalMode: "turn_start",
       contextHints,
-      injectedContextQuery: request.query
+      injectedContextQuery: request.query,
+      prepareProjectRecall: request.prepareProjectRecall
     });
     return {
       contextPacketId: `ctx_${stableHash(`${request.sessionId}:unbound:${turnId}:${search.searchEventId}`).slice(0, 20)}`,
@@ -3788,6 +3837,7 @@ export class MemoryService {
       hits: search.hits,
       injectedContext: search.injectedContext,
       sourceMemoryIds: search.sourceMemoryIds,
+      ...(search.projectRecallSnapshot ? { projectRecallSnapshot: search.projectRecallSnapshot } : {}),
       droppedDueToBudget: search.droppedDueToBudget,
       status: uniq([...search.status, "memory_add:disabled:no_turn_write"]),
       serverTime: nowIso()
