@@ -6,6 +6,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { BillingTurnSchema } from "@memmy/local-api-contracts";
 import type { CapabilityCall, CapabilityEvent, InstalledPlugin, JsonSchema, PluginArtifactRef } from "@memmy/local-api-contracts";
 import type { PluginService } from "../../../../services/plugin-service.js";
 import type { ProgressBus } from "../../../../services/progress-bus.js";
@@ -99,6 +100,10 @@ export function buildPluginMcpServer(
     const callId = randomUUID();
     const conversationId = metaString(extra._meta, "memmy.dev/session-key") ?? `mcp:${callId}`;
     const modelPreset = metaString(extra._meta, "memmy.dev/model-preset");
+    const owner = BillingTurnSchema.safeParse({
+      id: extra._meta?.["memmy.dev/billing-turn-id"],
+      query: extra._meta?.["memmy.dev/billing-query"]
+    });
     const uiLanguage = metaString(extra._meta, "memmy.dev/ui-language");
     const input = tool.wrapsInput ? request.params.arguments?.input : (request.params.arguments ?? {});
     const call: CapabilityCall = {
@@ -107,6 +112,7 @@ export function buildPluginMcpServer(
       capabilityId: tool.capability.id,
       conversationId,
       ...(modelPreset ? { modelPreset } : {}),
+      ...(owner.success ? { billingTurn: owner.data } : {}),
       ...(uiLanguage === "zh-CN" || uiLanguage === "en-US" ? { uiLanguage } : {}),
       input
     };

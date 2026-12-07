@@ -1712,7 +1712,9 @@ export class WebSocketChannel extends BaseChannel {
       session.metadata.title = title;
       session.metadata.titleUserEdited = true;
     }
-    session.addMessage("user", userText);
+    const billingId = decoded.billing_turn_id;
+    session.addMessage("user", userText, typeof billingId === "string" && /^[0-9a-f]{64}$/.test(billingId)
+      ? { billing_query_id: billingId } : {});
     session.addMessage("assistant", assistantText);
     this.sessionManager.save(session, { fsync: true });
 

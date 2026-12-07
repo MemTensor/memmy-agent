@@ -276,6 +276,7 @@ export class SubagentManager {
     outputLocation?: OutputDelivery;
   }, label: string | null = null, originChannel = "cli", originChatId = "direct", sessionKey: string | null = null, originMessageId: string | null = null, temperature: number | null = null): Promise<string> {
     const args = typeof input === "string" ? { task: input, label, originChannel, originChatId, sessionKey, originMessageId, temperature } : input;
+    const owner = billingScope.getStore()?.turn;
     const task = String(args.task ?? "");
     const taskId = randomUUID().slice(0, 8);
     const turnId = `subagent:${randomUUID()}`;
@@ -323,7 +324,7 @@ export class SubagentManager {
     const controller = new AbortController();
     let cancelled = false;
     let settled = false;
-    const running = billingScope.run({ turn: billingScope.getStore()?.turn }, () => this.runSubagent(
+    const running = billingScope.run({ turn: owner }, () => this.runSubagent(
       taskId,
       task,
       displayLabel,
@@ -518,7 +519,9 @@ export class SubagentManager {
       result,
     });
     const override = origin.sessionKey ?? `${origin.channel}:${origin.chatId}`;
+    const owner = billingScope.getStore()?.turn;
     const metadata: Record<string, any> = {
+      ...(owner ? { subagentBillingTurnId: owner.id } : {}),
       injectedEvent: "subagentResult",
       subagentTaskId: taskId,
       ...(origin.modelPreset
@@ -533,6 +536,7 @@ export class SubagentManager {
     const msg = new InboundMessage({
       channel: "system",
       senderId: "subagent",
+      subagentBillingTurn: owner,
       chatId: `${origin.channel}:${origin.chatId}`,
       content,
       sessionKeyOverride: override,

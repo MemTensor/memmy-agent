@@ -98,7 +98,8 @@ describe("first encounter report stream", () => {
     const cancel = vi.fn(() => new Promise<void>(() => undefined));
     const done: OnboardingInsightReportStreamEvent = {
       type: "done",
-      response: { status: "ready", reportMarkdown: "嗨，我是 Memmy。", diagnostics }
+      response: { status: "ready", reportMarkdown: "嗨，我是 Memmy。", diagnostics,
+        billingTurn: { id: "a".repeat(64), query: "测试开场白" } }
     };
     const data = frame({ type: "sampled", diagnostics })
       + frame({ type: "chunk", delta: "嗨，我是 Memmy。" })
@@ -125,7 +126,8 @@ describe("first encounter report stream", () => {
     expect(callbacks.onChunk).toHaveBeenCalledOnce();
     expect(callbacks.onChunk).toHaveBeenCalledWith("嗨，我是 Memmy。", expect.objectContaining({ body: "嗨，我是 Memmy。" }));
     expect(callbacks.onDone).toHaveBeenCalledOnce();
-    expect(callbacks.onDone).toHaveBeenCalledWith(expect.objectContaining({ body: "嗨，我是 Memmy。", emptyHistory: false }), { streamed: true });
+    expect(callbacks.onDone).toHaveBeenCalledWith(expect.objectContaining({ body: "嗨，我是 Memmy。", emptyHistory: false,
+      billingTurnId: "a".repeat(64), reportPrompt: "测试开场白" }), { streamed: true });
     expect(cancel).toHaveBeenCalledOnce();
     expect(body.locked).toBe(false);
     await vi.advanceTimersByTimeAsync(100_000);

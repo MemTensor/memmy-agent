@@ -19,3 +19,8 @@ export function savedBillingTurn(message?: Record<string, any>): BillingTurn | u
   if (message?.role !== "user" || typeof message.billing_query_id !== "string" || typeof message.content !== "string") return undefined;
   return { id: message.billing_query_id, query: message.content };
 }
+
+export function findSavedBillingTurn(messages: Record<string, any>[] | undefined, id: unknown): BillingTurn | undefined {
+  if (typeof id !== "string") return undefined;
+  return savedBillingTurn(messages?.find(message => message.role === "user" && message.billing_query_id === id));
+}

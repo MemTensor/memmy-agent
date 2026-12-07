@@ -525,6 +525,7 @@ async function respondToHostServiceRequest(
         callId: call.callId,
         conversationId: call.conversationId,
         modelPreset: call.modelPreset,
+        billingTurn: call.billingTurn,
         service: request.service,
         input: request.input,
         deadline: call.deadline,

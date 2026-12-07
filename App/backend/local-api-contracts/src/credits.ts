@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+export const BillingTurnSchema = z.object({ id: z.string().regex(/^[0-9a-f]{64}$/), query: z.string() });
+export type BillingTurn = z.infer<typeof BillingTurnSchema>;
+
 const amount = z.string().regex(/^\d+\.\d{2}$/);
 const delta = z.string().regex(/^-?\d+\.\d{2}$/);
 const stamp = z.string().datetime({ offset: true });
