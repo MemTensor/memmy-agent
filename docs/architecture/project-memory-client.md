@@ -69,7 +69,7 @@ Memmy 的 `memmy_memory_search` 返回混排结果。主题、决策、经验和
 
 `/api/v1/turns/start` 的 `injectedContext.markdown` 是宿主本轮收到的文本。混排时 `projectMemory.selectedIds` 和 `blocks` 采用 LLM 排序，`header` 是开头的历史证据使用说明，`followUp` 保存取详情和补搜提示，`tokenEstimate` 包含正文和两处提示。`sourceMemoryIds` 记录本地记忆。统一评测可以按轮次将这些字段与宿主的实际提示、回答和用量关联。
 
-内置 Agent 和 upstream/main 一样，把当轮召回放进一个 Markdown 块。混排正文只在当前轮发送一次，按 LLM 顺序排列，工具提示位于正文末尾。旧混排正文由客户端省略。每次仍核对当前授权，同一会话的查询、候选顺序、正文和模型配置完全相同时才复用排序结果。第三方宿主使用每轮返回的完整文本。[用户消息对照示例](project-memory-role-user-example.md)
+内置 Agent 和 upstream/main 一样，把当轮召回放进一个 Markdown 块。混排正文只在当前轮发送一次，按 LLM 顺序排列，工具提示位于正文末尾。旧混排正文由客户端省略。每次仍核对当前授权，同一会话的查询、候选顺序、正文和模型配置完全相同时才复用排序结果。第三方宿主使用每轮返回的完整文本。
 
 ## 网关联调
 
