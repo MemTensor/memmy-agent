@@ -100,6 +100,15 @@ export function createMockProjectGateway() {
         break;
       }
       case "items": {
+        if (q.kind === "message") {
+          const messages = state.messages.filter(m => m.id === id && m.project_id === q.project_id &&
+            (!q.source_conversation_id || q.source_conversation_id === m.conversation_key));
+          if (messages.length > 1) return res.code(409).send({ code: 409, message: "Ambiguous message" });
+          const message = messages[0];
+          if (message) data = { project_id: q.project_id, memory_id: id, kind: "message",
+            conversation_key: message.conversation_key, content: message.content };
+          break;
+        }
         const topic = state.topics.find(t => t.id === id && t.project_id === q.project_id);
         const windows = state.windows.filter(w => w.window_key === id && w.project_id === q.project_id &&
           (!q.source_conversation_id || q.source_conversation_id === w.conversation_key));

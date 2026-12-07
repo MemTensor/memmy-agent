@@ -77,6 +77,7 @@ import type {
 } from "../feedback/feedback-experience.js";
 import { recordApiLog } from "../model-audit/model-call-audit.js";
 import { deduplicateCrossAccountMemoryCandidates } from "../retrieval/cross-account-candidate-dedup.js";
+import type { ProjectRecallPreparation, ProjectRecallSnapshot } from "../retrieval/retrieval-service.js";
 import {
   namespaceForRawTurn,
   namespaceForSession,
@@ -116,6 +117,10 @@ type SessionTurnDependencies = {
   synthesizeDecisionRepairDraft: SynthesizeDecisionRepairDraft;
 } & Record<string, any>;
 type CompleteTurnResponse = TurnCompletionResult;
+export type InternalTurnStartRequest = TurnStartRequest & Record<string, unknown> & {
+  prepareProjectRecall?: ProjectRecallPreparation;
+  recordEvent?: boolean;
+};
 type EndTopicDecision = TurnRelationDecision & { relation: "end_topic" };
 interface EpisodeTurnRoute { episode: EpisodeRecord; endTopicDecision?: EndTopicDecision; }
 type TurnRouteAction = "create_first" | "append" | "split" | "end_topic";
@@ -1435,7 +1440,7 @@ export class SessionTurnService {
     };
   }
 
-  async startTurn(request: TurnStartRequest & Record<string, unknown>): Promise<{
+  async startTurn(request: InternalTurnStartRequest): Promise<{
     contextPacketId: string;
     turnId: string;
     sessionId: string;
@@ -1452,6 +1457,7 @@ export class SessionTurnService {
     }>;
     status: string[];
     serverTime: string;
+    projectRecallSnapshot?: ProjectRecallSnapshot;
   }> {
     request = sanitizeTurnStartRequest(request);
     if (!this.deps.memoryAddEnabled()) {
@@ -1492,19 +1498,23 @@ export class SessionTurnService {
       layers: endTopicDecision
         ? []
         : requestedLayers,
-      limit: this.deps.turnStartRetrievalLimit(),
+      limit: request.limit ?? this.deps.turnStartRetrievalLimit(),
       contextBudget: typeof request.contextBudget === "number" ? request.contextBudget : undefined,
       includeInjectedContext: true,
       retrievalMode: "turn_start",
       contextHints,
       injectedContextQuery: request.query,
-      turnIntentDecision: intentDecision
+      turnIntentDecision: intentDecision,
+      prepareProjectRecall: request.prepareProjectRecall,
+      recordEvent: request.recordEvent
     });
     const [routeProposal, search] = await Promise.all([routeProposalPromise, searchPromise]);
-    await this.writeTransaction(() => {
-      this.persistTurnStartRouteProposal(search.searchEventId, routeProposal);
-      this.deps.repos.runtime.touchSession(session.id, nowIso());
-    });
+    if (request.recordEvent !== false) {
+      await this.writeTransaction(() => {
+        this.persistTurnStartRouteProposal(search.searchEventId, routeProposal);
+        this.deps.repos.runtime.touchSession(session.id, nowIso());
+      });
+    }
     const contextPacketId = turnContextPacketId(
       session.id,
       routeProposal.baseEpisodeId,
@@ -1520,6 +1530,7 @@ export class SessionTurnService {
       hits: search.hits,
       injectedContext: search.injectedContext,
       sourceMemoryIds: search.sourceMemoryIds,
+      ...(search.projectRecallSnapshot ? { projectRecallSnapshot: search.projectRecallSnapshot } : {}),
       droppedDueToBudget: search.droppedDueToBudget,
       status: [
         ...search.status,

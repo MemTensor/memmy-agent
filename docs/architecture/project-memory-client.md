@@ -31,23 +31,27 @@ Backend 按启动目录及其上级目录查找绑定。例如，只把 `/repo/a
 | --- | --- | --- |
 | `/sessions/open` | `cwd?` 为宿主报告的启动绝对路径，`workspace_id?` 为 Memmy 工作区 ID。只有工作区根目录列表时可传 `workspace_roots[]` | 固定会话归属，返回 `ok` |
 | `/index` | `size?`，每个项目默认 8 | `projects[], degraded[]` |
-| `/search` | `turn_id, query, domains?, limit?, include_index?`。返回主题及命中条目、已授权窗口，每组默认 9 条，最多 25 条 | `topic_detail_list[]`、`project_evidence_list[]`、`degraded[]`。自动检索在首轮和压缩后的检索中附最近主题索引 |
+| `/search` | `turn_id, query, limit?, include_index?`。每组默认 10 条，最多 30 条 | `project_mem` 按类型返回候选，并附 `degraded[]`。自动检索在首轮和压缩后的检索中附最近主题索引 |
 | `/add` | `turn_id, submission_id, messages[], domains?`。目标取本轮开始时确定且仍有效的绑定 | `submissions[]`，含 `project_id, submission_id, status`，受理后含 `task_id`。受理状态未知时 HTTP 202 |
 | `/import` | 用户确认后传 `confirmed=true, submission_id, project_ids[], messages[], domains?`。按同一来源会话提交 | 仅导入指定且仍绑定的项目，按消息时间排序，每批最多 40,000 token。返回逐项目、逐批受理结果 |
 | `/sessions/compacted` | 公共参数 | 下一次自动检索重新取索引 |
-| `/read` | `turn_id, project_id, memory_id` | 在当前轮次的授权范围内按 ID 读取，供 Agent 工具使用 |
+| `/read` | `turn_id, memory_id, source_read?` | 根据本轮授权范围与检索引用定位项目。旧调用方也可传 `project_id` |
 
 消息支持 `user`、`assistant`、`tool` 和 `system`。`assistant.tool_calls` 保存名称和输入，`tool.tool_call_id` 关联调用，`tool.content` 保存输出。新轮次缺少 `chat_time` 或消息 ID 时服务会补齐，重试沿用首次记录，提交到网关时使用字段 `id`。历史导入逐条传原始时间和稳定 ID。
 
-Memmy 的 `memmy_memory_search` 返回混排结果。项目项带 `project:<项目>:<记忆>` 标识，可交给 `memmy_memory_get`。窗口引用可回读窗口正文和有序来源。工具可传 `source_read` 读取窗口中指定消息字段的一页原文。Backend 核对引用所属窗口并透传来源会话，网关复核当前授权。
+Memmy 的 `memmy_memory_search` 返回混排结果。主题、决策、经验和时间线保留网关原始 ID，例如 `topic_xxx` 和 `decision_xxx`。这些 ID 可直接传给 `memmy_memory_get`，由 Backend 定位当前轮次的项目并通过网关访问 MemOS 的 `GET /get/memory/{memory_id}`。消息也保留原始 ID，来源会话由本轮引用解析。窗口和消息可用 `source_read` 读取原始字段。相同 ID 指向多个来源时，Backend 返回冲突。
 
 ## 混排与评测
 
-每个项目主题与其分歧作为一项，本地命中按实际注入段落计数。两路按名次等权排序，查询中明确提到的错误码、路径、符号优先，同分时先放项目项。每轮最多 5 项，合计最多 3,000 token。超预算时先裁主题进展、经验和旧历史，保留入选决策的全部分歧。某一路检索暂时不可用时采用另一路已有的结果。
+自动召回和工具检索共用同一套混排。宿主可以传 `limit` 作为本轮 Top K，未传则采用本地检索默认值。项目混排的 Top K 上限为 30。
 
-`/api/v1/turns/start` 的 `injectedContext.markdown` 是宿主本轮收到的文本；混排时 `projectMemory.selectedIds`、`blocks`、`tokenEstimate` 给出实际顺序、正文和文本 token 数。`sourceMemoryIds` 保持本地记忆原有含义。统一评测可以按轮次将这些字段与宿主的实际提示、回答和用量关联。
+两路并行检索。项目侧把 Top K 传给网关，再从返回的各类项目记忆合计取最多 Top K 项。最近主题索引可补足项目候选。本地侧最多提供 `ceil(Top K × 1.5)` 个实际注入段落。两路候选交给同一个 LLM 判断相关性并统一排序，保留模型认可的前 Top K 项。模型只认可少量候选时，按实际数量返回。
 
-内置 Agent 对本轮获准使用的混排结果生成内容指纹。历史正文仍在实际模型请求中时，用当前轮次的短引用复用。工具结果被压缩、历史被裁剪或内容更新时，实际请求补回需要的正文。第三方宿主使用每轮返回的完整文本。
+混排正文合计最多 3,000 token。本地段落放不下时会跳过，项目段落会尝试缩短。模型不可用时会采用精确匹配与召回名次排序。没有项目候选时使用本地检索流程，本地检索暂时不可用时仍可对项目候选排序。
+
+`/api/v1/turns/start` 的 `injectedContext.markdown` 是宿主本轮收到的文本。混排时 `projectMemory.selectedIds` 和 `blocks` 采用 LLM 排序，`header` 是开头的历史证据使用说明，`followUp` 保存取详情和补搜提示，`tokenEstimate` 包含正文和两处提示。`sourceMemoryIds` 记录本地记忆。统一评测可以按轮次将这些字段与宿主的实际提示、回答和用量关联。
+
+内置 Agent 和 upstream/main 一样，把当轮召回放进一个 Markdown 块。混排正文只在当前轮发送一次，按 LLM 顺序排列，工具提示位于正文末尾。旧混排正文由客户端省略。每次仍核对当前授权，同一会话的查询、候选顺序、正文和模型配置完全相同时才复用排序结果。第三方宿主使用每轮返回的完整文本。[用户消息对照示例](project-memory-role-user-example.md)
 
 ## 网关联调
 

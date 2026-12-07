@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import type { CloudClient } from "../../adapters/outbound/cloud-client/types.js";
 import { ProjectMemoryScope } from "./scope.js";
-import { record, records, type HistoryImport, type ProjectAdd, type ProjectSearch, type Session, type SourceRead } from "./contracts.js";
+import { record, records, type HistoryImport, type ProjectAdd, type ProjectSearch, type Session, type TurnRead } from "./contracts.js";
 
 type Data = Record<string, unknown>;
 type Account = { id: string; credential: string };
@@ -110,14 +111,25 @@ export class ProjectMemoryService {
     ]));
     const remember = this.db.prepare(`INSERT OR IGNORE INTO project_memory_references
       (account,source,conversation,turn,project,memory,origin,kind) VALUES(?,?,?,?,?,?,?,?)`);
-    for (const item of projectMemory.messages!) {
-      if (typeof item.message_id !== "string" || typeof item.conversation_id !== "string") continue;
-      remember.run(a.id, s.source, s.conversation_id, s.turn_id,
-        String(item.project_id), item.message_id, item.conversation_id, "message");
+    const saveReference = (project: unknown, memory: unknown, kind: string, origin = "") => {
+      if (typeof project !== "string" || typeof memory !== "string" || !memory) return;
+      remember.run(a.id, s.source, s.conversation_id, s.turn_id, project, memory, origin, kind);
+    };
+    for (const group of PROJECT_GROUPS) for (const item of projectMemory[group]!) {
+      if (group === "messages") {
+        const origin = item.conversation_key ?? item.conversation_id;
+        if (typeof origin === "string" && origin) saveReference(item.project_id, item.message_id, "message", origin);
+      } else {
+        saveReference(item.project_id, item.id ?? item.topic_id, "item");
+      }
+    }
+    const indexedProjects = visible(index.projects);
+    for (const project of indexedProjects) for (const topic of rows(project.topics)) {
+      saveReference(project.project_id, topic.id ?? topic.topic_id, "item");
     }
     return {
       project_mem: projectMemory,
-      ...(wantIndex ? { projects: visible(index.projects) } : {}), degraded: [...found.degraded, ...index.degraded]
+      ...(wantIndex ? { projects: indexedProjects } : {}), degraded: [...found.degraded, ...index.degraded]
     };
   }
 
@@ -245,29 +257,59 @@ export class ProjectMemoryService {
     return data;
   }
 
-  async readTurnItem(a: Account, s: Session & { turn_id: string; project_id: string; memory_id: string; source_read?: SourceRead }) {
-    const refs = this.db.prepare(`SELECT origin,kind FROM project_memory_references
-      WHERE account=? AND source=? AND conversation=? AND turn=? AND project=? AND memory=? AND kind='window' LIMIT 2`)
-      .all(a.id, s.source, s.conversation_id, s.turn_id, s.project_id, s.memory_id);
+  async readTurnItem(a: Account, s: TurnRead) {
+    const allowed = () => this.scope.projects(a.id, s, s.turn_id);
+    const scopedProjects = allowed().filter(project => !s.project_id || project === s.project_id);
+    if (!scopedProjects.length) throw error("not_found", "Item outside this turn's projects");
+    const refs = this.db.prepare(`SELECT project,origin,kind FROM project_memory_references
+      WHERE account=? AND source=? AND conversation=? AND turn=? AND memory=?`)
+      .all(a.id, s.source, s.conversation_id, s.turn_id, s.memory_id)
+      .filter(ref => scopedProjects.includes(String(ref.project)));
     if (refs.length > 1) throw error("conflict", "Ambiguous project reference; specify the source conversation and kind");
     const ref = refs[0];
-    if (s.source_read && ref?.kind !== "window") throw error("not_found", "Window unavailable in this turn");
-    const item = await this.item(a, s.project_id, s.memory_id, ref && String(ref.origin), ref && String(ref.kind));
-    if (!s.source_read) return item;
+    const project = ref ? String(ref.project) : s.project_id;
+    if (!project && !s.source_read && isStructuredProjectMemoryId(s.memory_id)) {
+      const matches = await Promise.all(scopedProjects.map(async projectId => {
+        try {
+          return await this.item(a, projectId, s.memory_id);
+        } catch (cause) {
+          if (codeOf(cause) !== "not_found" && codeOf(cause) !== "forbidden") throw cause;
+          return undefined;
+        }
+      }));
+      const current = allowed();
+      const visible = matches.filter(item => item && current.includes(String(item.project_id)));
+      if (visible.length > 1) throw error("conflict", "Ambiguous project memory ID");
+      if (visible[0]) return visible[0];
+    }
+    if (!project) throw error("not_found", "Project memory ID is unavailable in this turn");
+    const origin = ref?.origin ? String(ref.origin) : undefined;
+    const kind = ref && ref.kind !== "item" ? String(ref.kind) : undefined;
+    if (s.source_read && kind !== "window" && kind !== "message") throw error("not_found", "Source unavailable in this turn");
+    if (!s.source_read) {
+      const item = await this.item(a, project, s.memory_id, origin, kind);
+      if (allowed().includes(project)) return item;
+      throw error("not_found", "Item outside this turn's projects");
+    }
     const source = s.source_read;
-    const window = record.parse(item.content);
-    if (!rows(window.source_refs).some(r => r.message_id === source.message_id && r.source_path === source.source_path)) {
-      throw error("not_found", "Source is outside the window");
+    if (kind === "window") {
+      const item = await this.item(a, project, s.memory_id, origin, kind);
+      const window = record.parse(item.content);
+      if (!rows(window.source_refs).some(r => r.message_id === source.message_id && r.source_path === source.source_path)) {
+        throw error("not_found", "Source is outside the window");
+      }
+    } else if (source.message_id !== s.memory_id) {
+      throw error("not_found", "Source is outside the message");
     }
     const content = await this.request(a, "read-message", {
-      project_id: s.project_id, conversation_key: String(ref!.origin), ...source
+      project_id: project, conversation_key: origin, ...source
     });
     const returned = record.parse(content.source_ref);
-    if (content.conversation_key !== ref!.origin || returned.message_id !== source.message_id ||
+    if (!allowed().includes(project) || content.conversation_key !== origin || returned.message_id !== source.message_id ||
         returned.source_path !== source.source_path || returned.start !== source.start) {
       throw error("not_found", "Project source mismatch");
     }
-    return { project_id: s.project_id, memory_id: s.memory_id, kind: "source", content };
+    return { project_id: project, memory_id: s.memory_id, kind: "source", content };
   }
 
   async item(a: Account, project: string, id: string, origin?: string, kind?: string) {

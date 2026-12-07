@@ -1,4 +1,5 @@
 import { Tool, type JsonSchema } from "../core/agent-runtime/tools/base.js";
+import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import { RequestContext, RequestContextStore } from "../core/agent-runtime/tools/context.js";
 import {
   MEMORY_ANALYTICS_ENTRYPOINTS,
@@ -18,7 +19,7 @@ import {
   extractCurrentUserRequestText,
   renderMemmyContextPacket,
 } from "./protocol.js";
-import type { MemmyMemoryClient } from "./client.js";
+import { MemmyMemoryHttpError, type MemmyMemoryClient } from "./client.js";
 import type { JsonRecord, MemmyMemoryToolRuntime } from "./types.js";
 
 type ToolSpec = {
@@ -36,6 +37,7 @@ function objectSchema(properties: JsonRecord, required: string[] = []): JsonSche
 const searchShape = {
   query: { type: "string" },
   sessionId: { type: "string" },
+  limit: { type: "integer", minimum: 1, description: "Maximum number of memory results." },
   layers: { type: "array", items: { type: "string", enum: ["L1", "L2", "L3", "Skill"] } }
 };
 
@@ -53,7 +55,7 @@ export const MEMOS_MEMORY_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "memmy_memory_get",
-    description: "Read a memory by its search result id. For a project window, supply source_read with a message_id and source_path from its source_refs to page through that original field.",
+    description: "Read a local or project memory by the exact id shown in recall. For a project message or window, use source_read to page through an original field.",
     parameters: objectSchema({
       id: { type: "string" },
       source_read: objectSchema({
@@ -63,15 +65,33 @@ export const MEMOS_MEMORY_TOOL_SPECS: ToolSpec[] = [
     }, ["id"]),
     readOnly: true,
     execute: async (client, params, runtime, key) => {
-      const id = String(params.id);
-      if (!id.startsWith("project:")) return client.getMemory(id);
-      const parts = id.split(":");
-      if (parts.length !== 3) throw new Error("Invalid project memory ID");
-      return client.post("/api/v1/project-memory/item", {
-        ...runtime.requestEnvelope(key), sessionId: runtime.currentSessionId(key), turnId: runtime.currentTurnId(key),
-        project_id: decodeURIComponent(parts[1]!), memory_id: decodeURIComponent(parts[2]!),
-        ...(params.source_read ? { source_read: params.source_read } : {})
-      });
+      const id = String(params.id).trim();
+      const sessionId = runtime.currentSessionId(key);
+      const turnId = runtime.currentTurnId(key);
+      const readProject = (memoryId: string, projectId?: string) => {
+        if (!sessionId || !turnId) throw new Error("Project memory needs an active session and turn");
+        return client.post("/api/v1/project-memory/item", {
+          ...runtime.requestEnvelope(key), sessionId, turnId, memory_id: memoryId,
+          ...(projectId ? { project_id: projectId } : {}),
+          ...(params.source_read ? { source_read: params.source_read } : {})
+        });
+      };
+      if (id.startsWith("project:")) {
+        const parts = id.split(":");
+        if (parts.length !== 3 || !parts[1] || !parts[2]) throw new Error("Invalid project memory ID");
+        return readProject(decodeURIComponent(parts[2]), decodeURIComponent(parts[1]));
+      }
+      if (isStructuredProjectMemoryId(id) || params.source_read) return readProject(id);
+      // Local IDs are routed directly. Project evidence can have an arbitrary source ID.
+      if (!sessionId || !turnId || /^(?:trace|span|policy|world|skill|observation|memory|raw|episode|user[_-]memory)[_/-]/u.test(id)) {
+        return client.getMemory(id);
+      }
+      try {
+        return await readProject(id);
+      } catch (cause) {
+        if (!(cause instanceof MemmyMemoryHttpError) || cause.status !== 404) throw cause;
+        return client.getMemory(id);
+      }
     },
   },
 ];
@@ -236,7 +256,8 @@ function withSearchRuntimeDefaults(params: JsonRecord, runtime: MemmyMemoryToolR
     sessionId: body.sessionId,
     episodeId: body.episodeId,
     turnId: body.turnId,
-    layers: body.layers
+    layers: body.layers,
+    limit: body.limit
   });
 }
 
