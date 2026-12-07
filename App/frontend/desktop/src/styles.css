@@ -212,7 +212,10 @@ body.memmy-window-fullscreen {
   top: clamp(8px, 2.4vh, 36px);
 }
 
-/* 空白页标题：带项目时整个标题仍是一行文字，长项目名换行不撑破栅格。 */
+/*
+ * Empty-page title: with a project the whole title stays one line of text, and a long project name wraps instead of
+ * breaking the grid.
+ */
 .home-empty-title {
   max-width: 100%;
   font-size: 32px;
@@ -220,7 +223,10 @@ body.memmy-window-fullscreen {
   overflow-wrap: anywhere;
 }
 
-/* 标题里的项目名：与标题同字号，细虚线下划线说明可以悬停看完整路径。 */
+/*
+ * The project name inside the title: same size as the title, with a thin dashed underline hinting that hovering
+ * reveals the full path.
+ */
 .home-empty-title__project {
   padding-bottom: 1px;
   border-bottom: 1px dashed color-mix(in srgb, var(--color-text-ink) 38%, transparent);
@@ -849,9 +855,11 @@ body.memmy-window-fullscreen {
 }
 
 /*
- * 引用任务的 chip 有两个状态，靠悬停 / 聚焦切换：
- * 常规态只有绿色小图标 + 文字，不画底色；悬停或聚焦后变成灰色胶囊，图标换成 ×，点一下就移除。
- * 这两段必须写在基础 `.composer-command-chip` 之后：选择器权重相同，写前面会被它的透明底色盖掉。
+ * The linked-task chip has two states, switched by hover / focus:
+ * the normal state is only a small green icon plus text with no background; on hover or focus it becomes a gray
+ * pill with the icon replaced by ×, and one click removes it.
+ * These two blocks must come after the base `.composer-command-chip`: with equal specificity, placing them earlier
+ * would let its transparent background win.
  */
 .composer-mention-chip {
   height: 28px;
@@ -862,18 +870,55 @@ body.memmy-window-fullscreen {
   font-size: 12px;
 }
 
-/* 选中态用中性灰：不能拿 --color-border-stone 混白，那个颜色本身带青，混出来是淡绿底。
-   6% 的 ink 落到白底上就是 rgb(241,241,241)，与本项目其他悬浮控件的灰底一致。 */
+/* The selected state uses neutral gray: --color-border-stone mixed with white cannot be used, since that color
+   itself carries cyan and mixing it produces a pale green background. 6% ink over paper is rgb(241,241,241),
+   matching the gray background of other hover controls in this project. */
 .composer-mention-chip:hover,
 .composer-mention-chip:focus-within {
   background: color-mix(in srgb, var(--color-text-ink) 6%, var(--color-background-paper));
   color: var(--color-text-ink);
 }
 
-/* 常规态的绿色气泡图标只靠 `composer-mention-chip__icon` 挂上去（没有 `--target`），
-   所以基础规则不会帮它隐掉；悬停 / 聚焦时要手动换成 ×，否则两个图标会叠在一起。 */
+/* The green bubble icon of the normal state is only attached by `composer-mention-chip__icon` (without
+   `--target`), so the base rule does not hide it; on hover / focus it has to be swapped for × manually, otherwise
+   the two icons would overlap. */
 .composer-mention-chip:hover .composer-mention-chip__icon,
 .composer-mention-chip:focus-within .composer-mention-chip__icon {
+  opacity: 0;
+  transform: scale(0.75);
+}
+
+/*
+ * The assist target chip: the same appearance as the linked-task chip — always without background, showing only
+ * the @ icon and the name, becoming a gray pill on hover or focus with the icon replaced by ×, and one click cancels
+ * the selection. It does not reference a task, which is why the icon is @.
+ */
+.composer-assist-chip {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-text-ink) 84%, transparent);
+  font-size: 12px;
+}
+
+/*
+ * Hover background matches the linked-task chip: 6% ink over paper is a neutral gray, without mixing white into the
+ * cyan-bearing --color-border-stone.
+ */
+.composer-assist-chip:hover,
+.composer-assist-chip:focus-within {
+  background: color-mix(in srgb, var(--color-text-ink) 6%, var(--color-background-paper));
+  color: var(--color-text-ink);
+}
+
+.composer-assist-chip .composer-assist-chip__at {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.composer-assist-chip:hover .composer-assist-chip__at,
+.composer-assist-chip:focus-within .composer-assist-chip__at {
   opacity: 0;
   transform: scale(0.75);
 }
@@ -1011,8 +1056,9 @@ body.memmy-window-fullscreen {
 }
 
 /*
- * 任务级共享开关（输入框左侧）：默认关闭，打开后这条任务才进项目。
- * 只画图标不写字，状态靠颜色区分，悬停时底色变实、图标加深，并用 tooltip 说明含义。
+ * The task-level share toggle (left of the composer): off by default, and only once it is on does this task enter
+ * the project. It draws an icon without text and distinguishes state by color; on hover the background turns solid
+ * and the icon deepens, with a tooltip explaining what it means.
  */
 .composer-share-chip {
   display: inline-flex;
@@ -4460,7 +4506,8 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
   transition: transform 120ms ease;
 }
 
-.agent-activity-tool-details[open] .agent-activity-tool-details__chevron {
+.agent-activity-tool-details[open] .agent-activity-tool-details__chevron,
+.agent-activity-tool-details__chevron--open {
   transform: rotate(90deg);
 }
 
@@ -9174,11 +9221,123 @@ input[type="checkbox"].check-sky:checked::after {
   background: var(--color-action-sky-hover);
 }
 
+/*
+ * One-off result card: centered at the top, directly above the body area. It differs from the notification stack in
+ * the top right corner — this only reports results that have already happened.
+ */
+.collab-result-toast {
+  position: fixed;
+  top: calc(var(--codex-toolbar-height) + 16px);
+  left: 50%;
+  z-index: var(--z-toast);
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: max-content;
+  min-width: 280px;
+  max-width: min(420px, calc(100vw - 48px));
+  padding: 12px 12px 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone) 60%, transparent);
+  border-radius: var(--radius-card);
+  background: var(--color-background-paper);
+  /*
+   * One step heavier than an action hint: it has to be spotted at a glance between forms, without covering content
+   * the way a dialog does.
+   */
+  box-shadow: 0 12px 32px rgba(17, 29, 28, 0.12), 0 2px 6px rgba(17, 29, 28, 0.06);
+  transform: translateX(-50%);
+  animation: collab-result-toast-in 220ms ease-out;
+}
+
+body.memmy-platform-windows:not(.memmy-window-fullscreen) .collab-result-toast {
+  top: calc(var(--codex-toolbar-height) * 2 + 16px);
+}
+
+.collab-result-toast--success {
+  --collab-result-accent: var(--color-action-sky);
+}
+
+.collab-result-toast--warning {
+  --collab-result-accent: var(--color-icon-ember);
+}
+
+.collab-result-toast__badge {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-top: 1px;
+  border-radius: 8px;
+  color: var(--collab-result-accent);
+  background: color-mix(in srgb, var(--collab-result-accent) 14%, var(--color-background-paper));
+}
+
+.collab-result-toast__content {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.collab-result-toast__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--color-text-ink);
+}
+
+.collab-result-toast__body {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: color-mix(in srgb, var(--color-text-ink) 58%, transparent);
+}
+
+.collab-result-toast__close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: -2px -2px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-btn);
+  background: transparent;
+  color: color-mix(in srgb, var(--color-text-ink) 42%, transparent);
+  cursor: pointer;
+  transition: color 150ms ease, background 150ms ease;
+}
+
+.collab-result-toast__close:hover {
+  background: color-mix(in srgb, var(--color-text-ink) 6%, transparent);
+  color: color-mix(in srgb, var(--color-text-ink) 70%, transparent);
+}
+
+@keyframes collab-result-toast-in {
+  from { opacity: 0; transform: translate(-50%, -4px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collab-result-toast { animation: none; }
+}
+
 .memmy-notification-stack {
   position: fixed;
   top: var(--codex-toolbar-height);
   right: var(--space-5);
-  z-index: 30;
+  /*
+   * Above dialogs and drawers: an operation result smeared by a backdrop leaves the person seeing only "nothing
+   * happened after the click".
+   */
+  z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -11444,6 +11603,23 @@ body.memmy-platform-windows :is(
   margin-top: 0;
 }
 
+/* The reason an attempt did not succeed: written inside the failed operation, without opening another prompt layer.
+   The error color on its own is too light (#f87b8e is hard to read on the oat background), so ink is mixed in to
+   darken it, matching the product's other error body text. */
+.confirm-dialog__error {
+  width: 100%;
+  margin: 10px 0 0;
+  padding: 0 4px;
+  color: color-mix(in srgb, var(--color-danger) 78%, var(--color-text-ink));
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: left;
+}
+
+.confirm-dialog--titled .confirm-dialog__error {
+  padding: 0;
+}
+
 .confirm-dialog__footer {
   justify-content: center;
   gap: 12px;
@@ -12506,14 +12682,23 @@ body.memmy-platform-windows :is(
   --sidebar-row-bg: color-mix(in srgb, var(--color-action-sky) 16%, var(--color-sidebar-bg));
 }
 
-/* 待审核的加入申请：能看见项目名和状态，但不能当成本机项目去打开；划过或点一下会静默重查。 */
+/*
+ * A pending join request: the project name and status are visible, but it cannot be opened as a local project;
+ * hovering or clicking silently rechecks.
+ */
 .app-frame-project-row--pending {
-  /* 这一行是按钮：光标和焦点环都按可点击处理，点下去只重查一次，不会有别的动作。 */
+  /*
+   * This row is the button: cursor and focus ring both treat it as clickable, and clicking only rechecks once with no
+   * other action.
+   */
   cursor: pointer;
   border: 0;
   padding: 0;
   text-align: left;
-  /* 逐项继承而不是 font 简写：styles.css 不覆盖原型里的字体工具类，这条约束由原型对齐用例守住。 */
+  /*
+   * Inherited per property rather than through the font shorthand: styles.css does not override the prototype's font
+   * utility classes, and the prototype alignment test guards this constraint.
+   */
   font-family: inherit;
   font-size: inherit;
   line-height: inherit;
@@ -12575,6 +12760,15 @@ body.memmy-platform-windows :is(
 .app-frame-project-row:hover .app-frame-project-row__main,
 .app-frame-project-row:focus-within .app-frame-project-row__main {
   padding-right: calc(var(--sidebar-rail-action) + var(--sidebar-row-action-reserve));
+}
+
+/*
+ * A pending row has no inline action button: no space is reserved for one, otherwise the "request pending" pill would
+ * be pushed to the left.
+ */
+.app-frame-project-row--pending:hover .app-frame-project-row__main,
+.app-frame-project-row--pending:focus-within .app-frame-project-row__main {
+  padding-right: var(--sidebar-rail-pad-x);
 }
 
 .app-frame-project-row__folder-stack {
@@ -16160,3 +16354,27 @@ body.memmy-platform-windows :is(
 .memmy-browser-history-entry__main span { color: var(--color-text-secondary, #777); font-size: 12px; }
 .memmy-browser-history-entry__source { flex: none; color: var(--color-text-secondary, #777); font-size: 12px; line-height: 1.4; white-space: nowrap; }
 .memmy-browser-history-entry__delete { flex: none; }
+
+/*
+ * The narration of the assist turn ("asked ... for assist"): it is part of the work process and is laid out like
+ * the reasoning body — a quote block behind a thin vertical line on the left, 62% gray, the same font size and
+ * line height. It applies only to this marked kind of narration; normal replies and ordinary narration are
+ * unaffected.
+ */
+.agent-activity-segment--narration-muted {
+  margin: 8px 0;
+  padding-left: 12px;
+  border-left: 2px solid color-mix(in srgb, var(--color-text-ink) 14%, transparent);
+  font-size: var(--chat-md-root);
+  line-height: 1.786;
+  color: color-mix(in srgb, var(--color-text-ink) 62%, transparent);
+}
+
+.agent-activity-segment--narration-muted .agent-message-content {
+  color: inherit;
+}
+
+.agent-activity-segment--narration-muted strong {
+  font-weight: 600;
+  color: inherit;
+}

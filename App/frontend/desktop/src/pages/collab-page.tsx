@@ -1,9 +1,11 @@
-import { ArrowUpRight, AtSign, BookOpen, ChevronDown, ChevronRight, Cloud, Folder, Layers, Loader2, ListChecks, MoreHorizontal, PanelRight, PanelRightClose, Plug, Plus, RefreshCw, Search, Settings, Trash2, User, UserPlus, Users, X } from "lucide-react";
+import { ArrowUpRight, BookOpen, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Folder, Layers, LifeBuoy, Link2, Loader2, ListChecks, MoreHorizontal, PanelRight, PanelRightClose, Plug, Plus, Search, Settings, Trash2, UserPlus, Users, X } from "lucide-react";
 import { memo, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   createHttpCollabClient,
+  DEFAULT_SESSIONS_PER_MEMBER,
   type AddedAgent,
+  type AssistThread,
   type CollabAgentAccessView,
   type CollabClient,
   type CollabInstructionsHandover,
@@ -28,7 +30,6 @@ import {
   markCollabProjectBound,
   removeCollabProject,
   replaceCollabProject,
-  requestCreateProject,
   requestTaskPicker,
   selectCollabProject,
   sharedProjectFor,
@@ -44,6 +45,7 @@ import {
   demoGuideInvitePending,
   subscribeDemoGuideInvite
 } from "../app/collab-demo-guide-invite.js";
+import { requestAssistAuthorization, requestAssistInboxRefresh } from "../app/collab-assist-refresh.js";
 import type { MemmyAgentProject } from "../api/memmy-agent-client.js";
 import { openAgentTaskInChat } from "../app/open-agent-task.js";
 import { Memmy } from "../components/mascot/memmy.js";
@@ -54,7 +56,7 @@ import { agentChatScopeKey, shouldCreateNewAgentDraft } from "../state/agent-com
 import type { AgentTaskView, ComposerMention } from "../state/agent-chat-slice.js";
 import { useOptionalAppState, type AppStateContextValue } from "../state/app-state.js";
 import { ApiRequestError } from "../api/http.js";
-import { ProjectKnowledgeDialog, ProjectKnowledgeManageDialog } from "./collab-knowledge-dialog.js";
+import { ProjectKnowledgeDialog } from "./collab-knowledge-dialog.js";
 import {
   readProjectInstructions,
   saveProjectInstructions,
@@ -66,12 +68,11 @@ import { useApiClients } from "../app/providers.js";
 import { Button } from "../components/button.js";
 import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { Modal } from "../components/modal.js";
-import { Select, type SelectOption } from "../components/Select.js";
 import type { MessageKey, MessageValues } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { isComposingKeyboardEvent } from "../utils/keyboard.js";
 import { AgentMessageContent, isLikelyExpensiveAgentMarkdown } from "./agent-message-content.js";
-import { memberNamesLabel, readableSummary } from "./collab-board-text.js";
+import { readableSummary } from "./collab-board-text.js";
 import { agentSourceDisplayName, agentSourceLogoUrl } from "./agent-source-logos.js";
 import { collabEnabledFor } from "../app/collab-mode.js";
 import { CollabAgentConnectDialog } from "./collab-agent-connect-dialog.js";
@@ -81,45 +82,50 @@ import { AppFrame } from "./app-frame.js";
 import { memberColor } from "./collab-member-color.js";
 import { MEMBER_REQUESTS_POLL_MS, ProjectMembersDialog } from "./collab-members-dialog.js";
 import styles from "./collab-page.module.css";
+import { consumeAssistFocus, getAssistFocus, subscribeAssistFocus } from "../app/collab-assist-focus.js";
+import { CollabAssistConversation } from "./collab-assist-conversation.js";
 import { READER_PANEL_WIDTH_STORAGE_KEY, useReaderPanelWidth } from "./collab-reader-resize.js";
+import { CollabAssistProjectSettings } from "./collab-assist-settings.js";
 import { InfoHint } from "./collab-info-hint.js";
+import { CollabProjectGuide } from "./collab-project-guide.js";
+import { assistAgentName, assistIsOpen, assistStatusKey } from "./collab-assist-view.js";
 import { withoutDemoGuideHint } from "../lib/demo-guide-hint.js";
 
 export { memberColor };
 
-/** 一次性提示（如共享范围已保存）停留时长：文案短，留够看清的时间。 */
+/** How long a one-off notice stays (for example after the sharing scope is saved): the copy is short and the time is enough to read it. */
 const TOAST_MS = 3_000;
-/** The board shows ten sessions at a time, so a long project stays scannable. */
-const SESSION_PAGE_SIZE = 10;
 /**
- * 阅读面板首屏同步渲染的轮次数；之后的轮次先占位，滚到附近再展开。
- * 与聊天页的即时渲染条数同一考虑：面板高度内的那几轮必须马上有内容。
+ * How many rows each member section shows at first. Within one project a person keeps at most the number of tasks the cloud sends down (100 by default),
+ * and five is only a start: first see clearly who is doing what, then expand the section when needed.
+ */
+const MEMBER_GROUP_ROWS = 5;
+/** How many more rows one "show the other N" reveals. Ten at a time: two or three expansions cover a typical section without a screen jumping too far. */
+const MEMBER_GROUP_STEP = 10;
+/**
+ * Number of turns the reader panel renders synchronously on its first screen; later turns are placeholders first and expand when scrolled near.
+ * The same reasoning as the immediate render count on the chat page: the turns inside the panel's height must have content right away.
  */
 const READER_IMMEDIATE_TURNS = 4;
-/** 展开后续轮次的起始延迟与递增间隔：让它们分给孩子空闲时段，不扰动正在进行的操作。 */
+/** Start delay and increment for revealing the following turns: they land in idle slots so work in progress is not disturbed. */
 const READER_DEFERRED_REVEAL_START_MS = 120;
 const READER_DEFERRED_REVEAL_STEP_MS = 80;
-/** 看板顶部的一次性提示停留时长。 */
+/** How long the one-off notice at the top of the board stays. */
 const BOARD_NOTICE_MS = 6_000;
 /**
- * 看板窄于这个宽度时，项目配置不再占一列。
- * 与 collab-page.module.css 里 `@container collab-board (max-width: 859px)` 一致。
+ * When the board is narrower than this, project settings no longer take a column.
+ * Matches `@container collab-board (max-width: 859px)` in collab-page.module.css.
  */
 const NARROW_BOARD_PX = 860;
 
 /** How often the board refreshes while an association uploads. */
 const PROGRESS_POLL_MS = 1_200;
-/** 看板开着时的刷新间隔：别的成员关联了会话，不用改筛选也能看到。 */
+/** Refresh interval while the board is open: when another member links a session it shows without changing any filter. */
 const BOARD_POLL_MS = 5_000;
 const MAX_PROJECT_NAME_CHARS = 20;
 const MAX_LOCAL_SESSIONS = 500;
-/**
- * 云端每名成员在每个项目内保留的任务数（`CollabLimits.MAX_SESSIONS_PER_MEMBER`），
- * 新建的 Memmy 任务与关联的 Agent 任务共用。超出后按最近交互自动替换。
- */
-const SESSIONS_PER_MEMBER_LIMIT = 20;
 const EMPTY_LINKS: CollabLinks = { groups: [], sessions: [] };
-/** 还没有设定指令时的空值，看板与弹窗共用。 */
+/** Empty value before instructions have been set, shared by the board and the dialog. */
 const EMPTY_PROJECT_INSTRUCTIONS: ProjectInstructions = {
   text: "",
   origin: null,
@@ -127,19 +133,106 @@ const EMPTY_PROJECT_INSTRUCTIONS: ProjectInstructions = {
   updatedAt: null
 };
 /**
- * Member filter inside the tasks tab: anyone, only me, or only the other members.
+ * The board is grouped by member: one section for you and one for each other member. Task rows no longer carry a nickname, since every row in a section belongs to the same member.
+ * Nickname rather than userId is the key, the same convention as avatar color (`memberColor`): one name has the same color in a section header and in the @ menu.
  */
-type MemberFilter = "all" | "me" | "others";
-
-/** What the session list is asked for. */
-function sessionMemberParam(member: MemberFilter): { member?: "me" | "others" } {
-  return member === "me" || member === "others" ? { member } : {};
+interface MemberGroup {
+  /** `me` or `member:<nickname>`. */
+  key: string;
+  /** Name written in the section header; your own section uses the nickname from the cloud and falls back to "you" only when it is missing. */
+  name: string;
+  mine: boolean;
+  sessions: CollabProjectSession[];
+  /** Most recent activity of this section: members are ordered by it when the board first opens. */
+  latestAt: string;
 }
 
-/** 看板的内容分区：现在只有「任务」。 */
-type BoardTab = "tasks";
+/** Descending by recency: the cloud does not guarantee an order, so each section sorts once itself. */
+function byRecentActivity(left: CollabProjectSession, right: CollabProjectSession): number {
+  return (right.lastActiveAt ?? "").localeCompare(left.lastActiveAt ?? "");
+}
 
-/** 看板上的一行：一条项目任务。 */
+/** A member on the board: one entry from the project member list. Someone invited who has not shared any task still gets a section, so sections cannot be derived from tasks alone. */
+interface BoardMember {
+  userId: string;
+  name: string;
+  mine: boolean;
+}
+
+/** Keep the old array while the member list is unchanged, so the board does not redraw on every poll. */
+function sameMembers(left: readonly BoardMember[], right: readonly BoardMember[]): boolean {
+  return left.length === right.length
+    && left.every((member, index) => member.userId === right[index]?.userId && member.name === right[index]?.name && member.mine === right[index]?.mine);
+}
+
+/**
+ * Turn the tasks read once into sections by person, then add members who have joined but shared nothing yet.
+ * Deriving sections from tasks alone would make an invited member who is still watching disappear from the board, leaving no sign of who is in the project.
+ * Section order is not decided here; the board fixes it once as "you first, the rest by first appearance".
+ */
+function groupByMember(sessions: readonly CollabProjectSession[], members: readonly BoardMember[] = []): MemberGroup[] {
+  const mine: CollabProjectSession[] = [];
+  const others = new Map<string, CollabProjectSession[]>();
+  for (const session of sessions) {
+    if (session.mine) {
+      mine.push(session);
+      continue;
+    }
+    const name = session.memberName || "";
+    const list = others.get(name);
+    if (list) list.push(session);
+    else others.set(name, [session]);
+  }
+  const groups: MemberGroup[] = [];
+  if (mine.length) {
+    const sorted = [...mine].sort(byRecentActivity);
+    groups.push({ key: "me", name: sorted[0]!.memberName || "", mine: true, sessions: sorted, latestAt: sorted[0]!.lastActiveAt ?? "" });
+  }
+  for (const [name, list] of others) {
+    const sorted = [...list].sort(byRecentActivity);
+    groups.push({ key: `member:${name}`, name, mine: false, sessions: sorted, latestAt: sorted[0]!.lastActiveAt ?? "" });
+  }
+  // Members who have joined but have no tasks yet still get a section (with 0 tasks), yourself included.
+  for (const member of members) {
+    if (member.mine) {
+      if (!groups.some((group) => group.mine)) {
+        groups.push({ key: "me", name: member.name, mine: true, sessions: [], latestAt: "" });
+      }
+      continue;
+    }
+    const name = member.name || "";
+    if (groups.some((group) => !group.mine && group.name === name)) continue;
+    groups.push({ key: `member:${name}`, name, mine: false, sessions: [], latestAt: "" });
+  }
+  return groups;
+}
+
+/**
+ * The board has a single list: the tasks a project shares. Assist does not open a place of its own on the board; requests start on member section headers and history lives in project settings.
+ */
+
+/** Keep the original array while the content is unchanged, so the board need not redraw on every 5 second poll. */
+function sameAssistThreads(left: readonly AssistThread[], right: readonly AssistThread[]): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+const NO_ASSIST_THREADS: AssistThread[] = [];
+const NO_ASSIST_LIMIT: { maxThreads: number | null; prunedAt: string | null } = { maxThreads: null, prunedAt: null };
+
+/** Assists that were never executed: every request was denied, withdrawn or expired, so only a request row remains. */
+export function assistNeverRan(thread: AssistThread): boolean {
+  return thread.requests.length > 0
+    && thread.requests.every((request) => request.status === "rejected" || request.status === "cancelled" || request.status === "expired");
+}
+
+/** Assists waiting on you: you are the executor, the latest request is waiting for your confirmation, or is waiting for a grant while none is in effect. */
+export function assistWaitsForMe(thread: AssistThread): boolean {
+  if (!thread.executor.mine) return false;
+  if (thread.status === "confirm") return true;
+  return thread.status === "pending" && !thread.requests[0]?.autoRun;
+}
+
+/** One task row: assist is no longer listed on the board, so only tasks remain here. */
 type BoardRow = { kind: "session"; at: string; session: CollabProjectSession };
 
 /** How an agent organizes its sessions, which names the groups in the picker. */
@@ -277,14 +370,14 @@ function startOfLocalDay(moment: Date): number {
   return new Date(moment.getFullYear(), moment.getMonth(), moment.getDate()).getTime();
 }
 
-/** Monday of the week the moment falls in: 本周 starts there, as the list calls it. */
+/** Monday of the week the moment falls in: "this week" starts there, as the list calls it. */
 function startOfLocalWeek(moment: Date): number {
   const start = new Date(moment.getFullYear(), moment.getMonth(), moment.getDate());
   start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
   return start.getTime();
 }
 
-/** Which day the row belongs to: 今天, 昨天, earlier in this week, or 更早. */
+/** Which day the row belongs to: today, yesterday, earlier this week, or older. */
 export function taskDayGroup(value: string | null, now: Date = new Date()): TaskDayGroup {
   const time = value ? Date.parse(value) : NaN;
   // A row with no usable time is grouped last rather than at the top, where it would look newest.
@@ -314,7 +407,7 @@ export function taskStamp(value: string | null, now: Date = new Date()): TaskSta
   return { kind: "date", month: date.getMonth() + 1, day: date.getDate() };
 }
 
-/** The stamp in the current language: 14:32, 昨天, or 10月26日. */
+/** The stamp in the current language: 14:32, yesterday, or 26 October. */
 export function stampLabel(stamp: TaskStamp | null, t: (key: MessageKey, values?: MessageValues) => string): string {
   if (!stamp) return "";
   if (stamp.kind === "time") return stamp.text;
@@ -327,7 +420,7 @@ export function localSessionKey(session: { sourceId: string; conversationId: str
   return `${session.sourceId}\u0000${session.conversationId}`;
 }
 
-/** 会话行真正用到的字段：这些一样，屏上就没有变化。 */
+/** The fields the session row actually uses: when they are equal nothing changes on screen. */
 function sessionSignature(session: CollabProjectSession): string {
   return [
     session.id,
@@ -344,8 +437,8 @@ function sessionSignature(session: CollabProjectSession): string {
 }
 
 /**
- * 云端每次返回都是新对象，直接写回会让看板白重画一次。内容一致时返回值告诉调用方「不用写」。
- * 只比较画面上真正用到的字段，够用且比整串 JSON 便宜。
+ * The cloud returns a new object every time and writing it back would make the board redraw for nothing. When the content matches, the return value tells the caller not to write.
+ * Only the fields actually used on screen are compared, which is enough and cheaper than comparing whole JSON strings.
  */
 function sameSessionPage(current: CollabSessionPage | null, next: CollabSessionPage): boolean {
   if (!current || current.total !== next.total) return false;
@@ -358,7 +451,7 @@ function sameSessionPage(current: CollabSessionPage | null, next: CollabSessionP
   return true;
 }
 
-/** 上传进度也一样：四个数没变就不必重画进度条。 */
+/** Upload progress works the same way: when the four numbers are unchanged the progress bar need not be redrawn. */
 function sameSyncProgress(current: CollabSyncProgress | null, next: CollabSyncProgress | null): boolean {
   if (current === next) return true;
   if (!current || !next) return false;
@@ -368,62 +461,34 @@ function sameSyncProgress(current: CollabSyncProgress | null, next: CollabSyncPr
     && current.failed === next.failed;
 }
 
-/**
- * 已经看过“成员任务可以用 @ 引用”提示的项目。按项目记：同一个人在不同项目里都需要知道这件事，
- * 同一个项目看一次就够。读失败（隐私模式、旧数据）当没看过，宁可多提示一次也不报错。
- */
-const CONTEXT_TIP_STORAGE_KEY = "memmy.collab.contextTipSeen";
-const CONTEXT_TIP_STORAGE_LIMIT = 100;
-
-function readContextTipSeen(): string[] {
-  try {
-    const raw = window.localStorage.getItem(CONTEXT_TIP_STORAGE_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeContextTipSeen(seen: string[]): void {
-  try {
-    window.localStorage.setItem(
-      CONTEXT_TIP_STORAGE_KEY,
-      JSON.stringify(seen.slice(-CONTEXT_TIP_STORAGE_LIMIT))
-    );
-  } catch {
-    // 存不下就只在本次会话里生效，不影响任务列表。
-  }
-}
-
-/** 空值常量：wrapper 每次都要读一遍全局状态，不能每次现造空数组把 memo 冲掉。 */
+/** Empty value constant: the wrapper reads global state every time, and a freshly built empty array would drop the memo. */
 const NO_PROJECTS: MemmyAgentProject[] = [];
 const NO_TASKS: AgentTaskView[] = [];
-/** 还没关联任何其他 Agent 时的空列表：常量的空数组，不会把看板的 memo 冲掉。 */
+/** Empty list before any other Agent is linked: a constant empty array that does not drop the board's memo. */
 const NO_ADDED_AGENTS: AddedAgent[] = [];
 
 /**
  * The page entry: reads the two lists from app state and hands them to the board.
- * 看板只用到这两份数据。全局状态的其余部分（消息流、连接状态、界面开关）每变一次都会换掉 context 的
- * value，所以真正干活的看板是 memo 的：后台有任务输出时，它不该跟着每个事件重画一遍。
+ * The board uses only these two pieces of data. Every change in the rest of the global state (message stream, connection state, UI switches) replaces the context
+ * value, so the board that does the real work is memoized: while a task streams in the background it must not redraw for every event.
  */
 export function CollabPage() {
-  // 看板只用到这两份数据。全局状态的其余部分（消息流、连接状态、界面开关）每变一次都会换掉 context 的
-  // value，所以真正干活的看板必须是 memo 的：后台有任务输出时，它不该跟着每个事件重画一遍。
+  // The board uses only these two pieces of data. Every change in the rest of the global state (message stream, connection state, UI switches) replaces the context
+  // value, so the board that does the real work must be memoized: while a task streams in the background it must not redraw for every event.
   const appState = useOptionalAppState();
   const projects = appState?.state.agent.projects ?? NO_PROJECTS;
   const tasks = appState?.state.agent.tasks ?? NO_TASKS;
-  /** API Key 模式没有云端账号：看板只显示本机项目与任务，不读共享列表、不出现成员与共享入口。 */
+  /** API Key mode has no cloud account: the board shows only local projects and tasks, does not read the shared list, and shows no members or sharing entry. */
   const collabEnabled = collabEnabledFor(appState?.state.bootstrap?.app.userMode);
-  // dispatch 的引用是稳定的，当作 prop 传下去不会把 memo 冲掉。
+  // The dispatch reference is stable, so passing it down as a prop does not drop the memo.
   const dispatch = appState?.dispatch ?? null;
-  // 读最新的 agent 状态靠 ref：把它写进依赖会让回调每次都换新，看板就会跟着后台每条流式输出重画。
+  // The latest agent state is read through a ref: putting it in the dependencies would replace the callback every time and make the board redraw with every streaming output in the background.
   const agentRef = useRef(appState?.state.agent ?? null);
   agentRef.current = appState?.state.agent ?? null;
   /**
-   * 继续任务：在同一个项目下开一条新任务，并把被继续的那条任务作为引用带进去。
-   * 步骤与侧栏「＋」一致（新建草稿、指定项目目标、切到对话页），只是多带一个引用片；
-   * 引用沿用 @ 引用的同一套存储，落地后就是一个可移除的引用，由使用者说明要继续做什么。
+   * Continue a task: open a new task under the same project and carry the continued task into it as a reference.
+   * The steps match the "+" in the sidebar (create the draft, set the project goal, switch to the chat page), only with an extra reference fragment;
+   * the reference reuses the same storage as @ references, so once it lands it is a removable reference and the user states what to continue.
    */
   const onContinueTask = useCallback((projectId: string, mention: ComposerMention | null) => {
     const agent = agentRef.current;
@@ -445,6 +510,25 @@ export function CollabPage() {
     }
     dispatch(appActions.navigate("/main"));
   }, [dispatch]);
+  /**
+   * Ask a member to assist: the same draft path as "continue task", only with an assist target added.
+   * Clicking the avatar means "ask her this time", so no confirmation page sits in between; the chip at the bottom left of the composer can be removed, and removing it falls back to Memmy itself.
+   */
+  const onAskMember = useCallback((projectId: string, member: { userId: string; name: string; projectName: string }) => {
+    const agent = agentRef.current;
+    if (!dispatch || !agent) return;
+    const createsDraft = shouldCreateNewAgentDraft(agent);
+    const nextRequestId = createsDraft ? agent.newChatRequestId + 1 : agent.newChatRequestId;
+    const scopeKey = agentChatScopeKey(null, nextRequestId);
+    if (createsDraft) {
+      dispatch(agentActions.newChatRequested());
+    } else if (!agent.blankDraftActive) {
+      dispatch(agentActions.blankDraftReopened());
+    }
+    dispatch(agentActions.draftTargetUpdated(scopeKey, { kind: "project", projectId }));
+    dispatch(agentActions.assistTargetUpdated(scopeKey, member));
+    dispatch(appActions.navigate("/main"));
+  }, [dispatch]);
   return (
     <CollabBoard
       dispatch={dispatch}
@@ -452,6 +536,7 @@ export function CollabPage() {
       tasks={tasks}
       collabEnabled={collabEnabled}
       onContinueTask={onContinueTask}
+      onAskMember={onAskMember}
     />
   );
 }
@@ -464,75 +549,106 @@ const CollabBoard = memo(function CollabBoard(props: {
   dispatch: AppStateContextValue["dispatch"] | null;
   projects: MemmyAgentProject[];
   tasks: AgentTaskView[];
-  /** API Key 模式为 false：这一台机器上没有协作项目，看板按纯本机项目工作。 */
+  /** False in API Key mode: this machine has no collaboration projects, so the board works with local projects only. */
   collabEnabled: boolean;
-  /** 在项目下开一条新任务并带上引用；引用为空时就是普通的「在此项目新建任务」。 */
+  /** Open a new task under a project and carry the reference; an empty reference makes it an ordinary "create task in this project". */
   onContinueTask: (projectId: string, mention: ComposerMention | null) => void;
+  /** Ask a member to assist: open a new task and carry this member into the composer as the assist target. */
+  onAskMember: (projectId: string, member: { userId: string; name: string; projectName: string }) => void;
 }) {
-  const { dispatch, projects, tasks, collabEnabled, onContinueTask } = props;
+  const { dispatch, projects, tasks, collabEnabled, onContinueTask, onAskMember } = props;
   const { clients } = useApiClients();
-  const { t, language } = useTranslation();
+  const { t } = useTranslation();
   const collab = useMemo(() => (clients ? createHttpCollabClient(clients.runtimeConfig) : null), [clients]);
   const snapshot = useSyncExternalStore(subscribeCollabProjects, getCollabProjectsSnapshot, getCollabProjectsSnapshot);
-  /** 新手引导：演示正压在这个项目上，项目名、读面板与项目设置都要为它让路。 */
+  /** Guide: the demo is pinned on this project right now, so the project name, the reader panel and project settings all give way to it. */
   const demoGuide = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
   const demoInvitePending = useSyncExternalStore(subscribeDemoGuideInvite, demoGuideInvitePending, demoGuideInvitePending);
   const [page, setPage] = useState<CollabSessionPage | null>(null);
-  const [member, setMember] = useState<MemberFilter>("all");
   /**
-   * 看板当前的分区。现在只有「任务」一项，进入看板与换项目都落回它。
+   * How many tasks each member can share within one project, sent down by the cloud with the list (`collab.limits.sessions-per-member`, 100 by default).
+   * The page does not hardcode the number: after a quota change in Nacos the selection hint and the upload cut follow immediately, and an older backend without the field uses the default.
    */
-  const [boardTab, setBoardTab] = useState<BoardTab>("tasks");
+  const sessionsPerMember = page?.sessionsPerMember ?? DEFAULT_SESSIONS_PER_MEMBER;
+  /**
+   * How many rows each section shows beyond the default {@link MEMBER_GROUP_ROWS}, adding {@link MEMBER_GROUP_STEP} per click.
+   * `collapsedGroups` collapses a whole section down to its header. Both are keyed by section key and cleared when the project changes.
+   */
+  const [revealedRows, setRevealedRows] = useState<Map<string, number>>(new Map());
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  /**
+   * Section order: you always come first, the rest follow the order of first appearance.
+   * The 5 second poll must not reorder them, otherwise the section being read is pushed away as soon as another member uploads. Recomputed when the project changes.
+   */
+  const groupOrderRef = useRef<{ scope: string | null; order: Map<string, number> }>({ scope: null, order: new Map() });
+  /**
+   * Which project's task list is currently shown. The search term and the expanded sections belong to it.
+   */
   const [query, setQuery] = useState("");
+
   const [searchDraft, setSearchDraft] = useState("");
-  const [pageIndex, setPageIndex] = useState(0);
   const [reading, setReading] = useState<{ session: CollabProjectSession; turns: CollabSessionTurn[] } | null>(null);
+  /**
+   * Assist inside the project: one row per investigation, visible only to the requester and the executor (the cloud filters by the person).
+   * When the executor picked an external Agent, or when the requester opens it, the details expand on the right; assists run by Memmy go straight into that task.
+   */
+  const [assistThreads, setAssistThreads] = useState<AssistThread[]>(NO_ASSIST_THREADS);
+  /** Project quota notice: when earlier assists were dropped for exceeding the quota within the last 30 days, the assist history in project settings says so. */
+  const [assistLimit, setAssistLimit] = useState<{ maxThreads: number | null; prunedAt: string | null }>(NO_ASSIST_LIMIT);
+  /** The assist history dialog in project settings: it lists the assists of this project I took part in, and clicking one opens the details on the right. */
+  const [assistRecordsOpen, setAssistRecordsOpen] = useState(false);
+  const [assistDetailId, setAssistDetailId] = useState<string | null>(null);
+  const assistFocus = useSyncExternalStore(subscribeAssistFocus, getAssistFocus, getAssistFocus);
   const [readingId, setReadingId] = useState<string | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   /**
-   * 「在其他 Agent 中使用协作项目」的授权：只在「关联会话」里就地发生，未授权时那个弹窗先给授权说明。
+   * The grant for "use collaboration projects in other Agents": it only happens in place inside "link sessions", and without it that dialog shows the authorization explanation first.
    */
   const [agentAccess, setAgentAccess] = useState<CollabAgentAccessView | null>(null);
   /** Choosing which of the project's own Memmy sessions members may read. */
   const [taskPickerOpen, setTaskPickerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  /** 看板右侧的项目配置：指令等项目的配置项在这里查看与编辑，与侧栏无关。 */
+  /** Project settings on the right of the board: instructions and other project settings are viewed and edited here, unrelated to the sidebar. */
   const [configOpen, setConfigOpen] = useState(true);
-  /** 用户手动收起或展开后，不再随宽度自动开关。换项目时清掉。 */
+  /** After the user collapses or expands it manually it no longer opens and closes with the width. Cleared when the project changes. */
   const configTouchedRef = useRef(false);
   const pageRef = useRef<HTMLDivElement>(null);
-  /** 看板当前展示的项目指令：本机项目读本机文件，协作项目用云端列表里的内容。 */
+  /** Project instructions the board currently shows: local projects read a local file, collaboration projects use the content from the cloud list. */
   const [instructions, setInstructions] = useState<ProjectInstructions>(EMPTY_PROJECT_INSTRUCTIONS);
   const [instructionsOpen, setInstructionsOpen] = useState(false);
-  /** 项目关联的知识库：只影响本项目的检索，成员都能关联，解除限本人添加或所有者、管理员。 */
+  /** Knowledge bases linked to the project: they only affect retrieval in this project. Any member can link one; unlinking is limited to the member who added it, or the owner and admins. */
   const [knowledge, setKnowledge] = useState<CollabKnowledgeView | null>(null);
   const [knowledgeOpen, setKnowledgeOpen] = useState(false);
-  const [knowledgeManageOpen, setKnowledgeManageOpen] = useState(false);
-  /** 「邀请」in the header and「项目成员」in the sidebar menu open the same dialog. */
+  /** "Invite" in the header and "project members" in the sidebar menu open the same dialog. */
   const [membersOpen, setMembersOpen] = useState(false);
-  /** 待审核的加入申请数：弹窗没开时也轮询，别人提交申请后「邀请」入口上直接出现角标。 */
+  /** Number of pending join requests: polled even when the dialog is closed, so a badge appears on the invite entry as soon as someone applies. */
   const [pendingRequests, setPendingRequests] = useState(0);
+  /**
+   * The project member list: sections are derived not only from tasks but also filled from this list, so someone who joined with no tasks yet still gets a section.
+   * Read in the same request as the pending count, so no extra endpoint is called.
+   */
+  const [boardMembers, setBoardMembers] = useState<readonly BoardMember[]>([]);
   const [deleting, setDeleting] = useState<CollabProjectSession | null>(null);
-  /** 多选删除：进入选择模式后勾选本人的任务，一次移除。 */
+  /** The assist to delete in the assist view: deleting only removes it from your own list, the other side still sees it. */
+  const [deletingAssist, setDeletingAssist] = useState<AssistThread | null>(null);
+  /** Delete selected: enter selection mode, check your own tasks and remove them in one go. */
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  /** "Stop all": after parallel execution the executor may have several running, so confirm once and stop them all. */
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
-  /** 成员首次进入时的单行提示：按项目记录已读，同一个项目只出现一次。 */
-  const [contextTipSeen, setContextTipSeen] = useState<string[]>(() => readContextTipSeen());
   /** Upload progress of a queued association; the list grows while it runs. */
   const [progress, setProgress] = useState<CollabSyncProgress | null>(null);
   /** Bumped when an association is queued, so polling starts without waiting for a filter or page change. */
   const [pollKey, setPollKey] = useState(0);
-  const [refreshing, setRefreshing] = useState(false);
   /** Projects whose tasks were already uploaded for this opening, so filters do not re-upload them. */
   const syncedProjectRef = useRef<Set<string>>(new Set());
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /**
-   * 已关联的 Agent：云端只存生成出来的 source id（added-qoder-…），名字要回本机文件拿。
-   * 任务记录里没有名字可读，所以读别人的任务时用它把「谁的任务」写成人名而不是编号。
+   * Linked Agents: the cloud stores only the generated source id (added-qoder-...), so the name has to be read from local files.
+   * Task records carry no name, so this turns "whose task" into a person name rather than an id when reading someone else's task.
    */
   const [addedAgents, setAddedAgents] = useState<AddedAgent[]>(NO_ADDED_AGENTS);
   useEffect(() => {
@@ -566,8 +682,8 @@ const CollabBoard = memo(function CollabBoard(props: {
   }, []);
 
   /**
-   * 写回一页列表。轮询、手动刷新、上传后重读都走这里：内容与屏上一样就保留原对象，
-   * 让 React 中途退出渲染，也不去动共享 store（否则侧栏会跟着重画）。
+   * Write back one page of the list. Polling, manual refresh and re-reading after an upload all go through here: when the content matches what is on screen the original object is kept,
+   * so React bails out of rendering midway and the shared store is not touched either (otherwise the sidebar would redraw as well).
    */
   const applyPage = useCallback((next: CollabSessionPage) => {
     setPage((current) => (sameSessionPage(current, next) ? current : next));
@@ -578,14 +694,14 @@ const CollabBoard = memo(function CollabBoard(props: {
     if (collab && collabEnabled) void loadCollabProjects(collab);
   }, [collab, collabEnabled]);
 
-  // 收尾弹窗里点了「邀请同事」：打开成员弹窗，那是项目里现有的邀请入口。
+  // "Invite colleagues" clicked in the closing dialog: open the member dialog, which is the existing invite entry of the project.
   useEffect(() => {
     if (!demoInvitePending) return;
     consumeDemoGuideInvite();
     setMembersOpen(true);
   }, [demoInvitePending]);
 
-  // 一次性提示（如新建时云端不可用）停留几秒后自动消失，不需要用户手动关闭。
+  // A one-off notice (such as the cloud being unavailable at creation) disappears after a few seconds and needs no manual dismissal.
   const notice = snapshot.notice;
   useEffect(() => {
     if (notice === null) return;
@@ -601,30 +717,38 @@ const CollabBoard = memo(function CollabBoard(props: {
     // A reload, or a project opened from a link, has no selection yet: the first project keeps the board usable.
     if (project && snapshot.selectedId !== project.id) selectCollabProject(project.id);
   }, [project, snapshot.selectedId]);
-  // 本机模式下共享列表不加载：即便上一次登录的记录还在内存里，这里也不认它。
+  // In local mode the shared list is not loaded: even if the record of a previous sign-in is still in memory, it is ignored here.
   const shared = collabEnabled ? sharedProjectFor(snapshot.projects, project?.id) : null;
   const sharedId = shared?.id ?? null;
+  /**
+   * "People you can ask right now": the cloud only reports members who turned on "receive assist requests" in the project list.
+   * You are not listed here even when you receive requests, since nobody asks themselves for assist.
+   */
+  const assistReceivers = useMemo(
+    () => (shared?.assistReceivers ?? []).filter((member) => !member.mine),
+    [shared]
+  );
   const projectId = project?.id ?? null;
-  /** 演示是否正压在这个项目上：是的话授权询问、就地面片提示与离开引导都要另走一套。 */
+  /** Whether the demo is pinned on this project: if so, the grant prompt, the in-place notice and leaving the guide all take their own path. */
   const demoActive = demoGuide.status === "active" && projectId !== null && demoGuide.localProjectId === projectId;
   /**
-   * 演示还占着这个项目的界面：进行中，或者刚走完、完成弹窗还开着。
-   * 授权询问要等它彻底收场——点「完成」之后，或「邀请同事」的弹窗关掉之后。
+   * The demo still holds the UI of this project: it is running, or it just finished and the completion dialog is still open.
+   * The grant prompt waits until it is fully over, either after "done" is clicked or after the "invite colleagues" dialog closes.
    */
   const demoOwnsProject = demoGuide.status !== "ended" && projectId !== null && demoGuide.localProjectId === projectId;
   const demoMemberName = demoGuide.memberName;
-  /** 现在是导览「关联会话」那一站：弹窗要打开，未授权时先展示授权说明。 */
+  /** The guide is currently on the "link sessions" stop: the dialog opens, and shows the authorization explanation first when there is no grant. */
   const demoPickPhase = demoActive && demoGuide.phase === "tour-associate-pick";
 
-  /** 读一次授权状态：看板要据此决定「关联任务」是列任务还是给授权说明。 */
+  /** Read the grant state once: the board uses it to decide whether "linked tasks" lists tasks or shows the authorization explanation. */
   const refreshAgentAccess = useCallback(async () => {
     if (!collab || !collabEnabled) return;
-    // 旧后端/测试替身没有这个接口：拿不到就按已授权处理，行为与升级前一致。
+    // Older backends and test doubles lack this endpoint: when it cannot be read, treat it as granted and keep the behavior of the previous version.
     try {
       const view = await collab.getAgentAccess();
       if (view) setAgentAccess(view);
     } catch {
-      // 未授权状态读不出来时不做任何拦截，避免一个接口失败堵住整个看板。
+      // When the ungranted state cannot be read, nothing is blocked, so one failing endpoint does not stall the whole board.
     }
   }, [collab, collabEnabled]);
 
@@ -633,18 +757,18 @@ const CollabBoard = memo(function CollabBoard(props: {
   }, [refreshAgentAccess, sharedId]);
 
   /**
-   * 打开「关联会话」前再读一次授权状态：授权是唯一入口之后，在设置里授权完回来的人
-   * 不该再被那张授权说明挡一次。
+   * Read the grant state again before opening "link sessions": after authorization became the only entry, people who granted it in settings and came back
+   * should not be stopped by that explanation again.
    */
   useEffect(() => {
     if (pickOpen) void refreshAgentAccess();
   }, [pickOpen, refreshAgentAccess]);
 
   /**
-   * 「关联会话」里就地授权：装完立刻刷新状态，弹窗自己会重新读列表。
+   * Granting in place inside "link sessions": refresh the state right after installation and the dialog re-reads the list itself.
    *
-   * 个别 Agent 装不上只出一句提醒（原来那张「已在 N 个 Agent 中安装」的结果页已经去掉），
-   * 详情与重试仍在「设置 → 偏好 → 协作项目」里。
+   * When a single Agent cannot be installed only a notice appears (the previous result page saying "installed in N Agents" is gone),
+   * and details and retry remain under "settings, preferences, collaboration projects".
    */
   const grantAccessInPlace = useCallback(async (): Promise<boolean> => {
     if (!collab) return false;
@@ -662,10 +786,10 @@ const CollabBoard = memo(function CollabBoard(props: {
   }, [collab, showToast, t]);
 
   /**
-   * 引导「关联会话」那一站的授权：由看板就地发起，与弹窗里那个「授权并查看」是同一套。
+   * Granting on the "link sessions" stop of the guide: started from the board in place, the same set as "authorize and view" in the dialog.
    *
-   * 授权完成就通知引导开始扫；没成则退回门帘并报原因，卡片上给「再试一次」与「跳过这一站」。
-   * `granting` 就是「正在跑」：跑完之前不会再发一次。
+   * Once granted the guide is told to start scanning; on failure the guide steps back to the curtain and reports the reason, and the card offers "try again" and "skip this stop".
+   * `granting` means "currently running": it is not sent twice before it finishes.
    */
   const demoGranting = demoPickPhase && demoGuide.scan.status === "granting";
   const demoGrantRunRef = useRef(false);
@@ -681,7 +805,7 @@ const CollabBoard = memo(function CollabBoard(props: {
     })();
   }, [demoGranting, grantAccessInPlace, t]);
 
-  // 宽看板默认展开配置；窄到放不下时先收起。用户点过收起或展开之后，以他的选择为准。
+  // A wide board expands settings by default and collapses them when too narrow. Once the user collapsed or expanded them manually, that choice wins.
   useLayoutEffect(() => {
     configTouchedRef.current = false;
     const page = pageRef.current;
@@ -714,18 +838,18 @@ const CollabBoard = memo(function CollabBoard(props: {
   }, [projectId, snapshot.taskPickerFor]);
 
   /**
-   * 项目指令由所有者与管理员维护；仅在本机的项目没有其他成员，本机的人就是所有者。
-   * 协作项目的指令以云端为准，注入由协作侧自己的钩子完成，看板只负责展示与保存。
+   * Project instructions are maintained by the owner and admins; a project that exists only on this machine has no other members, so the person on this machine is the owner.
+   * Instructions of a collaboration project come from the cloud, injection is done by the collaboration side's own hook, and the board only displays and saves them.
    */
   const canEditInstructions = !shared || shared.role === "owner" || shared.role === "admin";
   const instructionsDirectory = project?.rootPath ?? null;
   const runtimeConfig = clients?.runtimeConfig ?? null;
-  /** 云端列表里的指令：协作项目的权威内容。 */
+  /** Instructions from the cloud list: the authoritative content of a collaboration project. */
   const sharedInstructions = shared?.instructions ?? "";
   const runtimeBaseUrl = runtimeConfig?.baseUrl ?? null;
 
-  // 协作项目不读本机项目指令：那是另一套按文件夹归属的存储，读它会拿到别人的指令或本机旧镜像。
-  // 本机项目照旧读本机文件。依赖都是基本类型，客户端对象每次渲染可能都是新的。
+  // A collaboration project does not read local project instructions: that is another store keyed by folder, and reading it would pick up someone else's instructions or a stale local mirror.
+  // A local project keeps reading its local file. All of these are primitive dependencies, since a client object may be new on every render.
   useEffect(() => {
     if (sharedId) {
       setInstructions({ ...EMPTY_PROJECT_INSTRUCTIONS, text: sharedInstructions, cloudProjectId: sharedId });
@@ -750,8 +874,8 @@ const CollabBoard = memo(function CollabBoard(props: {
   }, [instructionsDirectory, runtimeBaseUrl, sharedId, sharedInstructions]);
 
   /**
-   * 保存指令：协作项目写云端（权限也在云端判定），后端把内容缓存到协作侧自己的文件；
-   * 仅在本机的项目直接写本机文件。保存后对此后开始的任务生效。
+   * Save instructions: a collaboration project writes to the cloud (permissions are decided there as well) and the backend caches the content in a file of its own;
+   * a project that exists only on this machine writes its local file. The save takes effect for tasks started afterwards.
    */
   async function saveInstructions(text: string): Promise<void> {
     if (sharedId && collab) {
@@ -767,8 +891,8 @@ const CollabBoard = memo(function CollabBoard(props: {
   }
 
   /**
-   * 项目配置打开时读一次关联的知识库。云端没实现这组接口（旧版本）时按「没有关联」显示，
-   * 不影响指令与看板的其它部分。
+   * Read the linked knowledge bases once when project settings open. When the cloud does not implement this set of endpoints (an older version) it shows "none linked",
+   * which does not affect instructions or the rest of the board.
    */
   useEffect(() => {
     if (!configOpen || !sharedId || !collab) {
@@ -788,33 +912,33 @@ const CollabBoard = memo(function CollabBoard(props: {
     };
   }, [configOpen, sharedId, collab]);
 
-  /** 关联一个知识库：加入后本项目全体成员的 Agent 都能检索到它。 */
+  /** Link a knowledge base: once added, the Agents of all members in this project can retrieve from it. */
   async function addKnowledge(baseId: string): Promise<void> {
     if (!sharedId || !collab) return;
     const view = await collab.addKnowledge(sharedId, baseId);
     setKnowledge(view);
   }
 
-  /** 解除关联：权限由云端判定，被拒绝时把原因显示出来。 */
+  /** Unlink: permissions are decided by the cloud, and the reason is shown when it is refused. */
   async function removeKnowledge(baseId: string): Promise<void> {
     if (!sharedId || !collab) return;
     setKnowledge(await collab.removeKnowledge(sharedId, baseId));
   }
 
-  // One request builds every page: the query and the member filter decide what `total` counts.
+  // Read back the tasks of the whole project at once: the cloud already returns them as a whole, so paging would only slice on the client and cut one section into two.
   useEffect(() => {
     if (!collab || !sharedId) {
       setPage(null);
       return;
     }
     let cancelled = false;
-    const first = pageIndex === 0 && !query;
+    const first = !query;
     if (first) setPage(null);
     const load = async () => {
       try {
         // The list is read first: waiting for an upload that may be queued behind other work is what made the
         // board sit on "loading". The upload starts in parallel and the next poll picks up what it adds. It runs
-        // once per board opening and only for this project, so a search or a page change never re-uploads.
+        // once per board opening and only for this project, so a search never re-uploads.
         if (!syncedProjectRef.current.has(sharedId)) {
           syncedProjectRef.current.add(sharedId);
           void collab.syncSessions({ tasksOnly: true, projectId: sharedId })
@@ -822,10 +946,7 @@ const CollabBoard = memo(function CollabBoard(props: {
             .catch(() => undefined);
         }
         const result = await collab.listSessions(sharedId, {
-          ...(query ? { query } : {}),
-          ...sessionMemberParam(member),
-          offset: pageIndex * SESSION_PAGE_SIZE,
-          limit: SESSION_PAGE_SIZE
+          ...(query ? { query } : {})
         });
         if (cancelled) return;
         applyPage(result);
@@ -837,7 +958,7 @@ const CollabBoard = memo(function CollabBoard(props: {
     return () => {
       cancelled = true;
     };
-  }, [applyPage, collab, sharedId, query, member, pageIndex, showToast]);
+  }, [applyPage, collab, sharedId, query, showToast]);
 
   /**
    * Called once the background upload of this project's own tasks finishes, so a task finished moments ago shows
@@ -846,40 +967,30 @@ const CollabBoard = memo(function CollabBoard(props: {
   const refreshAfterUploadRef = useRef<() => void>(() => undefined);
   const refreshAfterUpload = useCallback(() => {
     if (!collab || !sharedId) return;
-    void collab.listSessions(sharedId, {
-      ...(query ? { query } : {}),
-      ...sessionMemberParam(member),
-      offset: pageIndex * SESSION_PAGE_SIZE,
-      limit: SESSION_PAGE_SIZE
-    })
+    void collab.listSessions(sharedId, { ...(query ? { query } : {}) })
       .then((result) => applyPage(result))
       .catch(() => undefined);
-  }, [applyPage, collab, sharedId, query, member, pageIndex]);
+  }, [applyPage, collab, sharedId, query]);
   refreshAfterUploadRef.current = refreshAfterUpload;
 
-  /** Re-reads the current page without blanking it, so rows arrive instead of the board flickering. */
+  /** Re-reads the list without blanking it, so rows arrive instead of the board flickering. */
   const refreshSessions = useCallback(async (projectId: string) => {
     if (!collab) return;
     try {
-      const result = await collab.listSessions(projectId, {
-        ...(query ? { query } : {}),
-        ...sessionMemberParam(member),
-        offset: pageIndex * SESSION_PAGE_SIZE,
-        limit: SESSION_PAGE_SIZE
-      });
+      const result = await collab.listSessions(projectId, { ...(query ? { query } : {}) });
       applyPage(result);
     } catch {
-      // A failed refresh keeps the last page; the next poll retries.
+      // A failed refresh keeps the last list; the next poll retries.
     }
-  }, [applyPage, collab, member, pageIndex, query]);
+  }, [applyPage, collab, query]);
 
   // While the board is open, keep the list current. An upload polls quickly; otherwise a slower pass picks up
-  // a session another member associated, without waiting for a filter or page change.
+  // a session another member associated, without waiting for a search.
   useEffect(() => {
     if (!collab || !sharedId) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    /** 上一次看到的「是否在上传」，窗口隐藏时据此决定回到前台后多久再查。 */
+    /** Whether uploading was seen last time, used to decide how soon to check again after the window comes back from the background. */
     let uploading = false;
 
     const schedule = (running: boolean) => {
@@ -888,14 +999,14 @@ const CollabBoard = memo(function CollabBoard(props: {
     };
 
     const tick = async () => {
-      // 窗口在后台就没人看得到这次结果：不查、不写，等着回来那一下补上。
+      // Nobody can see the result while the window is in the background: skip the read and the write, and catch up when it returns.
       if (document.hidden) {
         schedule(uploading);
         return;
       }
       const [next, listing] = await Promise.all([
         collab.getSyncProgress(sharedId).catch(() => null),
-        collab.listSessions(sharedId, { ...sessionMemberParam(member), ...(query ? { query } : {}), offset: pageIndex * SESSION_PAGE_SIZE, limit: SESSION_PAGE_SIZE }).catch(() => null)
+        collab.listSessions(sharedId, { ...(query ? { query } : {}) }).catch(() => null)
       ]);
       if (cancelled) return;
       if (listing) applyPage(listing);
@@ -904,7 +1015,7 @@ const CollabBoard = memo(function CollabBoard(props: {
       schedule(uploading);
     };
 
-    // 切回窗口时立刻补一次：后台跳过的那几拍不会让人先看到旧列表。
+    // Read once immediately when the window comes back, so the polls skipped in the background do not leave the old list on screen.
     const refreshNow = () => {
       if (cancelled || document.hidden) return;
       if (timer) clearTimeout(timer);
@@ -929,16 +1040,17 @@ const CollabBoard = memo(function CollabBoard(props: {
       document.removeEventListener("visibilitychange", refreshNow);
       if (timer) clearTimeout(timer);
     };
-  }, [applyPage, collab, sharedId, member, query, pageIndex, pollKey]);
+  }, [applyPage, collab, sharedId, query, pollKey]);
 
-  // 换一个项目就从头算角标，不把上个项目的待审核数带到这个项目上。
+  // Start counting badges from scratch when the project changes, without carrying the pending count and members of the previous project over.
   useEffect(() => {
     setPendingRequests(0);
+    setBoardMembers([]);
   }, [sharedId]);
 
   /**
-   * 弹窗关着时也读一次待审核的申请：别人在本机之外提交申请后，「邀请」入口上直接出现角标，
-   * 不用先打开弹窗才知道。弹窗开着时由弹窗自己轮询，这里让位。
+   * Read pending join requests once even while the dialog is closed, so a badge appears on the invite entry as soon as someone applies from outside this machine, without
+   * opening the dialog first. While the dialog is open it polls itself and this call gives way.
    */
   useEffect(() => {
     if (!collab || !sharedId || membersOpen) return;
@@ -954,10 +1066,12 @@ const CollabBoard = memo(function CollabBoard(props: {
         const view = await collab.listMembers(sharedId);
         if (cancelled) return;
         setPendingRequests(view.canManage ? view.requests.length : 0);
-        // 不是所有者或管理员就没有可审核的申请，学到这一点后本窗口不再查。
+        // Member list and badge read back in the same request: the board uses them to keep a row for people without tasks.
+        setBoardMembers((current) => (sameMembers(current, view.members) ? current : view.members));
+        // Without owner or admin rights there is nothing to review, and once that is known this window stops asking.
         if (!view.canManage) return;
       } catch {
-        // 云端暂时不可用：下一轮再试，角标保留上一份结果。
+        // The cloud is temporarily unavailable: try again on the next round and keep the previous badge result.
       }
       if (!cancelled) timer = setTimeout(() => void tick(), MEMBER_REQUESTS_POLL_MS);
     };
@@ -969,28 +1083,59 @@ const CollabBoard = memo(function CollabBoard(props: {
     };
   }, [collab, sharedId, membersOpen]);
 
-  const refreshBoard = useCallback(async () => {
-    if (!sharedId || refreshing) return;
-    setRefreshing(true);
+  /** Read the assists of the project once; when the content is unchanged nothing is written and the board does not redraw with the poll. */
+  const refreshAssists = useCallback(async () => {
+    if (!collab || !sharedId) return;
     try {
-      // 刷新就是重读任务列表。
-      await refreshSessions(sharedId);
-    } finally {
-      setRefreshing(false);
+      const view = await collab.assistThreads(sharedId);
+      setAssistThreads((current) => (sameAssistThreads(current, view.threads) ? current : view.threads.length ? view.threads : NO_ASSIST_THREADS));
+      setAssistLimit((current) => (current.maxThreads === view.maxThreads && current.prunedAt === view.prunedAt
+        ? current
+        : { maxThreads: view.maxThreads, prunedAt: view.prunedAt }));
+    } catch {
+      // The cloud does not have this endpoint yet or is temporarily unavailable: the board shows tasks as usual, only without assist entries.
     }
-  }, [refreshSessions, refreshing, sharedId]);
+  }, [collab, sharedId]);
 
-  // 换项目回到「任务」：上一个项目的筛选与页码不应该跟到新项目里。
+  // Assists poll with the board like tasks: skipped while the window is in the background and read once immediately when it returns.
   useEffect(() => {
-    setBoardTab("tasks");
+    setAssistThreads(NO_ASSIST_THREADS);
+    setAssistLimit(NO_ASSIST_LIMIT);
+    setAssistRecordsOpen(false);
+    setAssistDetailId(null);
     setSelecting(false);
     setSelected(new Set());
     setOpenMenuId(null);
-  }, [sharedId]);
+    if (!collab || !sharedId) return;
+    void refreshAssists();
+    const timer = setInterval(() => {
+      if (!document.hidden) void refreshAssists();
+    }, BOARD_POLL_MS);
+    const refreshNow = () => {
+      if (!document.hidden) void refreshAssists();
+    };
+    document.addEventListener("visibilitychange", refreshNow);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshNow);
+    };
+  }, [collab, sharedId, refreshAssists]);
+
+  // Arriving from the grant dialog or a notification: expand that assist on the right. Expand once the list is read; when it is not in the list yet, wait for the next round.
+  useEffect(() => {
+    if (!assistFocus || !sharedId || assistFocus.projectId !== sharedId) return;
+    if (!assistThreads.some((thread) => thread.threadId === assistFocus.threadId)) {
+      void refreshAssists();
+      return;
+    }
+    consumeAssistFocus();
+    // The board only has the task list left, so the assist details are laid over it.
+    setAssistDetailId(assistFocus.threadId);
+  }, [assistFocus, sharedId, assistThreads, refreshAssists]);
 
   /**
-   * 演示在这个项目上收场（完成 / 退出 / 离开 / 心跳超时）：立刻重读任务，不等下一轮轮询。
-   * 小饭团离开后成员数变回 1、他的任务消失。
+   * The demo ends on this project (done / exit / leave / heartbeat timeout): re-read tasks and assists immediately instead of waiting for the next poll.
+   * Once the demo member leaves, the member count drops back to 1 and their tasks disappear, while the two assists between you must stay in the list.
    */
   const demoOwnedProjectRef = useRef(false);
   useEffect(() => {
@@ -998,31 +1143,32 @@ const CollabBoard = memo(function CollabBoard(props: {
     demoOwnedProjectRef.current = demoOwnsProject;
     if (!ended || !sharedId) return;
     void refreshSessions(sharedId);
-  }, [demoOwnsProject, sharedId, refreshSessions]);
+    void refreshAssists();
+  }, [demoOwnsProject, sharedId, refreshSessions, refreshAssists]);
 
   useEffect(() => () => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
   }, []);
 
   /**
-   * 导览讲到「关联会话」时，真的把关联弹窗打开。
+   * When the tour reaches "link sessions", actually open the link dialog.
    *
-   * 演示期间人点不了这个弹窗（蒙版遮住整张弹窗）：这里只是把能力摆出来，不勾选、不保存。
-   * 关联会话是整条引导里唯一需要授权的地方：还没授权时弹窗只给授权说明（门帘），
-   * 卡片的「授权并查看」就地授权，装完这里再真的扫一遍本机记录。
+   * During the demo the dialog cannot be clicked (the mask covers the whole dialog): this only presents the capability, and nothing is checked or saved.
+   * Linking sessions is the only place in the whole guide that needs a grant: without it the dialog only shows the authorization explanation (the curtain),
+   * the "authorize and view" button on the card grants in place, and after installation this really scans the local records again.
    */
   const demoPickLocked = demoPickPhase && agentAccess !== null && !agentAccess.granted;
   useEffect(() => {
-    // 只在还没开始时推一次：正在装、装完在扫、扫完与装失败（还带着原因）都不回退。
+    // Push it once and only while it has not started: installing, scanning after installation, scanning finished and installation failure (still with a reason) never fall back.
     if (!demoPickLocked) return;
     if (demoGuide.scan.status !== "idle" && demoGuide.scan.status !== "scanning") return;
     dispatchDemoGuide({ type: "scan-locked" });
   }, [demoPickLocked, demoGuide.scan.status]);
   /**
-   * 弹窗是不是引导打开的那一次。
+   * Whether the dialog is the one the guide opened.
    *
-   * 引导离开这一步（下一步、上一步、跳过、退出、心跳超时）就把它关掉；用户自己点的弹窗不受影响。
-   * 没授权时也照开：门帘就是这一站要给人看的东西。
+   * When the guide leaves this step (next, back, skip, exit, heartbeat timeout) the dialog is closed; dialogs the user opened are unaffected.
+   * It also opens without a grant: the curtain is exactly what this stop has to show.
    */
   const demoPickShownRef = useRef(false);
   useEffect(() => {
@@ -1038,19 +1184,19 @@ const CollabBoard = memo(function CollabBoard(props: {
   }, [demoPickPhase]);
 
   const sessions = page?.sessions ?? null;
-  const filtering = Boolean(query) || member !== "all";
+  const filtering = Boolean(query);
 
   /**
-   * 引导第一步的只读面板要跟着屏开与关。
+   * The read-only panel of guide step one has to follow the screen opening and closing.
    *
-   * 点开成员的任务才进 `reader`；退到 `task-row` 时面板必须关掉，否则它盖住那一行，
-   * 蒙版亮的却是被盖住的位置。从输入框（`compose`）退回 `reader` 时面板要重新打开：
-   * 它不在，`reader-panel` 锚点就没有，蒙版什么也亮不出来（看起来就是引导没了）。
+   * Only clicking a member's task enters `reader`; stepping back to `task-row` must close the panel, otherwise it covers that row
+   * while the mask lights up the covered position. Going back from the composer (`compose`) to `reader` reopens the panel:
+   * without it the `reader-panel` anchor does not exist and the mask lights up nothing, which looks like the guide disappeared.
    */
   const demoMemberSession = demoActive && demoMemberName && sessions
     ? sessions.find((session) => !session.mine && (session.memberName || "") === demoMemberName) ?? null
     : null;
-  /** 已经为哪一条开过一次读面板：读失败时不至于每次重画都再请求一次。 */
+  /** For which row a read panel has already been opened: a failed read then does not request again on every redraw. */
   const demoReaderAttemptRef = useRef<string | null>(null);
   useEffect(() => {
     if (!demoActive) return;
@@ -1061,73 +1207,115 @@ const CollabBoard = memo(function CollabBoard(props: {
       void openSession(demoMemberSession);
       return;
     }
-    // 离开这一屏：下次回来重新读一次，面板开着就关掉。
+    // Leaving this screen: read again on the next visit, and close the panel if it is open.
     demoReaderAttemptRef.current = null;
     if (reading !== null) setReading(null);
   }, [demoActive, demoGuide.phase, demoMemberSession, reading, readingId]);
 
   /**
-   * 筛过之后一条也没有：用一张说明卡片讲清当前为什么是空的。
-   * 搜索优先：有查询词时一律按搜索没匹配来讲，不管成员筛选是什么。
-   * 「我的」那一条里带一个「关联任务」文字按钮，与工具条上的主按钮打开同一个弹窗。
+   * Nothing matched after a search: one explanation card tells why it is empty and offers the way out inside the sentence.
+   * Members are no longer a filter (every person gets a section of their own), so an empty result has a single cause: nothing matched.
    */
-  const filterEmpty = useMemo<{ kind: "search" | "me" | "others"; icon: ReactNode; title: string; body: ReactNode }>(() => {
-    if (query) {
-      return {
-        kind: "search",
-        icon: <Search size={15} />,
-        title: t("collab.sessions.filterEmpty.search.title", { query }),
-        body: t("collab.sessions.filterEmpty.search.body")
-      };
-    }
-    if (member === "me") {
-      return {
-        kind: "me",
-        icon: <User size={15} />,
-        title: t("collab.sessions.filterEmpty.mine.title"),
-        body: (
-          <>
-            {t("collab.sessions.filterEmpty.mine.before")}
-            <button type="button" className={styles.guideAction} onClick={() => setPickOpen(true)}>
-              {t("collab.associate")}
-            </button>
-            {t("collab.sessions.filterEmpty.mine.after")}
-          </>
-        )
-      };
-    }
-    return {
-      kind: "others",
-      icon: <Users size={15} />,
-      title: t("collab.sessions.filterEmpty.others.title"),
-      body: t("collab.sessions.filterEmpty.others.body")
-    };
-  }, [member, query, t]);
+  const filterEmpty = useMemo<{ icon: ReactNode; title: string; body: string }>(() => ({
+    icon: <Search size={15} />,
+    title: t("collab.sessions.filterEmpty.search.title", { query }),
+    body: t("collab.sessions.filterEmpty.search.body")
+  }), [query, t]);
 
-  /** 列表里的行：项目任务。 */
+  /**
+   * The two groups of assist history: those with execution content or still running are listed as usual; those never executed (denied, withdrawn, expired) leave only a request row.
+   * Used only by the assist history in project settings; the board list is unaffected.
+   */
+  const assistGroups = useMemo(() => ({
+    active: assistThreads.filter((thread) => !assistNeverRan(thread)),
+    unrun: assistThreads.filter(assistNeverRan)
+  }), [assistThreads]);
+  /** Assists waiting on you: you are the executor and the request waits for your grant or confirmation (requests that run automatically under a grant do not count). */
+  const waitingAssists = useMemo(() => assistThreads.filter(assistWaitsForMe), [assistThreads]);
+
+  /**
+   * Rows in the list: only project tasks. Assists are visible to two people only, and mixing them into a shared task list would give the two different lists,
+   * so they do not appear there: requests start on member section headers, history lives in project settings, and requests waiting on you are announced above the list separately.
+   */
   const boardRows = useMemo<BoardRow[] | null>(() => {
     if (sessions === null) return null;
-    return sessions.map((session) => ({ kind: "session", at: session.lastActiveAt ?? "", session }));
+    return sessions.map((session) => ({ kind: "session" as const, at: session.lastActiveAt ?? "", session }));
   }, [sessions]);
-  /** 多选能勾的：本页本人的任务。 */
+  const assistDetail = assistDetailId ? assistThreads.find((thread) => thread.threadId === assistDetailId) ?? null : null;
+  /** What multi-select can check: your own tasks on this page. */
   const selectableIds = useMemo(
     () => (page?.sessions ?? []).filter((session) => session.mine).map((session) => session.id),
     [page]
   );
   const allPageSelected = selectableIds.length > 0 && selectableIds.every((id) => selected.has(id));
 
-  const total = page?.total ?? 0;
-  const pageCount = Math.max(1, Math.ceil(total / SESSION_PAGE_SIZE));
+  /**
+   * Requests awaiting a grant open the grant dialog first; other requests open the assist session on the right.
+   */
+  function openAssist(thread: AssistThread) {
+    const latest = thread.requests[0];
+    if (latest && thread.status === "pending" && assistWaitsForMe(thread)) {
+      void requestAssistAuthorization(latest.id).then((opened) => {
+        if (!opened) setAssistDetailId(thread.threadId);
+      });
+      return;
+    }
+    setAssistDetailId(thread.threadId);
+  }
 
-  // A new query or member filter starts again from the first page.
-  useEffect(() => {
-    setPageIndex(0);
-  }, [query, member, sharedId]);
+  /** Whether the originating task is still on this machine: "open the originating task" in the details appears only for tasks that still exist. */
+  const sourceTaskAvailable = useCallback(
+    (chatId: string) => tasks.some((task) => task.chatId === chatId || (task.sessionKey && sessionKeyToChatId(task.sessionKey) === chatId)),
+    [tasks]
+  );
 
-  // Keep the page in range when a deletion or a filter change leaves it past the end.
-  useEffect(() => {
-    if (pageIndex > 0 && pageIndex >= pageCount) setPageIndex(pageCount - 1);
-  }, [pageCount, pageIndex]);
+  /**
+   * Member sections on the board. The order is decided once here: you always come first and the rest follow recent activity.
+   * The decided order is kept in a ref so polls during this visit do not reorder it; only newly appearing people are appended. Recomputed when the project changes.
+   */
+  const memberGroups = useMemo<MemberGroup[]>(() => {
+    // Do not add empty sections while searching: a search returns a batch of tasks, and giving every unmatched member a "0" row would dilute the result.
+    const groups = groupByMember(sessions ?? [], query ? [] : boardMembers);
+    const scope = sharedId ?? project?.id ?? "";
+    if (groupOrderRef.current.scope !== scope) {
+      groupOrderRef.current = { scope, order: new Map() };
+    }
+    const order = groupOrderRef.current.order;
+    const ranked = [...groups].sort((left, right) => Number(right.mine) - Number(left.mine)
+      || right.latestAt.localeCompare(left.latestAt));
+    for (const group of ranked) {
+      if (!order.has(group.key)) order.set(group.key, order.size);
+    }
+    return ranked.sort((left, right) => (order.get(left.key) ?? 0) - (order.get(right.key) ?? 0));
+  }, [boardMembers, project?.id, query, sessions, sharedId]);
+
+  /** Whether any section on the board has tasks: with none, the toolbar needs no collapse entry. */
+  const groupsWithTasks = useMemo(() => memberGroups.some((group) => group.sessions.length > 0), [memberGroups]);
+  /**
+   * "Collapse all / expand all" in the toolbar: sections that can still be collapsed (they have tasks and are currently expanded).
+   * Collapse state is ignored while searching (see renderMemberGroup), so with a search term there is no section to collapse.
+   */
+  const openGroupKeys = useMemo(
+    () => (query
+      ? []
+      : memberGroups.filter((group) => group.sessions.length > 0 && !collapsedGroups.has(group.key)).map((group) => group.key)),
+    [collapsedGroups, memberGroups, query]
+  );
+  /** All sections with tasks are collapsed: the same button then turns into "expand all", since otherwise it would do nothing. */
+  const allGroupsCollapsed = groupsWithTasks && openGroupKeys.length === 0;
+  const groupToggleLabel = allGroupsCollapsed ? t("collab.sessions.expandAll") : t("collab.sessions.collapseAll");
+
+  /**
+   * With no tasks at all, whether the board should lay out member sections: if others are still in the project it should, because this screen answers "who is here and whom can I ask for assist",
+   * and the toolbar already carries the create and link entries, so the body need not repeat them.
+   * Before the member list is read back the member count from the cloud is used, and afterwards the list wins, since the count may be from a previous round.
+   */
+  const boardHasOthers = useMemo(
+    () => (boardMembers.length
+      ? boardMembers.some((member) => !member.mine)
+      : (shared?.memberCount ?? 0) > 1),
+    [boardMembers, shared]
+  );
 
   // Only this project's own tasks: nothing leaves the computer until sharing is on and sessions are chosen.
   const localTasks = useMemo(() => {
@@ -1150,8 +1338,8 @@ const CollabBoard = memo(function CollabBoard(props: {
   }
 
   /**
-   * 点开一条任务。本人在这台电脑上用 Memmy 建的任务直接进会话页——正文就在本机，没必要先给一个只读面板；
-   * 别人的任务、以及其他 Agent 的任务仍用只读面板读云端副本。
+   * Open a task. A task you created with Memmy on this machine goes straight to the session page, since the body is local and there is no point showing a read-only panel first;
+   * other people's tasks and tasks from other Agents still read the cloud copy through the read-only panel.
    */
   function openRow(session: CollabProjectSession) {
     const chatId = session.conversationId;
@@ -1166,11 +1354,25 @@ const CollabBoard = memo(function CollabBoard(props: {
   }
 
   /**
-   * 继续一条协作任务：把它的全文作为引用带到项目下的新任务里。
-   * 引用文本取不到（网络或权限）时退回任务链接，Agent 仍可凭链接自行读取，不阻断新建。
+   * Copy the link of a task. Copy the whole sentence rather than only the URL: whoever receives it sees at once which task it is, and an Agent can hand the sentence
+   * straight to `memmy-project session read` (the command parses the task id after `/api/s/` itself). Opened in a browser the link is a description page
+   * for people to read, and the body is not on the web page.
+   */
+  async function copyLink(session: CollabProjectSession) {
+    try {
+      await navigator.clipboard.writeText(session.shareText);
+      showToast(t("collab.session.linkCopied"));
+    } catch {
+      showToast(t("collab.session.copyFailed"));
+    }
+  }
+
+  /**
+   * Continue a collaboration task: carry its full text as a reference into a new task under the project.
+   * When the reference text cannot be read (network or permissions), fall back to the task link; an Agent can still read it from the link, and creating the task is not blocked.
    */
   async function continueSession(session: CollabProjectSession) {
-    // 列表只在有项目时渲染，这里仍取一次 id：闭包里的项目不在这里收窄。
+    // The list only renders when there is a project, but the id is still read here: the project in the closure is not narrowed at this point.
     const localProjectId = project?.id ?? null;
     if (!localProjectId) return;
     let reference = session.shareText;
@@ -1178,19 +1380,240 @@ const CollabBoard = memo(function CollabBoard(props: {
       const read = collab ? await collab.readReference(session.shareText || session.link) : null;
       if (read?.text) reference = read.text;
     } catch {
-      // 保留链接作为引用，下面的新建照常进行。
+      // Keep the link as the reference and let the creation below proceed as usual.
     }
     onContinueTask(localProjectId, { id: session.id, title: session.title, reference });
   }
 
-  /** 关掉项目内的一次性提示，并记住这个项目已经看过。 */
-  function dismissContextTip(projectId: string) {
-    setContextTipSeen((current) => {
-      if (current.includes(projectId)) return current;
-      const next = [...current, projectId];
-      writeContextTipSeen(next);
-      return next;
-    });
+  /**
+   * Task row. After grouping, rows no longer carry a nickname: every row in a section belongs to the same member, and repeating it adds nothing;
+   * the avatar also appears only in the section header. The row title is indented to align with the header nickname, so hierarchy comes from alignment rather than repeated markers.
+   */
+  function renderSessionRow(session: CollabProjectSession) {
+    // The summary of an older record may stop at the Agent's completion notice; when it yields no content it is not shown.
+    const summary = readableSummary(session.lastQuestion);
+    const menuOpen = openMenuId === session.id;
+    // What lights up in the demo is the demo member's row: recognized by the nickname from the cloud, never by a hardcoded account.
+    const demoRow = demoActive && !session.mine && (session.memberName || "") === demoMemberName;
+    return (
+      <li
+        key={session.id}
+        data-demo-guide={demoRow ? "board-task-row" : undefined}
+        className={`${styles.row} ${selecting ? styles.rowSelecting : styles.rowOpenable} ${menuOpen ? styles.rowMenuOpen : ""} ${selected.has(session.id) ? styles.rowSelected : ""}`}
+        onClick={() => {
+          if (!selecting) {
+            openRow(session);
+            if (demoRow) dispatchDemoGuide({ type: "task-opened" });
+            return;
+          }
+          // In selection mode clicking the whole row checks it; other people's tasks cannot be checked.
+          if (session.mine) toggleSelected(session.id);
+        }}
+      >
+        {/* Multi-select: the checkbox sits in the whitespace at the left of the row and the title does not move (see .rowCheckSlot) */}
+        {selecting && session.mine ? (
+          <span className={styles.rowCheckSlot}>
+            <input
+              type="checkbox"
+              className={styles.rowCheck}
+              checked={selected.has(session.id)}
+              aria-label={session.title}
+              onClick={(event) => event.stopPropagation()}
+              onChange={() => toggleSelected(session.id)}
+            />
+          </span>
+        ) : null}
+        <div className={styles.rowText}>
+          <span className={styles.rowTitle} data-collab-row-title="">{session.title}</span>
+          {summary ? <span className={styles.rowSummary}>{summary}</span> : null}
+        </div>
+        <span className={styles.meta}>{stampLabel(taskStamp(session.lastActiveAt), t)}</span>
+        {selecting ? null : (
+          <button
+            type="button"
+            className={styles.moreButton}
+            aria-label={t("collab.session.more")}
+            title={t("collab.session.more")}
+            aria-expanded={menuOpen}
+            onClick={(event) => {
+              event.stopPropagation();
+              setOpenMenuId(menuOpen ? null : session.id);
+            }}
+          >
+            <MoreHorizontal size={15} aria-hidden="true" />
+          </button>
+        )}
+        {menuOpen ? (
+          <>
+            {/*
+             * The row itself opens the session reader, so every click that belongs to the menu
+             * has to stop here, or a menu choice also opens the session behind it.
+             */}
+            <button
+              type="button"
+              className={styles.menuScrim}
+              aria-label={t("collab.cancel")}
+              onClick={(event) => {
+                event.stopPropagation();
+                setOpenMenuId(null);
+              }}
+            />
+            <div className={styles.menu} role="menu" onClick={(event) => event.stopPropagation()}>
+              {/* Any row works, including other people's read-only tasks: read-only restrictions apply to the body, not to opening a new task on your own side */}
+              <button type="button" role="menuitem" className={styles.menuItem} onClick={() => { setOpenMenuId(null); void continueSession(session); }}>
+                {t("collab.session.continue")}
+              </button>
+              {/* Every row can be copied: the link lets another Agent read it, and the read-only restriction does not affect copying locally */}
+              <button type="button" role="menuitem" className={styles.menuItem} onClick={() => { setOpenMenuId(null); void copyLink(session); }}>
+                {t("collab.session.copyLink")}
+              </button>
+              {session.mine ? (
+                <>
+                  <div className={styles.menuSeparator} role="separator" />
+                  <button type="button" role="menuitem" className={`${styles.menuItem} ${styles.menuItemDanger}`} onClick={() => { setOpenMenuId(null); setDeleting(session); }}>
+                    {t("collab.session.delete")}
+                  </button>
+                </>
+              ) : null}
+            </div>
+          </>
+        ) : null}
+      </li>
+    );
+  }
+
+  /**
+   * One section per member: the header carries the name and count, the section can be collapsed as a whole and sticks while scrolling.
+   * A section shows `MEMBER_GROUP_ROWS` rows by default and ten more per click; "collapse" on the right returns to the latest five only.
+   * Collapse state is ignored while searching: with a match collapsed, a search amounts to no result.
+   */
+  function renderMemberGroup(group: MemberGroup) {
+    const collapsed = !query && collapsedGroups.has(group.key);
+    // A few more rows are shown; while searching the whole section is expanded and this limit does not apply.
+    const extra = query ? Number.MAX_SAFE_INTEGER : (revealedRows.get(group.key) ?? 0);
+    const shown = group.sessions.slice(0, MEMBER_GROUP_ROWS + extra);
+    const rest = group.sessions.length - shown.length;
+    const expanded = !query && extra > 0;
+    const name = group.name || t("collab.session.you");
+    // Someone invited who has not shared a task still gets a section: the header says "no tasks yet" instead of counting "0 tasks".
+    const noTasks = group.sessions.length === 0;
+    /**
+     * Rehearsal row for assist kickoff: drawn as the row looks with the mouse resting on it.
+     *
+     * This block also stands in for the real condition "she receives requests": the introduction should not leave her out because the other side has it off,
+     * so the button does not respond (the mask blocks it) and only shows what it looks like and where it appears.
+     */
+    /**
+     * The "request assist" stop of the tour: this row has to show the button permanently.
+     *
+     * That button normally appears only on hover, and on this stop people only look and never hover: without showing it, the lit area would be blank
+     * and it would be unclear what the stop is about. It is drawn like the hover state, with the hover fill and the button shown, so hovering for real does not make it jump.
+     */
+    const revealAsk = demoActive && demoGuide.phase === "tour-tabs";
+    // Who can be asked for assist: the button appears only for other members who are actually receiving requests right now; asking yourself makes no sense.
+    const listed = group.mine ? null : assistReceivers.find((member) => member.name === group.name) ?? null;
+    // Preview and this stop of the tour: the button is drawn even when she does not receive requests, but only as appearance, not clickable and not in the tab order,
+    // so pressing it cannot create a draft with an invented userId.
+    const receiver = listed ?? (revealAsk ? { userId: `intro-${group.key}`, name: group.name, mine: false } : null);
+    const askable = listed !== null;
+    return (
+      <section key={group.key} className={styles.memberGroup} data-collab-member-group={group.key}>
+        {/*
+         * The whole header row is clickable: it collapses or expands the section. "Request assist" on the right is another action within the row;
+         * pressing it does not collapse the section but takes this member into the session page (see `onAskMember`).
+         */}
+        <div
+          role="button"
+          tabIndex={0}
+          className={`${styles.groupHead} ${revealAsk ? styles.groupHeadPreview : ""}`}
+          aria-expanded={!collapsed}
+          aria-label={t("collab.sessions.groupToggle", { name })}
+          data-collab-member-toggle={group.key}
+          onClick={() => toggleGroupCollapsed(group.key)}
+          onKeyDown={(event) => {
+            // Only the header's own key counts: "request assist" inside is another button, and its Enter must not collapse the section as well.
+            if (event.target !== event.currentTarget) return;
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            toggleGroupCollapsed(group.key);
+          }}
+        >
+          <span
+            className={`${styles.avatar} ${styles.avatarSoft} ${styles.groupHeadAvatar}`}
+            style={{ "--member": memberColor(name) } as CSSProperties}
+            aria-hidden="true"
+          >
+            {Array.from(name)[0] ?? "?"}
+          </span>
+          <span className={styles.groupHeadName} data-collab-member-name="">{name}</span>
+          <span className={styles.groupHeadCount} data-collab-member-count={group.sessions.length}>
+            {query
+              ? t("collab.sessions.groupMatches", { count: String(group.sessions.length) })
+              : noTasks
+                ? t("collab.sessions.groupEmpty")
+                : t("collab.sessions.groupCount", { count: String(group.sessions.length) })}
+          </span>
+          <span className={styles.grow} />
+          {receiver ? (
+            <button
+              type="button"
+              className={styles.groupHeadAsk}
+              data-collab-ask-member={receiver.userId}
+              data-demo-guide="board-member-ask"
+              disabled={!askable}
+              tabIndex={askable ? undefined : -1}
+              aria-hidden={askable ? undefined : true}
+              onClick={(event) => {
+                // This interaction is not part of collapsing and must not bubble up to the header.
+                event.stopPropagation();
+                if (!project) return;
+                onAskMember(project.id, {
+                  userId: receiver.userId,
+                  name: receiver.name,
+                  projectName: shared?.name ?? project.name
+                });
+              }}
+            >
+              {t("collab.assist.askButton")}
+            </button>
+          ) : null}
+          <ChevronDown
+            size={14}
+            aria-hidden="true"
+            className={`${styles.groupHeadCaret} ${collapsed ? styles.groupHeadCaretShut : ""}`}
+          />
+        </div>
+        {collapsed || noTasks ? null : (
+          <>
+            <ul className={`${styles.list} ${styles.stream}`}>{shown.map(renderSessionRow)}</ul>
+            {rest > 0 || expanded ? (
+              <div className={styles.groupFooter}>
+                {/* On the left, how much more can still be shown: ten per click, as many as remain, and at the end only the collapse on the right is left. */}
+                {rest > 0 ? (
+                  <button
+                    type="button"
+                    className={styles.groupMore}
+                    onClick={() => revealMoreRows(group.key)}
+                  >
+                    {t("collab.sessions.groupMore", { count: String(rest) })}
+                  </button>
+                ) : null}
+                {/* Collapse is offered only after expanding: collapsing means going back to the latest five rows. */}
+                {expanded ? (
+                  <button
+                    type="button"
+                    className={styles.groupCollapse}
+                    onClick={() => collapseRows(group.key)}
+                  >
+                    {t("collab.sessions.groupLess")}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </>
+        )}
+      </section>
+    );
   }
 
   async function confirmDelete() {
@@ -1206,7 +1629,41 @@ const CollabBoard = memo(function CollabBoard(props: {
     }
   }
 
-  /** 选择模式只在本人任务上生效：他人的任务只能看，删除也由云端限定为本人。 */
+  /** Remove one assist from your own list; when the other side has removed it too, the cloud deletes the record. */
+  async function confirmDeleteAssist() {
+    if (!collab || !sharedId || !deletingAssist) return;
+    const thread = deletingAssist;
+    setDeletingAssist(null);
+    try {
+      const result = await collab.hideAssistThread(sharedId, thread.threadId);
+      if (assistDetailId === thread.threadId) setAssistDetailId(null);
+      showToast(t(result.removed === "deleted" ? "collab.assist.removedDeleted" : "collab.assist.removed"));
+      await refreshAssists();
+    } catch (cause) {
+      showToast(messageOf(cause));
+    }
+  }
+
+  /** Remove several finished assists from your own list at once; the other side still sees them, and the cloud deletes the record once both sides removed it. */
+  async function deleteAssists(threads: readonly AssistThread[]) {
+    if (!collab || !sharedId || !threads.length) return;
+    let failed = 0;
+    for (const thread of threads) {
+      try {
+        await collab.hideAssistThread(sharedId, thread.threadId);
+        if (assistDetailId === thread.threadId) setAssistDetailId(null);
+      } catch {
+        failed += 1;
+      }
+    }
+    const removed = threads.length - failed;
+    showToast(failed
+      ? t("collab.assist.bulkDeletePartial", { removed: String(removed), failed: String(failed) })
+      : t("collab.assist.bulkDeleted", { count: String(removed) }));
+    await refreshAssists();
+  }
+
+  /** Selection mode applies only to your own tasks: other people's tasks can only be read, and the cloud limits deletion to your own as well. */
   function toggleSelected(sessionId: string) {
     setSelected((current) => {
       const next = new Set(current);
@@ -1245,43 +1702,77 @@ const CollabBoard = memo(function CollabBoard(props: {
   }
 
   useEffect(() => {
-    // 换页、换筛选或进入/退出选择模式后，旧的勾选不再有效。
+    // After changing the search term or entering or leaving selection mode, previous checks are no longer valid.
     setSelected(new Set());
-  }, [pageIndex, member, query, selecting]);
+  }, [query, selecting]);
 
-  const memberOptions = useMemo<SelectOption[]>(() => [
-    { value: "all", label: t("collab.filter.allTasks") },
-    { value: "me", label: t("collab.filter.myTasks") },
-    { value: "others", label: t("collab.filter.memberTasks") }
-  ], [t]);
+  /** Reveal the remaining tasks of a section: ten more per click, and no more once everything is shown. */
+  function revealMoreRows(key: string) {
+    setRevealedRows((current) => {
+      const next = new Map(current);
+      next.set(key, (next.get(key) ?? 0) + MEMBER_GROUP_STEP);
+      return next;
+    });
+  }
 
-  // 提示条只在有他人的任务时出现，数字与成员名都取自同一批数据，不加一次请求。
-  const otherSessions = (sessions ?? []).filter((session) => !session.mine);
-  const otherSessionCount = otherSessions.length;
-  const otherMemberNames = otherSessions.map((session) => session.memberName);
-  const memberLabel = memberNamesLabel(otherMemberNames, language);
-  // 演示期间不出现就地面片提示：蒙版下只留一条关键路径。
-  const showContextTip = project !== null
-    && otherSessionCount > 0
-    && !demoActive
-    && !contextTipSeen.includes(project.id);
+  /** Collapse within a section: back to the latest five rows, as when the project was first opened. */
+  function collapseRows(key: string) {
+    setRevealedRows((current) => {
+      if (!current.has(key)) return current;
+      const next = new Map(current);
+      next.delete(key);
+      return next;
+    });
+  }
+
+  /** Collapse or expand a whole section: the header always stays, and after collapsing only the header row is left. */
+  function toggleGroupCollapsed(key: string) {
+    setCollapsedGroups((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  /**
+   * Collapse everything from the toolbar: collapse all sections still expanded, or bring them back when everything is already collapsed.
+   * Only sections with tasks are touched; a section without tasks has nothing to collapse anyway.
+   */
+  function toggleAllGroupsCollapsed() {
+    setCollapsedGroups((current) => {
+      const next = new Set(current);
+      if (openGroupKeys.length) {
+        for (const key of openGroupKeys) next.add(key);
+        return next;
+      }
+      for (const group of memberGroups) {
+        if (group.sessions.length) next.delete(group.key);
+      }
+      return next;
+    });
+  }
+
+  /**
+   * The board has a single table: tasks. The tab row was removed together with "assist", since a tab with one entry means nothing.
+   */
+
+  // Without a project the board has nothing to say: no page-level empty state, just return to the new session page.
+  // Wait for the shared list to have a result before deciding, so nothing jumps away at startup before local projects are read.
+  useEffect(() => {
+    if (project || snapshot.projects === null || !dispatch) return;
+    dispatch(appActions.navigate("/main"));
+  }, [project, snapshot.projects, dispatch]);
 
   return (
     <AppFrame title={project?.name ?? t("nav.collab")}>
       <div className={styles.page} ref={pageRef} data-demo-guide="board-main">
         {!project ? (
-          snapshot.projects === null ? (
-            <p className={styles.loading}>{t("collab.loading")}</p>
-          ) : (
-            <div className={styles.empty}>
-              <b>{t("collab.empty.title")}</b>
-              <p>{t("collab.empty.body")}</p>
-              <Button variant="primary" size="sm" onClick={() => requestCreateProject()}>{t("home.project.new")}</Button>
-            </div>
-          )
+          // Without a project only the loading slot remains: the effect above takes the person back to the new session page.
+          <p className={styles.loading}>{t("collab.loading")}</p>
         ) : (
           <>
-            {/* 看板与右侧的项目配置并排：配置属于项目，不随任务列表滚动。 */}
+            {/* Board and project settings side by side: settings belong to the project and do not scroll with the task list. */}
             <div className={styles.scroller}>
               <div className={styles.wrap}>
                 {notice !== null ? (
@@ -1289,7 +1780,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                     <span>{notice}</span>
                   </div>
                 ) : null}
-                {/* 只有已共享的项目才依赖云端；本地项目不提示云端异常，等开启共享时再报错。 */}
+                {/* Only shared projects depend on the cloud; a local project reports no cloud error and waits for sharing to be enabled. */}
                 {shared !== null && snapshot.error !== null ? (
                   <div className={styles.cloudNotice} role="status">
                     <span>{t("collab.cloudUnavailable", { message: snapshot.error })}</span>
@@ -1299,38 +1790,22 @@ const CollabBoard = memo(function CollabBoard(props: {
                   </div>
                 ) : null}
                 <header className={styles.boardHeader}>
-                  <span className={styles.boardIcon} aria-hidden="true">
-                    {shared ? <Cloud size={22} /> : <Folder size={22} />}
-                  </span>
                   <h1 className={styles.boardName}>{project.name}</h1>
-                  {/* 新手引导「成员已加入」那一屏的亮区：套住成员数量（含项目名与图标），告诉人小饭团已经在里面。 */}
-                  <span className={styles.boardScope} data-demo-guide="board-members">
-                    {shared
-                      ? t("collab.members", { count: String(shared.memberCount) })
-                      : t("collab.board.localOnly")}
+                  <span className={styles.boardScopeGroup}>
+                    {/* The "members joined" lit area of the guide covers the member count only. */}
+                    <span className={styles.boardScope} data-demo-guide="board-members">
+                      {shared
+                        ? t("collab.members", { count: String(shared.memberCount) })
+                        : t("collab.board.localOnly")}
+                    </span>
+                    {shared ? <CollabProjectGuide key={shared.id} projectName={shared.name} /> : null}
                   </span>
                   <span className={styles.grow} />
-                  {/* 头部操作整块给足热区：按钮彼此只隔 4px，鼠标从「邀请」移到设置不会落到空处 */}
-                  {/* 上半截落在 46px 窗口拖拽条里，必须挂拖拽排除（见 window-drag-region.tsx），否则那半块点不到 */}
+                  {/* Header actions get a full hit area: buttons are only 4px apart, so moving the mouse from settings to "invite" never lands on empty space */}
+                  {/* The upper half falls inside the 46px window drag region, so it must be excluded from dragging (see window-drag-region.tsx), otherwise that half cannot be clicked */}
+                  {/* The gear sits inside and "invite" at the far right: icon buttons cluster together and the labelled primary entry keeps to the edge */}
                   <span className={styles.boardActions} data-window-drag-exclusion="collab-board-actions">
-                    {shared ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className={styles.boardAction}
-                        onClick={() => setMembersOpen(true)}
-                        // 有待审核的申请时把数量写进无障碍名称，按钮上也带一个角标。
-                        aria-label={pendingRequests > 0 ? t("collab.members.pending", { count: String(pendingRequests) }) : undefined}
-                        title={pendingRequests > 0 ? t("collab.members.pending", { count: String(pendingRequests) }) : undefined}
-                      >
-                        <UserPlus size={15} aria-hidden="true" />
-                        {t("collab.members.invite")}
-                        {pendingRequests > 0 ? (
-                          <span className={styles.requestBadge} aria-hidden="true">{pendingRequests}</span>
-                        ) : null}
-                      </Button>
-                    ) : null}
-                    {/* 收起与展开不同时出现：展开时入口在面板标题栏，收起后才回到这里，与 WorkBuddy 一致 */}
+                    {/* Collapse and expand never appear together: while expanded the entry lives in the panel title bar, and only after collapsing does it return here, as in WorkBuddy */}
                     {configOpen ? null : (
                       <Button
                         size="sm"
@@ -1354,139 +1829,156 @@ const CollabBoard = memo(function CollabBoard(props: {
                     >
                       <Settings size={15} aria-hidden="true" />
                     </Button>
+                    {shared ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className={styles.boardAction}
+                        onClick={() => setMembersOpen(true)}
+                        // With pending requests the count goes into the accessible name, and the button also carries a badge.
+                        aria-label={pendingRequests > 0 ? t("collab.members.pending", { count: String(pendingRequests) }) : undefined}
+                        title={pendingRequests > 0 ? t("collab.members.pending", { count: String(pendingRequests) }) : undefined}
+                      >
+                        <UserPlus size={15} aria-hidden="true" />
+                        {t("collab.members.invite")}
+                        {pendingRequests > 0 ? (
+                          <span className={styles.requestBadge} aria-hidden="true">{pendingRequests}</span>
+                        ) : null}
+                      </Button>
+                    ) : null}
                   </span>
                 </header>
 
                 {shared ? (
                   <>
+                    {/* Task toolbar and list: the board holds only this content, and assist entries live on member section headers */}
                     <div role="tabpanel" aria-label={t("collab.tab.tasks")}>
                       <div className={styles.toolbar}>
-                              {/* 搜索属于浏览，选择态收起来；已经带着查询时保留，否则列表被筛住却看不到原因 */}
-                              {selecting && !query ? null : (
-                                <label className={styles.searchBox}>
-                                  <Search size={14} aria-hidden="true" className={styles.searchIcon} />
-                                  <input
-                                    value={searchDraft}
-                                    placeholder={t("collab.sessions.searchPlaceholder")}
-                                    aria-label={t("collab.sessions.searchPlaceholder")}
-                                    onChange={(event) => {
-                                      const next = event.target.value;
-                                      setSearchDraft(next);
-                                      // Clearing shows everything again at once; typing waits for a pause.
-                                      if (!next.trim()) setQuery("");
-                                    }}
-                                    onKeyDown={(event) => {
-                                      // 回车确认输入法候选词时不要发起搜索，否则搜的是半成品拼音。
-                                      if (event.key === "Enter" && !isComposingKeyboardEvent(event)) setQuery(searchDraft.trim());
-                                      if (event.key === "Escape") {
-                                        setSearchDraft("");
-                                        setQuery("");
-                                      }
-                                    }}
-                                  />
-                                  {searchDraft && searchDraft !== query ? (
-                                    <button type="button" className={styles.searchGo} onClick={() => setQuery(searchDraft.trim())}>
-                                      {t("collab.sessions.searchGo")}
-                                    </button>
-                                  ) : null}
-                                </label>
-                              )}
-                              {/*
-                               * 成员筛选收进下拉，与搜索并排：tab 之下只剩一层浏览条件，不再叠第二排胶囊。
-                               * 与搜索同一规则：选择态收起，但筛着的时候要看得到，否则不知道列表为什么少了。
-                               */}
-                              {selecting && member === "all" ? null : (
-                                <Select
-                                  className={styles.memberFilter}
-                                  buttonClassName={styles.memberFilterButton}
-                                  menuClassName={styles.memberFilterMenu}
-                                  ariaLabel={t("collab.filter.label")}
-                                  value={member}
-                                  options={memberOptions}
-                                  onValueChange={(next) => {
-                                    if (next === "all" || next === "me" || next === "others") setMember(next);
+                        <>
+                            {/* Search belongs to browsing and is hidden in selection mode; it stays when a query is already active, otherwise the list would be filtered with no visible reason */}
+                            {selecting && !query ? null : (
+                              <label className={styles.searchBox}>
+                                <Search size={14} aria-hidden="true" className={styles.searchIcon} />
+                                <input
+                                  value={searchDraft}
+                                  placeholder={t("collab.sessions.searchPlaceholder")}
+                                  aria-label={t("collab.sessions.searchPlaceholder")}
+                                  onChange={(event) => {
+                                    const next = event.target.value;
+                                    setSearchDraft(next);
+                                    // Clearing shows everything again at once; typing waits for a pause.
+                                    if (!next.trim()) setQuery("");
+                                  }}
+                                  onKeyDown={(event) => {
+                                    // Pressing Enter to accept an IME candidate must not start a search, otherwise it searches half-composed pinyin.
+                                    if (event.key === "Enter" && !isComposingKeyboardEvent(event)) setQuery(searchDraft.trim());
+                                    if (event.key === "Escape") {
+                                      setSearchDraft("");
+                                      setQuery("");
+                                    }
                                   }}
                                 />
-                              )}
-                              <span className={styles.grow} />
-                          {selecting ? (
-                            /* 选择态只留这一组，整组不换行：否则最后一个「删除」会被挤到下一行单挂 */
-                            <span className={styles.selectActions}>
-                              <span className={styles.selectCount}>
-                                {t("collab.sessions.selectedCount", { count: String(selected.size) })}
-                              </span>
-                              <Button size="sm" variant="ghost" disabled={!selectableIds.length || bulkDeleting} onClick={selectAllMine}>
-                                {t(allPageSelected ? "collab.sessions.deselectAll" : "collab.sessions.selectAll")}
-                              </Button>
-                              <Button size="sm" variant="ghost" disabled={bulkDeleting} onClick={() => setSelecting(false)}>
-                                {t("collab.cancel")}
-                              </Button>
-                              {/* 破坏性操作保留警示色，但用文字按钮，不在工具条里压一块红底 */}
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className={styles.dangerGhost}
-                                disabled={!selected.size || bulkDeleting}
-                                onClick={() => setConfirmBulkDelete(true)}
-                              >
-                                <Trash2 size={14} aria-hidden="true" />
-                                {bulkDeleting ? t("collab.sessions.deleting") : t("collab.session.delete")}
-                              </Button>
+                                {searchDraft && searchDraft !== query ? (
+                                  <button type="button" className={styles.searchGo} onClick={() => setQuery(searchDraft.trim())}>
+                                    {t("collab.sessions.searchGo")}
+                                  </button>
+                                ) : null}
+                              </label>
+                            )}
+                            {/*
+                             * Members are no longer a filter: every person gets a section of their own, and you are the first section.
+                             * So the toolbar keeps only search, and searching means "look through everyone's tasks".
+                             */}
+                            <span className={styles.grow} />
+                        </>
+                        {selecting ? (
+                          /* Selection mode keeps only this group, and the group does not wrap: otherwise the last "delete" is pushed onto a line of its own */
+                          <span className={styles.selectActions}>
+                            <span className={styles.selectCount}>
+                              {t("collab.sessions.selectedCount", { count: String(selected.size) })}
                             </span>
-                          ) : (
-                            <>
-                              {/* 刷新 */}
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className={styles.iconAction}
-                                aria-label={t("collab.sessions.refresh")}
-                                title={t("collab.sessions.refresh")}
-                                disabled={refreshing}
-                                onClick={() => void refreshBoard()}
-                              >
-                                <RefreshCw size={14} aria-hidden="true" />
-                                <span className={styles.actionLabel}>{t("collab.sessions.refresh")}</span>
-                              </Button>
-                              {/* 多选只对能删的生效：本人的任务；一条都没有时不显示入口 */}
-                              {selectableIds.length ? (
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  className={styles.iconAction}
-                                  aria-label={t("collab.sessions.select")}
-                                  title={t("collab.sessions.select")}
-                                  onClick={() => setSelecting(true)}
-                                >
-                                  <ListChecks size={14} aria-hidden="true" />
-                                  <span className={styles.actionLabel}>{t("collab.sessions.select")}</span>
-                                </Button>
-                              ) : null}
-                              <Button
-                                size="sm"
-                                variant="primary"
-                                onClick={() => onContinueTask(project.id, null)}
-                              >
-                                {t("collab.sessions.empty.task.title")}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="primary"
-                                data-demo-guide="board-associate"
-                                onClick={() => setPickOpen(true)}
-                              >
-                                {t("collab.associate")}
-                              </Button>
-                            </>
-                          )}
+                            <Button size="sm" variant="ghost" disabled={!selectableIds.length || bulkDeleting} onClick={selectAllMine}>
+                              {t(allPageSelected ? "collab.sessions.deselectAll" : "collab.sessions.selectAll")}
+                            </Button>
+                            <Button size="sm" variant="ghost" disabled={bulkDeleting} onClick={() => setSelecting(false)}>
+                              {t("collab.cancel")}
+                            </Button>
+                            {/* The destructive action keeps the alert color but uses a text button instead of a red block in the toolbar */}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className={styles.dangerGhost}
+                              disabled={!selected.size || bulkDeleting}
+                              onClick={() => setConfirmBulkDelete(true)}
+                            >
+                              <Trash2 size={14} aria-hidden="true" />
+                              {bulkDeleting ? t("collab.sessions.deleting") : t("collab.session.delete")}
+                            </Button>
+                          </span>
+                        ) : (
+                          <>
+                            {/* The two text actions sit next to each other: ghosts have no fill, so their own padding is visible whitespace (see .toolbarUtilities) */}
+                            {(!query && groupsWithTasks) || selectableIds.length ? (
+                              <span className={styles.toolbarUtilities}>
+                                {/* Collapse or restore all member sessions at once: with many tasks the headers come first without collapsing section by section */}
+                                {query || !groupsWithTasks ? null : (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className={`${styles.iconAction} ${styles.toolbarUtility}`}
+                                    aria-label={groupToggleLabel}
+                                    title={groupToggleLabel}
+                                    data-collab-groups-toggle=""
+                                    onClick={toggleAllGroupsCollapsed}
+                                  >
+                                    {allGroupsCollapsed
+                                      ? <ChevronsUpDown size={14} aria-hidden="true" />
+                                      : <ChevronsDownUp size={14} aria-hidden="true" />}
+                                    <span className={styles.actionLabel}>{groupToggleLabel}</span>
+                                  </Button>
+                                )}
+                                {/* Multi-select applies only to deletable tasks, your own; the entry is hidden when there are none */}
+                                {selectableIds.length ? (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className={`${styles.iconAction} ${styles.toolbarUtility}`}
+                                    aria-label={t("collab.sessions.select")}
+                                    title={t("collab.sessions.select")}
+                                    onClick={() => setSelecting(true)}
+                                  >
+                                    <ListChecks size={14} aria-hidden="true" />
+                                    <span className={styles.actionLabel}>{t("collab.sessions.select")}</span>
+                                  </Button>
+                                ) : null}
+                              </span>
+                            ) : null}
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              data-demo-guide="board-new-task"
+                              onClick={() => onContinueTask(project.id, null)}
+                            >
+                              {t("collab.sessions.empty.task.title")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              data-demo-guide="board-associate"
+                              onClick={() => setPickOpen(true)}
+                            >
+                              {t("collab.associate")}
+                            </Button>
+                          </>
+                        )}
                       </div>
 
-                      {/* 同步进度与成员提示都是关于任务的：只在「任务」里出现 */}
-                      {boardTab === "tasks" && progress?.running ? (() => {
-                        // 云端每人每项目只留最近 20 个，进度也按这个额度显示，不报会超出上限的条数。
-                        const cappedTotal = Math.min(progress.total, SESSIONS_PER_MEMBER_LIMIT);
+                      {/* Sync progress is about tasks, and the member notice is on this page as well */}
+                      {progress?.running ? (() => {
+                        // The progress follows the cloud quota and never reports a count that would exceed it.
+                        const cappedTotal = Math.min(progress.total, sessionsPerMember);
                         const cappedDone = Math.min(progress.completed, cappedTotal);
-                        // 超出额度的那几条还在上传：进度已满，用缓慢呼吸说明后台仍在处理。
+                        // Those beyond the quota are still uploading: the bar is full, and a slow pulse says the background work continues.
                         const pending = progress.total > cappedTotal && progress.completed >= cappedTotal;
                         return (
                           <div className={styles.syncStrip} role="status" aria-live="polite">
@@ -1502,40 +1994,58 @@ const CollabBoard = memo(function CollabBoard(props: {
                           </div>
                         );
                       })() : null}
-                      {boardTab === "tasks" && showContextTip ? (
-                        // 只有项目里确实有他人任务时才出现：空项目里这句话没有对象，提示也就没有意义。
-                        <div className={styles.contextTip} role="status">
-                          <span className={styles.contextTipIcon} aria-hidden="true"><AtSign size={13} /></span>
-                          <span className={styles.contextTipText}>
-                            {t(
-                              memberLabel ? "collab.contextTip.text" : "collab.contextTip.textAnon",
-                              memberLabel
-                                ? { who: memberLabel, count: String(otherSessionCount) }
-                                : { count: String(otherSessionCount) }
-                            )}
+                      {/* Assists waiting on you are announced above the task list, so requests are caught while reading tasks. A single one expands directly, several go into history to pick from */}
+                      {waitingAssists.length ? (
+                        <div className={styles.assistWaiting} role="status" data-collab-assist-waiting="">
+                          <span className={styles.assistWaitingIcon} aria-hidden="true"><LifeBuoy size={13} /></span>
+                          <span className={styles.assistWaitingText}>
+                            {waitingAssists.length === 1
+                              ? t("collab.assist.waitingOne", { name: waitingAssists[0]!.requester.name, title: waitingAssists[0]!.title })
+                              : t("collab.assist.waitingMany", { count: String(waitingAssists.length) })}
                           </span>
                           <button
                             type="button"
-                            className={styles.contextTipAction}
-                            onClick={() => dismissContextTip(project.id)}
+                            className={styles.assistWaitingAction}
+                            onClick={() => {
+                              if (waitingAssists.length === 1) openAssist(waitingAssists[0]!);
+                              else setAssistRecordsOpen(true);
+                            }}
                           >
-                            {t("collab.contextTip.dismiss")}
+                            {t("collab.assist.waitingAction")}
                           </button>
                         </div>
                       ) : null}
                       {boardRows === null ? (
                         <p className={styles.loading} data-demo-guide="board-list">{t("collab.loading")}</p>
                       ) : boardRows.length === 0 && filtering ? (
-                        <div className={styles.filterEmpty} data-collab-filter-empty={filterEmpty.kind}>
+                        <div className={styles.filterEmpty} data-collab-filter-empty="search">
                           <span className={styles.guideIcon} aria-hidden="true">{filterEmpty.icon}</span>
                           <div className={styles.guideText}>
                             <b>{filterEmpty.title}</b>
                             <span>{filterEmpty.body}</span>
                           </div>
                         </div>
+                      ) : boardRows.length === 0 && boardHasOthers ? (
+                        /* No tasks at all while others are still in the project: this screen should answer "who is here and whom can I ask for assist",
+                         * and laying out member sections is enough. The toolbar already has "new task" and "link task", so the body does not repeat them.
+                         * Before the member list is read back, treat it as loading, so the empty-state copy does not flash before member rows appear. */
+                        boardMembers.length === 0 ? (
+                          <p className={styles.loading} data-demo-guide="board-list">{t("collab.loading")}</p>
+                        ) : (
+                          <div className={styles.memberBoard} data-demo-guide="board-list">
+                            {memberGroups.map(renderMemberGroup)}
+                          </div>
+                        )
                       ) : boardRows.length === 0 ? (
-                        /* 空项目只留一句说明：两个操作就嵌在这句话里，不摆图标、不铺两段解释。 */
-                        <section className={`${styles.guide} ${styles.guideBare}`} aria-label={t("collab.sessions.empty.title")} data-demo-guide="board-list">
+                        /* An empty project keeps a single sentence, with the action embedded in it: no icon and no button.
+                         * A local project has nothing to link, so it only talks about creating a task; a project shared with members covers both. */
+                        <section
+                          className={`${styles.guide} ${styles.guideBare}`}
+                          aria-label={shared
+                            ? t("collab.sessions.empty.title")
+                            : `${t("collab.sessions.empty.lineLead")} ${t("collab.sessions.empty.lineStart")}`}
+                          data-demo-guide="board-list"
+                        >
                           <p className={styles.guideEmptyLine}>
                             {t("collab.sessions.empty.lineLead")}
                             {" "}
@@ -1546,143 +2056,27 @@ const CollabBoard = memo(function CollabBoard(props: {
                             >
                               {t("collab.sessions.empty.lineStart")}
                             </button>
-                            {" "}
-                            {t("collab.sessions.empty.lineJoin")}
-                            {" "}
-                            <button
-                              type="button"
-                              className={styles.guideEmptyAction}
-                              onClick={() => setPickOpen(true)}
-                            >
-                              {t("collab.sessions.empty.lineLink")}
-                            </button>
+                            {shared ? (
+                              <>
+                                {" "}
+                                {t("collab.sessions.empty.lineJoin")}
+                                {" "}
+                                <button
+                                  type="button"
+                                  className={styles.guideEmptyAction}
+                                  onClick={() => setPickOpen(true)}
+                                >
+                                  {t("collab.sessions.empty.lineLink")}
+                                </button>
+                              </>
+                            ) : null}
                           </p>
                         </section>
                       ) : (
-                        <>
-                        {/* 导览第一步框住的就是这一块：任务列表本身，不含上面的 tab 行与工具条。 */}
-                        <ul className={`${styles.list} ${styles.stream} ${styles.flatStream}`} data-demo-guide="board-list">
-                          {boardRows.map((row) => {
-                            const session = row.session;
-                            // Members see this person's nickname in their own Memmy, so the avatar keeps the nickname.
-                            const name = session.memberName || (session.mine ? t("collab.session.you") : "");
-                            // 旧记录里的摘要可能停在 Agent 的完成通知上，读不出内容就不显示。
-                            const summary = readableSummary(session.lastQuestion);
-                            // 本人的任务也写昵称：自己看到的与成员看到的一致，只有昵称缺失时才退回「你」。
-                            const menuOpen = openMenuId === session.id;
-                            // 演示里亮起来的就是演示成员那一行：按云端给的昵称认，不认任何写死的账号。
-                            const demoRow = demoActive && !session.mine && name === demoMemberName;
-                            return (
-                              <li
-                                key={session.id}
-                                data-demo-guide={demoRow ? "board-task-row" : undefined}
-                                className={`${styles.row} ${selecting ? styles.rowSelecting : styles.rowOpenable} ${menuOpen ? styles.rowMenuOpen : ""} ${selected.has(session.id) ? styles.rowSelected : ""}`}
-                                onClick={() => {
-                                  if (!selecting) {
-                                    openRow(session);
-                                    if (demoRow) dispatchDemoGuide({ type: "task-opened" });
-                                    return;
-                                  }
-                                  // 选择模式下点击整行就是勾选；他人的任务不可选。
-                                  if (session.mine) toggleSelected(session.id);
-                                }}
-                              >
-                                {selecting && session.mine ? (
-                                  <input
-                                    type="checkbox"
-                                    className={styles.rowCheck}
-                                    checked={selected.has(session.id)}
-                                    aria-label={session.title}
-                                    onClick={(event) => event.stopPropagation()}
-                                    onChange={() => toggleSelected(session.id)}
-                                  />
-                                ) : null}
-                                {/* 头像只用成员自身颜色的浅底与字色，接近原型里的淡色头像 */}
-                                <span
-                                  className={`${styles.avatar} ${styles.avatarSoft}`}
-                                  style={{ "--member": memberColor(name) } as CSSProperties}
-                                  aria-hidden="true"
-                                >
-                                  {Array.from(name)[0] ?? "?"}
-                                </span>
-                                <div className={styles.rowText}>
-                                  <span className={styles.rowTitle}>{session.title}</span>
-                                  {summary ? <span className={styles.rowSummary}>{summary}</span> : null}
-                                </div>
-                                <span className={styles.meta}>
-                                  {[name, stampLabel(taskStamp(session.lastActiveAt), t)].filter(Boolean).join(" · ")}
-                                </span>
-                                {selecting ? null : (
-                                <button
-                                  type="button"
-                                  className={styles.moreButton}
-                                  aria-label={t("collab.session.more")}
-                                  title={t("collab.session.more")}
-                                  aria-expanded={menuOpen}
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    setOpenMenuId(menuOpen ? null : session.id);
-                                  }}
-                                >
-                                  <MoreHorizontal size={15} aria-hidden="true" />
-                                </button>
-                                )}
-                                {menuOpen ? (
-                                  <>
-                                    {/*
-                                     * The row itself opens the session reader, so every click that belongs to the menu
-                                     * has to stop here, or a menu choice also opens the session behind it.
-                                     */}
-                                    <button
-                                      type="button"
-                                      className={styles.menuScrim}
-                                      aria-label={t("collab.cancel")}
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        setOpenMenuId(null);
-                                      }}
-                                    />
-                                    <div className={styles.menu} role="menu" onClick={(event) => event.stopPropagation()}>
-                                      {/* 任一行都可用，包括他人的只读任务：只读限制作用于正文，不影响在自己这边开新任务 */}
-                                      <button type="button" role="menuitem" className={styles.menuItem} onClick={() => { setOpenMenuId(null); void continueSession(session); }}>
-                                        {t("collab.session.continue")}
-                                      </button>
-                                      {session.mine ? (
-                                        <>
-                                          <div className={styles.menuSeparator} role="separator" />
-                                          <button type="button" role="menuitem" className={`${styles.menuItem} ${styles.menuItemDanger}`} onClick={() => { setOpenMenuId(null); setDeleting(session); }}>
-                                            {t("collab.session.delete")}
-                                          </button>
-                                        </>
-                                      ) : null}
-                                    </div>
-                                  </>
-                                ) : null}
-                              </li>
-                            );
-                          })}
-                        </ul>
-                        {total > SESSION_PAGE_SIZE ? (
-                          <nav className={styles.pager} aria-label={t("collab.sessions.pager")}>
-                            <span className={styles.pagerInfo}>
-                              {t("collab.sessions.pageInfo", {
-                                page: String(pageIndex + 1),
-                                pages: String(pageCount),
-                                total: String(total)
-                              })}
-                            </span>
-                            <span className={styles.grow} />
-                            <Button size="sm" variant="ghost" disabled={pageIndex === 0} onClick={() => setPageIndex(pageIndex - 1)}>
-                              {t("collab.sessions.prevPage")}
-                            </Button>
-                            <Button size="sm" variant="ghost" disabled={pageIndex >= pageCount - 1} onClick={() => setPageIndex(pageIndex + 1)}>
-                              {t("collab.sessions.nextPage")}
-                            </Button>
-                          </nav>
-                        ) : total > 0 ? (
-                          <p className={styles.pagerInfo}>{t("collab.sessions.totalOnly", { total: String(total) })}</p>
-                        ) : null}
-                        </>
+                        /* The first step of the tour frames exactly this block: the member sections themselves, without the tab row and toolbar above. */
+                        <div className={styles.memberBoard} data-demo-guide="board-list">
+                          {memberGroups.map(renderMemberGroup)}
+                        </div>
                       )}
                     </div>
                   </>
@@ -1693,7 +2087,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                       if (!dispatch) return;
                       void openAgentTaskInChat({ memmyAgent: clients?.memmyAgent, dispatch, task });
                     }}
-                    // 本机任务没有云端引用可带：新任务就落在同一个项目目录里，正文不搬。
+                    // A local task has no cloud reference to carry: the new task simply lands in the same project folder and the body is not moved.
                     onContinueTask={() => onContinueTask(project.id, null)}
                   />
                 )}
@@ -1707,7 +2101,6 @@ const CollabBoard = memo(function CollabBoard(props: {
                 knowledgeAvailable={Boolean(shared)}
                 onEdit={() => setInstructionsOpen(true)}
                 onAddKnowledge={() => setKnowledgeOpen(true)}
-                onManageKnowledge={() => setKnowledgeManageOpen(true)}
                 onCollapse={() => chooseConfig(false)}
               />
             ) : null}
@@ -1738,23 +2131,13 @@ const CollabBoard = memo(function CollabBoard(props: {
         />
       ) : null}
       {project ? (
-        <ProjectKnowledgeManageDialog
-          open={knowledgeManageOpen}
-          knowledge={knowledge}
-          onClose={() => setKnowledgeManageOpen(false)}
-          onAdd={() => { setKnowledgeManageOpen(false); setKnowledgeOpen(true); }}
-          onRemove={removeKnowledge}
-        />
-      ) : null}
-      {project ? (
         <ProjectKnowledgeDialog
           open={knowledgeOpen}
-          linked={knowledge?.bases ?? []}
-          maxBases={knowledge?.maxBases ?? 10}
+          knowledge={knowledge}
           config={runtimeConfig}
-          onClose={() => { setKnowledgeOpen(false); setKnowledgeManageOpen(true); }}
+          onClose={() => setKnowledgeOpen(false)}
           onAdd={addKnowledge}
-          onAdded={(count) => showToast(t("collab.knowledge.added", { count: String(count) }))}
+          onRemove={removeKnowledge}
         />
       ) : null}
       {project ? (
@@ -1776,13 +2159,24 @@ const CollabBoard = memo(function CollabBoard(props: {
             showToast(t("collab.settings.unshared"));
           }}
           onLeft={() => {
-            // 退出项目后不再是它的成员：回到项目列表，与其他成员共用过的任务不再显示。
+            // After leaving the project you are no longer a member: back to the project list, and tasks shared with other members are no longer shown.
             setPage(null);
             setSettingsOpen(false);
             showToast(t("collab.leave.done"));
           }}
           taskCount={localTasks.length}
+          assistCount={assistThreads.length}
+          onOpenAssistRecords={() => {
+            // Collapse settings before opening the history, so two dialogs do not stack.
+            setSettingsOpen(false);
+            setAssistRecordsOpen(true);
+          }}
           demoActive={demoActive}
+          onDemoReceivingOn={() => {
+            if (!demoActive) return;
+            // Demo step three: someone enables receiving assist here, so read the inbox once immediately instead of waiting for the next poll.
+            requestAssistInboxRefresh();
+          }}
           onPickSessions={() => {
             setSettingsOpen(false);
             setTaskPickerOpen(true);
@@ -1800,7 +2194,7 @@ const CollabBoard = memo(function CollabBoard(props: {
           onToast={showToast}
           // The member count in the header and the sidebar follows approvals and removals.
           onProjectChanged={replaceCollabProject}
-          // 弹窗关掉后角标沿用弹窗里读到的数，不必再查一次。
+          // After the dialog closes the badge keeps the number read in the dialog, with no extra request.
           onRequestsChange={setPendingRequests}
         />
       ) : null}
@@ -1829,12 +2223,13 @@ const CollabBoard = memo(function CollabBoard(props: {
           open={pickOpen}
           collab={collab}
           project={shared}
-          // 未授权时只给授权说明：弹窗自己不会去列本机其他 Agent 的任务。
+          sessionsPerMember={sessionsPerMember}
+          // Without a grant only the authorization explanation is shown: the dialog does not list tasks from other local Agents itself.
           accessGranted={agentAccess?.granted ?? true}
           accessAgents={agentAccess?.agents}
           onGrantAccess={grantAccessInPlace}
           onClose={() => setPickOpen(false)}
-          // 引导讲解这一步时弹窗只做展示：真实扫描、不给勾选、不给保存，也没有关闭按钮。
+          // While the guide explains this step the dialog is display only: a real scan, nothing checkable, nothing savable, and no close button.
           demoGuide={demoActive && demoGuide.phase === "tour-associate-pick"}
           onDemoScanSettled={(count) => dispatchDemoGuide({ type: "scan-settled", count })}
           onLinked={(result) => {
@@ -1843,9 +2238,9 @@ const CollabBoard = memo(function CollabBoard(props: {
             if (result.started) {
               setProgress({ running: true, total: result.started, completed: 0, failed: 0 });
               setPollKey((key) => key + 1);
-              // 超出云端额度时不报真实条数：最终只会保留最近的 20 个，报数量会让人以为都留下了。
-              showToast(result.started > SESSIONS_PER_MEMBER_LIMIT
-                ? t("collab.pick.queuedCapped", { limit: String(SESSIONS_PER_MEMBER_LIMIT) })
+              // Beyond the cloud quota the real count is not reported: only the most recent entries are kept, and reporting the count would suggest all were kept.
+              showToast(result.started > sessionsPerMember
+                ? t("collab.pick.queuedCapped", { limit: String(sessionsPerMember) })
                 : t("collab.pick.queued", { count: String(result.started) }));
             } else {
               showToast(t("collab.pick.done"));
@@ -1854,11 +2249,28 @@ const CollabBoard = memo(function CollabBoard(props: {
           }}
         />
       ) : null}
+      <CollabAssistConversation
+        thread={assistDetail}
+        collab={collab}
+        sourceTaskAvailable={sourceTaskAvailable}
+        onOpenTask={(chatId) => {
+          setAssistDetailId(null);
+          if (dispatch) void openAgentTaskInChat({ memmyAgent: clients?.memmyAgent, dispatch, task: { sessionKey: `websocket:${chatId}` } });
+        }}
+        onChanged={() => void refreshAssists()}
+        onRemoved={(removed) => {
+          setAssistDetailId(null);
+          void refreshAssists();
+          showToast(t(removed === "deleted" ? "collab.assist.removedDeleted" : "collab.assist.removed"));
+        }}
+        onClose={() => setAssistDetailId(null)}
+      />
       <SessionReaderPanel
         session={reading}
         loading={readingId !== null}
         resolveAgentName={resolveAgentName}
         onClose={() => setReading(null)}
+        onCopy={(session) => void copyLink(session)}
         onContinue={(session) => {
           if (demoActive) {
             dispatchDemoGuide({
@@ -1880,6 +2292,34 @@ const CollabBoard = memo(function CollabBoard(props: {
         onCancel={() => setConfirmBulkDelete(false)}
         onConfirm={() => void deleteSelected()}
       />
+      <AssistRecordsDialog
+        open={assistRecordsOpen}
+        threads={assistThreads}
+        limit={assistLimit}
+        onOpenThread={(thread) => {
+          setAssistRecordsOpen(false);
+          openAssist(thread);
+        }}
+        onDelete={(thread) => setDeletingAssist(thread)}
+        onDeleteMany={deleteAssists}
+        onClose={() => setAssistRecordsOpen(false)}
+      />
+      <ConfirmDialog
+        open={deletingAssist !== null}
+        title={t("collab.assist.deleteTitle")}
+        message={deletingAssist
+          ? t("collab.assist.deleteMessage", {
+            title: deletingAssist.title,
+            other: deletingAssist.mine ? deletingAssist.executor.name : deletingAssist.requester.name
+          })
+          : ""}
+        cancelLabel={t("collab.cancel")}
+        confirmLabel={t("collab.session.delete")}
+        confirmVariant="danger"
+        icon={null}
+        onCancel={() => setDeletingAssist(null)}
+        onConfirm={() => void confirmDeleteAssist()}
+      />
       <ConfirmDialog
         open={deleting !== null}
         title={t("collab.session.deleteTitle")}
@@ -1898,13 +2338,382 @@ const CollabBoard = memo(function CollabBoard(props: {
 });
 
 /**
+ * A row of assist on the board: an "assist" tag plus what is to be done, with the end of the row stating who asked whom, which Agent executes it and the current state.
+ *
+ * Like the task row, the "..." menu on the right can delete it and multi-select can check it. Deleting only removes it from your own list and the other side still sees it; an unfinished assist
+ * cannot be deleted (withdraw or stop it first), has no menu and cannot be checked in multi-select. Without {@code onDelete} no menu appears.
+ */
+export function AssistBoardRow(props: {
+  thread: AssistThread;
+  selecting: boolean;
+  onOpen: () => void;
+  selected?: boolean;
+  onToggle?: () => void;
+  menuOpen?: boolean;
+  onMenu?: (open: boolean) => void;
+  onDelete?: () => void;
+  /** During the guide demo this row is the lit area of step three. */
+  demoAnchor?: boolean;
+}) {
+  const { t } = useTranslation();
+  const { thread } = props;
+  const deletable = !assistIsOpen(thread.status) && Boolean(props.onDelete);
+  const menuOpen = Boolean(props.menuOpen) && deletable;
+  // While still waiting, and when a grant makes it run automatically, the executing Agent is the one named in that grant.
+  const plannedAgent = thread.agent ?? thread.requests[0]?.grant?.agent ?? null;
+  const agent = plannedAgent ? assistAgentName(plannedAgent, "") : "";
+  const status = t(assistStatusKey(thread));
+  const meta = [
+    t("collab.assist.boardRoute", { requester: thread.requester.name, executor: thread.executor.name }),
+    agent,
+    thread.attempt > 1 && assistIsOpen(thread.status)
+      ? `${t("collab.assist.attemptLabel", { attempt: String(thread.attempt) })} ${status}`
+      : status,
+    stampLabel(taskStamp(thread.lastActiveAt), t)
+  ].filter(Boolean).join(" · ");
+  const summary = thread.requests[0]?.reason ?? "";
+  return (
+    <li
+      className={`${styles.row} ${props.selecting ? styles.rowSelecting : styles.rowOpenable} ${menuOpen ? styles.rowMenuOpen : ""} ${props.selected ? styles.rowSelected : ""}`}
+      data-collab-assist-row=""
+      data-demo-guide={props.demoAnchor ? "assist-row" : undefined}
+      onClick={() => {
+        if (!props.selecting) {
+          props.onOpen();
+          return;
+        }
+        // In selection mode clicking the whole row checks it; unfinished ones cannot be checked.
+        if (deletable) props.onToggle?.();
+      }}
+    >
+      {props.selecting && deletable ? (
+        <span className={styles.rowCheckSlot}>
+          <input
+            type="checkbox"
+            className={styles.rowCheck}
+            checked={Boolean(props.selected)}
+            aria-label={thread.title}
+            onClick={(event) => event.stopPropagation()}
+            onChange={() => props.onToggle?.()}
+          />
+        </span>
+      ) : null}
+      <div className={styles.rowText}>
+        <span className={styles.rowTitle}>
+          <span className={styles.assistTag}>{t("collab.assist.tag")}</span>
+          {thread.title}
+        </span>
+        {summary ? <span className={styles.rowSummary}>{summary}</span> : null}
+      </div>
+      <span className={`${styles.meta} ${assistIsOpen(thread.status) ? styles.assistMetaOpen : ""}`}>{meta}</span>
+      {props.selecting || !deletable ? null : (
+        <button
+          type="button"
+          className={styles.moreButton}
+          aria-label={t("collab.session.more")}
+          title={t("collab.session.more")}
+          aria-expanded={menuOpen}
+          onClick={(event) => {
+            event.stopPropagation();
+            props.onMenu?.(!menuOpen);
+          }}
+        >
+          <MoreHorizontal size={15} aria-hidden="true" />
+        </button>
+      )}
+      {menuOpen ? (
+        <>
+          <button
+            type="button"
+            className={styles.menuScrim}
+            aria-label={t("collab.cancel")}
+            onClick={(event) => {
+              event.stopPropagation();
+              props.onMenu?.(false);
+            }}
+          />
+          <div className={styles.menu} role="menu" onClick={(event) => event.stopPropagation()}>
+            <button
+              type="button"
+              role="menuitem"
+              className={`${styles.menuItem} ${styles.menuItemDanger}`}
+              onClick={() => {
+                props.onMenu?.(false);
+                props.onDelete?.();
+              }}
+            >
+              {t("collab.session.delete")}
+            </button>
+          </div>
+        </>
+      ) : null}
+    </li>
+  );
+}
+
+/**
+ * The assist history in project settings: the assists of this project I took part in (as requester or executor), visible only to the two sides.
+ *
+ * The board no longer has an "assist" tab of its own: requests start on member section headers, requests waiting on you are announced above the task list,
+ * and this is where history is read. Ordering keeps the previous rule: waiting on you first, finished last;
+ * requests that were never executed (denied, withdrawn, expired) are collapsed by default so they take no visual space.
+ *
+ * The history can grow to dozens of entries, so the toolbar follows the board: search on the left, multi-select on the right, with select all and batch delete in selection mode.
+ * The header and toolbar are fixed and only the list scrolls.
+ */
+export function AssistRecordsDialog(props: {
+  open: boolean;
+  threads: readonly AssistThread[];
+  limit: { maxThreads: number | null; prunedAt: string | null };
+  onOpenThread: (thread: AssistThread) => void;
+  onDelete: (thread: AssistThread) => void;
+  /** Remove several finished assists at once: the caller handles them one by one and reports the result. */
+  onDeleteMany?: (threads: readonly AssistThread[]) => Promise<void>;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const [showUnrun, setShowUnrun] = useState(false);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [searchDraft, setSearchDraft] = useState("");
+  const [query, setQuery] = useState("");
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Closing clears everything: the next open is a complete history without the previous search term and checks.
+  useEffect(() => {
+    if (props.open) return;
+    setShowUnrun(false);
+    setSearchDraft("");
+    setQuery("");
+    setSelecting(false);
+    setSelected(new Set());
+    setConfirmBulkDelete(false);
+  }, [props.open]);
+
+  // After changing the search term or entering or leaving selection mode, previous checks are no longer valid.
+  useEffect(() => {
+    setSelected(new Set());
+  }, [query, selecting]);
+
+  // In selection mode the row menu means nothing and must not overlap the checkbox.
+  useEffect(() => {
+    if (selecting) setOpenMenuId(null);
+  }, [selecting]);
+
+  // The row menu opens downward: when it opens on the row against the bottom of the list, scroll the menu into view first rather than showing only half of it.
+  useEffect(() => {
+    if (!openMenuId) return undefined;
+    const frame = requestAnimationFrame(() => {
+      scrollRef.current?.querySelector("[role='menu']")?.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [openMenuId]);
+
+  const recent = (thread: AssistThread) => thread.lastActiveAt ?? thread.createdAt ?? "";
+  const rank = (thread: AssistThread) => (assistWaitsForMe(thread) ? 0 : assistIsOpen(thread.status) ? 1 : 2);
+  // The same rule as the board search: several words separated by spaces must all match the title, the background, either party's name or the executing Agent.
+  const keywords = query.toLowerCase().split(/\s+/u).filter(Boolean);
+  const matches = (thread: AssistThread) => {
+    if (!keywords.length) return true;
+    const haystack = [
+      thread.title,
+      thread.requests[0]?.reason ?? "",
+      thread.requester.name,
+      thread.executor.name,
+      thread.agent ?? ""
+    ].join(" ").toLowerCase();
+    return keywords.every((keyword) => haystack.includes(keyword));
+  };
+  const visible = props.threads.filter(matches);
+  const active = visible.filter((thread) => !assistNeverRan(thread));
+  const unrun = visible.filter(assistNeverRan);
+  // While searching, requests that were never executed are listed too: the search is for that entry, so it should not need expanding first.
+  const rows = [
+    ...[...active].sort((left, right) => rank(left) - rank(right) || recent(right).localeCompare(recent(left))),
+    ...(showUnrun || query ? unrun : [])
+  ];
+  // Unfinished assists cannot be deleted (withdraw or stop them first), so multi-select and delete only accept finished rows.
+  const selectableIds = rows.filter((thread) => !assistIsOpen(thread.status)).map((thread) => thread.threadId);
+  const allSelected = selectableIds.length > 0 && selectableIds.every((id) => selected.has(id));
+  const chosen = rows.filter((thread) => selected.has(thread.threadId));
+  const emptyText = props.threads.length === 0
+    ? t("collab.assist.recordsEmpty")
+    : query && rows.length === 0 ? t("collab.assist.searchEmpty", { query }) : "";
+
+  function toggleAll() {
+    setSelected(allSelected ? new Set() : new Set(selectableIds));
+  }
+
+  async function deleteSelected() {
+    if (!props.onDeleteMany || !chosen.length) return;
+    setConfirmBulkDelete(false);
+    setBulkDeleting(true);
+    try {
+      await props.onDeleteMany(chosen);
+    } finally {
+      setBulkDeleting(false);
+      setSelected(new Set());
+      setSelecting(false);
+    }
+  }
+
+  return (
+    <>
+      <Modal
+        open={props.open}
+        title={t("collab.assist.recordsTitle")}
+        onClose={props.onClose}
+        closeLabel={t("common.close")}
+        closeContent={<X size={16} aria-hidden="true" />}
+        className={`${styles.createModal} ${styles.simpleCreateModal} ${styles.settingsModal} ${styles.assistRecordsModal}`}
+        backdropClassName={styles.backdrop}
+        bodyClassName={styles.assistRecordsBody}
+      >
+        {props.threads.length ? (
+          <div className={`${styles.toolbar} ${styles.assistRecordsToolbar}`}>
+            {/* Search belongs to browsing and is hidden in selection mode; it stays when a query is already active, otherwise the list would be filtered with no visible reason */}
+            {selecting && !query ? null : (
+              <label className={styles.searchBox}>
+                <Search size={14} aria-hidden="true" className={styles.searchIcon} />
+                <input
+                  value={searchDraft}
+                  placeholder={t("collab.assist.searchPlaceholder")}
+                  aria-label={t("collab.assist.searchPlaceholder")}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setSearchDraft(next);
+                    // Clearing restores everything immediately; typing waits for a pause, and Enter or "search" confirms.
+                    if (!next.trim()) setQuery("");
+                  }}
+                  onKeyDown={(event) => {
+                    // Pressing Enter to accept an IME candidate must not start a search, otherwise it searches half-composed pinyin.
+                    if (event.key === "Enter" && !isComposingKeyboardEvent(event)) setQuery(searchDraft.trim());
+                    if (event.key === "Escape") {
+                      setSearchDraft("");
+                      setQuery("");
+                    }
+                  }}
+                />
+                {searchDraft && searchDraft !== query ? (
+                  <button type="button" className={styles.searchGo} onClick={() => setQuery(searchDraft.trim())}>
+                    {t("collab.sessions.searchGo")}
+                  </button>
+                ) : null}
+              </label>
+            )}
+            <span className={styles.grow} />
+            {selecting ? (
+              <span className={styles.selectActions}>
+                <span className={styles.selectCount}>
+                  {t("collab.sessions.selectedCount", { count: String(selected.size) })}
+                </span>
+                <Button size="sm" variant="ghost" disabled={!selectableIds.length || bulkDeleting} onClick={toggleAll}>
+                  {t(allSelected ? "collab.sessions.deselectAll" : "collab.sessions.selectAll")}
+                </Button>
+                <Button size="sm" variant="ghost" disabled={bulkDeleting} onClick={() => setSelecting(false)}>
+                  {t("collab.cancel")}
+                </Button>
+                {/* The destructive action keeps the alert color but uses a text button instead of a red block in the toolbar */}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className={styles.dangerGhost}
+                  disabled={!selected.size || bulkDeleting}
+                  onClick={() => setConfirmBulkDelete(true)}
+                >
+                  <Trash2 size={14} aria-hidden="true" />
+                  {bulkDeleting ? t("collab.sessions.deleting") : t("collab.session.delete")}
+                </Button>
+              </span>
+            ) : selectableIds.length ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                className={styles.iconAction}
+                aria-label={t("collab.sessions.select")}
+                title={t("collab.sessions.select")}
+                onClick={() => setSelecting(true)}
+              >
+                <ListChecks size={14} aria-hidden="true" />
+                <span className={styles.actionLabel}>{t("collab.sessions.select")}</span>
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        <div ref={scrollRef} className={`${styles.assistRecordsScroll} ${openMenuId ? styles.assistRecordsScrollMenu : ""}`}>
+          {rows.length ? (
+            <ul className={`${styles.list} ${styles.stream} ${styles.flatStream} ${styles.assistRecordsList}`} data-collab-assist-records="">
+              {rows.map((thread) => (
+                <AssistBoardRow
+                  key={`assist-${thread.threadId}`}
+                  thread={thread}
+                  selecting={selecting}
+                  selected={selected.has(thread.threadId)}
+                  onToggle={() => {
+                    setSelected((current) => {
+                      const next = new Set(current);
+                      if (next.has(thread.threadId)) next.delete(thread.threadId);
+                      else next.add(thread.threadId);
+                      return next;
+                    });
+                  }}
+                  onOpen={() => props.onOpenThread(thread)}
+                  menuOpen={openMenuId === thread.threadId}
+                  onMenu={(open) => setOpenMenuId(open ? thread.threadId : null)}
+                  onDelete={() => props.onDelete(thread)}
+                />
+              ))}
+            </ul>
+          ) : emptyText ? (
+            <p className={styles.assistRecordsEmpty}>{emptyText}</p>
+          ) : null}
+          {unrun.length ? (
+            <button
+              type="button"
+              className={styles.assistFooterToggle}
+              aria-expanded={showUnrun}
+              onClick={() => setShowUnrun((value) => !value)}
+            >
+              {showUnrun
+                ? t("collab.assist.unrunHide")
+                : t("collab.assist.unrunShow", { count: String(unrun.length) })}
+            </button>
+          ) : null}
+          {props.limit.prunedAt ? (
+            <p className={styles.assistFooterNote}>
+              {props.limit.maxThreads
+                ? t("collab.assist.pruned", { max: String(props.limit.maxThreads) })
+                : t("collab.assist.prunedShort")}
+            </p>
+          ) : null}
+        </div>
+      </Modal>
+      <ConfirmDialog
+        open={confirmBulkDelete}
+        title={t("collab.assist.bulkDeleteTitle")}
+        message={t("collab.assist.bulkDeleteMessage", { count: String(chosen.length) })}
+        cancelLabel={t("collab.cancel")}
+        confirmLabel={t("collab.session.delete")}
+        confirmVariant="danger"
+        icon={null}
+        onCancel={() => setConfirmBulkDelete(false)}
+        onConfirm={() => void deleteSelected()}
+      />
+    </>
+  );
+}
+
+/**
  * The sessions tab of a project that is not shared: this computer's own tasks for it, nothing more. Sharing is
  * turned on in the project settings, so the list stays a list instead of carrying a reminder.
  */
 function LocalProjectSessions(props: {
   tasks: AgentTaskView[];
   onOpenTask: (task: AgentTaskView) => void;
-  /** 在这个项目下开一条新任务：本机任务没有云端引用，新任务只是落在同一个项目里。 */
+  /** Open a new task under this project: a local task has no cloud reference, so the new task simply lands in the same project. */
   onContinueTask: () => void;
 }) {
   const { t } = useTranslation();
@@ -1912,9 +2721,22 @@ function LocalProjectSessions(props: {
   return (
     <>
       {props.tasks.length === 0 ? (
-        <p className={styles.localEmpty}>{t("collab.board.noTasks")}</p>
+        /* The same wording as for a shared project: a single sentence, with "new task" embedded and started when clicked.
+         * A local project has nothing to link, so it only talks about creating a task. */
+        <section
+          className={`${styles.guide} ${styles.guideBare}`}
+          aria-label={`${t("collab.sessions.empty.lineLead")} ${t("collab.sessions.empty.lineStart")}`}
+        >
+          <p className={styles.guideEmptyLine}>
+            {t("collab.sessions.empty.lineLead")}
+            {" "}
+            <button type="button" className={styles.guideEmptyAction} onClick={props.onContinueTask}>
+              {t("collab.sessions.empty.lineStart")}
+            </button>
+          </p>
+        </section>
       ) : (
-        // 本机项目没有工具条，列表要自己留出与标题的间距，否则悬停行浮起的外环会贴住项目名。
+        // A local project has no toolbar, so the list keeps its own gap below the title, otherwise the hover ring of a row sits against the project name.
         <ul className={`${styles.list} ${styles.stream} ${styles.flatStream}`}>
           {props.tasks.map((task) => {
             const menuOpen = openMenuKey === task.sessionKey;
@@ -2005,8 +2827,10 @@ function ProjectTaskPickerDialog(props: {
     collab.listProjectTasks(project.id)
       .then((listing) => {
         if (cancelled) return;
-        setTasks(listing);
-        setSelected(new Set(listing.filter((task) => task.included).map((task) => task.conversationId)));
+        // Archived tasks are already collapsed in the sidebar, so the same set is listed here, while the shared list and project stats still count all tasks.
+        const visible = listing.filter((task) => !task.archived);
+        setTasks(visible);
+        setSelected(new Set(visible.filter((task) => task.included).map((task) => task.conversationId)));
       })
       .catch((cause: unknown) => {
         if (!cancelled) setError(messageOf(cause));
@@ -2070,6 +2894,8 @@ function ProjectTaskPickerDialog(props: {
     >
       {tasks === null ? (
         <p className={styles.loading}>{error ?? t("collab.loading")}</p>
+      ) : tasks.length === 0 ? (
+        <p className={styles.tasksEmpty}>{t("collab.tasks.empty")}</p>
       ) : (
         // One bordered card holds the select-all row and the sessions, so every box sits on the same left edge.
         <div className={styles.tasksCard}>
@@ -2113,23 +2939,22 @@ function ProjectTaskPickerDialog(props: {
   );
 }
 
-/** 项目指令的上限，与云端和注入侧一致（1 万字，与 WorkBuddy 相同）：全文注入，长度决定每轮的开销。 */
+/** Upper limit for project instructions, matching the cloud and the injection side (10k characters, same as WorkBuddy): the full text is injected, so its length sets the cost per turn. */
 const MAX_INSTRUCTION_CHARS = 10_000;
 
 /**
- * 看板右侧的项目配置。项目里的配置项放在这里查看：先有指令，知识库与技能随后加入；
- * 所有者与管理员可以直接编辑，成员只读。
+ * Project settings on the right of the board. The settings of a project are viewed here: instructions first, knowledge bases and skills added later;
+ * the owner and admins can edit directly, while members are read-only.
  */
 function ProjectConfigPanel(props: {
   instructions: ProjectInstructions;
   canEdit: boolean;
-  /** 关联的知识库；本机项目没有云端配置，为 null。 */
+  /** Linked knowledge bases; a local project has no cloud settings, so null. */
   knowledge: CollabKnowledgeView | null;
-  /** 只有协作项目能关联知识库：本机项目没有项目范围可言。 */
+  /** Only collaboration projects can link knowledge bases: a local project has no project scope to speak of. */
   knowledgeAvailable: boolean;
   onEdit: () => void;
   onAddKnowledge: () => void;
-  onManageKnowledge: () => void;
   onCollapse: () => void;
 }) {
   const { t } = useTranslation();
@@ -2180,33 +3005,27 @@ function ProjectConfigPanel(props: {
                 {t("collab.config.knowledge")}
                 {props.knowledge?.bases.length ? <span className={styles.configKnowledgeCount}>{props.knowledge.bases.length}</span> : null}
               </span>
-              {props.knowledge?.bases.length ? (
-                <button type="button" className={styles.configKnowledgeAction} onClick={props.onManageKnowledge}>
-                  {t("collab.config.knowledgeManage")}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className={styles.configIcon}
-                  aria-label={t("collab.config.knowledgeAdd")}
-                  title={t("collab.config.knowledgeAdd")}
-                  onClick={props.onAddKnowledge}
-                >
-                  <Plus size={14} aria-hidden="true" />
-                </button>
-              )}
+              <button
+                type="button"
+                className={styles.configIcon}
+                aria-label={t("collab.config.knowledgeAdd")}
+                title={t("collab.config.knowledgeAdd")}
+                onClick={props.onAddKnowledge}
+              >
+                <Plus size={14} aria-hidden="true" />
+              </button>
             </div>
             {props.knowledge?.bases.length ? (
-              <div className={styles.configCardBody}>
-                <ul className={styles.configKnowledgeList}>
+              <button type="button" className={styles.configCardBody} onClick={props.onAddKnowledge}>
+                <span className={styles.configKnowledgeList}>
                   {props.knowledge.bases.slice(0, 3).map((base) => (
-                    <li key={base.id} className={styles.configKnowledgeRow}>
+                    <span key={base.id} className={styles.configKnowledgeRow}>
                       <BookOpen size={12} aria-hidden="true" />
                       <span className={styles.configKnowledgeName} title={base.name}>{base.name}</span>
-                    </li>
+                    </span>
                   ))}
-                </ul>
-              </div>
+                </span>
+              </button>
             ) : (
               <button type="button" className={styles.configCardBody} onClick={props.onAddKnowledge}>
                 <span className={styles.configEmpty}>{t("collab.config.knowledgeEmpty")}</span>
@@ -2220,7 +3039,7 @@ function ProjectConfigPanel(props: {
 }
 
 /**
- * 项目指令的编辑与查看。所有者与管理员保存后对此后开始的任务生效；成员打开时只读。
+ * Viewing and editing project instructions. The owner and admins save and it applies to tasks started afterwards; members open it read-only.
  */
 function ProjectInstructionsDialog(props: {
   open: boolean;
@@ -2235,7 +3054,7 @@ function ProjectInstructionsDialog(props: {
   const [draft, setDraft] = useState(props.instructions.text);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** 打开时总是从当前生效的指令开始改，取消了不留草稿。 */
+  /** When opened it always starts from the currently effective instructions, and cancelling leaves no draft. */
   useEffect(() => {
     if (!props.open) return;
     setDraft(props.instructions.text);
@@ -2326,7 +3145,7 @@ function ProjectInstructionsDialog(props: {
 
 /**
  * The board's settings, laid out like Codex's project editor: a small label over one rounded group per topic —
- * the folder, then collaboration (shared sessions or "Turn on collaboration"). Each row is an
+ * the folder, then collaboration (shared sessions or "Turn on collaboration", and assist requests). Each row is an
  * icon and a name with its value, switch or arrow on the right; explanations sit behind a question mark. Stopping
  * sharing (or leaving, for a member) is a soft danger button at the bottom left rather than a switch: it removes
  * the cloud project, which cannot be undone. "Done" on the right closes the dialog; every change applies at once.
@@ -2336,20 +3155,24 @@ export function ProjectBoardSettingsDialog(props: {
   project: MemmyAgentProject;
   shared: CollabProject | null;
   collab: CollabClient | null;
-  /** API Key 模式没有云端账号：共享这一组只说清原因，不给开关。 */
+  /** API Key mode has no cloud account: this sharing group only explains the reason and offers no toggle. */
   shareAvailable: boolean;
   onClose: () => void;
   onShared: () => void;
   onUnshared: () => void;
-  /** 已经退出这个项目：看板回到项目列表，本机项目与任务都还在。 */
+  /** This project has been left: the board goes back to the project list, and local projects and tasks are still there. */
   onLeft: () => void;
   onPickSessions: () => void;
   /** How many of the project's own sessions could be shared, which decides whether choosing them is worth a dialog. */
   taskCount: number;
+  /** Number of assists I took part in: the settings row reports the count and opening it shows the full history. */
+  assistCount: number;
+  onOpenAssistRecords: () => void;
   onNotice: (message: string) => void;
   onFailed: (message: string) => void;
-  /** 新手引导的演示中：「协作」这一组是亮区，开关是描边目标。 */
+  /** During the guide demo: destructive entries such as stop sharing and leave project stay usable, and only the background no longer gets a dark overlay. */
   demoActive?: boolean;
+  onDemoReceivingOn?: () => void;
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
@@ -2359,7 +3182,7 @@ export function ProjectBoardSettingsDialog(props: {
   const [confirm, setConfirm] = useState<"stop" | "leave" | null>(null);
   /** How many of the project's own sessions the cloud holds, shown as the sync row's value. */
   const [taskStats, setTaskStats] = useState<{ synced: number; total: number } | null>(null);
-  // 本机客户端只在「在文件夹中显示」上用；预览页自己提供一个空的上下文。
+  // The local client is only used for "show in folder"; the preview page provides an empty context itself.
   const { clients } = useApiClients();
   const sharedId = props.shared?.id ?? null;
   const isOwner = props.shared?.role === "owner";
@@ -2378,7 +3201,10 @@ export function ProjectBoardSettingsDialog(props: {
     props.collab.listProjectTasks(sharedId)
       .then((tasks) => {
         if (cancelled) return;
-        setTaskStats({ synced: tasks.filter((task) => task.synced).length, total: tasks.length });
+        // Count only tasks that are not archived: archived ones are already collapsed in the sidebar and the dialog does not list them,
+        // and this ratio has to match the batch shown in the dialog, otherwise it would say "1 / 21" while listing 3.
+        const visible = tasks.filter((task) => !task.archived);
+        setTaskStats({ synced: visible.filter((task) => task.synced).length, total: visible.length });
       })
       .catch(() => {
         if (!cancelled) setTaskStats(null);
@@ -2393,18 +3219,18 @@ export function ProjectBoardSettingsDialog(props: {
     setBusy(true);
     setAction("sharing");
     try {
-      // 带上本机项目：已经共享过的直接拿回原来那个云端项目，不会再建一个同名项目。
+      // Include the local project: one that is already shared gets the original cloud project back, and no second project of the same name is created.
       const created = await props.collab.createProject(props.project.name, props.project.rootPath, {
         localProjectId: props.project.id
       });
       addCollabProject(created.project);
-      // 绑定与建项在同一个请求里完成了：这里只是把同一个值再告诉后台一次，失败不影响已经存在的绑定。
+      // Binding and project creation happen in one request: this only tells the backend the same value again, and a failure does not affect the binding that already exists.
       try {
         await props.collab.bindLocalProject(created.project.id, props.project.id);
       } catch (cause) {
         console.warn(`Project binding failed: ${messageOf(cause)}`);
       }
-      // 云端已经有这个项目，本机记下它，界面不必等下一次列表刷新才变成「已共享」。
+      // The cloud already has this project, so the local side records it and the UI does not wait for the next list refresh to show "shared".
       markCollabProjectBound(created.project.id, props.project.id);
       props.onShared();
       if (props.taskCount > 0) {
@@ -2436,7 +3262,7 @@ export function ProjectBoardSettingsDialog(props: {
       }
       removeCollabProject(sharedId);
       props.onUnshared();
-      // 背景与规范留在创建者的本机项目里：以云端为准覆盖本机旧内容。
+      // Background and rules stay in the creator's local project: the cloud content overwrites the old local content.
       if (instructions === "saved") props.onNotice(t("collab.settings.instructionsKept"));
     } catch (cause) {
       props.onFailed(messageOf(cause) || t("collab.settings.unshareFailed"));
@@ -2469,7 +3295,7 @@ export function ProjectBoardSettingsDialog(props: {
     }
   }
 
-  // 加载中只转圈，读完后是「暂无」或「x / y」。
+  // While loading only a spinner, afterwards "none" or "x / y".
   const sessionsValue = taskStats === null
     ? null
     : taskStats.total === 0
@@ -2484,7 +3310,7 @@ export function ProjectBoardSettingsDialog(props: {
   const confirmBody = confirm === "leave"
     ? t("collab.leave.message", { name: props.project.name })
     : t("appFrame.project.stopSharingMessage", { name: props.project.name });
-  // 确认块占满页脚；平时左侧是危险操作（或进行中的动作），右侧「完成」。
+  // The confirmation block fills the footer; normally the left holds the destructive action (or one in progress) and the right holds "done".
   const footer = confirm ? (
     <section className={styles.settingsConfirm} role="alertdialog" aria-label={confirmTitle}>
       <b>{confirmTitle}</b>
@@ -2499,7 +3325,7 @@ export function ProjectBoardSettingsDialog(props: {
         >
           {t("collab.cancel")}
         </Button>
-        {/* 删除云端项目 / 退出项目都是破坏性操作，和侧栏确认框一致用实心 danger */}
+        {/* Deleting the cloud project and leaving the project are both destructive, drawn as a solid danger button like the sidebar confirmation */}
         <Button
           size="sm"
           variant="danger"
@@ -2547,7 +3373,7 @@ export function ProjectBoardSettingsDialog(props: {
       footer={footer}
       footerClassName={styles.settingsFooter}
     >
-      {/* 文件夹：一组里只有一行，显示末级目录名，完整路径在悬停提示里；点整行在系统文件管理器中打开 */}
+      {/* Folder: a single row inside a group showing the last directory name, with the full path in the hover tooltip; clicking the row opens it in the system file manager */}
       <div className={styles.settingsSectionLabel}>{t("collab.settings.folder")}</div>
       <div className={styles.settingsGroup}>
         <button
@@ -2564,11 +3390,11 @@ export function ProjectBoardSettingsDialog(props: {
         </button>
       </div>
 
-      {/* 协作：与成员有关的设置放在同一组里，一行一项 */}
+      {/* Collaboration: settings about members are grouped together, one item per row */}
       <div className={styles.settingsSectionLabel}>{t("collab.settings.sectionCollab")}</div>
       <div className={styles.settingsGroup}>
         {!props.shareAvailable ? (
-          // API Key 模式没有云端账号：只写明需要登录，原因收进问号，不给开关。
+          // API Key mode has no cloud account: it only states that signing in is required, the reason goes into the question mark, and no toggle is offered.
           <div className={`${styles.settingsRow} ${styles.settingsRowMuted}`}>
             <Users size={16} aria-hidden="true" className={styles.settingsRowIcon} />
             <span className={styles.settingsRowLabel}>{t("collab.create.shareToggle")}</span>
@@ -2582,7 +3408,7 @@ export function ProjectBoardSettingsDialog(props: {
             <span className={styles.settingsRowValue}>{t("collab.settings.shareNeedsAccount")}</span>
           </div>
         ) : sharedId ? (
-          // 已共享：报共享了几个任务，点整行去选择。停止共享不是开关，在左下角。
+          // Shared: reports how many tasks are shared, and clicking the whole row goes to select them. Stopping sharing is not a toggle and sits at the bottom left.
           <button
             type="button"
             className={`${styles.settingsRow} ${styles.settingsRowAction}`}
@@ -2600,7 +3426,7 @@ export function ProjectBoardSettingsDialog(props: {
             <ChevronRight size={15} aria-hidden="true" className={styles.settingsRowTrail} />
           </button>
         ) : (
-          // 未共享：与创建项目里的「开启项目协作」同一句话，点整行任意位置都能开启（问号除外）。
+          // Not shared: the same sentence as "enable project collaboration" in project creation, and clicking anywhere on the row enables it (except the question mark).
           <div
             className={`${styles.settingsRow} ${styles.settingsRowAction}`}
             onClick={() => void startSharing()}
@@ -2610,7 +3436,7 @@ export function ProjectBoardSettingsDialog(props: {
             <span className={styles.settingsRowHint} onClick={(event) => event.stopPropagation()}>
               <InfoHint placement="above" label={t("collab.create.shareHelpLabel")} text={t("collab.settings.shareOffHint")} />
             </span>
-            {/* 开关自己不处理点击：点击冒泡到整行只触发一次，键盘的空格 / 回车同样产生点击 */}
+            {/* The switch does not handle the click itself: the click bubbles to the row and fires once, and Space / Enter on the keyboard produce a click as well */}
             <button
               type="button"
               role="switch"
@@ -2621,12 +3447,41 @@ export function ProjectBoardSettingsDialog(props: {
             />
           </div>
         )}
+
+        {/* Member assist: whether you receive assist requests in this project (on by default when joining, and can be turned off at any time),
+                and when enabled with time-limited grants they are listed under this row. It appears only in account mode and in shared projects. */}
+        {sharedId && props.shareAvailable ? (
+          <CollabAssistProjectSettings
+            client={props.collab}
+            projectId={sharedId}
+            // When settings open, draw from the state the list carried instead of reading the cloud again: drawing it wrong first and flipping it shows one flicker.
+            initialEnabled={props.shared?.acceptAssist ?? null}
+            onEnabledChange={(enabled) => {
+              if (enabled) props.onDemoReceivingOn?.();
+            }}
+          />
+        ) : null}
+
+        {/* Assist history: the board no longer has an "assist" tab, so history is read here; visible only to the requester and the executor. */}
+        {sharedId && props.shareAvailable ? (
+          <button
+            type="button"
+            className={`${styles.settingsRow} ${styles.settingsRowAction}`}
+            data-collab-assist-records-row=""
+            onClick={props.onOpenAssistRecords}
+          >
+            <LifeBuoy size={16} aria-hidden="true" className={styles.settingsRowIcon} />
+            <span className={styles.settingsRowLabel}>{t("collab.assist.recordsRow")}</span>
+            <span className={styles.settingsRowValue}>{props.assistCount}</span>
+            <ChevronRight size={15} aria-hidden="true" className={styles.settingsRowTrail} />
+          </button>
+        ) : null}
       </div>
     </Modal>
   );
 }
 
-/** 只显示末级目录名，完整路径留到悬停提示里。 */
+/** Show only the last directory name, keeping the full path for the hover tooltip. */
 function folderNameOf(path: string): string {
   const parts = path.split(/[\\/]/u).filter(Boolean);
   return parts[parts.length - 1] ?? path;
@@ -2643,10 +3498,12 @@ function folderNameOf(path: string): string {
 function SessionReaderPanel(props: {
   session: { session: CollabProjectSession; turns: CollabSessionTurn[] } | null;
   loading: boolean;
-  /** 已关联的 Agent 用本机的名字；内置 Agent 用产品名。 */
+  /** Linked Agents use their local name; built-in Agents use the product name. */
   resolveAgentName: (sourceId: string) => string;
   onClose: () => void;
-  /** 在项目下开一条新任务接着这条做：与任务行「…」菜单里的「继续任务」同一个动作。 */
+  /** Copy the link of this task for another Agent to read the full text. */
+  onCopy: (session: CollabProjectSession) => void;
+  /** Open a new task under the project to continue this one: the same action as "continue task" in the row's "..." menu. */
   onContinue: (session: CollabProjectSession) => void;
 }) {
   const { t } = useTranslation();
@@ -2678,7 +3535,7 @@ function SessionReaderPanel(props: {
     const reply = visibleReply(turn.reply);
     return question || reply ? [{ question, reply, startedAt: turn.startedAt }] : [];
   })).map((turn, index) => ({ ...turn, number: index + 1 }));
-  // 一个任务只来自一个 Agent：名字与图标只标一次，回复正文保持干净。
+  // A task comes from a single Agent: the name and icon are marked once and the reply body stays clean.
   const firstAgent = spoken.findIndex((turn) => turn.reply);
   const moment = stampLabel(taskStamp(data.session.lastActiveAt), t);
   const when = taskDayGroup(data.session.lastActiveAt) === "today"
@@ -2687,7 +3544,7 @@ function SessionReaderPanel(props: {
 
   return createPortal(
     <div className={styles.readerLayer}>
-      {/* 不压暗看板：只铺一层几乎看不出的薄雾，点击面板外即关闭 */}
+      {/* The board is not dimmed: only a barely visible haze is laid on, and clicking outside the panel closes it */}
       <button
         type="button"
         className={styles.readerScrim}
@@ -2723,7 +3580,7 @@ function SessionReaderPanel(props: {
             </div>
           </div>
           <div className={styles.readerActions}>
-            {/* 只读面板的头部也能接着做：入口原来只在任务行的「…」菜单里，读到最后一项时不该先退出去找它。 */}
+            {/* The header of the read-only panel can also continue the work: the entry used to exist only in the row's "..." menu, and reaching the last item should not mean leaving the panel to find it. */}
             <button
               type="button"
               className={styles.readerContinue}
@@ -2731,6 +3588,15 @@ function SessionReaderPanel(props: {
               onClick={() => props.onContinue(data.session)}
             >
               {t("collab.session.continue")}
+            </button>
+            <button
+              type="button"
+              className={styles.readerAction}
+              aria-label={t("collab.session.copyLink")}
+              title={t("collab.session.copyLink")}
+              onClick={() => props.onCopy(data.session)}
+            >
+              <Link2 size={15} aria-hidden="true" />
             </button>
             <button
               type="button"
@@ -2750,8 +3616,8 @@ function SessionReaderPanel(props: {
           {spoken.length === 0 ? (
             <p className={styles.loading}>{t("collab.reader.empty")}</p>
           ) : spoken.map((turn, index) => {
-            // 打开面板时只有开头几轮真在屏上：其余的先按估算高度占位，滚到附近再由 AgentMessageContent
-            // 自己展开。否则一个长任务的全部 Markdown、代码块会在同一次提交里算完，点击要等几百毫秒。
+            // When the panel opens only the first few turns are really on screen: the rest are placeholders at an estimated height and expand near the viewport through AgentMessageContent
+            // itself. Otherwise all the Markdown and code blocks of a long task would be computed in one commit and a click would wait hundreds of milliseconds.
             const defer = index >= READER_IMMEDIATE_TURNS && Boolean(turn.reply) && isLikelyExpensiveAgentMarkdown(turn.reply);
             return (
               <article key={`${turn.startedAt}-${turn.number}`} className={styles.readerTurn}>
@@ -2804,16 +3670,16 @@ export function visibleQuestion(text: string): string {
   const queries = [...text.matchAll(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/giu)]
     .map((match) => match[1]?.trim() ?? "")
     .filter((query) => query.length > 0);
-  // 新手引导第二步那句话后面跟着给 Agent 的执行提示（命令行与参数）：成员看到的副本里不该有它。
+  // The sentence of guide step two is followed by the executor hint given to the Agent (command line and arguments), which the copy a member sees must not contain.
   return withoutDemoGuideHint(withoutInterruptionMarkers(
     withoutSkillDump(withoutCursorTaskFollowup(stripHostEnvelope(queries.length > 0 ? queries.join("\n\n") : text)))
   ));
 }
 
 /**
- * 有些 Agent 把「加载技能」也写成一条用户消息，整段技能正文跟着进来（`Base directory for this skill:` 开头）。
- * 那是 Agent 的内部上下文，不是谁问的问题：从这一行起全部去掉，前面还有真问题时保留。
- * 读取规则已经在写入时剔掉这类记录，这里兜住升级前已经上传的任务。
+ * Some Agents also write "loading a skill" as a user message, dragging the whole skill body in (starting with `Base directory for this skill:`).
+ * That is the Agent's internal context, not a question anyone asked: everything from that line on is dropped, and kept when a real question precedes it.
+ * The read rules already filter such records out on write; this covers tasks uploaded before the upgrade.
  */
 function withoutSkillDump(text: string): string {
   const marker = text.search(/base directory for this skill:/iu);
@@ -2821,8 +3687,8 @@ function withoutSkillDump(text: string): string {
 }
 
 /**
- * Qoder、Claude Code 把「用户打断」也写成一条用户消息（`[Request interrupted by user…]`）。
- * 那不是提问，留着只会多出一轮空的对话。
+ * Qoder and Claude Code also write "the user interrupted" as a user message (`[Request interrupted by user...]`).
+ * That is not a question, and keeping it only adds an empty turn to the conversation.
  */
 function withoutInterruptionMarkers(text: string): string {
   return text.replace(/\[Request interrupted by user[^\]]*\]/giu, "").trim();
@@ -2846,27 +3712,29 @@ function withoutCursorTaskFollowup(text: string): string {
     .trim();
 }
 
-/** 新建项目: an online project (default) or a local one, per the prototype. */
+/** New project: an online project (default) or a local one, per the prototype. */
 export function AssociateSessionsModal(props: {
   open: boolean;
   collab: CollabClient;
   project: CollabProject;
+  /** How many tasks each member can share, sent down by the cloud; the default is used when it is absent so tests and older callers need not pass it. */
+  sessionsPerMember?: number;
   onClose: () => void;
   onLinked: (result: CollabSyncResult) => void | Promise<void>;
-  /** 「在其他 Agent 中使用协作项目」是否已授权；未授权时弹窗只给授权说明，不读本机记录。 */
+  /** Whether "use collaboration projects in other Agents" has been granted; without it the dialog only shows the authorization explanation and reads no local records. */
   accessGranted?: boolean;
-  /** 授权说明里列出的 Agent 与其中被关掉的：说明这一屏在讲哪些 Agent。 */
+  /** Agents listed in the authorization explanation and those turned off among them: what this screen talks about. */
   accessAgents?: ReadonlyArray<{ sourceId: string; name: string; enabled: boolean; available: boolean }>;
-  /** 在弹窗内就地授权：成功返回 true，列表随即在当前弹窗里出现。 */
+  /** Grant in place inside the dialog: returns true on success and the list appears in the same dialog immediately. */
   onGrantAccess?: () => Promise<boolean>;
   /**
-   * 新手引导的展示模式：真实扫一遍本机历史会话，但一个也不能勾、也不保存。
+   * Display mode of the guide: it really scans local history sessions, but nothing can be checked and nothing is saved.
    *
-   * 引导要讲的是「之后可以在这里选」，所以弹窗照原样摊开给人看：蒙版会盖住整张弹窗，
-   * 里面的按钮与勾选框一律不接操作；关闭按钮与 Esc 也收起，避免把人从引导里带出去。
+   * What the guide explains is "you can pick here later", so the dialog is laid out in full: the mask covers the whole dialog,
+   * the buttons and checkboxes inside accept no interaction, and the close button and Esc are removed so nobody is taken out of the guide.
    */
   demoGuide?: boolean;
-  /** 展示模式的扫描结束（成功或失败都报）：引导据此才放行「下一步」。 */
+  /** The scan of display mode has finished (success and failure are both reported): only then does the guide allow "next". */
   onDemoScanSettled?: (count: number) => void;
 }) {
   const { t } = useTranslation();
@@ -2882,22 +3750,24 @@ export function AssociateSessionsModal(props: {
   const [confirmUnlinkGroup, setConfirmUnlinkGroup] = useState(false);
   const [addAgentOpen, setAddAgentOpen] = useState(false);
   const [granting, setGranting] = useState(false);
-  /** 已添加的 Agent：只用于添加弹窗里的清单，用户添加的 Agent 不进左侧列表。 */
+  /** Added Agents: used only for the list in the add dialog; Agents the user added do not enter the left list. */
   const [addedAgents, setAddedAgents] = useState<AddedAgent[]>([]);
   const { collab, open, project } = props;
-  /** 「在其他 Agent 中使用协作项目」是否已授权：未传按已授权处理，只有涉及授权的页面会传它。 */
+  /** Checking more than this prompts and keeps only the most recently interacted ones; the default matches the cloud. */
+  const sessionsPerMember = props.sessionsPerMember ?? DEFAULT_SESSIONS_PER_MEMBER;
+  /** Whether "use collaboration projects in other Agents" has been granted: treated as granted when absent, and only pages involving authorization pass it. */
   const accessGranted = props.accessGranted ?? true;
-  /** 展示模式：只扫不选，互动全部收起。 */
+  /** Display mode: scan only, nothing selectable, all interaction removed. */
   const demoGuide = props.demoGuide === true;
-  /** 回调由看板每次渲染现给，放进 ref 只为了不让它重启扫描。 */
+  /** The callback is supplied by the board on every render and is put in a ref only so it does not restart the scan. */
   const demoSettledRef = useRef(props.onDemoScanSettled);
   demoSettledRef.current = props.onDemoScanSettled;
   useEffect(() => {
     if (!open || !demoGuide) return undefined;
-    // 还没授权时只给授权说明（门帘），不去读本机记录：读也读不到，反而会把「0 个会话」报给引导。
-    // 授权完成后 `accessGranted` 变真，这一段重跑，真的把这台电脑上各个 Agent 的会话读一遍。
+    // Without a grant only the authorization explanation (the curtain) is shown and local records are not read: they cannot be read anyway, and reading would report "0 sessions" to the guide.
+    // Once authorization completes `accessGranted` becomes true, this block runs again and really reads the sessions of every Agent on this machine.
     if (!accessGranted) return undefined;
-    // 这次是真的扫描：不等上次缓存，直接把这台电脑上各个 Agent 的会话读一遍。
+    // This is a real scan: it does not wait for the previous cache and reads the sessions of every Agent on this machine straight away.
     let cancelled = false;
     setSessions(null);
     setError(null);
@@ -2909,7 +3779,7 @@ export function AssociateSessionsModal(props: {
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
-        // 扫不出来也算有了结果：卡片会说「暂时没有可以关联的会话」，人不会被卡在这儿。
+        // A scan that yields nothing still counts as a result: the card says "nothing to link for now" and the person is not stuck here.
         setSessions([]);
         setError(messageOf(cause));
         demoSettledRef.current?.(0);
@@ -2918,10 +3788,10 @@ export function AssociateSessionsModal(props: {
       cancelled = true;
     };
   }, [accessGranted, collab, demoGuide, open]);
-  /** 授权说明里列出的 Agent：只列可用的，关掉的单独用一句话说明。 */
+  /** Agents listed in the authorization explanation: only the available ones, and the disabled ones are explained in one sentence. */
   const gateAgents = (props.accessAgents ?? []).filter((agent) => agent.available && agent.enabled);
   const gateDisabledNames = (props.accessAgents ?? []).filter((agent) => agent.available && !agent.enabled).map((agent) => agent.name);
-  /** 添加弹窗打开时读一次已添加清单，移除后重读；用户添加的 Agent 不进左侧列表。 */
+  /** Read the added list once when the add dialog opens and re-read it after a removal; Agents the user added do not enter the left list. */
   const reloadAddedAgents = useCallback(async () => {
     if (!collab) return;
     const agents = await collab.listAddedAgents().catch(() => null);
@@ -2943,9 +3813,9 @@ export function AssociateSessionsModal(props: {
     setQuery("");
     setExpanded(new Set());
     setError(null);
-    // 展示模式自己扫一遍（见上面的 demoGuide effect）：这里不再读缓存，否则两份结果会来回盖。
+    // Display mode scans on its own (see the demoGuide effect above): no cache is read here, otherwise the two results would overwrite each other.
     if (demoGuide) return;
-    // 未授权时一个本机记录也不读：弹窗里只有授权说明，授权后这一段会重新跑。
+    // Without a grant no local record is read: the dialog holds only the authorization explanation, and this block runs again after granting.
     if (!accessGranted) return;
     // The last scan shows at once; when it is older, the newer list replaces it a few seconds later.
     Promise.all([collab.listLocalSessions({ limit: MAX_LOCAL_SESSIONS }), collab.getLinks(project.id)])
@@ -2969,7 +3839,7 @@ export function AssociateSessionsModal(props: {
     };
   }, [accessGranted, collab, demoGuide, open, project.id]);
 
-  /** 就地授权：授权成功后同一个弹窗直接列出任务，不用先关掉再点一次。 */
+  /** Grant in place: after a successful grant the same dialog lists tasks directly, without closing and clicking again. */
   async function grantAccess() {
     if (granting || !props.onGrantAccess) return;
     setGranting(true);
@@ -2984,8 +3854,8 @@ export function AssociateSessionsModal(props: {
   }
 
   /**
-   * 左侧只列 Memmy 自己能读到任务的 Agent。用户添加的 Agent 不出现：Memmy 不读它们的记录，
-   * 它们的任务要由那个 Agent 自己提交进项目，没有可勾选的历史。
+   * The left side lists only Agents whose tasks Memmy can read. Agents added by the user do not appear: Memmy does not read their records,
+   * and their tasks have to be submitted into the project by that Agent, so there is no history to check.
    */
   const agents = useMemo(() => {
     const seen = new Map<string, string>();
@@ -2994,8 +3864,8 @@ export function AssociateSessionsModal(props: {
   }, [sessions]);
 
   /**
-   * 列表用的 Agent 比导航栏慢一帧：点一下立刻看到选中态，列表的内容跟着补上。
-   * 两者在稳定后始终一致，只是渲染优先级不同。
+   * The Agent used by the list lags the navigation bar by one frame: a click shows the selected state at once and the list content follows.
+   * The two agree once things settle; only the render priority differs.
    */
   const shownAgentId = useDeferredValue(agentId);
   const activeAgent = agents.find((agent) => agent.sourceId === shownAgentId) ?? agents.find((agent) => agentHasLinks(links, agent.sourceId)) ?? agents[0] ?? null;
@@ -3004,9 +3874,9 @@ export function AssociateSessionsModal(props: {
     () => (activeAgent ? groupAgentSessions(sessions ?? [], activeAgent.sourceId, query) : { groups: [], ungrouped: [] }),
     [activeAgent, query, sessions]
   );
-  // 每次渲染都把两份勾选树串成 JSON 再排序很浪费：两者都不变时沿用上一次的结果。
+  // Serializing both selection trees to JSON and sorting on every render is wasteful: when neither changes, the previous result is reused.
   const changed = useMemo(() => !linksEqual(links, saved), [links, saved]);
-  /** 当前勾选会关联的任务数，用于在提交前提示云端只保留最近 20 个。 */
+  /** Number of tasks the current selection would link, used to warn before submitting that the cloud keeps only the latest {sessionsPerMember}. */
   const selectedCount = useMemo(
     () => (sessions ?? []).filter((session) => isSessionChecked(links, session)).length,
     [sessions, links]
@@ -3044,24 +3914,35 @@ export function AssociateSessionsModal(props: {
   }
 
   function sessionRow(session: LocalAgentSession, nested: boolean) {
+    // Tasks in an archive can be linked like plain ones: the backend decompresses it only when the body is needed.
     const checked = isSessionChecked(links, session);
     const excluded = !checked && Boolean(session.group && findGroupLink(links, session.sourceId, session.group.id));
     const summary = readableSummary(session.lastQuestion);
     return (
-      <label key={localSessionKey(session)} className={`${styles.pickRow} ${nested ? styles.pickRowNested : ""}`}>
-        <input type="checkbox" checked={checked} onChange={() => setLinks((current) => toggleSessionLink(current, session))} />
-        {/* 已关联 Agent 的标题来自它自己的索引，索引没跟上时退回最近一句提问，不显示空行 */}
+      <label
+        key={localSessionKey(session)}
+        className={`${styles.pickRow} ${nested ? styles.pickRowNested : ""}`}
+        title={summary || session.title}
+      >
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={() => setLinks((current) => toggleSessionLink(current, session))}
+        />
+        {/* The title of a linked Agent comes from its own index; when the index lags, fall back to the latest question instead of showing an empty row */}
         <span className={`${styles.pickTitle} ${excluded ? styles.pickTitleExcluded : ""}`} title={summary || session.title}>
           {session.title || summary || t("appFrame.search.untitled")}
         </span>
-        <span className={styles.meta}>{excluded ? t("collab.pick.excluded") : formatSessionTime(session.updatedAt)}</span>
+        <span className={styles.meta}>
+          {excluded ? t("collab.pick.excluded") : formatSessionTime(session.updatedAt)}
+        </span>
       </label>
     );
   }
 
   /**
-   * 列表本体只在数据真的变化时重建。切换 Agent 时导航栏的选中态立刻画出来，
-   * 列表的重建留到下一帧（`useDeferredValue`），点击不必等这份渲染完才有反馈。
+   * The list body is rebuilt only when the data really changes. When switching Agent the selected state of the navigation bar is drawn at once,
+   * and the rebuild of the list waits for the next frame (`useDeferredValue`), so a click gets feedback without waiting for this render.
    */
   const pickerList = useMemo(() => (
         <div className={styles.pickList}>
@@ -3122,27 +4003,32 @@ export function AssociateSessionsModal(props: {
       onClose={busy || confirmUnlinkGroup || demoGuide ? undefined : props.onClose}
       closeLabel={t("common.close")}
       closeContent={<X size={16} aria-hidden="true" />}
-      // 展示模式把弹窗收窄一点：说明卡才贴得到它左边，不压住刚扫出来的会话列表。
+      // Display mode narrows the dialog a little so the explanation card fits against its left side and does not cover the session list just scanned.
       className={demoGuide ? `${styles.pickModal} ${styles.pickModalDemo}` : styles.pickModal}
       backdropClassName={demoGuide ? `${styles.backdrop} ${styles.backdropYield}` : styles.backdrop}
+      bodyClassName={styles.pickBodyWrap}
+      footerClassName={styles.pickFooter}
       demoGuideAnchor={demoGuide ? "associate-pick" : undefined}
-      // 展示模式没有底部：不给按钮，也不留任何说明文字，状态由左边的引导卡片说。
+      // Display mode has no footer: no buttons and no explanatory text, since the guide card on the left carries the state.
       footer={demoGuide ? undefined : (
         <>
-          {error ? <span className={styles.error} role="alert">{error}</span> : selectedCount > SESSIONS_PER_MEMBER_LIMIT ? (
+          {error ? <span className={styles.error} role="alert">{error}</span> : selectedCount > sessionsPerMember ? (
             <span className={styles.pickLimit} role="status">
-              {t("collab.pick.limitHint", { limit: String(SESSIONS_PER_MEMBER_LIMIT) })}
+              {t("collab.pick.limitHint", { limit: String(sessionsPerMember) })}
             </span>
           ) : <span />}
           <span className={styles.footerButtons}>
-            <Button variant="ghost" disabled={busy} onClick={props.onClose}>{t("collab.cancel")}</Button>
-            {/* 未授权时没有可保存的选择：这一支的按钮是「授权并继续」，点完正文换成任务列表。 */}
+            {/* Cancel keeps its frame: same position and same look as in the project creation dialog, not mixed in with the body */}
+            <Button variant="secondary" className={styles.pickFooterButton} disabled={busy} onClick={props.onClose}>
+              {t("collab.cancel")}
+            </Button>
+            {/* Without a grant there is no selection to save: the button in this branch is "authorize and continue", and after clicking the body turns into the task list. */}
             {accessGranted ? (
-              <Button variant="primary" disabled={!changed || busy} onClick={requestSave}>
+              <Button variant="primary" className={styles.pickFooterButton} disabled={!changed || busy} onClick={requestSave}>
                 {busy ? t("collab.pick.saving") : t("collab.pick.save")}
               </Button>
             ) : (
-              <Button variant="primary" disabled={granting} onClick={() => void grantAccess()}>
+              <Button variant="primary" className={styles.pickFooterButton} disabled={granting} onClick={() => void grantAccess()}>
                 {granting ? t("collab.access.installing") : t("collab.pick.gateGrant")}
               </Button>
             )}
@@ -3151,7 +4037,7 @@ export function AssociateSessionsModal(props: {
       )}
     >
       {!accessGranted ? (
-        /* 未授权：同一个弹窗只给授权说明，不列出任何本机记录，也不给「保存」。 */
+        /* Not granted: the same dialog only shows the authorization explanation, lists no local records and offers no "save". */
         <div className={styles.pickBody} inert={demoGuide ? true : undefined}>
           <div className={styles.gate}>
             <Memmy pose="shield" size={72} className={styles.gateMascot} />
@@ -3185,7 +4071,7 @@ export function AssociateSessionsModal(props: {
                 <span className={styles.agentLogo}>{logo ? <img src={logo} alt="" /> : <span className={styles.agentMark}>{Array.from(agent.name)[0] ?? "A"}</span>}</span>
                 <span className={styles.agentText}>
                   <span className={styles.agentName}>{pickerAgentName(agent)}</span>
-                  {/* 第二行只说它按什么分组；是否关联了任务由右侧绿点表示 */}
+                  {/* The second line only says what it groups by; whether tasks are linked is shown by the green dot on the right */}
                   <span className={styles.agentHint}>{t(`collab.pick.groupBy.${groupingKind(agent.sourceId)}` as MessageKey)}</span>
                 </span>
                 {agentHasLinks(links, agent.sourceId) ? <span className={styles.agentDot} aria-hidden="true" /> : null}
@@ -3195,7 +4081,7 @@ export function AssociateSessionsModal(props: {
         </nav>
           <button type="button" className={styles.addAgent} title={t("collab.pick.addAgentHint")} onClick={() => { setAddAgentOpen(true); }}>
             <span className={styles.addAgentMark} aria-hidden="true"><Plug size={14} /></span>
-            {/* 入口只占一行：第二行的说明收进悬停提示，这一列太窄，两行会被挤断 */}
+            {/* The entry takes one line only: the explanation of the second line moves into the hover tooltip because this column is too narrow for two lines */}
             <span className={styles.addAgentLabel}>{t("collab.pick.addAgent")}</span>
           </button>
         </div>
@@ -3236,7 +4122,7 @@ export function AssociateSessionsModal(props: {
       onRemoved={() => void reloadAddedAgents()}
       onClose={() => setAddAgentOpen(false)}
       onStart={(name, skillDirectory) => {
-        // 这一步只建本机任务：技能由那条任务装进目标 Agent，装好之后在那个 Agent 里就能用协作项目。
+        // This step only creates a local task: the skill is installed into the target Agent by that task, and once installed collaboration projects are usable in that Agent.
         if (!appState) return;
         const projectId = resolveCollabConnectProjectId(props.project, appState.state.agent.projects);
         writePendingFirstEncounterTaskLaunch(

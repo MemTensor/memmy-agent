@@ -9,14 +9,15 @@ import { withErrorEnvelope } from "../../../../services/error-envelope.js";
 
 export interface RegisterCollabRoutesOptions {
   collab: CollabService;
-  /** 「在其他 Agent 中使用协作项目」的授权：设置页与授权弹窗读写它。 */
+  /** The "use collaboration projects in other agents" grant: the settings page and the authorization dialog read and
+   * write it. */
   agentAccess?: CollabAgentAccessService;
   authenticateRuntimeToken: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
   recallProjectKnowledge?: (query: string, projectId: string) => Promise<{ enabled: boolean; evidence: unknown[]; projectOnly?: boolean }>;
 }
 
 const ProjectIdSchema = z.string().regex(/^[A-Za-z0-9-]{1,36}$/u, "项目 ID 无效");
-/** 知识库 id 是 UUID，和项目 id 同一套字符。 */
+/** Knowledge base ids are UUIDs, using the same character set as project ids. */
 const BaseIdSchema = ProjectIdSchema;
 const KnowledgeLinkSchema = z.object({ baseId: BaseIdSchema }).strict();
 const CreateProjectSchema = z.object({
@@ -24,17 +25,17 @@ const CreateProjectSchema = z.object({
   /** The folder the person picked for the project's tasks; a managed folder is used when absent. */
   directory: z.string().trim().min(1).max(4_000).optional(),
   /**
-   * 新手引导的演示：只在桌面端认为「本人第一次创建共享项目」时带。是否真的演示由云端判断，
-   * 不能演示时照常只建项目。
+   * The guide's demo: only carried when the desktop app thinks this is the person's first shared project. Whether the
+   * demo really runs is decided by the cloud; when it cannot, the project is just created as usual.
    */
   demo: z.boolean().optional(),
   /**
-   * 发起这次共享的本机项目：同一个本机项目重复共享时复用它已有的在线项目，云端也按它去重。
-   * 旧客户端不带这个字段，行为不变。
+   * The local project that started this sharing: sharing the same local project again reuses its existing online
+   * project, and the cloud deduplicates by it. Older clients do not send this field and behave as before.
    */
   localProjectId: z.string().trim().min(1).max(200).optional()
 }).strict();
-/** 演示的心跳与结束：步骤只用于排查，结束原因按约定取值。 */
+/** The demo's heartbeat and end: the step is only for diagnosis, and the end reason takes the agreed values. */
 const DemoHeartbeatSchema = z.object({ step: z.enum(["1", "2", "3", "finish"]) }).strict();
 const DemoEndSchema = z.object({ reason: z.enum(["finished", "exited", "skipped", "left"]) }).strict();
 const BindProjectSchema = z.object({ localProjectId: z.string().min(1).max(200) }).strict();
@@ -60,7 +61,7 @@ const CandidatesSchema = z.object({
   limit: z.coerce.number().int().min(1).max(20).optional()
 });
 const SourceIdSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/u);
-/** 用户添加的 Agent 的 sourceId 形如 `added-qoder-82ef827e`，与内置来源同一套字符。 */
+/** A user-added agent's sourceId looks like `added-qoder-82ef827e`, using the same characters as built-in sources. */
 const AgentSourceSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,40}$/u, "Agent ID 无效");
 const AgentAccessSchema = z.object({ granted: z.boolean() }).strict();
 const AgentAccessInstallSchema = z.object({ sourceIds: z.array(AgentSourceSchema).max(100).optional() }).strict();
@@ -99,7 +100,7 @@ const ReadViewSchema = z.object({
 const ReadSchema = z.object({ reference: z.string().trim().min(1).max(2_000), view: ReadViewSchema.optional() }).strict();
 const ConnectAgentSchema = z.object({
   name: z.string().trim().min(1).max(40),
-  /** 用户填的技能目录；留空时由添加任务自己去查找，不在这里猜。 */
+  /** The skill directory the user filled in; when left empty the add task looks it up itself rather than guessing here. */
   skillDirectory: z.string().trim().min(1).max(4_000)
 }).strict();
 const RemoveAgentSchema = z.object({ name: z.string().trim().min(1).max(40) }).strict();
@@ -111,7 +112,7 @@ const AddSessionSchema = z.object({
   /** Set together: the conversation the command is running inside. */
   sourceId: SourceIdSchema.optional(),
   conversationId: ConversationIdSchema.optional(),
-  /** 用户添加的 Agent 交上来的任务：全部轮次，附带来源 Agent 的名称与标题。 */
+  /** The task a user-added agent hands over: every turn, with the source agent's name and title. */
   submission: z.object({
     agentName: z.string().trim().min(1).max(40),
     title: z.string().trim().min(1).max(200),
@@ -120,7 +121,7 @@ const AddSessionSchema = z.object({
       reply: z.string().trim().min(1).max(20_000),
       at: z.string().trim().min(1).max(40).optional()
     }).strict()).min(1).max(500),
-    /** Agent 明确给出的记录文件；不给时由 Memmy 在该 Agent 的配置目录里按原文搜索。 */
+    /** The record file the agent names explicitly; without it Memmy searches that agent's config directory for the text. */
     sourcePath: z.string().trim().min(1).max(4_000).optional()
   }).strict().optional()
 }).strict();
@@ -135,7 +136,8 @@ const RenameProjectSchema = z.object({
 }).strict();
 const InstructionsSchema = z.object({
   instructions: z.string().max(MAX_COLLAB_INSTRUCTIONS_CHARS * 4),
-  /** 看板带来的本机项目目录，仅用于记下“这个目录属于哪个协作项目”，不是指令的键。 */
+  /** The local project directory the board brings along: it only records which collaboration project this directory
+   * belongs to, and is not the key for the guidelines. */
   directory: z.string().trim().min(1).max(4_096)
     .refine((value) => value.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(value), "项目目录需为绝对路径")
     .optional()
@@ -144,9 +146,9 @@ const ProjectTasksSchema = z.object({
   /** Conversation ids of the project's Memmy sessions that members may read. */
   included: z.array(ConversationIdSchema).max(500)
 }).strict();
-/** 一条任务的共享开关。 */
+/** The sharing switch of one task. */
 const TaskSharingSchema = z.object({ shared: z.boolean() }).strict();
-/** 在 Memmy 的任务里用 `memmy-project session share` 开启/关闭这条任务的共享。 */
+/** Opens or closes this task's sharing with `memmy-project session share` inside a Memmy task. */
 const ShareCurrentTaskSchema = z.object({
   conversationId: ConversationIdSchema,
   shared: z.boolean(),
@@ -168,8 +170,8 @@ const JoinSchema = z.object({
   /** The folder the person picked for the project's tasks; a managed folder is used when absent. */
   directory: z.string().trim().min(1).max(4_000).optional(),
   /**
-   * 加入时顺手改的昵称，可不填：不填就沿用账号原来的名字。
-   * 填了要跟本项目现有成员不重名，由云端判定，这里只卡长度。
+   * The nickname optionally changed while joining: leaving it out keeps the account's own name. When filled in it has to
+   * be unique among this project's members, which the cloud decides; only the length is capped here.
    */
   nickname: z.string().trim().max(32, "昵称不超过 32 个字").optional()
 }).strict();
@@ -185,7 +187,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
   app.get("/api/collab/agents", guard, withErrorEnvelope(async (_request, reply) =>
     reply.send({ agents: await options.collab.listAddedAgents() })));
 
-  // 等自己审核的加入申请，跨项目一次给出：邀请人的 Memmy 轮询它并在屏幕上弹窗。
+  // Join requests waiting for the person's own review, given across projects at once: the inviter's Memmy polls it and
+  // pops a dialog on screen.
   app.get("/api/collab/join-requests", guard, withErrorEnvelope(async (_request, reply) =>
     reply.send({ requests: await options.collab.joinRequests() })));
 
@@ -200,7 +203,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     ));
   }));
 
-  // 新手引导的演示：演示期间每 30 秒一次心跳，步骤变化时立即补一次；结束时叫云端把演示成员移出项目。
+  // The guide's demo: a heartbeat every 30 seconds while it runs, plus one immediately when the step changes; at the
+  // end it asks the cloud to remove the demo member from the project.
   app.post<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/demo/heartbeat", guard, withErrorEnvelope(async (request, reply) => {
     const projectId = ProjectIdSchema.parse((request.params as { projectId: string }).projectId);
     const input = DemoHeartbeatSchema.parse(request.body ?? {});
@@ -264,8 +268,9 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     return reply.send(await options.collab.saveProjectTasks(projectId, input.included));
   }));
 
-  // 一条 Memmy 任务的共享开关：没有记录时视为不共享，开启才上传，关闭会删掉云端副本。
-  // 桌面端在已共享项目里新建任务时默认开启，会话建立时调用这里写入。
+  // The sharing switch of one Memmy task: with no record it counts as unshared, only opening it uploads, and closing it
+  // deletes the cloud copy. The desktop app defaults to on when a task is created in a shared project, and calls this
+  // when the session is established to write it.
   app.get<{ Params: { projectId: string; conversationId: string } }>("/api/collab/projects/:projectId/tasks/:conversationId/sharing", guard, withErrorEnvelope(async (request, reply) => {
     const params = request.params as { projectId: string; conversationId: string };
     return reply.send(await options.collab.getTaskSharing(
@@ -305,7 +310,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
       const input = RenameProjectSchema.parse(body);
       return reply.send(await options.collab.renameProject(projectId, input.name));
     }
-    // 项目指令由所有者与管理员编辑（云端判定权限），后端把内容缓存到协作侧自己的文件，项目里的任务随即按新指令执行。
+    // The project guidelines are edited by the owner and admins (the cloud decides permissions); the backend caches the
+    // content into the collaboration side's own file, so the project's tasks follow the new guidelines from then on.
     if (typeof (body as { instructions?: unknown }).instructions === "string") {
       const input = InstructionsSchema.parse(body);
       return reply.send(await options.collab.updateInstructions(projectId, input.instructions, input.directory));
@@ -314,7 +320,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     return reply.send(await options.collab.setJoinMode(projectId, input.joinMode));
   }));
 
-  // 项目配置的知识库：关联对本项目全体成员开放，解除由云端判定（关联人自己或所有者、管理员）。
+  // Knowledge bases linked to the project: linking is open to every member of the project, and unlinking is decided by
+  // the cloud (the linker themselves, or the owner and admins).
   app.get<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/knowledge", guard, withErrorEnvelope(async (request, reply) =>
     reply.send(await options.collab.knowledge(ProjectIdSchema.parse((request.params as { projectId: string }).projectId)))));
 
@@ -392,7 +399,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     return reply.send(await options.collab.listLocalSessions(input));
   }));
 
-  // 在其他 Agent 中使用协作项目的授权：设置页、授权弹窗与看板的询问都读写这一份状态。
+  // The "use collaboration projects in other agents" grant: the settings page, the authorization dialog and the board's
+  // prompt all read and write this state.
   app.get("/api/collab/agent-access", guard, withErrorEnvelope(async (_request, reply) => {
     if (!options.agentAccess) throw new CollabError("not_found", "这个版本不支持协作项目授权");
     return reply.send(await options.agentAccess.view());
@@ -402,11 +410,13 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     if (!options.agentAccess) throw new CollabError("not_found", "这个版本不支持协作项目授权");
     const input = AgentAccessSchema.parse(request.body ?? {});
     const result = await options.agentAccess.setGranted(input.granted);
-    // 状态与逐个 Agent 的安装结果平铺在同一个回应里：界面一次拿到，失败的可重试。
+    // The state and the per-agent install results sit flat in one response: the interface gets both at once, and failed
+    // ones can be retried.
     return reply.send({ ...result.view, results: result.results });
   }));
 
-  // 已授权但没装上（当时 Agent 不在、或装失败）时重新装一次，可只装指定几个。
+  // Reinstall when the grant exists but the install did not happen (the agent was absent at the time, or the install
+  // failed); only the named ones can be installed.
   app.post("/api/collab/agent-access/install", guard, withErrorEnvelope(async (request, reply) => {
     if (!options.agentAccess) throw new CollabError("not_found", "这个版本不支持协作项目授权");
     const input = AgentAccessInstallSchema.parse(request.body ?? {});
@@ -414,14 +424,16 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     return reply.send({ ...result.view, results: result.results });
   }));
 
-  // 记下已经在项目里询问过一次：选「暂不安装」也算，之后不再主动询问。
+  // Records that the person has already been asked once in the project: choosing "not now" counts too, and after that
+  // nothing asks again.
   app.post("/api/collab/agent-access/asked", guard, withErrorEnvelope(async (_request, reply) => {
     if (!options.agentAccess) throw new CollabError("not_found", "这个版本不支持协作项目授权");
     await options.agentAccess.markAsked();
     return reply.send(await options.agentAccess.view());
   }));
 
-  // 设置里逐个开关：关掉不再读取、卸载组件；打开时若已授权就装回去。
+  // The per-item switches in settings: off stops reading and uninstalls the component; on installs it back when the
+  // grant is there.
   app.put<{ Params: { sourceId: string } }>("/api/collab/agent-access/agents/:sourceId", guard, withErrorEnvelope(async (request, reply) => {
     if (!options.agentAccess) throw new CollabError("not_found", "这个版本不支持协作项目授权");
     const input = AgentEnabledSchema.parse(request.body ?? {});
@@ -451,18 +463,24 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
   app.post("/api/collab/knowledge/search", guard, withErrorEnvelope(async (request, reply) => {
     const input = SearchKnowledgeSchema.parse(request.body ?? {});
     if (!options.recallProjectKnowledge) throw new CollabError("internal", "知识库服务未就绪");
-    if (!input.project && !input.sourceId) throw new CollabError("invalid_argument", "无法识别当前会话，请用 --project 指定项目名称");
-    const projects = input.sourceId && input.conversationId
-      ? await options.collab.projectsForAgentSession(input.sourceId, input.conversationId)
-      : (await options.collab.listProjects()).projects;
+    // With a project named the lookup goes by membership and does not care whether this session has sharing on; without
+    // one it relies on the session's ownership to find the project.
+    if (!input.project && (!input.sourceId || !input.conversationId)) {
+      throw new CollabError("invalid_argument", "无法识别当前会话，请用 --project 指定项目名称");
+    }
     const matches = input.project
-      ? matchProject(projects, input.project)
-      : projects;
-    if (!matches.length) throw new CollabError("not_found", missingProjectMessage(input.project, Boolean(input.sourceId)));
+      ? matchProject((await options.collab.listProjects()).projects, input.project)
+      : await options.collab.projectsForAgentSession(input.sourceId!, input.conversationId!);
+    if (!matches.length) throw new CollabError("not_found", missingProjectMessage(input.project));
     if (matches.length > 1) {
+      // The two kinds of ambiguity differ: a named one hit duplicate names (only an id can separate them), while an
+      // unnamed one means the session links several projects.
+      const list = matches.map((project) => `${project.name} #${project.id.slice(0, 8)}`).join("、");
       throw new CollabError(
         "conflict",
-        `当前会话关联多个项目，请用 --project 指定：${matches.map((project) => `${project.name} #${project.id.slice(0, 8)}`).join("、")}`
+        input.project
+          ? `有多个项目叫「${input.project}」，请用 id 指定：${list}`
+          : `当前会话关联多个项目，请用 --project 指定：${list}`
       );
     }
     const project = matches[0]!;
@@ -470,7 +488,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     return reply.send({ project: { id: project.id, name: project.name }, ...result });
   }));
 
-  // 添加一个用户自己的 Agent：只把 memmy-project 装进它的技能目录，回复就是 `memmy-project agent connect` 打印的文字。
+  // Adds an agent of the user's own: it only installs memmy-project into its skill directory, and the reply is the text
+  // `memmy-project agent connect` prints.
   app.post("/api/collab/agents/connect", guard, withErrorEnvelope(async (request, reply) => {
     const input = ConnectAgentSchema.parse(request.body ?? {});
     try {
@@ -515,8 +534,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
 
 /** Why a knowledge search found no project: no project was named, or the named one is not linked to this session. */
 /**
- * 按 --project 的值找项目：先认 id（含短前缀），再认完整名称，最后才按前缀试一次。
- * 同名项目只能靠 id 分开，所以 id 认得的排在名称前面。
+ * Finds a project by the value of --project: an id first (short prefixes included), then an exact name, and only then a
+ * prefix attempt. Projects sharing a name can only be told apart by id, so id matches come before name matches.
  */
 function matchProject<T extends { id: string; name: string }>(projects: readonly T[], want: string): T[] {
   const value = want.trim();
@@ -528,8 +547,7 @@ function matchProject<T extends { id: string; name: string }>(projects: readonly
   return projects.filter((project) => project.id.startsWith(value));
 }
 
-function missingProjectMessage(project: string | undefined, sessionKnown: boolean): string {
-  if (!sessionKnown) return "没有该项目，或你不是项目成员";
-  if (project) return `当前会话未关联项目「${project}」`;
-  return "当前会话没有关联任何协作项目，检索不到项目知识库；可以先用 memmy-project session add 把当前任务加入项目，或用 --project 指定项目。";
+function missingProjectMessage(project: string | undefined): string {
+  if (project) return `没有名为「${project}」的协作项目，或你不是它的成员`;
+  return "当前会话没有关联任何协作项目，检索不到项目知识库；可以用 --project 指定项目，或先用 memmy-project session add 把当前任务加入项目。";
 }

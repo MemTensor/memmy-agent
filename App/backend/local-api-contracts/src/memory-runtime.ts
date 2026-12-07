@@ -1176,6 +1176,8 @@ export const ApiErrorCodeSchema = z.enum([
   "plugin_unavailable",
   "plugin_interaction_invalid",
   "collab_quota_exceeded",
+  "collab_assist_not_receiving",
+  "collab_assist_safety_rejected",
   "ALREADY_PRO",
   "INVALID_APPLICATION",
   "ACCOUNT_NOT_REGISTERED",

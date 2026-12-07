@@ -951,8 +951,11 @@ export interface MemmyAgentClient {
   readWebuiThread(sessionKey: string): Promise<MemmyAgentWebuiThread>;
   seedWebuiChat(input: {
     userText: string;
-    assistantText: string;
+    /** Omitted, only the user's message is written: the task holds just that message and the turn has already ended. */
+    assistantText?: string;
     title?: string;
+    /** Local project to attach to: ownership and working directory come from it, like a task created in the project. */
+    projectId?: string;
   }): Promise<MemmyAgentSeededChat>;
   readLastCompaction(sessionKey: string): Promise<MemmyAgentLastCompaction>;
   renameSession(sessionKey: string, title: string): Promise<MemmyAgentSessionSummary>;
@@ -1598,16 +1601,21 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
 
   async seedWebuiChat(input: {
     userText: string;
-    assistantText: string;
+    /** Omitted, only the user's message is written: the task holds just that message and the turn has already ended. */
+    assistantText?: string;
     title?: string;
+    /** Local project to attach to: ownership and working directory come from it, like a task created in the project. */
+    projectId?: string;
   }): Promise<MemmyAgentSeededChat> {
     const title = input.title?.trim();
+    const assistantText = input.assistantText?.trim();
     return this.request("/api/webui/seed-chat", SeedWebuiChatResponseSchema, {
       method: "POST",
       body: {
         user_text: input.userText,
-        assistant_text: input.assistantText,
-        ...(title ? { title } : {})
+        ...(assistantText ? { assistant_text: assistantText } : {}),
+        ...(title ? { title } : {}),
+        ...(input.projectId ? { project_id: input.projectId } : {})
       }
     });
   }

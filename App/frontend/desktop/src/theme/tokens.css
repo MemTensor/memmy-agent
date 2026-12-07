@@ -103,6 +103,12 @@
   --duration-normal: 220ms;
   --z-modal: 50;
   --z-drawer: 10001;
+  /**
+   * Notifications sit above every overlay: they account for the result of an operation, and covering them with a
+   * dialog backdrop or a drawer means no hint at all. Ordinary dialogs use `--z-modal` (50), the recording
+   * confirmation raises itself locally to 4001, and drawers use 10001.
+   */
+  --z-toast: 10002;
 
   /* Color canvas color token. */
   --color-canvas: var(--color-canvas-oat);

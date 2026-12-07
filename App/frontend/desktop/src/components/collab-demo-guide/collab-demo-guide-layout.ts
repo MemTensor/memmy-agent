@@ -1,7 +1,9 @@
 /**
- * 引导蒙版的几何：亮区落在哪个锚点上、遮罩怎么分块、说明卡贴在哪一边。
+ * Geometry of the guide overlay: which anchor the highlight lands on, how the mask is split, and which side
+ * the card attaches to.
  *
- * 只做纯计算，DOM 读取与渲染在组件里。这样窄窗口、卡片与亮区相撞这些情况都能用普通单元测试覆盖。
+ * Pure computation only; DOM reads and rendering live in the components. That keeps cases such as a narrow
+ * window or a card colliding with the highlight covered by ordinary unit tests.
  */
 import type { DemoGuidePhase } from "../../app/collab-demo-guide-store.js";
 
@@ -17,71 +19,115 @@ export interface Viewport {
   height: number;
 }
 
-/** 一个子状态的亮区：`region` 框住全部要看的区域，`stroke` 是唯一可点的控件。 */
+/** Highlight of one sub-state: `region` frames the whole area to look at and `stroke` is the only
+ * clickable control. */
 export interface DemoGuideTarget {
   region: string;
   stroke: string | null;
-  /** true：亮区里除描边控件外的位置都不接点击（读面板、弹窗这些自带多个按钮的地方）。 */
+  /** true: nothing in the highlight except the outlined control takes clicks, for places with several
+   * buttons of their own such as the read panel and dialogs. */
   blockRest: boolean;
   /**
-   * true：连描边那个控件自己也不接点击。
+   * true: even the outlined control takes no clicks.
    *
-   * 给「只介绍、不让人动手」的屏用：建项目之前那几屏讲的是新建弹窗上的设置项，
-   * 描边只是标出「正在讲这一项」，开关不该被顺手拨过去、按钮也不该被顺手点下去，
-   * 想往下走只能按卡片上的「下一步」（最后一屏的「创建项目」除外，那一屏要点真实按钮）。
+   * For screens that only explain and let nobody act: the pre-project screens talk about settings on the
+   * new-project dialog, where
+   * the outline only marks the item being discussed, so the switch must not be flipped along the way and
+   * buttons must not be pressed,
+   * and moving on requires the card's next button. The last screen is the exception: its create button has to
+   * be clicked for real.
    */
   blockStroke?: boolean;
-  /** 主锚点不在这一页时改用在的那一个。 */
+  /** Used when the main anchor is not on this page, as when the running assist bar is on the task page while
+   * the user is on the board. */
   fallback?: string;
   /**
-   * 说明卡往下要留出来的高度：任务页底部那一行「结果已发给谁」与输入框是这一步要看的东西，
-   * 卡片不能盖住它们。
+   * Height to leave free below the card: the line reporting who received the result at the bottom of the task
+   * page, together with the input box, is what this step is about,
+   * so the card must not cover them.
    */
   cardBottomReserve?: number;
-  /** 亮区与描边的圆角（px）：按被高亮的控件自身形状给，默认 12。 */
+  /** Corner radius of the highlight and its outline in px, taken from the shape of the highlighted control;
+   * defaults to 12. */
   radius?: number;
-  /** 亮区的内边距（px）：默认 DEMO_GUIDE_HOLE_PADDING（6）。 */
+  /** Padding inside the highlight in px; defaults to DEMO_GUIDE_HOLE_PADDING, which is 6. */
   padding?: number;
-  /** 只压暗、不画描边：isDev 引导的出场那一步用。 */
+  /** Dim only, no outline: used by the entrance step of the isDev guide. */
   clean?: boolean;
-  /** 说明卡优先贴在哪一边；不填按原来的候选顺序（先右、再左、再下、再上）。 */
+  /** Preferred side for the card; when omitted the original candidate order applies: right, then left, then
+   * below, then above. */
   prefer?: "left" | "right" | "top" | "bottom";
 }
 
 const TARGETS: Record<DemoGuidePhase, DemoGuideTarget> = {
-  // 建项目之前的六屏：都在新建弹窗上，一屏一个亮区；按控件自己的形状给圆角。
-  // 这一段只介绍、不让人动手：整张弹窗（`intro`）与每一项设置都不接点击，只能按卡片上的「下一步」。
-  // 出场那一步只压暗、不描边，让人先看整张弹窗。
+  // The six pre-project screens all sit on the new-project dialog, one highlight each, with radii from the
+  // controls themselves.
+  // This stretch only explains and lets nobody act: the whole dialog (`intro`) and every setting take no clicks,
+  // so only the card's next button works.
+  // The entrance step dims the dialog without an outline, so it is looked at first.
   intro: { region: "create-dialog", stroke: null, blockRest: true, radius: 18, padding: 8, clean: true, prefer: "right" },
-  // 项目名称那一行：描边标出正在讲的是这一项，但输入框里点不进去（想改名得等引导结束）。
+  // The project name row: the outline marks the item being discussed, and the input cannot be focused, since
+  // renaming waits for the guide to end.
   name: { region: "create-name", stroke: "create-name", blockRest: true, blockStroke: true, radius: 13, padding: 6, prefer: "bottom" },
-  // 文件夹区块：同样只展示，「添加」按不动。
+  // The folder block is display only too, and its add button cannot be pressed.
   folder: { region: "create-folder", stroke: "create-folder", blockRest: true, blockStroke: true, radius: 14, padding: 6, prefer: "bottom" },
-  // 协作开关整行：讲的是开与关的差别，开关本身不给拨；说明卡贴在上边，不压住下面的按钮。
+  // The whole collaboration switch row explains what on and off mean and the switch cannot be flipped; the card
+  // attaches above so the buttons below stay clear.
   collab: { region: "create-collab", stroke: "create-collab", blockRest: true, blockStroke: true, radius: 13, padding: 6, prefer: "top" },
-  // 左下角的「加入项目」：只讲它的用途，点不动；卡片贴在上边。
+  // The join-project entry at the bottom left is explained without being clickable, and the card attaches above.
   "join-entry": { region: "create-join", stroke: "create-join", blockRest: true, blockStroke: true, radius: 10, padding: 6, prefer: "top" },
-  // 「创建项目」：唯一可点的控件——这一屏没有「下一步」，建项目这件事由人自己点。
+  // Create project is the only clickable control: this screen has no next, so the user creates the project.
   "create-project": { region: "create-project-submit", stroke: "create-project-submit", blockRest: false, radius: 10, padding: 7, prefer: "right" },
-  // 加入那一屏：亮区套住看板上的成员徐章，不描边也不挡点击。
+  // The joined screen: the highlight frames the member badge on the board, with no outline and no click blocking.
   joined: { region: "board-members", stroke: null, blockRest: false, radius: 10, padding: 7, prefer: "right" },
-  // 看板导览：纯介绍，只亮区域、不描边、不接点击（`blockRest` 让亮区里也点不动）。
-  // 第一站只框任务列表那一片：看板头部与工具条不属于这一步要讲的东西。
+  // The board tour is introduction only: it highlights regions, draws no outline and takes no clicks, with
+  // `blockRest` making the highlight itself inert.
+  // The first stop frames only the task list, since the board header and toolbar are not part of this step.
   "tour-board": { region: "board-list", stroke: null, blockRest: true, radius: 14, padding: 6, prefer: "right" },
-  // 「关联任务」这一步只亮给人看：不描边、点了也不打开弹窗、不写任何数据。
+  // The second stop covers asking members for help: the highlight lands on the request-assist button at the head
+  // of the member section.
+  // That button normally appears only on hover, and the board keeps it visible during this stop; otherwise the
+  // highlight would frame an empty spot and the point would be lost.
+  "tour-tabs": { region: "board-member-ask", stroke: null, blockRest: true, radius: 8, padding: 6, prefer: "right", fallback: "board-list" },
+  // The linking-tasks step is shown only: no outline, no dialog on click and no data written.
   "tour-associate": { region: "board-associate", stroke: null, blockRest: true, radius: 10, padding: 6, prefer: "bottom" },
-  // 「关联会话」：整张弹窗作为亮区，亮区里一个控件都不给点（blockRest 且不描边）；
-  // 卡片贴到弹窗左边，把扫描出来的列表完整留在右边。
+  // Linked sessions: the whole dialog is the highlight and no control inside it is clickable, with `blockRest`
+  // and no outline;
+  // the card attaches to the left of the dialog, keeping the scanned list whole on the right.
   "tour-associate-pick": { region: "associate-pick", stroke: null, blockRest: true, radius: 16, padding: 6, prefer: "left" },
-  // 侧栏当前项目右侧的「＋」：亮给它，同样点不动。
-  "tour-new-task": { region: "sidebar-new-task", stroke: null, blockRest: true, radius: 9, padding: 5, prefer: "bottom" },
-  // 体验一步：圆角与内边距沿用默认值（12 / 6），与改造前一致。
+  // New task on the right of the toolbar is highlighted and equally unclickable.
+  // The board button is used rather than the plus at the end of a sidebar project row: this is the one people
+  // actually watch and it stands out more.
+  "tour-new-task": { region: "board-new-task", stroke: null, blockRest: true, radius: 9, padding: 6, prefer: "bottom", fallback: "board-list" },
+  // The three hands-on steps keep the default radius and padding, 12 / 6, as before.
   "task-row": { region: "board-task-row", stroke: "board-task-row", blockRest: false },
-  // 只读面板可以滚动阅读，但只有头部那个「继续任务」能点。
+  // The read panel scrolls for reading, and only the continue-task button at its head is clickable.
   reader: { region: "reader-panel", stroke: "reader-continue", blockRest: true },
   compose: { region: "composer", stroke: "composer-send", blockRest: true },
   "reply-waiting": { region: "conversation", stroke: null, blockRest: true },
   "reply-done": { region: "conversation", stroke: null, blockRest: true },
+  "ask-compose": { region: "composer", stroke: "composer-send", blockRest: true },
+  "ask-waiting": { region: "conversation", stroke: null, blockRest: true },
+  "ask-done": { region: "conversation", stroke: null, blockRest: true },
+  "help-waiting": { region: "board-main", stroke: null, blockRest: true },
+  "help-dialog": { region: "assist-dialog", stroke: "assist-allow", blockRest: true },
+  // After allowing, the user stands in that Memmy task: the whole task page is highlighted, with the assist bar,
+  // the run and the result inside; if the user stays on the board, that assist is highlighted instead.
+  // This step is already running and only needs watching: the whole highlight takes no clicks (`blockRest`), or a
+  // stray click on stop or the input box would interrupt it.
+  // Something has to stay clear at the bottom: the line reporting who received the result sits at the very bottom
+  // of the task page and is exactly what this step is about.
+  // After allowing the user is inside that Memmy task: the whole page is highlighted, with the assist bar, the run
+  // and the result inside.
+  // This step is already running and only needs watching: the whole highlight takes no clicks, so a stray click
+  // on stop or the input box cannot interrupt it.
+  // Something has to stay clear at the bottom: the line reporting who received the result sits at the very bottom
+  // of the task page and is exactly what this step is about.
+  "help-running": { region: "assist-task", stroke: null, blockRest: true, fallback: "board-main", cardBottomReserve: 150 },
+  "help-done": { region: "assist-task", stroke: null, blockRest: true, fallback: "board-main", cardBottomReserve: 150 },
+  // After a rejection there is no task to watch, so the user stays on the board, the whole board is highlighted
+  // and the card says the request has ended.
+  "help-rejected": { region: "board-main", stroke: null, blockRest: true },
   complete: { region: "board-main", stroke: null, blockRest: false }
 };
 
@@ -89,42 +135,46 @@ export function demoGuideTarget(phase: DemoGuidePhase): DemoGuideTarget {
   return TARGETS[phase];
 }
 
-/** 亮区外扩一点，元素自己的圆角与阴影不会被切掉。 */
+/** Grows the highlight a little so the element's own radii and shadow are not clipped. */
 export const DEMO_GUIDE_HOLE_PADDING = 6;
 
 /**
- * 这一屏要不要在亮区上摆一个「点这里」的呼吸圆点。
+ * Whether this screen shows a pulsing click hint on the highlight.
  *
- * 判据只看亮区里有没有一个真的接点击的控件：`stroke` 有、且不是「只介绍、不让人动手」的 `blockStroke`
- * 与只压暗的 `clean`。看板导览、加入那一屏、等结果这几屏没有任何可点的控件，就不摆。
+ * The test is simply whether the highlight holds a control that really takes clicks: `stroke` present and
+ * neither `blockStroke`, used by explain-only screens,
+ * nor `clean`, which only dims. The tour, the joined screen and the waiting screens have nothing clickable,
+ * so no hint appears.
  */
 export function demoGuideClickTarget(target: DemoGuideTarget | undefined): string | null {
-  // 没注册的阶段（`demoGuideTarget` 返回 undefined）当作「没有可点的控件」：不画箭头就罢了，
-  // 不能因此让蒙版整个崩掉。
+  // An unregistered phase, where `demoGuideTarget` returns undefined, counts as having nothing clickable: no
+  // hint is drawn,
+  // and the overlay must not fall apart because of it.
   if (!target?.stroke || target.blockStroke === true || target.clean === true) return null;
   return target.stroke;
 }
 
-/** 呼吸圆点的半径（px）：圆点直径 22，白心 7，外面再一圈 2px 白边。 */
-/** 箭头的视觉尺寸：尖端到箭尾约 18px，两肩之间约 24px（SVG 画在 48×48 的盒子里，尖在正中）。 */
+/** Visual size of the arrow: about 18px from tip to tail and 24px between the shoulders, drawn in a 48×48
+ * SVG box with the tip centred. */
 export const DEMO_GUIDE_HINT_LENGTH = 18;
 export const DEMO_GUIDE_HINT_SPAN = 24;
 
 /**
- * 箭头贴着控件的哪一侧，箭尖就落在那一侧边的中点上，箭头朝控件指过去。
+ * The side of the control the arrow hugs: the tip lands on the midpoint of that side and the arrow points at
+ * the control.
  *
- * 语义是「箭头在本侧、指向控件」，不是「箭头指向本侧」。
+ * The meaning is that the arrow sits on this side and points at the control, not that it points at this side.
  */
 export type DemoGuideHintSide = "bottom" | "top" | "left" | "right";
 
 export interface ClickHintPlacement {
-  /** 箭尖：钉在控件某条边的中点上（不是圆心，也不是控件中心）。 */
+  /** The tip, pinned to the midpoint of one edge of the control rather than to its centre. */
   left: number;
   top: number;
   side: DemoGuideHintSide;
 }
 
-/** 箭头要占的长度，含一点余量：任何一侧至少要有这么多地方，才把箭头摆到那侧。 */
+/** Room the arrow needs, with a little margin: a side only gets the arrow when it has at least this much space. */
 const HINT_ROOM = DEMO_GUIDE_HINT_LENGTH + 8;
 
 function clamp(value: number, low: number, high: number): number {
@@ -132,18 +182,25 @@ function clamp(value: number, low: number, high: number): number {
 }
 
 /**
- * 呼吸箭头落在哪：**箭尖钉在控件某条边的中点上，整个箭头在控件外面，朝控件指过去**。
+ * Where the pulsing arrow sits: **the tip is pinned to the midpoint of one edge of the control, while the
+ * whole arrow stays outside it and points at it**.
  *
- * 这里踩过两次坑，规则是这么定下来的：
+ * Two earlier attempts went wrong and that is how these rules were settled:
  *
- * - 最早箭尖取控件右下角外侧，且 SVG 里尖的位置、元素偏移、缩放原点各用一套常数，于是“飘在角上、没对上”；
- * - 后来改成一律贴边的圆点，但整条任务行的圆点跑到行外，夹在时间戳与说明卡之间，还是看不出在指哪一条。
+ * - the tip first sat outside the bottom-right corner, with separate constants for the tip position, the
+ *   element offset and the scale origin, so it floated on the corner without lining up;
+ * - then it became a dot glued to an edge everywhere, but the dot for a whole task row escaped the row and
+ *   ended up wedged between the timestamp and the card, still not showing which row it meant.
  *
- * 现在只有一条构造：**箭尖 = 某条边的中点，箭头在那一侧**。所以它总是居中地指着这个控件，
- * 尖与波纹圆心是同一个点，缩放的圆点也在这里——呼吸时只有箭身在杖，尖一毫米不动。
+ * There is now a single construction: **tip on the midpoint of one edge, arrow on that side**. It therefore
+ * always points at the control from its centre,
+ * the tip and the pulse centre are the same point and that is also the scale origin, so the breath moves only
+ * the shaft and never shifts the tip.
  *
- * 选哪一侧：先试下方（最不容易撞上弹窗自己的按钮与说明卡），然后依次试上、右、左；
- * 四条边都放不下（控件比窗口还大）就取空地最大的那一侧，并整颗夹回窗口里。
+ * Which side: try below first, where the arrow collides least with the dialog's own buttons and the card, then
+ * above, right and left;
+ * when no edge has room, because the control is bigger than the window, take the side with the most space and
+ * clamp the whole arrow back inside the window.
  */
 export function clickHintPlacement(rect: Rect, viewport: Viewport): ClickHintPlacement {
   const space: Record<DemoGuideHintSide, number> = {
@@ -162,7 +219,8 @@ export function clickHintPlacement(rect: Rect, viewport: Viewport): ClickHintPla
       : side === "right"
         ? { left: rect.left + rect.width, top: rect.top + rect.height / 2 }
         : { left: rect.left, top: rect.top + rect.height / 2 };
-  // 控件贴到窗口边上时箭头会被切掉：把尖夹回窗口，留出箭身的位置；沿边那一维只留半个肩宽。
+  // An arrow on a control at the window edge would be clipped, so the tip is clamped back inside with room for
+  // the shaft, leaving only half a shoulder along that dimension.
   const halfSpan = DEMO_GUIDE_HINT_SPAN / 2 + 2;
   const room = DEMO_GUIDE_HINT_LENGTH + 4;
   const along = side === "bottom" || side === "top"
@@ -180,8 +238,9 @@ export function clickHintPlacement(rect: Rect, viewport: Viewport): ClickHintPla
 }
 
 /**
- * 箭头实际占的地方（沿指向 18px、横宽 24px）：说明卡不能压上来，否则就像指着卡片。
- * 只用干避让，不参与渲染。
+ * The space the arrow really occupies, 18px along its direction and 24px across: the card must not overlap it,
+ * or the arrow would look like it points at the card.
+ * Used for avoidance only and never for rendering.
  */
 export function clickHintBounds(placement: ClickHintPlacement): Rect {
   const span = DEMO_GUIDE_HINT_SPAN;
@@ -193,7 +252,7 @@ export function clickHintBounds(placement: ClickHintPlacement): Rect {
   return { left: left - length, top: top - span / 2, width: length, height: span };
 }
 
-/** 两块矩形的并集：说明卡要同时避让「唯一可点的控件」与「指着它的箭头」。 */
+/** Union of two rectangles: the card has to avoid both the only clickable control and the arrow pointing at it. */
 export function unionRect(a: Rect, b: Rect): Rect {
   const left = Math.min(a.left, b.left);
   const top = Math.min(a.top, b.top);
@@ -202,7 +261,7 @@ export function unionRect(a: Rect, b: Rect): Rect {
   return { left, top, width: right - left, height: bottom - top };
 }
 
-/** 亮区不能压在窗口边缘上：至少留出这点距离，说明卡才放得下。 */
+/** The highlight may not sit on the window edge: at least this much distance has to remain for the card to fit. */
 const EDGE_MARGIN = 8;
 
 export function padRect(rect: Rect, padding: number, viewport?: Viewport): Rect {
@@ -213,7 +272,8 @@ export function padRect(rect: Rect, padding: number, viewport?: Viewport): Rect 
   return { left, top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
 }
 
-/** 遮罩分成上下左右四块，中间的亮区留空，也不接点击。 */
+/** The mask splits into four blocks, top, bottom, left and right, leaving the highlight empty in the middle and
+ * inert. */
 export function maskRects(hole: Rect, viewport: Viewport): Rect[] {
   const { width, height } = viewport;
   const right = hole.left + hole.width;
@@ -227,8 +287,9 @@ export function maskRects(hole: Rect, viewport: Viewport): Rect[] {
 }
 
 /**
- * 亮区里除描边控件之外要挡住的部分：`stroke` 为空时整块都挡，否则把亮区减掉描边那一块。
- * 重叠部分裁掉，四块互不覆盖。
+ * The part of the highlight to block besides the outlined control: the whole hole when `stroke` is null,
+ * otherwise the hole minus the outlined block.
+ * Overlaps are trimmed, so the four blocks never cover each other.
  */
 export function blockerRects(hole: Rect, stroke: Rect | null, blockRest: boolean): Rect[] {
   if (!blockRest) return [];
@@ -251,23 +312,26 @@ export interface CardPlacement {
   left: number;
   top: number;
   /**
-   * 箭头贴在哪条边上，指向亮区。`offset` 是沿那条边的位置：左右两条边按卡片顶部的距离算，
-   * 上下两条边按卡片左侧的距离算。
+   * Which edge the arrow attaches to, pointing at the highlight. `offset` is the position along that edge,
+   * measured from the card top on the left and right edges
+   * and from the card left on the top and bottom ones.
    */
   arrow: { side: "left" | "right" | "top" | "bottom"; offset: number };
 }
 
-/** 常规说明卡宽：单行放得下「接续成员的任务」这类短标题，不被压成两行。 */
+/** Standard card width: one line holds a short title such as the step counter with the task name, instead of
+ * wrapping onto two. */
 export const DEMO_GUIDE_CARD_WIDTH = 340;
-/** 带对话或任务示意的说明卡宽一档：示意图不挤。 */
+/** One step wider for cards with a conversation or task illustration, so the illustration is not cramped. */
 export const DEMO_GUIDE_CARD_WIDTH_WIDE = 400;
 const CARD_GAP = 14;
 const CARD_MIN_HEIGHT = 150;
 
-/** 说明卡与「必须别遮住」的那块之间至少留这么远，描边与阴影不会压上去。 */
+/** Minimum distance between the card and the block that must stay visible, so outlines and shadows do not
+ * overlap it. */
 const AVOID_MARGIN = 6;
 
-/** 两块矩形是否相交（只算正面积的重叠：贴边不算）。 */
+/** Whether two rectangles intersect, counting only positive-area overlap and not edges that merely touch. */
 export function rectsIntersect(a: Rect, b: Rect): boolean {
   return a.left < b.left + b.width
     && b.left < a.left + a.width
@@ -275,23 +339,26 @@ export function rectsIntersect(a: Rect, b: Rect): boolean {
     && b.top < a.top + a.height;
 }
 
-/** 两块矩形重叠的面积：判断「哪个候选位置压得最少」用。 */
+/** Area where two rectangles overlap, used to pick the candidate that covers the least. */
 function overlapArea(a: Rect, b: Rect): number {
   const width = Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left);
   const height = Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top);
   return width > 0 && height > 0 ? width * height : 0;
 }
 
-/** 说明卡在某个位置时的矩形。 */
+/** Rectangle of the card at a given placement. */
 function cardRect(placement: CardPlacement, width: number, height: number): Rect {
   return { left: placement.left, top: placement.top, width, height };
 }
 
 /**
- * 说明卡贴在亮区旁边，优先右侧、其次左侧，都放不下就放下面或上面；四个方向都试过仍不合适时压在亮区的角上。
+ * The card attaches beside the highlight, preferring the right and then the left, falling back below or above
+ * when neither fits, and landing on a corner of the highlight when all four directions fail.
  *
- * `options.avoid` 是绝不允许被遮住的那块（就是 `stroke`，也就是亮区里唯一可点的控件）：
- * 按上面的顺序算出候选位置后，哪个候选不压它就用哪个；全都压上时再按「压得最少」挑一个，然后把它挤出去。
+ * `options.avoid` is the block that must never be covered, namely `stroke`, the only clickable control in the
+ * highlight:
+ * after computing the candidates in that order, the first one that leaves it clear wins, and when all of them
+ * cover it the least covering one is chosen and then pushed out of the way.
  */
 export function cardPlacement(
   hole: Rect,
@@ -301,12 +368,13 @@ export function cardPlacement(
     hasStroke?: boolean;
     reserveBottom?: number;
     cardWidth?: number;
-    /** 必须不被遮住的矩形：授权弹窗里「允许」那一块就是它。 */
+    /** Rectangle that must stay visible: the allow button in the authorization dialog is it. */
     avoid?: Rect | null;
   } = {}
 ): CardPlacement {
   const height = Math.max(CARD_MIN_HEIGHT, cardHeight);
-  // 加宽那档自己把宽度交进来：贴边时按它的实际宽度算，卡片才不会出窗口。
+  // The wider variant passes its own width in, so attaching beside the highlight uses the real width and the
+  // card stays inside the window.
   const width = options.cardWidth ?? DEMO_GUIDE_CARD_WIDTH;
   const spaceRight = viewport.width - (hole.left + hole.width) - CARD_GAP - EDGE_MARGIN;
   const spaceLeft = hole.left - CARD_GAP - EDGE_MARGIN;
@@ -316,9 +384,9 @@ export function cardPlacement(
 
   const centeredTop = (top: number) => Math.max(EDGE_MARGIN, Math.min(top, viewport.height - height - EDGE_MARGIN));
   const centeredLeft = (left: number) => Math.max(EDGE_MARGIN, Math.min(left, viewport.width - width - EDGE_MARGIN));
-  /** 贴左右两条边时箭头沿竖直方向挪：指向亮区的中心。 */
+  /** On the left and right edges the arrow moves vertically to point at the centre of the highlight. */
   const arrowVertical = (top: number) => Math.max(18, Math.min(hole.top + hole.height / 2 - top - 6, height - 30));
-  /** 贴上下两条边时箭头沿水平方向挪。 */
+  /** On the top and bottom edges the arrow moves horizontally. */
   const arrowHorizontal = (left: number) => Math.max(18, hole.left + hole.width / 2 - left - 6);
 
   const besideRight = (top: number): CardPlacement => {
@@ -353,18 +421,25 @@ export function cardPlacement(
       arrow: { side: "bottom", offset: arrowHorizontal(aligned) }
     };
   };
-  /** 压在亮区里的一个角上（窗口窄到四周都放不下时）：箭头贴着下沿，指回亮区里的内容。 */
+  /** On a corner inside the highlight, for a window too narrow on all sides: the arrow rides the bottom edge and
+   * points back into the content there. */
   const inside = (corner: "top" | "bottom", align: "left" | "right", reserveBottom = 0): CardPlacement => {
     const left = align === "left"
       ? Math.max(EDGE_MARGIN, Math.min(hole.left + 20, viewport.width - width - EDGE_MARGIN))
       : Math.max(EDGE_MARGIN, Math.min(hole.left + hole.width - width - 20, viewport.width - width - EDGE_MARGIN));
-    const top = corner === "bottom"
+    // Both ends are clamped to the window: with a tall highlight such as the whole board, the position computed
+    // from its bottom edge falls outside the window,
+    // cutting off the lower half of the card and its buttons. Sitting high inside the highlight beats leaving the
+    // window.
+    const rawTop = corner === "bottom"
       ? Math.max(EDGE_MARGIN, hole.top + hole.height - height - 20 - reserveBottom)
       : Math.max(EDGE_MARGIN, hole.top + 20);
+    const top = Math.max(EDGE_MARGIN, Math.min(rawTop, viewport.height - height - EDGE_MARGIN));
     return { left, top, arrow: { side: "bottom", offset: arrowHorizontal(left) } };
   };
 
-  // 候选择序就是「先常规、后勉强」：右侧 → 左侧 → 压在亮区左下角 → 下面 → 上面 → 亮区里的其它三个角。
+  // The candidate order runs from ordinary to reluctant: right, left, the bottom-left corner inside the highlight,
+  // below, above, then the other three corners of the highlight.
   const candidates: CardPlacement[] = [];
   if (spaceRight >= width) {
     const top = hole.top + hole.height / 2 - height / 2;
@@ -374,10 +449,12 @@ export function cardPlacement(
     const top = hole.top + hole.height / 2 - height / 2;
     candidates.push(besideLeft(top), besideLeft(0), besideLeft(viewport.height - height));
   }
-  // 亮区本身就是一大片（对话区、看板）：说明卡没有要点着谁，放在这块区域的左下角最稳，
-  // 也不会像贴在边上那样被窗口底部切掉。
+  // The highlight is a large area here, the conversation or the board: the card points at nobody, so the
+  // bottom-left corner of that area is steadiest,
+  // and unlike edge attachment it is not clipped by the window bottom.
   if (!options.hasStroke && hole.height >= EDGE_MARGIN * 2 + height + 32 && spaceRight < width && spaceLeft < width) {
-    // 底部有要看的行（如任务页的「结果已发给谁」）时再往上让一让。
+    // When a row to watch sits at the bottom, such as the who-received-the-result line on the task page, leave
+    // extra room above it.
     candidates.push(inside("bottom", "left", options.reserveBottom ?? 0));
   }
   if (spaceBelow >= height && fitsVertically(hole.top + hole.height + CARD_GAP)) {
@@ -395,7 +472,8 @@ export function cardPlacement(
 
   const avoid = options.avoid ?? null;
   if (!avoid) return candidates[0]!;
-  // 必须别遮住的那块外扩一点：贴边不算相交，但也别贴着。
+  // The block that must stay visible is grown a little: touching edges do not intersect, but they should not be
+  // snug either.
   const keep = padRect(avoid, AVOID_MARGIN);
   let fallback: { placement: CardPlacement; overlap: number } | null = null;
   for (const candidate of candidates) {
@@ -403,14 +481,17 @@ export function cardPlacement(
     if (overlap === 0) return candidate;
     if (!fallback || overlap < fallback.overlap) fallback = { placement: candidate, overlap };
   }
-  // 每个候选都压在按钮上（窗口窄到几乎没有空地）：挨个挪一步找一个不与它相交的位置，
-  // 挪不出来（比窗口还大）时用压得最少的那个，箭头仍指回亮区。
+  // Every candidate covers the button because the window has almost no free space, so offsets are stepped through
+  // to find a position that does not intersect it,
+  // and when none exists, since it is larger than the window, the least covering one is used and the arrow still
+  // points back at the highlight.
   return freePlacement(hole, viewport, width, height, keep) ?? fallback!.placement;
 }
 
 /**
- * 在窗口里找一个既不与 `avoid` 相交、也留在窗口内的位置：从离亮区最近的几行开始，逐行逐列地试。
- * 只在上面的候选全部压住控件时才会用到，所以不在乎多算几步。
+ * Finds a position inside the window that intersects neither `avoid` nor the window edges, starting from the
+ * rows nearest the highlight and trying row by row and column by column.
+ * It only runs when every candidate above covers the control, so a few extra steps do not matter.
  */
 function freePlacement(hole: Rect, viewport: Viewport, width: number, height: number, avoid: Rect | null): CardPlacement | null {
   if (!avoid) return null;
@@ -419,7 +500,7 @@ function freePlacement(hole: Rect, viewport: Viewport, width: number, height: nu
   const centerY = hole.top + hole.height / 2 - height / 2;
   const rows: number[] = [];
   for (let top = EDGE_MARGIN; top + height <= viewport.height - EDGE_MARGIN; top += step) rows.push(top);
-  // 从上往下、从离亮区中心最近的开始试：先试弹窗的其余角落。
+  // Rows run outward from the highlight centre, so the dialog's other corners are tried first.
   rows.sort((a, b) => Math.abs(a - centerY) - Math.abs(b - centerY));
   for (const top of rows) {
     const lefts: number[] = [];
@@ -434,17 +515,19 @@ function freePlacement(hole: Rect, viewport: Viewport, width: number, height: nu
   return null;
 }
 
-/** 箭头从哪条边指回亮区：卡片在亮区哪一侧，箭头就在对面的那条边上。 */
+/** Which edge points the arrow back at the highlight: whichever side of the highlight holds the card, the
+ * arrow sits on the opposite edge. */
 function arrowSideFor(hole: Rect, rect: Rect): CardPlacement["arrow"]["side"] {
   if (rect.top >= hole.top + hole.height) return "top";
   if (rect.top + rect.height <= hole.top) return "bottom";
   if (rect.left >= hole.left + hole.width) return "left";
   if (rect.left + rect.width <= hole.left) return "right";
-  // 压在亮区里：箭头贴着最近的那条边。
+  // Inside the highlight: the arrow rides the nearest edge.
   return rect.top + rect.height / 2 < hole.top + hole.height / 2 ? "top" : "bottom";
 }
 
-/** 锚点矩形与视口是否相交：切换页面时锚点可能已经不在屏上，这时先不画蒙版。 */
+/** Whether the anchor rectangle intersects the viewport: while a page switches the anchor may already be off
+ * screen, and no overlay is drawn then. */
 export function rectVisible(rect: Rect, viewport: Viewport): boolean {
   return rect.left + rect.width > 0
     && rect.top + rect.height > 0

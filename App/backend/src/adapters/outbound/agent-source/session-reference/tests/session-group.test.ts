@@ -55,19 +55,33 @@ describe("local session groups", () => {
   });
 
   it("reads Windows paths the same way, so a session keeps its project and folder", () => {
-    // Windows 的路径是反斜杠：按 `/` 取末段会拿到整串路径，拼 `/` 比前缀则永远不成立。
+    // Windows paths use backslashes: taking the last segment by `/` returns the whole path, and comparing a prefix
+    // joined with `/` never matches.
     const projects = [
       { id: "p-memos", name: "MemOS产品", roots: ["C:\\work\\MemOS_Product"] },
       { id: "p-lenovo", name: "联想", roots: ["C:\\work\\MemOS_Product\\企业合作项目\\联想\\lenovo_chat"] }
     ];
     expect(codexProjectGroup(projects, "C:\\work\\MemOS_Product\\企业合作项目\\联想\\lenovo_chat\\docs")).toMatchObject({ id: "p-lenovo" });
     expect(codexProjectGroup(projects, "C:\\work\\MemOS_Product_Doc")).toBeNull();
-    // 末尾的反斜杠要去掉，否则同一个目录会得到两个不同的分组 id；路径本身保持原样。
+    // The trailing backslash has to go, otherwise the same directory yields two different group ids; the path itself
+    // keeps its style.
     expect(directoryGroup("C:\\work\\MemOS_Product\\")).toEqual({
       id: "C:\\work\\MemOS_Product",
       label: "MemOS_Product",
       path: "C:\\work\\MemOS_Product"
     });
+  });
+
+  it("matches a Windows long-path session against a plainly recorded project root", () => {
+    // Project directories the Codex desktop client creates for itself are recorded in the index cwd as `\\?\C:\…`,
+    // while the registered project root is `C:\…`.
+    const projects = [{ id: "p-test", name: "测试", roots: ["C:\\Users\\sunq\\Documents\\ChatGPT\\测试"] }];
+    expect(codexProjectGroup(projects, "\\\\?\\C:\\Users\\sunq\\Documents\\ChatGPT\\测试")).toEqual({ id: "p-test", label: "测试", path: null });
+    expect(codexProjectGroup(projects, "\\\\?\\C:\\Users\\sunq\\Documents\\ChatGPT\\测试\\src")).toMatchObject({ id: "p-test" });
+    // The UNC long-path form has to resolve to the `\\server\share` root as well.
+    expect(codexProjectGroup([{ id: "p-share", name: "share", roots: ["\\\\server\\share\\proj"] }], "\\\\?\\UNC\\server\\share\\proj")).toMatchObject({ id: "p-share" });
+    // Neither the group id nor the displayed path should carry the prefix.
+    expect(directoryGroup("\\\\?\\C:\\work\\MemOS_Product")).toMatchObject({ id: "C:\\work\\MemOS_Product" });
   });
 
   it("ranks Windows sessions ran in the asking directory first", () => {
