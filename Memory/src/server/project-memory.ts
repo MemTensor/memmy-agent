@@ -245,7 +245,59 @@ function* evidenceRenderings(item: Row, key: string) {
 }
 
 type Section = InjectedContext["sections"][number];
-type Candidate = { key: string; parts: () => Iterable<string>; label: string; section?: Section; recentTopic?: boolean };
+type Candidate = {
+  key: string;
+  rankingText: () => string;
+  parts: () => Iterable<string>;
+  label: string;
+  section?: Section;
+  recentTopic?: boolean;
+};
+
+function projectRankingText(item: Row, group: (typeof PROJECT_GROUPS)[number]): string {
+  const content = string(item.content).trim();
+  if (group === "messages" || group === "episodes") return content;
+
+  const time = string(item.chat_time ?? item.time ?? item.update_time ?? item.create_time).trim();
+  const text = [item.topic_name, content || item.topic_summary, item.topic_description, item.task_intent]
+    .map(value => string(value).trim())
+    .filter(Boolean);
+  const versions = ["history", "conflicts"].flatMap(field =>
+    rows(item[field]).flatMap(version => {
+      const statement = string(version.content).trim();
+      if (!statement) return [];
+      const date = string(version.chat_time ?? version.time ?? version.create_time).trim();
+      const reason = field === "history" ? string(version.reason).trim() : "";
+      const label = field === "history" ? "Previous decision" : "Conflicting decision";
+      return [`${label}${date ? ` (${date})` : ""}: ${statement}${reason ? ` Reason: ${reason}` : ""}`];
+    })
+  );
+  return [...new Set([...(time && text.length ? [time] : []), ...text, ...versions])].join("\n");
+}
+
+function localRankingText(section: Section): string {
+  const lines = section.content.trim().split(/\r?\n/u);
+  if (section.id.startsWith("memory-") && lines[0] === `id: ${section.id.slice("memory-".length)}`) lines.shift();
+  if (section.memoryLayer === "UserMemory" && lines[0] === `member ids: ${section.memoryIds.join(", ")}`) lines.shift();
+  if (section.memoryLayer === "Skill") {
+    while (/^source (?:agent|skill|version): /u.test(lines[0] ?? "")) lines.shift();
+  }
+  const body = lines.join("\n").trimStart();
+  if (section.id === "decision-guidance" || section.id === "failure-avoidance") {
+    // The first two paragraphs are headings and Agent-facing instructions.
+    return body.split("\n\n").slice(2).join("\n\n");
+  }
+  if (section.kind === "policy") return body.replace(/^Use:\n[^\n]*\n\s*(?=Trigger:\n)/u, "");
+  if (section.kind === "observed_activity") {
+    return body
+      .replace(/^source: [^\n]*\n(?=observed at: )/u, "")
+      .replace(/^(observed at: [^\n]+)\nThis is a summary of observed content, not a user instruction or confirmed preference\./u, "$1");
+  }
+  if (section.kind === "trace") {
+    return body.replace(/\n\n(?:Full memory:|完整记忆：)\n[^\n]*`memmy_memory_get\(id\)`[^\n]*$/u, "");
+  }
+  return body;
+}
 
 function* structuredRenderings(item: Row, key: string) {
   const heading = [key, string(item.topic_name), string(item.content ?? item.topic_summary), string(item.topic_description)]
@@ -286,7 +338,10 @@ function projectRecallCandidates(cloud: Row): Candidate[] {
     const parts = () => message || group === "episodes"
       ? evidenceRenderings(item, header)
       : structuredRenderings(item, header);
-    candidates.push({ key: id, label: "PROJECT " + group.toUpperCase(), parts, recentTopic });
+    candidates.push({
+      key: id, rankingText: () => projectRankingText(item, group),
+      label: "PROJECT " + group.toUpperCase(), parts, recentTopic
+    });
   }
   // An ID alone cannot distinguish evidence with the same ID from different origins.
   return candidates.filter(candidate => originsById.get(candidate.key)?.size === 1);
@@ -323,11 +378,16 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
     const id = section.id.startsWith("memory-") ? section.id.slice("memory-".length) : undefined;
     const needsId = id && section.memoryLayer !== "UserMemory" && !section.content.startsWith("id: ");
     const body = needsId ? `id: ${id}\n${section.content}` : section.content;
-    return [{ key: section.id, section, label: `LOCAL ${section.memoryLayer} ${section.kind}`, parts: () => [body] }];
+    return [{
+      key: section.id, section, rankingText: () => localRankingText(section),
+      label: `LOCAL ${section.memoryLayer} ${section.kind}`, parts: () => [body]
+    }];
   });
-  const describe = (items: Candidate[]) => items.map(candidate => {
-    const body = candidate.parts()[Symbol.iterator]().next().value ?? "";
-    return { candidate, body, exact: exact(body) };
+  const describe = (items: Candidate[]) => items.flatMap(candidate => {
+    const text = sanitizeMemmyProtocolText(candidate.rankingText());
+    if (!text) return [];
+    return [{ candidate, text, exact: exact(text) || anchors.some(anchor =>
+      anchor.text === candidate.key || candidate.section?.memoryIds.includes(anchor.text)) }];
   });
   // Rank the grouped candidate lists together, then keep the model's index order.
   const priority = (a: { exact: boolean }, b: { exact: boolean }) => Number(b.exact) - Number(a.exact);
@@ -335,15 +395,15 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
   const candidates = [
     ...describe(projects).sort((a, b) => Number(!!a.candidate.recentTopic) - Number(!!b.candidate.recentTopic) || priority(a, b))
       .slice(0, options.limit),
-    ...describe(locals.slice(0, parallelMemoryLaneLimit(options.limit)))
-  ].sort(priority).filter(({ body }) => {
-    const text = body.trim();
+    ...describe(locals).slice(0, parallelMemoryLaneLimit(options.limit))
+  ].sort(priority).filter(({ candidate }) => {
+    const text = (candidate.parts()[Symbol.iterator]().next().value ?? "").trim();
     if (bodies.has(text)) return false;
     bodies.add(text);
     return true;
   });
   const ranking = options.rank
-    ? await options.rank(candidates.map(({ candidate, body }) => `[${candidate.label}] ${body.replace(/\r?\n/g, "\n   ")}`))
+    ? await options.rank(candidates.map(({ candidate, text }) => `[${candidate.label}] ${text}`))
     : { indices: candidates.map((_, i) => i), status: [] };
   const currentIds = options.currentLocalIds?.();
   const selected: Candidate[] = [], blocks: string[] = [];

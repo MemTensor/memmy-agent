@@ -50,6 +50,57 @@ it("omits project messages whose original IDs identify multiple conversations", 
   expect((await mixProjectRecall(local, cloud, "messages", { limit: 5 })).projectMemory).toBeUndefined();
 });
 
+it("ranks the text evidence and keeps IDs and provenance available for injection", async () => {
+  const source = {
+    project_id: "project_internal",
+    user_ids: ["user_internal"],
+    conversation_id: "conversation_internal",
+    message_id: "message_origin"
+  };
+  const provenance = { project_id: source.project_id, relativity: 0.97651, sources: [source] };
+  const cloud = { project_mem: {
+    topics: [{ ...provenance, id: "topic_without_text" }, { ...provenance, id: "topic_backups", topic_name: "Backup retention",
+      content: "Nightly backup policy", topic_description: "Nightly backup policy", update_time: "2026-12-08" }],
+    decisions: [{ ...provenance, id: "decision_retention", content: "Retain backups for 14 days", create_time: "2026-12-08",
+      history: [{ content: "Retained for 7 days", create_time: "2026-12-07", reason: "Audit window doubled",
+        user_ids: source.user_ids, change_sources: [source] }],
+      conflicts: [{ content: "Keep for 3 days", create_time: "2026-12-06", sources: [source] }] }],
+    experiences: [{ ...provenance, id: "experience_restore", task_intent: "Verify a backup",
+      content: "Restore to an isolated test database" }],
+    timelines: [{ ...provenance, id: "timeline_restored", content: "Restore completed", create_time: "2026-12-08" }],
+    messages: [{ ...source, message_id: "message_output", content:
+      '<memmy_memory_context source="turn_start">duplicate recall</memmy_memory_context>\n{"restore_result":"OK"}' }]
+  } };
+  const skill: InjectedContext["sections"][number] = { id: "memory-skill_restore", title: "Skill",
+    kind: "skill", memoryLayer: "Skill", memoryIds: ["skill_restore"], content:
+      "id: skill_restore\nsource agent: agent_internal\nsource skill: skill_internal\nsource version: version_internal\n\nName:\nRestore backups\n\nDescription:\nid: audit-evidence" };
+  const policy: InjectedContext["sections"][number] = { id: "memory-policy_restore", title: "Experience",
+    kind: "policy", memoryLayer: "L2", memoryIds: ["policy_restore"], content:
+      "id: policy_restore\n\nUse:\nUse as prior successful guidance when the current task matches.\n\nTrigger:\nVerify backup integrity\n\nGuidance:\nCompare checksums" };
+  const localEvidence = {
+    hits: [], sourceMemoryIds: ["skill_restore", "policy_restore"],
+    injectedContext: { sections: [skill, policy], markdown: "" }
+  };
+  const rank = vi.fn(async (candidates: string[]) =>
+    ({ indices: [candidates.length - 1, 1, 4], status: ["llm_filter:llm_filtered"] }));
+  const mixed = await mixProjectRecall(localEvidence, cloud, "How did the backups go?", { limit: 5, rank });
+
+  expect(rank).toHaveBeenCalledExactlyOnceWith([
+    "[PROJECT TOPICS] 2026-12-08\nBackup retention\nNightly backup policy",
+    "[PROJECT DECISIONS] 2026-12-08\nRetain backups for 14 days\nPrevious decision (2026-12-07): Retained for 7 days Reason: Audit window doubled\nConflicting decision (2026-12-06): Keep for 3 days",
+    "[PROJECT EXPERIENCES] Restore to an isolated test database\nVerify a backup",
+    "[PROJECT TIMELINES] 2026-12-08\nRestore completed",
+    '[PROJECT MESSAGES] {"restore_result":"OK"}',
+    "[LOCAL Skill skill] Name:\nRestore backups\n\nDescription:\nid: audit-evidence",
+    "[LOCAL L2 policy] Trigger:\nVerify backup integrity\n\nGuidance:\nCompare checksums"
+  ]);
+  expect(mixed.projectMemory?.selectedIds).toEqual(["memory-policy_restore", "decision_retention", "message_output"]);
+  expect(mixed.projectMemory?.blocks[0]).toContain("id: policy_restore");
+  expect(mixed.projectMemory?.blocks[1]).toContain('"user_ids":["user_internal"]');
+  expect(mixed.projectMemory?.blocks[2]).toContain("id: message_output");
+  expect(mixed.projectMemory?.followUp).toContain("memmy_memory_get(id)");
+});
+
 it("starts the local recall deadline while project retrieval is still in flight", async () => {
   vi.useFakeTimers();
   try {
