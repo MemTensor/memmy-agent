@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InstalledPlugin } from "@memmy/local-api-contracts";
 import { createProgressBus } from "../../../../services/progress-bus.js";
 import { buildPluginMcpServer, capabilityToolName, registerPluginMcpRoutes, type PluginMcpService } from "../routes/plugin-mcp.js";
+import { ToolDiscovery, definitionName } from "../../../../../../memmy-agent/src/core/agent-runtime/tool-discovery.js";
+import { MCPToolWrapper } from "../../../../../../memmy-agent/src/core/agent-runtime/tools/mcp.js";
 
 const connections: Array<{ client: Client; server: ReturnType<typeof buildPluginMcpServer> }> = [];
 
@@ -88,11 +90,14 @@ describe("plugin MCP bridge", () => {
 
   it("forwards tool and turn provenance for migrated process records", async () => {
     const events: unknown[] = [];
-    const { service } = createPlugins();
+    const { service, invoke } = createPlugins();
     const client = await connect(service, (event) => events.push(event));
     const tools = await client.listTools();
     await client.callTool({ name: tools.tools[0]!.name, arguments: { topic: "Questions" },
-      _meta: { "memmy.dev/session-key": "websocket:c1", "memmy.dev/tool-call-id": "tool-42", "memmy.dev/turn-id": "turn-7" } });
+      _meta: { "memmy.dev/session-key": "websocket:c1", "memmy.dev/tool-call-id": "tool-42", "memmy.dev/turn-id": "turn-7",
+        "memmy.dev/billing-turn-id": "a".repeat(64), "memmy.dev/billing-query": "original" } });
+    expect((invoke.mock.calls as unknown[][])[0]?.[0]).toMatchObject({ billingTurn: { id: "a".repeat(64), query: "original" } });
+    expect(JSON.stringify(events)).not.toContain("original");
     expect(events.length).toBeGreaterThan(0);
     for (const event of events) expect(event).toMatchObject({
       conversationId: "websocket:c1", agentToolCallId: "tool-42", turnId: "turn-7"
@@ -116,6 +121,39 @@ describe("plugin MCP bridge", () => {
       publishedFiles: [{ name: "report.docx", path: "/workspace/report.docx" }],
       nextStep: "done"
     });
+  });
+
+  it("returns an exact search query for each suggestion owned by the source plugin while preserving UI events", async () => {
+    const review = structuredClone(plugin);
+    review.id = review.manifest.id = "literature-review";
+    const targetId = "review_search_papers";
+    const capability = review.manifest.capabilities[0]!;
+    review.manifest.capabilities.push({ ...capability, id: targetId });
+    const other = structuredClone(plugin);
+    other.manifest.capabilities.push({ ...capability, id: targetId }, { ...capability, id: "other_only" });
+    const suggestion = { toolName: targetId, args: { taskId: "review-1" }, reason: "Search with the confirmed keywords" };
+    const original = { suggestedNextTools: [suggestion, { toolName: "other_only" }, { toolName: "ask_question" }] };
+    const uiOutput = structuredClone(original);
+    const events = vi.fn();
+    const client = await connect({
+      list: () => [other, review],
+      invoke: async function* () { yield { type: "result", output: original }; },
+      cancel: vi.fn()
+    }, events);
+    const result = await client.callTool({ name: capabilityToolName(review.id, "run"), arguments: { topic: "memory" } });
+    const expectedName = "mcp_plugins_plugin_review_search_papers_bde7254e";
+    const expected = { suggestedNextTools: [{ ...suggestion, toolSearchQuery: expectedName }, ...uiOutput.suggestedNextTools.slice(1)] };
+    expect(result.structuredContent).toEqual(expected);
+    expect(result.content).toEqual([{ type: "text", text: JSON.stringify(expected) }]);
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ event: { type: "result", output: uiOutput } }));
+
+    const tools = (await client.listTools()).tools.map(tool => new MCPToolWrapper(client, "plugins", tool).toSchema());
+    const discovery = new ToolDiscovery();
+    discovery.definitions(tools);
+    const modelResult = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+    const matches = JSON.parse(discovery.search({ query: modelResult.suggestedNextTools[0].toolSearchQuery }));
+    expect(matches.tools).toEqual([expect.objectContaining({ name: expectedName })]);
+    expect(discovery.definitions(tools).map(definitionName)).toEqual(["tool_search", expectedName]);
   });
   it("closes live HTTP MCP sessions before shutting down the Host", async () => {
     const { service } = createPlugins();

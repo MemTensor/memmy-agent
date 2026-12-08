@@ -37,6 +37,7 @@ import {
   getCollabProjectsSnapshot,
   loadCollabProjects,
   markCollabProjectBound,
+  projectsWithoutLocalProject,
   removeCollabProject,
   replaceCollabProject,
   requestCreateProject,
@@ -47,6 +48,11 @@ import {
   subscribeCollabProjects
 } from "../app/collab-projects-store.js";
 import { collabEnabledFor } from "../app/collab-mode.js";
+import { registerDemoAskSurface } from "../app/collab-demo-ask.js";
+import {
+  projectOperationErrorMessageKey,
+  projectSharedElsewhereMessage
+} from "../app/project-operation-error.js";
 import { demoCleanupBaseline, demoSessionKey, demoTasksToRemove, removeDemoTasks } from "../app/collab-demo-cleanup.js";
 import {
   demoGuideBoundLocalProject,
@@ -61,13 +67,18 @@ import {
 import { ApiRequestError } from "../api/http.js";
 import { MemmyAgentRequestError } from "../api/memmy-agent-client.js";
 import { ConfirmDialog } from "../components/confirm-dialog.js";
+import { CollabResultToast, type CollabResult } from "../components/collab-result-toast.js";
 import { useOptionalNotificationCenter } from "../components/notification-center.js";
 import { MemoryTokenBudgetBanner } from "../components/memory-token-budget-banner.js";
 import { Tooltip } from "../components/tooltip.js";
 import type { MessageKey, MessageValues } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { useOptionalUpdateCoordinator, type UpdateCoordinatorValue } from "../app/update-coordinator.js";
-import type { MemmyAgentProject, WebuiSessionTarget } from "../api/memmy-agent-client.js";
+import type {
+  MemmyAgentProject,
+  MemmyAgentRequestErrorData,
+  WebuiSessionTarget
+} from "../api/memmy-agent-client.js";
 import { getLegalLinkUrl } from "../legal/legal-links.js";
 import { useTaskBus } from "../lib/task-bus.js";
 import { agentActions, appActions, createAgentOperationError } from "../state/app-actions.js";
@@ -84,6 +95,7 @@ import { isComposingKeyboardEvent } from "../utils/keyboard.js";
 import { ImChannelTitleIcon, imChannelTitleDisplay } from "../integrations/integration-meta.js";
 import { CollabCreateProjectDialog } from "./collab-create-project-dialog.js";
 import { CollabJoinProjectDialog } from "./collab-join-project-dialog.js";
+import { CollabAssistHost } from "./collab-assist-host.js";
 import { CollabJoinRequestHost } from "./collab-join-request-host.js";
 import { CollabDemoGuideHost } from "../components/collab-demo-guide/collab-demo-guide-host.js";
 import { ImprovementProgramModal } from "./improvement-program-modal.js";
@@ -142,9 +154,10 @@ export interface AppFrameProps {
   /** Called before the sidebar switches to a new task. */
   onNewTask?: () => void;
   /**
-   * 这个外壳是不是当前显示的那一个。首页在看过浏览器/录音之后会被保留挂载，
-   * 这时看板上同时存在两个外壳：隐藏的那个不渲染应用级弹窗，
-   * 否则同一份请求会开出两个弹窗，关掉看得见的那个之后切回首页还会冒出来。
+   * Whether this shell is the one currently displayed. The home shell stays mounted after visiting browser or
+   * recording, so two shells exist on the board at once: the hidden one renders no app-level dialogs,
+   * otherwise the same request opens two dialogs, and one reappears after switching back to home once the visible one
+   * is closed.
    */
   ownsOverlays?: boolean;
   /** When set, replaces the main app sidebar with settings section navigation. */
@@ -312,13 +325,14 @@ const ACCOUNT_DISPLAY_ELLIPSIS = "…";
 /** How often an open window rereads online projects: on focus, on becoming visible, and while a join request is pending. */
 const COLLAB_FOCUS_REFRESH_MS = 30_000;
 /**
- * 有待审核的申请时读得快一些：审批落在云端，本机没有推送通道，几秒内读到就不需要人自己刷新。
- * 与邀请人那一侧（`MEMBER_REQUESTS_POLL_MS`）同一节奏。
+ * Read faster while members await review: approval happens in the cloud with no push channel locally, so
+ * reading within seconds means nobody has to refresh by hand. Same cadence as the inviter side
+ * (`MEMBER_REQUESTS_POLL_MS`).
  */
 const COLLAB_APPLICATION_POLL_MS = 4_000;
-/** 「申请中」那一行被鼠标划过时的重查节流：同一个动作几秒内只查一次。 */
+/** Refetch throttle when the "pending" row is hovered: one query per few seconds for the same action. */
 const COLLAB_RECHECK_THROTTLE_MS = 3_000;
-/** 已经提示过的审核结果，按「项目 + 审核时间」记在本机，重启后不再重复弹。 */
+/** Review results already shown, tracked locally by project + review time, so a restart does not show them again. */
 const SEEN_DECISIONS_STORAGE_KEY = "memmy.collab.decisions";
 const SEEN_DECISIONS_LIMIT = 50;
 
@@ -327,8 +341,9 @@ function decisionKey(decision: CollabApplicationDecision): string {
 }
 
 /**
- * 该给哪些审核结果提示：还没提示过的、并且真的成立的那条——未通过的总是提示，
- * 已通过的只在项目确实出现在列表里时才提示，免得被移出项目后又收到一条「已加入」。
+ * Which review results to show: those not shown yet and actually true — rejections always show, while
+ * approvals show only when the project is really in the list, so someone removed after approval does not get a stale
+ * "joined".
  */
 export function freshDecisionAnnouncements(
   decisions: readonly CollabApplicationDecision[],
@@ -356,7 +371,7 @@ function writeSeenDecisions(keys: readonly string[]): void {
   try {
     window.localStorage.setItem(SEEN_DECISIONS_STORAGE_KEY, JSON.stringify(keys.slice(-SEEN_DECISIONS_LIMIT)));
   } catch {
-    // 存不下就算了：顶多下次启动再提示一遍。
+    // If it cannot be stored, so be it: at worst the notice appears again next start.
   }
 }
 const standaloneRenderTaskStateCoordinator: AgentTaskStateCoordinator = {
@@ -375,7 +390,7 @@ function resolveProductTourNavAnchor(path: AppRoutePath): string | undefined {
   return undefined;
 }
 
-/* 判断放在 state 里：看板的「继续任务」也要用，但不该为此从页面模块互相引用 */
+/* Kept in state: the board's "continue task" needs it too, but not by importing across page modules */
 export { shouldCreateNewAgentDraft };
 
 /** Sidebar workspace highlight: only when a blank new-task draft targets a project. */
@@ -391,8 +406,9 @@ export function resolveSelectedSidebarProjectId(
 }
 
 /**
- * 项目建好后落在哪儿。没打算共享的项目直接进入它的新会话面板（与 Codex 一致：落地就能开始写第一句话）；
- * 试过共享的那条路径回看板——共享成功后的授权询问、共享失败与数量上限的提示都挂在看板上。
+ * Where a created project lands. A project not meant to be shared goes straight into its new session panel
+ * (matching Codex: land and start typing); the path that tried to share returns to the board — the authorization
+ * prompt after successful sharing, the sharing failure and the count limit all hang off the board.
  */
 export function resolveCreatedProjectDestination(
   localProjectId: string,
@@ -410,14 +426,69 @@ export function AppFrame(props: AppFrameProps) {
   const { t, language } = useTranslation();
   const update = useOptionalUpdateCoordinator();
   const { track } = useAnalytics();
-  const taskStateCoordinator = useOptionalAgentRuntimeBridge()?.taskStateCoordinator
+  const runtimeBridge = useOptionalAgentRuntimeBridge();
+  const taskStateCoordinator = runtimeBridge?.taskStateCoordinator
     ?? standaloneRenderTaskStateCoordinator;
+  const ensureChatSubscription = runtimeBridge?.ensureChatSubscription;
   const taskBus = useTaskBus();
   const collabClient = useMemo(() => (clients ? createHttpCollabClient(clients.runtimeConfig) : null), [clients]);
   const collabSnapshot = useSyncExternalStore(subscribeCollabProjects, getCollabProjectsSnapshot, getCollabProjectsSnapshot);
-  /** 协作项目只存在于账号模式：API Key 模式是纯本机环境，上一次登录的凭据不算数。 */
+  /**
+   * Collaboration projects exist only in account mode: API Key mode is a pure local environment, where credentials
+   * from a previous login do not count.
+   */
   const collabEnabled = collabEnabledFor(state.bootstrap?.app.userMode);
   const collabLoadedForAccount = useRef<string | null>(null);
+  /**
+   * The latest UI state and "new task" entry point the second guide step needs: registered once and fetched when
+   * used.
+   */
+  const frameStateRef = useRef(state);
+  frameStateRef.current = state;
+  const openNewAgentRef = useRef(openNewAgent);
+  openNewAgentRef.current = openNewAgent;
+  /**
+   * The second guide step sends its own request (see `collab-demo-ask`): which task it hangs on and which task to
+   * create when the first step was skipped are known only at the app root, so they are registered here. The task
+   * input's send and the card's retry both use it.
+   */
+  useEffect(() => {
+    const memmyAgent = clients?.memmyAgent;
+    return registerDemoAskSurface({
+      async openTask(chatId) {
+        // Already on it, so do nothing: do not reload the scroll position and input box being viewed.
+        if (frameStateRef.current.agent.currentChatId === chatId) return false;
+        await openAgentTaskInChat({ memmyAgent, dispatch, task: { sessionKey: `websocket:${chatId}` } });
+        return true;
+      },
+      openDraft(localProjectId) {
+        openNewAgentRef.current({ kind: "project", projectId: localProjectId });
+      },
+      async createTask({ localProjectId, text }) {
+        if (!memmyAgent) return null;
+        const onlineProjectId = sharedProjectFor(getCollabProjectsSnapshot().projects, localProjectId)?.id ?? null;
+        try {
+          // The first message is that line and so is the task title: creating the task skips the model as well.
+          const seeded = await memmyAgent.seedWebuiChat({ userText: text, projectId: localProjectId, title: text });
+          ensureChatSubscription?.(seeded.chat_id);
+          // The default for an ordinary new task: a task created in a shared project is shared with members.
+          // The cloud list has to claim it, which is also how the guide can delete it when it ends.
+          if (collabClient && onlineProjectId) {
+            await collabClient.setTaskSharing(onlineProjectId, seeded.chat_id, true).catch(() => undefined);
+          }
+          taskStateCoordinator.refreshTaskState({
+            expectedChatId: seeded.chat_id,
+            reason: "new-chat",
+            state: frameStateRef.current.agent
+          });
+          await openAgentTaskInChat({ memmyAgent, dispatch, task: { sessionKey: seeded.session_key } });
+          return seeded.chat_id;
+        } catch {
+          return null;
+        }
+      }
+    });
+  }, [clients?.memmyAgent, collabClient, dispatch, taskStateCoordinator, ensureChatSubscription]);
   useEffect(() => {
     // Online projects need a signed-in account; loading once per account keeps the sidebar and the board in step.
     if (!collabClient || !collabEnabled || !state.account.userId) return;
@@ -427,7 +498,8 @@ export function AppFrame(props: AppFrameProps) {
   }, [collabClient, collabEnabled, state.account.userId]);
   useEffect(() => {
     if (collabEnabled) return;
-    // 切到 API Key 模式：云端项目、成员与「已共享」标记全部撤回，本机项目与任务不受影响。
+    // Switching to API Key mode: cloud projects, members and the "shared" flag are all withdrawn, while local
+    // projects and tasks are untouched.
     collabLoadedForAccount.current = null;
     clearCollabProjects();
   }, [collabEnabled]);
@@ -440,39 +512,53 @@ export function AppFrame(props: AppFrameProps) {
   const collabBindAttempts = useRef<Set<string>>(new Set());
   /** A project joined from the join dialog: its board opens once its local project exists. */
   const openBoardWhenBound = useRef<string | null>(null);
-  // 本机项目清单用 ref 读：自愈要根据目录找已有项目，但不该因为侧边栏重画就重跑一遍。
+  // Read the local project list through a ref: self-healing needs to find an existing project by directory, but must
+  // not re-run on every sidebar repaint.
   const localProjectsRef = useRef(state.agent.projects);
   localProjectsRef.current = state.agent.projects;
+  // Recompute only when local projects come and go: a cloud project bound to one that was removed has to reclaim a
+  // project immediately.
+  const localProjectIdsKey = state.agent.projects.map((project) => project.id).sort().join(",");
   useEffect(() => {
     if (!collabClient || !collabEnabled) return;
-    const pending = (collabSnapshot.projects ?? []).filter((project) => (
-      !project.localProjectId && !collabBindAttempts.current.has(project.id)
-    ));
+    // Only reconcile after the local list has been read once: otherwise the list is still missing at startup and
+    // every cloud project looks like it lost its home.
+    const loadedLocalIds = state.agent.projectRegistryLoaded
+      ? localProjectsRef.current.map((project) => project.id)
+      : null;
+    const pending = projectsWithoutLocalProject(collabSnapshot.projects, loadedLocalIds);
     if (!pending.length) return;
-    // 已经被别的在线项目占用的本机项目：那里的任务属于那个项目，不能再分给这个孤儿。
+    const activeLocalIds = new Set(localProjectsRef.current.map((project) => project.id));
+    // A local project already taken by another online project: its tasks belong there, so it cannot be handed to this
+    // orphan.
     const boundLocalIds = new Set(
       (collabSnapshot.projects ?? [])
         .map((project) => project.localProjectId)
-        .filter((id): id is string => Boolean(id))
+        .filter((id): id is string => Boolean(id) && activeLocalIds.has(id as string))
     );
     void (async () => {
       for (const project of pending) {
+        if (collabBindAttempts.current.has(project.id)) continue;
         collabBindAttempts.current.add(project.id);
         try {
           const directory = await collabClient.ensureWorkingDirectory(project.id, project.name);
-          // 这个目录已经有本机项目、且它还没被别的在线项目占用，就直接用它。
-          // 否则每打开一次就为同一个目录再建一个同名项目，最后清理时分不清哪个是哪个。
+          // This directory already has a local project, not taken by another online project, so use it.
+          // Otherwise every open creates another project with the same name for the same directory, and cleanup
+          // cannot tell them apart.
           const reusable = localProjectsRef.current.find((localProject) => (
             sameWorkspacePath(localProject.rootPath, directory.localDirectory)
             && !boundLocalIds.has(localProject.id)
           ));
           let localProjectId = reusable?.id;
           if (!localProjectId) {
+            // A project bound to nothing used to run in a folder that may already hold this person's files; register
+            // it as an
+            // existing directory instead of requiring an empty one, or nothing could be restored once the folder has
+            // content.
+            const ontoExistingFolder = directory.chosen || Boolean(project.localProjectId);
             const outcome = await taskStateCoordinator.mutateProject({
               kind: "create",
-              // A folder the person chose when joining may hold their own files and projects: the shared project
-              // gets a record of its own there, so it never adopts a local project and uploads its tasks.
-              input: directory.chosen
+              input: ontoExistingFolder
                 ? { mode: "existing", path: directory.localDirectory, name: project.name, allowShared: true }
                 : { mode: "blank", path: directory.localDirectory, name: project.name }
             });
@@ -491,7 +577,7 @@ export function AppFrame(props: AppFrameProps) {
         }
       }
     })();
-  }, [collabClient, collabEnabled, collabSnapshot.projects, taskStateCoordinator]);
+  }, [collabClient, collabEnabled, collabSnapshot.projects, localProjectIdsKey, state.agent.projectRegistryLoaded, taskStateCoordinator]);
 
   // Coming back to the window picks up an approval that happened while Memmy was in the background.
   const collabRefreshedAt = useRef(0);
@@ -508,7 +594,7 @@ export function AppFrame(props: AppFrameProps) {
     if (!collabClient || !collabEnabled || !state.account.userId) return;
     collabRefreshedAt.current = Date.now();
     const refresh = () => refreshCollabProjects(COLLAB_FOCUS_REFRESH_MS);
-    // 从别的应用切回来也立即读一次：人回来的第一眼就该是新的。
+    // Also read immediately after returning from another app: the first look after coming back should be fresh.
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") refreshCollabProjects(COLLAB_RECHECK_THROTTLE_MS);
     };
@@ -533,8 +619,8 @@ export function AppFrame(props: AppFrameProps) {
   }, [collabClient, collabEnabled, pendingApplicationCount, state.account.userId]);
 
   /**
-   * 「申请中」那一行没有按钮也没有菜单：鼠标划到它、或者点它一下，就在背后重查一次。
-   * 没有变化时界面完全不动，有结果时由轮询那套逻辑统一处理，所以不需要额外的反馈。
+   * The "pending" row has no button and no menu: hovering it or clicking it refetches in the background. With no
+   * change the UI does not move at all, and with a result the polling logic handles it, so no extra feedback is needed.
    */
   const recheckPendingApplication = useCallback((force = false) => {
     if (!collabClient || !collabEnabled || !state.account.userId) return;
@@ -544,26 +630,48 @@ export function AppFrame(props: AppFrameProps) {
     void loadCollabProjects(collabClient);
   }, [collabClient, collabEnabled, state.account.userId]);
 
-  // 审核结果只提示一次：通过就告诉人已经加入，未通过就说清还能再申请。
+  // Show each review result once: on approval say the person has joined, on rejection explain that they can apply
+  // again.
+  // Use a one-off result card at the top center rather than the notification stack at top right, which is reserved
+  // for things people must act on.
   const notifications = useOptionalNotificationCenter();
+  const [collabResults, setCollabResults] = useState<CollabResult[]>([]);
+  const dismissCollabResult = useCallback(() => {
+    setCollabResults((current) => current.slice(1));
+  }, []);
   const collabDecisions = collabSnapshot.decisions;
   const collabProjectIds = collabSnapshot.projects;
-  /** 新手引导的状态：收场时要清理引导期间新建的任务，光知道「在不在演示中」不够。 */
+  /**
+   * The guide state: wrapping up has to clean up tasks created during the guide, so knowing "in a demo or not" is not
+   * enough.
+   */
   const demoGuideState = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
-  /** 新手引导进行中：演示自己就是主角，顶上「已加入「…」」这类一次性提示不抢镜。 */
+  /**
+   * Guide in progress: the demo is the star, so one-off notices such as "joined …" at the top must not steal the
+   * scene.
+   */
   const demoGuideActive = demoGuideState.status === "active";
   /**
-   * 引导结束后清掉引导期间在这个项目里新建的任务。
+   * Clean up tasks created in this project during the guide, once the guide ends.
    *
-   * 引导的体验段点一次「继续任务」就会在这个项目里新建一条任务并默认共享出去；引导一收场，这条任务就该跟着消失。
-   * 要删哪几条只认磁盘上的会话文件（`listProjectTasks` 按 `records.projectId` 扫出来）：界面任务清单要等一次刷新
-   * 才有新任务，而引导收场那一拍往往还没刷新，照清单判断会漏掉刚建出来的那一条，清单只用兜底。
-   * 完成弹窗一出现就动手（那一屏不会再用到这条任务），同一次演示只处理一遍。
+   * Clicking "continue task" once in the guide's demo segment creates a task in this project and shares it by
+   * default; when the guide wraps up, that task should disappear. Which tasks to delete comes from session files on
+   * disk
+   * (`listProjectTasks` scans by `records.projectId`): the UI task list needs a refresh before the new task shows up,
+   * and that moment of wrapping up usually precedes the refresh, so judging by the list would miss the newly created
+   * one and the list is only a fallback. It runs as soon as the completion dialog appears (that screen no longer uses
+   * the task), and once per demo.
    */
   const demoCleanupRef = useRef<{ cloudProjectId: string; localProjectId: string | null; pending: Promise<Set<string>> } | null>(null);
-  /** 已经清理过的演示项目：收场后状态会再变几次，同一个项目只处理一遍。 */
+  /**
+   * Demo projects already cleaned up: the state changes several more times after wrapping up, so one pass per
+   * project.
+   */
   const demoCleanedRef = useRef<Set<string>>(new Set());
-  /** 这一轮引导是否真的走过（status 只有 active/complete/ended，分不出「没开始」与「已收场」）。 */
+  /**
+   * Whether the guide actually ran this time (status has only active/complete/ended, which does not separate "not
+   * started" from "already wrapped up").
+   */
   const demoWasActiveRef = useRef(false);
   const agentTasksRef = useRef(state.agent.tasks);
   agentTasksRef.current = state.agent.tasks;
@@ -579,7 +687,8 @@ export function AppFrame(props: AppFrameProps) {
   useEffect(() => {
     if (demoCleanupStatus === "active") {
       demoWasActiveRef.current = true;
-      // 云端 id 在开始演示时就有了；本机 id 要等绑定回调，所以只按云端 id 记一次快照。
+      // The cloud id exists when the demo starts; the local id waits for the binding callback, so the snapshot is
+      // recorded once, by cloud id.
       if (!demoCleanupCloudId || !collabClient) return;
       if (demoCleanupRef.current?.cloudProjectId === demoCleanupCloudId) {
         if (demoCleanupProjectId && demoCleanupRef.current.localProjectId !== demoCleanupProjectId) {
@@ -596,8 +705,9 @@ export function AppFrame(props: AppFrameProps) {
       };
       return;
     }
-    // 完成弹窗一出现就动手：有人会直接切走、不点「完成」，那一屏后面可能再没有机会收尾。
-    // 从没开始过的空状态与「已收场」在 status 上分不出来，用「这一轮曾经演示过」来区分。
+    // It runs as soon as the completion dialog appears: some people switch away without clicking "finish", and that
+    // screen may never come back. The never-started empty state and "already wrapped up" look the same in status, so
+    // "this round ran a demo" tells them apart.
     if (!demoWasActiveRef.current) return;
     const cloudProjectId = demoCleanupCloudId ?? demoCleanupRef.current?.cloudProjectId ?? null;
     const localProjectId = demoCleanupProjectId ?? demoCleanupRef.current?.localProjectId ?? null;
@@ -606,11 +716,13 @@ export function AppFrame(props: AppFrameProps) {
     const memmyAgent = clients?.memmyAgent;
     if (!memmyAgent || !collabClient) return;
     demoCleanedRef.current.add(cloudProjectId);
-    // 快照是同一个项目就等它回来，否则（这次没拍到）按空集处理：演示项目本来就是这次新建的。
+    // Wait for it when the snapshot is the same project; otherwise (nothing captured this time) treat it as empty,
+    // since the demo project was created in this round.
     const baseline = demoCleanupRef.current?.cloudProjectId === cloudProjectId
       ? demoCleanupRef.current.pending
       : Promise.resolve(demoCleanupBaseline([]));
-    // 界面清单里同项目、没归档的任务也一并交给清理：磁盘读不到时还有这一路。
+    // Tasks of the same project that are not archived are handed to cleanup as well: this covers the case where the
+    // disk cannot be read.
     const known = agentTasksRef.current
       .filter((task) => task.projectId === localProjectId && !task.archived)
       .map((task) => (task.sessionKey.startsWith("websocket:") ? task.sessionKey.slice("websocket:".length) : task.sessionKey));
@@ -629,8 +741,10 @@ export function AppFrame(props: AppFrameProps) {
       if (!removed.length) return;
       const keys = removed.flatMap((conversationId) => [conversationId, demoSessionKey(conversationId)]);
       taskBus.removeTasksBySessionIds(keys);
-      // 删掉的正好是当前打开的那条：换一张新会话，别停在一条已经不存在的任务上。
-      // 只停在对话页时才换：［完成］会先把人带到看板，刚删完又跳回对话页很突兀。
+      // The deleted one is the task currently open: switch to a new session instead of staying on a task that no
+      // longer exists.
+      // Switch only while on the conversation page: "finish" takes the person to the board first, and jumping back to
+      // a conversation right after deleting would be jarring.
       const current = keys.includes(currentSessionKeyRef.current ?? "")
         || keys.includes(currentChatIdRef.current ?? "");
       if (current && currentPathRef.current === "/main") openNewAgent();
@@ -638,29 +752,30 @@ export function AppFrame(props: AppFrameProps) {
     })();
   }, [demoCleanupStatus, demoCleanupProjectId, demoCleanupCloudId, clients, collabClient, taskBus]);
   useEffect(() => {
-    // 演示一结束这一条会随依赖变化再跑一次：还没提示过的结果不会丢。
+    // This runs again when the demo ends because dependencies changed: results not yet shown are not lost.
     if (demoGuideActive) return;
-    if (!notifications || collabDecisions.length === 0) return;
+    // The home shell kept mounted sees the same decision: only the displayed shell shows the notice once.
+    if (props.ownsOverlays === false) return;
+    if (collabDecisions.length === 0) return;
     const seen = readSeenDecisions();
     const announced = freshDecisionAnnouncements(collabDecisions, (collabProjectIds ?? []).map((project) => project.id), seen);
     if (announced.length === 0) return;
     writeSeenDecisions([...seen, ...announced.map(decisionKey)]);
-    for (const decision of announced) {
-      if (decision.status === "approved") {
-        notifications.notify({
-          variant: "success",
-          title: t("collab.application.approved", { name: decision.projectName }),
-          autoDismissMs: 4000
-        });
-      } else {
-        notifications.notify({
-          variant: "warning",
-          title: t("collab.application.rejected", { name: decision.projectName }),
-          body: t("collab.application.rejectedHint")
-        });
-      }
-    }
-  }, [notifications, collabDecisions, collabProjectIds, demoGuideActive, t]);
+    setCollabResults((current) => [
+      ...current,
+      ...announced.map((decision): CollabResult => decision.status === "approved"
+        ? {
+            tone: "success",
+            title: t("collab.application.approved", { name: decision.projectName }),
+            body: t("collab.application.approvedBody")
+          }
+        : {
+            tone: "warning",
+            title: t("collab.application.rejected", { name: decision.projectName }),
+            body: t("collab.application.rejectedHint")
+          })
+    ]);
+  }, [collabDecisions, collabProjectIds, demoGuideActive, props.ownsOverlays, t]);
 
   /**
    * A rename by the owner changes what every member reads. Their local project keeps the name on their own
@@ -682,11 +797,15 @@ export function AppFrame(props: AppFrameProps) {
 
   const [searchPaletteOpen, setSearchPaletteOpen] = useState(false);
   const [joinProjectOpen, setJoinProjectOpen] = useState(false);
-  /** 浏览器里的邀请链接经 memmy://invite/<code> 带进来的邀请码：弹窗打开时直接预填并预览。 */
+  /**
+   * Invite code carried by an invite link in the browser through memmy://invite/<code>: prefilled and previewed when
+   * the dialog opens.
+   */
   const [inviteLinkCode, setInviteLinkCode] = useState<string | null>(null);
 
-  // 浏览器里的邀请链接用 memmy://invite/<code> 拉起桌面端（见 main 的 invite-link）：界面只负责把邀请码交给
-  // 「加入项目」弹窗。先订阅再取走启动前排队的那几条，冷启动与热启动走同一条路。
+  // An invite link in the browser launches the desktop app through memmy://invite/<code> (see invite-link in main);
+  // the UI only hands the code to the join dialog. Subscribe first, then take the entries queued before launch, so
+  // cold and warm starts share one path.
   useEffect(() => {
     if (typeof window === "undefined" || !window.memmy?.onInviteLink) return undefined;
     const unsubscribe = window.memmy.onInviteLink((code) => setInviteLinkCode(code));
@@ -702,12 +821,13 @@ export function AppFrame(props: AppFrameProps) {
   useEffect(() => {
     if (!inviteLinkCode) return;
     if (!collabEnabled) {
-      // 协作项目只在账号模式存在：API Key 模式下不给一个注定失败的弹窗。
+      // Collaboration projects exist only in account mode: no dialog doomed to fail in API Key mode.
       showCollabNotice(t("collab.join.needAccount"));
       setInviteLinkCode(null);
       return;
     }
-    // 弹窗挂在应用根部，但界面停在欢迎页时先回到工作区，否则关掉弹窗后是一片空白。
+    // The dialog is mounted at the app root, but when the UI is on the welcome page it returns to the workspace
+    // first, or closing the dialog leaves a blank screen.
     if (state.navigation.currentPath !== "/main" && state.navigation.currentPath !== "/collab") {
       dispatch(appActions.navigate("/main"));
     }
@@ -716,15 +836,18 @@ export function AppFrame(props: AppFrameProps) {
   /** The online project the person is about to leave, while the confirmation is open. */
   const [leaveOnlineProjectId, setLeaveOnlineProjectId] = useState<string | null>(null);
   const [leavingOnlineProject, setLeavingOnlineProject] = useState(false);
-  // 新建弹窗的开与关都在 store 里：首页在浏览完后会被保留挂载，看板上可能同时有两个应用外壳，
-  // 各自持一份 state 就会出现「关掉后切回首页，弹窗又冒出来」。
+  // Opening and closing the create dialog both live in the store: the home shell stays mounted after browsing, so two
+  // app shells may exist on the board,
+  // and separate state would produce "closed it, switched back to home, and the dialog is back".
   const createProjectOpen = collabSnapshot.createOpen;
-  // 体验入口：弹窗还没建出项目，引导先停在这里，蒙版只亮「创建项目」。
+  // The demo entry point: the dialog has not created a project yet and the guide pauses here, with the scrim lighting
+  // only "create project".
   useEffect(() => {
     if (!createProjectOpen || !collabSnapshot.createDemo) return;
     startDemoGuideBeforeProject({ force: isDesktopPromptPreview("collabLaunch") });
   }, [createProjectOpen, collabSnapshot.createDemo]);
-  // 引导在新建弹窗上被退出（本机从此不再自动演示）：弹窗回到普通新建。
+  // The guide was left on the create dialog (so this machine no longer demos automatically): the dialog returns to an
+  // ordinary create.
   useEffect(() => {
     if (demoGuideActive || !readDemoGuideDone()) return;
     clearCreateProjectDemo();
@@ -736,9 +859,14 @@ export function AppFrame(props: AppFrameProps) {
   const [inlineRename, setInlineRename] = useState<SidebarInlineRename | null>(null);
   const [inlineRenameDraft, setInlineRenameDraft] = useState("");
   const [removeProjectId, setRemoveProjectId] = useState<string | null>(null);
+  /** Message for a failed removal: written back into that confirm dialog, which stays open. */
+  const [removeProjectError, setRemoveProjectError] = useState<string | null>(null);
   /** The shared project awaiting delete confirmation. */
   const [deleteOnlineProjectId, setDeleteOnlineProjectId] = useState<string | null>(null);
   const [deletingOnlineProject, setDeletingOnlineProject] = useState(false);
+  /** Messages for failed stop-sharing / leave-project, likewise written back into their own confirm dialogs. */
+  const [unshareProjectError, setUnshareProjectError] = useState<string | null>(null);
+  const [leaveProjectError, setLeaveProjectError] = useState<string | null>(null);
   const [archiveProjectId, setArchiveProjectId] = useState<string | null>(null);
   const [projectMutationId, setProjectMutationId] = useState<string | null>(null);
   const [archiveConfirmSessionKey, setArchiveConfirmSessionKey] = useState<string | null>(null);
@@ -1213,7 +1341,10 @@ export function AppFrame(props: AppFrameProps) {
     expandSidebarGroups(resolveTaskAncestorGroupKeys(task, state.agent.projects, showingArchived));
   }
 
-  /** 空白草稿落在某个项目时，侧栏要能看见它：折叠着的分组与项目节点一并展开。 */
+  /**
+   * When a blank draft lands in a project the sidebar has to show it: expand the collapsed group and the project
+   * node.
+   */
   function expandProjectInSidebar(projectId: string) {
     const project = state.agent.projects.find((candidate) => candidate.id === projectId);
     expandSidebarGroups([project?.pinned && !showingArchived ? "pinned" : "projects", `project:${projectId}`]);
@@ -1232,7 +1363,14 @@ export function AppFrame(props: AppFrameProps) {
    * Members lose what they could read there; nothing local is touched.
    */
   async function unshareProject(projectId: string) {
-    if (!projectId || !collabClient || deletingOnlineProject) return;
+    if (!projectId || deletingOnlineProject) return;
+    setUnshareProjectError(null);
+    // Without a cloud client sharing cannot be stopped: the reason is written back into the dialog instead of
+    // returning silently.
+    if (!collabClient) {
+      setUnshareProjectError(projectOperationErrorText("agent_gateway_unavailable"));
+      return;
+    }
     setDeletingOnlineProject(true);
     try {
       try {
@@ -1246,8 +1384,9 @@ export function AppFrame(props: AppFrameProps) {
       await loadCollabProjects(collabClient);
       void refreshAgentTasks();
     } catch (error) {
-      showProjectOperationError(error);
-      setDeleteOnlineProjectId(null);
+      // The dialog stays open: the person already confirmed once, and the failure reason sits right below, where it
+      // can be read and acted on.
+      setUnshareProjectError(projectOperationErrorText(error));
     } finally {
       setDeletingOnlineProject(false);
     }
@@ -1258,7 +1397,12 @@ export function AppFrame(props: AppFrameProps) {
    * sharing; sessions already shared stay in the project for the others.
    */
   async function leaveOnlineProject(projectId: string) {
-    if (!projectId || !collabClient || leavingOnlineProject) return;
+    if (!projectId || leavingOnlineProject) return;
+    setLeaveProjectError(null);
+    if (!collabClient) {
+      setLeaveProjectError(projectOperationErrorText("agent_gateway_unavailable"));
+      return;
+    }
     setLeavingOnlineProject(true);
     try {
       try {
@@ -1271,8 +1415,7 @@ export function AppFrame(props: AppFrameProps) {
       setLeaveOnlineProjectId(null);
       await loadCollabProjects(collabClient);
     } catch (error) {
-      showProjectOperationError(error);
-      setLeaveOnlineProjectId(null);
+      setLeaveProjectError(projectOperationErrorText(error));
     } finally {
       setLeavingOnlineProject(false);
     }
@@ -1287,14 +1430,17 @@ export function AppFrame(props: AppFrameProps) {
    * Opens the new-project dialog over the current page. Creating must not first switch the window to a board:
    * the background the person sees would change before they have decided anything.
    *
-   * 侧栏第一次新建也走新手引导：四条规则都在 store 里判（协作可用、名下没有在线项目、云端给出
-   * `demoEligible`、没有别的演示在进行）。这是演示时才默认开共享，普通新建仍然默认关。
+   * The sidebar's first create also goes through the guide: all four rules are checked in the store (collaboration
+   * available, no online project owned, `demoEligible` from the cloud, no other demo running). Sharing defaults on
+   * only for the demo; an ordinary create keeps it off.
    */
   function newProject() {
     handleFirstSidebarInteraction();
-    // 第一次新建就走引导时，弹窗要默认开共享（与路径 A 一致）；普通新建仍然默认关。
-    // 既有新手引导还有步骤排着（数据改进计划、产品导览、昵称）时不带演示：
-    // 小饭团不能和那些弹窗同屏，等它们走完再从大卡进体验。
+    // When the first create goes through the guide, the dialog defaults to sharing on (same as path A); an ordinary
+    // create keeps it off.
+    // Existing guides with pending steps (data improvement plan, product tour, nickname) skip the demo:
+    // the demo member cannot share the screen with those dialogs, so it waits until they are done and starts from the
+    // card.
     if (deferredGuidanceStep == null && shouldDemoOnNewProject({ collabEnabled, demoGuideActive: isDemoGuideActive() })) {
       requestCreateProject({ share: true, demo: true });
       return;
@@ -1394,41 +1540,90 @@ export function AppFrame(props: AppFrameProps) {
 
   async function confirmRemoveProject() {
     const projectId = removeProjectId;
-    if (!projectId || !clients?.memmyAgent || projectMutationId) return;
+    if (!projectId || projectMutationId) return;
+    setRemoveProjectError(null);
+    // When deletion fails the reason is written back into this dialog, which stays open and shows no separate notice:
+    // the person already confirmed once,
+    // and closing the dialog to say it elsewhere would make them guess what happened.
+    if (!clients?.memmyAgent) {
+      setRemoveProjectError(projectOperationErrorText("agent_gateway_unavailable"));
+      return;
+    }
+    // The menu normally withholds this entry for shared projects; the fallback is that the list only turns "shared"
+    // while the menu is open (just shared elsewhere, re-read).
+    // Deleting then leaves a cloud project pointing at nothing, and it can never come back.
+    if (sharedLocalProjectIds.has(projectId)) {
+      setRemoveProjectError(projectOperationErrorText("project_shared"));
+      return;
+    }
     const operationId = `project-delete-${crypto.randomUUID()}`;
     setProjectMutationId(operationId);
+    // A leftover binding of this account is cleared by re-reading the cloud list once, so the removal is retried a
+    // single time instead of telling the person to stop sharing something the sidebar does not show.
+    let repairedStaleBinding = false;
     try {
-      const result = await taskStateCoordinator.mutateProject({
-        kind: "delete",
-        projectId
-      });
-      if (result.status !== "committed") {
-        showProjectOperationError(result.status === "rejected" ? result.code : "network_unavailable");
+      while (true) {
+        const result = await taskStateCoordinator.mutateProject({
+          kind: "delete",
+          projectId
+        });
+        if (result.status === "rejected" && result.code === "project_shared_stale" && !repairedStaleBinding && collabClient) {
+          repairedStaleBinding = true;
+          await loadCollabProjects(collabClient).catch(() => undefined);
+          continue;
+        }
+        if (result.status !== "committed") {
+          setRemoveProjectError(projectOperationErrorText(
+            result.status === "rejected" ? result.code : "network_unavailable",
+            result.status === "rejected" ? result.data : undefined
+          ));
+          return;
+        }
+        taskBus.removeTasksBySessionIds(result.deletedSessionKeys.flatMap((key) => [
+          key,
+          clients.memmyAgent.sessionKeyToChatId(key)
+        ]));
+        setRemoveProjectId(null);
+        // Nothing can be said on the board after deleting the last project: skip the empty state and go straight to a
+        // new session page.
+        if (state.agent.projects.every((project) => project.id === projectId) && currentPathRef.current === "/collab") {
+          dispatch(appActions.navigate("/main"));
+        }
         return;
       }
-      taskBus.removeTasksBySessionIds(result.deletedSessionKeys.flatMap((key) => [
-        key,
-        clients.memmyAgent.sessionKeyToChatId(key)
-      ]));
-      setRemoveProjectId(null);
     } catch (error) {
-      showProjectOperationError(error);
+      setRemoveProjectError(projectOperationErrorText(error));
       void refreshAgentTasks();
     } finally {
       setProjectMutationId((current) => current === operationId ? null : current);
     }
   }
 
-  function showProjectOperationError(error: unknown) {
+  /**
+   * Copy for failed project actions. Operations without a confirm dialog (rename, pin, reveal in folder, archive) go
+   * here, since they apply in place and have nowhere to show a message. The three with a confirm dialog do not use
+   * this; their reason is written back into the dialog (see below).
+   */
+  function projectOperationErrorText(error: unknown, data?: MemmyAgentRequestErrorData): string {
     const code = typeof error === "string"
       ? error
       : error instanceof MemmyAgentRequestError
         ? error.code
         : null;
-    dispatch(agentActions.operationFailed("sidebar", createAgentOperationError({
-      source: "sidebar",
-      message: code ?? "project_operation_failed"
-    })));
+    if (code === "project_shared_elsewhere" || code === "project_shared_stale") {
+      const named = projectSharedElsewhereMessage(data?.sharedProject, t);
+      if (named) return named;
+    }
+    return t(projectOperationErrorMessageKey(code));
+  }
+
+  function showProjectOperationError(error: unknown) {
+    // Emit in one place only: the global notice. It used to also dispatch to a sidebar slot, which renders only above
+    // the home input box, so one failure produced two identical notices (and none inside the board).
+    notifications?.notify({
+      variant: "warning",
+      title: projectOperationErrorText(error)
+    });
   }
 
   function openProjectMenu(event: MouseEvent, projectId: string, onlineProjectId?: string) {
@@ -2075,8 +2270,10 @@ export function AppFrame(props: AppFrameProps) {
                 setProjectContextMenu(null);
                 setLeaveOnlineProjectId(onlineProjectId);
               }}
-              // Removing a shared project locally would leave its cloud record without a home, so it stops
-              // sharing first; the menu only offers removal once it is local again.
+              // Removing a local project that is still shared leaves the cloud record with no home; stop sharing
+              // first, then remove.
+              // After an account switch nobody appears to have shared it (the cloud list belongs to the current
+              // account), and that case is caught by the backend scanning all bindings.
               canRemove={!sharedLocalProjectIds.has(projectContextMenu.projectId)}
               // A shared project's name belongs to its owner; a local one is always this person's.
               canRename={(() => {
@@ -2399,7 +2596,11 @@ export function AppFrame(props: AppFrameProps) {
         // The cloud deletes in one request; disabling keeps a second click from queueing another.
         confirmDisabled={deletingOnlineProject}
         icon={null}
-        onCancel={() => setDeleteOnlineProjectId(null)}
+        error={unshareProjectError}
+        onCancel={() => {
+          setDeleteOnlineProjectId(null);
+          setUnshareProjectError(null);
+        }}
         onConfirm={() => void unshareProject(deleteOnlineProjectId ?? "")}
       />
       <ConfirmDialog
@@ -2413,7 +2614,11 @@ export function AppFrame(props: AppFrameProps) {
         confirmVariant="danger"
         confirmDisabled={leavingOnlineProject}
         icon={null}
-        onCancel={() => setLeaveOnlineProjectId(null)}
+        error={leaveProjectError}
+        onCancel={() => {
+          setLeaveOnlineProjectId(null);
+          setLeaveProjectError(null);
+        }}
         onConfirm={() => void leaveOnlineProject(leaveOnlineProjectId ?? "")}
       />
       <ConfirmDialog
@@ -2428,9 +2633,11 @@ export function AppFrame(props: AppFrameProps) {
         confirmLabel={t("common.remove")}
         confirmDisabled={projectMutationId != null}
         confirmVariant="danger"
+        error={removeProjectError}
         onCancel={() => {
           if (projectMutationId == null) {
             setRemoveProjectId(null);
+            setRemoveProjectError(null);
           }
         }}
         onConfirm={() => void confirmRemoveProject()}
@@ -2461,6 +2668,16 @@ export function AppFrame(props: AppFrameProps) {
         onCancel={() => setDeleteConfirmTask(null)}
         onConfirm={() => void confirmDeleteArchivedTask()}
       />
+      {/* Member assist: polls the inbox, sends notifications and opens the authorization dialog; account mode only.
+          Assists run by Memmy are tasks in the project, opened directly; the rest expand on the project board. */}
+      <CollabAssistHost
+        collab={collabClient}
+        enabled={collabEnabled && Boolean(state.account.userId)}
+        onOpenTask={(conversationId) => {
+          void openAgentTaskInChat({ memmyAgent: clients?.memmyAgent, dispatch, task: { sessionKey: `websocket:${conversationId}` } });
+        }}
+        onOpenBoard={openProjectBoard}
+      />
       {/* 有人申请加入我的项目：邀请方这边直接弹窗，不必等在项目成员里看到。 */}
       <CollabJoinRequestHost
         collab={collabClient}
@@ -2476,16 +2693,22 @@ export function AppFrame(props: AppFrameProps) {
         route={state.navigation.currentPath}
         boardProjectId={boardProjectId}
         openBoard={openProjectBoard}
-        // 引导从看板回到那条任务：关联任务之后要接着在任务里发消息，当前会话仍是它。
+        // The guide returns from the board to that task: after linking, messages continue in the task, which is still
+        // the current session.
         openTaskPage={() => dispatch(appActions.navigate("/main"))}
         onNotice={showCollabNotice}
       />
+      {/* One-off notice for review results: the same centered result card as a successful join, stacked when there
+          are several. */}
+      {props.ownsOverlays === false || !collabResults[0] ? null : (
+        <CollabResultToast result={collabResults[0]} onDismiss={dismissCollabResult} />
+      )}
       {/* 应用级弹窗只由显示中的那个外壳渲染：保留挂载的首页外壳会同时看到同一份请求。 */}
       {props.ownsOverlays === false ? null : (
         <>
           <CollabJoinProjectDialog
             open={joinProjectOpen}
-            // 深链接带进来的邀请码：弹窗打开即预填并预览。
+            // Invite code carried by a deep link: prefilled and previewed as the dialog opens.
             initialReference={inviteLinkCode ?? undefined}
             onClose={() => {
               setJoinProjectOpen(false);
@@ -2496,7 +2719,8 @@ export function AppFrame(props: AppFrameProps) {
               if (collabClient) void loadCollabProjects(collabClient);
             }}
             onNicknameChanged={(nickname) => {
-              // 昵称已在云端更新，同步到本地 Redux state，侧边栏和标题栏立即显示新名字。
+              // The nickname is already updated in the cloud; sync it into local Redux state so the sidebar and title
+              // bar show the new name immediately.
               dispatch(appActions.accountUpdated({ nickname }));
             }}
             onJoined={(project) => {
@@ -2514,18 +2738,21 @@ export function AppFrame(props: AppFrameProps) {
           />
           <CollabCreateProjectDialog
             open={createProjectOpen}
-            // API Key 模式不连接云端：新建弹窗里不出现「与成员共享」，项目就只建在本机。
+            // API Key mode does not connect to the cloud: the create dialog shows no "share with members", so the
+            // project stays local.
             shareAvailable={collabEnabled}
             defaultShare={collabSnapshot.createShareDefault}
             demo={collabSnapshot.createDemo}
             onClose={() => {
-              // 人自己关掉弹窗：引导随之收起，什么都不发生；之后手建第一个协作项目走的是原来那套。
+              // The person closes the dialog themselves: the guide folds with it and nothing happens; creating the
+              // first collaboration project by hand later follows the original path.
               closeCreateProject();
               dismissDemoGuideBeforeProject();
             }}
             onCreated={(localProjectId, outcome) => {
               closeCreateProject();
-              // 没共享出去就没有演示：收起「建项目之前」的引导，项目照常建在本机。
+              // No sharing means no demo: close the guide that sits before creating, and create the project locally
+              // as usual.
               if (!outcome.shareRequested) dismissDemoGuideBeforeProject();
               // Only now, once the project exists, does the window move on.
               const destination = resolveCreatedProjectDestination(localProjectId, outcome.shareRequested);
@@ -2533,13 +2760,15 @@ export function AppFrame(props: AppFrameProps) {
                 openProjectBoard(localProjectId);
                 return;
               }
-              // 本机项目直接进入它的新会话：先把侧栏里的这一行露出来，再打开空白草稿。
+              // A local project goes straight into its new session: reveal this sidebar row first, then open a blank
+              // draft.
               expandProjectInSidebar(localProjectId);
               openNewAgent(destination.target);
             }}
             onShared={(project) => {
               addCollabProject(project);
-              // 新手引导只认云端：项目视图里 `demo.active` 为真才开始，其余一律按普通项目处理。
+              // The guide trusts the cloud only: it starts when `demo.active` is true in the project view, and
+              // everything else is an ordinary project.
               if (project.demo?.active && collabClient) {
                 startDemoGuide({
                   client: collabClient,
@@ -2547,18 +2776,21 @@ export function AppFrame(props: AppFrameProps) {
                   localProjectId: null,
                   memberUserId: project.demo.memberUserId,
                   memberName: project.demo.memberName,
-                  // 剧本内容随项目的 demo 字段下来：界面上的话跟着云端剧本走，不在这边另写一份。
+                  // Script content comes down with the project's demo field: on-screen copy follows the cloud script
+                  // instead of a second copy written here.
                   copy: project.demo.copy
                 });
               } else {
-                // 云端说这次不演示（开关关了、名单外、已经体验过）：静默收起，不报错也不提示。
+                // The cloud says no demo this time (switch off, not on the list, already experienced): fold silently,
+                // with no error or notice.
                 dismissDemoGuideBeforeProject();
               }
             }}
             onJoinProject={() => {
-              // 同一个弹窗的另一种模式：关掉新建、打开加入，位置与尺寸都不变。
+              // Another mode of the same dialog: close create and open join, with position and size unchanged.
               closeCreateProject();
-              // 体验入口的另一条路：「加入项目」不是这次演示要走的，蒙版随之收起。
+              // The other route into the demo entry point: "join project" is not part of this demo, so its scrim
+              // folds away.
               dismissDemoGuideBeforeProject();
               setJoinProjectOpen(true);
             }}
@@ -2566,7 +2798,8 @@ export function AppFrame(props: AppFrameProps) {
               // The project is usable on this computer; only sharing needs another try from its settings.
               console.warn(`Project created without sharing: ${reason}`);
               dismissDemoGuideBeforeProject();
-              // 看板顶部提示：协作项目服务暂不可用，等它恢复后可在项目配置里重试。
+              // Board top notice: the collaboration project service is temporarily unavailable; retry in project
+              // settings once it recovers.
               showCollabNotice(t("collab.notice.shareUnavailable"));
               dispatch(agentActions.operationFailed("sidebar", createAgentOperationError({
                 source: "sidebar",
@@ -2574,7 +2807,8 @@ export function AppFrame(props: AppFrameProps) {
               })));
             }}
             onShareLimitReached={(limit) => {
-              // 额度用完不是故障：项目照建在本机，提示要说清上限是多少、怎么腾出额度。
+              // Running out of quota is not a failure: the project is still created locally, and the notice must
+              // state the limit and how to free quota.
               console.warn(`Project created without sharing: owned project limit ${limit} reached`);
               dismissDemoGuideBeforeProject();
               showCollabNotice(t("collab.notice.shareQuotaExceeded", { limit }));
@@ -2903,9 +3137,9 @@ function ProjectTreeSection(props: {
   groupKey: string;
   collapsedGroups: Record<string, boolean>;
   projects: ProjectSidebarNode[];
-  /** 已提交、还在等审核的加入申请。只有项目分组展示。 */
+  /** A join application submitted and awaiting review. Shown only in the project group. */
   applications?: Array<{ projectId: string; projectName: string }>;
-  /** 「申请中」那一行被鼠标划到或点一下时静默重查一次（force 表示点击）。 */
+  /** Silently refetch once when that "pending" row is hovered or clicked (force means a click). */
   onRecheckPendingApplication?: (force?: boolean) => void;
   /** The project whose board is open, so its row is highlighted. */
   openBoardProjectId?: string | null;
@@ -3202,26 +3436,30 @@ function SidebarInlineRenameInput(props: {
   );
 }
 
-/** 还没加入的项目：显示名称和「申请中」，不能展开任务也打不开看板；鼠标划过或点一下会静默重查一次。 */
+/**
+ * A project not joined yet: show the name and "pending", cannot expand tasks or open the board; hovering or clicking
+ * refetches silently.
+ */
 function PendingApplicationRow(props: { name: string; onRecheck?: (force?: boolean) => void }) {
   const { t } = useTranslation();
   return (
-    <button
-      type="button"
-      className="app-frame-project-row app-frame-project-row--pending"
-      title={t("collab.application.pendingHint")}
-      onClick={() => props.onRecheck?.(true)}
-      onMouseEnter={() => props.onRecheck?.(false)}
-      onFocus={() => props.onRecheck?.(false)}
-    >
-      <span className="app-frame-project-row__mark" aria-hidden="true">
-        <Folder size={16} />
-      </span>
-      <span className="app-frame-project-row__main app-frame-project-row__main--static">
-        <SidebarMarqueeText text={props.name} className="app-frame-project-title" />
-        <span className="app-frame-project-pending">{t("collab.application.pending")}</span>
-      </span>
-    </button>
+    <Tooltip content={t("collab.application.pendingHint")} variant="description">
+      <button
+        type="button"
+        className="app-frame-project-row app-frame-project-row--pending"
+        onClick={() => props.onRecheck?.(true)}
+        onMouseEnter={() => props.onRecheck?.(false)}
+        onFocus={() => props.onRecheck?.(false)}
+      >
+        <span className="app-frame-project-row__mark" aria-hidden="true">
+          <Folder size={16} />
+        </span>
+        <span className="app-frame-project-row__main app-frame-project-row__main--static">
+          <SidebarMarqueeText text={props.name} className="app-frame-project-title" />
+          <span className="app-frame-project-pending">{t("collab.application.pending")}</span>
+        </span>
+      </button>
+    </Tooltip>
   );
 }
 
@@ -3246,11 +3484,6 @@ function ProjectRow(props: {
   onNewTask: () => void;
 }) {
   const { t } = useTranslation();
-  // 新手引导的看板导览讲到「侧栏新建任务」时，亮的就是这一行右侧的「＋」：只有演示项目才算。
-  const demoState = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
-  const demoNewTaskAnchor = demoState.status === "active"
-    && demoState.phase === "tour-new-task"
-    && demoState.localProjectId === props.project.id;
   return (
     <div
       className={`app-frame-project-row${props.selected ? " app-frame-project-row--selected" : ""}`}
@@ -3311,12 +3544,11 @@ function ProjectRow(props: {
           <SidebarMarqueeText text={props.project.name} className="app-frame-project-title" />
         )}
       </button>
-      {/* 这一行的「＋」平时只在鼠标划过时出现；引导讲到它时要一直露着，否则亮区里空着一块。 */}
-      <div className="app-frame-project-row__actions" style={demoNewTaskAnchor ? { opacity: 1, pointerEvents: "auto" } : undefined}>
+      {/* The + on this row normally appears only on hover. */}
+      <div className="app-frame-project-row__actions">
         <TaskIconButton
           label={t("appFrame.project.newTask")}
           tooltip={false}
-          demoGuideAnchor={demoNewTaskAnchor ? "sidebar-new-task" : undefined}
           onClick={props.onNewTask}
         >
           <MessageSquarePlus size={14} />
@@ -3607,7 +3839,7 @@ function TaskIconButton(props: {
   danger?: boolean;
   /** Floating tooltip; keep false for self-evident icons revealed on row hover. */
   tooltip?: boolean;
-  /** 新手引导的亮区锚点：只有被讲到的那一个按钮带它。 */
+  /** The guide's lit-area anchor: only the button being pointed at carries it. */
   demoGuideAnchor?: string;
   children: ReactNode;
   onClick: (event: MouseEvent<HTMLButtonElement>) => void;

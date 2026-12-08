@@ -8,6 +8,8 @@ import {
   consumeTaskPickerRequest,
   getCollabProjectsSnapshot,
   loadCollabProjects,
+  markCollabProjectAssistReceiving,
+  projectsWithoutLocalProject,
   removeCollabProject,
   replaceCollabProject,
   requestCreateProject,
@@ -86,7 +88,8 @@ describe("collab projects store", () => {
       throw new Error("请先登录 Memmy 后使用项目");
     }));
 
-    // 第一次还没读到云端时是 null，好让侧边栏区分「没加载」和「确实没有项目」。
+    // The first read has not reached the cloud yet, so it is null, letting the sidebar tell "not loaded" apart from
+    // "really no project".
     expect(getCollabProjectsSnapshot().projects).toBeNull();
     expect(getCollabProjectsSnapshot().error).toContain("请先登录");
     expect(getCollabProjectsSnapshot().selectedId).toBeNull();
@@ -109,6 +112,36 @@ describe("collab projects store", () => {
     expect(getCollabProjectsSnapshot().projects?.[0]?.name).toBe("更名为 A");
   });
 
+  it("keeps the assist receivers when a response omits the field", async () => {
+    const listed: CollabProject = {
+      ...project("a"),
+      assistReceivers: [{ userId: "8", name: "陈可", mine: false }]
+    };
+    await loadCollabProjects(clientWith(async () => [listed]));
+
+    // An older backend sends no "who receives assist requests" with the session list, a rename or saved guidelines:
+    // writing the project back from such a response must not empty that list.
+    replaceCollabProject({ ...project("a"), sessionCount: 3 });
+
+    expect(getCollabProjectsSnapshot().projects?.[0]?.assistReceivers).toEqual(listed.assistReceivers);
+    expect(getCollabProjectsSnapshot().projects?.[0]?.sessionCount).toBe(3);
+  });
+
+  it("believes an empty receiver list instead of keeping the previous one", async () => {
+    const listed: CollabProject = {
+      ...project("a"),
+      assistReceivers: [{ userId: "8", name: "陈可", mine: false }]
+    };
+    await loadCollabProjects(clientWith(async () => [listed]));
+
+    // Every project view now carries the receivers, so an empty array means the last person switched receiving off.
+    // Keeping the old set here is what left a "request assist" button on screen after nobody could be asked any more.
+    replaceCollabProject({ ...project("a"), assistReceivers: [], sessionCount: 4 });
+
+    expect(getCollabProjectsSnapshot().projects?.[0]?.assistReceivers).toEqual([]);
+    expect(getCollabProjectsSnapshot().projects?.[0]?.sessionCount).toBe(4);
+  });
+
   it("finds the cloud record of a local project", () => {
     const projects = [project("a", "a", "local-a"), project("b", "b", null)];
 
@@ -117,31 +150,61 @@ describe("collab projects store", () => {
     expect(sharedProjectFor(null, "local-a")).toBeNull();
   });
 
+  it("treats a binding to a removed local project as no binding at all", () => {
+    // Removing a local project never goes back and changes the cloud record, so the cloud may still point at a local
+    // project that no longer exists. If self-healing only accepted "never bound", such a project would be recognised
+    // by neither side and would never appear in the sidebar again.
+    const projects = [
+      project("alive", "alive", "local-alive"),
+      project("orphan", "orphan", "local-removed"),
+      project("never", "never", null)
+    ];
+
+    expect(projectsWithoutLocalProject(projects, ["local-alive"]).map((item) => item.id))
+      .toEqual(["orphan", "never"]);
+    // With no local project at all, every cloud project has to be recreated; when the list could not be read
+    // nothing can be done.
+    expect(projectsWithoutLocalProject(projects, []).map((item) => item.id))
+      .toEqual(["alive", "orphan", "never"]);
+    expect(projectsWithoutLocalProject(null, ["local-alive"])).toEqual([]);
+  });
+
+  it("only trusts the local project list once it has been read", () => {
+    // When the list has not been read, projects is empty, and comparing against it would take every cloud project
+    // for one without a home and create it a second time.
+    const projects = [project("alive", "alive", "local-alive"), project("never", "never", null)];
+
+    expect(projectsWithoutLocalProject(projects, null).map((item) => item.id)).toEqual(["never"]);
+  });
+
   it("keeps the open state until it is closed, for every mounted frame", () => {
     requestCreateProject();
     expect(getCollabProjectsSnapshot().createOpen).toBe(true);
 
-    // 打开与关闭都在 store 里：任何一处关闭对所有挂着的外壳都生效，
-    // 所以关掉之后切到另一个页面也不会再冒出一个弹窗。
+    // Opening and closing both live in the store: a close from anywhere takes effect for every mounted frame, so
+    // closing it and then switching to another page does not bring up another dialog.
     closeCreateProject();
     expect(getCollabProjectsSnapshot().createOpen).toBe(false);
     expect(getCollabProjectsSnapshot().createDemo).toBe(false);
 
-    // 再关一次什么都不改，便于 onClose 与 onCreated 都调用它。
+    // Closing again changes nothing, so onClose and onCreated can both call it.
     closeCreateProject();
     expect(getCollabProjectsSnapshot().createOpen).toBe(false);
   });
 
-  it("carries the walkthrough entry through the create request", () => {
-    // 从新功能大卡点「新建项目」：弹窗要预填名称、提前打开共享，并让引导停在「创建项目」。
+  it("carries the walkthrough entry through the create request", async () => {
+    // The cloud list says this person may try the demo; only then does this run have its six screens.
+    await loadCollabProjects(clientWithEligibility([], true));
+    // Pressing "New project" on the launch card: the dialog prefills the name, opens sharing early, and has the
+    // guide stop at "create project".
     requestCreateProject({ share: true, demo: true });
     expect(getCollabProjectsSnapshot()).toMatchObject({ createOpen: true, createShareDefault: true, createDemo: true });
 
-    // 看完一次就清掉：之后从侧栏新建不会又带着体验。
+    // Seen once and cleared: a later new project from the sidebar does not carry the experience again.
     closeCreateProject();
     expect(getCollabProjectsSnapshot()).toMatchObject({ createOpen: false, createShareDefault: false, createDemo: false });
 
-    // 侧栏、看板空态的普通新建不带这个标记。
+    // An ordinary new project from the sidebar or the board's empty state carries no such flag.
     requestCreateProject();
     expect(getCollabProjectsSnapshot().createDemo).toBe(false);
     requestCreateProject({ share: true });
@@ -177,13 +240,31 @@ describe("collab projects store", () => {
     await loadCollabProjects(clientWith(async () => [project("cloud-1")], [], [decision]));
     expect(getCollabProjectsSnapshot().decisions).toEqual([decision]);
 
-    // 后台还没有这一列：保留上一次的结果，等前端提示完自己记下来。
+    // The backend does not have this column yet: keep the previous result and record it once the front end has
+    // shown its notice.
     await loadCollabProjects(clientWith(async () => [project("cloud-1")]));
     expect(getCollabProjectsSnapshot().decisions).toEqual([decision]);
 
-    // 云端给出空列表时就清空，不再一直挂着。
+    // An empty list from the cloud clears it instead of leaving it hanging forever.
     await loadCollabProjects(clientWith(async () => [project("cloud-1")], [], []));
     expect(getCollabProjectsSnapshot().decisions).toEqual([]);
+  });
+
+  it("records the receiving switch the settings page just flipped", async () => {
+    await loadCollabProjects(clientWith(async () => [{ ...project("a"), acceptAssist: false }]));
+    let notifications = 0;
+    const unsubscribe = subscribeCollabProjects(() => {
+      notifications += 1;
+    });
+
+    markCollabProjectAssistReceiving("a", true);
+    expect(getCollabProjectsSnapshot().projects?.[0]?.acceptAssist).toBe(true);
+    expect(notifications).toBe(1);
+
+    // An unchanged value notifies nobody: the board and the sidebar need no redraw.
+    markCollabProjectAssistReceiving("a", true);
+    expect(notifications).toBe(1);
+    unsubscribe();
   });
 
   it("stays silent when a reload or a board refresh brings the same content", async () => {
@@ -193,12 +274,13 @@ describe("collab projects store", () => {
       notifications += 1;
     });
 
-    // 切回窗口、看板轮询都会重读一遍：内容一样就不通知，侧栏与看板因此不必重画。
+    // Returning to the window and the board's polling both read again: identical content is not announced, so the
+    // sidebar and the board need no redraw.
     await loadCollabProjects(clientWith(async () => [project("a", "a", "local-a")]));
     replaceCollabProject(project("a", "a", "local-a"));
     expect(notifications).toBe(0);
 
-    // 真的变了照旧写回。
+    // A real change is still written back.
     replaceCollabProject(project("a", "更名为 A", "local-a"));
     expect(notifications).toBe(1);
     expect(getCollabProjectsSnapshot().projects?.[0]?.name).toBe("更名为 A");
@@ -206,21 +288,21 @@ describe("collab projects store", () => {
   });
 });
 
-/** 只带项目列表与 `demoEligible` 的客户端：这两个字段正是路径 B 判断要用的。 */
+/** A client carrying only the project list and `demoEligible`: those two fields are exactly what path B's decision needs. */
 function clientWithEligibility(projects: CollabProject[], demoEligible?: boolean): CollabClient {
   return {
     listProjects: async () => (demoEligible === undefined ? { projects } : { projects, demoEligible })
   } as CollabClient;
 }
 
-/** 只有本人名下的在线项目才算数：成员身份的项目不影响「第一次新建」。 */
+/** Only online projects the person owns count: a project one is merely a member of does not affect "the first new project". */
 function memberProject(id: string): CollabProject {
   return { id, name: id, role: "member", memberCount: 3, sessionCount: 2, createdAt: null, localProjectId: null };
 }
 
 describe("cloud walkthrough eligibility", () => {
   it("starts from false and stays false when the cloud has no such field", async () => {
-    // 旧云端不返回这个字段：默认 false，不会因此进演示。
+    // An older cloud does not return this field: it defaults to false and does not lead into the demo.
     expect(getCollabProjectsSnapshot().demoEligible).toBe(false);
     await loadCollabProjects(clientWithEligibility([]));
     expect(getCollabProjectsSnapshot().demoEligible).toBe(false);
@@ -230,7 +312,8 @@ describe("cloud walkthrough eligibility", () => {
     await loadCollabProjects(clientWithEligibility([], true));
     expect(getCollabProjectsSnapshot().demoEligible).toBe(true);
 
-    // 换回旧后端或云端改了口径：没有这个字段就是 false，不沿用上一次的 true。
+    // Back on an older backend, or the cloud changed its answer: no such field means false, and the earlier true is
+    // not carried over.
     await loadCollabProjects(clientWithEligibility([]));
     expect(getCollabProjectsSnapshot().demoEligible).toBe(false);
   });
@@ -256,16 +339,17 @@ describe("whether the sidebar's new project opens the walkthrough", () => {
     await loadCollabProjects(clientWithEligibility([project("mine")], true));
     expect(shouldDemoOnNewProject({ collabEnabled: true, demoGuideActive: false })).toBe(false);
 
-    // 只加入过别人的项目不算：之后第一次自己创建仍然可以体验。
+    // Having only joined someone else's project does not count: the first project of one's own can still be tried.
     await loadCollabProjects(clientWithEligibility([memberProject("theirs")], true));
     expect(shouldDemoOnNewProject({ collabEnabled: true, demoGuideActive: false })).toBe(true);
   });
 
   it("skips it once this machine has already left the walkthrough", async () => {
     await loadCollabProjects(clientWithEligibility([], true));
-    // 建项目之前就退出过：云端还没有项目可记、只能说「可以体验」，本机标记必须更早生效。
+    // Exited before the project existed: the cloud has no project to record and can only say "may try it", so the
+    // local flag has to take effect earlier.
     expect(shouldDemoOnNewProject({ collabEnabled: true, demoGuideActive: false, demoGuideDone: true })).toBe(false);
-    // 标记还没写时照旧进演示。
+    // Before the flag is written it still enters the demo.
     expect(shouldDemoOnNewProject({ collabEnabled: true, demoGuideActive: false, demoGuideDone: false })).toBe(true);
   });
 
@@ -273,7 +357,7 @@ describe("whether the sidebar's new project opens the walkthrough", () => {
     await loadCollabProjects(clientWithEligibility([], false));
     expect(shouldDemoOnNewProject({ collabEnabled: true, demoGuideActive: false })).toBe(false);
 
-    // 旧云端完全不带这个字段时也是 false。
+    // An older cloud that carries no such field at all gives false as well.
     await loadCollabProjects(clientWithEligibility([]));
     expect(shouldDemoOnNewProject({ collabEnabled: true, demoGuideActive: false })).toBe(false);
   });

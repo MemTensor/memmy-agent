@@ -8,10 +8,12 @@ import type { PermissionManager } from "../../../permission/index.js";
 import type { BackendServices } from "../../../services/index.js";
 import type { CollabService } from "../../../services/collab-service.js";
 import type { CollabAgentAccessService } from "../../../services/collab-agent-access-service.js";
+import type { CollabAssistService } from "../../../services/collab-assist-service.js";
 import type { ProjectDirectoryService } from "../../../services/project-directory-service.js";
 import { registerAccountRoutes } from "./routes/account.js";
 import { registerCollabRoutes } from "./routes/collab.js";
 import { registerCreditsRoutes } from "./routes/credits.js";
+import { registerCollabAssistRoutes } from "./routes/collab-assist.js";
 import { registerTokenQuotaRoutes } from "./routes/token-quota.js";
 import { registerAppConfigRoutes } from "./routes/app-config.js";
 import { registerAgentSourceRoutes } from "./routes/agent-sources.js";
@@ -40,8 +42,15 @@ export interface CreateLocalApiServerOptions {
   knowledge?: ManagedKnowledgeOptions;
   /** Online projects; absent in tests that do not exercise them. */
   collab?: CollabService;
-  /** 「在其他 Agent 中使用协作项目」的授权状态；absent 时那几个接口不可用。 */
+  /**
+   * Authorization state for "use collaboration projects in other agents"; those routes are unavailable when absent.
+   */
   collabAgentAccess?: CollabAgentAccessService;
+  /**
+   * Member assist: the executor's inbox and grant, the requester's request cards; those routes are unavailable when
+   * absent.
+   */
+  collabAssist?: CollabAssistService;
   /** The managed folder a project created by name alone runs its tasks in. */
   projectDirectory?: ProjectDirectoryService;
   permissionManager: PermissionManager;
@@ -90,7 +99,8 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     registerKnowledgeRoutes(app, {
       ...options.knowledge,
       authenticate: authenticateRuntimeToken,
-      // 会话目录属于某个协作项目时，项目关联的知识库与该成员自己的库一起检索。
+      // When a session directory belongs to a collaboration project, the project's linked knowledge bases are
+      // searched together with the member's own.
       projectForWorkspace: async (workspace) =>
         (await options.collab?.cloudProjectForDirectory(workspace)) ?? null,
     });
@@ -184,7 +194,13 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
       ...(knowledge ? { recallProjectKnowledge: (query: string, projectId: string) => recallProjectBases(knowledge, query, projectId) } : {})
     });
   }
-  // 项目指令与托管目录都是项目自己的接口，任一需要时都注册：指令不依赖托管目录。
+  // Member assist lives together with collaboration projects: it hangs on projects and members, so without a
+  // collaboration project there is nobody to assist.
+  if (options.collabAssist) {
+    registerCollabAssistRoutes(app, { assist: options.collabAssist, authenticateRuntimeToken });
+  }
+  // Project instructions and the managed directory are both the project's own routes, registered when either is
+  // needed: instructions do not depend on the managed directory.
   if (options.projectDirectory || options.services.projectInstructions) {
     registerProjectRoutes(app, {
       projectDirectory: options.projectDirectory,
@@ -294,9 +310,10 @@ async function isAuthorized(request: FastifyRequest, permissionManager: Permissi
 }
 
 /**
- * 项目知识库检索：只要项目关联的知识库，不把个人知识库的个人资料混进项目资料里。
- * 云端还不认识 `projectOnly` 时（HTTP 400 参数无效）退回按项目检索的旧范围，并在结果里标明范围更宽，
- * 让调用方、进而让 Agent 知道自己拿到的可能不全是项目资料。
+ * Project knowledge search: only the project's linked knowledge bases, without mixing a personal knowledge base's
+ * personal material into project material. When the cloud does not yet understand `projectOnly` (HTTP 400 invalid
+ * parameter), it falls back to the old, project-scoped range and marks the result as broader, so the caller and in
+ * turn the agent knows that what it got may not all be project material.
  */
 async function recallProjectBases(
   knowledge: ManagedKnowledgeClient,

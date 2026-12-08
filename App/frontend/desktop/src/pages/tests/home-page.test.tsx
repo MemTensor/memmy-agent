@@ -143,7 +143,8 @@ describe("HomePage", () => {
     expect(html).toContain("lucide-x");
     expect(chipStyles).toContain("height: 32px;");
     expect(chipStyles).toContain("border-radius: 9px;");
-    // 引用任务与 Goal 的 chip 跟着工具行走：不再用绝对定位浮在输入框左下角，那里是 + 按钮的位置。
+    // The chip for a referenced task or Goal follows the tool row: it is no longer absolutely positioned
+    // at the bottom left of the input box, which is where the + button sits.
     expect(styles).toMatch(/\.composer-mention-chips\s*{[^}]*flex:\s*0 1 auto;/s);
     expect(styles).not.toContain(".composer-command-chip-slot");
     expect(chipStyles).toContain(".composer-command-chip:hover");
@@ -159,7 +160,10 @@ describe("HomePage", () => {
     expect(source).toContain("selectedComposerCommandsByScope[chatScopeKey] ?? null");
     expect(source).toContain("setSelectedComposerCommandForScope(chatScopeKey, COMPOSER_GOAL_COMMAND);");
     expect(source).toContain('label={t("home.command.goalChip")}');
-    expect(source).toContain('placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}');
+    expect(source).toContain("placeholder={composerPlaceholder}");
+    expect(source).toContain("const composerPlaceholder = assistTarget");
+    expect(source).toContain('t("home.assist.placeholder", { name: assistTarget.name })');
+    expect(source).toContain('? t("home.goal.input") : t("home.input")');
     expect(styles).toContain(".agent-composer-shell--expanded textarea.agent-composer-input--conversation");
   });
 
@@ -572,7 +576,11 @@ describe("HomePage", () => {
     expect(source).toContain("onSend={(prompt) => void sendMessage(prompt)}");
     expect(sendBlock).toContain("const messageInput = suggestedPrompt ?? input;");
     expect(sendBlock).toContain("const submittedAttachments = fromRecommendation ? [] : [...pendingAttachments];");
-    expect(sendBlock).toContain("content: contentWithReferences,");
+    // Entering from the assist page by clicking an avatar appends an execution hint to the content; the
+    // guide's second step is not sent here, the guide creates that request itself.
+    expect(sendBlock).toContain("content: contentWithAssist");
+    expect(sendBlock).toContain("await sendDemoGuideAsk();");
+    expect(sendBlock).toContain('t("home.assist.hint", { name: assistTarget.name, project: assistTarget.projectName })');
     expect(sendBlock).toContain("clearComposer: () => { if (!fromRecommendation) stageComposerForSend(sendScopeKey); }");
   });
 
@@ -1759,8 +1767,10 @@ describe("HomePage", () => {
     expect(panel.style.getPropertyValue("--agent-composer-overlay-height")).toBe("223px");
   });
 
-  it("names the task after the sentence the person saw", async () => {
-    // 正文与气泡里显示的文案不一致时，任务标题取气泡里那句话，不从正文取。
+  it("shows only what the person wrote when the wire text carries a reference or a hint", async () => {
+    // The body sent to the Agent may differ from what the person wrote (a reference, a command, an assist
+    // hint): the bubble shows only the sentence they wrote,
+    // and the task title is pinned to that same sentence once the message has been sent.
     const sentence = "请小饭团查一下上次分享会一共来了多少人";
     const onMessageSent = vi.fn();
 
@@ -1771,7 +1781,7 @@ describe("HomePage", () => {
         newChat: vi.fn(async () => ({ chatId: "unused-chat", modelPreset: "desktop-openai-gpt-5" })),
         submitMessage: vi.fn(async () => ({ status: "accepted" as const }))
       },
-      content: `${sentence}\n\n补充说明：只统计现场签到的人数`,
+      content: `${sentence}\n\n/Users/sunq/签到表.md`,
       displayContent: sentence,
       pendingAttachments: [],
       uploadAgentMedia: vi.fn(async () => []),
@@ -1781,7 +1791,7 @@ describe("HomePage", () => {
       onMessageSent
     })).resolves.toBe(true);
 
-    // 发出之后才有 chatId：引导用它在拿到 id 之后把标题显式写成那一句话。
+    // The chatId only exists after sending: the guide uses it to write the title explicitly once it has the id.
     expect(onMessageSent).toHaveBeenCalledWith("chat-demo");
   });
 

@@ -304,8 +304,11 @@ describe("Windows chrome spacing and the HomePage thread side panel", () => {
     }
 
     const assertMenuSpacing = (sidebarHidden: boolean) => {
+      // Windows settings content must start below the 46px draggable content
+      // toolbar, otherwise native dragging swallows header actions such as
+      // the model library "add configuration" button.
       const expected = platform === "win32"
-        ? paused ? 56 : 24
+        ? paused || page === "settings" ? 56 : 24
         : page === "settings" ? 56 : sidebarHidden ? 46 : 24;
       if (platform === "darwin" && page === "tools") {
         // Happy DOM discards variable-based calc styles. Check the rendered

@@ -43,12 +43,14 @@ describe("plugin model inference Host service", () => {
     model.context.model = String(modelName);
     const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
       expect(new Headers(init?.headers).get("X-Agent-Task")).toBe(routed ? "literature-review" : null);
-      expect(JSON.parse(String(init?.body)).model).toBe(modelName);
+      const body = JSON.parse(String(init?.body));
+      expect(body.model).toBe(modelName);
+      expect(body.billingTurn).toEqual(protocol === "memmy-account" ? { id: "a".repeat(64), query: "original" } : undefined);
       return new Response(JSON.stringify({ model: "review-test-model",
         choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
     });
     const service = createPluginModelInferenceService({ resolveModel: async () => model, fetch: fetch as typeof globalThis.fetch });
-    const result = await service.invoke({ pluginId: String(pluginId), callId: "route", conversationId: "v", service: "model-inference",
+    const result = await service.invoke({ pluginId: String(pluginId), callId: "route", conversationId: "v", billingTurn: { id: "a".repeat(64), query: "original" }, service: "model-inference",
       input: { messages: [{ role: "user", content: "Write" }] } });
     if (routed) expect(result).toMatchObject({ model: { model: "review-test-model" } });
   });

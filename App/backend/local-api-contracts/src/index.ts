@@ -2,6 +2,7 @@
 import { z } from "zod";
 import { ApiErrorCodeSchema } from "./memory-runtime.js";
 import { ModelThinkingConfigSchema } from "./model-thinking-levels.js";
+import { BillingTurnSchema } from "./credits.js";
 import { PluginCapabilityEventPayloadSchema } from "./plugin.js";
 export * from "@memmy/agent-source-core/scan-state";
 export { resolveMemoryConnection, sameHttpOrigin } from "@memmy/agent-source-core/memory-connection";
@@ -513,6 +514,7 @@ export const OnboardingInsightDiagnosticsSchema = z.object({
 export type OnboardingInsightDiagnostics = z.infer<typeof OnboardingInsightDiagnosticsSchema>;
 
 export const OnboardingInsightReportResponseSchema = z.object({
+    billingTurn: BillingTurnSchema.optional(),
     status: z.enum(["ready", "fallback", "skipped"]),
     reportMarkdown: z.string(),
     diagnostics: OnboardingInsightDiagnosticsSchema
