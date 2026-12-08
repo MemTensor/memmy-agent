@@ -4,12 +4,12 @@ description: 连接聊天渠道，从常用消息应用向 Memmy 发起任务。
 icon: MessagesSquare
 ---
 
-在工作台左侧打开「连接与工具」，选择顶部的「聊天渠道」。连接后，就可以在对应消息应用中把任务发给 Memmy。
+在左侧打开「连接与工具」，选择顶部的「IM 助理」。连接后，就可以在对应消息应用中把任务发给 Memmy。
 
-import listScreen from "../../assets/channels-list-full.jpg";
-import feishuScanScreen from "../../assets/channels-feishu-scan-full.jpg";
-import feishuManualScreen from "../../assets/channels-feishu-manual-full.jpg";
-import dingtalkScreen from "../../assets/channels-dingtalk-full.jpg";
+import listScreen from "../../assets/channels-list-v127-full.png";
+import feishuScanScreen from "../../assets/channels-feishu-scan-v127-full.png";
+import feishuManualScreen from "../../assets/channels-feishu-manual-v127-full.png";
+import dingtalkScreen from "../../assets/channels-dingtalk-v127-full.png";
 
 ## 连接渠道
 
@@ -49,8 +49,8 @@ import dingtalkScreen from "../../assets/channels-dingtalk-full.jpg";
 各渠道弹窗都提供凭证获取教程。连接后返回列表确认「已连接」，再向对应机器人发送任务。
 
 <ProductScreenSteps steps={[
-  { label: "飞书凭证", src: feishuManualScreen, alt: "Memmy 完整窗口：飞书手动连接的 App ID、App Secret 及权限说明", caption: "飞书需要 App ID 与 App Secret。仅开通权限而未发布版本，仍可能出现权限不足。" },
-  { label: "钉钉凭证", src: dingtalkScreen, alt: "Memmy 完整窗口：钉钉连接的 Client ID 与 Client Secret 表单", caption: "钉钉需要 Client ID 与 Client Secret。两张截图的凭证字段均留空。" }
+  { label: "飞书凭证", src: feishuManualScreen, alt: "Memmy 完整窗口：飞书手动连接的 App ID、App Secret 及权限说明", caption: "填写 App ID 和 App Secret，按提示开通权限并发布应用版本。" },
+  { label: "钉钉凭证", src: dingtalkScreen, alt: "Memmy 完整窗口：钉钉连接的 Client ID 与 Client Secret 表单", caption: "钉钉需要 Client ID 与 Client Secret。按对应渠道填写自己的应用凭证。" }
 ]} />
 
 </details>
@@ -68,7 +68,7 @@ iMessage 使用本机 macOS 的「信息」App。连接弹窗提供「打开完�
 
 ## 管理连接
 
-在「聊天渠道」中点击「已连接」，打开渠道右侧的「…」查看状态。停止使用时，点击弹窗中的「断开连接」。这不会删除工作台里已有的任务和记忆。
+在「IM 助理」中点击「已连接」，打开渠道右侧的「…」查看状态。停止使用时，点击弹窗中的「断开连接」。这不会删除已有的任务和记忆。
 
 <details>
 <summary>飞书显示已连接，但部分功能不可用</summary>
