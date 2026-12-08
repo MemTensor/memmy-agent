@@ -1,53 +1,47 @@
 ---
-title: 项目与工作文件夹
-description: 选好材料所在的文件夹，让相关任务在同一个项目里继续。
+title: 协作项目
+description: 查看成员共享的任务，并接着彼此的工作做。
 icon: FolderOpen
 ---
 
-import addScreen from "../../assets/projects-add-full.jpg";
-import menuScreen from "../../assets/projects-menu-full.jpg";
-import removeScreen from "../../assets/projects-remove-full.jpg";
+import createScreen from "../../assets/collab-guide-intro-full.png";
+import membersScreen from "../../assets/collab-guide-members-full.png";
+import boardScreen from "../../assets/collab-guide-board-full.png";
+import readScreen from "../../assets/collab-guide-reader-full.png";
+import continueScreen from "../../assets/collab-guide-continue-full.png";
 
-同一项工作需要多次对话、反复使用一批文件时，可以建一个项目。项目对应一个本地文件夹，相关任务会列在项目下面。
+协作项目把成员各自 Agent 中的任务放在一起。你可以查看成员共享的完整对话，再让自己的 Agent 接着做。下面以筹备团队分享会为例，说明怎样创建项目并接续成员的任务。
 
-## 打开材料文件夹
+## 第一步：创建协作项目
 
-1. 在左侧「项目」标题旁点击「添加项目」图标。
-2. 在弹出的菜单中选择「打开本地文件夹」，再用系统窗口选中材料文件夹。
-3. 回到 Memmy，确认输入框下方显示了这个项目的名称，再输入任务。
+在左侧「项目」旁新建项目，填写名称，打开「开启项目协作」，然后点击「创建项目」。文件夹可以留空，由 Memmy 在本机创建；如果同事已发来邀请，也可以从这里点击「加入项目」。
 
-也可以在新任务页点击输入框下方的「选择项目」，选择已有项目或打开其他文件夹。
+<ProductScreenshot src={createScreen} alt="Memmy 完整窗口：创建项目时填写名称并开启项目协作" caption="填写项目名称并开启协作。" />
 
-<ProductScreenshot src={addScreen} alt="Memmy 完整窗口：添加项目菜单中的打开本地文件夹" />
+创建后，在项目页点击「邀请」邀请同事。项目名旁会显示成员数；成员加入后，就可以在看板查看彼此共享的任务。
 
-## 整理项目
+<ProductScreenshot src={membersScreen} alt="Memmy 完整窗口：项目名旁显示 2 位成员" caption="成员数显示在项目名称旁。" />
 
-把鼠标移到项目名称上，点击右侧的「…」打开「项目操作」菜单。
+在项目中点击「关联任务」，可以选择 Claude Code、Cursor 等 Agent 的已有会话；点击「新建任务」可以直接开始新工作。看板列出成员共享的任务，找到「下周五的团队分享会」并打开。
 
-<div className="docs-actions-table">
+<ProductScreenshot src={boardScreen} alt="Memmy 完整窗口：看板列出下周五的团队分享会任务" caption="在看板中打开共享任务。" />
 
-| 操作 | 作用 |
-| --- | --- |
-| **置顶项目** | 把常用项目放到置顶区域。 |
-| **在文件夹中显示** | 在系统文件管理器中定位本地文件夹。 |
-| **全部标为已读** | 把这个项目里的任务标为已读。 |
-| **归档任务** | 归档该项目的任务；运行中的任务不会停止。可从「任务列表操作 → 仅看归档」找回。 |
-| **移除项目** | 移除项目并永久删除其中的任务。磁盘上的文件夹和文件保留。确认框会显示任务数量。 |
+## 第二步：接续成员的任务
 
-</div>
+先查看这条任务的提问和已整理的场地、时间与议程，再点击右上角「继续任务」。Memmy 会新建一条任务，带上原任务的内容供 Agent 继续处理。
 
-<ProductScreenSteps steps={[
-  { label: "项目操作菜单", src: menuScreen, alt: "Memmy 完整窗口：项目的置顶、定位、全部标为已读、归档和移除菜单", caption: "项目名称右侧有新建任务图标和「…」菜单；点击名称本身是展开或折叠任务列表。" },
-  { label: "移除前确认范围", src: removeScreen, alt: "Memmy 完整窗口：移除项目时提示永久删除其中两个任务", caption: "确认框同时说明任务数量和磁盘文件的处理范围。不想移除时点击「取消」。" }
-]} />
+<ProductScreenshot src={readScreen} alt="Memmy 完整窗口：团队分享会任务详情与继续任务按钮" caption="读完已有安排，再点击「继续任务」。" />
 
-<details>
-<summary>文件夹打不开或找不到材料</summary>
+在新任务中提出下一步要求，例如写一段分享会通知。Agent 会根据已经确定的会议室、时间和议程起草内容。
 
-确认文件夹没有被移动或删除，外接磁盘仍已连接，再用「打开本地文件夹」重新选择。只处理一份材料时，也可以用输入框旁的「+」添加文件。
+<PromptExample composer={true} prompt="根据这条任务里已经确定的时间、地点和议程，写一段团队分享会通知，并请大家回复是否参加。" />
 
-</details>
+<ProductScreenshot src={continueScreen} alt="Memmy 完整窗口：Agent 根据已有安排写出分享会通知" caption="查看生成的通知，按需要继续修改。" />
 
-## 相关说明
+项目中的任务会留在看板上，成员可以查看进展，也可以从已有任务继续工作。
 
-[使用与预览文件](/docs/desktop/files)
+## 管理共享
+
+要停止共享某条任务，可在任务中关闭共享或从看板移出，本机任务会保留。要结束整个项目的协作，所有者选「停止共享」，成员选「退出项目」；本机项目、任务和文件会保留。
+
+[对话与任务](/docs/desktop/workbench) · [使用与预览文件](/docs/desktop/files)

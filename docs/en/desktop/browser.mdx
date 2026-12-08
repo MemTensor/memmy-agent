@@ -4,7 +4,7 @@ description: Give a URL or a search goal, and let Memmy read pages and return re
 icon: Globe
 ---
 
-import browserChat from "../../assets/browser-chat-full-en.jpg";
+import browserFull from "../../assets/browser-plans-v127-full-en.png";
 import connectScreen from "../../assets/browser-connect-full-en.png";
 
 To look up a product, compare options, or organize a web page, give Memmy the question or the URL. When the page needs an existing sign-in, connect a supported browser first.
@@ -15,9 +15,9 @@ To look up a product, compare options, or organize a web page, give Memmy the qu
 2. Choose **Install**. Follow the guide to turn on the browser’s developer mode, then drag the Memmy extension onto the extensions page.
 3. Back in Memmy, when you see **Connected. Memmy can use web pages in this browser.**, say in the chat which page to work on.
 
-<ProductScreenshot src={connectScreen} alt="Memmy Computer use settings showing Google Chrome and Microsoft Edge" caption="Find both browsers in Settings → Computer use. In the picture, Chrome’s extension is not installed, so choose Install. Edge cannot be read yet; choose Manage to check it in the browser." />
+<ProductScreenshot src={connectScreen} alt="Memmy Computer use settings showing Google Chrome and Microsoft Edge" caption="Find the browser under Settings → Computer use, then install or manage its extension from the card." />
 
-Below, try **Install** and **Watch demo**, or switch to the connected state. This preview is a placeholder of the current interface.
+The steps below show how to install the extension and connect the browser.
 
 <ProductBrowserGuide />
 
@@ -27,13 +27,13 @@ If it says **Installed. Open the browser to connect.**, open that browser. If th
 
 <PromptExample composer={true} prompt="Use the browser to open https://example.com/plans and compare the two plans by price, seats, and support." />
 
-If the page is already open, provide the URL, or use **Copy tab reference** in the browser panel to add the current page to the request. Saying which part to read cuts down unrelated browsing.
+Replace the URL in the request with the page you want to check. If it is already open, copy its URL from the browser address bar. Say which part to read to cut down unrelated browsing.
 
 ## Use the built-in browser
 
-Memmy can open pages in the workbench browser panel. Use the address bar, tabs, and the back and forward buttons to see the current page. If a page needs a sign-in or a manual step, finish that prompt first, then tell Memmy to continue.
+Memmy can open pages in the browser panel beside **Chats and tasks**. Use the address bar, tabs, and the back and forward buttons to see the current page. If a page needs a sign-in or a manual step, finish that prompt first, then tell Memmy to continue.
 
-<ProductScreenshot src={browserChat} alt="Memmy using the built-in browser to open a pricing page and compare two plans" caption="The page and URL are samples. The chat on the left is the task above; the built-in browser on the right has that page open." />
+<ProductScreenshot src={browserFull} alt="Full Memmy window with the built-in browser showing a plans page" caption="The right panel is Memmy's browser. Use tabs and the address bar to inspect the page." />
 
 Permissions for visiting pages, filling forms, and downloading are managed in the browser settings. Before you allow something, read the target site and the action it is asking for.
 
