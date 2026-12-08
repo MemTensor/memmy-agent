@@ -648,6 +648,36 @@ describe("memory LLM thinking configuration", () => {
     });
   });
 
+  it.each(["sglang", "vllm"] as const)(
+    "routes M3.1 Flash summary effort through chat_template_kwargs for the %s provider",
+    async (provider) => {
+      const fetchMock = openAiFetch();
+      vi.stubGlobal("fetch", fetchMock);
+      const client = createLlmClient(llmConfig({
+        provider,
+        vendor: "minimax",
+        endpoint: `https://${provider}.example/v1`,
+        model: "MiniMax-M3.1-Flash-Preview",
+        extraBody: { chat_template_kwargs: { tokenizer_option: "preserved" } }
+      }));
+
+      await client.completeJson([{ role: "user", content: "summarize" }], {
+        operation: "capture.summarize",
+        thinkingMode: "disabled"
+      });
+
+      const body = requestBody(fetchMock);
+      expect(body).toHaveProperty("reasoning_split", true);
+      expect(body.chat_template_kwargs).toEqual({
+        thinking: { type: "adaptive" },
+        reasoning_effort: "low",
+        tokenizer_option: "preserved"
+      });
+      expect(body).not.toHaveProperty("thinking");
+      expect(body).not.toHaveProperty("reasoning_effort");
+    }
+  );
+
   it.each([
     ["minimax", "https://api.minimax.io/v1", "MiniMax-M3.1-Flash-Preview", { thinking: { type: "adaptive" }, reasoning_split: true }],
     ["openai_compatible", "https://compatible.example/v1", "MiniMax-M3.1-Flash", { thinking: { type: "adaptive" }, reasoning_split: true }],

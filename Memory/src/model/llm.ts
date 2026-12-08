@@ -387,6 +387,11 @@ class HttpLlmClient implements LlmClient {
     const thinkingBudget = thinking.enabled && usesEnableThinking
       ? this.config.thinkingBudget
       : undefined;
+    if (options.operation === "capture.summarize" && isMiniMaxM31FlashThinkingOnlyModel(model) && !memmyAccount) {
+      Object.assign(thinking.fields, openAiCompatibleThinkingStyle(this.config.vendor ?? "", base, model) === "reasoning"
+        ? { reasoning: { effort: "low" } }
+        : { reasoning_effort: "low" });
+    }
     const thinkingPayload = openAiCompatibleThinkingPayload(
       this.config.provider,
       thinking,
@@ -419,11 +424,6 @@ class HttpLlmClient implements LlmClient {
           max_tokens: options.maxTokens ?? this.config.maxTokens,
           stream: false,
           ...thinkingPayload.fields,
-          ...(options.operation === "capture.summarize" && isMiniMaxM31FlashThinkingOnlyModel(model) && !memmyAccount
-            ? (openAiCompatibleThinkingStyle(this.config.vendor ?? "", base, model) === "reasoning"
-              ? { reasoning: { effort: "low" } }
-              : { reasoning_effort: "low" })
-            : {}),
           ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
           ...(responseFormat ? { response_format: { type: responseFormat } } : {}),
           ...thinkingPayload.extraBody
