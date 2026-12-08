@@ -2233,16 +2233,12 @@ body.memmy-thread-panel-fullscreen .sidebar-restore-button {
   padding-top: var(--app-frame-menu-padding-top);
 }
 
-/* Settings page lives outside .app-frame-main and must clear the native drag
- * region on its own. Use the toolbar height plus a small buffer. */
+/* The absolute content toolbar (`.app-frame-content-topbar`) is a native
+ * `-webkit-app-region: drag` area that swallows clicks on Windows even with
+ * `pointer-events: none`, so settings content (e.g. the model library "add
+ * configuration" button) must always start below it. */
 .sidebar-shell--windows-titlebar .settings-page > .app-frame-page-content {
-  padding-top: calc(var(--codex-toolbar-height) + 10px);
-}
-
-/* When settings is embedded inside the main app frame the frame's own
- * topbar already clears the drag region; only the sidebar menu offset applies. */
-.sidebar-shell--windows-titlebar .app-frame-main .settings-page > .app-frame-page-content {
-  padding-top: var(--app-frame-menu-padding-top);
+  padding-top: max(var(--app-frame-menu-padding-top, 0px), calc(var(--codex-toolbar-height) + 10px));
 }
 
 .sidebar-shell--windows-titlebar .ch {
