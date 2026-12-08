@@ -795,6 +795,8 @@ export const SetImprovementProgramResponseSchema = z.object({
 });
 export type SetImprovementProgramResponse = z.infer<typeof SetImprovementProgramResponseSchema>;
 
+const SELF_HOSTED_MODEL_PROVIDERS = ["sglang", "vllm"] as const;
+
 export const ModelProviderSchema = z.enum([
     "openai_compatible",
     "anthropic",
@@ -807,7 +809,8 @@ export const ModelProviderSchema = z.enum([
     "baidu",
     "doubao",
     "stepfun",
-    "xiaomi"
+    "xiaomi",
+    ...SELF_HOSTED_MODEL_PROVIDERS
 ]);
 export type ModelProvider = z.infer<typeof ModelProviderSchema>;
 
@@ -833,7 +836,8 @@ export const CatalogProviderIdSchema = z.enum([
     "xiaomi_mimo",
     "memmy_account",
     "bedrock",
-    "custom"
+    "custom",
+    ...SELF_HOSTED_MODEL_PROVIDERS
 ]);
 export type CatalogProviderId = z.infer<typeof CatalogProviderIdSchema>;
 

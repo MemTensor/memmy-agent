@@ -1,8 +1,13 @@
 import { get_encoding } from "tiktoken";
 import { randomUUID } from "node:crypto";
 import { openCodeGoLlmHeaders } from "./opencode-go.js";
-import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
+import {
+  isOpenAiCompatibleSelfHostedProvider,
+  MEMORY_SUMMARY_MAX_TOKENS,
+  type LlmConfig
+} from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
+import { isRecord } from "../utils/json.js";
 import { resolveMemoryAgentRegion } from "./agent-region.js";
 import { bearer, isCreditModelError, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
@@ -129,7 +134,7 @@ class HttpLlmClient implements LlmClient {
     if (this.config.provider === "host") {
       return Boolean(this.config.endpoint);
     }
-    if (this.config.provider === "bedrock") {
+    if (this.config.provider === "bedrock" || isOpenAiCompatibleSelfHostedProvider(this.config.provider)) {
       return Boolean(this.config.endpoint && this.config.model);
     }
     return Boolean(this.config.model && (this.config.apiKey || this.config.endpoint));
@@ -356,6 +361,9 @@ class HttpLlmClient implements LlmClient {
       case "host":
         return this.completeHost(messages, options);
       default:
+        if (isOpenAiCompatibleSelfHostedProvider(this.config.provider)) {
+          return this.completeOpenAiCompatible(messages, options);
+        }
         throw new Error(`unsupported LLM provider: ${this.config.provider}`);
     }
   }
@@ -379,6 +387,16 @@ class HttpLlmClient implements LlmClient {
     const thinkingBudget = thinking.enabled && usesEnableThinking
       ? this.config.thinkingBudget
       : undefined;
+    if (options.operation === "capture.summarize" && isMiniMaxM31FlashThinkingOnlyModel(model) && !memmyAccount) {
+      Object.assign(thinking.fields, openAiCompatibleThinkingStyle(this.config.vendor ?? "", base, model) === "reasoning"
+        ? { reasoning: { effort: "low" } }
+        : { reasoning_effort: "low" });
+    }
+    const thinkingPayload = openAiCompatibleThinkingPayload(
+      this.config.provider,
+      thinking,
+      this.config.extraBody
+    );
     const agentRegion = resolveMemoryAgentRegion(this.config.sourceProvider);
     const explicitResponseFormat = this.config.extraBody?.response_format;
     const automaticResponseFormat = options.jsonMode && !omitJsonMode && explicitResponseFormat === undefined
@@ -405,15 +423,10 @@ class HttpLlmClient implements LlmClient {
           ...(!omitTemperature ? { temperature: options.temperature ?? this.config.temperature } : {}),
           max_tokens: options.maxTokens ?? this.config.maxTokens,
           stream: false,
-          ...thinking.fields,
-          ...(options.operation === "capture.summarize" && isMiniMaxM31FlashThinkingOnlyModel(model) && !memmyAccount
-            ? (openAiCompatibleThinkingStyle(this.config.vendor ?? "", base, model) === "reasoning"
-              ? { reasoning: { effort: "low" } }
-              : { reasoning_effort: "low" })
-            : {}),
+          ...thinkingPayload.fields,
           ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
           ...(responseFormat ? { response_format: { type: responseFormat } } : {}),
-          ...(this.config.extraBody ?? {})
+          ...thinkingPayload.extraBody
         }
       });
     let response: OpenAiChatResponse;
@@ -711,6 +724,34 @@ class HttpLlmClient implements LlmClient {
       usage: extractModelTokenUsage(response)
     });
   }
+}
+
+function openAiCompatibleThinkingPayload(
+  provider: LlmConfig["provider"],
+  thinking: ThinkingControl,
+  configuredExtraBody: Record<string, unknown> | undefined
+): { fields: Record<string, unknown>; extraBody: Record<string, unknown> } {
+  const extraBody = configuredExtraBody ?? {};
+  const configuredChatTemplateKwargs = extraBody.chat_template_kwargs;
+  const { reasoning_split, ...chatTemplateThinking } = thinking.fields;
+  if (
+    !isOpenAiCompatibleSelfHostedProvider(provider) ||
+    Object.keys(chatTemplateThinking).length === 0
+  ) {
+    return { fields: thinking.fields, extraBody };
+  }
+  const chatTemplateKwargs = isRecord(configuredChatTemplateKwargs) ? configuredChatTemplateKwargs : {};
+
+  return {
+    fields: reasoning_split === undefined ? {} : { reasoning_split },
+    extraBody: {
+      ...extraBody,
+      chat_template_kwargs: {
+        ...chatTemplateThinking,
+        ...chatTemplateKwargs
+      }
+    }
+  };
 }
 
 function requiresTextResponseFormat(error: unknown): boolean {
