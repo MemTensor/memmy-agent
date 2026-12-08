@@ -5,6 +5,7 @@ import type {
   RetrievalResult
 } from "../../algorithm/plugin-algorithms.js";
 import { isRecord } from "../../utils/json.js";
+import { sanitizeMemmyProtocolText } from "../../utils/memmy-context-tags.js";
 import { clip } from "../../utils/text.js";
 import {
   compileRetrievalQuery,
@@ -199,23 +200,26 @@ export function readableMemoryIdKind(id: string): ReadableMemoryIdKind {
   return "unknown";
 }
 
-function describeRetrievalFilterCandidate(hit: RecallHit, bodyChars: number): string {
-  const body = clip(hit.snippet, bodyChars);
-  const title = clip(hit.title ?? hit.id, 120);
+function describeRetrievalFilterCandidate(hit: RecallHit, bodyChars: number, memory: MemoryRow | undefined): string {
+  const snippet = hit.source === "episode" ? stripEpisodePromptMetrics(hit.snippet) : hit.snippet;
+  const body = clip(sanitizeMemmyProtocolText(snippet), bodyChars);
+  const displayTitle = memory ? detailTitleForMemory(memory) : hit.title;
+  const title = displayTitle && displayTitle !== hit.id ? clip(sanitizeMemmyProtocolText(displayTitle), 120) : "";
+  const titleAndBody = title && title !== body ? [title, body].filter(Boolean).join("\n   ") : body;
   switch (hit.memoryLayer) {
     case "UserMemory":
-      return `[USER MEMORY] ${title}${body ? `\n   ${body}` : ""}`;
+      return `[USER MEMORY] ${titleAndBody}`;
     case "Skill":
-      return `[SKILL] ${title}${body ? `\n   ${body}` : ""}`;
+      return `[SKILL] ${titleAndBody}`;
     case "L1":
-      if (hit.kind === "observed_activity") return `[OBSERVED ACTIVITY] ${title}${body ? `\n   ${body}` : ""}`;
+      if (hit.kind === "observed_activity") return `[OBSERVED ACTIVITY] ${titleAndBody}`;
       return hit.kind === "work_memory"
         ? `[WORK MEMORY] ${body || title}`
         : `[TRACE] ${body || title}`;
     case "L2":
-      return `[EXPERIENCE] ${title}${body ? `\n   ${body}` : ""}`;
+      return `[EXPERIENCE] ${titleAndBody}`;
     case "L3":
-      return `[WORLD-MODEL] ${title}${body ? `\n   ${body}` : ""}`;
+      return `[WORLD-MODEL] ${titleAndBody}`;
   }
 }
 
@@ -2098,7 +2102,7 @@ export class RetrievalService {
       ? { hits: retrieval.hits, status: ["time_filter:l1"] }
       : projectPrepared
       ? { hits: merged.hits, status: [] }
-      : await this.filterRecallHits(queryVectorText, merged.hits);
+      : await this.filterRecallHits(queryVectorText, merged.hits, memories);
     const localLimit = projectPrepared ? parallelMemoryLaneLimit(retrievalLimit) : retrievalLimit;
     const llmFilterMs = onboardingFirstReportHit || timeFilter || projectPrepared ? undefined : Date.now() - rerankAt;
     let hits = onboardingFirstReportHit || timeFilter
@@ -2584,11 +2588,13 @@ export class RetrievalService {
     return run();
   }
 
-  private async filterRecallHits(query: string, hits: RecallHit[]): Promise<{
+  private async filterRecallHits(query: string, hits: RecallHit[], memories: MemoryRow[]): Promise<{
     hits: RecallHit[];
     status: string[];
   }> {
-    return this.filterRecallCandidates(query, hits, describeRetrievalFilterCandidate);
+    const byId = new Map(memories.map(memory => [memory.id, memory]));
+    return this.filterRecallCandidates(query, hits, (hit, bodyChars) =>
+      describeRetrievalFilterCandidate(hit, bodyChars, byId.get(hit.id)));
   }
 
   async rankProjectRecall(query: string, descriptions: string[]): Promise<{ indices: number[]; status: string[] }> {

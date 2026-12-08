@@ -102,7 +102,8 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
   }
   await service.runWorkerOnce(50);
   const projectRows = (prefix: string) => Array.from({ length: 5 }, (_, i) => ({
-    project_id: "A", id: `${prefix}_${i}`, content: `Project ${prefix} evidence ${i}.`
+    project_id: "A", id: `${prefix}_${i}`, content: `Project ${prefix} evidence ${i}.`,
+    sources: [{ user_ids: ["author-internal"], conversation_id: "conversation-internal" }]
   }));
   const projects = new DesktopProjectMemory();
   const remote = vi.spyOn(projects, "call").mockImplementation(async path => path === "search" && projectsAvailable
@@ -126,11 +127,15 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
     expect(remote).toHaveBeenCalledWith("search", expect.objectContaining({ limit: 5 }));
     expect(rankingCalls).toHaveLength(1);
     expect(rankingCalls[0]).not.toContain("Project decision evidence");
+    expect(rankingCalls[0]).toContain("Project topic evidence 4.");
+    expect(rankingCalls[0]).not.toMatch(/(?:id: (?:topic_|policy_)|sources:|user_ids|conversation-internal|author-internal)/);
     expect(data.projectMemory.selectedIds).toEqual([
       expect.stringMatching(/^memory-policy_/), expect.stringMatching(/^memory-policy_/), "topic_4",
       "topic_1", "topic_2"
     ]);
     expect(data.projectMemory.blocks[1]).toContain("Pytest fixture");
+    expect(data.projectMemory.blocks[2]).toContain("id: topic_4");
+    expect(data.projectMemory.blocks[2]).toContain("author-internal");
     const markdown = endpoint === "turns/start" ? result.injectedContext.markdown : result.injectedContext;
     expect(data.projectMemory.header).toMatch(/^# Recalled historical evidence\n\n/);
     expect(markdown).toBe([data.projectMemory.header, ...data.projectMemory.blocks, data.projectMemory.followUp].join("\n\n"));
@@ -161,6 +166,7 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
     expect(replayData.hits).toHaveLength(1);
     expect(rankingCalls).toHaveLength(3);
     expect(rankingCalls[2]).not.toContain("[PROJECT ");
+    expect(rankingCalls[2]).not.toContain("memory.add:");
   } finally {
     await closeMemoryHttpServer(server);
   }
