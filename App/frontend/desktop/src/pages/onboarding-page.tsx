@@ -591,6 +591,7 @@ export function OnboardingPage() {
 
     // Keep the report body queued even before seed finishes, so Home can retry.
     writePendingFirstEncounterTaskLaunch(storage, prompt, {
+      billingTurnId: payload.billingTurnId,
       assistantContent,
       showRelayFollowUp: !payload.emptyHistory
     });
@@ -602,12 +603,14 @@ export function OnboardingPage() {
 
     const seedPromise = memmyAgent.seedWebuiChat({
       userText: prompt,
+      billingTurnId: payload.billingTurnId,
       assistantText: assistantContent,
       title: t("onboarding.report.title")
     }).then((seeded) => {
       const next = { chatId: seeded.chat_id, sessionKey: seeded.session_key };
       firstReportSeededChatRef.current = next;
       writePendingFirstEncounterTaskLaunch(storage, prompt, {
+        billingTurnId: payload.billingTurnId,
         assistantContent,
         chatId: next.chatId,
         sessionKey: next.sessionKey,
@@ -642,6 +645,7 @@ export function OnboardingPage() {
         ?? (await firstReportSeedPromiseRef.current)
         ?? (firstReportPayload ? await seedFirstEncounterReportChat(firstReportPayload) : null);
       writePendingFirstEncounterTaskLaunch(storage, prompt, {
+        billingTurnId: firstReportPayload?.billingTurnId,
         ...(assistantContent ? { assistantContent } : {}),
         ...(seeded ? { chatId: seeded.chatId, sessionKey: seeded.sessionKey } : {}),
         showRelayFollowUp: !firstReportPayload?.emptyHistory

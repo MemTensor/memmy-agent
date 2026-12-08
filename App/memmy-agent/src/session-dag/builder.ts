@@ -1,4 +1,4 @@
-import { savedBillingTurn } from "../providers/billing-turn.js";
+import { findSavedBillingTurn, savedBillingTurn } from "../providers/billing-turn.js";
 import { jsonrepair } from "jsonrepair";
 import type { Session, SessionManager } from "../core/session/manager.js";
 import type { LLMResponse } from "../providers/base.js";
@@ -67,7 +67,8 @@ export class SessionDagBuilder {
     const dagContext = this.store.readBuilderContext(this.maxBuilderContextNodes);
     const request = this.buildPatchRequest(turn, turnMessages, dagContext);
     const original = session.messages.slice(turn.message_start, turn.message_end).find(message => message.billing_query_id);
-    request.chatArgs.billingTurn = savedBillingTurn(original);
+    // A subagent result turn can contain only assistant messages. Its marker refers to the original user message.
+    request.chatArgs.billingTurn = savedBillingTurn(original) ?? findSavedBillingTurn(session.messages, original?.billing_query_id);
     const auditRecord: SessionDagBuildAuditRecord = {
       version: 1,
       sessionKey: this.sessionKey,

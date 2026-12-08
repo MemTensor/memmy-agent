@@ -1,7 +1,7 @@
 import { computerUseRequestContext } from "./computer-use-request-context.js";
 import { agentTaskActivity } from "./task-activity.js";
 import { OUTPUT_FEEDBACK_KEY, OutputDelivery, clearOutputDelivery, DELIVERY_NOT_CONFIRMED, hasOutputObligations } from "./tools/output-location.js";
-import { billingScope, inboundBillingTurn } from "../../providers/billing-turn.js";
+import { billingScope, findSavedBillingTurn, inboundBillingTurn } from "../../providers/billing-turn.js";
 import { requestTiming } from "../../utils/request-timing.js";
 import { initializeDesktopScreenCapture } from '../../tools/computer-use/desktop-screen-capture.js';
 import { closeNativeSurfacesForTurn, registerComputerUseTurnInterrupt } from '../../tools/computer-use/surface-preview.js';
@@ -1385,6 +1385,7 @@ export class AgentLoop {
       senderId: message.senderId,
       content: message.content,
       media,
+      subagentBillingTurn: message.subagentBillingTurn,
       metadata: turnId
         ? { ...metadata, ...turnMetadata(turnId) }
         : metadata,
@@ -4793,6 +4794,7 @@ export class AgentLoop {
     );
 
     const isSubagent = msg.senderId === "subagent";
+    const owner = isSubagent ? billingScope.getStore()?.turn : undefined;
     const subagentFollowupPersisted = isSubagent && this.persistSubagentFollowup(session, msg);
     if (subagentFollowupPersisted) this.sessions.save(session);
     const toolRequest = computerUseRequestContext(msg);
@@ -4925,6 +4927,10 @@ export class AgentLoop {
           })
         : null,
     });
+    if (owner) {
+      const reply = session.messages.slice(dagMessageStart).find(message => message.role === "assistant");
+      if (reply) reply.billing_query_id = owner.id;
+    }
     this.clearRuntimeCheckpoint(session);
     session.enforceFileCap((messages) =>
       this.context.memory.rawArchive(messages, { sessionKey: key }),
@@ -4997,14 +5003,19 @@ export class AgentLoop {
   ): Promise<OutboundMessage | null> {
     if (!this.modelSelectionResolver) this.refreshProviderSnapshot();
     if (message.channel === "system") {
-      return this.processSystemMessage(message, sessionKey, {
+      let owner;
+      if (message.senderId === "subagent" && message.metadata?.injectedEvent === "subagentResult") {
+        owner = message.subagentBillingTurn ?? findSavedBillingTurn(
+          this.sessions.get(sessionKey ?? this.effectiveSessionKey(message))?.messages, message.metadata.subagentBillingTurnId);
+      }
+      return billingScope.run({ turn: owner }, () => this.processSystemMessage(message, sessionKey, {
         onProgress,
         onStream,
         onStreamEnd,
         pendingQueue,
         abortSignal,
         sessionBindingOverride,
-      });
+      }));
     }
     const key = sessionKey ?? this.sessionKey(message);
     const resolvedTurnId = turnId ?? firstString(message.metadata?.turn_id, message.metadata?.turnId) ?? undefined;
