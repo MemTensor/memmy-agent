@@ -16,6 +16,7 @@ describe("AgentRunner tool result safety", () => {
     const call = new ToolCallRequest({ id: "c1", name: "noop" });
     const spec = new AgentRunSpec({
       maxToolResultChars: 4,
+      toolResultCompressionEnabled: true,
       tools: { execute: async () => "abcdef", get: () => null } as any,
     });
 
@@ -177,5 +178,47 @@ describe("AgentRunner tool result safety", () => {
     const escalated = result.toolEvents.filter((event) =>
       event.status === "error" && String(event.detail).startsWith("workspace_violation_escalated:"));
     expect(escalated.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("AgentRunner assist request marker", () => {
+  it("turns the CLI's marker line into a tool event field and keeps it out of the result", async () => {
+    // A successful `memmy-project assist ask` ends its output with a marker line. The UI relies on it to know this
+    // turn sent an assist request and therefore puts the turn's body under the work process; the model should never
+    // see this line.
+    const raw = [
+      "已发送协助请求 8DCD3A，等待孙起选择执行的 Agent 并授权。",
+      "",
+      "memmy-assist-request 8dcd3a2c-5cbd-4772-b644-f1b4a0b7091d"
+    ].join("\n");
+    const spec = new AgentRunSpec({
+      tools: { execute: async () => raw, get: () => null } as any,
+    });
+
+    const [executed] = await new AgentRunner().executeTools(spec, [
+      new ToolCallRequest({ id: "c1", name: "exec", arguments: { command: "memmy-project assist ask --member 孙起 --file x.json" } })
+    ]);
+
+    expect(executed!.event?.assist_request_id).toBe("8dcd3a2c-5cbd-4772-b644-f1b4a0b7091d");
+    expect(String(executed!.result)).toContain("已发送协助请求 8DCD3A");
+    expect(String(executed!.result)).not.toContain("memmy-assist-request");
+    expect(String(executed!.event?.detail)).not.toContain("memmy-assist-request");
+  });
+
+  it("leaves ordinary tool output alone, including lookalikes", async () => {
+    // Merely discussing assist (grep, --help) sends no request and so leaves no marker: no field is written and the
+    // output is untouched.
+    for (const raw of [
+      "SKILL.md:  memmy-project assist ask --project x --member y --file z",
+      "error: memmy-assist-request 上报失败",
+      "memmy-assist-request"
+    ]) {
+      const spec = new AgentRunSpec({ tools: { execute: async () => raw, get: () => null } as any });
+      const [executed] = await new AgentRunner().executeTools(spec, [
+        new ToolCallRequest({ id: "c1", name: "exec", arguments: { command: "grep assist ask SKILL.md" } })
+      ]);
+      expect(executed!.event?.assist_request_id).toBeUndefined();
+      expect(String(executed!.result)).toContain(raw.slice(0, 20).trim());
+    }
   });
 });

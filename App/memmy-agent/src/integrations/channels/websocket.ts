@@ -18,6 +18,8 @@ import {
 import { requestMcpReload } from "../../core/agent-runtime/tools/mcp.js";
 import { BaseChannel, type ChannelHandleMessageOptions } from "./base.js";
 import { CronNotificationOutbox } from "./cron-notification-outbox.js";
+import { AssistRunRecorder } from "./webui-assist-run.js";
+import { renderAssistRequestSection } from "../../assist-request/index.js";
 import {
   OUTBOUND_META_AGENT_UI,
   OutboundMessage,
@@ -75,6 +77,7 @@ import {
   type WorkspaceEnvironmentContext,
 } from "../../core/session/workspace-environment.js";
 import { scrubSubagentMessagesForChannel } from "../../utils/subagent-channel-display.js";
+import { EMPTY_FINAL_RESPONSE_MESSAGE } from "../../utils/runtime.js";
 import {
   mcpPresetsSettingsAction,
   normalizeMcpPresetMentions,
@@ -85,6 +88,17 @@ import {
   replaceWebuiSidebarState,
   WebuiSidebarStateConflictError,
 } from "../../entrypoints/frontend-bridge/sidebar-state.js";
+import {
+  readSharedProjectAccounts,
+  type SharedProjectAccount
+} from "../../entrypoints/frontend-bridge/shared-project-accounts.js";
+/** Names accounts for an error payload: the desktop only needs the label, not whether it is the current one. */
+function nameBoundAccounts(
+  accounts: readonly SharedProjectAccount[]
+): Array<{ accountId: string; nickname: string | null; identifier: string | null }> {
+  return accounts.map(({ accountId, nickname, identifier }) => ({ accountId, nickname, identifier }));
+}
+
 import {
   assertWebuiWorkspaceAvailable,
   ProjectStore,
@@ -416,6 +430,35 @@ const MAX_TITLE_ATTACHMENT_TEXT_BYTES = 16 * 1024;
 const WEBUI_RECORDINGS_TARGET = "recordings";
 const WEBUI_RECORDINGS_DIR = "recordings";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * The turn of a member assist that Memmy executes; this sender is used when dispatching it, keeping it distinct from
+ * a message a person sends in the UI.
+ */
+const ASSIST_RUN_CLIENT_ID = "memmy-assist";
+
+/**
+ * The request information recorded on an assist task, which the UI uses to say whose request this is. Only known
+ * fields are kept and each is length-capped; anything unrecognised is dropped so arbitrary content cannot be
+ * written into a session.
+ */
+function assistRunMetadata(value: unknown): Record<string, string | number> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const out: Record<string, string | number> = {};
+  for (const key of ["requestId", "threadId", "cloudProjectId", "requesterName", "requesterId", "via", "title"]) {
+    const item = raw[key];
+    if (typeof item === "string" && item.trim()) out[key] = item.trim().slice(0, 200);
+  }
+  // A requirement handed to the model but not shown inside the task (how the result should read): the assist hook
+  // puts it into the system prompt.
+  if (typeof raw.context === "string" && raw.context.trim()) out.context = raw.context.trim().slice(0, 4_000);
+  // The policy for sensitive operations in this run: deny starts from a time-limited grant (tools are stopped by rule
+  // before they execute), allow is what she approved by clicking.
+  if (raw.approval === "deny" || raw.approval === "allow") out.approval = raw.approval;
+  if (typeof raw.attempt === "number" && Number.isSafeInteger(raw.attempt) && raw.attempt > 0) out.attempt = raw.attempt;
+  return out.requestId ? out : null;
+}
 
 export function stripTrailingSlash(value: string): string {
   if (!value) return "/";
@@ -819,6 +862,11 @@ export class WebSocketChannel extends BaseChannel {
   activeTurnIdByChatId = new Map<string, string>();
   activeTurnSourceByChatId = new Map<string, TurnSource>();
   connectionSurface = new Map<any, ClientSurface>();
+  /**
+   * The member-assist turns Memmy executes, tracked by task id so the local backend can read their progress and
+   * stop them. Each turn is subscribed by one server connection, which receives the same events as the UI.
+   */
+  private readonly assistRuns = new Map<string, { recorder: AssistRunRecorder; connection: any }>();
   mediaSecret = crypto.randomBytes(32);
   settingsRestartSections = new Set<string>();
   sessionManager: any = null;
@@ -922,6 +970,15 @@ export class WebSocketChannel extends BaseChannel {
   /** Re-read the global summary assignment; task model selections are irrelevant. */
   refreshComputerHistorySummaryModel(): boolean {
     if (!isComputerHistorySupported()) return false;
+    if (process.env.MEMMY_COMPUTER_HISTORY === "0") {
+      if (this.computerHistoryModelTimer) clearInterval(this.computerHistoryModelTimer);
+      this.computerHistoryModelTimer = null;
+      if (this.computerHistoryModelSignature !== "disabled") {
+        this.computerHistory.setLlmRuntime(null);
+        this.computerHistoryModelSignature = "disabled";
+      }
+      return false;
+    }
     try {
       const selection = this.modelSelectionResolver?.({ capability: "memory_summary" });
       if (!selection) throw new Error("summary_model_selection_unavailable");
@@ -931,7 +988,7 @@ export class WebSocketChannel extends BaseChannel {
         selection.presetId, selection.source, selection.ownerAccountId, selection.snapshot.signature,
       ])).digest("hex");
       if (signature !== this.computerHistoryModelSignature) {
-        this.computerHistory.setLlmRuntime(historySummaryRuntime(selection), selection.source);
+        this.computerHistory.setLlmRuntime(historySummaryRuntime(selection), selection.source, null, signature);
         this.computerHistoryModelSignature = signature;
       }
       return true;
@@ -948,6 +1005,7 @@ export class WebSocketChannel extends BaseChannel {
   private startComputerHistoryModelSync(): void {
     if (!isComputerHistorySupported()) return;
     this.refreshComputerHistorySummaryModel();
+    if (process.env.MEMMY_COMPUTER_HISTORY === "0") return;
     if (this.computerHistoryModelTimer) return;
     this.computerHistoryModelTimer = setInterval(() => this.refreshComputerHistorySummaryModel(), 30_000);
     this.computerHistoryModelTimer.unref();
@@ -1642,6 +1700,14 @@ export class WebSocketChannel extends BaseChannel {
   /**
    * Seeds a finished WebUI chat from an already-generated user/assistant pair
    * (e.g. onboarding first report) without running the agent again.
+   *
+   * <p>Without `assistant_text` only the user sentence is written: the second step of the guide needs a task that
+   * already has a first sentence but no reply yet, and the request card hangs inside that task. The record likewise
+   * ends with `turn_end`, so the UI treats the turn as finished and does not show it as running.</p>
+   *
+   * <p>With `project_id` the task is bound to a local project by the rules of {@link assistRunBinding}: project
+   * ownership and working directory both come from the project, matching a task created from a project in the UI;
+   * without it the behavior is exactly as before.</p>
    */
   handleWebuiSeedChat(request: any): HttpLikeResponse {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
@@ -1661,29 +1727,33 @@ export class WebSocketChannel extends BaseChannel {
     const userText = typeof decoded.user_text === "string" ? decoded.user_text.trim() : "";
     const assistantText = typeof decoded.assistant_text === "string" ? decoded.assistant_text.trim() : "";
     const title = typeof decoded.title === "string" ? decoded.title.trim() : "";
-    if (!userText || !assistantText) {
-      return httpError(400, "user_text and assistant_text are required");
+    if (!userText) {
+      return httpError(400, "user_text is required");
     }
+    const projectId = typeof decoded.project_id === "string" && UUID_RE.test(decoded.project_id)
+      ? decoded.project_id
+      : null;
 
-    let cwd: string;
+    let binding: { projectId: string | null; cwd: string };
     try {
-      cwd = this.createStandaloneTaskCwd();
-    } catch {
-      return httpError(422, "workspace_unavailable");
+      binding = this.assistRunBinding(projectId);
+    } catch (error) {
+      const status = error instanceof WebuiProjectError ? error.status : 422;
+      return httpJsonResponse({ error: this.webuiBindingErrorReason(error) }, { status });
     }
 
     const chatId = crypto.randomUUID();
     const sessionKey = `websocket:${chatId}`;
     const session = new Session({ key: sessionKey });
     session.metadata.webui = true;
-    session.metadata[WEBUI_PROJECT_ID_METADATA_KEY] = null;
-    session.metadata[WEBUI_WORKSPACE_CWD_METADATA_KEY] = cwd;
+    session.metadata[WEBUI_PROJECT_ID_METADATA_KEY] = binding.projectId;
+    session.metadata[WEBUI_WORKSPACE_CWD_METADATA_KEY] = binding.cwd;
     if (title) {
       session.metadata.title = title;
       session.metadata.titleUserEdited = true;
     }
     session.addMessage("user", userText);
-    session.addMessage("assistant", assistantText);
+    if (assistantText) session.addMessage("assistant", assistantText);
     this.sessionManager.save(session, { fsync: true });
 
     this.tryAppendWebuiTranscript(chatId, {
@@ -1691,12 +1761,14 @@ export class WebSocketChannel extends BaseChannel {
       chat_id: chatId,
       text: userText,
     });
-    this.tryAppendWebuiTranscript(chatId, {
-      event: "message",
-      chat_id: chatId,
-      text: assistantText,
-      content: assistantText,
-    });
+    if (assistantText) {
+      this.tryAppendWebuiTranscript(chatId, {
+        event: "message",
+        chat_id: chatId,
+        text: assistantText,
+        content: assistantText,
+      });
+    }
     this.tryAppendWebuiTranscript(chatId, {
       event: "turn_end",
       chat_id: chatId,
@@ -1706,6 +1778,239 @@ export class WebSocketChannel extends BaseChannel {
       chat_id: chatId,
       session_key: sessionKey,
     });
+  }
+
+  /**
+   * Member assist: creates a task under a project and hands another member's request to Memmy as its first message.
+   *
+   * <p>The task is created before dispatch: the project binding, the title (taken from the request title, so the
+   * model does not pick another) and the assist marker are all written onto the session, and the UI shows it as an
+   * ordinary project task. Dispatch goes through exactly the same path as the UI ({@link dispatchEnvelope}'s
+   * `message`), and one server connection subscribes to this task, so what the executor opens in the UI is the same
+   * turn.</p>
+   *
+   * <p>With a `chat_id` this is a follow-up request of the same investigation: it continues in the same task, and
+   * Memmy remembers what it found earlier.</p>
+   */
+  async handleAssistRunStart(request: any): Promise<HttpLikeResponse> {
+    if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
+    if ((request.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "method not allowed");
+    if (!this.sessionManager) return httpError(503, "session manager unavailable");
+    let decoded: any;
+    try {
+      decoded = JSON.parse(requestBodyText(request));
+    } catch {
+      return httpError(400, "body must be JSON");
+    }
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return httpError(400, "body must be an object");
+    const content = typeof decoded.content === "string" ? decoded.content.trim() : "";
+    // The result delivered back to the requester carries the full reply (the cloud caps it at 64KB) and the request
+    // itself may be long too: allow 80,000 characters.
+    if (!content || content.length > 80_000) return httpError(400, "content is required");
+    const title = typeof decoded.title === "string" ? decoded.title.trim().slice(0, 120) : "";
+    const projectId = typeof decoded.project_id === "string" && UUID_RE.test(decoded.project_id)
+      ? decoded.project_id
+      : null;
+    const assist = assistRunMetadata(decoded.assist);
+    // "deliver": sends the assist result back into an existing task of the requester — continuing only, without
+    // creating a task or changing the task's assist marker.
+    const deliver = decoded.mode === "deliver";
+
+    const continuing = typeof decoded.chat_id === "string"
+      && UUID_RE.test(decoded.chat_id)
+      && this.sessionManager.get(`websocket:${decoded.chat_id}`)
+      ? decoded.chat_id as string
+      : null;
+    if (deliver && !continuing) return httpJsonResponse({ error: "chat_not_found" }, { status: 404 });
+    const chatId = continuing ?? crypto.randomUUID();
+    const sessionKey = `websocket:${chatId}`;
+    if (continuing) {
+      if (this.assistRuns.get(chatId)?.recorder.finished === false) {
+        return httpJsonResponse({ error: "run_in_progress" }, { status: 409 });
+      }
+      if (assist && !deliver) {
+        const session = this.sessionManager.get(sessionKey) as Session;
+        session.metadata.assistRequest = assist;
+        this.sessionManager.save(session, { fsync: true });
+      }
+    } else {
+      let binding: { projectId: string | null; cwd: string };
+      try {
+        binding = this.assistRunBinding(projectId);
+      } catch (error) {
+        const status = error instanceof WebuiProjectError ? error.status : 422;
+        return httpJsonResponse({ error: this.webuiBindingErrorReason(error) }, { status });
+      }
+      const session = new Session({ key: sessionKey });
+      session.metadata.webui = true;
+      session.metadata[WEBUI_PROJECT_ID_METADATA_KEY] = binding.projectId;
+      session.metadata[WEBUI_WORKSPACE_CWD_METADATA_KEY] = binding.cwd;
+      if (title) {
+        session.metadata.title = title;
+        session.metadata.titleUserEdited = true;
+      }
+      if (assist) session.metadata.assistRequest = assist;
+      this.sessionManager.save(session, { fsync: true });
+    }
+
+    const clientRequestId = crypto.randomUUID();
+    const recorder = new AssistRunRecorder({ chatId, clientRequestId });
+    /*
+     * Deliver: this message is the input of this turn in the UI. It has to reach the UI like a sentence the user
+     * sent, otherwise the turn the UI holds ends up with "no input yet a pile of things written" — the renderer
+     * would then have to guess which turn is an assist one, and guessing wrong turns the whole reply body into
+     * process steps.
+     *
+     * It must be sent before the assist subscription is attached to this task: that internal connection also
+     * receives broadcasts on the task, and it only needs to record the state of this turn.
+     */
+    if (deliver) {
+      await this.sendTurnPayload(
+        chatId,
+        { event: "user", chat_id: chatId, text: content, client_request_id: clientRequestId },
+        { appendTranscript: false },
+      );
+    }
+    const connection = this.assistRunConnection(recorder);
+    this.rememberAssistRun(chatId, recorder, connection);
+    this.attachConnection(connection, chatId);
+    await this.dispatchEnvelope(connection, ASSIST_RUN_CLIENT_ID, {
+      type: "message",
+      chat_id: chatId,
+      content,
+      webui: true,
+      client_request_id: clientRequestId,
+      turn_admission: "queue",
+    });
+    // The new task shows up in the sidebar and the project: on receiving this notice the UI rereads the task list.
+    this.queueGlobalSessionUpdated(chatId, "metadata");
+    const snapshot: Record<string, unknown> = { ...recorder.snapshot() };
+    // The system prompt actually handed to the model for this turn but not shown inside the task: assist sessions
+    // display it separately from the prompt.
+    const hidden = !deliver && assist && typeof assist.context === "string" ? renderAssistRequestSection(assist.context) : "";
+    if (hidden) snapshot.prompt_context = hidden;
+    return httpJsonResponse(snapshot, { status: recorder.status === "failed" ? 409 : 202 });
+  }
+
+  handleAssistRunRead(request: any, chatId: string): HttpLikeResponse {
+    if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
+    const run = this.assistRuns.get(chatId);
+    if (!run) return httpJsonResponse({ error: "run_not_found" }, { status: 404 });
+    const snapshot = run.recorder.snapshot();
+    if (snapshot.status === "done") {
+      // The events may not carry what the turn actually produced or how it ended (the reply went out through the
+      // message tool, or the error was saved straight into the task): read the task itself before handing the result
+      // back, so a turn that errored is never reported as completed.
+      const outcome = this.assistTurnOutcome(`websocket:${chatId}`);
+      if (outcome.failure !== null) {
+        snapshot.status = "failed";
+        snapshot.error = outcome.failure;
+        snapshot.reply = "";
+      } else if (!snapshot.reply) {
+        snapshot.reply = outcome.text;
+      }
+    }
+    return httpJsonResponse(snapshot);
+  }
+
+  async handleAssistRunStop(request: any, chatId: string): Promise<HttpLikeResponse> {
+    if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
+    if ((request.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "method not allowed");
+    const run = this.assistRuns.get(chatId);
+    if (!run) return httpJsonResponse({ error: "run_not_found" }, { status: 404 });
+    if (!run.recorder.finished) {
+      // The same path as clicking "Stop" in the UI: stops the current turn, and the subscriber receives stop_result.
+      await this.dispatchEnvelope(run.connection, ASSIST_RUN_CLIENT_ID, { type: "stop", chat_id: chatId });
+      // A turn still queued and never started produces no stop_result, so it is settled here directly.
+      run.recorder.finish("stopped");
+    }
+    return httpJsonResponse(run.recorder.snapshot());
+  }
+
+  private assistRunBinding(projectId: string | null): { projectId: string | null; cwd: string } {
+    if (!projectId) return { projectId: null, cwd: this.createStandaloneTaskCwd() };
+    const store = this.requireProjectStore();
+    if (store.snapshot().state === "corrupt") throw new WebuiProjectError("project_registry_corrupt", 503);
+    if (store.isDeleting(projectId)) throw new WebuiProjectError("project_removed", 409);
+    const project = store.getActive(projectId);
+    if (!project) throw new WebuiProjectError("project_not_found", 404);
+    let cwd: string;
+    try {
+      cwd = assertWebuiWorkspaceAvailable(project.rootPath);
+    } catch {
+      throw new WebuiProjectError("project_unavailable", 422);
+    }
+    return { projectId: project.id, cwd };
+  }
+
+  /**
+   * The server connection subscribed to an assist task: every event it receives goes to the recorder, and it
+   * unsubscribes once the turn ends.
+   */
+  private assistRunConnection(recorder: AssistRunRecorder): any {
+    const connection = {
+      remoteAddress: null,
+      send: (raw: string) => {
+        try {
+          recorder.consume(JSON.parse(raw));
+        } catch {
+          // A push that is not JSON has nothing to do with this turn.
+        }
+      },
+      close: () => undefined,
+    };
+    const unsubscribe = recorder.onChange(() => {
+      if (!recorder.finished) return;
+      unsubscribe();
+      this.safeCleanupConnection(connection);
+      // When the UI is not subscribed to this task it misses the end event of this turn: broadcast once so the
+      // "running" state leaves the sidebar and the project promptly.
+      this.queueGlobalSessionUpdated(recorder.chatId, "metadata");
+    });
+    return connection;
+  }
+
+  /** Remembers this turn; finished turns older than an hour are dropped, and the total count is capped. */
+  private rememberAssistRun(chatId: string, recorder: AssistRunRecorder, connection: any): void {
+    const previous = this.assistRuns.get(chatId);
+    if (previous && previous.connection !== connection) this.safeCleanupConnection(previous.connection);
+    this.assistRuns.set(chatId, { recorder, connection });
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [key, run] of this.assistRuns) {
+      if (run.recorder.finished && (run.recorder.finishedAt ?? 0) < cutoff) this.assistRuns.delete(key);
+    }
+    while (this.assistRuns.size > 50) {
+      const oldest = this.assistRuns.keys().next().value;
+      if (oldest === undefined) break;
+      const run = this.assistRuns.get(oldest);
+      if (run && !run.recorder.finished) break;
+      this.assistRuns.delete(oldest);
+    }
+  }
+
+  /**
+   * This turn's own outcome as the task records it: the last assistant message's text, or why the turn failed.
+   *
+   * <p>A failed turn is saved as an ordinary assistant message — a model error, or the placeholder the runtime writes
+   * when it could not produce an answer — so a run whose events missed either one can still be reported as failed.</p>
+   */
+  private assistTurnOutcome(sessionKey: string): { text: string; failure: string | null } {
+    const session = this.sessionManager?.get?.(sessionKey) as Session | null;
+    const messages = Array.isArray(session?.messages) ? session!.messages : [];
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message?.role === "user") break;
+      if (message?.role !== "assistant") continue;
+      const modelError = message.model_error;
+      if (modelError && typeof modelError === "object") {
+        return { text: "", failure: String(modelError.detail ?? modelError.category ?? "model_failed") };
+      }
+      const text = typeof message.content === "string" ? message.content.trim() : "";
+      if (!text) continue;
+      if (text === EMPTY_FINAL_RESPONSE_MESSAGE) return { text: "", failure: "empty_final_response" };
+      return { text, failure: null };
+    }
+    return { text: "", failure: null };
   }
 
   handleWebuiSidebarStateUpdate(request: any): HttpLikeResponse {
@@ -1746,7 +2051,11 @@ export class WebSocketChannel extends BaseChannel {
   projectErrorResponse(error: unknown): HttpLikeResponse {
     if (error instanceof WebuiProjectError) {
       return httpJsonResponse(
-        { code: error.code, message: error.message },
+        {
+          code: error.code,
+          message: error.message,
+          ...(error.details ? { data: error.details } : {})
+        },
         { status: error.status },
       );
     }
@@ -1792,10 +2101,11 @@ export class WebSocketChannel extends BaseChannel {
       const body = this.parseProjectBody(request);
       const keys = Object.keys(body);
       if (
-        keys.some((key) => !["mode", "path", "name"].includes(key))
+        keys.some((key) => !["mode", "path", "name", "allowShared"].includes(key))
         || typeof body.path !== "string"
         || (body.mode !== "blank" && body.mode !== "existing")
         || (body.name != null && typeof body.name !== "string")
+        || (body.allowShared != null && typeof body.allowShared !== "boolean")
       ) {
         throw new WebuiProjectError("project_request_invalid", 400);
       }
@@ -1808,7 +2118,9 @@ export class WebSocketChannel extends BaseChannel {
           return false;
         }
       });
-      const project = this.requireProjectStore().add(body.path, body.mode, body.name);
+      const project = this.requireProjectStore().add(body.path, body.mode, body.name, {
+        allowShared: body.allowShared === true
+      });
       return httpJsonResponse(
         { project, snapshot: this.webuiSessionSnapshot() },
         { status: existing ? 200 : 201 },
@@ -2495,16 +2807,39 @@ export class WebSocketChannel extends BaseChannel {
     return httpJsonResponse(this.lastCompactionPayload(resolved.guiSessionKey, data.metadata?.lastSummary));
   }
 
+  /**
+   * The authorization root of an artifact request always comes from the server, never from the request
+   * body: a session key resolves to that session's bound workspace, a project id to the project's
+   * registered root. A draft task has no session yet, so the side panel previews its project files by id.
+   */
+  artifactRequestWorkspace(
+    request: HttpRequestLike,
+  ): { path: string; workspace: string } | HttpLikeResponse {
+    const artifactRequest = artifactRequestFromRequest(request);
+    if (!artifactRequest) return httpError(400, "missing path or one of sessionKey/projectId");
+    if ("sessionKey" in artifactRequest) {
+      const workspace = this.artifactSessionWorkspace(artifactRequest.sessionKey);
+      if (!workspace) return httpError(404, "session not found");
+      return { path: artifactRequest.path, workspace };
+    }
+    try {
+      const project = this.activeProject(artifactRequest.projectId);
+      const workspace = assertWebuiWorkspaceAvailable(project.rootPath);
+      if (workspace !== project.rootPath) throw new WebuiProjectError("project_directory_unavailable", 422);
+      return { path: artifactRequest.path, workspace };
+    } catch (error) {
+      return this.projectErrorResponse(error);
+    }
+  }
+
   handleArtifactResolve(request: HttpRequestLike): HttpLikeResponse {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
     if ((request.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "method not allowed");
-    const artifactRequest = artifactRequestFromRequest(request);
-    if (!artifactRequest) return httpError(400, "missing path or sessionKey");
-    const workspace = this.artifactSessionWorkspace(artifactRequest.sessionKey);
-    if (!workspace) return httpError(404, "session not found");
-    const resolved = this.resolveOrStageArtifactPath(artifactRequest.path, workspace);
+    const artifactRequest = this.artifactRequestWorkspace(request);
+    if ("status" in artifactRequest) return artifactRequest;
+    const resolved = this.resolveOrStageArtifactPath(artifactRequest.path, artifactRequest.workspace);
     if (!resolved) return httpError(404, "artifact not found");
-    const workspaceRoot = realpathIfExists(workspace);
+    const workspaceRoot = realpathIfExists(artifactRequest.workspace);
     const relativePath = resolved.kind !== "directory" && isPathInside(resolved.path, workspaceRoot)
       ? path.relative(workspaceRoot, resolved.path).split(path.sep).join("/")
       : null;
@@ -2537,11 +2872,9 @@ export class WebSocketChannel extends BaseChannel {
   handleArtifactReveal(request: HttpRequestLike): HttpLikeResponse {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
     if ((request.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "method not allowed");
-    const artifactRequest = artifactRequestFromRequest(request);
-    if (!artifactRequest) return httpError(400, "missing path or sessionKey");
-    const workspace = this.artifactSessionWorkspace(artifactRequest.sessionKey);
-    if (!workspace) return httpError(404, "session not found");
-    const resolved = this.resolveOrStageArtifactPath(artifactRequest.path, workspace);
+    const artifactRequest = this.artifactRequestWorkspace(request);
+    if ("status" in artifactRequest) return artifactRequest;
+    const resolved = this.resolveOrStageArtifactPath(artifactRequest.path, artifactRequest.workspace);
     if (!resolved) return httpError(404, "artifact not found");
     try {
       revealFileInSystemManager(resolved.path);
@@ -2554,11 +2887,9 @@ export class WebSocketChannel extends BaseChannel {
   handleArtifactOpen(request: HttpRequestLike): HttpLikeResponse {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
     if ((request.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "method not allowed");
-    const artifactRequest = artifactRequestFromRequest(request);
-    if (!artifactRequest) return httpError(400, "missing path or sessionKey");
-    const workspace = this.artifactSessionWorkspace(artifactRequest.sessionKey);
-    if (!workspace) return httpError(404, "session not found");
-    const resolved = this.resolveOrStageArtifactPath(artifactRequest.path, workspace);
+    const artifactRequest = this.artifactRequestWorkspace(request);
+    if ("status" in artifactRequest) return artifactRequest;
+    const resolved = this.resolveOrStageArtifactPath(artifactRequest.path, artifactRequest.workspace);
     if (!resolved) return httpError(404, "artifact not found");
     const result = openPathWithSystemDefault(resolved.path);
     if (!result.ok) return httpError(500, result.message);
@@ -2614,7 +2945,13 @@ export class WebSocketChannel extends BaseChannel {
         const bytes = Buffer.from(await file.arrayBuffer());
         const originalName = typeof file.name === "string" && file.name.trim() ? file.name : "attachment";
         const classification = classifyWebuiUploadAttachment(originalName, declaredMime, bytes);
-        if (!classification) return failUpload(httpError(415, "unsupported attachment mime"));
+        if (!classification) {
+          const extension = path.extname(originalName).toLowerCase();
+          const message = TEXT_MIME_BY_EXTENSION[extension] && !looksLikeText(bytes)
+            ? "invalid_text_content: file is binary or uses an unsupported text encoding"
+            : "unsupported attachment mime";
+          return failUpload(httpError(415, message));
+        }
         const safeOriginalName = safeFilename(originalName).replace(/\.[^.]*$/, "") + classification.extension;
         const inWorkspace = targets[index] === WEBUI_RECORDINGS_TARGET;
         let target: string;
@@ -2804,6 +3141,51 @@ export class WebSocketChannel extends BaseChannel {
       .sort();
   }
 
+  /**
+   * Moves every session of one project to another project that runs in the same folder. Used when a shared
+   * project is deleted: its sessions become ordinary local tasks of the local project already using that folder.
+   */
+  async handleSessionReassignProject(request: HttpRequestLike): Promise<HttpLikeResponse> {
+    if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
+    if ((request.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "method not allowed");
+    try {
+      const body = this.parseProjectBody(request);
+      const keys = Object.keys(body);
+      if (
+        keys.some((key) => !["fromProjectId", "toProjectId"].includes(key))
+        || typeof body.fromProjectId !== "string"
+        || typeof body.toProjectId !== "string"
+        || body.fromProjectId === body.toProjectId
+      ) {
+        throw new WebuiProjectError("project_request_invalid", 400);
+      }
+      const store = this.requireProjectStore();
+      const from = store.getActive(body.fromProjectId);
+      const to = store.getActive(body.toProjectId);
+      if (!from || !to) throw new WebuiProjectError("project_not_found", 404);
+      // A session records the folder it ran in, so it can only move to a project on the same folder.
+      if (from.rootPath !== to.rootPath) throw new WebuiProjectError("project_request_invalid", 400);
+      if (!this.sessionManager) return httpError(503, "session services unavailable");
+
+      const moved: string[] = [];
+      for (const key of this.projectSessionKeys(from.id)) {
+        const session = this.sessionManager.get(key) as Session | null;
+        if (!session) continue;
+        session.metadata = { ...session.metadata, webuiProjectId: to.id, webuiWorkspaceCwd: to.rootPath };
+        this.sessionManager.save(session, { fsync: true });
+        try {
+          this.queueGlobalSessionUpdated(toGuiChatId(key), "metadata");
+        } catch {
+          // A key the GUI cannot project is still moved on disk.
+        }
+        moved.push(key);
+      }
+      return httpJsonResponse({ moved: moved.length, project: to });
+    } catch (error) {
+      return this.projectErrorResponse(error);
+    }
+  }
+
   private async removeProjectSessions(projectId: string): Promise<string[]> {
     if (!this.sessionDeletionServices) {
       throw new WebuiProjectError(
@@ -2901,6 +3283,7 @@ export class WebSocketChannel extends BaseChannel {
         throw new WebuiProjectError("project_not_found", 404);
       }
       if (active) {
+        await this.assertProjectNotBoundElsewhere(id);
         store.beginDeleting(id, (projectId) => {
           this.discardInflightForProject(projectId);
         });
@@ -2921,6 +3304,81 @@ export class WebSocketChannel extends BaseChannel {
     } catch (error) {
       return this.projectErrorResponse(error);
     }
+  }
+
+  /**
+   * Before removing a local project, checks whether any account still has a collaboration project bound to it.
+   *
+   * Local project files are not per account, but shared bindings are stored per account (the `accountId` in
+   * `~/.memmy/projects/<cloud project id>/links.json`). So when signing in with another account, a local project
+   * that a previous account shared looks like an ordinary local project, and the "shared" badge and the removal
+   * guard only consult the current account's list, which cannot stop it. Removing it would leave the cloud record
+   * pointing at a local project that no longer exists; when that account returns, the project is gone from the
+   * sidebar and only an unrecognised binding remains.
+   *
+   * So the current account is ignored here and every account is scanned: as soon as one record binds this local
+   * project the removal is refused, and the person has to stop sharing from that account first. The normal path of
+   * unsharing before removing is never blocked: unsharing clears that record's `localProjectId` to null.
+   *
+   * The refusal names the accounts it found, read from the profiles this machine cached at their last login, so the
+   * person knows which account to sign in. When that profile cannot be read the message falls back to the generic
+   * wording rather than failing the guard.
+   */
+  private async assertProjectNotBoundElsewhere(projectId: string): Promise<void> {
+    // Resolves like collab-service's `projectsDir`: MEMMY_HOME wins, otherwise ~/.memmy.
+    const memmyHome = process.env.MEMMY_HOME?.trim() || path.join(os.homedir(), ".memmy");
+    const projectsDir = path.join(memmyHome, "projects");
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
+    } catch {
+      // No collaboration project record on this machine yet: nothing can be bound.
+      return;
+    }
+    const boundAccountIds = new Set<string>();
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      let stored: unknown;
+      try {
+        stored = JSON.parse(await fs.promises.readFile(path.join(projectsDir, entry.name, "links.json"), "utf8"));
+      } catch {
+        // Never written or corrupted: this record cannot bind any project.
+        continue;
+      }
+      if (!stored || typeof stored !== "object" || Array.isArray(stored)) continue;
+      if ((stored as { localProjectId?: unknown }).localProjectId !== projectId) continue;
+      const accountId = (stored as { accountId?: unknown }).accountId;
+      if (typeof accountId === "string" && accountId.trim()) {
+        boundAccountIds.add(accountId.trim());
+      }
+    }
+    if (boundAccountIds.size === 0) {
+      return;
+    }
+
+    const shared = readSharedProjectAccounts([...boundAccountIds]);
+    const currentBound = shared?.currentBound === true;
+    const boundAccounts = shared?.accounts ?? [];
+    const otherAccounts = boundAccounts.filter((account) => !account.current);
+    if (otherAccounts.length === 0 && currentBound) {
+      // Only this account binds it, yet the removal was reachable: the sidebar hides "remove" for projects the
+      // current account still shares, so this binding is a leftover of a project the cloud no longer lists (removed
+      // by its owner, stopped on another computer, or an interrupted unshare). Reported separately so the desktop
+      // can re-read the list, which releases the leftover, instead of telling the person to stop sharing a
+      // collaboration project the interface does not show.
+      throw new WebuiProjectError(
+        "project_shared_stale",
+        409,
+        "project binding outlives the shared project",
+        { accounts: nameBoundAccounts(boundAccounts) }
+      );
+    }
+    throw new WebuiProjectError(
+      "project_shared_elsewhere",
+      409,
+      "project is still bound to a shared project",
+      { accounts: nameBoundAccounts(otherAccounts) }
+    );
   }
 
   async handleSessionDelete(request: any, key: string): Promise<HttpLikeResponse> {
@@ -3305,6 +3763,7 @@ export class WebSocketChannel extends BaseChannel {
       return httpJsonResponse({ busy: agentTaskActivity.busy || Boolean(this.terminalRunControl?.hasActiveRuns()) });
     }
     if (got === "/api/sessions") return this.handleSessionsList(request);
+    if (got === "/api/sessions/reassign-project") return this.handleSessionReassignProject(request);
     if (got === "/api/projects") return this.handleProjectCreate(request);
     if (got === "/api/settings") return this.handleSettings(request);
     if (got === "/api/commands") return this.handleCommands(request);
@@ -3331,6 +3790,14 @@ export class WebSocketChannel extends BaseChannel {
     if (got === "/api/webui/sidebar-state") return this.handleWebuiSidebarState(request);
     if (got === "/api/webui/sidebar-state/update") return this.handleWebuiSidebarStateUpdate(request);
     if (got === "/api/webui/seed-chat") return this.handleWebuiSeedChat(request);
+    if (got === "/api/webui/assist/runs") return this.handleAssistRunStart(request);
+    const assistRunMatch = got.match(/^\/api\/webui\/assist\/runs\/([^/]+)(\/stop)?$/);
+    if (assistRunMatch) {
+      const assistChatId = decodeURIComponent(assistRunMatch[1]!);
+      return assistRunMatch[2]
+        ? this.handleAssistRunStop(request, assistChatId)
+        : this.handleAssistRunRead(request, assistChatId);
+    }
     if (got === "/api/webui/artifacts/resolve") return this.handleArtifactResolve(request);
     if (got === "/api/webui/recordings/resolve") return this.handleWebuiRecordingResolve(request);
     if (got === "/api/webui/artifacts/reveal") return this.handleArtifactReveal(request);
@@ -3399,7 +3866,7 @@ export class WebSocketChannel extends BaseChannel {
     match = got.match(/^\/api\/media\/ws\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);
     if (match) return this.handleWorkspaceMediaFetch(match[1], match[2], request);
     match = got.match(/^\/api\/media\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);
-    if (match) return this.handleMediaFetch(match[1], match[2]);
+    if (match) return this.handleMediaFetch(match[1], match[2], request);
     if (got === this.expectedPath() && isWebsocketUpgrade(request)) {
       const clientId = (queryFirst(query, "client_id") ?? "").slice(0, 128);
       if (!this.isAllowed(clientId)) return connectionRespond(connection, 403, "Forbidden");
@@ -4892,7 +5359,7 @@ export class WebSocketChannel extends BaseChannel {
     };
   }
 
-  handleMediaFetch(sig: string, payload: string): HttpLikeResponse {
+  handleMediaFetch(sig: string, payload: string, request?: Pick<HttpRequestLike, "headers">): HttpLikeResponse {
     const expected = crypto.createHmac("sha256", this.mediaSecret).update(payload).digest().subarray(0, 16);
     let provided: Buffer;
     try {
@@ -4913,8 +5380,31 @@ export class WebSocketChannel extends BaseChannel {
     const candidate = path.resolve(mediaRoot, normalizeLocalPath(rel));
     if (!pathIsInside(candidate, mediaRoot)) return httpError(404, "not found");
     if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) return httpError(404, "not found");
+    const mime = mediaMimeForPath(candidate);
+    const size = fs.statSync(candidate).size;
+    const range = getHeader(request?.headers, "range");
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      const suffix = match && !match[1];
+      const start = match ? (suffix ? Math.max(0, size - Number(match[2])) : Number(match[1])) : NaN;
+      const requestedEnd = match ? (suffix || !match[2] ? size - 1 : Number(match[2])) : NaN;
+      if (!match || (!match[1] && !match[2]) || !Number.isSafeInteger(start) || !Number.isSafeInteger(requestedEnd)
+        || start < 0 || start >= size || requestedEnd < start) {
+        return { status: 416, headers: { "content-range": `bytes */${size}` }, body: Buffer.alloc(0) };
+      }
+      const end = Math.min(size - 1, requestedEnd, start + 2 * 1024 * 1024 - 1);
+      const body = Buffer.alloc(end - start + 1);
+      const descriptor = fs.openSync(candidate, "r");
+      try { fs.readSync(descriptor, body, 0, body.length, start); }
+      finally { fs.closeSync(descriptor); }
+      return { status: 206, headers: {
+        "content-type": DISPLAY_MEDIA_RESPONSE_MIMES.has(mime) || mime.startsWith("audio/") ? mime : "application/octet-stream",
+        "accept-ranges": "bytes", "content-range": `bytes ${start}-${end}/${size}`,
+        "cache-control": "private, no-store", "x-content-type-options": "nosniff",
+      }, body };
+    }
+
     const body = fs.readFileSync(candidate);
-    const mime = mediaMimeForPath(candidate, body);
     return {
       status: 200,
       headers: {
@@ -5341,6 +5831,11 @@ export class WebSocketChannel extends BaseChannel {
     const targets = proactiveCron
       ? this.guiNotificationConnections()
       : message.chatId === "*" ? [...this.connectionChats.keys()] : [...(this.subscriptions.get(message.chatId) ?? [])];
+    if (message.metadata?.creditSettlement) {
+      await this.sendTurnPayload(message.chatId, { event: "credits.changed", chat_id: message.chatId,
+        metadata: { creditSettlement: message.metadata.creditSettlement } }, { appendTranscript: false, targets });
+      return;
+    }
     const wireText = this.rewriteLocalMarkdownImages(message.content, `websocket:${message.chatId}`);
     const turnId = this.turnIdFromMetadata(message.metadata);
     const publicMetadata = { ...(message.metadata ?? {}) };
@@ -5750,9 +6245,14 @@ function requestBodyText(request: HttpRequestLike): string {
   return typeof request.body === "string" ? request.body : "";
 }
 
+/**
+ * An artifact request names exactly one authorization scope: the session it belongs to, or (for a task
+ * that has no session yet) the project whose files its side panel shows. Anything else is rejected, so
+ * the root used for the path check is never taken from the request body.
+ */
 function artifactRequestFromRequest(
   request: HttpRequestLike,
-): { path: string; sessionKey: string } | null {
+): ({ path: string } & ({ sessionKey: string } | { projectId: string })) | null {
   const body = requestBodyText(request).trim();
   if (!body) return null;
   let parsed: unknown;
@@ -5765,15 +6265,17 @@ function artifactRequestFromRequest(
   const raw = parsed as Record<string, unknown>;
   const rawPath = raw.path;
   const sessionKey = raw.sessionKey;
-  if (
-    typeof rawPath !== "string"
-    || !rawPath.trim()
-    || typeof sessionKey !== "string"
-    || decodeGuiSessionApiKey(sessionKey) == null
-  ) {
-    return null;
+  const projectId = raw.projectId;
+  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const hasSessionKey = sessionKey != null;
+  const hasProjectId = projectId != null;
+  if (hasSessionKey === hasProjectId) return null;
+  if (hasSessionKey) {
+    if (typeof sessionKey !== "string" || decodeGuiSessionApiKey(sessionKey) == null) return null;
+    return { path: rawPath.trim(), sessionKey };
   }
-  return { path: rawPath.trim(), sessionKey };
+  if (typeof projectId !== "string" || !projectId.trim()) return null;
+  return { path: rawPath.trim(), projectId: projectId.trim() };
 }
 
 function expandHomePath(value: string): string {
@@ -5941,6 +6443,7 @@ function corsHeadersForRequest(config: WebSocketConfig, request: { headers?: htt
       "x-memmy-agent-auth",
       MCP_VALUES_HEADER,
     ].join(", "),
+    "access-control-expose-headers": "Content-Range, Accept-Ranges",
     "access-control-max-age": "600",
   };
 }
@@ -6223,6 +6726,16 @@ function looksLikeZip(bytes: Buffer): boolean {
 
 function looksLikeText(bytes: Buffer): boolean {
   const sample = bytes.subarray(0, Math.min(bytes.length, 64 * 1024));
+  // UTF-16 text legitimately contains zero bytes; validate BOM-marked text
+  // after decoding rather than treating it as a binary payload.
+  const encoding = sample[0] === 0xff && sample[1] === 0xfe ? "utf-16le"
+    : sample[0] === 0xfe && sample[1] === 0xff ? "utf-16be" : null;
+  if (encoding) {
+    try {
+      const text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+      return !/[\u0000-\u0008\u000e-\u001f]/u.test(text);
+    } catch { return false; }
+  }
   return !sample.includes(0);
 }
 

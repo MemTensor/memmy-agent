@@ -1,6 +1,6 @@
 /** Http memory client tests. */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHttpMemoryClient } from "../http-memory-client.js";
 import { buildMemoryLayerUrl, MEMORY_LAYER_PATHS } from "../memory-layer-endpoints.js";
 import { MemoryLayerError, MemoryLayerNetworkError } from "../errors.js";
@@ -12,6 +12,53 @@ afterEach(async () => {
 });
 
 describe("HttpMemoryClient", () => {
+  it("refreshes credentials before requests and never falls back to a stale token", async () => {
+    const sent: (string | null)[] = [];
+    let token: string | undefined;
+    const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "stale", timeoutMs: 500, maxRetries: 0 }, {
+      resolveToken: () => token,
+      fetchImpl: (async (_url, init) => {
+        sent.push(new Headers(init?.headers).get("authorization"));
+        return new Response(JSON.stringify({ status: "pending", reason: "source_episode_closed" }));
+      }) as typeof fetch
+    });
+    const input = { sourceTurn: { source: "codex", profileId: "default", conversationId: "session", turnId: "turn", startedAt: "2099-01-01T00:00:00.000Z", completedAt: "2099-01-01T00:01:00.000Z", completionEvidence: "final_answer:turn" }, channel: "agent_source_scan" as const, query: "Test", answer: "Done" };
+    for (token of [undefined, "initialized", "rotated", undefined]) await client.completeSourceTurn(input);
+    expect(sent).toEqual([null, "Bearer initialized", "Bearer rotated", null]);
+  });
+
+  it.each(["memory", "log"].flatMap(kind => ["timeout",503,401,403,404,409].map(failure => ({kind,failure}))))("leaves panel $kind retries to the frontend ($failure)", async ({kind,failure}) => {
+    let calls = 0;
+    const client = createHttpMemoryClient({baseUrl:"http://synthetic.invalid",timeoutMs:500,maxRetries:3}, {
+      fetchImpl: (async () => { calls++; if(failure === "timeout")throw new DOMException("timed out","TimeoutError"); return new Response("{}", {status:failure as number}); }) as typeof fetch
+    });
+    await expect(kind === "memory" ? client.panelMemory!("memory-1") : client.panelLogDetail!(1)).rejects.toMatchObject({status:failure === "timeout" ? 503 : failure});
+    expect(calls).toBe(1);
+  });
+
+  it("retains legacy getMemory backend retry for the compatibility path", async () => {
+    let calls=0;
+    const client=createHttpMemoryClient({baseUrl:"http://synthetic.invalid",timeoutMs:10,maxRetries:2}, {
+      fetchImpl:(async()=>{if(++calls===1)throw new DOMException("timed out","TimeoutError");return new Response(JSON.stringify(getMemoryOutput()));}) as typeof fetch
+    });
+    expect((await client.getMemory({memoryId:"memory-1"})).item.id).toBe("memory-1");expect(calls).toBe(2);
+  });
+
+  it("recognizes a healthy older service without desktop scan endpoints and does not retry its 404", async () => {
+    const calls: string[] = [];
+    const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "fixture", timeoutMs: 500, maxRetries: 2 }, {
+      fetchImpl: (async (url) => {
+        calls.push(String(url));
+        return new Response(JSON.stringify({ error: { code: "not_found", message: "route is not registered", requestId: "old-memory" } }), { status: 404 });
+      }) as typeof fetch
+    });
+    await expect(client.agentSources!.status()).rejects.toMatchObject({ code: "memory_scan_upgrade_required", status: 503 });
+    expect(calls).toHaveLength(1);
+    await expect(client.agentSources!.list()).rejects.toMatchObject({ code: "memory_scan_upgrade_required" });
+    expect(calls).toHaveLength(2);
+    // A missing memory record is not a scanner compatibility failure.
+    await expect(client.getMemory({ memoryId: "missing" })).rejects.not.toMatchObject({ code: "memory_scan_upgrade_required" });
+  });
   it("posts a native turn without a Runtime Session and preserves pending reasons", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "fixture-token", timeoutMs: 500, maxRetries: 0 }, {
@@ -30,8 +77,29 @@ describe("HttpMemoryClient", () => {
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual(input);
     expect(new Headers(calls[0]?.init?.headers).get("x-memmy-user-id")).toBe("fixture-user");
   });
+  it("hands scanned Sessions to L3 inside a full request envelope for their source", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "fixture-token", timeoutMs: 500, maxRetries: 0 }, {
+      fetchImpl: (async (url, init) => {
+        calls.push({ url: String(url), init });
+        return new Response(JSON.stringify({ batches: 2, serverTime: "2099-01-01T00:00:00.000Z" }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch
+    });
+    expect(await client.freezeScanSessions("codex", ["s-1", "s-2"])).toEqual({ batches: 2, serverTime: "2099-01-01T00:00:00.000Z" });
+    expect(calls[0]?.url).toBe("http://memory.test/api/v1/l3/scan-sessions/freeze");
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      requestId: expect.stringMatching(/^[0-9a-f-]{36}$/), adapterId: "agent-source:codex", source: "codex", sessionIds: ["s-1", "s-2"]
+    });
+  });
   it("only defines path templates for the final memory HTTP APIs", () => {
     expect(Object.values(MEMORY_LAYER_PATHS)).toEqual([
+      "/api/v1/agent-sources/:sourceId/connection-state",
+      "/api/v1/agent-sources",
+      "/api/v1/agent-sources/scan",
+      "/api/v1/agent-sources/scan/status",
+      "/api/v1/agent-sources/scan/jobs/:jobId/results",
+      "/api/v1/agent-sources/scan/stop",
+      "/api/v1/agent-sources/scan/cancel",
       "/api/v1/health",
       "/api/v1/admin/reload-config",
       "/api/v1/admin/memory-token-budget",
@@ -42,9 +110,13 @@ describe("HttpMemoryClient", () => {
       "/api/v1/turns/start",
       "/api/v1/turns/:turnId/complete",
       "/api/v1/source-turns/complete",
+      "/api/v1/l3/scan-sessions/freeze",
       "/api/v1/memory/search",
       "/api/v1/models/embedding/infer",
       "/api/v1/memory/add",
+      "/api/v1/agent-skills/reconcile",
+      "/api/v1/skills/archive",
+      "/api/v1/skills/reactivate",
       "/api/v1/memory/:id",
       "/api/v1/memory/:id",
       "/api/v1/evidence/skills/:id/approve",
@@ -55,9 +127,19 @@ describe("HttpMemoryClient", () => {
       "/api/v1/memory/processing/status",
       "/api/v1/memory/:id/processing/retry",
       "/api/v1/memory/logs",
+      "/api/v1/panel/memory/:memoryId",
       "/api/v1/panel/overview",
       "/api/v1/panel/analysis",
       "/api/v1/panel/items",
+      "/api/v1/panel/logs",
+      "/api/v1/panel/logs/:id",
+      "/api/v1/panel/stats",
+      "/api/v1/panel/overview-stats",
+      "/api/v1/panel/browse",
+      "/api/v1/panel/task-summaries",
+      "/api/v1/panel/task-details/:id/check",
+      "/api/v1/panel/task-details/:id",
+      "/api/v1/panel/task-details/:id/turns/:turnId/field",
       "/api/v1/panel/tasks",
       "/api/v1/panel/tasks/:id"
     ]);
@@ -107,6 +189,104 @@ describe("HttpMemoryClient", () => {
     failed = true;
     await expect(client.updateObservedSkill("skill 1", input)).rejects.toThrow();
     expect(calls).toHaveLength(2);
+  });
+
+  it("does not auto-retry explicit reconcileAgentSkills connection mutations while keeping retries for passive skill scans", async () => {
+    const calls: Array<{ body: Record<string, unknown> }> = [];
+    let passiveFailuresRemaining = 0;
+    let failConnection = false;
+    const client = createHttpMemoryClient({ baseUrl: "http://memory.test", timeoutMs: 500, maxRetries: 2 }, {
+      fetchImpl: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        calls.push({ body });
+        if (failConnection) throw new TypeError("socket hang up after commit");
+        if (passiveFailuresRemaining > 0) {
+          passiveFailuresRemaining -= 1;
+          throw new TypeError("transient scan network glitch");
+        }
+        return new Response(JSON.stringify({
+          sourceAgentId: String(body.sourceAgentId ?? "codex"),
+          skills: [],
+          archived: 0,
+          registrations: 0,
+          serverTime: now()
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch
+    });
+
+    failConnection = true;
+    await expect(client.reconcileAgentSkills({
+      sourceAgentId: "codex",
+      complete: false,
+      connectionState: "connected",
+      connectionKind: "skill",
+      connectionEventId: "evt-connect-1",
+      skills: []
+    })).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+
+    await expect(client.reconcileAgentSkills({
+      sourceAgentId: "codex",
+      complete: false,
+      connectionState: "disconnected",
+      disconnected: true,
+      skills: []
+    })).rejects.toThrow();
+    expect(calls).toHaveLength(2);
+
+    failConnection = false;
+    passiveFailuresRemaining = 1;
+    await expect(client.reconcileAgentSkills({
+      sourceAgentId: "codex",
+      complete: true,
+      skills: []
+    })).resolves.toMatchObject({ sourceAgentId: "codex" });
+    expect(calls).toHaveLength(4);
+  });
+
+  it.each(["caller", "deadline"] as const)("classifies %s cancellation while reading a response body", async cause => {
+    const controller = new AbortController();
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started=resolve; });
+    let calls=0;
+    const client=createHttpMemoryClient({baseUrl:"http://synthetic.invalid",token:"synthetic",timeoutMs:cause === "deadline" ? 30 : 1000,maxRetries:3}, {
+      fetchImpl:(async (_url,init)=>{
+        calls++;
+        return {ok:true,json:()=>new Promise((_resolve,reject)=>{
+          const fail=()=>reject(new DOMException("body aborted", "AbortError"));
+          init!.signal!.addEventListener("abort",fail,{once:true});
+          started();
+          if(init!.signal!.aborted) fail();
+        })} as Response;
+      }) as typeof fetch
+    });
+    const pending=client.panelTaskCheck("synthetic",{signal:controller.signal}).catch(error=>error);
+    await ready;
+    if(cause === "caller") controller.abort();
+    expect(await pending).toMatchObject({code:"memory_layer_unavailable",message:cause === "caller" ? "memory layer request cancelled" : "memory layer timeout"});
+    expect(calls).toBe(1);
+  });
+
+  it("propagates a cancelled panel subscription to fetch without retrying", async () => {
+    const controller = new AbortController();
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    let observed: AbortSignal | undefined;
+    let calls = 0;
+    const client = createHttpMemoryClient({baseUrl:"http://memory.test",token:"test",timeoutMs:1000,maxRetries:3}, {
+      fetchImpl: (async (_url, init) => {
+        calls++;
+        observed = init?.signal ?? undefined;
+        started();
+        return new Promise<Response>((_resolve, reject) => observed!.addEventListener("abort", () => reject(new DOMException("Cancelled", "AbortError")), {once:true}));
+      }) as typeof fetch
+    });
+    const result = client.panelTaskCheck("task", {signal:controller.signal}).catch(error => error);
+    await ready;
+    controller.abort();
+    expect(await result).toMatchObject({message:"memory layer request cancelled"});
+    expect(observed?.aborted).toBe(true);
+    expect(calls).toBe(1);
   });
 
   it("calls every final runtime path and parses schema-valid responses", async () => {
@@ -374,7 +554,8 @@ describe("HttpMemoryClient", () => {
     await expect(client.health()).rejects.toMatchObject({
       code: "invalid_argument",
       status: 400,
-      message: "x"
+      message: "x",
+      requestId: "req-1"
     });
     expect(calls).toBe(1);
   });
@@ -409,6 +590,25 @@ describe("HttpMemoryClient", () => {
     // 503 already throws memory_layer_unavailable in the 5xx branch; this confirms it is still a stable code.
     await expect(client.health()).rejects.toMatchObject({ code: "memory_layer_unavailable" });
   });
+
+  it.each(["memory_starting", "memory_upgrading"] as const)(
+    "preserves the structured startup 503 code %s",
+    async (code) => {
+      const baseUrl = await startServer(async (_request, response) => {
+        response.writeHead(503, { "content-type": "application/json" });
+        response.end(JSON.stringify({
+          error: { code, message: `Memory ${code}`, requestId: "memory-startup-1", retryable: true, phase: "migrate" }
+        }));
+      });
+      const client = createHttpMemoryClient({ baseUrl, token: "", timeoutMs: 500, maxRetries: 0 });
+
+      await expect(client.health()).rejects.toMatchObject({
+        code,
+        status: 503,
+        requestId: "memory-startup-1"
+      });
+    }
+  );
 
   it("throws MemoryLayerNetworkError for connection failures", async () => {
     const baseUrl = await startServer(async (_request, response) => {

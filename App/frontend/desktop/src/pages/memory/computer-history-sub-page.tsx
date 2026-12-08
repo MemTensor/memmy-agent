@@ -1,3 +1,4 @@
+import {readMemoryPanelDetail} from "../../api/memory-runtime-client.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FileText } from "lucide-react";
 import ReactMarkdown from "react-markdown";
@@ -253,7 +254,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
     const ids = linkedSkillIds.split("\u0000");
     void Promise.all(ids.map(async (id) => {
       try {
-        const detail = await props.memoryClient!.getMemory(id);
+        const detail = await readMemoryPanelDetail(props.memoryClient!,id);
         return [id, detail.item.memoryLayer === "Skill" && detail.item.status !== "deleted"
           ? { title: detail.item.title || id, available: true, candidate: detail.item.status === "resolving" }
           : { title: id, available: false }] as const;
@@ -333,6 +334,12 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
   const observationState = snapshot?.observation.state ?? "stopped";
   const recording = observationState === "running" || observationState === "stopping";
   const paused = observationState === "paused";
+  const childSettingsUnavailable = !recording && !paused;
+  useEffect(() => {
+    if (!snapshot || observationState !== "stopped" || !trayIndicatorEnabled) return;
+    setTrayIndicatorEnabled(false);
+    writeComputerHistoryTrayIndicator(false);
+  }, [snapshot, observationState, trayIndicatorEnabled]);
   const showIntroduction = !!snapshot && observationState === "stopped"
     && snapshot.histories.length === 0 && !permissionSetup && !weChatPermissionReturned;
 
@@ -349,7 +356,10 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
   // needs an actionable message, not command output or local file paths.
   const recordingError = observationState === "failed" ? t("computerHistory.recordingFailedUnknown")
     : snapshot?.observation.error ? t("computerHistory.recordingProcessingError") : null;
-  const narrationError = snapshot?.observation.narrationError;
+  const reportedNarrationError = snapshot?.observation.narrationError;
+  const isByokBudgetError = reportedNarrationError === "history_summary_budget_unavailable"
+    || reportedNarrationError === "history_summary_budget_paused";
+  const narrationError = isByokBudgetError && snapshot?.observation.modelSource !== "byok" ? null : reportedNarrationError;
   const narrationErrorMessage = narrationError === "history_summary_accounting_unavailable"
     ? t("computerHistory.narrationAccountingUnavailable")
     : narrationError === "history_summary_budget_unavailable"
@@ -504,13 +514,16 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
         </div>
       </header>
 
-      {error || refreshError || recordingError || (narrationError && !narrationQuotaExhausted) ? (
+      {error || refreshError || recordingError || snapshot?.observation.retentionDeferred || (narrationError && !narrationQuotaExhausted) ? (
         <div className="ch__notices">
           {error ? <div className="ch__error" role="alert">{error}</div> : null}
           {refreshError ? <div className="ch__error" role="alert">{refreshError}</div> : null}
           {recordingError ? <div className="ch__error" role="alert">{recordingError}</div> : null}
           {narrationError && !narrationQuotaExhausted ? (
             <div className="ch__error" role="alert">{narrationErrorMessage}</div>
+          ) : null}
+          {snapshot?.observation.retentionDeferred ? (
+            <div className="ch__setting-description" role="status">{t("computerHistory.retentionDeferred")}</div>
           ) : null}
         </div>
       ) : null}
@@ -564,14 +577,21 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
         </div>
       </div>
 
+      {!recording ? <p id="computer-history-capture-state" className="ch__setting-description px-6 py-3" role="status">
+        {t(paused ? "computerHistory.capturePausedSettings" : "computerHistory.childrenUnavailable")}
+      </p> : null}
+
+      <fieldset className="ch__dependent-settings" disabled={childSettingsUnavailable}
+        inert={childSettingsUnavailable} aria-label={t("computerHistory.childSettings")}
+        aria-describedby={childSettingsUnavailable ? "computer-history-capture-state" : undefined}>
       {window.memmy?.platform === "darwin" ? <div className="ch__recording-setting flex items-center justify-between">
         <div className="flex-1 pr-4">
           <div id="computer-history-tray-label" className="ch__setting-label">{t("computerHistory.trayIndicator")}</div>
           <p id="computer-history-tray-description" className="ch__setting-description">{t("computerHistory.trayIndicatorDescription")}</p>
         </div>
         <button type="button" role="switch" aria-checked={trayIndicatorEnabled}
-          aria-labelledby="computer-history-tray-label" aria-describedby="computer-history-tray-description"
-          className={`ch__recording-switch relative inline-flex shrink-0 h-5 w-9 items-center rounded-full border-0 p-0 cursor-pointer transition-colors ${trayIndicatorEnabled ? "bg-action-sky" : "bg-border-stone"}`}
+          aria-labelledby="computer-history-tray-label" aria-describedby={`computer-history-tray-description${recording ? "" : " computer-history-capture-state"}`}
+          className={`ch__recording-switch relative inline-flex shrink-0 h-5 w-9 items-center rounded-full border-0 p-0 cursor-pointer transition-colors ${recording && trayIndicatorEnabled ? "bg-action-sky" : "bg-border-stone"}`}
           onClick={() => {
             const enabled = !trayIndicatorEnabled;
             setTrayIndicatorEnabled(enabled);
@@ -607,10 +627,10 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
             role="switch"
             aria-checked={snapshot.wechat.connection === "connected"}
             aria-labelledby="computer-history-wechat-label"
-            aria-describedby="computer-history-wechat-description"
+            aria-describedby={`computer-history-wechat-description${recording ? "" : " computer-history-capture-state"}`}
             disabled={busy || !props.client || snapshot.wechat.connection === "connecting"}
             className={`ch__recording-switch relative inline-flex shrink-0 h-5 w-9 items-center rounded-full border-0 p-0 cursor-pointer transition-colors ${
-              snapshot.wechat.connection === "connected" ? "bg-action-sky" : "bg-border-stone"
+              recording && snapshot.wechat.connection === "connected" ? "bg-action-sky" : "bg-border-stone"
             }`}
             onClick={() => snapshot.wechat?.connection === "connected"
               ? void runAction((client) => client.setComputerHistoryWeChatAccess(false))
@@ -620,9 +640,10 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
           </button>
         </div>
       ) : null}
-      <ComputerHistoryBrowserEnhancement client={props.client} />
+      <ComputerHistoryBrowserEnhancement client={props.client} captureState={recording ? "recording" : paused ? "paused" : "inactive"} />
       <ComputerHistorySources key={sourcesRevision} client={props.client} syncStatus={snapshot?.memorySync}
         onChoose={() => setSourceSetupMode("edit")} />
+      </fieldset>
       </div>}
 
       {permissionSetup && props.client ? <ComputerHistoryPermissionGuide

@@ -1,9 +1,49 @@
+import { accountHasCredits } from "../model/credit-checkpoint.js";
+import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
+import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
+import { PolicyEvidenceMaintenance, type PolicyEvidenceRecovery } from "./evolution/policy-evidence-maintenance.js";
+import { finishStartupSteps, runStartupSteps } from "./worker/startup-reconciliation.js";
+import { AgentSkillLibrary, type AgentSkillReconcileRequest, type AgentSkillReconcileResult } from "./import/agent-skill-library.js";
+import { isImportedSkill } from "../storage/imported-skill.js";
+import { PanelMemoryBudget } from "./panel/memory-budget.js";
+import { retryFtsRepairs } from "../storage/fts-maintenance.js";
+import { DEVICE_MEMORY_OWNER } from "./namespace/memory-owner.js";
+import { statsStore } from "./panel/stats-store.js";
+import { PanelWriteCoordinator } from "./panel/write-coordinator.js";
+import {localPanelRequest} from "./panel/local-read.js";
+import { panelCacheRevision } from "../storage/panel-cache.js";
+import { EmbeddingMaintenance } from "./embedding/embedding-maintenance.js";
+import { EmbeddingMaintenanceReader } from "./embedding/embedding-maintenance-reader.js";
+import { embeddingRetryTargetKindForMemory, embeddingRetryVectorFieldForMemory } from "./embedding/embedding-pipeline.js";
+import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { canRetryMemoryProcessing } from "./import/processing-retry-policy.js";
+import {PanelStats} from "./panel/stats.js";
+import { PanelReader } from "./panel/reader.js";
+import { PanelBrowse } from "./panel/browse.js";
+import { panelSafetyToken } from "../storage/panel-security.js";
+import { userMemoryPanelItem } from "./read-model/panel-read.js";
 import {
   assertJsonValue,
   canonicalJson,
+  deriveWorkspaceHostId,
   isLocalWorkspaceUri,
-  sha256Hex
+  sha256Hex,
+  type L3FailedBatchesRetryRequest,
+  type L3FailedBatchesRetryResponse,
+  type L3ScanSessionsFreezeRequest,
+  type L3ScanSessionsFreezeResponse,
+  type L3UserProjectsReplaceRequest,
+  type L3UserProjectsReplaceResponse
 } from "../contracts/index.js";
+import { getOrCreateInstallationId } from "../cli/analytics.js";
+import { isL3FieldCognitionActive } from "./l3-field/flag.js";
+import { loadL3FieldContext } from "./l3-field/l3-field-context.js";
+import type { L3FieldEnvironment } from "./l3-field/session-units.js";
+import { l3FieldSnapshotUnitKey } from "./l3-field/snapshot-memory.js";
+import { resolveSessionUnits } from "./l3-field/session-units.js";
+import { machineProfileFingerprint, probeMachine, renderMachineProfile, type MachineProbe } from "./l3-field/machine-profile.js";
+import { L3UnitUpdatePipeline } from "./l3-field/unit-update-pipeline.js";
 import {
   languageSteeringLine,
   skillOutputLanguageFor,
@@ -34,6 +74,7 @@ import {
 } from "../model/task-routing.js";
 import {
   jobTypeConsumesMemoryBudget,
+  jobTypeBudgetRoles,
   type MemoryBudgetModelSources
 } from "@memmy/agent-source-core";
 import {
@@ -41,7 +82,8 @@ import {
   HttpByokTokenUsageRecorder,
   type HttpByokTokenUsageRecorderOptions,
   type MemoryLlmModelRole,
-  type MemoryModelUsageEvent
+  type MemoryModelUsageEvent,
+  type MemoryTokenUsageSink
 } from "../model/token-usage.js";
 import { TokenUsageOutbox } from "../storage/token-usage-outbox.js";
 import { MemoryTokenBudgetLedger } from "./memory-token-budget-ledger.js";
@@ -97,6 +139,7 @@ import type {
   RequestEnvelope,
   RetrievalMode,
   RuntimeNamespace,
+  UserMemoryRecord,
   SessionCompactRequest,
   SessionL3WorldModelContextResponse,
   SessionOpenRequest,
@@ -149,11 +192,13 @@ import {
   namespaceForMemory,
   namespaceForRawTurn,
   namespaceForSession,
+  profileIdFromMemory,
   normalizeNamespace
 } from "./namespace/namespace-scope.js";
 import {
   EpisodeReadModel,
   episodeRef,
+  type EpisodeReadAccess,
   type MemoryGetResponse
 } from "./read-model/episode.js";
 import {
@@ -177,13 +222,14 @@ import {
 } from "./retrieval/retrieval-service.js";
 import {
   SessionTurnService,
+  allowsLegacyHistoryCapture,
   rawTurnSummary as sessionRawTurnSummary,
   repairEvidenceValueDiff as sessionRepairEvidenceValueDiff
 } from "./session/session-turn-service.js";
 import { SkillTrialResolver } from "./trials/skill-trial-resolver.js";
 import { WorkMemoryPipeline } from "./work-memory/work-memory-pipeline.js";
 import { ObservationMemoryPipeline } from "./evidence/observation-memory-pipeline.js";
-import { lookupExternalEvidence, lookupExternalEvidenceSkill, externalEvidenceSourceMatchesMemory, externalEvidenceNamespaceForMemory } from "./external-evidence-source.js";
+import { lookupExternalEvidence, lookupExternalEvidenceSkill, externalEvidenceSourceMatchesMemory, externalEvidenceNamespaceForMemory, namespaceIdFromMemory, namespaceIdFromContext } from "./external-evidence-source.js";
 import { observationMemoryState, isObservationMemoryProcessed, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "./observation-memory-state.js";
 import { editedSkillDisplay, externalSkillJobPayload, HISTORY_SKILL_INITIAL_ETA, historySkillDraftIsUnmodified, historySkillObservationSummary,
   historySkillProcedure, historySkillSteps, isHistoryEvidenceSkill, isSubstantiveHistoryAction } from "./evidence/history-skill-policy.js";
@@ -194,10 +240,15 @@ import {
 } from "./turn/turn-normalization.js";
 import {
   createWorkerJobHandlers,
+  sanitizeProcessingError,
   type ClosedEpisodeTrigger,
   type EnqueueJobInput
 } from "./worker/job-handlers.js";
-import { WorkerRunner } from "./worker/worker-runner.js";
+import { WorkerRunner, type WorkerRunExecution } from "./worker/worker-runner.js";
+import { WorkerConcurrencyController, providerDescriptor, workerModelBatchKey, type PreparedWorkerExecution } from "./worker/worker-concurrency.js";
+import { observeWorker, readWorkerQueueMetrics, WorkerObservability } from "./worker/worker-observability.js";
+import { jobPolicyRegistry, UnknownJobPolicyError } from "./worker/job-policy-registry.js";
+import type { FairClaimedWork } from "./worker/fair-worker-queue.js";
 
 const serviceLogger = createMemoryLogger("memory-service");
 
@@ -215,9 +266,19 @@ export type { FeedbackResponse } from "./feedback/feedback-experience.js";
 
 
 export interface MemoryServiceOptions {
+  /** One controller is shared by worker admission and actual model requests. */
+  concurrency?: WorkerConcurrencyController;
+  /** Stops startup maintenance as soon as the owning server begins shutting down. */
+  startupSignal?: AbortSignal;
+  /** Optional process-local diagnostics sink, never a public status API. */
+  observability?: WorkerObservability;
   db?: MemoryDb;
   backend?: StorageBackend;
   mode?: "local" | "cloud" | "dev";
+  /** Machine identity and home folder for the new L3; defaults to this installation. Tests override it. */
+  l3FieldEnvironment?: () => L3FieldEnvironment;
+  /** Probes this computer for the new L3 machine profile; tests override it. */
+  l3MachineProbe?: () => Promise<MachineProbe>;
   configPath?: string;
   configLoader?: (configPath?: string) => {
     config: MemmyConfig;
@@ -277,15 +338,92 @@ function isAbortError(error: unknown): boolean {
 
 export class MemoryService {
   private readonly embeddingJobs: EmbeddingJobProcessor;
+  private readonly policyEvidence: PolicyEvidenceMaintenance;
   private readonly evolutionJobs: EvolutionJobProcessor;
   private readonly feedbackExperience: FeedbackExperienceService;
   private readonly skillTrials: SkillTrialResolver;
   private readonly episodeReadModel: EpisodeReadModel;
   private readonly episodeTitle: EpisodeTitleService;
   private readonly importJobs: ImportJobProcessor;
+  private readonly agentSkills: AgentSkillLibrary;
   private readonly l3WorldModelContextReadModel: L3WorldModelContextReadModel;
   private readonly projectEnvironment: ProjectEnvironmentService;
+  private readonly l3UnitUpdate: L3UnitUpdatePipeline;
+  private readonly l3MachineProfileRefreshedAt = new Map<string, number>();
   private readonly panelReadModel: PanelReadModel;
+  private panelReader?: PanelReader;
+  private readonly panelWrites = new PanelWriteCoordinator();
+  private readonly panelMemory = new PanelMemoryBudget();
+  private panelBrowse?: PanelBrowse;
+  private panelStats?: PanelStats;
+  private panelOverviewStats?: PanelStats<ReturnType<PanelReadModel["panelOverviewSummary"]>>;
+  private panelWarmupTimer?: ReturnType<typeof setTimeout>;
+  /** Local statistics describe the device; authenticated cloud scopes stay distinct. */
+  private panelStatsInput(input: RequestEnvelope, local: boolean) {
+    const scoped = this.panelInput(input, local);
+    return local && !scoped.namespace?.tenantId ? { ...scoped, namespace: undefined } : scoped;
+  }
+  startPanelWarmup(): void {
+    if (this.mode === "cloud" || this.closing || this.panelWarmupTimer) return;
+    this.panelWarmupTimer = setTimeout(() => {
+      this.panelWarmupTimer = undefined;
+      if (!this.closing) { this.panelOverviewStatsSnapshot({}, true); this.panelStatsSnapshot({}, true); }
+    }, 0);
+    this.panelWarmupTimer.unref();
+  }
+  private panelInput<T extends RequestEnvelope>(input:T,local=this.mode!=="cloud"):T {
+    return localPanelRequest(this.withTimeZone(input),local);
+  }
+  private sharedPanelStats() {
+    this.panelStats ??= new PanelStats(input=>this.readPanel("stats",[input]),()=>panelSafetyToken(this.repos.db),()=>panelCacheRevision(this.repos.db),this.repos.db.name===":memory:"?undefined:statsStore(this.readPanel.bind(this),"full"),this.panelMemory);
+    return this.panelStats;
+  }
+  panelStatsSnapshot(input:RequestEnvelope,local=this.mode!=="cloud") {
+    return this.sharedPanelStats().get(this.panelStatsInput(input,local));
+  }
+  panelOverviewStatsSnapshot(input:RequestEnvelope,local=this.mode!=="cloud") {
+    this.panelOverviewStats ??= new PanelStats(input => this.readPanel("overviewStats",[input]),()=>panelSafetyToken(this.repos.db),()=>panelCacheRevision(this.repos.db),this.repos.db.name===":memory:"?undefined:statsStore(this.readPanel.bind(this),"overview"),this.panelMemory);
+    return this.panelOverviewStats.get(this.panelStatsInput(input,local));
+  }
+
+  async readPanel<T>(method:string,args:unknown[],signal?:AbortSignal):Promise<{safety:string;data:T;bytes?:number}> {
+    if(this.closing)throw new MemoryServiceError("conflict","Memory service is stopping");
+    if(this.repos.db.name !== ":memory:") {
+      this.panelReader ??= new PanelReader(this.repos.db.name, 30_000, () => {
+        const activity = this.concurrency.snapshot();
+        return activity.activeJobs > 0 || activity.embeddingRequests > 0 || Object.values(activity.resources).some(value => value > 0);
+      });
+      const result=await this.panelReader.run<T>(method,args,method === "stats" || method === "overviewStats" ? 1 : 0,signal);
+      if(result.safety !== panelSafetyToken(this.repos.db)) throw new MemoryServiceError("conflict","Panel changed during read; refresh");
+      return result;
+    }
+    const model=this.panelReadModel;
+    const data=method === "members" ? model.panelMembers(args[0] as Parameters<PanelReadModel["panelMembers"]>[0])
+      : method === "page" ? model.panelPageByIds(args[0] as string[],args[1] as Parameters<PanelReadModel["panelMembers"]>[0])
+      : method === "items" ? model.panelItems(args[0] as Parameters<PanelReadModel["panelItems"]>[0])
+      : method === "tasks" ? model.panelTaskSummaries(args[0] as Parameters<PanelReadModel["panelTaskSummaries"]>[0])
+      : method === "taskCheck" ? model.panelTaskCheck(args[0] as string,args[1] as RequestEnvelope)
+      : method === "detail" ? model.panelTaskDetail(args[0] as string,args[1] as Parameters<PanelReadModel["panelTaskDetail"]>[1])
+      : method === "field" ? model.panelTaskField(args[0] as string,args[1] as string,args[2] as Parameters<PanelReadModel["panelTaskField"]>[2],args[3] as Parameters<PanelReadModel["panelTaskField"]>[3])
+      : method === "logs" ? model.panelLogs(args[0] as Parameters<PanelReadModel["panelLogs"]>[0],args[1] as RequestEnvelope)
+      : method === "logDetail" ? model.panelLogDetail(args[0] as number,args[1] as RequestEnvelope)
+      : method === "overview" ? model.panelOverviewSummary(args[0] as RequestEnvelope)
+      : method === "analysis" ? model.panelAnalysis(args[0] as RequestEnvelope)
+      : method === "legacyTasks" ? model.panelTasks(args[0] as Parameters<PanelReadModel["panelTasks"]>[0])
+      : method === "overviewStats" ? model.panelOverviewSummary(args[0] as RequestEnvelope)
+      : method === "stats" ? model.panelStatistics(args[0] as RequestEnvelope) : undefined;
+    return {safety:panelSafetyToken(this.repos.db),data:data as T};
+  }
+
+  browsePanel(input: {op:"create"|"page"|"check"|"release";viewId?:string;page?:number;filter?:Parameters<PanelReadModel["panelMembers"]>[0]}, request:RequestEnvelope,signal?:AbortSignal,local=this.mode!=="cloud") {
+    this.panelBrowse ??= new PanelBrowse({memory:this.panelMemory,read:this.readPanel.bind(this),safety:()=>panelSafetyToken(this.repos.db),change:()=>`${this.repos.runtime.latestChangeSeq()}:${this.repos.db.prepare("SELECT total_changes()").pluck().get()}:${this.repos.db.pragma("data_version",{simple:true})}`});
+    const filter=this.panelInput({...input.filter,...request},local);
+    if(input.op==="create") return this.panelBrowse.create(filter,signal);
+    if(!input.viewId) throw new MemoryServiceError("invalid_argument","Missing panel view id");
+    if(input.op==="page") return this.panelBrowse.page(input.viewId,input.page??1,filter,signal);
+    if(input.op==="check") return this.panelBrowse.check(input.viewId,filter);
+    return this.panelBrowse.release(input.viewId,filter);
+  }
   private readonly retrieval: RetrievalService;
   private readonly sessionTurns: SessionTurnService;
   private readonly skillReadModel: SkillReadModel;
@@ -294,16 +432,27 @@ export class MemoryService {
   private readonly workMemory: WorkMemoryPipeline;
   private readonly observationMemory: ObservationMemoryPipeline;
   private readonly repos: Repositories;
+  private readonly embeddingMaintenanceReader: EmbeddingMaintenanceReader;
   private readonly startedAt = Date.now();
   private readonly mode: "local" | "cloud" | "dev";
   private config: MemmyConfig;
   private readonly modelTasks: MemoryModelTaskRouter;
+  private readonly concurrency: WorkerConcurrencyController;
+  private readonly workerMetrics: WorkerObservability;
+  private readonly stopConcurrencyMetrics: () => void;
+  private readonly workerExecutionSnapshots = new WeakMap<MemoryModelTaskContext, {
+    batchKey: string;
+    providers: Map<string, PreparedWorkerExecution["providers"]>;
+  }>();
   private llm: LlmClient;
   private skillLlm: LlmClient;
   private embedder: Embedder;
+  private embeddingDimensionProbe?: { key: string; value: Promise<number> };
+  private embeddingUpgradeInFlight?: Promise<void>;
   private readonly embeddingRetryWorkerId = `embedding-retry-${newId("worker")}`;
   private readonly tokenBudgetLedger: MemoryTokenBudgetLedger;
   private readonly tokenUsageRecorder: HttpByokTokenUsageRecorder;
+  private readonly modelUsageSink: MemoryTokenUsageSink;
   private readonly fetchAppMemoryBudgetFn: (signal?: AbortSignal) => Promise<{ dailyUsed: number; lifetimeUsed: number } | null>;
   private readonly budgetAbort = new AbortController();
   private appBudgetReconcile: {
@@ -318,15 +467,35 @@ export class MemoryService {
     backoffMs: 1_000
   };
   private persistRecoveredListener?: () => void;
+  private capturePendingListener?: () => void;
+  private readonly fallbackSessionId = randomUUID();
+  private legacyCaptureMigration?: Promise<void>;
+  private legacyCapturesFailed = false;
+  private skillMaintenance: Promise<void> = Promise.resolve();
+  private readonly maintenanceWriteEnabled = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  private beforeWorkerRun?: () => Promise<void>;
   private closing = false;
+  private stopping?: Promise<void>;
   private viewerEndpoint?: string;
 
   constructor(private readonly options: MemoryServiceOptions) {
+    this.concurrency = options.concurrency ?? new WorkerConcurrencyController();
     this.viewerEndpoint = options.viewerEndpoint;
     this.repos = options.backend?.repositories() ?? new Repositories(requireMemoryDb(options).db);
+    // Match the repositories' own connection: a pre-built backend owns the file,
+    // and production servers are wired that way rather than with a raw `db`.
+    this.embeddingMaintenanceReader = new EmbeddingMaintenanceReader({
+      repos: this.repos,
+      sqlitePath: options.backend?.sqlitePath ?? options.db?.path
+    });
+    this.workerMetrics = options.observability ?? new WorkerObservability({
+      queueSnapshot: (at) => readWorkerQueueMetrics(this.repos.db, at)
+    });
+    this.stopConcurrencyMetrics = this.concurrency.observe(this.workerMetrics);
     this.l3WorldModelContextReadModel = new L3WorldModelContextReadModel(this.repos);
     this.mode = options.mode ?? "local";
     this.config = cloneMemmyConfig(options.config ?? DEFAULT_MEMMY_CONFIG);
+    Atomics.store(this.maintenanceWriteEnabled, 0, Number(this.memoryAddEnabled()));
     this.tokenBudgetLedger = new MemoryTokenBudgetLedger(
       this.repos.runtime,
       () => new Date(),
@@ -340,10 +509,17 @@ export class MemoryService {
       touchBudget: () => this.tokenBudgetLedger.touch(),
       onPersistRecovered: () => this.persistRecoveredListener?.()
     });
+    this.modelUsageSink = {
+      record: (event) => {
+        // Preserve the original sink's return/throw and budget/outbox semantics.
+        try { return this.tokenUsageRecorder.record(event); }
+        finally { this.observeModelTokens(event); }
+      }
+    };
     this.fetchAppMemoryBudgetFn = options.fetchAppMemoryBudget
       ?? ((signal) => fetchAppMemoryBudget({ signal }));
     this.startAppBudgetReconcile();
-    this.modelTasks = new MemoryModelTaskRouter(() => this.resolveModelTaskContext());
+    this.modelTasks = new MemoryModelTaskRouter(() => this.resolveModelTaskContext(), this.concurrency, this.workerMetrics);
     this.llm = this.modelTasks.client("summary");
     this.skillLlm = this.modelTasks.client("evolution");
     this.embedder = this.modelTasks.embedder();
@@ -353,7 +529,8 @@ export class MemoryService {
       get llm() { return serviceOwner.llm; },
       get embedder() { return serviceOwner.embedder; },
       get embedAfterCapture() { return serviceOwner.config.algorithm.capture.embedAfterCapture; },
-      nowIso
+      nowIso,
+      l3FieldActive: () => serviceOwner.l3FieldActive()
     });
     const projectEnvironmentOwner = this;
     this.projectEnvironment = new ProjectEnvironmentService({
@@ -361,6 +538,15 @@ export class MemoryService {
       get llm() { return projectEnvironmentOwner.skillLlm; },
       get language() { return projectEnvironmentOwner.config.language; }
     });
+    this.l3UnitUpdate = new L3UnitUpdatePipeline({
+      repos: this.repos,
+      get llm() { return projectEnvironmentOwner.skillLlm; },
+      get language() { return projectEnvironmentOwner.config.language; },
+      environment: () => projectEnvironmentOwner.l3FieldEnvironment()
+    });
+    this.repos.l3WorldModels.routeBatchesToFieldCognition(
+      () => projectEnvironmentOwner.l3FieldActive() ? projectEnvironmentOwner.l3FieldEnvironment().machineId : null
+    );
     const episodeTitleOwner = this;
     this.episodeTitle = new EpisodeTitleService({
       repos: this.repos,
@@ -371,6 +557,7 @@ export class MemoryService {
     });
     const workerHandlerOwner = this;
     this.workerHandlers = createWorkerJobHandlers({
+      episodeTitleIsCurrent: (episode) => this.episodeTitle.isCurrent(episode),
       repos: this.repos,
       get capture() { return workerHandlerOwner.config.algorithm.capture; },
       get reward() { return workerHandlerOwner.config.algorithm.reward; },
@@ -391,6 +578,7 @@ export class MemoryService {
           abstractL3: (job) => this.evolutionJobs.abstractL3(job),
           updateL3WorldModel: (job) => this.evolutionJobs.updateL3WorldModel(job),
           updateProjectEnvironment: (job) => this.projectEnvironment.processProfileJob(job),
+          updateL3Unit: (job) => this.l3UnitUpdate.process(job),
           crystallizeSkill: (job) => this.evolutionJobs.crystallizeSkill(job),
           assignSkillCluster: (job) => this.evolutionJobs.assignSkillCluster(job),
           evolveSkillCluster: (job) => this.evolutionJobs.evolveSkillCluster(job),
@@ -420,12 +608,14 @@ export class MemoryService {
         }
       }
     });
+    this.policyEvidence = new PolicyEvidenceMaintenance(this.repos, () => this.config.algorithm);
     const evolutionOwner = this;
     this.evolutionJobs = new EvolutionJobProcessor({
       repos: this.repos,
       get config() { return evolutionOwner.config; },
       get llm() { return evolutionOwner.llm; },
       get skillLlm() { return evolutionOwner.skillLlm; },
+      get embedder() { return evolutionOwner.embedder; },
       traceMeta: this.traceMeta.bind(this),
       namespaceIdFromMemory,
       buildMemory: (input) => this.buildMemory(input as Parameters<MemoryService["buildMemory"]>[0]),
@@ -499,6 +689,8 @@ export class MemoryService {
       titleFromImportTrace,
       memoryAddTags,
       memoryAddKey,
+      repairManualSkillsForSource: (sourceAgentId, at) => this.agentSkills.repairLegacyManualSkills(at, 200, sourceAgentId),
+      upsertImportedSkill: (memory, at, options) => this.agentSkills.upsertMemoryAdd(memory, at, options),
       toolCallsFromUnknown,
       renderTraceMemoryValue,
       buildMemory: (input) => this.buildMemory(input as Parameters<MemoryService["buildMemory"]>[0]),
@@ -513,6 +705,15 @@ export class MemoryService {
       processing: this.repos.processing,
       runtime: this.repos.runtime
     });
+    this.agentSkills = new AgentSkillLibrary({
+      repos: this.repos,
+      nowIso,
+      embedAfterCapture: () => importJobOwner.config.algorithm.capture.embedAfterCapture,
+      resolveUserId: (request) => this.resolveContext(request).userId,
+      buildMemory: (input) => this.buildMemory(input as Parameters<MemoryService["buildMemory"]>[0]),
+      enqueueJob: (input) => this.enqueueJob(input),
+      namespaceIdFromMemory
+    });
     const embeddingJobOwner = this;
     this.embeddingJobs = new EmbeddingJobProcessor({
       repos: this.repos,
@@ -526,6 +727,11 @@ export class MemoryService {
       appendEmbeddingRetryChange: this.workerHandlers.appendEmbeddingRetryChange,
       summarizeTraceForCapture: this.evolutionJobs.summarizeTraceForCapture.bind(this.evolutionJobs),
       decideTurnMemoryForCapture: this.evolutionJobs.decideTurnMemoryForCapture.bind(this.evolutionJobs),
+      buildTurnJudgeSnapshot: this.evolutionJobs.buildTurnJudgeSnapshot.bind(this.evolutionJobs),
+      judgeTurnForCapture: this.evolutionJobs.judgeTurnForCapture.bind(this.evolutionJobs),
+      applyTurnJudgment: (input) => this.sessionTurns.applyTurnJudgment(input),
+      withEpisodeSelection: (context, operation) => this.sessionTurns.withEpisodeSelection(context, operation),
+      turnJudgeKeepInput: () => this.config.algorithm.session.turnJudgeKeepInput,
       finalizeClosedEpisode: (episode, at) => this.workerHandlers.finalizeClosedEpisode(episode, at, "capture_decided")
     });
     const observationOwner = this;
@@ -547,6 +753,11 @@ export class MemoryService {
     });
     const workerRunnerOwner = this;
     this.workerRunner = new WorkerRunner({
+      concurrency: this.concurrency,
+      observer: this.workerMetrics,
+      prepareExecution: this.prepareWorkerExecution.bind(this),
+      prepareExecutionBatch: this.prepareWorkerExecutionBatch.bind(this),
+      onTurnJudgeDeadLetter: (job) => this.embeddingJobs.markTurnJudgeFailed(job),
       repos: this.repos,
       get embedder() { return workerRunnerOwner.embedder; },
       get capture() { return workerRunnerOwner.config.algorithm.capture; },
@@ -558,27 +769,65 @@ export class MemoryService {
       memoryBudgetNextWakeAtMs: () => this.tokenBudgetLedger.nextWakeAtMs(),
       memoryBudgetNextReconcileAtMs: () => this.nextAppBudgetReconcileAtMs(),
       summaryModelConfigured: () => workerRunnerOwner.llm.isConfigured(),
+      configurationFingerprint: () => {
+        const config = workerRunnerOwner.effectiveModelConfig();
+        return stableHash({ summary: config.summary, evolution: config.evolution,
+          embedding: config.embedding, roleRouting: config.roleRouting });
+      },
+      beforeRun: async request => {
+        await this.ensureAppBudgetReconciled();
+        // Run upgrade planning inside the shared worker entry so stop and scoped
+        // requests retain the same boundary as ordinary durable work.
+        if (request && this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding() && !request.targetMemoryIds) {
+          this.embeddingUpgradeInFlight ??= this.withModelTaskContext(() => this.embeddingMaintenance().resumeUpgrade())
+            .finally(() => { this.embeddingUpgradeInFlight = undefined; });
+          await this.embeddingUpgradeInFlight;
+        }
+      },
+      maintenanceNextRunAtMs: () => this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding()
+        ? this.embeddingMaintenance().nextUpgradeAttemptAt() : undefined,
+      afterRun: async () => {
+        if (this.config.algorithm.enableMemoryAdd) await this.embeddingMaintenance().upgradeProgress();
+        this.reconcileAutomaticHistorySkills(nowIso());
+      },
+      canResumeCredits: async (jobType) => {
+        const configs = jobTypeBudgetRoles(jobType).map(role => role === "memory_summary" ? this.config.summary
+          : role === "memory_evolution" ? resolveEvolutionConfig(this.config) : this.config.embedding);
+        const platform = configs.filter(config => config.actualModelContext?.source === "account");
+        if (!platform.length) return true;
+        return accountHasCredits(platform[0]!);
+      },
       nowIso,
       encodeChangeCursor: this.encodeChangeCursor.bind(this),
       namespaceIdFromMemory,
       runWorkerNoWrite: this.runWorkerNoWrite.bind(this),
       restartFailedProcessing: this.restartFailedProcessing.bind(this),
       enqueueObservationBackfill: (limit, at) => this.observationMemory.backfill(limit, at),
-      previewPolicyEvidenceReconciliation: this.evolutionJobs.previewPolicyEvidenceReconciliation.bind(this.evolutionJobs),
-      reconcileOrphanedPolicies: this.evolutionJobs.reconcileOrphanedPolicies.bind(this.evolutionJobs),
+      l3FieldActive: () => this.l3FieldActive(),
+      recoverL3Startup: at => this.recoverL3Startup(at),
+      evolutionModelConfigured: () => workerRunnerOwner.skillLlm.isConfigured(),
+      previewPolicyEvidenceReconciliation: limit => finishStartupSteps(this.policyEvidence.preview(limit)),
+      reconcileOrphanedPolicies: (at, limit, report) => finishStartupSteps(this.policyEvidence.repair(at, report, limit)),
       enqueueJob: this.workerHandlers.enqueueJob,
       enqueueEmbeddingRetry: this.workerHandlers.enqueueEmbeddingRetry,
       appendJobChange: this.workerHandlers.appendJobChange,
       appendEmbeddingRetryChange: this.workerHandlers.appendEmbeddingRetryChange,
       jobHandlers: {
         processJob: (job) => this.withModelTaskContext(
-          () => this.workerHandlers.processJob(job)
+          async () => job.jobType === "episode_assignment"
+            ? this.sessionTurns.assignEpisode(job)
+            : job.jobType === "episode_finalize"
+              ? this.sessionTurns.finalizeAssignment(job)
+              : this.workerHandlers.processJob(job),
+          // Jobs without a conversation use stable correlation IDs across retries.
+          job.sessionId ?? job.targetMemoryId ?? job.episodeId ?? job.id
         )
       },
       embeddingJobs: this.embeddingJobs
     });
     this.episodeReadModel = new EpisodeReadModel({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
       assertMemorySearchEnabled: this.assertMemorySearchEnabled.bind(this),
       resolveContext: this.resolveContext.bind(this),
       requireSession: this.requireSession.bind(this),
@@ -586,6 +835,8 @@ export class MemoryService {
       assertSessionInScope: this.assertSessionInScope.bind(this),
       assertEpisodeInScope: this.assertEpisodeInScope.bind(this),
       assertMemoryInScope: this.assertMemoryInScope.bind(this),
+      assertPanelMemoryInScope: this.assertMemoryTenantScope.bind(this),
+      assertPanelEpisodeInScope: this.assertPanelEpisodeInScope.bind(this),
       namespaceForSession,
       readableMemoryIdKind,
       invalidArgument: (message) => new MemoryServiceError("invalid_argument", message),
@@ -608,7 +859,19 @@ export class MemoryService {
       assertMemoryInScope: this.assertMemoryInScope.bind(this),
       assertSessionInScope: this.assertSessionInScope.bind(this),
       requireOpenSession: this.requireOpenSession.bind(this),
-      ensureEpisode: this.ensureEpisode.bind(this),
+      ensureEpisode: (session, episodeId) => this.sessionTurns.captureEpisode(session, episodeId),
+      persistSkillEvent: (session, skillId, request) => {
+        const at = nowIso();
+        const turnId = request.turnId ?? `skill:${request.adapterId ?? ""}:${request.requestId ?? newId("event")}`;
+        const existing = this.repos.runtime.getRawTurnBySessionTurn(session.id, turnId);
+        if (existing) return existing;
+        const raw = this.repos.runtime.insertRawTurn({ id: `raw_${stableHash(`${session.id}:${turnId}`).slice(0, 20)}`,
+          userId: session.userId, sessionId: session.id, turnId, createdAt: at,
+          conversationId: session.conversationId, userText: `Use skill ${skillId}`, toolCalls: [], toolResults: [],
+          sourceMemoryIds: [skillId], usage: {}, messagePayload: { skill_use: { skillId, toolCallId: request.toolCallId } }, status: "observed" });
+        this.sessionTurns.queueAssignment(raw);
+        return raw;
+      },
       resolveSkillTrialEvidence: this.skillTrials.resolveSkillTrialEvidence.bind(this.skillTrials),
       encodeChangeCursor: this.encodeChangeCursor.bind(this),
       skillMetaFromMemory,
@@ -652,6 +915,7 @@ export class MemoryService {
     const retrievalOwner = this;
     this.retrieval = new RetrievalService({
       repos: this.repos,
+      writeTransaction: this.writeCaptureTransaction.bind(this),
       get config() { return retrievalOwner.config; },
       get llm() { return retrievalOwner.llm; },
       get skillLlm() { return retrievalOwner.skillLlm; },
@@ -671,6 +935,7 @@ export class MemoryService {
     const sessionTurnOwner = this;
     this.sessionTurns = new SessionTurnService({
       repos: this.repos,
+      writeTransaction: this.writeCaptureTransaction.bind(this),
       get config() { return sessionTurnOwner.config; },
       get llm() { return sessionTurnOwner.llm; },
       get skillLlm() { return sessionTurnOwner.skillLlm; },
@@ -690,6 +955,7 @@ export class MemoryService {
       maybeCreateDecisionRepair: this.feedbackExperience.maybeCreateDecisionRepair.bind(this.feedbackExperience),
       memoryAddEnabled: this.memoryAddEnabled.bind(this),
       memorySearchEnabled: this.memorySearchEnabled.bind(this),
+      l3FieldActive: () => this.l3FieldActive(),
       observeToolNoWrite: this.observeToolNoWrite.bind(this),
       openSessionNoWrite: this.openSessionNoWrite.bind(this),
       pendingTrialsForFeedback: this.skillTrials.pendingTrialsForFeedback.bind(this.skillTrials),
@@ -708,6 +974,7 @@ export class MemoryService {
         llm: this.skillLlm
       }),
       shouldDeferBudgetedEvolutionLlm: () => this.shouldDeferBudgetedEvolutionLlm(),
+      shouldDeferEpisodeSelection: () => this.isMemoryBudgetPaused() && this.memoryBudgetJobConsumes("episode_title"),
       firstLine,
       memoryLayersForIntent,
       turnStartMemoryLayers,
@@ -726,8 +993,30 @@ export class MemoryService {
       stringifyForMemory,
       withDuplicateFlag
     });
+    this.startLegacyCaptureMigration();
     serviceLogger.info("initialized", memoryConfigLogFields(this.config));
     this.tokenUsageRecorder.start();
+    this.workerMetrics.start();
+  }
+
+  private startLegacyCaptureMigration(): void {
+    if (this.legacyCaptureMigration || !this.memoryAddEnabled()) return;
+    this.legacyCapturesFailed = false;
+    const steps = this.sessionTurns.migrateLegacyCaptures((id, error) => {
+      this.legacyCapturesFailed = true;
+      serviceLogger.error("capture.legacy_command_failed", { id, ...memoryErrorFields(error) });
+    });
+    const signal = this.options.startupSignal
+      ? AbortSignal.any([this.options.startupSignal, this.budgetAbort.signal])
+      : this.budgetAbort.signal;
+    const migration = runStartupSteps(steps, signal);
+    this.legacyCaptureMigration = migration;
+    void migration.then(
+      () => { this.legacyCaptureMigration = undefined; },
+      error => {
+        if (!signal.aborted) serviceLogger.error("capture.legacy_migration_failed", memoryErrorFields(error));
+      }
+    );
   }
 
   stopTokenUsageDelivery(): void {
@@ -735,12 +1024,33 @@ export class MemoryService {
   }
 
   async stop(): Promise<void> {
-    if (this.closing) {
-      return;
-    }
+    this.modelTasks.assertCanStop();
+    const stopped = this.workerRunner.stop();
+    if (this.stopping) return this.stopping;
     this.closing = true;
     this.tokenUsageRecorder.stop();
     this.budgetAbort.abort();
+    // Close request admission synchronously before the worker releases provider
+    // slots, then keep storage alive through complete foreground business work.
+    const modelsStopped = this.modelTasks.stop();
+    const requestsStopped = this.concurrency.close();
+    this.panelBrowse?.clear();
+    this.panelStats?.stop();
+    this.panelOverviewStats?.stop();
+    this.panelWrites.close();
+    clearTimeout(this.panelWarmupTimer);
+    const readerStopped = this.panelReader?.stop();
+    // A display-only scan is safe to recompute and must not keep running while
+    // other accepted work drains during shutdown.
+    this.embeddingMaintenanceReader.cancelDiscardableStats();
+    this.stopping = Promise.all([stopped, modelsStopped, requestsStopped, readerStopped, this.legacyCaptureMigration?.catch(() => {}), this.skillMaintenance]).then(async () => {
+      // Reads that a maintenance run depends on get a bounded grace period before
+      // the worker is terminated, so shutdown cannot hang on a stuck scan.
+      await this.embeddingMaintenanceReader.stop();
+      this.stopConcurrencyMetrics();
+      this.workerMetrics.stop();
+    });
+    return this.stopping;
   }
 
   private createConfiguredMemoryLlm(config: MemmyConfig, modelRole: MemoryLlmModelRole): LlmClient {
@@ -748,7 +1058,8 @@ export class MemoryService {
       modelRole === "memory_summary" ? config.summary : resolveEvolutionConfig(config),
       {
         modelRole,
-        usageRecorder: this.tokenUsageRecorder
+        fallbackSessionId: this.fallbackSessionId,
+        usageRecorder: this.modelUsageSink
       }
     );
   }
@@ -759,6 +1070,17 @@ export class MemoryService {
       operation: event.operation,
       totalTokens: event.usage.totalTokens
     });
+  }
+
+  private observeModelTokens(event: MemoryModelUsageEvent): void {
+    try {
+      const descriptor = providerDescriptor({ provider: event.provider, endpoint: event.endpoint, model: event.model,
+        actualModelContext: event.actualModelContext }, this.concurrency.limits);
+      observeWorker(this.workerMetrics, { type: "tokens", kind: event.kind === "memory_summary" ? "summary"
+        : event.kind === "memory_evolution" ? "evolution" : "embedding",
+        providerKey: descriptor.providers[0]!.key, modelKey: descriptor.providers.at(-1)!.key,
+        inputTokens: event.usage.inputTokens, outputTokens: event.usage.outputTokens, totalTokens: event.usage.totalTokens });
+    } catch { /* Diagnostics must not change token persistence or budget accounting. */ }
   }
 
   private budgetModelSources(): MemoryBudgetModelSources {
@@ -778,6 +1100,10 @@ export class MemoryService {
 
   private memoryBudgetJobConsumes(jobType: string): boolean {
     return jobTypeConsumesMemoryBudget(jobType, this.budgetModelSources());
+  }
+
+  private shouldDeferBudgetedEmbedding(): boolean {
+    return this.isMemoryBudgetPaused() && this.memoryBudgetJobConsumes("embedding");
   }
 
   private shouldDeferBudgetedEvolutionLlm(): boolean {
@@ -854,6 +1180,14 @@ export class MemoryService {
     this.appBudgetReconcile.settledListener = listener;
   }
 
+  setWorkerStartupBarrier(prepare?: () => Promise<void>): void {
+    this.beforeWorkerRun = prepare;
+  }
+
+  setCapturePendingListener(listener?: () => void): void {
+    this.capturePendingListener = listener;
+  }
+
   setPersistRecoveredListener(listener?: () => void): void {
     this.persistRecoveredListener = listener;
   }
@@ -885,18 +1219,20 @@ export class MemoryService {
     ]);
   }
 
+  private effectiveModelConfig(): MemmyConfig {
+    return this.options.configPath || this.options.configLoader
+      ? (this.options.configLoader ?? loadMemmyConfig)(this.options.configPath).config
+      : this.config;
+  }
+
   private resolveModelTaskContext(): MemoryModelTaskContext {
-    const taskConfig = cloneMemmyConfig(
-      this.options.configPath || this.options.configLoader
-        ? (this.options.configLoader ?? loadMemmyConfig)(this.options.configPath).config
-        : this.config
-    );
+    const taskConfig = cloneMemmyConfig(this.effectiveModelConfig());
     const summary = this.options.llm
       ?? this.createConfiguredMemoryLlm(taskConfig, "memory_summary");
     const evolution = this.options.skillLlm
       ?? this.createConfiguredMemoryLlm(taskConfig, "memory_evolution");
     const embedding = this.options.embedder ?? createEmbedder(taskConfig.embedding, {
-      usageRecorder: this.tokenUsageRecorder
+      usageRecorder: this.modelUsageSink
     });
     freezeModelSelectionConfig(taskConfig);
     return {
@@ -907,8 +1243,72 @@ export class MemoryService {
     };
   }
 
-  private withModelTaskContext<T>(operation: () => T): T {
-    return this.modelTasks.run(operation);
+  private prepareWorkerExecutionBatch(): (work: FairClaimedWork) => PreparedWorkerExecution {
+    // One synchronous fill observes one configuration snapshot. Provider work is
+    // still resolved per candidate; injected runner factories may vary per work.
+    const context = this.modelTasks.snapshot();
+    return work => this.prepareWorkerExecution(work, context);
+  }
+
+  private prepareWorkerExecution(work: FairClaimedWork, snapshot?: MemoryModelTaskContext): PreparedWorkerExecution {
+    let roles: readonly ("summary" | "evolution" | "embedding")[];
+    try {
+      roles = jobPolicyRegistry.resolve({ jobType: work.queue === "main" ? work.job.jobType : "embedding_retry" }).concurrency.providerRoles;
+    } catch (error) {
+      if (!(error instanceof UnknownJobPolicyError)) throw error;
+      // Unregistered jobs are admitted only for controlled dead-letter cleanup.
+      return { providers: [], run: operation => operation() };
+    }
+    const context = snapshot ?? this.modelTasks.snapshot();
+    let cached = this.workerExecutionSnapshots.get(context);
+    if (!cached) {
+      cached = { batchKey: workerModelBatchKey([context.summary.config, context.evolution.config, context.embedding.config]), providers: new Map() };
+      this.workerExecutionSnapshots.set(context, cached);
+    }
+    const roleKey = roles.join("/");
+    let providers = cached.providers.get(roleKey);
+    if (!providers) {
+      providers = roles.flatMap(role => providerDescriptor(context[role].config, this.concurrency.limits).providers);
+      cached.providers.set(roleKey, providers);
+    }
+    return {
+      providers,
+      embedding: roles.includes("embedding"),
+      batchKey: cached.batchKey,
+      run: operation => this.modelTasks.runWith(context, operation)
+    };
+  }
+
+  notifyWorkerWorkAvailable(): void {
+    this.workerRunner.notifyWorkAvailable();
+  }
+
+  /** Source producers share the global background budget, without inheriting
+   * a model permit: any foreground request still admits its own providers. */
+  async withAgentSourceScanPermit<T>(sourceIds: string | readonly string[], signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+    const scopeKeys = [...new Set(typeof sourceIds === "string" ? [sourceIds] : sourceIds)]
+      .map(sourceId => `agent-source-scan:${sourceId}`);
+    for (;;) {
+      signal.throwIfAborted();
+      if (this.stopping) throw new Error("Memory service is stopping");
+      const permit = this.concurrency.tryAcquire({ resourceClass: "scan", providers: [],
+        scopeKeys });
+      if (permit) {
+        try { signal.throwIfAborted(); return await operation(); }
+        finally { permit.release(); }
+      }
+      await new Promise<void>((resolve, reject) => {
+        const finish = () => { unsubscribe(); signal.removeEventListener("abort", canceled); resolve(); };
+        const canceled = () => { unsubscribe(); signal.removeEventListener("abort", canceled); reject(signal.reason); };
+        const unsubscribe = this.concurrency.subscribe(finish);
+        signal.addEventListener("abort", canceled, { once: true });
+        if (signal.aborted) canceled();
+      });
+    }
+  }
+
+  private withModelTaskContext<T>(operation: () => T, sessionId?: string): T {
+    return this.modelTasks.run(operation, sessionId);
   }
 
   private memoryAddEnabled(): boolean {
@@ -919,6 +1319,58 @@ export class MemoryService {
     return this.mode !== "cloud" &&
       this.memoryAddEnabled() &&
       this.storageCapabilities().backendId === "sqlite-local";
+  }
+
+  private l3FieldActive(): boolean {
+    return isL3FieldCognitionActive(this.config, this.storageCapabilities(), this.mode);
+  }
+
+  private l3FieldEnvironmentCache?: L3FieldEnvironment;
+
+  /** New L3 profiles at session start and compaction: rescan the session's project, re-probe the machine. */
+  private requestL3FieldProfiles(session: SessionRecord): void {
+    if (!this.memoryAddEnabled()) return;
+    const units = resolveSessionUnits(this.repos, this.l3FieldEnvironment(), session);
+    if (units.project?.unit.checkoutRoot) {
+      this.projectEnvironment.requestL3UnitProfile({
+        userId: session.userId,
+        unitKey: units.project.unit.unitKey,
+        checkoutRoot: units.project.unit.checkoutRoot
+      });
+    }
+    void this.refreshL3MachineProfile(units.machine.unitKey);
+  }
+
+  /** At most once per ten minutes per machine; the profile is rewritten only when the probe changed. */
+  private async refreshL3MachineProfile(unitKey: string): Promise<void> {
+    const now = Date.now();
+    if (now - (this.l3MachineProfileRefreshedAt.get(unitKey) ?? 0) < 10 * 60_000) return;
+    this.l3MachineProfileRefreshedAt.set(unitKey, now);
+    try {
+      // A reset (snapshot deleted) while probing makes this probe stale; it must not bring the profile back.
+      const resetBefore = this.repos.l3Field.getUnit(unitKey)?.deletedAt;
+      const probe = await (this.options.l3MachineProbe ?? probeMachine)();
+      // The service may have stopped, or memory writes been turned off, while the probe ran.
+      if (this.closing || !this.memoryAddEnabled()) return;
+      const fingerprint = machineProfileFingerprint(probe);
+      this.repos.transaction(() => {
+        const unit = this.repos.l3Field.getUnit(unitKey);
+        if (!unit || unit.deletedAt !== resetBefore || unit.profileFingerprint === fingerprint) return;
+        this.repos.l3Field.setProfile(unitKey, { text: renderMachineProfile(probe), fingerprint });
+        this.repos.l3Field.refreshSnapshot(unitKey);
+      });
+    } catch {
+      // A failed probe leaves the old profile; the next session start tries again.
+      this.l3MachineProfileRefreshedAt.delete(unitKey);
+    }
+  }
+
+  private l3FieldEnvironment(): L3FieldEnvironment {
+    this.l3FieldEnvironmentCache ??= this.options.l3FieldEnvironment?.() ?? {
+      machineId: deriveWorkspaceHostId(getOrCreateInstallationId({ env: process.env })),
+      homeDir: homedir()
+    };
+    return this.l3FieldEnvironmentCache;
   }
 
   private memorySearchEnabled(): boolean {
@@ -957,6 +1409,8 @@ export class MemoryService {
     };
     return {
       ok: schema.version > 0 && ![summary, evolution, embedding].some((model) => Boolean(model.lastError)),
+      status: "ready",
+      creditPaused: this.repos.runtime.creditPausedJobs(1).length > 0 || this.repos.runtime.creditPausedEmbeddingRetries(1).length > 0,
       serviceVersion: PROJECT_VERSION,
       ...(MEMORY_RUNTIME_BUILD_ID ? { buildId: MEMORY_RUNTIME_BUILD_ID } : {}),
       protocolVersion: MEMORY_PROTOCOL_VERSION,
@@ -968,6 +1422,7 @@ export class MemoryService {
       storage: {
         ...backend,
         schemaVersion: String(schema.version),
+        targetSchemaVersion: schema.version,
         ready: schema.version > 0,
         lastMigrationId: schema.lastMigrationId
       },
@@ -1065,15 +1520,27 @@ export class MemoryService {
     const changed = stableStringify(previousConfig) !== stableStringify(nextConfig);
     const requiresRestart = stableStringify(previousConfig.storage) !== stableStringify(nextConfig.storage);
     const reloadedAt = nowIso();
+    const l3FieldWasActive = this.l3FieldActive();
 
     this.config = nextConfig;
+    Atomics.store(this.maintenanceWriteEnabled, 0, Number(this.memoryAddEnabled()));
+    if (!previousConfig.algorithm.enableMemoryAdd && this.memoryAddEnabled()) {
+      this.startLegacyCaptureMigration();
+      void this.scheduleSkillMaintenance("retrieval", this.budgetAbort.signal);
+    }
     this.tokenBudgetLedger.setLimits(this.config.tokenBudget);
     this.appBudgetReconcile.succeeded = false;
     this.appBudgetReconcile.nextAttemptAtMs = 0;
     this.startAppBudgetReconcile();
     if (!requiresRestart && request.restartFailedProcessing !== false) {
+      this.workerRunner.resumeJobsAfterConfigurationChange();
       this.restartFailedProcessing(reloadedAt);
+      for (const { before, after } of this.repos.runtime.requeueFailedEpisodeAssignments(reloadedAt)) this.workerHandlers.appendJobChange(after, "queued", before);
+      this.capturePendingListener?.();
     }
+    // Turned on without a restart: flushes that ran while it was off did not freeze, so hand those turns over now.
+    if (!l3FieldWasActive) this.armPendingL3Flushes();
+    this.workerRunner.notifyWorkAvailable();
     serviceLogger.info("config.reloaded", {
       changed,
       requiresRestart,
@@ -1134,22 +1601,31 @@ export class MemoryService {
     if (!this.memoryAddEnabled()) {
       return scopedRun();
     }
+    // Recall responses depend on this gate. Do not replay a pre-gate response
+    // or a response produced while the opposite setting was active.
+    const recallPolicyKey = operation === "turn.start" || operation === "memory.search"
+      ? `:user-memory-recall:${this.config.algorithm.enableUserMemoryRecall === true}`
+      : "";
     const idempotencyKey = request.adapterId && request.requestId
-      ? `${operation}:${request.adapterId}:${request.requestId}`
+      ? `${operation}:${request.adapterId}:${request.requestId}${recallPolicyKey}`
       : undefined;
     if (!idempotencyKey) {
       return scopedRun();
     }
     const requestHash = stableHash({ operation, fingerprint });
-    const existing = this.repos.runtime.getIdempotency(idempotencyKey);
+    const currentAgentId = this.resolveContext(request).namespace.source;
+    const existing = this.repos.runtime.getIdempotency(idempotencyKey, currentAgentId);
     if (existing) {
       if (existing.requestHash !== requestHash) {
         throw new MemoryServiceError("conflict", "idempotency key reused with different request body");
       }
       return withDuplicateFlag(existing.response) as T;
     }
-    const response = await scopedRun();
-    this.repos.runtime.saveIdempotency(idempotencyKey, requestHash, response);
+    const result = await scopedRun();
+    const response = operation === "memory.search" || operation === "turn.start"
+      ? this.retrieval.refreshImportedSkillResponse(result, request, operation === "turn.start" ? "turn_start" : "search")
+      : this.repos.runtime.sanitizeIdempotencyResponse(idempotencyKey, result, currentAgentId) as T;
+    this.repos.runtime.saveIdempotency(idempotencyKey, requestHash, response, nowIso(), currentAgentId);
     return response;
   }
 
@@ -1240,7 +1716,10 @@ export class MemoryService {
     serverTime: string;
   } {
     const response = this.sessionTurns.openSession(this.withTimeZone(request));
-    if (this.projectEnvironmentScanEnabled() && response.projectId) {
+    if (this.l3FieldActive()) {
+      // With memory writes off the session is not stored, and profiles are writes anyway.
+      if (this.memoryAddEnabled()) this.requestL3FieldProfiles(this.requireSession(response.sessionId));
+    } else if (this.projectEnvironmentScanEnabled() && response.projectId) {
       const session = this.requireSession(response.sessionId);
       const scope = this.repos.l3WorldModels.getScope(session.userId, response.projectId);
       if (scope?.workspaceUri && isLocalWorkspaceUri(scope.workspaceUri)) {
@@ -1283,6 +1762,117 @@ export class MemoryService {
     return this.repos.l3WorldModels.traceHead(sessionId);
   }
 
+  /** Stores the desktop app's selected project folders; kept regardless of the L3 field cognition flag. */
+  replaceL3UserProjects(request: L3UserProjectsReplaceRequest): L3UserProjectsReplaceResponse {
+    const userId = normalizeNamespace(request.namespace).userId;
+    const at = nowIso();
+    this.repos.transaction(() => {
+      this.repos.l3Field.replaceUserProjects(userId, request.projects, at);
+      this.repos.l3Field.setStandaloneRoots(userId, request.standaloneRoots ?? [], at);
+    });
+    return { count: request.projects.length, serverTime: at };
+  }
+
+  /**
+   * End of an agent-source scan pass: freeze what the pass added to each touched Session into new-L3
+   * batches, through the same entry Hook Session boundaries use. Only database rows are written (no
+   * model call), so the scan never waits on L3; a pass with nothing new freezes nothing. With the new
+   * L3 off, scans stay out of L3 as before.
+   */
+  freezeScannedL3Sessions(sessionIds: readonly string[]): number {
+    if (!this.memoryAddEnabled() || !this.l3FieldActive()) return 0;
+    let batches = 0;
+    for (const sessionId of new Set(sessionIds)) {
+      const session = this.repos.runtime.getSession(sessionId);
+      if (!session || session.meta.l3_world_model_protocol_version !== 2) continue;
+      batches += this.repos.l3WorldModels.freezeBatches({ sessionId, trigger: "scan_pass" }).batchIds.length;
+    }
+    return batches;
+  }
+
+  /**
+   * A scan or hosted import finished: freeze the scanned Sessions it touched. Capturing a scanned turn
+   * keeps the conversation's earlier owner even after an account switch. Device ownership is not
+   * source authority: every Session must still match the caller's source and profile.
+   */
+  freezeScanSessions(request: L3ScanSessionsFreezeRequest): L3ScanSessionsFreezeResponse {
+    const namespace = normalizeNamespace(request.namespace);
+    const owned = request.sessionIds.filter((id) => {
+      const session = this.repos.runtime.getSession(id);
+      if (!session) return false;
+      if (session.source !== namespace.source || session.profileId !== namespace.profileId) return false;
+      return session.userId === namespace.userId || session.userId === request.namespace.userId ||
+        session.meta.work_memory_disabled === true;
+    });
+    return { batches: this.freezeScannedL3Sessions(owned), serverTime: nowIso() };
+  }
+
+  /** Rerun entry for the new L3 only; dead letters of the old pipeline are not rerun. */
+  retryFailedL3Batches(request: L3FailedBatchesRetryRequest): L3FailedBatchesRetryResponse {
+    this.assertMemoryAddEnabled();
+    const userId = normalizeNamespace(request.namespace).userId;
+    const at = nowIso();
+    const before = new Map(this.repos.runtime.listJobs("dead_letter", 10_000, userId).map((job) => [job.id, job]));
+    const requeued = this.repos.l3Field.requeueDeadLetterBatches(userId, at);
+    for (const id of requeued) {
+      const after = this.repos.runtime.getJob(id);
+      if (after) this.workerHandlers.appendJobChange(after, "queued", before.get(id));
+    }
+    return { requeued: requeued.length, serverTime: at };
+  }
+
+  /**
+   * Worker startup (and after an import): turns not yet handed to the new L3 get someone responsible
+   * for them, also when the process stopped before a scan's hand-off or the data came from a backup.
+   * An open Session gets its idle flush armed; a closed one, which will not close again, is frozen
+   * now. Nothing while the new L3 is off.
+   */
+  armPendingL3Flushes(): number {
+    return finishStartupSteps(this.pendingL3FlushSteps());
+  }
+
+  private *pendingL3FlushSteps(): Generator<void, number> {
+    if (!this.l3FieldActive() || !this.memoryAddEnabled()) return 0;
+    let pending = 0;
+    for (const sessions of this.repos.l3WorldModels.recoverySessionPages(32)) {
+      for (const session of sessions) {
+        let counted = false;
+        for (;;) {
+          if (!this.l3FieldActive() || !this.memoryAddEnabled()) return pending;
+          const result = this.repos.transaction(() => this.repos.l3WorldModels.recoverUnfrozenSession(
+            session.id, at => this.workMemory.armIdleFlush(session.id, at)
+          ));
+          if (result.pending && !counted) { pending++; counted = true; }
+          if (result.pending) yield;
+          if (!result.more) break;
+        }
+      }
+      yield;
+    }
+    return pending;
+  }
+
+  private *recoverL3Startup(at: string): Generator<void> {
+    const limit = 32;
+    const before = new Date(Date.parse(at) - this.config.algorithm.l3FieldCognition.inactiveRetentionDays * 86_400_000).toISOString();
+    while (this.memoryAddEnabled() && this.repos.l3Field.purgeInactive(before, limit) === limit) yield;
+
+    while (this.memoryAddEnabled() && this.l3FieldActive()) {
+      const count = this.repos.transaction(() => {
+        const previous = new Map<string, EvolutionJobRecord | undefined>();
+        const ids = this.repos.l3Field.requeueDeadLetterBatchesOnce(at, limit, id => previous.set(id, this.repos.runtime.getJob(id)));
+        for (const id of ids) {
+          const after = this.repos.runtime.getJob(id);
+          if (after) this.workerHandlers.appendJobChange(after, "queued", previous.get(id));
+        }
+        return ids.length;
+      });
+      yield;
+      if (count < limit) break;
+    }
+    yield* this.pendingL3FlushSteps();
+  }
+
   l3WorldModelBoundary(
     sessionId: string,
     request: L3WorldModelBoundaryRequest
@@ -1305,7 +1895,9 @@ export class MemoryService {
     if (!result.throughTraceSeq) {
       throw new MemoryServiceError("conflict", "through L1 memory was not registered");
     }
-    if (
+    if (request.trigger === "token_compaction" && this.l3FieldActive()) {
+      this.requestL3FieldProfiles(session);
+    } else if (
       request.trigger === "token_compaction" &&
       this.projectEnvironmentScanEnabled() &&
       session.projectId
@@ -1335,10 +1927,13 @@ export class MemoryService {
     if (session.status !== "open") {
       throw new MemoryServiceError("conflict", "l3_world_model_session_not_open");
     }
+    if (this.l3FieldActive()) {
+      return loadL3FieldContext(this.repos, this.l3FieldEnvironment(), session, { readOnly: !this.memoryAddEnabled() });
+    }
     return this.l3WorldModelContextReadModel.load(session);
   }
 
-  compactSession(sessionId: string, request: SessionCompactRequest = {}): {
+  async compactSession(sessionId: string, request: SessionCompactRequest = {}): Promise<{
     memorySnapshot: {
       summary: string;
       sourceTurnIds: string[];
@@ -1352,8 +1947,11 @@ export class MemoryService {
     syncCursor?: string;
     jobs: JobRef[];
     serverTime: string;
-  } {
-    return this.sessionTurns.compactSession(sessionId, this.withTimeZone(request));
+  }> {
+    return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
+      { userText: request.summary ?? "" },
+      () => this.sessionTurns.compactSession(sessionId, this.withTimeZone(request))
+    ), sessionId), sessionId);
   }
 
   async startTurn(request: TurnStartRequest & Record<string, unknown>): Promise<{
@@ -1374,22 +1972,69 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    return this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)));
+    const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
+    return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
   }
 
-  completeSourceTurn(request: SourceTurnCompleteRequest): SourceTurnCompleteResponse {
-    // Native scans have no Hook envelope. Use the configured owner only when
-    // the request (including authenticated scope) did not provide one.
-    const response = this.sessionTurns.completeSourceTurn(this.withTimeZone({
-      ...request,
-      namespace: {
-        source: request.sourceTurn?.source,
-        profileId: request.sourceTurn?.profileId,
-        sessionKey: request.sourceTurn?.conversationId,
-        ...request.namespace,
-        userId: request.namespace?.userId ?? this.config.userId
+  /** Keep a session write and its idempotency response between maintenance transactions. */
+  async withForegroundWrite<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const admission = signal ? AbortSignal.any([signal, this.budgetAbort.signal]) : this.budgetAbort.signal;
+    const release = await this.panelWrites.acquire(admission);
+    try {
+      admission.throwIfAborted();
+      return await operation();
+    } finally {
+      release();
+    }
+  }
+
+  private writeCaptureTransaction<T>(operation: () => T, signal?: AbortSignal): Promise<T> {
+    return this.panelWrites.run(async () => this.repos.transaction(operation),
+      signal ? AbortSignal.any([signal, this.budgetAbort.signal]) : this.budgetAbort.signal);
+  }
+
+  private async acceptCapture<T>(execute: () => Promise<T>, sessionId?: string, source?: SourceTurnCompleteRequest["sourceTurn"]): Promise<T> {
+    // An accepted legacy command precedes live writes to its session. Unrelated sessions can write between commits.
+    if ((this.legacyCaptureMigration || this.legacyCapturesFailed) && this.memoryAddEnabled()
+      && this.sessionTurns.hasLegacyCapturesFor(sessionId, source)) {
+      await this.legacyCaptureMigration;
+      if (this.memoryAddEnabled() && this.sessionTurns.hasLegacyCapturesFor(sessionId, source)) {
+        throw new MemoryServiceError("memory_upgrading", "An earlier capture for this session is awaiting recovery");
       }
-    }));
+    }
+    const result = await execute();
+    this.capturePendingListener?.();
+    return result;
+  }
+
+  async completeSourceTurn(request: SourceTurnCompleteRequest,
+    signalOrScheduled?: AbortSignal | (() => void), onEvolutionScheduled?: () => void): Promise<SourceTurnCompleteResponse> {
+    const signal = typeof signalOrScheduled === "function" ? undefined : signalOrScheduled;
+    const notifyEvolution = typeof signalOrScheduled === "function" ? signalOrScheduled : onEvolutionScheduled;
+    let recoveredEvolutionScheduled = false;
+    // Hooks and native scans share the device owner; authenticated namespace remains a read boundary.
+    const response = await this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
+      { userText: request.query, turnId: request.sourceTurn?.turnId },
+      () => this.sessionTurns.completeSourceTurn(this.withTimeZone({
+        ...request,
+        namespace: {
+          source: request.sourceTurn?.source,
+          profileId: request.sourceTurn?.profileId,
+          sessionKey: request.sourceTurn?.conversationId,
+          ...request.namespace,
+          userId: DEVICE_MEMORY_OWNER
+        }
+      }), () => { recoveredEvolutionScheduled = true; }), signal
+    ), request.sessionId ?? (request.sourceTurn
+      ? `${request.sourceTurn.source}:${request.sourceTurn.profileId}:${request.sourceTurn.conversationId}` : undefined)), request.sessionId, request.sourceTurn);
+    // Full scans are an explicit recovery action. Hooks and incremental scans
+    // must not repeatedly restart a terminal failure without user intervention.
+    if (isExplicitHistoryRecovery(request) && response.status === "existing") {
+      const ids = response.result?.l1MemoryIds ?? (response.legacyImportMemoryId ? [response.legacyImportMemoryId] : []);
+      for (const id of ids) {
+        if (this.retryFailedMemoryProcessingOnScan(id, request)) recoveredEvolutionScheduled = true;
+      }
+    }
     serviceLogger.info("source_turn.complete", {
       source: request.sourceTurn?.source,
       profileId: request.sourceTurn?.profileId,
@@ -1403,11 +2048,16 @@ export class MemoryService {
       rawTurnId: response.result?.rawTurnId,
       l1MemoryIds: response.result?.l1MemoryIds
     });
+    // Publish only after capture acceptance and its outer transaction have completed.
+    if (recoveredEvolutionScheduled) notifyEvolution?.();
     return response;
   }
 
-  completeTurn(turnId: string, request: TurnCompleteRequest & Record<string, unknown>): CompleteTurnResponse {
-    return this.sessionTurns.completeTurn(turnId, this.withTimeZone(request));
+  async completeTurn(turnId: string, request: TurnCompleteRequest & Record<string, unknown>, signal?: AbortSignal): Promise<CompleteTurnResponse> {
+    return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
+      { userText: request.query, turnId },
+      () => this.sessionTurns.completeTurn(turnId, this.withTimeZone(request)), signal
+    ), request.sessionId), request.sessionId);
   }
 
   async observeTool(input: ToolObserveRequest): Promise<{
@@ -1419,11 +2069,11 @@ export class MemoryService {
     syncCursor?: string;
     serverTime: string;
   }> {
-    return this.withModelTaskContext(() => this.sessionTurns.observeTool(this.withTimeZone(input)));
+    return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.observeTool(this.withTimeZone(input)), input.sessionId), input.sessionId);
   }
 
 
-  subagentStart(input: SubagentStartRequest): {
+  async subagentStart(input: SubagentStartRequest): Promise<{
     ok: true;
     eventId: string;
     childSessionId?: string;
@@ -1431,12 +2081,18 @@ export class MemoryService {
     changeSeq: number;
     syncCursor: string;
     serverTime: string;
-  } {
-    return this.sessionTurns.subagentStart(this.withTimeZone(input));
+  }> {
+    return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
+      { userText: input.task ?? "" },
+      () => this.sessionTurns.subagentStart(this.withTimeZone(input))
+    ), input.sessionId), input.sessionId);
   }
 
-  subagentComplete(input: SubagentCompleteRequest): CompleteTurnResponse {
-    return this.sessionTurns.subagentComplete(this.withTimeZone(input));
+  async subagentComplete(input: SubagentCompleteRequest): Promise<CompleteTurnResponse> {
+    return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
+      { userText: input.summary ?? "Subagent completed" },
+      () => this.sessionTurns.subagentComplete(this.withTimeZone(input))
+    ), input.sessionId), input.sessionId);
   }
 
   async repairSuggestion(input: RepairSuggestionRequest): Promise<{
@@ -1452,7 +2108,7 @@ export class MemoryService {
     reason?: string;
     sourceMemoryIds: string[];
   }> {
-    return this.withModelTaskContext(() => this.sessionTurns.repairSuggestion(this.withTimeZone(input)));
+    return this.withModelTaskContext(() => this.sessionTurns.repairSuggestion(this.withTimeZone(input)), input.sessionId);
   }
 
   async search(request: InternalMemorySearchRequest): Promise<{
@@ -1478,7 +2134,7 @@ export class MemoryService {
     verbose: boolean;
     serverTime: string;
   }> {
-    return this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)));
+    return this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId);
   }
 
 
@@ -1517,6 +2173,45 @@ export class MemoryService {
     readOnlyInjectionProfile: "all" | "experience" | "skill" | "skill_experience";
   } {
     return this.retrieval.retrievalTuningConfig();
+  }
+
+  /** Whether the imported Skills of a source Agent were archived because the user disconnected it. */
+  agentSkillsDisconnected(sourceAgentId: string): boolean {
+    return this.agentSkills.isDisconnected(sourceAgentId);
+  }
+
+  agentSkillConnectionState(sourceAgentId: string): "connected" | "disconnected" | undefined {
+    return this.agentSkills.connectionState(sourceAgentId);
+  }
+
+  agentSkillConnectionEvent(sourceAgentId: string) {
+    return this.agentSkills.connectionEvent(sourceAgentId);
+  }
+
+  /** Brings the imported Skills of one source Agent in line with one scan of that Agent. */
+  reconcileAgentSkills(request: AgentSkillReconcileRequest): AgentSkillReconcileResult {
+    if (typeof request.sourceAgentId !== "string" || !request.sourceAgentId.trim()) {
+      throw new MemoryServiceError("invalid_argument", "agent skill reconcile requires sourceAgentId");
+    }
+    if (!Array.isArray(request.skills)) {
+      throw new MemoryServiceError("invalid_argument", "agent skill reconcile requires skills");
+    }
+    // Connection authorization remains manageable while memory capture is disabled.
+    const connectionOnly = request.complete === false && request.skills.length === 0
+      && request.registrations === undefined && request.registrationsComplete !== true
+      && (request.connectionState === "connected" || request.connectionState === "disconnected" || request.disconnected === true);
+    if (!connectionOnly) this.assertMemoryAddEnabled();
+    return this.agentSkills.reconcile(request);
+  }
+
+  /**
+   * Puts back the summary and retrieval text imported skills had before they
+   * switched to their frontmatter description. Run this before rolling the
+   * code back; the next startup re-embeds the affected records.
+   */
+  restoreImportedSkillRetrievalText(limit = 10000): { restored: number } {
+    this.assertMemoryAddEnabled();
+    return { restored: this.agentSkills.restoreRetrievalRepresentation(limit) };
   }
 
   addMemory(request: MemoryAddRequest): {
@@ -2161,8 +2856,45 @@ export class MemoryService {
     return this.episodeReadModel.timeline(this.withTimeZone(input));
   }
 
-  getMemory(id: string, request: RequestEnvelope = {}): MemoryGetResponse {
-    return this.episodeReadModel.getMemory(id, this.withTimeZone(request));
+  getPanelMemory(id:string,request:RequestEnvelope={},local=this.mode!=="cloud"):MemoryGetResponse {
+    if(!local)return this.getMemory(id,request,false);
+    this.assertMemorySearchEnabled();
+    const userMemory=this.repos.userMemories.getForDisplay(id);
+    if(userMemory){
+      const item=userMemoryPanelItem(userMemory);
+      const detail={...item,memoryLayer:"UserMemory" as const,body:userMemory.content,sourceMemoryIds:[],metadata:item.metadata??{}};
+      return {...detail,item:detail,refs:{},etag:`user-memory-${userMemory.updatedAt}`};
+    }
+    const memory=this.repos.memories.getForDisplay(id);
+    if(memory && (memory.status==="deleted" || !this.repos.memories.visibleEvidenceIds([id],true).has(id)))
+      throw new MemoryServiceError("not_found","Memory is unavailable");
+    return this.episodeReadModel.getMemory(id,this.withTimeZone(request),true);
+  }
+
+  getMemory(id: string, request: RequestEnvelope = {}, local = this.mode !== "cloud"): MemoryGetResponse {
+    this.assertMemorySearchEnabled();
+    const userMemory = this.repos.userMemories.getForDisplay(id);
+    if (userMemory) {
+      if (!local && !this.storedOwnerMatches(userMemory.userId, request.namespace,
+        () => this.deviceUserMemoryMatchesNamespace(userMemory, request.namespace!))) {
+        throw new MemoryServiceError("not_found", "Memory is unavailable");
+      }
+      const item = userMemoryPanelItem(userMemory);
+      const detail = {...item, memoryLayer: "UserMemory" as const, body: userMemory.content, sourceMemoryIds: [], metadata: item.metadata ?? {}};
+      return {...detail, item: detail, refs: {}, etag: `user-memory-${userMemory.updatedAt}`};
+    }
+    if (!local) {
+      const episode = readableMemoryIdKind(id) === "episode" ? this.repos.runtime.getEpisode(id) : undefined;
+      const memory = episode ? undefined : this.repos.memories.getForDisplay(id);
+      const stored = episode ?? memory;
+      if (!stored || !this.storedOwnerMatches(stored.userId, request.namespace, () => episode
+        ? this.deviceEpisodeMatchesNamespace(episode, request.namespace!)
+        : this.deviceMemoryMatchesNamespace(memory!, request.namespace!))) {
+        throw new MemoryServiceError("not_found", "Memory is unavailable");
+      }
+    }
+    return this.episodeReadModel.withLocality(local, local ? undefined : this.nonlocalReadAccess(request.namespace!))
+      .getMemory(id, this.withTimeZone(request));
   }
 
   async worldModelQuery(input: InternalMemorySearchRequest): Promise<{
@@ -2180,7 +2912,7 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    return this.withModelTaskContext(() => this.retrieval.worldModelQuery(this.withTimeZone(input)));
+    return this.withModelTaskContext(() => this.retrieval.worldModelQuery(this.withTimeZone(input)), input.sessionId);
   }
 
   listSkills(input: RequestEnvelope & {
@@ -2237,7 +2969,7 @@ export class MemoryService {
     return this.skillReadModel.getSkill(skillId, this.withTimeZone(request));
   }
 
-  useSkill(skillId: string, request: SkillUseRequest): {
+  async useSkill(skillId: string, request: SkillUseRequest): Promise<{
     skillId: string;
     trialId: string;
     status: "pending";
@@ -2245,12 +2977,15 @@ export class MemoryService {
     syncCursor: string;
     serverTime: string;
     duplicate?: boolean;
-  } {
-    return this.skillReadModel.useSkill(skillId, this.withTimeZone(request));
+  }> {
+    return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
+      { userText: `Use skill ${skillId}` },
+      () => this.skillReadModel.useSkill(skillId, this.withTimeZone(request))
+    )), request.sessionId);
   }
 
   async feedback(request: FeedbackRequest): Promise<FeedbackResponse> {
-    return this.withModelTaskContext(() => this.feedbackExperience.feedback(request));
+    return this.withModelTaskContext(() => this.feedbackExperience.feedback(request), request.sessionId);
   }
 
   private async createRevisionDecisionRepairFromJob(job: EvolutionJobRecord): Promise<void> {
@@ -2286,7 +3021,7 @@ export class MemoryService {
     );
   }
 
-  exportBundle(request: MemoryExportRequest = {}): {
+  exportBundle(request: MemoryExportRequest = {}, options: { includeApiLogs?: boolean } = {}): {
     schemaVersion: number;
     exportedAt: string;
     manifest: {
@@ -2302,7 +3037,7 @@ export class MemoryService {
     this.assertMemorySearchEnabled();
     const context = this.resolveContext(request);
     const tables = scopeBundleTables(
-      this.repos.runtime.exportBundleTables(request.includeRawText === true),
+      this.repos.runtime.exportBundleTables(request.includeRawText === true, options),
       context.namespace
     );
     tables.memory_vectors = this.repos.vectors.exportRows().map((row) => ({ ...row }));
@@ -2342,9 +3077,14 @@ export class MemoryService {
   clearAllData(): { ok: true; cleared: Record<string, number>; clearedAt: string; serverTime: string } {
     this.assertMemoryAddEnabled();
     const clearedAt = nowIso();
+    const cleared = this.repos.clearAllMemoryData();
+    this.panelBrowse?.clear();
+    this.panelStats?.stop(); this.panelStats=undefined;
+    this.panelOverviewStats?.stop(); this.panelOverviewStats=undefined;
+    if(this.repos.db.name!==":memory:")void this.readPanel("cacheClear",[]).catch(()=>undefined);
     return {
       ok: true,
-      cleared: this.repos.clearAllMemoryData(),
+      cleared,
       clearedAt,
       serverTime: nowIso()
     };
@@ -2378,6 +3118,10 @@ export class MemoryService {
     const result = this.repos.runtime.importBundleTables(request.bundle.tables, {
       conflictStrategy: request.conflictStrategy ?? "skip"
     });
+    finishStartupSteps(this.sessionTurns.migrateLegacyCaptures());
+    // Imported Sessions with turns not yet handed to the new L3 (including work the import had to
+    // drop for a unit kept here) get their idle flush armed.
+    this.armPendingL3Flushes();
     const importedVectors = importedMemoryVectors(request.bundle.tables.memory_vectors);
     this.repos.vectors.importRows(importedVectors);
     result.inserted.memory_vectors = importedVectors.length;
@@ -2434,7 +3178,14 @@ export class MemoryService {
     this.assertMemoryInScope(memory, request.namespace);
     const kind = kindFromMemory(memory);
     const at = nowIso();
-    const archived = this.repos.memories.archive(memory.id, at);
+    let archived = this.repos.transaction(() => {
+      const row = this.repos.memories.archive(memory.id, at);
+      // A project's session context includes the machine, so archiving the machine's new-L3
+      // snapshot moves the project versions too, or clients keep using their cached context.
+      const l3Unit = row ? l3FieldSnapshotUnitKey(memory) : null;
+      if (l3Unit) this.repos.l3Field.refreshProjectContexts(l3Unit, at);
+      return row && isImportedSkill(row) ? this.agentSkills.markUserArchived(row, at) : row;
+    });
     if (!archived) {
       throw new MemoryServiceError("not_found", `memory not found: ${id}`);
     }
@@ -2477,7 +3228,66 @@ export class MemoryService {
     };
   }
 
-  deleteMemory(id: string, request: MemoryGovernanceRequest = {}): {
+  /**
+   * Undoes a panel archive of a Skill. Imported skills return to the state
+   * their source implies (see AgentSkillLibrary.restoreUserArchive); other
+   * skills become active again.
+   */
+  reactivateSkill(id: string, request: MemoryGovernanceRequest = {}): {
+    ok: true;
+    id: string;
+    status: MemoryRow["status"];
+    serverTime: string;
+  } {
+    this.assertMemoryAddEnabled();
+    const memory = this.requireExistingMemory(id);
+    this.assertMemoryInScope(memory, request.namespace);
+    if (memory.memoryLayer !== "Skill") throw new MemoryServiceError("invalid_argument", `not a skill: ${id}`);
+    if (memory.status !== "archived") return { ok: true, id: memory.id, status: memory.status, serverTime: nowIso() };
+    const at = nowIso();
+    let restored: MemoryRow;
+    if (isImportedSkill(memory)) {
+      restored = this.agentSkills.restoreUserArchive(memory, at);
+    } else {
+      const internal = { ...memory.properties.internal_info };
+      if (isRecord(internal.skill)) internal.skill = { ...internal.skill, status: "active" };
+      restored = this.repos.memories.update({
+        ...memory,
+        status: "activated",
+        properties: { ...memory.properties, status: "activated", internal_info: internal },
+        updatedAt: at
+      });
+      this.repos.runtime.appendChange({
+        memoryId: restored.id,
+        namespaceId: namespaceIdFromMemory(restored),
+        kind: kindFromMemory(restored),
+        op: "updated",
+        entityId: restored.id,
+        userId: restored.userId,
+        changeType: "reactivate",
+        version: restored.version,
+        before: memory,
+        after: restored,
+        source: "panel.reactivate",
+        createdAt: at
+      });
+    }
+    this.repos.runtime.insertAudit({
+      userId: restored.userId,
+      sessionId: restored.sessionId,
+      actor: request.namespace ? { ...request.namespace } : {},
+      action: "reactivate",
+      targetKind: kindFromMemory(restored),
+      targetId: restored.id,
+      before: memory,
+      after: restored,
+      meta: { reason: request.reason },
+      createdAt: at
+    });
+    return { ok: true, id: restored.id, status: restored.status, serverTime: nowIso() };
+  }
+
+  deleteMemory(id: string, request: MemoryGovernanceRequest = {}, local = this.mode !== "cloud"): {
     ok: true;
     id: string;
     kind: MemoryKind;
@@ -2490,10 +3300,8 @@ export class MemoryService {
     this.assertMemoryAddEnabled();
     const userMemory = this.repos.userMemories.get(id);
     if (userMemory) {
-      const namespaceUserId = request.namespace?.userId;
-      if (namespaceUserId && namespaceUserId !== userMemory.userId) {
-        throw new MemoryServiceError("forbidden", "user memory belongs to a different user");
-      }
+      if (!local) this.assertStoredOwnerInScope(userMemory.userId, request.namespace,
+        () => this.deviceUserMemoryMatchesNamespace(userMemory, request.namespace!));
       const deleted = this.repos.userMemories.softDelete(userMemory.id, nowIso());
       if (!deleted) throw new MemoryServiceError("not_found", `user memory not found: ${id}`);
       const changeSeq = this.repos.runtime.appendChange({
@@ -2539,6 +3347,8 @@ export class MemoryService {
       };
     }
     const memory = this.requireExistingMemory(id);
+    if (!local) this.assertStoredOwnerInScope(memory.userId, request.namespace,
+      () => this.deviceMemoryMatchesNamespace(memory, request.namespace!));
     const claimsV2WorldModel = memory.properties.internal_info.schema_version === 2 &&
       memory.memoryLayer === "L3";
     const strictV2WorldModel = isStrictL3WorldModelV2Memory(memory);
@@ -2546,73 +3356,84 @@ export class MemoryService {
       throw new MemoryServiceError("conflict", "invalid L3 World Model v2 record");
     }
     if (strictV2WorldModel) {
-      const effectiveUserId = normalizeNamespace(request.namespace).userId;
       const projectId = typeof memory.info.project_id === "string" ? memory.info.project_id : null;
-      if (effectiveUserId !== memory.userId) {
-        throw new MemoryServiceError("forbidden", "L3 World Model belongs to a different user");
-      }
       if (request.namespace?.projectId && request.namespace.projectId !== projectId) {
         throw new MemoryServiceError("forbidden", "L3 World Model belongs to a different project");
       }
     } else {
       this.assertMemoryInScope(memory, request.namespace);
     }
-    const kind = kindFromMemory(memory);
-    const at = nowIso();
-    const deleted = strictV2WorldModel
-      ? this.repos.l3WorldModels.deleteScopeMemory(memory.id, at)?.deleted
-      : this.repos.memories.softDelete(memory.id, at);
-    if (!deleted) {
-      throw new MemoryServiceError("not_found", `memory not found: ${id}`);
-    }
-    if (kind === "observed_activity") {
-      this.retractExternalEvidenceSkills(deleted.id, at);
-      const origin = memory.properties.internal_info.external_evidence;
-      if (isRecord(origin) && typeof origin.source === "string"
-        && typeof origin.sourceRecordId === "string") {
-        this.retractDependentExternalEvidence(deleted, origin.source, origin.sourceRecordId, at);
+    const importedSkill = isImportedSkill(memory);
+    const remove = () => {
+      const kind = kindFromMemory(memory);
+      const at = nowIso();
+      if (importedSkill) this.agentSkills.stripBeforeDelete(memory, at);
+      const deletedL3Unit = l3FieldSnapshotUnitKey(memory);
+      const deleted = this.repos.transaction(() => {
+        const removed = strictV2WorldModel
+          ? this.repos.l3WorldModels.deleteScopeMemory(memory.id, at)?.deleted
+          : this.repos.memories.softDelete(memory.id, at);
+        // Deleting a new-L3 snapshot resets its unit: what it knew goes, later sessions start it afresh.
+        // Same transaction, so a failure never leaves the unit's items behind a deleted snapshot.
+        if (removed && deletedL3Unit) this.repos.l3Field.markUnitDeleted(deletedL3Unit, at);
+        return removed;
+      });
+      if (!deleted) {
+        throw new MemoryServiceError("not_found", `memory not found: ${id}`);
       }
-    }
-    const changeSeq = this.repos.runtime.appendChange({
-      memoryId: deleted.id,
-      namespaceId: namespaceIdFromMemory(deleted),
-      kind: kindFromMemory(deleted),
-      op: "deleted",
-      entityId: deleted.id,
-      userId: deleted.userId,
-      changeType: "delete",
-      version: deleted.version,
-      before: memory,
-      after: deleted,
-      source: "panel.delete",
-      createdAt: deleted.updatedAt
-    });
-    const audit = this.repos.runtime.insertAudit({
-      userId: deleted.userId,
-      sessionId: deleted.sessionId,
-      actor: request.namespace ? { ...request.namespace } : {},
-      action: "delete",
-      targetKind: kindFromMemory(deleted),
-      targetId: deleted.id,
-      before: memory,
-      after: deleted,
-      meta: { reason: request.reason },
-      createdAt: deleted.updatedAt
-    });
-    this.evolutionJobs.invalidateMemoryDependencies(memory, at);
-    return {
-      ok: true,
-      id: deleted.id,
-      kind: kindFromMemory(deleted),
-      status: "deleted",
-      changeSeq,
-      syncCursor: this.encodeChangeCursor(changeSeq, request.namespace ?? namespaceForMemory(deleted)),
-      auditId: audit.id,
-      serverTime: nowIso()
+      if (kind === "observed_activity") {
+        this.retractExternalEvidenceSkills(deleted.id, at);
+        const origin = memory.properties.internal_info.external_evidence;
+        if (isRecord(origin) && typeof origin.source === "string"
+          && typeof origin.sourceRecordId === "string") {
+          this.retractDependentExternalEvidence(deleted, origin.source, origin.sourceRecordId, at);
+        }
+      }
+      const changeSeq = this.repos.runtime.appendChange({
+        memoryId: deleted.id,
+        namespaceId: namespaceIdFromMemory(deleted),
+        kind: kindFromMemory(deleted),
+        op: "deleted",
+        entityId: deleted.id,
+        userId: deleted.userId,
+        changeType: "delete",
+        version: deleted.version,
+        before: memory,
+        after: deleted,
+        source: "panel.delete",
+        createdAt: deleted.updatedAt
+      });
+      const audit = this.repos.runtime.insertAudit({
+        userId: deleted.userId,
+        sessionId: deleted.sessionId,
+        actor: request.namespace ? { ...request.namespace } : {},
+        action: "delete",
+        targetKind: kindFromMemory(deleted),
+        targetId: deleted.id,
+        before: memory,
+        after: deleted,
+        meta: { reason: request.reason },
+        createdAt: deleted.updatedAt
+      });
+      // A deleted imported skill keeps only its source identity; its body is
+      // also removed from the log and queue copies written above or earlier.
+      if (importedSkill) this.repos.runtime.scrubImportedSkillCopies(deleted.id);
+      this.evolutionJobs.invalidateMemoryDependencies(memory, at);
+      return {
+        ok: true as const,
+        id: deleted.id,
+        kind: kindFromMemory(deleted),
+        status: "deleted" as const,
+        changeSeq,
+        syncCursor: this.encodeChangeCursor(changeSeq, request.namespace ?? namespaceForMemory(deleted)),
+        auditId: audit.id,
+        serverTime: nowIso()
+      };
     };
+    return importedSkill ? this.repos.transaction(remove) : remove();
   }
 
-  recallEvidence(queryId: string, request: RequestEnvelope = {}): {
+  recallEvidence(queryId: string, request: RequestEnvelope = {}, local = this.mode !== "cloud"): {
     recallEventId: string;
     queryId: string;
     query: string;
@@ -2626,21 +3447,55 @@ export class MemoryService {
     serverTime: string;
   } {
     this.assertMemorySearchEnabled();
-    const event = this.repos.runtime.getRecallEventByQueryId(queryId);
+    if (!local && !request.namespace?.userId) throw new MemoryServiceError("not_found", "Recall evidence is unavailable");
+    const namespace = request.namespace;
+    const event = this.repos.runtime.getRecallEventByQueryId(queryId, local ? undefined : {
+      ...normalizeNamespace(namespace), userId: namespace!.userId!
+    });
     if (!event) throw new MemoryServiceError("not_found", `recall event not found: ${queryId}`);
-    if (request.namespace?.userId && request.namespace.userId !== event.userId) {
-      throw new MemoryServiceError("forbidden", "recall event belongs to a different user");
-    }
     const eventRequest = isRecord(event.request) ? event.request : {};
+    const eventSource = typeof eventRequest.source === "string" && eventRequest.source.trim()
+      ? eventRequest.source.trim()
+      : isRecord(eventRequest.namespace) && typeof eventRequest.namespace.source === "string" && eventRequest.namespace.source.trim()
+        ? eventRequest.namespace.source.trim()
+        : event.sessionId
+          ? this.repos.runtime.getSession(event.sessionId)?.source?.trim() || undefined
+          : undefined;
+    const requestSource = request.namespace?.source?.trim() || undefined;
+    const isEligibleRecallId = (id: string): boolean => {
+      if (!this.isRecallMemoryEligible(id, eventSource)) return false;
+      if (requestSource && requestSource !== eventSource) {
+        return this.isRecallMemoryEligible(id, requestSource);
+      }
+      return true;
+    };
     const evidence = isRecord(eventRequest.recallEvidence) ? eventRequest.recallEvidence : {};
     const storedHits = Array.isArray(evidence.hits)
       ? evidence.hits.filter(isRecord) as unknown as RecallHit[]
       : [];
+    const permitted = new Map<string, boolean>();
+    const canReadMemory = (id: string): boolean => {
+      if (!permitted.has(id)) permitted.set(id, this.recallMemoryMatchesNamespace(id, namespace!));
+      return permitted.get(id)!;
+    };
     const hits = storedHits.flatMap((hit) => {
-      if (!hit.members?.length) {
-        return this.isDeletedRecallMemory(hit.id) ? [] : [hit];
+      if (!local) {
+        // A merged snapshot's top-level text can aggregate every member. Keep it
+        // only when the complete snapshot and all declared references are proven.
+        if ((hit.members !== undefined && !Array.isArray(hit.members))
+          || (hit.memberMemoryIds !== undefined && !Array.isArray(hit.memberMemoryIds))) return [];
+        const ids = [hit.id, ...(hit.memberMemoryIds ?? []), ...(hit.members ?? []).map(member => member?.id)];
+        if (!ids.every(id => typeof id === "string" && canReadMemory(id))) return [];
+        if (hit.sourceTurnId) {
+          const raw = this.repos.runtime.getRawTurn(hit.sourceTurnId);
+          if (!raw || !this.recallRawTurnMatchesNamespace(raw, namespace!)) return [];
+        }
+        if (!this.recallHitSourceMatchesNamespace(hit, canReadMemory)) return [];
       }
-      const members = hit.members.filter((member) => !this.isDeletedRecallMemory(member.id));
+      if (!hit.members?.length) {
+        return isEligibleRecallId(hit.id) ? [hit] : [];
+      }
+      const members = hit.members.filter((member) => isEligibleRecallId(member.id));
       if (members.length === 0) return [];
       const memberIds = new Set(members.map((member) => member.id));
       return [{
@@ -2654,8 +3509,9 @@ export class MemoryService {
     const rawTurn = event.sessionId && event.turnId
       ? this.repos.runtime.getRawTurnBySessionTurn(event.sessionId, event.turnId)
       : undefined;
-    const turnComplete = rawTurn && isRecord(rawTurn.messagePayload?.turn_complete)
-      ? rawTurn.messagePayload.turn_complete
+    const readableRawTurn = rawTurn && (local || this.recallRawTurnMatchesNamespace(rawTurn, namespace!)) ? rawTurn : undefined;
+    const turnComplete = readableRawTurn && isRecord(readableRawTurn.messagePayload?.turn_complete)
+      ? readableRawTurn.messagePayload.turn_complete
       : undefined;
     const recordedCapture = turnComplete && isRecord(turnComplete.memory_capture)
       ? turnComplete.memory_capture
@@ -2666,39 +3522,45 @@ export class MemoryService {
       query: event.query,
       hits,
       diagnostics: {
-        candidateMemoryIds: event.candidateMemoryIds ?? [],
-        injectedMemoryIds: event.injectedMemoryIds ?? [],
+        candidateMemoryIds: (event.candidateMemoryIds ?? []).filter(id => isEligibleRecallId(id) && (local || canReadMemory(id))),
+        injectedMemoryIds: (event.injectedMemoryIds ?? []).filter(id => isEligibleRecallId(id) && (local || canReadMemory(id))),
         ...(recordedCapture
-          ? { capture: recordedCapture }
-          : rawTurn ? { capture: { status: "pending" } } : {})
+          ? { capture: local ? recordedCapture : this.scopedRecallCapture(recordedCapture, canReadMemory) }
+          : readableRawTurn ? { capture: { status: "pending" } } : {})
       },
       createdAt: event.createdAt,
       serverTime: nowIso()
     };
   }
 
-  deletePanelTask(id: string, request: MemoryGovernanceRequest = {}): {
+  deletePanelTask(id: string, request: MemoryGovernanceRequest = {}, local = this.mode !== "cloud"): {
     ok: true;
     id: string;
     deletedMemoryIds: string[];
     serverTime: string;
   } {
     this.assertMemoryAddEnabled();
-    const episode = this.requireEpisode(id);
-    this.assertEpisodeInScope(episode, request.namespace);
     const deletedMemoryIds: string[] = [];
 
     this.repos.transaction(() => {
+      const episode = this.requireEpisode(id);
+      if (!local) this.assertStoredOwnerInScope(episode.userId, request.namespace,
+        () => this.deviceEpisodeMatchesNamespace(episode, request.namespace!));
+      if (local || episode.userId !== DEVICE_MEMORY_OWNER) this.assertPanelEpisodeInScope(episode, request.namespace);
+      if (!local && this.repos.runtime.hasRawTurnsOutsideOwner(episode.id, episode.userId)) {
+        throw new MemoryServiceError("forbidden", "Task contains raw turns belonging to a different owner");
+      }
       const spanIds = new Set(this.repos.memories.listTaskSpanIds(
-        episode.userId, episode.id, episode.l1MemoryIds
+        episode.userId, episode.id, episode.l1MemoryIds, local
       ));
       for (const spanId of spanIds) {
-        this.deleteMemory(spanId, request);
+        this.deleteMemory(spanId, request, local);
         deletedMemoryIds.push(spanId);
       }
-      for (const memoryId of episode.l1MemoryIds) {
+      const currentL1Ids = this.repos.memories.ownedEpisodeL1Ids(episode, local);
+      for (const memoryId of currentL1Ids) {
         if (!this.repos.memories.get(memoryId)) continue;
-        this.deleteMemory(memoryId, request);
+        this.deleteMemory(memoryId, request, local);
         deletedMemoryIds.push(memoryId);
       }
       if (!this.repos.runtime.deleteEpisode(id)) {
@@ -2754,6 +3616,14 @@ export class MemoryService {
       deletedAt: mode === "delete" ? at : rawTurn.deletedAt
     };
     this.repos.runtime.updateRawTurn(redacted);
+    // New extraction snapshots are source material too; withdraw them with their raw source.
+    for (let offset = 0; ; offset += 500) {
+      const page = this.repos.memories.list({ userId: rawTurn.userId, sessionId: rawTurn.sessionId, memoryLayer: "L1" }, 500, offset);
+      for (const memory of page) {
+        if (this.traceMeta(memory)?.rawTurnId === rawTurn.id) this.evolutionJobs.invalidateMemoryDependencies(memory, at);
+      }
+      if (page.length < 500) break;
+    }
     const changeSeq = this.repos.runtime.appendChange({
       memoryId: rawTurn.id,
       namespaceId: namespaceIdFromContext(rawTurnNamespace),
@@ -2833,7 +3703,7 @@ export class MemoryService {
     excludedSourceAgents?: string[];
     limit?: number;
     offset?: number;
-  } = {}): {
+  } = {},local=this.mode!=="cloud"): {
     logs: ReturnType<Repositories["runtime"]["listApiLogs"]>["logs"];
     total: number;
     limit: number;
@@ -2841,7 +3711,7 @@ export class MemoryService {
     nextOffset?: number;
     serverTime: string;
   } {
-    return this.panelReadModel.apiLogs(input);
+    return this.panelReadModel.apiLogs(input,local);
   }
 
   serviceMetrics(input: RequestEnvelope & { userId?: string } = {}): {
@@ -2895,7 +3765,7 @@ export class MemoryService {
     etag: string;
     serverTime: string;
   } {
-    return this.panelReadModel.panelOverview(this.withTimeZone(input));
+    return this.panelReadModel.panelOverview(this.panelInput(input));
   }
 
   panelOverviewSummary(input: RequestEnvelope & { userId?: string } = {}): {
@@ -2913,7 +3783,7 @@ export class MemoryService {
     }>;
     dailyActivity: Array<{ date: string; count: number }>;
   } {
-    return this.panelReadModel.panelOverviewSummary(this.withTimeZone(input));
+    return this.panelReadModel.panelOverviewSummary(this.panelInput(input));
   }
 
   panelAnalysis(input: RequestEnvelope & { userId?: string } = {}): {
@@ -2932,11 +3802,12 @@ export class MemoryService {
       series: Array<{ name: string; points: Array<{ date: string; avgMs: number }> }>;
     };
   } {
-    return this.panelReadModel.panelAnalysis(this.withTimeZone(input));
+    return this.panelReadModel.panelAnalysis(this.panelInput(input));
   }
 
   panelItems(input: RequestEnvelope & {
     userId?: string;
+    userSummary?: boolean;
     layer?: RecallMemoryLayer;
     status?: "activated" | "resolving" | "archived" | "deleted";
     q?: string;
@@ -2958,7 +3829,7 @@ export class MemoryService {
     nextCursor?: string;
     serverTime: string;
   } {
-    return this.panelReadModel.panelItems(this.withTimeZone(input));
+    return this.panelReadModel.panelItems(this.panelInput(input));
   }
 
   panelTasks(input: RequestEnvelope & { q?: string; sourceAgent?: string; page?: number }): {
@@ -2977,7 +3848,19 @@ export class MemoryService {
     hasPrev: boolean;
     serverTime: string;
   } {
-    return this.panelReadModel.panelTasks(this.withTimeZone(input));
+    return this.panelReadModel.panelTasks(this.panelInput(input));
+  }
+
+  panelTaskSummaries(input: Parameters<PanelReadModel["panelTaskSummaries"]>[0]) {
+    return this.panelReadModel.panelTaskSummaries(this.panelInput(input));
+  }
+
+  panelTaskDetail(id: string, input: Parameters<PanelReadModel["panelTaskDetail"]>[1]) {
+    return this.panelReadModel.panelTaskDetail(id, this.panelInput(input));
+  }
+
+  panelTaskField(id: string, turnId: string, field: Parameters<PanelReadModel["panelTaskField"]>[2], input: Parameters<PanelReadModel["panelTaskField"]>[3]) {
+    return this.panelReadModel.panelTaskField(id, turnId, field, this.panelInput(input));
   }
 
   panelChanges(input: RequestEnvelope & {
@@ -3033,85 +3916,119 @@ export class MemoryService {
     job?: JobRef;
     serverTime: string;
   } {
-    return this.importJobs.retryMemoryProcessing(memoryId, request);
+    const result = this.repos.transaction(() => this.retryMemoryProcessingInTransaction(memoryId, request));
+    if (result.accepted) this.notifyProcessingRecovery();
+    return result;
   }
 
-  rebuildEmbeddings(): {
-    accepted: true;
-    enqueued: number;
-    serverTime: string;
-  } {
-    this.assertMemoryAddEnabled();
-    const at = nowIso();
-    let offset = 0;
-    let enqueued = 0;
-    for (;;) {
-      const memories = this.repos.memories.list({}, 250, offset);
-      for (const memory of memories) {
-        this.workerHandlers.enqueueEmbeddingRetry(memory, memory.memoryValue, at);
-        enqueued += 1;
-      }
-      if (memories.length < 250) break;
-      offset += memories.length;
-    }
-    const userId = this.config.userId?.trim() || "local-user";
-    offset = 0;
-    for (;;) {
-      const userMemories = this.repos.userMemories.listForPanel({
-        userId,
-        status: "active",
-        limit: 250,
-        offset
+  /** Memory work and its dependent Episode work commit or roll back together. */
+  private retryMemoryProcessingInTransaction(memoryId: string, request: RequestEnvelope = {}) {
+    // The existing operation validates memory ownership before touching its raw work.
+    const result = this.importJobs.retryMemoryProcessing(memoryId, request);
+    const memory = this.repos.memories.get(memoryId);
+    const rawId = memory ? rawTurnIdFromMemory(memory) : undefined;
+    const retried = rawId ? this.repos.runtime.requeueFailedEpisodeAssignments(nowIso(), rawId) : [];
+    for (const { before, after } of retried) this.workerHandlers.appendJobChange(after, "queued", before);
+    return retried.length ? { ...result, accepted: true, job: result.job ?? jobToRef(retried[0]!.after) } : result;
+  }
+
+  retryFailedMemoryProcessingOnScan(memoryId: string, request: RequestEnvelope = {}): boolean {
+    let accepted: boolean;
+    try {
+      accepted = this.repos.transaction(() => {
+        if (!this.memoryAddEnabled()) return false;
+        const memory = this.repos.memories.get(memoryId);
+        const processing = this.repos.processing.get(memoryId);
+        if (!memory || !processing || !canRetryMemoryProcessing(memory, processing)) return false;
+        const scopedRequest = { ...request, namespace: request.namespace ?? {
+          source: request.source ?? memory.agentId ?? "memmy", profileId: "default", userId: this.config.userId
+        } };
+        return this.retryMemoryProcessingInTransaction(memoryId, scopedRequest).accepted;
       });
-      for (const memory of userMemories) {
-        this.workerHandlers.enqueueJob({
-          jobType: "user_memory_embedding",
-          userId: memory.userId,
-          targetMemoryId: memory.id,
-          payload: { contentHash: stableHash(memory.content) },
-          maxAttempts: 6,
-          createdAt: at
-        });
-        enqueued += 1;
-      }
-      if (userMemories.length < 250) break;
-      offset += userMemories.length;
+    } catch (error) {
+      // Capture is already committed; recovery failure must not fail the scan turn.
+      serviceLogger.warn("source_turn.scan_retry_failed", { memoryId, error: sanitizeProcessingError(error) });
+      return false;
     }
-    return { accepted: true, enqueued, serverTime: at };
+    if (accepted) this.notifyProcessingRecovery();
+    return accepted;
   }
 
-  embeddingMaintenanceStats(): {
-    dimension: number;
-    available: boolean;
-    totalSlots: number;
-    ready: number;
-    missing: number;
-    dimMismatch: number;
-    needsRepair: number;
-  } {
-    const userId = this.config.userId?.trim() || "local-user";
-    const regular = this.repos.vectors.maintenanceDimensionCounts();
-    const user = this.repos.userMemories.embeddingDimensionCounts(userId);
-    const dimensions = new Map<number, number>();
-    for (const row of [...regular.dimensions, ...user.dimensions]) {
-      if (row.dimension > 0) dimensions.set(row.dimension, (dimensions.get(row.dimension) ?? 0) + row.count);
+  private notifyProcessingRecovery(): void {
+    try { this.capturePendingListener?.(); }
+    catch (error) {
+      // A notification cannot undo committed work or turn acceptance into failure.
+      serviceLogger.warn("processing.retry_notification_failed", { error: sanitizeProcessingError(error) });
     }
-    const [dimension = 0] = [...dimensions.entries()]
-      .sort((left, right) => right[1] - left[1] || right[0] - left[0])[0] ?? [];
-    const stored = [...dimensions.values()].reduce((sum, count) => sum + count, 0);
-    const totalSlots = regular.totalSlots + user.totalSlots;
-    const ready = dimension > 0 ? dimensions.get(dimension) ?? 0 : 0;
-    const missing = Math.max(0, totalSlots - stored);
-    const dimMismatch = Math.max(0, stored - ready);
-    return {
-      dimension,
-      available: this.embedder.status().configured,
-      totalSlots,
-      ready,
-      missing,
-      dimMismatch,
-      needsRepair: missing + dimMismatch
-    };
+  }
+
+  private embeddingMaintenance(): EmbeddingMaintenance {
+    return new EmbeddingMaintenance({
+      repos: this.repos,
+      reader: this.embeddingMaintenanceReader,
+      embedder: this.embedder,
+      userId: DEVICE_MEMORY_OWNER,
+      enqueueMemory: (memory, text, at, vectorField = embeddingRetryVectorFieldForMemory(memory)) => {
+        const existing = this.repos.runtime.getEmbeddingRetryByTarget(
+          embeddingRetryTargetKindForMemory(memory), memory.id, vectorField
+        );
+        // Join an already running job without clearing its worker lease.
+        if (existing?.status === "pending" || existing?.status === "in_progress") return existing.id;
+        return this.workerHandlers.enqueueEmbeddingRetry(memory, text, at, vectorField).id;
+      },
+      enqueueUserMemory: (memory, at) => this.workerHandlers.enqueueJob({
+        jobType: "user_memory_embedding", userId: memory.userId, targetMemoryId: memory.id,
+        payload: { contentHash: stableHash(memory.content) }, maxAttempts: 6, createdAt: at
+      }).id
+    });
+  }
+
+  rebuildEmbeddings(mode: "repair" | "rebuild" = "rebuild") {
+    this.assertMemoryAddEnabled();
+    return this.withModelTaskContext(async () => {
+      const dimension = mode === "repair" ? await this.currentEmbeddingDimension() : undefined;
+      if (mode === "repair" && !dimension) throw new MemoryServiceError("invalid_argument", "embedding model is not configured");
+      return this.embeddingMaintenance().start(mode, dimension);
+    });
+  }
+
+  embeddingMaintenanceProgress(runId?: string) {
+    return this.withModelTaskContext(() => this.embeddingMaintenance().progress(runId));
+  }
+
+  embeddingMaintenanceStats() {
+    return this.withModelTaskContext(async () => {
+      let dimension: number;
+      try {
+        dimension = await this.currentEmbeddingDimension();
+      } catch (error) {
+        return { ...await this.embeddingMaintenance().stats(0), dimensionError: error instanceof Error ? error.message : String(error) };
+      }
+      return this.embeddingMaintenance().stats(dimension);
+    });
+  }
+
+  private currentEmbeddingDimension(): Promise<number> {
+    if (!this.embedder.status().configured) return Promise.resolve(0);
+    const requested = this.embedder.config.extraBody?.dimensions;
+    if (typeof requested === "number" && Number.isSafeInteger(requested) && requested > 0) return Promise.resolve(requested);
+    if (this.embedder.config.provider === "local" && this.embedder.config.model === "Xenova/all-MiniLM-L6-v2") return Promise.resolve(384);
+    // Pin the routed model for the probe; changing any embedding configuration
+    // invalidates the cached result. Concurrent panel refreshes share one probe.
+    const key = stableHash(stableStringify(this.embedder.config));
+    if (this.embeddingDimensionProbe?.key === key) return this.embeddingDimensionProbe.value;
+    const value = probeEmbedding(this.embedder).then(result => {
+      if (!result.ok || !result.dimensions) {
+        throw new MemoryServiceError("internal", result.error ?? "embedding model returned no dimension", 502);
+      }
+      return result.dimensions;
+    });
+    const probe = { key, value };
+    this.embeddingDimensionProbe = probe;
+    void value.catch(() => {
+      if (this.embeddingDimensionProbe === probe) this.embeddingDimensionProbe = undefined;
+    });
+    return value;
   }
 
   private restartFailedProcessing(at: string, limit = 10000): number {
@@ -3127,7 +4044,11 @@ export class MemoryService {
   }
 
   nextWorkerRunAt(): number | undefined {
-    return this.workerRunner.nextWorkerRunAt();
+    const workerAt = this.workerRunner.nextWorkerRunAt();
+    const upgradeAt = this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding()
+      ? this.embeddingMaintenance().nextUpgradeAttemptAt() : undefined;
+    const times = [workerAt, upgradeAt].filter((time): time is number => Number.isFinite(time));
+    return times.length ? Math.min(...times) : undefined;
   }
 
   memoryTokenBudgetSnapshot() {
@@ -3143,9 +4064,99 @@ export class MemoryService {
   }
 
   reconcileWorkerStartup(limit = 10000): ReturnType<WorkerRunner["reconcileWorkerStartup"]> {
-    const result = this.workerRunner.reconcileWorkerStartup(limit);
-    this.reconcileAutomaticHistorySkills(nowIso(), limit);
+    const pageSize = Math.max(1, Math.min(limit, 32));
+    finishStartupSteps(this.sessionTurns.migrateLegacyCaptures());
+    try {
+      finishStartupSteps(this.agentSkills.startupMaintenance(pageSize, () => this.memoryAddEnabled()));
+    } catch (error) {
+      serviceLogger.error("agent_skill.legacy_migration_failed", memoryErrorFields(error));
+    }
+    return finishStartupSteps(this.startupRecoverySteps(limit, pageSize, 1));
+  }
+
+  async reconcileWorkerStartupInBackground(signal: AbortSignal) {
+    if (this.legacyCaptureMigration) await this.legacyCaptureMigration;
+    signal.throwIfAborted();
+    const pageSize = 32;
+    // A managed SQLite backend can reopen its own file. An injected connection may
+    // be private to the caller (in-memory database, TEMP tables or local functions).
+    const path = this.options.backend?.sqlitePath;
+    const managedFile = path && path !== ":memory:" ? path : undefined;
+    await this.scheduleSkillMaintenance("skills", signal);
+    signal.throwIfAborted();
+    const policyWork = (at: string, limit: number) => managedFile
+      ? runMaintenanceWorker(managedFile, { type: "policies", at, limit }, signal, this.maintenanceEnvironment())
+      : runStartupSteps(this.policyEvidence.steps(at, limit, () => this.memoryAddEnabled()), signal);
+    return runStartupSteps(this.startupRecoverySteps(10_000, pageSize, 3, policyWork), signal);
+  }
+
+  private maintenanceEnvironment(): MaintenanceEnvironment {
+    return {
+      writeEnabled: this.maintenanceWriteEnabled,
+      acquire: signal => this.panelWrites.acquire(signal),
+      settings: () => ({ embedAfterCapture: this.config.algorithm.capture.embedAfterCapture, algorithm: this.config.algorithm })
+    };
+  }
+
+  private scheduleSkillMaintenance(type: "skills" | "retrieval", signal: AbortSignal): Promise<void> {
+    const pageSize = 32;
+    this.skillMaintenance = this.skillMaintenance.then(async () => {
+      signal.throwIfAborted();
+      if (this.legacyCaptureMigration) await this.legacyCaptureMigration;
+      const path = this.options.backend?.sqlitePath;
+      if (path && path !== ":memory:") {
+        await runMaintenanceWorker(path, { type, pageSize }, signal, this.maintenanceEnvironment());
+      } else {
+        const enabled = () => this.memoryAddEnabled();
+        const steps = type === "skills" ? this.agentSkills.startupMaintenance(pageSize, enabled)
+          : this.agentSkills.upgradeRetrievalRepresentation(pageSize, enabled);
+        await runStartupSteps<void | number>(steps, signal);
+      }
+    }).catch(error => {
+      if (!signal.aborted) serviceLogger.error("agent_skill.legacy_migration_failed", memoryErrorFields(error));
+    });
+    return this.skillMaintenance;
+  }
+
+  private *startupRecoverySteps(limit: number, pageSize: number, recoveryAttempts: number,
+    policyWork?: (at: string, limit: number) => Promise<PolicyEvidenceRecovery>) {
+    let result: ReturnType<WorkerRunner["reconcileWorkerStartup"]>;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        result = yield* this.workerRunner.startupRecoverySteps(limit, policyWork);
+        break;
+      } catch (error) {
+        serviceLogger.error("worker.startup_recovery_failed", { attempt, ...memoryErrorFields(error) });
+        if (attempt >= recoveryAttempts) throw error;
+        yield;
+      }
+    }
+    try {
+      yield* this.reconcileStartupHistorySkills(limit, pageSize);
+    } catch (error) {
+      serviceLogger.error("agent_skill.history_recovery_failed", memoryErrorFields(error));
+    }
     return result;
+  }
+
+  private *reconcileStartupHistorySkills(limit: number, pageSize: number) {
+    if (!this.memoryAddEnabled()) return;
+    const at = nowIso();
+    let cursor = 0;
+    let remaining = limit;
+    while (remaining > 0) {
+      yield;
+      const page = this.repos.transaction(() => {
+        const rows = this.repos.memories.listStartupPage({
+          memoryLayer: "Skill", status: "resolving", tags: ["external-evidence-candidate"]
+        }, cursor, Math.min(pageSize, remaining));
+        for (const { memory } of rows) this.maybeActivateAutomaticHistorySkill(memory, at);
+        return rows;
+      });
+      if (!page.length) break;
+      cursor = page[page.length - 1]!.cursor;
+      remaining -= page.length;
+    }
   }
 
   async runWorkerOnce(
@@ -3153,12 +4164,13 @@ export class MemoryService {
     request: RequestEnvelope & {
       targetMemoryIds?: string[];
       priorityCohortOnly?: boolean;
-    } = {}
+    } = {},
+    execution: WorkerRunExecution = {}
   ): ReturnType<WorkerRunner["runWorkerOnce"]> {
-    await this.ensureAppBudgetReconciled();
-    const result = await this.workerRunner.runWorkerOnce(limit, request);
-    this.reconcileAutomaticHistorySkills(nowIso());
-    return result;
+    if (this.beforeWorkerRun) await this.beforeWorkerRun();
+    if (this.legacyCaptureMigration) await this.legacyCaptureMigration;
+    retryFtsRepairs(this.repos.db);
+    return this.workerRunner.runWorkerOnce(limit, request, execution);
   }
 
   private async queryVector(query: string): Promise<number[] | undefined> {
@@ -3222,7 +4234,7 @@ export class MemoryService {
     return {
       id: input.id ?? newId(memoryIdPrefix(input.layer, input.kind)),
       timeline: at,
-      userId: input.userId,
+      userId: DEVICE_MEMORY_OWNER,
       conversationId: input.conversationId,
       sessionId: input.sessionId,
       agentId: input.agentId,
@@ -3427,7 +4439,7 @@ export class MemoryService {
     });
   }
 
-  private subagentStartNoWrite(input: SubagentStartRequest): ReturnType<MemoryService["subagentStart"]> {
+  private subagentStartNoWrite(input: SubagentStartRequest): Awaited<ReturnType<MemoryService["subagentStart"]>> {
     const cursor = this.readOnlyCursor(input.namespace);
     const rawTurnId = `raw_${stableHash(`readonly:subagent:${input.sessionId}:${input.subagentId ?? input.task}`).slice(0, 20)}`;
     return {
@@ -3491,6 +4503,13 @@ export class MemoryService {
     return Boolean(memory && (memory.status === "deleted" || memory.deletedAt));
   }
 
+  private isRecallMemoryEligible(id: string, currentAgentId?: string): boolean {
+    if (this.isDeletedRecallMemory(id)) return false;
+    const memory = this.repos.memories.getIncludingDeleted(id);
+    if (!memory || !isImportedSkill(memory)) return true;
+    return this.repos.isImportedSkillEligibleForRecall(memory, currentAgentId);
+  }
+
   private requireRawTurn(rawTurnId: string): RawTurnRecord {
     const rawTurn = this.repos.runtime.getRawTurn(rawTurnId);
     if (!rawTurn) {
@@ -3500,10 +4519,7 @@ export class MemoryService {
   }
 
   private traceMeta(memory: MemoryRow | undefined | null): TraceMeta | null {
-    if (!memory) return null;
-    const rawTurnId = rawTurnIdFromMemory(memory);
-    const rawTurn = rawTurnId ? this.repos.runtime.getRawTurn(rawTurnId) : undefined;
-    return traceMetaFromMemoryWithRaw(memory, rawTurn);
+    return traceMetaWithSource(this.repos, memory);
   }
 
   private requireEpisode(episodeId: string): EpisodeRecord {
@@ -3525,7 +4541,6 @@ export class MemoryService {
     }
     const normalized = normalizeNamespace(namespace);
     const conflicts = [
-      normalized.userId !== session.userId,
       normalized.source !== session.source,
       normalized.profileId !== session.profileId,
       (normalized.projectId ?? null) !== (session.projectId ?? null),
@@ -3538,6 +4553,161 @@ export class MemoryService {
   }
 
   private assertMemoryInScope(memory: MemoryRow, namespace?: RuntimeNamespace): void {
+    this.assertMemoryTenantScope(memory,namespace);
+  }
+
+  private storedOwnerMatches(owner: string | null | undefined, namespace?: RuntimeNamespace, deviceProof?: () => boolean): boolean {
+    return Boolean(namespace?.userId && (owner === DEVICE_MEMORY_OWNER ? deviceProof?.() : owner === namespace.userId));
+  }
+
+  private recallMemoryMatchesNamespace(id: string, namespace: RuntimeNamespace): boolean {
+    if (typeof id !== "string" || !id || this.isDeletedRecallMemory(id)) return false;
+    const userMemory = this.repos.userMemories.getForDisplay(id);
+    if (userMemory) return this.storedOwnerMatches(userMemory.userId, namespace, () => true)
+      && this.deviceUserMemoryMatchesNamespace(userMemory, namespace);
+    const memory = this.repos.memories.getForDisplay(id);
+    if (memory) return this.storedOwnerMatches(memory.userId, namespace, () => true)
+      && this.deviceMemoryMatchesNamespace(memory, namespace);
+    const episode = this.repos.runtime.getEpisode(id);
+    return Boolean(episode && this.storedOwnerMatches(episode.userId, namespace, () => true)
+      && this.deviceEpisodeMatchesNamespace(episode, namespace));
+  }
+
+  private recallRawTurnMatchesNamespace(raw: RawTurnRecord, namespace: RuntimeNamespace): boolean {
+    return this.storedOwnerMatches(raw.userId, namespace, () => true)
+      && this.deviceRawTurnMatchesNamespace(raw.id, namespace);
+  }
+
+  private recallHitSourceMatchesNamespace(hit: RecallHit, canReadMemory: (id: string) => boolean): boolean {
+    const memory = this.repos.memories.getForDisplay(hit.id);
+    const internal = memory?.properties.internal_info;
+    const external = memory?.memoryLayer === "Skill" && internal?.read_only === true;
+    if (hit.readOnly !== undefined && hit.readOnly !== Boolean(external)) return false;
+    if (hit.sourceAgentId && (!external || internal?.source_agent_id !== hit.sourceAgentId)) return false;
+    if (hit.sourceSkillVersion && (!external || internal?.source_skill_version !== hit.sourceSkillVersion)) return false;
+    if (!hit.sourceSkillId) return true;
+    if (external) return internal?.source_skill_id === hit.sourceSkillId;
+    const source = this.repos.memories.getForDisplay(hit.sourceSkillId);
+    return Boolean(source?.memoryLayer === "Skill" && canReadMemory(source.id));
+  }
+
+  private scopedRecallCapture(capture: Record<string, unknown>, canReadMemory: (id: string) => boolean): Record<string, unknown> {
+    const result: Record<string, unknown> = { status: capture.status === "completed" ? "completed" : "pending" };
+    if (typeof capture.decided_at === "string") result.decided_at = capture.decided_at;
+    if (Array.isArray(capture.l1)) result.l1 = capture.l1.filter(isRecord).flatMap(item => {
+      const id = item.memory_id;
+      const memory = typeof id === "string" ? this.repos.memories.getForDisplay(id) : undefined;
+      return memory?.memoryLayer === "L1" && canReadMemory(memory.id)
+        && typeof item.written === "boolean" && typeof item.policy_eligible === "boolean"
+        ? [{ memory_id: memory.id, written: item.written, policy_eligible: item.policy_eligible }] : [];
+    });
+    const user = isRecord(capture.user_memory) ? capture.user_memory : undefined;
+    if (user && typeof user.written === "boolean" && ["none", "created", "updated", "confirmed", "corrected"].includes(String(user.action))) {
+      const ids = [user.memory_id, user.target_memory_id].filter(id => id !== undefined);
+      if (ids.every(id => typeof id === "string" && this.repos.userMemories.getForDisplay(id) && canReadMemory(id))) {
+        result.user_memory = { written: user.written, action: user.action,
+          ...(typeof user.memory_id === "string" ? { memory_id: user.memory_id } : {}),
+          ...(typeof user.target_memory_id === "string" ? { target_memory_id: user.target_memory_id } : {}) };
+      }
+    }
+    return result;
+  }
+
+  private assertStoredOwnerInScope(owner: string | null | undefined, namespace?: RuntimeNamespace, deviceProof?: () => boolean): void {
+    if (!this.storedOwnerMatches(owner, namespace, deviceProof)) {
+      throw new MemoryServiceError("forbidden", "Memory belongs to a different owner");
+    }
+  }
+
+  private sameDeviceNamespace(stored: RuntimeNamespace, requested: RuntimeNamespace): boolean {
+    const identity = (value: RuntimeNamespace) => {
+      const namespace = normalizeNamespace(value);
+      return { tenantId: namespace.tenantId ?? null, source: namespace.source, profileId: namespace.profileId,
+        projectId: namespace.projectId ?? namespace.workspaceId ?? null, workspaceId: namespace.workspaceId ?? null };
+    };
+    // Use structured identities; the display/cursor namespace ID is a lossy colon join.
+    return stableHash(identity(stored)) === stableHash(identity(requested));
+  }
+
+  private deviceSessionMatchesNamespace(session: SessionRecord, namespace: RuntimeNamespace): boolean {
+    const sourceKey = session.meta.source_namespace_key;
+    if (sourceKey !== undefined) {
+      if (sourceKey !== stableHash({ tenantId: namespace.tenantId ?? null,
+        projectId: namespace.projectId ?? null, workspaceId: namespace.workspaceId ?? null })) return false;
+    } else if (namespace.tenantId || session.meta.tenant_id || session.meta.tenantId) return false;
+    return this.sameDeviceNamespace({ ...namespaceForSession(session), tenantId: namespace.tenantId }, namespace);
+  }
+
+  private deviceMemoryMatchesNamespace(memory: MemoryRow, namespace: RuntimeNamespace): boolean {
+    const internal = memory.properties.internal_info;
+    if (isRecord(internal.external_evidence) || isRecord(internal.external_evidence_candidate)) {
+      return this.sameDeviceNamespace(externalEvidenceNamespaceForMemory(memory), namespace);
+    }
+    // Unscoped/imported records cannot establish an authenticated nonlocal identity.
+    if (!memory.agentId || !profileIdFromMemory(memory)) return false;
+    const session = memory.sessionId ? this.repos.runtime.getSession(memory.sessionId) : undefined;
+    if (memory.sessionId && (!session || !this.deviceSessionMatchesNamespace(session, namespace))) return false;
+    if (!session && namespace.tenantId) return false;
+    const rawId = rawTurnIdFromMemory(memory);
+    const captures = rawId ? this.repos.runtime.sourceTurnNamespacesForRawTurn(rawId) : [];
+    if (captures.length > 0) {
+      const normalized = normalizeNamespace(namespace);
+      const key = stableHash({ tenantId: namespace.tenantId ?? null,
+        projectId: namespace.projectId ?? null, workspaceId: namespace.workspaceId ?? null });
+      if (!captures.every(capture => capture.source === normalized.source
+        && capture.profileId === normalized.profileId && capture.namespaceKey === key)) return false;
+    } else if (namespace.tenantId) return false;
+    return this.sameDeviceNamespace({ ...namespaceForMemory(memory), tenantId: namespace.tenantId }, namespace);
+  }
+
+  private deviceRawTurnMatchesNamespace(id: string, namespace: RuntimeNamespace): boolean {
+    const raw = this.repos.runtime.getRawTurn(id);
+    const session = raw ? this.repos.runtime.getSession(raw.sessionId) : undefined;
+    if (!raw || raw.deletedAt || raw.redactedAt || !session
+      || (raw.userId !== DEVICE_MEMORY_OWNER && raw.userId !== namespace.userId)
+      || !this.deviceSessionMatchesNamespace(session, namespace)) return false;
+    const memories = this.repos.runtime.namespaceProofMemoryIdsForRawTurn(id);
+    return memories.length > 0 && memories.every(memoryId => {
+      const memory = this.repos.memories.getIncludingDeleted(memoryId);
+      return memory && (memory.userId === DEVICE_MEMORY_OWNER || memory.userId === namespace.userId)
+        && this.deviceMemoryMatchesNamespace(memory, namespace);
+    });
+  }
+
+  private deviceEpisodeMatchesNamespace(episode: EpisodeRecord, namespace: RuntimeNamespace): boolean {
+    if (!this.deviceSessionMatchesNamespace(this.requireSession(episode.sessionId), namespace)) return false;
+    const rawIds = this.repos.runtime.rawTurnIdsForEpisode(episode.id);
+    return rawIds.length > 0 && rawIds.every(id => this.deviceRawTurnMatchesNamespace(id, namespace));
+  }
+
+  private deviceUserMemoryMatchesNamespace(memory: UserMemoryRecord, namespace: RuntimeNamespace): boolean {
+    const refs = [...new Set([memory.sourceTurnId, ...memory.sourceTurnRefs].filter(Boolean))];
+    return refs.length > 0 && refs.every(id => this.deviceRawTurnMatchesNamespace(id, namespace));
+  }
+
+  private nonlocalReadAccess(namespace: RuntimeNamespace): EpisodeReadAccess {
+    const memories = new Map<string, boolean>(), rawTurns = new Map<string, boolean>(), episodes = new Map<string, boolean>();
+    const memo = (cache: Map<string, boolean>, id: string, check: () => boolean) => {
+      if (!cache.has(id)) cache.set(id, check());
+      return cache.get(id)!;
+    };
+    return {
+      memory: memory => memo(memories, memory.id, () => this.storedOwnerMatches(memory.userId, namespace,
+        () => this.deviceMemoryMatchesNamespace(memory, namespace))),
+      rawTurn: raw => memo(rawTurns, raw.id, () => this.storedOwnerMatches(raw.userId, namespace,
+        () => this.deviceRawTurnMatchesNamespace(raw.id, namespace))),
+      episode: episode => memo(episodes, episode.id, () => this.storedOwnerMatches(episode.userId, namespace,
+        () => this.deviceEpisodeMatchesNamespace(episode, namespace)))
+    };
+  }
+
+  private assertPanelEpisodeInScope(episode:EpisodeRecord,namespace?:RuntimeNamespace):void {
+    const session=this.requireSession(episode.sessionId);
+    const tenant=session.meta.tenant_id ?? session.meta.tenantId ?? null;
+    if(tenant!==(namespace?.tenantId??null))throw new MemoryServiceError("forbidden","task belongs to a different tenant");
+  }
+
+  private assertMemoryTenantScope(memory: MemoryRow, namespace?: RuntimeNamespace): void {
     const internal = memory.properties.internal_info;
     // The local panel is shared across source/user/profile settings. History
     // keeps its original user ID across config changes; preserve panel deletion
@@ -3611,14 +4781,14 @@ export class MemoryService {
       if (session) {
         this.assertSessionInScope(session, request.namespace);
         return {
-          userId: session.userId,
+          userId: DEVICE_MEMORY_OWNER,
           conversationId: session.conversationId,
           namespace: namespaceForSession(session)
         };
       }
     }
     const namespace = normalizeNamespace(request.namespace);
-    const userId = request.userId ?? namespace.userId;
+    const userId = DEVICE_MEMORY_OWNER;
     return {
       userId,
       namespace: {
@@ -3782,22 +4952,8 @@ function shouldReembedImportedVector(
   return embedding !== null && embedding !== undefined;
 }
 
-function namespaceIdFromMemory(memory: MemoryRow): string {
-  return namespaceIdFromContext(externalEvidenceNamespaceForMemory(memory));
-}
-
 function namespaceIdFromSession(session: SessionRecord): string {
   return namespaceIdFromContext(namespaceForSession(session));
-}
-
-function namespaceIdFromContext(namespace: RuntimeNamespace): string {
-  return [
-    namespace.tenantId,
-    namespace.userId,
-    namespace.projectId ?? namespace.workspaceId,
-    namespace.source,
-    namespace.profileId
-  ].filter(Boolean).join(":");
 }
 
 function scopeBundleTables(
@@ -3818,50 +4974,6 @@ function stringArray(value: unknown): string[] {
     .filter((item): item is string => typeof item === "string")
     .map((item) => item.trim())
     .filter(Boolean);
-}
-
-function traceMetaFromMemoryWithRaw(memory: MemoryRow, rawTurn?: RawTurnRecord): TraceMeta | null {
-  const trace = traceMetaFromMemory(memory);
-  if (!trace || !rawTurn) return trace;
-
-  const internalTrace = isRecord(memory.properties.internal_info.trace)
-    ? memory.properties.internal_info.trace
-    : {};
-  const rawSpan = isRecord(internalTrace.raw_span) ? internalTrace.raw_span : {};
-  const hasUserSpan = rawSpan.user_text === true;
-  const hasAgentSpan = rawSpan.agent_text === true;
-  const isRedacted = Boolean(rawTurn.redactedAt || rawTurn.deletedAt);
-
-  return {
-    ...trace,
-    toolCalls: isRedacted
-      ? trace.toolCalls
-      : rawTurn.toolCalls.filter(isToolCallPayload),
-    userText: isRedacted
-      ? (hasUserSpan ? "[REDACTED]" : trace.userText)
-      : (trace.userText || (hasUserSpan ? rawTurn.userText ?? "" : "")),
-    agentText: isRedacted
-      ? (hasAgentSpan ? "[REDACTED]" : trace.agentText)
-      : (trace.agentText || (hasAgentSpan ? rawTurn.assistantText ?? "" : ""))
-  };
-}
-
-function rawTurnIdFromMemory(memory: MemoryRow): string | undefined {
-  const sourceRawTurnId = memory.properties.internal_info.source_raw_turn_id;
-  if (typeof sourceRawTurnId === "string" && sourceRawTurnId) return sourceRawTurnId;
-  const rawTurnId = memory.properties.internal_info.raw_turn_id;
-  if (typeof rawTurnId === "string" && rawTurnId) return rawTurnId;
-  const trace = memory.properties.internal_info.trace;
-  return isRecord(trace) ? stringFromRecord(trace, "raw_turn_id") : undefined;
-}
-
-function stringFromRecord(record: Record<string, unknown>, key: string): string | undefined {
-  const value = record[key];
-  return typeof value === "string" ? value : undefined;
-}
-
-function isToolCallPayload(value: unknown): value is ToolCallPayload {
-  return isRecord(value) && typeof value.name === "string";
 }
 
 function errorMessageFromUnknown(value: unknown): string | undefined {
@@ -3899,6 +5011,7 @@ function memoryConfigLogFields(config: MemmyConfig): Record<string, unknown> {
     embeddingMode: config.embedding.mode,
     memoryAddEnabled: config.algorithm.enableMemoryAdd,
     memorySearchEnabled: config.algorithm.enableMemorySearch,
+    userMemoryRecallEnabled: config.algorithm.enableUserMemoryRecall,
     summaryModel: {
       provider: config.summary.provider,
       vendor: config.summary.vendor,
@@ -4023,4 +5136,9 @@ function sourceObservationSummary(content: string, title: string): string {
   const section = heading < 0 ? "" : lines.slice(heading + 1).join("\n").split(/^#{1,6}\s/mu)[0]?.trim();
   return (section || content.split(/\r?\n/u).map((line) => line.replace(/^\s*#{1,6}\s+/u, "").trim())
     .find((line) => Boolean(line && line !== title)) || title).slice(0, 2_000);
+}
+
+/** Full/initial history backfills are user-requested recovery; hooks and incremental scans do not set this flag. */
+function isExplicitHistoryRecovery(request: SourceTurnCompleteRequest): boolean {
+  return allowsLegacyHistoryCapture(request);
 }

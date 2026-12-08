@@ -3,7 +3,7 @@ import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { WINDOW_CONTROLS_OVERLAY_SAFE_TOP_STYLE } from "../../theme/window-controls-overlay.js";
-import { AttachmentActionError, emailAddressFromMailtoHref, estimateDeferredMarkdownHeight, isLikelyExpensiveAgentMarkdown, isMailtoHref, localArtifactPathFromHref, runAttachmentAction } from "../agent-message-content.js";
+import { AgentMessageContent, AttachmentActionError, emailAddressFromMailtoHref, estimateDeferredMarkdownHeight, isLikelyExpensiveAgentMarkdown, isMailtoHref, localArtifactPathFromHref, runAttachmentAction } from "../agent-message-content.js";
 import { AgentThreadMessages, buildAgentDisplayUnits, CHAT_IMAGE_LIGHTBOX_CLOSE_BUTTON_CLASS, CHAT_IMAGE_LIGHTBOX_NAV_BUTTON_CLASS, copyImageToClipboard, deliveredFileSaveName, resolveAgentMessageDisplayContent, runDeliveredFileMenuAction, saveImageToFile } from "../agent-thread-messages.js";
 
 const agentThreadMessagesSourceUrl = new URL("../agent-thread-messages.tsx", import.meta.url);
@@ -43,6 +43,162 @@ describe("delivered file save names", () => {
 });
 
 describe("AgentThreadMessages", () => {
+  it("keeps a member assist out of the main column: only the question and the final answer stay", () => {
+    const html = renderToString(
+      <I18nProvider language="zh-CN">
+        <AgentThreadMessages
+          chatScopeKey="chat-assist-flow"
+          messages={[
+            { id: "q-1", role: "user", content: "帮我看一下系统的版本" },
+            { id: "a-1", role: "assistant", content: "已把请求发给孙起了。" },
+            {
+              id: "r-1",
+              role: "user",
+              content: "<memmy_assist_result request=\"req-1\" status=\"done\">结果原文</memmy_assist_result>"
+            },
+            { id: "a-2", role: "assistant", content: "孙起那边查到了：macOS 27.0.1。" }
+          ]}
+          inserts={[{ beforeMessageId: "r-1", node: <p data-assist-run="">请求孙起协助</p> }]}
+          tail={<p data-assist-tail="">第二个请求</p>}
+        />
+      </I18nProvider>
+    );
+    // The raw result text stays out of the main column: people want the answer the model wrote from it.
+    expect(html).not.toContain("结果原文");
+    expect(html).not.toContain("data-collab-assist-result");
+    // The main column keeps only the question and the final answer.
+    expect(html).toContain("帮我看一下系统的版本");
+    expect(html).toContain("孙起那边查到了");
+    // A collapsed process keeps the request card off the main column as well: the card lives inside the
+    // process and only appears when that is expanded.
+    expect(html).not.toContain("data-assist-run");
+    // A request with no result message to anchor to is listed after the last message.
+    expect(html).toContain("第二个请求");
+  });
+
+  it("keeps a normal multi-paragraph turn in the main column unchanged", () => {
+    // The model wrote two bodies in one turn with no assist in between: both stay in the main column, and
+    // neither may be folded into the process.
+    const messages = [
+      { id: "u-1", role: "user" as const, content: "看一下这个报错" },
+      { id: "a-1", role: "assistant" as const, content: "我先查一下日志。" },
+      { id: "a-2", role: "assistant" as const, content: "日志里是端口占用，换个端口就好。" }
+    ];
+    const units = buildAgentDisplayUnits(messages, { chatScopeKey: "chat-normal-multi" });
+    const singles = units.filter((unit) => unit.type === "single").map((unit) => (unit as { message: { id: string } }).message.id);
+    expect(singles).toEqual(["u-1", "a-1", "a-2"]);
+  });
+
+  it("moves only the turn that asked for help into the process", () => {
+    const messages = [
+      { id: "u-1", role: "user" as const, content: "帮我看一下系统的版本" },
+      { id: "a-1", role: "assistant" as const, content: "已把请求发给孙起了。" },
+      {
+        id: "r-1",
+        role: "user" as const,
+        content: "<memmy_assist_result request=\"req-1\" status=\"done\">结果原文</memmy_assist_result>"
+      },
+      { id: "a-2", role: "assistant" as const, content: "孙起那边查到了：macOS 27.0.1。" }
+    ];
+    const units = buildAgentDisplayUnits(messages, { chatScopeKey: "chat-assist-narration" });
+    const singles = units.filter((unit) => unit.type === "single").map((unit) => (unit as { message: { id: string } }).message.id);
+    // The assist result directly after the "request sent" line folds into the process; the answer stays
+    // the one row in the main column.
+    expect(singles).toEqual(["u-1", "a-2"]);
+    const activity = units.find((unit) => unit.type === "activity");
+    expect(activity?.type === "activity" && activity.messages.map((message) => message.id)).toContain("a-1");
+  });
+
+  it("folds the asking turn into the process from the marker, before any result arrives", () => {
+    // The signal is the assist_request_id the runtime stamps on tool events: it neither waits for a result
+    // nor reads the polled request list.
+    const messages = [
+      { id: "u-1", role: "user" as const, content: "查一下 hermes 的版本", turnId: "turn-1" },
+      {
+        id: "ask",
+        role: "tool" as const,
+        kind: "trace" as const,
+        content: "",
+        turnId: "turn-1",
+        toolEvents: [{ phase: "end", call_id: "c1", name: "exec", assist_request_id: "8dcd3a2c" }]
+      },
+      { id: "narrate", role: "assistant" as const, content: "已请孙起协助，请求 8DCD3A。", turnId: "turn-1" }
+    ];
+    const units = buildAgentDisplayUnits(messages, { chatScopeKey: "chat-assist-marker" });
+    const singles = units.filter((unit) => unit.type === "single").map((unit) => (unit as { message: { id: string } }).message.id);
+    expect(singles).toEqual(["u-1"]);
+    const activity = units.find((unit) => unit.type === "activity");
+    expect(activity?.type === "activity" && activity.messages.map((m) => m.id)).toContain("narrate");
+    expect(activity?.type === "activity" && activity.awaitsAssist).toBe(true);
+  });
+
+  it("does not fold a turn that only talked about assist", () => {
+    // grep, --help and the like carry no assist_request_id: the whole turn stays in the main column as usual.
+    const messages = [
+      { id: "u-1", role: "user" as const, content: "协助是怎么实现的", turnId: "turn-1" },
+      {
+        id: "grep",
+        role: "tool" as const,
+        kind: "trace" as const,
+        content: "SKILL.md: memmy-project assist ask --member x --file y",
+        turnId: "turn-1",
+        toolEvents: [{ phase: "end", call_id: "c1", name: "exec", arguments: { command: "grep assist ask SKILL.md" } }]
+      },
+      { id: "answer", role: "assistant" as const, content: "它通过 CLI 发请求。", turnId: "turn-1" }
+    ];
+    const units = buildAgentDisplayUnits(messages, { chatScopeKey: "chat-assist-lookalike" });
+    const singles = units.filter((unit) => unit.type === "single").map((unit) => (unit as { message: { id: string } }).message.id);
+    expect(singles).toEqual(["u-1", "answer"]);
+  });
+
+  it("keeps the result turn's answer in the main column and stops waiting", () => {
+    const messages = [
+      { id: "u-1", role: "user" as const, content: "查一下 hermes 的版本", turnId: "turn-1" },
+      {
+        id: "ask",
+        role: "tool" as const,
+        kind: "trace" as const,
+        content: "",
+        turnId: "turn-1",
+        toolEvents: [{ phase: "end", call_id: "c1", name: "exec", assist_request_id: "8dcd3a2c" }]
+      },
+      { id: "narrate", role: "assistant" as const, content: "已请孙起协助。", turnId: "turn-1" },
+      {
+        id: "result",
+        role: "user" as const,
+        content: "<memmy_assist_result request=\"8dcd3a2c\" status=\"done\">结果</memmy_assist_result>",
+        turnId: "turn-2"
+      },
+      { id: "answer", role: "assistant" as const, content: "孙起那边查完了：v0.20.0。", turnId: "turn-2" }
+    ];
+    const units = buildAgentDisplayUnits(messages, { chatScopeKey: "chat-assist-answered-marker" });
+    const singles = units.filter((unit) => unit.type === "single").map((unit) => (unit as { message: { id: string } }).message.id);
+    expect(singles).toEqual(["u-1", "answer"]);
+    const activity = units.find((unit) => unit.type === "activity");
+    expect(activity?.type === "activity" && activity.awaitsAssist).toBe(false);
+  });
+
+  it("keeps the process open, and does not fold it, while a member assist is still waiting", () => {
+    // This process holds an assist that has no reply yet: it stays open after the stream ends, and only the
+    // person can fold it.
+    const messages = [
+      { id: "u-1", role: "user" as const, content: "再请孙起查一下 hermes 的版本" },
+      { id: "a-1", role: "assistant" as const, content: "已请孙起查 Hermes Agent 的版本。", turnId: "turn-1" },
+      { id: "a-2", role: "assistant" as const, content: "", turnId: "turn-1", traces: ["ran which -a hermes"] }
+    ];
+    const html = renderToString(
+      <I18nProvider language="zh-CN">
+        <AgentThreadMessages
+          chatScopeKey="chat-assist-pending-open"
+          messages={messages}
+          pendingAssist={<p data-pending-assist="">请求孙起协助</p>}
+        />
+      </I18nProvider>
+    );
+    // The process is expanded by default: a request waiting for a reply must not be folded out of sight.
+    expect(html).toContain("data-pending-assist");
+  });
+
   it("shows a per-answer control for inspecting injected memories", () => {
     const html = renderToString(
       <I18nProvider language="zh-CN">
@@ -615,6 +771,73 @@ describe("AgentThreadMessages", () => {
     expect(html.match(/agent-message-copy-cluster--left/g) ?? []).toHaveLength(1);
     expect(html.match(/agent-message-copy-button--left/g) ?? []).toHaveLength(1);
     expect(html).not.toContain("10:01");
+  });
+
+  it("does not reserve final-answer actions for an interrupted draft followed by activity", () => {
+    const html = renderToString(
+      <I18nProvider language="zh-CN">
+        <AgentThreadMessages
+          chatScopeKey="chat-interrupted-draft"
+          isSending={false}
+          messages={[
+            { id: "question", role: "user", content: "开始任务" },
+            { id: "draft", role: "assistant", content: "我会先建目录大纲，然后开始写正文。" },
+            {
+              id: "trace",
+              role: "tool",
+              kind: "trace",
+              content: "",
+              traces: [],
+              toolEvents: [{ phase: "end", call_id: "call-edit", name: "edit_file", arguments: { path: "draft.md" } }],
+              activitySegmentId: "activity-interrupted",
+              stoppedByUser: true
+            },
+            { id: "steer", role: "user", content: "换一个主题" }
+          ]}
+        />
+      </I18nProvider>
+    );
+
+    expect(html).toContain("我会先建目录大纲，然后开始写正文。");
+    expect(html).toContain("已停止，保留活动");
+    expect(html).not.toContain("agent-message-copy-cluster--left");
+  });
+
+  it("keeps final-answer actions for completed turns while excluding an interrupted draft", () => {
+    const html = renderToString(
+      <I18nProvider language="zh-CN">
+        <AgentThreadMessages
+          chatScopeKey="chat-completed-and-interrupted-turns"
+          isSending={false}
+          messages={[
+            { id: "question-1", role: "user", content: "完成第一轮" },
+            { id: "draft-1", role: "assistant", content: "先检查第一轮资料。" },
+            {
+              id: "trace-1", role: "tool", kind: "trace", content: "", traces: [],
+              toolEvents: [{ phase: "end", call_id: "call-read-1", name: "read_file", arguments: { path: "first.md" } }],
+              activitySegmentId: "activity-completed-1"
+            },
+            { id: "answer-1", role: "assistant", content: "第一轮已完成。" },
+            { id: "question-2", role: "user", content: "完成第二轮" },
+            { id: "answer-2", role: "assistant", content: "第二轮已完成。" },
+            { id: "question-3", role: "user", content: "开始第三轮" },
+            { id: "draft-3", role: "assistant", content: "我会先整理第三轮大纲。" },
+            {
+              id: "trace-3", role: "tool", kind: "trace", content: "", traces: [],
+              toolEvents: [{ phase: "end", call_id: "call-edit-3", name: "edit_file", arguments: { path: "third.md" } }],
+              activitySegmentId: "activity-interrupted-3", stoppedByUser: true
+            },
+            { id: "steer", role: "user", content: "换一个主题" }
+          ]}
+        />
+      </I18nProvider>
+    );
+
+    expect(html).toContain("第一轮已完成。");
+    expect(html).toContain("第二轮已完成。");
+    expect(html).toContain("我会先整理第三轮大纲。");
+    expect(html.match(/agent-message-copy-cluster--left/g) ?? []).toHaveLength(2);
+    expect(html.match(/agent-message-copy-button--left/g) ?? []).toHaveLength(2);
   });
 
   it("renders short narration drafts inside the run cluster in answer style without chrome", () => {
@@ -1922,7 +2145,7 @@ describe("AgentThreadMessages", () => {
     expect(html).toContain("const");
     expect(html).toContain("ok");
     expect(html).toContain("/Users/yuan/result.md");
-    expect(html).not.toContain('title="/Users/yuan/result.md"');
+    expect(html).toContain('title="/Users/yuan/result.md"');
     expect(html).not.toContain('href="file:///Users/yuan/result.md"');
   });
 
@@ -2028,7 +2251,11 @@ describe("AgentThreadMessages", () => {
   it("detects local artifact paths from markdown link hrefs", () => {
     expect(localArtifactPathFromHref("/Users/yuan/deck.pptx")).toBe("/Users/yuan/deck.pptx");
     expect(localArtifactPathFromHref("file:///Users/yuan/deck.pptx")).toBe("/Users/yuan/deck.pptx");
+    expect(localArtifactPathFromHref("C:\\Users\\yuan\\deck.pptx")).toBe("C:\\Users\\yuan\\deck.pptx");
     expect(localArtifactPathFromHref("/api/media/sig/payload")).toBeNull();
+    expect(localArtifactPathFromHref("/api/icon.png")).toBeNull();
+    expect(localArtifactPathFromHref("/assets/app.js")).toBeNull();
+    expect(localArtifactPathFromHref("/static/logo.svg")).toBeNull();
     expect(localArtifactPathFromHref("https://example.com/deck.pptx")).toBeNull();
   });
 
@@ -2062,7 +2289,7 @@ describe("AgentThreadMessages", () => {
     expect(html).not.toContain('href="file:///Users/yuan/deck.pptx"');
   });
 
-  it("renders inline code local paths as normal markdown code", () => {
+  it("renders inline code local paths as clickable chips without changing ordinary inline code", () => {
     const html = renderToString(
       <I18nProvider language="zh-CN">
         <AgentThreadMessages
@@ -2071,7 +2298,7 @@ describe("AgentThreadMessages", () => {
             {
               id: "answer",
               role: "assistant",
-              content: "`/Users/yuan/deck.pptx`"
+              content: "`/Users/yuan/deck.pptx` and `npm run test`"
             }
           ]}
         />
@@ -2080,11 +2307,13 @@ describe("AgentThreadMessages", () => {
 
     expect(html).toContain("agent-message-content__inline-code");
     expect(html).toContain("/Users/yuan/deck.pptx");
-    expect(html).not.toContain("agent-message-content__file-chip");
+    expect(html).toContain("npm run test");
+    expect(html).toContain("agent-message-content__file-chip");
+    expect(html).toContain('title="/Users/yuan/deck.pptx"');
     expect(html).not.toContain('href="file:///Users/yuan/deck.pptx"');
   });
 
-  it("renders bare local file and directory paths as plain text", () => {
+  it("renders bare local file paths as clickable chips without changing directories or relative paths", () => {
     const html = renderToString(
       <I18nProvider language="zh-CN">
         <AgentThreadMessages
@@ -2093,7 +2322,8 @@ describe("AgentThreadMessages", () => {
             {
               id: "answer",
               role: "assistant",
-              content: "文件 /Users/yuan/deck.pptx\n目录 /Users/yuan/.memmy/workspace\n普通文本 foo/bar"
+              content:
+                "文件 /Users/yuan/deck.pptx）。\nWindows C:\\Users\\yuan\\result.png\n目录 /Users/yuan/.memmy/workspace\n普通文本 foo/bar\n接口 /api/icon.png\n资源 /assets/app.js\n静态 /static/logo.svg"
             }
           ]}
         />
@@ -2101,13 +2331,41 @@ describe("AgentThreadMessages", () => {
     );
 
     expect(html).toContain("/Users/yuan/deck.pptx");
+    expect(html).toContain("C:\\Users\\yuan\\result.png");
     expect(html).toContain("/Users/yuan/.memmy/workspace");
     expect(html).toContain("foo/bar");
-    expect(html).not.toContain('href="file:///Users/yuan/deck.pptx"');
-    expect(html).not.toContain('href="file:///Users/yuan/.memmy/workspace"');
-    expect(html).not.toContain('href="file://foo/bar"');
-    expect(html).not.toContain('href="file:///bar"');
-    expect(html).not.toContain("agent-message-content__file-chip");
+    expect(html).toContain("）。");
+    expect(html).toContain("/api/icon.png");
+    expect(html).toContain("/assets/app.js");
+    expect(html).toContain("/static/logo.svg");
+    expect(html.match(/agent-message-content__file-chip/g)).toHaveLength(2);
+    expect(html).toContain('title="/Users/yuan/deck.pptx"');
+    expect(html).toContain('title="C:\\Users\\yuan\\result.png"');
+    expect(html).not.toContain('title="/Users/yuan/.memmy/workspace"');
+    expect(html).not.toContain('title="foo/bar"');
+    expect(html).not.toContain('title="/api/icon.png"');
+    expect(html).not.toContain('title="/assets/app.js"');
+    expect(html).not.toContain('title="/static/logo.svg"');
+  });
+
+  it("renders bare local file paths in table cells as clickable chips", () => {
+    const html = renderToString(
+      <I18nProvider language="zh-CN">
+        <AgentThreadMessages
+          chatScopeKey="chat-table-local-path"
+          messages={[
+            {
+              id: "answer",
+              role: "assistant",
+              content: "| 文件 |\n| --- |\n| /Users/yuan/table.csv |"
+            }
+          ]}
+        />
+      </I18nProvider>
+    );
+
+    expect(html).toContain("agent-message-content__file-chip");
+    expect(html).toContain('title="/Users/yuan/table.csv"');
   });
 
   it("renders structured file media as attachment chips instead of images", () => {
@@ -2814,3 +3072,20 @@ function fileArtifact(path: string, name = "deck.pptx", mediaUrl?: string) {
     ...(mediaUrl ? { media_url: mediaUrl } : {})
   };
 }
+
+describe("PRD credit exhaustion notice", () => {
+  it("keeps partial output and renders the neutral limit line without token copy or raw error details", () => {
+    vi.stubEnv("MEMMY_APP_EDITION", "cn");
+    const html = renderToString(<I18nProvider><AgentThreadMessages messages={[
+      {id:"user", role:"user", content:"继续任务"},
+      {id:"partial", role:"assistant", content:"已经完成的部分"},
+      {id:"error", role:"assistant", content:"Error calling LLM: CREDIT_INSUFFICIENT", modelError:{category:"quota_exhausted", source:"account", detail:"raw diagnostic"}}
+    ]}/></I18nProvider>);
+    expect(html).toContain("已经完成的部分");
+    expect(html).toContain("积分不足，当前任务已暂停。已完成内容保留，积分恢复或切换自有模型后，请手动继续。");
+    expect(html).not.toContain("Token 余额不足");
+    expect(html).not.toContain("raw diagnostic");
+    expect(html).not.toContain('class="agent-model-error-notice"');
+    vi.unstubAllEnvs();
+  });
+});

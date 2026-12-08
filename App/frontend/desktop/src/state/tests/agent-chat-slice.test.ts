@@ -361,6 +361,69 @@ describe("agent chat slice", () => {
     });
   });
 
+  it("keeps generated assistant text visible when a queued steer interrupts the draft", () => {
+    const item = {
+      ...queuedWire("queue-steer-visible", "调整主题", "2026-08-10T12:00:00.000Z"),
+      queue_surface: "chat_composer" as const
+    };
+    let state = agentReducer(initialAgentState, {
+      type: "agent/wsEvent",
+      event: { event: "ready", chat_id: "chat-1" }
+    });
+    state = agentReducer(state, {
+      type: "agent/wsEvent",
+      event: {
+        event: "run_status",
+        chat_id: "chat-1",
+        status: "running",
+        started_at: 1_780_732_800,
+        turn_id: "turn-visible"
+      }
+    });
+    state = agentReducer(state, {
+      type: "agent/wsEvent",
+      event: { event: "user", chat_id: "chat-1", turn_id: "turn-visible", text: "开始" }
+    });
+    state = agentReducer(state, {
+      type: "agent/wsEvent",
+      event: { event: "delta", chat_id: "chat-1", turn_id: "turn-visible", text: "更早的过程说明" }
+    });
+    state = agentReducer(state, {
+      type: "agent/wsEvent",
+      event: { event: "stream_end", chat_id: "chat-1", turn_id: "turn-visible", text: "更早的过程说明", resuming: true }
+    });
+    state = agentReducer(state, {
+      type: "agent/wsEvent",
+      event: { event: "delta", chat_id: "chat-1", turn_id: "turn-visible", text: "已经生成的内容" }
+    });
+    state = agentReducer(state, {
+      type: "agent/wsEvent",
+      event: { event: "stream_end", chat_id: "chat-1", turn_id: "turn-visible", text: "已经生成的内容", resuming: true }
+    });
+    state = agentReducer(state, {
+      type: "agent/wsEvent",
+      event: { event: "message_queued", chat_id: "chat-1", client_request_id: "queue-steer-visible", item }
+    });
+    state = agentReducer(state, {
+      type: "agent/wsEvent",
+      event: {
+        event: "message_dequeued",
+        chat_id: "chat-1",
+        client_request_id: "queue-steer-visible",
+        turn_admission: "steer",
+        turn_id: "turn-visible",
+        item: { ...item, turn_admission: "steer", turn_id: "turn-visible" }
+      }
+    });
+
+    expect(state.messages.find((message) => message.content === "已经生成的内容")).toMatchObject({
+      role: "assistant",
+      isStreaming: false
+    });
+    expect(state.messages.find((message) => message.content === "已经生成的内容")?.kind).toBeUndefined();
+    expect(state.messages.find((message) => message.content === "更早的过程说明")?.kind).toBe("narration");
+  });
+
   it("tracks active Turn source without guessing GUI for legacy snapshots", () => {
     let state = agentReducer(initialAgentState, {
       type: "agent/wsEvent",
@@ -5072,6 +5135,36 @@ describe("agent chat slice", () => {
     expect(state.blankDraftActive).toBe(false);
   });
 
+  it("marks the local project list as read only once a snapshot carried it", () => {
+    // Self-healing uses this list to decide whether a local project still exists: an empty list must not be read as a
+    // conclusion before it has ever been read, otherwise every cloud project would be recreated.
+    let state = agentReducer(initialAgentState, {
+      type: "agent/taskStateLoading",
+      request: {
+        requestId: "registry-1",
+        sidebarStateVersionAtStart: 0,
+        runStatusVersionAtStartByChatId: {},
+        recoveryGeneration: null
+      }
+    });
+    expect(state.projectRegistryLoaded).toBe(false);
+
+    state = agentReducer(state, {
+      type: "agent/taskStateSettled",
+      requestId: "registry-1",
+      recoveryGeneration: null,
+      snapshot: { sessions: [], projects: [], projectRegistryState: "ready", sidebarState: state.sidebarState }
+    });
+    expect(state.projectRegistryLoaded).toBe(true);
+
+    // A corrupt registry always yields an empty list, and that must not be taken to mean no project exists.
+    const corrupt = agentReducer(initialAgentState, {
+      type: "agent/sessionSnapshotApplied",
+      snapshot: { sessions: [], projects: [], projectRegistryState: "corrupt", sidebarState: initialAgentState.sidebarState }
+    });
+    expect(corrupt.projectRegistryLoaded).toBe(false);
+  });
+
   it("keeps a plugin-only conversation selected across an empty canonical snapshot", () => {
     let state = agentReducer(initialAgentState, { type: "agent/newChatRequested" });
     state = agentReducer(state, {
@@ -5781,6 +5874,32 @@ describe("agent chat slice", () => {
     expect(state.thinkingStateByScope["chat-1"]).toEqual({ enabled: true, level: "high" });
     expect(state.thinkingStateByScope[NEW_TASK_MODEL_SCOPE_KEY]).toEqual({ enabled: true });
     expect(state.thinkingStateByScope["chat-2"]).toBeUndefined();
+  });
+
+  it("carries the assist target per scope and drops it with the rest of the composer state", () => {
+    const target = { userId: "8", name: "陈可", projectName: "前端设计" };
+    let state = agentReducer(initialAgentState, {
+      type: "agent/assistTargetUpdated",
+      scopeKey: "draft-1",
+      target
+    });
+    expect(state.assistTargetByScope["draft-1"]).toEqual(target);
+
+    // Switching person changes only this scope; other scopes are unaffected.
+    state = agentReducer(state, {
+      type: "agent/assistTargetUpdated",
+      scopeKey: "draft-1",
+      target: { ...target, userId: "9", name: "小饭团" }
+    });
+    expect(state.assistTargetByScope["draft-1"]).toEqual({ userId: "9", name: "小饭团", projectName: "前端设计" });
+
+    // Removing the target deletes the entry so no empty value is left in state.
+    state = agentReducer(state, { type: "agent/assistTargetUpdated", scopeKey: "draft-1", target: null });
+    expect("draft-1" in state.assistTargetByScope).toBe(false);
+
+    state = agentReducer(state, { type: "agent/assistTargetUpdated", scopeKey: "draft-1", target });
+    state = agentReducer(state, { type: "agent/composerScopeCleared", scopeKey: "draft-1" });
+    expect("draft-1" in state.assistTargetByScope).toBe(false);
   });
 });
 

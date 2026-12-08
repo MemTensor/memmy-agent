@@ -14,6 +14,7 @@ import type { AppStateStore } from "../infrastructure/app-state-store/index.js";
 import type { CloudClient, CloudHealth } from "../adapters/outbound/cloud-client/index.js";
 import type { MemoryClient } from "../adapters/outbound/memory-client/index.js";
 import type { ScanPreferencesStore } from "../infrastructure/memmy-config/agent-access.js";
+import { MEMMY_VERSION } from "../project-version.js";
 
 export type BootstrapScenario = "onboarding" | "completed";
 
@@ -26,6 +27,8 @@ export interface CreateBootstrapServiceOptions {
   memoryClient: MemoryClient;
   cloudClient: CloudClient;
   bootstrapScenario?: BootstrapScenario;
+  getMemoryUserId?: () => string;
+  timeZone?: string;
   scanPreferencesStore?: Pick<ScanPreferencesStore, "getScanPreferences">;
 }
 
@@ -35,13 +38,19 @@ export function createBootstrapService(options: CreateBootstrapServiceOptions): 
       const bootstrap = options.appStateStore.repositories.bootstrap;
       const appSettings = bootstrap.getAppSettings();
       const onboarding = await reconcileImprovementProgram(options, appSettings, bootstrap.getOnboardingState());
-      const [memoryHealth, cloudHealth, tokenUsage, legal, promotions, lotteryStatus] = await Promise.all([
-        getMemoryHealth(options.memoryClient),
+      const [memoryHealth, cloudHealth, tokenUsage, legal, promotions, lotteryStatus, desktopContent] = await Promise.all([
+        getMemoryHealth(options.memoryClient, options.getMemoryUserId?.(), options.timeZone),
         getCloudHealth(options.cloudClient),
         refreshTokenUsage(options),
         getLegalUrls(options.cloudClient),
         getPromotions(options.cloudClient),
-        getLotteryStatus(options.cloudClient)
+        getLotteryStatus(options.cloudClient),
+        options.cloudClient.getDesktopContent?.({
+          locale: appSettings.language === "en-US" || (appSettings.language === "system" &&
+            !Intl.DateTimeFormat().resolvedOptions().locale.toLowerCase().startsWith("zh")) ? "en-US" : "zh-CN",
+          clientVersion: MEMMY_VERSION,
+          region: process.env.MEMMY_APP_EDITION?.toLowerCase() === "intl" ? "INTL" : "CN"
+        }).catch(() => undefined)
       ]);
 
       return AppBootstrapResponseSchema.parse({
@@ -64,6 +73,7 @@ export function createBootstrapService(options: CreateBootstrapServiceOptions): 
           cloud: cloudHealth.status
         },
         ...(legal ? { legal } : {}),
+        ...(desktopContent ? { desktopContent } : {}),
         promotions,
         ...(lotteryStatus ? { lotteryStatus } : {})
       });
@@ -177,9 +187,9 @@ async function getLotteryStatus(cloudClient: CloudClient): Promise<LotteryStatus
   }
 }
 
-async function getMemoryHealth(memoryClient: MemoryClient): Promise<HealthStatus> {
+async function getMemoryHealth(memoryClient: MemoryClient, userId?: string, timeZone?: string): Promise<HealthStatus> {
   try {
-    const health = await memoryClient.health();
+    const health = await memoryClient.health(userId ? { userId, ...(timeZone ? {timeZone} : {}) } : undefined);
     return health.ok ? "ok" : "unavailable";
   } catch (error) {
     return "unavailable";

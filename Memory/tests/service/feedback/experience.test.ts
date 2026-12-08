@@ -1,10 +1,9 @@
+import { assignedEpisodeId, settleCaptureAssignments } from "../../fixtures/memory-service-fixture.js";
+import { LEGACY_TEST_CONFIG } from "../../fixtures/memory-service-fixture.js";
+import { createTurnJudgeLlm } from "../session/turn-judge-llm.js";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  DEFAULT_MEMMY_CONFIG,
-  MemoryDb,
-  type LlmClient
-} from "../../../src/index.js";
+import { MemoryDb, type LlmClient } from "../../../src/index.js";
 import {
   createCapturingEmbedder,
   createMemoryServiceFixture
@@ -25,7 +24,7 @@ function createFeedbackRefinerLlm(calls: Array<{
 }>): LlmClient {
   return {
     config: {
-      ...DEFAULT_MEMMY_CONFIG.evolution,
+      ...LEGACY_TEST_CONFIG.evolution,
       provider: "host",
       endpoint: "http://127.0.0.1/feedback-refiner",
       model: "feedback-refiner"
@@ -40,6 +39,7 @@ function createFeedbackRefinerLlm(calls: Array<{
       messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
       options: { operation: string; thinkingMode?: "inherit" | "enabled" | "disabled" }
     ): Promise<T> {
+      if (options.operation === "episode.select.v1") return { episodeId: null, title: "Test task", summary: "Test task summary" } as unknown as T;
       calls.push({ messages, options });
       if (options.operation === "failure.experience.sink.v5") {
         const payload = JSON.parse(messages.find((message) => message.role === "user")?.content ?? "{}") as {
@@ -88,16 +88,16 @@ describe("MemoryService / feedback / experience", () => {
         userId: "user-feedback-experience"
       }
     });
-    const complete = service.completeTurn("turn-feedback-experience", {
+    const complete = (await service.completeTurn("turn-feedback-experience", {
       sessionId: session.sessionId,
       episodeId: "episode-feedback-experience",
       query: "Parse a SEC 13F filing and extract issuer CUSIP holdings.",
       answer: "Parsed the filing and validated the issuer field."
-    });
+    }));
 
     const ok = await service.feedback({
       sessionId: session.sessionId,
-      episodeId: complete.episodeId,
+      episodeId: assignedEpisodeId(service, complete),
       l1MemoryId: complete.l1MemoryId,
       channel: "explicit",
       polarity: "positive",
@@ -111,7 +111,7 @@ describe("MemoryService / feedback / experience", () => {
     const created = db.db.prepare(
       `SELECT id, memory_value, properties_json
        FROM memories
-       WHERE user_id = 'user-feedback-experience'
+       WHERE user_id = '__memmy_device_memory__'
          AND memory_layer = 'L2'`
     ).all() as Array<{ id: string; memory_value: string; properties_json: string }>;
     expect(created).toHaveLength(1);
@@ -137,7 +137,7 @@ describe("MemoryService / feedback / experience", () => {
 
     const avoid = await service.feedback({
       sessionId: session.sessionId,
-      episodeId: complete.episodeId,
+      episodeId: assignedEpisodeId(service, complete),
       l1MemoryId: complete.l1MemoryId,
       channel: "explicit",
       polarity: "negative",
@@ -149,7 +149,7 @@ describe("MemoryService / feedback / experience", () => {
     const beforeWorker = db.db.prepare(
       `SELECT id, properties_json
        FROM memories
-       WHERE user_id = 'user-feedback-experience'
+       WHERE user_id = '__memmy_device_memory__'
          AND memory_layer = 'L2'`
     ).all() as Array<{ id: string; properties_json: string }>;
     expect(beforeWorker).toHaveLength(1);
@@ -167,7 +167,7 @@ describe("MemoryService / feedback / experience", () => {
     const policies = db.db.prepare(
       `SELECT id, properties_json
        FROM memories
-       WHERE user_id = 'user-feedback-experience'
+       WHERE user_id = '__memmy_device_memory__'
          AND memory_layer = 'L2'`
     ).all() as Array<{ id: string; properties_json: string }>;
     expect(policies).toHaveLength(2);
@@ -213,6 +213,29 @@ describe("MemoryService / feedback / experience", () => {
     db.close();
   });
 
+  it("steers neutral feedback with negative guidance through the legacy negative refiner in the configured locale", async () => {
+    const calls: Parameters<typeof createFeedbackRefinerLlm>[0] = [];
+    const model = createFeedbackRefinerLlm(calls);
+    const complete = model.completeJson.bind(model);
+    model.completeJson = async <T extends Record<string, unknown>>(messages: Parameters<typeof complete>[0], options: Parameters<typeof complete>[1]) => {
+      const result = await complete<T>(messages, options);
+      if (options.operation !== "failure.experience.sink.v5") return result;
+      const localized = messages.some(m => m.role === "system" && m.content.includes("zh-CN"));
+      return { ...result, title: localized ? "验证证书" : "Validate Certificates" };
+    };
+    const { service } = createTestService({ llm: createTurnJudgeLlm().llm, skillLlm: model,
+      config: { ...LEGACY_TEST_CONFIG, language: "zh-CN", algorithm: { ...LEGACY_TEST_CONFIG.algorithm,
+        feedback: { ...LEGACY_TEST_CONFIG.algorithm.feedback, useLlm: true } } } });
+    const session = service.openSession({ namespace: { source: "codex", profileId: "default", userId: "locale-feedback" } });
+    const turn = await service.completeTurn("negative-guidance", { sessionId: session.sessionId, query: "测试 TLS", answer: "已测试。" });
+    await settleCaptureAssignments(service);
+    await service.feedback({ sessionId: session.sessionId, episodeId: assignedEpisodeId(service, turn), l1MemoryId: turn.l1MemoryId,
+      channel: "explicit", polarity: "neutral", magnitude: 1, rationale: "不要跳过 TLS 证书验证，必须先测试。" });
+    for (let i = 0; i < 3; i++) await service.runWorkerOnce(40);
+    expect(calls.some(call => call.options.operation === "failure.experience.sink.v5")).toBe(true);
+    expect(service.panelItems({ layer: "L2" }).items.map(item => item.title)).toContain("验证证书");
+  });
+
   it("uses configured model feedback refiner for feedback-derived experience policies", async () => {
     const root = createTestRoot("mindock-memory-");
     const db = new MemoryDb({
@@ -228,19 +251,19 @@ describe("MemoryService / feedback / experience", () => {
       skillLlm: createFeedbackRefinerLlm(calls),
       embedder: createCapturingEmbedder([]),
       config: {
-        ...DEFAULT_MEMMY_CONFIG,
+        ...LEGACY_TEST_CONFIG,
         algorithm: {
-          ...DEFAULT_MEMMY_CONFIG.algorithm,
+          ...LEGACY_TEST_CONFIG.algorithm,
           l2Induction: {
-            ...DEFAULT_MEMMY_CONFIG.algorithm.l2Induction,
+            ...LEGACY_TEST_CONFIG.algorithm.l2Induction,
             useLlm: false
           },
           l3Abstraction: {
-            ...DEFAULT_MEMMY_CONFIG.algorithm.l3Abstraction,
+            ...LEGACY_TEST_CONFIG.algorithm.l3Abstraction,
             useLlm: false
           },
           skill: {
-            ...DEFAULT_MEMMY_CONFIG.algorithm.skill,
+            ...LEGACY_TEST_CONFIG.algorithm.skill,
             useLlm: false
           }
         }
@@ -253,16 +276,16 @@ describe("MemoryService / feedback / experience", () => {
         userId: "user-feedback-refiner"
       }
     });
-    const complete = service.completeTurn("turn-feedback-refiner", {
+    const complete = (await service.completeTurn("turn-feedback-refiner", {
       sessionId: session.sessionId,
       episodeId: "episode-feedback-refiner",
       query: "Parse a SEC 13F filing and extract issuer CUSIP holdings.",
       answer: "I parsed the filename as the issuer name."
-    });
+    }));
 
     const feedbackResponse = await service.feedback({
       sessionId: session.sessionId,
-      episodeId: complete.episodeId,
+      episodeId: assignedEpisodeId(service, complete),
       l1MemoryId: complete.l1MemoryId,
       channel: "explicit",
       polarity: "negative",
@@ -282,7 +305,7 @@ describe("MemoryService / feedback / experience", () => {
     const row = db.db.prepare(
       `SELECT properties_json
        FROM memories
-       WHERE user_id = 'user-feedback-refiner'
+       WHERE user_id = '__memmy_device_memory__'
          AND memory_layer = 'L2'
        LIMIT 1`
     ).get() as { properties_json: string } | undefined;
@@ -309,7 +332,7 @@ describe("MemoryService / feedback / experience", () => {
     const skillRow = db.db.prepare(
       `SELECT id, properties_json
        FROM memories
-       WHERE user_id = 'user-feedback-refiner'
+       WHERE user_id = '__memmy_device_memory__'
          AND memory_layer = 'Skill'
        LIMIT 1`
     ).get() as { id: string; properties_json: string } | undefined;

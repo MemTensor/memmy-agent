@@ -1,3 +1,6 @@
+import { SitModelAttempt } from "./sit-model-attempt.js";
+import { chatExceptions, protocolScope, protocolPreferenceKey, rejectsProtocol, responsesState } from "./protocol-preference.js";
+import { billingScope } from "./billing-turn.js";
 import { requestTiming } from "../utils/request-timing.js";
 import crypto from "crypto";
 import OpenAI from "openai";
@@ -16,10 +19,7 @@ import {
   convertTools,
   parseResponseOutput,
 } from "./openai-responses/index.js";
-import {
-  chatCompletionsModelForcesNoneReasoning,
-  customModelUsesMaxCompletionTokens,
-} from "./custom-provider.js";
+import { customModelUsesMaxCompletionTokens } from "./custom-provider.js";
 import { memmyAccountNoneThinkingStyle } from "./memmy-account.js";
 import { getModelInputModalities } from "./model-input-capabilities.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "./openrouter-attribution.js";
@@ -39,6 +39,7 @@ const ALLOWED_MSG_KEYS = new Set([
   "name",
   "reasoning_content",
   "extra_content",
+  "memmy_protocol_state",
 ]);
 const STANDARD_TC_KEYS = new Set(["id", "call_id", "type", "index", "function", "name", "arguments"]);
 const STANDARD_FN_KEYS = new Set(["name", "arguments"]);
@@ -57,9 +58,12 @@ const GATEWAY_REASONING_STYLE_MAP: Record<string, (effort: string) => Record<str
   reasoning_effort: (effort) => ({ reasoning: { effort } }),
 };
 const OPENAI_COMPAT_REQUEST_TIMEOUT_S = 300.0;
+// These Chat parameters have no equivalent Responses semantics.
+const CHAT_ONLY_PARAMETERS = [
+  "stop", "frequency_penalty", "presence_penalty", "logprobs", "top_logprobs", "logit_bias",
+  "seed", "modalities", "audio", "prediction", "functions", "function_call",
+];
 
-export const RESPONSES_FAILURE_THRESHOLD = 3;
-export const RESPONSES_PROBE_INTERVAL_S = 300;
 
 export function floatEnv(name: string, defaultValue: number): number {
   const raw = process.env[name];
@@ -71,6 +75,8 @@ export function floatEnv(name: string, defaultValue: number): number {
 export function openaiCompatTimeoutS(): number {
   return floatEnv("MEMMY_AGENT_OPENAI_COMPAT_TIMEOUT_S", OPENAI_COMPAT_REQUEST_TIMEOUT_S);
 }
+
+type ProtocolAttempt = { accepted: boolean; completed: boolean; partialContent?: string };
 
 type ChatArgs = Parameters<LLMProvider["chat"]>[0] & {
   onContentDelta?: (delta: string) => Promise<void> | void;
@@ -93,6 +99,43 @@ function visibleAssistantToolCallContent(content: unknown): string | null {
 }
 
 export class OpenAICompatProvider extends LLMProvider {
+  // Only transport retries share this args object; a user continuation gets a new call.
+  private readonly creditRetries = new WeakMap<object, { callId: string; resumeToken: string; seen: number; partial?: string }>();
+
+  private readCreditFrame(args: ChatArgs, value: any, seen: number): void {
+    if (specName(this.spec) !== "memmy_account") return;
+    if (typeof value?.callId === "string" && typeof value?.resumeToken === "string") {
+      const previous = this.creditRetries.get(args);
+      this.creditRetries.set(args, { callId: value.callId, resumeToken: value.resumeToken, seen,
+        partial: previous && previous.callId === value.callId ? previous.partial : undefined });
+    }
+  }
+
+  private creditRetryError(args: ChatArgs, error: LLMResponse): LLMResponse {
+    if (specName(this.spec) !== "memmy_account") return error;
+    const retry = this.creditRetries.get(args);
+    if (error.errorCode === "credit_balance_reserved") {
+      // Admission was denied before a paid call; wait for an explicit user continuation.
+      error.errorShouldRetry = false;
+      if (!/CREDIT_BALANCE_RESERVED/i.test(error.content ?? "")) {
+        error.content = `Error calling LLM: CREDIT_BALANCE_RESERVED: ${error.content ?? ""}`;
+      }
+    } else if (error.errorCode === "credit_call_in_progress" && retry) {
+      error.errorShouldRetry = true; error.errorRetryAfterS = null;
+    } else if (!retry) {
+      // The provider may have accepted a lost request; never silently issue a second paid call.
+      error.errorShouldRetry = false;
+    }
+    error.partialContent ??= retry?.partial;
+    return error;
+  }
+
+  private static settlement(value: any): LLMResponse["creditSettlement"] {
+    return typeof value?.userId === "string" && typeof value?.callId === "string"
+      && Number.isSafeInteger(value?.accountVersion)
+      ? { userId: value.userId, callId: value.callId, accountVersion: value.accountVersion } : undefined;
+  }
+
   model: string | null = null;
   defaultModel: string;
   spec: any = null;
@@ -102,10 +145,10 @@ export class OpenAICompatProvider extends LLMProvider {
   apiType: OpenAICompatApiType = "auto";
   effectiveBase: string | null = null;
   defaultHeaders: Record<string, string>;
-  apiKeyForClient: string;
+  apiKeyForClient: string | null;
+  private readonly explicitNoAuth: boolean;
+  private readonly independent: boolean;
   isLocal: boolean;
-  responsesFailures: Record<string, number> = {};
-  responsesTrippedAt: Record<string, number> = {};
 
   constructor(
     apiKeyOrInit:
@@ -118,6 +161,7 @@ export class OpenAICompatProvider extends LLMProvider {
           extraHeaders?: Record<string, string> | null;
           extraBody?: Record<string, any> | null;
           apiType?: OpenAICompatApiType;
+          inheritProviderDefaults?: boolean;
         }
       | null = null,
     apiBase: string | null = null,
@@ -131,20 +175,20 @@ export class OpenAICompatProvider extends LLMProvider {
       this.extraHeaders = apiKeyOrInit.extraHeaders ?? {};
       this.extraBody = apiKeyOrInit.extraBody ?? {};
       this.apiType = normalizeApiType(apiKeyOrInit.apiType);
+      this.independent = apiKeyOrInit.inheritProviderDefaults === false;
+      this.explicitNoAuth = this.independent && !this.apiKey;
     } else {
       super(apiKeyOrInit, apiBase);
       this.model = defaultModel;
       this.spec = spec;
       this.extraHeaders = {};
       this.extraBody = {};
+      this.explicitNoAuth = false;
+      this.independent = false;
     }
 
     this.defaultModel = this.model ?? "gpt-4o";
-    const name = specName(this.spec);
-    if (this.apiType !== "auto" && name !== "openai" && name !== "custom") {
-      this.apiType = "auto";
-    }
-    if (this.apiKey && this.spec?.envKey) this.setupEnv(this.apiKey, this.apiBase);
+    if (this.apiKey && this.spec?.envKey && !this.independent) this.setupEnv(this.apiKey, this.apiBase);
 
     const effectiveBase = this.apiBase || resolveDefaultApiBase(this.spec);
     this.effectiveBase = effectiveBase;
@@ -154,7 +198,7 @@ export class OpenAICompatProvider extends LLMProvider {
       Object.assign(this.defaultHeaders, OPENROUTER_ATTRIBUTION_HEADERS);
     }
     Object.assign(this.defaultHeaders, this.extraHeaders);
-    this.apiKeyForClient =
+    this.apiKeyForClient = this.explicitNoAuth ? null :
       this.apiKey ??
       (specName(this.spec) === "openai" ? process.env.OPENAI_API_KEY : null) ??
       "no-key";
@@ -178,15 +222,23 @@ export class OpenAICompatProvider extends LLMProvider {
   buildClient(): void {
     const timeoutS = openaiCompatTimeoutS();
     const fetchOptions = this.isLocal ? ({ keepalive: false } as any) : undefined;
+    const defaultHeaders = this.explicitNoAuth
+      ? { authorization: null, "api-key": null, ...this.defaultHeaders }
+      : this.defaultHeaders;
     this.client = new OpenAI({
-      apiKey: this.apiKeyForClient,
+      // The SDK requires a non-empty constructor credential. Keep its existing
+      // initialization placeholder internal; the public null headers below and
+      // cleared SDK key ensure it is never sent for an independent no-auth URL.
+      apiKey: this.apiKeyForClient ?? "no-key",
+      ...(this.independent ? { adminAPIKey: null, organization: null, project: null } : {}),
       baseURL: this.effectiveBase ?? undefined,
-      defaultHeaders: this.defaultHeaders,
+      defaultHeaders,
       maxRetries: 0,
       timeout: timeoutS * 1000,
       fetchOptions,
     });
-    this.client.defaultHeaders = this.defaultHeaders;
+    if (this.explicitNoAuth) this.client.apiKey = null;
+    this.client.defaultHeaders = defaultHeaders;
   }
 
   static extractProviderErrorFacts(
@@ -208,11 +260,14 @@ export class OpenAICompatProvider extends LLMProvider {
       OpenAICompatProvider.maybeMapping(data?.base_resp) ??
       OpenAICompatProvider.maybeMapping(error.base_resp) ??
       {};
+    const canonicalMemmyCode = provider?.trim().toLowerCase() === "memmy_account"
+      ? error.memmy_code ?? data?.memmy_code
+      : null;
     return {
       provider,
       httpStatus,
       errorType: LLMProvider.normalizeErrorToken(error.type ?? data?.type),
-      errorCode: LLMProvider.normalizeErrorToken(error.code ?? data?.code),
+      errorCode: LLMProvider.normalizeErrorToken(canonicalMemmyCode ?? error.code ?? data?.code),
       metadataErrorType: LLMProvider.normalizeErrorToken(metadata.error_type),
       baseRespStatusCode: LLMProvider.normalizeErrorToken(baseResp.status_code),
     };
@@ -280,7 +335,7 @@ export class OpenAICompatProvider extends LLMProvider {
 
   static handleError(error: any, spec: any = null, apiBase: string | null = null): LLMResponse {
     const response = error?.response;
-    const headers = response?.headers ?? {};
+    const headers = error?.headers ?? response?.headers ?? {};
     const body = error?.body ?? error?.doc ?? response?.text ?? error?.message ?? "";
     const shouldRetryHeader = headerValue(headers, "x-should-retry");
     const shouldRetry =
@@ -581,7 +636,7 @@ export class OpenAICompatProvider extends LLMProvider {
     if (reasoningEffort && reasoningEffort.toLowerCase() !== "none") return false;
     const name = modelName.toLowerCase();
     if (isKimiImmutableTemperatureModel(name)) return false;
-    return !["gpt-5", "o1", "o3", "o4"].some((token) => name.includes(token));
+    return !["gpt-5", "gpt-6", "o1", "o3", "o4"].some((token) => name.includes(token));
   }
 
   buildKwargs(args: ChatArgs): Record<string, any> {
@@ -611,6 +666,13 @@ export class OpenAICompatProvider extends LLMProvider {
       messages: this.sanitizeMessages(messages, modelName),
     };
 
+    if (specName(this.spec) === "memmy_account") {
+      if (args.billingOperation) kwargs.billingOperation = args.billingOperation;
+      // Delayed title and DAG jobs use the persisted source message, even on a later worker.
+      const turn = args.billingOperation ? args.billingTurn : billingScope.getStore()?.turn;
+      if (turn) kwargs.billingTurn = turn;
+    }
+
     if (OpenAICompatProvider.supportsTemperature(modelName, reasoningEffort))
       kwargs.temperature = temperature;
     const useMaxCompletionTokens = Boolean(this.spec?.supportsMaxCompletionTokens)
@@ -625,16 +687,7 @@ export class OpenAICompatProvider extends LLMProvider {
       }
     }
 
-    const chatCompletionsGptWithTools = this.apiType === "chatCompletions"
-      && Boolean(tools?.length)
-      && chatCompletionsModelForcesNoneReasoning(modelName);
-    const providerName = specName(this.spec);
-    const thinkingOff = !wireEffort || semanticEffort === "none";
-    const forceNoneReasoningEffort = chatCompletionsGptWithTools && (
-      providerName === "openai" || (providerName === "custom" && thinkingOff)
-    );
-    if (forceNoneReasoningEffort) kwargs.reasoning_effort = "none";
-    else if (wireEffort && semanticEffort !== "none") kwargs.reasoning_effort = wireEffort;
+    if (wireEffort && (semanticEffort !== "none" || this.apiType === "chatCompletions")) kwargs.reasoning_effort = wireEffort;
     if (reasoningEffort !== null) {
       const thinkingEnabled = semanticEffort !== "none" && semanticEffort !== "minimal";
       const styles = thinkingStylesFor(this.spec, modelName);
@@ -642,11 +695,15 @@ export class OpenAICompatProvider extends LLMProvider {
         specName(this.spec),
         modelName,
         semanticEffort,
+        this.defaultHeaders["X-Agent-Region"] ?? null,
       );
       if (memmyStyle && !styles.includes(memmyStyle)) styles.push(memmyStyle);
       for (const style of styles) {
         const extra = thinkingExtraBody(style, thinkingEnabled);
         if (extra) kwargs.extra_body = deepMerge(kwargs.extra_body ?? {}, extra);
+      }
+      if (semanticEffort === "none" && !styles.length && !this.spec?.gatewayReasoningStyle) {
+        kwargs.reasoning_effort = wireEffort;
       }
       const gatewayStyle = this.spec?.gatewayReasoningStyle ?? "";
       if (gatewayStyle && modelThinkingStyle(modelName) && semanticEffort) {
@@ -677,91 +734,88 @@ export class OpenAICompatProvider extends LLMProvider {
       }
     }
 
+    if (specName(this.spec) !== "memmy_account") {
+      for (const message of kwargs.messages) delete message.memmy_protocol_state;
+    }
     if (Object.keys(this.extraBody).length) {
       kwargs.extra_body = deepMerge(kwargs.extra_body ?? {}, this.extraBody);
     }
     return kwargs;
   }
 
-  shouldUseResponsesApi(
-    model: string | null = null,
-    reasoningEffort: string | null = null,
-  ): boolean {
-    const apiType = this.apiType;
-    const activeSpec = this.spec;
-    const effectiveBase = this.effectiveBase;
-    const name = specName(activeSpec);
-    if (apiType === "chatCompletions") return false;
-    if (name && !["openai", "github_copilot"].includes(name)) return false;
-    if (apiType === "responses") return true;
-    if (name !== "github_copilot" && !isDirectOpenAIBase(effectiveBase)) return false;
-    const modelName = String(model ?? this.defaultModel).toLowerCase();
-    const wants = Boolean(
-      (reasoningEffort && reasoningEffort.toLowerCase() !== "none") ||
-      ["gpt-5", "o1", "o3", "o4"].some((token) => modelName.includes(token)),
-    );
-    return wants && this.responsesCircuitAllowsProbe(model, reasoningEffort);
-  }
-
-  responsesCircuitAllowsProbe(
-    model: string | null = null,
-    reasoningEffort: string | null = null,
-  ): boolean {
-    const key = responsesCircuitKey(model, this.defaultModel, reasoningEffort);
-    const failures = this.responsesFailures[key] ?? 0;
-    if (failures >= RESPONSES_FAILURE_THRESHOLD) {
-      const tripped = this.responsesTrippedAt[key] ?? 0;
-      if (Date.now() / 1000 - tripped < RESPONSES_PROBE_INTERVAL_S) return false;
+  shouldUseResponsesApi(model: string | null = null, reasoningEffort: string | null = null): boolean {
+    if (specName(this.spec) === "memmy_account") return false;
+    if (this.apiType !== "auto") return this.apiType === "responses";
+    if (this.isLocal) return false;
+    // Copilot has its own provider contract, rather than a generic OpenAI-compatible endpoint.
+    if (specName(this.spec) === "github_copilot") {
+      return Boolean((reasoningEffort && reasoningEffort !== "none")
+        || ["gpt-5", "o1", "o3", "o4"].some(token => String(model ?? this.defaultModel).includes(token)));
     }
     return true;
   }
 
-  recordResponsesFailure(model: string | null = null, reasoningEffort: string | null = null): void {
-    const key = responsesCircuitKey(model, this.defaultModel, reasoningEffort);
-    const count = (this.responsesFailures[key] ?? 0) + 1;
-    this.responsesFailures[key] = count;
-    if (count >= RESPONSES_FAILURE_THRESHOLD) {
-      this.responsesTrippedAt[key] = Date.now() / 1000;
+  private responsesScope(args: ChatArgs): string {
+    const headers = Object.fromEntries(Object.entries(this.defaultHeaders)
+      .filter(([name]) => !["x-session-affinity", "x-request-id", "traceparent", "tracestate"].includes(name.toLowerCase()))
+      .map(([name, value]) => [name.toLowerCase(), value]));
+    return protocolScope({ version: 1, base: this.effectiveBase?.replace(/\/+$/, ""),
+      model: this.normalizeModel(args.model ?? this.defaultModel), key: this.apiKeyForClient, headers });
+  }
+
+  private async negotiate(args: ChatArgs, streaming: boolean, operation: (responses: boolean, attempt: ProtocolAttempt) => Promise<LLMResponse>): Promise<LLMResponse> {
+    const imageInputError = this.imageInputUnsupportedResponse(args);
+    if (imageInputError) return imageInputError;
+    await this.ensureClient();
+    const scope = this.responsesScope(args);
+    const pinned = args.messages.some(message => message.role === "assistant" && responsesState(message.memmy_protocol_state, scope));
+    if (pinned && this.apiType === "chatCompletions" && specName(this.spec) !== "memmy_account") {
+      return new LLMResponse({ content: "This conversation requires Responses to preserve its reasoning and tool state.",
+        finishReason: "error", errorShouldRetry: false });
     }
-  }
-
-  recordResponsesSuccess(model: string | null = null, reasoningEffort: string | null = null): void {
-    const key = responsesCircuitKey(model, this.defaultModel, reasoningEffort);
-    delete this.responsesFailures[key];
-    delete this.responsesTrippedAt[key];
-  }
-
-  static shouldFallbackFromResponsesError(error: any): boolean {
-    const status =
-      error?.statusCode ??
-      error?.statusCode ??
-      error?.response?.statusCode ??
-      error?.response?.status;
-    if (![400, 404, 422].includes(Number(status))) return false;
-    const body = String(
-      error?.body ?? error?.doc ?? error?.response?.text ?? error?.message ?? "",
-    ).toLowerCase();
-    return [
-      "responses",
-      "response api",
-      "max_output_tokens",
-      "instructions",
-      "previous_response",
-      "unsupported",
-      "not supported",
-      "unknown parameter",
-      "unrecognized request argument",
-    ].some((marker) => body.includes(marker));
+    const automatic = this.apiType === "auto" && !this.isLocal
+      && !["memmy_account", "github_copilot"].includes(specName(this.spec));
+    const key = protocolPreferenceKey(scope, { ...flattenChatExtraBody(this.buildKwargs(args)), stream: streaming });
+    const chatOnlyParameters = CHAT_ONLY_PARAMETERS.some(key => this.extraBody[key] != null)
+      || (this.extraBody.n != null && this.extraBody.n !== 1);
+    let useResponses = pinned || (this.shouldUseResponsesApi(args.model, args.reasoningEffort)
+      && !(automatic && chatOnlyParameters)
+      && !(automatic && chatExceptions.has(key)));
+    for (let index = 0; index < 2; index++) {
+      const attempt: ProtocolAttempt = { accepted: false, completed: false };
+      try {
+        if (args.signal?.aborted) throw createProviderAbortError();
+        const result = await operation(useResponses, attempt);
+        if (!useResponses && index === 1 && attempt.completed && result.finishReason !== "error" && !args.signal?.aborted) {
+          chatExceptions.remember(key);
+        }
+        if (result.finishReason === "error" && (attempt.accepted || index === 1)) result.errorShouldRetry = false;
+        return result;
+      } catch (error) {
+        SitModelAttempt.current(args)?.error(error);
+        if (isProviderAbortError(error)) throw error;
+        if (automatic && !chatOnlyParameters && !pinned && !attempt.accepted && index === 0 && !args.signal?.aborted && rejectsProtocol(error, useResponses)) {
+          if (!useResponses) chatExceptions.forget(key);
+          useResponses = !useResponses;
+          continue;
+        }
+        const result = OpenAICompatProvider.handleError(error, this.spec, this.apiBase);
+        if (error instanceof Error && error.message === "stream_idle_timeout") {
+          result.content = `Error calling LLM: stream stalled for more than ${Number(process.env.MEMMY_AGENT_STREAM_IDLE_TIMEOUT_S ?? "90")} seconds`;
+          result.errorKind = "timeout";
+        }
+        if ((attempt.accepted || index === 1) && !this.creditRetries.has(args)) result.errorShouldRetry = false;
+        result.partialContent = attempt.partialContent;
+        return this.creditRetryError(args, result);
+      }
+    }
+    throw new Error("Unreachable protocol attempt");
   }
 
   buildResponsesBody(args: ChatArgs): Record<string, any> {
     let modelName = String(args.model ?? this.defaultModel);
     if (this.spec?.stripModelPrefix) modelName = modelName.split("/").at(-1) ?? modelName;
-    const sanitizedMessages = this.sanitizeMessages(
-      LLMProvider.sanitizeEmptyContent(args.messages),
-      modelName,
-    );
-    const [instructions, input] = convertMessages(sanitizedMessages);
+    const [instructions, input] = convertMessages(args.messages, this.responsesScope(args));
     const reasoningEffort = args.reasoningEffort ?? null;
     let body: Record<string, any> = {
       model: modelName,
@@ -773,16 +827,17 @@ export class OpenAICompatProvider extends LLMProvider {
     };
     if (OpenAICompatProvider.supportsTemperature(modelName, reasoningEffort))
       body.temperature = args.temperature ?? this.generation.temperature;
-    if (reasoningEffort && reasoningEffort.toLowerCase() !== "none") {
-      body.reasoning = { effort: reasoningEffort };
-      body.include = ["reasoning.encrypted_content"];
-    }
+    body.include = ["reasoning.encrypted_content"];
+    if (reasoningEffort) body.reasoning = { effort: reasoningEffort };
     const tools = args.tools ?? null;
     if (tools?.length) {
       body.tools = convertTools(tools);
       body.tool_choice = args.toolChoice ?? "auto";
     }
     if (Object.keys(this.extraBody).length) body = mergeResponsesExtraBody(body, this.extraBody);
+    if (body.tool_choice?.type === "function" && body.tool_choice.function) {
+      body.tool_choice = { type: "function", name: body.tool_choice.function.name };
+    }
     return body;
   }
 
@@ -906,11 +961,13 @@ export class OpenAICompatProvider extends LLMProvider {
 
     let content: string | null = null;
     let reasoningContent: string | null = null;
+    let protocolState: Record<string, any> | null = null;
     let finishReason = "stop";
     const rawToolCalls: any[] = [];
     for (const choice of choices) {
       const choiceMap = OpenAICompatProvider.maybeMapping(choice) ?? {};
       const msg = OpenAICompatProvider.maybeMapping(choiceMap.message ?? choice?.message) ?? {};
+      protocolState = responsesState(msg.memmy_protocol_state) ?? protocolState;
       if (choiceMap.finish_reason) finishReason = String(choiceMap.finish_reason);
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
         rawToolCalls.push(...msg.tool_calls);
@@ -930,12 +987,21 @@ export class OpenAICompatProvider extends LLMProvider {
         );
     }
 
+    const creditFailure = specName(this.spec) === "memmy_account"
+      ? OpenAICompatProvider.parseStructuredError(response, this.spec) : null;
+    if (creditFailure?.errorCode === "credit_insufficient") {
+      creditFailure.partialContent = content ?? undefined;
+      creditFailure.reasoningContent = reasoningContent;
+      creditFailure.usage = OpenAICompatProvider.extractUsage(response);
+      return creditFailure;
+    }
     return new LLMResponse({
       content,
       toolCalls: parseToolCalls(rawToolCalls),
       finishReason,
       usage: OpenAICompatProvider.extractUsage(response),
       reasoningContent,
+      protocolState,
     });
   }
 
@@ -959,6 +1025,9 @@ export class OpenAICompatProvider extends LLMProvider {
     >();
     let finishReason = "stop";
     let usage: Record<string, any> = {};
+    let protocolState: Record<string, any> | null = null;
+    let failure: LLMResponse | null = null;
+    let settlement: LLMResponse["creditSettlement"];
 
     const accumToolCall = (toolCall: any, idxHint: number) => {
       const index = Number(getValue(toolCall, "index") ?? idxHint);
@@ -993,11 +1062,16 @@ export class OpenAICompatProvider extends LLMProvider {
         continue;
       }
       const chunkMap = OpenAICompatProvider.maybeMapping(chunk);
+      if (chunkMap?.type === "usage.started") continue;
+      if (chunkMap?.type === "usage.settled") {
+        settlement = OpenAICompatProvider.settlement(chunkMap);
+        continue;
+      }
       const choices = chunkMap?.choices ?? chunk?.choices ?? [];
       if (!Array.isArray(choices) || choices.length === 0) {
         const structuredError = OpenAICompatProvider.parseStructuredError(chunk, spec);
-        if (structuredError) return structuredError;
-        usage = OpenAICompatProvider.extractUsage(chunk) || usage;
+        if (structuredError) { failure = structuredError; continue; }
+        if (chunkMap?.usage) usage = OpenAICompatProvider.extractUsage(chunk);
         const text = OpenAICompatProvider.extractTextContent(
           chunkMap?.content ?? chunkMap?.output_text,
         );
@@ -1007,6 +1081,7 @@ export class OpenAICompatProvider extends LLMProvider {
       const choice = OpenAICompatProvider.maybeMapping(choices[0]) ?? {};
       if (choice.finish_reason) finishReason = String(choice.finish_reason);
       const delta = OpenAICompatProvider.maybeMapping(choice.delta) ?? {};
+      protocolState = responsesState(delta.memmy_protocol_state) ?? protocolState;
       const text = OpenAICompatProvider.extractTextContent(delta.content);
       if (text) contentParts.push(text);
       const reasoning = OpenAICompatProvider.extractTextContent(
@@ -1016,10 +1091,16 @@ export class OpenAICompatProvider extends LLMProvider {
       for (const [idx, toolCall] of (delta.tool_calls ?? []).entries())
         accumToolCall(toolCall, idx);
       accumLegacyFunctionCall(delta.function_call);
-      usage = OpenAICompatProvider.extractUsage(chunk) || usage;
+      if (chunkMap?.usage) usage = OpenAICompatProvider.extractUsage(chunk);
     }
 
     const seen = new Set<string>();
+    if (failure) {
+      failure.partialContent = contentParts.join("") || undefined;
+      failure.reasoningContent = reasoningParts.join("") || null;
+      failure.usage = usage; failure.creditSettlement = settlement;
+      return failure;
+    }
     const toolCalls = [...toolBuffers.values()].map((buf) => {
       let id = buf.id || shortToolId();
       if (seen.has(id)) id = shortToolId();
@@ -1033,13 +1114,16 @@ export class OpenAICompatProvider extends LLMProvider {
         functionProviderSpecificFields: buf.functionProviderSpecific ?? null,
       });
     });
-    return new LLMResponse({
+    const result = new LLMResponse({
       content: contentParts.join("") || null,
       toolCalls,
       finishReason,
       usage,
       reasoningContent: reasoningParts.join("") || null,
+      protocolState,
     });
+    result.creditSettlement = settlement;
+    return result;
   }
 
   async ensureClient(): Promise<any> {
@@ -1107,155 +1191,140 @@ export class OpenAICompatProvider extends LLMProvider {
   }
 
   async chat(args: ChatArgs): Promise<LLMResponse> {
-    const imageInputError = this.imageInputUnsupportedResponse(args);
-    if (imageInputError) return imageInputError;
-    await this.ensureClient();
-    const model = args.model ?? this.getDefaultModel();
-    const reasoningEffort = args.reasoningEffort ?? null;
-    try {
-      if (args.signal?.aborted) throw createProviderAbortError();
-      if (this.shouldUseResponsesApi(model, reasoningEffort)) {
-        try {
-          const body = this.buildResponsesBody(args);
-          const options = this.requestOptions(args);
-          const response = options
-            ? await this.client.responses.create(body, options as any)
-            : await this.client.responses.create(body);
-          this.recordResponsesSuccess(model, reasoningEffort);
-          return parseResponseOutput(response, specName(this.spec));
-        } catch (responsesError) {
-          if (isProviderAbortError(responsesError)) throw responsesError;
-          if (specName(this.spec) === "github_copilot" || this.apiType === "responses")
-            throw responsesError;
-          if (!OpenAICompatProvider.shouldFallbackFromResponsesError(responsesError))
-            throw responsesError;
-          this.recordResponsesFailure(model, reasoningEffort);
-        }
-      }
-      const kwargs = flattenChatExtraBody(this.buildKwargs(args));
-      if (args.signal?.aborted) throw createProviderAbortError();
+    return this.negotiate(args, false, async (responses, attempt) => {
+      const body = responses ? this.buildResponsesBody(args) : flattenChatExtraBody(this.buildKwargs(args));
       const options = this.requestOptions(args);
-      const response = options
-        ? await this.client.chat.completions.create(kwargs as any, options as any)
-        : await this.client.chat.completions.create(kwargs as any);
-      return this.parseResponse(response);
-    } catch (error) {
-      if (isProviderAbortError(error)) throw error;
-      return OpenAICompatProvider.handleError(error, this.spec, this.apiBase);
-    }
+      const retry = this.creditRetries.get(args);
+      if (!responses && retry) Object.assign(body, { callId: retry.callId, resumeToken: retry.resumeToken });
+      const api = responses ? this.client.responses : this.client.chat.completions;
+      SitModelAttempt.current(args)?.event("http_start");
+      const pending = options ? api.create(body, options) : api.create(body);
+      // APIPromise resolves only after parsing the body. Record acceptance at headers,
+      // so a subsequent body-read failure cannot replay an already accepted generation.
+      if (typeof pending.asResponse === "function") {
+        const headers = await pending.asResponse();
+        SitModelAttempt.current(args)?.event("http_headers", { httpStatus: headers?.status ?? null });
+        attempt.accepted = true;
+      }
+      const response = await pending;
+      attempt.accepted = true;
+      if (responses) return parseResponseOutput(response, specName(this.spec), this.responsesScope(args));
+      attempt.completed = Array.isArray(response?.choices) && response.choices.length > 0
+        && response.choices.every((choice: any) => ["stop", "tool_calls", "function_call"].includes(choice.finish_reason))
+        && !response.error;
+      const result = this.parseResponse(response);
+      if (specName(this.spec) === "memmy_account") {
+        result.creditSettlement = OpenAICompatProvider.settlement(response);
+        this.creditRetries.delete(args);
+      }
+      return result;
+    });
   }
 
   async chatStream(args: ChatArgs): Promise<LLMResponse> {
-    const imageInputError = this.imageInputUnsupportedResponse(args);
-    if (imageInputError) return imageInputError;
-    await this.ensureClient();
-    const model = args.model ?? this.getDefaultModel();
-    const reasoningEffort = args.reasoningEffort ?? null;
-    const idleTimeoutS = Number(process.env.MEMMY_AGENT_STREAM_IDLE_TIMEOUT_S ?? "90");
-    const onContentDelta = args.onContentDelta;
-    const onThinkingDelta = args.onThinkingDelta;
-    const onToolCallDelta = args.onToolCallDelta;
-    try {
-      if (args.signal?.aborted) throw createProviderAbortError();
-      if (this.shouldUseResponsesApi(model, reasoningEffort)) {
-        try {
-          const body = { ...this.buildResponsesBody(args), stream: true };
-          const options = this.requestOptions(args);
-          const stream = options
-            ? await this.client.responses.create(body as any, options as any)
-            : await this.client.responses.create(body as any);
-          const [content, toolCalls, finishReason, usage, reasoningContent] =
-            await consumeSdkStream(timedAsyncIterable(stream, idleTimeoutS), {
-              onContentDelta,
-              onToolCallDelta,
-              signal: args.signal ?? null,
-            });
-          this.recordResponsesSuccess(model, reasoningEffort);
-          return new LLMResponse({
-            content: content || null,
-            toolCalls,
-            finishReason,
-            usage,
-            reasoningContent,
+    return this.negotiate(args, true, async (responses, attempt) => {
+      const idleTimeoutS = Number(process.env.MEMMY_AGENT_STREAM_IDLE_TIMEOUT_S ?? "90");
+      const onContentDelta = args.onContentDelta;
+      const onThinkingDelta = args.onThinkingDelta;
+      const onToolCallDelta = args.onToolCallDelta;
+      if (responses) {
+        const body = { ...this.buildResponsesBody(args), stream: true };
+        const options = this.requestOptions(args);
+        SitModelAttempt.current(args)?.event("http_start");
+        const stream = options ? await this.client.responses.create(body, options) : await this.client.responses.create(body);
+        attempt.accepted = true;
+        SitModelAttempt.current(args)?.event("http_headers");
+        const [content, toolCalls, finishReason, usage, reasoningContent, items] =
+          await consumeSdkStream(timedAsyncIterable(stream, idleTimeoutS), {
+            onContentDelta, onThinkingDelta, onToolCallDelta, signal: args.signal ?? null,
           });
-        } catch (responsesError) {
-          if (isProviderAbortError(responsesError)) throw responsesError;
-          if (specName(this.spec) === "github_copilot" || this.apiType === "responses")
-            throw responsesError;
-          if (!OpenAICompatProvider.shouldFallbackFromResponsesError(responsesError))
-            throw responsesError;
-          this.recordResponsesFailure(model, reasoningEffort);
-        }
+        return new LLMResponse({ content: content || null, toolCalls, finishReason, usage, reasoningContent,
+          protocolState: { version: 1, protocol: "responses", scope: this.responsesScope(args), items } });
       }
-
       const kwargs: Record<string, any> = flattenChatExtraBody({
         ...this.buildKwargs(args),
         stream: true,
         stream_options: { include_usage: true },
       });
+      const retry = this.creditRetries.get(args);
+      if (retry) Object.assign(kwargs, { callId: retry.callId, resumeToken: retry.resumeToken });
       if (specName(this.spec) === "zhipu" && args.tools?.length && onToolCallDelta) {
         kwargs.extra_body = { ...(kwargs.extra_body ?? {}), tool_stream: true };
       }
       if (args.signal?.aborted) throw createProviderAbortError();
       const options = this.requestOptions(args);
       requestTiming("model.http_start");
+      SitModelAttempt.current(args)?.event("http_start");
       const stream = options
         ? await this.client.chat.completions.create(kwargs as any, options as any)
         : await this.client.chat.completions.create(kwargs as any);
+      attempt.accepted = true;
       requestTiming("model.http_headers");
+      SitModelAttempt.current(args)?.event("http_headers");
       const chunks: any[] = [];
-      for await (const chunk of timedAsyncIterable(stream, idleTimeoutS)) {
-        requestTiming("model.first_chunk", true);
-        if (args.signal?.aborted) throw createProviderAbortError();
-        chunks.push(chunk);
-        const choice =
-          OpenAICompatProvider.maybeMapping(
-            (OpenAICompatProvider.maybeMapping(chunk)?.choices ?? chunk?.choices ?? [])[0],
-          ) ?? {};
-        const delta = OpenAICompatProvider.maybeMapping(choice.delta) ?? {};
-        const text = OpenAICompatProvider.extractTextContent(delta.content);
-        if (text && !args.signal?.aborted) await onContentDelta?.(text);
-        const reasoning = OpenAICompatProvider.extractTextContent(
-          delta.reasoning_content ?? delta.reasoning,
-        );
-        if (reasoning && !args.signal?.aborted) await onThinkingDelta?.(reasoning);
-        if (onToolCallDelta) {
-          for (const [idx, toolDelta] of (delta.tool_calls ?? []).entries()) {
-            if (args.signal?.aborted) throw createProviderAbortError();
-            const fn = getValue(toolDelta, "function");
-            const index = getValue(toolDelta, "index");
-            await onToolCallDelta({
-              index: index ?? idx,
-              call_id: String(getValue(toolDelta, "id") ?? ""),
-              name: fn ? String(getValue(fn, "name") ?? "") : "",
-              arguments_delta: fn ? String(getValue(fn, "arguments") ?? "") : "",
-            });
-          }
-          const functionCall = delta.function_call;
-          if (functionCall) {
-            if (args.signal?.aborted) throw createProviderAbortError();
-            await onToolCallDelta({
-              index: 0,
-              call_id: "",
-              name: String(getValue(functionCall, "name") ?? ""),
-              arguments_delta: String(getValue(functionCall, "arguments") ?? ""),
-            });
+      const replayedFrames = retry?.seen ?? 0;
+      try {
+        for await (const chunk of timedAsyncIterable(stream, idleTimeoutS)) {
+          requestTiming("model.first_chunk", true);
+          if (args.signal?.aborted) throw createProviderAbortError();
+          chunks.push(chunk);
+          const seen = chunks.length;
+          this.readCreditFrame(args, chunk, Math.max(replayedFrames, seen));
+          const saved = this.creditRetries.get(args);
+          if (saved) saved.seen = Math.max(saved.seen, seen);
+          if (seen <= replayedFrames) continue;
+          const choice =
+            OpenAICompatProvider.maybeMapping(
+              (OpenAICompatProvider.maybeMapping(chunk)?.choices ?? chunk?.choices ?? [])[0],
+            ) ?? {};
+          const delta = OpenAICompatProvider.maybeMapping(choice.delta) ?? {};
+          const text = OpenAICompatProvider.extractTextContent(delta.content);
+          if (text && !args.signal?.aborted) await onContentDelta?.(text);
+          const reasoning = OpenAICompatProvider.extractTextContent(
+            delta.reasoning_content ?? delta.reasoning,
+          );
+          if (reasoning && !args.signal?.aborted) await onThinkingDelta?.(reasoning);
+          if (onToolCallDelta) {
+            for (const [idx, toolDelta] of (delta.tool_calls ?? []).entries()) {
+              if (args.signal?.aborted) throw createProviderAbortError();
+              const fn = getValue(toolDelta, "function");
+              const index = getValue(toolDelta, "index");
+              await onToolCallDelta({
+                index: index ?? idx,
+                call_id: String(getValue(toolDelta, "id") ?? ""),
+                name: fn ? String(getValue(fn, "name") ?? "") : "",
+                arguments_delta: fn ? String(getValue(fn, "arguments") ?? "") : "",
+              });
+            }
+            const functionCall = delta.function_call;
+            if (functionCall) {
+              if (args.signal?.aborted) throw createProviderAbortError();
+              await onToolCallDelta({
+                index: 0,
+                call_id: "",
+                name: String(getValue(functionCall, "name") ?? ""),
+                arguments_delta: String(getValue(functionCall, "arguments") ?? ""),
+              });
+            }
           }
         }
+      } catch (error) {
+        const saved = this.creditRetries.get(args);
+        if (specName(this.spec) === "memmy_account") {
+          const partial = OpenAICompatProvider.parseChunks(chunks, this.spec);
+          attempt.partialContent = partial.partialContent || partial.content || saved?.partial;
+          if (saved) saved.partial = attempt.partialContent;
+        }
+        throw error;
       }
-      return OpenAICompatProvider.parseChunks(chunks, this.spec);
-    } catch (error) {
-      if (isProviderAbortError(error)) throw error;
-      if ((error as Error).message === "stream_idle_timeout") {
-        return new LLMResponse({
-          content: `Error calling LLM: stream stalled for more than ${idleTimeoutS} seconds`,
-          finishReason: "error",
-          errorKind: "timeout",
-        });
-      }
-      return OpenAICompatProvider.handleError(error, this.spec, this.apiBase);
-    }
+      this.creditRetries.delete(args);
+      const result = OpenAICompatProvider.parseChunks(chunks, this.spec);
+      attempt.completed = chunks.some(chunk => chunk?.choices?.some((choice: any) =>
+        ["stop", "tool_calls", "function_call"].includes(choice.finish_reason)));
+      return result;
+    });
   }
+
 }
 
 function sessionAffinity(): string {
@@ -1448,22 +1517,6 @@ export function isLocalEndpoint(spec: any, apiBase?: string | null): boolean {
   return false;
 }
 
-export function isDirectOpenAIBase(apiBase?: string | null): boolean {
-  if (!apiBase) return true;
-  const normalized = apiBase.trim().toLowerCase().replace(/\/+$/, "");
-  return normalized.includes("api.openai.com") && !normalized.includes("openrouter");
-}
-
-export function responsesCircuitKey(
-  model: string | null | undefined,
-  defaultModel: string,
-  reasoningEffort: string | null | undefined,
-): string {
-  const modelName = String(model ?? defaultModel).toLowerCase();
-  const effort = typeof reasoningEffort === "string" ? reasoningEffort.toLowerCase() : "";
-  return `${modelName}:${effort}`;
-}
-
 export function deepMerge(
   base: Record<string, any>,
   override: Record<string, any>,
@@ -1504,16 +1557,31 @@ export function mergeResponsesExtraBody(
   body: Record<string, any>,
   extraBody: Record<string, any>,
 ): Record<string, any> {
-  const regularExtra = Object.fromEntries(
-    Object.entries(extraBody).filter(([key]) => !["include", "tools"].includes(key)),
-  );
+  const { include, tools, response_format, max_tokens, max_completion_tokens, reasoning_effort, ...regularExtra } = extraBody;
+  if (regularExtra.n === 1) delete regularExtra.n;
+  if (regularExtra.stream_options?.include_usage != null) {
+    const { include_usage: _includeUsage, ...options } = regularExtra.stream_options;
+    if (Object.keys(options).length) regularExtra.stream_options = options;
+    else delete regularExtra.stream_options;
+  }
+  if (response_format != null) {
+    const format = response_format.type === "json_schema"
+      ? { ...response_format.json_schema, type: "json_schema" } : response_format;
+    regularExtra.text = { format, ...regularExtra.text };
+  }
+  const maxTokens = max_completion_tokens ?? max_tokens;
+  if (maxTokens != null && regularExtra.max_output_tokens == null) regularExtra.max_output_tokens = maxTokens;
+  if (reasoning_effort != null) regularExtra.reasoning = deepMerge({ effort: reasoning_effort }, regularExtra.reasoning ?? {});
   const merged = deepMerge(body, regularExtra);
-  if ("include" in extraBody) merged.include = mergeUniqueList(body.include, extraBody.include);
+  if ("include" in extraBody) merged.include = mergeUniqueList(body.include, include);
   if ("tools" in extraBody) {
+    const extraTools = Array.isArray(tools)
+      ? tools.flatMap(tool => tool?.type === "function" && tool.function ? convertTools([tool]) : [tool])
+      : tools;
     merged.tools =
-      Array.isArray(body.tools) && Array.isArray(extraBody.tools)
-        ? [...body.tools, ...extraBody.tools]
-        : extraBody.tools;
+      Array.isArray(body.tools) && Array.isArray(extraTools)
+        ? [...body.tools, ...extraTools]
+        : extraTools;
   }
   return merged;
 }

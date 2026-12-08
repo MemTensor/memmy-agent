@@ -23,7 +23,7 @@ export interface PluginsClient {
   list(): Promise<InstalledPlugin[]>;
   catalog?(): Promise<PluginCatalogEntry[]>;
   install(pluginId: string, version?: string): Promise<InstalledPlugin>;
-  update(pluginId: string, version: string): Promise<InstalledPlugin>;
+  update(pluginId: string, version: string, autoUpdateFromVersion?: string): Promise<InstalledPlugin>;
   approvePermissions(pluginId: string, permissions: PluginPermission[]): Promise<InstalledPlugin>;
   enable(pluginId: string): Promise<InstalledPlugin>;
   disable(pluginId: string): Promise<InstalledPlugin>;
@@ -61,7 +61,10 @@ export function createHttpPluginsClient(config: RuntimeConfig): PluginsClient {
   return {
     catalog() { return requestJson({ config, path: "/api/v1/plugins/catalog", schema: PluginCatalogSchema }); },
     list() {
-      return requestJson({ config, path: pluginEndpointPaths.list, schema: InstalledPluginsSchema });
+      // This endpoint is authoritative lifecycle state. Never let the browser
+      // reuse an older `enabling` response while the Host has already committed
+      // the plugin as active.
+      return requestJson({ config, path: pluginEndpointPaths.list, init: { cache: "no-store" }, schema: InstalledPluginsSchema });
     },
     install(pluginId, version) {
       return requestJson({
@@ -71,8 +74,8 @@ export function createHttpPluginsClient(config: RuntimeConfig): PluginsClient {
         body: { pluginId, ...(version ? { version } : {}) }
       });
     },
-    async update(pluginId, version) {
-      const updated = await requestJson({ config, path: pluginEndpointPaths.update(pluginId), schema: InstalledPluginSchema, body: { version } });
+    async update(pluginId, version, autoUpdateFromVersion) {
+      const updated = await requestJson({ config, path: pluginEndpointPaths.update(pluginId), schema: InstalledPluginSchema, body: { version, autoUpdateFromVersion } });
       for (const key of uiCache.keys()) {
         if (key.startsWith(`${pluginId}:`)) uiCache.delete(key);
       }

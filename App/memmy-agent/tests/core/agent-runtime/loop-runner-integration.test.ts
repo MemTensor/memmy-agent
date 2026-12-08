@@ -279,6 +279,9 @@ describe("AgentLoop direct processing", () => {
     expect(outbound?.content).toBe("当前模型额度已用完");
     expect(outbound?.metadata.modelErrorCategory).toBe("quota_exhausted");
     expect(outbound?.metadata.modelErrorDetail).toBe("raw provider quota detail");
+    // How the turn ended travels with the final message, so a run that only reads these events can tell
+    // a failed turn from a completed one.
+    expect(outbound?.metadata.stopReason).toBe("error");
     const persisted = agent.sessions.getOrCreate("websocket:web-quota").messages;
     expect(persisted.at(-1)?.model_error).toEqual({
       category: "quota_exhausted",
@@ -329,6 +332,7 @@ describe("AgentLoop direct processing", () => {
 
     expect(outbound?.content).toBe("Your quota balance is healthy.");
     expect(outbound?.metadata).not.toHaveProperty("modelErrorCategory");
+    expect(outbound?.metadata.stopReason).toBe("completed");
   });
 
   it("replays prior history on the next direct turn without duplicating the current user message", async () => {
@@ -621,7 +625,7 @@ describe("AgentLoop direct processing", () => {
 
   it("falls back to the empty-response message and truncates oversized tool outputs when saving turns", async () => {
     const p = provider([""]);
-    const agent = loop(p, { maxToolResultChars: 20 });
+    const agent = loop(p, { maxToolResultChars: 20, toolResultCompressionEnabled: true });
 
     const outbound = await agent.processDirect("hello", { sessionKey: "cli:test" });
 

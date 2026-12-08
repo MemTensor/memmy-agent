@@ -1,3 +1,5 @@
+import { agentSourceLogoUrl } from "./agent-source-logos.js";
+import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
 /** Settings page for account, model, token usage, and desktop preferences. */
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type Dispatch, type ReactNode } from "react";
 import { Brain, Palette, Rocket, Settings2, Shield, User, Zap, ArrowRight, Bell, ExternalLink, FolderOpen, Gift, Gauge, Info, KeyRound, LogOut, Wrench, Eye, EyeOff, ChevronDown, ChevronUp, Database, Loader2, CheckCircle2, XCircle, Check, AlertTriangle, Mic, Image as ImageIcon, Copy, Users} from "lucide-react";
@@ -10,6 +12,7 @@ import type { AnalyticsEvent } from "../analytics/analytics-events.js";
 import { useAnalytics } from "../analytics/use-analytics.js";
 import type { AccountClient } from "../api/account-client.js";
 import type { ByokTokenUsageClient } from "../api/byok-token-usage-client.js";
+import { createHttpCollabClient, type CollabAgentAccessView, type CollabAgentInstallResult, type CollabClient } from "../api/collab-client.js";
 import type { TokenQuotaClient } from "../api/token-quota-client.js";
 import type { ConfigClient, ModelProviderConfig } from "../api/config-client.js";
 import {
@@ -30,6 +33,8 @@ import { useAppState } from "../state/app-state.js";
 import type { ModelWorkspaceMode } from "../state/model-workspace.js";
 import { AppFrame } from "./app-frame.js";
 import { ComputerUseSettings } from "./computer-use-settings.js";
+import { CreditsSettingsPanel } from "./credits-in-app.js";
+import type { CreditsClient } from "../api/credits-client.js";
 import { ModelWorkspaceSection } from "./model-workspace-section.js";
 import {
   MEMORY_TOKEN_BUDGET_SECTION_ID,
@@ -42,6 +47,7 @@ import {
   resolveSettingsTabFromHash,
   resetSettingsOuterScroll,
   scrollSettingsSectionIntoView,
+  settingsTabForMode,
   shouldFocusBrowserExtensionFromHash,
   shouldFocusExcelConnectionFromHash,
   shouldFocusMemoryBudgetFromHash,
@@ -240,6 +246,7 @@ export function SettingsPage() {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(() => {
     return readInitialSettingsTab(typeof window === "undefined" ? undefined : window.location.hash);
   });
+  const visibleTab = settingsTabForMode(activeTab, state.bootstrap?.app.userMode);
 
   function selectSettingsTab(tab: SettingsTabId) {
     setActiveTab(tab);
@@ -250,7 +257,7 @@ export function SettingsPage() {
     <AppFrame
       title={t("settings.title")}
       settingsNav={{
-        activeTab,
+        activeTab: visibleTab,
         onSelectTab: selectSettingsTab
       }}
     >
@@ -262,7 +269,9 @@ export function SettingsPage() {
         configClient={clients?.config}
         byokTokenUsageClient={clients?.byokTokenUsage}
         tokenQuotaClient={clients?.tokenQuota}
+        creditsClient={clients?.credits}
         computerUseClient={clients?.memmyAgent}
+        collabClient={clients ? createHttpCollabClient(clients.runtimeConfig) : undefined}
         update={update}
         track={track}
         activeTab={activeTab}
@@ -293,7 +302,10 @@ export interface SettingsPageViewProps {
   configClient?: ConfigClient;
   byokTokenUsageClient?: ByokTokenUsageClient;
   tokenQuotaClient?: TokenQuotaClient;
+  creditsClient?: CreditsClient;
   computerUseClient?: import("../api/memmy-agent-client.js").MemmyAgentClient;
+  /** 协作项目的授权与按 Agent 开关；未登录账号时不传。 */
+  collabClient?: CollabClient;
   update: UpdateCoordinatorValue;
   track?: TrackAnalyticsEvent;
   activeTab?: SettingsTabId;
@@ -350,6 +362,7 @@ export async function finalizeAccountLogout(input: {
  * @returns The settings page content node matching the prototype structure.
  */
 export function SettingsPageView(props: SettingsPageViewProps) {
+  const creditsPreview = isCreditsPreviewMode();
   const {
     state,
     dispatch,
@@ -358,6 +371,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     configClient,
     byokTokenUsageClient,
     tokenQuotaClient,
+    creditsClient,
     update,
     track = noopTrackAnalyticsEvent,
     activeTab: activeTabProp,
@@ -385,12 +399,18 @@ export function SettingsPageView(props: SettingsPageViewProps) {
   const [activeTabState, setActiveTabState] = useState<SettingsTabId>(() => {
     return readInitialSettingsTab(typeof window === "undefined" ? undefined : window.location.hash);
   });
+  const [modelTab, setModelTab] = useState<"manage" | "usage">(() => {
+    const hash = typeof window === "undefined" ? "" : window.location.hash;
+    return state.bootstrap?.app.userMode === "byok" && resolveSettingsTabFromHash(hash) === "tokens"
+      ? "usage" : "manage";
+  });
   const [memoryBudgetFocusNonce, setMemoryBudgetFocusNonce] = useState(0);
   const [browserExtensionFocusNonce, setBrowserExtensionFocusNonce] = useState(() =>
     typeof window !== "undefined" && shouldFocusBrowserExtensionFromHash(window.location.hash) ? 1 : 0);
   const [excelConnectionFocusNonce, setExcelConnectionFocusNonce] = useState(() =>
     typeof window !== "undefined" && shouldFocusExcelConnectionFromHash(window.location.hash) ? 1 : 0);
-  const activeTab = activeTabProp ?? activeTabState;
+  const requestedTab = activeTabProp ?? activeTabState;
+  const activeTab = settingsTabForMode(requestedTab, state.bootstrap?.app.userMode);
 
   function setActiveTab(tab: SettingsTabId) {
     if (onActiveTabChange) {
@@ -416,6 +436,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
   const savedDailyLimitRef = useRef<number | null>(bootstrap?.app.memoryByokDailyLimitM ?? 10);
   const savedTotalLimitRef = useRef<number | null>(bootstrap?.app.memoryByokTotalLimitM ?? 500);
   const [inviteCopied, setInviteCopied] = useState(false);
+  const [invitationOwner, setInvitationOwner] = useState<string | null>();
   const [invitationInfo, setInvitationInfo] = useState<AccountInvitationView | null>(null);
   const [invitationLoadStatus, setInvitationLoadStatus] =
     useState<"idle" | "loading" | "ready" | "error">("idle");
@@ -427,6 +448,10 @@ export function SettingsPageView(props: SettingsPageViewProps) {
   const persistedMenuBarIconEnabled = appSettings?.menuBarIconEnabled;
   const isAccountMode = appSettings?.userMode === "account";
   const workspaceMode: ModelWorkspaceMode = isByokMode ? "byok" : "account";
+
+  useEffect(() => {
+    if (isByokMode && requestedTab === "tokens") setModelTab("usage");
+  }, [isByokMode, requestedTab]);
   const setupReturnRoute = readSettingsAddModelReturnRoute(
     typeof window === "undefined" ? undefined : window.sessionStorage
   );
@@ -512,7 +537,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
   const { isTokenLow } = resolveGiftTokenUsage(giftBarUsedTokens, giftTotalTokens, giftRemainingTokens);
   const showGiftQuota = !isByokMode;
   const invitationPromotion = bootstrap?.promotions?.invitation;
-  const invitationEnabled = invitationPromotion?.enabled === true;
+  const invitationEnabled = (isAccountMode && !!creditsClient && !creditsPreview) || invitationPromotion?.enabled === true;
   const invitationRewardBody = invitationPromotion
     && invitationPromotion.inviterRewardTokens > 0
     && invitationPromotion.inviterRewardTokens === invitationPromotion.inviteeRewardTokens
@@ -520,14 +545,16 @@ export function SettingsPageView(props: SettingsPageViewProps) {
           count: formatTokenGiftAmount(invitationPromotion.inviterRewardTokens)
         })
       : t("settings.token.invite.body");
-  const displayInviteCode = invitationInfo?.invitationCode ?? null;
+  const displayInviteCode = invitationOwner === state.account.userId ? invitationInfo?.invitationCode ?? null : null;
   const inviteDailyLimitReached = invitationInfo?.dailyLimitReached ?? false;
   const showInvitationBanner = invitationEnabled
     && (invitationLoadStatus !== "ready" || invitationInfo?.enabled === true);
   const canApplyMoreByPromotion = bootstrap?.promotions?.applyMore ?? true;
-  const quotaRequestPending = quotaEligibility?.state === "pending";
-  const quotaApplicationBlocked = quotaEligibility !== null && quotaEligibility.state !== "available";
-  const applyMoreButtonLabel = quotaRequestPending ? t("settings.token.applyMore.pending") : t("settings.token.applyMore");
+  const quotaUsesPlanUpgrade = quotaEligibility !== null && "deprecated" in quotaEligibility;
+  const quotaRequestPending = quotaEligibility !== null && "state" in quotaEligibility && quotaEligibility.state === "pending";
+  const quotaApplicationBlocked = isQuotaApplicationBlocked(quotaEligibility);
+  const applyMoreButtonLabel = quotaRequestPending ? t("settings.token.applyMore.pending")
+    : quotaUsesPlanUpgrade ? t("credits.upgrade") : t("settings.token.applyMore");
   const quotaEligibilityMessage = resolveQuotaEligibilityMessage(quotaEligibility, language);
   const quotaEligibilityText = quotaEligibilityMessage
     ? t(quotaEligibilityMessage.key, quotaEligibilityMessage.values)
@@ -653,10 +680,17 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     setInvitationLoadStatus("loading");
     const accountKey =
       state.account.email || state.account.phoneNumber || state.account.registeredAt || "account";
-    void requestAccountInvitation(accountClient, accountKey).then((result) => {
+    setInvitationInfo(null);
+    const load = creditsClient && !creditsPreview
+      ? creditsClient.invitationSummary().then(summary => {
+          return { enabled: true, invitationCode: summary.invitationCode, usedInviteSlotsToday: summary.todayRewarded, remainingInvitesToday: summary.todayRemaining, dailySuccessLimit: summary.rule.dailyLimit, dailyLimitReached: summary.todayRemaining === 0 };
+        })
+      : requestAccountInvitation(accountClient, accountKey);
+    void load.then((result) => {
       if (cancelled) {
         return;
       }
+      setInvitationOwner(state.account.userId);
       setInvitationInfo(result.enabled ? result : null);
       setInvitationLoadStatus("ready");
     }).catch((error) => {
@@ -676,6 +710,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     hasAccountSession,
     invitationEnabled,
     invitationReloadVersion,
+    creditsClient, creditsPreview, state.account.userId,
     isAccountMode
   ]);
 
@@ -697,7 +732,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     /** Pending requests refresh on window focus instead of fixed-interval polling. */
     const handleWindowFocus = () => {
       void refreshQuotaEligibility().then(async (nextEligibility) => {
-        if (!nextEligibility || nextEligibility.state === "pending" || !configClient) {
+        if (!nextEligibility || "deprecated" in nextEligibility || nextEligibility.state === "pending" || !configClient) {
           return;
         }
 
@@ -727,7 +762,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       };
     }
 
-    if (activeTab !== "tokens") {
+    if (activeTab !== "tokens" && !(activeTab === "model" && modelTab === "usage")) {
       return () => {
         cancelled = true;
       };
@@ -772,7 +807,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       window.removeEventListener("focus", onWindowFocus);
       window.removeEventListener("memmy:memory-token-budget-updated", onBudgetUpdated);
     };
-  }, [activeTab, byokTokenUsageClient]);
+  }, [activeTab, modelTab, byokTokenUsageClient]);
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -809,7 +844,8 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     }
 
     const requestMemoryBudgetFocus = () => {
-      setActiveTab("tokens");
+      if (isByokMode) setModelTab("usage");
+      setActiveTab(isByokMode ? "model" : "tokens");
       setMemoryBudgetFocusNonce((current) => current + 1);
     };
 
@@ -818,7 +854,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     }
     window.addEventListener(SETTINGS_MEMORY_BUDGET_EVENT, requestMemoryBudgetFocus);
     return () => window.removeEventListener(SETTINGS_MEMORY_BUDGET_EVENT, requestMemoryBudgetFocus);
-  }, []);
+  }, [isByokMode]);
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -846,11 +882,11 @@ export function SettingsPageView(props: SettingsPageViewProps) {
   }, []);
 
   useEffect(() => {
-    if (memoryBudgetFocusNonce === 0 || activeTab !== "tokens" || typeof document === "undefined") {
+    if (memoryBudgetFocusNonce === 0 || activeTab !== (isByokMode ? "model" : "tokens") || typeof document === "undefined") {
       return undefined;
     }
 
-    const section = document.getElementById(MEMORY_TOKEN_BUDGET_SECTION_ID);
+    const section = document.getElementById(isByokMode ? "model-token-usage-memory-budget" : MEMORY_TOKEN_BUDGET_SECTION_ID);
     const card = section?.querySelector<HTMLElement>(`.${usageStyles.budgetPanel}`) ?? null;
     const flashClass = usageStyles.budgetCardFlash;
     if (!section || !card || !flashClass) {
@@ -866,7 +902,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       alignCard();
       window.requestAnimationFrame(alignCard);
     });
-    const panel = document.getElementById("settings-panel-tokens");
+    const panel = document.getElementById(isByokMode ? "settings-panel-model" : "settings-panel-tokens");
     const observer = typeof ResizeObserver !== "undefined" && panel
       ? new ResizeObserver(alignCard)
       : null;
@@ -883,7 +919,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       window.clearTimeout(timer);
       card.classList.remove(flashClass);
     };
-  }, [memoryBudgetFocusNonce, activeTab]);
+  }, [memoryBudgetFocusNonce, activeTab, isByokMode]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !canApplyMoreByPromotion || quotaApplicationBlocked) {
@@ -1267,17 +1303,28 @@ export function SettingsPageView(props: SettingsPageViewProps) {
    * Returns early when the text is too short; disables the button during submission; on success shows the success state and clears the input.
    */
   async function handleSubmitFeedback() {
-    if (quotaApplicationBlocked || !canSubmitFeedback(feedbackText) || feedbackSubmitting) {
+    if (quotaApplicationBlocked || (!quotaUsesPlanUpgrade && !canSubmitFeedback(feedbackText)) || feedbackSubmitting) {
       return;
     }
     setFeedbackSubmitting(true);
     setFeedbackError(null);
     try {
-      const result = await tokenQuotaClient?.requestQuota(feedbackText);
-      if (result?.status === "pending") {
+      if (!tokenQuotaClient) throw new Error(t("settings.token.applyMore.error"));
+      const result = await tokenQuotaClient.requestQuota(quotaUsesPlanUpgrade ? {
+        requestId: crypto.randomUUID(),
+        region: import.meta.env.MEMMY_APP_EDITION === "intl" ? "INTL" : "CN",
+        language
+      } : feedbackText);
+      if ("deprecated" in result) {
+        await openExternalUrl(result.formUrl);
+        setShowApplyMore(false);
+        setFeedbackText("");
+        return;
+      }
+      if (result.status === "pending") {
         setQuotaEligibility((current) => ({
           state: "pending",
-          requestCount: Math.min(5, (current?.requestCount ?? 0) + 1),
+          requestCount: Math.min(5, (current && "requestCount" in current ? current.requestCount : 0) + 1),
           maxRequestCount: 5,
           nextAllowedAtEpochMs: null,
           latestRequestStatus: "pending",
@@ -1298,12 +1345,12 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       setFeedbackText("");
     } catch (error) {
       const nextEligibility = await refreshQuotaEligibility();
-      if (nextEligibility && nextEligibility.state !== "available") {
+      if (isQuotaApplicationBlocked(nextEligibility)) {
         setFeedbackSubmitted(false);
         setFeedbackText("");
         return;
       }
-      if (isPendingQuotaRequestError(error)) {
+      if (!quotaUsesPlanUpgrade && (!nextEligibility || !("deprecated" in nextEligibility)) && isPendingQuotaRequestError(error)) {
         setQuotaEligibility({
           state: "pending",
           requestCount: 1,
@@ -1400,7 +1447,17 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     if (!nextNickname) {
       return;
     }
+    // 名字没改就不用走一遍检查：这一步只在真的要换成别的名字时才有意义。
+    if (nextNickname === state.account.nickname) {
+      setIsEditingNickname(false);
+      return;
+    }
 
+    await commitNickname(nextNickname);
+  }
+
+  /** 真正写入昵称：一次调用就能改完，重名不再拦。 */
+  async function commitNickname(nextNickname: string) {
     setAccountBusy(true);
     setAccountError(null);
     try {
@@ -1445,6 +1502,91 @@ export function SettingsPageView(props: SettingsPageViewProps) {
       setAccountBusy(false);
     }
   }
+
+  const invitationCard = isAccountMode && (showGiftQuota || !!creditsClient) && showInvitationBanner ? (
+    <div
+      className={`${usageStyles.invitationCard} border ${
+        inviteDailyLimitReached
+          ? "bg-text-ink/[0.05] border-border-stone/50"
+          : "bg-action-sky/6 border-action-sky/15"
+      }`}
+      style={creditsPreview || !!creditsClient ? { marginBottom: 24 } : undefined}
+    >
+      <span
+        className={`w-8 h-8 shrink-0 rounded-full flex items-center justify-center ${
+          inviteDailyLimitReached ? "bg-text-ink/10 text-text-ink/40" : "bg-action-sky/12 text-action-sky"
+        }`}
+      >
+        <Gift size={15} strokeWidth={2.1} aria-hidden="true" />
+      </span>
+      <div className="min-w-0">
+        <p className="text-sm text-text-ink/80 leading-5">{t(creditsPreview || !!creditsClient ? "credits.invite.title" : "settings.token.invite.title")}</p>
+        <p
+          className={`mt-0.5 text-xs leading-4 ${
+            inviteDailyLimitReached ? "text-text-ink/50" : "text-text-ink/45"
+          }`}
+        >
+          {invitationLoadStatus === "error"
+            ? t("settings.token.invite.loadFailed")
+            : invitationLoadStatus === "loading" || invitationLoadStatus === "idle"
+              ? t("settings.token.invite.loading")
+              : inviteDailyLimitReached
+                ? t("settings.token.invite.dailyLimit")
+                : creditsPreview || !!creditsClient ? t("credits.invite.body") : invitationRewardBody}
+        </p>
+      </div>
+      {displayInviteCode ? (
+        <div className={usageStyles.invitationActions}>
+          <code
+            className={`px-2.5 py-1.5 text-xs font-semibold tracking-wide bg-background-paper rounded-input border ${
+              inviteDailyLimitReached
+                ? "text-text-ink/35 border-border-stone/50"
+                : "text-text-ink border-action-sky/20"
+            }`}
+          >
+            {displayInviteCode}
+          </code>
+          <button
+            type="button"
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-btn border transition-colors cursor-pointer ${
+              inviteDailyLimitReached
+                ? "text-text-ink/35 border-border-stone/50 hover:bg-text-ink/[0.03]"
+                : "text-action-sky border-action-sky/30 hover:bg-action-sky/8"
+            }`}
+            onClick={() => {
+              void (async () => {
+                try {
+                  if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
+                    throw new Error("Clipboard API is unavailable");
+                  }
+                  await copyInvitationCode({
+                    invitationCode: displayInviteCode,
+                    clipboard: navigator.clipboard,
+                    track
+                  });
+                  setInviteCopied(true);
+                  window.setTimeout(() => setInviteCopied(false), 2000);
+                } catch (error) {
+                  console.warn("copy invite code failed", error);
+                }
+              })();
+            }}
+          >
+            <Copy size={12} strokeWidth={2.2} />
+            {inviteCopied ? t("settings.token.invite.copied") : t("settings.token.invite.copy")}
+          </button>
+        </div>
+      ) : invitationLoadStatus === "error" ? (
+        <button
+          type="button"
+          className="shrink-0 px-2.5 py-1.5 text-xs rounded-btn border text-action-sky border-action-sky/30 hover:bg-action-sky/8 cursor-pointer"
+          onClick={() => setInvitationReloadVersion((current) => current + 1)}
+        >
+          {t("settings.token.invite.retry")}
+        </button>
+      ) : null}
+    </div>
+  ) : null;
 
   const confirmDialog = confirm ? resolveAccountConfirmDialog(t) : null;
   return (
@@ -1612,7 +1754,31 @@ export function SettingsPageView(props: SettingsPageViewProps) {
           aria-labelledby="settings-tab-model"
           hidden={activeTab !== "model"}
         >
-        <div id="model-config">
+        <div id="model-config" className={usageStyles.detailContent}>
+          <div className={usageStyles.modelUsageTabs} role="tablist" aria-label={t("settings.model")}>
+            {(["manage", "usage"] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                id={`model-tab-${tab}`}
+                aria-selected={modelTab === tab}
+                aria-controls={`model-panel-${tab}`}
+                tabIndex={modelTab === tab ? 0 : -1}
+                onClick={() => setModelTab(tab)}
+                onKeyDown={(event) => {
+                  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                  event.preventDefault();
+                  const next = event.key === "Home" ? "manage" : event.key === "End" ? "usage" : tab === "manage" ? "usage" : "manage";
+                  setModelTab(next);
+                  document.getElementById(`model-tab-${next}`)?.focus();
+                }}
+              >
+                {t(tab === "manage" ? "settings.model.managementTab" : "settings.model.usageTab")}
+              </button>
+            ))}
+          </div>
+          <div id="model-panel-manage" role="tabpanel" aria-labelledby="model-tab-manage" hidden={modelTab !== "manage"}>
           <ModelWorkspaceSection
             mode={workspaceMode}
             seedConfig={state.modelConfig}
@@ -1631,16 +1797,46 @@ export function SettingsPageView(props: SettingsPageViewProps) {
               setupReturnRoute === "/main"
             }
           />
+          </div>
+          <div id="model-panel-usage" role="tabpanel" aria-labelledby="model-tab-usage" hidden={modelTab !== "usage"}>
+            <div className={usageStyles.modelUsageUpdated}>
+              <UsageStatusLabel status={byokUsageStatus} updatedAt={byokUsage.updatedAt} />
+            </div>
+            <UsageDetails
+              showPlatform={false}
+              platformUsage={tokenUsage}
+              byokUsage={byokUsage}
+              byokUsageStatus={byokUsageStatus}
+              modelCatalog={state.modelConfig.catalog}
+            />
+            <MemoryTokenBudgetCard
+              sectionId="model-token-usage-memory-budget"
+              dailyLimitDraft={dailyLimitDraft}
+              totalLimitDraft={totalLimitDraft}
+              budget={memoryBudget}
+              fallbackDailyLimitM={appSettings?.memoryByokDailyLimitM ?? 10}
+              fallbackTotalLimitM={appSettings?.memoryByokTotalLimitM ?? 500}
+              saveError={budgetSaveError}
+              onDailyDraftChange={setDailyLimitDraft}
+              onTotalDraftChange={setTotalLimitDraft}
+              onCommitDaily={(value) => persistSettings({ memoryByokDailyLimitM: value })}
+              onCommitTotal={(value) => persistSettings({ memoryByokTotalLimitM: value })}
+            />
+          </div>
         </div>
         </div>
 
-        <div
+        {!isByokMode && <div
           id="settings-panel-tokens"
           role="tabpanel"
           aria-labelledby="settings-tab-tokens"
           hidden={activeTab !== "tokens"}
+          className={creditsPreview || (isAccountMode && !!creditsClient) ? "flex flex-col" : undefined}
         >
-        <div id="token-usage" className="mb-6">
+        {creditsPreview && <CreditsSettingsPanel invitationContent={invitationCard} />}
+        {!creditsPreview && isAccountMode && creditsClient && activeTab === "tokens" &&
+          <CreditsSettingsPanel key={state.account.userId ?? "signed-out"} invitationContent={invitationCard} />}
+        <div id="token-usage" className="mb-6" hidden={creditsPreview || (isAccountMode && !!creditsClient)}>
           <div className="flex items-center justify-between gap-4 mb-3">
             <div className="flex items-center gap-2">
               <Zap size={16} className="text-text-ink/60" />
@@ -1663,7 +1859,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                 >
                   {applyMoreButtonLabel}
                 </button>
-              ) : canApplyMoreByPromotion && isTokenLow && (!quotaEligibility || quotaEligibility.state === "available") ? (
+              ) : canApplyMoreByPromotion && isTokenLow && !quotaApplicationBlocked ? (
                 <button
                   type="button"
                   onClick={openApplyMore}
@@ -1696,90 +1892,8 @@ export function SettingsPageView(props: SettingsPageViewProps) {
           />
         </div>
 
-        {isAccountMode && showGiftQuota && showInvitationBanner ? (
-          <div
-            className={`${usageStyles.invitationCard} border ${
-              inviteDailyLimitReached
-                ? "bg-text-ink/[0.05] border-border-stone/50"
-                : "bg-action-sky/6 border-action-sky/15"
-            }`}
-          >
-            <span
-              className={`w-8 h-8 shrink-0 rounded-full flex items-center justify-center ${
-                inviteDailyLimitReached ? "bg-text-ink/10 text-text-ink/40" : "bg-action-sky/12 text-action-sky"
-              }`}
-            >
-              <Gift size={15} strokeWidth={2.1} aria-hidden="true" />
-            </span>
-            <div className="min-w-0">
-              <p className="text-sm text-text-ink/80 leading-5">{t("settings.token.invite.title")}</p>
-              <p
-                className={`mt-0.5 text-xs leading-4 ${
-                  inviteDailyLimitReached ? "text-text-ink/50" : "text-text-ink/45"
-                }`}
-              >
-                {invitationLoadStatus === "error"
-                  ? t("settings.token.invite.loadFailed")
-                  : invitationLoadStatus === "loading" || invitationLoadStatus === "idle"
-                    ? t("settings.token.invite.loading")
-                    : inviteDailyLimitReached
-                      ? t("settings.token.invite.dailyLimit")
-                      : invitationRewardBody}
-              </p>
-            </div>
-            {displayInviteCode ? (
-              <div className={usageStyles.invitationActions}>
-                <code
-                  className={`px-2.5 py-1.5 text-xs font-semibold tracking-wide bg-background-paper rounded-input border ${
-                    inviteDailyLimitReached
-                      ? "text-text-ink/35 border-border-stone/50"
-                      : "text-text-ink border-action-sky/20"
-                  }`}
-                >
-                  {displayInviteCode}
-                </code>
-                <button
-                  type="button"
-                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-btn border transition-colors cursor-pointer ${
-                    inviteDailyLimitReached
-                      ? "text-text-ink/35 border-border-stone/50 hover:bg-text-ink/[0.03]"
-                      : "text-action-sky border-action-sky/30 hover:bg-action-sky/8"
-                  }`}
-                  onClick={() => {
-                    void (async () => {
-                      try {
-                        if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
-                          throw new Error("Clipboard API is unavailable");
-                        }
-                        await copyInvitationCode({
-                          invitationCode: displayInviteCode,
-                          clipboard: navigator.clipboard,
-                          track
-                        });
-                        setInviteCopied(true);
-                        window.setTimeout(() => setInviteCopied(false), 2000);
-                      } catch (error) {
-                        console.warn("copy invite code failed", error);
-                      }
-                    })();
-                  }}
-                >
-                  <Copy size={12} strokeWidth={2.2} />
-                  {inviteCopied ? t("settings.token.invite.copied") : t("settings.token.invite.copy")}
-                </button>
-              </div>
-            ) : invitationLoadStatus === "error" ? (
-              <button
-                type="button"
-                className="shrink-0 px-2.5 py-1.5 text-xs rounded-btn border text-action-sky border-action-sky/30 hover:bg-action-sky/8 cursor-pointer"
-                onClick={() => setInvitationReloadVersion((current) => current + 1)}
-              >
-                {t("settings.token.invite.retry")}
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-        </div>
+        {!creditsPreview && !(isAccountMode && creditsClient) && invitationCard}
+        </div>}
 
         <div
           id="settings-panel-preferences"
@@ -1843,6 +1957,14 @@ export function SettingsPageView(props: SettingsPageViewProps) {
             />
           </div>
         </Section>
+
+        {/* 协作项目只在账号模式存在：API Key 模式没有云端，这一项也不显示。 */}
+        {isAccountMode ? (
+          <Section icon={<Users size={16} className="text-text-ink/60" />} title={t("settings.collab")}>
+            {/* 成员协助不在这里设置：是否接收协助请求按项目在项目设置里开关，限时授权也列在那里。 */}
+            <CollabAgentAccessSection client={props.collabClient} />
+          </Section>
+        ) : null}
 
         <Section icon={<Bell size={16} className="text-text-ink/60" />} title={t("settings.notifications")}>
           <div className="space-y-1">
@@ -2006,6 +2128,11 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                 <p className="py-6 text-center text-sm text-status-success">
                   {t("settings.token.applyMore.success")}
                 </p>
+              ) : quotaUsesPlanUpgrade ? (
+                <div className="space-y-2 py-6 text-center text-sm">
+                  <p>{t("settings.token.applyMore.upgradeQuestionnaire")}</p>
+                  {feedbackError && <p className="text-status-error">{feedbackError}</p>}
+                </div>
               ) : (
                 <div className="space-y-2">
                   <textarea
@@ -2053,10 +2180,10 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                   <button
                     type="button"
                     onClick={() => void handleSubmitFeedback()}
-                    disabled={quotaApplicationBlocked || !canSubmitFeedback(feedbackText) || feedbackSubmitting}
+                    disabled={quotaApplicationBlocked || (!quotaUsesPlanUpgrade && !canSubmitFeedback(feedbackText)) || feedbackSubmitting}
                     className="flex-1 py-3 text-sm text-white bg-action-sky rounded-btn hover:bg-action-sky-hover transition-colors font-semibold cursor-pointer shadow-md disabled:opacity-40 disabled:cursor-not-allowed"
                   >
-                    {t("settings.token.applyMore.submit")}
+                    {t(quotaUsesPlanUpgrade ? "settings.token.applyMore.openQuestionnaire" : "settings.token.applyMore.submit")}
                   </button>
                 </>
               )}
@@ -2079,6 +2206,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
  * - byokUsageStatus: The local usage loading status.
  */
 interface MemoryTokenBudgetCardProps {
+  sectionId?: string;
   dailyLimitDraft: string;
   totalLimitDraft: string;
   budget: MemoryTokenBudgetDto | null;
@@ -2099,7 +2227,7 @@ function MemoryTokenBudgetCard(props: MemoryTokenBudgetCardProps) {
   const lifetimeUsed = props.budget?.lifetimeUsed ?? 0;
 
   return (
-    <section id={MEMORY_TOKEN_BUDGET_SECTION_ID} className={`${usageStyles.detailContent} ${usageStyles.usageSection} ${usageStyles.budgetSection}`}>
+    <section id={props.sectionId ?? MEMORY_TOKEN_BUDGET_SECTION_ID} className={`${usageStyles.detailContent} ${usageStyles.usageSection} ${usageStyles.budgetSection}`}>
       <div className={usageStyles.sectionHead}>
         <h2>
           <Gauge size={16} className="text-text-ink/60" aria-hidden="true" />
@@ -3629,16 +3757,15 @@ function resolveInitialModelMode(userMode: AppSettingsDto["userMode"] | undefine
  * @returns True when the UI should switch to the "request pending" state.
  */
 export function isPendingQuotaRequestError(error: unknown): boolean {
-  const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : null;
-  if (code === "conflict") {
-    return true;
-  }
-
   if (!(error instanceof Error)) {
     return false;
   }
 
   return /\u5f85\u5ba1\u6279|\u91cd\u590d\u63d0\u4ea4|\u5df2\u6709.*\u7533\u8bf7|pending|duplicate/i.test(error.message);
+}
+
+export function isQuotaApplicationBlocked(eligibility: TokenQuotaEligibility | null): boolean {
+  return eligibility !== null && ("deprecated" in eligibility ? !eligibility.eligible : eligibility.state !== "available");
 }
 
 /**
@@ -3652,9 +3779,11 @@ export function resolveQuotaEligibilityMessage(
   eligibility: TokenQuotaEligibility | null,
   language: "zh-CN" | "en-US"
 ): QuotaEligibilityMessage | null {
-  if (!eligibility || eligibility.state === "available") {
-    return null;
+  if (!eligibility) return null;
+  if ("deprecated" in eligibility) {
+    return { key: eligibility.eligible ? "settings.token.applyMore.upgradeQuestionnaire" : "settings.token.applyMore.upgradeNotNeeded" };
   }
+  if (eligibility.state === "available") return null;
   if (eligibility.state === "pending") {
     return { key: "settings.token.applyMore.pendingDesc" };
   }
@@ -3793,4 +3922,185 @@ function formatTokenSummary(value: number): string {
  */
 function formatTokens(value: number): string {
   return value.toLocaleString("en-US");
+}
+
+/**
+ * 设置 → 偏好 → 协作项目：在其他 Agent 中使用协作项目的授权。
+ *
+ * 用户只需要知道「授权了没有」和「哪个 Agent 被关掉了」，所以这一块只显示状态、开关与撤销，
+ * 不逐个列出装了 skill 还是 hook——那是实现细节。
+ */
+export function CollabAgentAccessSection(props: { client?: CollabClient }) {
+  const { t } = useTranslation();
+  const { client } = props;
+  const [view, setView] = useState<CollabAgentAccessView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failures, setFailures] = useState<CollabAgentInstallResult[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
+
+  useEffect(() => {
+    if (!client) return;
+    let cancelled = false;
+    void client.getAgentAccess()
+      .then((next) => {
+        if (!cancelled) setView(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
+
+  /** 授权、重装、单开关都走这里：先转圈，再把每个 Agent 的结果留下，失败的可以重试。 */
+  async function run(task: () => Promise<{ view: CollabAgentAccessView; results: CollabAgentInstallResult[] }>) {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await task();
+      setView(result.view);
+      setFailures(result.results.filter((item) => !item.ok));
+    } catch {
+      setError(t("collab.access.failed"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const granted = view?.granted ?? false;
+  const agents = view?.agents.filter((agent) => agent.available) ?? [];
+
+  return (
+    <div>
+      <div className="flex items-start justify-between gap-6 py-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm text-text-ink/70">{t("settings.collab.row")}</div>
+          <div className="mt-0.5 text-xs leading-relaxed text-text-ink/50">
+            {granted ? t("settings.collab.descriptionGranted") : t("settings.collab.description")}
+          </div>
+          {error ? <div className="mt-1 text-xs text-status-error" role="alert">{error}</div> : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-3 pt-0.5">
+          {granted ? (
+            <>
+              {busy ? (
+                <span className="flex items-center gap-1.5 text-xs text-text-ink/45">
+                  <Loader2 size={12} className="animate-spin" />{t("settings.collab.installing")}
+                </span>
+              ) : (
+                <span className="flex items-center gap-1.5 text-xs text-text-ink/45">
+                  <Check size={13} className="text-status-success" />{t("settings.collab.granted")}
+                </span>
+              )}
+              {!busy && failures.length ? (
+                <span className="rounded-full bg-status-error/10 px-2 py-0.5 text-[11px] text-status-error">
+                  {t("settings.collab.failedCount", { count: String(failures.length) })}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmRevoke(true)}
+                className="text-xs text-text-ink/50 hover:text-status-error cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {t("settings.collab.revoke")}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={busy || !client}
+              onClick={() => client && void run(() => client.setAgentAccess(true))}
+              className="shrink-0 rounded-btn border border-action-sky/30 bg-background-paper px-3 py-1.5 text-xs text-action-sky hover:bg-action-sky/8 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              {busy ? t("settings.collab.installing") : t("settings.collab.grant")}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {granted ? (
+        <>
+          <div className="pt-1">
+            {agents.map((agent) => (
+              <CollabAgentSettingsRow
+                key={agent.sourceId}
+                agent={agent}
+                onToggle={(enabled) => client && void run(() => client.setAgentEnabled(agent.sourceId, enabled))}
+              />
+            ))}
+            {!agents.length ? <p className="py-3 text-xs text-text-ink/50">{t("settings.collab.none")}</p> : null}
+          </div>
+          {failures.length ? (
+            <div className="mt-3 flex items-center justify-between gap-3 rounded-card border-content-panel px-4 py-2.5">
+              <span className="text-xs text-status-error">
+                {t("settings.collab.failed", { names: failures.map((item) => item.name).join("、") })}
+              </span>
+              <button
+                type="button"
+                disabled={busy || !client}
+                onClick={() => client && void run(() => client.installAgentAccess(failures.map((item) => item.sourceId)))}
+                className="shrink-0 rounded-btn border border-action-sky/30 px-2.5 py-1 text-xs text-action-sky hover:bg-action-sky/8 cursor-pointer disabled:opacity-60"
+              >
+                {t("settings.collab.retry")}
+              </button>
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
+      <ConfirmDialog
+        open={confirmRevoke}
+        title={t("settings.collab.revokeTitle")}
+        message={t("settings.collab.revokeMessage", { count: String(agents.filter((agent) => agent.enabled).length) })}
+        cancelLabel={t("collab.cancel")}
+        confirmLabel={t("settings.collab.revokeConfirm")}
+        confirmVariant="danger"
+        icon={null}
+        onCancel={() => setConfirmRevoke(false)}
+        onConfirm={() => {
+          setConfirmRevoke(false);
+          if (client) void run(() => client.setAgentAccess(false));
+        }}
+      />
+    </div>
+  );
+}
+
+/**
+ * 设置里的一行 Agent：图标、名字与开关。
+ *
+ * 行距照着「记忆管理 → 跨 Agent 接入」的 Agent 列表来：图标放进浅色方块，第二行放状态胶囊，
+ * 每行 py-3.5、行间一条浅分隔线，避免元素挤在一起。
+ */
+function CollabAgentSettingsRow(props: {
+  agent: CollabAgentAccessView["agents"][number];
+  onToggle: (enabled: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const { agent } = props;
+  const logo = agentSourceLogoUrl(agent.sourceId);
+  return (
+    <div className={`flex items-center gap-3.5 border-t border-border-stone/30 py-3.5 first:border-t-0 ${agent.enabled ? "" : "opacity-70"}`}>
+      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-canvas-oat">
+        {logo ? <img src={logo} alt="" aria-hidden="true" className="h-5 w-5 object-contain" /> : (
+          <span className="text-xs font-bold text-text-ink/65">{Array.from(agent.name)[0] ?? "A"}</span>
+        )}
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-sm text-text-ink/80">{agent.name}</div>
+        {/* 打开的行不必再写「已授权」，表头已经说过；关掉的行才需要点明。 */}
+        {agent.enabled ? null : (
+          <div className="mt-1 flex items-center gap-2">
+            <span className="shrink-0 rounded-full bg-border-stone/30 px-2 py-0.5 text-[11px] text-text-ink/50">
+              {t("settings.collab.agentOff")}
+            </span>
+            <span className="truncate text-xs text-text-ink/45">{t("settings.collab.agentOffHint")}</span>
+          </div>
+        )}
+      </div>
+      <Toggle checked={agent.enabled} ariaLabel={agent.name} onChange={props.onToggle} />
+    </div>
+  );
 }

@@ -5,8 +5,10 @@
  * authorization, session lifecycle, and persistence policy; this projection
  * receives those capabilities through SkillReadModelDeps instead.
  */
+import { isImportedSkill } from "../../storage/imported-skill.js";
 import type {
   EpisodeRecord,
+  RawTurnRecord,
   SessionRecord,
   SkillTrialRecord
 } from "../../storage/repositories.js";
@@ -61,6 +63,10 @@ export interface SkillUsageStats {
 
 export interface SkillMemoryRepository {
   get(id: string): MemoryRow | undefined;
+  getManyForDisplay(ids: readonly string[]): MemoryRow[];
+  listForDisplay(filter: MemoryFilter, limit?: number, offset?: number): MemoryRow[];
+  searchPanelIds(query: string, filter: MemoryFilter, limit?: number): Array<{ id: string }>;
+  getForDisplay(id: string): MemoryRow | undefined;
   getMany(ids: string[]): MemoryRow[];
   list(filter: MemoryFilter, limit?: number, offset?: number): MemoryRow[];
   search(query: string, filter: MemoryFilter, limit?: number): Array<{ id: string }>;
@@ -108,6 +114,8 @@ export interface SkillRuntimeRepository {
 
 export interface SkillReadModelDeps {
   repositories: {
+    projectMemoryForRead?(memory: MemoryRow): MemoryRow;
+    isImportedSkillEligibleForEmbedding?(memory: MemoryRow): boolean;
     memories: SkillMemoryRepository;
     runtime: SkillRuntimeRepository;
   };
@@ -120,11 +128,12 @@ export interface SkillReadModelDeps {
   requireOpenSession(sessionId: string): SessionRecord;
 
   /** Session and trial-evidence policy stays owned by the composing service. */
-  ensureEpisode(session: SessionRecord, episodeId?: string): EpisodeRecord;
+  ensureEpisode(session: SessionRecord, episodeId?: string): EpisodeRecord | undefined;
+  persistSkillEvent(session: SessionRecord, skillId: string, request: SkillUseRequest): RawTurnRecord;
   resolveSkillTrialEvidence(
     request: SkillUseRequest,
     session: SessionRecord,
-    episode: EpisodeRecord
+    episode: EpisodeRecord | undefined
   ): { l1MemoryId?: string; rawTurnId?: string };
 
   /** Cursor encoding is externally owned to keep sync compatibility stable. */
@@ -213,15 +222,22 @@ export class SkillReadModel {
     const filter: MemoryFilter = {
       memoryLayer: "Skill",
       status: ["activated", "resolving"],
-      tags: input.tags
+      tags: input.tags,
+      eligibleImportedSkillsOnly: true
     };
     const poolLimit = Math.max(limit + cursor + 1, limit, 50);
     const memories = input.q?.trim()
-      ? this.deps.repositories.memories.getMany(
-          this.deps.repositories.memories.search(input.q, filter, poolLimit).map((hit) => hit.id)
+      ? this.deps.repositories.memories.getManyForDisplay(
+          this.deps.repositories.memories.searchPanelIds(input.q, filter, poolLimit).map((hit) => hit.id)
         )
-      : this.deps.repositories.memories.list(filter, poolLimit);
-    const page = memories.slice(cursor, cursor + limit);
+      : this.deps.repositories.memories.listForDisplay(filter, poolLimit);
+    const page = memories
+      .slice(cursor, cursor + limit)
+      .map((memory) =>
+        this.deps.repositories.projectMemoryForRead
+          ? this.deps.repositories.projectMemoryForRead(memory)
+          : memory
+      );
     const nextCursor = memories.length > cursor + limit ? String(cursor + limit) : undefined;
     const items = page.map((memory) => this.deps.repositories.memories.toListItem(memory));
     return {
@@ -241,10 +257,17 @@ export class SkillReadModel {
 
   getSkill(skillId: string, request: RequestEnvelope = {}): SkillDetail {
     this.deps.assertMemorySearchEnabled();
-    const memory = this.deps.repositories.memories.get(skillId);
-    if (!memory || memory.memoryLayer !== "Skill") {
+    const rawMemory = this.deps.repositories.memories.getForDisplay(skillId);
+    if (
+      !rawMemory
+      || rawMemory.memoryLayer !== "Skill"
+      || (isImportedSkill(rawMemory) && rawMemory.properties.internal_info.source_kind === "plugin")
+    ) {
       throw this.deps.createError("not_found", `skill not found: ${skillId}`);
     }
+    const memory = this.deps.repositories.projectMemoryForRead
+      ? this.deps.repositories.projectMemoryForRead(rawMemory)
+      : rawMemory;
     this.deps.assertMemoryInScope(memory, request.namespace);
     const detail = this.deps.detailFromMemory(memory);
     const skill = this.deps.skillMetaFromMemory(memory);
@@ -307,11 +330,22 @@ export class SkillReadModel {
     }
 
     const skill = this.deps.repositories.memories.get(skillId);
-    if (!skill || skill.memoryLayer !== "Skill") {
+    if (
+      !skill
+      || skill.memoryLayer !== "Skill"
+      || (isImportedSkill(skill) && skill.properties.internal_info.source_kind === "plugin")
+    ) {
       throw this.deps.createError("not_found", `skill not found: ${skillId}`);
     }
     if (skill.status !== "activated" && skill.status !== "resolving") {
       throw this.deps.createError("conflict", `skill is not invokable in status ${skill.status}`);
+    }
+    if (
+      isImportedSkill(skill)
+      && this.deps.repositories.isImportedSkillEligibleForEmbedding
+      && !this.deps.repositories.isImportedSkillEligibleForEmbedding(skill)
+    ) {
+      throw this.deps.createError("conflict", "imported Skill is not invokable");
     }
     if (skill.status !== "activated" && skill.properties.internal_info.external_evidence_candidate) {
       throw this.deps.createError("conflict", "observed Skill candidate requires review before use");
@@ -321,10 +355,15 @@ export class SkillReadModel {
     this.deps.assertMemoryInScope(skill, request.namespace);
     const episode = this.deps.ensureEpisode(session, request.episodeId);
     const trialEvidence = this.deps.resolveSkillTrialEvidence(request, session, episode);
+    if (!episode && !trialEvidence.rawTurnId) {
+      trialEvidence.rawTurnId = this.deps.persistSkillEvent(session, skillId, request).id;
+    }
     const existingPendingTrial = this.deps.repositories.runtime.listSkillTrials({
       userId: session.userId,
       skillMemoryId: skill.id,
-      episodeId: episode.id,
+      sessionId: session.id,
+      rawTurnId: trialEvidence.rawTurnId,
+      episodeId: episode?.id,
       status: "pending",
       limit: 1
     })[0];
@@ -353,7 +392,7 @@ export class SkillReadModel {
       projectId: session.projectId,
       skillMemoryId: skill.id,
       sessionId: session.id,
-      episodeId: episode.id,
+      episodeId: episode?.id,
       l1MemoryId: trialEvidence.l1MemoryId,
       rawTurnId: request.rawTurnId ?? trialEvidence.rawTurnId,
       turnId: request.turnId,
@@ -362,7 +401,7 @@ export class SkillReadModel {
       outcome: "unknown",
       createdAt: this.deps.nowIso()
     });
-    this.deps.repositories.runtime.appendEpisodeDerivedMemory(episode.id, "Skill", skill.id, trial.createdAt);
+    if (episode) this.deps.repositories.runtime.appendEpisodeDerivedMemory(episode.id, "Skill", skill.id, trial.createdAt);
     const changeSeq = this.deps.repositories.runtime.appendChange({
       memoryId: skill.id,
       namespaceId: namespaceIdFromMemory(skill, this.deps.namespaceForMemory),
@@ -430,7 +469,6 @@ function namespaceIdFromMemory(
   const namespace = namespaceForMemory(memory);
   return [
     namespace.tenantId,
-    namespace.userId,
     namespace.projectId ?? namespace.workspaceId,
     namespace.source,
     namespace.profileId

@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,8 +16,9 @@ import {
   useAgentThreadPanel,
   type AgentThreadPanelController,
 } from "../agent-thread-panel.js";
-import type { ThreadPreviewContext } from "../agent-thread-panel-preview.js";
-import type { RecordingPanelSession } from "../interview-recording-panel.js";
+import { THREAD_TEXT_PREVIEW_MAX_BYTES, THREAD_OFFICE_PREVIEW_MAX_BYTES, type ThreadPreviewContext } from "../agent-thread-panel-preview.js";
+import type { RecordingPanelSession } from "../recording-transcript.js";
+import type { RecordingEntrySession } from "../recording-entry.js";
 import { requestBrowserNewTab, takePendingBrowserNewTab } from "../browser-panel.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -28,6 +31,7 @@ type HarnessProps = {
   scopeKey?: string; keepMounted?: boolean; onController?: (controller: AgentThreadPanelController) => void;
   onRecordingVisibleChange?: (visible: boolean) => void;
   pluginRecordingSession?: RecordingPanelSession | null;
+  recordingSession?: RecordingEntrySession;
   onClosePluginRecording?: () => void;
 };
 function Harness(props: HarnessProps) {
@@ -47,6 +51,8 @@ function Harness(props: HarnessProps) {
           previewContext={props.context}
           onRecordingVisibleChange={props.onRecordingVisibleChange}
           pluginRecordingSession={props.pluginRecordingSession}
+          recordingSession={props.recordingSession}
+          recordingAuthenticated={Boolean(props.recordingSession)}
           onClosePluginRecording={props.onClosePluginRecording}
         />
       ) : null}
@@ -112,6 +118,7 @@ describe("AgentThreadPanel", () => {
   afterEach(() => {
     act(() => root.unmount());
     while (takePendingBrowserNewTab()) { /* Drain requests left by failed assertions. */ }
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     Reflect.deleteProperty(window, "memmy");
     document.body.replaceChildren();
@@ -140,6 +147,26 @@ describe("AgentThreadPanel", () => {
     expect(container.querySelector(".thread-panel__sash")).toBeNull();
   });
 
+  it("uses the measured preview width when recording opens before layout is ready", () => {
+    vi.stubGlobal("ResizeObserver", undefined);
+    layoutWidth = 0;
+    let panel!: AgentThreadPanelController;
+    render({ messages: [], context: emptyContext(), onController: (value) => { panel = value; } }, false);
+    act(() => panel.openTab({ id: "recording:main", type: "recording", name: "录音" }));
+    expect(panel.width).toBe(360);
+    layoutWidth = LAYOUT_WIDTH;
+    act(() => window.dispatchEvent(new Event("resize")));
+    expect(panel.width).toBe(624);
+  });
+
+  it("recovers a narrow preview width saved before the workspace was measured", () => {
+    window.localStorage.setItem(THREAD_PANEL_WIDTH_STORAGE_KEY, JSON.stringify({ sidebar: 360, content: 360 }));
+    let panel!: AgentThreadPanelController;
+    render({ messages: [], context: emptyContext(), onController: (value) => { panel = value; } }, false);
+    act(() => panel.openTab({ id: "recording:main", type: "recording", name: "录音" }));
+    expect(panel.width).toBe(624);
+  });
+
   it("opens a plugin interview beside file previews in the same task tab strip", () => {
     layoutWidth = 620;
     let panel!: AgentThreadPanelController;
@@ -151,7 +178,7 @@ describe("AgentThreadPanel", () => {
       onController: (value) => { panel = value; } });
     act(() => panel.openTab({ id: PLUGIN_RECORDING_TAB_ID, type: "recording", name: "录音" }));
     expect(tabTitles()).toEqual(["录音"]);
-    expect(container.querySelector(".thread-panel__main .workspace-artifact-preview-pane--embedded")).not.toBeNull();
+    expect(container.querySelector(".thread-panel__main .recording-page")).not.toBeNull();
     expect(container.querySelector(".thread-panel__main .sidebar-resize-handle")).toBeNull();
 
     act(() => panel.openTab({ id: "file:/repo/notes.md", type: "file", name: "notes.md", path: "/repo/notes.md" }));
@@ -193,7 +220,40 @@ describe("AgentThreadPanel", () => {
     const tab = document.querySelector("[data-browser-tab]");
     expect(tab?.querySelector(".thread-tab__title")?.textContent).toBe("新标签页");
     expect(tab?.getAttribute("title")).toBe("新标签页");
+    expect(tab?.querySelector(".thread-tab__copy")).toBeNull();
     expect((document.querySelector('[aria-label="网页地址"]') as HTMLInputElement).value).toBe("");
+  });
+
+  it("copies the current URL of an inactive tab without activating or closing it", async () => {
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    const firstUrl = "https://example.com/first?q=1#anchor";
+    const secondUrl = "https://example.com/second";
+    render({ messages: [], context: emptyContext() });
+    act(() => requestBrowserNewTab(firstUrl));
+    act(() => requestBrowserNewTab(secondUrl));
+    const tabs = document.querySelectorAll<HTMLElement>("[data-browser-tab]");
+    expect(tabs).toHaveLength(2);
+    const copy = tabs[0]!.querySelector<HTMLButtonElement>('[aria-label="复制网页地址"]')!;
+    expect(copy.tabIndex).toBe(-1);
+    for (const key of ["Enter", " ", "Delete", "ArrowRight"]) {
+      const press = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      act(() => { copy.dispatchEvent(press); });
+      expect(press.defaultPrevented).toBe(false);
+    }
+    act(() => { copy.dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true })); });
+    await act(async () => copy.click());
+    expect(write).toHaveBeenCalledExactlyOnceWith(firstUrl);
+    expect(copy.title).toBe("已复制链接");
+    expect(tabs[1]!.getAttribute("aria-selected")).toBe("true");
+    expect(document.querySelectorAll("[data-browser-tab]")).toHaveLength(2);
+
+    act(() => tabs[0]!.click());
+    expect(copy.tabIndex).toBe(0);
+    write.mockRejectedValueOnce(new Error("Clipboard unavailable"));
+    await act(async () => copy.click());
+    expect(copy.title).toBe("复制失败");
+    await act(async () => copy.click());
+    expect(copy.title).toBe("已复制链接");
   });
 
   it('keeps a browser tab beside the file tab in the same strip', async () => {
@@ -217,6 +277,34 @@ describe("AgentThreadPanel", () => {
     expect(document.querySelector('.thread-preview__document')?.textContent).toContain('Release notes');
     expect(strip?.querySelector('[data-browser-tab]')?.getAttribute('aria-selected')).toBe('false');
     expect(strip?.querySelector('[data-thread-tab-id^="file:"]')?.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it("reserves a visible title and one track per tab action before scrolling the strip", () => {
+    const style = document.createElement("style");
+    style.textContent = readFileSync(resolve(__dirname, "../../styles.css"), "utf8").replace(/^@import[^;]+;/gm, "");
+    document.head.append(style);
+    try {
+      let panel!: AgentThreadPanelController;
+      render({ messages: [], context: emptyContext(), onController: value => { panel = value; } });
+      act(() => panel.openTab({ id: "file:/long-name.md", type: "file", name: "long-name.md", path: "/long-name.md" }));
+      act(() => requestBrowserNewTab("https://example.com/long-title"));
+      const strip = document.querySelector<HTMLElement>(".thread-tabs")!;
+      expect(getComputedStyle(strip).overflowX).toBe("auto");
+      const tabs = [...strip.querySelectorAll<HTMLElement>("[role=tab]")];
+      expect(tabs.map(tab => tab.querySelectorAll(".thread-tab__action").length)).toEqual([1, 2]);
+      for (const tab of tabs) {
+        const layout = getComputedStyle(tab);
+        expect(layout.display).toBe("grid");
+        expect(layout.minWidth).toBe("min-content");
+        expect(layout.getPropertyValue("grid-template-columns")).toMatch(/minmax\([1-9][\d.]*em,\s*1fr\)/);
+        expect(layout.getPropertyValue("grid-auto-flow")).toBe("column");
+        const action = tab.querySelector<HTMLElement>(".thread-tab__close")!;
+        expect(parseFloat(layout.getPropertyValue("grid-auto-columns"))).toBeGreaterThanOrEqual(parseFloat(getComputedStyle(action).width));
+        expect(getComputedStyle(tab.querySelector(".thread-tab__title")!).textOverflow).toBe("ellipsis");
+      }
+    } finally {
+      style.remove();
+    }
   });
 
   it('reports recording visibility when its tab opens, loses focus, and closes', () => {
@@ -297,12 +385,10 @@ describe("AgentThreadPanel", () => {
     expect(document.querySelector('webview')?.getAttribute('src')).toBe('about:blank');
   });
 
-  it('copies the live tab reference and removes the webview when the Agent closes it', async () => {
+  it('removes the webview when the Agent closes it', async () => {
     let closeTab: ((tabId: number) => void) | undefined;
-    const copyMention = vi.fn(async () => undefined);
     Object.assign(window, { memmy: {
       selectEmbeddedBrowserTab: vi.fn(),
-      copyEmbeddedBrowserTabMention: copyMention,
       onEmbeddedBrowserClose: (callback: (tabId: number) => void) => {
         closeTab = callback;
         return () => { closeTab = undefined; };
@@ -314,8 +400,6 @@ describe("AgentThreadPanel", () => {
     Object.assign(view, { getWebContentsId: () => 27, getURL: () => 'https://example.com/',
       getTitle: () => 'Example', canGoBack: () => false, canGoForward: () => false });
     await act(async () => view.dispatchEvent(new Event('dom-ready')));
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="复制标签页引用"]')!.click());
-    expect(copyMention).toHaveBeenCalledWith(27);
     act(() => closeTab?.(27));
     expect(document.querySelector('webview')).not.toBe(view);
   });
@@ -451,6 +535,31 @@ describe("AgentThreadPanel", () => {
     expect(selected).toHaveBeenLastCalledWith(null);
   });
 
+  it('keeps the recording detail and its tab when a summary promotes the draft to a chat', () => {
+    let panel!: AgentThreadPanelController;
+    const entry = { id: 'recording-summary', title: '录音详情保留', recordedAt: '2026-11-18T09:00:00Z',
+      durationMs: 5000, speakerCount: 1, audioUrl: null, transcript: { text: '本周讨论', segments: [] } };
+    const recordingSession: RecordingEntrySession = {
+      view: 'transcript', status: 'idle', elapsedMs: 0, lines: [], live: entry, recordings: [entry], opened: entry,
+      deliverables: [], error: null, start: vi.fn(), pause: vi.fn(), resume: vi.fn(), finish: vi.fn(),
+      back: vi.fn(), showLive: vi.fn(), open: vi.fn(), upload: vi.fn(), reset: vi.fn(),
+      deliver: () => panel.promoteScope('draft-summary', 'created-summary'),
+    };
+    const props = { messages: [], context: emptyContext(), recordingSession,
+      onController: (value: AgentThreadPanelController) => { panel = value; } };
+    render({ ...props, scopeKey: 'draft-summary' });
+    act(() => panel.openTab({ id: 'recording:main', type: 'recording', name: '录音' }));
+    const detail = container.querySelector('.recording-page')!;
+    expect(detail.textContent).toContain('录音详情保留');
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="总结"]')!.click());
+    render({ ...props, scopeKey: 'created-summary' }, false);
+    expect(panel.phase).toBe('open');
+    expect(panel.tabState.activeId).toBe('recording:main');
+    expect(container.querySelector('.recording-page')).toBe(detail);
+    expect(detail.textContent).toContain('录音详情保留');
+    expect(recordingSession.back).not.toHaveBeenCalled();
+  });
+
   it('explicitly promotes a draft after the new-chat ack without remounting its browser or losing file tabs', async () => {
     let panel!: AgentThreadPanelController;
     const selected = vi.fn();
@@ -542,6 +651,25 @@ describe("AgentThreadPanel", () => {
     await act(async () => new Promise((resolve) => window.setTimeout(resolve, 170)));
     expect(document.querySelector(".thread-panel")).toBeNull();
     expect(offset()).toBe(0);
+  });
+
+  it("downloads a URL-only PPTX when its supported Office preview exceeds the read limit", async () => {
+    const saveFile = vi.fn(async () => ({ canceled: false as const, filePath: "/tmp/deck.pptx", bytes: 4 }));
+    Object.defineProperty(window, "memmy", { configurable: true, value: { saveFile } });
+    render({
+      messages: [{ id: "a1", role: "assistant", content: "附件已生成。", media: [
+        { kind: "file", url: "https://fixture.test/deck.pptx", name: "deck.pptx" },
+      ] }],
+      context: { ...emptyContext(), fetchFn: vi.fn(async () => new Response("", { headers: { "content-length": String(THREAD_OFFICE_PREVIEW_MAX_BYTES + 1) } })) as typeof fetch },
+    });
+    await act(async () => clickText(".thread-overview-item", "deck.pptx"));
+    expect(document.querySelector(".thread-preview")?.textContent).toContain("文件较大，暂不在侧栏中预览");
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[aria-label="下载文件"]')!.click();
+      await Promise.resolve();
+    });
+    expect(saveFile).toHaveBeenCalledWith({ url: "https://fixture.test/deck.pptx", name: "deck.pptx" });
+    expect(document.querySelector('.thread-preview [role="status"]')?.textContent).toBe("文件已保存");
   });
 
   it("switches to changes and opens the git diff for a changed file", async () => {
@@ -644,6 +772,39 @@ describe("AgentThreadPanel", () => {
     expect(document.querySelector(".thread-preview__notice")).toBeNull();
   });
 
+  it("bounds the fallback body read for change previews", async () => {
+    const cancel = vi.fn(async () => undefined);
+    const getReader = vi.fn();
+    render({
+      messages: [
+        { id: "a1", role: "assistant", content: "Done", fileEdits: [{ call_id: "1", tool: "write", path: "large.ts", absolute_path: "/repo/large.ts", added: 1, status: "done" }] },
+      ],
+      context: {
+        ...emptyContext(),
+        artifactClient: artifactClient(),
+        agentClient: {
+          readWorkspaceEnvironmentDiff: async () => ({ path: "large.ts", diff: "", truncated: false, unavailable_reason: "untracked_diff_unavailable" }),
+        },
+        sessionScope: { kind: "session", key: "session-1" },
+        environment: readyEnvironment,
+        fetchFn: vi.fn(async () => ({
+          ok: true,
+          headers: new Headers({ "content-length": String(THREAD_TEXT_PREVIEW_MAX_BYTES + 1) }),
+          body: { cancel, getReader },
+        } as unknown as Response)) as typeof fetch,
+      },
+    });
+
+    act(() => document.querySelector<HTMLButtonElement>(".thread-view-pill")!.click());
+    act(() => clickText(".thread-view-menu__item", "变更"));
+    await act(async () => clickText(".thread-changes__button", "large.ts"));
+    await flush();
+
+    expect(document.querySelector(".thread-preview")?.textContent).toContain("文件较大，暂不在侧栏中预览");
+    expect(getReader).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("loads the Windows diff after the git snapshot arrives", async () => {
     const readWorkspaceEnvironmentDiff = vi.fn(async () => ({
       path: "todo.py",
@@ -687,6 +848,19 @@ describe("AgentThreadPanel", () => {
     expect(readWorkspaceEnvironmentDiff).toHaveBeenCalledWith({ kind: "session", key: "session-1" }, "todo.py");
     expect(document.querySelector(".thread-preview__notice")).toBeNull();
     expect(document.querySelectorAll(".thread-preview .workspace-diff-view__line--addition")).toHaveLength(2);
+  });
+
+  it("shows the project prompt without reading files when no project is selected", async () => {
+    const readWorkspaceDirectory = vi.fn();
+    Object.defineProperty(window, "memmy", { configurable: true, value: { readWorkspaceDirectory } });
+    render({ messages: [], workspaceRoot: null });
+
+    act(() => document.querySelector<HTMLButtonElement>(".thread-view-pill")!.click());
+    act(() => clickText(".thread-view-menu__item", "工作空间文件"));
+    await flush();
+
+    expect(document.querySelector(".thread-files-empty")?.textContent).toBe("选择项目后，这里会显示项目文件");
+    expect(readWorkspaceDirectory).not.toHaveBeenCalled();
   });
 
   it("browses the workspace tree lazily through the desktop bridge", async () => {

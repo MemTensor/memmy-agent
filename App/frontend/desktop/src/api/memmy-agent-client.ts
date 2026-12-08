@@ -1,3 +1,4 @@
+import { isAgentCreditsError, requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
 /**
  * memmy-agent WebUI gateway client.
  *
@@ -126,6 +127,7 @@ export type ComputerHistorySnapshot = {
     error: string | null;
     narrationError: string | null;
     narrationErrorCategory?: "quota_exhausted" | null;
+    retentionDeferred?: boolean;
     modelSource?: "account" | "byok" | null;
     permissions?: ComputerHistoryPermissions;
     captureHealth?: ComputerHistoryCaptureHealth;
@@ -600,6 +602,11 @@ export type MemmyAgentWebuiThread = z.infer<typeof WebuiThreadSchema>;
 export type MemmyAgentSeededChat = z.infer<typeof SeedWebuiChatResponseSchema>;
 export type MemmyAgentLastCompaction = z.infer<typeof LastCompactionSchema>;
 export type ResolvedAgentArtifact = z.infer<typeof ResolvedArtifactSchema>;
+/**
+ * Which workspace an artifact request is authorized against: the session it came from, or the project
+ * whose files a task without a session yet is showing in its side panel.
+ */
+export type ArtifactScope = { sessionKey: string } | { projectId: string };
 export type UploadedAgentImage = z.infer<typeof UploadedAgentImageSchema>;
 export type UploadedAgentMedia = z.infer<typeof UploadedAgentMediaSchema>;
 
@@ -915,7 +922,11 @@ export interface MemmyAgentClient {
     options?: MemmyAgentRequestOptions
   ): Promise<MemmyAgentSidebarState>;
   createProject(
-    input: { mode: "blank" | "existing"; path: string; name?: string },
+    /**
+     * `allowShared` registers a project over a directory another project already uses: a shared project runs its
+     * tasks in the same folder as a local project while keeping its own sessions.
+     */
+    input: { mode: "blank" | "existing"; path: string; name?: string; allowShared?: boolean },
     options?: MemmyAgentRequestOptions
   ): Promise<MemmyAgentProjectMutationResult>;
   updateProject(
@@ -928,19 +939,31 @@ export interface MemmyAgentClient {
     projectId: string,
     options?: MemmyAgentRequestOptions
   ): Promise<MemmyAgentProjectDeleteResult>;
+  /**
+   * Moves every session of one project to another project running in the same folder. Used when a shared
+   * project is deleted so its sessions continue as local tasks.
+   */
+  reassignProjectSessions(
+    fromProjectId: string,
+    toProjectId: string,
+    options?: MemmyAgentRequestOptions
+  ): Promise<{ moved: number }>;
   readWebuiThread(sessionKey: string): Promise<MemmyAgentWebuiThread>;
   seedWebuiChat(input: {
     userText: string;
-    assistantText: string;
+    /** Omitted, only the user's message is written: the task holds just that message and the turn has already ended. */
+    assistantText?: string;
     title?: string;
+    /** Local project to attach to: ownership and working directory come from it, like a task created in the project. */
+    projectId?: string;
   }): Promise<MemmyAgentSeededChat>;
   readLastCompaction(sessionKey: string): Promise<MemmyAgentLastCompaction>;
   renameSession(sessionKey: string, title: string): Promise<MemmyAgentSessionSummary>;
   deleteSession(sessionKey: string): Promise<boolean>;
-  resolveArtifact(path: string, sessionKey: string): Promise<ResolvedAgentArtifact>;
+  resolveArtifact(path: string, scope: ArtifactScope): Promise<ResolvedAgentArtifact>;
   resolveRecording(path: string): Promise<string>;
-  revealArtifact(path: string, sessionKey: string): Promise<void>;
-  openArtifact(path: string, sessionKey: string): Promise<void>;
+  revealArtifact(path: string, scope: ArtifactScope): Promise<void>;
+  openArtifact(path: string, scope: ArtifactScope): Promise<void>;
   uploadAgentMedia(attachments: UploadAgentMediaInput[]): Promise<UploadedAgentMedia[]>;
   deleteRecordingFiles(paths: string[]): Promise<void>;
   uploadAgentImages(images: UploadAgentImageInput[]): Promise<UploadedAgentImage[]>;
@@ -1052,16 +1075,35 @@ export interface WebSocketLike {
   close(code?: number, reason?: string): void;
 }
 
+/** An account on this machine that still shares the local project being removed. */
+export type SharedProjectAccount = {
+  accountId: string;
+  nickname: string | null;
+  /** Masked phone number or email, already formatted for display. */
+  identifier: string | null;
+};
+
+/** Which other accounts still bind the local project being removed. */
+export type SharedProjectElsewhere = {
+  accounts: SharedProjectAccount[];
+};
+
+export type MemmyAgentRequestErrorData = {
+  sidebarState?: MemmyAgentSidebarState;
+  worktreePath?: string;
+  sharedProject?: SharedProjectElsewhere;
+};
+
 export class MemmyAgentRequestError extends Error {
   readonly status: number;
   readonly code: string | null;
-  readonly data?: { sidebarState?: MemmyAgentSidebarState; worktreePath?: string };
+  readonly data?: MemmyAgentRequestErrorData;
 
   constructor(
     message: string,
     status: number,
     code: string | null = null,
-    data?: { sidebarState?: MemmyAgentSidebarState; worktreePath?: string }
+    data?: MemmyAgentRequestErrorData
   ) {
     super(message);
     this.name = "MemmyAgentRequestError";
@@ -1521,7 +1563,7 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
   }
 
   async createProject(
-    input: { mode: "blank" | "existing"; path: string; name?: string },
+    input: { mode: "blank" | "existing"; path: string; name?: string; allowShared?: boolean },
     options: MemmyAgentRequestOptions = {}
   ): Promise<MemmyAgentProjectMutationResult> {
     return this.request("/api/projects", ProjectMutationResponseSchema, {
@@ -1560,22 +1602,39 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
     });
   }
 
+  async reassignProjectSessions(
+    fromProjectId: string,
+    toProjectId: string,
+    options: MemmyAgentRequestOptions = {}
+  ): Promise<{ moved: number }> {
+    return this.request("/api/sessions/reassign-project", z.object({ moved: z.number() }), {
+      ...options,
+      method: "POST",
+      body: { fromProjectId, toProjectId }
+    });
+  }
+
   async readWebuiThread(sessionKey: string): Promise<MemmyAgentWebuiThread> {
     return this.request(`/api/sessions/${encodeURIComponent(sessionKey)}/webui-thread`, WebuiThreadSchema);
   }
 
   async seedWebuiChat(input: {
     userText: string;
-    assistantText: string;
+    /** Omitted, only the user's message is written: the task holds just that message and the turn has already ended. */
+    assistantText?: string;
     title?: string;
+    /** Local project to attach to: ownership and working directory come from it, like a task created in the project. */
+    projectId?: string;
   }): Promise<MemmyAgentSeededChat> {
     const title = input.title?.trim();
+    const assistantText = input.assistantText?.trim();
     return this.request("/api/webui/seed-chat", SeedWebuiChatResponseSchema, {
       method: "POST",
       body: {
         user_text: input.userText,
-        assistant_text: input.assistantText,
-        ...(title ? { title } : {})
+        ...(assistantText ? { assistant_text: assistantText } : {}),
+        ...(title ? { title } : {}),
+        ...(input.projectId ? { project_id: input.projectId } : {})
       }
     });
   }
@@ -1597,10 +1656,10 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
     return response.deleted;
   }
 
-  async resolveArtifact(path: string, sessionKey: string): Promise<ResolvedAgentArtifact> {
+  async resolveArtifact(path: string, scope: ArtifactScope): Promise<ResolvedAgentArtifact> {
     return this.request("/api/webui/artifacts/resolve", ResolvedArtifactSchema, {
       method: "POST",
-      body: { path, sessionKey }
+      body: { path, ...scope }
     });
   }
 
@@ -1612,17 +1671,17 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
     return new URL(result.media_url, this.baseUrl).toString();
   }
 
-  async revealArtifact(path: string, sessionKey: string): Promise<void> {
+  async revealArtifact(path: string, scope: ArtifactScope): Promise<void> {
     await this.request("/api/webui/artifacts/reveal", RevealArtifactResponseSchema, {
       method: "POST",
-      body: { path, sessionKey }
+      body: { path, ...scope }
     });
   }
 
-  async openArtifact(path: string, sessionKey: string): Promise<void> {
+  async openArtifact(path: string, scope: ArtifactScope): Promise<void> {
     await this.request("/api/webui/artifacts/open", RevealArtifactResponseSchema, {
       method: "POST",
-      body: { path, sessionKey }
+      body: { path, ...scope }
     });
   }
 
@@ -3273,6 +3332,16 @@ class MemmyAgentWebSocketSession implements MemmyAgentWebSocketConnection {
   }
 
   private emitEvent(event: MemmyAgentWsEvent): void {
+    if (event.event === "message" && !event.replayed && isAgentCreditsError(event.content ?? event.text ?? "", event.model_error)) {
+      requestCreditsExhaustedPrompt();
+    }
+    if (event.event === "credits.changed") {
+      const detail = event.metadata?.creditSettlement as { userId?: unknown; accountVersion?: unknown } | undefined;
+      if (typeof window !== "undefined" && typeof detail?.userId === "string" && Number.isSafeInteger(detail.accountVersion)) {
+        window.dispatchEvent(new CustomEvent("credits.changed", { detail }));
+      }
+      return;
+    }
     this.input.onEvent?.(event);
   }
 }
@@ -3492,7 +3561,7 @@ async function errorMessage(response: Response): Promise<string> {
 async function parseRequestError(response: Response): Promise<{
   message: string;
   code: string | null;
-  data?: { sidebarState?: MemmyAgentSidebarState; worktreePath?: string };
+  data?: MemmyAgentRequestErrorData;
 }> {
   try {
     const body = await response.json();
@@ -3513,6 +3582,12 @@ async function parseRequestError(response: Response): Promise<{
       if (code === "workspace_branch_in_use" && typeof record.worktreePath === "string") {
         return { message, code, data: { worktreePath: record.worktreePath } };
       }
+      if (code === "project_shared_elsewhere" || code === "project_shared_stale") {
+        const sharedProject = parseSharedProjectElsewhere(record.data);
+        if (sharedProject) {
+          return { message, code, data: { sharedProject } };
+        }
+      }
       return { message, code };
     }
   } catch {
@@ -3522,4 +3597,30 @@ async function parseRequestError(response: Response): Promise<{
     message: `memmy-agent request failed with status ${response.status}`,
     code: null
   };
+}
+
+/**
+ * Reads which accounts still bind the project out of a failed removal response, tolerating missing fields.
+ *
+ * @param value The response's `data` field.
+ * @returns Parsed accounts, or null when there is nothing usable.
+ */
+function parseSharedProjectElsewhere(value: unknown): SharedProjectElsewhere | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const rawAccounts = Array.isArray(record.accounts) ? record.accounts : [];
+  const accounts: SharedProjectAccount[] = [];
+  for (const raw of rawAccounts) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const account = raw as Record<string, unknown>;
+    const accountId = typeof account.accountId === "string" ? account.accountId.trim() : "";
+    if (!accountId) continue;
+    accounts.push({
+      accountId,
+      nickname: typeof account.nickname === "string" && account.nickname.trim() ? account.nickname.trim() : null,
+      identifier: typeof account.identifier === "string" && account.identifier.trim() ? account.identifier.trim() : null
+    });
+  }
+  if (accounts.length === 0) return null;
+  return { accounts };
 }

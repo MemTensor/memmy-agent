@@ -2,11 +2,18 @@
 import { SseEventSchema, type SseEvent } from "@memmy/local-api-contracts";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { randomUUID } from "node:crypto";
-import type { ManagedKnowledgeOptions } from "@memmy/knowledge";
+import { KnowledgeError, ManagedKnowledgeClient, parseEvidence, type ManagedKnowledgeOptions } from "@memmy/knowledge";
 import { registerKnowledgeRoutes } from "@memmy/knowledge/routes";
 import type { PermissionManager } from "../../../permission/index.js";
 import type { BackendServices } from "../../../services/index.js";
+import type { CollabService } from "../../../services/collab-service.js";
+import type { CollabAgentAccessService } from "../../../services/collab-agent-access-service.js";
+import type { CollabAssistService } from "../../../services/collab-assist-service.js";
+import type { ProjectDirectoryService } from "../../../services/project-directory-service.js";
 import { registerAccountRoutes } from "./routes/account.js";
+import { registerCollabRoutes } from "./routes/collab.js";
+import { registerCreditsRoutes } from "./routes/credits.js";
+import { registerCollabAssistRoutes } from "./routes/collab-assist.js";
 import { registerTokenQuotaRoutes } from "./routes/token-quota.js";
 import { registerAppConfigRoutes } from "./routes/app-config.js";
 import { registerAgentSourceRoutes } from "./routes/agent-sources.js";
@@ -18,6 +25,7 @@ import { registerComposioMcpRoutes } from "./routes/composio-mcp.js";
 import { registerIntegrationRoutes } from "./routes/integrations.js";
 import { registerLocalDataRoutes } from "./routes/local-data.js";
 import { registerOnboardingInsightRoutes } from "./routes/onboarding-insight.js";
+import { registerProjectRoutes } from "./routes/projects.js";
 import { registerPluginRoutes } from "./routes/plugins.js";
 import { registerPluginMcpRoutes } from "./routes/plugin-mcp.js";
 
@@ -32,6 +40,19 @@ const FILE_ORIGIN = "file://";
 
 export interface CreateLocalApiServerOptions {
   knowledge?: ManagedKnowledgeOptions;
+  /** Online projects; absent in tests that do not exercise them. */
+  collab?: CollabService;
+  /**
+   * Authorization state for "use collaboration projects in other agents"; those routes are unavailable when absent.
+   */
+  collabAgentAccess?: CollabAgentAccessService;
+  /**
+   * Member assist: the executor's inbox and grant, the requester's request cards; those routes are unavailable when
+   * absent.
+   */
+  collabAssist?: CollabAssistService;
+  /** The managed folder a project created by name alone runs its tasks in. */
+  projectDirectory?: ProjectDirectoryService;
   permissionManager: PermissionManager;
   services: BackendServices;
   /** Configured agent timezone. Renderer headers are used only when absent. */
@@ -42,9 +63,6 @@ export interface CreateLocalApiServerOptions {
   composioMcpToken: string;
   heartbeatIntervalMs?: number;
   allowedOrigins?: readonly string[];
-  scanProcess?: {
-    databasePath: string;
-  };
   pluginCapabilitiesChanged?: () => Promise<void>;
 }
 
@@ -57,9 +75,35 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
   const app = Fastify({ logger: false });
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const authenticateRuntimeToken = createRuntimeTokenPreHandler(options.permissionManager);
+  const eventStreams = new Set<() => void>();
+  let closing = false;
+  const registerEventStream = (stop: () => void) => {
+    // Authentication may finish after preClose has already drained existing streams.
+    if (closing) stop();
+    else eventStreams.add(stop);
+    return () => { eventStreams.delete(stop); };
+  };
+  app.addHook("preClose", async () => {
+    closing = true;
+    // The renderer closes after this server; do not wait for its EventSource to
+    // disconnect. End only our notification streams, preserving ordinary writes.
+    for (const stop of eventStreams) stop();
+  });
+  app.addHook("onResponse", async () => {
+    // A request already running at preClose can become idle after Fastify's
+    // initial idle sweep. Preserve its response, then retire the idle socket.
+    if (closing) app.server.closeIdleConnections();
+  });
 
   if (options.knowledge) {
-    registerKnowledgeRoutes(app, { ...options.knowledge, authenticate: authenticateRuntimeToken });
+    registerKnowledgeRoutes(app, {
+      ...options.knowledge,
+      authenticate: authenticateRuntimeToken,
+      // When a session directory belongs to a collaboration project, the project's linked knowledge bases are
+      // searched together with the member's own.
+      projectForWorkspace: async (workspace) =>
+        (await options.collab?.cloudProjectForDirectory(workspace)) ?? null,
+    });
   }
 
   app.addHook("onRequest", async (request, reply) => {
@@ -93,12 +137,17 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
   });
 
   registerAgentSourceRoutes(app, {
+    isScanAllowed: () => options.services.appConfig?.isScanAllowed?.() ?? true,
     agentSources: options.services.agentSources,
     agentSourceAutoInject: options.services.agentSourceAutoInject,
     progressBus: options.services.progressBus,
     permissionManager: options.permissionManager,
     authenticateRuntimeToken,
-    scanProcess: options.scanProcess
+    scanClient: options.services.memoryClient?.agentSources
+  });
+  options.services.appConfig?.setScanPermissionReconciler?.(async () => {
+    // Memory reload owns scan cancellation; the backend only drains automatic integration.
+    await options.services.agentSourceAutoInject.reconcilePermission?.();
   });
   registerAppConfigRoutes(app, {
     appConfig: options.services.appConfig,
@@ -109,6 +158,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     appConfig: options.services.appConfig,
     authenticateRuntimeToken
   });
+  registerCreditsRoutes(app, { credits: options.services.credits, authenticateRuntimeToken });
   registerTokenQuotaRoutes(app, {
     tokenQuota: options.services.tokenQuota,
     authenticateRuntimeToken
@@ -136,6 +186,28 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     localData: options.services.localData,
     authenticateRuntimeToken
   });
+  if (options.collab) {
+    const knowledge = options.knowledge ? new ManagedKnowledgeClient(options.knowledge) : null;
+    registerCollabRoutes(app, {
+      collab: options.collab, authenticateRuntimeToken,
+      ...(options.collabAgentAccess ? { agentAccess: options.collabAgentAccess } : {}),
+      ...(knowledge ? { recallProjectKnowledge: (query: string, projectId: string) => recallProjectBases(knowledge, query, projectId) } : {})
+    });
+  }
+  // Member assist lives together with collaboration projects: it hangs on projects and members, so without a
+  // collaboration project there is nobody to assist.
+  if (options.collabAssist) {
+    registerCollabAssistRoutes(app, { assist: options.collabAssist, authenticateRuntimeToken });
+  }
+  // Project instructions and the managed directory are both the project's own routes, registered when either is
+  // needed: instructions do not depend on the managed directory.
+  if (options.projectDirectory || options.services.projectInstructions) {
+    registerProjectRoutes(app, {
+      projectDirectory: options.projectDirectory,
+      projectInstructions: options.services.projectInstructions,
+      authenticateRuntimeToken
+    });
+  }
   registerByokTokenUsageRoutes(app, {
     byokTokenUsage: options.services.byokTokenUsage,
     authenticateRuntimeToken
@@ -168,7 +240,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
       return reply.code(401).send({ error: "unauthorized" });
     }
 
-    startSse(reply, heartbeatIntervalMs, getSingleHeaderValue(request.headers.origin), options.services.progressBus);
+    startSse(reply, heartbeatIntervalMs, getSingleHeaderValue(request.headers.origin), options.services.progressBus, registerEventStream);
   });
 
   // The live ASR stream is a WebSocket, which Fastify's router never sees: an
@@ -237,6 +309,30 @@ async function isAuthorized(request: FastifyRequest, permissionManager: Permissi
   return typeof token === "string" && (await permissionManager.verifyRuntimeToken(token));
 }
 
+/**
+ * Project knowledge search: only the project's linked knowledge bases, without mixing a personal knowledge base's
+ * personal material into project material. When the cloud does not yet understand `projectOnly` (HTTP 400 invalid
+ * parameter), it falls back to the old, project-scoped range and marks the result as broader, so the caller and in
+ * turn the agent knows that what it got may not all be project material.
+ */
+async function recallProjectBases(
+  knowledge: ManagedKnowledgeClient,
+  query: string,
+  projectId: string
+): Promise<{ enabled: boolean; evidence: unknown[]; projectOnly: boolean }> {
+  const read = (data: unknown) => {
+    const result = data && typeof data === "object" ? data as Record<string, unknown> : {};
+    return { enabled: result.enabled === true, evidence: parseEvidence(result.evidence) };
+  };
+  try {
+    return { ...read(await knowledge.request("/recall", "POST", { query, projectId, projectOnly: true })), projectOnly: true };
+  } catch (error) {
+    // Only a rejected parameter means an older cloud; auth, timeout and service errors must reach the caller.
+    if (!(error instanceof KnowledgeError) || !error.message.startsWith("[HTTP 400]")) throw error;
+    return { ...read(await knowledge.request("/recall", "POST", { query, projectId })), projectOnly: false };
+  }
+}
+
 function applyCorsHeaders(
   reply: FastifyReply,
   origin: string | undefined,
@@ -253,6 +349,7 @@ function applyCorsHeaders(
   }
 
   reply.header("access-control-allow-origin", origin);
+  reply.header("access-control-expose-headers", "Retry-After");
   return true;
 }
 
@@ -281,7 +378,8 @@ function startSse(
   reply: FastifyReply,
   heartbeatIntervalMs: number,
   origin: string | undefined,
-  progressBus: BackendServices["progressBus"]
+  progressBus: BackendServices["progressBus"],
+  registerEventStream: (stop: () => void) => () => void
 ): void {
   // SSE is a long-lived response, so we take over the raw response to prevent Fastify from automatically ending the request.
   reply.hijack();
@@ -363,14 +461,23 @@ function startSse(
     [JSON.stringify([pluginId, capabilityId, callId, conversationId]), { pluginId, capabilityId, callId, conversationId }])).values()];
   send({ id: randomUUID(), type: "plugin.capability_snapshot", timestamp: new Date().toISOString(), payload: { calls: pendingCalls } });
 
+  let cleanedUp = false;
+  let unregister = () => {};
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     // Clean up the heartbeat timer promptly after the client disconnects, avoiding orphaned tasks lingering in the background.
     clearInterval(interval);
     unsubscribeScanProgress();
     unsubscribeScanCompleted();
     unsubscribePluginCapability();
+    unregister();
   };
 
   reply.raw.once("close", cleanup);
   reply.raw.once("error", cleanup);
+  unregister = registerEventStream(() => {
+    cleanup();
+    reply.raw.end();
+  });
 }

@@ -4,12 +4,16 @@ import { createMemoryHttpServer, type MemoryService } from "../src/index.js";
 import { closeMemoryHttpServer } from "../src/server/http.js";
 import type { AgentSourceExecutor } from "../src/agent-source/runtime.js";
 
+import { RuntimeRepository } from "../src/storage/repositories.js";
+import { WorkerRunner } from "../src/service/worker/worker-runner.js";
+import { createMemoryServiceFixture } from "./fixtures/memory-service-fixture.js";
+
 const servers: Server[] = [];
 
 afterEach(async () => {
-  await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => {
+  await Promise.all((await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => {
     server.close(() => resolve());
-  })));
+  })))));
 });
 
 describe("Memory HTTP startup", () => {
@@ -26,6 +30,7 @@ describe("Memory HTTP startup", () => {
     service.runWorkerOnce = runWorkerOnce;
     const dispose = vi.fn(() => sources);
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       workerStartupFallbackMs: 0,
       agentSourceExecutor: { dispose } as unknown as AgentSourceExecutor,
@@ -52,9 +57,43 @@ describe("Memory HTTP startup", () => {
     }
   });
 
+  it.each(["retry", "permanent"] as const)("shares queue recovery before manual and automatic claims (%s)", async (failure) => {
+    const fixture = createMemoryServiceFixture();
+    const { service } = fixture.createTestService();
+    const recover = vi.spyOn(RuntimeRepository.prototype, "requeueLeasedJobsAfterRestart");
+    const injected = () => { throw new Error("synthetic queue recovery error"); };
+    if (failure === "permanent") recover.mockImplementation(injected);
+    else recover.mockImplementationOnce(injected);
+    const claims = vi.spyOn(WorkerRunner.prototype, "runWorkerOnce");
+    const startup = vi.spyOn(service, "reconcileWorkerStartupInBackground");
+    const server = createMemoryHttpServer({ service, auth: { localServiceToken: "test" }, workerStartupFallbackMs: 0 });
+    try {
+      const base = await listen(server);
+      const headers = { authorization: "Bearer test", "content-type": "application/json" };
+      const runs = await Promise.all([1, 2].map(() => fetch(base + "/api/v1/worker/run", { method: "POST", headers, body: "{}" })));
+      expect(startup).toHaveBeenCalledOnce();
+      expect(recover).toHaveBeenCalledTimes(failure === "permanent" ? 3 : 2);
+      if (failure === "permanent") {
+        expect(runs.map(r => r.status)).toEqual([500, 500]);
+        expect(claims).not.toHaveBeenCalled();
+      } else {
+        expect(runs.map(r => r.status)).toEqual([200, 200]);
+        expect(recover.mock.invocationCallOrder.at(-1)!).toBeLessThan(claims.mock.invocationCallOrder[0]!);
+      }
+      expect((await fetch(base + "/api/v1/health")).status).toBe(200);
+      expect((await fetch(base + "/api/v1/auth/check", { headers })).status).toBe(200);
+      expect((await fetch(base + "/api/v1/auth/check", { headers: { authorization: "Bearer wrong" } })).status).toBe(401);
+    } finally {
+      await closeMemoryHttpServer(server);
+      vi.restoreAllMocks();
+      await fixture.cleanup();
+    }
+  });
+
   it("serves health before startup reconciliation begins", async () => {
     let reconciliations = 0;
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service: stubService(() => {
         reconciliations += 1;
       }),
@@ -75,6 +114,7 @@ describe("Memory HTTP startup", () => {
   it("starts the worker after a fallback delay when no health probe arrives", async () => {
     let reconciliations = 0;
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service: stubService(() => {
         reconciliations += 1;
       }),
@@ -107,6 +147,7 @@ describe("Memory HTTP startup", () => {
       return workerResult(0);
     };
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       workerStartupFallbackMs: 0,
       workerPostHealthDelayMs: 0
@@ -125,6 +166,7 @@ describe("Memory HTTP startup", () => {
       reconciliations += 1;
     });
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       workerStartupFallbackMs: 80,
       workerPostHealthDelayMs: 80
@@ -158,6 +200,7 @@ describe("Memory HTTP startup", () => {
       return workerResult(0);
     };
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       workerStartupFallbackMs: 0,
       workerPostHealthDelayMs: 0
@@ -181,6 +224,7 @@ describe("Memory HTTP startup", () => {
       return workerResult(0);
     };
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       workerStartupFallbackMs: 0,
       workerPostHealthDelayMs: 0
@@ -200,6 +244,7 @@ describe("Memory HTTP startup", () => {
       reconciliations += 1;
     });
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       workerStartupFallbackMs: 80,
       workerPostHealthDelayMs: 80
@@ -233,6 +278,7 @@ describe("Memory HTTP startup", () => {
       return workerResult(0);
     };
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       workerStartupFallbackMs: 0,
       workerPostHealthDelayMs: 0
@@ -251,6 +297,7 @@ describe("Memory HTTP startup", () => {
       reconciliations += 1;
     });
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       workerStartupFallbackMs: 0,
       workerPostHealthDelayMs: 0
@@ -269,6 +316,7 @@ describe("Memory HTTP startup", () => {
       reconciliations += 1;
     });
     const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true },
       service,
       workerStartupFallbackMs: 0,
       workerPostHealthDelayMs: 0
@@ -289,7 +337,8 @@ function stubService(reconcile: () => void): StartupServiceStub {
     health() {
       return { ok: true };
     },
-    reconcileWorkerStartup: reconcile,
+    reconcileWorkerStartupInBackground: async () => reconcile(),
+    notifyWorkerWorkAvailable() {},
     async runWorkerOnce() {
       return workerResult(0);
     },
@@ -299,6 +348,8 @@ function stubService(reconcile: () => void): StartupServiceStub {
     setAppBudgetReconcileListener(next?: () => void) {
       listener = next;
     },
+    setWorkerStartupBarrier: () => undefined,
+    setCapturePendingListener: () => undefined,
     setPersistRecoveredListener(next?: () => void) {
       persistListener = next;
     },

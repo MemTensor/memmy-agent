@@ -1,10 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
-import {
-  DEFAULT_MEMMY_CONFIG,
-  type LlmClient,
-  type LlmCompletionOptions,
-  type LlmMessage
-} from "../../../src/index.js";
+import { Repositories } from "../../../src/storage/repositories.js";
+import { assignedEpisodeId, settleCaptureAssignments } from "../../fixtures/memory-service-fixture.js";
+import { LEGACY_TEST_CONFIG } from "../../fixtures/memory-service-fixture.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type LlmClient, type LlmCompletionOptions, type LlmMessage } from "../../../src/index.js";
+import { DEFAULT_MEMMY_CONFIG } from "../../../src/index.js";
 import {
   createCapturingEmbedder,
   createMemoryServiceFixture,
@@ -16,7 +15,7 @@ const {
   createTestService
 } = createMemoryServiceFixture();
 
-afterEach(cleanup);
+afterEach(() => { vi.useRealTimers(); cleanup(); });
 
 function createSpanBigTurnLlm(
   calls: Array<{ messages: LlmMessage[]; options: LlmCompletionOptions }>,
@@ -48,7 +47,7 @@ function createSpanBigTurnLlm(
   let spanCallIndex = 0;
   return {
     config: {
-      ...DEFAULT_MEMMY_CONFIG.summary,
+      ...LEGACY_TEST_CONFIG.summary,
       provider: "host",
       endpoint: "http://127.0.0.1/span-big-turn",
       model: "span-big-turn"
@@ -63,6 +62,7 @@ function createSpanBigTurnLlm(
       messages: LlmMessage[],
       options: LlmCompletionOptions
     ): Promise<T> {
+      if (options.operation === "episode.select.v1") return { episodeId: null, title: "Test task", summary: "Test task summary" } as unknown as T;
       calls.push({ messages, options });
       if (options.operation === "capture.reflection.batch.v13") {
         const payload = JSON.parse(messages.at(-1)?.content ?? "{}") as {
@@ -123,11 +123,11 @@ describe("MemoryService / evolution / span big turn", () => {
     const embeddedRoles: Array<"query" | "document" | undefined> = [];
     const llm = createSpanBigTurnLlm(calls);
     const config = {
-      ...DEFAULT_MEMMY_CONFIG,
+      ...LEGACY_TEST_CONFIG,
       algorithm: {
-        ...DEFAULT_MEMMY_CONFIG.algorithm,
+        ...LEGACY_TEST_CONFIG.algorithm,
         retrieval: {
-          ...DEFAULT_MEMMY_CONFIG.algorithm.retrieval,
+          ...LEGACY_TEST_CONFIG.algorithm.retrieval,
           relativeThresholdFloor: 0,
           smartSeed: false,
           llmFilterEnabled: false
@@ -171,14 +171,14 @@ describe("MemoryService / evolution / span big turn", () => {
           }
         : { ok: true, index }
     }));
-    const completed = service.completeTurn("span-big-turn", {
+    const completed = (await service.completeTurn("span-big-turn", {
       namespace,
       sessionId: session.sessionId,
       query: "修复项目构建失败并完成测试验证",
       answer: "已经定位依赖冲突，完成修复并通过构建与测试。",
       toolCalls,
       toolResults
-    });
+    }));
     const invalidToolCall = `invalid-${"x".repeat(140)}`;
     const rawToolCalls: unknown[] = [...toolCalls];
     rawToolCalls[5] = invalidToolCall;
@@ -189,16 +189,19 @@ describe("MemoryService / evolution / span big turn", () => {
     ).run(JSON.stringify(rawToolCalls), completed.rawTurnId);
 
     service.closeSession(session.sessionId);
+    await settleCaptureAssignments(service);
     await service.feedback({
       namespace,
       sessionId: session.sessionId,
-      episodeId: completed.episodeId,
+      episodeId: assignedEpisodeId(service, completed),
       l1MemoryId: completed.l1MemoryId,
       channel: "explicit",
       polarity: "positive",
       magnitude: 1,
       rationale: "复杂任务已经正确完成"
     });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 31_000);
     await runWorkerRounds(service, 8);
 
     const spanCall = calls.find((call) => call.options.operation === "span.big_turn.v1");
@@ -285,7 +288,8 @@ describe("MemoryService / evolution / span big turn", () => {
       text.includes("定位构建失败的根本原因") &&
       text.includes("确认失败来自版本冲突")
     )).toBe(true);
-    const l1Items = service.panelItems({ namespace, layer: "L1" }).items;
+    expect(service.panelItems({ namespace, layer: "L1" }).items.some(item => item.kind === "span")).toBe(false);
+    const l1Items = storedL1Items(db);
     expect(l1Items).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ title: "定位构建失败的根本原因" }),
@@ -322,7 +326,7 @@ describe("MemoryService / evolution / span big turn", () => {
     });
     expect(completed.l1MemoryIds).toHaveLength(1);
 
-    const deleted = service.deletePanelTask(completed.episodeId, { namespace });
+    const deleted = service.deletePanelTask(assignedEpisodeId(service, completed), { namespace });
     expect(new Set(deleted.deletedMemoryIds)).toEqual(new Set([
       completed.l1MemoryId,
       ...storedSpanIds
@@ -336,8 +340,9 @@ describe("MemoryService / evolution / span big turn", () => {
   it.each([
     { name: "after the parent trace was deleted", deleteParent: true, splitAgain: false },
     { name: "after a second successful split with different ranges", deleteParent: false, splitAgain: true },
-    { name: "after both re-splitting and deleting the parent", deleteParent: true, splitAgain: true }
-  ])("deletes all task spans $name", async ({ deleteParent, splitAgain }) => {
+    { name: "after both re-splitting and deleting the parent", deleteParent: true, splitAgain: true },
+    { name: "after revised tools no longer qualify", deleteParent: false, splitAgain: false, shorten: true }
+  ])("deletes all task spans $name", async ({ deleteParent, splitAgain, shorten }) => {
     const calls: Array<{ messages: LlmMessage[]; options: LlmCompletionOptions }> = [];
     const firstSplit = {
       spans: [
@@ -354,11 +359,11 @@ describe("MemoryService / evolution / span big turn", () => {
     };
     const llm = createSpanBigTurnLlm(calls, [firstSplit, secondSplit, firstSplit]);
     const config = {
-      ...DEFAULT_MEMMY_CONFIG,
+      ...LEGACY_TEST_CONFIG,
       algorithm: {
-        ...DEFAULT_MEMMY_CONFIG.algorithm,
+        ...LEGACY_TEST_CONFIG.algorithm,
         retrieval: {
-          ...DEFAULT_MEMMY_CONFIG.algorithm.retrieval,
+          ...LEGACY_TEST_CONFIG.algorithm.retrieval,
           relativeThresholdFloor: 0,
           smartSeed: false,
           llmFilterEnabled: false
@@ -367,12 +372,12 @@ describe("MemoryService / evolution / span big turn", () => {
     };
     const { db, service } = createTestService({ config, llm, skillLlm: llm });
     const namespace = { source: "codex", profileId: "cascade", userId: "cascade-review" };
-    function createTask(requestId: string) {
+    async function createTask(requestId: string) {
       const session = service.openSession({ namespace });
       const toolCalls = Array.from({ length: 11 }, (_, index) => ({
         id: `${requestId}-${index}`, name: "task_step", input: { index }
       }));
-      const completed = service.completeTurn(requestId, {
+      const completed = await service.completeTurn(requestId, {
         namespace, sessionId: session.sessionId,
         query: "分析构建问题、修改配置并验证结果",
         answer: "已完成分析、修复和验证。",
@@ -384,13 +389,15 @@ describe("MemoryService / evolution / span big turn", () => {
       service.closeSession(session.sessionId);
       return { ...completed, sessionId: session.sessionId };
     }
-    async function reward(task: ReturnType<typeof createTask>) {
+    async function reward(task: Awaited<ReturnType<typeof createTask>>) {
       await service.feedback({
         namespace, sessionId: task.sessionId, episodeId: task.episodeId,
         l1MemoryId: task.l1MemoryId, channel: "explicit", polarity: "positive",
         magnitude: 1, rationale: "构建修复正确"
       });
-      await runWorkerRounds(service, 8);
+      vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 31_000);
+    await runWorkerRounds(service, 8);
     }
     function spanIds(episodeId: string): string[] {
       return (db.db.prepare(`SELECT id FROM memories
@@ -398,11 +405,29 @@ describe("MemoryService / evolution / span big turn", () => {
           AND json_extract(properties_json, '$.internal_info.span.episode_id') = ?
           AND deleted_at IS NULL`).all(episodeId) as Array<{ id: string }>).map((row) => row.id);
     }
-    const task = createTask("cascade-target");
+    const task = await createTask("cascade-target");
     await reward(task);
-    const originalSpans = spanIds(task.episodeId);
+    const originalSpans = spanIds(assignedEpisodeId(service, task));
     expect(originalSpans).toHaveLength(3);
+    const retryRepos = new Repositories(db.db);
+    const originalJob = retryRepos.runtime.listJobs(undefined, 100).find(job => job.jobType === "span_big_turn" && job.targetMemoryId === task.l1MemoryId)!;
+    retryRepos.runtime.enqueueJob({ ...originalJob, id: "647-span-same-input", dedupeKey: undefined, status: "queued", attempts: 0 });
+    await runWorkerRounds(service, 2);
+    expect(retryRepos.runtime.getJob("647-span-same-input")?.status).toBe("succeeded");
+    expect(calls.filter(call => call.options.operation === "span.big_turn.v1")).toHaveLength(1);
+
+    if (shorten) {
+      const repos = new Repositories(db.db);
+      const raw = repos.runtime.getRawTurn(task.rawTurnId)!;
+      repos.runtime.updateRawTurn({ ...raw, toolCalls: raw.toolCalls.slice(0, 2), toolResults: raw.toolResults.slice(0, 2) });
+      await reward(task);
+      expect(calls.filter(call => call.options.operation === "span.big_turn.v1")).toHaveLength(1);
+      expect(originalSpans.filter(id => repos.memories.get(id)?.status === "activated")).toEqual([]);
+    }
+
     if (splitAgain) {
+      const raw = retryRepos.runtime.getRawTurn(task.rawTurnId)!;
+      retryRepos.runtime.updateRawTurn({ ...raw, assistantText: raw.assistantText + " 修订：合并分析与修改阶段，再独立验证。" });
       await reward(task);
       expect(calls.filter((call) => call.options.operation === "span.big_turn.v1")).toHaveLength(2);
       const parent = db.db.prepare("SELECT properties_json FROM memories WHERE id = ?")
@@ -410,12 +435,15 @@ describe("MemoryService / evolution / span big turn", () => {
       const latestIds = JSON.parse(parent.properties_json).internal_info.trace.span_ids as string[];
       expect(latestIds).toHaveLength(2);
       expect(latestIds.every((id) => !originalSpans.includes(id))).toBe(true);
+      const activeOriginal = db.db.prepare("SELECT COUNT(*) AS count FROM memories WHERE id IN (SELECT value FROM json_each(?)) AND status = 'activated' AND deleted_at IS NULL")
+        .get(JSON.stringify(originalSpans));
+      expect(activeOriginal).toEqual({ count: 0 });
     }
-    const targetIds = spanIds(task.episodeId);
+    const targetIds = spanIds(assignedEpisodeId(service, task));
     expect(targetIds).toHaveLength(splitAgain ? 5 : 3);
-    const control = createTask("cascade-control");
+    const control = await createTask("cascade-control");
     await reward(control);
-    const controlIds = spanIds(control.episodeId);
+    const controlIds = spanIds(assignedEpisodeId(service, control));
     expect(controlIds.length).toBeGreaterThan(0);
     const controlBefore = db.db.prepare("SELECT * FROM memories WHERE id IN (SELECT value FROM json_each(?))")
       .all(JSON.stringify(controlIds));
@@ -426,7 +454,7 @@ describe("MemoryService / evolution / span big turn", () => {
     const controlVectorCount = countVectors(controlIds);
     if (deleteParent) service.deleteMemory(task.l1MemoryId!, { namespace });
 
-    const deleted = service.deletePanelTask(task.episodeId, { namespace });
+    const deleted = service.deletePanelTask(assignedEpisodeId(service, task), { namespace });
     expect(new Set(deleted.deletedMemoryIds)).toEqual(new Set([
       ...targetIds, ...(deleteParent ? [] : [task.l1MemoryId])
     ]));
@@ -448,7 +476,7 @@ describe("MemoryService / evolution / span big turn", () => {
       .all(JSON.stringify(controlIds))).toEqual(controlBefore);
     expect(countVectors(controlIds)).toBe(controlVectorCount);
     for (const id of controlIds) expect(() => service.getMemory(id, { namespace })).not.toThrow();
-    expect(service.panelTasks({ namespace, page: 1 }).tasks.map((item) => item.id)).toContain(control.episodeId);
+    expect(service.panelTasks({ namespace, page: 1 }).tasks.map((item) => item.id)).toContain(assignedEpisodeId(service, control));
     db.close();
   });
 
@@ -471,7 +499,7 @@ describe("MemoryService / evolution / span big turn", () => {
       name: "apply_migration_step",
       input: { index }
     }));
-    const completed = service.completeTurn("span-big-turn-no-split", {
+    const completed = (await service.completeTurn("span-big-turn-no-split", {
       namespace,
       sessionId: session.sessionId,
       query: "完成这一个数据库迁移目标",
@@ -482,29 +510,33 @@ describe("MemoryService / evolution / span big turn", () => {
         name: call.name,
         output: { ok: true, index }
       }))
-    });
+    }));
 
     service.closeSession(session.sessionId);
+    await settleCaptureAssignments(service);
     await service.feedback({
       namespace,
       sessionId: session.sessionId,
-      episodeId: completed.episodeId,
+      episodeId: assignedEpisodeId(service, completed),
       l1MemoryId: completed.l1MemoryId,
       channel: "explicit",
       polarity: "positive",
       magnitude: 1,
       rationale: "迁移结果正确"
     });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 31_000);
     await runWorkerRounds(service, 8);
 
     expect(calls.filter((call) => call.options.operation === "span.big_turn.v1")).toHaveLength(1);
-    expect(service.panelItems({ namespace, layer: "L1" }).items.filter(
+    expect(storedL1Items(db).filter(
       (item) => item.kind === "span"
     )).toEqual([]);
     db.close();
   });
 
   it("stores only the successful model result after a failed attempt", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const calls: Array<{ messages: LlmMessage[]; options: LlmCompletionOptions }> = [];
     const llm = createSpanBigTurnLlm(calls, [
       {
@@ -537,7 +569,7 @@ describe("MemoryService / evolution / span big turn", () => {
       name: "task_step",
       input: { index }
     }));
-    const completed = service.completeTurn("span-big-turn-replace", {
+    const completed = (await service.completeTurn("span-big-turn-replace", {
       namespace,
       sessionId: session.sessionId,
       query: "完成需要多步处理的复杂任务",
@@ -548,22 +580,31 @@ describe("MemoryService / evolution / span big turn", () => {
         name: call.name,
         output: { ok: true, index }
       }))
-    });
+    }));
     service.closeSession(session.sessionId);
 
+    await settleCaptureAssignments(service);
     await service.feedback({
       namespace,
       sessionId: session.sessionId,
-      episodeId: completed.episodeId,
+      episodeId: assignedEpisodeId(service, completed),
       l1MemoryId: completed.l1MemoryId,
       channel: "explicit",
       polarity: "positive",
       magnitude: 1,
       rationale: "任务结果正确"
     });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 31_000);
     await runWorkerRounds(service, 8);
 
-    const spans = service.panelItems({ namespace, layer: "L1" }).items.filter(
+    const retry = db.db.prepare(`SELECT available_at FROM evolution_jobs
+      WHERE job_type = 'span_big_turn' AND status = 'failed'`).get() as { available_at: string };
+    expect(Date.parse(retry.available_at)).toBeGreaterThan(Date.now());
+    vi.setSystemTime(Date.parse(retry.available_at));
+    await runWorkerRounds(service, 8);
+
+    const spans = storedL1Items(db).filter(
       (item) => item.kind === "span"
     );
     expect(calls.filter((call) => call.options.operation === "span.big_turn.v1")).toHaveLength(2);
@@ -585,11 +626,11 @@ describe("MemoryService / evolution / span big turn", () => {
       const calls: Array<{ messages: LlmMessage[]; options: LlmCompletionOptions }> = [];
       const llm = createSpanBigTurnLlm(calls);
       const config = {
-        ...DEFAULT_MEMMY_CONFIG,
+        ...LEGACY_TEST_CONFIG,
         algorithm: {
-          ...DEFAULT_MEMMY_CONFIG.algorithm,
+          ...LEGACY_TEST_CONFIG.algorithm,
           reward: {
-            ...DEFAULT_MEMMY_CONFIG.algorithm.reward,
+            ...LEGACY_TEST_CONFIG.algorithm.reward,
             llmScoring: false
           }
         }
@@ -606,7 +647,7 @@ describe("MemoryService / evolution / span big turn", () => {
         name: "task_step",
         input: { index }
       }));
-      const completed = service.completeTurn(`${scenario.userId}-turn`, {
+      const completed = (await service.completeTurn(`${scenario.userId}-turn`, {
         namespace,
         sessionId: session.sessionId,
         query: "执行复杂任务",
@@ -617,22 +658,25 @@ describe("MemoryService / evolution / span big turn", () => {
           name: call.name,
           output: { ok: scenario.polarity === "positive", index }
         }))
-      });
+      }));
       service.closeSession(session.sessionId);
-      await service.feedback({
+      await settleCaptureAssignments(service);
+    await service.feedback({
         namespace,
         sessionId: session.sessionId,
-        episodeId: completed.episodeId,
+        episodeId: assignedEpisodeId(service, completed),
         l1MemoryId: completed.l1MemoryId,
         channel: "explicit",
         polarity: scenario.polarity,
         magnitude: 1,
         rationale: scenario.polarity === "positive" ? "结果正确" : "任务没有正确完成"
       });
-      await runWorkerRounds(service, 8);
+      vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 31_000);
+    await runWorkerRounds(service, 8);
 
       expect(calls.some((call) => call.options.operation === "span.big_turn.v1")).toBe(false);
-      expect(service.panelItems({ namespace, layer: "L1" }).items.some(
+      expect(storedL1Items(db).some(
         (item) => item.kind === "span"
       )).toBe(false);
       db.close();
@@ -640,6 +684,7 @@ describe("MemoryService / evolution / span big turn", () => {
   });
 
   it("rejects overlapping spans without storing partial results", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const calls: Array<{ messages: LlmMessage[]; options: LlmCompletionOptions }> = [];
     const llm = createSpanBigTurnLlm(calls, {
       shouldSplit: true,
@@ -671,7 +716,7 @@ describe("MemoryService / evolution / span big turn", () => {
       name: "task_step",
       input: { index }
     }));
-    const completed = service.completeTurn("span-big-turn-overlap", {
+    const completed = (await service.completeTurn("span-big-turn-overlap", {
       namespace,
       sessionId: session.sessionId,
       query: "分析并修复构建失败",
@@ -682,22 +727,33 @@ describe("MemoryService / evolution / span big turn", () => {
         name: call.name,
         output: { ok: true, index }
       }))
-    });
+    }));
     service.closeSession(session.sessionId);
+    await settleCaptureAssignments(service);
     await service.feedback({
       namespace,
       sessionId: session.sessionId,
-      episodeId: completed.episodeId,
+      episodeId: assignedEpisodeId(service, completed),
       l1MemoryId: completed.l1MemoryId,
       channel: "explicit",
       polarity: "positive",
       magnitude: 1,
       rationale: "任务结果正确"
     });
-    await runWorkerRounds(service, 8);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 31_000);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await runWorkerRounds(service, 8);
+      if (attempt < 2) {
+        const retry = db.db.prepare(`SELECT available_at FROM evolution_jobs
+          WHERE job_type = 'span_big_turn' AND status = 'failed'`).get() as { available_at: string };
+        expect(Date.parse(retry.available_at)).toBeGreaterThan(Date.now());
+        vi.setSystemTime(Date.parse(retry.available_at));
+      }
+    }
 
     expect(calls.filter((call) => call.options.operation === "span.big_turn.v1")).toHaveLength(3);
-    expect(service.panelItems({ namespace, layer: "L1" }).items.some(
+    expect(storedL1Items(db).some(
       (item) => item.kind === "span"
     )).toBe(false);
     expect(service.panelJobs({ userId: namespace.userId }).items).toEqual(
@@ -712,3 +768,8 @@ describe("MemoryService / evolution / span big turn", () => {
     db.close();
   });
 });
+
+function storedL1Items(db: { db: ConstructorParameters<typeof Repositories>[0] }) {
+  const repos = new Repositories(db.db);
+  return repos.memories.list({ memoryLayer: "L1" }).map(memory => repos.memories.toListItem(memory));
+}

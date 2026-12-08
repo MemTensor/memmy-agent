@@ -81,7 +81,7 @@ describe("model workspace add configuration hit area", () => {
       "utf8"
     );
     const windowsSettingsSelector =
-      /\.sidebar-shell--windows-titlebar\s+\.settings-page\s*>\s*\.app-frame-page-content/;
+      /\.sidebar-shell--windows-titlebar\s+(?:\.app-frame-main\s+)?\.settings-page\s*>\s*\.app-frame-page-content/;
     const rulesTargetingWindowsSettings = [styles, pluginToolsLayout].flatMap((source) =>
       (source.match(/[^{}]+\{[^}]*\}/g) ?? []).filter((rule) =>
         windowsSettingsSelector.test(rule.slice(0, rule.indexOf("{")))

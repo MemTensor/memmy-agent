@@ -61,7 +61,7 @@ import {
   formatClock,
   type RecordingPanelSession,
   type RecordingPanelTranscript
-} from "./interview-recording-panel.js";
+} from "./recording-transcript.js";
 import { materializePluginUploadFile } from "../lib/plugin-upload-file.js";
 import { startBrowserDownload } from "./agent-message-content.js";
 import { RecordingWaveform, WAVE_BARS } from "./recording-waveform.js";
@@ -278,8 +278,10 @@ export function PluginCapabilityHost(props: PluginCapabilityHostProps) {
     // Do not duplicate it as a persistent block beside the composer.
     if (call.origin === "agent" && call.events.some((event) => event.type === "error")) return false;
     if (props.dockInteractions && call.pluginId === REVIEW_PLUGIN_ID && isStatusOnlyPresentation(call)) return false;
-    // Agent-owned Office progress already has a tool row in the conversation.
-    if (region === "flow" && call.pluginId === "office" && call.origin === "agent" && isStatusOnlyPresentation(call)) return false;
+    // Office runtime preparation needs its own live status while the Agent tool waits.
+    if (region === "flow" && call.pluginId === "office" && call.origin === "agent" && isStatusOnlyPresentation(call)) {
+      return call.events.some((event) => event.type === "progress" && event.phase === "runtime-preparation");
+    }
     // Agent-owned legal progress appears on its tool row. User-started jobs
     // keep this standalone status because they have no Agent tool row.
     if (props.dockInteractions && region === "flow" && call.pluginId === "legal-labor"
@@ -678,6 +680,9 @@ function ProgressText(props: {
   const [cancelState, setCancelState] = useState<"idle" | "pending" | "done" | "error">("idle");
   const value = props.event.total ? Math.min(100, Math.round((props.event.current / props.event.total) * 100)) : undefined;
   const completed = value === 100;
+  const message = props.event.phase === "runtime-preparation" && props.event.runtimeStage
+    ? t(`plugin.ui.officeRuntime.${props.event.runtimeStage}`)
+    : props.event.message || t("plugin.ui.progress");
   const cancel = async () => {
     setCancelState("pending");
     try {
@@ -691,7 +696,7 @@ function ProgressText(props: {
     <div className="plugin-status-text" role="status" aria-live="polite">
       <div className="flex min-w-0 items-center gap-2">
         <span className={completed ? "text-status-success" : "text-action-sky"} aria-hidden="true">{completed ? "✓" : "·"}</span>
-        <span className="min-w-0 break-words">{props.event.message || t("plugin.ui.progress")}</span>
+        <span className="min-w-0 break-words">{message}</span>
         {value !== undefined ? <span className="shrink-0 text-xs text-text-ink/45">（{value}%）</span> : null}
         {props.canCancel && cancelState !== "done" ? (
           <button type="button" disabled={cancelState === "pending"} className="ml-auto shrink-0 text-xs text-text-ink/55 hover:text-status-error disabled:opacity-50" onClick={() => void cancel()}>
@@ -1128,10 +1133,10 @@ function AudioRecordCard(props: {
   const bar = (
     <div className={`recording-bar${props.interview ? " recording-bar--interview" : ""}${recorder.isRecording ? " recording-bar--live" : ""}`}>
       <span className="recording-bar__icon" aria-hidden="true"><Mic size={props.interview ? 18 : 14} /></span>
-      <p className="recording-bar__title">
+      <p className="recording-bar__title" role="status">
         {recorder.isRecording
           ? (recorder.status === "paused" ? t("plugin.ui.audio.paused") : t("plugin.ui.audio.recording"))
-          : props.title}
+          : recorder.isTranscribing ? t("recording.page.transcribingShort") : props.title}
       </p>
       <span className="recording-bar__clock" role="timer" aria-label={t("plugin.ui.audio.elapsed")}>
         {formatClock(elapsedMs)}
@@ -1187,7 +1192,6 @@ function AudioRecordCard(props: {
           {t("plugin.ui.audio.remaining", { time: formatClock(remainingMs) })}
         </span>
       ) : null}
-      {recorder.isTranscribing ? <span className="recording-bar__note" role="status">{t("plugin.ui.audio.transcribing")}</span> : null}
       {answered ? <span className="recording-bar__note recording-bar__note--done" role="status">{t("plugin.ui.answered")}</span> : null}
       {error ? <span className="recording-bar__note recording-bar__note--warning" role="alert">{error}</span> : null}
     </div>
@@ -1262,6 +1266,8 @@ export function FileInputCard(props: {
   const reviewImport = props.pluginId === "literature-review" && payload.cardType === "source-import";
   const [files, setFiles] = useState<File[]>([]);
   const [skippedFromFolder, setSkippedFromFolder] = useState(0);
+  const [uploadErrors, setUploadErrors] = useState(new Map<File, string>());
+  const uploadedReviewFiles = useRef(new Map<File, UploadedAgentMedia[]>());
   const localPreviewUrls = useRef<string[]>([]);
   useEffect(() => () => { for (const uri of localPreviewUrls.current) URL.revokeObjectURL(uri); }, []);
   const openSelected = (file: File) => {
@@ -1287,6 +1293,8 @@ export function FileInputCard(props: {
     if (lastFileDraftKey.current !== fileDraftKey) {
       lastFileDraftKey.current = fileDraftKey;
       setFiles(fileDrafts?.get(fileDraftKey) ?? []);
+      setUploadErrors(new Map());
+      uploadedReviewFiles.current.clear();
       return;
     }
     const saved = fileDrafts?.get(fileDraftKey);
@@ -1387,7 +1395,8 @@ export function FileInputCard(props: {
   };
   const [validationError, setValidationError] = useState<string | null>(null);
   const accept = readStrings(payload.accept).join(",");
-  const fileRules = readFileRules(payload.fileRules);
+  const fileRules = readFileRules(payload.fileRules).map((rule) => reviewImport && rule.code === "legacy_doc_requires_conversion"
+    ? { ...rule, message: t("plugin.ui.legacyDocConversion") } : rule);
   const maxFiles = positiveInteger(payload.maxFiles) ?? (payload.multiple === true ? null : 1);
   const minFiles = positiveInteger(payload.minFiles) ?? 0;
   const maxBytes = positiveInteger(payload.maxBytes);
@@ -1402,6 +1411,7 @@ export function FileInputCard(props: {
     // card keeps replacing, where the second pick is a new choice.
     const next = payload.multiple === true ? appendUniqueFiles(files, picked) : picked;
     setFiles(next);
+    if (props.status === "error") props.onStatus("idle");
     fileDrafts?.set(fileDraftKey, next);
     const nextReady = next.filter((file) => classifyPluginInputFile(file, accept, maxBytes, fileRules, t).status === "ready");
     setValidationError(validateReadyFileCount([...nextReady, ...stagedFiles], maxFiles, minFiles, t));
@@ -1420,6 +1430,10 @@ export function FileInputCard(props: {
   };
   const remove = (index: number) => {
     if (submitting.current || props.disabled) return;
+    const removed = files[index];
+    setUploadErrors((current) => { const next = new Map(current); if (removed) next.delete(removed); return next; });
+    if (removed) uploadedReviewFiles.current.delete(removed);
+    if (props.status === "error") props.onStatus("idle");
     const next = files.filter((_file, candidateIndex) => candidateIndex !== index);
     setFiles(next);
     if (next.length) fileDrafts?.set(fileDraftKey, next);
@@ -1448,7 +1462,26 @@ export function FileInputCard(props: {
     submitting.current = true;
     props.onStatus("submitting");
     try {
-      const uploaded = readyFiles.length ? await props.onUploadFiles(readyFiles.map((file) => {
+      let uploaded: UploadedAgentMedia[];
+      if (reviewImport && !payload.targetPaperId) {
+        const errors = new Map<File, string>();
+        setUploadErrors(new Map());
+        for (const file of readyFiles) {
+          if (uploadedReviewFiles.current.has(file)) continue;
+          try {
+            const classification = classifyAgentAttachmentFile(file, { allowAudio: true })!;
+            const result = await props.onUploadFiles([{ blob: file, name: file.name, kind: classification.kind, mime: classification.mime }]);
+            if (!result.length) throw new Error("empty_upload_result");
+            uploadedReviewFiles.current.set(file, result);
+          } catch (error) {
+            errors.set(file, error instanceof Error && error.message.includes("invalid_text_content")
+              ? t("plugin.ui.invalidTextContent") : t("plugin.ui.uploadFailed"));
+          }
+        }
+        setUploadErrors(errors);
+        if (errors.size) { submitting.current = false; props.onStatus("error"); return; }
+        uploaded = readyFiles.flatMap((file) => uploadedReviewFiles.current.get(file) ?? []);
+      } else uploaded = readyFiles.length ? await props.onUploadFiles(readyFiles.map((file) => {
         const classification = classifyAgentAttachmentFile(file, { allowAudio: true })!;
         return { blob: file, name: file.name, kind: classification.kind, mime: classification.mime };
       })) : [];
@@ -1553,9 +1586,9 @@ export function FileInputCard(props: {
     </footer>
   </article>;
   if (props.pluginId === REVIEW_PLUGIN_ID && payload.cardType === "source-import" && !payload.targetPaperId) return <ReviewSourceCard
-    files={fileStates.map((item) => ({ file: item.file, blocked: item.status === "blocked" ? item.message : null }))}
+    files={fileStates.map((item) => ({ file: item.file, blocked: item.status === "blocked" ? item.message : null, uploadError: uploadErrors.get(item.file) }))}
     accept={accept} maxFiles={maxFiles} validationError={validationError}
-    skippedFromFolder={skippedFromFolder} status={props.status} disabled={props.disabled}
+    skippedFromFolder={skippedFromFolder} status={uploadErrors.size ? "idle" : props.status} disabled={props.disabled}
     canUpload={Boolean(props.onUploadFiles) && readyFiles.length > 0} english={language === "en-US"}
     onFilesPicked={(picked) => { setSkippedFromFolder(0); addFiles(picked); }} onFolderPicked={chooseReviewFolder}
     onRemove={remove} onConfirm={() => { void upload(); }} onSkip={() => { void skip(); }} />;
@@ -2299,7 +2332,7 @@ function SandboxedPluginRenderer(props: {
   fallback: ReactNode;
   onUploadFiles?: (files: UploadAgentMediaInput[]) => Promise<UploadedAgentMedia[]>;
 }) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const reviewScopeCollapsed = useRef(false);
   const answered = useRef(new Set<string>());
@@ -2335,8 +2368,8 @@ function SandboxedPluginRenderer(props: {
     callId: props.call.callId,
     events: props.call.pluginId === REVIEW_PLUGIN_ID ? reviewPresentationEvents(props.call.events) : props.call.events,
     interactionStates: props.interactionStates,
-    presentation: { maxHeight: heightLimit }
-  }), [props.call, props.interactionStates, heightLimit]);
+    presentation: { maxHeight: heightLimit, language }
+  }), [props.call, props.interactionStates, heightLimit, language]);
 
   useEffect(() => {
     let active = true;

@@ -633,7 +633,7 @@ type ConsolidatorInit = {
   sessions: any;
   contextWindowTokens?: number;
   buildMessages?: (...args: any[]) => Record<string, any>[];
-  getToolDefinitions?: () => Record<string, any>[];
+  getToolDefinitions?: (session: Session) => Record<string, any>[];
   maxCompletionTokens?: number;
   consolidationRatio?: number;
   unifiedSession?: boolean;
@@ -659,7 +659,7 @@ export class Consolidator {
   safetyBuffer = Consolidator.SAFETY_BUFFER;
   maxConsolidationRounds = Consolidator.MAX_CONSOLIDATION_ROUNDS;
   buildMessages: (...args: any[]) => Record<string, any>[];
-  getToolDefinitions: () => Record<string, any>[];
+  getToolDefinitions: (session: Session) => Record<string, any>[];
   private lifecycleHook: (() => AgentHook | null) | null;
   summaryMode: "text" | "dag";
   dagQueue: SessionDagQueueManager | null;
@@ -675,7 +675,7 @@ export class Consolidator {
     sessions: any,
     contextWindowTokens: number,
     buildMessages: (...args: any[]) => Record<string, any>[],
-    getToolDefinitions: () => Record<string, any>[],
+    getToolDefinitions: (session: Session) => Record<string, any>[],
     maxCompletionTokens?: number,
     consolidationRatio?: number,
   );
@@ -686,7 +686,7 @@ export class Consolidator {
     sessions?: any,
     contextWindowTokens?: number,
     buildMessages?: (...args: any[]) => Record<string, any>[],
-    getToolDefinitions?: () => Record<string, any>[],
+    getToolDefinitions?: (session: Session) => Record<string, any>[],
     maxCompletionTokens?: number,
     consolidationRatio?: number,
   ) {
@@ -982,7 +982,7 @@ export class Consolidator {
       sessionKey: session.key ?? null,
       unifiedSession: this.unifiedSession,
     });
-    const tools = this.getToolDefinitions();
+    const tools = this.getToolDefinitions(session);
     if (typeof this.provider?.estimatePromptTokens === "function") {
       return this.provider.estimatePromptTokens(this.model, messages, tools);
     }
@@ -1506,6 +1506,7 @@ type DreamInit = {
   maxBatchSize?: number;
   maxIterations?: number;
   maxToolResultChars?: number;
+  toolResultCompressionEnabled?: boolean;
   annotateLineAges?: boolean;
 };
 
@@ -1534,6 +1535,7 @@ export class Dream {
   maxBatchSize: number;
   maxIterations: number;
   maxToolResultChars: number;
+  toolResultCompressionEnabled: boolean;
   annotateLineAges: boolean;
   runner: AgentRunner;
   tools: ToolRegistry;
@@ -1567,6 +1569,7 @@ export class Dream {
     this.maxBatchSize = init.maxBatchSize ?? 20;
     this.maxIterations = init.maxIterations ?? 10;
     this.maxToolResultChars = init.maxToolResultChars ?? 16_000;
+    this.toolResultCompressionEnabled = init.toolResultCompressionEnabled ?? false;
     this.annotateLineAges = init.annotateLineAges ?? true;
     this.runner = new AgentRunner();
     this.tools = this.buildTools();
@@ -1706,6 +1709,7 @@ export class Dream {
           model: this.model,
           maxIterations: this.maxIterations,
           maxToolResultChars: this.maxToolResultChars,
+          toolResultCompressionEnabled: this.toolResultCompressionEnabled,
           failOnToolError: false,
         }),
       );

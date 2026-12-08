@@ -81,6 +81,25 @@ afterEach(() => {
 });
 
 describe("memmy-agent client", () => {
+  it("opens the global prompt for live platform credit failures, not replays or BYOK quota", async () => {
+    const dispatchEvent = vi.fn(); vi.stubGlobal("window", {dispatchEvent});
+    const sockets: FakeSocket[] = [];
+    const client = createMemmyAgentClient({baseUrl:"https://agent.local:18980",clientId:"frontend-test",
+      fetchFn:vi.fn(async () => json(bootstrap)) as typeof fetch,
+      webSocketFactory:url => { const socket=new FakeSocket(url); sockets.push(socket); return socket; }});
+    const connection = await connectReady(client,sockets);
+    const event = {event:"message",chat_id:"chat-1",content:"Error calling LLM: 积分不足",
+      model_error:{category:"quota_exhausted",source:"account"}};
+    sockets[0]!.emit({...event,replayed:true});
+    sockets[0]!.emit({...event,model_error:{category:"quota_exhausted",source:"byok"}});
+    sockets[0]!.emit({...event,content:"Error calling LLM: CREDIT_BALANCE_RESERVED",model_error:{category:"model_failed",source:"account",detail:"CREDIT_BALANCE_RESERVED"}});
+    expect(dispatchEvent).not.toHaveBeenCalled();
+    sockets[0]!.emit(event);
+    expect(dispatchEvent).toHaveBeenCalledTimes(1);
+    expect(dispatchEvent.mock.calls[0]![0].type).toBe("memmy:credits-exhausted-prompt");
+    connection.close();
+  });
+
   it("preserves application-wide Excel status on the compatible Excel routes", async () => {
     let enabled = false;
     const writes: unknown[] = [];
@@ -411,7 +430,7 @@ describe("memmy-agent client", () => {
       fetchFn: fetchMock as typeof fetch
     });
 
-    await expect(client.openArtifact("/Users/yuan/result.png", "websocket:chat-1")).resolves.toBeUndefined();
+    await expect(client.openArtifact("/Users/yuan/result.png", { sessionKey: "websocket:chat-1" })).resolves.toBeUndefined();
     expect(calls).toEqual([
       { path: "/webui/bootstrap", auth: undefined },
       { path: "/api/webui/artifacts/open", auth: "Bearer token-old" },
@@ -439,7 +458,7 @@ describe("memmy-agent client", () => {
       fetchFn: fetchMock as typeof fetch
     });
 
-    await expect(client.resolveArtifact("/Users/yuan/missing.png", "websocket:chat-1")).rejects.toMatchObject({ status: 404 });
+    await expect(client.resolveArtifact("/Users/yuan/missing.png", { sessionKey: "websocket:chat-1" })).rejects.toMatchObject({ status: 404 });
     expect(paths).toEqual([
       "/webui/bootstrap",
       "/api/webui/artifacts/resolve"
@@ -728,21 +747,21 @@ describe("memmy-agent client", () => {
     });
     const client = createMemmyAgentClient({ baseUrl: "http://127.0.0.1:18980", clientId: "frontend-test", fetchFn: fetchMock as typeof fetch });
 
-    await expect(client.resolveArtifact("/Users/yuan/result.png", "websocket:chat-1")).resolves.toEqual({
+    await expect(client.resolveArtifact("/Users/yuan/result.png", { sessionKey: "websocket:chat-1" })).resolves.toEqual({
       ok: true,
       path: "/Users/yuan/result.png",
       name: "result.png",
       kind: "image",
       media_url: "http://127.0.0.1:18980/api/media/signed"
     });
-    await expect(client.resolveArtifact("/Users/yuan/.memmy/workspace", "websocket:chat-1")).resolves.toEqual({
+    await expect(client.resolveArtifact("/Users/yuan/.memmy/workspace", { sessionKey: "websocket:chat-1" })).resolves.toEqual({
       ok: true,
       path: "/Users/yuan/.memmy/workspace",
       name: "workspace",
       kind: "directory"
     });
-    await expect(client.revealArtifact("/Users/yuan/result.png", "websocket:chat-1")).resolves.toBeUndefined();
-    await expect(client.openArtifact("/Users/yuan/result.png", "websocket:chat-1")).resolves.toBeUndefined();
+    await expect(client.revealArtifact("/Users/yuan/result.png", { sessionKey: "websocket:chat-1" })).resolves.toBeUndefined();
+    await expect(client.openArtifact("/Users/yuan/result.png", { sessionKey: "websocket:chat-1" })).resolves.toBeUndefined();
     expect(calls.map((call) => call.path)).toEqual([
       "/webui/bootstrap",
       "/api/webui/artifacts/resolve",
