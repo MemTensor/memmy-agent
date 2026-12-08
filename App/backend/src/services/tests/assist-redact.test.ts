@@ -1,36 +1,39 @@
 import { describe, expect, it } from "vitest";
 import { REDACTED, findSecrets, redactSecrets, redactSteps, redactTranscript } from "../assist/redact.js";
 
+const TOKEN_BODY = "fixture".repeat(4);
+const GITHUB_TOKEN_FIXTURE = `ghp_${TOKEN_BODY}`;
+const PEM_LABEL = "OPENSSH PRIVATE KEY";
+const PRIVATE_KEY_FIXTURE = [
+  `-----BEGIN ${PEM_LABEL}-----`,
+  Buffer.from("test fixture, not key material").toString("base64"),
+  `-----END ${PEM_LABEL}-----`
+].join("\n");
+
 describe("redactSecrets", () => {
   it("hides a PEM private key whole", () => {
-    const text = [
-      "写进 ~/.ssh/id_rsa：",
-      "-----BEGIN OPENSSH PRIVATE KEY-----",
-      "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU",
-      "-----END OPENSSH PRIVATE KEY-----"
-    ].join("\n");
+    const text = `写进 ~/.ssh/id_rsa：\n${PRIVATE_KEY_FIXTURE}`;
     const result = redactSecrets(text);
     expect(result.count).toBe(1);
-    expect(result.text).not.toContain("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU");
-    expect(result.text).toContain(REDACTED);
+    expect(result.text).toBe(`写进 ~/.ssh/id_rsa：\n${REDACTED}`);
   });
 
   it("hides the usual token prefixes", () => {
-    const text = [
-      "AKIAIOSFODNN7EXAMPLE",
-      "ghp_0123456789abcdefghijABCDEFGHIJ",
-      "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
-      "xoxb-123456789012-abcdefghijkl",
-      "glpat-abcdefghij1234567890",
-      "AIzaSyA1234567890abcdefghijklmnopqrstuv",
-      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
-    ].join(" ");
-    const result = redactSecrets(text);
+    const jwtHeader = Buffer.from('{"alg":"none"}').toString("base64url");
+    const jwtPayload = Buffer.from('{"sub":"fixture"}').toString("base64url");
+    const tokens = [
+      `AKIA${"0".repeat(16)}`,
+      GITHUB_TOKEN_FIXTURE,
+      `sk-ant-${TOKEN_BODY}`,
+      `xoxb-${TOKEN_BODY}`,
+      `glpat-${TOKEN_BODY}`,
+      `AIza${"x".repeat(35)}`,
+      `${jwtHeader}.${jwtPayload}.invalid`
+    ];
+
+    const result = redactSecrets(tokens.join(" "));
     expect(result.count).toBe(7);
-    expect(result.text).not.toContain("AKIAIOSFODNN7EXAMPLE");
-    expect(result.text).not.toContain("ghp_0123");
-    expect(result.text).not.toContain("sk-ant-api03");
-    expect(result.text).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(result.text).toBe(tokens.map(() => REDACTED).join(" "));
   });
 
   it("hides authorization and cookie header values but keeps the header name", () => {
@@ -84,12 +87,12 @@ describe("redactSecrets", () => {
 describe("redactTranscript", () => {
   it("hides tool inputs and outputs and keeps names and statuses", () => {
     const { items, count } = redactTranscript([
-      { kind: "text", text: "先看有没有令牌：ghp_0123456789abcdefghijABCDEFGHIJ" },
+      { kind: "text", text: `先看有没有令牌：${GITHUB_TOKEN_FIXTURE}` },
       {
         kind: "tool",
         name: "运行命令 cat .env",
         input: "cat .env",
-        output: "API_KEY=sk-live-0123456789abcdefghij\nOTHER=1",
+        output: `API_KEY=sk-${TOKEN_BODY}\nOTHER=1`,
         status: "done"
       }
     ] as never);
@@ -100,14 +103,14 @@ describe("redactTranscript", () => {
     expect(tool.status).toBe("done");
     expect(tool.output).toContain("API_KEY=[已隐藏]");
     expect(tool.output).toContain("OTHER=1");
-    expect(JSON.stringify(items)).not.toContain("ghp_0123");
+    expect(items[0]).toMatchObject({ text: `先看有没有令牌：${REDACTED}` });
   });
 });
 
 describe("redactSteps", () => {
   it("hides secrets in summaries and keeps the rest", () => {
     const { steps, count } = redactSteps([
-      { text: "运行命令 token=ghp_0123456789abcdefghijABCDEFGHIJ", output: "" },
+      { text: `运行命令 token=${GITHUB_TOKEN_FIXTURE}`, output: "" },
       { text: "运行命令 sw_vers", output: "macOS 15.6" }
     ]);
     expect(count).toBe(1);
@@ -118,7 +121,7 @@ describe("redactSteps", () => {
 
 describe("findSecrets", () => {
   it("reports where a secret is without the value", () => {
-    const hits = findSecrets("说明\nexport GITHUB_TOKEN=ghp_0123456789abcdefghijABCDEFGHIJ\n");
+    const hits = findSecrets(`说明\nexport GITHUB_TOKEN=${GITHUB_TOKEN_FIXTURE}\n`);
     expect(hits).toHaveLength(1);
     expect(hits[0]!.kind).toBe("密码或令牌赋值");
     expect(hits[0]!.index).toBeGreaterThan(0);
@@ -126,7 +129,7 @@ describe("findSecrets", () => {
 
   it("counts each secret once even when two rules match the same text", () => {
     // `Authorization: Bearer ghp_…` matches both the request-header rule and the GitHub token rule: report it once.
-    expect(findSecrets("Authorization: Bearer ghp_0123456789abcdefghijABCDEFGHIJ")).toHaveLength(1);
+    expect(findSecrets(`Authorization: Bearer ${GITHUB_TOKEN_FIXTURE}`)).toHaveLength(1);
   });
 
   it("leaves ordinary prose alone", () => {
@@ -136,13 +139,7 @@ describe("findSecrets", () => {
   });
 
   it("finds a private key block and a PEM file reference", () => {
-    const text = [
-      "#!/bin/sh",
-      "cat ~/.ssh/id_rsa",
-      "-----BEGIN OPENSSH PRIVATE KEY-----",
-      "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU",
-      "-----END OPENSSH PRIVATE KEY-----"
-    ].join("\n");
+    const text = ["#!/bin/sh", "cat ~/.ssh/id_rsa", PRIVATE_KEY_FIXTURE].join("\n");
     expect(findSecrets(text)).toHaveLength(1);
   });
 });

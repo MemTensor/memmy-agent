@@ -35,7 +35,7 @@ const ME = { userId: "2102247370314383362", name: "王雨", mine: true };
 const REQUEST_ID = "a7f3k111-1111-1111-1111-111111111111";
 
 /** A GitHub token of the real shape: the same shape as the redact rules and pointing at no real account. */
-const TOKEN = "ghp_0123456789abcdefghijABCDEFGHIJ";
+const TOKEN = `ghp_${"fixture".repeat(4)}`;
 
 function request(overrides: Record<string, unknown> = {}) {
   return {
