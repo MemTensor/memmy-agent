@@ -53,7 +53,19 @@ const SessionListSchema = z.object({
   q: z.string().max(200).optional(),
   member: z.enum(["me", "others"]).optional(),
   offset: z.coerce.number().int().min(0).max(100_000).optional(),
-  limit: z.coerce.number().int().min(1).max(100).optional()
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  /** Members in one window; the board asks for 50 first and 10 more per click. */
+  members: z.coerce.number().int().min(1).max(1_000).optional(),
+  /** Rows per member in that window. */
+  perMember: z.coerce.number().int().min(1).max(100).optional(),
+  /** Members already loaded, so the next ask starts past them. */
+  offsetMembers: z.coerce.number().int().min(0).max(10_000).optional(),
+  /** One member's own section. */
+  // The account id arrives as a string: a snowflake id exceeds the safe integer range, so a number would lose
+  // digits and be rejected by int().
+  memberId: z.string().regex(/^[1-9][0-9]{0,18}$/u).optional(),
+  /** The project's most recent N sessions in one flat list, for callers that need an ordered list rather than sections. */
+  recent: z.coerce.number().int().min(1).max(500).optional()
 });
 const CandidatesSchema = z.object({
   projectId: ProjectIdSchema,
@@ -241,7 +253,12 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
       ...(input.q === undefined ? {} : { query: input.q }),
       ...(input.member === undefined ? {} : { member: input.member }),
       ...(input.offset === undefined ? {} : { offset: input.offset }),
-      ...(input.limit === undefined ? {} : { limit: input.limit })
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      ...(input.members === undefined ? {} : { members: input.members }),
+      ...(input.perMember === undefined ? {} : { perMember: input.perMember }),
+      ...(input.offsetMembers === undefined ? {} : { offsetMembers: input.offsetMembers }),
+      ...(input.memberId === undefined ? {} : { memberId: input.memberId }),
+      ...(input.recent === undefined ? {} : { recent: input.recent })
     }));
   }));
 
@@ -383,6 +400,12 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
   app.delete<{ Params: { projectId: string; sessionId: string } }>("/api/collab/projects/:projectId/sessions/:sessionId", guard, withErrorEnvelope(async (request, reply) => {
     const params = request.params as { projectId: string; sessionId: string };
     return reply.send(await options.collab.removeSession(ProjectIdSchema.parse(params.projectId), ProjectIdSchema.parse(params.sessionId)));
+  }));
+
+  app.post<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/sessions/remove", guard, withErrorEnvelope(async (request, reply) => {
+    const projectId = ProjectIdSchema.parse((request.params as { projectId: string }).projectId);
+    const { sessionIds } = z.object({ sessionIds: z.array(ProjectIdSchema).min(1) }).strict().parse(request.body);
+    return reply.send(await options.collab.removeSessions(projectId, sessionIds));
   }));
 
   // Opening a board syncs first, so a task finished a moment ago is already in its project's session list.

@@ -820,7 +820,9 @@ function projectTag(id: string): string {
  */
 async function recentTasks(deps: MemmyProjectDeps, projectId: string): Promise<string[]> {
   if (!projectId) return [];
-  const result = await localApi(deps, "GET", `/api/collab/projects/${encodeURIComponent(projectId)}/sessions`).catch(() => null);
+  // A flat list of the most recent tasks: the board's member window would order them by member instead.
+  const result = await localApi(deps, "GET",
+    `/api/collab/projects/${encodeURIComponent(projectId)}/sessions?recent=${CANDIDATE_TASK_COUNT}`).catch(() => null);
   const sessions = result && Array.isArray(result.sessions) ? result.sessions.filter(isRecord) : [];
   return sessions.slice(0, CANDIDATE_TASK_COUNT).flatMap((session) => {
     const title = text(session.title).trim();

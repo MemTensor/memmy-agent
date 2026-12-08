@@ -89,6 +89,17 @@ import {
   WebuiSidebarStateConflictError,
 } from "../../entrypoints/frontend-bridge/sidebar-state.js";
 import {
+  readSharedProjectAccounts,
+  type SharedProjectAccount
+} from "../../entrypoints/frontend-bridge/shared-project-accounts.js";
+/** Names accounts for an error payload: the desktop only needs the label, not whether it is the current one. */
+function nameBoundAccounts(
+  accounts: readonly SharedProjectAccount[]
+): Array<{ accountId: string; nickname: string | null; identifier: string | null }> {
+  return accounts.map(({ accountId, nickname, identifier }) => ({ accountId, nickname, identifier }));
+}
+
+import {
   assertWebuiWorkspaceAvailable,
   ProjectStore,
   WebuiProjectError,
@@ -2040,7 +2051,11 @@ export class WebSocketChannel extends BaseChannel {
   projectErrorResponse(error: unknown): HttpLikeResponse {
     if (error instanceof WebuiProjectError) {
       return httpJsonResponse(
-        { code: error.code, message: error.message },
+        {
+          code: error.code,
+          message: error.message,
+          ...(error.details ? { data: error.details } : {})
+        },
         { status: error.status },
       );
     }
@@ -3304,6 +3319,10 @@ export class WebSocketChannel extends BaseChannel {
    * So the current account is ignored here and every account is scanned: as soon as one record binds this local
    * project the removal is refused, and the person has to stop sharing from that account first. The normal path of
    * unsharing before removing is never blocked: unsharing clears that record's `localProjectId` to null.
+   *
+   * The refusal names the accounts it found, read from the profiles this machine cached at their last login, so the
+   * person knows which account to sign in. When that profile cannot be read the message falls back to the generic
+   * wording rather than failing the guard.
    */
   private async assertProjectNotBoundElsewhere(projectId: string): Promise<void> {
     // Resolves like collab-service's `projectsDir`: MEMMY_HOME wins, otherwise ~/.memmy.
@@ -3316,6 +3335,7 @@ export class WebSocketChannel extends BaseChannel {
       // No collaboration project record on this machine yet: nothing can be bound.
       return;
     }
+    const boundAccountIds = new Set<string>();
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       let stored: unknown;
@@ -3326,14 +3346,39 @@ export class WebSocketChannel extends BaseChannel {
         continue;
       }
       if (!stored || typeof stored !== "object" || Array.isArray(stored)) continue;
-      if ((stored as { localProjectId?: unknown }).localProjectId === projectId) {
-        throw new WebuiProjectError(
-          "project_shared_elsewhere",
-          409,
-          "project is still bound to a shared project",
-        );
+      if ((stored as { localProjectId?: unknown }).localProjectId !== projectId) continue;
+      const accountId = (stored as { accountId?: unknown }).accountId;
+      if (typeof accountId === "string" && accountId.trim()) {
+        boundAccountIds.add(accountId.trim());
       }
     }
+    if (boundAccountIds.size === 0) {
+      return;
+    }
+
+    const shared = readSharedProjectAccounts([...boundAccountIds]);
+    const currentBound = shared?.currentBound === true;
+    const boundAccounts = shared?.accounts ?? [];
+    const otherAccounts = boundAccounts.filter((account) => !account.current);
+    if (otherAccounts.length === 0 && currentBound) {
+      // Only this account binds it, yet the removal was reachable: the sidebar hides "remove" for projects the
+      // current account still shares, so this binding is a leftover of a project the cloud no longer lists (removed
+      // by its owner, stopped on another computer, or an interrupted unshare). Reported separately so the desktop
+      // can re-read the list, which releases the leftover, instead of telling the person to stop sharing a
+      // collaboration project the interface does not show.
+      throw new WebuiProjectError(
+        "project_shared_stale",
+        409,
+        "project binding outlives the shared project",
+        { accounts: nameBoundAccounts(boundAccounts) }
+      );
+    }
+    throw new WebuiProjectError(
+      "project_shared_elsewhere",
+      409,
+      "project is still bound to a shared project",
+      { accounts: nameBoundAccounts(otherAccounts) }
+    );
   }
 
   async handleSessionDelete(request: any, key: string): Promise<HttpLikeResponse> {

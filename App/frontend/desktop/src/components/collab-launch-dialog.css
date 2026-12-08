@@ -168,7 +168,7 @@
   stroke-linecap: round;
 }
 
-/* 只用来承载移动光迹的路径，本身不画。 */
+/* Carries the moving trail only; this path itself draws nothing. */
 .collab-launch-trunk-all {
   stroke: none;
 }
@@ -630,7 +630,7 @@
 
 /* ---------- 进度 ---------- */
 
-/* 五段对应五幕，按一下就从那一幕的第一帧重新播。 */
+/* Five segments, one per scene: pressing one restarts that scene from its first frame. */
 .collab-launch-progress {
   position: absolute;
   left: 22px;

@@ -249,6 +249,7 @@ const TRANSLATABLE_AGENT_ERROR_KEYS = new Set<MessageKey>([
   "home.goal.controlUnknown",
   "home.modelSelector.unavailable",
   "collab.share.failed",
+  "collab.share.autoFailed",
   "collab.create.shareQuotaExceeded",
   "home.queue.removeFailed",
   "home.queue.editBlocked",
@@ -1260,12 +1261,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const selectedDraftProject = draftTarget.kind === "project"
     ? state.agent.projects.find((project) => project.id === draftTarget.projectId) ?? null
     : null;
-  // A reference stays inside the project the task belongs to, so the @ menu needs that project first: the
-  // draft's target for a new task, the session's project for an existing one.
+  // The composer uses the draft target, then the task's project, including before its session is listed.
   const composerLocalProjectId = selectedDraftProject?.id
-    ?? (state.agent.currentSessionKey
-      ? state.agent.sessions.find((session) => session.key === state.agent.currentSessionKey)?.projectId
-      : undefined)
+    ?? state.agent.tasks.find((task) => task.sessionKey === state.agent.currentSessionKey)?.projectId
     ?? null;
   const composerOnlineProjectId = useMemo(() => {
     if (!composerLocalProjectId) return null;
@@ -1291,6 +1289,25 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     if (!composerLocalProjectId) return null;
     return (collabProjects.projects ?? []).find((project) => project.localProjectId === composerLocalProjectId) ?? null;
   }, [composerLocalProjectId, collabProjects]);
+  const shareDraftTask = useCallback((draftScopeKey: string, chatId: string) => {
+    const projectId = sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null;
+    const sharing = handOffDraftShare({
+      collab: collabClient,
+      onlineProjectId: projectId,
+      draftScopeKey,
+      chatId
+    });
+    if (!sharing || !projectId) return null;
+    void sharing.then((state) => {
+      if (state?.shared) return;
+      dispatch(agentActions.operationFailed("chat", createAgentOperationError({
+        source: "send",
+        message: "collab.share.autoFailed",
+        chatId
+      })));
+    });
+    return { projectId, sharing };
+  }, [collabClient, composerLocalProjectId, dispatch]);
   const shareToggle = sharedOnlineProject && collabClient ? (
     <CollabShareToggle
       collab={collabClient}
@@ -1302,6 +1319,12 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         message: "collab.share.failed",
         ...(state.agent.currentChatId ? { chatId: state.agent.currentChatId } : { scopeKey: chatScopeKey })
       })))}
+      onShared={() => {
+        const notice = state.agent.operationErrorNotice;
+        if (notice?.message === "collab.share.autoFailed" && notice.chatId === state.agent.currentChatId) {
+          dispatch(agentActions.operationErrorDismissed("chat", notice.id));
+        }
+      }}
     />
   ) : null;
   /**
@@ -1377,12 +1400,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
         ensureChatSubscription(created.chatId);
         threadPanel.promoteScope(draftScope, created.chatId);
         // A session created by a plugin from a draft is still a task the user created: sharing follows the toggle next to the composer, same as sending the first message.
-        void handOffDraftShare({
-          collab: collabClient,
-          onlineProjectId: sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null,
-          draftScopeKey: draftScope,
-          chatId: created.chatId
-        });
+        shareDraftTask(draftScope, created.chatId);
         // A plugin-only chat has no Agent message yet, so it is absent from the
         // canonical session snapshot. Keep an optimistic task row for it; without
         // one the next sidebar refresh reopens the blank draft and hides the card.
@@ -1417,9 +1435,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       if (pluginConversationCreationRef.current === flight) pluginConversationCreationRef.current = null;
     });
     return flight;
-  }, [chatScopeKey, collabClient, composerLocalProjectId, connection, dispatch, ensureChatSubscription,
+  }, [chatScopeKey, connection, dispatch, ensureChatSubscription,
     resolvedConversationModel.candidateId, resolvedConversationModel.unavailable, state.agent, taskStateCoordinator,
-    threadPanel.promoteScope, draftTarget]);
+    threadPanel.promoteScope, draftTarget, shareDraftTask]);
   const features = useConversationFeatures({
     scopeKey: chatScopeKey, sharedRowWidth: workspaceRowWidth,
     agentMessages: state.agent.messages,
@@ -2553,6 +2571,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
       resolvedConversationModel.candidateId
     ));
     const target: WebuiSessionTarget | null = state.agent.currentChatId ? null : draftTarget;
+    let draftShare: ReturnType<typeof shareDraftTask> = null;
     try {
       const submitted = await submitAgentComposerMessage({
         chatId: state.agent.currentChatId,
@@ -2603,16 +2622,21 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           ));
           // A task created in an already shared project is shared with members by default, and one whose draft turned it off is not: the local record is written as soon as the session exists and counts from then on.
           // Even if the send that follows fails, only an empty task was shared and other tasks are unaffected.
-          void handOffDraftShare({
-            collab: collabClient,
-            onlineProjectId: sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null,
-            draftScopeKey: sendScopeKey,
-            chatId
-          });
+          draftShare = shareDraftTask(sendScopeKey, chatId);
         },
         onNewChatMessageSent: clients?.memmyAgent
           ? (chatId) => {
             rememberFirstEncounterRelayChatIfArmed(chatId);
+            if (collabClient && draftShare) {
+              const { projectId, sharing } = draftShare;
+              // Acceptance follows the first message write. If sharing was saved before that file existed,
+              // sync this project's own tasks now instead of waiting for the board or the periodic scan.
+              void sharing.then((state) => {
+                if (state?.shared && !state.synced && state.started === 0) {
+                  return collabClient.syncSessions({ tasksOnly: true, projectId });
+                }
+              }).catch(() => undefined);
+            }
             taskStateCoordinator.refreshTaskState({
               expectedChatId: chatId,
               reason: "new-chat",
@@ -4692,7 +4716,7 @@ const AGENT_OPERATION_ERROR_MESSAGE_KEYS: Record<string, MessageKey> = {
   project_limit_reached: "home.error.projectLimit",
   project_registry_corrupt: "home.error.projectRegistry",
   project_shared: "home.error.projectShared",
-  project_shared_elsewhere: "home.error.projectSharedElsewhere",
+  project_shared_elsewhere: "home.error.projectSharedElsewhereGeneric",
   message_request_conflict: "home.error.messageConflict",
   model_selection_unavailable: "home.modelSelector.unavailable",
   result_unknown: "home.error.resultUnknown",

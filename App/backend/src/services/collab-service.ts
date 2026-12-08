@@ -12,6 +12,7 @@ import { dirname, join, posix, win32 } from "node:path";
 import { loadCollabAgents, submittedConversationId } from "./collab-added-agents.js";
 import { locateRecordFile, readRecordFile, type RecordBinding } from "./collab-record-file.js";
 import type { ApiErrorCode } from "./error-envelope.js";
+import { CLAUDE_CODE_SOURCE_ID } from "../adapters/outbound/agent-source/session-reference/claude-session-file.js";
 import { ARCHIVED_SESSION_TEXT, LocalSessionReadError, type LocalSessionReader } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import {
   formatAdded,
@@ -38,6 +39,8 @@ const SLOW_DELETE_MS = 2_000;
 const UPLOAD_TIMEOUT_MS = 60_000;
 /** Enough for every agent's recent sessions, so association sees the same pool as the picker. */
 const MAX_LOCAL_SESSIONS = 500;
+/** Sessions one cloud listing read returns at most, matching the cloud's own cap. */
+const LISTED_SESSIONS_LIMIT = 500;
 /**
  * The default used when no authorization is wired up: only assemblies and tests that do not involve authorization
  * reach it.
@@ -58,6 +61,7 @@ export const SESSION_PAGE_SIZE = 10;
  * sessions take seconds — so a bounded pool keeps a bulk association from taking minutes.
  */
 const UPLOAD_CONCURRENCY = 4;
+const SESSION_DELETE_CONCURRENCY = 6;
 /**
  * How long locating the record file may take; without an answer it stays unbound and the search continues in the
  * background.
@@ -87,6 +91,8 @@ async function locateWithinDeadline(input: Parameters<typeof locateRecordFile>[0
  */
 const READ_MANY_CHUNK = 20;
 const LINKS_FILE = "links.json";
+/** Older Claude snapshots may mix files or omit the fork's copied history. */
+const CLAUDE_TRANSCRIPT_REVISION = 2;
 /**
  * The number of tasks each member can share within a project, delivered by the cloud with the project list
  * (`collab.limits.sessions-per-member`). The default matches the cloud's CollabLimits and is used only when an
@@ -285,6 +291,11 @@ export interface CollabProjectSession {
   title: string;
   lastQuestion: string;
   memberName: string;
+  /**
+   * Account id of the member who shared this task. A section loads more rows of one person by this id rather than
+   * by nickname, which two members can share. Null when an old cloud does not send it.
+   */
+  memberId: string | null;
   mine: boolean;
   source: string;
   turnCount: number;
@@ -310,20 +321,48 @@ export interface CollabProjectSession {
 }
 
 export interface SessionListOptions {
+  /**
+   * A keyword search runs over the whole project, not the members already loaded: the board pages members, so a
+   * filter over the current window would miss hits further down.
+   */
   query?: string;
   /** "All members" / "You" / "Other members": who shared the session decides what the page contains. */
   member?: "me" | "others";
-  /** Zero-based index of the first session to return. */
+  /** Zero-based index of the first session to return; used when a section loads more rows of one member. */
   offset?: number;
-  /** Page size; the board asks for ten. */
+  /** Page size for one member's section. */
   limit?: number;
+  /** How many members one window carries: the board asks for 50 first and 10 more per click. */
+  members?: number;
+  /** Rows per member in that window; the board shows five. */
+  perMember?: number;
+  /** Members to skip, in the same order the cloud returns them (you first, then most recent). */
+  offsetMembers?: number;
+  /** One member's own section: when set, only this person's sessions are read, from `offset` for `limit`. */
+  memberId?: string;
+  /** The project's most recent N sessions, not five per member: used where the caller needs one ordered list. */
+  recent?: number;
 }
 
 export interface CollabSessionPage {
   project: CollabProject;
-  /** The page only; `total` counts every session matching the query. */
+  /** The page only; `total` counts the sessions in this page. */
   sessions: CollabProjectSession[];
   total: number;
+  /** Sessions each member has in this project, keyed by userId; the board turns this into "N more". */
+  memberCounts?: Record<string, number>;
+  /** Members carried so far (skipped plus this window): the next "more members" ask starts here. */
+  membersLoaded?: number;
+  membersTotal?: number;
+  /** Whether members beyond the window still exist. */
+  hasMoreMembers?: boolean;
+  /** One member's section: that person's total and whether rows remain after this page. */
+  memberTotal?: number;
+  hasMore?: boolean;
+  /** Rows per member the cloud used for this window, so the board does not assume five. */
+  sessionsPerMemberRow?: number;
+  /** The cloud quota for the board's hints, sent with the list; an old cloud omits it and the page keeps its fallback. */
+  limits?: { sessionsPerMember?: number };
 }
 
 export interface CollabSessionTurn {
@@ -350,8 +389,8 @@ export interface LocalAgentSession {
   group: LocalSessionGroup | null;
   updatedAt: string;
   turnCount: number;
-  /** The body exists only in a compressed archive: it can be listed but not linked (its content cannot be read). */
-  archived?: boolean;
+  /** The body exists only in a compressed archive: it can be listed, and its body is decompressed on read. */
+  compressed?: boolean;
 }
 
 /** A whole group associated with a project, sessions that appear in it later included. */
@@ -396,6 +435,11 @@ export interface CollabSyncProgress {
   total: number;
   completed: number;
   failed: number;
+}
+
+export interface CollabSessionDeletion {
+  removed: string[];
+  failed: { id: string; message: string }[];
 }
 
 export type CollabRole = "owner" | "admin" | "member";
@@ -492,6 +536,8 @@ interface SyncedSession {
    * from the agent itself, which is what makes the next sync refresh them.
    */
   title?: string;
+  /** Revision of the Claude collaboration reader used to produce this snapshot. */
+  claudeTranscriptRevision?: number;
 }
 
 interface StoredLinks extends CollabLinks {
@@ -529,16 +575,16 @@ interface UploadOutcome {
   synced: Record<string, SyncedSession>;
 }
 
-/** A session read ahead in its agent's batch: the record, gone from the agent, or not read ahead. */
 /**
  * The result of reading a session ahead of time: the body, gone from this computer, only in a compressed archive,
  * or not read ahead (a separate read is needed).
  *
- * <p>"Archived" and "missing" have to stay apart: the former means Codex compressed an old session into
- * `.jsonl.zst`, so the task is still there and only its content cannot be read, and telling the user "not found"
- * makes them think the task is gone.</p>
+ * <p>"Unreadable" and "missing" have to stay apart: the former means Codex compressed an old session into
+ * `.jsonl.zst` that cannot be opened, so the task is still there and only its content cannot be read, and telling
+ * the user "not found" makes them think the task is gone. A session the person archived in Codex is reported as
+ * missing instead, because Codex itself stops showing it.</p>
  */
-type PreloadedSession = Record<string, unknown> | "missing" | "archived" | null;
+type PreloadedSession = Record<string, unknown> | "missing" | "unreadable" | null;
 
 export interface CollabSessionReference {
   session: CollabProjectSession;
@@ -739,6 +785,7 @@ export interface CollabService {
    */
   syncProjectTasks(projectId?: string): Promise<CollabSyncResult>;
   removeSession(projectId: string, sessionId: string): Promise<{ ok: true }>;
+  removeSessions(projectId: string, sessionIds: readonly string[]): Promise<CollabSessionDeletion>;
   /**
    * Sessions of every project the person is in that match an agent's keywords. A session shared to several
    * projects is listed once with all their names; `sinceMs` keeps the ones active within that window.
@@ -927,8 +974,9 @@ export function parseSessionReference(reference: string): string | null {
 /**
  * The task name inside the share text. A task title is the member's first sentence and is often an imperative
  * ("check the local codex version"); the share text writes it as a quoted task name, so readers and other agents
- * can tell that it names this task rather than asks for something to be done. The 「」 in the title become 『』,
- * and line breaks and repeated spaces collapse into one space, otherwise they would cut the outer quotes short.
+ * can tell that it names this task rather than asks for something to be done. Corner brackets inside the title
+ * move one level up (see the escapes below), and line breaks and repeated spaces collapse into one space,
+ * otherwise they would cut the outer quotes short.
  */
 export function shareTaskName(title: string): string {
   return (title ?? "")
@@ -939,8 +987,8 @@ export function shareTaskName(title: string): string {
 }
 
 /**
- * The line the copy-link action puts on the clipboard: the task name first, the link after, the name wrapped in 「」
- * and kept apart from the requirements the user adds themselves.
+ * The line the copy-link action puts on the clipboard: the task name first, the link after, the name wrapped in
+ * corner brackets and kept apart from the requirements the user adds themselves.
  */
 export function shareTextFor(title: string, link: string): string {
   const name = shareTaskName(title);
@@ -1066,16 +1114,88 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     return AGENT_ACCESS_REQUIRED_TEXT;
   }
 
-  /** One page of a project's sessions, shared by the board and the @ menu so both read the same list. */
+  /**
+   * One window of a project's sessions, shared by the board and the @ menu.
+   *
+   * <p>The cloud pages by member: a window carries so many members with a few rows each, and a section asks again
+   * for its own next rows. Nothing is sliced here: the old code fetched every session and filtered locally, which
+   * made the cloud's window pointless.</p>
+   */
   async function listSessions(projectId: string, options: SessionListOptions = {}): Promise<CollabSessionPage> {
     const account = requireAccount();
-    const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions`);
-    // The board reuses this project to refresh the sidebar, so the binding has to come with it.
     const stored = await readLinks(projectId, account.accountId);
+    if (options.query) return searchInProject(projectId, options.query, stored);
+    const params = new URLSearchParams();
+    if (options.members !== undefined) params.set("members", String(options.members));
+    if (options.perMember !== undefined) params.set("perMember", String(options.perMember));
+    if (options.offsetMembers !== undefined) params.set("offsetMembers", String(options.offsetMembers));
+    if (options.memberId !== undefined) params.set("member", options.memberId);
+    if (options.recent !== undefined) params.set("recent", String(options.recent));
+    if (options.offset !== undefined) params.set("offset", String(options.offset));
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    const suffix = params.toString();
+    const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions${suffix ? `?${suffix}` : ""}`);
+    // The board reuses this project to refresh the sidebar, so the binding has to come with it.
+    const sessions = list(data.sessions).map((raw) => withLocalConversation(stored, withLink(raw)));
     return {
       project: { ...toProject(data.project), localProjectId: stored.localProjectId },
-      ...pageOf(list(data.sessions).map((raw) => withLocalConversation(stored, withLink(raw))), options)
+      sessions,
+      total: sessions.length,
+      ...(isRecord(data.memberCounts) ? { memberCounts: memberCountsOf(data.memberCounts) } : {}),
+      ...(typeof data.membersLoaded === "number" ? { membersLoaded: data.membersLoaded } : {}),
+      ...(typeof data.membersTotal === "number" ? { membersTotal: data.membersTotal } : {}),
+      ...(typeof data.hasMoreMembers === "boolean" ? { hasMoreMembers: data.hasMoreMembers } : {}),
+      ...(typeof data.memberTotal === "number" ? { memberTotal: data.memberTotal } : {}),
+      ...(typeof data.hasMore === "boolean" ? { hasMore: data.hasMore } : {}),
+      ...(typeof data.sessionsPerMemberRow === "number" ? { sessionsPerMemberRow: data.sessionsPerMemberRow } : {}),
+      ...(isRecord(data.limits) ? { limits: data.limits } : {})
     };
+  }
+
+  /**
+   * Keyword search inside one project. The range is the whole project rather than the members already loaded, so a
+   * hit on a member below the window still shows up. An old cloud ignores `projectId`, so the result is filtered here
+   * as well, and the project is read separately when the reply does not carry it.
+   */
+  async function searchInProject(projectId: string, query: string, stored: StoredLinks): Promise<CollabSessionPage> {
+    const params = new URLSearchParams();
+    params.set("q", searchKeywords(query).join(" "));
+    params.set("projectId", projectId);
+    params.set("limit", String(CLOUD_SEARCH_LIMIT));
+    const data = await cloud(`/sessions/search?${params.toString()}`);
+    const found = list(data.sessions)
+      .map((raw) => withLocalConversation(stored, withLink(raw)))
+      .filter((session) => session.projectId === projectId);
+    const project = data.project === undefined
+      ? await projectOf(projectId, stored)
+      : { ...toProject(data.project), localProjectId: stored.localProjectId };
+    return {
+      project,
+      sessions: found,
+      total: found.length,
+      ...(isRecord(data.limits) ? { limits: data.limits } : {})
+    };
+  }
+
+  /** The project for a page whose reply did not carry it: read once from the list instead of a second sessions call. */
+  async function projectOf(projectId: string, stored: StoredLinks): Promise<CollabProject> {
+    const data = await cloud("/projects");
+    const listed = list(data.projects).map(toProject).find((project) => project.id === projectId);
+    if (!listed) throw new CollabError("not_found", "这个项目不在云端列表里。");
+    return { ...listed, localProjectId: stored.localProjectId };
+  }
+
+  /** Member totals arrive as an object keyed by the numeric userId; validate each entry rather than trusting it. */
+  function memberCountsOf(raw: Record<string, unknown>): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const [memberId, value] of Object.entries(raw)) {
+      if (typeof value === "number" && Number.isFinite(value)) counts[memberId] = value;
+    }
+    return counts;
+  }
+
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
   }
 
   async function addedCollabAgents(): Promise<Array<{ sourceId: string; name: string; skillDirectory: string }>> {
@@ -1126,16 +1246,22 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     syncProgress.set(projectId, { ...current, ...patch });
   }
 
-  /**
-   * Uploads run on their own per-project chain, so saving the next selection never waits for the last upload.
-   * One chain per project keeps a session from being uploaded twice.
-   */
-  const uploadChains = new Map<string, Promise<unknown>>();
+  /** Serialize a project's uploads and board deletions so an in-flight upload cannot recreate a removed task. */
+  const projectSessionWrites = new Map<string, Promise<unknown>>();
+
+  function writeProjectSessions<T>(projectId: string, task: () => Promise<T>): Promise<T> {
+    const previous = projectSessionWrites.get(projectId) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    projectSessionWrites.set(projectId, run);
+    const cleanUp = () => {
+      if (projectSessionWrites.get(projectId) === run) projectSessionWrites.delete(projectId);
+    };
+    void run.then(cleanUp, cleanUp);
+    return run;
+  }
 
   function enqueueUpload(projectId: string, task: () => Promise<void>): void {
-    const previous = uploadChains.get(projectId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(task).catch(() => undefined);
-    uploadChains.set(projectId, next);
+    void writeProjectSessions(projectId, task).catch(() => undefined);
   }
 
   /** Saving links and reading them back take this lock; one at a time keeps the file consistent. */
@@ -1178,15 +1304,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   ): Promise<TaskSharing & { started: number }> {
     return exclusive(async () => {
       const stored = await readLinks(projectId, accountId);
-      const tasks = await projectTaskSessions(stored);
+      const localProjectId = stored.localProjectId;
+      if (!localProjectId) throw new CollabError("not_found", "这个项目里没有这条任务");
+
+      const tasks = await listMemmyTaskSessions(localProjectId);
       const key = sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId });
       if (!tasks.some((task) => task.conversationId === conversationId)) {
-        // A freshly created task has no session file yet: accept it when the local project matches, and after being
-        // listed it joins with the first message.
+        // The first message may write the session after the directory listing. Include it in this upload if it
+        // belongs to the project. If it has not been written yet, keep the choice for the next sync.
         const records = await readSessionRecords(join(agentSessionsDir, `websocket_${conversationId}.jsonl`));
-        if (records || !stored.localProjectId) {
+        if (records && (records.projectId !== localProjectId || records.conversationId !== conversationId)) {
           throw new CollabError("not_found", "这个项目里没有这条任务");
         }
+        if (records) tasks.push(toMemmyTaskSession(records));
       }
 
       if (shared) {
@@ -1224,14 +1354,17 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       ? isTaskShared(stored, session.conversationId)
       : covered.has(sessionKey(session)));
     return inScope
-      // Sessions in the archive are included: the body is decompressed on demand before the upload (see the archive
-      // reading in local-session-reader).
+      // Sessions that survive only compressed are included: the body is decompressed on demand before the upload (see
+      // the compressed reading in local-session-reader). Sessions the person archived in Codex never reach this list,
+      // and an already shared one keeps its cloud copy instead of being uploaded again.
       .sort((left, right) => (Date.parse(right.updatedAt) || 0) - (Date.parse(left.updatedAt) || 0))
       .slice(0, sessionsPerMember)
       .filter((session) => {
         const synced = stored.synced[sessionKey(session)];
+        const staleClaudeSnapshot = session.sourceId === CLAUDE_CODE_SOURCE_ID
+          && (synced?.claudeTranscriptRevision ?? 0) < CLAUDE_TRANSCRIPT_REVISION;
         // A retitled session needs a new upload even when its turns did not change: the board shows the title.
-        return !synced || isNewer(session.updatedAt, synced.updatedAt) || session.title !== synced.title;
+        return !synced || staleClaudeSnapshot || isNewer(session.updatedAt, synced.updatedAt) || session.title !== synced.title;
       });
   }
 
@@ -1267,7 +1400,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
             updatedAt: session.updatedAt,
             groupId: session.group?.id ?? null,
             // The listed title is what the next sync compares against, so a retitled session uploads once more.
-            title: session.title
+            title: session.title,
+            ...(session.sourceId === CLAUDE_CODE_SOURCE_ID ? { claudeTranscriptRevision: CLAUDE_TRANSCRIPT_REVISION } : {})
           };
           result.uploaded += 1;
         } catch (error) {
@@ -1396,9 +1530,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         load = readLocal((reader) => reader.readMany({ sourceId: session.sourceId, conversationIds: chunk }))
           .then((data) => {
             const byId = new Map<string, PreloadedSession>(data.sessions.map((raw) => [raw.conversationId, record(raw)] as const));
-            // An implementation without the archived field (the cloud memory service) reports nothing archived and
-            // falls back to the old missing handling.
-            for (const conversationId of data.archived ?? []) byId.set(conversationId, "archived");
+            // An implementation without the unreadable field (the cloud memory service) reports nothing unreadable
+            // and falls back to the old missing handling.
+            for (const conversationId of data.unreadable ?? []) byId.set(conversationId, "unreadable");
             return byId;
           })
           // A failed batch: its sessions are read one by one instead.
@@ -1428,7 +1562,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     if (preloaded === "missing") {
       throw new CollabError("not_found", "本机已找不到该任务");
     }
-    if (preloaded === "archived") {
+    if (preloaded === "unreadable") {
       throw new CollabError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
     }
     const local = preloaded
@@ -1450,17 +1584,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const records = await readSessionRecords(path);
       if (!records) continue;
       if (records.projectId !== localProjectId) continue;
-      sessions.push({
-        sourceId: MEMMY_SOURCE_ID,
-        agentName: "Memmy",
-        conversationId: records.conversationId,
-        title: records.title,
-        lastQuestion: records.lastQuestion,
-        workspacePath: records.workspacePath,
-        group: null,
-        updatedAt: records.updatedAt,
-        turnCount: records.turns.length
-      });
+      sessions.push(toMemmyTaskSession(records));
     }
     return sessions;
   }
@@ -1536,7 +1660,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   }
 
   async function readCloudSessionListing(projectId: string): Promise<CloudSessionListing | null> {
-    const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions`);
+    // One flat list of the project's most recent sessions, not the board's member window: `complete` is decided by
+    // comparing this against `project.sessionCount`, and a window of five rows per member would never match.
+    const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions?recent=${LISTED_SESSIONS_LIMIT}`);
     const project = record(data.project);
     if (text(project.id) !== projectId || !Array.isArray(data.sessions)) return null;
     const listed = data.sessions.map((item) => text(record(item).id));
@@ -1582,6 +1708,28 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       });
       if (!current?.complete || current.ids.has(cloudSessionId)) throw error;
     }
+  }
+
+  /** Clear confirmed removals in one links write so the next sync keeps them out of the project. */
+  async function forgetRemovedSessions(projectId: string, accountId: string, sessionIds: ReadonlySet<string>): Promise<void> {
+    if (!sessionIds.size) return;
+    await exclusive(async () => {
+      const stored = await readLinks(projectId, accountId);
+      const entries = Object.entries(stored.synced).filter(([, synced]) => sessionIds.has(synced.cloudSessionId));
+      if (!entries.length) return;
+      const removedKeys = new Set(entries.map(([key]) => key));
+      stored.sessions = stored.sessions.filter((link) => !removedKeys.has(sessionKey(link)));
+      for (const [key, synced] of entries) {
+        const { sourceId, conversationId } = parseSessionKey(key);
+        delete stored.synced[key];
+        if (sourceId === MEMMY_SOURCE_ID && !stored.removedSessions.includes(conversationId)) {
+          stored.removedSessions.push(conversationId);
+        }
+        const group = stored.groups.find((link) => link.sourceId === sourceId && link.groupId === synced.groupId);
+        if (group && !group.excluded.includes(conversationId)) group.excluded.push(conversationId);
+      }
+      await writeLinks(stored);
+    });
   }
 
   function linksPath(projectId: string): string {
@@ -1779,18 +1927,21 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
    * computer drops the links, stops syncing and clears caches left by older versions; the local projects, tasks
    * and files are kept. Rejoining does not restore the deleted tasks automatically.
    */
-  async function stillJoined(projects: StoredLinks[]): Promise<StoredLinks[]> {
-    if (!projects.length) return projects;
-    const data = await cloud("/projects").catch(() => null);
-    if (!data) return projects;
-    noteSessionsPerMember(record(data));
-    const joined = new Set(list(data.projects).map((project) => text(record(project).id)));
-    const kept: StoredLinks[] = [];
-    for (const stored of projects) {
-      if (joined.has(stored.projectId)) {
-        kept.push(stored);
-        continue;
-      }
+  /**
+   * Drops the links of projects a listing no longer has for this account.
+   *
+   * Being removed by the owner, stopping the share on another computer, or an interrupted unshare leaves this
+   * computer pointing at a project the cloud no longer has. The sidebar then lists the local project as a plain one
+   * (the badge comes from the cloud list) while the removal guard reads the leftover and refuses to remove it,
+   * naming a "stop sharing" entry the interface does not show. Every successful listing passes its ids here, so the
+   * leftover is cleared as soon as the list is read, whatever the agent-access setting is.
+   *
+   * @param accountId The account whose stray links are cleared.
+   * @param joinedIds Project ids the cloud still lists for that account.
+   */
+  async function pruneLeftProjects(accountId: string, joinedIds: ReadonlySet<string>): Promise<void> {
+    for (const stored of await readAllLinks(accountId)) {
+      if (joinedIds.has(stored.projectId)) continue;
       try {
         await releaseBinding(stored.projectId, stored.accountId, "leave");
         await forgetInstructions(stored.projectId);
@@ -1799,7 +1950,17 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         console.warn(`Project links not cleared after leaving ${stored.projectId}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    return kept;
+  }
+
+  async function stillJoined(projects: StoredLinks[], accountId: string): Promise<StoredLinks[]> {
+    if (!projects.length) return projects;
+    const data = await cloud("/projects").catch(() => null);
+    // A failed listing must not look like being removed everywhere: keep every project and clear nothing.
+    if (!data) return projects;
+    noteSessionsPerMember(record(data));
+    const joined = new Set(list(data.projects).map((project) => text(record(project).id)));
+    await pruneLeftProjects(accountId, joined);
+    return projects.filter((stored) => joined.has(stored.projectId));
   }
 
   function requireInviteCode(reference: string): string {
@@ -1828,6 +1989,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       lastQuestion: text(session.lastQuestion),
       // On your own sessions your nickname is what other members see, so show the same name here.
       memberName: (mine ? options.getAccount()?.memberName?.trim() : "") || text(session.memberName),
+      // Account ids are strings throughout: snowflake ids do not survive a round trip through a JS number.
+      memberId: session.memberId === undefined || session.memberId === null ? null : String(session.memberId),
       mine,
       source: text(session.source),
       turnCount: number(session.turnCount),
@@ -2171,6 +2334,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       // The quota arrives with the project list: it is recorded on every listing, so a full sync does not wait for it.
       noteSessionsPerMember(record(data));
       const projects = list(data.projects).map(toProject);
+      // The same listing tells this computer which shared projects it is no longer in; clearing them here keeps the
+      // sidebar from listing a leftover as a plain local project that cannot be removed.
+      await pruneLeftProjects(account.accountId, new Set(projects.map((project) => project.id)));
       // Each project's local working project is recorded on this computer, next to its session links.
       const bound = await Promise.all(projects.map(async (project) => {
         const stored = await readLinks(project.id, account.accountId);
@@ -2329,13 +2495,18 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     listSessions,
 
     async candidateSessions(projectId, input = {}) {
-      // The same page the board reads, so the @ menu can only offer what this project holds.
-      const { sessions } = await listSessions(projectId, {
-        ...(input.query ? { query: input.query } : {}),
-        offset: 0,
-        limit: input.limit ?? CANDIDATE_LIMIT
-      });
-      return { sessions };
+      const limit = input.limit ?? CANDIDATE_LIMIT;
+      // A keyword here searches the whole project, not the member window the board loaded; take the first `limit`.
+      if (input.query) {
+        const page = await listSessions(projectId, { query: input.query, limit });
+        return { sessions: page.sessions.slice(0, limit) };
+      }
+      // Without a keyword the @ menu wants the project's most recent tasks, not five per member: this reads
+      // straight in that order instead of going through the member window.
+      const account = requireAccount();
+      const stored = await readLinks(projectId, account.accountId);
+      const data = await cloud(`/projects/${encodeURIComponent(projectId)}/sessions?recent=${limit}`);
+      return { sessions: list(data.sessions).map((raw) => withLocalConversation(stored, withLink(raw))) };
     },
 
     async readSessionDetail(sessionId) {
@@ -2704,14 +2875,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         const projects = await readAllLinks(account.accountId);
         // One board only waits for its own project: syncing the others first is what made opening a board slow.
         // A board only opens on a project the person is in, so only the full sync checks membership.
-        const scoped = projectId ? projects.filter((stored) => stored.projectId === projectId) : await stillJoined(projects);
-        for (const stored of scoped) {
-          const tasks = await projectTaskSessions(stored);
-          if (!tasks.length) continue;
-          const { result, synced } = await uploadPending(stored, tasks);
-          await recordUploaded(stored.projectId, account.accountId, synced);
-          total.uploaded += result.uploaded;
-          total.failed += result.failed;
+        const scoped = projectId
+          ? projects.filter((stored) => stored.projectId === projectId)
+          : await stillJoined(projects, account.accountId);
+        for (const { projectId: id } of scoped) {
+          await writeProjectSessions(id, async () => {
+            const stored = await readLinks(id, account.accountId);
+            const tasks = await projectTaskSessions(stored);
+            if (!tasks.length) return;
+            const { result, synced } = await uploadPending(stored, tasks);
+            await recordUploaded(id, account.accountId, synced);
+            total.uploaded += result.uploaded;
+            total.failed += result.failed;
+          });
         }
         return total;
       });
@@ -2726,7 +2902,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         // already in a project is touched.
         const access = await (options.agentAccess?.() ?? PERMISSIVE_AGENT_ACCESS);
         if (!access.granted) return total;
-        const projects = await stillJoined(await readAllLinks(account.accountId));
+        const projects = await stillJoined(await readAllLinks(account.accountId), account.accountId);
         if (!projects.length) return total;
         // The Memory service only holds the other agents' sessions; Memmy's own tasks must still sync without it.
         // A cached list is enough here: forcing a rescan every minute would re-walk every agent's history.
@@ -2735,41 +2911,50 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         const local = await listLocalSessions({ limit: MAX_LOCAL_SESSIONS })
           .then((listing) => listing.sessions)
           .catch(() => []);
-        for (const stored of projects) {
-          // Tasks of an agent the user added follow its local record file: when the file changed it is updated from
-          // the file first and then goes through the normal upload.
-          const bound = await syncBoundRecords(stored.projectId, account.accountId, access.disabledAgents);
-          const { result, synced } = await uploadPending(stored, [...local, ...await projectTaskSessions(stored)]);
-          await recordUploaded(stored.projectId, account.accountId, synced);
-          total.uploaded += result.uploaded + bound.uploaded;
-          total.failed += result.failed + bound.failed;
+        for (const { projectId } of projects) {
+          await writeProjectSessions(projectId, async () => {
+            const bound = await syncBoundRecords(projectId, account.accountId, access.disabledAgents);
+            const stored = await readLinks(projectId, account.accountId);
+            const { result, synced } = await uploadPending(stored, [...local, ...await projectTaskSessions(stored)]);
+            await recordUploaded(projectId, account.accountId, synced);
+            total.uploaded += result.uploaded + bound.uploaded;
+            total.failed += result.failed + bound.failed;
+          });
         }
         return total;
       });
     },
 
-    async removeSession(projectId, sessionId) {
-      await deleteCloudSession(projectId, sessionId);
+    removeSession(projectId, sessionId) {
       const account = options.getAccount();
-      if (account) {
-        // Otherwise the next sync would upload it again: drop the session link, or exclude it from its group.
-        await exclusive(async () => {
-          const stored = await readLinks(projectId, account.accountId);
-          const entry = Object.entries(stored.synced).find(([, synced]) => synced.cloudSessionId === sessionId);
-          if (!entry) return;
-          const [key, synced] = entry;
-          const { sourceId, conversationId } = parseSessionKey(key);
-          delete stored.synced[key];
-          if (sourceId === MEMMY_SOURCE_ID && !stored.removedSessions.includes(conversationId)) {
-            stored.removedSessions.push(conversationId);
+      return writeProjectSessions(projectId, async () => {
+        await deleteCloudSession(projectId, sessionId);
+        if (account) await forgetRemovedSessions(projectId, account.accountId, new Set([sessionId]));
+        return { ok: true };
+      });
+    },
+
+    removeSessions(projectId, sessionIds) {
+      const account = requireAccount();
+      return writeProjectSessions(projectId, async () => {
+        const ids = [...new Set(sessionIds)];
+        const result: CollabSessionDeletion = { removed: [], failed: [] };
+        let next = 0;
+        const workers = Array.from({ length: Math.min(SESSION_DELETE_CONCURRENCY, ids.length) }, async () => {
+          while (next < ids.length) {
+            const id = ids[next++]!;
+            try {
+              await deleteCloudSession(projectId, id);
+              result.removed.push(id);
+            } catch (error) {
+              result.failed.push({ id, message: error instanceof Error ? error.message : String(error) });
+            }
           }
-          stored.sessions = stored.sessions.filter((link) => sessionKey(link) !== key);
-          const group = stored.groups.find((link) => link.sourceId === sourceId && link.groupId === synced.groupId);
-          if (group && !group.excluded.includes(conversationId)) group.excluded.push(conversationId);
-          await writeLinks(stored);
         });
-      }
-      return { ok: true };
+        await Promise.all(workers);
+        await forgetRemovedSessions(projectId, account.accountId, new Set(result.removed));
+        return result;
+      });
     },
 
     async searchSessions(input) {
@@ -3191,6 +3376,20 @@ interface MemmySessionRecords {
   turns: CollabSessionTurn[];
 }
 
+function toMemmyTaskSession(records: MemmySessionRecords): LocalAgentSession {
+  return {
+    sourceId: MEMMY_SOURCE_ID,
+    agentName: "Memmy",
+    conversationId: records.conversationId,
+    title: records.title,
+    lastQuestion: records.lastQuestion,
+    workspacePath: records.workspacePath,
+    group: null,
+    updatedAt: records.updatedAt,
+    turnCount: records.turns.length
+  };
+}
+
 /**
  * The memmy-agent data directory, using the same environment variables as its `getDataDir()`: an explicitly
  * given data directory, the directory of the config file, and finally Memmy's home directory (`~/.memmy`).
@@ -3355,6 +3554,7 @@ function parseStoredLinks(content: string): StoredLinks | null {
         updatedAt: text(entry.updatedAt),
         groupId: nullableText(entry.groupId),
         ...(nullableText(entry.title) === null ? {} : { title: text(entry.title) }),
+        ...(typeof entry.claudeTranscriptRevision === "number" ? { claudeTranscriptRevision: entry.claudeTranscriptRevision } : {}),
         // A task bound to a local record file must survive a read, otherwise the next sync stops following the file.
         ...(sourcePath && text(source.reader)
           ? {
@@ -3577,7 +3777,7 @@ function toLocalSession(raw: unknown): LocalAgentSession {
     group: toGroup(session.group),
     updatedAt: text(session.updatedAt),
     turnCount: number(session.turnCount),
-    ...(session.archived === true ? { archived: true } : {})
+    ...(session.compressed === true ? { compressed: true } : {})
   };
 }
 

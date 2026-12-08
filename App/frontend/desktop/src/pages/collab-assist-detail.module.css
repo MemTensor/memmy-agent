@@ -233,11 +233,12 @@
   cursor: default;
 }
 
+/* Filled with the accent color rather than heavier type: at this size a bold label reads as a link or a warning
+   rather than the one calm default, and the fill already carries the weight. */
 .buttonPrimary {
   border-color: var(--color-action-sky, #5cbfae);
   background: var(--color-action-sky, #5cbfae);
   color: #fff;
-  font-weight: 600;
 }
 
 /* Confirm card: she authorized during this same investigation, no time-limited grant is active now, so further

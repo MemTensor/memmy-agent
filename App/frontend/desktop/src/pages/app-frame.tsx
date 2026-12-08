@@ -49,7 +49,10 @@ import {
 } from "../app/collab-projects-store.js";
 import { collabEnabledFor } from "../app/collab-mode.js";
 import { registerDemoAskSurface } from "../app/collab-demo-ask.js";
-import { projectOperationErrorMessageKey } from "../app/project-operation-error.js";
+import {
+  projectOperationErrorMessageKey,
+  projectSharedElsewhereMessage
+} from "../app/project-operation-error.js";
 import { demoCleanupBaseline, demoSessionKey, demoTasksToRemove, removeDemoTasks } from "../app/collab-demo-cleanup.js";
 import {
   demoGuideBoundLocalProject,
@@ -71,7 +74,11 @@ import { Tooltip } from "../components/tooltip.js";
 import type { MessageKey, MessageValues } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { useOptionalUpdateCoordinator, type UpdateCoordinatorValue } from "../app/update-coordinator.js";
-import type { MemmyAgentProject, WebuiSessionTarget } from "../api/memmy-agent-client.js";
+import type {
+  MemmyAgentProject,
+  MemmyAgentRequestErrorData,
+  WebuiSessionTarget
+} from "../api/memmy-agent-client.js";
 import { getLegalLinkUrl } from "../legal/legal-links.js";
 import { useTaskBus } from "../lib/task-bus.js";
 import { agentActions, appActions, createAgentOperationError } from "../state/app-actions.js";
@@ -1551,26 +1558,38 @@ export function AppFrame(props: AppFrameProps) {
     }
     const operationId = `project-delete-${crypto.randomUUID()}`;
     setProjectMutationId(operationId);
+    // A leftover binding of this account is cleared by re-reading the cloud list once, so the removal is retried a
+    // single time instead of telling the person to stop sharing something the sidebar does not show.
+    let repairedStaleBinding = false;
     try {
-      const result = await taskStateCoordinator.mutateProject({
-        kind: "delete",
-        projectId
-      });
-      if (result.status !== "committed") {
-        setRemoveProjectError(projectOperationErrorText(
-          result.status === "rejected" ? result.code : "network_unavailable"
-        ));
+      while (true) {
+        const result = await taskStateCoordinator.mutateProject({
+          kind: "delete",
+          projectId
+        });
+        if (result.status === "rejected" && result.code === "project_shared_stale" && !repairedStaleBinding && collabClient) {
+          repairedStaleBinding = true;
+          await loadCollabProjects(collabClient).catch(() => undefined);
+          continue;
+        }
+        if (result.status !== "committed") {
+          setRemoveProjectError(projectOperationErrorText(
+            result.status === "rejected" ? result.code : "network_unavailable",
+            result.status === "rejected" ? result.data : undefined
+          ));
+          return;
+        }
+        taskBus.removeTasksBySessionIds(result.deletedSessionKeys.flatMap((key) => [
+          key,
+          clients.memmyAgent.sessionKeyToChatId(key)
+        ]));
+        setRemoveProjectId(null);
+        // Nothing can be said on the board after deleting the last project: skip the empty state and go straight to a
+        // new session page.
+        if (state.agent.projects.every((project) => project.id === projectId) && currentPathRef.current === "/collab") {
+          dispatch(appActions.navigate("/main"));
+        }
         return;
-      }
-      taskBus.removeTasksBySessionIds(result.deletedSessionKeys.flatMap((key) => [
-        key,
-        clients.memmyAgent.sessionKeyToChatId(key)
-      ]));
-      setRemoveProjectId(null);
-      // Nothing can be said on the board after deleting the last project: skip the empty state and go straight to a
-      // new session page.
-      if (state.agent.projects.every((project) => project.id === projectId) && currentPathRef.current === "/collab") {
-        dispatch(appActions.navigate("/main"));
       }
     } catch (error) {
       setRemoveProjectError(projectOperationErrorText(error));
@@ -1585,12 +1604,16 @@ export function AppFrame(props: AppFrameProps) {
    * here, since they apply in place and have nowhere to show a message. The three with a confirm dialog do not use
    * this; their reason is written back into the dialog (see below).
    */
-  function projectOperationErrorText(error: unknown): string {
+  function projectOperationErrorText(error: unknown, data?: MemmyAgentRequestErrorData): string {
     const code = typeof error === "string"
       ? error
       : error instanceof MemmyAgentRequestError
         ? error.code
         : null;
+    if (code === "project_shared_elsewhere" || code === "project_shared_stale") {
+      const named = projectSharedElsewhereMessage(data?.sharedProject, t);
+      if (named) return named;
+    }
     return t(projectOperationErrorMessageKey(code));
   }
 

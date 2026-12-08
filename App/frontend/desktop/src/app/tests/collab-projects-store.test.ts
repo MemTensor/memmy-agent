@@ -112,19 +112,34 @@ describe("collab projects store", () => {
     expect(getCollabProjectsSnapshot().projects?.[0]?.name).toBe("更名为 A");
   });
 
-  it("keeps the assist receivers when a single-project view writes the project back", async () => {
+  it("keeps the assist receivers when a response omits the field", async () => {
     const listed: CollabProject = {
       ...project("a"),
       assistReceivers: [{ userId: "8", name: "陈可", mine: false }]
     };
     await loadCollabProjects(clientWith(async () => [listed]));
 
-    // Responses such as the session list, a rename or saving guidelines carry no "who receives assist requests":
-    // writing the project back from them must not empty that list.
+    // An older backend sends no "who receives assist requests" with the session list, a rename or saved guidelines:
+    // writing the project back from such a response must not empty that list.
     replaceCollabProject({ ...project("a"), sessionCount: 3 });
 
     expect(getCollabProjectsSnapshot().projects?.[0]?.assistReceivers).toEqual(listed.assistReceivers);
     expect(getCollabProjectsSnapshot().projects?.[0]?.sessionCount).toBe(3);
+  });
+
+  it("believes an empty receiver list instead of keeping the previous one", async () => {
+    const listed: CollabProject = {
+      ...project("a"),
+      assistReceivers: [{ userId: "8", name: "陈可", mine: false }]
+    };
+    await loadCollabProjects(clientWith(async () => [listed]));
+
+    // Every project view now carries the receivers, so an empty array means the last person switched receiving off.
+    // Keeping the old set here is what left a "request assist" button on screen after nobody could be asked any more.
+    replaceCollabProject({ ...project("a"), assistReceivers: [], sessionCount: 4 });
+
+    expect(getCollabProjectsSnapshot().projects?.[0]?.assistReceivers).toEqual([]);
+    expect(getCollabProjectsSnapshot().projects?.[0]?.sessionCount).toBe(4);
   });
 
   it("finds the cloud record of a local project", () => {

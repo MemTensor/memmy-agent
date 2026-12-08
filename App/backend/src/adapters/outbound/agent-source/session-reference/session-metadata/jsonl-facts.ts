@@ -38,6 +38,8 @@ export interface ConversationFact {
   conversationId: string;
   /** Questions asked, in the order the rows appeared. */
   questions: QuestionFact[];
+  /** A copied prefix that contributes turns but not a title, last question or activity time. */
+  inheritedQuestions?: QuestionFact[];
   /** The latest time any of its messages carried. */
   updatedAt: string;
 }
@@ -73,12 +75,15 @@ export interface FileFacts {
    * record, and that record is often assistant text or tool output.</p>
    */
   fileUpdatedAt: string;
+  /** Source-specific observer state needed when an existing file grows. */
+  observerState?: unknown;
 }
 
 /** What a source's rows report as they stream past. */
 export interface FactSink {
   /** What a person typed; only counted when it survives the injected-context filters. */
   user(conversationId: string, content: string, createdAt: string): void;
+  inheritedUser(conversationId: string, content: string, createdAt: string): void;
   /** Any other message the scan would emit; it only moves the conversation's time. */
   message(conversationId: string, createdAt: string): void;
   /** A title record: `null` for one that names the whole file. */
@@ -227,7 +232,11 @@ function settleFileUpdatedAt(facts: FileFacts): void {
 function cloneFileFacts(facts: FileFacts): FileFacts {
   return {
     ...facts,
-    conversations: new Map([...facts.conversations].map(([conversationId, fact]) => [conversationId, { ...fact, questions: [...fact.questions] }])),
+    conversations: new Map([...facts.conversations].map(([conversationId, fact]) => [conversationId, {
+      ...fact,
+      questions: [...fact.questions],
+      ...(fact.inheritedQuestions ? { inheritedQuestions: [...fact.inheritedQuestions] } : {})
+    }])),
     titles: new Map(facts.titles)
   };
 }
@@ -449,9 +458,11 @@ function observeLine(line: string, sink: FactSink, observer: RowObserver): boole
 }
 
 function createSink(facts: FileFacts, backward: boolean): FactSink {
-  const conversation = (conversationId: string): ConversationFact => {
-    facts.firstConversationId ||= conversationId;
-    facts.lastConversationId = conversationId;
+  const conversation = (conversationId: string, inherited = false): ConversationFact => {
+    if (!inherited) {
+      facts.firstConversationId ||= conversationId;
+      facts.lastConversationId = conversationId;
+    }
     let fact = facts.conversations.get(conversationId);
     if (!fact) {
       fact = { conversationId, questions: [], updatedAt: "" };
@@ -489,6 +500,13 @@ function createSink(facts: FileFacts, backward: boolean): FactSink {
       if (isHumanQuestion(cleanQuestion(question))) {
         facts.humanCount += 1;
       }
+    },
+    inheritedUser(conversationId, content, createdAt) {
+      if (isInternalUserMessage(content)) return;
+      const question = stripInjectedContext(content);
+      if (!question) return;
+      const fact = conversation(conversationId, true);
+      (fact.inheritedQuestions ??= []).push({ question, startedAt: createdAt });
     },
     message(conversationId, createdAt) {
       const fact = conversation(conversationId);
@@ -564,7 +582,11 @@ function mergeSide(merged: FileFacts, side: FileFacts): void {
  * @returns Whether the whole requested range was read; false when the store could not be read at all.
  */
 async function readWholeFile(filePath: string, source: JsonlMetadataSource, facts: FileFacts, fromByte = 0): Promise<boolean> {
-  const observer = source.createObserver(filePath, { seedConversationId: facts.firstConversationId, backward: false });
+  const observer = source.createObserver(filePath, {
+    seedConversationId: facts.firstConversationId,
+    backward: false,
+    ...(facts.observerState === undefined ? {} : { resume: facts.observerState })
+  });
   const sink = createSink(facts, false);
   // Each line is parsed only when it may hold a record of interest: most of the file is tool output, and parsing
   // it would only be to read a timestamp.
@@ -585,6 +607,7 @@ async function readWholeFile(filePath: string, source: JsonlMetadataSource, fact
     // the cache.
     return false;
   }
+  facts.observerState = observer.resume?.();
   return true;
 }
 
@@ -648,6 +671,9 @@ export async function listJsonlSessions(
       builder.workspacePath ??= file.workspacePath;
       if (fact.updatedAt > builder.updatedAt) {
         builder.updatedAt = fact.updatedAt;
+      }
+      if (fact.inheritedQuestions?.length) {
+        builder.inheritedTurns = fact.inheritedQuestions.map(({ question, startedAt }) => ({ question, reply: "", steps: [], startedAt }));
       }
       for (const question of fact.questions) {
         builder.turns.push({ question: question.question, reply: "", steps: [], startedAt: question.startedAt });

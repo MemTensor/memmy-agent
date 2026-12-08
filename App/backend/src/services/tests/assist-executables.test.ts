@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   LOOKUP_DIRS,
@@ -39,6 +39,29 @@ function existsIn(files: readonly string[]): (path: string) => boolean {
 }
 
 describe("findExecutable", () => {
+  const macEnvironment = { HOME: "/Users/example user", PATH: "/opt/homebrew/bin" };
+  const standaloneCodex = "/opt/homebrew/bin/codex";
+  const bundledCodex = "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+
+  it.each([
+    "/Applications/ChatGPT.app",
+    "/Users/example user/Applications/ChatGPT.app",
+    "/Applications/Codex.app"
+  ])("prefers Codex inside %s to the standalone CLI on macOS", (bundle) => {
+    const engine = posix.join(bundle, bundledCodex);
+    expect(findExecutable("codex", macEnvironment, {
+      platform: "darwin",
+      exists: existsIn([engine, standaloneCodex])
+    })).toBe(engine);
+  });
+
+  it("uses the standalone CLI when the macOS app's engine is missing", () => {
+    expect(findExecutable("codex", macEnvironment, {
+      platform: "darwin",
+      exists: existsIn(["/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", standaloneCodex])
+    })).toBe(standaloneCodex);
+  });
+
   it("looks through the PATH directories and the usual places", () => {
     // The command name carries no directory, so it can only be found on PATH and in the usual directories.
     const bin = binWith("memmy-only-here");

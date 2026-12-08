@@ -24,15 +24,18 @@ const ProjectSchema = z.object({
    */
   acceptAssist: z.boolean().nullish().transform((value) => value ?? false),
   /**
-   * Members who turned receiving assist requests on, including the user: they can be asked right now, which is why
-   * the assist page lists their avatars as clickable.
-   * The single-project endpoint omits it and an empty array results.
+   * Members who turned receiving assist requests on, including the user: they can be asked right now.
+   *
+   * <p>Every endpoint that returns a project view now carries this field, so a window opened right after joining sees
+   * the same set as the project list. The difference between "missing" and "empty" matters: missing means an older
+   * backend that never sent it (the client keeps the last known set), while an empty array means nobody receives
+   * requests right now and must be believed, or a button would stay on screen after the last person switched it off.</p>
    */
   assistReceivers: z.array(z.object({
     userId: z.string(),
     name: z.string(),
     mine: z.boolean().nullish().transform((value) => value ?? false)
-  })).nullish().transform((value) => value ?? []),
+  })).nullish().transform((value) => value ?? undefined),
   /**
    * The onboarding demo, carried only by projects with a demo in progress. A `null` or missing value counts as an
    * ordinary project,
@@ -80,6 +83,11 @@ const ProjectSessionSchema = z.object({
   title: z.string(),
   lastQuestion: z.string(),
   memberName: z.string(),
+  /**
+   * Account id of the member who shared this task, as a string: snowflake ids exceed the safe integer range and a
+   * number would lose digits. An old backend omits it and a section then cannot load more.
+   */
+  memberId: z.union([z.string(), z.number()]).nullish().transform((value) => (value === undefined || value === null ? null : String(value))),
   mine: z.boolean(),
   source: z.string(),
   turnCount: z.number(),
@@ -114,7 +122,7 @@ const LocalAgentSessionSchema = z.object({
   turnCount: z.number(),
   /** The session only left the Agent's compressed archive, decompressed on read, failing at upload only when it
   * cannot be opened. Old backends have no such field. */
-  archived: z.boolean().optional()
+  compressed: z.boolean().optional()
 });
 
 const LinksSchema = z.object({
@@ -162,8 +170,18 @@ export const DEFAULT_SESSIONS_PER_MEMBER = 100;
 const ProjectSessionsResponseSchema = z.object({
   project: ProjectSchema,
   sessions: z.array(ProjectSessionSchema),
-  /** Every session matching the query, which may be more than this page. */
+  /** Sessions in this window, which may be fewer than the project holds. */
   total: z.number().optional(),
+  /** Sessions each member has in the project, keyed by userId: the board shows "N more" from this. */
+  memberCounts: z.record(z.string(), z.number()).optional(),
+  /** Members carried so far, and the project's member total: the next "more members" ask starts at `membersLoaded`. */
+  membersLoaded: z.number().optional(),
+  membersTotal: z.number().optional(),
+  hasMoreMembers: z.boolean().optional(),
+  /** One member's section: that person's total and whether rows remain. */
+  memberTotal: z.number().optional(),
+  hasMore: z.boolean().optional(),
+  sessionsPerMemberRow: z.number().optional(),
   /**
    * The quota, adjustable by operations and sent with the list. An old backend that omits it falls back to the
    * default, which must not make the whole list unreadable.
@@ -253,6 +271,10 @@ const SyncProgressSchema = z.object({
   completed: z.number(),
   failed: z.number()
 });
+const SessionDeletionSchema = z.object({
+  removed: z.array(z.string()),
+  failed: z.array(z.object({ id: z.string(), message: z.string() }))
+});
 /** One Memmy session of the project's local folder, as the sync picker lists it. */
 const ProjectTaskSchema = z.object({
   conversationId: z.string(),
@@ -283,6 +305,11 @@ const MemberSchema = z.object({
   /** The signed-in person, labelled "(you)". */
   mine: z.boolean(),
   joinedAt: z.string().nullable(),
+  /**
+   * Whether this member receives assist requests in this project. The cloud has always sent it with the member list;
+   * the board reads it here because that list polls every few seconds, far sooner than the project list.
+   */
+  acceptAssist: z.boolean().nullish().transform((value) => value ?? false),
   /** True on the demo member's row, which the member list marks as official without trusting any userId or nickname. */
   demo: z.boolean().nullish().transform((value) => value ?? false)
 });
@@ -360,6 +387,7 @@ export type CollabSessionTurn = z.infer<typeof SessionTurnSchema>;
 export interface CollabSessionPage {
   project: CollabProject;
   sessions: CollabProjectSession[];
+  /** Sessions in this window. */
   total: number;
   /**
    * Sessions each member may share in one project, sent by the cloud with the list as
@@ -368,6 +396,17 @@ export interface CollabSessionPage {
    * another number.
    */
   sessionsPerMember: number;
+  /** Sessions each member has in this project, keyed by userId: the board turns this into "N more". */
+  memberCounts?: Record<string, number>;
+  /** Members carried so far (skipped included): the next "more members" ask starts here. */
+  membersLoaded?: number;
+  membersTotal?: number;
+  hasMoreMembers?: boolean;
+  /** One member's section: that person's total and whether rows remain after this page. */
+  memberTotal?: number;
+  hasMore?: boolean;
+  /** Rows per member the cloud used, so the board does not assume five. */
+  sessionsPerMemberRow?: number;
 }
 export type CollabSyncProgress = z.infer<typeof SyncProgressSchema>;
 /** A Memmy session of this project's local folder, and whether the project includes it. */
@@ -769,8 +808,20 @@ export interface CollabClient {
    * `chosen` means the person picked the folder, which may already hold their own files and projects.
    */
   ensureWorkingDirectory(projectId: string, name?: string): Promise<{ localDirectory: string; chosen: boolean }>;
-  /** One page of a project's sessions, newest activity first; `total` counts every match. */
-  listSessions(projectId: string, options?: { query?: string; member?: "me" | "others"; offset?: number; limit?: number }): Promise<CollabSessionPage>;
+  /**
+   * One window of a project's sessions: so many members with a few rows each, newest activity first.
+   * `memberId` reads one person's own section, `offsetMembers` moves past members already loaded.
+   */
+  listSessions(projectId: string, options?: {
+    query?: string;
+    member?: "me" | "others";
+    offset?: number;
+    limit?: number;
+    members?: number;
+    perMember?: number;
+    offsetMembers?: number;
+    memberId?: string;
+  }): Promise<CollabSessionPage>;
   /** A session and its turns, for reading it in the app. */
   readSessionDetail(sessionId: string): Promise<{ session: CollabProjectSession; turns: CollabSessionTurn[] }>;
   /**
@@ -820,6 +871,7 @@ export interface CollabClient {
   setTaskSharing(projectId: string, conversationId: string, shared: boolean): Promise<CollabTaskSharing>;
   getSyncProgress(projectId: string): Promise<CollabSyncProgress>;
   removeSession(projectId: string, sessionId: string): Promise<void>;
+  removeSessions(projectId: string, sessionIds: readonly string[]): Promise<z.infer<typeof SessionDeletionSchema>>;
   /**
    * Uploads newly finished Memmy tasks. `tasks` keeps it to those, which needs no agent scan and is what a board
    * opening can afford; the full sync also covers sessions associated from other agents. `projectId` limits the
@@ -1053,6 +1105,10 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       if (options?.member) query.set("member", options.member);
       if (options?.offset !== undefined) query.set("offset", String(options.offset));
       if (options?.limit !== undefined) query.set("limit", String(options.limit));
+      if (options?.members !== undefined) query.set("members", String(options.members));
+      if (options?.perMember !== undefined) query.set("perMember", String(options.perMember));
+      if (options?.offsetMembers !== undefined) query.set("offsetMembers", String(options.offsetMembers));
+      if (options?.memberId !== undefined) query.set("memberId", options.memberId);
       const suffix = query.toString();
       const result = await requestJson({
         config,
@@ -1227,6 +1283,15 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
         path: `/api/collab/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}`,
         schema: OkResponseSchema,
         init: { method: "DELETE" }
+      });
+    },
+
+    async removeSessions(projectId, sessionIds) {
+      return requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/sessions/remove`,
+        schema: SessionDeletionSchema,
+        body: { sessionIds }
       });
     },
 

@@ -18,6 +18,8 @@ export interface SessionBuilder {
   workspacePath: string | null;
   updatedAt: string;
   turns: LocalSessionTurn[];
+  /** A fork's copied context, excluded from its title, activity and eligibility. */
+  inheritedTurns?: LocalSessionTurn[];
   /** The title the agent generated; the last one seen wins, since an agent may retitle as the work changes. */
   nativeTitle: string;
 }
@@ -99,7 +101,7 @@ export function finishSession(
     workspacePath: builder.workspacePath,
     group: grouper({ workspacePath: builder.workspacePath, conversationId }),
     updatedAt: builder.updatedAt,
-    turns: builder.turns
+    turns: builder.inheritedTurns?.length ? [...builder.inheritedTurns, ...builder.turns] : builder.turns
   };
 }
 

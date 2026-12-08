@@ -95,6 +95,15 @@ describe("assistRunnable", () => {
     expect(assistRunnable("codex", env, { platform: "win32", exists: () => false, home: tempHome() })).toBe(false);
   });
 
+  it("offers Codex when ChatGPT is installed on macOS without a standalone CLI", () => {
+    const engine = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+    expect(assistRunnable("codex", { PATH: "/usr/bin:/bin" }, {
+      platform: "darwin",
+      exists: (path) => path === engine,
+      home: tempHome()
+    })).toBe(true);
+  });
+
   it("still needs the pi command itself, because its adapter drives pi", () => {
     expect(assistRunnable("pi", { PATH: "/usr/bin:/bin" } as NodeJS.ProcessEnv, { home: tempHome() })).toBe(false);
     expect(assistRunnable("pi", { PATH: binWith("pi") } as NodeJS.ProcessEnv, { home: tempHome() })).toBe(true);
