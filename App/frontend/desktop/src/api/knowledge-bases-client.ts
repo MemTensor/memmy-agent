@@ -1,8 +1,11 @@
 /**
- * 添加知识库到项目时的候选列表：只读本人的知识库设置，取库名、id 与已有的归属信息。
+ * Candidate list shown when adding a knowledge base to a project: reads only the user's own knowledge base
+ * settings and keeps the name, id and the ownership information already returned.
  *
- * <p>候选只来自本人可访问的库——关联不会带来新的访问权，所以能选的就是本人在知识库页面看得到的那些。
- * 服务未就绪或未登录时返回空列表，弹窗里表现为「暂无可关联的知识库」。</p>
+ * <p>Candidates come only from bases the user can access — linking grants no new access, so the choices are
+ * exactly the ones the user sees on the knowledge base page. When the service is not ready or the user is
+ * not signed in it returns an empty list, which the dialog shows as "no knowledge bases available to
+ * link".</p>
  */
 import type { RuntimeConfig } from "@memmy/local-api-contracts";
 import { z } from "zod";
@@ -15,7 +18,9 @@ const SettingsSchema = z.object({
     name: z.string(),
     shared: z.boolean().optional(),
     sharedByMe: z.boolean().optional(),
-    ownerName: z.string().optional()
+    ownerName: z.string().optional(),
+    /** Visible only because a collaboration project links it, so it cannot be linked again as the user's own base. */
+    viaProject: z.boolean().optional()
   })).nullish().transform((value) => value ?? [])
 });
 
@@ -31,9 +36,12 @@ export async function listKnowledgeBases(config: RuntimeConfig): Promise<Knowled
   try {
     const settings = await requestJson({ config, path: "/api/knowledge/settings", schema: SettingsSchema });
     if (!settings.serviceAvailable) return [];
-    return settings.bases;
+    // Bases brought in through a project are shown as shared, but linking to a project requires ownership or a
+    // share, so they cannot be candidates.
+    return settings.bases.filter((base) => base.viaProject !== true);
   } catch {
-    // 知识库服务不可用时，项目配置里的候选为空，不影响项目本身的其他配置。
+    // With the knowledge base service unavailable the candidates in project settings are empty, which leaves
+    // the rest of the project configuration untouched.
     return [];
   }
 }

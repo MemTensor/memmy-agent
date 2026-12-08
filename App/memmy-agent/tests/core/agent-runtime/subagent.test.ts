@@ -121,7 +121,7 @@ describe("SubagentManager", () => {
       seenBillingTurn = billingScope.getStore()?.turn;
       return new AgentRunResult({ finalContent: "done", messages: [], stopReason: "completed" });
     });
-    sm.announceResult = vi.fn(async () => undefined) as any;
+    const publish = vi.spyOn(sm.bus, "publishInbound");
     const actualModelContext = {
       presetId: "account-default",
       provider: "memmy_account",
@@ -169,6 +169,8 @@ describe("SubagentManager", () => {
     expect(forChild).toHaveBeenCalledTimes(1);
     expect(seenSpec.outputLocation).toBe(forChild.mock.results[0]?.value);
     expect(seenBillingTurn).toEqual(originalTurn);
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ subagentBillingTurn: originalTurn,
+      metadata: expect.objectContaining({ subagentBillingTurnId: originalTurn.id }) }));
     expect(seenSpec.checkpointCallback).toBeTypeOf("function");
     expect(seenSpec.actualModelContext).toEqual(actualModelContext);
     expect(Object.isFrozen(seenSpec.actualModelContext)).toBe(true);

@@ -59,6 +59,8 @@ export const HTTP_STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = Objec
   ASR_FORMAT_UNSUPPORTED: 400,
   RATE_LIMITED: 429,
   REWARD_RATE_LIMITED: 429,
+  collab_assist_not_receiving: 409,
+  collab_assist_safety_rejected: 400,
   plugin_invalid: 400,
   plugin_incompatible: 400,
   plugin_adapter_unsupported: 400,

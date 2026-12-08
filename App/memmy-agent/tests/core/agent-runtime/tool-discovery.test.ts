@@ -27,6 +27,27 @@ describe("tool discovery", () => {
     expect(JSON.parse(state.search({ query, limit: 1 })).tools[0].name).toBe("calendar_events");
   });
 
+  it("activates only the named tool on an exact match, and multiple tools on a keyword match", () => {
+    const state = new ToolDiscovery();
+    const all = [definition("ask_question", "Ask the user a question"), definition("excel_live", "Do not ask again")];
+    state.definitions(all);
+    const exact = JSON.parse(state.search({ query: "  ASK_QUESTION " }));
+    expect(exact.tools.map((tool: { name: string }) => tool.name)).toEqual(["ask_question"]);
+    expect(state.definitions(all).map(definitionName)).toEqual(["tool_search", "ask_question"]);
+
+    const keyword = JSON.parse(state.search({ query: "ask" }));
+    expect(keyword.tools).toHaveLength(2);
+    expect(state.definitions(all).map(definitionName)).toEqual(["tool_search", "ask_question", "excel_live"]);
+  });
+
+  it("reports an exact match that exceeds the budget without activating another tool", () => {
+    const state = new ToolDiscovery();
+    const all = [definition("ask_question", "question ".repeat(20_000)), definition("excel_live", "Do not ask again")];
+    state.definitions(all, 1_500);
+    expect(JSON.parse(state.search({ query: "ask_question", limit: 8 }))).toMatchObject({ tools: [], omittedForBudget: 1 });
+    expect(state.definitions(all, 1_500).map(definitionName)).toEqual(["tool_search"]);
+  });
+
   it("resets on compaction, isolates sessions and does not persist activation on recovery", () => {
     const session = { lastConsolidated: 0, metadata: {} as Record<string, any> };
     const state = sessionToolDiscovery(session);

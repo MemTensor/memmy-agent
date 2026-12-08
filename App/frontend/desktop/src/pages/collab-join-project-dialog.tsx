@@ -1,15 +1,15 @@
-import { Cloud, Folder, X } from "lucide-react";
+import { Folder, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createHttpCollabClient, type CollabClient, type CollabInvitePreview, type CollabProject } from "../api/collab-client.js";
 import { useOptionalApiClients } from "../app/providers.js";
 import { Button } from "../components/button.js";
+import { CollabResultToast, type CollabResult } from "../components/collab-result-toast.js";
 import { Modal } from "../components/modal.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { isComposingKeyboardEvent } from "../utils/keyboard.js";
 import { memberColor } from "./collab-member-color.js";
 import styles from "./collab-page.module.css";
 
-const TOAST_MS = 2_400;
 /** Avatars on the project card; the prototype shows three. */
 const CARD_AVATARS = 3;
 
@@ -19,18 +19,29 @@ export function CollabJoinProjectDialog(props: {
   onClose: () => void;
   /** The person is in the project; the caller makes its local project and opens the board. */
   onJoined: (project: CollabProject) => void;
-  /** 申请已提交。调用方把它放进侧边栏，显示项目名称和「申请中」。 */
+  /** The application has been submitted. The caller puts it in the sidebar and shows the project name with "pending". */
   onApplied?: (application: { projectId: string; projectName: string }) => void;
-  /** 加入时改了昵称：调用方把账号状态一并更新，界面上的名字立刻跟着变。 */
+  /**
+   * The nickname was changed while joining: the caller updates the account state as well, so the name on screen
+   * changes immediately.
+   */
   onNicknameChanged?: (nickname: string) => void;
-  /** 深链接带进来的邀请码：打开即预填并预览。 */
+  /** Invite code carried by a deep link: prefilled and previewed as soon as the dialog opens. */
   initialReference?: string;
 }) {
   // Rendered by AppFrame, which also runs in tests and error states without providers.
   const { clients } = useOptionalApiClients();
   const collab = useMemo(() => (clients ? createHttpCollabClient(clients.runtimeConfig) : null), [clients]);
   if (!collab) return null;
-  return <JoinProjectModal {...props} collab={collab} />;
+  return (
+    <JoinProjectModal
+      {...props}
+      collab={collab}
+      // The name this computer shows comes from the local account profile, so a nickname typed while joining has to
+      // be written back into the account and not only into the membership row in the cloud.
+      persistNickname={(nickname) => clients!.account.updateProfile({ nickname })}
+    />
+  );
 }
 
 /**
@@ -43,13 +54,22 @@ export function JoinProjectModal(props: {
   onClose: () => void;
   onJoined: (project: CollabProject) => void;
   onApplied?: (application: { projectId: string; projectName: string }) => void;
-  /** 加入时改了昵称：调用方把账号状态一并更新，界面上的名字立刻跟着变。 */
+  /**
+   * The nickname was changed while joining: the caller updates the account state as well, so the name changes
+   * immediately.
+   */
   onNicknameChanged?: (nickname: string) => void;
   /**
-   * 带着邀请码打开：浏览器里的邀请链接经 memmy://invite/<code> 拉起桌面端时用。
-   * 直接预填并预览，用户点开链接就是想加入，不必再粘贴一次。
+   * Opened with an invite code: this is how the invite link in the browser launches the desktop app through
+   * memmy://invite/<code>. It prefills and previews directly, since someone who clicked the link wants to join and
+   * should not paste it again.
    */
   initialReference?: string;
+  /**
+   * Saves the nickname into the signed-in account: the cloud join call renames the member, while everything shown on
+   * this computer reads the local account profile. Without this step the two disagree until the next sign-in.
+   */
+  persistNickname?: (nickname: string) => Promise<unknown>;
 }) {
   const { t } = useTranslation();
   const [reference, setReference] = useState("");
@@ -57,15 +77,22 @@ export function JoinProjectModal(props: {
   const [directory, setDirectory] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** 加入时顺手改的昵称：留空就沿用账号原来的名字，所以不给默认值。 */
+  /** Nickname changed while joining: empty means keep the account name, so no default value is prefilled. */
   const [nickname, setNickname] = useState("");
-  /** 加入被拒的原因（重名、成员已满）就写在字段下：它们都是这次提交里能改的东西。 */
+  /**
+   * Reasons the join can be refused (duplicate name, member limit) are written under the field: both are things this
+   * submission can fix.
+   */
   const [joinError, setJoinError] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * Join result (joined / request submitted): a result card centered at the top, which stays on screen after the
+   * dialog closes.
+   */
+  const [result, setResult] = useState<CollabResult | null>(null);
+  const dismissResult = useCallback(() => setResult(null), []);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  /** 预览一条邀请：手动粘贴与深链接带进来走同一条路。 */
+  /** Preview an invite: manual paste and the deep link both go through the same path. */
   const loadInvite = useCallback(async (value: string) => {
     const text = value.trim();
     if (!text) return;
@@ -92,19 +119,24 @@ export function JoinProjectModal(props: {
     if (initialReference) void loadInvite(initialReference);
   }, [props.open, initialReference, loadInvite]);
 
-  useEffect(() => () => {
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-  }, []);
-
-  function showToast(message: string) {
-    setToast(message);
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), TOAST_MS);
-  }
-
   async function readInvite() {
     if (!reference.trim() || busy) return;
     await loadInvite(reference);
+  }
+
+  /**
+   * Writes the nickname into the account. A failure does not undo the join, which the cloud has already accepted:
+   * it is reported on the result card instead, and the name can be changed in Settings.
+   */
+  async function saveNickname(value: string): Promise<boolean> {
+    // A caller without an account client (previews and tests) has nothing to write to.
+    if (!props.persistNickname) return true;
+    try {
+      await props.persistNickname(value);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async function chooseDirectory() {
@@ -120,21 +152,29 @@ export function JoinProjectModal(props: {
     try {
       const wanted = nickname.trim();
       const result = await props.collab.joinProject(reference.trim(), directory ?? undefined, wanted || undefined);
-      // 昵称已在云端写进去了：先把本地的账号状态改掉，界面上的名字不用等刷新。
-      if (wanted) props.onNicknameChanged?.(wanted);
+      // The cloud already holds the new name; this computer has to hold it too, or the sidebar, the board and the
+      // avatars keep the old one.
+      const saved = wanted ? await saveNickname(wanted) : true;
+      if (wanted && saved) props.onNicknameChanged?.(wanted);
+      const nameNote = saved ? t("collab.join.joinedBody") : t("collab.join.nicknameNotSaved");
       if (result.status === "pending") {
         props.onApplied?.({ projectId: result.projectId, projectName: preview.projectName });
         props.onClose();
-        showToast(t("collab.join.applied"));
+        setResult(saved
+          ? { tone: "success", title: t("collab.join.applied") }
+          : { tone: "warning", title: t("collab.join.applied"), body: nameNote });
         return;
       }
       if (result.project) {
         props.onClose();
-        showToast(t("collab.join.joined", { name: result.project.name }));
+        setResult(saved
+          ? { tone: "success", title: t("collab.join.joined", { name: result.project.name }), body: t("collab.join.joinedBody") }
+          : { tone: "warning", title: t("collab.join.joined", { name: result.project.name }), body: nameNote });
         props.onJoined(result.project);
       }
     } catch (cause) {
-      // 加入阶段能改的错（比如成员满了）写在字段下面，别的错误留在弹窗底部。
+      // Errors this step can fix (a full member list, for example) go under the field; other errors stay at the
+      // bottom of the dialog.
       const message = messageOf(cause);
       if (nickname.trim()) setJoinError(message);
       else setError(message);
@@ -144,7 +184,8 @@ export function JoinProjectModal(props: {
   }
 
   const pending = preview?.status === "pending";
-  // 已成员也显示「加入」：从邀请链接进来的人看到的就是加入这个动作，点下去直接打开项目。
+  // Existing members also see "join": someone arriving from an invite link is there to join, and clicking goes
+  // straight to the project.
   const primaryLabel = !preview
     ? t("collab.join.next")
     : pending
@@ -188,7 +229,6 @@ export function JoinProjectModal(props: {
         {preview ? (
           <>
             <div className={styles.joinCard}>
-              <span className={styles.joinCardIcon} aria-hidden="true"><Cloud size={20} /></span>
               <span className={styles.joinCardName}>{preview.projectName}</span>
               <span className={styles.avatarStack} aria-label={preview.memberNames.join("、")}>
                 {preview.memberNames.slice(0, CARD_AVATARS).map((name, index) => (
@@ -213,7 +253,7 @@ export function JoinProjectModal(props: {
                   disabled={pending}
                   onChange={(event) => {
                     setNickname(event.target.value);
-                    // 改了字就把上一次的错误收起来：重名与否要看新输入的名字。
+                    // Any edit clears the previous error: whether the name duplicates another depends on the new input.
                     if (joinError) setJoinError(null);
                   }}
                 />
@@ -237,8 +277,9 @@ export function JoinProjectModal(props: {
             )}
           </>
         ) : (
-          // 第一步只给一个输入框：标题已经说了是加入项目，再写一行「邀请链接」是重复标签。
-          // 可访问名由 aria-label 提供，不靠视觉标签。
+          // Step one offers a single input: the title already says this is about joining a project, so an "invite
+          // link" label would repeat it.
+          // The accessible name comes from aria-label, not from a visible label.
           <label className={styles.field}>
             <input
               ref={inputRef}
@@ -247,7 +288,8 @@ export function JoinProjectModal(props: {
               placeholder={t("collab.join.pastePlaceholder")}
               onChange={(event) => setReference(event.target.value)}
               onKeyDown={(event) => {
-                // 回车确认输入法候选词时不要当成“读邀请”；粘贴链接本身不经过输入法。
+                // Do not treat Enter on an IME candidate as reading the invite; pasting a link does not go through
+                // the IME.
                 if (event.key !== "Enter" || isComposingKeyboardEvent(event)) return;
                 void readInvite();
               }}
@@ -256,7 +298,7 @@ export function JoinProjectModal(props: {
         )}
         {error ? <p className={styles.error} role="alert">{error}</p> : null}
       </Modal>
-      {toast ? <div className={styles.toast} role="status">{toast}</div> : null}
+      {result ? <CollabResultToast result={result} onDismiss={dismissResult} /> : null}
     </>
   );
 }
