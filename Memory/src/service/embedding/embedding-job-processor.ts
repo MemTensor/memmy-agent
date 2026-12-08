@@ -1,3 +1,4 @@
+import { isCreditModelError } from "../../model/http.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
 import type { EpisodeSelectionContext } from "../session/episode-selection.js";
 import { embeddingIdentity, vectorEmbeddingIdentity } from "../../model/embedding-identity.js";
@@ -392,6 +393,7 @@ export class EmbeddingJobProcessor {
   }
 
   enqueueEmbeddingRetryAfterFailure(item: PreparedEmbeddingJob, error: unknown): boolean {
+    if (isCreditModelError(error)) return false;
     return this.deps.repos.transaction(() => {
       let memory = item.memory;
       let text = item.text;

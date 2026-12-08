@@ -1,5 +1,6 @@
 /** Memmy Plugin Protocol contracts. */
 import { z } from "zod";
+import { BillingTurnSchema } from "./credits.js";
 
 export const JsonSchemaSchema = z.record(z.string(), z.unknown());
 export type JsonSchema = z.infer<typeof JsonSchemaSchema>;
@@ -261,8 +262,12 @@ export const CapabilityCallSchema = z.object({
   pluginId: PluginIdentifierSchema,
   capabilityId: PluginIdentifierSchema,
   conversationId: z.string().trim().min(1),
+  /** Host-owned attribution. Never forward to plugin processes. */
+  billingTurn: BillingTurnSchema.optional(),
   /** Exact Agent preset selected for the turn that initiated this call. */
   modelPreset: z.string().trim().min(1).optional(),
+  /** Desktop interface language, independent of document output language. */
+  uiLanguage: z.enum(["zh-CN", "en-US"]).optional(),
   input: z.unknown(),
   deadline: z.string().datetime().optional()
 });

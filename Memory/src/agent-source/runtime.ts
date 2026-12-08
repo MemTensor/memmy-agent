@@ -59,6 +59,8 @@ import {
   readClaudeCodePluginSkills,
   readCodexPluginSkills,
   sharedSkillRootsForAgent,
+  type PreparedConversation,
+  type PreparedTurn,
   type ScanStore,
   type AgentSkillInventory
 } from "@memmy/agent-source-core";
@@ -1575,6 +1577,7 @@ async function ingestStagedTurns(
   >,
   scanMode?: MemoryDesktopAddScanMode
 ): Promise<{ written: number; skipped: number; messageCount: number; errors: string[]; errorCount: number; latestSeenAt: string | null; retryFrom: string | null; hasUncommittedSkips: boolean }> {
+  const resolvedScanMode = persistentScanMode(store.getSourceState(sourceId)?.mode ?? scanMode);
   let written = 0;
   let messageCount = 0;
   let skipped = 0;
@@ -1686,7 +1689,6 @@ async function ingestStagedTurns(
           continue;
         }
         const legacyImportTurnId = legacyImportTurnIdFromMessages(sourceId, turn.conversationId, turn.messages);
-        const resolvedScanMode = persistentScanMode(store.getSourceState(sourceId)?.mode ?? scanMode);
         addAnalyticsBase = {
           adapterId: `agent-source:${sourceId}`,
           conversationId: turn.conversationId,
@@ -1756,7 +1758,6 @@ async function ingestStagedTurns(
       continue;
     }
     let succeeded = true;
-    const resolvedScanMode = persistentScanMode(store.getSourceState(sourceId)?.mode ?? scanMode);
     const addAnalyticsBase = {
       adapterId: `agent-source:${sourceId}`,
       conversationId: turn.conversationId,
@@ -1841,12 +1842,23 @@ async function prepareStandaloneSource(
   const sourceHash = createHash("sha256");
   sourceHash.update("[");
   let firstSourceMessage = true;
+  // These derived rows are consumed only after preparation finishes. Commit
+  // small batches without holding a SQLite transaction across an async yield.
+  const turns: PreparedTurn[] = [];
+  const conversations: PreparedConversation[] = [];
+  const persistPrepared = () => {
+    if (turns.length || conversations.length) {
+      store.savePreparedBatch(turns, conversations);
+      turns.length = 0;
+      conversations.length = 0;
+    }
+  };
   const flushTurn = () => {
     if (!currentTurn.length || (!hasStagedSourceTurn(currentTurn[0]) && !isCompleteTurn(currentTurn))) return;
     const firstMessage = currentTurn[0]!;
     const lastMessage = currentTurn[currentTurn.length - 1]!;
     const turn = { sourceId, conversationId: firstMessage.conversationId, turnIndex: 0, messages: currentTurn };
-    store.saveTurnMeta({
+    turns.push({
       sourceId,
       conversationId: firstMessage.conversationId,
       turnId: stableTurnIdentity(turn),
@@ -1864,12 +1876,12 @@ async function prepareStandaloneSource(
     if (!currentConversation || !latest) return;
     hash.update("]");
     const contentHash = hash.digest("hex");
-    const previous = checkpoints.getCheckpoint(sourceId, currentConversation);
+    const previous = mode === "incremental" ? checkpoints.getCheckpoint(sourceId, currentConversation) : null;
     const selected = mode !== "incremental" || !previous
       || previous.contentHash !== contentHash
       || previous.lastCreatedAt !== latest.createdAt
       || previous.lastMessageId !== latest.messageId;
-    store.saveConversationMeta({
+    conversations.push({
       sourceId,
       conversationId: currentConversation,
       lastMessageId: latest.messageId,
@@ -1897,6 +1909,7 @@ async function prepareStandaloneSource(
         flushTurn();
         currentTurn = [];
       }
+      if (turns.length + conversations.length >= 100) persistPrepared();
       currentTurn.push(message);
       if (!first) hash.update(",");
       first = false;
@@ -1921,6 +1934,7 @@ async function prepareStandaloneSource(
   }
   flushTurn();
   flushConversation();
+  persistPrepared();
   sourceHash.update("]");
   const contentHash = sourceHash.digest("hex");
   return contentHash;

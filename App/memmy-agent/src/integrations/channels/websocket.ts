@@ -77,6 +77,7 @@ import {
   type WorkspaceEnvironmentContext,
 } from "../../core/session/workspace-environment.js";
 import { scrubSubagentMessagesForChannel } from "../../utils/subagent-channel-display.js";
+import { EMPTY_FINAL_RESPONSE_MESSAGE } from "../../utils/runtime.js";
 import {
   mcpPresetsSettingsAction,
   normalizeMcpPresetMentions,
@@ -87,6 +88,17 @@ import {
   replaceWebuiSidebarState,
   WebuiSidebarStateConflictError,
 } from "../../entrypoints/frontend-bridge/sidebar-state.js";
+import {
+  readSharedProjectAccounts,
+  type SharedProjectAccount
+} from "../../entrypoints/frontend-bridge/shared-project-accounts.js";
+/** Names accounts for an error payload: the desktop only needs the label, not whether it is the current one. */
+function nameBoundAccounts(
+  accounts: readonly SharedProjectAccount[]
+): Array<{ accountId: string; nickname: string | null; identifier: string | null }> {
+  return accounts.map(({ accountId, nickname, identifier }) => ({ accountId, nickname, identifier }));
+}
+
 import {
   assertWebuiWorkspaceAvailable,
   ProjectStore,
@@ -419,12 +431,16 @@ const WEBUI_RECORDINGS_TARGET = "recordings";
 const WEBUI_RECORDINGS_DIR = "recordings";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-/** 成员协助里由 Memmy 执行的那一轮，派发时用这个发送方：与人在界面里发的消息区分开。 */
+/**
+ * The turn of a member assist that Memmy executes; this sender is used when dispatching it, keeping it distinct from
+ * a message a person sends in the UI.
+ */
 const ASSIST_RUN_CLIENT_ID = "memmy-assist";
 
 /**
- * 协助任务上记的请求信息：界面据此说明「这是谁的请求」。只留已知字段，每个都限长度，
- * 不认识的一律丢掉，避免把任意内容写进会话。
+ * The request information recorded on an assist task, which the UI uses to say whose request this is. Only known
+ * fields are kept and each is length-capped; anything unrecognised is dropped so arbitrary content cannot be
+ * written into a session.
  */
 function assistRunMetadata(value: unknown): Record<string, string | number> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -434,9 +450,11 @@ function assistRunMetadata(value: unknown): Record<string, string | number> | nu
     const item = raw[key];
     if (typeof item === "string" && item.trim()) out[key] = item.trim().slice(0, 200);
   }
-  // 交给模型、不在任务里显示的要求（结果的写法）：由协助钩子放进系统提示词。
+  // A requirement handed to the model but not shown inside the task (how the result should read): the assist hook
+  // puts it into the system prompt.
   if (typeof raw.context === "string" && raw.context.trim()) out.context = raw.context.trim().slice(0, 4_000);
-  // 这次执行对敏感操作的策略：deny 是限时授权自动开始的（工具执行前按规则拦下），allow 是她点过允许的。
+  // The policy for sensitive operations in this run: deny starts from a time-limited grant (tools are stopped by rule
+  // before they execute), allow is what she approved by clicking.
   if (raw.approval === "deny" || raw.approval === "allow") out.approval = raw.approval;
   if (typeof raw.attempt === "number" && Number.isSafeInteger(raw.attempt) && raw.attempt > 0) out.attempt = raw.attempt;
   return out.requestId ? out : null;
@@ -845,8 +863,8 @@ export class WebSocketChannel extends BaseChannel {
   activeTurnSourceByChatId = new Map<string, TurnSource>();
   connectionSurface = new Map<any, ClientSurface>();
   /**
-   * 成员协助里由 Memmy 执行的几轮，按任务 id 记着：本机后端据此读取进度、停止执行。
-   * 每一轮由一个服务端连接订阅，与界面收到同一份事件。
+   * The member-assist turns Memmy executes, tracked by task id so the local backend can read their progress and
+   * stop them. Each turn is subscribed by one server connection, which receives the same events as the UI.
    */
   private readonly assistRuns = new Map<string, { recorder: AssistRunRecorder; connection: any }>();
   mediaSecret = crypto.randomBytes(32);
@@ -952,6 +970,15 @@ export class WebSocketChannel extends BaseChannel {
   /** Re-read the global summary assignment; task model selections are irrelevant. */
   refreshComputerHistorySummaryModel(): boolean {
     if (!isComputerHistorySupported()) return false;
+    if (process.env.MEMMY_COMPUTER_HISTORY === "0") {
+      if (this.computerHistoryModelTimer) clearInterval(this.computerHistoryModelTimer);
+      this.computerHistoryModelTimer = null;
+      if (this.computerHistoryModelSignature !== "disabled") {
+        this.computerHistory.setLlmRuntime(null);
+        this.computerHistoryModelSignature = "disabled";
+      }
+      return false;
+    }
     try {
       const selection = this.modelSelectionResolver?.({ capability: "memory_summary" });
       if (!selection) throw new Error("summary_model_selection_unavailable");
@@ -961,7 +988,7 @@ export class WebSocketChannel extends BaseChannel {
         selection.presetId, selection.source, selection.ownerAccountId, selection.snapshot.signature,
       ])).digest("hex");
       if (signature !== this.computerHistoryModelSignature) {
-        this.computerHistory.setLlmRuntime(historySummaryRuntime(selection), selection.source);
+        this.computerHistory.setLlmRuntime(historySummaryRuntime(selection), selection.source, null, signature);
         this.computerHistoryModelSignature = signature;
       }
       return true;
@@ -978,6 +1005,7 @@ export class WebSocketChannel extends BaseChannel {
   private startComputerHistoryModelSync(): void {
     if (!isComputerHistorySupported()) return;
     this.refreshComputerHistorySummaryModel();
+    if (process.env.MEMMY_COMPUTER_HISTORY === "0") return;
     if (this.computerHistoryModelTimer) return;
     this.computerHistoryModelTimer = setInterval(() => this.refreshComputerHistorySummaryModel(), 30_000);
     this.computerHistoryModelTimer.unref();
@@ -1672,6 +1700,14 @@ export class WebSocketChannel extends BaseChannel {
   /**
    * Seeds a finished WebUI chat from an already-generated user/assistant pair
    * (e.g. onboarding first report) without running the agent again.
+   *
+   * <p>Without `assistant_text` only the user sentence is written: the second step of the guide needs a task that
+   * already has a first sentence but no reply yet, and the request card hangs inside that task. The record likewise
+   * ends with `turn_end`, so the UI treats the turn as finished and does not show it as running.</p>
+   *
+   * <p>With `project_id` the task is bound to a local project by the rules of {@link assistRunBinding}: project
+   * ownership and working directory both come from the project, matching a task created from a project in the UI;
+   * without it the behavior is exactly as before.</p>
    */
   handleWebuiSeedChat(request: any): HttpLikeResponse {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
@@ -1691,29 +1727,35 @@ export class WebSocketChannel extends BaseChannel {
     const userText = typeof decoded.user_text === "string" ? decoded.user_text.trim() : "";
     const assistantText = typeof decoded.assistant_text === "string" ? decoded.assistant_text.trim() : "";
     const title = typeof decoded.title === "string" ? decoded.title.trim() : "";
-    if (!userText || !assistantText) {
-      return httpError(400, "user_text and assistant_text are required");
+    if (!userText) {
+      return httpError(400, "user_text is required");
     }
+    const projectId = typeof decoded.project_id === "string" && UUID_RE.test(decoded.project_id)
+      ? decoded.project_id
+      : null;
 
-    let cwd: string;
+    let binding: { projectId: string | null; cwd: string };
     try {
-      cwd = this.createStandaloneTaskCwd();
-    } catch {
-      return httpError(422, "workspace_unavailable");
+      binding = this.assistRunBinding(projectId);
+    } catch (error) {
+      const status = error instanceof WebuiProjectError ? error.status : 422;
+      return httpJsonResponse({ error: this.webuiBindingErrorReason(error) }, { status });
     }
 
     const chatId = crypto.randomUUID();
     const sessionKey = `websocket:${chatId}`;
     const session = new Session({ key: sessionKey });
     session.metadata.webui = true;
-    session.metadata[WEBUI_PROJECT_ID_METADATA_KEY] = null;
-    session.metadata[WEBUI_WORKSPACE_CWD_METADATA_KEY] = cwd;
+    session.metadata[WEBUI_PROJECT_ID_METADATA_KEY] = binding.projectId;
+    session.metadata[WEBUI_WORKSPACE_CWD_METADATA_KEY] = binding.cwd;
     if (title) {
       session.metadata.title = title;
       session.metadata.titleUserEdited = true;
     }
-    session.addMessage("user", userText);
-    session.addMessage("assistant", assistantText);
+    const billingId = decoded.billing_turn_id;
+    session.addMessage("user", userText, typeof billingId === "string" && /^[0-9a-f]{64}$/.test(billingId)
+      ? { billing_query_id: billingId } : {});
+    if (assistantText) session.addMessage("assistant", assistantText);
     this.sessionManager.save(session, { fsync: true });
 
     this.tryAppendWebuiTranscript(chatId, {
@@ -1721,12 +1763,14 @@ export class WebSocketChannel extends BaseChannel {
       chat_id: chatId,
       text: userText,
     });
-    this.tryAppendWebuiTranscript(chatId, {
-      event: "message",
-      chat_id: chatId,
-      text: assistantText,
-      content: assistantText,
-    });
+    if (assistantText) {
+      this.tryAppendWebuiTranscript(chatId, {
+        event: "message",
+        chat_id: chatId,
+        text: assistantText,
+        content: assistantText,
+      });
+    }
     this.tryAppendWebuiTranscript(chatId, {
       event: "turn_end",
       chat_id: chatId,
@@ -1739,13 +1783,16 @@ export class WebSocketChannel extends BaseChannel {
   }
 
   /**
-   * 成员协助：在项目下新建一条任务，把另一位成员的请求作为第一条消息交给 Memmy 执行。
+   * Member assist: creates a task under a project and hands another member's request to Memmy as its first message.
    *
-   * <p>任务先建好再派发：项目绑定、标题（用请求标题，模型不再另起）和协助标记都写在会话上，界面据此把它
-   * 显示成一条普通的项目任务。派发走与界面完全相同的路径（{@link dispatchEnvelope} 的 `message`），由一个
-   * 服务端连接订阅这条任务，执行方在界面里打开它看到的就是同一轮。</p>
+   * <p>The task is created before dispatch: the project binding, the title (taken from the request title, so the
+   * model does not pick another) and the assist marker are all written onto the session, and the UI shows it as an
+   * ordinary project task. Dispatch goes through exactly the same path as the UI ({@link dispatchEnvelope}'s
+   * `message`), and one server connection subscribes to this task, so what the executor opens in the UI is the same
+   * turn.</p>
    *
-   * <p>带 `chat_id` 时是同一次排查的后续请求：续在同一条任务里，Memmy 记得前面查到的内容。</p>
+   * <p>With a `chat_id` this is a follow-up request of the same investigation: it continues in the same task, and
+   * Memmy remembers what it found earlier.</p>
    */
   async handleAssistRunStart(request: any): Promise<HttpLikeResponse> {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
@@ -1759,14 +1806,16 @@ export class WebSocketChannel extends BaseChannel {
     }
     if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return httpError(400, "body must be an object");
     const content = typeof decoded.content === "string" ? decoded.content.trim() : "";
-    // 送回发起方的结果里带着完整回复（云端上限 64KB），请求本身也可能较长：按 80,000 字放行。
+    // The result delivered back to the requester carries the full reply (the cloud caps it at 64KB) and the request
+    // itself may be long too: allow 80,000 characters.
     if (!content || content.length > 80_000) return httpError(400, "content is required");
     const title = typeof decoded.title === "string" ? decoded.title.trim().slice(0, 120) : "";
     const projectId = typeof decoded.project_id === "string" && UUID_RE.test(decoded.project_id)
       ? decoded.project_id
       : null;
     const assist = assistRunMetadata(decoded.assist);
-    // 「deliver」：把协助结果送回发起方已有的任务，只续发，不建任务，也不改任务上的协助标记。
+    // "deliver": sends the assist result back into an existing task of the requester — continuing only, without
+    // creating a task or changing the task's assist marker.
     const deliver = decoded.mode === "deliver";
 
     const continuing = typeof decoded.chat_id === "string"
@@ -1808,6 +1857,22 @@ export class WebSocketChannel extends BaseChannel {
 
     const clientRequestId = crypto.randomUUID();
     const recorder = new AssistRunRecorder({ chatId, clientRequestId });
+    /*
+     * Deliver: this message is the input of this turn in the UI. It has to reach the UI like a sentence the user
+     * sent, otherwise the turn the UI holds ends up with "no input yet a pile of things written" — the renderer
+     * would then have to guess which turn is an assist one, and guessing wrong turns the whole reply body into
+     * process steps.
+     *
+     * It must be sent before the assist subscription is attached to this task: that internal connection also
+     * receives broadcasts on the task, and it only needs to record the state of this turn.
+     */
+    if (deliver) {
+      await this.sendTurnPayload(
+        chatId,
+        { event: "user", chat_id: chatId, text: content, client_request_id: clientRequestId },
+        { appendTranscript: false },
+      );
+    }
     const connection = this.assistRunConnection(recorder);
     this.rememberAssistRun(chatId, recorder, connection);
     this.attachConnection(connection, chatId);
@@ -1819,10 +1884,11 @@ export class WebSocketChannel extends BaseChannel {
       client_request_id: clientRequestId,
       turn_admission: "queue",
     });
-    // 新任务出现在侧栏与项目里：界面收到这条通知会重新读取任务列表。
+    // The new task shows up in the sidebar and the project: on receiving this notice the UI rereads the task list.
     this.queueGlobalSessionUpdated(chatId, "metadata");
     const snapshot: Record<string, unknown> = { ...recorder.snapshot() };
-    // 这一轮实际交给模型、不在任务里显示的那段系统提示词：协助会话里与提示词分开显示。
+    // The system prompt actually handed to the model for this turn but not shown inside the task: assist sessions
+    // display it separately from the prompt.
     const hidden = !deliver && assist && typeof assist.context === "string" ? renderAssistRequestSection(assist.context) : "";
     if (hidden) snapshot.prompt_context = hidden;
     return httpJsonResponse(snapshot, { status: recorder.status === "failed" ? 409 : 202 });
@@ -1833,8 +1899,19 @@ export class WebSocketChannel extends BaseChannel {
     const run = this.assistRuns.get(chatId);
     if (!run) return httpJsonResponse({ error: "run_not_found" }, { status: 404 });
     const snapshot = run.recorder.snapshot();
-    // 回答若没有经由事件送达（例如只落进了会话），收尾后从会话里补上最后一条回答。
-    if (run.recorder.finished && !snapshot.reply) snapshot.reply = this.lastAssistantReply(`websocket:${chatId}`);
+    if (snapshot.status === "done") {
+      // The events may not carry what the turn actually produced or how it ended (the reply went out through the
+      // message tool, or the error was saved straight into the task): read the task itself before handing the result
+      // back, so a turn that errored is never reported as completed.
+      const outcome = this.assistTurnOutcome(`websocket:${chatId}`);
+      if (outcome.failure !== null) {
+        snapshot.status = "failed";
+        snapshot.error = outcome.failure;
+        snapshot.reply = "";
+      } else if (!snapshot.reply) {
+        snapshot.reply = outcome.text;
+      }
+    }
     return httpJsonResponse(snapshot);
   }
 
@@ -1844,9 +1921,9 @@ export class WebSocketChannel extends BaseChannel {
     const run = this.assistRuns.get(chatId);
     if (!run) return httpJsonResponse({ error: "run_not_found" }, { status: 404 });
     if (!run.recorder.finished) {
-      // 与界面里点「停止」同一条路径：停下当前这一轮，订阅方收到 stop_result。
+      // The same path as clicking "Stop" in the UI: stops the current turn, and the subscriber receives stop_result.
       await this.dispatchEnvelope(run.connection, ASSIST_RUN_CLIENT_ID, { type: "stop", chat_id: chatId });
-      // 还在排队、没有开始的那一轮不会有 stop_result，这里直接落定。
+      // A turn still queued and never started produces no stop_result, so it is settled here directly.
       run.recorder.finish("stopped");
     }
     return httpJsonResponse(run.recorder.snapshot());
@@ -1868,7 +1945,10 @@ export class WebSocketChannel extends BaseChannel {
     return { projectId: project.id, cwd };
   }
 
-  /** 订阅协助任务的服务端连接：收到的每个事件交给记录器，这一轮结束后退订。 */
+  /**
+   * The server connection subscribed to an assist task: every event it receives goes to the recorder, and it
+   * unsubscribes once the turn ends.
+   */
   private assistRunConnection(recorder: AssistRunRecorder): any {
     const connection = {
       remoteAddress: null,
@@ -1876,7 +1956,7 @@ export class WebSocketChannel extends BaseChannel {
         try {
           recorder.consume(JSON.parse(raw));
         } catch {
-          // 不是 JSON 的推送与这一轮无关。
+          // A push that is not JSON has nothing to do with this turn.
         }
       },
       close: () => undefined,
@@ -1885,13 +1965,14 @@ export class WebSocketChannel extends BaseChannel {
       if (!recorder.finished) return;
       unsubscribe();
       this.safeCleanupConnection(connection);
-      // 界面没有订阅这条任务时收不到这一轮的结束事件：广播一次，让侧栏与项目里的「进行中」状态及时消失。
+      // When the UI is not subscribed to this task it misses the end event of this turn: broadcast once so the
+      // "running" state leaves the sidebar and the project promptly.
       this.queueGlobalSessionUpdated(recorder.chatId, "metadata");
     });
     return connection;
   }
 
-  /** 记住这一轮；结束超过一小时的不再保留，总数也有上限。 */
+  /** Remembers this turn; finished turns older than an hour are dropped, and the total count is capped. */
   private rememberAssistRun(chatId: string, recorder: AssistRunRecorder, connection: any): void {
     const previous = this.assistRuns.get(chatId);
     if (previous && previous.connection !== connection) this.safeCleanupConnection(previous.connection);
@@ -1909,17 +1990,29 @@ export class WebSocketChannel extends BaseChannel {
     }
   }
 
-  private lastAssistantReply(sessionKey: string): string {
+  /**
+   * This turn's own outcome as the task records it: the last assistant message's text, or why the turn failed.
+   *
+   * <p>A failed turn is saved as an ordinary assistant message — a model error, or the placeholder the runtime writes
+   * when it could not produce an answer — so a run whose events missed either one can still be reported as failed.</p>
+   */
+  private assistTurnOutcome(sessionKey: string): { text: string; failure: string | null } {
     const session = this.sessionManager?.get?.(sessionKey) as Session | null;
     const messages = Array.isArray(session?.messages) ? session!.messages : [];
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];
       if (message?.role === "user") break;
-      if (message?.role === "assistant" && typeof message.content === "string" && message.content.trim()) {
-        return message.content.trim();
+      if (message?.role !== "assistant") continue;
+      const modelError = message.model_error;
+      if (modelError && typeof modelError === "object") {
+        return { text: "", failure: String(modelError.detail ?? modelError.category ?? "model_failed") };
       }
+      const text = typeof message.content === "string" ? message.content.trim() : "";
+      if (!text) continue;
+      if (text === EMPTY_FINAL_RESPONSE_MESSAGE) return { text: "", failure: "empty_final_response" };
+      return { text, failure: null };
     }
-    return "";
+    return { text: "", failure: null };
   }
 
   handleWebuiSidebarStateUpdate(request: any): HttpLikeResponse {
@@ -1960,7 +2053,11 @@ export class WebSocketChannel extends BaseChannel {
   projectErrorResponse(error: unknown): HttpLikeResponse {
     if (error instanceof WebuiProjectError) {
       return httpJsonResponse(
-        { code: error.code, message: error.message },
+        {
+          code: error.code,
+          message: error.message,
+          ...(error.details ? { data: error.details } : {})
+        },
         { status: error.status },
       );
     }
@@ -3188,6 +3285,7 @@ export class WebSocketChannel extends BaseChannel {
         throw new WebuiProjectError("project_not_found", 404);
       }
       if (active) {
+        await this.assertProjectNotBoundElsewhere(id);
         store.beginDeleting(id, (projectId) => {
           this.discardInflightForProject(projectId);
         });
@@ -3208,6 +3306,81 @@ export class WebSocketChannel extends BaseChannel {
     } catch (error) {
       return this.projectErrorResponse(error);
     }
+  }
+
+  /**
+   * Before removing a local project, checks whether any account still has a collaboration project bound to it.
+   *
+   * Local project files are not per account, but shared bindings are stored per account (the `accountId` in
+   * `~/.memmy/projects/<cloud project id>/links.json`). So when signing in with another account, a local project
+   * that a previous account shared looks like an ordinary local project, and the "shared" badge and the removal
+   * guard only consult the current account's list, which cannot stop it. Removing it would leave the cloud record
+   * pointing at a local project that no longer exists; when that account returns, the project is gone from the
+   * sidebar and only an unrecognised binding remains.
+   *
+   * So the current account is ignored here and every account is scanned: as soon as one record binds this local
+   * project the removal is refused, and the person has to stop sharing from that account first. The normal path of
+   * unsharing before removing is never blocked: unsharing clears that record's `localProjectId` to null.
+   *
+   * The refusal names the accounts it found, read from the profiles this machine cached at their last login, so the
+   * person knows which account to sign in. When that profile cannot be read the message falls back to the generic
+   * wording rather than failing the guard.
+   */
+  private async assertProjectNotBoundElsewhere(projectId: string): Promise<void> {
+    // Resolves like collab-service's `projectsDir`: MEMMY_HOME wins, otherwise ~/.memmy.
+    const memmyHome = process.env.MEMMY_HOME?.trim() || path.join(os.homedir(), ".memmy");
+    const projectsDir = path.join(memmyHome, "projects");
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
+    } catch {
+      // No collaboration project record on this machine yet: nothing can be bound.
+      return;
+    }
+    const boundAccountIds = new Set<string>();
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      let stored: unknown;
+      try {
+        stored = JSON.parse(await fs.promises.readFile(path.join(projectsDir, entry.name, "links.json"), "utf8"));
+      } catch {
+        // Never written or corrupted: this record cannot bind any project.
+        continue;
+      }
+      if (!stored || typeof stored !== "object" || Array.isArray(stored)) continue;
+      if ((stored as { localProjectId?: unknown }).localProjectId !== projectId) continue;
+      const accountId = (stored as { accountId?: unknown }).accountId;
+      if (typeof accountId === "string" && accountId.trim()) {
+        boundAccountIds.add(accountId.trim());
+      }
+    }
+    if (boundAccountIds.size === 0) {
+      return;
+    }
+
+    const shared = readSharedProjectAccounts([...boundAccountIds]);
+    const currentBound = shared?.currentBound === true;
+    const boundAccounts = shared?.accounts ?? [];
+    const otherAccounts = boundAccounts.filter((account) => !account.current);
+    if (otherAccounts.length === 0 && currentBound) {
+      // Only this account binds it, yet the removal was reachable: the sidebar hides "remove" for projects the
+      // current account still shares, so this binding is a leftover of a project the cloud no longer lists (removed
+      // by its owner, stopped on another computer, or an interrupted unshare). Reported separately so the desktop
+      // can re-read the list, which releases the leftover, instead of telling the person to stop sharing a
+      // collaboration project the interface does not show.
+      throw new WebuiProjectError(
+        "project_shared_stale",
+        409,
+        "project binding outlives the shared project",
+        { accounts: nameBoundAccounts(boundAccounts) }
+      );
+    }
+    throw new WebuiProjectError(
+      "project_shared_elsewhere",
+      409,
+      "project is still bound to a shared project",
+      { accounts: nameBoundAccounts(otherAccounts) }
+    );
   }
 
   async handleSessionDelete(request: any, key: string): Promise<HttpLikeResponse> {
@@ -5660,6 +5833,11 @@ export class WebSocketChannel extends BaseChannel {
     const targets = proactiveCron
       ? this.guiNotificationConnections()
       : message.chatId === "*" ? [...this.connectionChats.keys()] : [...(this.subscriptions.get(message.chatId) ?? [])];
+    if (message.metadata?.creditSettlement) {
+      await this.sendTurnPayload(message.chatId, { event: "credits.changed", chat_id: message.chatId,
+        metadata: { creditSettlement: message.metadata.creditSettlement } }, { appendTranscript: false, targets });
+      return;
+    }
     const wireText = this.rewriteLocalMarkdownImages(message.content, `websocket:${message.chatId}`);
     const turnId = this.turnIdFromMetadata(message.metadata);
     const publicMetadata = { ...(message.metadata ?? {}) };

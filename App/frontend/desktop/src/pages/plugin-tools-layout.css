@@ -1,7 +1,7 @@
 
 
+/* Settings content keeps its own Windows drag-region safe area in styles.css. */
 .sidebar-shell--windows-titlebar .memory-page-main .app-frame-page-content,
-.sidebar-shell--windows-titlebar .settings-page > .app-frame-page-content,
 .sidebar-shell--windows-titlebar .app-frame-main .tools-page-content {
   padding-top: var(--app-frame-menu-padding-top);
 }

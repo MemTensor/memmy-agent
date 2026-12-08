@@ -632,6 +632,7 @@ export interface RawTurnRedactRequest extends RequestEnvelope {
 export interface HealthResponse {
   ok: boolean;
   status?: "starting" | "upgrading" | "ready" | "failed";
+  creditPaused?: boolean;
   buildId?: string;
   serviceVersion: string;
   protocolVersion: number;

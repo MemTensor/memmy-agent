@@ -461,6 +461,7 @@ export class AgentRunner {
         delete providerMessage.client_request_id;
         delete providerMessage.webui_request_digest;
         delete providerMessage.turn_id;
+        delete providerMessage.billing_query_id;
         delete providerMessage.turn_source;
         delete providerMessage.memmy_prompt;
         delete providerMessage.internal_context;
@@ -1330,8 +1331,17 @@ export class AgentRunner {
         raw = raw + hint;
       } else {
         spec.outputLocation?.record(outputFiles);
+        // The call that issued an assist request carries a marker line: once it has served its purpose (the model
+        // should not see it), it becomes a structured field on the tool event.
+        const assist = extractAssistRequestMarker(raw);
+        if (assist) raw = assist.text.trimEnd();
         const detail = toolEventDetail(raw);
-        event = { name: call.name, status: "ok", detail };
+        event = {
+          name: call.name,
+          status: "ok",
+          detail,
+          ...(assist ? { assist_request_id: assist.requestId } : {}),
+        };
       }
       if (spec.abortSignal?.aborted) throw createAbortError();
       if (progressCallback && fileEditTrackers.length) {
@@ -2087,6 +2097,7 @@ export class AgentRunner {
         finalContent = clean || spec.errorMessage || DEFAULT_ERROR_MESSAGE;
         stopReason = "error";
         error = finalContent;
+        if (response.partialContent) AgentRunner.appendFinalMessage(messages, response.partialContent);
         AgentRunner.appendModelErrorPlaceholder(messages);
         context.finalContent = finalContent;
         context.error = error;
@@ -2436,6 +2447,24 @@ function toolEventDetail(result: any): string {
   detail = detail.replace(/\n/g, " ").trim();
   if (!detail) return "(empty)";
   return detail.length > 120 ? `${detail.slice(0, 120)}...` : detail;
+}
+
+/**
+ * A successful `memmy-project assist ask` ends its output with a machine-readable marker line, the same protocol
+ * value as ASSIST_REQUEST_MARKER in `App/backend/src/cli/memmy-project.ts`.
+ *
+ * The marker is matched instead of guessing at the command text: operations such as `grep assist ask` or
+ * `assist ask --help` would be misread, while this marker can only be written when the request is really sent and
+ * succeeds. The marker line is stripped from the output so it takes up no model context; the result is put on the
+ * tool event of this call (`assist_request_id`), and the UI uses it to know that the body of this turn belongs to
+ * the work process.
+ */
+const ASSIST_REQUEST_MARKER_PATTERN = /^[ \t]*memmy-assist-request[ \t]+(\S+)[ \t]*$/mu;
+
+function extractAssistRequestMarker(text: string): { requestId: string; text: string } | null {
+  const match = ASSIST_REQUEST_MARKER_PATTERN.exec(text);
+  if (!match) return null;
+  return { requestId: match[1]!, text: text.replace(ASSIST_REQUEST_MARKER_PATTERN, "") };
 }
 
 function eventDetail(prefix: string, text: string, limit: number): string {
