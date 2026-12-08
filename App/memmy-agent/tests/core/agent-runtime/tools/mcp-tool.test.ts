@@ -1,3 +1,4 @@
+import { billingScope } from "../../../../src/providers/billing-turn.js";
 import fs from "node:fs";
 import { RequestContext } from "../../../../src/core/agent-runtime/tools/context.js";
 import os from "node:os";
@@ -211,6 +212,18 @@ describe("MCPToolWrapper execution", () => {
     callTool.mockClear();
     await new MCPToolWrapper({ callTool }, "external", toolDef("demo"), 0.1).execute({}, context);
     expect(callTool).toHaveBeenCalledWith("demo", {}, 0.1, undefined, undefined);
+  });
+
+  it("sends the captured user query only through the first-party plugin connection", async () => {
+    const owner = { id: "a".repeat(64), query: "original" };
+    const callTool = vi.fn(async () => ({ content: [] }));
+    for (const local of [true, false]) {
+      await billingScope.run({ turn: owner }, () => new MCPToolWrapper({ callTool }, "plugins", toolDef("demo"),
+        1, undefined, undefined, local).execute({}));
+      const meta = (callTool.mock.lastCall as unknown as any[])[3];
+      expect(meta["memmy.dev/billing-turn-id"]).toBe(local ? owner.id : undefined);
+      expect(meta["memmy.dev/billing-query"]).toBe(local ? owner.query : undefined);
+    }
   });
 
   it("passes the desktop language to plugins without reading it from model arguments", async () => {

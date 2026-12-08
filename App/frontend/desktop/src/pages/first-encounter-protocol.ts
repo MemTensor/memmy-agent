@@ -33,6 +33,7 @@ export interface FirstEncounterReportPayload {
   language: ResolvedLanguage;
   workspacePath: string | null;
   reportPrompt: string;
+  billingTurnId?: string;
   relayPrompt: string;
 }
 
@@ -246,7 +247,8 @@ function toFirstEncounterReportPayload(
     emptyHistory: response.diagnostics.sampledQueryCount === 0,
     language,
     workspacePath,
-    reportPrompt: messages["onboarding.report.userPrompt"],
+    reportPrompt: response.billingTurn?.query ?? messages["onboarding.report.userPrompt"],
+    billingTurnId: response.billingTurn?.id,
     relayPrompt: buildFirstEncounterRelayPrompt(language, workspacePath)
   } : null;
 }
