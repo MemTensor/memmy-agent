@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readdir, stat } from "node:fs/promises";
 import {
   closeRuntimeSession,
   completeRuntimeTurn,
@@ -69,6 +70,7 @@ async function main() {
       reportCaptureFailure("request_failed", error, payload);
       // Memory capture must not interrupt host turn completion.
     }
+    await pruneExpiredTurnStates();
     writeStopOutput();
     return;
   }
@@ -951,6 +953,26 @@ async function parseResponse(response) {
     throw new Error(message || "Memmy HTTP " + response.status);
   }
   return data;
+}
+
+/**
+ * Removes turn state that no Stop event will claim. An interrupted turn, or one whose capture
+ * failed, leaves its file behind, and later turns use other keys. A file last written before
+ * the TTL is one readTurnState already ignores, so removing it changes nothing else.
+ */
+async function pruneExpiredTurnStates() {
+  try {
+    const directory = new URL("./", import.meta.url);
+    const cutoff = Date.now() - TURN_STATE_TTL_MS;
+    for (const name of await readdir(directory)) {
+      if (!/^memmy-turn-state-[0-9a-z]+\.json$/u.test(name)) continue;
+      const file = new URL(name, directory);
+      const info = await stat(file).catch(() => null);
+      if (info && info.mtimeMs < cutoff) await unlink(file).catch(() => undefined);
+    }
+  } catch {
+    // Housekeeping must never affect the host turn.
+  }
 }
 
 function turnStateUrl(payload) {
