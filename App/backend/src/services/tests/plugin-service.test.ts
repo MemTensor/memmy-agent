@@ -207,6 +207,27 @@ describe("PluginService", () => {
     await expect(updating).resolves.toMatchObject({ version: next.version, state: "active" });
   });
 
+  it("discards a staged automatic update if permissions were revoked during download", async () => {
+    const current = { ...publicPlugin, permissions: [release.manifest.permissions[0]!] };
+    const next = { ...current, version: "1.1.0" };
+    const { service, artifactManager, runtimeHost } = createContext([{ manifest: current }, { manifest: next }]);
+    await service.install(current.id, current.version);
+    await service.approvePermissions(current.id, current.permissions);
+    const staged = { artifactHash: null, rootPath: "/staged-plugin-fixture" };
+    let finishDownload!: () => void;
+    vi.mocked(artifactManager.install).mockImplementationOnce(() => new Promise(resolve => {
+      finishDownload = () => resolve(staged);
+    }));
+    const updating = service.update(current.id, next.version, current.version);
+    await vi.waitFor(() => expect(finishDownload).toBeDefined());
+    await service.approvePermissions(current.id, []);
+    finishDownload();
+    await expect(updating).rejects.toThrow(/permissions changed/);
+    expect(service.get(current.id).version).toBe(current.version);
+    expect(artifactManager.remove).toHaveBeenCalledExactlyOnceWith(staged);
+    expect(runtimeHost.activate).not.toHaveBeenCalled();
+  });
+
   it.each(["deactivate", "activate"] as const)("honors a disable and permission revocation requested during %s", async phase => {
     const current = { ...publicPlugin, permissions: [release.manifest.permissions[0]!] };
     const next = { ...current, version: "1.1.0" };
