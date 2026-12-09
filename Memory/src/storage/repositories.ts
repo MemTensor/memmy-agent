@@ -99,6 +99,7 @@ import {
   type VectorSearchCandidate
 } from "./sqlite-vec-store.js";
 import { QueueSchedulingStore, type SchedulingMetadata } from "./queue-scheduling-store.js";
+import { releaseUncertainTurn, UNCERTAIN_CALL } from "./uncertain-turn.js";
 import {
   l3ProfileHeldSql,
   mainQueueEligibility,
@@ -3647,6 +3648,7 @@ export class RuntimeRepository {
 
   hasUnassignedTurns(sessionId: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM raw_turns WHERE session_id = ? AND deleted_at IS NULL AND redacted_at IS NULL
+      AND json_extract(message_payload_json, '$.episode_assignment.status') IS NOT 'credit_uncertain'
       AND (episode_id IS NULL OR json_extract(message_payload_json, '$.episode_assignment.status') IN ('pending', 'selected', 'applying')) LIMIT 1`).get(sessionId));
   }
 
@@ -5279,7 +5281,7 @@ export class RuntimeRepository {
   requeueFailedEpisodeAssignments(at = nowIso(), rawTurnId?: string): Array<{ before: EvolutionJobRecord; after: EvolutionJobRecord }> {
     return this.db.transaction(() => {
       const rows = this.db.prepare(`SELECT * FROM evolution_jobs j WHERE job_type IN ('episode_assignment','episode_finalize')
-        AND status IN ('failed','dead_letter') ${rawTurnId ? "AND json_extract(payload_json, '$.rawTurnId') = ?" : ""}
+        AND status IN ('failed','dead_letter') AND blocked_reason IS NOT 'CREDIT_CALL_UNCERTAIN' ${rawTurnId ? "AND json_extract(payload_json, '$.rawTurnId') = ?" : ""}
         AND EXISTS (SELECT 1 FROM raw_turns r WHERE r.id=json_extract(j.payload_json,'$.rawTurnId')
           AND r.deleted_at IS NULL AND r.redacted_at IS NULL
           AND json_extract(r.message_payload_json,'$.episode_assignment.status') <> 'assigned'
@@ -5471,6 +5473,7 @@ export class RuntimeRepository {
         )
         .run(status, failures, options.countFailure === false ? 1 : 0,
           options.availableAt ?? null, options.blockedReason ?? null, error, at, id, ...where.params);
+      if (status === "dead_letter" && options.blockedReason === UNCERTAIN_CALL) releaseUncertainTurn(this.db, id);
       if (status === "dead_letter" && row.job_type === "l3_world_model_update") {
         const payload = parseJson<Record<string, unknown>>(row.payload_json, {});
         const batchId = typeof payload.batchId === "string" ? payload.batchId : undefined;

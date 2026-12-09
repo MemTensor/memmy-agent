@@ -1270,24 +1270,27 @@ export class WorkerRunner {
     const failureNo = (job.failureCount ?? 0) + 1;
     const availableAt = configurationBlocked || forceDeadLetter ? null
       : new Date(this.nowMs() + workerFailureBackoffMs(failureNo)).toISOString();
-    const failedJob = this.deps.repos.runtime.failJob(
-      job.id,
-      errorMessage,
-      this.deps.nowIso(),
-      forceDeadLetter,
-      job,
-      { availableAt, blockedReason: configurationBlocked ? "configuration" : null, countFailure: !configurationBlocked }
-    );
+    const uncertain = classification.code === "CREDIT_CALL_UNCERTAIN" &&
+      (job.jobType === "episode_assignment" || (job.jobType === "trace_summary" && job.payload.turnJudge === true));
+    const persistFailure = () => {
+      const failed = this.deps.repos.runtime.failJob(job.id, errorMessage, this.deps.nowIso(), forceDeadLetter, job, {
+        availableAt, blockedReason: uncertain ? classification.code : configurationBlocked ? "configuration" : null,
+        countFailure: !configurationBlocked
+      });
+      if (!failed) return undefined;
+      this.deps.appendJobChange(failed, failed.status === "dead_letter" ? "dead_letter" : "failed", job);
+      this.updateProcessingAfterJobFailure(failed, error);
+      if (failed.status === "dead_letter" && failed.jobType === "trace_summary" && failed.payload.turnJudge === true) {
+        this.deps.onTurnJudgeDeadLetter?.(failed);
+      }
+      return failed;
+    };
+    // A crash must not leave the turn unblocked with a paid summary still marked retryable.
+    const failedJob = uncertain ? this.deps.repos.transaction(persistFailure) : persistFailure();
     if (!failedJob) return this.lostLeaseResult(job);
-    const failOp = failedJob.status === "dead_letter" ? "dead_letter" : "failed";
-    this.deps.appendJobChange(failedJob, failOp, job);
-    this.updateProcessingAfterJobFailure(failedJob, error);
     const resumed = configurationBlocked && this.executionConfigurationChanged(job)
       ? this.resumeConfigurationBlockedMainJobs([job.id])[0]?.after
       : undefined;
-    if (failedJob.status === "dead_letter" && failedJob.jobType === "trace_summary" && failedJob.payload.turnJudge === true) {
-      this.deps.onTurnJudgeDeadLetter?.(failedJob);
-    }
     workerLogger.error("job.failed", {
       ...workerJobLogFields(failedJob),
       terminal: failedJob.status === "dead_letter",
