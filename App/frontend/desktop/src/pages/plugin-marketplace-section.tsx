@@ -83,27 +83,15 @@ function declaredPluginCommand(plugin: MarketplacePlugin) {
 /**
  * The draft behind the card's "Use" action.
  *
- * A command without an Agent skill takes its text as arguments, so it is only
- * prepended and never followed by a sentence. A command that hands the request
- * to the Agent starts one when the draft is empty; a plugin without a command
- * only fills the composer when the draft is empty too, so typed text is never
- * overwritten.
+ * The card starts a fresh plugin request and replaces any existing composer
+ * draft. Commands routed to the Agent include their starter sentence;
+ * capability commands leave their arguments empty for the person to fill.
  */
-export function pluginUseDraft(plugin: MarketplacePlugin, draft: string, t: ReturnType<typeof useTranslation>["t"]): string {
+export function pluginUseDraft(plugin: MarketplacePlugin, _draft: string, t: ReturnType<typeof useTranslation>["t"]): string {
   const command = declaredPluginCommand(plugin);
-  if (command && !command.agentSkillId) return addPluginCommandToDraft(command.command, draft);
-  if (draft.trim()) return command ? addPluginCommandToDraft(command.command, draft) : draft;
+  if (command && !command.agentSkillId) return `${command.command}  `;
   const starter = pluginStarterPrompt(plugin.id, plugin.name, t);
   return command ? `${command.command}  ${starter}` : starter;
-}
-
-/** Prepends a plugin command without duplicating it or wiping the current draft. */
-export function addPluginCommandToDraft(command: string, draft: string): string {
-  const existing = draft.trim();
-  if (!existing) return `${command}  `;
-  const leading = existing.split(/\s/, 1)[0];
-  if (leading === command) return existing === command ? `${command}  ` : draft;
-  return `${command}  ${existing}`;
 }
 
 type PrimaryAction = "install" | "update" | "enable" | "configure" | "sign-in" | "unavailable" | null;

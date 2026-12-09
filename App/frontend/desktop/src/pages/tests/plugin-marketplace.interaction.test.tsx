@@ -577,7 +577,7 @@ describe("live marketplace controller", () => {
     expect(container.querySelector('article[aria-label="用工合规诊断"] [aria-label="将用工合规诊断加入对话"]')).not.toBeNull();
   });
 
-  it("prepends the declared capability command to the current chat composer and opens the chat", async () => {
+  it("replaces the current chat draft with the declared capability command", async () => {
     records = [{
       ...pending, state: "active",
       manifest: {
@@ -595,8 +595,7 @@ describe("live marketplace controller", () => {
     expect(context.dispatch).toHaveBeenCalledWith({
       type: "agent/composerDraftUpdated",
       scopeKey: "chat-1",
-      // A capability command takes arguments, so the draft is kept and never gets a sentence.
-      value: "/review  比较两篇论文"
+      value: "/review  "
     });
     expect(context.dispatch).toHaveBeenCalledWith({ type: "navigation/changed", path: "/main" });
   });

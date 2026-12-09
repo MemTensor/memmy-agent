@@ -19,17 +19,18 @@
   overflow-wrap: break-word;
   pointer-events: none;
 }
-.composer-rich-input__backdrop .composer-slash-chip {
-  border-radius: 4px;
-  padding: 1px 0;
-  background: color-mix(in srgb, var(--color-accent-neon-mint) 34%, var(--color-background-paper));
-  color: var(--color-action-sky-hover);
-  line-height: 1.6;
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
-  box-shadow:
-    4px 0 0 color-mix(in srgb, var(--color-accent-neon-mint) 34%, var(--color-background-paper)),
-    -4px 0 0 color-mix(in srgb, var(--color-accent-neon-mint) 34%, var(--color-background-paper));
+.composer-inline-token__icon-space {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  position: relative;
+  vertical-align: -0.12em;
+}
+.composer-inline-token__icon-space .command-token__icon {
+  position: absolute;
+  left: 0;
+  top: 0;
+  margin: 0;
 }
 /* The icon is decorative; the token name is an ordinary character sequence in the textarea. */
 .composer-command-token {

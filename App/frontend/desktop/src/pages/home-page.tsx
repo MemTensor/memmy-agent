@@ -1,4 +1,4 @@
-import { ComposerHighlightedTextarea, type ComposerLeadingToken } from "./composer-highlighted-textarea.js";
+import { ComposerHighlightedTextarea, composerDisplayOffsetFromDraft, type ComposerLeadingToken } from "./composer-highlighted-textarea.js";
 import { CommandTokenCatalogContext } from "./command-token.js";
 import { useQuestionDockLayout } from "./use-question-dock-layout.js";
 import { PluginCapabilityLabelsContext } from "./plugin-tool-activity.js";
@@ -2136,15 +2136,10 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     const field = inputRef.current;
     if (!request || request.value !== composerInput || !field) return;
     requestedComposerCaretRef.current = null;
-    const visibleTokenLength = composerLeading
-      ? composerLeading.info.title.length + composerLeading.prefix.slice(composerLeading.info.command.length).length
-      : 0;
-    const caret = composerLeading && request.caret >= composerLeading.prefix.length
-      ? request.caret - composerLeading.prefix.length + visibleTokenLength
-      : request.caret;
+    const caret = composerDisplayOffsetFromDraft(composerInput, request.caret, composerLeadingToken, commandTokenCatalog.byCommand);
     field.focus();
     field.setSelectionRange(caret, caret);
-  }, [composerInput, composerLeading]);
+  }, [composerInput, composerLeadingToken, commandTokenCatalog]);
   // With a chosen command the token itself says what happens next; no hint text beside it.
   const composerPlaceholder = selectedComposerCommand
     ? t("home.goal.input")
@@ -3144,6 +3139,17 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     }
 
     rememberSlashCommand(command.command);
+    // The marketplace can leave a bare slash after this same command in an existing draft.
+    // Choosing the suggestion again should complete that draft, not insert a second token.
+    if (command.group === "plugin" && command.skillName && activeSlashQuery?.query === ""
+      && composerLeading?.info.command.toLowerCase() === command.command.toLowerCase()
+      && activeSlashQuery.start >= composerLeading.prefix.length
+      && !composerInput.slice(composerLeading.prefix.length, activeSlashQuery.start).trim()
+      && !composerInput.slice(activeSlashQuery.end).trim()) {
+      const completed = `${command.command}  ${pluginStarterPrompt(command.skillName, command.title, t)}`;
+      setComposerDraftAtCaret(completed, completed.length);
+      return;
+    }
     // A skill or plugin command waits for the request it should work on; the space turns it into a token.
     // A plugin command that hands its text to the Agent also starts the request with the plugin's own sentence.
     const replacement = command.group === "plugin" && command.skillName
@@ -3686,6 +3692,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 <ComposerHighlightedTextarea
                   textareaRef={inputRef}
                   highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
+                  inlineTokens={commandTokenCatalog.byCommand}
                   value={composerInput}
                   placeholder={composerPlaceholder}
                   leadingToken={composerLeadingToken}
@@ -3977,6 +3984,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                     <ComposerHighlightedTextarea
                       textareaRef={inputRef}
                       highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
+                      inlineTokens={commandTokenCatalog.byCommand}
                       value={composerInput}
                       placeholder={composerPlaceholder}
                       rows={isComposerSingleLine ? 1 : 3}

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import which from "which";
@@ -37,6 +38,7 @@ function singleLine(value: unknown, limit: number): string | null {
 export class SkillsLoader {
   workspace: string;
   workspaceSkills: string;
+  agentsSkills: string | null;
   builtinSkills: string | null;
   disabledSkills: Set<string>;
   roots: string[];
@@ -47,18 +49,23 @@ export class SkillsLoader {
     workspaceOrRoots: string | string[],
     builtinSkillsDir: string | null = null,
     disabledSkills: Set<string> | string[] | null = null,
-    options: { pluginSkillsRoot?: string; pluginDataRoot?: string; includePlugins?: boolean } = {},
+    options: { pluginSkillsRoot?: string; pluginDataRoot?: string; includePlugins?: boolean; agentsSkillsRoot?: string; includeAgents?: boolean } = {},
   ) {
     if (Array.isArray(workspaceOrRoots)) {
       this.workspace = "";
       this.roots = workspaceOrRoots.map((root) => path.resolve(root));
       this.workspaceSkills = this.roots[0] ?? "";
+      this.agentsSkills = null;
       this.builtinSkills = this.roots[1] ?? null;
     } else {
       this.workspace = path.resolve(workspaceOrRoots);
       this.workspaceSkills = path.join(this.workspace, "skills");
+      // A custom builtin root is an explicit isolated loader unless the shared root is supplied.
+      const includeAgents = options.includeAgents ?? (builtinSkillsDir === null || options.agentsSkillsRoot !== undefined);
+      this.agentsSkills = includeAgents
+        ? path.resolve(options.agentsSkillsRoot ?? path.join(homedir(), ".agents", "skills")) : null;
       this.builtinSkills = builtinSkillsDir ? path.resolve(builtinSkillsDir) : BUILTIN_SKILLS_DIR;
-      this.roots = [this.workspaceSkills, this.builtinSkills].filter(Boolean) as string[];
+      this.roots = [this.workspaceSkills, this.agentsSkills, this.builtinSkills].filter(Boolean) as string[];
     }
     this.disabledSkills = new Set(disabledSkills ?? []);
     this.pluginRoots = (options.includePlugins ?? !Array.isArray(workspaceOrRoots))
@@ -69,7 +76,7 @@ export class SkillsLoader {
     if (!base || !fs.existsSync(base)) return [];
     const entries: SkillEntry[] = [];
     for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
       const skillFile = path.join(base, entry.name, "SKILL.md");
       if (!fs.existsSync(skillFile)) continue;
       if (skipNames?.has(entry.name)) continue;
@@ -80,11 +87,17 @@ export class SkillsLoader {
 
   listSkills(filterUnavailable = true): SkillEntry[] {
     const skills = this.skillEntriesFromDir(this.workspaceSkills, "workspace");
-    const workspaceNames = new Set(skills.map((entry) => entry.name));
-    if (this.builtinSkills && fs.existsSync(this.builtinSkills)) {
-      skills.push(...this.skillEntriesFromDir(this.builtinSkills, "builtin", workspaceNames));
+    const knownNames = new Set(skills.map((entry) => entry.name));
+    if (this.agentsSkills) {
+      const agents = this.skillEntriesFromDir(this.agentsSkills, "agents", knownNames);
+      skills.push(...agents);
+      for (const entry of agents) knownNames.add(entry.name);
     }
-    const knownNames = new Set(skills.map(entry => entry.name));
+    if (this.builtinSkills && fs.existsSync(this.builtinSkills)) {
+      const builtins = this.skillEntriesFromDir(this.builtinSkills, "builtin", knownNames);
+      skills.push(...builtins);
+      for (const entry of builtins) knownNames.add(entry.name);
+    }
     if (this.pluginRoots) skills.push(...listPluginSkills(this.pluginRoots.skills, this.pluginRoots.data).filter(entry => !knownNames.has(entry.name)));
     let filtered = skills.filter((skill) => {
       if (skill.source === "builtin" && DEFAULT_DISABLED_BUILTIN_SKILLS.has(skill.name)) return false;

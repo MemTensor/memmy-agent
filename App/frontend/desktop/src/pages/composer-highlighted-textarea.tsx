@@ -1,6 +1,17 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ChangeEventHandler, type ClipboardEvent, type ClipboardEventHandler, type CSSProperties, type FormEventHandler, type KeyboardEventHandler, type Ref } from "react";
 import type { LucideIcon } from "lucide-react";
 import { applyUndoableTextareaDeletion, deletionRangeForEdit } from "./composer-command-edit.js";
+import {
+  buildInlineCommandDisplay,
+  displayOffsetFromInlineRaw,
+  INLINE_TOKEN_ICON_SPACE,
+  rawOffsetFromInlineDisplay,
+  rawTextFromInlineDisplay,
+  removeInlineTokenAtCaret,
+  retainedInlineTokens,
+  type InlineTokenInfo,
+  type InlineTokenSpan
+} from "./composer-inline-token-model.js";
 import "./command-token.css";
 import "./composer-highlighted-textarea.css";
 
@@ -84,9 +95,10 @@ export function atomicCommandSelection(
   highlightedCommands: readonly string[],
   leadingTokenLength: number,
   start: number,
-  end: number
+  end: number,
+  additionalRanges: readonly { start: number; end: number }[] = []
 ): { start: number; end: number } | null {
-  const ranges: Array<{ start: number; end: number }> = [];
+  const ranges: Array<{ start: number; end: number }> = [...additionalRanges];
   if (leadingTokenLength > 0) ranges.push({ start: 0, end: leadingTokenLength });
   const rest = value.slice(leadingTokenLength);
   let offset = leadingTokenLength;
@@ -129,6 +141,25 @@ interface LeadingTokenUndoSnapshot {
   draft: string;
   prefix: string;
   labelLength: number;
+  inlineTokens: InlineTokenSpan[];
+}
+
+/** Map a raw caret to the textarea after every chosen skill has its visible name. */
+export function composerDisplayOffsetFromDraft(
+  raw: string,
+  offset: number,
+  leadingToken: ComposerLeadingToken | null,
+  inlineTokens: ReadonlyMap<string, InlineTokenInfo>
+): number {
+  const token = leadingToken && raw.startsWith(leadingToken.prefix) ? leadingToken : null;
+  const prefix = token?.prefix ?? "";
+  const commandLength = prefix.match(/^\/[^\s/]+/)?.[0].length ?? prefix.length;
+  const visiblePrefixLength = token ? token.label.length + prefix.length - commandLength : 0;
+  if (token && offset === 0) return 0;
+  if (token && offset <= commandLength) return token.label.length;
+  if (token && offset <= prefix.length) return visiblePrefixLength;
+  const model = buildInlineCommandDisplay(raw.slice(prefix.length), inlineTokens);
+  return visiblePrefixLength + displayOffsetFromInlineRaw(offset - prefix.length, model.tokens);
 }
 
 /**
@@ -142,6 +173,8 @@ export function ComposerHighlightedTextarea(props: {
   placeholder?: string;
   rows?: number;
   highlightedCommands?: readonly string[];
+  /** Chosen skills and plugin commands are displayed by name and icon anywhere in the draft. */
+  inlineTokens?: ReadonlyMap<string, InlineTokenInfo>;
   /** The slash prefix is represented in the textarea by this visible name. */
   leadingToken?: ComposerLeadingToken | null;
   textareaRef?: Ref<HTMLTextAreaElement>;
@@ -162,10 +195,14 @@ export function ComposerHighlightedTextarea(props: {
   const token = props.leadingToken && props.value.startsWith(props.leadingToken.prefix) ? props.leadingToken : null;
   const prefix = token?.prefix ?? "";
   const fieldValue = prefix ? props.value.slice(prefix.length) : props.value;
+  const inlineModel = useMemo(
+    () => buildInlineCommandDisplay(fieldValue, props.inlineTokens ?? new Map()),
+    [fieldValue, props.inlineTokens]
+  );
   const commandLength = prefix.match(/^\/[^\s/]+/)?.[0].length ?? prefix.length;
   const tokenSeparator = token ? prefix.slice(commandLength) : "";
   const visibleTokenText = token ? `${token.label}${tokenSeparator}` : "";
-  const displayValue = token ? `${visibleTokenText}${fieldValue}` : props.value;
+  const displayValue = `${visibleTokenText}${inlineModel.display}`;
   const [tokenIndent, setTokenIndent] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
 
@@ -226,25 +263,23 @@ export function ComposerHighlightedTextarea(props: {
     return () => { observer?.disconnect(); window.removeEventListener("resize", sync); };
   }, [displayValue, props.className, props.style]);
 
-  const segments = useMemo(
-    () => composerHighlightSegments(fieldValue, props.highlightedCommands ?? []),
-    [fieldValue, props.highlightedCommands]
-  );
-
   function draftValueFromDisplay(display: string): string {
     // Preserve the command while its visible name and separator are intact.
     // Once the person edits the name itself, it becomes ordinary editable text.
     return token && display.startsWith(visibleTokenText)
-      ? `${prefix}${display.slice(visibleTokenText.length)}`
-      : display;
+      ? `${prefix}${rawTextFromInlineDisplay(display.slice(visibleTokenText.length), inlineModel.display, inlineModel.tokens)}`
+      : rawTextFromInlineDisplay(display, inlineModel.display, inlineModel.tokens);
   }
 
   function draftOffsetFromDisplay(offset: number, display: string): number {
-    if (!token || !display.startsWith(visibleTokenText)) return offset;
+    if (!token || !display.startsWith(visibleTokenText)) {
+      return rawOffsetFromInlineDisplay(display, inlineModel.display, offset, inlineModel.tokens);
+    }
     if (offset === 0) return 0;
     if (offset <= token.label.length) return commandLength;
     if (offset <= visibleTokenText.length) return prefix.length;
-    return prefix.length + offset - visibleTokenText.length;
+    const body = display.slice(visibleTokenText.length);
+    return prefix.length + rawOffsetFromInlineDisplay(body, inlineModel.display, offset - visibleTokenText.length, inlineModel.tokens);
   }
 
   function parentChangeEvent(
@@ -261,7 +296,12 @@ export function ComposerHighlightedTextarea(props: {
       if (offset === 0) return 0;
       const commandEnd = restoredToken.prefix.match(/^\/[^\s/]+/)?.[0].length ?? restoredToken.prefix.length;
       if (offset <= restoredToken.labelLength) return commandEnd;
-      return restoredToken.prefix.length + offset - (restoredToken.labelLength + restoredToken.prefix.length - commandEnd);
+      const visiblePrefixLength = restoredToken.labelLength + restoredToken.prefix.length - commandEnd;
+      if (offset <= visiblePrefixLength) return restoredToken.prefix.length;
+      const previousBody = restoredToken.display.slice(visiblePrefixLength);
+      return restoredToken.prefix.length + rawOffsetFromInlineDisplay(
+        display.slice(visiblePrefixLength), previousBody, offset - visiblePrefixLength, restoredToken.inlineTokens
+      );
     };
     const start = restoredOffset(selectionStart);
     const end = restoredOffset(selectionEnd);
@@ -298,12 +338,13 @@ export function ComposerHighlightedTextarea(props: {
     ) {
       event.preventDefault();
       const selectedBodyEnd = Math.max(0, selectionEnd - visibleTokenText.length);
-      const remainder = fieldValue.slice(selectedBodyEnd);
+      const remainder = inlineModel.display.slice(selectedBodyEnd);
       const snapshot: LeadingTokenUndoSnapshot = {
         display: displayValue,
         draft: props.value,
         prefix,
-        labelLength: token.label.length
+        labelLength: token.label.length,
+        inlineTokens: inlineModel.tokens
       };
       undoSnapshotsRef.current.unshift(snapshot);
       undoSnapshotsRef.current.length = Math.min(undoSnapshotsRef.current.length, 10);
@@ -326,6 +367,33 @@ export function ComposerHighlightedTextarea(props: {
     }
 
     if ((event.key === "Backspace" || event.key === "Delete") && !event.nativeEvent.isComposing) {
+      const inlineEdit = removeInlineTokenAtCaret(
+        displayValue,
+        retainedInlineTokens(inlineModel.display, inlineModel.display, inlineModel.tokens).map((item) => ({
+          ...item, start: item.start + visibleTokenText.length, end: item.end + visibleTokenText.length
+        })),
+        selectionStart, selectionEnd, event.key
+      );
+      if (inlineEdit && props.onChange) {
+        event.preventDefault();
+        undoSnapshotsRef.current.unshift({
+          display: displayValue, draft: props.value, prefix,
+          labelLength: token?.label.length ?? 0, inlineTokens: inlineModel.tokens
+        });
+        undoSnapshotsRef.current.length = Math.min(undoSnapshotsRef.current.length, 10);
+        const range = deletionRangeForEdit(displayValue, inlineEdit);
+        if (range) {
+          suppressAtomicSelectionRef.current = true;
+          const nativeDeleted = applyUndoableTextareaDeletion(textarea, range);
+          suppressAtomicSelectionRef.current = false;
+          if (nativeDeleted) return;
+        }
+        undoSnapshotsRef.current.shift();
+        const changeEvent = { ...event, target: textarea, currentTarget: textarea } as unknown as ChangeEvent<HTMLTextAreaElement>;
+        pendingFallbackSelectionRef.current = { value: inlineEdit.value, caret: inlineEdit.caret };
+        props.onChange(parentChangeEvent(changeEvent, inlineEdit.value, inlineEdit.caret, inlineEdit.caret));
+        return;
+      }
       const selectedCommand = selectionStart < selectionEnd
         && (props.highlightedCommands ?? []).some((command) =>
           command.toLowerCase() === displayValue.slice(selectionStart, selectionEnd).toLowerCase());
@@ -368,7 +436,11 @@ export function ComposerHighlightedTextarea(props: {
       props.highlightedCommands ?? [],
       token?.label.length ?? 0,
       textarea.selectionStart,
-      textarea.selectionEnd
+      textarea.selectionEnd,
+      inlineModel.tokens.map((item) => ({
+        start: visibleTokenText.length + item.displayStart,
+        end: visibleTokenText.length + item.displayEnd
+      }))
     );
     if (selection) textarea.setSelectionRange(selection.start, selection.end, textarea.selectionDirection);
     props.onSelectionChange?.(
@@ -400,12 +472,17 @@ export function ComposerHighlightedTextarea(props: {
             </span>
           ) : null}
           {token ? tokenSeparator : null}
-          {segments.map((segment, index) => segment.command ? (
-            <span key={index} className="composer-slash-chip">{segment.text}</span>
-          ) : (
-            <span key={index}>{segment.text}</span>
-          ))}
-          {fieldValue.endsWith("\n") ? "\n" : null}
+          {inlineModel.parts.map((part, index) => {
+            if (part.kind === "text") return <span key={index}>{part.text}</span>;
+            const Icon = part.info.icon;
+            return <span key={index} className="command-token composer-inline-token">
+              <span className="composer-inline-token__icon-space">
+                <Icon size={14} strokeWidth={2} aria-hidden="true" className="command-token__icon" />
+              </span>
+              {part.text.slice(INLINE_TOKEN_ICON_SPACE.length)}
+            </span>;
+          })}
+          {inlineModel.display.endsWith("\n") ? "\n" : null}
         </div>
       </div>
       <textarea

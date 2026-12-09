@@ -87,15 +87,16 @@ describe("AgentCommandPalette", () => {
     expect(filterSlashCommands(available, "", ["/restart", "/status"]).map((item) => item.command)).toEqual(["/status"]);
   });
 
-  it("lists at most five skills for a bare slash: the person's own, then plugin skills, then builtin ones", () => {
+  it("lists at most five skills for a bare slash: workspace, shared, plugin, then builtin", () => {
     const skills = [
       skillEntry("weather", "builtin"), skillEntry("github", "builtin"), skillEntry("cron", "builtin"),
       skillEntry("computer-history", "builtin"), skillEntry("image-generation", "builtin"), skillEntry("ui-craft", "builtin"),
-      skillEntry("office-xlsx", "plugin", "Excel 表格"), skillEntry("weekly-report", "workspace", "整理周报")
+      skillEntry("office-xlsx", "plugin", "Excel 表格"), skillEntry("weekly-report", "workspace", "整理周报"),
+      skillEntry("dingtalk-shared", "agents", "钉钉操作")
     ];
     const bare = filterSlashCommands(skills, "", []).map((item) => item.command);
 
-    expect(bare).toEqual(["/weekly-report", "/office-xlsx", "/image-generation", "/computer-history", "/cron"]);
+    expect(bare).toEqual(["/weekly-report", "/dingtalk-shared", "/office-xlsx", "/image-generation", "/computer-history"]);
     expect(filterSlashCommands(skills, "wea", []).map((item) => item.command)).toEqual(["/weather"]);
     expect(filterSlashCommands(skills, "", ["/weather"]).map((item) => item.command)).toEqual(["/weather", ...bare]);
   });
@@ -109,6 +110,18 @@ describe("AgentCommandPalette", () => {
     expect(filterSlashCommands(available, "录制", []).map((item) => item.command)).toEqual(["/teach-mode", "/meeting-notes"]);
     expect(filterSlashCommands(available, "天气", []).map((item) => item.command)).toEqual(["/weather"]);
     expect(filterSlashCommands(available, "天气 明天", [])).toEqual([]);
+  });
+
+  it("finds shared skills through description words such as DWS", () => {
+    const shared: SlashCommandPaletteItem = {
+      ...skillEntry("dingtalk-shared", "agents", "钉钉操作"),
+      description: "Use when the user asks for DWS or DingTalk operations."
+    };
+    const plugin: SlashCommandPaletteItem = {
+      command: "/other", title: "Other", description: "DWS helper", icon: "activity", argHint: "", group: "plugin"
+    };
+    expect(filterSlashCommands([plugin, shared], "dws", []).map((item) => item.command)).toEqual(["/dingtalk-shared"]);
+    expect(filterSlashCommands([shared], "dingtalk", []).map((item) => item.command)).toEqual(["/dingtalk-shared"]);
   });
 
   it("matches every literal subcommand in the same flat candidate list", () => {
@@ -303,6 +316,7 @@ describe("AgentCommandPalette", () => {
     expect(iconOf(entry("/weather", { kind: "skill", skillName: "weather", icon: "wand" }))).toBe("cloud-sun");
     expect(iconOf(entry("/office-xlsx", { kind: "skill", skillName: "office-xlsx", icon: "wand" }))).toBe("file-spreadsheet");
     expect(iconOf(entry("/weekly-report", { kind: "skill", skillName: "weekly-report", icon: "wand" }))).toBe("wand-sparkles");
+    expect(iconOf(entry("/dingtalk-shared", { kind: "skill", skillName: "dingtalk-shared", source: "agents", icon: "wand" }))).toBe("wand-sparkles");
     expect(iconOf(entry("/teach-mode", { icon: "disc", group: "plugin" }))).toBe("disc");
     expect(iconOf(entry("/unknown-plugin", { icon: "not-an-icon", group: "plugin" }))).toBe("activity");
   });

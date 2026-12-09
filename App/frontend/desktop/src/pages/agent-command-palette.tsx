@@ -74,7 +74,7 @@ const TRAILING_COMMANDS = new Set(["/tools"]);
 const HIDDEN_COMMANDS = new Set(["/help", "/history", "/history-dag", "/last-compaction", "/restart", "/pairing", "/dream", "/dream-log", "/dream-restore"]);
 /** How many skills a bare `/` lists; the rest are found by typing. */
 const MAX_DEFAULT_SKILLS = 5;
-const SKILL_SOURCE_RANK: Record<string, number> = { workspace: 0, plugin: 1, builtin: 2 };
+const SKILL_SOURCE_RANK: Record<string, number> = { workspace: 0, agents: 1, plugin: 2, builtin: 3 };
 /** Builtin skills in the order a bare `/` prefers them. */
 const BUILTIN_SKILL_ORDER = ["image-generation", "computer-history", "cron", "ui-craft", "memmy-project", "skill-creator", "weather", "github", "summarize"];
 
@@ -608,10 +608,10 @@ export function buildVisibleSlashCommands(
  * Picks the palette entries for what follows the slash.
  *
  * A bare `/` lists the entries used last, then plugin shortcuts, conversation
- * commands, and a few skills. Typing searches every command by name,
- * or by its title when the query is not plain ASCII, so `/录制` finds a
- * Chinese-titled entry. A command's literal subcommands appear once its name
- * is followed by a space.
+ * commands, and a few skills. Typing searches command names and titles;
+ * skills also match words in their descriptions, so a local skill can be
+ * found by its trigger terms. Literal subcommands appear once their parent
+ * name is followed by a space.
  */
 export function filterSlashCommands(
   commands: SlashCommandPaletteItem[],
@@ -635,9 +635,16 @@ export function filterSlashCommands(
   const byTitle = normalizedQuery.includes(" ")
     ? []
     : commands.filter((command) => !byName.includes(command) && titleMatches(command.title, normalizedQuery));
+  const byDescription = normalizedQuery.includes(" ")
+    ? []
+    : commands.filter((command) => command.kind === "skill"
+      && !byName.includes(command) && !byTitle.includes(command)
+      && titleMatches(command.description, normalizedQuery));
 
   // Suggestions open above the input: the shortest remaining completion is closest.
   return [
+    ...byDescription.sort((left, right) => right.description.toLowerCase().indexOf(normalizedQuery)
+      - left.description.toLowerCase().indexOf(normalizedQuery)),
     ...byTitle.sort((left, right) => right.title.length - left.title.length),
     ...byName.sort((left, right) => right.command.length - left.command.length)
   ];

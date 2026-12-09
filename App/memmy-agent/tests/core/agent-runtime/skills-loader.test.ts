@@ -62,7 +62,7 @@ afterEach(() => {
 
 describe("SkillsLoader listSkills", () => {
   it("discovers the single-file builtin ui-craft skill with browser visual QA", () => {
-    const loader = new SkillsLoader(tmpDir());
+    const loader = new SkillsLoader(tmpDir(), null, null, { includeAgents: false });
     const entry = loader.listSkills(false).find((skill) => skill.name === "ui-craft");
     const content = loader.loadSkill("ui-craft");
 
@@ -84,7 +84,7 @@ describe("SkillsLoader listSkills", () => {
   });
 
   it("ships memmy-project as a builtin skill so Memmy's own agent can find shared tasks", () => {
-    const loader = new SkillsLoader(tmpDir());
+    const loader = new SkillsLoader(tmpDir(), null, null, { includeAgents: false });
     const entry = loader.listSkills(false).find((skill) => skill.name === "memmy-project");
     const content = loader.loadSkill("memmy-project");
     const summary = loader.buildSkillsSummary();
@@ -100,7 +100,7 @@ describe("SkillsLoader listSkills", () => {
 
   it("keeps the product memory skill removed while preserving user skills named memory", () => {
     const workspace = tmpDir();
-    const loader = new SkillsLoader(workspace);
+    const loader = new SkillsLoader(workspace, null, null, { includeAgents: false });
 
     expect(loader.listSkills(false).map((entry) => entry.name)).not.toContain(
       "memory",
@@ -109,7 +109,7 @@ describe("SkillsLoader listSkills", () => {
     const userSkill = writeSkill(path.join(workspace, "skills"), "memory", {
       body: "# User Memory Helper",
     });
-    const userLoader = new SkillsLoader(workspace);
+    const userLoader = new SkillsLoader(workspace, null, null, { includeAgents: false });
 
     expect(userLoader.listSkills(false)).toEqual(
       expect.arrayContaining([
@@ -121,7 +121,7 @@ describe("SkillsLoader listSkills", () => {
 
   it("removes the builtin my skill while preserving a workspace skill with the same name", () => {
     const workspace = tmpDir();
-    const builtinOnly = new SkillsLoader(workspace);
+    const builtinOnly = new SkillsLoader(workspace, null, null, { includeAgents: false });
 
     expect(builtinOnly.listSkills(false).map((entry) => entry.name)).not.toContain(
       "my",
@@ -132,7 +132,7 @@ describe("SkillsLoader listSkills", () => {
     const userSkill = writeSkill(path.join(workspace, "skills"), "my", {
       body: "# User My Helper",
     });
-    const workspaceLoader = new SkillsLoader(workspace);
+    const workspaceLoader = new SkillsLoader(workspace, null, null, { includeAgents: false });
 
     expect(workspaceLoader.listSkills(false)).toEqual(
       expect.arrayContaining([
@@ -451,6 +451,26 @@ describe("SkillsLoader user-invocable skills", () => {
     fs.mkdirSync(path.join(base, name), { recursive: true });
     fs.writeFileSync(path.join(base, name, "SKILL.md"), ["---", ...frontmatter, "---", "", body].join("\n"), "utf8");
   }
+
+  it("discovers shared .agents skills for both the menu and explicit execution", () => {
+    const { root, workspace, builtin } = makeWorkspace();
+    const agents = path.join(root, ".agents", "skills");
+    writeRaw(agents, "dingtalk-shared", [
+      "name: dingtalk-shared",
+      "description: Use when the user asks for DWS or DingTalk operations."
+    ], "# 钉钉操作\n\nUse the local dws command.");
+    writeRaw(builtin, "dingtalk-shared", ["name: dingtalk-shared", "description: Old builtin."], "# Builtin");
+    const loader = new SkillsLoader(workspace, builtin, null, { agentsSkillsRoot: agents, includePlugins: false });
+
+    expect(loader.listSkills(false).find((entry) => entry.name === "dingtalk-shared"))
+      .toEqual({ name: "dingtalk-shared", path: path.join(agents, "dingtalk-shared", "SKILL.md"), source: "agents" });
+    expect(loader.listUserInvocableSkills()).toContainEqual({
+      name: "dingtalk-shared", title: "钉钉操作",
+      description: "Use when the user asks for DWS or DingTalk operations.", source: "agents"
+    });
+    expect(loader.findExplicitSkillNames("$dingtalk-shared")).toEqual(["dingtalk-shared"]);
+    expect(loader.loadSkillsForContext(["dingtalk-shared"])).toContain("Use the local dws command.");
+  });
 
   it("offers readable titles and leaves out agent-only and manual-only skills", () => {
     const { workspace, builtin } = makeWorkspace();

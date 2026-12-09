@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { formatMessage, messageCatalogs, type MessageKey, type MessageValues } from "../../i18n/messages.js";
 import {
-  addPluginCommandToDraft,
   PluginMarketplaceSection,
   pluginUseDraft,
   type MarketplacePlugin,
@@ -715,24 +714,24 @@ describe("plugin use draft", () => {
     expect(pluginUseDraft(withCommands(literature, [agentCommand]), "", zhTranslator)).toBe("/review  使用文献综述帮我完成：");
   });
 
-  it("keeps an Agent command in front of a draft the user already wrote", () => {
-    expect(pluginUseDraft(withCommands(literature, [agentCommand]), "比较两篇论文", zhTranslator)).toBe("/review  比较两篇论文");
+  it("replaces an existing draft when starting an Agent command from the marketplace", () => {
+    expect(pluginUseDraft(withCommands(literature, [agentCommand]), "比较两篇论文", zhTranslator)).toBe("/review  使用文献综述帮我完成：");
   });
 
   it("only prepends a capability command and never adds a sentence", () => {
     expect(pluginUseDraft(withCommands(literature, [capabilityCommand]), "", zhTranslator)).toBe("/review  ");
-    expect(pluginUseDraft(withCommands(literature, [capabilityCommand]), "arxiv", zhTranslator)).toBe("/review  arxiv");
+    expect(pluginUseDraft(withCommands(literature, [capabilityCommand]), "arxiv", zhTranslator)).toBe("/review  ");
   });
 
   it("fills Office with its own prompt and never invents a command", () => {
     const officePlugin = withCommands(office, []);
     expect(pluginUseDraft(officePlugin, "", zhTranslator)).toBe(messageCatalogs["zh-CN"]["plugins.ui.officeTryItPrompt"]);
-    expect(pluginUseDraft(officePlugin, "已有的草稿", zhTranslator)).toBe("已有的草稿");
+    expect(pluginUseDraft(officePlugin, "已有的草稿", zhTranslator)).toBe(messageCatalogs["zh-CN"]["plugins.ui.officeTryItPrompt"]);
   });
 
   it("does not treat the plugin id as a command", () => {
     expect(pluginUseDraft(installed(literature), "", zhTranslator)).toBe("使用文献综述帮我完成：");
-    expect(pluginUseDraft(installed(literature), "比较两篇论文", zhTranslator)).toBe("比较两篇论文");
+    expect(pluginUseDraft(installed(literature), "比较两篇论文", zhTranslator)).toBe("使用文献综述帮我完成：");
   });
 
   it("falls back to the generic sentence for an unknown plugin without a command", () => {
@@ -744,12 +743,7 @@ describe("plugin use draft", () => {
     const teach = withCommands({ id: "teach-mode", name: "录制教学并生成技能", description: "", category: "other", installable: true },
       [{ command: "/teach-mode", name: "录制教学", description: "", capabilityId: "recording", agentSkillId: "teach-mode" }]);
     expect(pluginUseDraft(teach, "", zhTranslator)).toBe("/teach-mode  录制我接下来的电脑操作，结束后整理成可复用的技能。");
+    expect(pluginUseDraft(teach, "/", zhTranslator)).toBe("/teach-mode  录制我接下来的电脑操作，结束后整理成可复用的技能。");
   });
 
-  it("prepends a plugin command without duplicating it or replacing the draft", () => {
-    expect(addPluginCommandToDraft("/literature-review", "")).toBe("/literature-review  ");
-    expect(addPluginCommandToDraft("/literature-review", "比较两篇论文")).toBe("/literature-review  比较两篇论文");
-    expect(addPluginCommandToDraft("/literature-review", "/literature-review")).toBe("/literature-review  ");
-    expect(addPluginCommandToDraft("/literature-review", "/literature-review  比较两篇论文")).toBe("/literature-review  比较两篇论文");
-  });
 });
