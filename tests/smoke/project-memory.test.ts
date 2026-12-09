@@ -61,7 +61,7 @@ it.each(["turns/start", "memory/search"])("starts local and project recall in pa
 });
 
 it.each(["turns/start", "memory/search"])("ranks eight local and five project candidates once before taking five for %s", async endpoint => {
-  const query = "pytest fixture compatibility";
+  const query = "pytest fixture compatibility. " + "Implementation background. ".repeat(20) + "Check the current package export rule.";
   const rankingCalls: string[] = [];
   let projectsAvailable = true;
   let keepFew = false;
@@ -128,6 +128,7 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
     expect(rankingCalls).toHaveLength(1);
     expect(rankingCalls[0]).not.toContain("Project decision evidence");
     expect(rankingCalls[0]).toContain("Project topic evidence 4.");
+    expect(rankingCalls[0]).toContain("Check the current package export rule.");
     expect(rankingCalls[0]).not.toMatch(/(?:id: (?:topic_|policy_)|sources:|user_ids|conversation-internal|author-internal)/);
     expect(data.projectMemory.selectedIds).toEqual([
       expect.stringMatching(/^memory-policy_/), expect.stringMatching(/^memory-policy_/), "topic_4",

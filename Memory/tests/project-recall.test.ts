@@ -144,3 +144,23 @@ it("keeps a local packet that reached the ranking stage before a slow gateway re
     vi.useRealTimers();
   }
 });
+
+it("admits a strongly matching original statement when older structured results fill the project limit", async () => {
+  const cloud = { project_mem: {
+    topics: [{ project_id: "p", id: "topic_old", content: "Publishing and deployment overview", relativity: 0.72 }],
+    decisions: [
+      { project_id: "p", id: "decision_old_1", content: "The public API export was previously frozen", relativity: 0.73 },
+      { project_id: "p", id: "decision_old_2", content: "Earlier deployments used the legacy digest", relativity: 0.68 }
+    ],
+    messages: [
+      { project_id: "p", conversation_id: "c", message_id: "m_current", content: "Release engineers now use a SHA-512 package digest", relativity: 0.97 },
+      { project_id: "p", conversation_id: "c", message_id: "m_ack", content: "Release engineers now use a SHA-512 package digest", relativity: 0.96 }
+    ]
+  } };
+  const rank = vi.fn(async (_candidates: string[]) => ({ indices: [0, 1], status: [] }));
+  const result = await mixProjectRecall(local, cloud, "Recover the current package digest and the public API export policy", { limit: 2, rank });
+  const candidates = rank.mock.calls[0]?.[0];
+  expect(candidates?.filter(candidate => candidate.startsWith("[PROJECT "))).toHaveLength(2);
+  expect(candidates?.filter(candidate => candidate.includes("SHA-512"))).toHaveLength(1);
+  expect(result.projectMemory?.selectedIds).toContain("m_current");
+});

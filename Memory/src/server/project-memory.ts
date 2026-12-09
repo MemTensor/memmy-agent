@@ -250,6 +250,8 @@ type Candidate = {
   rankingText: () => string;
   parts: () => Iterable<string>;
   label: string;
+  relevance?: number;
+  projectId?: string;
   section?: Section;
   recentTopic?: boolean;
 };
@@ -340,7 +342,8 @@ function projectRecallCandidates(cloud: Row): Candidate[] {
       : structuredRenderings(item, header);
     candidates.push({
       key: id, rankingText: () => projectRankingText(item, group),
-      label: "PROJECT " + group.toUpperCase(), parts, recentTopic
+      label: "PROJECT " + group.toUpperCase(), parts, recentTopic, projectId: project,
+      relevance: typeof item.relativity === "number" && Number.isFinite(item.relativity) ? item.relativity : undefined
     });
   }
   // An ID alone cannot distinguish evidence with the same ID from different origins.
@@ -391,10 +394,19 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
   });
   // Rank the grouped candidate lists together, then keep the model's index order.
   const priority = (a: { exact: boolean }, b: { exact: boolean }) => Number(b.exact) - Number(a.exact);
+  const projectBodies = new Set<string>();
+  const projectShortlist = describe(projects).sort((a, b) =>
+    Number(!!a.candidate.recentTopic) - Number(!!b.candidate.recentTopic) || priority(a, b) ||
+    (b.candidate.relevance ?? 0) - (a.candidate.relevance ?? 0)
+  ).filter(({ candidate, text }) => {
+    const body = JSON.stringify([candidate.projectId, text.replace(/\s+/g, " ").trim()]);
+    if (projectBodies.has(body)) return false;
+    projectBodies.add(body);
+    return true;
+  }).slice(0, options.limit);
   const bodies = new Set<string>();
   const candidates = [
-    ...describe(projects).sort((a, b) => Number(!!a.candidate.recentTopic) - Number(!!b.candidate.recentTopic) || priority(a, b))
-      .slice(0, options.limit),
+    ...projectShortlist,
     ...describe(locals).slice(0, parallelMemoryLaneLimit(options.limit))
   ].sort(priority).filter(({ candidate }) => {
     const text = (candidate.parts()[Symbol.iterator]().next().value ?? "").trim();
