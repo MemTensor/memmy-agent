@@ -11,6 +11,7 @@ import { ProjectMemoryService } from "../../App/backend/src/services/project-mem
 import { openRuntimeSession } from "../../Memory/src/agent-source/integration/workspace-bridge/runtime.js";
 import { listenMemoryHttpServer, closeMemoryHttpServer } from "../../Memory/src/server/http.js";
 import { DesktopProjectMemory } from "../../Memory/src/server/project-memory.js";
+import { RETRIEVAL_FILTER_PROMPT } from "../../Memory/src/algorithm/plugin-algorithms.js";
 import type { LlmClient, LlmCompletionOptions, LlmMessage } from "../../Memory/src/model/types.js";
 import { createMemoryServiceFixture, LEGACY_TEST_CONFIG } from "../../Memory/tests/fixtures/memory-service-fixture.js";
 
@@ -74,7 +75,7 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
       if (operation === "retrieval.retrieval.query.extract.v3") {
         return { queryVecText: query, keywords: ["pytest", "fixture"] } as T;
       }
-      if (operation !== "retrieval.retrieval.filter.v5") return {} as T;
+      if (operation !== `retrieval.${RETRIEVAL_FILTER_PROMPT.id}.v${RETRIEVAL_FILTER_PROMPT.version}`) return {} as T;
       const prompt = messages.at(-1)!.content;
       rankingCalls.push(prompt);
       const projects = [...prompt.matchAll(/^(\d+)\. \[PROJECT /gm)].map(match => Number(match[1]));
@@ -193,9 +194,9 @@ it("writes evaluation messages locally and to the configured project without a d
   } });
   vi.stubEnv("MEMMY_PROJECT_MEMORY_GATEWAY_TOKEN", "evaluation-token");
   vi.stubEnv("MEMMY_RUNTIME_CONFIG_PATH", join(root, "unavailable-desktop.json"));
-  const { url, server } = await listenMemoryHttpServer({ service, startAgentSourceAutomation: false });
+  const { url, server } = await listenMemoryHttpServer({ service, apiKey: "evaluation-local-test", port: 0, startAgentSourceAutomation: false });
   const post = (path: string, body: object) => fetch(`${url}/api/v1/${path}`, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
+    method: "POST", headers: { authorization: "Bearer evaluation-local-test", "content-type": "application/json" }, body: JSON.stringify(body)
   });
   try {
     const source = "memmy-agent";

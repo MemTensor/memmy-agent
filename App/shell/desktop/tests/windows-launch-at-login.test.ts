@@ -24,12 +24,20 @@ const packagedWindowsEnvironment = {
 } as const;
 
 describe("Windows launch at login", () => {
-  it("uses the installed launch proxy so login startup follows the normal Windows launch chain", () => {
-    const launcherPath = "C:\\Users\\Lee User\\AppData\\Local\\Memmy\\launcher\\MemmyLauncher.vbs";
+  const launcherPath = "C:\\Users\\Lee User\\AppData\\Local\\Memmy\\launcher\\MemmyLauncher.js";
+  const powerShellPath = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+  const scriptHost = "C:\\Windows\\System32\\wscript.exe";
+  const launchCommand = { path: scriptHost, args: [launcherPath] };
+  const legacyPSPath = launcherPath.replace(/\.js$/, ".ps1");
+  const psFlags = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"];
 
-    expect(resolveWindowsLoginItemCommand(packagedWindowsEnvironment, (path) => path === launcherPath)).toEqual({
-      path: "C:\\Windows\\System32\\wscript.exe",
-      args: [launcherPath]
+  it("starts the installed GUI script host with a JScript launcher at login", () => {
+    expect(resolveWindowsLoginItemCommand(packagedWindowsEnvironment, () => true)).toEqual(launchCommand);
+  });
+
+  it("falls back to the executable if the script host is unavailable", () => {
+    expect(resolveWindowsLoginItemCommand(packagedWindowsEnvironment, path => path === launcherPath)).toEqual({
+      path: packagedWindowsEnvironment.executablePath, args: []
     });
   });
 
@@ -42,8 +50,8 @@ describe("Windows launch at login", () => {
 
   it.each(["Lee", "Lee User", "中文 用户"])("passes an unquoted launcher path for user %s", (user) => {
     const environment = { ...packagedWindowsEnvironment, localAppDataPath: `C:\\Users\\${user}\\AppData\\Local` };
-    const launcherPath = `${environment.localAppDataPath}\\Memmy\\launcher\\MemmyLauncher.vbs`;
-    expect(resolveWindowsLoginItemCommand(environment, () => true).args).toEqual([launcherPath]);
+    const launcherPath = `${environment.localAppDataPath}\\Memmy\\launcher\\MemmyLauncher.js`;
+    expect(resolveWindowsLoginItemCommand(environment, () => true).args.at(-1)).toBe(launcherPath);
   });
 
   it.each([true, false])("repairs only the legacy Memmy command and preserves enabled=%s", (enabled) => {
@@ -59,7 +67,7 @@ describe("Windows launch at login", () => {
     const application = { getLoginItemSettings, setLoginItemSettings };
     expect(repairWindowsLaunchAtLogin(application, packagedWindowsEnvironment, () => true)).toBe(true);
     expect(setLoginItemSettings).toHaveBeenCalledExactlyOnceWith({
-      openAtLogin: true, enabled, path: "C:\\Windows\\System32\\wscript.exe", args: [launcherPath]
+      openAtLogin: true, enabled, ...launchCommand
     });
     expect(repairWindowsLaunchAtLogin(application, packagedWindowsEnvironment, () => true)).toBe(false);
     expect(setLoginItemSettings).toHaveBeenCalledTimes(1);
@@ -89,6 +97,40 @@ describe("Windows launch at login", () => {
     expect(application.setLoginItemSettings).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("migrates a removed raw VBS launcher while preserving enabled=%s", enabled => {
+    const legacyPath = launcherPath.replace(/\.js$/, ".vbs");
+    const legacyCommand = { path: "C:\\Windows\\System32\\wscript.exe", args: [legacyPath] };
+    const application: WindowsLoginItemApplication = {
+      getLoginItemSettings: vi.fn(command => ({
+        openAtLogin: command.path === legacyCommand.path && command.args[0] === legacyPath,
+        executableWillLaunchAtLogin: true,
+        launchItems: [{ name: "cn.memtensor.memmy", scope: "user", ...legacyCommand, enabled }]
+      })),
+      setLoginItemSettings: vi.fn()
+    };
+    // The installer removes the legacy script before the app migrates the Run entry.
+    expect(repairWindowsLaunchAtLogin(application, packagedWindowsEnvironment, path => path !== legacyPath)).toBe(true);
+    expect(application.setLoginItemSettings).toHaveBeenCalledExactlyOnceWith({
+      ...launchCommand, openAtLogin: true, enabled
+    });
+  });
+
+  it.each([true, false])("migrates an unquoted PowerShell registration and preserves enabled=%s", enabled => {
+    const legacyCommand = { path: powerShellPath, args: [...psFlags, legacyPSPath] };
+    const application: WindowsLoginItemApplication = {
+      getLoginItemSettings: vi.fn(command => ({
+        openAtLogin: command.path === powerShellPath && command.args.at(-1) === legacyPSPath,
+        executableWillLaunchAtLogin: true,
+        launchItems: [{ name: "cn.memtensor.memmy", scope: "user", ...legacyCommand, enabled }]
+      })),
+      setLoginItemSettings: vi.fn()
+    };
+    expect(repairWindowsLaunchAtLogin(application, packagedWindowsEnvironment, () => true)).toBe(true);
+    expect(application.setLoginItemSettings).toHaveBeenCalledExactlyOnceWith({
+      ...launchCommand, openAtLogin: true, enabled
+    });
+  });
+
   it("reads the effective Windows startup state for the exact registered command", () => {
     const getLoginItemSettings = vi.fn(() => ({
       openAtLogin: true,
@@ -111,27 +153,51 @@ describe("Windows launch at login", () => {
     });
   });
 
-  it("does not mistake another wscript startup entry for an enabled Memmy launch item", () => {
-    const launcherPath = "C:\\Users\\Lee User\\AppData\\Local\\Memmy\\launcher\\MemmyLauncher.vbs";
-    const getLoginItemSettings = vi.fn(() => ({
-      openAtLogin: true,
-      executableWillLaunchAtLogin: true,
-      launchItems: [{
-        path: "C:\\Windows\\System32\\wscript.exe",
-        args: ["\"C:\\Other\\startup.vbs\""],
-        enabled: true
-      }, {
-        path: "C:\\Windows\\System32\\wscript.exe",
-        args: [launcherPath],
-        enabled: false
-      }]
-    }));
+  it("does not mistake another script host startup entry for an enabled Memmy item", () => {
     const application: WindowsLoginItemApplication = {
-      getLoginItemSettings,
+      getLoginItemSettings: vi.fn(() => ({
+        openAtLogin: true, executableWillLaunchAtLogin: true,
+        launchItems: [
+          { path: scriptHost, args: ["C:\\Other\\startup.js"], enabled: true },
+          { ...launchCommand, enabled: false }
+        ]
+      })),
       setLoginItemSettings: vi.fn()
     };
+    expect(getWindowsLaunchAtLogin(application, packagedWindowsEnvironment, () => true)).toBe(false);
+  });
 
-    expect(getWindowsLaunchAtLogin(application, packagedWindowsEnvironment, (path) => path === launcherPath)).toBe(false);
+  it.each([
+    { openAtLogin: true, args: [launcherPath], expected: true },
+    { openAtLogin: false, args: [launcherPath], expected: false },
+    { openAtLogin: true, args: ["Bypass", "Hidden", launcherPath], expected: false },
+    { openAtLogin: true, args: [legacyPSPath], expected: false }
+  ])("reads the exact JScript registration without dropping the app gate: %j", ({ openAtLogin, args, expected }) => {
+    const application: WindowsLoginItemApplication = {
+      getLoginItemSettings: vi.fn(() => ({
+        openAtLogin, executableWillLaunchAtLogin: true,
+        launchItems: [{ name: "cn.memtensor.memmy", scope: "user", path: scriptHost, args, enabled: true }]
+      })),
+      setLoginItemSettings: vi.fn()
+    };
+    expect(getWindowsLaunchAtLogin(application, packagedWindowsEnvironment, () => true)).toBe(expected);
+  });
+
+  it("repairs a quoted PowerShell entry when Electron strips its switches", () => {
+    const quotedArguments = [...psFlags, `"${legacyPSPath}"`];
+    const application: WindowsLoginItemApplication = {
+      getLoginItemSettings: vi.fn(command => ({
+        openAtLogin: command.path === powerShellPath && command.args.at(-1) === quotedArguments.at(-1),
+        executableWillLaunchAtLogin: true,
+        launchItems: [{ name: "cn.memtensor.memmy", scope: "user", path: powerShellPath,
+          args: ["Bypass", "Hidden", `"${legacyPSPath}"`], enabled: false }]
+      })),
+      setLoginItemSettings: vi.fn()
+    };
+    expect(repairWindowsLaunchAtLogin(application, packagedWindowsEnvironment, () => true)).toBe(true);
+    expect(application.setLoginItemSettings).toHaveBeenCalledExactlyOnceWith({
+      ...launchCommand, openAtLogin: true, enabled: false
+    });
   });
 
   it.each([
@@ -139,14 +205,13 @@ describe("Windows launch at login", () => {
     { firstEnabled: true, ownEnabled: false, expected: true },
     { firstEnabled: false, ownEnabled: false, expected: false }
   ])("reads all exact-command entries independently of ordering: %j", ({ firstEnabled, ownEnabled, expected }) => {
-    const launcherPath = `${packagedWindowsEnvironment.localAppDataPath}\\Memmy\\launcher\\MemmyLauncher.vbs`;
     const application: WindowsLoginItemApplication = {
       getLoginItemSettings: vi.fn(() => ({
         openAtLogin: true,
         executableWillLaunchAtLogin: true,
         launchItems: [
           { name: "aaa-alias", scope: "user", path: "c:/windows/system32/wscript.exe", args: [launcherPath], enabled: firstEnabled },
-          { name: "cn.memtensor.memmy", scope: "user", path: "C:\\Windows\\System32\\wscript.exe", args: [launcherPath], enabled: ownEnabled }
+          { name: "cn.memtensor.memmy", scope: "user", ...launchCommand, enabled: ownEnabled }
         ]
       })),
       setLoginItemSettings: vi.fn()
@@ -155,12 +220,12 @@ describe("Windows launch at login", () => {
     expect(application.setLoginItemSettings).not.toHaveBeenCalled();
   });
 
-  it("does not use aggregate wscript state without a matching command", () => {
+  it("does not use aggregate script host state without a matching command", () => {
     const application: WindowsLoginItemApplication = {
       getLoginItemSettings: vi.fn(() => ({
         openAtLogin: true,
         executableWillLaunchAtLogin: true,
-        launchItems: [{ name: "another-app", scope: "user", path: "C:\\Windows\\System32\\wscript.exe", args: ["C:\\Other\\startup.vbs"], enabled: true }]
+        launchItems: [{ name: "another-app", scope: "user", path: scriptHost, args: ["C:\\Other\\startup.js"], enabled: true }]
       })),
       setLoginItemSettings: vi.fn()
     };
@@ -168,12 +233,11 @@ describe("Windows launch at login", () => {
   });
 
   it("keeps a missing own registration off even when an alias has the same command", () => {
-    const launcherPath = `${packagedWindowsEnvironment.localAppDataPath}\\Memmy\\launcher\\MemmyLauncher.vbs`;
     const application: WindowsLoginItemApplication = {
       getLoginItemSettings: vi.fn(() => ({
         openAtLogin: false,
         executableWillLaunchAtLogin: true,
-        launchItems: [{ name: "alias", scope: "user", path: "C:\\Windows\\System32\\wscript.exe", args: [launcherPath], enabled: true }]
+        launchItems: [{ name: "alias", scope: "user", ...launchCommand, enabled: true }]
       })),
       setLoginItemSettings: vi.fn()
     };

@@ -1140,6 +1140,30 @@ describe("onboarding insight service", () => {
     expect(chunks).toEqual(["Hi", " there"]);
   });
 
+  it.each([true, false])("keeps the report conversation's billing turn on account generation, stream=%s", async stream => {
+    const bodies: any[] = [];
+    const service = createOnboardingInsightService({
+      samplers: [sampler("codex", "Codex", [query("codex", "1", "总结今天的工作")])],
+      reportGenerator: createAgentTaskModelOnboardingInsightReportGenerator({
+        resolver: { getAgentTaskModel: () => ({ providerName: "memmy_account", model: "agent_chat",
+          apiBase: "https://example.invalid/v1", apiKey: "test" }) },
+        fetch: async (_url, init) => {
+          bodies.push(JSON.parse(String(init?.body)));
+          return stream ? new Response("data: [DONE]\n\n") :
+            new Response(JSON.stringify({ choices: [{ message: { content: "Report" } }] }));
+        }
+      })
+    });
+    let result;
+    if (stream) {
+      for await (const event of service.streamReport({ locale: "zh-CN" })) if (event.type === "done") result = event.response;
+    } else result = await service.generateReport({ locale: "zh-CN" });
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].billingTurn).toEqual({ id: expect.stringMatching(/^[0-9a-f]{64}$/),
+      query: JSON.parse(bodies[0].messages[1].content).openingUserMessage });
+    expect(result?.billingTurn).toEqual(bodies[0].billingTurn);
+  });
+
   it("uses the resolved agent task model for first-login report generation", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
       choices: [{ message: { content: "这是来自 Agent 任务模型的报告。" } }]

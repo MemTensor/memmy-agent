@@ -1,3 +1,7 @@
+import { isCreditModelError } from "../../model/http.js";
+import { importedSkillDescription, importedSkillSourceDir, isImportedSkill } from "../../storage/imported-skill.js";
+import { budgetInjection } from "./injection-budget.js";
+import { skillInjectionDescription } from "./skill-injection-description.js";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import type { SeededChannelScores } from "../../algorithm/plugin-algorithms.js";
 import type {
@@ -360,7 +364,7 @@ export function mergeSameTurnRecallHits(
           retrievalRoute: memory.memoryLayer === "L1" ? "l1" as const : "agent_memory" as const
         }]
       } : {}),
-      ...(memory?.memoryLayer === "Skill" && internal?.read_only === true
+      ...(memory && isImportedSkill(memory) && internal
         ? {
             readOnly: true,
             ...(typeof internal.source_agent_id === "string" ? { sourceAgentId: internal.source_agent_id } : {}),
@@ -674,50 +678,52 @@ export function buildInjectedContext(
       )
     : rendered;
 
-  void budget;
-  const sections: InjectedContext["sections"] = memories.map((section) => section.section);
-  const renderedSections: RenderedInjectedSection[] = [...memories];
-  const sourceMemoryIds: string[] = memories.flatMap((section) => section.section.memoryIds);
-  const droppedDueToBudget: Array<{
-    id: string;
-    kind: MemoryKind;
-    memoryLayer: RecallMemoryLayer;
-    reason: "token_budget";
-    tokenEstimate?: number;
-  }> = [];
-  let used = sections.reduce((sum, section) => sum + (section.tokenEstimate ?? 0), 0);
-  const guidance = decisionGuidanceSection(
-    contextMemoriesForInjectedSources(contextMemories, sourceMemoryIds)
-  );
-  const avoidance = failureAvoidanceSection(
-    contextMemoriesForInjectedSources(contextMemories, sourceMemoryIds)
-  );
-  if (guidance) {
-    const estimate = guidance.tokenEstimate ?? 0;
-    sections.push(guidance);
-    sourceMemoryIds.push(...guidance.memoryIds);
-    used += estimate;
-  }
-  if (avoidance) {
-    sections.push(avoidance);
-    sourceMemoryIds.push(...avoidance.memoryIds);
-    used += avoidance.tokenEstimate ?? 0;
-  }
-
-  const markdown = renderInjectedMarkdown(renderedSections, guidance, avoidance, retrievalMode, options);
-
-  return {
-    injectedContext: {
-      markdown,
-      sections,
-      tokenEstimate: used
-    },
-    sourceMemoryIds: uniq(sourceMemoryIds),
-    droppedDueToBudget
-  };
+  const fixedContextChars = renderInjectedMarkdown([], undefined, undefined, retrievalMode, options).length;
+  return budgetInjection(memories, budget, (selected) => {
+    const sections: InjectedContext["sections"] = selected.map((item) => item.section);
+    const sourceMemoryIds = selected.flatMap((item) => item.section.memoryIds);
+    const sourceMemories = contextMemoriesForInjectedSources(contextMemories, sourceMemoryIds);
+    const guidance = decisionGuidanceSection(sourceMemories);
+    const avoidance = failureAvoidanceSection(sourceMemories);
+    if (guidance) {
+      sections.push(guidance);
+      sourceMemoryIds.push(...guidance.memoryIds);
+    }
+    if (avoidance) {
+      sections.push(avoidance);
+      sourceMemoryIds.push(...avoidance.memoryIds);
+    }
+    return {
+      injectedContext: {
+        markdown: renderInjectedMarkdown(selected, guidance, avoidance, retrievalMode, options),
+        sections
+      },
+      sourceMemoryIds: uniq(sourceMemoryIds)
+    };
+  }, (id) => {
+    const memory = memoryById.get(id);
+    const section = memories.find((item) => item.section.memoryIds.includes(id))?.section;
+    return {
+      id,
+      kind: memory ? kindFromMemory(memory) : section!.kind,
+      memoryLayer: memory ? memory.memoryLayer : section!.memoryLayer,
+      ...(section ? { tokenEstimate: section.tokenEstimate } : {})
+    };
+  }, fixedContextChars);
 }
 
-function buildTimeFilteredInjectedContext(
+function buildTimeFilteredInjectedContext(memories: MemoryRow[], timeZone: string, budget: number) {
+  const byId = new Map(memories.map((memory) => [memory.id, memory]));
+  return budgetInjection(memories, budget,
+    (selected) => renderTimeFilteredInjectedContext(selected, timeZone),
+    (id) => {
+      const memory = byId.get(id)!;
+      return { id, kind: kindFromMemory(memory), memoryLayer: memory.memoryLayer,
+        tokenEstimate: renderTimeFilteredInjectedContext([memory], timeZone).injectedContext.tokenEstimate };
+    });
+}
+
+function renderTimeFilteredInjectedContext(
   memories: MemoryRow[],
   timeZone: string
 ): {
@@ -867,6 +873,10 @@ function renderInjectedSnippet(
     const name = skill?.name || hit.title || "Skill";
     const guide = skill?.invocationGuide || hit.snippet;
     const summaryChars = options.skillSummaryChars ?? MEMORY_PACKET_SKILL_SUMMARY_CHARS;
+    // Keep the imported source description authoritative; otherwise select
+    // useful prose without treating the guide title or raw YAML as a summary.
+    const importedDescription = memory && isImportedSkill(memory) ? importedSkillDescription(memory) : undefined;
+    const sourceDir = memory && isImportedSkill(memory) ? importedSkillSourceDir(memory) : undefined;
     if (options.skillInjectionMode === "full") {
       const fullMax = options.skillFullMaxChars ?? MEMORY_PACKET_SKILL_FULL_MAX_CHARS;
       return {
@@ -880,7 +890,8 @@ function renderInjectedSnippet(
           "",
           ...labeledInjectedBlock("Name", name),
           "",
-          ...labeledInjectedBlock("Guide", clipSkillGuide(guide.trim() || "(not provided)", fullMax))
+          ...labeledInjectedBlock("Guide", clipSkillGuide(guide.trim() || "(not provided)", fullMax)),
+          ...(sourceDir ? ["", `source dir: ${sourceDir}`] : [])
         ].join("\n")
       };
     }
@@ -892,7 +903,12 @@ function renderInjectedSnippet(
       "",
       ...labeledInjectedBlock("Name", name),
       "",
-      ...labeledInjectedBlock("Description", firstLineSummary(guide, summaryChars) || "(not provided)")
+      ...labeledInjectedBlock("Description", importedDescription
+        ? clipSkillDescription(importedDescription, summaryChars)
+        : skillInjectionDescription({
+          name, guide, retrievalBlurb: skill?.retrievalBlurb,
+          triggerContext: skill?.triggerContext, maxChars: summaryChars
+        }))
     ];
     return {
       refKind: "skill",
@@ -1879,6 +1895,54 @@ export class RetrievalService {
     return this.candidatePool.isMemoryReadyForRetrieval(memory);
   }
 
+  /** Re-read imported rows after awaited work. Other memory classes retain their snapshot semantics. */
+  private currentImportedMemories(memories: MemoryRow[], currentAgentId?: string): MemoryRow[] {
+    return memories.flatMap(memory => {
+      if (!isImportedSkill(memory)) return [memory];
+      const current = this.deps.repos.memories.get(memory.id);
+      return current && current.memoryValue === memory.memoryValue
+        && this.deps.repos.isImportedSkillEligibleForRecall(current, currentAgentId)
+        && this.isMemoryReadyForRetrieval(current) ? [current] : [];
+    });
+  }
+
+  private currentImportedHits(hits: RecallHit[], currentAgentId?: string): RecallHit[] {
+    return hits.filter(hit => {
+      if (hit.memoryLayer !== "Skill") return true;
+      const memory = this.deps.repos.memories.getIncludingDeleted(hit.id);
+      if (!memory || !isImportedSkill(memory)) return true;
+      return this.deps.repos.isImportedSkillEligibleForRecall(memory, currentAgentId)
+        && this.isMemoryReadyForRetrieval(memory);
+    });
+  }
+
+  /** Also covers a turn route or idempotency writer finishing after search itself. */
+  refreshImportedSkillResponse<T>(response: T, request: RequestEnvelope & {
+    query?: string; contextBudget?: number; contextHints?: Record<string, unknown>;
+  }, retrievalMode: RetrievalMode = "search"): T {
+    if (!isRecord(response) || !Array.isArray(response.hits)) return response;
+    const originalHits = response.hits as RecallHit[];
+    const currentAgentId = this.deps.resolveContext(request).namespace.source;
+    const hits = this.currentImportedHits(originalHits, currentAgentId);
+    if (hits.length === originalHits.length) return response;
+    const candidateIds = Array.isArray(response.candidateMemoryIds) ? response.candidateMemoryIds as string[]
+      : typeof response.searchEventId === "string"
+        ? this.deps.repos.runtime.getRecallEvent(response.searchEventId)?.candidateMemoryIds ?? [] : [];
+    const ids = uniq([...candidateIds, ...hits.flatMap(hit => hit.memberMemoryIds ?? [hit.id])]);
+    const memories = this.currentImportedMemories(this.deps.repos.memories.getMany(ids), currentAgentId);
+    const contextPacket = buildInjectedContext(hits, request.contextBudget ?? 1800,
+      contextMemoriesForRecallHits(hits, memories), retrievalMode, request.contextHints, request.query,
+      { ...this.retrievalTuningConfig(), timeZone: resolveTimeZone(request.timeZone) });
+    const removed = new Set(originalHits.filter(hit => !hits.includes(hit)).map(hit => hit.id));
+    return { ...response, hits,
+      ...(Array.isArray(response.candidateMemoryIds) ? { candidateMemoryIds: response.candidateMemoryIds.filter(id => !removed.has(String(id))) } : {}),
+      sourceMemoryIds: contextPacket.sourceMemoryIds,
+      injectedContext: isRecord(response.injectedContext) && response.injectedContext.markdown === ""
+        ? emptyInjectedContext() : contextPacket.injectedContext,
+      droppedDueToBudget: contextPacket.droppedDueToBudget
+    } as T;
+  }
+
   defaultRetrievalLimit(retrievalMode: RetrievalMode): number {
     if (retrievalMode === "turn_start") return this.deps.turnStartRetrievalLimit();
     const retrieval = this.deps.config.algorithm.retrieval;
@@ -2045,7 +2109,8 @@ export class RetrievalService {
     prepareProjectRecall?.localReady?.();
     const projectPrepared = await prepareProjectRecall?.available;
     const prepare = (output: SearchMemoryOutput) => {
-      const memories = output.memories.filter(memory => !memoryUsesStalePolicy(memory, stalePolicyIds));
+      const memories = this.currentImportedMemories(output.memories, context.namespace.source)
+        .filter(memory => !memoryUsesStalePolicy(memory, stalePolicyIds));
       const allowedMemoryIds = new Set(memories.map(memory => memory.id));
       const allowedEpisodeIds = new Set(memories.flatMap(memory => {
         const episodeId = traceMetaFromMemory(memory)?.episodeId;
@@ -2062,8 +2127,10 @@ export class RetrievalService {
     };
     let {memories, retrieval} = prepare(retrievalOutput);
     const merge = () => {
+      memories = this.currentImportedMemories(memories, context.namespace.source);
+      const currentRetrievalHits = this.currentImportedHits(retrieval.hits, context.namespace.source);
       const agentHits = onboardingFirstReportHit || timeFilter
-        ? retrieval.hits : filterL1TraceSpanRecallHits(retrieval.hits, memories);
+        ? currentRetrievalHits : filterL1TraceSpanRecallHits(currentRetrievalHits, memories);
       const users = userMemoryRecallEnabled ? userMemoryOutput.hits : [];
       const result = mergeSameTurnRecallHits(agentHits, memories, users);
       return {result, duplicateLoss: agentHits.length + users.length - result.hits.length};
@@ -2102,8 +2169,15 @@ export class RetrievalService {
       ? { hits: retrieval.hits, status: ["time_filter:l1"] }
       : projectPrepared
       ? { hits: merged.hits, status: [] }
-      : await this.filterRecallHits(queryVectorText, merged.hits, memories);
+      : await this.filterRecallHits({
+          original: request.injectedContextQuery?.trim() || request.query,
+          resolved: queryVectorText
+        }, merged.hits, memories, context.namespace.source);
+    memories = this.currentImportedMemories(memories, context.namespace.source);
+    merged.hits = this.currentImportedHits(merged.hits, context.namespace.source);
+    filteredHits.hits = this.currentImportedHits(filteredHits.hits, context.namespace.source);
     const localLimit = projectPrepared ? parallelMemoryLaneLimit(retrievalLimit) : retrievalLimit;
+    // The joint ranking runs later, after cloud and local candidates have been combined.
     const llmFilterMs = onboardingFirstReportHit || timeFilter || projectPrepared ? undefined : Date.now() - rerankAt;
     let hits = onboardingFirstReportHit || timeFilter
       ? filteredHits.hits
@@ -2168,7 +2242,8 @@ export class RetrievalService {
     const contextPacket = timeFilter
       ? buildTimeFilteredInjectedContext(
           memories.filter((memory) => hits.some((hit) => hit.id === memory.id)),
-          timeZone
+          timeZone,
+          request.contextBudget ?? 1800
         )
       : buildInjectedContext(
           hits,
@@ -2199,10 +2274,13 @@ export class RetrievalService {
         })
       : undefined;
     const hitIds = new Set(hits.flatMap((hit) => hit.memberMemoryIds ?? [hit.id]));
+    const accountedSourceIds = new Set([
+      ...hitIds, ...sourceMemoryIds, ...contextPacket.droppedDueToBudget.map((source) => source.id)
+    ]);
     const dropped = [
       ...contextPacket.droppedDueToBudget,
       ...memories
-        .filter((memory) => !hitIds.has(memory.id))
+        .filter((memory) => !accountedSourceIds.has(memory.id))
         .slice(0, 50)
         .map((memory) => ({
           id: memory.id,
@@ -2211,7 +2289,7 @@ export class RetrievalService {
           reason: "rank_threshold" as const
         })),
       ...(userMemoryRecallEnabled ? userMemoryOutput.memories : [])
-        .filter((memory) => !hitIds.has(memory.id))
+        .filter((memory) => !accountedSourceIds.has(memory.id))
         .slice(0, 50)
         .map((memory) => ({
           id: memory.id,
@@ -2588,28 +2666,33 @@ export class RetrievalService {
     return run();
   }
 
-  private async filterRecallHits(query: string, hits: RecallHit[], memories: MemoryRow[]): Promise<{
-    hits: RecallHit[];
-    status: string[];
-  }> {
+  private async filterRecallHits(
+    query: { original: string; resolved: string },
+    hits: RecallHit[],
+    memories: MemoryRow[],
+    currentAgentId?: string
+  ): Promise<{ hits: RecallHit[]; status: string[] }> {
     const byId = new Map(memories.map(memory => [memory.id, memory]));
     return this.filterRecallCandidates(query, hits, (hit, bodyChars) =>
-      describeRetrievalFilterCandidate(hit, bodyChars, byId.get(hit.id)));
+      describeRetrievalFilterCandidate(hit, bodyChars, byId.get(hit.id)), false,
+      candidates => this.currentImportedHits(candidates, currentAgentId));
   }
 
   async rankProjectRecall(query: string, descriptions: string[]): Promise<{ indices: number[]; status: string[] }> {
     const candidates = descriptions.map((description, index) => ({ description, index }));
-    const result = await this.filterRecallCandidates(query, candidates,
+    const result = await this.filterRecallCandidates({ original: query, resolved: query }, candidates,
       ({ description }, bodyChars) => clip(description, bodyChars), true);
     return { indices: result.hits.map(({ index }) => index), status: result.status };
   }
 
   private async filterRecallCandidates<T>(
-    query: string,
+    query: { original: string; resolved: string },
     hits: T[],
     describe: (candidate: T, bodyChars: number) => string,
-    joint = false
+    joint = false,
+    refresh?: (candidates: T[]) => T[]
   ): Promise<{ hits: T[]; status: string[] }> {
+    if (refresh) hits = refresh(hits);
     const config = this.deps.config.algorithm.retrieval;
     const maxKeep = joint ? hits.length : config.llmFilterMaxKeep;
     const fallback = () => llmFilterFallbackCap(hits, joint ? hits.length : config.llmFilterFallbackMaxKeep);
@@ -2628,7 +2711,9 @@ export class RetrievalService {
     if (hits.length < config.llmFilterMinCandidates) {
       return { hits, status: [] };
     }
-    if (!query.trim()) {
+    const resolved = clip(query.resolved, 500);
+    const original = clip(query.original, 500) || resolved;
+    if (!original) {
       return { hits, status: [] };
     }
     if (!filterLlm?.isConfigured()) {
@@ -2643,46 +2728,44 @@ export class RetrievalService {
       const system = RETRIEVAL_FILTER_PROMPT.system + (joint
         ? "\nCandidates include local and project memories. Judge them by the same relevance criteria regardless of source."
         : "");
-      const userPrefix = `QUERY: ${clip(query, 500)}\n\nCANDIDATES:\n`;
-      // Fit candidates individually so the summary client's request cap cannot remove whole candidates.
-      const candidateBudget = joint
-        ? Math.floor((6500 - countSummaryTokens(system + userPrefix)) / hits.length) - 8
-        : undefined;
-      const candidates = hits.map((hit, index) => {
-        const text = describe(hit, bodyChars);
-        return `${index + 1}. ${candidateBudget !== undefined ? truncateSummaryTextMiddle(text, candidateBudget) : text}`;
-      }).join("\n");
-      const completeFilter = (llm: LlmClient, isSummaryLlm: boolean) => llm.completeJson<{
-        selected?: unknown;
-        ranked?: unknown;
-        sufficient?: unknown;
-      }>(
-        [
+      const queryInput = resolved && resolved !== original
+        ? `QUERY: ${original}\n\nRESOLVED QUERY: ${resolved}`
+        : `QUERY: ${original}`;
+      const userPrefix = `${queryInput}\n\nCANDIDATES:\n`;
+      const completeFilter = (llm: LlmClient, isSummaryLlm: boolean): Promise<{ selected?: unknown; ranked?: unknown; sufficient?: unknown }> => {
+        if (refresh) hits = refresh(hits);
+        if (hits.length === 0) return Promise.resolve({ selected: [] });
+        // Fit candidates individually so the summary client's request cap cannot remove whole candidates.
+        const candidateBudget = joint
+          ? Math.floor((6500 - countSummaryTokens(system + userPrefix)) / hits.length) - 8
+          : undefined;
+        const candidates = hits.map((hit, index) => {
+          const text = describe(hit, bodyChars);
+          return `${index + 1}. ${candidateBudget !== undefined ? truncateSummaryTextMiddle(text, candidateBudget) : text}`;
+        }).join("\n");
+        return llm.completeJson<{ selected?: unknown; ranked?: unknown; sufficient?: unknown }>(
+          [
+            { role: "system", content: system },
+            { role: "user", content: userPrefix + candidates }
+          ],
           {
-            role: "system",
-            content: system
-          },
-          {
-            role: "user",
-            content: userPrefix + candidates
+            operation: `retrieval.${RETRIEVAL_FILTER_PROMPT.id}.v${RETRIEVAL_FILTER_PROMPT.version}`,
+            thinkingMode: "disabled",
+            temperature: 0,
+            timeoutMs: joint ? 3_000 : RETRIEVAL_FILTER_TIMEOUT_MS,
+            maxRetries: 0,
+            maxTokens: isSummaryLlm
+              ? MEMORY_SUMMARY_MAX_TOKENS
+              : Math.min(2048, Math.max(160, hits.length * 8 + 80)),
+            jsonMode: true
           }
-        ],
-        {
-          operation: `retrieval.${RETRIEVAL_FILTER_PROMPT.id}.v${RETRIEVAL_FILTER_PROMPT.version}`,
-          thinkingMode: "disabled",
-          temperature: 0,
-          timeoutMs: joint ? 3_000 : RETRIEVAL_FILTER_TIMEOUT_MS,
-          maxRetries: 0,
-          maxTokens: isSummaryLlm
-            ? MEMORY_SUMMARY_MAX_TOKENS
-            : Math.min(2048, Math.max(160, hits.length * 8 + 80)),
-          jsonMode: true
-        }
-      );
+        );
+      };
       let result;
       try {
         result = await completeFilter(filterLlm, usesSummaryLlm);
       } catch (primaryError) {
+        if (isCreditModelError(primaryError)) throw primaryError;
         const evolutionFallback = !joint && usesSummaryLlm &&
           this.deps.skillLlm.isConfigured() &&
           this.deps.skillLlm !== filterLlm
@@ -2749,6 +2832,7 @@ export class RetrievalService {
         status: kept.length === hits.length ? ["llm_filter:llm_kept_all"] : ["llm_filter:llm_filtered"]
       };
     } catch (error) {
+      if (isCreditModelError(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: `${RETRIEVAL_FILTER_PROMPT.id}.v${RETRIEVAL_FILTER_PROMPT.version}`,
         pipeline: "retrieval.filter",
@@ -2800,6 +2884,7 @@ export class RetrievalService {
       });
       return [raw];
     } catch (error) {
+      if (isCreditModelError(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: "retrieval.query_rewrite.v1",
         pipeline: "retrieval.query_rewrite",
@@ -2861,6 +2946,7 @@ export class RetrievalService {
         ...(timeFilter ? { timeFilter } : {})
       };
     } catch (error) {
+      if (isCreditModelError(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: `${RETRIEVAL_QUERY_EXTRACT_PROMPT.id}.v${RETRIEVAL_QUERY_EXTRACT_PROMPT.version}`,
         pipeline: "retrieval.query_extract",
@@ -2981,6 +3067,7 @@ export class RetrievalService {
     try {
       return await this.deps.withTimeout(this.deps.embedder.embedOne(query, "query"), QUERY_VECTOR_TIMEOUT_MS);
     } catch (error) {
+      if (isCreditModelError(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: "retrieval.query_embedding",
         pipeline: "retrieval.query_vector",
@@ -3035,4 +3122,9 @@ export class RetrievalService {
       serverTime: nowIso()
     });
   }
+}
+
+function clipSkillDescription(description: string, maxChars: number): string {
+  const text = description.replace(/\s+/g, " ").trim();
+  return text.length > maxChars ? `${text.slice(0, Math.max(0, maxChars - 1))}…` : text;
 }

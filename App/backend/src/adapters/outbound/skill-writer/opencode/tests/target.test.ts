@@ -1,3 +1,4 @@
+import "../../tests/isolated-target-home.js";
 /** Target tests. */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -234,6 +235,57 @@ describe("opencode skill target", () => {
     }
   });
 
+  it("searches with verbose results and formats snippet-only hits", async () => {
+    const { rootDirectory } = createFixture();
+    const target = createOpencodeSkillTarget({
+      rootDirectory,
+      memmyConfigPath: join(rootDirectory, "missing-memmy-config.yaml")
+    });
+    await target.installPlugin?.("opencode");
+    const hooks = await loadPluginHooks(rootDirectory);
+    const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const targetUrl = url instanceof Request ? new URL(url.url) : url instanceof URL ? url : new URL(String(url));
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
+      requests.push({ path: targetUrl.pathname, body });
+      if (targetUrl.pathname === "/api/v1/sessions/open") return jsonResponse({ sessionId: "memmy-tool-session" });
+      if (targetUrl.pathname === "/api/v1/sessions/memmy-tool-session/close") return jsonResponse({ ok: true });
+      if (targetUrl.pathname === "/api/v1/memory/search") {
+        if (body.verbose !== true) return jsonResponse({ injectedContext: "service context only" });
+        return jsonResponse({
+          injectedContext: "service context",
+          debug: { hits: [{ id: "memory-1", memoryLayer: "L1", title: "OpenCode memory", snippet: "Recovered from snippet" }] }
+        });
+      }
+      return jsonResponse({}, 404);
+    }) as typeof fetch;
+
+    try {
+      const result = await hooks.tool.memmy_memory_search.execute(
+        { query: "memmy", layers: ["L1"] },
+        { sessionID: "tool-session", agent: "build" }
+      );
+      expect(requests.find((request) => request.path === "/api/v1/memory/search")?.body).toMatchObject({
+        query: "memmy",
+        layers: ["L1"],
+        source: "opencode",
+        verbose: true,
+        sessionId: "memmy-tool-session"
+      });
+      expect(result).toContain("Recovered from snippet");
+      expect(result).toContain("[L1] OpenCode memory (memory-1)");
+      expect(result).not.toContain("No relevant Memmy memories found.");
+    } finally {
+      try {
+        await hooks.dispose();
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    }
+    expect(requests.filter(request => request.path === "/api/v1/sessions/memmy-tool-session/close")).toHaveLength(1);
+  });
+
   it("handles the OpenCode resume command and injects the selected episode", async () => {
     const { rootDirectory } = createFixture();
     const memmyConfigPath = join(rootDirectory, "memmy-config.yaml");
@@ -350,6 +402,11 @@ interface PluginPart {
 }
 
 interface OpencodePluginHooks {
+  tool: {
+    memmy_memory_search: {
+      execute(args: { query: string; layers?: string[] }, context: { sessionID: string }): Promise<string>;
+    };
+  };
   "chat.message": (
     input: { sessionID: string; messageID: string; agent: string },
     output: { message: { id: string }; parts: PluginPart[] }
@@ -432,6 +489,68 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+describe("opencode project skill bootstrap", () => {
+  it("writes the project block next to the memory block and keeps user content", async () => {
+    const { rootDirectory, manifest } = createFixture();
+    const target = createOpencodeSkillTarget({ rootDirectory });
+    writeFileSync(join(rootDirectory, "AGENTS.md"), "自己写的一段说明\n", "utf8");
+
+    await target.install(manifest);
+    await target.writeProjectSkillBootstrap!();
+
+    const content = readTargetFile(rootDirectory);
+    expect(content).toContain("自己写的一段说明");
+    expect(content).toContain("<!-- memmy:start v=1 -->");
+    expect(content).toContain("<!-- memmy-project:start v=1 -->");
+    expect(content.indexOf("<!-- memmy:start v=1 -->")).toBeLessThan(content.indexOf("<!-- memmy-project:start v=1 -->"));
+    await expect(target.isProjectSkillBootstrapCurrent!()).resolves.toBe(true);
+  });
+
+  it("replaces the project block instead of adding a second one", async () => {
+    const { rootDirectory } = createFixture();
+    const target = createOpencodeSkillTarget({ rootDirectory });
+    const filePath = join(rootDirectory, "AGENTS.md");
+    writeFileSync(
+      filePath,
+      ["说明", "<!-- memmy-project:start v=1 -->", "旧内容", "<!-- memmy-project:end v=1 -->", "结尾", ""].join("\n"),
+      "utf8"
+    );
+
+    await expect(target.isProjectSkillBootstrapCurrent!()).resolves.toBe(false);
+    await target.writeProjectSkillBootstrap!();
+    await target.writeProjectSkillBootstrap!();
+
+    const content = readTargetFile(rootDirectory);
+    expect(content.match(/memmy-project:start/gu)).toHaveLength(1);
+    expect(content).not.toContain("旧内容");
+    expect(content).toContain("说明");
+    expect(content).toContain("结尾");
+    await expect(target.isProjectSkillBootstrapCurrent!()).resolves.toBe(true);
+  });
+
+  it("removes only the project block and creates the file when it is missing", async () => {
+    const { rootDirectory } = createFixture();
+    const target = createOpencodeSkillTarget({ rootDirectory });
+    rmSync(join(rootDirectory, "AGENTS.md"), { force: true });
+
+    await target.writeProjectSkillBootstrap!();
+    expect(readTargetFile(rootDirectory)).toContain("<!-- memmy-project:start v=1 -->");
+
+    writeFileSync(
+      join(rootDirectory, "AGENTS.md"),
+      ["说明", "<!-- memmy:start v=1 -->", "# Memmy Memory", "<!-- memmy:end v=1 -->", "", "<!-- memmy-project:start v=1 -->", "块", "<!-- memmy-project:end v=1 -->", "结尾", ""].join("\n"),
+      "utf8"
+    );
+    await target.removeProjectSkillBootstrap!();
+
+    const content = readTargetFile(rootDirectory);
+    expect(content).not.toContain("memmy-project:");
+    expect(content).toContain("# Memmy Memory");
+    expect(content).toContain("说明");
+    expect(content).toContain("结尾");
+  });
+});
+
 function createFixture(): { rootDirectory: string; manifest: SkillManifest } {
   tempDir = mkdtempSync(join(tmpdir(), "memmy-opencode-skill-"));
   return {
@@ -451,3 +570,27 @@ function createManifest(targetId: string): SkillManifest {
 function readTargetFile(rootDirectory: string): string {
   return readFileSync(join(rootDirectory, "AGENTS.md"), "utf8");
 }
+
+
+describe("legacy instruction cleanup through direct target entrypoints", () => {
+  it.each(["skill", "plugin"] as const)("removes every recognized block through %s removal", async (kind) => {
+    const { rootDirectory } = createFixture();
+    const target = createOpencodeSkillTarget({ rootDirectory, memmyConfigPath: join(rootDirectory, "memmy.json") });
+    const files = ["AGENTS.md"];
+    for (const fileName of files) {
+      const filePath = join(rootDirectory, fileName);
+      mkdirSync(join(filePath, ".."), { recursive: true });
+      const old = "<!-- memmy-memory cli : start -->\nold CLI\n<!-- memmy-memory cli : end -->\n";
+      const current = "<!-- memmy:start v=1 -->\ncurrent instructions\n<!-- memmy:end v=1 -->\n";
+      writeFileSync(filePath, `User before.\n${old}${old.replaceAll("\n", "\r\n")}${current}${current.replaceAll("\n", "\r\n")}User after.\n`);
+    }
+    const remove = () => kind === "plugin" ? target.uninstallPlugin!(target.targetId) : target.uninstall(target.targetId);
+    await remove();
+    await remove();
+    for (const fileName of files) {
+      expect(readFileSync(join(rootDirectory, fileName), "utf8")).toBe("User before.\nUser after.\n");
+    }
+    expect(await target.isInstalled(target.targetId)).toBe(false);
+    expect(await target.isLegacySkillInstalled?.()).toBe(false);
+  });
+});

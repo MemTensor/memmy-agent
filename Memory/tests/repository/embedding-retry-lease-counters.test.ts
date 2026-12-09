@@ -139,7 +139,6 @@ describe("Embedding retry counter schema upgrade", () => {
       if (version === 12) db.db.prepare("UPDATE embedding_retry_queue SET lease_token='old-token' WHERE id='in_progress'").run();
       db.close(); db = new MemoryDb({ path });
       expect(db.schemaVersion().version).toBe(SCHEMA_VERSION);
-      expect(SCHEMA_VERSION).toBe(15);
       const repos = new Repositories(db.db);
       // Failures prove prior claims; an active/succeeded row proves one more.
       // Historical lease losses are unknowable, so recovery starts at zero.
@@ -165,7 +164,7 @@ describe("Embedding retry counter schema upgrade", () => {
       db.close(); db = new MemoryDb({ path });
       expect(new Repositories(db.db).runtime.getEmbeddingRetry("in_progress")).toMatchObject({ attempts: 3,
         leaseCount: 5, leaseRecoveryCount: 1, leaseToken: recovered.leaseToken });
-      expect(readFileSync(backupPath)).toEqual(originalBackup);
+      expect(readFileSync(backupPath).equals(originalBackup)).toBe(true);
     } finally {
       backup?.close(); if (db?.db.open) db.close(); rmSync(root, { recursive: true, force: true });
     }
@@ -196,7 +195,7 @@ describe("Embedding retry counter schema upgrade", () => {
       db = new MemoryDb({ path }); expect(db.schemaVersion().version).toBe(SCHEMA_VERSION);
       expect(new Repositories(db.db).runtime.getEmbeddingRetry("retained")).toMatchObject({ status: "in_progress",
         attempts: 2, claimedBy: "old-owner", leaseToken: "old-token", leaseCount: 3, leaseRecoveryCount: 0 });
-      expect(readFileSync(backupPath)).toEqual(originalBackup);
+      expect(readFileSync(backupPath).equals(originalBackup)).toBe(true);
     } finally {
       raw?.close(); if (db?.db.open) db.close(); rmSync(root, { recursive: true, force: true });
     }

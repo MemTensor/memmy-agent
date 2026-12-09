@@ -1,6 +1,7 @@
 import { computerUseRequestContext } from "./computer-use-request-context.js";
 import { agentTaskActivity } from "./task-activity.js";
 import { OUTPUT_FEEDBACK_KEY, OutputDelivery, clearOutputDelivery, DELIVERY_NOT_CONFIRMED, hasOutputObligations } from "./tools/output-location.js";
+import { billingScope, findSavedBillingTurn, inboundBillingTurn } from "../../providers/billing-turn.js";
 import { requestTiming } from "../../utils/request-timing.js";
 import { initializeDesktopScreenCapture } from '../../tools/computer-use/desktop-screen-capture.js';
 import { closeNativeSurfacesForTurn, registerComputerUseTurnInterrupt } from '../../tools/computer-use/surface-preview.js';
@@ -87,6 +88,7 @@ import {
   type GoalState,
   type GoalStatus,
 } from "../session/goal-state.js";
+import { goalObjectiveFromCommand } from "../session/webui-user-content.js";
 import { finishWebuiTurn, markWebuiSession, maybeGenerateWebuiTitle, publishTurnRunStatus, publishWebuiThreadSessionUpdated, shouldPublishWebuiRunStatus, WEBUI_LANGUAGE_METADATA_KEY } from "../session/webui-turns.js";
 import { renderTemplate } from "../../utils/prompt-templates.js";
 import { imageGenerationPrompt } from "../../utils/image-generation-intent.js";
@@ -131,10 +133,14 @@ import {
 import { AgentHook, AgentHookContext, CompositeAgentHook } from "./hook.js";
 import { loadExternalAgentHooks } from "./external-hook-loader.js";
 import { SubagentManager } from "./subagent.js";
+import { sessionToolDiscovery } from "./tool-discovery.js";
 import { AutoCompact } from "./autocompact.js";
 import { configuredModelPresets, defaultSelectionSignature, makePresetSnapshotLoader, normalizePresetName } from "./model-presets.js";
 import { installMemmyMemory, type MemmyMemoryIntegration } from "../../memmy-memory/index.js";
 import { createKnowledgeHook } from "../../knowledge/register.js";
+import { createProjectInstructionsHook } from "../../project-instructions/index.js";
+import { createCollabInstructionsHook } from "../../collab-instructions/index.js";
+import { createAssistRequestHook } from "../../assist-request/index.js";
 import { createByokTokenUsageRecorder, installByokTokenUsage } from "../../integrations/byok-token-usage/index.js";
 import {
   SessionDagQueueManager,
@@ -875,6 +881,13 @@ export class AgentLoop {
     const defaults = this.config.agents.defaults;
     this.workspace = path.resolve(getWorkspacePath(init.workspace ?? defaults.workspace ?? process.cwd()));
     this.extraHooks.unshift(createKnowledgeHook());
+    // 协作项目的指令走自己的文件与段落，与本机项目指令互不覆盖。
+    // 先登记、后执行：下面的本机项目指令钩子会插在它前面先跑，协作段才能按 after 定位到本机段之后。
+    this.extraHooks.unshift(createCollabInstructionsHook());
+    // 成员协助：结果的写法交给模型、不出现在任务里。会话在下面才建好，钩子每一轮按需读取。
+    this.extraHooks.push(createAssistRequestHook(() => this.sessions));
+    // 项目里新建的 Memmy 任务都要遵循该项目的项目指令，像项目级的 AGENTS.md 一样带在系统提示词里。
+    this.extraHooks.unshift(createProjectInstructionsHook());
     this.memmyMemoryIntegration = installMemmyMemory(this.config, {
       workspace: this.workspace,
       hooks: this.extraHooks,
@@ -971,7 +984,7 @@ export class AgentLoop {
       sessions: this.sessions,
       contextWindowTokens: this.contextWindowTokens,
       buildMessages: (args: any) => this.context.buildMessages({ ...(args ?? {}), hook: args?.hook ?? this.lifecycleHook() }),
-      getToolDefinitions: () => this.tools.getDefinitions(),
+      getToolDefinitions: (session) => sessionToolDiscovery(session).definitions(this.tools.getDefinitions()),
       maxCompletionTokens: this.provider?.generation?.maxTokens ?? defaults.maxTokens,
       consolidationRatio: init.consolidationRatio ?? defaults.consolidationRatio,
       unifiedSession: this.unifiedSession,
@@ -1267,6 +1280,13 @@ export class AgentLoop {
     return initialization;
   }
 
+  /** Long-running service only: keep Memory's copy of the desktop project list current. */
+  startL3UserProjectSync(): void {
+    const projectStore = this.projectStore;
+    if (!projectStore) return;
+    this.memmyMemoryIntegration.startL3UserProjectSync?.(() => projectStore.snapshot());
+  }
+
   async closeRuntimeTools(): Promise<void> {
     this.messageLoopReady = false;
     this.runtimeToolsClosed = true;
@@ -1365,6 +1385,7 @@ export class AgentLoop {
       senderId: message.senderId,
       content: message.content,
       media,
+      subagentBillingTurn: message.subagentBillingTurn,
       metadata: turnId
         ? { ...metadata, ...turnMetadata(turnId) }
         : metadata,
@@ -3012,7 +3033,9 @@ export class AgentLoop {
     ) {
       this.clearQueueSteerTransferMetadata(session, msg.metadata.client_request_id);
     }
+    const turn = billingScope.getStore()?.turn;
     const metadataExtra = {
+      ...(turn && turn.query === msg.content ? { billing_query_id: turn.id } : {}),
       ...(mediaPaths.length ? { media: [...mediaPaths] } : {}),
       ...mcpSessionExtra(msg.metadata),
       ...(typeof msg.metadata?.client_request_id === "string"
@@ -3648,6 +3671,7 @@ export class AgentLoop {
       JSON.stringify(message.tool_calls ?? null),
       message.reasoning_content ?? null,
       JSON.stringify(message.thinking_blocks ?? null),
+      JSON.stringify(message.memmy_protocol_state ?? null),
     ];
   }
 
@@ -3748,6 +3772,7 @@ export class AgentLoop {
       );
       session.addMessage("user", msg.content, {
         commandMessage: true,
+        billing_query_id: billingScope.getStore()?.turn?.id,
         ...(typeof msg.metadata?.client_request_id === "string"
           ? {
               client_request_id: msg.metadata.client_request_id,
@@ -3909,6 +3934,7 @@ export class AgentLoop {
         } : undefined,
         provider: activeProvider,
         tools: activeTools,
+        toolDiscovery: session ? sessionToolDiscovery(session) : undefined,
         model: activeModel,
         maxIterations: this.maxIterations,
         maxIterationsFinalPrompt: renderTemplate("agent/max-iterations-final-response.md", { strip: true }),
@@ -3941,6 +3967,9 @@ export class AgentLoop {
         concurrentTools: true,
         injectionCallback: ({ limit = 3 } = {}) => this.drainPendingQueue(pendingQueue, limit, session?.key ?? sessionKey, msg => {
           if (!msg.internal && msg.channel !== "system") outputLocation.addUserText(msg.content);
+          const scope = billingScope.getStore();
+          const next = inboundBillingTurn(msg, activeSessionKey ?? msg.sessionKey);
+          if (scope && next) scope.turn = next;
           const request = computerUseRequestContext(msg, turnId);
           // A real user steer replaces the blocked/approved message scope.
           // Automatic subagent notices never confer a new user authorization.
@@ -4051,6 +4080,9 @@ export class AgentLoop {
       metadata: {
         ...(msg.metadata ?? {}),
         ...(finalContentStreamed && !["error", "toolError"].includes(stopReason) ? { streamed: true } : {}),
+        // How the turn ended. A turn can end normally after an error, so a reader that judges whether the work was
+        // actually done (member assist) needs the stop reason, not just the presence of a final message.
+        ...(stopReason ? { stopReason } : {}),
         ...(turnLatencyMs != null ? { latencyMs: Math.trunc(turnLatencyMs) } : {}),
         ...(modelErrorCategory ? { modelErrorCategory } : {}),
         ...(modelErrorCategory && errorDetail ? { modelErrorDetail: errorDetail } : {}),
@@ -4762,6 +4794,7 @@ export class AgentLoop {
     );
 
     const isSubagent = msg.senderId === "subagent";
+    const owner = isSubagent ? billingScope.getStore()?.turn : undefined;
     const subagentFollowupPersisted = isSubagent && this.persistSubagentFollowup(session, msg);
     if (subagentFollowupPersisted) this.sessions.save(session);
     const toolRequest = computerUseRequestContext(msg);
@@ -4894,6 +4927,10 @@ export class AgentLoop {
           })
         : null,
     });
+    if (owner) {
+      const reply = session.messages.slice(dagMessageStart).find(message => message.role === "assistant");
+      if (reply) reply.billing_query_id = owner.id;
+    }
     this.clearRuntimeCheckpoint(session);
     session.enforceFileCap((messages) =>
       this.context.memory.rawArchive(messages, { sessionKey: key }),
@@ -4966,14 +5003,19 @@ export class AgentLoop {
   ): Promise<OutboundMessage | null> {
     if (!this.modelSelectionResolver) this.refreshProviderSnapshot();
     if (message.channel === "system") {
-      return this.processSystemMessage(message, sessionKey, {
+      let owner;
+      if (message.senderId === "subagent" && message.metadata?.injectedEvent === "subagentResult") {
+        owner = message.subagentBillingTurn ?? findSavedBillingTurn(
+          this.sessions.get(sessionKey ?? this.effectiveSessionKey(message))?.messages, message.metadata.subagentBillingTurnId);
+      }
+      return billingScope.run({ turn: owner }, () => this.processSystemMessage(message, sessionKey, {
         onProgress,
         onStream,
         onStreamEnd,
         pendingQueue,
         abortSignal,
         sessionBindingOverride,
-      });
+      }));
     }
     const key = sessionKey ?? this.sessionKey(message);
     const resolvedTurnId = turnId ?? firstString(message.metadata?.turn_id, message.metadata?.turnId) ?? undefined;
@@ -4992,6 +5034,11 @@ export class AgentLoop {
     ctx.messageSendCallback = messageSendCallback ?? null;
     ctx.trustedSessionBinding = sessionBindingOverride ?? null;
 
+    return billingScope.run({ turn: inboundBillingTurn(message, key, ctx.turnId) }, () => this.processUserTurn(ctx));
+  }
+
+  private async processUserTurn(ctx: TurnContext): Promise<OutboundMessage | null> {
+    const { msg: message, sessionKey: key } = ctx;
     await this.stateRestore(ctx);
     if (message.channel !== "websocket") {
       ctx.mirrorTurn = this.guiTranscriptMirror?.turn(
@@ -5007,20 +5054,27 @@ export class AgentLoop {
       }
     }
     try {
-      this.autoCompact.checkExpired(
+      billingScope.exit(() => this.autoCompact.checkExpired(
         (promise) => this.scheduleBackground(promise),
         this.busySessionKeysForAutoCompact(),
-      );
+      ));
       await this.stateCompact(ctx);
       const commandState = await this.stateCommand(ctx);
       if (commandState === "shortcut") {
         if (ctx.mirrorTurn && ctx.outbound?.content) {
-          this.guiTranscriptMirror?.final(
-            ctx.mirrorTurn,
-            ctx.outbound.content,
-            null,
-            ctx.outbound.metadata?.agentUi,
-          );
+          if (isGuiImChannel(ctx.msg.channel) && ctx.msg.role === "user" && !ctx.msg.internal) {
+            if (goalObjectiveFromCommand(ctx.msg.content)) {
+              this.guiTranscriptMirror?.user(ctx.mirrorTurn, ctx.msg.content, ctx.msg.media);
+            }
+          }
+          if (ctx.outbound.metadata?.webuiGoalCreateAck !== true) {
+            this.guiTranscriptMirror?.final(
+              ctx.mirrorTurn,
+              ctx.outbound.content,
+              null,
+              ctx.outbound.metadata?.agentUi,
+            );
+          }
         }
         return ctx.outbound;
       }

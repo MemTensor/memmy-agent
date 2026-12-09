@@ -1,3 +1,6 @@
+import { HomeCheckinCard } from "./credits-in-app.js";
+import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
+import { requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
 import { ComposerHighlightedTextarea } from "./composer-highlighted-textarea.js";
 import { useQuestionDockLayout } from "./use-question-dock-layout.js";
 import { PluginCapabilityLabelsContext } from "./plugin-tool-activity.js";
@@ -7,10 +10,28 @@ import { useConversationFeatures } from "./conversation-features.js";
 import { applySidebarRecordingAction, sidebarRecordingStatus } from "./recording-entry.js";
 import { pendingAgentQuestion, AgentQuestionCard, AgentQuestionActiveRequestContext } from "./agent-question-card.js";
 /** Home page module. */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type SetStateAction, type UIEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type SetStateAction, type UIEvent } from "react";
 import { resolveThinkingEnabled, resolveThinkingLevel, type AgentGatewayStartupIssue } from "@memmy/local-api-contracts";
 import { getRuntimeConfig } from "../api/runtime-config.js";
-import { hydrateAgentThreadInBackground, refreshAgentTaskList, useAgentRuntimeBridge, type AgentTaskStateCoordinator } from "../app/agent-runtime-bridge.js";
+import { createHttpCollabClient, type CollabProjectSession } from "../api/collab-client.js";
+import { CollabAssistRequestCard } from "./collab-assist-card.js";
+import { AssistProcessBlock } from "./collab-assist-process.js";
+import { parseAssistEnvelope } from "./collab-assist-message.js";
+import { CollabAssistTaskChip, CollabAssistTaskDock, useAssistTask } from "./collab-assist-task.js";
+import { collabEnabledFor } from "../app/collab-mode.js";
+import { startDemoGuideAsk } from "../app/collab-demo-ask.js";
+import {
+  demoGuideSkipStopsTurn,
+  demoGuideWentBack,
+  dispatchDemoGuide,
+  getDemoGuideState,
+  subscribeDemoGuide
+} from "../app/collab-demo-guide-store.js";
+import { mentionEmptyLabelKey } from "./collab-session-mention.js";
+import { CollabShareToggle } from "./collab-share-toggle.js";
+import { getCollabProjectsSnapshot, requestCreateProject, sharedProjectFor, subscribeCollabProjects } from "../app/collab-projects-store.js";
+import { handOffDraftShare } from "../app/collab-share-intent.js";
+import { hydrateAgentThreadInBackground, refreshAgentTaskList, useAgentRuntimeBridge } from "../app/agent-runtime-bridge.js";
 import { useApiClients } from "../app/providers.js";
 import { FOCUSED_AGENT_CHAT_STORAGE_KEY, clearFocusedAgentTarget, isAccountTokenQuotaExhausted, normalizeAgentChatId, readLaunchAgentChatId, removeLaunchAgentChatIdFromUrl } from "../app/routes.js";
 import {
@@ -27,7 +48,8 @@ import {
   type MemmyAgentMediaInput,
   type UploadAgentMediaInput,
   type UploadedAgentMedia,
-  type WebuiSessionTarget
+  type WebuiSessionTarget,
+  type ArtifactScope
 } from "../api/memmy-agent-client.js";
 import type { AnalyticsEvent } from "../analytics/analytics-events.js";
 import { setAnalyticsModelSource } from "../analytics/analytics-context.js";
@@ -36,6 +58,7 @@ import { useAnalytics } from "../analytics/use-analytics.js";
 import { AgentModelSelector } from "../components/agent-model-selector.js";
 import { Memmy } from "../components/mascot/memmy.js";
 import { Select } from "../components/Select.js";
+import { Tooltip } from "../components/tooltip.js";
 import { formatMessage, type MessageKey, type MessageValues, zhCNMessages } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import {
@@ -45,12 +68,14 @@ import {
   type AgentAttachmentClassification,
 } from "../lib/agent-attachment.js";
 import { encodeAgentImage, type AgentImageMime } from "../lib/agent-image-encode.js";
+import type { AsrLiveLine } from "../lib/asr-live-transcription.js";
+import { mergeVoiceInputLines } from "../lib/asr-stream-transcription.js";
 import { formatConversationTitleForDisplay } from "../lib/format-conversation-title.js";
 import { ImChannelTitleIcon, imChannelTitleDisplay } from "../integrations/integration-meta.js";
 import { useTaskBus, type TaskBusAgentMessage } from "../lib/task-bus.js";
 import type { AppAction } from "../state/app-actions.js";
 import { agentActions, appActions, createAgentOperationError } from "../state/app-actions.js";
-import { NEW_TASK_MODEL_SCOPE_KEY, type AgentChatMediaAttachment, type AgentChatMessage, type AgentState, type AgentThinkingState } from "../state/agent-chat-slice.js";
+import { NEW_TASK_MODEL_SCOPE_KEY, type AgentChatMediaAttachment, type AgentChatMessage, type AgentState, type AgentThinkingState, type AssistTarget, type ComposerMention } from "../state/agent-chat-slice.js";
 import { useAppState } from "../state/app-state.js";
 import { isComposingKeyboardEvent } from "../utils/keyboard.js";
 import {
@@ -62,6 +87,12 @@ import {
   type PendingImage
 } from "../state/agent-composer-state.js";
 import { createModelWorkspace, defaultModelSelectionInput, resolveModelSelection, resolveThinkingConfigForModel, type ModelCandidate, type ModelWorkspace } from "../state/model-workspace.js";
+import {
+  CollabSessionMentionMenu,
+  applyMention,
+  mentionQueryFromInput,
+  useCollabSessionCandidates
+} from "./collab-session-mention.js";
 import {
   AgentCommandPalette,
   buildVisibleSlashCommands,
@@ -78,7 +109,6 @@ import {
 import { AgentAttachmentCard, splitAgentAttachmentName } from "./agent-file-attachment-chip.js";
 import { AgentGoalBar, type AgentGoalControlRequest } from "./agent-goal-bar.js";
 import { AgentQueuedMessageList, queuedComposerEditDecision } from "./agent-queued-message-list.js";
-import { agentOutputSignature, useStalledOutputShimmer } from "./agent-stall-shimmer.js";
 import { AgentThreadMessages, ChatImageLightbox } from "./agent-thread-messages.js";
 import { AgentThreadPanel, PLUGIN_RECORDING_TAB_ID, useAgentThreadPanel } from "./agent-thread-panel.js";
 import { hasPendingBrowserOpen, MEMMY_BROWSER_OPEN_EVENT } from "./browser-panel.js";
@@ -89,8 +119,8 @@ import { AgentWorkspaceContext } from "./agent-workspace-context.js";
 import { AppFrame } from "./app-frame.js";
 import {
   MicrophonePermissionError,
-  mergeVoiceTranscript,
   microphonePermissionDeniedMessageKey,
+  mergeVoiceTranscript,
   useAsrRecorder
 } from "./asr-recorder.js";
 import { FirstEncounterRelayChallenge, FirstEncounterRelayOptIn, firstEncounterFollowUpMode, hasDetectedRelayAgents, relayAgentOptions } from "./first-encounter-relay-challenge.js";
@@ -109,12 +139,15 @@ import { HomeStarterActions } from "./home-starter-actions.js";
 import { LlmProviderLogo } from "./llm-provider-logo.js";
 import { Mic, Pause, Plus, Send } from "./memory/memory-prototype-icons.js";
 import { resolveWorkspaceEnvironmentScope, useWorkspaceEnvironment } from "./use-workspace-environment.js";
-import { ArrowDown, Check, ChevronDown, Folder, PanelRight, Plus as LucidePlus, RotateCw, Target, X } from "lucide-react";
+import { ArrowDown, AtSign, Check, Folder, MessageSquare, PanelRight, Plus as LucidePlus, RotateCw, Search, Target, X } from "lucide-react";
 
 export { agentChatScopeKey, updateComposerDraftForScope };
 export { hydrateAgentThreadInBackground };
 export { isComposingKeyboardEvent } from "../utils/keyboard.js";
 export type { PendingAttachment, PendingAttachmentBase, PendingFileAttachment, PendingImage };
+
+/** Stable empty array: the session stream compares inserted items with ===, so with no requests a fresh array will not redraw messages. */
+const EMPTY_ASSIST_INSERTS: ReadonlyArray<{ beforeMessageId: string; node: ReactNode; autoOpen?: boolean }> = [];
 
 const AGENT_WS_SAFE_FRAME_BYTES = 1024 * 1024;
 const COMPOSER_HEIGHT_EPSILON = 2;
@@ -147,6 +180,12 @@ const FIRST_ENCOUNTER_MEMORY_VERIFY_TIMEOUT_MS = 60_000;
 const FIRST_ENCOUNTER_MEMORY_VERIFY_INTERVAL_MS = 2_000;
 /** Definition for stop confirmation grace ms. */
 export const STOP_CONFIRMATION_GRACE_MS = 8000;
+/**
+ * Guide step two: once the result has been delivered back to the task and the Agent has been idle this long, the step counts as done.
+ *
+ * Delivery is usually followed by another reply turn, which advances the step on its own when it ends; this only covers the case where no next turn is left to wait for.
+ */
+const DEMO_ASK_IDLE_SETTLE_MS = 4_000;
 
 export interface ComposerCommandDraft {
   command: typeof COMPOSER_GOAL_COMMAND | null;
@@ -209,7 +248,9 @@ const TRANSLATABLE_AGENT_ERROR_KEYS = new Set<MessageKey>([
   "home.composer.emptyMessage",
   "home.goal.controlUnknown",
   "home.modelSelector.unavailable",
-  "home.project.desktopRequired",
+  "collab.share.failed",
+  "collab.share.autoFailed",
+  "collab.create.shareQuotaExceeded",
   "home.queue.removeFailed",
   "home.queue.editBlocked",
   "home.queue.steerFailed",
@@ -240,6 +281,8 @@ export interface ComposerSubmitButtonProps {
   variant?: "empty" | "compact";
   /** On click. */
   onClick: () => void;
+  /** Outline target for the guide: only the send step of the demo carries it. */
+  demoGuideAnchor?: string;
 }
 export type StatusPanelState =
   | { open: false }
@@ -325,6 +368,11 @@ export interface SubmitAgentComposerMessageInput {
   settleComposer?: () => void;
   onChatResolved?: (chatId: string) => void;
   onNewChatMessageSent?: (chatId: string) => void;
+  /**
+   * This message has already gone out: used to pin the task title explicitly.
+   * The body sent to the Agent may differ from what the user wrote (references, commands, assist hints), and the title should then be the sentence the user saw.
+   */
+  onMessageSent?: (chatId: string) => void;
   chatSelectionEpoch?: number;
   getChatSelectionEpoch?: () => number;
   scopeKey?: string;
@@ -518,6 +566,7 @@ export function ComposerSubmitButton(props: ComposerSubmitButtonProps) {
       aria-label={props.isSending ? props.stopLabel : props.sendLabel}
       title={props.isSending ? props.stopLabel : props.sendLabel}
       className={className}
+      data-demo-guide={props.demoGuideAnchor}
     >
       {props.isSending ? (
         <span className="inline-flex items-center justify-center">
@@ -568,6 +617,65 @@ export function ComposerCommandChip(props: {
       </button>
       <span className="composer-command-chip__label">{label}</span>
     </div>
+  );
+}
+
+/**
+ * A referenced project task in the composer. It reads like the Goal token but carries its own icon,
+ * so the person can tell a reference from a command; the text it stands for travels with the message.
+ */
+export function ComposerMentionChip(props: {
+  label: string;
+  removeLabel: string;
+  /** Hover explanation: what this chip stands for (continuing that task). */
+  hint: string;
+  onRemove: () => void;
+}) {
+  return (
+    <Tooltip content={props.hint}>
+      <div className="composer-command-chip composer-mention-chip">
+        <button
+          type="button"
+          className="composer-command-chip__leading"
+          aria-label={`${props.removeLabel} ${props.label}`}
+          title={`${props.removeLabel} ${props.label}`}
+          onClick={props.onRemove}
+        >
+          <MessageSquare size={13} strokeWidth={2} aria-hidden="true" className="composer-command-chip__icon composer-mention-chip__icon" />
+          <X size={13} strokeWidth={2.25} aria-hidden="true" className="composer-command-chip__icon composer-command-chip__icon--remove" />
+        </button>
+        <span className="composer-command-chip__label">{props.label}</span>
+      </div>
+    </Tooltip>
+  );
+}
+
+/**
+ * Assist target at the bottom left of the session composer: `@ <name>`. It means "ask her this time" rather than referencing a task, which is why the icon is @;
+ * it looks like the continue-task chip (no fill at rest, a pill on hover) except the @ becomes an x, and one click cancels this choice and hands it back to Memmy itself.
+ */
+export function ComposerAssistChip(props: {
+  name: string;
+  hint: string;
+  removeLabel: string;
+  onRemove: () => void;
+}) {
+  return (
+    <Tooltip content={props.hint}>
+      <div className="composer-command-chip composer-assist-chip">
+        <button
+          type="button"
+          className="composer-command-chip__leading"
+          aria-label={`${props.removeLabel} ${props.name}`}
+          title={`${props.removeLabel} ${props.name}`}
+          onClick={props.onRemove}
+        >
+          <AtSign size={13} strokeWidth={2} aria-hidden="true" className="composer-command-chip__icon composer-assist-chip__at" />
+          <X size={13} strokeWidth={2.25} aria-hidden="true" className="composer-command-chip__icon composer-command-chip__icon--remove" />
+        </button>
+        <span className="composer-command-chip__label">{props.name}</span>
+      </div>
+    </Tooltip>
   );
 }
 
@@ -876,6 +984,7 @@ export async function submitAgentComposerMessage(input: SubmitAgentComposerMessa
     return false;
   }
   input.settleComposer?.();
+  input.onMessageSent?.(chatId);
   input.track({ name: "agent_send_message", params: { page_path: "/main" }, consentTier: "basic" });
   if (input.scopeKey) {
     input.dispatch(agentActions.pendingModelPresetCleared(input.scopeKey));
@@ -889,9 +998,11 @@ export async function submitAgentComposerMessage(input: SubmitAgentComposerMessa
 /**
  * Renders the chat home page.
  *
+ * @param props.hiddenSurface This home page is mounted but kept hidden (the board or another page is showing):
+ *   app-level dialogs are rendered by the surface that is actually showing, so the same request is not opened in two shells.
  * @returns The chat home page node.
  */
-export function HomePage() {
+export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const { clients } = useApiClients();
   const [gatewayStartupIssue, setGatewayStartupIssue] = useState<AgentGatewayStartupIssue | undefined>(
     clients?.runtimeConfig.agentGateway?.startupIssue
@@ -917,6 +1028,8 @@ export function HomePage() {
   const { state, dispatch } = useAppState();
   const modelWorkspace = createModelWorkspace(state.modelConfig);
   const { language, t } = useTranslation();
+  const creditsPreview = isCreditsPreviewMode();
+  const showHomeCheckin = state.bootstrap?.app.userMode === "account";
   const { track } = useAnalytics();
   const { syncAgentConversation } = useTaskBus();
   const { connection, ensureChatSubscription, taskStateCoordinator } = useAgentRuntimeBridge();
@@ -937,7 +1050,6 @@ export function HomePage() {
   const [historyDagPanel, setHistoryDagPanel] = useState<HistoryDagPanelState>({ open: false });
   const [isCreatingChat, setIsCreatingChat] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
-  const [projectPickerOperationId, setProjectPickerOperationId] = useState<string | null>(null);
   const [firstEncounterRelayChatId, setFirstEncounterRelayChatId] = useState<string | null>(() => (
     readFirstEncounterRelayChat(typeof window === "undefined" ? undefined : window.sessionStorage)
   ));
@@ -967,6 +1079,19 @@ export function HomePage() {
   const lastNewChatRequestRef = useRef(state.agent.newChatRequestId);
   const initialFocusedChatLoadedRef = useRef(false);
   const composerDraftsRef = useRef<Record<string, string>>(composerDrafts);
+
+  /**
+   * Clear a draft identical to this sentence: only the version written by the guide is cleared, anything the user edited stays.
+   * The demo uses it for the sentence of step two: once that step ends (or the whole demo ends), the sentence must not linger in any composer.
+   */
+  function clearDraftIfUntouched(sentence: string) {
+    const trimmed = sentence.trim();
+    if (!trimmed) return;
+    for (const [scope, draft] of Object.entries(composerDraftsRef.current)) {
+      if (draft.trim() !== trimmed) continue;
+      dispatch(agentActions.composerDraftUpdated(scope, ""));
+    }
+  }
   const pendingAttachmentsRef = useRef<Record<string, PendingAttachment[]>>(pendingAttachmentsByScope);
   const stopRequestLocksRef = useRef<Set<string>>(new Set());
   const goalMutationLocksRef = useRef<Set<string>>(new Set());
@@ -976,8 +1101,38 @@ export function HomePage() {
   const queueSteerLocksRef = useRef<Set<string>>(new Set());
   const draftTargetRevisionRef = useRef(state.agent.draftTargetRevisionByScope);
   draftTargetRevisionRef.current = state.agent.draftTargetRevisionByScope;
-  const asrRecorder = useAsrRecorder(clients?.asr, { emptyAudioMessage: t("home.asrEmptyAudio") });
   const chatScopeKey = agentChatScopeKey(state.agent.currentChatId, state.agent.newChatRequestId);
+  const voiceInputRef = useRef<{
+    scopeKey: string;
+    lines: AsrLiveLine[];
+    range: VoiceTranscriptRange | null;
+    finishing?: boolean;
+  } | null>(null);
+  const asrRecorder = useAsrRecorder(clients?.asr, {
+    voiceInput: true,
+    emptyAudioMessage: t("home.asrEmptyAudio"),
+    live: {
+      onLine: (line) => {
+        const capture = voiceInputRef.current;
+        if (!capture) return;
+        const { scopeKey } = capture;
+        capture.lines = mergeVoiceInputLines(capture.lines, line);
+        const text = capture.lines.map((item) => item.text.trim()).filter(Boolean).join(" ");
+        setComposerDraftForScope(scopeKey, (current) => {
+          const updated = replaceVoiceTranscript(current, capture.range, text);
+          capture.range = updated.range;
+          return updated.value;
+        }, "voice");
+      }
+    }
+  });
+  const cancelVoiceInput = asrRecorder.cancel;
+  useLayoutEffect(() => {
+    if (voiceInputRef.current && voiceInputRef.current.scopeKey !== chatScopeKey) {
+      voiceInputRef.current = null;
+      cancelVoiceInput();
+    }
+  }, [chatScopeKey, cancelVoiceInput]);
   const modelSelectionScopeKey = state.agent.currentChatId ?? NEW_TASK_MODEL_SCOPE_KEY;
   const modelWorkspaceMode = state.bootstrap?.app.userMode === "byok" ? "byok" : "account";
   const pendingModelPreset = state.agent.pendingPresetByScope[modelSelectionScopeKey];
@@ -1025,11 +1180,156 @@ export function HomePage() {
   );
   const selectedComposerCommand = composerCommandDraft.command;
   const composerInput = composerCommandDraft.text;
+  // The @ menu: the caret decides which mention is being typed, so it is tracked with the text.
+  const [composerCaret, setComposerCaret] = useState(0);
+
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const collabClient = useMemo(() => (clients ? createHttpCollabClient(clients.runtimeConfig) : null), [clients]);
+  const collabProjects = useSyncExternalStore(subscribeCollabProjects, getCollabProjectsSnapshot, getCollabProjectsSnapshot);
+  /**
+   * Member assist: this task is an assist executed by the receiver (the assist chip above the composer, the confirmation card and "sent to" at the bottom), or a member was asked to assist from inside it
+   * (the request card at the bottom). Only read in account mode; an ordinary task gets an empty view and nothing extra appears on the page.
+   */
+  const assistTask = useAssistTask(
+    collabClient,
+    state.agent.currentChatId,
+    collabEnabledFor(state.bootstrap?.app.userMode) && Boolean(state.account.userId)
+  );
+  /**
+   * A requester's assist request is placed inside the session instead of the fixed strip above the composer: as the receiver sees it,
+   * the order of events is "request, execution, result". Once the result message exists the request is inserted ahead of it (the result message is part of the work process itself,
+   * so inserting ahead of it puts the request into this turn's process); before it is written back the request hangs on the last work step.
+   *
+   * It relies on only two certain facts: whether the result message exists and whether the request was delivered. It never infers from tool call text which turn sent the request:
+   * operations such as `grep assist ask` or `assist ask --help` would be misread, and a misread would treat the whole turn body as process.
+   */
+  const assistFlow = useMemo(() => {
+    const requested = assistTask.view.requested;
+    if (!requested.length) return { inserts: EMPTY_ASSIST_INSERTS, pendingAssist: null as ReactNode, tail: null as ReactNode };
+    // Anchor for the result message: the id inside `<memmy_assist_result request="...">` is the request id.
+    const anchorOf = new Map<string, string>();
+    for (const message of state.agent.messages) {
+      if (message.role !== "user" || typeof message.content !== "string") continue;
+      const envelope = parseAssistEnvelope(message.content);
+      const requestId = envelope?.kind === "result" ? envelope.attrs.request : null;
+      if (envelope && requestId) anchorOf.set(requestId, message.id);
+    }
+    const inserts: Array<{ beforeMessageId: string; node: ReactNode; autoOpen?: boolean }> = [];
+    const pending: ReactNode[] = [];
+    const tail: ReactNode[] = [];
+    for (const request of requested) {
+      const node = (
+        <div key={request.id} className="min-w-0">
+          <CollabAssistRequestCard
+            request={request}
+            collab={collabClient}
+            variant="flow"
+            onChanged={() => void assistTask.refresh()}
+          />
+          <AssistProcessBlock collab={collabClient} request={request} inline />
+        </div>
+      );
+      // The result has come back: place it ahead of the result message (the anchor is stable, message ids do not change).
+      // Still waiting: hand it to pendingAssist, which hangs on the last work step.
+      const delivered = anchorOf.get(request.id);
+      if (delivered) inserts.push({ beforeMessageId: delivered, node });
+      else if (!request.delivered) pending.push(node);
+      else tail.push(node);
+    }
+    return {
+      inserts,
+      pendingAssist: pending.length ? <>{pending}</> : null,
+      tail: tail.length ? <>{tail}</> : null
+    };
+  }, [assistTask.view.requested, collabClient, state.agent.messages]);
+  const mentionQuery = useMemo(
+    () => (mentionDismissed ? null : mentionQueryFromInput(composerInput, composerCaret)),
+    [composerInput, composerCaret, mentionDismissed]
+  );
+  const pendingMentions = state.agent.composerMentionsByScope[chatScopeKey] ?? [];
+  const assistTarget = state.agent.assistTargetByScope[chatScopeKey] ?? null;
+  /**
+   * Coming in from an avatar on the assist page, the composer asks for "a request to this member" and the name goes into the sentence,
+   * with no separate line of explanation added. The other two cases stay as they are: a Goal command is selected, or a plain question.
+   */
+  const composerPlaceholder = assistTarget
+    ? t("home.assist.placeholder", { name: assistTarget.name })
+    : (selectedComposerCommand ? t("home.goal.input") : t("home.input"));
   const pendingAttachments = pendingAttachmentsByScope[chatScopeKey] ?? [];
   const draftTarget = state.agent.draftTargetsByScope[chatScopeKey] ?? { kind: "standalone" as const };
   const selectedDraftProject = draftTarget.kind === "project"
     ? state.agent.projects.find((project) => project.id === draftTarget.projectId) ?? null
     : null;
+  // The composer uses the draft target, then the task's project, including before its session is listed.
+  const composerLocalProjectId = selectedDraftProject?.id
+    ?? state.agent.tasks.find((task) => task.sessionKey === state.agent.currentSessionKey)?.projectId
+    ?? null;
+  const composerOnlineProjectId = useMemo(() => {
+    if (!composerLocalProjectId) return null;
+    return getCollabProjectsSnapshot().projects?.find((project) => project.localProjectId === composerLocalProjectId)?.id ?? null;
+  }, [composerLocalProjectId, collabProjects]);
+  const mentionCandidates = useCollabSessionCandidates({
+    client: collabClient,
+    mention: mentionQuery,
+    projectId: composerOnlineProjectId
+  });
+  // Any @ opens the menu, so it always answers: the candidates, an empty project, or a task outside one.
+  const mentionOpen = mentionQuery !== null;
+  const mentionProjectName = collabProjects.projects?.find((project) => project.id === composerOnlineProjectId)?.name ?? null;
+  const mentionEmpty = mentionEmptyLabelKey({ projectName: composerOnlineProjectId ? mentionProjectName : null });
+  const mentionEmptyLabel = mentionEmpty.key === "home.mention.empty"
+    ? t("home.mention.empty", mentionEmpty.values)
+    : t("home.mention.noProject");
+  /**
+   * Share toggle next to the composer: shown only when the project this task (or draft) belongs to already has collaboration sharing enabled.
+   * New tasks are shared by default, the choice is recorded on the draft first and taken over by the new session after the first message is sent (see `onChatResolved`).
+   */
+  const sharedOnlineProject = useMemo(() => {
+    if (!composerLocalProjectId) return null;
+    return (collabProjects.projects ?? []).find((project) => project.localProjectId === composerLocalProjectId) ?? null;
+  }, [composerLocalProjectId, collabProjects]);
+  const shareDraftTask = useCallback((draftScopeKey: string, chatId: string) => {
+    const projectId = sharedProjectFor(getCollabProjectsSnapshot().projects, composerLocalProjectId)?.id ?? null;
+    const sharing = handOffDraftShare({
+      collab: collabClient,
+      onlineProjectId: projectId,
+      draftScopeKey,
+      chatId
+    });
+    if (!sharing || !projectId) return null;
+    void sharing.then((state) => {
+      if (state?.shared) return;
+      dispatch(agentActions.operationFailed("chat", createAgentOperationError({
+        source: "send",
+        message: "collab.share.autoFailed",
+        chatId
+      })));
+    });
+    return { projectId, sharing };
+  }, [collabClient, composerLocalProjectId, dispatch]);
+  const shareToggle = sharedOnlineProject && collabClient ? (
+    <CollabShareToggle
+      collab={collabClient}
+      projectId={sharedOnlineProject.id}
+      conversationId={state.agent.currentChatId}
+      draftScopeKey={chatScopeKey}
+      onError={() => dispatch(agentActions.operationFailed("chat", createAgentOperationError({
+        source: "send",
+        message: "collab.share.failed",
+        ...(state.agent.currentChatId ? { chatId: state.agent.currentChatId } : { scopeKey: chatScopeKey })
+      })))}
+      onShared={() => {
+        const notice = state.agent.operationErrorNotice;
+        if (notice?.message === "collab.share.autoFailed" && notice.chatId === state.agent.currentChatId) {
+          dispatch(agentActions.operationErrorDismissed("chat", notice.id));
+        }
+      }}
+    />
+  ) : null;
+  /**
+   * The title bar shows only the task title; tasks inside a project no longer add a "project / name" breadcrumb, and sharing is read from the toggle next to the composer.
+   */
   const environmentScope = resolveWorkspaceEnvironmentScope(
     state.agent.currentSessionKey,
     selectedDraftProject?.id ?? null,
@@ -1099,6 +1399,8 @@ export function HomePage() {
         if (chatSelectionEpochRef.current !== selectionEpoch) return null;
         ensureChatSubscription(created.chatId);
         threadPanel.promoteScope(draftScope, created.chatId);
+        // A session created by a plugin from a draft is still a task the user created: sharing follows the toggle next to the composer, same as sending the first message.
+        shareDraftTask(draftScope, created.chatId);
         // A plugin-only chat has no Agent message yet, so it is absent from the
         // canonical session snapshot. Keep an optimistic task row for it; without
         // one the next sidebar refresh reopens the blank draft and hides the card.
@@ -1133,8 +1435,9 @@ export function HomePage() {
       if (pluginConversationCreationRef.current === flight) pluginConversationCreationRef.current = null;
     });
     return flight;
-  }, [chatScopeKey, connection, dispatch, ensureChatSubscription, resolvedConversationModel.candidateId,
-    resolvedConversationModel.unavailable, state.agent, taskStateCoordinator, threadPanel.promoteScope, draftTarget]);
+  }, [chatScopeKey, connection, dispatch, ensureChatSubscription,
+    resolvedConversationModel.candidateId, resolvedConversationModel.unavailable, state.agent, taskStateCoordinator,
+    threadPanel.promoteScope, draftTarget, shareDraftTask]);
   const features = useConversationFeatures({
     scopeKey: chatScopeKey, sharedRowWidth: workspaceRowWidth,
     agentMessages: state.agent.messages,
@@ -1154,9 +1457,11 @@ export function HomePage() {
       threadPanel.openTab({ id: "recording:main", type: "recording", name: t("recording.page.title") });
     },
     onEnsureConversation: ensurePluginConversation,
-    onSend: (text) => submitAgentComposerMessage({
+    onSend: (text, files = []) => submitAgentComposerMessage({
       chatId: state.agent.currentChatId, target: state.agent.currentChatId ? null : draftTarget,
-      connection, ensureChatSubscription, content: text, pendingAttachments: [], language,
+      scopeKey: chatScopeKey,
+      onChatResolved: (chatId) => threadPanel.promoteScope(chatScopeKey, chatId),
+      connection, ensureChatSubscription, content: text, pendingAttachments: files.map(uploadedMediaToPendingAttachment), language,
       dispatch, track, uploadAgentMedia: (files) => clients!.memmyAgent.uploadAgentMedia(files), clearComposer: () => {},
       setCreatingChat: setIsCreatingChat, modelPreset: resolvedConversationModel.candidateId ?? undefined,
       chatSelectionEpoch: state.agent.chatSelectionEpoch, getChatSelectionEpoch: () => chatSelectionEpochRef.current,
@@ -1263,13 +1568,18 @@ export function HomePage() {
   const sessionArtifactClient = useMemo(() => {
     const client = clients?.memmyAgent;
     const sessionKey = state.agent.currentSessionKey;
-    if (!client || !sessionKey) return null;
+    // A task that has not sent its first message has no session yet, but its side panel already shows the
+    // draft project's files, so previews are authorized against that project instead.
+    const scope: ArtifactScope | null = sessionKey
+      ? { sessionKey }
+      : selectedDraftProject?.id ? { projectId: selectedDraftProject.id } : null;
+    if (!client || !scope) return null;
     return {
-      resolveArtifact: (path: string) => client.resolveArtifact(path, sessionKey),
-      revealArtifact: (path: string) => client.revealArtifact(path, sessionKey),
-      openArtifact: (path: string) => client.openArtifact(path, sessionKey)
+      resolveArtifact: (path: string) => client.resolveArtifact(path, scope),
+      revealArtifact: (path: string) => client.revealArtifact(path, scope),
+      openArtifact: (path: string) => client.openArtifact(path, scope)
     };
-  }, [clients?.memmyAgent, state.agent.currentSessionKey]);
+  }, [clients?.memmyAgent, state.agent.currentSessionKey, selectedDraftProject?.id]);
   const isCurrentAgentRunning = Boolean(
     state.agent.currentChatId &&
     (
@@ -1279,11 +1589,165 @@ export function HomePage() {
       state.agent.optimisticSendingByChatId[state.agent.currentChatId]
     )
   );
-  useStalledOutputShimmer(
-    conversationContentRef,
-    (isCurrentAgentRunning || isCurrentGoalActive) && !pendingCardKey,
-    agentOutputSignature(state.agent.messages)
-  );
+  /**
+   * Guide: the sentence in the composer is written by the guide and the user only presses send. Pre-filling reads it once (one fill per nonce),
+   * and content the user has already edited is never overwritten again.
+   */
+  const demoGuide = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
+  /** Nonce of the last fill of the guide sentence into the composer: one fill per nonce. */
+  const demoPrefillNonceRef = useRef(0);
+  /** Draft scope the sentence was filled into: once the task changes it no longer belongs there and leaving it for a new task would be wrong. */
+  const demoPrefillScopeRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prefill = demoGuide.prefill;
+    if (!prefill || prefill.nonce === demoPrefillNonceRef.current) return;
+    demoPrefillNonceRef.current = prefill.nonce;
+    demoPrefillScopeRef.current = chatScopeKey;
+    setCurrentComposerDraft(prefill.text);
+    window.requestAnimationFrame(() => {
+      const element = inputRef.current;
+      if (!element) return;
+      resizeComposerInput(element);
+      element.focus();
+    });
+  }, [demoGuide.prefill, chatScopeKey]);
+
+  /**
+   * The sentence pre-filled by step two only holds while the "ask a member to assist" screen is showing: once it is left (skip, back, step three,
+   * demo end), no draft should still carry it, otherwise the next "new task" would surface a request that never happened.
+   *
+   * Only the exact same version is cleared; what the user edited is kept.
+   */
+  const demoAskSentenceRef = useRef("");
+  const demoAskPhase = demoGuide.status === "active"
+    && (demoGuide.phase === "ask-compose" || demoGuide.phase === "ask-waiting");
+  /**
+   * The composer of step two is read-only: the sentence is written by the guide and cannot be changed before sending, only send is available.
+   *
+   * Any edit would no longer match the request content or the first sentence of that task, and the person could not tell whether the edited sentence counted.
+   */
+  const demoAskComposerLocked = demoGuide.status === "active" && demoGuide.phase === "ask-compose";
+  useEffect(() => {
+    const sentence = demoGuide.status === "active"
+      ? t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence })
+      : "";
+    if (sentence) demoAskSentenceRef.current = sentence;
+    // Still in the input and wait of step two: that sentence is exactly what this step sends, so keep it.
+    if (demoAskPhase) return;
+    clearDraftIfUntouched(demoAskSentenceRef.current || sentence);
+  }, [demoAskPhase, demoGuide.status, demoGuide.memberName, demoGuide.copy, dispatch, t]);
+
+  /**
+   * When the task changes ("new task" clicked, or another session selected), the guide's sentence in the previous composer must be taken back:
+   * the new task is empty and should not carry a request that has not happened. Content the user edited in the meantime is left alone.
+   */
+  useEffect(() => {
+    const scope = demoPrefillScopeRef.current;
+    if (!scope || scope === chatScopeKey) return;
+    demoPrefillScopeRef.current = null;
+    clearDraftIfUntouched(demoAskSentenceRef.current);
+  }, [chatScopeKey]);
+
+  /** The Agent turn to stop when step two is skipped: points at `stopCurrentTurn` below so the effect does not change on every rebuild. */
+  const stopTurnForDemoRef = useRef<(() => void) | null>(null);
+
+  /**
+   * Which task the sentence of step one was sent in: the request and result of step two hang on it (`sourceTask`).
+   *
+   * A new task only has an id once the session exists (`onChatResolved`), so it is cleared before sending and recorded after creation.
+   */
+  const demoTaskChatIdRef = useRef<string | null>(null);
+
+  /**
+   * The sentence is cleared as soon as step two (asking a member to assist) completes rather than waiting for the whole run: the next step works for the member,
+   * and the composer should not keep the previous sentence. Content the user edited is left alone.
+   */
+  const demoAskClearedRef = useRef(false);
+  useEffect(() => {
+    if (demoGuide.status !== "active" || demoGuide.phase !== "ask-done") {
+      demoAskClearedRef.current = false;
+      return;
+    }
+    if (demoAskClearedRef.current) return;
+    demoAskClearedRef.current = true;
+    clearDraftIfUntouched(t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence }));
+  }, [demoGuide.status, demoGuide.phase, demoGuide.memberName, dispatch, t]);
+
+  /**
+   * The sentence of step two: it goes into the composer and also serves as the request title and entry (the cloud replaces it with the script).
+   * Read in the current language, it is the same sentence as the pre-fill.
+   */
+  const demoAssistSentence = demoGuide.status === "active"
+    ? t("collab.demo.prefill.ask", { name: demoGuide.memberName, ask: demoGuide.copy.askSentence })
+    : "";
+
+  /**
+   * A reply turn goes from running back to idle: the guide advances its waiting state on that instead of guessing with a timer.
+   * A turn that ends with an error must not count as success: the card says this step was not completed and offers retry and skip.
+   */
+  const demoWasRunningRef = useRef(false);
+  /** The error that already existed when this turn started: only errors appearing after it count as a failure of this turn. */
+  const demoTurnErrorIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const notice = state.agent.operationErrorNotice;
+    if (isCurrentAgentRunning) {
+      if (!demoWasRunningRef.current) demoTurnErrorIdRef.current = notice?.id ?? null;
+      demoWasRunningRef.current = true;
+      return;
+    }
+    if (!demoWasRunningRef.current) return;
+    demoWasRunningRef.current = false;
+    const freshError = Boolean(notice) && notice!.id !== demoTurnErrorIdRef.current;
+    if (freshError && demoGuide.status === "active") {
+      dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.agent") });
+      return;
+    }
+    dispatchDemoGuide({ type: "agent-settled" });
+  }, [isCurrentAgentRunning, state.agent.operationErrorNotice, demoGuide.status, t]);
+
+  /**
+   * Fallback close for step two: the result has been delivered back to that task and this Agent turn has been idle for a few seconds.
+   *
+   * The normal path relies on `agent-settled` above: delivery is followed by another reply turn in the task, which advances when it ends.
+   * But after delivery there may be no turn left to wait for (when the result is delivered locally the task was empty to begin with):
+   * then a few seconds of idleness close it, and the card never stays at "sent" forever.
+   */
+  useEffect(() => {
+    if (demoGuide.status !== "active" || demoGuide.phase !== "ask-waiting" || !demoGuide.askDelivered) return undefined;
+    // Another turn is still writing: wait for it to end, `agent-settled` advances then and nothing races it here.
+    if (isCurrentAgentRunning) return undefined;
+    const timer = setTimeout(() => dispatchDemoGuide({ type: "assist-settled" }), DEMO_ASK_IDLE_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [demoGuide.status, demoGuide.phase, demoGuide.askDelivered, isCurrentAgentRunning]);
+
+  /**
+   * Any step skipped, or "back" pressed: the Agent turn is still working on that sentence and has to stop.
+   *
+   * Skip and back only move the guide to another screen and never touch the Agent: without stopping, the request still goes out and the content still lands in the conversation,
+   * and the person feels ignored (after skipping step one, that session keeps writing the notification behind them).
+   *
+   * Order matters: first let the UI switch this screen (that dispatch already happened in the layer above), then stop the turn.
+   * Reversed, the "turn ended" event arrives while the guide still sits on the old screen and is read as "this step finished" or "this step failed".
+   */
+  const demoPhaseRef = useRef(demoGuide.phase);
+  const demoSkippedRef = useRef(demoGuide.skipped);
+  useEffect(() => {
+    const previous = demoPhaseRef.current;
+    const skippedBefore = demoSkippedRef.current;
+    demoPhaseRef.current = demoGuide.phase;
+    demoSkippedRef.current = demoGuide.skipped;
+    if (demoGuide.status !== "active") return;
+    // Going back one screen: this screen may be one of the two "waiting for the Agent" screens, so stop it first.
+    if (demoGuideWentBack(previous, demoGuide.phase)) {
+      stopTurnForDemoRef.current?.();
+      return;
+    }
+    // When any step is skipped, the Agent turn may still be writing (the notification of step one, the result reply of step two): stop it first,
+    // and do not let it keep writing into the conversation. The predicate is described at `demoGuideSkipStopsTurn`.
+    if (!demoGuideSkipStopsTurn(previous, skippedBefore, demoGuide.skipped)) return;
+    stopTurnForDemoRef.current?.();
+  }, [demoGuide.phase, demoGuide.status, demoGuide.skipped]);
+
   const currentTaskCompletedUnseen = state.agent.chatWindowFocused && state.agent.chatViewVisible && !state.agent.blankDraftActive
     ? false
     : state.agent.tasks.find((task) => task.chatId === state.agent.currentChatId)?.completedUnseen;
@@ -1295,6 +1759,12 @@ export function HomePage() {
     environmentScope,
     environmentScope?.kind === "session" && isCurrentAgentRunning,
   );
+  const threadProjectId = state.agent.currentSessionKey
+    ? state.agent.sessions.find((session) => session.key === state.agent.currentSessionKey)?.projectId
+    : selectedDraftProject?.id;
+  const threadWorkspaceRoot = threadProjectId
+    ? state.agent.projects.find((project) => project.id === threadProjectId)?.rootPath ?? null
+    : null;
   const goalMutationPending = state.agent.currentChatId
     ? state.agent.goalMutationPendingByChatId[state.agent.currentChatId] ?? null
     : null;
@@ -1606,6 +2076,7 @@ export function HomePage() {
             }
           : await memmyAgent.seedWebuiChat({
               userText: pendingLaunch.prompt,
+              billingTurnId: pendingLaunch.billingTurnId,
               assistantText: pendingLaunch.assistantContent!,
               title: t("onboarding.report.title")
             });
@@ -1652,7 +2123,9 @@ export function HomePage() {
 
     void submitAgentComposerMessage({
       chatId: null,
-      target: { kind: "standalone" },
+      target: pendingLaunch.projectId
+        ? { kind: "project", projectId: pendingLaunch.projectId }
+        : { kind: "standalone" },
       connection,
       ensureChatSubscription,
       content: pendingLaunch.prompt,
@@ -1666,6 +2139,7 @@ export function HomePage() {
       chatSelectionEpoch: state.agent.chatSelectionEpoch,
       getChatSelectionEpoch: () => chatSelectionEpochRef.current,
       scopeKey: agentChatScopeKey(null, state.agent.newChatRequestId),
+      // A task the system creates on the user's behalf (such as "add Agent support") does not take over the draft share choice and stays local.
       onChatResolved: (chatId) => threadPanel.promoteScope(agentChatScopeKey(null, state.agent.newChatRequestId), chatId),
       onNewChatMessageSent: (chatId) => {
         rememberFirstEncounterRelayChatIfArmed(chatId);
@@ -1878,6 +2352,13 @@ export function HomePage() {
     || draftProjectBlocked
     || state.agent.connectionStatus !== "connected"
     || state.agent.recoveringGeneration !== null;
+  const recommendationSendDisabled = !connection
+    || isCreatingChat
+    || messageSendInFlight
+    || currentSessionProjectBlocked
+    || draftProjectBlocked
+    || state.agent.connectionStatus !== "connected"
+    || state.agent.recoveringGeneration !== null;
   const composerStopDisabled = stopInFlight || Boolean(isCurrentGoalActive && goalMutationPending);
   const composerPrimaryAction = agentComposerPrimaryAction({
     isRunning: isCurrentAgentRunning,
@@ -2013,10 +2494,37 @@ export function HomePage() {
   }
 
   /**
+   * Sending for guide step two: creates an assist request directly, without going through the user's Agent and without composing an executor hint.
+   *
+   * It takes the same path as "try again" on the card (see `collab-demo-ask`); the sentence in the composer is the request content.
+   * On success the sentence is cleared from the composer; on failure it stays so the person can press send again.
+   */
+  async function sendDemoGuideAsk() {
+    if (!collabClient) {
+      dispatchDemoGuide({ type: "fail", reason: t("collab.demo.failed.request") });
+      return;
+    }
+    const sent = await startDemoGuideAsk({
+      client: collabClient,
+      sentence: demoAssistSentence,
+      failureReason: t("collab.demo.failed.request")
+    });
+    if (sent) clearDraftIfUntouched(demoAssistSentence);
+  }
+
+  /**
    * Sends one round of a live Agent conversation.
    */
-  async function sendMessage() {
-    if (runExactLocalSlashCommand(input)) {
+  async function sendMessage(suggestedPrompt?: string) {
+    const fromRecommendation = suggestedPrompt !== undefined;
+    const messageInput = suggestedPrompt ?? input;
+    if (fromRecommendation && recommendationSendDisabled) return;
+    // Guide step two: this sentence is no longer handed to the Agent, the guide sends an assist request to the demo member directly.
+    if (!fromRecommendation && demoGuide.status === "active" && demoGuide.phase === "ask-compose") {
+      await sendDemoGuideAsk();
+      return;
+    }
+    if (!fromRecommendation && runExactLocalSlashCommand(input)) {
       return;
     }
     if (resolvedConversationModel.unavailable) {
@@ -2027,25 +2535,36 @@ export function HomePage() {
       })));
       return;
     }
-    if (
-      resolvedConversationModel.candidate?.source === "platform"
-      && isAccountTokenQuotaExhausted(state.bootstrap)
-    ) {
-      dispatch(agentActions.operationFailed("chat", createAgentOperationError({
-        source: "send",
-        message: "agent.error.quotaExceeded",
-        ...(state.agent.currentChatId ? { chatId: state.agent.currentChatId } : { scopeKey: chatScopeKey })
-      })));
+    if (creditsPreview && resolvedConversationModel.candidate?.source === "platform"
+      && isAccountTokenQuotaExhausted(state.bootstrap)) {
+      requestCreditsExhaustedPrompt();
       return;
     }
     const sendScopeKey = chatScopeKey;
     if (messageSendLocksRef.current.has(sendScopeKey)) return;
     const clientRequestId = crypto.randomUUID();
-    const submittedDraft = input;
-    const submittedAttachments = [...pendingAttachments];
-    const submittedCommand = selectedComposerCommand;
+    const submittedDraft = messageInput;
+    const submittedAttachments = fromRecommendation ? [] : [...pendingAttachments];
+    const submittedCommand = fromRecommendation ? null : selectedComposerCommand;
+    const submittedMentions = fromRecommendation ? [] : [...pendingMentions];
+    // A conversation feature may rewrite what the agent receives; references are added on top of that.
+    const agentPrompt = features.agentPrompt(messageInput);
+    const promptedInput = agentPrompt ?? messageInput;
+    // The agent needs the file paths; the bubble shows only what the person wrote.
+    const contentWithReferences = submittedMentions.length
+      ? `${submittedMentions.map((item) => item.reference).join("\n\n")}\n\n${promptedInput}`
+      : promptedInput;
+    // Coming in from an avatar on the assist page carries an assist target: "whom to ask, in which project" is appended as an executor hint,
+    // so the Agent can send the request straight away without asking back; the bubble only shows what the person wrote (same as the guide).
+    const assistHint = assistTarget
+      ? t("home.assist.hint", { name: assistTarget.name, project: assistTarget.projectName })
+      : null;
+    const contentWithAssist = assistHint ? `${contentWithReferences}\n\n${assistHint}` : contentWithReferences;
     messageSendLocksRef.current.add(sendScopeKey);
     dispatch(agentActions.messageSendLockUpdated(sendScopeKey, clientRequestId));
+    // A new task only gets its id once the session exists: clear the previous one before sending and let `onChatResolved` fill it.
+    // Step two is not sent here (it creates no task and does not use the Agent), so only step one counts.
+    if (demoGuide.status === "active" && demoGuide.phase === "compose") demoTaskChatIdRef.current = null;
     dispatch(agentActions.modelSelectionRequestStarted(
       sendScopeKey,
       state.agent.currentChatId,
@@ -2053,6 +2572,7 @@ export function HomePage() {
       resolvedConversationModel.candidateId
     ));
     const target: WebuiSessionTarget | null = state.agent.currentChatId ? null : draftTarget;
+    let draftShare: ReturnType<typeof shareDraftTask> = null;
     try {
       const submitted = await submitAgentComposerMessage({
         chatId: state.agent.currentChatId,
@@ -2060,23 +2580,28 @@ export function HomePage() {
         clientRequestId,
         connection,
         ensureChatSubscription,
-        content: features.agentPrompt(input) ?? input,
-        displayContent: features.agentPrompt(input) ? input : selectedComposerCommand ? composerInput : undefined,
+        content: contentWithAssist,
+        // With references, a command or a rewritten prompt the wire text differs from what was typed;
+        // show the typed part.
+        displayContent: (agentPrompt || submittedCommand || submittedMentions.length || assistHint) ? messageInput : undefined,
         language,
-        pendingAttachments,
+        pendingAttachments: submittedAttachments,
         uploadAgentMedia: (attachments) => clients!.memmyAgent.uploadAgentMedia(attachments),
         dispatch,
         track,
         setCreatingChat: setIsCreatingChat,
         setComposerMediaError: (message) => setComposerMediaErrorForScope(sendScopeKey, message),
-        clearComposer: () => stageComposerForSend(sendScopeKey),
-        restoreComposer: () => restoreComposerAfterFailedSend(
-          sendScopeKey,
-          submittedDraft,
-          submittedAttachments,
-          submittedCommand
-        ),
-        settleComposer: () => settleComposerAfterSend(sendScopeKey, submittedAttachments),
+        clearComposer: () => { if (!fromRecommendation) stageComposerForSend(sendScopeKey); },
+        restoreComposer: () => {
+          if (!fromRecommendation) restoreComposerAfterFailedSend(
+            sendScopeKey,
+            submittedDraft,
+            submittedAttachments,
+            submittedCommand,
+            submittedMentions
+          );
+        },
+        settleComposer: () => { if (!fromRecommendation) settleComposerAfterSend(sendScopeKey, submittedAttachments); },
         chatSelectionEpoch: state.agent.chatSelectionEpoch,
         getChatSelectionEpoch: () => chatSelectionEpochRef.current,
         scopeKey: sendScopeKey,
@@ -2088,16 +2613,31 @@ export function HomePage() {
         ),
         onChatResolved: (chatId) => {
           threadPanel.promoteScope(sendScopeKey, chatId);
+          // Guide step one: record this task, the request and result of step two hang on it.
+          if (demoGuide.status === "active" && demoGuide.phase === "compose") demoTaskChatIdRef.current = chatId;
           dispatch(agentActions.modelSelectionRequestStarted(
             sendScopeKey,
             chatId,
             clientRequestId,
             resolvedConversationModel.candidateId
           ));
+          // A task created in an already shared project is shared with members by default, and one whose draft turned it off is not: the local record is written as soon as the session exists and counts from then on.
+          // Even if the send that follows fails, only an empty task was shared and other tasks are unaffected.
+          draftShare = shareDraftTask(sendScopeKey, chatId);
         },
         onNewChatMessageSent: clients?.memmyAgent
           ? (chatId) => {
             rememberFirstEncounterRelayChatIfArmed(chatId);
+            if (collabClient && draftShare) {
+              const { projectId, sharing } = draftShare;
+              // Acceptance follows the first message write. If sharing was saved before that file existed,
+              // sync this project's own tasks now instead of waiting for the board or the periodic scan.
+              void sharing.then((state) => {
+                if (state?.shared && !state.synced && state.started === 0) {
+                  return collabClient.syncSessions({ tasksOnly: true, projectId });
+                }
+              }).catch(() => undefined);
+            }
             taskStateCoordinator.refreshTaskState({
               expectedChatId: chatId,
               reason: "new-chat",
@@ -2108,6 +2648,9 @@ export function HomePage() {
       });
       if (!submitted) {
         dispatch(agentActions.modelSelectionRequestCancelled(clientRequestId));
+      } else {
+        // The guide is waiting for this: it enters "the Agent is reading..." only once the send goes out.
+        dispatchDemoGuide({ type: "composer-sent", sourceTask: demoTaskChatIdRef.current ?? state.agent.currentChatId ?? null });
       }
     } catch (error) {
       dispatch(agentActions.modelSelectionRequestCancelled(clientRequestId));
@@ -2257,50 +2800,6 @@ export function HomePage() {
     setProjectPickerOpen(false);
   }
 
-  async function selectOtherProjectFolder() {
-    if (state.agent.currentChatId || messageSendInFlight || projectPickerOperationId || !clients?.memmyAgent) {
-      return;
-    }
-    if (!window.memmy?.selectProjectDirectory) {
-      dispatch(agentActions.operationFailed("chat", createAgentOperationError({
-        source: "new-chat",
-        message: "home.project.desktopRequired",
-        scopeKey: chatScopeKey
-      })));
-      return;
-    }
-    const operationId = `draft-project-picker-${crypto.randomUUID()}`;
-    const scopeKey = chatScopeKey;
-    const revision = state.agent.draftTargetRevisionByScope[scopeKey] ?? 0;
-    setProjectPickerOperationId(operationId);
-    try {
-      await runProjectTargetFolderSelection({
-        selectDirectory: () => window.memmy!.selectProjectDirectory(),
-        mutateProject: (operation) => taskStateCoordinator.mutateProject(operation),
-        onCommitted: (project) => {
-          const currentRevision = draftTargetRevisionRef.current[scopeKey] ?? 0;
-          if (scopeKey === chatScopeKey && currentRevision === revision) {
-            dispatch(agentActions.draftTargetUpdated(scopeKey, {
-              kind: "project",
-              projectId: project.id
-            }));
-          }
-          setProjectPickerOpen(false);
-        },
-        onError: (error) => dispatch(agentActions.operationFailed("chat", createAgentOperationError({
-          source: "new-chat",
-          message: error instanceof MemmyAgentRequestError
-            ? error.code ?? "project_operation_failed"
-            : "network_unavailable",
-          scopeKey
-        }))),
-        onRefresh: () => taskStateCoordinator.refreshTaskState({ reason: "manual", state: state.agent })
-      });
-    } finally {
-      setProjectPickerOperationId((current) => current === operationId ? null : current);
-    }
-  }
-
   function runExactLocalSlashCommand(command: string): boolean {
     if (!pendingAttachments.length && features.runCommand(command)) { setCurrentComposerDraft(""); return true; }
     const normalized = command.trim().toLowerCase();
@@ -2348,6 +2847,8 @@ export function HomePage() {
       track
     });
   }
+  // When the guide decides elsewhere (across components) that this step is skipped, this turn must stop: the color and the reset both go through the path above, with no second copy.
+  stopTurnForDemoRef.current = stopCurrentTurn;
 
   async function controlGoal(request: AgentGoalControlRequest): Promise<void> {
     if (goalMutationLocksRef.current.has(request.chatId)) return;
@@ -2400,9 +2901,18 @@ export function HomePage() {
    * @param scopeKey The session or new-draft scope.
    * @param value The latest input content, or an updater function based on the previous value.
    */
-  function setComposerDraftForScope(scopeKey: string, value: SetStateAction<string>) {
+  function setComposerDraftForScope(scopeKey: string, value: SetStateAction<string>, source: "voice" | "manual" | "replace" = "replace") {
     const currentValue = composerDraftsRef.current[scopeKey] ?? "";
     const nextValue = typeof value === "function" ? value(currentValue) : value;
+    const capture = voiceInputRef.current;
+    if (capture?.scopeKey === scopeKey && source !== "voice") {
+      if (nextValue !== currentValue && (source === "replace" || !nextValue)) {
+        voiceInputRef.current = null;
+        cancelVoiceInput();
+      } else if (source === "manual") {
+        capture.range = trackVoiceTranscriptEdit(currentValue, nextValue, capture.range);
+      }
+    }
     const nextDrafts = updateComposerDraftForScope(composerDraftsRef.current, scopeKey, nextValue);
     if (nextDrafts === composerDraftsRef.current) {
       return;
@@ -2466,17 +2976,16 @@ export function HomePage() {
     })));
   }
 
-  function setCurrentComposerMediaError(message: string | null) {
-    setComposerMediaErrorForScope(chatScopeKey, message);
-  }
-
   /**
    * Updates the input box content and resets the slash command selection state.
    *
    * @param value The latest input box content.
    */
   function updateComposerInput(value: string) {
-    setCurrentComposerDraft(buildComposerCommandDraft(selectedComposerCommand, value));
+    setComposerDraftForScope(chatScopeKey, buildComposerCommandDraft(selectedComposerCommand, value), "manual");
+    // Typing again reopens the @ menu after an escape.
+    setMentionDismissed(false);
+    setMentionIndex(0);
     setSlashMenuDismissed(false);
     if (
       slashQueryFromInput(value) != null &&
@@ -2486,19 +2995,6 @@ export function HomePage() {
     ) {
       loadSlashCommands({ resetAttempts: true });
     }
-  }
-
-  function selectHomeStarter(prompt: string) {
-    setSelectedComposerCommandForScope(chatScopeKey, null);
-    setCurrentComposerDraft(prompt);
-    setSlashMenuDismissed(true);
-    window.requestAnimationFrame(() => {
-      const input = inputRef.current;
-      if (!input) return;
-      resizeComposerInput(input);
-      input.focus();
-      input.setSelectionRange(prompt.length, prompt.length);
-    });
   }
 
   /** Removes the selected command token while preserving the typed message. */
@@ -2535,6 +3031,17 @@ export function HomePage() {
   }, [input, hasActiveConversation]);
 
   /**
+   * Entering an empty draft with a project puts the cursor into the composer: the landing panel can be typed into right away.
+   * It applies to project drafts only, and other ways of entering /main stay as they are: focus keeps following the person's actions.
+   */
+  const draftProjectId = draftTarget.kind === "project" ? draftTarget.projectId : null;
+  useEffect(() => {
+    if (hasActiveConversation || !draftProjectId) return undefined;
+    const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
+    return () => window.cancelAnimationFrame(frame);
+  }, [draftProjectId, hasActiveConversation]);
+
+  /**
    * Resets the input box height after sending, so the next empty input does not inherit the previous height.
    */
   function resetComposerHeight() {
@@ -2547,6 +3054,7 @@ export function HomePage() {
   function stageComposerForSend(scopeKey: string) {
     setSelectedComposerCommandForScope(scopeKey, null);
     setComposerDraftForScope(scopeKey, "");
+    dispatch(agentActions.composerMentionsUpdated(scopeKey, []));
     setPendingAttachmentsForScope(scopeKey, []);
     resetTransientConversationUi();
     resetComposerHeight();
@@ -2556,7 +3064,8 @@ export function HomePage() {
     scopeKey: string,
     draft: string,
     attachments: PendingAttachment[],
-    command: typeof COMPOSER_GOAL_COMMAND | null
+    command: typeof COMPOSER_GOAL_COMMAND | null,
+    mentions: ComposerMention[] = []
   ) {
     const currentDraft = composerDraftsRef.current[scopeKey] ?? "";
     const currentAttachments = pendingAttachmentsRef.current[scopeKey] ?? [];
@@ -2570,6 +3079,7 @@ export function HomePage() {
     }
     setComposerDraftForScope(scopeKey, currentDraft ? `${draft}\n\n${currentDraft}` : draft);
     setPendingAttachmentsForScope(scopeKey, restoredAttachments);
+    if (mentions.length) dispatch(agentActions.composerMentionsUpdated(scopeKey, mentions));
     window.requestAnimationFrame(() => {
       if (scopeKey === chatScopeKey && inputRef.current) {
         resizeComposerInput(inputRef.current);
@@ -2802,8 +3312,11 @@ export function HomePage() {
    */
   function startVoiceInput() {
     inputRef.current?.focus();
+    const capture = voiceInputRef.current = { scopeKey: chatScopeKey, lines: [], range: null };
     void asrRecorder.start().catch((error: unknown) => {
-      setCurrentComposerMediaError(toReadableAsrError(error, t));
+      if (voiceInputRef.current !== capture) return;
+      voiceInputRef.current = null;
+      setComposerMediaErrorForScope(capture.scopeKey, toReadableAsrError(error, t));
     });
   }
 
@@ -2811,19 +3324,26 @@ export function HomePage() {
    * Ends voice input on the main interface and merges in the transcribed text.
    */
   async function finishVoiceInput() {
+    const capture = voiceInputRef.current;
+    if (!capture || capture.finishing) return;
+    capture.finishing = true;
+    const { scopeKey } = capture;
     try {
       const transcript = await asrRecorder.finishAndTranscribe();
-      setCurrentComposerDraft((current) => mergeVoiceTranscript(current, transcript.text));
+      if (voiceInputRef.current !== capture) return;
+      setComposerDraftForScope(scopeKey, (current) => replaceVoiceTranscript(
+        current,
+        capture.range,
+        transcript.text
+      ).value, "voice");
+      voiceInputRef.current = null;
       setSlashMenuDismissed(false);
       setSelectedCommandIndex(0);
-      window.requestAnimationFrame(() => {
-        if (inputRef.current) {
-          resizeComposerInput(inputRef.current);
-          inputRef.current.focus();
-        }
-      });
+      if (scopeKey === chatScopeKey) window.requestAnimationFrame(() => inputRef.current?.focus());
     } catch (error: unknown) {
-      setCurrentComposerMediaError(toReadableAsrError(error, t));
+      if (voiceInputRef.current !== capture) return;
+      voiceInputRef.current = null;
+      setComposerMediaErrorForScope(scopeKey, toReadableAsrError(error, t));
     }
   }
 
@@ -2844,9 +3364,75 @@ export function HomePage() {
    *
    * @param event The textarea keyboard event.
    */
+  /**
+   * Downloads the session so its file is current, then writes the reference into the message. An agent that reads
+   * the message therefore gets the file path without asking the person for anything else.
+   */
+  async function selectMentionSession(session: CollabProjectSession) {
+    if (!mentionQuery) return;
+    const mention = mentionQuery;
+    let reference = session.shareText;
+    try {
+      const downloaded = await collabClient?.readReference(session.shareText || session.link);
+      if (downloaded?.text) reference = downloaded.text;
+    } catch {
+      // A failed download still leaves the link, which the agent can read with the skill.
+    }
+    const scopeKey = chatScopeKey;
+    const existing = state.agent.composerMentionsByScope[scopeKey] ?? [];
+    if (!existing.some((item) => item.id === session.id)) {
+      dispatch(agentActions.composerMentionsUpdated(scopeKey, [
+        ...existing,
+        { id: session.id, title: session.title, reference }
+      ]));
+    }
+    // The chip carries the reference, so the typed token only disappears.
+    const next = applyMention(composerInput, mention, "");
+    updateComposerInput(next);
+    setMentionDismissed(true);
+    setComposerCaret(Math.max(0, mention.start));
+  }
+
+  function removeMention(scopeKey: string, id: string) {
+    const existing = state.agent.composerMentionsByScope[scopeKey] ?? [];
+    dispatch(agentActions.composerMentionsUpdated(scopeKey, existing.filter((item) => item.id !== id)));
+  }
+
+  /** Drop the assist target: no one is asked this time, it falls back to Memmy itself, and the project stays. */
+  function clearAssistTarget(scopeKey: string) {
+    dispatch(agentActions.assistTargetUpdated(scopeKey, null));
+  }
+
   function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (isComposingKeyboardEvent(event) && (event.key === "Enter" || event.key === "Tab")) {
       return;
+    }
+
+    if (mentionOpen) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionDismissed(true);
+        return;
+      }
+      // With no candidates the menu only explains why; arrows and Enter must fall through to the message.
+      if (mentionCandidates.length > 0) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setMentionIndex((index) => (index + 1) % mentionCandidates.length);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setMentionIndex((index) => (index - 1 + mentionCandidates.length) % mentionCandidates.length);
+          return;
+        }
+        if (event.key === "Enter" || event.key === "Tab") {
+          event.preventDefault();
+          const picked = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
+          if (picked) void selectMentionSession(picked);
+          return;
+        }
+      }
     }
 
     if (slashMenuOpen) {
@@ -2880,6 +3466,16 @@ export function HomePage() {
       if (event.key === "Escape") {
         event.preventDefault();
         setSlashMenuDismissed(true);
+        return;
+      }
+    }
+
+    // Backspace at the very start of the text removes the last mention chip, like a chat mention.
+    if (event.key === "Backspace" && pendingMentions.length) {
+      const element = inputRef.current;
+      if (element && element.selectionStart === 0 && element.selectionEnd === 0) {
+        event.preventDefault();
+        removeMention(chatScopeKey, pendingMentions[pendingMentions.length - 1]!.id);
         return;
       }
     }
@@ -3061,7 +3657,6 @@ export function HomePage() {
       }
       return current.filter((item) => item.id !== id);
     });
-    setCurrentComposerMediaError(null);
     inputRef.current?.focus();
   }
 
@@ -3113,6 +3708,13 @@ export function HomePage() {
       title={t("home.title")}
       recordingActive={recordingTabActive}
       recordingViewed={Boolean(currentRecording && viewedRecordingId === currentRecording.id)}
+      onNewTask={() => {
+        if (threadPanel.tabState.tabs.some((tab) => tab.id === "recording:main")) {
+          threadPanel.closeTab("recording:main");
+        }
+      }}
+      ownsOverlays={props.hiddenSurface !== true}
+      sidebarFooterPopover={showHomeCheckin ? <HomeCheckinCard dismissible /> : null}
       topBar={hasConversationShell ? (
         <AgentThreadToolbar
           key={chatScopeKey}
@@ -3125,17 +3727,22 @@ export function HomePage() {
           onSearchNavigate={pauseAgentConversationAutoScroll}
           getSearchRoot={getAgentConversationSearchRoot}
         />
-      ) : null}
-      topBarEnd={!hasConversationShell && threadPanel.phase !== "open" ? <button type="button"
-        className="thread-toolbar__button" aria-label={t("home.threadPanel.open")}
-        title={t("home.threadPanel.open")}
-        onClick={() => {
-          setSidePanelMounted(true);
-          setBlankThreadPanelEnabled(true);
-          threadPanel.open();
-        }}>
-        <PanelRight size={16} aria-hidden="true" />
-      </button> : null}
+      ) : (
+        <div className="thread-toolbar">
+          <div className="thread-toolbar__actions" data-window-drag-exclusion="thread-toolbar-actions">
+            {threadPanel.phase !== "open" ? <button type="button"
+              className="thread-toolbar__button" aria-label={t("home.threadPanel.open")}
+              title={t("home.threadPanel.open")}
+              onClick={() => {
+                setSidePanelMounted(true);
+                setBlankThreadPanelEnabled(true);
+                threadPanel.open();
+              }}>
+              <PanelRight size={16} aria-hidden="true" />
+            </button> : null}
+          </div>
+        </div>
+      )}
       topBarBorder={hasConversationShell}
       topBarInset={hasConversationShell ? false : undefined}
       topBarClassName={`thread-topbar ${threadPanelMotionClass}`}
@@ -3157,7 +3764,7 @@ export function HomePage() {
           controller={threadPanel}
           messages={state.agent.messages}
           conversationId={state.agent.currentChatId}
-          workspaceRoot={activeTask?.cwd.trim() || workspaceEnvironment.data?.snapshot.cwd || null}
+          workspaceRoot={threadWorkspaceRoot}
           previewContext={{
             artifactClient: sessionArtifactClient,
             onPreviewFile: previewAttachmentInApp,
@@ -3185,18 +3792,44 @@ export function HomePage() {
           <div className="home-empty-brand text-center">
             <div className="conversation-feature-cards agent-confirmation-dock">{features.cards}</div>
             <div className="home-empty-brand-mascot flex justify-center">
-              <Memmy pose="think" size={165} className="memmy-bob" />
+              <Memmy pose="think" size={216} className="memmy-bob" />
             </div>
-            <h1 className="text-2xl font-bold text-text-ink">{t("home.subtitle")}</h1>
+            {/* When a draft lands on a project the title carries the project name: the full path shows on hover and a long name wraps without breaking the layout */}
+            <h1 className="home-empty-title text-2xl font-bold text-text-ink">
+              {selectedDraftProject ? (
+                <>
+                  {t("home.subtitle.projectPrefix")}
+                  <span className="home-empty-title__project" title={selectedDraftProject.rootPath}>
+                    {selectedDraftProject.name}
+                  </span>
+                  {t("home.subtitle.projectSuffix")}
+                </>
+              ) : t("home.subtitle")}
+            </h1>
+          </div>
+          <div className="home-empty-column home-empty-suggestions">
+            <HomeStarterActions scenarios={features.scenarios} disabled={recommendationSendDisabled} onSend={(prompt) => void sendMessage(prompt)} />
           </div>
           <div className="home-empty-column home-empty-input">
             <AgentOperationErrorSlot message={agentError} />
             <div className="home-empty-composer-stack">
               <div
                 className="relative home-empty-composer agent-composer-shell rounded-card-lg"
+                data-demo-guide="composer"
                 onDragOver={handleComposerDragOver}
                 onDrop={handleComposerDrop}
               >
+                {mentionOpen && (
+                  <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                    <CollabSessionMentionMenu
+                      sessions={mentionCandidates}
+                      selectedIndex={mentionIndex}
+                      heading={t("home.mention.sessions")}
+                      emptyLabel={mentionEmptyLabel}
+                      onSelect={(session) => void selectMentionSession(session)}
+                    />
+                  </div>
+                )}
                 {slashMenuOpen && (
                   <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
                     <AgentCommandPalette commands={filteredSlashCommands} heading={t("home.commandPalette.commands")} selectedIndex={selectedCommandIndex} onSelect={selectSlashCommand} />
@@ -3214,31 +3847,66 @@ export function HomePage() {
                   selectedLabel={t("home.media.addPhotoFile")}
                   t={t}
                 />
-                {selectedComposerCommand ? (
-                  <div className="composer-command-chip-slot composer-command-chip-slot--home">
-                    <ComposerCommandChip
-                      command={selectedComposerCommand}
-                      label={t("home.command.goalChip")}
-                      removeLabel={t("common.remove")}
-                      onRemove={clearSelectedComposerCommand}
-                    />
-                  </div>
-                ) : null}
                 <ComposerHighlightedTextarea
                   textareaRef={inputRef}
                   highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
                   value={composerInput}
-                  placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
+                  placeholder={composerPlaceholder}
                   rows={3}
+                  readOnly={demoAskComposerLocked}
+                  className="w-full px-5 pt-4 pb-12 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40"
                   onChange={(event) => {
+                    setComposerCaret(event.target.selectionStart ?? 0);
                     updateComposerInput(event.target.value);
                     resizeComposerInput(event.target);
                   }}
                   onKeyDown={handleComposerKeyDown}
                   onPaste={handleComposerPaste}
-                  className="w-full px-5 pt-4 pb-12 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40"
                 />
                 <div className="composer-actions absolute bottom-3 right-4 z-50">
+                  {/* Home draft: the + and the task reference chip form one group, and the cloud icon is not on this row (it follows the project folder at the bottom). */}
+                  <div className="home-composer-leading">
+                    <button
+                      type="button"
+                      aria-label={t("home.media.menu")}
+                      title={t("home.media.menu")}
+                      onClick={openMediaFilePicker}
+                      className="composer-action-btn home-composer-add-button"
+                    >
+                      <Plus size={15} strokeWidth={2} />
+                    </button>
+                    {assistTarget ? (
+                      <div className="composer-mention-chips">
+                        <ComposerAssistChip
+                          name={assistTarget.name}
+                          hint={t("home.assist.chipHint", { name: assistTarget.name })}
+                          removeLabel={t("home.assist.dropTarget")}
+                          onRemove={() => clearAssistTarget(chatScopeKey)}
+                        />
+                      </div>
+                    ) : null}
+                    {selectedComposerCommand || pendingMentions.length ? (
+                      <div className="composer-mention-chips">
+                        {selectedComposerCommand ? (
+                          <ComposerCommandChip
+                            command={selectedComposerCommand}
+                            label={t("home.command.goalChip")}
+                            removeLabel={t("common.remove")}
+                            onRemove={clearSelectedComposerCommand}
+                          />
+                        ) : null}
+                        {pendingMentions.map((item) => (
+                          <ComposerMentionChip
+                            key={item.id}
+                            label={item.title}
+                            removeLabel={t("common.remove")}
+                            hint={t("home.mention.chipHint")}
+                            onRemove={() => removeMention(chatScopeKey, item.id)}
+                          />
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
                   <AgentModelSelector
                     mode={modelWorkspaceMode}
                     scopeKey={modelSelectionScopeKey}
@@ -3246,15 +3914,6 @@ export function HomePage() {
                     seedConfig={state.modelConfig}
                     onDefaultModelSelected={persistDefaultModel}
                   />
-                  <button
-                    type="button"
-                    aria-label={t("home.media.menu")}
-                    title={t("home.media.menu")}
-                    onClick={openMediaFilePicker}
-                    className="composer-action-btn"
-                  >
-                    <Plus size={15} strokeWidth={2} />
-                  </button>
                   <button
                     type="button"
                     aria-label={t("home.voiceInput")}
@@ -3270,6 +3929,7 @@ export function HomePage() {
                     disabled={composerSubmitDisabled}
                     sendLabel={t("home.send")}
                     stopLabel={t("home.stop")}
+                    demoGuideAnchor="composer-send"
                     onClick={isCurrentAgentRunning ? stopCurrentTurn : () => void sendMessage()}
                   />
                 </div>
@@ -3282,12 +3942,16 @@ export function HomePage() {
                   projects={state.agent.projects}
                   sessions={state.agent.sessions}
                   registryState={state.agent.projectRegistryState}
-                  disabled={messageSendInFlight || projectPickerOperationId != null}
+                  disabled={messageSendInFlight}
                   onToggle={() => setProjectPickerOpen((open) => !open)}
                   onClose={() => setProjectPickerOpen(false)}
                   onSelect={selectDraftTarget}
-                  onChooseOther={() => void selectOtherProjectFolder()}
+                  onCreateProject={() => {
+                    setProjectPickerOpen(false);
+                    requestCreateProject();
+                  }}
                 />
+                {shareToggle}
                 <AgentWorkspaceContext
                   snapshot={workspaceEnvironment.data?.snapshot ?? null}
                   branches={workspaceEnvironment.data?.branches ?? []}
@@ -3300,18 +3964,15 @@ export function HomePage() {
             </div>
           </div>
           <div className="home-empty-column home-empty-footer">
-            <HomeStarterActions scenarios={features.scenarios} onSelect={selectHomeStarter} />
-            <div className="home-empty-status-area">
-              {statusText && <p className="text-center text-xs text-text-ink/45 mt-4">{statusText}</p>}
-              <p className="text-center text-[11px] text-text-ink/40 mt-4">{t("home.notice")}</p>
-            </div>
+            {statusText && <p className="home-empty-connection-status" role="status">{statusText}</p>}
             <input ref={fileInputRef} type="file" accept={AGENT_MEDIA_ACCEPT} multiple hidden className="hidden" onChange={(event) => void selectMedia(event)} />
           </div>
         </section>
         ) : (
-        <section ref={conversationPanelRef} data-waiting-card={pendingCardKey ? "true" : undefined} className="agent-conversation-panel flex flex-col h-full">
+        <section ref={conversationPanelRef} data-waiting-card={pendingCardKey ? "true" : undefined} className="agent-conversation-panel flex flex-col h-full" data-demo-guide="assist-task">
           <div
             ref={scrollRef}
+            data-demo-guide="conversation"
             className="app-frame-page-content agent-conversation-scroll flex-1 overflow-y-auto"
             onScroll={handleAgentConversationScroll}
             onWheel={markAgentConversationUserScrollIntent}
@@ -3335,6 +3996,9 @@ export function HomePage() {
                 messages={state.agent.messages}
                 afterMessageId={firstEncounterRelayAnchorMessageId}
                 afterMessageContent={firstEncounterRelayContent}
+                inserts={assistFlow.inserts}
+                pendingAssist={assistFlow.pendingAssist}
+                tail={assistFlow.tail}
                 forceMessageActionsForMessageId={firstEncounterRelayAnswerMessageId}
                 retryWaitStatus={state.agent.currentChatId ? state.agent.retryWaitStatusByChatId[state.agent.currentChatId] ?? null : null}
                 isSending={state.agent.isSending}
@@ -3365,6 +4029,17 @@ export function HomePage() {
           <div ref={composerOverlayRef} className="agent-conversation-composer">
             <div className="agent-conversation-content agent-conversation-content--composer agent-conversation-column">
               <div className="agent-composer-flow">
+                {mentionOpen && (
+                  <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
+                    <CollabSessionMentionMenu
+                      sessions={mentionCandidates}
+                      selectedIndex={mentionIndex}
+                      heading={t("home.mention.sessions")}
+                      emptyLabel={mentionEmptyLabel}
+                      onSelect={(session) => void selectMentionSession(session)}
+                    />
+                  </div>
+                )}
                 <AgentQueuedMessageList
                   items={currentQueuedMessages}
                   label={t("home.queue.label")}
@@ -3443,6 +4118,7 @@ export function HomePage() {
                     {pendingNativeCard ? <AgentQuestionCard key={pendingNativeCard.requestId} card={pendingNativeCard}
                       onSubmit={(response) => answerQuestion(pendingNativeCard, response)} /> : null}
                   </div>
+                  <CollabAssistTaskDock view={assistTask.view} collab={collabClient} onChanged={() => void assistTask.refresh()} />
                   {state.agent.currentChatId && currentGoal ? (
                     <AgentGoalBar
                       chatId={state.agent.currentChatId}
@@ -3452,8 +4128,11 @@ export function HomePage() {
                       onControl={(request) => void controlGoal(request)}
                     />
                   ) : null}
+                  {/* The member assist chip sits above the composer: a request follows the task it runs in. */}
+                  <CollabAssistTaskChip view={assistTask.view} collab={collabClient} onChanged={() => void assistTask.refresh()} />
                   <div
                     className="relative agent-composer-shell agent-composer-shell--expanded rounded-card-lg"
+                    data-demo-guide="composer"
                     onDragOver={handleComposerDragOver}
                     onDrop={handleComposerDrop}
                   >
@@ -3468,18 +4147,54 @@ export function HomePage() {
                       textareaRef={inputRef}
                       highlightedCommands={slashCommandsWithLocal.map((command) => command.command)}
                       value={composerInput}
-                      placeholder={selectedComposerCommand ? t("home.goal.input") : t("home.input")}
-                      rows={1}
+                      placeholder={composerPlaceholder}
+                      rows={isComposerSingleLine ? 1 : 3}
+                      readOnly={demoAskComposerLocked}
+                      className={`${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm rounded-card-lg bg-background-paper`}
                       onChange={(event) => {
+                        setComposerCaret(event.target.selectionStart ?? 0);
                         updateComposerInput(event.target.value);
                         resizeComposerInput(event.target);
                       }}
                       onKeyDown={handleComposerKeyDown}
                       onPaste={handleComposerPaste}
-                      className={`${isComposerSingleLine ? "agent-composer-input--single " : ""}agent-composer-input--conversation block w-full pl-4 py-3 text-sm resize-none focus:outline-none rounded-card-lg bg-background-paper placeholder:text-text-ink/40`}
                     />
                     <div className="agent-composer-toolbar">
                       <div className="agent-composer-toolbar__leading">
+                        <button
+                          type="button"
+                          aria-label={t("home.media.menu")}
+                          title={t("home.media.menu")}
+                          onClick={openMediaFilePicker}
+                          className="composer-action-btn"
+                        >
+                          <Plus size={15} strokeWidth={2} />
+                        </button>
+                        {/* The task reference chip sits to the right of the share toggle (cloud icon), consistent with the home composer. */}
+                        {shareToggle}
+                        {assistTarget ? (
+                          <div className="composer-mention-chips">
+                            <ComposerAssistChip
+                              name={assistTarget.name}
+                              hint={t("home.assist.chipHint", { name: assistTarget.name })}
+                              removeLabel={t("home.assist.dropTarget")}
+                              onRemove={() => clearAssistTarget(chatScopeKey)}
+                            />
+                          </div>
+                        ) : null}
+                        {pendingMentions.length ? (
+                          <div className="composer-mention-chips">
+                            {pendingMentions.map((item) => (
+                              <ComposerMentionChip
+                                key={item.id}
+                                label={item.title}
+                                removeLabel={t("common.remove")}
+                                hint={t("home.mention.chipHint")}
+                                onRemove={() => removeMention(chatScopeKey, item.id)}
+                              />
+                            ))}
+                          </div>
+                        ) : null}
                         {selectedComposerCommand ? (
                           <ComposerCommandChip
                             command={selectedComposerCommand}
@@ -3499,15 +4214,6 @@ export function HomePage() {
                         />
                         <button
                           type="button"
-                          aria-label={t("home.media.menu")}
-                          title={t("home.media.menu")}
-                          onClick={openMediaFilePicker}
-                          className="composer-action-btn"
-                        >
-                          <Plus size={15} strokeWidth={2} />
-                        </button>
-                        <button
-                          type="button"
                           aria-label={t("home.voiceInput")}
                           title={t("home.voiceInput")}
                           disabled={asrRecorder.isTranscribing || asrRecorder.isStarting}
@@ -3522,6 +4228,7 @@ export function HomePage() {
                           sendLabel={t("home.send")}
                           stopLabel={t("home.stop")}
                           variant="compact"
+                          demoGuideAnchor="composer-send"
                           onClick={composerPrimaryAction === "stop" ? stopCurrentTurn : () => void sendMessage()}
                         />
                       </div>
@@ -3529,7 +4236,6 @@ export function HomePage() {
                   </div>
                 </div>
               </div>
-              <p className="agent-conversation-disclaimer">{t("home.notice")}</p>
               <input ref={fileInputRef} type="file" accept={AGENT_MEDIA_ACCEPT} multiple hidden className="hidden" onChange={(event) => void selectMedia(event)} />
             </div>
           </div>
@@ -3538,6 +4244,100 @@ export function HomePage() {
       </div>
     </AppFrame>
   );
+}
+
+export interface VoiceTranscriptRange {
+  start: number;
+  text: string;
+  corrections?: Array<{ base: string; changes: VoiceTextChange[] }>;
+}
+
+/** Keeps manual corrections in the voice range while later recognition continues. */
+export function trackVoiceTranscriptEdit(before: string, after: string, range: VoiceTranscriptRange | null): VoiceTranscriptRange | null {
+  if (!range || before === after) return range;
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let oldEnd = before.length;
+  let newEnd = after.length;
+  while (oldEnd > start && newEnd > start && before[oldEnd - 1] === after[newEnd - 1]) { oldEnd--; newEnd--; }
+  if (oldEnd <= range.start) return { ...range, start: range.start + after.length - before.length };
+  if (start >= range.start + range.text.length) return range;
+  const newStart = Math.min(range.start, start);
+  const rangeEnd = Math.max(range.start + range.text.length + after.length - before.length, newEnd);
+  const text = after.slice(newStart, rangeEnd);
+  return { start: newStart, text, corrections: [...(range.corrections ?? []),
+    { base: range.text, changes: voiceTextChanges(range.text, text) }] };
+}
+
+/** Replaces only the exact provisional range previously inserted by voice input. */
+export function replaceVoiceTranscript(
+  current: string,
+  previous: VoiceTranscriptRange | null,
+  next: string
+): { value: string; range: VoiceTranscriptRange | null } {
+  const nextText = next.trim();
+  if (!nextText && !previous) return { value: current, range: previous };
+  if (previous && current.slice(previous.start, previous.start + previous.text.length) === previous.text) {
+    const text = previous.corrections?.reduce((recognized, correction) =>
+      mergeVoiceCorrection(correction.base, correction.changes, recognized), nextText) ?? nextText;
+    return {
+      value: `${current.slice(0, previous.start)}${text}${current.slice(previous.start + previous.text.length)}`,
+      range: { ...previous, text }
+    };
+  }
+  const value = mergeVoiceTranscript(current, nextText);
+  return { value, range: { start: value.length - nextText.length, text: nextText } };
+}
+
+interface VoiceTextChange { start: number; end: number; text: string }
+
+function mergeVoiceCorrection(base: string, corrections: VoiceTextChange[], recognized: string): string {
+  const updates = voiceTextChanges(base, recognized).filter(update => !corrections.some(edit =>
+    update.start < edit.end && update.end > edit.start
+    || update.start === edit.start && (update.start === update.end || edit.start === edit.end)));
+  return [...corrections, ...updates].sort((a, b) => b.start - a.start || b.end - a.end)
+    .reduce((text, edit) => text.slice(0, edit.start) + edit.text + text.slice(edit.end), base);
+}
+
+/** Character changes, with common edges removed before alignment to keep live updates small. */
+function voiceTextChanges(before: string, after: string, offset = 0): VoiceTextChange[] {
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let end = before.length; let nextEnd = after.length;
+  while (end > start && nextEnd > start && before[end - 1] === after[nextEnd - 1]) { end--; nextEnd--; }
+  if (start === end && start === nextEnd) return [];
+  const a = before.slice(start, end); const b = after.slice(start, nextEnd);
+  const at = offset + start;
+  if (!a || !b || a.length === 1) {
+    const found = a ? b.indexOf(a) : -1;
+    if (found >= 0) return [
+      ...(found ? [{ start: at, end: at, text: b.slice(0, found) }] : []),
+      ...(found + 1 < b.length ? [{ start: at + 1, end: at + 1, text: b.slice(found + 1) }] : [])
+    ];
+    return [{ start: at, end: at + a.length, text: b }];
+  }
+  // Split the alignment using two linear-space LCS rows rather than a quadratic matrix.
+  const row = (left: string, right: string): Uint32Array => {
+    const result = new Uint32Array(right.length + 1);
+    for (let i = 0; i < left.length; i++) {
+      let diagonal = 0;
+      for (let j = 0; j < right.length; j++) {
+        const above = result[j + 1]!;
+        result[j + 1] = left[i] === right[j] ? diagonal + 1 : Math.max(above, result[j]!);
+        diagonal = above;
+      }
+    }
+    return result;
+  };
+  const middle = Math.floor(a.length / 2);
+  const left = row(a.slice(0, middle), b);
+  const right = row(a.slice(middle).split('').reverse().join(''), b.split('').reverse().join(''));
+  let split = 0;
+  for (let j = 1; j <= b.length; j++) {
+    if (left[j]! + right[b.length - j]! > left[split]! + right[b.length - split]!) split = j;
+  }
+  return [...voiceTextChanges(a.slice(0, middle), b.slice(0, split), at),
+    ...voiceTextChanges(a.slice(middle), b.slice(split), at + middle)];
 }
 
 export function ChatModelSelector(props: {
@@ -3597,53 +4397,6 @@ export function workspaceFolderName(rootPath: string): string {
   return displayPath.slice(displayPath.lastIndexOf("/") + 1) || displayPath;
 }
 
-/** Approximate UI width: CJK glyphs count double so paths collapse before the leaf is clipped. */
-function workspacePathDisplayWidth(value: string): number {
-  let width = 0;
-  for (const char of value) {
-    width += (char.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
-  }
-  return width;
-}
-
-function truncateWorkspacePathToWidth(value: string, maxWidth: number): string {
-  if (workspacePathDisplayWidth(value) <= maxWidth) return value;
-  let width = 0;
-  let cut = 0;
-  for (const char of value) {
-    const next = width + ((char.codePointAt(0) ?? 0) > 0xff ? 2 : 1);
-    if (next > Math.max(1, maxWidth - 1)) break;
-    width = next;
-    cut += char.length;
-  }
-  return `${value.slice(0, Math.max(1, cut))}…`;
-}
-
-/**
- * Single-line path label that always keeps the leaf folder name intact.
- * Collapse the middle/prefix first (`~/…/leaf`), never CSS-truncate the leaf.
- */
-export function formatCompactWorkspacePath(rootPath: string, maxWidth = 28): string {
-  const displayPath = formatWorkspaceDisplayPath(rootPath).replace(/\/+$/, "");
-  const folder = workspaceFolderName(rootPath);
-  if (workspacePathDisplayWidth(folder) >= maxWidth) {
-    return truncateWorkspacePathToWidth(folder, maxWidth);
-  }
-  if (workspacePathDisplayWidth(displayPath) <= maxWidth) {
-    return displayPath;
-  }
-
-  const homePrefixed = displayPath.startsWith("~/");
-  const drivePrefixed = /^[A-Za-z]:\//.test(displayPath);
-  const compact = homePrefixed
-    ? `~/…/${folder}`
-    : drivePrefixed
-      ? `${displayPath.slice(0, 2)}/…/${folder}`
-      : `…/${folder}`;
-  if (workspacePathDisplayWidth(compact) <= maxWidth) return compact;
-  return folder;
-}
-
 export const PROJECT_TARGET_PICKER_MAX_RECENT = 10;
 
 type ProjectPickerSessionActivity = Pick<MemmyAgentSessionSummary, "projectId" | "updatedAt" | "run_started_at">;
@@ -3697,43 +4450,8 @@ export const resolveProjectTargetPickerActiveIndex = (
   selectedKey: string | null
 ): number => Math.max(0, selectedKey ? itemKeys.indexOf(selectedKey) : 0);
 
-export interface RunProjectTargetFolderSelectionInput {
-  selectDirectory: NonNullable<Window["memmy"]>["selectProjectDirectory"];
-  mutateProject: AgentTaskStateCoordinator["mutateProject"];
-  onCommitted: (project: MemmyAgentProject) => void;
-  onError: (error: unknown) => void;
-  onRefresh: () => void;
-}
-
-export const runProjectTargetFolderSelection = async (
-  input: RunProjectTargetFolderSelectionInput
-): Promise<"canceled" | "committed" | "failed"> => {
-  try {
-    const selected = await input.selectDirectory();
-    if (selected.canceled) return "canceled";
-    const result = await input.mutateProject({
-      kind: "create",
-      input: { mode: "existing", path: selected.path }
-    });
-    if (result.status !== "committed" || !result.project) {
-      throw new MemmyAgentRequestError(
-        "project registration failed",
-        result.status === "rejected" ? 409 : 503,
-        result.status === "rejected" ? result.code : "network_unavailable"
-      );
-    }
-    input.onCommitted(result.project);
-    return "committed";
-  } catch (error) {
-    input.onError(error);
-    input.onRefresh();
-    return "failed";
-  }
-};
-
-const preserveProjectTargetPickerSearchFocus = (event: ReactPointerEvent<HTMLButtonElement>) => {
-  event.preventDefault();
-};
+const projectTargetPickerName = (project: MemmyAgentProject): string =>
+  project.name.trim() || workspaceFolderName(project.rootPath);
 
 export function ProjectTargetPicker(props: {
   open: boolean;
@@ -3746,7 +4464,7 @@ export function ProjectTargetPicker(props: {
   onToggle: () => void;
   onClose: () => void;
   onSelect: (target: WebuiSessionTarget) => void;
-  onChooseOther: () => void;
+  onCreateProject: () => void;
 }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
@@ -3761,14 +4479,14 @@ export function ProjectTargetPicker(props: {
   const selectedLabel = props.registryState === "corrupt"
     ? t("home.project.registryUnavailable")
     : props.selectedProject
-      ? workspaceFolderName(props.selectedProject.rootPath)
+      ? projectTargetPickerName(props.selectedProject)
       : t("home.project.optional");
   const visibleProjects = props.registryState === "ready"
     ? filterProjectTargetPickerProjects(props.projects, query, props.sessions)
     : [];
   const itemKeys = [
     ...visibleProjects.map((project) => `project:${project.id}`),
-    ...(props.registryState === "ready" ? ["new"] : []),
+    ...(props.registryState === "ready" ? ["create"] : []),
     ...(props.target.kind === "project" ? ["standalone"] : [])
   ];
   const selectedKey = props.target.kind === "project" ? `project:${props.target.projectId}` : null;
@@ -3806,8 +4524,8 @@ export function ProjectTargetPicker(props: {
   const activateItem = (key: string | undefined) => {
     if (key?.startsWith("project:")) {
       props.onSelect({ kind: "project", projectId: key.slice("project:".length) });
-    } else if (key === "new") {
-      props.onChooseOther();
+    } else if (key === "create") {
+      props.onCreateProject();
     } else if (key === "standalone") {
       props.onSelect({ kind: "standalone" });
     }
@@ -3837,15 +4555,13 @@ export function ProjectTargetPicker(props: {
     }
   };
 
-  const triggerActive = Boolean(props.selectedProject) || props.open;
-
   return (
     <div ref={rootRef} className="home-project-picker">
       <div className={`home-project-picker__control${props.selectedProject ? " home-project-picker__control--selected" : ""}${props.open ? " home-project-picker__control--open" : ""}`}>
         <button
           ref={triggerRef}
           type="button"
-          className={`home-project-picker__trigger${triggerActive ? " home-project-picker__trigger--selected" : ""}`}
+          className={`home-project-picker__trigger${props.selectedProject ? " home-project-picker__trigger--selected" : ""}`}
           disabled={props.disabled}
           aria-expanded={props.open}
           aria-haspopup="listbox"
@@ -3857,11 +4573,6 @@ export function ProjectTargetPicker(props: {
             {props.selectedProject ? <X size={13} className="home-project-picker__clear-icon" /> : null}
           </span>
           <span className="home-project-picker__label truncate">{selectedLabel}</span>
-          <ChevronDown
-            size={13}
-            className={`home-project-picker__chevron${props.open ? " home-project-picker__chevron--open" : ""}`}
-            aria-hidden="true"
-          />
         </button>
         {props.selectedProject ? (
           <button
@@ -3870,7 +4581,6 @@ export function ProjectTargetPicker(props: {
             disabled={props.disabled}
             aria-label={t("home.project.clear")}
             title={t("home.project.clear")}
-            onPointerDown={preserveProjectTargetPickerSearchFocus}
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
@@ -3883,6 +4593,7 @@ export function ProjectTargetPicker(props: {
       {props.open ? (
         <div className="home-project-picker__menu">
           <label className="home-project-picker__search">
+            <Search size={14} strokeWidth={1.8} className="home-project-picker__search-icon" aria-hidden="true" />
             <input
               ref={searchInputRef}
               value={query}
@@ -3908,7 +4619,7 @@ export function ProjectTargetPicker(props: {
                 <p className="home-project-picker__empty" role="status">{t("home.project.empty")}</p>
               ) : visibleProjects.map((project, index) => {
                 const selected = props.target.kind === "project" && props.target.projectId === project.id;
-                const displayPath = formatCompactWorkspacePath(project.rootPath);
+                const displayName = projectTargetPickerName(project);
                 return (
                   <button
                     id={`home-project-picker-option-${index}`}
@@ -3920,17 +4631,16 @@ export function ProjectTargetPicker(props: {
                     data-project-id={project.id}
                     className={`home-project-picker__option${selected ? " home-project-picker__option--selected" : ""}${hasKeyboardNavigated && activeIndex === index ? " home-project-picker__option--keyboard-active" : ""}`}
                     title={formatWorkspaceDisplayPath(project.rootPath)}
-                    onPointerDown={preserveProjectTargetPickerSearchFocus}
                     onClick={() => props.onSelect({ kind: "project", projectId: project.id })}
                   >
                     <Folder size={13} className="shrink-0" aria-hidden="true" />
-                    <span className="home-project-picker__path truncate">{displayPath}</span>
+                    <span className="home-project-picker__name truncate">{displayName}</span>
                     {selected ? <Check size={13} className="shrink-0" aria-hidden="true" /> : null}
                   </button>
                 );
               })}
             </div>
-            {itemKeys.some((key) => key === "new" || key === "standalone") ? (
+            {itemKeys.some((key) => key === "create" || key === "standalone") ? (
               <div className="home-project-picker__divider" role="separator" />
             ) : null}
             <div className="home-project-picker__actions" role="presentation">
@@ -3942,8 +4652,7 @@ export function ProjectTargetPicker(props: {
                   tabIndex={-1}
                   aria-selected="false"
                   className={`home-project-picker__option home-project-picker__option--action${hasKeyboardNavigated && activeIndex === visibleProjects.length ? " home-project-picker__option--keyboard-active" : ""}`}
-                  onPointerDown={preserveProjectTargetPickerSearchFocus}
-                  onClick={props.onChooseOther}
+                  onClick={props.onCreateProject}
                 >
                   <LucidePlus size={13} strokeWidth={1.75} className="shrink-0 home-project-picker__action-icon" aria-hidden="true" />
                   <span>{t("home.project.new")}</span>
@@ -3957,7 +4666,6 @@ export function ProjectTargetPicker(props: {
                   tabIndex={-1}
                   aria-selected="false"
                   className={`home-project-picker__option home-project-picker__option--action${hasKeyboardNavigated && activeIndex === itemKeys.length - 1 ? " home-project-picker__option--keyboard-active" : ""}`}
-                  onPointerDown={preserveProjectTargetPickerSearchFocus}
                   onClick={() => props.onSelect({ kind: "standalone" })}
                 >
                   <X size={13} className="shrink-0" aria-hidden="true" />
@@ -4008,6 +4716,8 @@ const AGENT_OPERATION_ERROR_MESSAGE_KEYS: Record<string, MessageKey> = {
   project_directory_not_empty: "home.error.projectNotEmpty",
   project_limit_reached: "home.error.projectLimit",
   project_registry_corrupt: "home.error.projectRegistry",
+  project_shared: "home.error.projectShared",
+  project_shared_elsewhere: "home.error.projectSharedElsewhereGeneric",
   message_request_conflict: "home.error.messageConflict",
   model_selection_unavailable: "home.modelSelector.unavailable",
   result_unknown: "home.error.resultUnknown",
@@ -4026,7 +4736,7 @@ export function agentStatusText(
   if (status === "error") {
     return t(context.startupIssue === "model_config_invalid" && !context.hasConnected
       ? "home.modelSelector.unavailable"
-      : "home.agent.failed");
+      : "home.agent.connecting");
   }
   if (status === "reconnecting") {
     return t("home.agent.reconnecting");

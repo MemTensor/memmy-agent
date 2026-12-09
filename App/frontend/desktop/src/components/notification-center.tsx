@@ -1,4 +1,4 @@
-/** App-wide notification center: a top-right stack with a queue for overflow. */
+/** App-wide notification center with a queue for each screen corner. */
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
@@ -7,11 +7,13 @@ import { NotificationToast, type NotificationVariant } from "./notification-toas
 
 /** Max notifications visible at once; extras wait in the queue until a slot frees. */
 export const NOTIFICATION_STACK_MAX_VISIBLE = 3;
+export type NotificationPlacement = "top-right" | "bottom-left";
 
 export interface NotificationInput {
   variant?: NotificationVariant;
+  placement?: NotificationPlacement;
   title: string;
-  body?: string;
+  body?: ReactNode;
   /** Optional emphasized value shown as the hero line, e.g. a credited token amount. */
   emphasis?: string;
   /** Optional icon override; defaults to the variant icon. */
@@ -21,6 +23,8 @@ export interface NotificationInput {
   onAction?: () => void;
   /** Side effect to run when this notification is dismissed (e.g. refresh balance). */
   onClose?: () => void;
+  /** Auto-dismiss after this many ms on screen (timer starts when the card becomes visible). */
+  autoDismissMs?: number;
 }
 
 interface NotificationItem extends NotificationInput {
@@ -43,7 +47,7 @@ function nextNotificationId(): string {
   return `notification-${notificationSeq}-${Date.now()}`;
 }
 
-/** Provides notify/dismiss and renders the top-right stack. */
+/** Provides notify/dismiss and renders independently queued notification stacks. */
 export function NotificationCenterProvider(props: { children: ReactNode }) {
   const { t } = useTranslation();
   const [items, setItems] = useState<NotificationItem[]>([]);
@@ -68,12 +72,13 @@ export function NotificationCenterProvider(props: { children: ReactNode }) {
 
   const value = useMemo<NotificationCenterValue>(() => ({ notify, dismiss }), [notify, dismiss]);
 
-  // Keep FIFO order; show the first N, render newest-of-those on top.
-  const visible = items.slice(0, NOTIFICATION_STACK_MAX_VISIBLE);
-  const stack = typeof document === "undefined" || visible.length === 0
-    ? null
-    : createPortal(
-        <div className="memmy-notification-stack" role="region" aria-label={t("notifications.regionLabel")}>
+  // Keep FIFO order within each corner so unrelated notices do not delay one another.
+  const placements: NotificationPlacement[] = ["top-right", "bottom-left"];
+  const stacks = typeof document === "undefined" ? null : placements.map((placement) => {
+    const visible = items.filter((item) => (item.placement ?? "top-right") === placement)
+      .slice(0, NOTIFICATION_STACK_MAX_VISIBLE);
+    return visible.length === 0 ? null : createPortal(
+        <div className={`memmy-notification-stack memmy-notification-stack--${placement}`} role="region" aria-label={t("notifications.regionLabel")}>
           {[...visible].reverse().map((item) => (
             <NotificationToast
               key={item.id}
@@ -88,16 +93,19 @@ export function NotificationCenterProvider(props: { children: ReactNode }) {
                 dismiss(item.id);
               } : undefined}
               onDismiss={() => dismiss(item.id)}
+              autoDismissMs={item.autoDismissMs}
             />
           ))}
         </div>,
-        document.body
+        document.body,
+        placement
       );
+  });
 
   return (
     <NotificationCenterContext.Provider value={value}>
       {props.children}
-      {stack}
+      {stacks}
     </NotificationCenterContext.Provider>
   );
 }
@@ -109,4 +117,9 @@ export function useNotificationCenter(): NotificationCenterValue {
     throw new Error("useNotificationCenter must be used within NotificationCenterProvider");
   }
   return value;
+}
+
+/** 可选版本：不在 Provider 里时返回 null，测试或独立渲染的页面不必为此包一层。 */
+export function useOptionalNotificationCenter(): NotificationCenterValue | null {
+  return useContext(NotificationCenterContext);
 }

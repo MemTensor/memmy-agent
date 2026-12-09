@@ -1,5 +1,9 @@
 export * from "./source-turn.js";
+export * from "./antigravity-source-turn.js";
+export * from "./antigravity-memory-plugin.js";
 export * from "./codex-source-turn.js";
+export * from "./codex-executable.js";
+export * from "./codex-installation.js";
 export * from "./cursor-source-turn.js";
 export * from "./claude-code-source-turn.js";
 export * from "./openclaw-source-turn.js";
@@ -25,6 +29,11 @@ export interface ConversationMessage {
   gitRoot: string | null;
   rawMeta: Readonly<Record<string, unknown>>;
   ordinal?: number;
+  /**
+   * The title the agent itself generated for this conversation, when its store keeps one.
+   * Sources that only keep messages leave it out, and the caller falls back to a title it derives.
+   */
+  sessionTitle?: string;
 }
 
 export interface SourceDescriptor {
@@ -46,6 +55,8 @@ export interface ScanOptions {
   since?: string;
   maxMessages?: number;
   maxScanTargets?: number;
+  /** With recent_first, stores holding many conversations (one Cursor database) read only this many, newest first. */
+  maxConversations?: number;
   order?: "source_default" | "recent_first";
   signal?: AbortSignal;
   /** Production scanners set this to bypass legacy whole-window buffering. */
@@ -331,3 +342,7 @@ function hashMetaString(meta: Readonly<Record<string, unknown>>, key: string): s
   const value = meta[key];
   return typeof value === "string" ? value : undefined;
 }
+export * from "./skill-inventory.js";
+export * from "./codex-file-rollback.js";
+
+export { createConnectionCompensation, type ConnectionAction, type ConnectionEvent } from "./connection-compensation.js";

@@ -30,6 +30,11 @@ export interface CursorVscdbSource {
   mainComposerIds(): Iterable<string>;
   /** Parsed `cursorDiskKV` row `composerData:{composerId}`. */
   composerData(composerId: string): unknown;
+  /**
+   * The chat's header list when the store keeps it outside `composerData`: newer Cursor versions write it to
+   * `composerConvHeaders:{composerId}:{chunk}` rows and leave `fullConversationHeadersOnly` empty.
+   */
+  conversationHeaders?(composerId: string): readonly unknown[] | undefined;
   /** Parsed header-index chunk from cursorDiskKV. */
   conversationHeaderChunk?(composerId: string, index: number): unknown;
   /** Parsed `cursorDiskKV` row `bubbleId:{composerId}:{bubbleId}`. */
@@ -70,11 +75,19 @@ export async function* readCursorComposer(
 
   let current: CursorBubble[] = [];
   let turnBubbleId = "";
+  let turnRequestId = "";
   let sequence = 0;
+
+  function resetTurn(): void {
+    current = [];
+    turnBubbleId = "";
+    turnRequestId = "";
+  }
 
   function finish(isLastTurn: boolean): RawSourceMessage[] {
     if (!turnBubbleId || current.length === 0) {
-      current = []; turnBubbleId = ""; return [];
+      resetTurn();
+      return [];
     }
     const messages = current.flatMap(toStagedMessage(composerId));
     const query = current.filter(bubble => bubble.type === USER_BUBBLE).map(bubble => bubble.text).join("\n\n");
@@ -106,7 +119,7 @@ export async function* readCursorComposer(
       toolCalls: pairSourceToolCalls(toolCalls, toolResults).map(redactCall), toolResults: toolResults.map(redactResult)
     };
     const staged = stageSourceTurnMessages(messages, { turnId: turnBubbleId, sequence, startedAt, reason, turn });
-    current = []; turnBubbleId = "";
+    resetTurn();
     return staged;
   }
 
@@ -124,9 +137,24 @@ export async function* readCursorComposer(
     if (bubble.type === USER_BUBBLE && bubble.text.trim()) {
       yield* finish(false);
       turnBubbleId = bubble.bubbleId;
+      turnRequestId = bubble.requestId;
       sequence = index;
     }
     if (!turnBubbleId) continue;
+    // Cursor can insert a user bubble without typed text between two generations.
+    // The text boundary does not see it, but requestId still identifies the next
+    // generation. Stop the current turn before any later reply can replace its
+    // closing assistant message.
+    if (
+      bubble.type === USER_BUBBLE
+      && turnRequestId
+      && bubble.requestId
+      && bubble.requestId !== turnRequestId
+    ) {
+      yield* finish(false);
+      continue;
+    }
+    if (bubble.type === USER_BUBBLE && !turnRequestId && bubble.requestId) turnRequestId = bubble.requestId;
     if (bubble.type === ASSISTANT_BUBBLE && !bubble.text && !bubble.tool) continue;
     current.push(bubble);
   }
@@ -174,7 +202,11 @@ function readConversationHeaders(
   data: Record<string, unknown>
 ): unknown[] | undefined {
   if (data.headerLog == null) {
-    return Array.isArray(data.fullConversationHeadersOnly) ? data.fullConversationHeadersOnly : [];
+    const inline = Array.isArray(data.fullConversationHeadersOnly) ? data.fullConversationHeadersOnly : [];
+    if (inline.length > 0) return inline;
+    // Older chunked stores omit headerLog; preserve their external header-row reader.
+    const stored = source.conversationHeaders?.(composerId);
+    return Array.isArray(stored) ? [...stored] : inline;
   }
   const log = data.headerLog;
   if (!isRecord(log)) return undefined;

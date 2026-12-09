@@ -1,53 +1,47 @@
 ---
-title: Projects and working folders
-description: Choose the folder that holds the material, and keep related tasks in one project.
+title: Shared projects
+description: Read tasks shared by members and carry on from their work.
 icon: FolderOpen
 ---
 
-import addScreen from "../../assets/projects-add-full-en.jpg";
-import menuScreen from "../../assets/projects-menu-full-en.jpg";
-import removeScreen from "../../assets/projects-remove-full-en.jpg";
+import createScreen from "../../assets/collab-guide-intro-full-en.png";
+import membersScreen from "../../assets/collab-guide-members-full-en.png";
+import boardScreen from "../../assets/collab-guide-board-full-en.png";
+import readScreen from "../../assets/collab-guide-reader-full-en.png";
+import continueScreen from "../../assets/collab-guide-continue-full-en.png";
 
-When the same work needs several chats and the same set of files, create a project. A project is one local folder, and its tasks are listed under it.
+Shared projects bring together tasks from members' agents. You can read a member's full shared conversation, then have your agent carry on. The team sharing session below shows how to create a project and continue a member's task.
 
-## Open the materials folder
+## Step 1: Create a shared project
 
-1. Beside the **Projects** title on the left, choose the **Add project** icon.
-2. In the menu, choose **Open local folder**, then select the materials folder in the system window.
-3. Back in Memmy, confirm that the project name appears under the input, then type the task.
+Create a project beside **Projects** in the sidebar, enter a name, turn on **Turn on collaboration**, then choose **Create project**. You can leave the folder empty and let Memmy create one on this computer. If a colleague has invited you, choose **Join project** here instead.
 
-You can also choose **Choose project** under the input on a new task, then pick an existing project or open another folder.
+<ProductScreenshot src={createScreen} alt="Full Memmy window with a project name entered and collaboration turned on" caption="Name the project and turn on collaboration." />
 
-<ProductScreenshot src={addScreen} alt="Full Memmy window with Open local folder in the add-project menu" />
+After creating the project, choose **Invite** on the project page to invite colleagues. The number of members appears beside the project name. Once someone joins, you can see each other's shared tasks on the board.
 
-## Organize projects
+<ProductScreenshot src={membersScreen} alt="Full Memmy window showing a 2 members badge beside the project name" caption="The member count appears beside the project name." />
 
-Hover the project name and choose **…** on the right to open **Project actions**.
+Choose **Link sessions** to add existing conversations from agents such as Claude Code and Cursor, or **Start a task** to begin new work in the project. The board lists shared tasks. Find **Next Friday's team sharing session** and open it.
 
-<div className="docs-actions-table">
+<ProductScreenshot src={boardScreen} alt="Full Memmy window showing the team sharing session task on the project board" caption="Open the shared task on the board." />
 
-| Action | What it does |
-| --- | --- |
-| **Pin project** | Move a project you use often into the pinned area. |
-| **Show in folder** | Reveal the local folder in the system file manager. |
-| **Mark all as read** | Mark the tasks in this project as read. |
-| **Archive tasks** | Archive that project’s tasks. A running task is not stopped. Find them again from the task-list actions, under archived only. |
-| **Remove project** | Remove the project and permanently delete the tasks in it. The folder and files on disk stay. The confirmation shows how many tasks will be deleted. |
+## Step 2: Continue a member's task
 
-</div>
+Read the original question and the room, time, and agenda already gathered. Then choose **Continue task** at the top right. Memmy starts a new task with the original task's context for the agent to use.
 
-<ProductScreenSteps steps={[
-  { label: "Project actions", src: menuScreen, alt: "Full Memmy window with pin, reveal, mark as read, archive, and remove for a project", caption: "To the right of the project name are the new-task icon and the … menu. Choosing the name itself expands or collapses the task list." },
-  { label: "Check before removing", src: removeScreen, alt: "Full Memmy window warning that removing the project permanently deletes two tasks", caption: "The confirmation states both the task count and that files on disk stay. Choose Cancel if you do not want to remove it." }
-]} />
+<ProductScreenshot src={readScreen} alt="Full Memmy window showing the team sharing session task details and the Continue task button" caption="Read the plan, then choose Continue task." />
 
-<details>
-<summary>The folder will not open, or the material is missing</summary>
+In the new task, ask for the next piece of work, such as a sharing session invitation. The agent uses the agreed room, time, and agenda to draft it.
 
-Confirm the folder was not moved or deleted, and that an external disk is still connected. Then choose **Open local folder** again. For a single file, you can also add it with **+** beside the input.
+<PromptExample composer={true} prompt="Using the time, room, and agenda confirmed in this task, draft a team sharing session invitation and ask everyone to RSVP." />
 
-</details>
+<ProductScreenshot src={continueScreen} alt="Full Memmy window showing an invitation drafted from the existing plan" caption="Review the invitation and revise it as needed." />
 
-## Related
+Tasks in the project stay on the board, where members can see progress or continue the work.
 
-[Use and preview files](/docs/en/desktop/files)
+## Manage sharing
+
+To stop sharing one task, turn sharing off in the task or remove it from the board. The local task stays. To end project collaboration, the owner chooses **Stop sharing** or a member chooses **Leave project**. Both keep the local project, tasks, and files.
+
+[Chats and tasks](/docs/en/desktop/workbench) · [Use and preview files](/docs/en/desktop/files)

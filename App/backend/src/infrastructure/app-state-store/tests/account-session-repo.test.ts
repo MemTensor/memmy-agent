@@ -395,6 +395,46 @@ describe("account session repository", () => {
     store.close();
   });
 
+  it("restores cloud guide completion into the local onboarding state on every login", () => {
+    tempDir = mkdtempSync(join(tmpdir(), "memmy-account-onboarding-sync-"));
+    const store = createAppStateStore({ databasePath: join(tempDir, "app.sqlite") });
+    const profile = {
+      userId: "u1",
+      nickname: "n",
+      email: null,
+      phoneNumber: null,
+      avatarUrl: null,
+      planType: "free",
+      hasFinishedGuide: true,
+      region: null,
+      registeredAt: null,
+      rawProfile: { id: "u1" }
+    };
+    try {
+      // A fresh install starts with the default (unfinished) onboarding row.
+      expect(store.repositories.bootstrap.getOnboardingState()).toMatchObject({
+        completed: false,
+        firstEncounterReportStatus: "pending"
+      });
+
+      store.repositories.accountSession.upsert({ uuid: "acct-1", cloudUuid: "cred-1", profile });
+      expect(store.repositories.bootstrap.getOnboardingState()).toMatchObject({
+        completed: true,
+        currentStep: "completed",
+        firstEncounterReportStatus: "skipped"
+      });
+
+      store.repositories.accountSession.upsert({ uuid: "acct-1", cloudUuid: "cred-1", profile });
+      expect(store.repositories.bootstrap.getOnboardingState()).toMatchObject({
+        completed: true,
+        currentStep: "completed",
+        firstEncounterReportStatus: "skipped"
+      });
+    } finally {
+      store.close();
+    }
+  });
+
   it("repairs missing phone column from raw cloud profile", () => {
     tempDir = mkdtempSync(join(tmpdir(), "memmy-account-session-"));
     const store = createAppStateStore({ databasePath: join(tempDir, "app.sqlite") });
@@ -433,4 +473,22 @@ describe("account session repository", () => {
     });
     expect(after.phone).toBe("13800138000");
   });
+});
+
+it("persists lightweight credit account state in the existing profile across restart", () => {
+  tempDir = mkdtempSync(join(tmpdir(), "memmy-credit-session-"));
+  const databasePath = join(tempDir, "app.sqlite");
+  const creditState = { currentPlan: "PRO" as const, creditAccountInitialized: true, creditAccountVersion: 20 };
+  let store = createAppStateStore({ databasePath });
+  try {
+    const session = store.repositories.accountSession.upsert({ uuid: "credit-account", cloudUuid: "cloud-token", profile: {
+      ...creditState, userId: "credit-user", email: "credit@example.com", phoneNumber: null,
+      nickname: "Credit User", avatarUrl: null, planType: "pro", hasFinishedGuide: true,
+      region: "CN", registeredAt: null, rawProfile: { ...creditState, id: "credit-user" }
+    } });
+    expect(session).toMatchObject({ authenticated: true, profile: creditState });
+  } finally { store.close(); }
+  store = createAppStateStore({ databasePath });
+  try { expect(store.repositories.accountSession.get()).toMatchObject({ authenticated: true, profile: creditState }); }
+  finally { store.close(); }
 });

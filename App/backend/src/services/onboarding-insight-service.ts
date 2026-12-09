@@ -1,7 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { homedir, userInfo } from "node:os";
 import {
   OnboardingInsightReportResponseSchema,
+  type BillingTurn,
   type OnboardingInsightReportInput,
   type OnboardingInsightReportResponse,
   type OnboardingInsightReportStreamEvent
@@ -146,6 +148,7 @@ export interface OnboardingInsightReportGenerator {
 }
 
 export interface OnboardingInsightGenerationInput {
+  billingTurn?: BillingTurn;
   locale: "zh-CN" | "en-US";
   profile: OnboardingInsightProfileSignals;
   sample: OnboardingInsightSampleSummary;
@@ -388,6 +391,10 @@ export function createOpenAiCompatibleOnboardingInsightReportGenerator(
   const timeoutMs = options.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
   const maxTokens = options.maxTokens ?? DEFAULT_LLM_MAX_TOKENS;
   const useResponsesApi = options.apiType === "responses";
+  const reportExtraBody = (input: OnboardingInsightGenerationInput) =>
+    options.providerName === "memmy_account" && input.billingTurn
+      ? { ...options.extraBody, billingTurn: input.billingTurn }
+      : options.extraBody;
 
   return {
     async generateReport(input) {
@@ -406,7 +413,7 @@ export function createOpenAiCompatibleOnboardingInsightReportGenerator(
             max_tokens: maxTokens,
             stream: false,
             ...openAiCompatibleThinkingControlFields(options)
-          }, options.extraBody)),
+          }, reportExtraBody(input))),
           signal: timeoutSignal(timeoutMs, input.signal)
         });
 
@@ -434,7 +441,7 @@ export function createOpenAiCompatibleOnboardingInsightReportGenerator(
           max_tokens: maxTokens,
           stream: true,
           ...openAiCompatibleThinkingControlFields(options)
-        }, options.extraBody)),
+        }, reportExtraBody(input))),
         signal: timeoutSignal(timeoutMs, input.signal)
       });
 
@@ -796,7 +803,9 @@ async function buildReportResponse(input: {
     };
   }
 
+  const billingTurn = { id: randomBytes(32).toString("hex"), query: FIRST_ENCOUNTER_USER_MESSAGE[input.locale] };
   const generationInput: OnboardingInsightGenerationInput = {
+    billingTurn,
     locale: input.locale,
     profile: input.profile,
     sample: toSampleSummary(input.sample),
@@ -816,6 +825,7 @@ async function buildReportResponse(input: {
   return {
     status: "ready",
     reportMarkdown,
+    billingTurn,
     diagnostics: diagnostics(input.sample, Boolean(generatedReport), Math.max(0, input.now() - input.startedAt), input.locale)
   };
 }
@@ -843,7 +853,9 @@ async function* streamReportResponse(input: {
     return;
   }
 
+  const billingTurn = { id: randomBytes(32).toString("hex"), query: FIRST_ENCOUNTER_USER_MESSAGE[input.locale] };
   const generationInput: OnboardingInsightGenerationInput = {
+    billingTurn,
     locale: input.locale,
     profile: input.profile,
     sample: toSampleSummary(input.sample),
@@ -893,6 +905,7 @@ async function* streamReportResponse(input: {
     response: {
       status: "ready",
       reportMarkdown,
+      billingTurn,
       diagnostics: diagnostics(input.sample, Boolean(generatedReport), Math.max(input.elapsedMs, input.now() - input.startedAt), input.locale)
     }
   };
@@ -2082,7 +2095,7 @@ function buildGoogleRequestBody(input: OnboardingInsightGenerationInput, maxToke
   };
 }
 
-function openAiCompatibleThinkingControlFields(
+export function openAiCompatibleThinkingControlFields(
   options: Pick<OpenAiCompatibleOnboardingInsightGeneratorOptions, "providerName" | "baseUrl" | "model">
 ): Record<string, unknown> {
   const model = options.model.toLowerCase();
@@ -2113,7 +2126,7 @@ function openAiCompatibleThinkingControlFields(
   return {};
 }
 
-function openAiCompatibleTemperatureFields(
+export function openAiCompatibleTemperatureFields(
   options: Pick<OpenAiCompatibleOnboardingInsightGeneratorOptions, "providerName" | "baseUrl" | "model">,
   temperature: number
 ): Record<string, number> {
@@ -2403,7 +2416,7 @@ function isActionCopyParagraph(paragraph: string): boolean {
     /^(好，帮我整合|继续这个任务|整理技术决策|找回并合并这项任务|继续最近未完成的任务|找回之前的关键决策|复盘上次怎么解决)\s*[:：-]?\s*$/.test(normalized);
 }
 
-function chatCompletionsUrl(baseUrl: string): string {
+export function chatCompletionsUrl(baseUrl: string): string {
   const normalized = baseUrl.replace(/\/+$/g, "");
   return normalized.endsWith("/chat/completions") ? normalized : versionedEndpoint(normalized, "/v1/chat/completions");
 }
@@ -2413,7 +2426,7 @@ function responsesUrl(baseUrl: string): string {
   return normalized.endsWith("/responses") ? normalized : versionedEndpoint(normalized, "/v1/responses");
 }
 
-function anthropicMessagesUrl(baseUrl: string): string {
+export function anthropicMessagesUrl(baseUrl: string): string {
   return versionedEndpoint(baseUrl, "/v1/messages");
 }
 

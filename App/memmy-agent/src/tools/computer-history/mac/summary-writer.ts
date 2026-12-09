@@ -3,6 +3,7 @@ import type { MemmyOutputLanguage } from "../../../memmy-memory/discovery.js";
 import { normalizeOutputLanguage } from "@memmy/local-api-contracts";
 import { redactSensitive } from "./summarize-history.js";
 import { estimatePromptTokens } from "../../../utils/helpers.js";
+import type { SummaryFailureKind } from "./summary-retry.js";
 import { captureGapRecord, RECORDER_HEALTH_CODES, type CaptureGapRecord, type RecorderHealthSignal } from "./recorder-health.js";
 import { previousControlsAtPoint as projectPreviousControls } from "../win/native-event-adapter.js";
 
@@ -26,6 +27,9 @@ const NARRATION_REASONING_EFFORT = "none";
 // Room for what was on screen, not only what was clicked: the window's text is
 // where the substance of a window is, and the click trail alone cannot say it.
 export const MAX_EVIDENCE_CHARS = 12_000;
+// Bump when the durable projection changes so raw-backed archives can be
+// refreshed before retention, without rewriting the user's narrated summary.
+export const RETENTION_EVIDENCE_VERSION = 2;
 const MAX_PRIOR_SUMMARY_CHARS = 2_000;
 const MAX_PRIOR_CONTEXT_TOKENS = 800;
 
@@ -121,7 +125,7 @@ export interface NarrativeRequest {
   priorSummaries?: string[];
   modelPreset?: string | null;
   /** Reports why narration produced nothing, so it cannot fail invisibly. */
-  onError?: (reason: string, category?: "quota_exhausted") => void;
+  onError?: (reason: string, category?: "quota_exhausted", kind?: SummaryFailureKind) => void;
 }
 
 /**
@@ -187,7 +191,17 @@ export async function writeSegmentNarrative(
     { role: "system", content: systemPrompt },
     { role: "user", content: prompt },
   ];
-  const fitsInputBudget = () => estimatePromptTokens(messages()) <= MAX_NARRATIVE_INPUT_TOKENS;
+  // The estimator sums messages independently; only the user prompt changes while trimming.
+  const systemTokens = estimatePromptTokens([{ role: "system", content: systemPrompt }]);
+  let countedPrompt: string | undefined;
+  let inputTokens = 0;
+  const fitsInputBudget = () => {
+    if (countedPrompt !== prompt) {
+      inputTokens = systemTokens + estimatePromptTokens([{ role: "user", content: prompt }]);
+      countedPrompt = prompt;
+    }
+    return inputTokens <= MAX_NARRATIVE_INPUT_TOKENS;
+  };
   // Current evidence takes priority over optional earlier context, including
   // when a longer system contract leaves less room than its character cap.
   while (!fitsInputBudget() && prior.length && priorChars > 128) {
@@ -219,9 +233,7 @@ export async function writeSegmentNarrative(
   }
 
   try {
-    // Pass nothing when no preset was asked for. Coercing that to null reads as
-    // "resolve the preset named null", which the gateway's resolver cannot do —
-    // it answered model_selection_unavailable and narration silently gave up.
+    // An absent preset must remain undefined so the resolver uses its default.
     const runtime = request.modelPreset ? llmRuntime(request.modelPreset) : llmRuntime();
     const response = await runtime.provider.chatWithRetry({
       messages: messages(),
@@ -241,18 +253,22 @@ export async function writeSegmentNarrative(
       return null;
     }
     if (response?.finishReason === "error") {
-      request.onError?.(text || "model request failed");
+      const shared = response.errorStatusCode === 429 || response.errorStatusCode === 401
+        || response.errorStatusCode === 403 || (response.errorStatusCode ?? 0) >= 500
+        || response.errorKind === "history_summary_budget";
+      request.onError?.(text || "model request failed", undefined, shared ? "service"
+        : response.errorStatusCode === 400 || response.errorStatusCode === 413 ? "input" : "transient");
       return null;
     }
     if (!text.trim()) {
-      request.onError?.("the model returned no content");
+      request.onError?.("the model returned no content", undefined, "empty");
       return null;
     }
     const narrative = parseNarrative(text);
-    if (!narrative) request.onError?.(`the model response was not usable: ${text.slice(0, 200)}`);
+    if (!narrative) request.onError?.(`the model response was not usable: ${text.slice(0, 200)}`, undefined, "invalid_response");
     return narrative;
   } catch (error) {
-    request.onError?.(error instanceof Error ? error.message : String(error));
+    request.onError?.(error instanceof Error ? error.message : String(error), undefined, "transient");
     return null;
   }
 }
