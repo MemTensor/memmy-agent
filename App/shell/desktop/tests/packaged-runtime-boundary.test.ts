@@ -1421,9 +1421,9 @@ describe("desktop packaged runtime boundaries", () => {
     expect(macUpdateSource).toContain("STAGED_APP_PATH");
     expect(mainSource).toContain("function shouldInstallWindowsUpdateInBackground");
     expect(mainSource).toContain("async function installWindowsUpdateInBackground");
-    expect(mainSource).toContain("launch-win-update-${Date.now()}.ps1");
-    expect(mainSource).toContain("install-win-update-${Date.now()}.ps1");
-    expect(mainSource).toContain("const helper = spawn(windowsUpdatePowerShellExecutable(), [");
+    expect(mainSource).toContain("launch-win-update-${attemptId}.ps1");
+    expect(mainSource).toContain("install-win-update-${attemptId}.ps1");
+    expect(mainSource).toContain("const launcher = spawn(windowsUpdatePowerShellExecutable(), [");
     expect(mainSource).not.toContain('spawn("wscript.exe"');
     expect(mainSource).not.toContain(".vbs");
     expect(mainSource).toContain('import { createWindowsUpdateLauncherFile, waitForWindowsUpdateLauncher } from "./windows-update-launcher.js"');
