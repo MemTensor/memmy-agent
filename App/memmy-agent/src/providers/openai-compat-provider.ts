@@ -658,8 +658,8 @@ export class OpenAICompatProvider extends LLMProvider {
     }
 
     if (specName(this.spec) === "minimax") {
-      if (modelSlug(modelName) === "minimax-m3.1-flash") {
-        // Flash always thinks; legacy off/minimal preferences use its lowest effort.
+      if (["minimax-m3.1-flash", "minimax-m4"].includes(modelSlug(modelName))) {
+        // Always-thinking models map legacy off/minimal preferences to their lowest effort.
         kwargs.reasoning_effort = ["none", "minimal"].includes(semanticEffort ?? "")
           ? "low"
           : ["low", "medium", "high", "xhigh", "max"].includes(semanticEffort ?? "")

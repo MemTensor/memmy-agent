@@ -47,6 +47,17 @@ describe("MiniMax serialized requests", () => {
     else expect(requests[0].body.thinking).toEqual({ type: reasoningEffort === "none" ? "disabled" : "adaptive" });
   });
 
+  it.each([false, true])("serializes M4 and its effort on both protocols (Anthropic: %s)", async (anthropic) => {
+    const requests = captureRequest(anthropic);
+    const model = "MiniMax-M4";
+    const provider = anthropic
+      ? new AnthropicProvider({ apiKey: "test-key", apiBase: "https://api.minimax.io/anthropic", defaultModel: model, spec: findByName("minimax_anthropic") })
+      : new OpenAICompatProvider({ apiKey: "test-key", apiBase: "https://api.minimax.io/v1", defaultModel: model, spec: findByName("minimax") });
+    await provider.chat({ messages: [{ role: "user", content: "hello" }], reasoningEffort: "xhigh", maxTokens: 256 });
+    expect(requests[0].body).toMatchObject({ model, thinking: { type: "adaptive" }, ...(anthropic ? { output_config: { effort: "xhigh" } } : { reasoning_effort: "xhigh" }) });
+    expect(getModelTokenDefaults(model)).toEqual({ contextWindowTokens: 1_000_000, maxTokens: 262_144 });
+  });
+
   it("uses exact Flash token limits", () => {
     expect(getModelTokenDefaults(flash)).toEqual({ contextWindowTokens: 1_000_000, maxTokens: 524_288 });
   });

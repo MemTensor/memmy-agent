@@ -369,8 +369,8 @@ export class AnthropicProvider extends LLMProvider {
 
     const isMiniMaxM3 = modelName.toLowerCase() === "minimax-m3";
     const effort = String(reasoningEffort ?? "").toLowerCase();
-    const isMiniMaxFlash = modelName.toLowerCase() === "minimax-m3.1-flash";
-    const thinkingEnabled = isMiniMaxFlash || (Boolean(reasoningEffort) && effort !== "none"
+    const isMiniMaxAlwaysThinking = ["minimax-m3.1-flash", "minimax-m4"].includes(modelName.toLowerCase());
+    const thinkingEnabled = isMiniMaxAlwaysThinking || (Boolean(reasoningEffort) && effort !== "none"
       && !(isMiniMaxM3 && ["minimal", "minimum"].includes(effort)));
     const omitTemperature = AnthropicProvider.omitsTemperature(modelName);
     const kwargs: Record<string, any> = {
@@ -380,7 +380,7 @@ export class AnthropicProvider extends LLMProvider {
     };
     if (system && (!Array.isArray(system) || system.length)) kwargs.system = system;
 
-    if (isMiniMaxFlash) {
+    if (isMiniMaxAlwaysThinking) {
       kwargs.thinking = { type: "adaptive" };
       kwargs.output_config = {
         effort: ["none", "minimal", "minimum"].includes(effort)
