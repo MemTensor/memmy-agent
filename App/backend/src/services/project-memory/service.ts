@@ -321,7 +321,8 @@ export class ProjectMemoryService {
     // The gateway adds project_id after authorizing the algorithm's single detail object.
     if (data.id === id && !origin && !kind && data.space_id && !data.memory_id) {
       let detailKind: string;
-      if (Array.isArray(data.decisions)) detailKind = "topic";
+      if (data.item_type === "episode") detailKind = "episode";
+      else if (Array.isArray(data.decisions)) detailKind = "topic";
       else if (typeof data.topic_id === "string" && typeof data.time === "string") {
         if (data.card) detailKind = "experience";
         else if (data.source) detailKind = "decision";
