@@ -193,6 +193,57 @@ describe("local api", () => {
     }
   });
 
+  it("recovers a refused permission after a failed save response and backend restart", async () => {
+    // Startup now reconciles the plugin catalog; keep this permission test offline.
+    const realFetch = globalThis.fetch;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api/v1/plugins") return Promise.resolve(Response.json([]));
+      return realFetch(input, init);
+    });
+    try {
+      tempDir = mkdtempSync(join(tmpdir(), "memmy-backend-refusal-restart-"));
+      const databasePath = join(tempDir, "app.sqlite");
+      const memmyConfigPath = join(tempDir, "config.yaml");
+      const initial = createAppStateStore({ databasePath });
+      initial.repositories.bootstrap.updateOnboarding({ scanPermission: "scan_only" });
+      initial.close();
+      const baseClient = createMockMemoryClient();
+      const options = {
+        databasePath, memmyConfigPath,
+        runtimeConfigPath: join(tempDir, "runtime.json"),
+        localToken: "test-token",
+        cloudClient: createMockCloudClient(),
+        memoryClient: {
+          ...baseClient,
+          async reloadConfig(input: Parameters<MemoryClient["reloadConfig"]>[0]) {
+            if (input?.reason === "scan_permission_saved") throw new Error("simulated Memory offline");
+            return baseClient.reloadConfig(input);
+          }
+        }
+      };
+      backend = await createLocalBackend(options);
+      const response = await fetch(`${backend.runtimeConfig.baseUrl}/api/app/onboarding`, {
+        method: "PATCH", headers: { "x-memmy-local-token": "test-token", "content-type": "application/json" },
+        body: JSON.stringify({ scanPermission: "none", currentStep: "product_tour_required" })
+      });
+      expect(response.status).toBe(500);
+      expect(YAML.parse(readFileSync(memmyConfigPath, "utf8")).memmyMemory.agentAccess).toMatchObject({
+        scanPermission: "none", autoScanKnownAgents: false, watchFileChanges: false
+      });
+      await backend.close();
+      backend = await createLocalBackend({ ...options, memoryClient: baseClient });
+      const restored = createAppStateStore({ databasePath });
+      try {
+        expect(restored.repositories.bootstrap.getOnboardingState()).toMatchObject({
+          scanPermission: "none", currentStep: "scan_permission_required"
+        });
+      } finally { restored.close(); }
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it("reloads Memory config when the desktop backend starts", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "memmy-backend-startup-reload-"));
     const baseClient = createMockMemoryClient();
@@ -708,6 +759,43 @@ describe("local api", () => {
       baseUrl: "http://127.0.0.1:18960",
       timeoutMs: 20_000
     });
+  });
+
+  it("ignores empty credential aliases instead of hiding the active service token", () => {
+    expect(readMemoryLayerConfig({ MEMMY_MEMORY_URL: "http://127.0.0.1:18960", MEMMY_MEMORY_LAYER_TOKEN: " ", MEMMY_MEMORY_TOKEN: "", MEMORY_SERVICE_TOKEN: "configured-token" })).toMatchObject({ token: "configured-token" });
+  });
+
+  it.each(["MEMMY_MEMORY_LAYER_URL", "MEMMY_MEMORY_URL", "MEMORY_SERVICE_URL"])("uses only matching credentials for %s", (urlKey) => {
+    tempDir = mkdtempSync(join(tmpdir(), "memory-origin-"));
+    const configPath = join(tempDir, "config.yaml");
+    writeFileSync(configPath, "memmyMemory: { storage: { endpoint: 'https://NEW.test:443', token: new-token } }");
+    const env = {
+      MEMMY_CONFIG: configPath,
+      [urlKey]: "https://new.test/",
+      MEMORY_SERVICE_TOKEN: "old-token",
+      ...(urlKey !== "MEMORY_SERVICE_URL" ? { MEMORY_SERVICE_URL: "https://old.test" } : {}),
+      MEMMY_MEMORY_LAYER_TOKEN: "",
+      MEMMY_MEMORY_TOKEN: ""
+    };
+    expect(readMemoryLayerConfig(env)?.token).toBe(urlKey === "MEMORY_SERVICE_URL" ? "old-token" : "new-token");
+    // A token without its own URL belongs to the file origin, not whichever URL won precedence.
+    expect(readMemoryLayerConfig({ MEMMY_CONFIG: configPath, MEMMY_MEMORY_URL: "http://other.test", MEMMY_MEMORY_LAYER_TOKEN: "unpaired-file-token" })?.token).toBe("");
+    expect(readMemoryLayerConfig({ ...env, MEMMY_MEMORY_LAYER_URL: "https://layer.test", MEMMY_MEMORY_LAYER_TOKEN: "layer-token" })?.token).toBe("layer-token");
+  });
+
+  it("rereads initialized and rotated file credentials while rejecting cross-origin fallback", () => {
+    tempDir = mkdtempSync(join(tmpdir(), "memory-token-refresh-"));
+    const configPath = join(tempDir, "config.yaml");
+    const env = { MEMMY_CONFIG: configPath, MEMMY_MEMORY_LAYER_URL: "http://memory.test" };
+    expect(readMemoryLayerConfig(env)?.token).toBe("");
+    for (const token of ["initialized", "rotated"]) {
+      writeFileSync(configPath, JSON.stringify({ memmyMemory: { storage: { endpoint: "http://MEMORY.test:80/", token } } }));
+      expect(readMemoryLayerConfig(env)?.token).toBe(token);
+    }
+    for (const endpoint of ["https://memory.test", "http://other.test", "http://memory.test:81"]) {
+      writeFileSync(configPath, JSON.stringify({ memmyMemory: { storage: { endpoint, token: "unrelated" } } }));
+      expect(readMemoryLayerConfig(env)?.token).toBe("");
+    }
   });
 
   it("accepts Memory service URL aliases for the writable Memory Layer client", () => {
@@ -1631,7 +1719,7 @@ describe("local api", () => {
     }
   });
 
-  it("exposes the ten built-in agent sources in registry order", async () => {
+  it("exposes the built-in agent sources in registry order", async () => {
     backend = await createTempBackend();
 
     const response = await fetch(`${backend.runtimeConfig.baseUrl}/api/agent-sources`, {
@@ -1646,6 +1734,7 @@ describe("local api", () => {
       expect.objectContaining({ sourceId: "cursor", displayName: "Cursor" }),
       expect.objectContaining({ sourceId: "claude_code", displayName: "Claude Code" }),
       expect.objectContaining({ sourceId: "codex", displayName: "Codex" }),
+      expect.objectContaining({ sourceId: "antigravity", displayName: "Antigravity" }),
       expect.objectContaining({ sourceId: "opencode", displayName: "Opencode" }),
       expect.objectContaining({ sourceId: "openclaw", displayName: "OpenClaw" }),
       expect.objectContaining({ sourceId: "hermes", displayName: "Hermes" }),

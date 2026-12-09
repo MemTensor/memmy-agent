@@ -14,7 +14,10 @@ import {
   createOpencodeDatabaseSource,
   type SourceTurn
 } from "@memmy/agent-source-core";
-export { readClaudeCodeSourceTurn, readCodexSourceTurn } from "@memmy/agent-source-core";
+export {
+  antigravityConversationId, antigravityUserText, findAntigravityTranscript, readAntigravityHookTurn,
+  readClaudeCodeSourceTurn, readCodexSourceTurn
+} from "@memmy/agent-source-core";
 import { createHash, randomUUID } from "node:crypto";
 import {
   resolveCursorDataPaths,
@@ -45,6 +48,7 @@ import {
 const DEFAULT_ENDPOINT = "http://127.0.0.1:18960";
 
 export interface RuntimeConfig {
+  configUrl?: string;
   endpoint: string;
   token: string;
   userId: string;
@@ -89,6 +93,7 @@ export async function readRuntimeConfig(configUrl: URL, pinnedOwner = false): Pr
   const legacyStorage = objectValue(yaml.storage);
   void pinnedOwner; // Ownership is device-wide, including pinned runtime snapshots.
   return {
+    configUrl: configUrl.href,
     endpoint: text(storage.endpoint) || text(memory.endpoint) || text(legacyStorage.endpoint) || text(snapshot.endpoint) || DEFAULT_ENDPOINT,
     token: text(storage.token) || text(memory.token) || text(legacyStorage.token) || text(snapshot.token),
     userId: "__memmy_device_memory__",
@@ -222,8 +227,9 @@ export async function startRuntimeTurn(
   session: RuntimeSession,
   turnId: string,
   query: string,
+  options: { timeoutMs?: number } = {},
 ): Promise<Record<string, unknown>> {
-  const client = new RuntimeHttpClient(session.config);
+  const client = new RuntimeHttpClient(session.config, options.timeoutMs);
   const body = session.protocol === "v2"
     ? { ...runtimeEnvelope(session.source, session.sessionKey, session.config.userId, session.projectId, session.adapterId, session.profileId), sessionId: session.sessionId, turnId, query }
     : { source: session.source, adapterId: session.adapterId, requestId: `${session.source}-start:${turnId}`, sessionId: session.sessionId, turnId, query };
@@ -555,7 +561,13 @@ class RuntimeHttpClient {
   private async request(url: URL, init: RequestInit): Promise<unknown> {
     const headers = new Headers(init.headers);
     headers.set("accept", "application/json");
-    if (this.config.token) headers.set("authorization", `Bearer ${this.config.token}`);
+    // A long-lived plugin session may predate token initialization or rotation.
+    // Refresh only connection credentials; preserve its pinned session identity.
+    const current = this.config.configUrl ? await readRuntimeConfig(new URL(this.config.configUrl)) : this.config;
+    if (current.endpoint.replace(/\/+$/u, "") !== this.config.endpoint.replace(/\/+$/u, "")) {
+      throw new Error("Memory endpoint changed; reopen the session before sending credentials");
+    }
+    if (current.token) headers.set("authorization", `Bearer ${current.token}`);
     let response: Response;
     try {
       response = await fetch(url, { ...init, headers, signal: AbortSignal.timeout(this.timeoutMs) });

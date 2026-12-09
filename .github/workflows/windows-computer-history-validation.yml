@@ -12,6 +12,7 @@ on:
       - "App/shell/desktop/src/main/windows-launch-at-login.ts"
       - "App/shell/desktop/src/main/windows-update-launcher.ts"
       - "App/shell/desktop/build/installer-win-unsigned.nsh"
+      - "App/shell/desktop/build/MemmyLauncher.js"
       - "App/shell/desktop/src/main/main.ts"
       - "App/shell/desktop/tests/windows-launch-at-login*.test.ts"
       - "App/shell/desktop/tests/windows-update-launcher.test.ts"

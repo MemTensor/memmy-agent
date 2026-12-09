@@ -177,6 +177,8 @@ export function ComposerHighlightedTextarea(props: {
   inlineTokens?: ReadonlyMap<string, InlineTokenInfo>;
   /** The slash prefix is represented in the textarea by this visible name. */
   leadingToken?: ComposerLeadingToken | null;
+  /** Read-only: the value is written by the UI; the user can only move focus with the keyboard and press send, and cannot change the text inside. */
+  readOnly?: boolean;
   textareaRef?: Ref<HTMLTextAreaElement>;
   onChange?: ChangeEventHandler<HTMLTextAreaElement>;
   onKeyDown?: KeyboardEventHandler<HTMLTextAreaElement>;
@@ -320,6 +322,10 @@ export function ComposerHighlightedTextarea(props: {
   }
 
   function handleKeyDown(event: Parameters<KeyboardEventHandler<HTMLTextAreaElement>>[0]) {
+    if (props.readOnly) {
+      props.onKeyDown?.(event);
+      return;
+    }
     const textarea = event.currentTarget;
     const selectionStart = textarea.selectionStart;
     const selectionEnd = textarea.selectionEnd;
@@ -495,6 +501,7 @@ export function ComposerHighlightedTextarea(props: {
         placeholder={props.placeholder}
         rows={props.rows}
         style={token ? { ...props.style, textIndent: tokenIndent } : props.style}
+        readOnly={props.readOnly}
         onKeyDown={handleKeyDown}
         onChange={props.onChange
           ? (event) => {

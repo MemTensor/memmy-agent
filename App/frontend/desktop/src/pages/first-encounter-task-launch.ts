@@ -14,6 +14,7 @@ export interface PendingFirstEncounterTaskLaunch {
   prompt: string;
   /** When set, Home seeds this assistant reply into the chat instead of re-running the agent. */
   assistantContent?: string;
+  billingTurnId?: string;
   /** When set, Home opens this already-seeded chat instead of calling seed-chat again. */
   chatId?: string;
   sessionKey?: string;
@@ -26,6 +27,7 @@ export interface PendingFirstEncounterTaskLaunch {
 
 export interface WritePendingFirstEncounterTaskLaunchOptions {
   assistantContent?: string;
+  billingTurnId?: string;
   chatId?: string;
   sessionKey?: string;
   showRelayFollowUp?: boolean;
@@ -49,6 +51,7 @@ export function writePendingFirstEncounterTaskLaunch(
   const projectId = options.projectId?.trim();
   storage.setItem(PENDING_FIRST_ENCOUNTER_TASK_LAUNCH_KEY, JSON.stringify({
     prompt: trimmedPrompt,
+    billingTurnId: options.billingTurnId,
     ...(assistantContent ? { assistantContent } : {}),
     ...(chatId ? { chatId } : {}),
     ...(sessionKey ? { sessionKey } : {}),
@@ -88,6 +91,7 @@ export function consumePendingFirstEncounterTaskLaunch(
     const projectId = typeof parsed.projectId === "string" ? parsed.projectId.trim() : "";
     return {
       prompt,
+      ...(typeof parsed.billingTurnId === "string" ? { billingTurnId: parsed.billingTurnId } : {}),
       ...(assistantContent ? { assistantContent } : {}),
       ...(chatId ? { chatId } : {}),
       ...(sessionKey ? { sessionKey } : {}),

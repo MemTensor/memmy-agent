@@ -6,6 +6,7 @@ afterEach(() => vi.useRealTimers());
 function fixture() {
   let busy = false;
   const entries = ["teach-mode", "not-installed"].map(id => ({ manifest: { id, version: id === "teach-mode" ? "0.2.0" : "1.0.0" },
+    autoUpdateFromVersion: id === "teach-mode" ? "0.1.0" : undefined,
     eligibility: { visible: true, canInstall: true, canUse: true, reason: null } }));
   const manifest: { rules?: { autoUpdate: boolean } } = { rules: { autoUpdate: true } };
   const update = vi.fn(async () => ({})), catalog = vi.fn(async () => entries);
@@ -28,12 +29,19 @@ describe("automatic plugin updates", () => {
     f.entries[0]!.eligibility.canUse = false;
     await updates.check(); expect(f.update).not.toHaveBeenCalled();
     f.entries[0]!.eligibility.canUse = true;
-    await updates.check(); expect(f.update).toHaveBeenCalledWith("teach-mode", "0.2.0");
+    await updates.check(); expect(f.update).toHaveBeenCalledWith("teach-mode", "0.2.0", "0.1.0");
+    await updates.close();
+  });
+  it.each([undefined, "0.0.1"])("skips catalog entries without a matching auto-update version (%s)", async version => {
+    const f = fixture(), updates = createPluginUpdateService(f.plugins);
+    f.entries[0]!.autoUpdateFromVersion = version;
+    await updates.check();
+    expect(f.update).not.toHaveBeenCalled();
     await updates.close();
   });
   it("checks at startup and every six hours, without automatically installing catalog entries", async () => {
     vi.useFakeTimers(); const f = fixture(), updates = createPluginUpdateService(f.plugins);
-    updates.start(); await vi.advanceTimersByTimeAsync(0); expect(f.update).toHaveBeenCalledWith("teach-mode", "0.2.0");
+    updates.start(); await vi.advanceTimersByTimeAsync(0); expect(f.update).toHaveBeenCalledWith("teach-mode", "0.2.0", "0.1.0");
     await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000); expect(f.catalog).toHaveBeenCalledTimes(2); expect(f.update).toHaveBeenCalledTimes(2);
     await updates.close(); await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000); expect(f.catalog).toHaveBeenCalledTimes(2);
   });

@@ -20,6 +20,14 @@ const ROUTE_PAGE_TITLES: Record<AppRoutePath, string> = {
   "/collab": "Online Projects",
   "/memory-sources": "Memory Sources",
   "/plugin": "Plugin Surface",
+  "/plans": "Plans",
+  "/credit-purchase-details": "Purchased Credit Details",
+  "/credit-reward-details": "Reward Credit Details",
+  "/credit-packs": "Credit Packs",
+  "/redeem": "Redeem Credits",
+  "/credit-checkout": "Credit Checkout",
+  "/checkin": "Daily Check-in",
+  "/limits": "Out of credits",
   "/settings": "Settings"
 };
 

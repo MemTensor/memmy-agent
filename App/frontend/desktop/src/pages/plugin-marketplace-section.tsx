@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { BookOpen, Clock3, FileText, Loader2, MessageSquare, MoreHorizontal, Puzzle, RefreshCw, Scale, Trash2, X } from "lucide-react";
 import { SearchField } from "../components/search-field.js";
-import type { InstalledPlugin, PluginEligibility, PluginManifest } from "@memmy/local-api-contracts";
+import { isNewerPluginVersion, type InstalledPlugin, type PluginEligibility, type PluginManifest } from "@memmy/local-api-contracts";
 import { Banner } from "../components/banner.js";
 import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { Modal } from "../components/modal.js";
@@ -13,7 +13,6 @@ import { TEACH_MODE_PLUGIN_ID } from "../lib/teach-mode-plugin.js";
 import { Memmy } from "../components/mascot/memmy.js";
 import { PluginDetailPreview } from "./plugin-detail-preview.js";
 import { resolvePluginIcon } from "./plugin-icons.js";
-import { isNewerPluginVersion } from "./plugin-version.js";
 
 export interface MarketplacePlugin {
   id: string;

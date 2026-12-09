@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, posix, resolve, win32 } from "node:path";
 
@@ -101,13 +102,39 @@ export function resolveOpenclawConfigPath(
   );
 }
 
-export function resolveHermesHomeDirectory(options: ResolveAgentPathOptions = {}): string {
+/**
+ * Hermes' home directory.
+ *
+ * <p>The official Windows installer uses {@code %LOCALAPPDATA%\hermes} (the {@code $HermesHome} default in
+ * {@code install.ps1}, with the command published under its {@code bin}); macOS and Linux use {@code ~/.hermes}.
+ * Looking only under {@code ~/.hermes} is always empty on a Windows machine installed the standard way, so
+ * "does this machine have Hermes" is wrongly answered no.</p>
+ *
+ * <p>On Windows the new location cannot be the only one, though: before the upgrade Memmy itself installed
+ * Hermes' skill and hook into {@code ~/.hermes}, and those people still have the components there. So the new
+ * location is checked first, and when it is absent while the old one exists, the old one is kept, otherwise the
+ * already installed components would suddenly go missing and be treated as not installed and reinstalled. When
+ * neither exists, the new location is still returned as a hint. {@code HERMES_HOME} remains the highest
+ * priority.</p>
+ */
+export function resolveHermesHomeDirectory(
+  options: ResolveAgentPathOptions & { exists?: (path: string) => boolean } = {}
+): string {
   const runtime = createAgentPathRuntime(options);
-  return resolveConfiguredDirectory(
-    runtime.environment.HERMES_HOME,
-    runtime.pathApi.join(runtime.homeDirectory, ".hermes"),
-    runtime
+  const configured = runtime.environment.HERMES_HOME;
+  if (configured?.trim()) return resolveConfiguredDirectory(configured, configured, runtime);
+  const legacy = runtime.pathApi.join(runtime.homeDirectory, ".hermes");
+  if ((options.platform ?? process.platform) !== "win32") return legacy;
+  const current = runtime.pathApi.join(
+    runtime.environment.LOCALAPPDATA?.trim() ||
+      runtime.pathApi.join(runtime.homeDirectory, "AppData", "Local"),
+    "hermes"
   );
+  const exists = options.exists ?? existsSync;
+  // New location absent, old one present: this machine installed Hermes components before the upgrade, so the old
+  // location is kept.
+  if (!exists(current) && exists(legacy)) return legacy;
+  return current;
 }
 
 export function resolveDeepseekHarnessHomeDirectory(options: ResolveAgentPathOptions = {}): string {
@@ -121,6 +148,23 @@ export function resolveDeepseekHarnessHomeDirectory(options: ResolveAgentPathOpt
 
 export function resolveDeepseekHarnessSessionsDirectory(options: ResolveAgentPathOptions = {}): string {
   return createAgentPathRuntime(options).pathApi.join(resolveDeepseekHarnessHomeDirectory(options), "sessions");
+}
+
+/** Candidate history roots; explicit DSH_HOME stays exclusive (including test profiles). */
+export function resolveDeepseekHarnessSessionDirectories(options: ResolveAgentPathOptions = {}): string[] {
+  const runtime = createAgentPathRuntime(options);
+  const cli = resolveDeepseekHarnessSessionsDirectory(options);
+  if (runtime.environment.DSH_HOME?.trim()) return [cli];
+  const platform = options.platform ?? process.platform;
+  let config: string;
+  if (platform === "win32") {
+    config = resolveConfiguredDirectory(runtime.environment.APPDATA, runtime.pathApi.join(runtime.homeDirectory, "AppData", "Roaming"), runtime);
+  } else if (platform === "darwin") {
+    config = runtime.pathApi.join(runtime.homeDirectory, "Library", "Application Support");
+  } else {
+    config = resolveConfiguredDirectory(runtime.environment.XDG_CONFIG_HOME, runtime.pathApi.join(runtime.homeDirectory, ".config"), runtime);
+  }
+  return [...new Set([cli, runtime.pathApi.join(config, "dsh-desktop", "harness", "sessions")])];
 }
 
 export function resolveWorkbuddyHomeDirectory(options: ResolveAgentPathOptions = {}): string {

@@ -146,6 +146,7 @@ export function createMcpPluginAdapter(options: CreateMcpPluginAdapterOptions = 
           return { result: await options.hostServices.invoke({ pluginId: context.plugin.id,
             callId: parentCall?.callId ?? "plugin-lifecycle", conversationId: parentCall?.conversationId ?? `plugin:${context.plugin.id}`,
             ...(parentCall?.modelPreset ? { modelPreset: parentCall.modelPreset } : {}),
+            ...(request.params.service === "model-inference" && parentCall?.billingTurn ? { billingTurn: parentCall.billingTurn } : {}),
             service: request.params.service, input: request.params.input, signal: controller.signal }) };
         } finally { parentSignal?.removeEventListener("abort", abort); hostControllers.delete(controller); }
       });

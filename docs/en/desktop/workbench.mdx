@@ -4,8 +4,7 @@ description: State the goal, add material, and continue an existing task.
 icon: LayoutDashboard
 ---
 
-import attachmentScreen from "../../assets/workbench-attachments-full-en.png";
-import modelScreen from "../../assets/workbench-model-full-en.png";
+import modelScreen from "../../assets/workbench-model-v127-annotated-en.png";
 
 Choose **New Agent** on the left and write the result you want. An existing task can be opened from the list on the left so you can add another requirement.
 
@@ -13,14 +12,11 @@ Choose **New Agent** on the left and write the result you want. An existing task
 
 Say what to do. For example:
 
-<PromptExample composer={true} prompt="Help me plan a 30-minute team meeting about our new customer feedback process." />
+<PromptExample composer={true} prompt="Help me plan a 30-minute team training session with goals, a walkthrough, and speaker preparation." />
 
-Choose **+** on the right side of the input. The file you select appears above the text. Check the file name, write what to do with it, then send. To keep working in one folder, choose **Add project** under **Projects** on the left.
+Choose **+** on the right side of the input. The file you select appears above the text. Check the file name, write what to do with it, then send. To keep working in one folder, create a project beside **Projects** on the left; choose an existing project below a new task. See [Shared projects](/docs/en/desktop/projects).
 
-<ProductScreenSteps steps={[
-  { label: "Add material", src: attachmentScreen, alt: "feedback.md above the input, with a request to organize that feedback", caption: "feedback.md is already above the text. The request asks to organize this feedback. Confirm the name, then send." },
-  { label: "Choose a model", src: modelScreen, alt: "Conversation model menu open", caption: "The right side of the input shows the conversation model. Choose the model name to switch, or open Manage custom models from the menu." }
-]} />
+<ProductScreenshot src={modelScreen} alt="Full Memmy window with training notes attached and the conversation model menu open" caption="The file appears above the input. Choose the model name to switch conversation models." />
 
 ## Use voice, or change the model
 
@@ -40,7 +36,7 @@ When a task needs a choice, the chat shows **Your input is needed**. The card sa
 
 ## Read the task plan
 
-A running task may show **Task plan** and a count of completed items over the total. The status can be **Active**, **Waiting to continue**, **Completed**, or **Blocked**. When the turn stops, a plan that was active shows **Waiting to continue**. Choose the title to expand the items. The plan is a list of intended steps. It does not mean those steps are already done.
+A running task may show **Task plan** and a count of completed items over the total. The status can be **Active**, **Waiting to continue**, **Completed**, or **Blocked**. When the turn stops, a plan that was active shows **Waiting to continue**. Choose the title to expand the items and check their progress.
 
 ## Related
 

@@ -877,6 +877,20 @@ describe("ComputerHistorySubPage", () => {
     expect(client.clearComputerHistories).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["account", "history_summary_budget_unavailable"], ["account", "history_summary_budget_paused"],
+    [null, "history_summary_budget_unavailable"], [undefined, "history_summary_budget_paused"],
+  ] as const)("hides custom-key budget notices for source %s and error %s", async (modelSource, narrationError) => {
+    const client = await renderWith(snapshot({ observation: { ...snapshot().observation, state: "running", modelSource, narrationError } }));
+    expect(container.querySelector(".ch__recording-status")?.textContent).toBe("采集中");
+    expect(container.querySelector(".ch__notices")).toBeNull();
+    await act(async () => root.render(page(client, true)));
+    expect(container.querySelector(".ch__recording-status")?.textContent).toBe("Token 已用完");
+    expect(container.querySelector(".ch__notices")).toBeNull();
+    expect(container.textContent).not.toContain("自定义 API Key");
+    expect(container.textContent).toContain("My recording");
+  });
+
   it.each(["429 Too many requests", "Network unavailable", "Invalid API key"])("does not show quota exhaustion for %s", async (narrationError) => {
     await renderWith(snapshot({ observation: { ...snapshot().observation, state: "running", narrationError } }));
     expect(container.querySelector(".ch__recording-status")?.textContent).toBe("采集中");
@@ -1458,6 +1472,75 @@ describe("ComputerHistorySubPage", () => {
     expect(client.resumeComputerHistoryObservation).not.toHaveBeenCalled();
     expect(client.startComputerHistoryObservation).not.toHaveBeenCalled();
     expect(client.stopComputerHistoryObservation).not.toHaveBeenCalled();
+  });
+
+  it.each(["paused"] as const)("shows saved child preferences as inactive when History is %s and restores them on resume", async (state) => {
+    vi.useFakeTimers();
+    Object.defineProperty(window, "memmy", { configurable: true, value: { platform: "darwin" } });
+    window.localStorage.setItem("memmy.computerHistory.trayIndicatorEnabled", "true");
+    const initial = snapshot({ observation: { ...snapshot().observation, state },
+      wechat: { enabled: true, connection: "connected", phase: null, error: null } });
+    const client = await renderWith(initial);
+    const child = (label: string) => container.querySelector<HTMLButtonElement>(`[aria-labelledby="${label}"]`)!;
+    for (const label of ["computer-history-tray-label", "computer-history-wechat-label"]) {
+      expect(child(label).getAttribute("aria-checked")).toBe("true");
+      expect(child(label).className).not.toContain("bg-action-sky");
+      expect(child(label).getAttribute("aria-describedby")).toContain("computer-history-capture-state");
+    }
+    expect(container.textContent).toContain("History 已暂停");
+    const options = container.querySelector<HTMLFieldSetElement>(".ch__dependent-settings")!;
+    expect(options.disabled).toBe(false);
+    expect(options.hasAttribute("inert")).toBe(false);
+    expect(options.querySelector("#computer-history-tray-label")).not.toBeNull();
+    expect(options.querySelector("#computer-history-wechat-label")).not.toBeNull();
+    expect(options.querySelector(".ch__browser-enhancement-heading")).not.toBeNull();
+    expect(options.querySelector(".ch__sources")).not.toBeNull();
+    vi.mocked(client.getComputerHistory).mockResolvedValue({ ...initial, observation: { ...initial.observation, state: "running" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(container.querySelector("#computer-history-capture-state")).toBeNull();
+    expect(options.disabled).toBe(false);
+    expect(options.hasAttribute("inert")).toBe(false);
+    for (const label of ["computer-history-tray-label", "computer-history-wechat-label"]) {
+      expect(child(label).getAttribute("aria-checked")).toBe("true");
+      expect(child(label).className).toContain("bg-action-sky");
+    }
+    expect(client.setComputerHistoryWeChatAccess).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem("memmy.computerHistory.trayIndicatorEnabled")).toBe("true");
+  });
+
+  it("persists child switches off after stopping and keeps them off when History restarts", async () => {
+    vi.useFakeTimers();
+    Object.defineProperty(window, "memmy", { configurable: true, value: { platform: "darwin" } });
+    window.localStorage.setItem("memmy.computerHistory.trayIndicatorEnabled", "true");
+    const initial = snapshot({ observation: { ...snapshot().observation, state: "running" },
+      wechat: { enabled: true, connection: "connected", phase: null, error: null } });
+    const stopped = snapshot({ wechat: { enabled: false, connection: "disabled", phase: null, error: null } });
+    const client = await renderWith(initial, { stopComputerHistoryObservation: vi.fn().mockResolvedValue(stopped) });
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    const options = container.querySelector<HTMLFieldSetElement>(".ch__dependent-settings")!;
+    expect(options.disabled).toBe(true);
+    expect(options.hasAttribute("inert")).toBe(true);
+    expect(container.textContent).toContain("电脑历史记录关闭时不可用");
+    for (const label of ["computer-history-tray-label", "computer-history-wechat-label"]) {
+      expect(container.querySelector(`[aria-labelledby="${label}"]`)!.getAttribute("aria-checked")).toBe("false");
+    }
+    expect(window.localStorage.getItem("memmy.computerHistory.trayIndicatorEnabled")).toBe("false");
+    vi.mocked(client.getComputerHistory).mockResolvedValue({ ...stopped, observation: { ...stopped.observation, state: "running" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(options.disabled).toBe(false);
+    for (const label of ["computer-history-tray-label", "computer-history-wechat-label"]) {
+      expect(container.querySelector(`[aria-labelledby="${label}"]`)!.getAttribute("aria-checked")).toBe("false");
+    }
+  });
+
+  it("shows deferred cleanup separately while preserving quota exhaustion", async () => {
+    await renderWith(snapshot({ observation: { ...snapshot().observation,
+      retentionDeferred: true, narrationError: "Insufficient balance",
+      narrationErrorCategory: "quota_exhausted" } }));
+    expect(container.textContent).toContain("尚未完成安全归档");
+    expect(container.textContent).toContain("Token 已用完");
+    expect(container.textContent).not.toContain("摘要生成失败");
+    expect(container.textContent).not.toContain("retention_deferred");
   });
 
   it("shows asynchronous recording and narration failures until the backend recovers", async () => {

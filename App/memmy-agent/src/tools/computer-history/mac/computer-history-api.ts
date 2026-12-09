@@ -20,6 +20,7 @@ import {
 import {
   applicationsFromMarkdown,
   compactEventEvidence,
+  RETENTION_EVIDENCE_VERSION,
   isNarrated,
   type WeChatNameMap,
 } from "./summary-writer.js";
@@ -150,6 +151,8 @@ export interface ComputerHistorySnapshot {
     /** Why the last summary kept its mechanical wording, if it did. */
     narrationError: string | null;
     narrationErrorCategory?: "quota_exhausted" | null;
+    /** Raw files remain available while their durable archive needs recovery. */
+    retentionDeferred?: boolean;
     modelSource?: "account" | "byok" | null;
     permissions?: HistoryPermissions;
     captureHealth?: ComputerHistoryCaptureHealth;
@@ -223,6 +226,7 @@ const CAPTURE_ISSUE_RECOVERY_MS = 30_000;
 const RECORDER_HEALTH_PREFIX = "[recorder-health] ";
 interface RetainedSegmentEvidence {
   version: 1;
+  projectionVersion?: number;
   segmentId: string;
   rawBytes: number;
   rawMtimeMs: number;
@@ -454,6 +458,31 @@ export class ComputerHistoryDemoService {
   private eventCaptureOperation: Promise<unknown> = Promise.resolve();
   get eventCaptureActive(): boolean { return this.eventSubscriptions.size > 0; }
 
+  /** A temporary capture subscription does not enable the ordinary History inputs. */
+  private get backgroundHistoryRunning(): boolean {
+    return this.observationState === "running"
+      && (this.eventCaptureIntent ?? this.eventCaptureBootstrap ?? "running") === "running";
+  }
+
+  private setSharedHistoryIntent(intent: "running" | "paused" | "stopped"): ComputerHistorySnapshot {
+    this.eventCaptureIntent = intent;
+    this.saveRecordingIntent(intent);
+    if (intent === "running") {
+      this.publishBrowserAuthority?.();
+      this.startWeChatPolling();
+    } else {
+      // The shared child keeps its health generation across this consent boundary.
+      this.browserCaptureId = crypto.randomUUID();
+      this.clearBrowserAuthority();
+      if (intent === "stopped" && (this.weChatConsent.read().enabled || this.weChatConnectionChild)) {
+        this.disableWeChatChatAccess();
+      } else {
+        this.clearWeChatPolling();
+      }
+    }
+    return this.snapshot();
+  }
+
   /** Share the existing authorized stream, including across ten-minute rotations. */
   acquireEventCapture(): Promise<EventCaptureSubscription> {
     return this.serializeEventCapture(async () => {
@@ -480,7 +509,7 @@ export class ComputerHistoryDemoService {
           const intent = this.eventCaptureIntent; this.eventCaptureIntent = null;
           if (intent === "running" || this.shuttingDown) return;
           if (intent === "paused" && this.observationState === "running") await this.pauseObservation();
-          else if (this.observationState !== "stopped") await this.stopObservation();
+          else if (this.observationState !== "stopped") await this.stopObservation("subscription-release");
         })
       };
     });
@@ -581,7 +610,7 @@ export class ComputerHistoryDemoService {
   private browserAuthoritySuspended = true;
   private browserAuthorityCleared = false;
   private publishBrowserAuthority: (() => void) | null = null;
-  private readonly browserInstanceId = crypto.randomUUID();
+  private browserCaptureId = crypto.randomUUID();
   private readonly browserEventIds = new Set<string>();
   private browserHistoryBridge: ReturnType<typeof connectBrowserHistoryBridge> | null = null;
   private readonly liveSummaryIntervalMs: number;
@@ -624,6 +653,9 @@ export class ComputerHistoryDemoService {
   private stopWatchingFirstActivity?: () => void;
   private maintenanceTimer: ReturnType<typeof setInterval> | undefined;
   private narrationError: string | null = null;
+  private narrationErrorCategory: "quota_exhausted" | null = null;
+  private retentionDeferred = false;
+  private readonly verifiedRetentionSources = new Map<string, string>();
   private modelSource: "account" | "byok" | null = null;
   private readonly markdownCache = new Map<string, Map<string, CachedEntry>>();
   private permissions: HistoryPermissions | undefined;
@@ -727,13 +759,13 @@ export class ComputerHistoryDemoService {
     const disabled = { enabled: false, generation: null, settings: null, captureText: false } as const;
     if (this.shuttingDown || this.browserAuthoritySuspended
       || (this.recorderTransition && this.recorderTransitionKind !== "rotation")
-      || this.observationState !== "running" || !this.segment) return disabled;
+      || !this.backgroundHistoryRunning || !this.segment) return disabled;
     try {
       // Capture cannot use the settings store's UI-friendly fallback on a missing/corrupt file.
       const settings = parseObservationSettings(JSON.parse(fs.readFileSync(this.observationSettings.filePath, "utf8")));
       const policy = crypto.createHash("sha256").update(JSON.stringify(settings)).digest("hex").slice(0, 20);
       // Keep sensors valid across file rotations; restart, clear and policy changes revoke them.
-      return { enabled: true, generation: `${this.browserInstanceId}:${this.captureHealthGeneration}:${policy}`,
+      return { enabled: true, generation: `${this.browserCaptureId}:${this.captureHealthGeneration}:${policy}`,
         settings, captureText: true };
     } catch { return disabled; }
   }
@@ -762,7 +794,7 @@ export class ComputerHistoryDemoService {
     void (async () => {
       const { externalBrowserBridge } = await import("../../../core/agent-runtime/tools/external-browser-bridge.js");
       const publish = () => {
-        if (this.shuttingDown || this.browserAuthoritySuspended || this.observationState !== "running") {
+        if (this.shuttingDown || this.browserAuthoritySuspended || !this.backgroundHistoryRunning) {
           this.clearBrowserAuthority();
           return;
         }
@@ -1071,12 +1103,23 @@ export class ComputerHistoryDemoService {
       if (this.observationState === "running") this.startWeChatPolling();
       this.memoryAdapter.schedule();
     } else {
-      this.weChatConsent.revoke();
-      this.clearWeChatPolling();
+      this.disableWeChatChatAccess();
     }
     this.weChatError = null;
     this.weChatReadFailures = 0;
     return this.snapshot();
+  }
+
+  /** Revocation persists across restart and invalidates in-flight reads/setup. */
+  private disableWeChatChatAccess(): void {
+    this.clearWeChatPolling();
+    this.weChatConsent.revoke();
+    const connection = this.weChatConnectionChild;
+    this.weChatConnectionChild = null;
+    connection?.kill("SIGINT");
+    this.weChatPhase = null;
+    this.weChatError = null;
+    this.weChatReadFailures = 0;
   }
 
   /** User-initiated setup: the helper reports phases while it restores WeChat. */
@@ -1118,6 +1161,7 @@ export class ComputerHistoryDemoService {
     this.weChatConnectionChild = child;
     let pending = "";
     const readStatus = (line: string) => {
+      if (this.weChatConnectionChild !== child || !this.weChatConsent.read().enabled) return;
       try {
         const status = JSON.parse(line) as { event?: unknown; category?: unknown; detail?: unknown };
         const failedPhase = this.weChatPhase;
@@ -1180,19 +1224,22 @@ export class ComputerHistoryDemoService {
     return this.snapshot();
   }
 
+  private activeWeChatReader: WeChatMessageBatchReader | null = null;
+
   private async pollWeChatMessages(): Promise<void> {
-    if (this.weChatPollInFlight || this.weChatConnectionChild || this.observationState !== "running" || !this.segment
+    if (this.weChatPollInFlight || this.weChatConnectionChild || !this.backgroundHistoryRunning || !this.segment
       || !this.weChatConsent.read().enabled) return;
     const reader = this.weChatReader();
     if (!reader) return;
     this.weChatPollInFlight = true;
+    this.activeWeChatReader = reader;
     const generation = this.weChatPollGeneration;
     try {
       // The durable cursor decides first connection versus resume. Recorder
       // restarts and pauses must never advance it without accepting messages.
       const batch = await reader.read();
       const segment = this.segment;
-      if (generation !== this.weChatPollGeneration || !segment || this.weChatConnectionChild || this.observationState !== "running"
+      if (generation !== this.weChatPollGeneration || !segment || this.weChatConnectionChild || !this.backgroundHistoryRunning
         || this.weChatConsent.read().consentId !== batch.consentId) return;
       const appended = appendWeChatMessagesToHistory(this.segmentsDirectory,
         segment.eventsFile, batch.messages);
@@ -1205,6 +1252,7 @@ export class ComputerHistoryDemoService {
     } catch (error) {
       if (generation === this.weChatPollGeneration) this.recordWeChatReadFailure(error);
     } finally {
+      if (this.activeWeChatReader === reader) this.activeWeChatReader = null;
       this.weChatPollInFlight = false;
     }
   }
@@ -1229,7 +1277,7 @@ export class ComputerHistoryDemoService {
   }
 
   private startWeChatPolling(): void {
-    if (!isPersonalWeChatHistorySupported() || this.weChatPollTimer || !this.weChatConsent.read().enabled) return;
+    if (!isPersonalWeChatHistorySupported() || !this.backgroundHistoryRunning || this.weChatPollTimer || !this.weChatConsent.read().enabled) return;
     void this.pollWeChatMessages();
     this.weChatPollTimer = setInterval(() => void this.pollWeChatMessages(), 15_000);
     this.weChatPollTimer.unref();
@@ -1237,6 +1285,7 @@ export class ComputerHistoryDemoService {
 
   private clearWeChatPolling(): void {
     this.weChatPollGeneration += 1;
+    this.activeWeChatReader?.cancel();
     if (this.weChatPollTimer) clearInterval(this.weChatPollTimer);
     this.weChatPollTimer = null;
   }
@@ -1550,8 +1599,9 @@ export class ComputerHistoryDemoService {
     else if (this.narrationError === unavailable) this.setNarrationError(null);
   }
 
-  private setNarrationError(reason: string | null): void {
+  private setNarrationError(reason: string | null, category: "quota_exhausted" | null = null): void {
     this.narrationError = reason;
+    this.narrationErrorCategory = category;
   }
 
   /** Called on gateway startup and on the existing one-minute maintenance cadence. */
@@ -1644,7 +1694,8 @@ export class ComputerHistoryDemoService {
         segmentStartedAt: this.segment?.startedAt ?? null,
         error: this.observationError,
         narrationError: this.narrationError,
-        narrationErrorCategory: null,
+        narrationErrorCategory: this.narrationErrorCategory,
+        retentionDeferred: this.retentionDeferred,
         modelSource: this.modelSource,
         ...(this.permissions ? { permissions: this.permissions } : {}),
         captureHealth: this.captureHealth(),
@@ -2508,7 +2559,7 @@ export class ComputerHistoryDemoService {
   startObservation(forEventSubscription = false): ComputerHistorySnapshot {
     if (!forEventSubscription && this.eventCaptureBootstrap) { this.eventCaptureBootstrap = null; this.eventCaptureIntent = "running"; }
     if (this.eventCaptureActive && this.observationState === "running") {
-      this.eventCaptureIntent = "running"; this.saveRecordingIntent("running"); return this.snapshot();
+      return this.setSharedHistoryIntent("running");
     }
     this.assertNativeRecordingCompatibility();
     if (this.shuttingDown || this.recorderTransition || this.recorderExitDrain || this.observationState === "stopping") {
@@ -2640,7 +2691,7 @@ export class ComputerHistoryDemoService {
   /** Keeps the current segment but stops writing to it. */
   async pauseObservation(): Promise<ComputerHistorySnapshot> {
     if (this.eventCaptureActive && this.observationState === "running" && !this.shuttingDown) {
-      this.eventCaptureIntent = "paused"; this.saveRecordingIntent("paused"); return this.snapshot();
+      return this.setSharedHistoryIntent("paused");
     }
     if (this.recorderTransition || this.shuttingDown) {
       throw new ComputerHistoryApiError(409, "Computer History is finishing a recorder transition");
@@ -2672,7 +2723,7 @@ export class ComputerHistoryDemoService {
 
   resumeObservation(forEventSubscription = false): ComputerHistorySnapshot {
     if (this.eventCaptureActive && this.observationState === "running") {
-      this.eventCaptureIntent = "running"; this.saveRecordingIntent("running"); return this.snapshot();
+      return this.setSharedHistoryIntent("running");
     }
     if (this.observationState !== "paused") {
       throw new ComputerHistoryApiError(409, "Computer History is not paused");
@@ -2693,9 +2744,9 @@ export class ComputerHistoryDemoService {
     if (!this.shuttingDown) this.saveRecordingIntent("stopped");
   }
 
-  async stopObservation(): Promise<ComputerHistorySnapshot> {
+  async stopObservation(reason: "explicit" | "subscription-release" = "explicit"): Promise<ComputerHistorySnapshot> {
     if (this.eventCaptureActive && this.observationState === "running" && !this.shuttingDown) {
-      this.eventCaptureIntent = "stopped"; this.saveRecordingIntent("stopped"); return this.snapshot();
+      return this.setSharedHistoryIntent("stopped");
     }
     this.browserAuthoritySuspended = true;
     this.clearBrowserAuthority();
@@ -2709,6 +2760,11 @@ export class ComputerHistoryDemoService {
     if (this.observationState === "stopped") {
       if (transitioning) return this.snapshot();
       throw new ComputerHistoryApiError(409, "Computer History is not running");
+    }
+    // Explicitly switching History off also switches its optional reader off.
+    // App shutdown preserves preferences for the next launch.
+    if (reason === "explicit" && !this.shuttingDown && (this.weChatConsent.read().enabled || this.weChatConnectionChild)) {
+      this.disableWeChatChatAccess();
     }
     const segment = this.segment;
     this.observationState = "stopping";
@@ -2813,13 +2869,23 @@ export class ComputerHistoryDemoService {
         if (prepared && readFrontmatterValue(prepared, "capture_complete") === "true"
           && Number(readFrontmatterValue(prepared, "summary_input_bytes")) === stat.size
           && checkpoint?.rawBytes === stat.size && checkpoint.rawMtimeMs === stat.mtimeMs
-          && readFrontmatterValue(prepared, "summary_input_sha256") === checkpoint.rawSha256) continue;
+          && readFrontmatterValue(prepared, "summary_input_sha256") === checkpoint.rawSha256) {
+          if (this.retentionCheckpointMatches(directory)) continue;
+          // The raw source is unchanged, but an upgrade may extract more
+          // evidence. Refresh only its archive; keep ready summaries and any
+          // in-flight narration intact. Never expire raw using an old projection.
+          const source = fs.readFileSync(eventsFile);
+          if (hashBytes(source) === checkpoint.rawSha256) {
+            this.persistRetentionCheckpoint(entry.name, eventsFile, source, stat, completeRawEvidence(source));
+            continue;
+          }
+        }
         let metadata: Record<string, unknown> = {};
         try { metadata = JSON.parse(readText(path.join(directory, "metadata.json")) ?? "{}") ?? {}; } catch { /* Legacy segment. */ }
         // Legacy metadata has no open/closed state or byte marker. A completed
         // summary is safe to retain only if the stream ended before it was
         // written, rather than reopening after an earlier recording_stopped.
-        if (checkpoint && prepared && !readFrontmatterValue(prepared, "summary_input_bytes")
+        if (this.retentionCheckpointMatches(directory) && checkpoint && prepared && !readFrontmatterValue(prepared, "summary_input_bytes")
           && readFrontmatterValue(prepared, "status") === "completed"
           && metadata.state !== "open"
           && recordingEnded(fs.readFileSync(eventsFile, "utf8"))
@@ -2834,10 +2900,10 @@ export class ComputerHistoryDemoService {
         };
 
         const error = this.writeSegmentSummary(segment, standing && isNarrated(standing) ? staging : historyFile, true);
-        if (error) this.setNarrationError(error);
+        if (error) this.retentionDeferred = true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          this.setNarrationError(error instanceof Error ? error.message : String(error));
+          this.retentionDeferred = true;
         }
       }
     }
@@ -2865,17 +2931,7 @@ export class ComputerHistoryDemoService {
       const prior = readText(destination) ?? (destination.endsWith(".staging") ? readText(segment.historyFile) : null);
       if (!prior || sourceMarkdown(prior) !== pending) writeEvidenceMarkdown(destination, pending);
       if (closed) {
-        const currentStat = fs.statSync(segment.eventsFile);
-        if (currentStat.size !== source.length || currentStat.mtimeMs !== sourceStat.mtimeMs) {
-          throw new Error("Computer History raw evidence changed while finalizing; retaining the event stream");
-        }
-        const checkpointFile = this.retentionCheckpointPath(`${segment.id}-10min-summary`);
-        if (!checkpointFile) throw new Error("Computer History retention source has an invalid segment identifier");
-        const checkpoint: RetainedSegmentEvidence = { version: 1, segmentId: segment.id,
-          rawBytes: source.length, rawMtimeMs: sourceStat.mtimeMs, rawSha256: hashBytes(source),
-          evidenceSha256: hashText(retained!), evidence: retained! };
-        atomicWriteText(checkpointFile, `${JSON.stringify(checkpoint)}\n`);
-        this.retentionCache.delete(checkpointFile);
+        this.persistRetentionCheckpoint(segment.id, segment.eventsFile, source, sourceStat, retained!);
         let metadata = {};
         try { metadata = JSON.parse(readText(segment.metadataFile) ?? "{}"); } catch { /* Legacy segment. */ }
         atomicWriteText(segment.metadataFile, `${JSON.stringify({ ...metadata, startedAt: segment.startedAt, state: "closed" }, null, 2)}\n`);
@@ -2884,6 +2940,22 @@ export class ComputerHistoryDemoService {
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
+  }
+
+  private persistRetentionCheckpoint(segmentId: string, eventsFile: string, source: Buffer,
+    sourceStat: fs.Stats, evidence: string): void {
+    const currentStat = fs.statSync(eventsFile);
+    if (currentStat.size !== source.length || currentStat.mtimeMs !== sourceStat.mtimeMs) {
+      throw new Error("Computer History raw evidence changed while finalizing; retaining the event stream");
+    }
+    const file = this.retentionCheckpointPath(`${segmentId}-10min-summary`);
+    if (!file) throw new Error("Computer History retention source has an invalid segment identifier");
+    const checkpoint: RetainedSegmentEvidence = { version: 1, projectionVersion: RETENTION_EVIDENCE_VERSION, segmentId,
+      rawBytes: source.length, rawMtimeMs: sourceStat.mtimeMs, rawSha256: hashBytes(source),
+      evidenceSha256: hashText(evidence), evidence };
+    atomicWriteText(file, `${JSON.stringify(checkpoint)}\n`);
+    this.retentionCache.delete(file);
+    this.retentionCheckpointMatches(path.dirname(eventsFile));
   }
 
   private retentionCheckpointPath(historyId: string): string | null {
@@ -2912,18 +2984,37 @@ export class ComputerHistoryDemoService {
     } catch { return null; }
   }
 
+  /** Shared by recovery and deletion; always verify the persisted archive. */
+  private retentionCheckpointMatches(directory: string, verifyPersisted = false): boolean {
+    try {
+      const rawFile = path.join(directory, "events.jsonl");
+      const checkpointFile = this.retentionCheckpointPath(`${path.basename(directory)}-10min-summary`);
+      if (!checkpointFile) return false;
+      const rawStat = fs.statSync(rawFile);
+      const checkpointStat = fs.statSync(checkpointFile);
+      const signature = `${rawStat.size}:${rawStat.mtimeMs}:${rawStat.ctimeMs}:${checkpointStat.size}:${checkpointStat.mtimeMs}:${checkpointStat.ctimeMs}`;
+      if (!verifyPersisted && this.verifiedRetentionSources.get(directory) === signature) return true;
+      const raw = fs.readFileSync(rawFile);
+      const checkpoint = this.readRetentionCheckpoint(`${path.basename(directory)}-10min-summary`, true);
+      const valid = !!checkpoint && checkpoint.projectionVersion === RETENTION_EVIDENCE_VERSION
+        && checkpoint.rawBytes === raw.length && checkpoint.rawSha256 === hashBytes(raw)
+        && checkpoint.evidence === completeRawEvidence(raw);
+      if (valid) this.verifiedRetentionSources.set(directory, signature);
+      else this.verifiedRetentionSources.delete(directory);
+      return valid;
+    } catch { return false; }
+  }
+
   private canExpireRaw(directory: string): boolean {
     const eventsFile = path.join(directory, "events.jsonl");
     if (!fs.existsSync(eventsFile)) return true;
     try {
       const raw = fs.readFileSync(eventsFile);
-      const evidence = completeRawEvidence(raw);
+      completeRawEvidence(raw);
       if (!segmentHasActivity(eventsFile)) return true;
-      const checkpoint = this.readRetentionCheckpoint(`${path.basename(directory)}-10min-summary`, true);
-      if (checkpoint && checkpoint.rawBytes === raw.length && checkpoint.rawSha256 === hashBytes(raw)
-        && checkpoint.evidence === evidence) return true;
+      if (this.retentionCheckpointMatches(directory, true)) return true;
     } catch { /* Keep incomplete or unreadable evidence. Never expose its contents. */ }
-    this.setNarrationError("Computer History raw retention is deferred until complete evidence is safely persisted");
+    this.retentionDeferred = true;
     return false;
   }
 
@@ -3423,6 +3514,7 @@ export class ComputerHistoryDemoService {
    */
   private cleanupExpiredRecordings(): void {
     if (this.eventCaptureActive) return;
+    this.retentionDeferred = false;
     if (!fs.existsSync(this.recordingDirectory)) return;
     this.recoverInterruptedSegments();
     const cutoff = Date.now() - RAW_RETENTION_MS;

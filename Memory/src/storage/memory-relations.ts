@@ -1,3 +1,4 @@
+import { cachedStatement } from "./cached-statement.js";
 import type Database from "better-sqlite3";
 import { invalidatePanelViews } from "./panel-security.js";
 import { isRecord, parseJson } from "../utils/json.js";
@@ -60,7 +61,7 @@ export function turnMigrationMemoryIds(db: Database.Database, raw: TurnSource, c
  * a local ownership boundary. Each policy source is checked independently. */
 export function resolveL1Source(db: Database.Database, id: string): { episodeId?: string; rawTurnId?: string } | undefined {
   const parentRaw = RAW_SOURCE_SQL.replaceAll("m.", "t.");
-  const row = db.prepare(`SELECT m.user_id AS owner,m.session_id AS session, m.info_json AS info,m.properties_json AS properties,
+  const row = cachedStatement(db, `SELECT m.user_id AS owner,m.session_id AS session, m.info_json AS info,m.properties_json AS properties,
     coalesce(nullif(${RAW_SOURCE_SQL},''),nullif(json_extract(m.properties_json,'$.internal_info.span.raw_turn_id'),''),nullif(${parentRaw},'')) AS raw,
     coalesce(${EPISODE_SOURCE_SQL},json_extract(m.properties_json,'$.internal_info.span.episode_id')) AS episode,
     json_extract(m.properties_json,'$.internal_info.span.source_trace_id') AS parent,

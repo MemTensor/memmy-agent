@@ -1,6 +1,7 @@
 /** Memmy Plugin Protocol contracts. */
 import { z } from "zod";
 import { PluginConversationSchema } from "./event-capture.js";
+import { BillingTurnSchema } from "./credits.js";
 
 export const JsonSchemaSchema = z.record(z.string(), z.unknown());
 export type JsonSchema = z.infer<typeof JsonSchemaSchema>;
@@ -294,8 +295,12 @@ export const CapabilityCallSchema = z.object({
   pluginId: PluginIdentifierSchema,
   capabilityId: PluginIdentifierSchema,
   conversationId: z.string().trim().min(1),
+  /** Host-owned attribution. Never forward to plugin processes. */
+  billingTurn: BillingTurnSchema.optional(),
   /** Exact Agent preset selected for the turn that initiated this call. */
   modelPreset: z.string().trim().min(1).optional(),
+  /** Desktop interface language, independent of document output language. */
+  uiLanguage: z.enum(["zh-CN", "en-US"]).optional(),
   input: z.unknown(),
   deadline: z.string().datetime().optional()
 });
@@ -439,7 +444,9 @@ export const UpdatePluginPermissionsInputSchema = z.object({
 export type UpdatePluginPermissionsInput = z.infer<typeof UpdatePluginPermissionsInputSchema>;
 
 export const UpdatePluginInputSchema = z.object({
-  version: z.string().trim().min(1).max(64).optional()
+  version: z.string().trim().min(1).max(64).optional(),
+  /** Background checks apply only to this exact installed version. */
+  autoUpdateFromVersion: z.string().trim().min(1).max(64).optional()
 });
 export type UpdatePluginInput = z.infer<typeof UpdatePluginInputSchema>;
 
@@ -503,6 +510,8 @@ export const PLUGIN_HOST_CAPABILITIES = [
 export const PluginCatalogEntrySchema = z.object({
   manifest: PluginManifestSchema,
   eligibility: PluginEligibilitySchema,
+  /** Present only for a public update the Host can apply with existing approvals. */
+  autoUpdateFromVersion: z.string().optional(),
   installed: InstalledPluginSchema.optional()
 });
 export const PluginCatalogSchema = z.array(PluginCatalogEntrySchema);

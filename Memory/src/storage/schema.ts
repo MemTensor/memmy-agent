@@ -5,8 +5,8 @@ import type Database from "better-sqlite3";
 import { installQueueSchedulingSchema } from "./queue-scheduling-schema.js";
 import { memoryCaptureQaHash, normalizeMemoryCaptureSource } from "../utils/memory-capture-claim.js";
 
-export const SCHEMA_VERSION = 15;
-export const SCHEMA_MIGRATION_ID = "015_isolated_panel_cache";
+export const SCHEMA_VERSION = 16;
+export const SCHEMA_MIGRATION_ID = "016_embedding_credit_checkpoints";
 const API_LOG_SOURCE_AGENT_MIGRATION_FROM_VERSION = 2;
 const PROCESSING_TAGS = new Set([
   "摘要排队中",
@@ -536,6 +536,14 @@ const statements = [
     ON memory_change_log (namespace_id, seq)`,
   `CREATE INDEX IF NOT EXISTS idx_memory_change_log_created
     ON memory_change_log (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_memory_change_log_memory_seq
+    ON memory_change_log (memory_id, seq DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_memories_legacy_skill_disconnect
+    ON memories (memory_layer, json_extract(properties_json, '$.internal_info.source_agent_id'))
+    WHERE memory_layer = 'Skill'
+      AND json_extract(properties_json, '$.internal_info.read_only') = 1
+      AND (json_extract(properties_json, '$.internal_info.archive_reason') = 'disconnected'
+        OR json_extract(properties_json, '$.internal_info.source_state') = 'disconnected')`,
 
   `CREATE TABLE IF NOT EXISTS idempotency_keys (
     key TEXT PRIMARY KEY,
@@ -571,6 +579,8 @@ const statements = [
     ON source_turn_captures (turn_id)`,
   `CREATE INDEX IF NOT EXISTS idx_source_turn_captures_native_conversation
     ON source_turn_captures (source, profile_id, namespace_key, conversation_id, completed_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_source_turn_captures_content_hash
+    ON source_turn_captures (user_id, profile_id, namespace_key, content_hash, source)`,
   `CREATE INDEX IF NOT EXISTS idx_source_sessions_native_conversation
     ON sessions (source, profile_id, conversation_id)`,
   `CREATE INDEX IF NOT EXISTS idx_source_sessions_native_host_key
@@ -632,6 +642,9 @@ const statements = [
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
+  // rowid breaks timestamp ties in this small partial index, including after interruption.
+  `CREATE INDEX IF NOT EXISTS idx_legacy_capture_order ON evolution_jobs(created_at)
+    WHERE job_type = 'capture_replay'`,
   `CREATE INDEX IF NOT EXISTS idx_evolution_jobs_status_created
     ON evolution_jobs (status, created_at ASC)`,
   `CREATE INDEX IF NOT EXISTS idx_evolution_jobs_target
@@ -644,6 +657,9 @@ const statements = [
     ON evolution_jobs (dedupe_key)
     WHERE dedupe_key IS NOT NULL
       AND job_type IN ('l3_world_model_update', 'project_environment_profile')`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_evolution_jobs_l3_unit_dedupe
+    ON evolution_jobs (dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND job_type = 'l3_unit_update'`,
   `CREATE UNIQUE INDEX IF NOT EXISTS uq_evolution_jobs_scope_seq
     ON evolution_jobs (scope_key, scope_seq)
     WHERE scope_key IS NOT NULL`,
@@ -655,6 +671,7 @@ const statements = [
     vector_field TEXT NOT NULL CHECK (vector_field IN ('vec_summary', 'vec_action', 'vec')),
     source_text TEXT NOT NULL,
     embed_role TEXT NOT NULL DEFAULT 'document' CHECK (embed_role IN ('document', 'query')),
+    model_steps_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(model_steps_json)),
     status TEXT NOT NULL DEFAULT 'pending'
       CHECK (status IN ('pending', 'in_progress', 'failed', 'succeeded')),
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -738,6 +755,76 @@ const statements = [
     sequence INTEGER PRIMARY KEY,
     event_id TEXT NOT NULL UNIQUE,
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json))
+  )`,
+
+  // L3 field cognition (itemized machine/project units). These tables are added
+  // without bumping SCHEMA_VERSION: they are new, empty and ignored by older builds.
+  `CREATE TABLE IF NOT EXISTS l3_units (
+    unit_key TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('machine', 'project')),
+    project_identity TEXT,
+    display_name TEXT,
+    identity_source TEXT CHECK (identity_source IS NULL OR identity_source IN ('user_selected', 'git', 'folder')),
+    checkout_root TEXT,
+    profile_text TEXT,
+    profile_fingerprint TEXT,
+    snapshot_memory_id TEXT,
+    deleted_at TEXT,
+    next_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_seq >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK ((kind = 'machine') = (project_identity IS NULL))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_l3_units_user_machine
+    ON l3_units (user_id, machine_id, kind)`,
+  `CREATE TABLE IF NOT EXISTS l3_items (
+    id TEXT PRIMARY KEY,
+    unit_key TEXT NOT NULL REFERENCES l3_units(unit_key) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('env_fact', 'project_constraint')),
+    content TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(evidence_json)),
+    evidence_at TEXT NOT NULL,
+    last_confirmed_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+    replaced_by TEXT,
+    removed_evidence_at TEXT,
+    inactive_at TEXT,
+    batch_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK ((status = 'inactive') = (inactive_at IS NOT NULL))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_l3_items_unit_status_kind
+    ON l3_items (unit_key, status, kind)`,
+  `CREATE INDEX IF NOT EXISTS idx_l3_items_inactive
+    ON l3_items (inactive_at)
+    WHERE status = 'inactive'`,
+  `CREATE TABLE IF NOT EXISTS l3_unit_batches (
+    id TEXT PRIMARY KEY,
+    machine_unit_key TEXT NOT NULL,
+    scope_seq INTEGER NOT NULL CHECK (scope_seq >= 1),
+    user_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    start_trace_seq INTEGER NOT NULL,
+    end_trace_seq INTEGER NOT NULL,
+    l1_memory_ids_json TEXT NOT NULL CHECK (json_valid(l1_memory_ids_json)),
+    raw_turn_ids_json TEXT NOT NULL CHECK (json_valid(raw_turn_ids_json)),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'applied', 'failed')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (machine_unit_key, scope_seq)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_l3_unit_batches_session
+    ON l3_unit_batches (session_id, end_trace_seq)`,
+  `CREATE TABLE IF NOT EXISTS l3_user_projects (
+    user_id TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, root_path)
   )`
 ];
 
@@ -748,7 +835,7 @@ export function migrate(db: Database.Database): void {
   const hasMemories = tableExists(db, "memories");
   const version = currentSchemaVersion(db);
 
-  if (hasMemories && version !== SCHEMA_VERSION && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14) {
+  if (hasMemories && (version < 2 || version > SCHEMA_VERSION)) {
     throw new Error(
       `Unsupported memory database schema version ${version}; the database was left unchanged`
     );
@@ -789,6 +876,7 @@ export function migrate(db: Database.Database): void {
       }
       if (tableExists(db, "embedding_retry_queue")) {
         const needsLeaseCountBackfill = !columnExists(db, "embedding_retry_queue", "lease_count");
+        addColumnIfMissing(db, "embedding_retry_queue", "model_steps_json", "TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(model_steps_json))");
         addColumnIfMissing(db, "embedding_retry_queue", "blocked_reason", "TEXT");
         addColumnIfMissing(db, "embedding_retry_queue", "lease_token", "TEXT");
         addColumnIfMissing(db, "embedding_retry_queue", "lease_count", "INTEGER NOT NULL DEFAULT 0 CHECK (lease_count >= 0)");
@@ -821,6 +909,8 @@ export function migrate(db: Database.Database): void {
       for (const statement of statements) {
         db.prepare(statement).run();
       }
+      // l3_items created by an earlier build of the new L3 lacks this column.
+      addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
       installPanelSafetyTriggers(db);
       // Remove derived data from the business file before installing the change journal.
       for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'panel_cache_*'").all() as Array<{name:string}>)

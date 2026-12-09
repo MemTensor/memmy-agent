@@ -5,6 +5,8 @@ import {
   CapabilityCallSchema,
   PluginManifestSchema,
   PluginPermissionSchema,
+  isNewerPluginVersion,
+  type PluginManifest,
   type InstalledPlugin,
   type PluginCatalogEntry,
   type CapabilityCall,
@@ -41,7 +43,7 @@ export interface PluginService {
   readUi(id: string, slot: PluginUiSlot): Promise<string>;
   openArtifact(id: string, token: string): Promise<HostedPluginArtifact>;
   install(pluginId: string, version?: string): Promise<InstalledPlugin>;
-  update(id: string, version?: string): Promise<InstalledPlugin>;
+  update(id: string, version?: string, autoUpdateFromVersion?: string): Promise<InstalledPlugin>;
   configure(id: string, input: UpdatePluginConfigInput): InstalledPlugin;
   approvePermissions(id: string, permissions: PluginPermission[]): Promise<InstalledPlugin>;
   enable(id: string): Promise<InstalledPlugin>;
@@ -102,7 +104,7 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
   const activeCalls = new Map<string, number>();
   const suspended = new Set<string>();
   const enabling = new Map<string, Promise<InstalledPlugin>>();
-  const updates = new Map<string, { status: "waiting" | "installing"; version?: string; promise: Promise<InstalledPlugin> }>();
+  const updates = new Map<string, { status: "waiting" | "installing"; version?: string; automatic: boolean; promise: Promise<InstalledPlugin> }>();
   const idleWaiters = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
   let closing = false;
   const shutdown = new AbortController();
@@ -119,6 +121,18 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
       `Plugin requires an account entitlement that is not granted: ${manifest.id}`
     );
   };
+  const automaticSwap = (id: string) => {
+    const update = updates.get(id);
+    return update?.automatic && update.status === "installing" ? update.promise : undefined;
+  };
+  const canAutoUpdate = (installed: PluginRecord, manifest: PluginManifest): boolean =>
+    (installed.state === "active" || installed.state === "disabled" || installed.state === "installed")
+    && [installed.manifest, manifest].every(item => item.rules?.autoUpdate === true
+      && item.rules.distribution === "public" && !item.requiredEntitlement && eligibility(item).canUse)
+    && isNewerPluginVersion(manifest.version, installed.version)
+    && options.runtimeHost.supports(manifest.runtime.adapter)
+    && manifest.permissions.every(declared => installed.approvedPermissions.some(approved => permissionKey(approved) === permissionKey(declared)))
+    && acceptsInstalledConfig(manifest, installed.config);
   const required = (id: string) => {
     const plugin = options.repository.get(id);
     if (!plugin) throw pluginError("plugin_unavailable", `Plugin not found: ${id}`);
@@ -184,7 +198,7 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
             if (missingFeatures(plugin.manifest).length) throw pluginError("plugin_incompatible", "Required Host capabilities are unavailable");
             assertEntitled(plugin.manifest);
             if (!hasAllPermissions(plugin)) throw pluginError("plugin_permission_denied", "Plugin permissions have changed");
-            validateConfig(plugin, plugin.config);
+            validateConfig(plugin.manifest, plugin.config);
             options.repository.setState(id, "enabling");
             await activateContributions(plugin, readSecrets(plugin, options.secretStore));
             const current = options.repository.get(id);
@@ -223,6 +237,7 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
     async catalog() {
       const listed = await waitForPluginPromise(options.registry.list?.(shutdown.signal) ?? Promise.resolve([]), shutdown.signal);
       const manifests = new Map(listed.map((manifest) => [manifest.id, manifest]));
+      const publicIds = new Set(manifests.keys());
       const privatePluginIds = [...new Set(options.catalogPluginIds?.() ?? [])]
         .filter((pluginId) => !manifests.has(pluginId));
       const privateReleases = await waitForPluginPromise(Promise.allSettled(
@@ -233,10 +248,14 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
           manifests.set(result.value.manifest.id, result.value.manifest);
         }
       }
-      return [...manifests.values()].filter((manifest) => eligibility(manifest).visible).map((manifest) => ({
-        manifest, eligibility: eligibility(manifest),
-        ...(options.repository.get(manifest.id) ? { installed: this.list().find((plugin) => plugin.id === manifest.id) } : {})
-      }));
+      return [...manifests.values()].filter((manifest) => eligibility(manifest).visible).map((manifest) => {
+        const installed = options.repository.get(manifest.id);
+        return {
+          manifest, eligibility: eligibility(manifest),
+          ...(installed && { installed: withActivity({ ...publicPlugin(installed), eligibility: eligibility(installed.manifest) }) }),
+          ...(installed && publicIds.has(manifest.id) && canAutoUpdate(installed, manifest) && { autoUpdateFromVersion: installed.version })
+        };
+      });
     },
     async suspend(id) {
       suspended.add(id);
@@ -297,7 +316,7 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
       }
     },
 
-    async update(id, version) {
+    async update(id, version, autoUpdateFromVersion) {
       if (closing) throw pluginError("plugin_unavailable", "Plugin host is shutting down");
       required(id);
       const current = updates.get(id);
@@ -305,8 +324,19 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
         if (current.version !== version) throw pluginError("conflict", "An update to another version is already pending");
         return current.promise;
       }
-      const entry = { status: "waiting" as "waiting" | "installing", version, promise: undefined as unknown as Promise<InstalledPlugin> };
+      const entry = { status: "waiting" as "waiting" | "installing", version, automatic: Boolean(autoUpdateFromVersion), promise: undefined as unknown as Promise<InstalledPlugin> };
       updates.set(id, entry);
+      const mayReactivate = (manifest: PluginManifest) =>
+        !entry.automatic || (!closing && !suspended.has(id) && eligibility(manifest).canUse);
+      const reactivate = async (plugin: PluginRecord, secrets: Record<string, string>): Promise<PluginRecord> => {
+        await activateContributions(plugin, secrets);
+        // A logout during activation sees the persisted disabled state and may not issue a suspension.
+        if (!mayReactivate(plugin.manifest)) {
+          await deactivateContributions(id);
+          return plugin;
+        }
+        return options.repository.setState(id, "active");
+      };
       entry.promise = Promise.resolve().then(async () => {
         let artifact: Awaited<ReturnType<PluginArtifactManager["install"]>> | undefined;
         let artifactHandled = false;
@@ -326,7 +356,15 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
         };
         try {
           await waitUntilIdle();
-          const previous = required(id);
+          if (autoUpdateFromVersion) {
+            // A grant-only/private release must never become an unattended installation.
+            const listed = await waitForPluginPromise(options.registry.list?.(shutdown.signal) ?? Promise.resolve([]), shutdown.signal);
+            const advertised = listed.filter(candidate => candidate.id === id).at(-1);
+            const installed = required(id);
+            if (installed.version !== autoUpdateFromVersion || !advertised || advertised.version !== version || !canAutoUpdate(installed, advertised)) {
+              throw pluginError("conflict", "Plugin is no longer eligible for this automatic update");
+            }
+          }
           const release = await waitForPluginPromise(options.registry.resolve(id, version, shutdown.signal), shutdown.signal);
           const manifest = PluginManifestSchema.parse(release.manifest);
           compatible(manifest);
@@ -338,6 +376,10 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
             throw pluginError("plugin_adapter_unsupported", `Unsupported plugin adapter: ${manifest.runtime.adapter}`);
           }
           assertEntitled(manifest);
+          const previous = required(id);
+          if (autoUpdateFromVersion && (previous.version !== autoUpdateFromVersion || !canAutoUpdate(previous, manifest))) {
+            throw pluginError("conflict", "Plugin is no longer eligible for this automatic update");
+          }
           if (previous.version === manifest.version) {
             if (!manifestsEqual(previous.manifest, manifest)) {
               throw pluginError("conflict", `Plugin release manifest changed: ${id}@${manifest.version}`);
@@ -373,9 +415,11 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
                 // Re-read after preparation/waiting: disable/configure may have completed.
                 const previous = required(id);
                 assertEntitled(manifest);
+                if (autoUpdateFromVersion && (previous.version !== autoUpdateFromVersion || !canAutoUpdate(previous, manifest))) {
+                  throw pluginError("conflict", "Plugin access or permissions changed while the update was downloading");
+                }
                 entry.status = "installing";
                 const artifact = stagedArtifact;
-                artifactHandled = true;
                 const approvedPermissions = previous.approvedPermissions.filter((approved) =>
                   manifest.permissions.some((declared) => permissionKey(approved) === permissionKey(declared))
                 );
@@ -386,12 +430,14 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
                   version: manifest.version,
                   manifest,
                   approvedPermissions,
-                  state: pendingApproval ? "pending_approval" : "disabled",
+                  state: pendingApproval ? "pending_approval" : entry.automatic && previous.state === "installed" ? "installed" : "disabled",
                   ...artifact
                 };
+                const needsReactivation = previous.state === "active" && !pendingApproval;
+                validateConfig(draft.manifest, draft.config);
+                const secrets = needsReactivation ? readSecrets(draft, options.secretStore) : {};
+                artifactHandled = true;
                 try {
-                  validateConfig(draft, draft.config);
-                  const secrets = pendingApproval ? {} : readSecrets(draft, options.secretStore);
                   if (previous.state === "active") {
                     options.repository.setState(id, "disabling");
                     await deactivateContributions(id);
@@ -403,9 +449,8 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
                     ...artifact
                   });
                   updated = options.repository.setApprovedPermissions(id, approvedPermissions);
-                  if (previous.state === "active" && !pendingApproval) {
-                    await activateContributions(updated, secrets);
-                    updated = options.repository.setState(id, "active");
+                  if (needsReactivation && mayReactivate(manifest)) {
+                    updated = await reactivate(updated, secrets);
                   }
                   if (artifact.rootPath !== previous.rootPath) await options.artifactManager.remove(previous);
                   return publicPlugin(updated);
@@ -421,10 +466,9 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
                   restored = options.repository.setApprovedPermissions(id, previous.approvedPermissions);
                   restored = options.repository.setConfig(id, previous.config);
                   let rollbackError: unknown;
-                  if (previous.state === "active") {
+                  if (previous.state === "active" && mayReactivate(restored.manifest)) {
                     try {
-                      await activateContributions(restored, readSecrets(restored, options.secretStore));
-                      options.repository.setState(id, "active");
+                      await reactivate(restored, readSecrets(restored, options.secretStore));
                     } catch (restoreError) {
                       rollbackError = restoreError;
                       options.repository.setState(id, "failed", `Update rollback failed: ${errorMessage(restoreError)}`);
@@ -462,11 +506,12 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
     },
 
     configure(id, input) {
+      if (automaticSwap(id)) throw pluginError("conflict", "Wait for the plugin update before changing its configuration");
       const plugin = required(id);
       if (plugin.state === "active" || plugin.state === "enabling" || plugin.state === "disabling") {
         throw pluginError("conflict", "Disable plugin before changing its configuration");
       }
-      validateConfig(plugin, input.config);
+      validateConfig(plugin.manifest, input.config);
       const allowedSecrets = declaredSecretKeys(plugin.manifest.permissions);
       for (const [key, secret] of Object.entries(input.secrets ?? {})) {
         if (!allowedSecrets.has(key)) {
@@ -479,6 +524,8 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
     },
 
     async approvePermissions(id, permissions) {
+      const swap = automaticSwap(id);
+      if (swap) await swap.catch(() => undefined);
       const plugin = required(id);
       const approved = permissions.map((permission) => PluginPermissionSchema.parse(permission));
       assertPermissionSubset(approved, plugin.manifest.permissions);
@@ -500,6 +547,8 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
     },
 
     async enable(id) {
+      const swap = automaticSwap(id);
+      if (swap) await swap.catch(() => undefined);
       if (closing) throw pluginError("plugin_unavailable", "Plugin host is shutting down");
       suspended.delete(id);
       const plugin = required(id);
@@ -510,7 +559,7 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
       if (!hasAllPermissions(plugin)) {
         throw pluginError("plugin_permission_denied", "Plugin permissions have not been approved");
       }
-      validateConfig(plugin, plugin.config);
+      validateConfig(plugin.manifest, plugin.config);
       const secrets = readSecrets(plugin, options.secretStore);
       options.repository.setDesiredEnabled(id, true);
       if (needsGateway(plugin) && options.gatewayReady && !gatewayAvailable) {
@@ -529,6 +578,8 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
     },
 
     async disable(id) {
+      const swap = automaticSwap(id);
+      if (swap) await swap.catch(() => undefined);
       const plugin = required(id);
       if (plugin.state !== "active" && plugin.state !== "enabling" && plugin.state !== "failed") {
         return publicPlugin(options.repository.setState(id, "disabled"));
@@ -544,6 +595,8 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
     },
 
     async uninstall(id) {
+      const swap = automaticSwap(id);
+      if (swap) await swap.catch(() => undefined);
       if (updates.has(id)) throw pluginError("conflict", "Wait for the pending plugin update before uninstalling");
       options.onSkillContentInvalidated?.(id);
       let plugin = required(id);
@@ -683,7 +736,7 @@ export function createPluginService(options: CreatePluginServiceOptions): Plugin
   // service, so uninstall -> disable cannot deadlock against its own queue.
   return { ...service,
     install: (id, version) => serial(id, () => service.install(id, version)),
-    update: (id, version) => service.update(id, version),
+    update: (id, version, autoUpdateFromVersion) => service.update(id, version, autoUpdateFromVersion),
     enable: id => {
       // Join before entering the lifecycle queue so concurrent callers share
       // failures as well as successes instead of silently starting a retry.
@@ -781,11 +834,20 @@ export function compareVersions(left: string, right: string): number {
   return 0;
 }
 
-function validateConfig(plugin: PluginRecord, config: Record<string, unknown>): void {
-  if (!plugin.manifest.configSchema) return;
+function acceptsInstalledConfig(manifest: PluginManifest, config: Record<string, unknown>): boolean {
+  try {
+    validateConfig(manifest, config);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateConfig(manifest: PluginManifest, config: Record<string, unknown>): void {
+  if (!manifest.configSchema) return;
   const ajv = new Ajv({ allErrors: true, strict: false });
   (addFormats as unknown as FormatsPlugin)(ajv);
-  const validate = ajv.compile(plugin.manifest.configSchema);
+  const validate = ajv.compile(manifest.configSchema);
   if (!validate(config)) {
     throw pluginError("plugin_invalid", `Invalid plugin config: ${validate.errors?.[0]?.message ?? "unknown error"}`);
   }

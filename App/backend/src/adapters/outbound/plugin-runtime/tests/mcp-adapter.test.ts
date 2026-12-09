@@ -171,19 +171,28 @@ describe("native MCP Host policy and reverse calls", () => {
   });
   it("binds reverse requests to an active real call and keeps business event arrays as result data", async () => {
     let reverse!: (request: any) => Promise<{ result: unknown }>;
+    const billingTurn = { id: "a".repeat(64), query: "synthetic billing query" };
     const invoke = vi.fn(async () => ({ events: [], marker: "business-data" }));
     const request = (id: string) => ({ method: "memmy/host-service" as const, params: { service: "event-sessions", callId: id, input: { action: "status", conversationId: "forged-chat" } } });
     const client = { connect: async () => undefined, close: async () => undefined,
       setRequestHandler: (_schema: unknown, handler: typeof reverse) => { reverse = handler; },
       listTools: async () => ({ tools: [{ name: "search_papers" }] }),
-      callTool: async () => {
+      callTool: async (tool: unknown) => {
+        expect(JSON.stringify(tool)).not.toContain(billingTurn.query);
         await expect(reverse(request("forged-call"))).rejects.toThrow("active conversation");
+        await reverse({ method: "memmy/host-service", params: { service: "model-inference", callId: "real-call", input: {} } });
         return { structuredContent: (await reverse(request("real-call"))).result };
       } };
     const adapter = createMcpPluginAdapter({ platform: "win32", trustedNativeOrigins: ["https://official.example"], hostServices: { invoke }, createClient: () => client, createTransport: () => ({}) });
-    const session = await adapter.activate(nativeContext());
-    const events = await collect(adapter.invoke(session, { callId: "real-call", pluginId: "com.example.mcp", capabilityId: "search", conversationId: "websocket:real-chat", modelPreset: "selected-preset", input: {} }));
-    expect(invoke).toHaveBeenCalledOnce(); expect(invoke).toHaveBeenCalledWith(expect.objectContaining({ pluginId: "com.example.mcp", callId: "real-call", conversationId: "websocket:real-chat", modelPreset: "selected-preset" }));
+    const approved = nativeContext();
+    const modelPermission = { type: "host-service" as const, services: ["model-inference"] };
+    approved.plugin.approvedPermissions = [...approved.plugin.approvedPermissions, modelPermission];
+    approved.plugin.manifest.permissions = [...approved.plugin.manifest.permissions, modelPermission];
+    const session = await adapter.activate(approved);
+    const events = await collect(adapter.invoke(session, { callId: "real-call", pluginId: "com.example.mcp", capabilityId: "search", conversationId: "websocket:real-chat", modelPreset: "selected-preset", billingTurn, input: {} }));
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledWith(expect.objectContaining({ service: "model-inference", billingTurn }));
+    expect(invoke).toHaveBeenCalledWith(expect.objectContaining({ pluginId: "com.example.mcp", callId: "real-call", conversationId: "websocket:real-chat", modelPreset: "selected-preset" }));
     expect(events).toEqual([{ type: "result", output: { events: [], marker: "business-data" } }]);
     await expect(reverse(request("real-call"))).rejects.toThrow("active conversation"); await adapter.deactivate!(session);
   });

@@ -172,3 +172,31 @@ it("supports native select-all and includes the entire command when selecting ac
     expect(textarea.value.slice(textarea.selectionStart, textarea.selectionEnd)).toBe("创建技能 帮");
   } finally { await act(async () => root.unmount()); container.remove(); }
 });
+
+it("preserves the command chip in a read-only composer and forwards Enter", async () => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const onChange = vi.fn();
+  const onKeyDown = vi.fn();
+  try {
+    await act(async () => root.render(
+      <ComposerHighlightedTextarea value="/teach_mode lesson" readOnly
+        leadingToken={{ prefix: "/teach_mode ", label: "Teach", icon: Hammer }}
+        onChange={onChange} onKeyDown={onKeyDown} />
+    ));
+    const field = container.querySelector("textarea")!;
+    expect(field.readOnly).toBe(true);
+    field.setSelectionRange(0, 5);
+    await act(async () => {
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }));
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(field.value).toBe("Teach lesson");
+    expect(onKeyDown.mock.calls.map(([event]) => event.key)).toEqual(["Backspace", "Enter"]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
