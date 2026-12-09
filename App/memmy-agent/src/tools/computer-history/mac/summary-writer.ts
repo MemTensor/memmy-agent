@@ -4,6 +4,8 @@ import { captureGapRecord, RECORDER_HEALTH_CODES, type CaptureGapRecord, type Re
 import { previousControlsAtPoint as projectPreviousControls } from "../win/native-event-adapter.js";
 
 export const MAX_EVIDENCE_CHARS = 12_000;
+// Refresh raw-backed archives when their durable evidence projection changes.
+export const RETENTION_EVIDENCE_VERSION = 2;
 
 // Compacting the event stream into activity arcs.
 //

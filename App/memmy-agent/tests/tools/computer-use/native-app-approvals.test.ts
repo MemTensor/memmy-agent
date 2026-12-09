@@ -126,6 +126,29 @@ describe('native app approval', () => {
     expect(store().allow(memmy)).toMatchObject([{ appId: memmy.appId }]);
   });
 
+  it.each([
+    { platform: 'darwin' as const, appId: 'com.apple.Terminal', displayName: 'Terminal' },
+    { platform: 'darwin' as const, appId: 'com.openai.codex', displayName: 'Codex' },
+    { platform: 'darwin' as const, appId: 'com.googlecode.iterm2', displayName: 'iTerm' },
+    ...['cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+      'wt', 'wt.exe', 'windowsterminal', 'windowsterminal.exe', 'chatgpt', 'chatgpt.exe',
+      'applicationframehost', 'applicationframehost.exe',
+      'microsoft.windowsterminal_8wekyb3d8bbwe!app', 'microsoft.windowsterminalpreview_8wekyb3d8bbwe!app']
+      .map(appId => ({ platform: 'win32' as const, appId, displayName: appId })),
+  ])('blocks protected $displayName even if a user would grant approval', async app => {
+    const listing = app.platform === 'darwin'
+      ? { content: [{ type: 'text', text: `${app.displayName} — ${app.appId} [running]` }] }
+      : windowsListing([{ appId: app.appId, displayName: app.displayName, processName: app.appId, pid: 2049 }]);
+    const selector = app.platform === 'darwin' ? app.appId : '2049';
+    expect(resolveNativeAppIdentity(listing, selector, app.platform)).toBeNull();
+    const ask = vi.fn().mockResolvedValue('allow-always');
+    const approvals = store();
+    await expect(new NativeAppApprovalGate(approvals, ask).authorize(app, turn('protected')))
+      .rejects.toBeInstanceOf(NativeAppApprovalDenied);
+    expect(ask).not.toHaveBeenCalled();
+    expect(approvals.list()).toEqual([]);
+  });
+
   it('asks before use, scopes allow-once and deny to a single user message', async () => {
     const ask = vi.fn().mockResolvedValueOnce('allow-once').mockResolvedValueOnce('deny');
     const approvals = store();
@@ -152,13 +175,13 @@ describe('native app approval', () => {
     expect(ask).toHaveBeenCalledTimes(2);
   });
 
-  it('fails closed for missing interactive context and protected terminal apps', async () => {
+  it('fails closed for missing interactive context and malformed app identities', async () => {
     const ask = vi.fn().mockResolvedValue('allow-always');
     const gate = new NativeAppApprovalGate(store(), ask);
     await expect(gate.authorize(calculator, null)).rejects.toBeInstanceOf(NativeAppApprovalDenied);
-    await expect(gate.authorize({ platform: 'darwin', appId: 'com.apple.Terminal', displayName: 'Terminal' },
+    await expect(gate.authorize({ platform: 'darwin', appId: '../Terminal', displayName: 'Terminal' },
       turn('first'))).rejects.toBeInstanceOf(NativeAppApprovalDenied);
-    await expect(gate.authorize({ platform: 'win32', appId: 'powershell', displayName: 'powershell' },
+    await expect(gate.authorize({ platform: 'win32', appId: 'powershell', displayName: '' },
       turn('first'))).rejects.toBeInstanceOf(NativeAppApprovalDenied);
     expect(ask).not.toHaveBeenCalled();
   });

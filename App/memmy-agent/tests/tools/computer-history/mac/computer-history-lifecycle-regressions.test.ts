@@ -61,6 +61,7 @@ afterEach(async () => {
     await instance.shutdown();
   }
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 

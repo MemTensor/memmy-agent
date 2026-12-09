@@ -114,7 +114,7 @@ export function createPluginModelInferenceService(options: CreatePluginModelInfe
             deadlineTimeout(call, options.timeoutMs ?? attemptInput.timeoutMs ?? DEFAULT_TIMEOUT_MS),
             attemptInput.timeoutMs ?? DEFAULT_TIMEOUT_MS
           );
-          return await infer(resolved, attemptInput, input.responseFormat, fetchImpl, timeoutMs, call.signal, call.pluginId === "literature-review");
+          return await infer(resolved, attemptInput, input.responseFormat, fetchImpl, timeoutMs, call);
         } catch (error) {
           lastError = error;
           // Some OpenAI-compatible gateways occasionally return an empty choice
@@ -144,6 +144,24 @@ export function createPluginModelInferenceService(options: CreatePluginModelInfe
   };
 }
 
+/** Throws the terminal quota error when an account gateway body reports used-up quota (40308, legacy 40309). */
+function throwIfMemmyAccountQuotaExhausted(body: unknown): void {
+  const envelope = record(body);
+  const error = record(envelope.error);
+  const code = String(error.memmy_code ?? envelope.memmy_code ?? envelope.code ?? error.code ?? "");
+  if (code === "40308" || code === "40309" || error.type === "insufficient_quota") {
+    throw serviceError("model_quota_exhausted", "Account Agent token quota is insufficient; replenish quota before resuming the saved task", false);
+  }
+}
+
+function parseJsonOrUndefined(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
 async function infer(
   resolved: Extract<ModelSelectionResolution, { ok: true }>,
   input: z.output<typeof ModelInferenceInputSchema>,
@@ -151,9 +169,9 @@ async function infer(
   requestedFormat: z.output<typeof ModelInferenceInputSchema>["responseFormat"],
   fetchImpl: typeof fetch,
   timeoutMs: number,
-  callerSignal?: AbortSignal,
-  literatureReview = false
+  call: PluginHostServiceCall
 ): Promise<PluginModelInferenceResult> {
+  const callerSignal = call.signal;
   const protocol = resolved.context.protocol;
   const maxTokens = input.maxOutputTokens ?? DEFAULT_OUTPUT_TOKENS;
   const controller = new AbortController();
@@ -162,10 +180,15 @@ async function infer(
   callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
   try {
     throwIfCallerAborted(callerSignal);
-    const request = requestForProtocol(resolved, input, maxTokens, controller.signal, literatureReview);
+    const request = requestForProtocol(resolved, input, maxTokens, controller.signal, call);
     // AbortSignal alone does not settle a transport that ignores cancellation.
     const response = await raceWithAbort(fetchImpl(request.url, request.init), controller.signal);
     if (!response.ok) {
+      // Keep accepting non-2xx quota envelopes as well as the compatibility
+      // HTTP 200 form below, so either gateway/client release order stays safe.
+      if (protocol === "memmy-account") {
+        throwIfMemmyAccountQuotaExhausted(await response.text().then(parseJsonOrUndefined, () => undefined));
+      }
       const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
       throw serviceError("model_inference_failed", `Current user model returned HTTP ${response.status}`, retryable);
     }
@@ -184,14 +207,7 @@ async function infer(
         true
       );
     }
-    if (protocol === "memmy-account") {
-      const envelope = record(body);
-      const error = record(envelope.error);
-      const code = String(envelope.code ?? error.code ?? "");
-      if (code === "40308" || code === "40309" || error.type === "insufficient_quota") {
-        throw serviceError("model_quota_exhausted", "Account Agent token quota is insufficient; replenish quota before resuming the saved task", false);
-      }
-    }
+    if (protocol === "memmy-account") throwIfMemmyAccountQuotaExhausted(body);
     const parsed = extractResponse(protocol, body);
     // An exhausted budget surfaces two ways, and a reasoning model reaches it
     // before writing anything: no content at all, or content cut mid-object.
@@ -259,11 +275,12 @@ function requestForProtocol(
   input: z.output<typeof ModelInferenceInputSchema>,
   maxTokens: number,
   signal: AbortSignal,
-  literatureReview = false
+  call: PluginHostServiceCall
 ): { url: string; init: RequestInit } {
   const { context, provider } = resolved;
+  const { billingTurn } = call;
   const headers = { "content-type": "application/json", ...(provider.extraHeaders ?? {}),
-    ...(literatureReview && context.protocol === "memmy-account" && context.model === "agent_chat"
+    ...(call.pluginId === "literature-review" && context.protocol === "memmy-account" && context.model === "agent_chat"
       ? { "X-Agent-Task": "literature-review" } : {}) };
   const common = { method: "POST", signal };
   const disableThinking = input.thinkingMode === "disabled";
@@ -356,7 +373,8 @@ function requestForProtocol(
     init: { ...common, headers: { ...headers, authorization: `Bearer ${provider.apiKey ?? ""}` }, body: JSON.stringify({
       model: context.model, messages: input.messages, ...tokenLimits,
       ...(!isOpenAiReasoningModel(modelSlug(context.model)) ? { temperature: input.temperature ?? 0.2 } : {}),
-      ...(input.responseFormat === "json" ? { response_format: { type: "json_object" } } : {}), ...extraBody
+      ...(input.responseFormat === "json" ? { response_format: { type: "json_object" } } : {}), ...extraBody,
+      ...(context.protocol === "memmy-account" && billingTurn ? { billingTurn } : {})
     }) }
   };
 }

@@ -82,6 +82,23 @@ interface PackageJson {
 }
 
 describe("desktop packaged runtime boundaries", () => {
+  it("migrates only the installed user's old Run command before the first login", () => {
+    const source = readFileSync(winUnsignedInstallerIncludePath, "utf8");
+    const install = source.split("!macro customInstall\n")[1]!.split("!macroend")[0]!;
+    expect(install).toMatch(/Call MemmyInstallLaunchProxy[\s\S]*Call MemmyMigrateLoginLaunchProxy/);
+    const migration = source.split("Function MemmyMigrateLoginLaunchProxy\n")[1]!.split("FunctionEnd")[0]!;
+    const runValue = 'HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${APP_ID}"';
+    expect(migration).toContain(`ReadRegStr $0 ${runValue}`);
+    // Electron writes each path inside quotes and escapes any literal quotes in an older argv element.
+    for (const [host, extension] of [["$2", "ps1"], ["$3", "vbs"]]) {
+      for (const arg of [`"$1.${extension}"`, `"\\"$1.${extension}\\""`]) {
+        expect(migration).toContain(`StrCmp $0 '${host} ${arg}'`);
+      }
+    }
+    expect(migration.match(/WriteReg[^\n]+/g)).toEqual([`WriteRegStr ${runValue} '$3 "$1.js"'`]);
+    expect(migration).not.toMatch(/DeleteReg|StartupApproved/);
+  });
+
   it("keeps the public migration runner behind one Agent startup entry", () => {
     const runtimeServices = readFileSync(runtimeServicesPath, "utf8");
     const backendSource = readFileSync(backendSourcePath, "utf8");
@@ -303,7 +320,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(source).not.toContain('memory/node_modules/@memmy/local-api-contracts');
     expect(source).not.toContain('memory/node_modules/@memmy/migrations');
     expect(source).toContain('cp -R "$MEMORY_DIR/dist/viewer" "$RUNTIME_DIR/memory/dist/viewer"');
-    expect(source).toContain('cp -R "$MEMORY_DIR/adapters" "$RUNTIME_DIR/memory/adapters"');
+    expect(source).toContain('cp -R "$MEMORY_DIR/dist/adapters" "$RUNTIME_DIR/memory/adapters"');
     expect(source).toContain('node "$ROOT_DIR/scripts/internal/win/create-memory-runtime-manifest.mjs" \\');
     expect(manifestSource).toContain("protocolVersion: 1");
     expect(source.indexOf("run build -w @memmy/local-api-contracts")).toBeLessThan(
@@ -992,9 +1009,13 @@ describe("desktop packaged runtime boundaries", () => {
     expect(includeSource).not.toContain("ChrW(&H6B63)");
     expect(includeSource).not.toContain("Please open Memmy again in a moment.");
     expect(includeSource).toContain("$$appExe = [IO.File]::ReadAllText((Join-Path $$PSScriptRoot 'MemmyLauncher.path'), [Text.Encoding]::Unicode)");
-    expect(includeSource).not.toContain("WScript");
+    expect(includeSource).toContain('File /oname=MemmyLauncher.js "${BUILD_RESOURCES_DIR}\\MemmyLauncher.js"');
     expect(includeSource).toContain('StrCpy $3 "$newStartMenuLink"');
-    expect(includeSource).toContain('CreateShortCut "$3" "$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe"');
+    const shortcutCommands = includeSource.split("!macro MemmyPointShortcutsToLaunchProxy")[1]!.split("!macroend")[0]!;
+    expect(shortcutCommands).toContain('StrCpy $1 "$0\\MemmyLauncher.js"');
+    expect(shortcutCommands.match(/CreateShortCut[^\n]+/g)).toEqual(Array(2).fill(
+      'CreateShortCut "$3" "$SYSDIR\\wscript.exe" "$\\"$1$\\"" "$2" 0 "" "" "${APP_DESCRIPTION}"'
+    ));
     expect(includeSource).toContain('Push "no-desktop-shortcut"');
     expect(includeSource).toContain('StrCmp $keepShortcuts "false" memmy_point_new_desktop_shortcut');
     expect(includeSource).toContain("StrCmp $oldDesktopLink $newDesktopLink memmy_point_existing_new_desktop_shortcut");
@@ -1776,7 +1797,7 @@ describe("desktop packaged runtime boundaries", () => {
     expect(source).not.toContain('if [ ! -x "$AGENT_DIR/node_modules/.bin/tsc" ]');
     expect(source).toContain('cp -R "$MEMORY_DIR/dist/src" "$RUNTIME_DIR/memory/dist/src"');
     expect(source).toContain('cp -R "$MEMORY_DIR/dist/viewer" "$RUNTIME_DIR/memory/dist/viewer"');
-    expect(source).toContain('cp -R "$MEMORY_DIR/adapters" "$RUNTIME_DIR/memory/adapters"');
+    expect(source).toContain('cp -R "$MEMORY_DIR/dist/adapters" "$RUNTIME_DIR/memory/adapters"');
     expect(source).toContain(
       'npm install --prefix "$RUNTIME_DIR/memory" --package-lock-only --ignore-scripts --install-links --os=darwin --cpu="$TARGET_CPU"'
     );

@@ -1,6 +1,9 @@
 /** Src module. */
 import { RuntimeConfigSchema, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import YAML from "yaml";
+import { DEFAULT_MEMORY_URL, MEMORY_CONNECTION_ENV_ALIASES, resolveMemoryConnection, sameHttpOrigin } from "@memmy/agent-source-core/memory-connection";
 import { removeLegacyKnowledgeCredentials } from "@memmy/knowledge";
 import type { AddressInfo } from "node:net";
 import { createDefaultAgentAdapterRegistry, type AgentAdapterRegistry } from "./adapters/outbound/agent-adapter/index.js";
@@ -27,7 +30,14 @@ import { createLocalApiServer } from "./adapters/inbound/local-api/server.js";
 import { createBackendServices, createCatalogAgentTaskModelResolver, type BootstrapScenario } from "./services/index.js";
 import { migrateLegacyCollabInstructions } from "./services/collab-instructions-service.js";
 import { createCollabCloudRequest, createCollabService } from "./services/collab-service.js";
+import { createCollabAssistService } from "./services/collab-assist-service.js";
+import { createAcpAssistRunner, createAssistRunner } from "./services/assist/runner.js";
+import { createMemmyAssistRunner } from "./services/assist/memmy-runner.js";
+import { MEMMY_SOURCE_ID, assistAsksForApproval, assistRunnable } from "./services/assist/recipes.js";
+import { createAssistReviewer } from "./services/assist/review.js";
+import { assistEnv } from "./services/assist/shell-env.js";
 import { createLocalSessionReader } from "./adapters/outbound/agent-source/session-reference/local-session-reader.js";
+import { codexSessionFileFor } from "./adapters/outbound/agent-source/session-reference/session-metadata/codex-index.js";
 import { createBuiltinAgentSourceRegistry } from "./services/builtin-agent-source-registry.js";
 import { defaultCollabHome, refreshCollabAgentSkills } from "./services/collab-added-agents.js";
 import { createCollabAgentAccessService } from "./services/collab-agent-access-service.js";
@@ -90,6 +100,7 @@ export interface CreateLocalBackendOptions {
   memoryReady?: Promise<void>;
   /** Desktop install fingerprint. */
   desktopInstallFingerprint?: string;
+  desktopVersion?: string;
   /** Login channel supported by the current desktop package. */
   accountChannel?: AccountChannel;
   /** Running Agent Gateway client; when present, refreshes MCP after startup config writes. */
@@ -118,6 +129,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
   const appStateStore = createAppStateStore({ databasePath: options.databasePath });
   let server: Awaited<ReturnType<typeof createLocalApiServer>> | null = null;
   let collabSyncTimer: ReturnType<typeof setInterval> | undefined;
+  /** The member-assist poller, stopped together with the backend. */
+  let collabAssistTimer: (() => void) | undefined;
   let pluginService: PluginService | null = null;
   let pluginLifecycle: import("./services/index.js").BackendServices["pluginLifecycle"];
   let mcpBridgeRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -149,15 +162,21 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     });
     await ensureMemoryScanPreferences(
       memmyConfigPath,
-      appStateStore.repositories.bootstrap.getScanPreferences()
+      appStateStore.repositories.bootstrap.getScanPreferences(),
+      appStateStore.repositories.bootstrap.getOnboardingState().scanPermission
     );
     const scanPreferencesStore = createMemoryScanPreferencesStore(memmyConfigPath);
+    // Recover a permission save interrupted between config publication and DB update.
+    const scanPermission = scanPreferencesStore.getScanPermission();
+    if (scanPermission !== undefined && scanPermission !== appStateStore.repositories.bootstrap.getOnboardingState().scanPermission) {
+      appStateStore.repositories.bootstrap.updateOnboarding({ scanPermission });
+    }
 
     const permissionManager = createPermissionManager({
       appStateStore,
       runtimeToken: options.localToken
     });
-    const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env);
+    const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env, memmyConfigPath);
     const memmyConfigWriter = createMemmyConfigWriter({
       configPath: memmyConfigPath,
       accountChannel: options.accountChannel
@@ -176,7 +195,8 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     const cloudConfig = resolveCloudClientConfig(process.env);
     const cloudClient = options.cloudClient ?? createDefaultCloudClient(
       cloudConfig,
-      tryGetInstallationId(appStateStore)
+      tryGetInstallationId(appStateStore),
+      options.desktopVersion
     );
     const agentAdapterRegistry =
       options.agentAdapterRegistry ??
@@ -267,8 +287,9 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     const localToken = await permissionManager.getRuntimeToken();
     const composioMcpToken = `mmt_${randomBytes(32).toString("base64url")}`;
     await removeLegacyKnowledgeCredentials(memmyConfigPath);
-    // 老版本把协作项目的云端指令镜像在本机项目指令文件里。搬到协作侧自己的文件后从老文件删掉，
-    // 否则同一段指令会被两个钩子各注入一次。
+    // Older versions mirrored a collaboration project's cloud instructions into the local project instructions file.
+    // After the move to the collaboration side's own file they are deleted from the old file, otherwise the same
+    // instructions would be injected twice, once by each hook.
     const legacyInstructions = await services.projectInstructions.snapshot();
     const legacyCloudEntries = Object.entries(legacyInstructions.projects)
       .filter(([, entry]) => entry.origin === "cloud" && Boolean(entry.cloudProjectId))
@@ -297,32 +318,37 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     /** Reads the login mode on every call: switching between account and API Key takes effect without a restart. */
     const userMode = () => appStateStore.repositories.bootstrap.getAppSettings().userMode;
     /**
-     * 协作项目只在账号模式可用。API Key 模式（byok）不连接云端，但上一次登录留下的凭据还在这台机器上，
-     * 不在这里挡住的话，项目与成员会在纯本地环境里出现。知识库不按这条处理：它有自己的账号会话语义。
+     * Collaboration projects are available in account mode only. API Key mode (byok) does not reach the cloud, but
+     * credentials left behind by a previous sign-in are still on this machine, so without this check projects and
+     * members would appear in a purely local environment. Knowledge bases are not handled this way: they have their
+     * own account session semantics.
      */
     const getCollabAccount = () => (userMode() === "byok" ? null : getCloudAccount());
     /**
-     * 用户添加的 Agent 只装 memmy-project，Memmy 不读它们的任务记录，所以这里只用内置来源；
-     * 启动时顺手把它们的技能刷到当前版本。
+     * Agents added by the user only get memmy-project installed, and Memmy does not read their task records, so only
+     * the built-in sources are used here; their skills are refreshed to the current version during startup.
      */
     const collabHome = defaultCollabHome();
     const collabAgentRegistry = createBuiltinAgentSourceRegistry();
     /**
-     * 在其他 Agent 中使用协作项目的授权。读取任务、安装 `memmy-project` 都看这一份：
-     * 未授权时本机任务读取器一个适配器也不给，根本就不去扫它们的记录。
+     * The authorization to use collaboration projects in other agents. Both reading tasks and installing
+     * `memmy-project` consult it: when it is not granted, the local session reader is given no adapter at all and
+     * never scans their records.
      */
     const collabAgentAccess = createCollabAgentAccessService({
       homeDirectory: collabHome,
       skillDistributionService: services.skillDistribution,
       sourceRegistry: collabAgentRegistry
     });
-    // 用户自己添加的 Agent 不在授权范围里：添加它们本身就是那一下授权，启动时照旧刷到当前版本。
+    // Agents added by the user are outside this authorization: adding them is itself the grant, so their skills are
+    // refreshed to the current version as usual at startup.
     void refreshCollabAgentSkills({ homeDirectory: collabHome }).then((updated) => {
       if (updated > 0) console.log(`Refreshed the memmy-project skill of ${updated} added agent(s)`);
     }).catch((error: unknown) => {
       console.warn(`Refreshing added agents' skills did not complete: ${error instanceof Error ? error.message : String(error)}`);
     });
-    // 内置 Agent 看协作项目的授权：授权还在时给新出现的 Agent 补装，未授权时什么也不写。
+    // Built-in agents follow the collaboration project authorization: while it is granted, agents that appear later
+    // get the install too; without it nothing is written.
     void collabAgentAccess.read()
       .then(async (access) => (access.granted ? await collabAgentAccess.install() : null))
       .then((result) => {
@@ -339,30 +365,110 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       // The backend reads this machine's agent sessions itself, so association works without the Memory service.
       localSessions: createLocalSessionReader({
         registry: collabAgentRegistry,
-        // 未授权时一个都不读；关掉的 Agent 也不进入扫描范围，而不是读完再筛。
+        // None are read without authorization; a disabled agent also stays out of the scan scope rather than being
+        // filtered after the read.
         adapters: async () => {
           const allowed = new Set(await collabAgentAccess.readableSourceIds());
           return collabAgentRegistry.list().filter((adapter) => allowed.has(adapter.descriptor.sourceId));
         },
-        // 读一份存储是几秒的同步解析：挪到别的线程去读，同时进来的发消息、切页面、同步就不必等它读完。
-        offloadScan: createSessionScanOffload()
+        // Reading one store is a multi-second synchronous parse: moving it to another thread means messages, page
+        // switches and syncs that arrive meanwhile do not wait for it.
+        offloadScan: createSessionScanOffload(),
+        // An upload needs the body: Codex's index database knows where the session file is, so that one file is read
+        // directly (compressed ones included) instead of scanning the whole history.
+        locateSessionFile: async (sourceId, conversationId) => {
+          if (sourceId !== "codex") return null;
+          const adapter = collabAgentRegistry.get(sourceId);
+          return adapter ? codexSessionFileFor(adapter, conversationId) : null;
+        }
       }),
       agentAccess: () => collabAgentAccess.read(),
       ...(process.env.MEMMY_SESSION_LINK_BASE_URL?.trim() ? { linkBaseUrl: process.env.MEMMY_SESSION_LINK_BASE_URL.trim() } : {}),
-      // 协作项目的指令存在协作侧自己的文件里，与本机项目的项目指令互不影响。
+      // Collaboration project instructions live in the collaboration side's own file and never affect a local
+      // project's instructions.
       collabInstructions: services.collabInstructions,
-      // 只在一个方向上写：停止共享时把背景与规范写回创建者的本机项目。
+      // Written in one direction only: stopping sharing writes the background and conventions back to the creator's
+      // local project.
       projectInstructions: services.projectInstructions
     });
     // Groups associated with an online project pick up new sessions, and associated sessions their new turns.
     collabSyncTimer = setInterval(() => {
-      // API Key 模式不连接云端：没有账号就没有可同步的协作项目，定时任务也就不必去试。
+      // API Key mode does not reach the cloud: with no account there is no collaboration project to sync, so the
+      // scheduled job need not try.
       if (userMode() === "byok") return;
       void collab.syncLinkedSessions().catch((error: unknown) => {
         console.warn(`Online project sync did not complete: ${error instanceof Error ? error.message : String(error)}`);
       });
     }, COLLAB_SYNC_INTERVAL_MS);
     collabSyncTimer.unref();
+    /**
+     * Member assist: the executor polls its inbox, brings up the agent the other side chose, and delivers the result
+     * back; the requester's requests and its waiting for results live here too. It uses the same cloud signing as
+     * collaboration projects. The first choice an executor can make is Memmy itself (creating one task under the
+     * corresponding project to run it), followed by the agents this computer can run (command lines are looked up
+     * from the launch recipe, and adapters that need one use their own); those switched off one by one under "Use
+     * collaboration projects in other agents" are not listed. Tiers and defaults are computed per project in
+     * collab-assist-service.
+     */
+    const memmyAgentAdmin = options.memmyAgentAdminClient;
+    const memmyCanAssist = Boolean(memmyAgentAdmin?.startAssistRun && memmyAgentAdmin.readAssistRun);
+    const collabAssist = createCollabAssistService({
+      cloud: createCollabCloudRequest({ cloudBaseUrl: cloudConfig.baseUrl, getAccount: getCollabAccount, userMode }),
+      userMode,
+      projectDirectory: async (projectId: string, projectName?: string) =>
+        (await collab.ensureWorkingDirectory(projectId, projectName)).localDirectory ?? null,
+      agents: async () => {
+        const view = await collabAgentAccess.view();
+        // The check uses an environment with the login shell's PATH added: a packaged Memmy process has no Homebrew
+        // or nvm directories in PATH, so judging by the process PATH would call someone who installed a command line
+        // unavailable (see services/assist/shell-env).
+        // Only runnable agents appear: a data directory or installed collaboration components do not mean it can be
+        // started (Pi has a data directory but no command line).
+        const assistEnvironment = assistEnv();
+        const external = view.agents
+          .filter((agent) => agent.enabled && agent.available && assistRunnable(agent.sourceId, assistEnvironment))
+          .map((agent) => ({ sourceId: agent.sourceId, name: agent.name, available: true }));
+        return memmyCanAssist
+          ? [{ sourceId: MEMMY_SOURCE_ID, name: "Memmy", available: true }, ...external]
+          : external;
+      },
+      // Usage of each agent in this machine's link records: the ones linked inside this project come first.
+      agentUsage: (projectId: string) => collab.agentUsage(projectId),
+      // Only the executor's review is left: it uses the "agent task model" of her own local account, that is, her own
+      // quota. The requester only looks up keys by rule and never calls a model.
+      reviewer: createAssistReviewer({
+        resolveModel: async () =>
+          (await createCatalogAgentTaskModelResolver(appStateStore, memmyConfigWriter).getAgentTaskModel()) ?? null
+      }),
+      // Whether the agent asks for approval while executing: this decides whether a time-limited grant can run it
+      // automatically (an agent that never asks for approval must be reviewed by her first).
+      agentAsksForApproval: assistAsksForApproval,
+      runner: createAssistRunner({
+        acp: createAcpAssistRunner(),
+        memmy: createMemmyAssistRunner({
+          client: memmyAgentAdmin ?? {},
+          localProjectId: (projectId) => collab.localProjectIdFor(projectId)
+        })
+      }),
+      // A request started inside a Memmy task: once the result comes back it is delivered into that task, and Memmy
+      // continues the analysis.
+      ...(memmyAgentAdmin?.deliverAssistResult
+        ? { deliverResult: (input: { chatId: string; content: string }) => memmyAgentAdmin.deliverAssistResult!(input) }
+        : {}),
+      // The reply of Memmy's turn after the result was delivered back: recorded into the assist session as "the reply
+      // the requester's agent got".
+      ...(memmyAgentAdmin?.readAssistRun
+        ? {
+            readDeliveryReply: async (chatId: string) => {
+              const run = await memmyAgentAdmin.readAssistRun!(chatId);
+              return run ? { status: run.status, reply: run.reply } : null;
+            }
+          }
+        : {})
+    });
+    // Polling runs in the backend: the inbox is checked every 5 seconds, and a request under a valid time-limited
+    // grant starts executing right away.
+    collabAssistTimer = collabAssist.start();
     server = createLocalApiServer({
       knowledge: {
         baseUrl: cloudConfig.baseUrl,
@@ -370,6 +476,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       },
       collab,
       collabAgentAccess,
+      collabAssist,
       projectDirectory: createProjectDirectoryService(),
       permissionManager,
       services,
@@ -479,6 +586,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       },
       async close() {
         clearInterval(collabSyncTimer);
+        collabAssistTimer?.();
         await stopMcpBridgeWrites();
         try {
           await boundServer.close();
@@ -491,6 +599,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     };
   } catch (error) {
     clearInterval(collabSyncTimer);
+    collabAssistTimer?.();
     await stopMcpBridgeWrites();
     await server?.close().catch(() => undefined);
     if (pluginLifecycle) await pluginLifecycle.close();
@@ -548,11 +657,12 @@ async function reloadAgentMcp(client: MemmyAgentAdminClient | undefined): Promis
  * @param config the Cloud HTTP configuration.
  * @returns an HTTP CloudClient pointing at the real cloud account service.
  */
-function createDefaultCloudClient(config: CloudClientConfig, deviceId?: string): CloudClient {
+function createDefaultCloudClient(config: CloudClientConfig, deviceId?: string, desktopVersion?: string): CloudClient {
   return createHttpCloudClient({
     baseUrl: config.baseUrl,
     timeoutMs: config.timeoutMs,
-    deviceId
+    deviceId,
+    desktopVersion
   });
 }
 
@@ -564,15 +674,30 @@ function tryGetInstallationId(appStateStore: ReturnType<typeof createAppStateSto
   }
 }
 
-export function readMemoryLayerConfig(env: NodeJS.ProcessEnv): MemoryLayerConfig | null {
-  const baseUrl = (env.MEMMY_MEMORY_LAYER_URL ?? env.MEMMY_MEMORY_URL ?? env.MEMORY_SERVICE_URL)?.trim();
-  if (!baseUrl) {
-    return null;
-  }
+const MEMORY_LAYER_ENV_ALIASES = [
+  ["MEMMY_MEMORY_LAYER_URL", "MEMMY_MEMORY_LAYER_TOKEN"],
+  ...MEMORY_CONNECTION_ENV_ALIASES
+] as const;
 
+export function readMemoryLayerConfig(env: NodeJS.ProcessEnv, configPath = env.MEMMY_CONFIG): MemoryLayerConfig | null {
+  const baseUrl = MEMORY_LAYER_ENV_ALIASES.map(([url]) => env[url]?.trim()).find(Boolean);
+  if (!baseUrl) return null;
+
+  let fileEndpoint = DEFAULT_MEMORY_URL;
+  let fileToken: string | undefined;
+  if (configPath) {
+    try {
+      const memory = YAML.parse(readFileSync(configPath, "utf8"))?.memmyMemory;
+      fileEndpoint = memory?.storage?.endpoint || memory?.endpoint || DEFAULT_MEMORY_URL;
+      fileToken = memory?.storage?.token || memory?.token;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  const { token } = resolveMemoryConnection(fileEndpoint, fileToken, env, baseUrl, MEMORY_LAYER_ENV_ALIASES);
   return {
     baseUrl,
-    token: env.MEMMY_MEMORY_LAYER_TOKEN ?? env.MEMMY_MEMORY_TOKEN ?? env.MEMORY_SERVICE_TOKEN ?? "",
+    token: token ?? "",
     timeoutMs: Number.parseInt(env.MEMMY_MEMORY_LAYER_TIMEOUT_MS ?? String(DEFAULT_MEMORY_LAYER_TIMEOUT_MS), 10),
     maxRetries: Number.parseInt(env.MEMMY_MEMORY_LAYER_MAX_RETRIES ?? "3", 10)
   };
@@ -584,10 +709,15 @@ export function readMemoryLayerConfig(env: NodeJS.ProcessEnv): MemoryLayerConfig
  * Memory is a process boundary: Desktop always talks to it over HTTP and never
  * reads the service-owned SQLite database.
  */
-function createDefaultMemoryClient(env: NodeJS.ProcessEnv): MemoryClient {
-  const memoryLayerConfig = readMemoryLayerConfig(env);
+function createDefaultMemoryClient(env: NodeJS.ProcessEnv, configPath: string): MemoryClient {
+  const memoryLayerConfig = readMemoryLayerConfig(env, configPath);
   if (memoryLayerConfig) {
-    return createHttpMemoryClient(memoryLayerConfig);
+    return createHttpMemoryClient(memoryLayerConfig, {
+      resolveToken: () => {
+        const current = readMemoryLayerConfig(env, configPath);
+        return current && sameHttpOrigin(memoryLayerConfig.baseUrl, current.baseUrl) ? current.token : undefined;
+      }
+    });
   }
 
   throw new Error("MEMMY_MEMORY_LAYER_URL is required");

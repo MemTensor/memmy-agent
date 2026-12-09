@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { cachedStatement } from "./cached-statement.js";
 import {
   jobPolicyRegistry, JOB_POLICY_VERSION, QUEUE_LANES,
   type QueueLane, UnknownJobPolicyError
@@ -47,13 +48,10 @@ export interface PolicyRefreshResult {
 
 /** A metadata projection and read-only candidate adapter; never claims or completes jobs. */
 export class QueueSchedulingStore {
-  // Cache statements, never eligibility results; each store owns one connection.
-  private readonly eligibilityStatements = new Map<string, Database.Statement>();
-
   constructor(private readonly db: Database.Database) {}
 
   getDeadlineRevision(): { revision: number; rescanRevision: number } {
-    return this.db.prepare("SELECT revision, rescan_revision AS rescanRevision FROM worker_deadline_revision WHERE singleton = 1")
+    return cachedStatement(this.db, "SELECT revision, rescan_revision AS rescanRevision FROM worker_deadline_revision WHERE singleton = 1")
       .get() as { revision: number; rescanRevision: number };
   }
 
@@ -63,7 +61,7 @@ export class QueueSchedulingStore {
 
   isPendingCandidate(candidate: SchedulingCandidate): boolean {
     const table = candidate.queue === "main" ? "evolution_jobs" : "embedding_retry_queue";
-    return !!this.db.prepare(`SELECT 1 FROM ${table} WHERE id = ? AND enqueue_seq = ?
+    return !!cachedStatement(this.db, `SELECT 1 FROM ${table} WHERE id = ? AND enqueue_seq = ?
       AND ${activePolicyPredicate(table)}`).get(candidate.id, candidate.enqueueSeq);
   }
 
@@ -72,19 +70,7 @@ export class QueueSchedulingStore {
       : retryQueueEligibility(Date.parse(at), options.targetMemoryIds);
     const table = candidate.queue === "main" ? "evolution_jobs" : "embedding_retry_queue q";
     const sql = `SELECT 1 FROM ${table} WHERE ${condition.sql} AND id = ? AND enqueue_seq = ?`;
-    let statement = this.eligibilityStatements.get(sql);
-    if (statement) {
-      this.eligibilityStatements.delete(sql);
-    } else {
-      statement = this.db.prepare(sql);
-      // Filters can produce different placeholder counts. Keep the cache bounded.
-      if (this.eligibilityStatements.size >= 32) {
-        const oldest = this.eligibilityStatements.keys().next().value;
-        if (oldest !== undefined) this.eligibilityStatements.delete(oldest);
-      }
-    }
-    this.eligibilityStatements.set(sql, statement);
-    return !!statement.get(...condition.params, candidate.id, candidate.enqueueSeq);
+    return !!cachedStatement(this.db, sql).get(...condition.params, candidate.id, candidate.enqueueSeq);
   }
 
   readSnapshot<T>(read: () => T): T {
@@ -117,11 +103,11 @@ export class QueueSchedulingStore {
         for (;;) {
           const remaining = limit === undefined ? 200 : Math.min(200, limit - result.refreshed);
           if (remaining === 0) {
-            if (active && this.db.prepare(`SELECT 1 FROM ${table} q INDEXED BY ${pendingPolicyIndex(table, active)}
+            if (active && cachedStatement(this.db, `SELECT 1 FROM ${table} q INDEXED BY ${pendingPolicyIndex(table, active)}
               WHERE ${predicate} LIMIT 1`).get()) result.hasMore = true;
             break;
           }
-          const rows = this.db.prepare(`SELECT q.id, q.queue_lane AS previous_queue_lane, q.policy_promotion, q.status,
+          const rows = cachedStatement(this.db, `SELECT q.id, q.queue_lane AS previous_queue_lane, q.policy_promotion, q.status,
             ${queue === "main" ? "q.job_type, q.payload_json" : "'embedding_retry' AS job_type, '{}' AS payload_json"},
             m.agent_id, m.memory_layer, m.tags_json,
             json_extract(m.properties_json, '$.internal_info.plugin_algorithm') AS plugin_algorithm,
@@ -167,7 +153,7 @@ export class QueueSchedulingStore {
           : retry.sql;
         const parameters = queue === "main" ? main.params : retry.params;
         if (input.maxRows === 0) {
-          const found = this.db.prepare(`SELECT 1 FROM ${table} q INDEXED BY ${pendingPolicyIndex(table)}
+          const found = cachedStatement(this.db, `SELECT 1 FROM ${table} q INDEXED BY ${pendingPolicyIndex(table)}
             WHERE ${pendingPolicyPredicate} AND (${ready}) LIMIT 1`)
             .get(...parameters);
           if (found) { result.hasMore = true; return result; }
@@ -176,7 +162,7 @@ export class QueueSchedulingStore {
         for (;;) {
           const remaining = input.maxRows === undefined ? 200 : Math.min(200, input.maxRows - result.refreshed);
           if (remaining === 0) { result.hasMore = true; return result; }
-          const rows = this.db.prepare(`SELECT q.id, q.queue_lane AS previous_queue_lane, q.policy_promotion, q.status,
+          const rows = cachedStatement(this.db, `SELECT q.id, q.queue_lane AS previous_queue_lane, q.policy_promotion, q.status,
             ${queue === "main" ? "q.job_type, q.payload_json" : "'embedding_retry' AS job_type, '{}' AS payload_json"},
             m.agent_id, m.memory_layer, m.tags_json,
             json_extract(m.properties_json, '$.internal_info.plugin_algorithm') AS plugin_algorithm,
@@ -197,7 +183,7 @@ export class QueueSchedulingStore {
     try {
       const table = queue === "main" ? "evolution_jobs" : "embedding_retry_queue";
       const target = queue === "main" ? "q.target_memory_id" : "q.target_id";
-      const row = this.db.prepare(`SELECT q.id, q.queue_lane AS previous_queue_lane, q.policy_promotion, q.status,
+      const row = cachedStatement(this.db, `SELECT q.id, q.queue_lane AS previous_queue_lane, q.policy_promotion, q.status,
         ${queue === "main" ? "q.job_type, q.payload_json" : "'embedding_retry' AS job_type, '{}' AS payload_json"},
         m.agent_id, m.memory_layer, m.tags_json,
         json_extract(m.properties_json, '$.internal_info.plugin_algorithm') AS plugin_algorithm,
@@ -250,7 +236,7 @@ export class QueueSchedulingStore {
       policy = { queueLane: "unregistered", resourceClass: "unregistered",
         basePriority: 0, policyVersion: JOB_POLICY_VERSION };
     }
-    const updated = this.db.prepare(`UPDATE ${table} SET queue_lane = ?, resource_class = ?, base_priority = ?, policy_version = ?, policy_promotion = ? WHERE id = ?`)
+    const updated = cachedStatement(this.db, `UPDATE ${table} SET queue_lane = ?, resource_class = ?, base_priority = ?, policy_version = ?, policy_promotion = ? WHERE id = ?`)
       .run(policy.queueLane, policy.resourceClass, policy.basePriority, policy.policyVersion, promotion, row.id);
     if (updated.changes > 0 && row.previous_queue_lane !== null) {
       // Do not invalidate deep scans for ordinary new imports. An existing row
@@ -262,14 +248,14 @@ export class QueueSchedulingStore {
   }
 
   pendingPolicyCount(): number {
-    return Number((this.db.prepare(`SELECT
+    return Number((cachedStatement(this.db, `SELECT
       (SELECT COUNT(*) FROM evolution_jobs INDEXED BY ${pendingPolicyIndex("evolution_jobs")} WHERE ${pendingPolicyPredicate}) +
       (SELECT COUNT(*) FROM embedding_retry_queue INDEXED BY ${pendingPolicyIndex("embedding_retry_queue")} WHERE ${pendingPolicyPredicate}) AS n`)
       .get() as { n: number }).n);
   }
 
   unregisteredPolicyCount(): number {
-    return Number((this.db.prepare(`SELECT
+    return Number((cachedStatement(this.db, `SELECT
       (SELECT COUNT(*) FROM evolution_jobs WHERE queue_lane = 'unregistered') +
       (SELECT COUNT(*) FROM embedding_retry_queue WHERE queue_lane = 'unregistered') AS n`)
       .get() as { n: number }).n);
@@ -304,7 +290,7 @@ export class QueueSchedulingStore {
     const laneFilter = includeUnknown ? "queue_lane IN (?, 'unregistered')" : "queue_lane = ?";
     const after = input.afterEnqueueSeq ?? 0;
     if (input.queue === "main") {
-      const rows = this.db.prepare(`SELECT id, job_type, queue_lane, enqueue_seq, base_priority, first_queued_at FROM evolution_jobs
+      const rows = cachedStatement(this.db, `SELECT id, job_type, queue_lane, enqueue_seq, base_priority, first_queued_at FROM evolution_jobs
         WHERE ${main.sql} AND ${laneFilter} AND policy_version = ? AND enqueue_seq > ?
         ORDER BY enqueue_seq LIMIT ?`).all(...main.params, input.lane, JOB_POLICY_VERSION, after, limit) as Array<{
           id: string; job_type: string; queue_lane: QueueLane | "unregistered"; enqueue_seq: number; base_priority: number; first_queued_at: string | null
@@ -314,7 +300,7 @@ export class QueueSchedulingStore {
         enqueueSeq: row.enqueue_seq, basePriority: row.base_priority, firstQueuedAt: row.first_queued_at,
         ...(row.queue_lane === "unregistered" ? { unregistered: true } : {}) }));
     }
-    const retries = this.db.prepare(`SELECT q.id, q.queue_lane, q.enqueue_seq, q.base_priority, q.first_queued_at FROM embedding_retry_queue q
+    const retries = cachedStatement(this.db, `SELECT q.id, q.queue_lane, q.enqueue_seq, q.base_priority, q.first_queued_at FROM embedding_retry_queue q
       WHERE ${retry.sql} AND q.${laneFilter} AND q.policy_version = ? AND q.enqueue_seq > ?
       ORDER BY q.enqueue_seq LIMIT ?`).all(...retry.params, input.lane, JOB_POLICY_VERSION, after, limit) as Array<{
         id: string; queue_lane: QueueLane | "unregistered"; enqueue_seq: number; base_priority: number; first_queued_at: string | null

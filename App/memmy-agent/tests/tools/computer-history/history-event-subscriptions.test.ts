@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ComputerHistoryDemoService } from "../../../src/tools/computer-history/mac/computer-history-api.js";
+import { WeChatHistoryConsentStore } from "../../../src/tools/computer-history/mac/wechat-consent.js";
 
 const roots: string[] = [], services: ComputerHistoryDemoService[] = [];
 afterEach(async () => { await Promise.all(services.splice(0).map(service => service.shutdown())); roots.splice(0).forEach(root => fs.rmSync(root, { recursive: true, force: true })); });
@@ -82,9 +83,30 @@ describe("Computer History capture subscriptions", () => {
     expect(f.service.snapshot().observation.state).toBe("running"); expect(f.pid()).toBe(firstPid);
     await f.service.stopObservation();
   });
+  it("revokes History browser and WeChat access immediately when a subscriber keeps the recorder alive", async () => {
+    const f = fixture();
+    await f.service.startObservationWithPermissions();
+    const subscription = await f.service.acquireEventCapture();
+    const consent = new WeChatHistoryConsentStore(path.join(f.root, "consent.json"));
+    consent.grant();
+    expect(consent.read().enabled).toBe(true);
+    const captured = f.service.getBrowserCaptureIntent();
+    expect(captured.enabled).toBe(true);
+    await f.service.stopObservation();
+    expect(f.service.getBrowserCaptureIntent().enabled).toBe(false);
+    expect(consent.read().enabled).toBe(false);
+    expect(await subscription.checkpoint()).toMatchObject({ running: true, complete: true });
+    f.service.startObservation();
+    const resumed = f.service.getBrowserCaptureIntent();
+    expect(resumed.enabled).toBe(true);
+    expect(resumed.generation).not.toBe(captured.generation);
+    expect(consent.read().enabled).toBe(false);
+    await subscription.release();
+  });
   it("temporarily starts an off History and restores the persisted background intent after its last subscriber", async () => {
     const f = fixture(), a = await f.service.acquireEventCapture(), b = await f.service.acquireEventCapture();
     expect(f.service.snapshot().observation.state).toBe("stopped");
+    expect(f.service.getBrowserCaptureIntent().enabled).toBe(false);
     expect(JSON.parse(fs.readFileSync(path.join(f.root, "histories/recording-intent.json"), "utf8")).state).toBe("stopped");
     await a.release(); expect((await a.checkpoint()).running).toBe(false); expect((await b.checkpoint()).running).toBe(true);
     await b.release(); expect(f.pid()).toBeUndefined();
