@@ -752,7 +752,7 @@ export class SessionTurnService {
     const session = this.deps.repos.runtime.getSession(raw.sessionId);
     if (!session) return;
     const state = isRecord(raw.messagePayload?.episode_assignment) ? raw.messagePayload.episode_assignment : {};
-    if ((job.payload.generation && state.generation !== job.payload.generation) || state.selection || state.status === "assigned") return;
+    if ((job.payload.generation && state.generation !== job.payload.generation) || state.selection || state.status === "assigned" || state.status === "credit_uncertain") return;
     const latest = !isRecord(raw.messagePayload?.turn_complete) ? this.deps.repos.runtime.latestEpisodeForSession(session.id) : undefined;
     const requested = typeof state.requestedEpisodeId === "string" ? this.deps.repos.runtime.getEpisode(state.requestedEpisodeId)
       : latest?.status === "open" ? latest : undefined;
@@ -791,6 +791,10 @@ export class SessionTurnService {
       const state = isRecord(raw.messagePayload?.episode_assignment) ? raw.messagePayload.episode_assignment : {};
       if (job.payload.generation && state.generation !== job.payload.generation) return;
       if (state.status === "assigned") { this.applyDeferredToolOutcomes(raw, session, nowIso()); return; }
+      if (state.status === "credit_uncertain") {
+        this.finishDeferredSessionWork(session, nowIso());
+        return;
+      }
       const selection = state.selection as EpisodeSelectionResult | undefined;
       if (!selection) throw new Error("episode selection is not ready");
       const judgment = state.judgment as Parameters<SessionTurnService["applyTurnJudgment"]>[0] | undefined;
@@ -874,20 +878,23 @@ export class SessionTurnService {
           episodeId: target.id, dedupeKey: `episode_idle_close:${raw.id}`,
           payload: { triggerRawTurnId: raw.id, triggerEpisodeId: target.id, triggeredAt: raw.createdAt }, createdAt: at });
       }
-      if (!this.deps.repos.runtime.hasUnassignedTurns(session.id)) {
-        // Finalization waits for attribution across the whole Session. Once it
-        // drains, revisit every closed Episode, including earlier deferred ones
-        // outside this turn's target/base. Existing completion and job guards
-        // make repeated sweeps safe; an open Session can also have closed tasks.
-        for (const episode of this.deps.repos.runtime.listEpisodesForSession(session.id)) {
-          if (episode.status === "closed") this.deps.finalizeClosedEpisode(episode, at, "capture_decided");
-        }
-        if (session.status !== "open" && session.meta.l3_world_model_protocol_version === 2) {
-          this.deps.repos.l3WorldModels.freezeBatches({ sessionId: session.id, trigger: "session_close", at });
-          this.deps.extractUnextractedWorkMemory(session.id, this.deps.repos.l3WorldModels.maxInputTraceSeq(session.id), at);
-        }
-      }
+      this.finishDeferredSessionWork(session, at);
     });
+  }
+
+  private finishDeferredSessionWork(session: SessionRecord, at: string): void {
+    if (this.deps.repos.runtime.hasUnassignedTurns(session.id)) return;
+    // Finalization waits for attribution across the whole Session. Once it
+    // drains, revisit every closed Episode, including earlier deferred ones
+    // outside this turn's target/base. Existing completion and job guards
+    // make repeated sweeps safe; an open Session can also have closed tasks.
+    for (const episode of this.deps.repos.runtime.listEpisodesForSession(session.id)) {
+      if (episode.status === "closed") this.deps.finalizeClosedEpisode(episode, at, "capture_decided");
+    }
+    if (session.status !== "open" && session.meta.l3_world_model_protocol_version === 2) {
+      this.deps.repos.l3WorldModels.freezeBatches({ sessionId: session.id, trigger: "session_close", at });
+      this.deps.extractUnextractedWorkMemory(session.id, this.deps.repos.l3WorldModels.maxInputTraceSeq(session.id), at);
+    }
   }
 
   openSession(request: SessionOpenRequest, options: { createNew?: boolean; at?: string } = {}): {

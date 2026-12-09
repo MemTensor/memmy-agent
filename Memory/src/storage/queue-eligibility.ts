@@ -59,6 +59,7 @@ export function mainQueueEligibility(at: string, options: QueueEligibilityOption
                  SELECT 1 FROM raw_turns pending_feedback_turn
                  WHERE pending_feedback_turn.id = json_extract(evolution_jobs.payload_json, '$.rawTurnId')
                    AND pending_feedback_turn.deleted_at IS NULL AND pending_feedback_turn.redacted_at IS NULL
+                   AND json_extract(pending_feedback_turn.message_payload_json, '$.episode_assignment.status') IS NOT 'credit_uncertain'
                    AND (pending_feedback_turn.episode_id IS NULL OR
                      json_extract(pending_feedback_turn.message_payload_json, '$.episode_assignment.status') IN ('pending', 'selected', 'applying'))
                )
@@ -101,10 +102,12 @@ export function mainQueueEligibility(at: string, options: QueueEligibilityOption
              )
              AND (job_type <> 'episode_finalize' OR EXISTS (
                SELECT 1 FROM raw_turns r WHERE r.id = json_extract(evolution_jobs.payload_json, '$.rawTurnId')
-                 AND (r.deleted_at IS NOT NULL OR r.redacted_at IS NOT NULL OR (
+                 AND (r.deleted_at IS NOT NULL OR r.redacted_at IS NOT NULL
+                   OR json_extract(r.message_payload_json, '$.episode_assignment.status') = 'credit_uncertain' OR (
                    json_extract(r.message_payload_json, '$.episode_assignment.selection') IS NOT NULL
                    AND (COALESCE(json_extract(r.message_payload_json, '$.episode_assignment.turnJudge'), 0) = 0
                      OR json_extract(r.message_payload_json, '$.episode_assignment.judgment') IS NOT NULL
+                     OR json_extract(r.message_payload_json, '$.episode_assignment.judgmentError') = 'CREDIT_CALL_UNCERTAIN'
                      OR json_extract(r.message_payload_json, '$.turn_judge.status') = 'skipped')
                  ))
              ))`}

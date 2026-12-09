@@ -1,3 +1,4 @@
+import { backfillUncertainTurns } from "./uncertain-turn.js";
 import { installSourceChanges } from "./source-changes.js";
 import { installFtsMappings, writeFts } from "./fts-maintenance.js";
 import { installPanelSafetyTriggers } from "./panel-security.js";
@@ -936,6 +937,7 @@ export function migrate(db: Database.Database): void {
       ).run();
 
       installQueueSchedulingSchema(db);
+      backfillUncertainTurns(db);
 
       // This boundary belongs to the Memory database and is shared by Hook and scanners.
       db.prepare(`INSERT INTO runtime_kv (key, value_json, updated_at)

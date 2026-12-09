@@ -701,6 +701,8 @@ maybeCreateDecisionRepair(
     if (feedback.rawTurnId) {
       const raw = this.deps.repos.runtime.getRawTurn(feedback.rawTurnId);
       if (!raw || raw.deletedAt || raw.redactedAt) return;
+      const assignment = raw.messagePayload?.episode_assignment;
+      if (isRecord(assignment) && assignment.status === "credit_uncertain") return;
     }
     const request: FeedbackRequest = {
       sessionId: feedback.sessionId,
