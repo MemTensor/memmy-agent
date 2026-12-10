@@ -22,7 +22,7 @@ function fixture(pluginId = "fixture.capture") {
   let session: EventCaptureSession = { schemaVersion: 1, id: "ba1142db-f861-4dca-8bff-f602d492d8db", pluginId, conversationId: "chat-a",
     goal: "记录实际操作", state: "recording", startedAt: new Date(Date.now() - 65_000).toISOString(), endedAt: null, eventCount: 0,
     eventTypes: {}, applications: [], eventsSha256: null, availability: "pending", limitations: [], error: null, ranges: [] };
-  let permissionAlert: { required: string[]; restartRequired?: boolean } | null = null;
+  let permissionAlert: { required: string[]; restartRequired?: boolean; browserExtension?: boolean } | null = null;
   const onPrompt = vi.fn(async () => true), invoke = vi.fn(async (_pluginId: string, _capability: string, input: any) => {
     const action = input.input.action;
     if (action === "stop" || action === "cancel") session = { ...session, state: action === "stop" ? "ready" : "cancelled", endedAt: new Date().toISOString(),
@@ -107,6 +107,17 @@ describe("continuing after a Teach Mode recording ends", () => {
   });
 });
 describe("conversation-owned recording", () => {
+  it("renders the Windows extension choice from the Host alert", async () => {
+    const f = fixture("teach-mode");
+    f.setPermissionAlert({ required: [], browserExtension: true });
+    (window as any).memmy = { getBrowserExtensionInstallation: vi.fn(async () => ({
+      chrome: { installed: false, enabled: false }, edge: { installed: false, enabled: false },
+    })) };
+    const agentClient = { getExternalBrowserStatus: vi.fn(async () => ({ connected: [], claims: [] })) } as unknown as MemmyAgentClient;
+    await f.render("chat-a", [f.plugin], agentClient);
+    await vi.waitFor(() => expect(document.body.textContent).toContain("开启录制教学权限"));
+    expect(document.body.textContent).not.toContain("输入监控");
+  });
   it("closes a Teach permission card by signaling the pending tool, without forging a user message", async () => {
     const f = fixture("teach-mode");
     f.setPermissionAlert({ required: ["accessibility"] });

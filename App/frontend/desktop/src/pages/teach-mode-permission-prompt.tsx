@@ -43,6 +43,7 @@ export function TeachModePermissionPrompt(props: {
   client: MemmyAgentClient;
   onDismiss: () => void;
   restartRequired?: boolean;
+  browserExtensionOnly?: boolean;
 }) {
   const { t } = useTranslation();
   const [status, setStatus] = useState<ComputerHistoryPermissions | null>(null);
@@ -52,10 +53,15 @@ export function TeachModePermissionPrompt(props: {
   const [inputMonitoringGuided, setInputMonitoringGuided] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [extensionOpen, setExtensionOpen] = useState(false);
+  const [extensionPromptReady, setExtensionPromptReady] = useState(!props.browserExtensionOnly);
   const mounted = useRef(true);
   const active = useRef(false);
   const guideActive = useRef(false);
   const checkGeneration = useRef(0);
+  const autoDismissed = useRef(false);
+  const extensionPromptShown = useRef(false);
+  const onDismissRef = useRef(props.onDismiss);
+  onDismissRef.current = props.onDismiss;
 
   const check = useCallback(async () => {
     if (active.current) return;
@@ -67,6 +73,33 @@ export function TeachModePermissionPrompt(props: {
       ? Promise.resolve().then(() => props.client.getExternalBrowserStatus()).catch(() => null)
       : Promise.resolve(null);
     try {
+      if (props.browserExtensionOnly) {
+        const [installed, connection] = await Promise.all([
+          window.memmy?.getBrowserExtensionInstallation ? readExtensions() : Promise.resolve(null),
+          liveConnection,
+        ]);
+        if (!mounted.current) return;
+        if (installed || connection?.connected.length) setExtensions(current => {
+          const next = installed ? { ...installed } : { ...current };
+          for (const browser of connection?.connected ?? []) next[browser] = "enabled";
+          return next;
+        });
+        // Only a confirmed missing or disabled installation asks for a choice.
+        // Once shown, keep the card open and update its status as installation completes.
+        const missing = installed && !connection?.connected.length
+          && browsers.every(browser => installed[browser] === "missing" || installed[browser] === "disabled");
+        if (!missing && !extensionPromptShown.current) {
+          if (!autoDismissed.current) { autoDismissed.current = true; onDismissRef.current(); }
+          return;
+        }
+        if (missing) {
+          extensionPromptShown.current = true;
+          setStatus({ supported: true, accessibility: true, inputMonitoring: true });
+          setExtensionPromptReady(true);
+        }
+        setError(null);
+        return;
+      }
       const [next, installed] = await Promise.all([
         props.client.checkComputerHistoryPermissions(),
         // Only the desktop shell exposes the installation probe.
@@ -89,7 +122,7 @@ export function TeachModePermissionPrompt(props: {
     } finally {
       active.current = false;
     }
-  }, [props.client]);
+  }, [props.client, props.browserExtensionOnly]);
 
   useEffect(() => {
     mounted.current = true;
@@ -105,8 +138,17 @@ export function TeachModePermissionPrompt(props: {
     };
   }, [check]);
 
+  // Windows has no native permission helper to poll here. Refresh the browser
+  // profile metadata while the card is open, even if the extension connects to
+  // another Memmy instance and this Host never receives its handshake.
   useEffect(() => {
-    if (typeof props.client.getExternalBrowserStatus !== "function") return;
+    if (!props.browserExtensionOnly) return;
+    const timer = setInterval(() => { void check(); }, 3_000);
+    return () => clearInterval(timer);
+  }, [props.browserExtensionOnly, check]);
+
+  useEffect(() => {
+    if (props.browserExtensionOnly || typeof props.client.getExternalBrowserStatus !== "function") return;
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refreshConnection = () => {
@@ -129,7 +171,7 @@ export function TeachModePermissionPrompt(props: {
     // repeatedly launching the native permission helper.
     timer = setTimeout(refreshConnection, 3_000);
     return () => { live = false; if (timer) clearTimeout(timer); };
-  }, [props.client]);
+  }, [props.client, props.browserExtensionOnly]);
 
   useLayoutEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -185,7 +227,10 @@ export function TeachModePermissionPrompt(props: {
   const restartPending = (inputMonitoringGuided && !status?.inputMonitoring) || (props.restartRequired === true && ready);
   const extensionEnabled = extensions.chrome === "enabled" || extensions.edge === "enabled";
   const blocked = busy || guiding;
-  const dismiss = () => { if (!guideActive.current) props.onDismiss(); };
+  const dismiss = () => { if (!guideActive.current && !autoDismissed.current) {
+    autoDismissed.current = true; onDismissRef.current();
+  } };
+  if (props.browserExtensionOnly && !extensionPromptReady) return null;
   // Reuses the Computer History permission dialog: same modal, width, rows and buttons.
   return createPortal(<div className="ch-recording-confirmation"><Modal
     open
@@ -210,7 +255,7 @@ export function TeachModePermissionPrompt(props: {
       <p className="ch__permission-description">{t(restartPending
         ? "plugins.teachPermission.restartDescription" : "plugins.teachPermission.description")}</p>
       {status?.supported === false ? <p role="status">{t("computerHistory.permissions.macOnly")}</p> : <div className="ch__permission-list">
-        {permissions.map(permission =>
+        {!props.browserExtensionOnly && permissions.map(permission =>
           <div className="ch__permission-row" key={permission}>
             <span>{t(permission === "accessibility" ? "plugins.teachPermission.accessibility" : "plugins.teachPermission.inputMonitoring")}</span>
             {!status ? <span role="status">{t("plugins.teachPermission.checking")}</span>
