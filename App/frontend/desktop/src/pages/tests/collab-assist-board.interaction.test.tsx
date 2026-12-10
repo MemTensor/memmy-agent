@@ -210,8 +210,9 @@ describe("assists on the project board", () => {
     const done = thread(request("d1", "done"));
     await renderBoard([waiting, done]);
 
-    // The board carries only the task list: no tab row and no assist row.
-    expect(document.querySelector("[role='tablist']")).toBeNull();
+    // Tasks remain the default tab, with no assist tab or assist row.
+    expect(document.querySelector("[role='tab'][aria-selected='true']")?.textContent).toBe("任务");
+    expect([...document.querySelectorAll("[role='tab']")].map((tab) => tab.textContent)).toEqual(["概览", "任务"]);
     expect(document.body.textContent).toContain("分享弹窗的排查记录");
     expect(records()).toHaveLength(0);
     // The request waiting for your grant is announced above the list; finished ones are not.
@@ -420,9 +421,9 @@ describe("assists on the project board", () => {
     await renderBoard([done]);
     await flush();
 
-    // There is no tab to switch to any more: the detail stacks directly on the task list.
+    // The detail stacks directly on the task list without changing tabs.
     expect(document.querySelector("[data-collab-assist-conversation]")?.textContent).toContain("查版本");
-    expect(document.querySelector("[role='tablist']")).toBeNull();
+    expect(document.querySelector("[role='tab'][aria-selected='true']")?.textContent).toBe("任务");
     expect(getAssistFocus()).toBeNull();
     consumeAssistFocus();
   });

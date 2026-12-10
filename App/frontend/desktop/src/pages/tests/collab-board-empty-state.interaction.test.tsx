@@ -142,6 +142,25 @@ describe("the project board with no tasks", () => {
     // A local project has nothing to link: it never mentions "Link tasks".
     expect(text).not.toContain("关联任务");
     expect(container.querySelector('button[aria-label="协作项目使用指南"]')).toBeNull();
+    expect(container.querySelector('[role="tablist"]')).toBeNull();
+  });
+
+  it("keeps the existing task panel mounted while viewing the online project overview", async () => {
+    localProjects = [localProject];
+    mocks.listProjects.mockResolvedValue({ projects: [sharedProject] });
+    await render("zh-CN");
+    const taskTab = container.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')!;
+    const overviewTab = container.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="false"]')!;
+    const taskPanel = document.getElementById(taskTab.getAttribute("aria-controls")!)!;
+    const originalGroup = taskPanel.querySelector("[data-collab-member-group]");
+    expect(taskTab.textContent).toBe("任务");
+    expect(overviewTab.textContent).toBe("概览");
+    await act(async () => overviewTab.click());
+    expect(taskPanel.hidden).toBe(true);
+    expect(container.querySelector('[role="tabpanel"]:not([hidden])')?.textContent).toContain("主要事项");
+    await act(async () => taskTab.click());
+    expect(taskPanel.hidden).toBe(false);
+    expect(taskPanel.querySelector("[data-collab-member-group]")).toBe(originalGroup);
   });
 
   it("lays out the members instead of the sentence on a shared project without tasks", async () => {

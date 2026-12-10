@@ -82,6 +82,8 @@ import { AppFrame } from "./app-frame.js";
 import { memberColor } from "./collab-member-color.js";
 import { MEMBER_REQUESTS_POLL_MS, ProjectMembersDialog } from "./collab-members-dialog.js";
 import styles from "./collab-page.module.css";
+import { CollabOverview } from "./collab-overview.js";
+import overviewStyles from "./collab-overview.module.css";
 import { consumeAssistFocus, getAssistFocus, subscribeAssistFocus } from "../app/collab-assist-focus.js";
 import { CollabAssistConversation } from "./collab-assist-conversation.js";
 import { READER_PANEL_WIDTH_STORAGE_KEY, useReaderPanelWidth } from "./collab-reader-resize.js";
@@ -177,13 +179,16 @@ interface BoardMember {
   mine: boolean;
   /** Fallback for backends whose session responses do not yet carry assist receivers. */
   acceptAssist: boolean;
+  role?: string;
+  joinedAt?: string | null;
 }
 
 /** Keep the old array while the member list is unchanged, so the board does not redraw on every poll. */
 function sameMembers(left: readonly BoardMember[], right: readonly BoardMember[]): boolean {
   return left.length === right.length
     && left.every((member, index) => member.userId === right[index]?.userId && member.name === right[index]?.name
-      && member.mine === right[index]?.mine && member.acceptAssist === right[index]?.acceptAssist);
+      && member.mine === right[index]?.mine && member.acceptAssist === right[index]?.acceptAssist
+      && member.role === right[index]?.role && member.joinedAt === right[index]?.joinedAt);
 }
 
 /** Group by account ID and add empty sections only for members in the loaded window. */
@@ -966,6 +971,11 @@ const CollabBoard = memo(function CollabBoard(props: {
   const canEditInstructions = !shared || shared.role === "owner" || shared.role === "admin";
   const instructionsDirectory = project?.rootPath ?? null;
   const runtimeConfig = clients?.runtimeConfig ?? null;
+  const boardTabsId = useId();
+  const [overviewProjectId, setOverviewProjectId] = useState<string | null>(null);
+  const hasOverview = Boolean(shared && runtimeConfig && !demoOwnsProject);
+  const showingOverview = hasOverview && overviewProjectId === sharedId;
+  useEffect(() => { setOverviewProjectId(null); }, [sharedId, demoOwnsProject]);
   /** Instructions from the cloud list: the authoritative content of a collaboration project. */
   const sharedInstructions = shared?.instructions ?? "";
   const runtimeBaseUrl = runtimeConfig?.baseUrl ?? null;
@@ -1501,14 +1511,20 @@ const CollabBoard = memo(function CollabBoard(props: {
   }, [projectId, tasks]);
 
   async function openSession(session: CollabProjectSession) {
+    await readBoardSession(session.id);
+  }
+
+  async function readBoardSession(id: string, sourceProjectId?: string) {
     if (!collab) return;
-    setReadingId(session.id);
+    const stillInProject = () => !sourceProjectId || sessionViewRef.current.sharedId === sourceProjectId;
+    setReadingId(id);
     try {
-      setReading(await collab.readSessionDetail(session.id));
+      const result = await collab.readSessionDetail(id);
+      if (stillInProject() && (!sourceProjectId || result.session.projectId === sourceProjectId)) setReading(result);
     } catch (cause) {
-      showToast(messageOf(cause));
+      if (stillInProject()) showToast(messageOf(cause));
     } finally {
-      setReadingId(null);
+      setReadingId((current) => current === id ? null : current);
     }
   }
 
@@ -2142,10 +2158,35 @@ const CollabBoard = memo(function CollabBoard(props: {
                   </span>
                 </header>
 
+                {hasOverview ? <div className={overviewStyles.tabs} role="tablist" aria-label={t("collab.overview.projectContent")}
+                  onKeyDown={(event) => {
+                    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                    event.preventDefault();
+                    const overview = event.key === "Home" || (event.key !== "End" && !showingOverview);
+                    setOverviewProjectId(overview ? sharedId : null);
+                    document.getElementById(`${boardTabsId}-${overview ? "overview" : "tasks"}`)?.focus();
+                  }}>
+                  <button type="button" role="tab" id={`${boardTabsId}-overview`} aria-controls={`${boardTabsId}-overview-panel`}
+                    aria-selected={showingOverview} tabIndex={showingOverview ? 0 : -1} onClick={() => setOverviewProjectId(sharedId)}>
+                    {t("collab.tab.overview")}
+                  </button>
+                  <button type="button" role="tab" id={`${boardTabsId}-tasks`} aria-controls={`${boardTabsId}-tasks-panel`}
+                    aria-selected={!showingOverview} tabIndex={showingOverview ? -1 : 0} onClick={() => setOverviewProjectId(null)}>
+                    {t("collab.tab.tasks")}
+                  </button>
+                </div> : null}
+                {hasOverview && shared && runtimeConfig ? <div role="tabpanel" id={`${boardTabsId}-overview-panel`}
+                  aria-labelledby={`${boardTabsId}-overview`} hidden={!showingOverview}>
+                  {showingOverview ? <CollabOverview key={shared.id} config={runtimeConfig} project={shared} members={boardMembers}
+                    onMembers={() => setMembersOpen(true)} onSource={(id) => void readBoardSession(id, shared.id)} /> : null}
+                </div> : null}
+
                 {shared ? (
                   <>
                     {/* Task toolbar and list: the board holds only this content, and assist entries live on member section headers */}
-                    <div role="tabpanel" aria-label={t("collab.tab.tasks")}>
+                    <div role="tabpanel" aria-label={t("collab.tab.tasks")} hidden={showingOverview}
+                      id={hasOverview ? `${boardTabsId}-tasks-panel` : undefined}
+                      aria-labelledby={hasOverview ? `${boardTabsId}-tasks` : undefined}>
                       <div className={styles.toolbar}>
                         <>
                             {/* Search belongs to browsing and is hidden in selection mode; it stays when a query is already active, otherwise the list would be filtered with no visible reason */}
