@@ -25,7 +25,7 @@ export function PluginConversationRecording({ client, agentClient, config, plugi
   const { t } = useTranslation();
   const conversationId = currentConversationId?.replace(/^websocket:/, "") ?? null;
   const [sessions, setSessions] = useState<Array<{ plugin: InstalledPlugin; session: EventCaptureSession; presentation?: PluginConversationPresentation }>>([]);
-  const [permissionAlert, setPermissionAlert] = useState<{ plugin: InstalledPlugin; required: string[]; restartRequired: boolean; browserExtension: boolean } | null>(null);
+  const [permissionAlert, setPermissionAlert] = useState<{ plugin: InstalledPlugin; required: string[]; restartRequired: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false), [notice, setNotice] = useState("");
   const [endingAt, setEndingAt] = useState<number | null>(null);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
@@ -83,11 +83,10 @@ export function PluginConversationRecording({ client, agentClient, config, plugi
             { conversationId, input: { action: "status" }, origin: "user", background: true });
           if (response.event.type === "error") { notifyPluginChange(); throw new Error(response.event.message); }
           const output = response.event.type === "result" ? response.event.output as { sessions?: unknown[]; permissionAlert?: unknown } : {};
-          const alert = output.permissionAlert as { required?: unknown; restartRequired?: unknown; browserExtension?: unknown } | null | undefined;
+          const alert = output.permissionAlert as { required?: unknown; restartRequired?: unknown } | null | undefined;
           return { sessions: (output.sessions ?? []).map(raw => ({ plugin, session: EventCaptureSessionSchema.parse(raw), presentation: PluginConversationPresentationSchema.optional().parse((raw as { presentation?: unknown }).presentation) })),
             alert: alert && Array.isArray(alert.required)
-              ? { plugin, required: alert.required.filter((value): value is string => typeof value === "string"),
-                restartRequired: alert.restartRequired === true, browserExtension: alert.browserExtension === true } : null };
+              ? { plugin, required: alert.required.filter((value): value is string => typeof value === "string"), restartRequired: alert.restartRequired === true } : null };
         }));
         if (active && epoch === mutationEpoch.current) {
           setSessions(results.flatMap(result => result.sessions).filter(item => item.session.conversationId === conversationId));
@@ -162,7 +161,6 @@ export function PluginConversationRecording({ client, agentClient, config, plugi
   if (permissionAlert && agentClient) return <TeachModePermissionPrompt
     client={agentClient}
     restartRequired={permissionAlert.restartRequired}
-    browserExtensionOnly={permissionAlert.browserExtension}
     onDismiss={() => void resumeAfterPermission(permissionAlert.plugin)} />;
   if (!selected) return error || notice ? <div className="mx-4 my-2 text-sm" role={error ? "alert" : "status"}>{error ?? notice}</div> : null;
   const { session, presentation } = selected, recording = session.state === "recording";

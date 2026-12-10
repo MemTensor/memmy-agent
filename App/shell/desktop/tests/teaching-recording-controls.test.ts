@@ -204,7 +204,7 @@ describe('independent Teach Mode panel', () => {
         ? { sessions: [session] } : { ...session, state: 'cancelled' } } }) };
     });
     vi.stubGlobal('fetch', fetcher);
-    registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }), 'darwin');
+    registerTeachingRecordingControls(() => mocks.main, () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }));
     mocks.handles.get(`${channel}:update`)!({ sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame }, session);
     const panel = mocks.windows.at(-1)!, from = { sender: panel.webContents, senderFrame: panel.webContents.mainFrame };
     const bar = { ...panel.getBounds() };
@@ -218,37 +218,6 @@ describe('independent Teach Mode panel', () => {
     ipcMain.emit(`${channel}:action`, from, { id: session.id, action: 'cancel' });
     expect(panel.getBounds().height).toBeGreaterThan(bar.height);
     await vi.waitFor(() => expect(panel.destroyed).toBe(true));
-    vi.unstubAllGlobals();
-  });
-  it('keeps the Windows bar fixed while discard confirmation opens, closes, and discards', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init: RequestInit) => {
-      const action = (JSON.parse(String(init.body)) as { input: { action: string } }).input.action;
-      return { ok: true, json: async () => ({ event: { type: 'result', output: action === 'status'
-        ? { sessions: [session] } : { ...session, state: 'cancelled' } } }) };
-    }));
-    registerTeachingRecordingControls(() => mocks.main,
-      () => ({ baseUrl: 'http://127.0.0.1:19000', localToken: 'test' }), 'win32');
-    mocks.handles.get(`${channel}:update`)!({ sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame }, session);
-    const bar = mocks.windows.at(-1)!, anchor = { ...bar.getBounds() };
-    const fromBar = { sender: bar.webContents, senderFrame: bar.webContents.mainFrame };
-    ipcMain.emit(`${channel}:confirm`, fromBar, true);
-    const firstConfirmation = mocks.windows.at(-1)!;
-    expect(firstConfirmation).not.toBe(bar);
-    expect(firstConfirmation.getBounds().y + firstConfirmation.getBounds().height).toBeLessThan(anchor.y);
-    expect(bar.getBounds()).toEqual(anchor);
-    expect(bar.setBounds).not.toHaveBeenCalled();
-    ipcMain.emit(`${channel}:confirm`, { sender: firstConfirmation.webContents,
-      senderFrame: firstConfirmation.webContents.mainFrame }, false);
-    expect(firstConfirmation.destroyed).toBe(true);
-    expect(bar.getBounds()).toEqual(anchor);
-
-    ipcMain.emit(`${channel}:confirm`, fromBar, true);
-    const finalConfirmation = mocks.windows.at(-1)!;
-    ipcMain.emit(`${channel}:action`, { sender: finalConfirmation.webContents,
-      senderFrame: finalConfirmation.webContents.mainFrame }, { id: session.id, action: 'cancel' });
-    expect(bar.getBounds()).toEqual(anchor);
-    expect(bar.setBounds).not.toHaveBeenCalled();
-    await vi.waitFor(() => expect(bar.destroyed && finalConfirmation.destroyed).toBe(true));
     vi.unstubAllGlobals();
   });
   it('tells the conversation once when the bar finishes a recording', async () => {

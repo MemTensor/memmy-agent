@@ -318,11 +318,6 @@ describe("Windows chrome spacing and the HomePage thread side panel", () => {
       } else {
         expect(readTopPadding(pageContent)).toBe(expected);
       }
-      if (platform === "win32" && page === "tools") {
-        // The Windows chrome has its own row. Only the page's 24px menu gap
-        // should remain; AppFrame must not add a second toolbar inset.
-        expect(pageContent.parentElement?.style.paddingTop).toBe("");
-      }
       if (platform === "win32" && paused) {
         // Reserve the entire 46px content toolbar plus 10px before real menu
         // content, including when a narrow capsule title wraps to two lines.

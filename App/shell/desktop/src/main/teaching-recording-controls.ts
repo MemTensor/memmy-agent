@@ -23,13 +23,10 @@ const width = 154, height = 46;
 // The window has to be wider than the panel itself: the 12px CSS shadow is drawn
 // inside the window, and a window sized exactly to the panel cuts it into hard bands.
 const confirmWidth = 276 + 2 * 14, confirmHeight = 178;
-const confirmPopupHeight = 178, confirmGap = 8;
 let panel: BrowserWindow | null = null;
-let confirmationPanel: BrowserWindow | null = null;
 let current: TeachingRecordingControlState | null = null;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
 let collapsedBounds: Rectangle | null = null;
-let confirmationPlatform: NodeJS.Platform = process.platform;
 let reportVisibility: (visible: boolean) => void = () => undefined;
 let reportFinished: (value: TeachingRecordingFinished) => void = () => undefined;
 // The renderer ACKs only after persisting a finish for its original account.
@@ -151,12 +148,11 @@ function applyPanelBounds(bounds: Rectangle): void {
   lastAppliedBounds = bounds;
   console.info('[teach-panel] setBounds', JSON.stringify(bounds));
   panel.setBounds(bounds, false);
-  positionConfirmationPanel();
 }
 
 /** Moves the bar to the pointer's display once the pointer settles there. */
 function followPointerDisplay(): void {
-  if (!panel || panel.isDestroyed() || userPositioned || collapsedBounds || confirmationPanel) return;
+  if (!panel || panel.isDestroyed() || userPositioned || collapsedBounds) return;
   const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   const decision = resolveFollowDecision(followedDisplayId, display.id, pendingDisplayId, pendingSamples);
   pendingDisplayId = decision.pendingDisplayId;
@@ -169,7 +165,7 @@ function followPointerDisplay(): void {
 
 /** Keeps the bar on a display that still exists and inside its work area. */
 function handleDisplayChange(): void {
-  if (!panel || panel.isDestroyed() || collapsedBounds || confirmationPanel) return;
+  if (!panel || panel.isDestroyed() || collapsedBounds) return;
   if (!userPositioned) {
     const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
     followedDisplayId = display.id;
@@ -227,50 +223,8 @@ function targetBounds(display: Display): Rectangle {
     width, height };
 }
 
-function confirmationBounds(bar: Rectangle): Rectangle {
-  const area = screen.getDisplayMatching(bar).workArea;
-  const x = Math.round(Math.max(area.x, Math.min(bar.x + bar.width / 2 - confirmWidth / 2,
-    area.x + area.width - confirmWidth)));
-  const above = bar.y - confirmPopupHeight - confirmGap;
-  const y = Math.round(above >= area.y ? above : Math.min(bar.y + bar.height + confirmGap,
-    area.y + area.height - confirmPopupHeight));
-  return { x, y, width: confirmWidth, height: confirmPopupHeight };
-}
-
-function positionConfirmationPanel(): void {
-  if (!panel || panel.isDestroyed() || !confirmationPanel || confirmationPanel.isDestroyed()) return;
-  const bounds = confirmationBounds(panel.getBounds());
-  if (!sameBounds(confirmationPanel.getBounds(), bounds)) confirmationPanel.setBounds(bounds, false);
-}
-
 function setConfirming(open: boolean) {
   if (!panel || panel.isDestroyed()) return;
-  if (confirmationPlatform === 'win32') {
-    if (!open) {
-      const closing = confirmationPanel;
-      confirmationPanel = null;
-      if (closing && !closing.isDestroyed()) closing.destroy();
-      return;
-    }
-    if (confirmationPanel && !confirmationPanel.isDestroyed()) return;
-    const window = new BrowserWindow({ ...confirmationBounds(panel.getBounds()),
-      title: 'Memmy Teach recording confirmation', type: 'panel', frame: false, transparent: true,
-      backgroundColor: '#00000000', resizable: false, minimizable: false, maximizable: false,
-      skipTaskbar: true, hasShadow: false, focusable: true, show: false,
-      webPreferences: { preload: join(import.meta.dirname, '../preload/teaching-recording-controls-preload.cjs'),
-        contextIsolation: true, sandbox: true, nodeIntegration: false },
-    });
-    confirmationPanel = window;
-    window.setMenu(null);
-    window.setAlwaysOnTop(true, 'screen-saver', 2);
-    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    window.webContents.on('will-navigate', event => event.preventDefault());
-    window.on('closed', () => { if (confirmationPanel === window) confirmationPanel = null; });
-    window.once('ready-to-show', () => { if (confirmationPanel === window) window.showInactive(); });
-    void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html('confirm'))}`)
-      .catch(() => { if (confirmationPanel === window) setConfirming(false); });
-    return;
-  }
   if (open && !collapsedBounds) {
     const bar = panel.getBounds(), area = screen.getDisplayMatching(bar).workArea;
     collapsedBounds = bar;
@@ -300,9 +254,6 @@ function dispose(reportClosed = true) {
   syncTimer = null;
   detachDisplayWatchers();
   // Clear the reference first so the window's own 'closed' handler leaves the reporting to us.
-  const closingConfirmation = confirmationPanel;
-  confirmationPanel = null;
-  if (closingConfirmation && !closingConfirmation.isDestroyed()) closingConfirmation.destroy();
   const closing = panel;
   panel = null;
   if (closing && !closing.isDestroyed()) closing.destroy();
@@ -343,7 +294,7 @@ function createPanel() {
   const window = new BrowserWindow({
     ...targetBounds(display), title: recordingControlsTitle, type: 'panel', frame: false, transparent: true, backgroundColor: '#00000000',
     resizable: false, minimizable: false, maximizable: false, skipTaskbar: true, hasShadow: false,
-    focusable: recordingBarFocusable(confirmationPlatform), acceptFirstMouse: true, show: false,
+    focusable: recordingBarFocusable(), acceptFirstMouse: true, show: false,
     webPreferences: { preload: join(import.meta.dirname, '../preload/teaching-recording-controls-preload.cjs'),
       contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
@@ -370,14 +321,8 @@ function createPanel() {
     console.info('[teach-panel] moved', JSON.stringify(bounds), byUs ? 'by-us' : 'externally');
     if (byUs) return;
     userPositioned = true;
-    positionConfirmationPanel();
   });
-  window.on('closed', () => { if (panel === window) {
-    const closingConfirmation = confirmationPanel;
-    confirmationPanel = null;
-    if (closingConfirmation && !closingConfirmation.isDestroyed()) closingConfirmation.destroy();
-    panel = null; current = null; detachDisplayWatchers(); syncRecordingFrame(false); reportVisibility(false);
-  } });
+  window.on('closed', () => { if (panel === window) { panel = null; current = null; detachDisplayWatchers(); syncRecordingFrame(false); reportVisibility(false); } });
   window.once('ready-to-show', () => {
     if (panel !== window) return;
     console.info('[teach-panel] shown', JSON.stringify(window.getBounds()));
@@ -409,7 +354,6 @@ async function invokeRecording(config: { baseUrl: string; localToken: string }, 
 /** Removes only Teach's panel and IPC wiring during desktop shutdown. */
 export function unregisterTeachingRecordingControls(): void {
   dispose();
-  confirmationPlatform = process.platform;
   if (finishDeliveryTimer) clearInterval(finishDeliveryTimer);
   finishDeliveryTimer = null;
   pendingFinished.clear();
@@ -423,9 +367,7 @@ export function unregisterTeachingRecordingControls(): void {
 }
 
 export function registerTeachingRecordingControls(getMainWindow: () => BrowserWindow | null,
-  getRuntimeConfig: () => { baseUrl: string; localToken: string } | null,
-  platform: NodeJS.Platform = process.platform): void {
-  confirmationPlatform = platform;
+  getRuntimeConfig: () => { baseUrl: string; localToken: string } | null): void {
   let syncing = false;
   let controlError: string | null = null;
   let mutationEpoch = 0;
@@ -521,7 +463,6 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
           startedAt: match.startedAt ?? current.startedAt };
         syncRecordingFrame(current.state === 'recording');
         panel?.webContents.send(`${channel}:state`, current);
-        confirmationPanel?.webContents.send(`${channel}:state`, current);
       }
     } catch { /* Keep the control usable during a temporary Host interruption. */ }
     finally { syncing = false; }
@@ -563,34 +504,26 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
     syncRecordingFrame(true);
     if (!panel) createPanel();
     if (panel && !panel.isDestroyed() && !panel.webContents.isLoading()) panel.webContents.send(`${channel}:state`, value);
-    if (confirmationPanel && !confirmationPanel.isDestroyed() && !confirmationPanel.webContents.isLoading())
-      confirmationPanel.webContents.send(`${channel}:state`, value);
     if (panel?.isVisible()) reportVisibility(true);
   });
   ipcMain.handle(`${channel}:ready`, event => {
-    const source = event.sender === panel?.webContents ? panel
-      : event.sender === confirmationPanel?.webContents ? confirmationPanel : null;
-    if (!source || event.senderFrame !== source.webContents.mainFrame || !current) return;
-    source.webContents.send(`${channel}:state`, current);
+    if (!panel || event.sender !== panel.webContents || event.senderFrame !== panel.webContents.mainFrame || !current) return;
+    panel.webContents.send(`${channel}:state`, current);
     // A bar reopened after a failed request shows why.
     if (controlError) {
-      source.webContents.send(`${channel}:feedback`, { busy: false, error: controlError });
-      if (source === panel) setConfirming(true);
+      panel.webContents.send(`${channel}:feedback`, { busy: false, error: controlError });
+      setConfirming(true);
     }
   });
   ipcMain.on(`${channel}:confirm`, (event, open: unknown) => {
-    if ((event.sender !== panel?.webContents && event.sender !== confirmationPanel?.webContents)
-      || event.senderFrame !== event.sender.mainFrame) return;
+    if (!panel || event.sender !== panel.webContents || event.senderFrame !== panel.webContents.mainFrame) return;
     setConfirming(open === true || Boolean(controlError));
   });
   ipcMain.on(`${channel}:action`, (event, action: unknown) => {
-    const fromBar = event.sender === panel?.webContents;
-    const fromConfirmation = event.sender === confirmationPanel?.webContents;
-    if ((!fromBar && !fromConfirmation) || event.senderFrame !== event.sender.mainFrame
+    if (!panel || event.sender !== panel.webContents || event.senderFrame !== panel.webContents.mainFrame
       || !current || !action || typeof action !== 'object') return;
     const value = action as Record<string, unknown>;
     if (value.id !== current.id || (value.action !== 'stop' && value.action !== 'cancel')) return;
-    if (fromConfirmation && value.action !== 'cancel') return;
     const session = current, config = getRuntimeConfig(), requested = value.action;
     if (!config) return;
     const target = { pluginId: session.pluginId, capabilityId: session.capabilityId };
@@ -618,7 +551,7 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
   });
 }
 
-function html(mode: 'bar' | 'confirm' = 'bar'): string {
+function html(): string {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${recordingControlsTitle}</title><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"><style>
   *{box-sizing:border-box;-webkit-user-select:none;user-select:none}html,body{margin:0;height:100%;background:transparent;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;color:#fff}body{padding:3px;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:8px}
   .bar{width:148px;height:40px;flex:none;border:1px solid #3b3b3b;border-radius:20px;background:#505050;box-shadow:0 2px 4px #0003;display:flex;align-items:stretch;overflow:hidden}
@@ -629,17 +562,16 @@ function html(mode: 'bar' | 'confirm' = 'bar'): string {
   .discard{width:36px;border-left:.5px solid #ffffff26;display:grid;place-items:center}.discard svg{width:18px;height:18px;stroke:#fff;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
   .handle{-webkit-app-region:drag;cursor:grab;width:24px;border-left:.5px solid #ffffff26;display:flex;align-items:center;justify-content:center;user-select:none}.handle svg{width:10px;height:14px;stroke:#a0a0a0;fill:none;stroke-width:1.2;stroke-linecap:round}
   .confirm{display:none;width:276px;flex:none;padding:14px 14px 12px;border:1px solid #3b3b3b;border-radius:12px;background:#2f2f2f;box-shadow:0 4px 12px #0005}.confirm.open{display:block}
-  .confirm-only .bar{display:none}.confirm-only .confirm{display:block}
   .confirm h1{margin:0 0 4px;font-size:13px;font-weight:600;line-height:18px}.confirm p{margin:0 0 12px;font-size:12px;line-height:17px;color:#c8c8c8}
   .error{display:none;width:276px;padding:10px;border-radius:8px;background:#2f2f2f;color:#ffb061;font-size:12px}.error.open{display:block}
   .actions{display:flex;justify-content:flex-end;gap:8px}.actions button{height:28px;padding:0 12px;border-radius:7px;font-size:12px;font-weight:500}
   .keep{background:#ffffff1f}.keep:hover{background:#ffffff2e}.drop{background:#e5484d}.drop:hover{background:#f05a5f}
-  </style></head><body${mode === 'confirm' ? ' class="confirm-only"' : ''}><p id="error" class="error" role="alert"></p><div id="confirm" class="confirm" role="alertdialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"><h1 id="confirm-title">确定要丢弃这段录制吗？</h1><p id="confirm-message">录到的内容会被删除，无法恢复。</p><div class="actions"><button id="keep" class="keep">继续录制</button><button id="drop" class="drop">丢弃录制</button></div></div><div class="bar"><button id="end" class="end" title="录制完成（最长 30 分钟）" aria-label="录制完成"><span class="stop"></span><span id="time" class="time">0:00</span></button><button id="discard" class="discard" title="丢弃录制" aria-label="丢弃录制" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 10v7M14 10v7"/></svg></button><div class="handle" title="拖动控制条" aria-label="拖动控制条"><svg viewBox="0 0 12 16"><path d="M2 4h8M2 8h8M2 12h8"/></svg></div></div><script>
-  const bridge=window.teachingRecordingControls,$=id=>document.getElementById(id),end=$('end'),discard=$('discard'),time=$('time'),confirmBox=$('confirm'),separateConfirm=${mode === 'confirm' || confirmationPlatform === 'win32'};let state=null,busy=false;
-  function setConfirm(open){if(separateConfirm){bridge.confirm(open);return}if(confirmBox.classList.contains('open')===open)return;confirmBox.classList.toggle('open',open);discard.classList.toggle('active',open);bridge.confirm(open)}
+  </style></head><body><p id="error" class="error" role="alert"></p><div id="confirm" class="confirm" role="alertdialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"><h1 id="confirm-title">确定要丢弃这段录制吗？</h1><p id="confirm-message">录到的内容会被删除，无法恢复。</p><div class="actions"><button id="keep" class="keep">继续录制</button><button id="drop" class="drop">丢弃录制</button></div></div><div class="bar"><button id="end" class="end" title="录制完成（最长 30 分钟）" aria-label="录制完成"><span class="stop"></span><span id="time" class="time">0:00</span></button><button id="discard" class="discard" title="丢弃录制" aria-label="丢弃录制" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 10v7M14 10v7"/></svg></button><div class="handle" title="拖动控制条" aria-label="拖动控制条"><svg viewBox="0 0 12 16"><path d="M2 4h8M2 8h8M2 12h8"/></svg></div></div><script>
+  const bridge=window.teachingRecordingControls,$=id=>document.getElementById(id),end=$('end'),discard=$('discard'),time=$('time'),confirmBox=$('confirm');let state=null,busy=false;
+  function setConfirm(open){if(confirmBox.classList.contains('open')===open)return;confirmBox.classList.toggle('open',open);discard.classList.toggle('active',open);bridge.confirm(open)}
   function tick(){if(!state)return;const sec=state.state==='starting'?0:Math.max(0,Math.min(1800,Math.floor((Date.now()-Date.parse(state.startedAt))/1000)));const mm=String(Math.floor(sec/60)),ss=String(sec%60).padStart(2,'0');time.textContent=mm+':'+ss;time.classList.toggle('warning',sec>=1740);end.disabled=busy||state.state!=='recording';discard.disabled=busy||state.state==='finalizing';$('drop').disabled=busy;$('keep').disabled=busy}
   end.onclick=()=>{if(state)bridge.action({id:state.id,action:'stop'})};
-  discard.onclick=()=>{if(state)setConfirm(separateConfirm?true:!confirmBox.classList.contains('open'))};
+  discard.onclick=()=>{if(state)setConfirm(!confirmBox.classList.contains('open'))};
   $('keep').onclick=()=>setConfirm(false);
   $('drop').onclick=()=>{if(state)bridge.action({id:state.id,action:'cancel'})};
   document.addEventListener('keydown',event=>{if(event.key==='Escape')setConfirm(false)});

@@ -26,7 +26,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); document.body.replaceChildren(); Reflect.deleteProperty(window, "memmy"); vi.useRealTimers(); });
 
 async function render(status = denied, restartRequired = false,
-  connected: Array<"chrome" | "edge"> = [], connectionError?: Error, browserExtensionOnly = false) {
+  connected: Array<"chrome" | "edge"> = [], connectionError?: Error) {
   const client = {
     checkComputerHistoryPermissions: vi.fn().mockResolvedValue(status),
     openComputerHistoryPermission: vi.fn().mockResolvedValue(status),
@@ -35,8 +35,7 @@ async function render(status = denied, restartRequired = false,
   };
   const onDismiss = vi.fn();
   await act(async () => { root.render(<I18nProvider language="zh-CN"><TeachModePermissionPrompt
-    client={client as unknown as MemmyAgentClient} restartRequired={restartRequired}
-    browserExtensionOnly={browserExtensionOnly} onDismiss={onDismiss} /></I18nProvider>); });
+    client={client as unknown as MemmyAgentClient} restartRequired={restartRequired} onDismiss={onDismiss} /></I18nProvider>); });
   return { client, onDismiss };
 }
 // The prompt is the Computer History permission modal, portaled into the document body.
@@ -47,41 +46,6 @@ async function click(label: string) {
 }
 
 describe("Teach Mode permission prompt", () => {
-  it("offers a skippable extension-only card on Windows without macOS permission rows", async () => {
-    const { client, onDismiss } = await render(granted, false, [], undefined, true);
-    expect(card().textContent).toContain("开启录制教学权限");
-    expect(card().textContent).toContain("授权后关闭弹窗，Agent 会自动开始录制");
-    expect(card().textContent).not.toContain("辅助功能");
-    expect(card().textContent).not.toContain("输入监控");
-    expect(client.checkComputerHistoryPermissions).not.toHaveBeenCalled();
-    await click("跳过");
-    expect(onDismiss).toHaveBeenCalledOnce();
-  });
-  it("continues automatically when the extension is enabled or connected", async () => {
-    window.memmy!.getBrowserExtensionInstallation = vi.fn().mockResolvedValue({
-      chrome: { installed: true, enabled: true }, edge: { installed: false, enabled: false },
-    });
-    const enabled = await render(granted, false, [], undefined, true);
-    expect(enabled.onDismiss).toHaveBeenCalledOnce();
-    expect(document.querySelector(".teach-permission-dialog")).toBeNull();
-    await act(async () => root.render(<></>));
-    window.memmy!.getBrowserExtensionInstallation = vi.fn().mockResolvedValue(noExtensions);
-    const connected = await render(granted, false, ["edge"], undefined, true);
-    expect(connected.onDismiss).toHaveBeenCalledOnce();
-    expect(document.querySelector(".teach-permission-dialog")).toBeNull();
-  });
-  it("rechecks Windows browser installation and replaces Go install with the installed state", async () => {
-    vi.useFakeTimers();
-    const installation = vi.fn().mockResolvedValue(noExtensions);
-    window.memmy!.getBrowserExtensionInstallation = installation;
-    const { onDismiss } = await render(granted, false, [], undefined, true);
-    expect(card().textContent).toContain("去安装");
-    installation.mockResolvedValue({ chrome: { installed: false, enabled: false }, edge: { installed: true, enabled: true } });
-    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
-    expect(card().querySelector(".ch__extension-summary")?.textContent).toContain("已安装");
-    expect(card().querySelector(".ch__extension-summary")?.textContent).not.toContain("去安装");
-    expect(onDismiss).not.toHaveBeenCalled();
-  });
   it("lists both system grants and the extension row", async () => {
     await render();
     expect(card().textContent).toContain("开启录制教学权限");

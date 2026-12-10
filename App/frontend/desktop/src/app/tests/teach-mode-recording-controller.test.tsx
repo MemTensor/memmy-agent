@@ -6,6 +6,7 @@ import type { EventCaptureSession, InstalledPlugin } from '@memmy/local-api-cont
 import { ApiRequestError } from '../../api/http.js';
 import { I18nProvider } from '../../i18n/i18n-provider.js';
 import { pendingTeachRecordingFinish, resetTeachRecordingFinishQueueForTests, TEACH_RECORDING_FINISHED_EVENT } from '../../lib/teach-recording-finished.js';
+import { SETTINGS_BROWSER_EXTENSION_EVENT } from '../../pages/settings-nav.js';
 
 const context = vi.hoisted(() => ({ clients: null as any, state: null as any }));
 vi.mock('../providers.js', () => ({ useApiClients: () => ({ clients: context.clients }) }));
@@ -45,17 +46,65 @@ function fixture() {
 }
 
 describe('Teach Mode floating recording control', () => {
-  it('does not interrupt an already running recording with an extension reminder', async () => {
-    const getInstallation = vi.fn(async () => ({
+  it('shows the extension notice when an already running recording mounts under StrictMode', async () => {
+    (window as any).memmy = { getBrowserExtensionInstallation: vi.fn(async () => ({
       chrome: { installed: false, enabled: false }, edge: { installed: false, enabled: false },
-    }));
-    (window as any).memmy = { getBrowserExtensionInstallation: getInstallation };
+    })) };
     fixture();
     context.clients.memmyAgent = { getExternalBrowserStatus: vi.fn(async () => ({ connected: [], claims: [] })) };
     await act(async () => root.render(<StrictMode><I18nProvider language="zh-CN"><TeachModeRecordingController /></I18nProvider></StrictMode>));
+    expect(node.querySelector('.teach-recording-extension-notice')).not.toBeNull();
+  });
+
+  it('offers a one-time extension reminder only after recording starts, with a working Computer Control action', async () => {
+    const getInstallation = vi.fn(async () => ({ chrome: { installed: false, enabled: false }, edge: { installed: false, enabled: false } }));
+    (window as any).memmy = { getBrowserExtensionInstallation: getInstallation };
+    const f = fixture();
+    context.clients.memmyAgent = { getExternalBrowserStatus: vi.fn(async () => ({ connected: [], claims: [] })) };
+    const opened = vi.fn();
+    const previousUrl = window.location.href;
+    window.addEventListener(SETTINGS_BROWSER_EXTENSION_EVENT, opened);
+    try {
+      await f.render();
+      expect(getInstallation).toHaveBeenCalledOnce();
+      expect(node.querySelector('.teach-recording-extension-notice')).not.toBeNull();
+      expect(node.querySelector('.teach-recording-control')).toBeNull();
+      const action = node.querySelector('.teach-recording-extension-notice__action') as HTMLButtonElement;
+      await act(async () => action.click());
+      expect(opened).toHaveBeenCalledOnce();
+      expect(window.location.hash).toBe('#computer-use-browser-extension');
+      expect(node.querySelector('.teach-recording-extension-notice')).toBeNull();
+      await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve(); });
+      expect(node.querySelector('.teach-recording-extension-notice')).toBeNull();
+    } finally {
+      window.removeEventListener(SETTINGS_BROWSER_EXTENSION_EVENT, opened);
+      window.history.replaceState(null, '', previousUrl);
+    }
+  });
+
+  it('allows dismissal of a disabled extension reminder without showing it again', async () => {
+    const installation = vi.fn(async () => ({ chrome: { installed: true, enabled: false }, edge: { installed: false, enabled: false } }));
+    (window as any).memmy = { getBrowserExtensionInstallation: installation };
+    const f = fixture();
+    context.clients.memmyAgent = { getExternalBrowserStatus: vi.fn(async () => ({ connected: [], claims: [] })) };
+    await f.render();
+    expect(node.querySelector('.teach-recording-extension-notice')).not.toBeNull();
+    await act(async () => (node.querySelector('[aria-label="关闭提示"]') as HTMLButtonElement).click());
     expect(node.querySelector('.teach-recording-extension-notice')).toBeNull();
-    expect(getInstallation).not.toHaveBeenCalled();
-    expect(context.clients.memmyAgent.getExternalBrowserStatus).not.toHaveBeenCalled();
+    await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve(); });
+    expect(node.querySelector('.teach-recording-extension-notice')).toBeNull();
+  });
+
+  it.each([
+    [{ chrome: { installed: null, enabled: null }, edge: { installed: false, enabled: false } }, []],
+    [{ chrome: { installed: true, enabled: true }, edge: { installed: false, enabled: false } }, []],
+    [{ chrome: { installed: false, enabled: false }, edge: { installed: false, enabled: false } }, ['chrome']],
+  ])('does not warn when extension state is unknown, enabled, or connected to the Host', async (installation, connected) => {
+    (window as any).memmy = { getBrowserExtensionInstallation: vi.fn(async () => installation) };
+    const f = fixture();
+    context.clients.memmyAgent = { getExternalBrowserStatus: vi.fn(async () => ({ connected, claims: [] })) };
+    await f.render();
+    expect(node.querySelector('.teach-recording-extension-notice')).toBeNull();
   });
 
   it('shows the compact control outside the conversation in browser previews', async () => {

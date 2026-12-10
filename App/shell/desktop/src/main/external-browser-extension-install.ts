@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { win32 } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 export type ExternalBrowserName = 'chrome' | 'edge';
 export type ExternalBrowserInstallPreparation = {
@@ -29,10 +28,7 @@ export function externalBrowserExtensionManagerCommand(
   const roots = [environment.PROGRAMFILES, environment['PROGRAMFILES(X86)'], environment.LOCALAPPDATA]
     .filter((value): value is string => Boolean(value));
   const executable = roots.map(root => win32.join(root, ...product, 'Application', binary)).find(fileExists);
-  const script = fileURLToPath(new URL('./external-browser-extension-manager-win.ps1', import.meta.url));
-  return executable ? { executable: 'powershell.exe',
-    args: ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', script, browser, executable],
-    waitForExit: true } : null;
+  return executable ? { executable, args: [url], waitForExit: false } : null;
 }
 
 export async function launchExternalBrowserExtensionManager(
@@ -45,7 +41,7 @@ export async function launchExternalBrowserExtensionManager(
   if (!command) return 'not-found';
   return new Promise(resolve => {
     let settled = false;
-    const timeout = setTimeout(() => finish('failed'), platform === 'win32' ? 20_000 : 8_000);
+    const timeout = setTimeout(() => finish('failed'), 8_000);
     const finish = (result: 'opened' | 'failed') => {
       if (settled) return;
       settled = true;

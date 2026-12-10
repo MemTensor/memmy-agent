@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { X } from 'lucide-react';
 import { EventCaptureSessionSchema, type EventCaptureSession, type InstalledPlugin } from '@memmy/local-api-contracts';
 import { createEventsConnection } from '../api/events.js';
 import { ApiRequestError } from '../api/http.js';
@@ -10,6 +11,7 @@ import { useAppState } from '../state/app-state.js';
 import { useTranslation } from '../i18n/use-translation.js';
 import { useApiClients } from './providers.js';
 import { ConfirmDialog } from '../components/confirm-dialog.js';
+import { writeSettingsBrowserExtensionFocus } from '../pages/settings-nav.js';
 import './teach-mode-recording-controller.css';
 
 type ActiveRecording = { plugin: InstalledPlugin; session: EventCaptureSession };
@@ -69,6 +71,7 @@ export function TeachModeRecordingController() {
   const [nativeVisible, setNativeVisible] = useState(false);
   /** The native panel appears a moment after the session starts, and leaves a moment before it ends. */
   const [fallbackReady, setFallbackReady] = useState(false);
+  const [extensionNoticeSessionId, setExtensionNoticeSessionId] = useState<string | null>(null);
   const [fallbackPosition, setFallbackPosition] = useState<{ x: number; y: number } | null>(null);
   const dragRef = useRef<{ x: number; y: number; left: number; top: number; previousSelection: string } | null>(null);
   const busyRef = useRef(false);
@@ -84,7 +87,9 @@ export function TeachModeRecordingController() {
       ? 'plugins.recording.interruptedPrompt' : 'plugins.recording.finishedPrompt');
     return dispatchTeachRecordingFinished(detail, prompt);
   };
+  const warnedExtensionSessions = useRef(new Set<string>());
   activeRef.current = active;
+  const recordingSessionId = active?.session.state === 'recording' ? active.session.id : null;
 
   const selectedConversationId = (state.agent.currentChatId ?? state.agent.currentSessionKey
     ?? agentChatScopeKey(null, state.agent.newChatRequestId)).replace(/^websocket:/, '');
@@ -178,6 +183,57 @@ export function TeachModeRecordingController() {
     const timer = setInterval(() => setNow(Date.now()), 1_000);
     return () => clearInterval(timer);
   }, [active?.session.id]);
+
+  // Check only once capture is actually running. Unknown installation metadata
+  // must not be presented as a missing extension.
+  useEffect(() => {
+    if (!recordingSessionId) { setExtensionNoticeSessionId(null); return; }
+    let mounted = true;
+    const checkInstallation = async () => {
+      const memmy = window.memmy;
+      if (!memmy?.getBrowserExtensionInstallation) return;
+      try {
+        const host = clients?.memmyAgent;
+        const [installation, connection] = await Promise.all([
+          memmy.getBrowserExtensionInstallation(),
+          host?.getExternalBrowserStatus ? host.getExternalBrowserStatus() : Promise.resolve(null),
+        ]);
+        if (!mounted) return;
+        // The live Host connection is authoritative when native installation
+        // metadata cannot describe the browser profile in use.
+        if (connection?.connected.length) {
+          setExtensionNoticeSessionId(current => current === recordingSessionId ? null : current);
+          return;
+        }
+        const browsers = [installation.chrome, installation.edge];
+        const known = browsers.every(browser => browser?.installed === false
+          || (browser?.installed === true && typeof browser.enabled === 'boolean'));
+        const enabled = browsers.some(browser => browser?.installed === true && browser.enabled === true);
+        if (!known || enabled) {
+          setExtensionNoticeSessionId(current => current === recordingSessionId ? null : current);
+          return;
+        }
+        if (!warnedExtensionSessions.current.has(recordingSessionId)) {
+          warnedExtensionSessions.current.add(recordingSessionId);
+          setExtensionNoticeSessionId(recordingSessionId);
+        }
+      } catch { /* A failed probe cannot establish that the extension is missing. */ }
+    };
+    void checkInstallation();
+    const onFocus = () => { if (document.visibilityState !== 'hidden') void checkInstallation(); };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => { mounted = false; window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus); };
+  }, [recordingSessionId, clients?.memmyAgent]);
+
+  // The setup reminder is a one-time notice for this recording, not a new
+  // permanent Computer Control entry.
+  useEffect(() => {
+    if (!extensionNoticeSessionId) return;
+    const timer = setTimeout(() => setExtensionNoticeSessionId(null), 12_000);
+    return () => clearTimeout(timer);
+  }, [extensionNoticeSessionId]);
 
   // The bar stands for capture that is already under way. While the Host is
   // still starting the recorder nothing is being recorded yet, so the bar waits.
@@ -305,10 +361,25 @@ export function TeachModeRecordingController() {
   // every route so the UI still exposes a way to end the recording. Like the
   // native bar it only appears once capture is under way; after capture has ended
   // the Host only saves the recording, so no bar is needed while it does.
-  if (!active || !capturing || nativeVisible || !fallbackReady) return null;
+  const extensionNotice = extensionNoticeSessionId === recordingSessionId && recordingSessionId
+    ? <aside className="teach-recording-extension-notice" role="status">
+    <div className="teach-recording-extension-notice__body">
+      <strong>{t('plugins.recording.extensionNoticeTitle')}</strong>
+      <p>{t('plugins.recording.extensionNotice')}</p>
+      <button type="button" className="teach-recording-extension-notice__action"
+        onClick={() => { setExtensionNoticeSessionId(null); writeSettingsBrowserExtensionFocus(); }}>
+        {t('plugins.recording.extensionNoticeAction')}
+      </button>
+    </div>
+    <button type="button" className="teach-recording-extension-notice__dismiss"
+      aria-label={t('plugins.recording.extensionNoticeDismiss')} onClick={() => setExtensionNoticeSessionId(null)}>
+      <X size={16} aria-hidden="true" />
+    </button>
+  </aside> : null;
+  if (!active || !capturing || nativeVisible || !fallbackReady) return extensionNotice;
   const elapsed = Math.max(0, Math.min(maxSeconds, Math.floor((now - Date.parse(active.session.startedAt)) / 1_000)));
   const duration = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
-  return <div className="teach-recording-control" role="group" aria-label={t('plugins.recording.floatingLabel')}
+  return <>{extensionNotice}<div className="teach-recording-control" role="group" aria-label={t('plugins.recording.floatingLabel')}
     style={fallbackPosition ? { left: fallbackPosition.x, top: fallbackPosition.y, bottom: 'auto', transform: 'none' } : undefined}>
     <button type="button" aria-label={t('plugins.recording.floatingStop')} title={t('plugins.recording.floatingStop')} disabled={busy || active.session.state !== 'recording'} onClick={() => void control('stop')}>
       <span className="teach-recording-control__stop" /><span className={elapsed >= maxSeconds - 60 ? 'teach-recording-control__warning' : ''}>{duration}</span>
@@ -324,7 +395,7 @@ export function TeachModeRecordingController() {
       message={t('plugins.recording.discardConfirmMessage')} confirmLabel={t('plugins.recording.discardConfirmAction')}
       cancelLabel={t('plugins.recording.discardConfirmCancel')} confirmVariant="danger"
       onCancel={() => setConfirmingDiscard(false)} onConfirm={() => { setConfirmingDiscard(false); void control('cancel'); }} />
-  </div>;
+  </div></>;
 }
 
 /**

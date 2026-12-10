@@ -11,7 +11,7 @@ const roots: string[] = [], services: PluginEventSessions[] = [];
 afterEach(async () => { await Promise.all(services.splice(0).map(service => service.close())); roots.splice(0).forEach(root => fs.rmSync(root, { recursive: true, force: true })); });
 const granted = async () => ({ supported: true, accessibility: true, inputMonitoring: true });
 function fixture(options: { permissions?: () => Promise<{ supported: boolean; accessibility: boolean; inputMonitoring: boolean }>;
-  browserEnhancement?: boolean; browserExtensionPrompt?: boolean; browserExtensionConnected?: () => boolean } = {}) {
+  browserEnhancement?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "event-fragment-")); roots.push(root);
   const stream = path.join(root, "source.jsonl"); fs.writeFileSync(stream, "");
   const browserStream = path.join(root, "browser.jsonl"); fs.writeFileSync(browserStream, "");
@@ -23,8 +23,6 @@ function fixture(options: { permissions?: () => Promise<{ supported: boolean; ac
   const browserCheckpoint = vi.fn(async () => ({ running: true, complete: true, limitations: [],
     streams: [{ id: "browser:fixture", file: browserStream, size: fs.statSync(browserStream).size }] }));
   const dataRoot = path.join(root, "data"), service = new PluginEventSessions({ dataRoot, source, now: () => time,
-    browserExtensionPrompt: options.browserExtensionPrompt,
-    browserExtensionConnected: options.browserExtensionConnected,
     ...(options.browserEnhancement ? { browserEnhancement: { acquire: async () => ({
       checkpoint: browserCheckpoint,
       release: async () => undefined,
@@ -294,19 +292,6 @@ describe("conversation event fragments", () => {
     expect(await f.service.invoke("test.capture", "chat-a", { action: "permission-alert", pending: true, force: true }))
       .toMatchObject({ pending: true, required: [], restartRequired: true });
     expect((await f.service.invoke("test.capture", "chat-a", { action: "status" })).permissionAlert).toMatchObject({ required: [], restartRequired: true });
-  });
-  it("opens a Windows Teach extension card when disconnected, but not for other plugins or a connected extension", async () => {
-    let connected = false;
-    const f = fixture({ browserExtensionPrompt: true, browserExtensionConnected: () => connected });
-    const input = { action: "permission-alert", pending: true, browserExtension: true };
-    expect(await f.service.invoke("test.capture", "chat-a", input)).toMatchObject({ pending: false });
-    expect(await f.service.invoke("teach-mode", "chat-a", input))
-      .toMatchObject({ pending: true, required: [], browserExtension: true });
-    expect((await f.service.invoke("teach-mode", "chat-a", { action: "status" })).permissionAlert)
-      .toMatchObject({ browserExtension: true });
-    await f.service.invoke("teach-mode", "chat-a", { action: "permission-alert", pending: false });
-    connected = true;
-    expect(await f.service.invoke("teach-mode", "chat-a", input)).toMatchObject({ pending: false });
   });
   it("clears the alert when recording actually starts", async () => {
     const permissions = vi.fn(granted).mockResolvedValueOnce({ supported: true, accessibility: false, inputMonitoring: true });
