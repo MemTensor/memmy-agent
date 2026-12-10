@@ -1,7 +1,9 @@
 .tabs {
+  position: relative;
   display: flex;
   gap: 18px;
   margin: 17px 0 0;
+  padding-bottom: 6px;
 }
 
 :where(.tabs button, .overview button, .back, .more, .label, .feedRow, .topicCard, .source, .cell) {
@@ -20,10 +22,30 @@
   color: var(--collab-muted);
   font-size: 14px;
   font-weight: 600;
+  transition: color 150ms, transform 150ms;
 }
 
-.tabs button[aria-selected="true"] { color: var(--collab-ink); font-weight: 700; }
-.tabs button:hover { color: var(--collab-accent-deep); }
+/* Selection reads from the colour and the indicator, never from a heavier weight: bolding a label would also change its width. */
+.tabs button[aria-selected="true"] { color: var(--collab-ink); }
+.tabs button:hover { color: var(--collab-ink-2); transform: translateY(-1px); }
+.tabs button[aria-selected="true"]:hover { transform: none; }
+
+/* The indicator slides between the tabs; the label colour settles faster, so the two read as one move with a tail. */
+.indicator {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--collab-accent-deep);
+  pointer-events: none;
+  transition: transform 220ms cubic-bezier(.2, .8, .2, 1), width 220ms cubic-bezier(.2, .8, .2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tabs button, .indicator { transition: none; }
+}
 .tabs button:focus-visible,
 .overview button:focus-visible,
 .overview summary:focus-visible {

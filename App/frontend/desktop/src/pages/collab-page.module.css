@@ -67,6 +67,19 @@
   flex-direction: column;
 }
 
+/* Switching tabs: the panel that appears fades in and rises 6px. Hidden panels do not run it, so it plays once per switch. */
+.tabPanel:not([hidden]),
+.overviewPanel:not([hidden]) {
+  animation: tab-panel-in 180ms ease-out;
+}
+@keyframes tab-panel-in {
+  from { opacity: 0; transform: translateY(6px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tabPanel:not([hidden]),
+  .overviewPanel:not([hidden]) { animation: none; }
+}
+
 .boardHeader {
   display: flex;
   align-items: center;

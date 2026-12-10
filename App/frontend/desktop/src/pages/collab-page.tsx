@@ -973,6 +973,26 @@ const CollabBoard = memo(function CollabBoard(props: {
   const hasOverview = Boolean(shared && runtimeConfig && !demoOwnsProject);
   const showingOverview = hasOverview && overviewProjectId === sharedId;
   useEffect(() => { setOverviewProjectId(null); }, [sharedId, demoOwnsProject]);
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const tabIndicatorRef = useRef<HTMLSpanElement>(null);
+  // The indicator follows the selected tab. It measures the tab box rather than assuming a width, so it stays right when the labels or the board width change.
+  useLayoutEffect(() => {
+    const list = tabsRef.current;
+    const indicator = tabIndicatorRef.current;
+    if (!list || !indicator) return;
+    const place = () => {
+      const selected = list.querySelector<HTMLElement>("[role='tab'][aria-selected='true']");
+      if (!selected) return;
+      // The label sits inside 2px of padding on each side: the line matches the text, not the button box.
+      indicator.style.width = `${Math.max(0, selected.offsetWidth - 4)}px`;
+      indicator.style.transform = `translateX(${selected.offsetLeft + 2}px)`;
+    };
+    place();
+    if (typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(place);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [hasOverview, showingOverview]);
   /** Instructions from the cloud list: the authoritative content of a collaboration project. */
   const sharedInstructions = shared?.instructions ?? "";
   const runtimeBaseUrl = runtimeConfig?.baseUrl ?? null;
@@ -2155,7 +2175,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                   </span>
                 </header>
 
-                {hasOverview ? <div className={overviewStyles.tabs} role="tablist" aria-label={t("collab.overview.projectContent")}
+                {hasOverview ? <div className={overviewStyles.tabs} ref={tabsRef} role="tablist" aria-label={t("collab.overview.projectContent")}
                   onKeyDown={(event) => {
                     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
                     event.preventDefault();
@@ -2171,6 +2191,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                     aria-selected={showingOverview} tabIndex={showingOverview ? 0 : -1} onClick={() => setOverviewProjectId(sharedId)}>
                     {t("collab.tab.overview")}
                   </button>
+                  <span className={overviewStyles.indicator} ref={tabIndicatorRef} aria-hidden="true" />
                 </div> : null}
                 {hasOverview && shared && runtimeConfig ? <div className={styles.overviewPanel} role="tabpanel" id={`${boardTabsId}-overview-panel`}
                   aria-labelledby={`${boardTabsId}-overview`} hidden={!showingOverview}>
@@ -2181,7 +2202,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                 {shared ? (
                   <>
                     {/* Task toolbar and list: the board holds only this content, and assist entries live on member section headers */}
-                    <div role="tabpanel" aria-label={t("collab.tab.tasks")} hidden={showingOverview}
+                    <div className={styles.tabPanel} role="tabpanel" aria-label={t("collab.tab.tasks")} hidden={showingOverview}
                       id={hasOverview ? `${boardTabsId}-tasks-panel` : undefined}
                       aria-labelledby={hasOverview ? `${boardTabsId}-tasks` : undefined}>
                       <div className={styles.toolbar}>
