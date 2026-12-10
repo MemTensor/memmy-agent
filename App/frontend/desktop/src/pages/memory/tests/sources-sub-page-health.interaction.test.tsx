@@ -64,6 +64,27 @@ describe("SourcesSubPage memory service recovery", () => {
     return button;
   }
 
+  it("keeps a pending managed restart neutral and refreshes sources when Memory authenticates", async () => {
+    const initial = { status: "waiting", phase: "preparing", startedAt: Date.now(), confirmed: true } as const;
+    let notify!: (state: import("@memmy/desktop-interface").DesktopMemoryStartupState) => void;
+    Object.assign(window.memmy!, {
+      watchMemoryStartup: async () => initial,
+      onMemoryStartup: (cb: typeof notify) => { notify = cb; return () => {}; }
+    });
+    let resolveRestart!: () => void;
+    restart.mockImplementation(() => new Promise<void>(resolve => { resolveRestart = resolve; }));
+    const clients = createClients(async () => healthy);
+    await render(clients);
+    await act(async () => restartButton().click());
+    await advance(150_000);
+    expect(container.textContent).toContain("正在准备记忆库");
+    expect(container.textContent).not.toContain("重启失败");
+    expect(restart).toHaveBeenCalledOnce();
+    await act(async () => { notify({ status: "ready" }); resolveRestart(); });
+    expect(clients.agentSources.listSources).toHaveBeenCalled();
+    expect(container.textContent).not.toContain("正在准备记忆库");
+  });
+
   it.each(["idle", "completed"] as const)("uses the new version on the first scan after restarting from %s", async (lifecycle) => {
     const clients = createClients(async () => healthy);
     const version = { generation: 2, sequence: 0 };

@@ -7,9 +7,11 @@ import {
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DesktopMemoryStartupState } from "@memmy/desktop-interface";
 import type { ModelProviderConfig } from "../../api/config-client.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { ModelWorkspaceSection } from "../model-workspace-section.js";
+import { SETTINGS_ADD_MODEL_HASH } from "../settings-nav.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -27,6 +29,7 @@ describe("ModelWorkspaceSection BYOK connection deletion", () => {
 
   afterEach(() => {
     act(() => root.unmount());
+    vi.unstubAllGlobals();
     document.body.replaceChildren();
   });
 
@@ -142,6 +145,71 @@ describe("ModelWorkspaceSection BYOK connection deletion", () => {
     act(() => reopened.querySelector<HTMLButtonElement>('button[aria-label="编辑模型 model-a"]')!.click());
     expect(reopened.querySelectorAll<HTMLInputElement>('.custom-thinking-config__checkbox')[1]?.checked).toBe(false);
     expect(reopened.querySelector(".custom-thinking-level-options")).toBeNull();
+  });
+
+  it("locks all mutation entry points until Memory is ready, including after a definitive failure", async () => {
+    const notify = mockMemoryStartup({ status: "waiting", phase: "starting", startedAt: Date.now() - 310_000, confirmed: false });
+    const seedConfig = createSeedConfig(2);
+    const configClient = { getModelConfig: vi.fn(async () => seedConfig), saveModelCatalog: vi.fn(), testModelConfig: vi.fn() };
+    await act(async () => root.render(<I18nProvider language="zh-CN"><ModelWorkspaceSection
+      mode="byok" seedConfig={seedConfig} configClient={configClient} /></I18nProvider>));
+    const waitingBanner = container.querySelector(".banner-info")!;
+    expect(waitingBanner.textContent).toBe("记忆服务正在启动，启动完成后可管理模型");
+    const library = container.querySelector("section")!;
+    expect(waitingBanner.compareDocumentPosition(library) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(configClient.getModelConfig).toHaveBeenCalledOnce();
+    const add = [...container.querySelectorAll("button")].find(button => button.textContent?.includes("添加配置"))!;
+    const edit = container.querySelector<HTMLButtonElement>('button[aria-label="编辑 openai 配置"]')!;
+    const remove = getDeleteButtons()[0]!;
+    function expectLocked() {
+      expect(container.querySelector("fieldset")?.disabled).toBe(true);
+      for (const entry of [add, edit, remove]) {
+        expect(entry.disabled).toBe(true);
+        act(() => entry.click());
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+      }
+    }
+    expectLocked();
+    await notify({ status: "failed", error: "SQLITE_FULL" });
+    expect(container.querySelector(".banner-info")).toBeNull();
+    expect(container.querySelector(".banner-danger")?.textContent).toBe("SQLITE_FULL");
+    expectLocked();
+    expect(configClient.saveModelCatalog).not.toHaveBeenCalled();
+    await notify({ status: "ready" });
+    expect(container.querySelector(".banner")).toBeNull();
+    expect(configClient.getModelConfig).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("fieldset")?.disabled).toBe(false);
+    expect([add, edit, remove].every(button => !button.disabled)).toBe(true);
+    expect(container.textContent).not.toContain("SQLITE_FULL");
+    act(() => remove.click());
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain("删除配置？");
+    await notify({ status: "waiting", phase: "preparing", startedAt: Date.now(), confirmed: true });
+    await notify({ status: "ready" });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(configClient.saveModelCatalog).not.toHaveBeenCalled();
+  });
+
+  it("defers a requested add dialog and preserves an open edit draft across a Memory restart", async () => {
+    window.history.replaceState(null, "", `/settings${SETTINGS_ADD_MODEL_HASH}`);
+    const waiting = { status: "waiting", phase: "upgrading", startedAt: Date.now(), confirmed: true } as const;
+    const notify = mockMemoryStartup(waiting);
+    await act(async () => renderWorkspace(createSeedConfig(2)));
+    expect(container.querySelector(".banner-info")?.textContent).toBe("记忆服务正在启动，启动完成后可管理模型");
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    await notify({ status: "ready" });
+    const addDialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(addDialog.textContent).toContain("添加配置");
+    act(() => addDialog.querySelector<HTMLButtonElement>('button[aria-label="取消"]')!.click());
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-label="编辑 openai 配置"]')!.click());
+    const editDialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    act(() => [...editDialog.querySelectorAll("button")].find(button => button.textContent?.includes("添加模型"))!.click());
+    expect(editDialog.textContent).toContain("模型 ID");
+    await notify(waiting);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    await notify({ status: "ready" });
+    const resumed = container.querySelector('[role="dialog"]')!;
+    expect(resumed.textContent).toContain("编辑配置");
+    expect(resumed.textContent).toContain("模型 ID");
   });
 
   it("shows an actionable save error above the model assignment title", async () => {
@@ -393,6 +461,15 @@ describe("ModelWorkspaceSection BYOK connection deletion", () => {
     expect(platformChoice.textContent).toContain("Memmy Platform");
     expect(platformChoice.textContent).not.toContain("通用文本");
   });
+
+  function mockMemoryStartup(initial: DesktopMemoryStartupState) {
+    let listener!: (state: DesktopMemoryStartupState) => void;
+    vi.stubGlobal("memmy", {
+      watchMemoryStartup: async () => initial,
+      onMemoryStartup: (cb: typeof listener) => { listener = cb; return () => {}; }
+    });
+    return (state: DesktopMemoryStartupState) => act(async () => listener(state));
+  }
 
   function renderWorkspace(seedConfig: ModelProviderConfig, mode: "byok" | "account" = "byok") {
     act(() => {
