@@ -2355,10 +2355,8 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   );
   // Rebuilt only when a name or icon changes, so sent messages are not redrawn on every keystroke.
   const commandTokenSignature = commandTokenCatalogSignature(slashCommandsWithLocal);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const commandTokenCatalog = useMemo(() => buildCommandTokenCatalog(slashCommandsWithLocal), [commandTokenSignature]);
   // A sent skill keeps its name after the live command list or plugin changes.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const sentMessageTokenCatalog = useMemo(() => buildSentMessageTokenCatalog(slashCommandsWithLocal, t), [commandTokenSignature, language]);
   // A chosen skill or plugin command reads as its icon and name at the start of the text.
   const composerLeading = selectedComposerCommand ? null : leadingCommandToken(composerInput, commandTokenCatalog);

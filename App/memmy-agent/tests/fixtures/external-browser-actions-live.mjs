@@ -8,6 +8,9 @@ import path from 'node:path';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
+import process from 'node:process';
+import { log } from 'node:console';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const [browserName, executable, extensionSource, output, playwrightPackage] = process.argv.slice(2);
 if (!['edge', 'chrome'].includes(browserName) || !playwrightPackage) throw Error('Missing live browser test arguments');
@@ -46,7 +49,6 @@ const server = http.createServer((req, res) => {
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = 'http://127.0.0.1:' + server.address().port;
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function wait(fn, label) {
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) { const value = await fn(); if (value) return value; await delay(100); }
@@ -92,15 +94,15 @@ try {
   }
   await reset();
   await reject('ambiguousTextRejected', () => call('click', { target: 'text=Repeat' }), /ambiguous/i);
-  check('ambiguousDoesNotClick', await page.evaluate(() => window.lastClick === undefined));
+  check('ambiguousDoesNotClick', await page.evaluate(() => globalThis.lastClick === undefined));
   await call('click', { target: 'text=Repeat >> nth=1' });
-  check('explicitNthClicksSecond', await page.evaluate(() => window.lastClick === 'b'));
+  check('explicitNthClicksSecond', await page.evaluate(() => globalThis.lastClick === 'b'));
   await reject('invalidCssReported', () => call('click', { target: 'input[' }), /locator failed|SyntaxError/i);
   await reject('missingTargetRejected', () => call('click', { target: '#absent' }), /no longer available/i);
   await reject('hiddenTargetRejected', () => call('click', { target: '#hidden' }), /not visible/i);
   await reject('disabledTargetRejected', () => call('click', { target: '#disabled' }), /disabled/i);
   await reject('coveredTargetRejected', () => call('click', { target: '#covered' }), /covered/i);
-  check('rejectedTargetsDoNotClick', await page.evaluate(() => window.lastClick === 'b'));
+  check('rejectedTargetsDoNotClick', await page.evaluate(() => globalThis.lastClick === 'b'));
   await call('type', { target: '#invoice', text: '发票-REPLAY-02' });
   check('textValueVerified', await page.locator('#invoice').inputValue() === '发票-REPLAY-02');
   await call('type', { target: '#invoice', text: 'replacement' });
@@ -121,7 +123,7 @@ try {
   await reject('disabledOptionRejected', () => call('selectOption', { target: '#category', values: ['closed'] }), /unavailable/i);
   check('rejectedOptionsPreserveValue', await page.locator('#category').inputValue() === 'office');
   await reject('rejectedInputIsNotSuccess', () => call('type', { target: '#rejected', text: 'wanted', submit: true }), /does not match/i);
-  check('unverifiedInputDoesNotSubmit', await page.evaluate(() => window.submitted !== true));
+  check('unverifiedInputDoesNotSubmit', await page.evaluate(() => globalThis.submitted !== true));
   await reject('rejectedSelectIsNotSuccess', () => call('selectOption', { target: '#rejected-select', values: ['b'] }), /not accepted/i);
   await page.screenshot({ path: path.join(run, 'verified-actions.png'), fullPage: true });
   const snapshot = await call('snapshot'), stale = snapshot.nodes.find(node => node.role === 'link' && node.name === 'Next').ref;
@@ -138,5 +140,5 @@ try {
   if (errors.length) { report.cleanupErrors = errors.map(value => String(value.reason)); report.passed = false; process.exitCode = 1; }
   report.endedAt = new Date().toISOString();
   fs.writeFileSync(path.join(run, 'report.json'), JSON.stringify(report, null, 2));
-  console.log(JSON.stringify({ run, ...report }));
+  log(JSON.stringify({ run, ...report }));
 }

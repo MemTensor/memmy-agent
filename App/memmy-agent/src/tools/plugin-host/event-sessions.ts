@@ -139,7 +139,7 @@ export class PluginEventSessions {
     // or inspect the recording from any conversation.
     return this.read(owner, id);
   }
-  list(owner: string, conversationId: string): EventCaptureSession[] {
+  list(owner: string, _conversationId: string): EventCaptureSession[] {
     const root = path.dirname(this.folder(owner, "00000000-0000-0000-0000-000000000000"));
     if (!fs.existsSync(root)) return [];
     return fs.readdirSync(root).flatMap(id => {

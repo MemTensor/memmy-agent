@@ -207,7 +207,7 @@ describe("conversation event fragments", () => {
       const f = fixture(), session = await f.service.start("test.capture", "chat-a", "Timed demo", true);
       f.advance(30 * 60 * 1_000);
       await vi.advanceTimersByTimeAsync(1_000);
-      expect(f.service.list("test.capture", "chat-a")[0]).toMatchObject({ state: "ready" });
+      expect(f.service.list("test.capture", "chat-a")[0]).toMatchObject({ id: session.id, state: "ready" });
       expect(f.release).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
   });
