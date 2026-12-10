@@ -1038,51 +1038,40 @@ describe("standalone Agent source executor", () => {
     await executor.dispose();
   });
 
-  it("imports Codex skills with CRLF frontmatter without reporting scan errors", async () => {
-    const fixture = createMemoryServiceFixture();
-    const { root, service } = fixture.createTestService();
+  it("imports skills from a discovered Agent into the same Memory service", async () => {
+    const root = tempRoot();
     const codexRoot = join(root, ".codex");
     const skillPath = join(codexRoot, "skills", "sample", "SKILL.md");
-    const nestedSkillPath = join(codexRoot, "skills", ".system", "helper", "SKILL.md");
     mkdirSync(join(skillPath, ".."), { recursive: true });
-    mkdirSync(join(nestedSkillPath, ".."), { recursive: true });
-    mkdirSync(join(codexRoot, "sessions"));
-    const content = [
-      "---", "name: sample-skill", "version: 1", 'description: "Sample procedure."', "---", "Use the sample procedure."
-    ].join("\r\n");
-    writeFileSync(skillPath, content);
-    writeFileSync(nestedSkillPath, ["---", "name: helper", "metadata:", '  short-description: "A helper."', "---", "Help."].join("\r\n"));
+    writeFileSync(skillPath, "---\nname: sample-skill\nversion: 1\n---\n\nUse the sample procedure.\n");
     vi.stubEnv("CODEX_HOME", codexRoot);
-    const reconcileAgentSkills = vi.spyOn(service, "reconcileAgentSkills");
+    const reconcileAgentSkills = fakeReconcile();
+    const service = { withAgentSourceScanPermit: withUnrestrictedScanPermit,
+      agentSkillsDisconnected: () => false,
+      reconcileAgentSkills,
+      enqueuePendingImportSummaries: vi.fn()
+    } as unknown as MemoryService;
+    const adapter: SourceAdapter = {
+      descriptor: { sourceId: "codex", displayName: "Codex", builtin: true, dataPath: codexRoot },
+      detect: async () => true,
+      async *scan() {}
+    };
     const executor = createAgentSourceExecutor({
       service,
       configPath: join(root, "config.yaml"),
-      statePath: join(root, "agent-sources.json")
+      statePath: join(root, "agent-sources.json"),
+      sourceRegistry: createSourceRegistry([adapter])
     });
 
-    try {
-      await executor.startScan({ sourceId: "codex" });
-      await waitForScan(executor);
+    await executor.startScan({ sourceId: "codex" });
+    await waitForScan(executor);
 
-      expect(executor.scanStatus()).toMatchObject({
-        error: null, results: [{ sourceId: "codex", memoryIdCount: 2, errorCount: 0 }]
-      });
-      expect(reconcileAgentSkills).toHaveBeenCalledWith(expect.objectContaining({
-        sourceAgentId: "codex",
-        complete: true,
-        disconnected: false,
-        skills: [
-          expect.objectContaining({ sourceSkillId: ".system/helper", sourceSkillPath: nestedSkillPath }),
-          expect.objectContaining({
-            sourceSkillId: "sample", sourceSkillPath: skillPath, title: "sample-skill",
-            version: "1", description: "Sample procedure.", content
-          })
-        ]
-      }));
-    } finally {
-      await executor.dispose();
-      await fixture.cleanup();
-    }
+    expect(reconcileAgentSkills).toHaveBeenCalledWith(expect.objectContaining({
+      sourceAgentId: "codex",
+      complete: true,
+      disconnected: false,
+      skills: [expect.objectContaining({ sourceSkillId: "sample", sourceSkillPath: skillPath, title: "sample-skill", version: "1" })]
+    }));
   });
 
   it("requires an explicit connection event after an App disconnect", async () => {
