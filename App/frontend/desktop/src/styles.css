@@ -194,25 +194,95 @@ body.memmy-window-fullscreen {
 }
 
 .home-empty-screen {
+  --agent-conversation-track: min(832px, 100cqw);
+  --home-mascot-width: 216px;
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(min-content, 1fr) auto minmax(min-content, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto auto auto;
   justify-items: center;
+  padding-bottom: 36px;
+  overflow-y: auto;
 }
 
 .home-empty-brand {
   grid-row: 1;
-  align-self: end;
-  margin-bottom: 2rem;
+  align-self: center;
+  position: relative;
+  top: clamp(8px, 2.4vh, 36px);
 }
 
-.home-empty-input {
+/*
+ * Empty-page title: with a project the whole title stays one line of text, and a long project name wraps instead of
+ * breaking the grid.
+ */
+.home-empty-title {
+  max-width: 100%;
+  font-size: 32px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * The project name inside the title: same size as the title, with a thin dashed underline hinting that hovering
+ * reveals the full path.
+ */
+.home-empty-title__project {
+  padding-bottom: 1px;
+  border-bottom: 1px dashed color-mix(in srgb, var(--color-text-ink) 38%, transparent);
+}
+
+/* Memmy sets an inline width; keep the home illustration responsive without changing other uses. */
+.home-empty-brand-mascot img {
+  width: var(--home-mascot-width) !important;
+  height: auto !important;
+}
+
+@media (max-height: 760px) {
+  .home-empty-screen { --home-mascot-width: 160px; padding-bottom: 12px; }
+  .home-empty-brand { top: 0; }
+  .home-empty-title { font-size: 28px; }
+}
+
+@container agent-workspace (max-width: 620px) {
+  .home-empty-screen { --home-mascot-width: 136px; padding-bottom: 16px; }
+  .home-empty-brand { top: 0; }
+  .home-empty-title { font-size: 26px; }
+}
+
+@media (max-height: 580px) {
+  .home-empty-screen {
+    grid-template-rows: auto auto auto auto;
+    align-content: start;
+    padding-top: calc(var(--codex-toolbar-height) + 4px);
+  }
+  .home-empty-brand { align-self: start; margin-bottom: 12px; }
+  .home-empty-brand-mascot { display: none; }
+  .home-empty-title { font-size: 20px; }
+}
+
+.home-empty-suggestions {
   grid-row: 2;
 }
 
-.home-empty-footer {
+.home-empty-input {
   grid-row: 3;
-  align-self: start;
+  position: relative;
+}
+
+.home-empty-footer {
+  position: absolute;
+  right: 0;
+  bottom: 8px;
+  left: 0;
+}
+
+.home-empty-connection-status {
+  margin: 0;
+  color: color-mix(in srgb, var(--color-text-ink) 48%, transparent);
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
 }
 
 .home-empty-composer,
@@ -246,6 +316,14 @@ body.memmy-window-fullscreen {
    composer must NEVER get this: it is 76px tall single-line (12px padding
    multi-line), so an opaque 44px strip covers the text line itself — the
    field looks dead: invisible placeholder, invisible caret, "can't type". */
+.home-empty-composer textarea {
+  max-height: 352px;
+}
+
+.agent-conversation-composer textarea {
+  max-height: 300px;
+}
+
 .home-empty-composer.agent-composer-shell::after {
   content: "";
   position: absolute;
@@ -260,16 +338,20 @@ body.memmy-window-fullscreen {
 }
 
 .agent-operation-error-slot {
-  position: relative;
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  left: 0;
   z-index: 90;
   display: flex;
   min-height: 0;
   align-items: center;
   justify-content: center;
-  margin: 0 auto 6px;
+  margin: 0;
   font-size: 12px;
   line-height: 18px;
   text-align: center;
+  pointer-events: none;
 }
 
 .agent-operation-error-slot:empty {
@@ -315,14 +397,14 @@ body.memmy-window-fullscreen {
 }
 
 /* Outer frame: same width as the white composer; only the bottom strip peeks.
-   overflow stays visible so the workspace menu can open downward. */
+   overflow stays visible so the workspace menu can open upward. */
 .home-empty-composer-stack {
   display: flex;
   flex-direction: column;
   gap: 0;
   padding: 0;
   overflow: visible;
-  border: 1px solid color-mix(in srgb, var(--color-border-stone) 42%, transparent);
+  border: 1px solid var(--border-content-panel);
   border-radius: var(--radius-composer);
   background: color-mix(in srgb, var(--color-canvas-oat) 72%, var(--color-background-paper));
   box-shadow: 0 8px 20px rgba(17, 29, 28, 0.03);
@@ -341,7 +423,7 @@ body.memmy-window-fullscreen {
 .home-composer-toolbar {
   --home-composer-toolbar-pad-inline: 14px;
   position: relative;
-  z-index: 45;
+  z-index: 60;
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -715,20 +797,40 @@ body.memmy-window-fullscreen {
   }
 }
 
-.composer-command-chip-slot {
-  position: absolute;
-  z-index: 10;
+/* Referenced-session and Goal chips: they belong to the + button, so they sit inside the composer action row
+   right after it rather than in the toolbar under the input. */
+.composer-mention-chips {
   display: flex;
+  min-width: 0;
+  flex: 0 1 auto;
   align-items: center;
+  gap: 4px;
+  overflow: hidden;
 }
 
-.composer-command-chip-slot--home {
-  bottom: 12px;
-  left: 16px;
+/* + and its chips stay together at the left edge; the rest of the row keeps flowing to the right. */
+.home-composer-leading {
+  display: flex;
+  min-width: 0;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 4px;
+  margin-right: auto;
 }
 
-.composer-command-chip-slot--conversation {
-  left: 10px;
+/* `agent-composer-toolbar__leading` already groups the + button and the chips, so the row keeps
+   `space-between` and only has to let the group shrink when a task title is long. */
+.composer-mention-chips .composer-command-chip {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+/* The label has to be allowed to shrink as well: without `min-width: 0` a long task title
+   keeps the chip at its content width and it runs into the next control. */
+.composer-mention-chips .composer-command-chip__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .composer-command-chip {
@@ -750,6 +852,75 @@ body.memmy-window-fullscreen {
 .composer-command-chip:focus-within {
   background: color-mix(in srgb, var(--color-canvas-oat) 62%, var(--color-background-paper));
   color: var(--color-text-ink);
+}
+
+/*
+ * The linked-task chip has two states, switched by hover / focus:
+ * the normal state is only a small green icon plus text with no background; on hover or focus it becomes a gray
+ * pill with the icon replaced by ×, and one click removes it.
+ * These two blocks must come after the base `.composer-command-chip`: with equal specificity, placing them earlier
+ * would let its transparent background win.
+ */
+.composer-mention-chip {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-text-ink) 84%, transparent);
+  font-size: 12px;
+}
+
+/* The selected state uses neutral gray: --color-border-stone mixed with white cannot be used, since that color
+   itself carries cyan and mixing it produces a pale green background. 6% ink over paper is rgb(241,241,241),
+   matching the gray background of other hover controls in this project. */
+.composer-mention-chip:hover,
+.composer-mention-chip:focus-within {
+  background: color-mix(in srgb, var(--color-text-ink) 6%, var(--color-background-paper));
+  color: var(--color-text-ink);
+}
+
+/* The green bubble icon of the normal state is only attached by `composer-mention-chip__icon` (without
+   `--target`), so the base rule does not hide it; on hover / focus it has to be swapped for × manually, otherwise
+   the two icons would overlap. */
+.composer-mention-chip:hover .composer-mention-chip__icon,
+.composer-mention-chip:focus-within .composer-mention-chip__icon {
+  opacity: 0;
+  transform: scale(0.75);
+}
+
+/*
+ * The assist target chip: the same appearance as the linked-task chip — always without background, showing only
+ * the @ icon and the name, becoming a gray pill on hover or focus with the icon replaced by ×, and one click cancels
+ * the selection. It does not reference a task, which is why the icon is @.
+ */
+.composer-assist-chip {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-text-ink) 84%, transparent);
+  font-size: 12px;
+}
+
+/*
+ * Hover background matches the linked-task chip: 6% ink over paper is a neutral gray, without mixing white into the
+ * cyan-bearing --color-border-stone.
+ */
+.composer-assist-chip:hover,
+.composer-assist-chip:focus-within {
+  background: color-mix(in srgb, var(--color-text-ink) 6%, var(--color-background-paper));
+  color: var(--color-text-ink);
+}
+
+.composer-assist-chip .composer-assist-chip__at {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.composer-assist-chip:hover .composer-assist-chip__at,
+.composer-assist-chip:focus-within .composer-assist-chip__at {
+  opacity: 0;
+  transform: scale(0.75);
 }
 
 .composer-command-chip__icon {
@@ -809,7 +980,9 @@ body.memmy-window-fullscreen {
 .agent-composer-toolbar__leading {
   display: flex;
   min-width: 0;
+  flex: 0 1 auto;
   align-items: center;
+  gap: 4px;
 }
 
 .agent-composer-shell--expanded .agent-composer-toolbar {
@@ -839,6 +1012,12 @@ body.memmy-window-fullscreen {
   right: 16px;
   justify-content: flex-end;
   min-width: 0;
+}
+
+/* + no longer pushes the row itself: `.home-composer-leading` wraps it with the chips and carries
+   the auto margin, so a referenced chip lands right beside the + instead of at the far right. */
+.home-composer-add-button {
+  flex: 0 0 auto;
 }
 
 .composer-action-btn {
@@ -874,6 +1053,49 @@ body.memmy-window-fullscreen {
 
 .composer-action-btn--active:hover:not(:disabled) {
   color: var(--color-action-sky-hover);
+}
+
+/*
+ * The task-level share toggle (left of the composer): off by default, and only once it is on does this task enter
+ * the project. It draws an icon without text and distinguishes state by color; on hover the background turns solid
+ * and the icon deepens, with a tooltip explaining what it means.
+ */
+.composer-share-chip {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-text-ink) 32%, transparent);
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--duration-fast), color var(--duration-fast);
+}
+
+.composer-share-chip:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-canvas-oat) 96%, transparent);
+  color: color-mix(in srgb, var(--color-text-ink) 68%, transparent);
+}
+
+.composer-share-chip--on {
+  border: 0;
+  background: transparent;
+  color: var(--color-action-sky);
+}
+
+.composer-share-chip--on:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-action-sky) 10%, transparent);
+  color: var(--color-action-sky);
+}
+
+.composer-share-chip:disabled {
+  cursor: progress;
+  opacity: 0.6;
 }
 
 .composer-action-submit {
@@ -1364,7 +1586,7 @@ body.memmy-window-fullscreen {
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: color-mix(in srgb, var(--color-text-ink) 72%, transparent);
+  color: color-mix(in srgb, var(--color-text-ink) 45%, transparent);
   font-family: var(--font-sans);
   font-size: 13px;
   font-weight: 400;
@@ -1411,13 +1633,6 @@ body.memmy-window-fullscreen {
   opacity: 1;
 }
 
-.home-project-picker__trigger svg.home-project-picker__chevron {
-  display: block;
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-}
-
 .home-project-picker__label {
   display: inline-flex;
   min-width: 0;
@@ -1431,13 +1646,8 @@ body.memmy-window-fullscreen {
   line-height: 20px;
 }
 
-.home-project-picker__chevron {
-  opacity: 0.55;
-  transition: transform 140ms ease;
-}
-
-.home-project-picker__chevron--open {
-  transform: rotate(180deg);
+.home-project-picker__trigger--selected {
+  color: color-mix(in srgb, var(--color-text-ink) 72%, transparent);
 }
 
 /* Invisible hit target over the folder/X icon slot. */
@@ -1463,6 +1673,10 @@ body.memmy-window-fullscreen {
 }
 
 .home-project-picker__trigger:hover:not(:disabled) {
+  color: color-mix(in srgb, var(--color-text-ink) 60%, transparent);
+}
+
+.home-project-picker__trigger--selected:hover:not(:disabled) {
   color: var(--color-text-ink);
 }
 
@@ -1475,8 +1689,8 @@ body.memmy-window-fullscreen {
 .home-project-picker__menu {
   --home-project-picker-separator: color-mix(in srgb, var(--color-border-stone) 44%, transparent);
   position: absolute;
-  top: calc(100% + 2px);
-  bottom: auto;
+  top: auto;
+  bottom: calc(100% + 6px);
   right: auto;
   /* Align with the selected trigger chip’s left edge. */
   left: 0;
@@ -1494,6 +1708,8 @@ body.memmy-window-fullscreen {
   border-radius: var(--radius-card);
   background: var(--color-background-paper);
   box-shadow: var(--shadow-popover);
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
 }
 
 .home-project-picker__search {
@@ -1501,10 +1717,15 @@ body.memmy-window-fullscreen {
   flex: 0 0 auto;
   min-height: 30px;
   align-items: center;
+  gap: 8px;
   margin: 0 2px 4px;
   padding: 0 6px 6px;
   border-bottom: var(--codex-separator-width) solid var(--home-project-picker-separator);
   color: color-mix(in srgb, var(--color-text-ink) 45%, transparent);
+}
+
+.home-project-picker__search-icon {
+  flex: 0 0 auto;
 }
 
 .home-project-picker__search input {
@@ -1562,10 +1783,12 @@ body.memmy-window-fullscreen {
   line-height: 16px;
   text-align: left;
   cursor: pointer;
+  -webkit-app-region: no-drag;
 }
 
 .home-project-picker__option--action {
-  min-height: 30px;
+  min-height: 40px;
+  padding: 9px 10px;
 }
 
 .home-project-picker__option svg {
@@ -1610,11 +1833,10 @@ body.memmy-window-fullscreen {
   outline-offset: -2px;
 }
 
-.home-project-picker__path {
+.home-project-picker__name {
   min-width: 0;
   flex: 1 1 auto;
   color: inherit;
-  text-align: left;
 }
 
 .home-project-picker__divider {
@@ -1709,6 +1931,35 @@ body.memmy-window-fullscreen {
   margin-inline: auto;
 }
 
+.home-empty-screen .home-empty-column {
+  width: clamp(
+    min(100%, 20rem),
+    calc(100cqw - 2 * var(--agent-column-min-gap, 80px)),
+    var(--home-column-max, 50rem)
+  );
+  max-width: 100%;
+}
+
+@container agent-workspace (width > 1200px) {
+  .home-empty-screen { --agent-conversation-track: 65cqw; }
+}
+
+@container agent-workspace (width > 1600px) {
+  .home-empty-screen { --agent-conversation-track: 60cqw; }
+}
+
+@container agent-workspace (width > 2000px) {
+  .home-empty-screen { --agent-conversation-track: min(55cqw, 1400px); }
+}
+
+@media (max-height: 760px) {
+  .home-empty-composer textarea { max-height: 96px; }
+}
+
+@media (max-height: 580px) {
+  .home-empty-composer textarea { max-height: 88px; }
+}
+
 /* The conversation track is 832px up to a 1200px workspace, then 65% / 60% /
    55% (at most 1400px) of it. Messages sit 40px inside the track and the
    composer 24px inside, so the composer overhangs the text by 16px a side. */
@@ -1740,10 +1991,6 @@ body.memmy-window-fullscreen {
   .agent-conversation-content {
     --agent-conversation-track: min(55cqw, 1400px);
   }
-}
-
-.home-empty-status-area {
-  min-height: 4.5rem;
 }
 
 .window-drag-region {
@@ -1982,9 +2229,16 @@ body.memmy-thread-panel-fullscreen .sidebar-restore-button {
 }
 
 .sidebar-shell--windows-titlebar .memory-page-main .app-frame-page-content,
-.sidebar-shell--windows-titlebar .settings-page > .app-frame-page-content,
 .sidebar-shell--windows-titlebar .app-frame-main .tools-page-content {
   padding-top: var(--app-frame-menu-padding-top);
+}
+
+/* The absolute content toolbar (`.app-frame-content-topbar`) is a native
+ * `-webkit-app-region: drag` area that swallows clicks on Windows even with
+ * `pointer-events: none`, so settings content (e.g. the model library "add
+ * configuration" button) must always start below it. */
+.sidebar-shell--windows-titlebar .settings-page > .app-frame-page-content {
+  padding-top: max(var(--app-frame-menu-padding-top, 0px), calc(var(--codex-toolbar-height) + 10px));
 }
 
 .sidebar-shell--windows-titlebar .ch {
@@ -2152,7 +2406,7 @@ body.memmy-thread-panel-fullscreen .sidebar-restore-button {
 
 .agent-chat-bubble--user::selection,
 .agent-chat-bubble--user *::selection {
-  background: rgba(17, 29, 28, 0.32);
+  background: var(--color-action-sky);
   color: white;
 }
 
@@ -2188,6 +2442,11 @@ body.memmy-thread-panel-fullscreen .sidebar-restore-button {
 
 .app-frame-content-topbar:has(.memory-token-budget-capsule) {
   grid-template-columns: minmax(0, 1fr) minmax(0, max-content) minmax(max-content, 1fr);
+}
+
+/* The Windows titlebar is separate and this strip overlaps the credits back button. */
+.sidebar-shell--windows-titlebar .credits-settings-topbar {
+  -webkit-app-region: no-drag;
 }
 
 .app-frame-content-topbar__start,
@@ -2603,8 +2862,8 @@ body.memmy-thread-panel-fullscreen .sidebar-restore-button {
   display: flex;
   min-width: 0;
   flex-direction: column;
-  border-left: 1px solid color-mix(in srgb, var(--color-border-stone) 40%, transparent);
-  background: var(--color-background-paper);
+  border-left: 1px solid var(--border-content-panel);
+  background: var(--color-content-base);
   color: var(--color-text-ink);
   font-family: var(--font-sans);
 }
@@ -2687,7 +2946,7 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
   justify-content: space-between;
   gap: 8px;
   padding: 0 12px;
-  border-bottom: 1px solid color-mix(in srgb, var(--color-border-stone) 36%, transparent);
+  border-bottom: 1px solid var(--border-content-panel);
 }
 
 .thread-panel--fullscreen .thread-panel__header {
@@ -2731,9 +2990,13 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
 }
 
 .thread-tab {
-  display: flex;
+  display: grid;
+  /* Additional actions get their own track; long titles shrink to a visible ellipsis. */
+  grid-template-columns: 16px minmax(1.75em, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: 14px;
   height: 32px;
-  min-width: 50px;
+  min-width: min-content;
   max-width: 180px;
   flex: 0 1 156px;
   align-items: center;
@@ -2760,22 +3023,19 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
 
 .thread-tab__icon {
   display: inline-flex;
-  flex: 0 0 auto;
 }
 
 .thread-tab__title {
   min-width: 0;
-  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.thread-tab__close {
+.thread-tab__action {
   display: inline-flex;
   width: 14px;
   height: 14px;
-  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   padding: 0;
@@ -2787,13 +3047,13 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
   opacity: 0;
 }
 
-.thread-tab:hover .thread-tab__close,
-.thread-tab:focus-visible .thread-tab__close,
-.thread-tab--active .thread-tab__close {
+.thread-tab:hover .thread-tab__action,
+.thread-tab:focus-within .thread-tab__action,
+.thread-tab--active .thread-tab__action {
   opacity: 1;
 }
 
-.thread-tab__close:hover {
+.thread-tab__action:hover {
   background: color-mix(in srgb, var(--color-text-ink) 10%, transparent);
   color: var(--color-text-ink);
 }
@@ -2849,7 +3109,7 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
   position: relative;
   width: 1px;
   flex: 0 0 1px;
-  background: color-mix(in srgb, var(--color-border-stone) 36%, transparent);
+  background: var(--border-content-panel);
   cursor: col-resize;
   touch-action: none;
   transition: background-color 120ms ease;
@@ -3018,6 +3278,32 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
 
 .thread-panel-empty--popover {
   padding: 16px;
+}
+
+.thread-files-empty {
+  display: flex;
+  box-sizing: border-box;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  color: color-mix(in srgb, var(--color-text-ink) 42%, transparent);
+  text-align: center;
+}
+
+.thread-files-empty--panel {
+  min-height: 100%;
+}
+
+.thread-files-empty--popover {
+  min-height: 160px;
+}
+
+.thread-files-empty p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
 }
 
 .thread-overview {
@@ -3763,40 +4049,6 @@ body.memmy-thread-panel-fullscreen .app-frame-main {
   margin-bottom: 0;
 }
 
-/* A quiet running turn sweeps its last visible line after three seconds. */
-.agent-stall-shimmer {
-  background-image:
-    linear-gradient(90deg, transparent, var(--color-action-sky-hover), transparent),
-    linear-gradient(var(--agent-stall-ink), var(--agent-stall-ink));
-  background-repeat: no-repeat;
-  background-size: var(--agent-stall-band) var(--agent-stall-height), 100% 100%;
-  background-position: var(--agent-stall-from) var(--agent-stall-y), 0 0;
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: agent-stall-sweep 1.8s linear infinite;
-}
-
-.agent-stall-shimmer :where(code, .agent-activity-diff, .agent-activity-diff *) {
-  -webkit-text-fill-color: currentColor;
-}
-
-@keyframes agent-stall-sweep {
-  from {
-    background-position: var(--agent-stall-from) var(--agent-stall-y), 0 0;
-  }
-  to {
-    background-position: var(--agent-stall-to) var(--agent-stall-y), 0 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .agent-stall-shimmer {
-    animation: none;
-    background-position: calc((var(--agent-stall-from) + var(--agent-stall-to)) / 2) var(--agent-stall-y), 0 0;
-  }
-}
-
 .agent-thinking-pulse {
   display: inline-block;
   width: 6px;
@@ -4250,7 +4502,8 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
   transition: transform 120ms ease;
 }
 
-.agent-activity-tool-details[open] .agent-activity-tool-details__chevron {
+.agent-activity-tool-details[open] .agent-activity-tool-details__chevron,
+.agent-activity-tool-details__chevron--open {
   transform: rotate(90deg);
 }
 
@@ -4261,9 +4514,9 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
    stretching the whole conversation. One generic shape fits every tool. */
 .agent-activity-tool-card {
   margin: 4px 0 6px;
-  border: 1px solid color-mix(in srgb, var(--color-border-stone) 42%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-border-stone) 32%, transparent);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--color-background-paper) 62%, transparent);
+  background: transparent;
   overflow: hidden;
 }
 
@@ -4299,7 +4552,7 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
 .agent-message-content.agent-message-content--reasoning {
   font-size: var(--chat-md-root);
   line-height: 1.786;
-  color: color-mix(in srgb, var(--color-text-ink) 82%, transparent);
+  color: color-mix(in srgb, var(--color-text-ink) 62%, transparent);
   font-weight: 400;
 }
 
@@ -4366,6 +4619,10 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
 
 .agent-message-content.agent-message-content--reasoning :where(.agent-message-content__code-block, .agent-message-content__table-scroll, .agent-message-content__quote) {
   margin: 8px 0;
+}
+
+.agent-message-content.agent-message-content--reasoning .agent-message-content__quote {
+  color: color-mix(in srgb, var(--color-text-ink) 48%, transparent);
 }
 
 .agent-message-content.agent-message-content--reasoning .agent-message-content__separator {
@@ -4462,7 +4719,8 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
   bottom: 0;
   left: 0;
   z-index: 2;
-  padding: 40px var(--codex-content-padding-x) 0;
+  /* Preserve the former disclaimer's 36px footprint after removing its text. */
+  padding: 40px var(--codex-content-padding-x) 36px;
   pointer-events: none;
 }
 
@@ -4741,6 +4999,8 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
 }
 
 .agent-model-error-notice {
+  display: flex;
+  flex-direction: column;
   max-width: min(100%, 32rem);
   padding: 20px;
   border: 1px solid color-mix(in srgb, var(--color-status-error) 22%, transparent);
@@ -4800,6 +5060,7 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
 
 .error-notice-detail__toggle {
   display: inline-flex;
+  align-self: flex-start;
   align-items: center;
   gap: 4px;
   margin: 12px 0 0 30px;
@@ -5326,15 +5587,6 @@ button {
 .agent-conversation-composer .agent-composer-shell--expanded .agent-composer-toolbar {
   min-height: 56px;
   padding: 12px;
-}
-
-.agent-conversation-disclaimer {
-  margin: 0;
-  padding: 8px;
-  color: color-mix(in srgb, var(--color-text-ink) 40%, transparent);
-  font-size: 12px;
-  line-height: 20px;
-  text-align: center;
 }
 
 .agent-delivered-files {
@@ -7162,6 +7414,7 @@ body.memmy-platform-windows .memory-drawer-backdrop__close {
 
 .memory-processing-failure__actions {
   display: flex;
+  flex-shrink: 0;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 14px;
@@ -8964,11 +9217,123 @@ input[type="checkbox"].check-sky:checked::after {
   background: var(--color-action-sky-hover);
 }
 
+/*
+ * One-off result card: centered at the top, directly above the body area. It differs from the notification stack in
+ * the top right corner — this only reports results that have already happened.
+ */
+.collab-result-toast {
+  position: fixed;
+  top: calc(var(--codex-toolbar-height) + 16px);
+  left: 50%;
+  z-index: var(--z-toast);
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: max-content;
+  min-width: 280px;
+  max-width: min(420px, calc(100vw - 48px));
+  padding: 12px 12px 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone) 60%, transparent);
+  border-radius: var(--radius-card);
+  background: var(--color-background-paper);
+  /*
+   * One step heavier than an action hint: it has to be spotted at a glance between forms, without covering content
+   * the way a dialog does.
+   */
+  box-shadow: 0 12px 32px rgba(17, 29, 28, 0.12), 0 2px 6px rgba(17, 29, 28, 0.06);
+  transform: translateX(-50%);
+  animation: collab-result-toast-in 220ms ease-out;
+}
+
+body.memmy-platform-windows:not(.memmy-window-fullscreen) .collab-result-toast {
+  top: calc(var(--codex-toolbar-height) * 2 + 16px);
+}
+
+.collab-result-toast--success {
+  --collab-result-accent: var(--color-action-sky);
+}
+
+.collab-result-toast--warning {
+  --collab-result-accent: var(--color-icon-ember);
+}
+
+.collab-result-toast__badge {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-top: 1px;
+  border-radius: 8px;
+  color: var(--collab-result-accent);
+  background: color-mix(in srgb, var(--collab-result-accent) 14%, var(--color-background-paper));
+}
+
+.collab-result-toast__content {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.collab-result-toast__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--color-text-ink);
+}
+
+.collab-result-toast__body {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: color-mix(in srgb, var(--color-text-ink) 58%, transparent);
+}
+
+.collab-result-toast__close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: -2px -2px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-btn);
+  background: transparent;
+  color: color-mix(in srgb, var(--color-text-ink) 42%, transparent);
+  cursor: pointer;
+  transition: color 150ms ease, background 150ms ease;
+}
+
+.collab-result-toast__close:hover {
+  background: color-mix(in srgb, var(--color-text-ink) 6%, transparent);
+  color: color-mix(in srgb, var(--color-text-ink) 70%, transparent);
+}
+
+@keyframes collab-result-toast-in {
+  from { opacity: 0; transform: translate(-50%, -4px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collab-result-toast { animation: none; }
+}
+
 .memmy-notification-stack {
   position: fixed;
   top: var(--codex-toolbar-height);
   right: var(--space-5);
-  z-index: 30;
+  /*
+   * Above dialogs and drawers: an operation result smeared by a backdrop leaves the person seeing only "nothing
+   * happened after the click".
+   */
+  z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -8977,8 +9342,17 @@ input[type="checkbox"].check-sky:checked::after {
   pointer-events: none;
 }
 
-body.memmy-platform-windows:not(.memmy-window-fullscreen) .memmy-notification-stack {
+body.memmy-platform-windows:not(.memmy-window-fullscreen) .memmy-notification-stack:not(.memmy-notification-stack--bottom-left) {
   top: calc(var(--codex-toolbar-height) * 2);
+}
+
+.memmy-notification-stack--bottom-left {
+  top: auto;
+  right: auto;
+  bottom: 76px;
+  left: 8px;
+  width: 248px;
+  flex-direction: column-reverse;
 }
 
 .memmy-notification {
@@ -9039,7 +9413,7 @@ body.memmy-platform-windows:not(.memmy-window-fullscreen) .memmy-notification-st
   margin: 0;
   min-width: 0;
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 400;
   line-height: 18px;
   color: var(--color-text-ink);
 }
@@ -9107,8 +9481,55 @@ body.memmy-platform-windows:not(.memmy-window-fullscreen) .memmy-notification-st
   to { opacity: 1; transform: translateY(0); }
 }
 
+.memmy-notification--leaving {
+  pointer-events: none;
+  animation: memmy-notification-out 240ms ease-in forwards;
+}
+
+@keyframes memmy-notification-out {
+  to { opacity: 0; transform: translateX(calc(100% + var(--space-5))); }
+}
+
+.memmy-notification-stack--bottom-left .memmy-notification {
+  padding: 16px;
+  box-shadow: var(--shadow-popover);
+  animation-name: memmy-notification-in-bottom;
+}
+
+.memmy-notification-stack--bottom-left .memmy-notification__content {
+  gap: 6px;
+}
+
+.memmy-notification-stack--bottom-left .memmy-notification__title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.memmy-notification-stack--bottom-left .memmy-notification__body {
+  color: color-mix(in srgb, var(--color-text-ink) 65%, transparent);
+}
+
+.credits-receipt-amount {
+  color: var(--color-action-sky);
+}
+
+.memmy-notification-stack--bottom-left .memmy-notification--leaving {
+  animation-name: memmy-notification-out-left;
+}
+
+@keyframes memmy-notification-in-bottom {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes memmy-notification-out-left {
+  to { opacity: 0; transform: translateX(calc(-100% - 8px)); }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .memmy-notification { animation: none; }
+  .memmy-notification,
+  .memmy-notification-stack--bottom-left .memmy-notification { animation: none; }
 }
 
 .banner {
@@ -11178,6 +11599,23 @@ body.memmy-platform-windows :is(
   margin-top: 0;
 }
 
+/* The reason an attempt did not succeed: written inside the failed operation, without opening another prompt layer.
+   The error color on its own is too light (#f87b8e is hard to read on the oat background), so ink is mixed in to
+   darken it, matching the product's other error body text. */
+.confirm-dialog__error {
+  width: 100%;
+  margin: 10px 0 0;
+  padding: 0 4px;
+  color: color-mix(in srgb, var(--color-danger) 78%, var(--color-text-ink));
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: left;
+}
+
+.confirm-dialog--titled .confirm-dialog__error {
+  padding: 0;
+}
+
 .confirm-dialog__footer {
   justify-content: center;
   gap: 12px;
@@ -11235,6 +11673,193 @@ body.memmy-platform-windows :is(
 .confirm-dialog--titled .confirm-dialog__footer .button-primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--color-action-sky) 22%, white);
   color: var(--color-action-sky-hover);
+}
+
+.credits-empty-demo {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.credits-empty-demo__thread {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 28px 24px 12px;
+}
+
+.credits-empty-demo__column {
+  display: flex;
+  width: min(720px, 100%);
+  margin: 0 auto;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.credits-empty-demo__user {
+  align-self: flex-end;
+  max-width: min(480px, 86%);
+}
+
+.credits-empty-demo__answer {
+  max-width: 640px;
+  margin: 0;
+  color: var(--color-text-ink);
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.credits-limit-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 0;
+  color: color-mix(in srgb, var(--color-text-ink) 42%, transparent);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.credits-limit-line::before,
+.credits-limit-line::after {
+  content: "";
+  flex: 1 1 24px;
+  height: 1px;
+  background: color-mix(in srgb, var(--color-text-ink) 14%, transparent);
+}
+
+.credits-limit-line > span {
+  max-width: min(520px, 78%);
+  text-align: center;
+}
+
+.credits-limit-line svg {
+  display: inline-block;
+  margin-right: 6px;
+  vertical-align: -2px;
+}
+
+.credits-limit-line button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  cursor: pointer;
+}
+
+.credits-limit-line button:hover {
+  color: var(--color-text-ink);
+}
+
+.credits-empty-demo__dock {
+  flex: 0 0 auto;
+  padding: 0 24px 20px;
+}
+
+.credits-empty-demo__composer {
+  width: min(720px, 100%);
+  margin: 0 auto;
+  padding: 12px 12px 10px;
+}
+
+.credits-empty-demo__composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  resize: none;
+  border: 0;
+  padding: 2px 4px 8px;
+  background: transparent;
+  color: var(--color-text-ink);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.6;
+  outline: none;
+}
+
+.credits-empty-demo__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.credits-empty-demo__balance {
+  color: color-mix(in srgb, var(--color-text-ink) 42%, transparent);
+  font-size: 12px;
+}
+
+.home-checkin {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 36px;
+  margin-bottom: 12px;
+  padding: 3px 12px;
+  border: 1px solid var(--border-content-panel);
+  border-radius: 8px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--color-action-sky) 10%, var(--color-background-paper)), var(--color-background-paper) 78%);
+}
+
+.home-checkin__main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.home-checkin__title {
+  margin: 0;
+  color: var(--color-text-ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.home-checkin__description {
+  margin: 0;
+  color: color-mix(in srgb, var(--color-text-ink) 58%, transparent);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.home-checkin__footer {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: flex-end;
+}
+
+.home-checkin__close {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-text-ink) 42%, transparent);
+  cursor: pointer;
+}
+
+.home-checkin__close:hover {
+  background: color-mix(in srgb, var(--color-text-ink) 4%, transparent);
+  color: var(--color-text-ink);
+}
+
+.home-checkin__action:focus-visible,
+.home-checkin__close:focus-visible {
+  outline: 2px solid var(--color-action-sky);
+  outline-offset: 2px;
 }
 
 .connect-integration-modal {
@@ -11762,6 +12387,7 @@ body.memmy-platform-windows :is(
   display: flex;
   flex-shrink: 0;
   align-items: center;
+  gap: 8px;
 }
 
 .app-frame-task-list__body {
@@ -11993,16 +12619,6 @@ body.memmy-platform-windows :is(
   color: color-mix(in srgb, var(--color-text-ink) 58%, transparent);
 }
 
-.app-frame-workspace-add.is-open {
-  background: color-mix(in srgb, var(--color-action-sky) 10%, transparent);
-  color: var(--color-action-sky-hover);
-}
-
-.app-frame-workspace-add.is-open:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-action-sky) 14%, transparent);
-  color: var(--color-action-sky-hover);
-}
-
 .app-frame-task-section-action:focus-visible,
 .app-frame-workspace-add:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--color-action-sky) 35%, transparent);
@@ -12062,13 +12678,73 @@ body.memmy-platform-windows :is(
   --sidebar-row-bg: color-mix(in srgb, var(--color-action-sky) 16%, var(--color-sidebar-bg));
 }
 
+/*
+ * A pending join request: the project name and status are visible, but it cannot be opened as a local project;
+ * hovering or clicking silently rechecks.
+ */
+.app-frame-project-row--pending {
+  /*
+   * This row is the button: cursor and focus ring both treat it as clickable, and clicking only rechecks once with no
+   * other action.
+   */
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  /*
+   * Inherited per property rather than through the font shorthand: styles.css does not override the prototype's font
+   * utility classes, and the prototype alignment test guards this constraint.
+   */
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  appearance: none;
+}
+
+.app-frame-project-row__mark {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding: var(--sidebar-rail-pad-y) 0 var(--sidebar-rail-pad-y) var(--sidebar-rail-pad-x);
+  color: color-mix(in srgb, var(--color-text-ink) 55%, transparent);
+}
+
+.app-frame-project-row__main--static {
+  cursor: default;
+}
+
+.app-frame-project-pending {
+  flex: none;
+  margin-right: var(--sidebar-rail-pad-x);
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-action-sky) 16%, transparent);
+  color: color-mix(in srgb, var(--color-action-sky) 72%, var(--color-text-ink));
+  font-size: 11px;
+  line-height: 18px;
+  font-weight: 600;
+}
+
+/* The icon is its own hit area: it expands the project's sessions, the rest of the row opens the board. */
+.app-frame-project-row__toggle {
+  display: flex;
+  flex: none;
+  align-items: center;
+  align-self: stretch;
+  padding: var(--sidebar-rail-pad-y) 0 var(--sidebar-rail-pad-y) var(--sidebar-rail-pad-x);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
 .app-frame-project-row__main {
   display: flex;
   min-width: 0;
   flex: 1;
   align-items: center;
   gap: var(--sidebar-rail-gap);
-  padding: var(--sidebar-rail-pad-y) var(--sidebar-rail-pad-x);
+  padding: var(--sidebar-rail-pad-y) var(--sidebar-rail-pad-x) var(--sidebar-rail-pad-y) var(--sidebar-rail-gap);
   border: 0;
   background: transparent;
   color: inherit;
@@ -12080,6 +12756,15 @@ body.memmy-platform-windows :is(
 .app-frame-project-row:hover .app-frame-project-row__main,
 .app-frame-project-row:focus-within .app-frame-project-row__main {
   padding-right: calc(var(--sidebar-rail-action) + var(--sidebar-row-action-reserve));
+}
+
+/*
+ * A pending row has no inline action button: no space is reserved for one, otherwise the "request pending" pill would
+ * be pushed to the left.
+ */
+.app-frame-project-row--pending:hover .app-frame-project-row__main,
+.app-frame-project-row--pending:focus-within .app-frame-project-row__main {
+  padding-right: var(--sidebar-rail-pad-x);
 }
 
 .app-frame-project-row__folder-stack {
@@ -12239,16 +12924,6 @@ body.memmy-platform-windows :is(
   color: color-mix(in srgb, var(--color-text-ink) 62%, transparent);
 }
 
-/* Sidebar add-workspace picker reuses home-project-picker chrome; portal needs fixed. */
-.app-frame-workspace-picker-menu.home-project-picker__menu {
-  position: fixed;
-  right: auto;
-  bottom: auto;
-  z-index: 9999;
-  /* Placement uses left/top only — keep intrinsic width like the home picker. */
-  width: max-content;
-}
-
 /* Match home-project-picker__menu / __option chrome so sidebar popovers feel one family. */
 .app-frame-sidebar-menu {
   --app-frame-sidebar-menu-separator: color-mix(in srgb, var(--color-border-stone) 44%, transparent);
@@ -12369,6 +13044,144 @@ body.memmy-platform-windows :is(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.app-frame-sidebar-menu--account {
+  width: 248px;
+}
+
+.app-frame-sidebar-menu__quota {
+  display: flex;
+  flex-direction: column;
+  padding: 0 8px 4px;
+}
+
+.app-frame-sidebar-menu__quota-panel {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-input);
+  background: color-mix(in srgb, var(--color-canvas-oat) 35%, var(--color-background-paper));
+}
+
+.app-frame-sidebar-menu__quota-figures {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.app-frame-sidebar-menu__quota-refresh {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-text-ink) 52%, transparent);
+  cursor: pointer;
+}
+
+.app-frame-sidebar-menu__quota-refresh:hover { background: var(--color-background-paper); color: var(--color-action-sky); }
+.app-frame-sidebar-menu__quota-refresh:focus-visible { outline: 2px solid var(--color-action-sky); outline-offset: 2px; }
+.app-frame-sidebar-menu__quota-refresh--retry { color: var(--color-action-sky-hover); }
+.app-frame-sidebar-menu__quota-refresh:disabled { cursor: default; opacity: 0.65; }
+.app-frame-sidebar-menu__quota-refresh-icon--loading { animation: app-frame-quota-spin 0.8s linear infinite; }
+@keyframes app-frame-quota-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .app-frame-sidebar-menu__quota-refresh-icon--loading { animation: none; } }
+
+.app-frame-sidebar-menu__quota-figures > span {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.app-frame-sidebar-menu__quota-figures > span > span {
+  color: color-mix(in srgb, var(--color-text-ink) 48%, transparent);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.app-frame-sidebar-menu__quota-figures strong {
+  overflow: hidden;
+  color: var(--color-text-ink);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app-frame-sidebar-menu__quota-figures .app-frame-sidebar-menu__quota-unavailable { color: color-mix(in srgb, var(--color-text-ink) 68%, transparent); font-weight: 500; }
+
+.app-frame-sidebar-menu__quota-upgrade {
+  color: var(--color-action-sky);
+  font-weight: 500;
+}
+
+.app-frame-sidebar-menu__quota-upgrade .app-frame-sidebar-menu__item-icon { opacity: 1; }
+
+.app-frame-sidebar-menu__quota-upgrade:hover {
+  color: var(--color-action-sky-hover);
+}
+
+.app-frame-sidebar-menu__account {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 8px;
+}
+
+.app-frame-sidebar-menu__account-avatar {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-action-sky) 12%, var(--color-background-paper));
+  color: var(--color-action-sky);
+}
+
+.app-frame-sidebar-menu__account-name {
+  overflow: hidden;
+  color: var(--color-text-ink);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-frame-sidebar-menu__account-plan {
+  margin-top: 2px;
+  color: color-mix(in srgb, var(--color-text-ink) 55%, transparent);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.app-frame-sidebar-menu__item-aside {
+  margin-left: auto;
+  flex: 0 0 auto;
+  color: color-mix(in srgb, var(--color-text-ink) 45%, transparent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
 }
 
 .app-frame-project-path {
@@ -12578,6 +13391,85 @@ body.memmy-platform-windows :is(
 
 .app-frame-task-preview--error {
   color: color-mix(in srgb, var(--color-status-error) 72%, transparent);
+}
+
+.app-frame-sidebar-footer-anchor {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.app-frame-sidebar-footer-popover {
+  position: absolute;
+  z-index: 2;
+  bottom: calc(100% + 8px);
+  left: 8px;
+  width: 248px;
+  max-width: calc(100% - 8px);
+}
+
+.app-frame-sidebar-footer-popover .home-checkin {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  width: 100%;
+  max-width: 100%;
+  min-height: 88px;
+  margin-bottom: 0;
+  padding: 16px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone) 48%, transparent);
+  border-radius: var(--radius-card);
+  background: var(--color-background-paper);
+  box-shadow: var(--shadow-popover);
+}
+
+.app-frame-sidebar-footer-popover .home-checkin__main {
+  flex: 0 1 auto;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 0;
+}
+
+.app-frame-sidebar-footer-popover .home-checkin__title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.app-frame-sidebar-footer-popover .home-checkin__description {
+  color: color-mix(in srgb, var(--color-text-ink) 65%, transparent);
+  overflow-wrap: anywhere;
+}
+
+.app-frame-sidebar-footer-popover .home-checkin__footer {
+  align-self: end;
+  padding: 0;
+}
+
+.app-frame-sidebar-footer-popover .home-checkin__action {
+  min-width: 56px;
+  min-height: 28px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  background: var(--color-action-sky);
+  font-weight: 500;
+  line-height: 16px;
+  box-shadow: none;
+}
+
+.app-frame-sidebar-footer-popover .home-checkin__action:hover:not(:disabled) {
+  background: var(--color-action-sky-hover);
+  box-shadow: none;
+  transform: none;
+}
+
+.app-frame-sidebar-footer-popover .home-checkin__close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 24px;
+  height: 24px;
 }
 
 .app-frame-sidebar-footer {
@@ -14274,6 +15166,22 @@ body.memmy-platform-windows :is(
   border-top: 1px solid var(--ch-border);
 }
 
+.ch__dependent-settings {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ch__dependent-settings > * + * { border-top: 1px solid var(--ch-border); }
+.ch__dependent-settings:disabled { opacity: 0.45; }
+.ch__dependent-settings > section[aria-label] {
+  border-right: 0;
+  border-bottom: 0;
+  border-left: 0;
+  border-radius: 0;
+  padding: 0;
+}
+
 .ch__settings-card .ch__recording-setting {
   margin: 0;
   padding: 20px 22px;
@@ -15442,3 +16350,27 @@ body.memmy-platform-windows :is(
 .memmy-browser-history-entry__main span { color: var(--color-text-secondary, #777); font-size: 12px; }
 .memmy-browser-history-entry__source { flex: none; color: var(--color-text-secondary, #777); font-size: 12px; line-height: 1.4; white-space: nowrap; }
 .memmy-browser-history-entry__delete { flex: none; }
+
+/*
+ * The narration of the assist turn ("asked ... for assist"): it is part of the work process and is laid out like
+ * the reasoning body — a quote block behind a thin vertical line on the left, 62% gray, the same font size and
+ * line height. It applies only to this marked kind of narration; normal replies and ordinary narration are
+ * unaffected.
+ */
+.agent-activity-segment--narration-muted {
+  margin: 8px 0;
+  padding-left: 12px;
+  border-left: 2px solid color-mix(in srgb, var(--color-text-ink) 14%, transparent);
+  font-size: var(--chat-md-root);
+  line-height: 1.786;
+  color: color-mix(in srgb, var(--color-text-ink) 62%, transparent);
+}
+
+.agent-activity-segment--narration-muted .agent-message-content {
+  color: inherit;
+}
+
+.agent-activity-segment--narration-muted strong {
+  font-weight: 600;
+  color: inherit;
+}

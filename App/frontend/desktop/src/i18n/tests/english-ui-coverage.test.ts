@@ -18,6 +18,29 @@ const allowedSourceFiles = new Set([
   "components/model-provider-logo.tsx",
   // App names people type to find an app in search, not visible UI copy.
   "pages/memory/app-search-aliases.ts",
+  // How members are addressed in the hint bar: one person by name, two side by side, more with a count, assembled
+  // from the language parameter rather than t().
+  "pages/collab-board-text.ts",
+  // The fallback script used when the old cloud sends no copy: the content is data written against the cloud script,
+  // and the cards wrap it in i18n placeholders.
+  "app/collab-demo-guide-store.ts",
+  // The task description handed to an agent to execute (not UI copy): it has the agent confirm the record location in
+  // another agent and write the read rules.
+  "pages/collab-agent-connect-prompt.ts",
+  // Protocol markers of member assist messages (reason:, result:, and so on), matching verbatim the text the local
+  // backend writes into a task; they are not UI copy.
+  "pages/collab-assist-protocol.ts",
+  // The opening markers of the guide's execution note (both Chinese and English), used to strip the note out of the
+  // body when displaying it: protocol text, not UI copy.
+  "lib/demo-guide-hint.ts",
+  // Credits preview fixtures carry paired Chinese and English example content.
+  "app/credit-usage-ledger.ts",
+  "app/credit-usage-mock-inputs.ts",
+  "app/credits-error-preview-bootstrap.ts",
+  "pages/credits-error-previews.tsx",
+  // The default name of a project created by the guide: the same data as the project name in the cloud script, and
+  // the UI only prefills the input from it.
+  "pages/collab-create-project-dialog.tsx",
   // English ui coverage tests.
   "dev-agent-preview.tsx"
 ]);

@@ -1,0 +1,41 @@
+/* The "what to do" list of an assist request and its collapsed rows: the style follows the page theme and
+   matches the body text density used elsewhere. */
+
+.items {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  list-style: decimal;
+  /* Each item may span lines: the requester's own breaks and indentation are kept. */
+  white-space: pre-wrap;
+}
+
+.items li + li {
+  margin-top: 2px;
+}
+
+.meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: color-mix(in srgb, var(--color-text-ink, #111d1c) 45%, transparent);
+}
+
+.toggle {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-action-sky-hover, #3aa893);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.toggle:hover {
+  text-decoration: underline;
+}
+
+.size {
+  margin-left: auto;
+  white-space: nowrap;
+}

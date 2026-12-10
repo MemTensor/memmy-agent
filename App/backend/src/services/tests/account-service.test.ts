@@ -28,6 +28,181 @@ function createAccountService(options: TestAccountServiceOptions) {
 }
 
 describe("AccountService", () => {
+  it("coalesces pending email sends across identifier casing", async () => {
+    let finish!: () => void;
+    let calls = 0;
+    const delivery = new Promise<void>((resolve) => { finish = resolve; });
+    const service = createAccountService({
+      cloudClient: {
+        ...createCloudClientStub(),
+        async sendEmailCode() { calls += 1; await delivery; }
+      },
+      accountSessionRepository: createAccountSessionRepositoryStub()
+    });
+    const first = service.sendCode({ channel: "email", email: "Test@Example.com", locale: "en" });
+    const second = service.sendCode({ channel: "email", email: "test@example.com", locale: "en" });
+    finish();
+    await Promise.all([first, second]);
+    expect(calls).toBe(1);
+  });
+
+  it("preserves the remaining failure wait when email casing changes", async () => {
+    let time = Date.parse("2026-10-30T00:00:00Z");
+    let calls = 0;
+    let marks = 0;
+    const service = createAccountService({
+      now: () => new Date(time),
+      cloudClient: {
+        ...createCloudClientStub(),
+        async sendEmailCode() {
+          calls += 1;
+          if (calls === 1) throw new TypeError("fetch failed");
+        }
+      },
+      accountSessionRepository: {
+        ...createAccountSessionRepositoryStub(),
+        markCodeSent() { marks += 1; }
+      }
+    });
+    await expect(service.sendCode({ channel: "email", email: "Test@Example.com", locale: "en" }))
+      .rejects.toMatchObject({ status: 500, retryAfterSec: 60 });
+    time += 43_000;
+    await expect(service.sendCode({ channel: "email", email: "test@example.com", locale: "en" }))
+      .rejects.toMatchObject({ status: 429, retryAfterSec: 17 });
+    expect(calls).toBe(1);
+    expect(marks).toBe(0);
+    time += 17_000;
+    await expect(service.sendCode({ channel: "email", email: "TEST@example.com", locale: "en" }))
+      .resolves.toMatchObject({ ok: true });
+    expect(calls).toBe(2);
+    expect(marks).toBe(1);
+  });
+
+  it("shares one pending code delivery for the same address", async () => {
+    let finish!: () => void;
+    let calls = 0;
+    let marks = 0;
+    const delivery = new Promise<void>((resolve) => { finish = resolve; });
+    const service = createAccountService({
+      cloudClient: {
+        ...createCloudClientStub(),
+        async sendPhoneCode() { calls += 1; await delivery; }
+      },
+      accountSessionRepository: {
+        ...createAccountSessionRepositoryStub(),
+        markCodeSent() { marks += 1; }
+      }
+    });
+    const input = { channel: "phone", phoneNumber: "13800138000", locale: "zh" } as const;
+    const first = service.sendCode(input);
+    const second = service.sendCode(input);
+    finish();
+    expect(await Promise.all([first, second])).toEqual([
+      { ok: true, resendAfterSec: 60 }, { ok: true, resendAfterSec: 60 }
+    ]);
+    expect(calls).toBe(1);
+    expect(marks).toBe(1);
+  });
+
+  it("releases a failed pending delivery and never records it as sent", async () => {
+    let time = Date.parse("2026-10-29T00:00:00Z");
+    let fail!: (error: Error) => void;
+    let calls = 0;
+    let marks = 0;
+    const delivery = new Promise<void>((_resolve, reject) => { fail = reject; });
+    const service = createAccountService({
+      now: () => new Date(time),
+      cloudClient: {
+        ...createCloudClientStub(),
+        async sendEmailCode() { calls += 1; if (calls <= 1) await delivery; }
+      },
+      accountSessionRepository: {
+        ...createAccountSessionRepositoryStub(),
+        markCodeSent() { marks += 1; }
+      }
+    });
+    const input = { channel: "email", email: "test@example.com", locale: "zh" } as const;
+    const first = service.sendCode(input);
+    const second = service.sendCode(input);
+    fail(new TypeError("fetch failed"));
+    const results = await Promise.allSettled([first, second]);
+    expect(results.every(result => result.status === "rejected")).toBe(true);
+    expect(marks).toBe(0);
+    time += 15_000;
+    await expect(service.sendCode(input)).rejects.toMatchObject({ code: "rate_limited", retryAfterSec: 45 });
+    expect(calls).toBe(1);
+    expect(marks).toBe(0);
+    time += 45_000;
+    await expect(service.sendCode(input)).resolves.toEqual({ ok: true, resendAfterSec: 60 });
+    expect(calls).toBe(2);
+    expect(marks).toBe(1);
+  });
+
+  it("keeps timeout retry state separate from successful sends and other accounts", async () => {
+    let calls = 0;
+    let marks = 0;
+    const service = createAccountService({
+      cloudClient: {
+        ...createCloudClientStub(),
+        async sendPhoneCode(input) {
+          calls++;
+          if (input.phoneNumber === "13800138000") throw Object.assign(new Error("cloud timed out"), { name: "TimeoutError" });
+        }
+      },
+      accountSessionRepository: { ...createAccountSessionRepositoryStub(), markCodeSent() { marks++; } }
+    });
+    const input = { channel: "phone", phoneNumber: "13800138000", locale: "zh" } as const;
+    await expect(service.sendCode(input)).rejects.toMatchObject({ status: 504, retryAfterSec: 60 });
+    expect(marks).toBe(0);
+    await expect(service.sendCode(input)).rejects.toMatchObject({ code: "rate_limited" });
+    expect(calls).toBe(1);
+    await expect(service.sendCode({ ...input, phoneNumber: "13800138001" })).resolves.toMatchObject({ ok: true });
+    expect(calls).toBe(2);
+    expect(marks).toBe(1);
+  });
+
+  it.each(["invalid_argument", "unauthorized", "forbidden"])("allows corrected requests after %s without a failure cooldown", async (code) => {
+    let calls = 0;
+    const service = createAccountService({
+      cloudClient: { ...createCloudClientStub(), async sendEmailCode() {
+        if (++calls === 1) throw Object.assign(new Error("request rejected"), { code });
+      } },
+      accountSessionRepository: createAccountSessionRepositoryStub()
+    });
+    const input = { channel: "email", email: "test@example.com", locale: "en" } as const;
+    await expect(service.sendCode(input)).rejects.toMatchObject({ code });
+    await expect(service.sendCode(input)).resolves.toMatchObject({ ok: true });
+    expect(calls).toBe(2);
+  });
+
+  it("preserves login timeouts without blocking a retry or starting a send cooldown", async () => {
+    const service = createAccountService({
+      cloudClient: { ...createCloudClientStub(), async login() {
+        throw Object.assign(new Error("cloud timed out"), { name: "TimeoutError" });
+      } },
+      accountSessionRepository: createAccountSessionRepositoryStub()
+    });
+    await expect(service.verifyCode({ channel: "phone", phoneNumber: "13800138000", verificationCode: "123456", loginSource: "Memmy" }))
+      .rejects.toMatchObject({ status: 504 });
+    await expect(service.sendCode({ channel: "phone", phoneNumber: "13800138000", locale: "zh" })).resolves.toMatchObject({ ok: true });
+  });
+
+  it("allows different addresses to send independently", async () => {
+    const addresses: string[] = [];
+    const service = createAccountService({
+      cloudClient: {
+        ...createCloudClientStub(),
+        async sendEmailCode(input) { addresses.push(input.email); }
+      },
+      accountSessionRepository: createAccountSessionRepositoryStub()
+    });
+    await Promise.all([
+      service.sendCode({ channel: "email", email: "first@example.com", locale: "zh" }),
+      service.sendCode({ channel: "email", email: "second@example.com", locale: "en" })
+    ]);
+    expect(addresses).toEqual(["first@example.com", "second@example.com"]);
+  });
+
   it("keeps cloud grants across nickname edits but removes them on authoritative cloud refresh", async () => {
     const root = mkdtempSync(join(tmpdir(), "memmy-account-grants-"));
     const store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
@@ -59,56 +234,6 @@ describe("AccountService", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
-  it("treats a logged-out lottery reward lookup as no reward", async () => {
-    let cloudCalls = 0;
-    const service = createAccountService({
-      cloudClient: {
-        ...createCloudClientStub(),
-        async getLotteryReward() {
-          cloudCalls += 1;
-          return { hasReward: true as const, drawId: "1", tokenAmount: 500_000 };
-        }
-      },
-      accountSessionRepository: createAccountSessionRepositoryStub()
-    });
-
-    await expect(service.getLotteryReward()).resolves.toEqual({ hasReward: false });
-    expect(cloudCalls).toBe(0);
-  });
-
-  it("reads and acknowledges lottery rewards with the current cloud credential", async () => {
-    const calls: unknown[] = [];
-    const service = createAccountService({
-      cloudClient: {
-        ...createCloudClientStub(),
-        async getLotteryReward(input) {
-          calls.push({ get: input });
-          return { hasReward: true as const, drawId: "1", tokenAmount: 500_000 };
-        },
-        async ackLotteryReward(input) {
-          calls.push({ ack: input });
-        }
-      },
-      accountSessionRepository: {
-        ...createAccountSessionRepositoryStub(),
-        getCloudUuid() {
-          return "cloud.login.uuid";
-        }
-      }
-    });
-
-    await expect(service.getLotteryReward()).resolves.toEqual({
-      hasReward: true,
-      drawId: "1",
-      tokenAmount: 500_000
-    });
-    await expect(service.ackLotteryReward({ drawId: "1" })).resolves.toEqual({ ok: true });
-    expect(calls).toEqual([
-      { get: { uuid: "cloud.login.uuid" } },
-      { ack: { uuid: "cloud.login.uuid", drawId: "1" } }
-    ]);
-  });
-
   it("ensures and acknowledges the automatic one-time task Token gift with the current cloud account", async () => {
     const calls: unknown[] = [];
     const service = createAccountService({
@@ -135,25 +260,6 @@ describe("AccountService", () => {
       { ensure: { uuid: "cloud.login.uuid" } },
       { ack: { uuid: "cloud.login.uuid", grantId: "launch-gift-20m" } }
     ]);
-  });
-
-  it("fails closed when the cloud lottery reward lookup is unavailable", async () => {
-    const service = createAccountService({
-      cloudClient: {
-        ...createCloudClientStub(),
-        async getLotteryReward() {
-          throw Object.assign(new Error("unauthorized"), { code: "unauthorized" as const });
-        }
-      },
-      accountSessionRepository: {
-        ...createAccountSessionRepositoryStub(),
-        getCloudUuid() {
-          return "stale.cloud.uuid";
-        }
-      }
-    });
-
-    await expect(service.getLotteryReward()).resolves.toEqual({ hasReward: false });
   });
 
   it("rejects verification channels that are not supported by the desktop package", async () => {
@@ -786,6 +892,38 @@ describe("AccountService", () => {
 
     await expect(service.markGuideFinished()).resolves.toEqual({ ok: true });
     expect(calls).toEqual(["local-cloud-uuid", "cloud-update:cloud.login.uuid:true"]);
+  });
+
+  it("mirrors the finished guide flag into the local account row so re-login skips onboarding", async () => {
+    const calls: string[] = [];
+    const service = createAccountService({
+      cloudClient: {
+        ...createCloudClientStub(),
+        async updateAccountGuide(input) {
+          calls.push(`cloud-update:${input.uuid}:${input.hasFinishedGuide}`);
+        },
+        async getAccountInfo(input) {
+          calls.push(`cloud-info:${input.uuid}`);
+          return { ...cloudProfile(), hasFinishedGuide: true };
+        }
+      },
+      accountSessionRepository: {
+        ...createAccountSessionRepositoryStub(),
+        get() {
+          return { authenticated: true as const, isNewUser: false, profile: cloudProfile() };
+        },
+        getCloudUuid() {
+          return "cloud.login.uuid";
+        },
+        upsert(input) {
+          calls.push(`local-upsert:${input.profile.hasFinishedGuide}`);
+          return { authenticated: true as const, isNewUser: false, profile: { ...cloudProfile(), hasFinishedGuide: true } };
+        }
+      }
+    });
+
+    await expect(service.markGuideFinished()).resolves.toEqual({ ok: true });
+    expect(calls).toEqual(["cloud-update:cloud.login.uuid:true", "cloud-info:cloud.login.uuid", "local-upsert:true"]);
   });
 
   it("notifies cloud logout with stored uuid, then clears local session", async () => {

@@ -4,6 +4,8 @@ description: Import existing chats so supported AI tools can use the same memory
 icon: ScanSearch
 ---
 
+import runningScreen from "../../assets/agent-sources-running-annotated-en.png";
+import pausedScreen from "../../assets/agent-sources-paused-full-en.png";
 import scanScreen from "../../assets/agent-sources-scan-full-en.jpg";
 import connectedScreen from "../../assets/agent-sources-connected-full-en.jpg";
 import preferencesScreen from "../../assets/agent-sources-preferences-full-en.jpg";
@@ -18,6 +20,13 @@ If you use tools such as Cursor, Claude Code, and Codex, you can bring their cha
 3. Wait until summaries and indexing finish, then open **Memory → Memories** and search for a project name you recognize.
 
 The first scan organizes some recent history. Later scans only sync new conversations. Scanning chats and installing the memory connector are two separate buttons.
+
+While a scan is running, choose **Pause** to pause it and **Continue** to resume. Choose **Stop** to end the current scan. If the scan fails or the service is unavailable, follow the on-screen instructions and try again.
+
+<ProductScreenSteps steps={[
+  { label: "Scan running", src: runningScreen, alt: "Cross-Agent access scanning 6 of 12 with Pause highlighted", caption: "Choose Pause to resume later." },
+  { label: "Scan paused", src: pausedScreen, alt: "Cross-Agent access paused at 6 of 12 with Continue and Stop visible", caption: "The scan keeps its progress until you continue or stop it." }
+]} />
 
 <details>
 <summary>The tool is missing, or you need older history</summary>
@@ -37,7 +46,7 @@ To add older history, choose **Scan all history** under **Advanced**. It can tak
 On the tool’s row, choose **Install Hook**, **Install plugin**, or **Install Skill**. After installation, the status becomes **Hook installed**, **Plugin installed**, or **Skill installed**, and the button changes to **Remove**.
 
 <ProductScreenSteps steps={[
-  { label: "Scan and install", src: scanScreen, alt: "Memmy Cross-Agent access with First scan and the memory connector install button", caption: "Each Agent has two actions on the right: scan imports chats, and install connects that AI to memory. The sources and counts in the picture are samples." },
+  { label: "Scan and install", src: scanScreen, alt: "Memmy Cross-Agent access with First scan and the memory connector install button", caption: "Each Agent has two actions on the right: scan imports chats, and install connects that AI to memory." },
   { label: "After connecting", src: connectedScreen, alt: "Full Memmy window showing an Agent source with Hook installed", caption: "Check the source status after install. An Agent that already has history shows Sync new, so you can keep importing later chats." }
 ]} />
 
@@ -71,6 +80,13 @@ Scroll to **Auto sync**. Each switch is separate:
 Remove the Hook, plugin, or Skill on the source card. To stop history sync as well, turn off automatic sync. Removing the connector does not delete memory that was already imported.
 
 Shared memory does not move project files. To keep working on the original files, the other tool also needs access to that folder.
+
+<details>
+<summary>Codex Hook installation fails</summary>
+
+Seeing Codex in the list means its session directory was found. Hook installation also requires a runnable Codex CLI. Memmy checks the plugin directory, PATH, macOS application bundles, the Windows desktop runtime cache, and common npm locations. For a custom installation, set `MEMMY_CODEX_EXECUTABLE` to the absolute CLI path and restart Memmy. `CODEX_CLI_PATH` is also supported, with the Memmy-specific setting taking precedence. Select the CLI, not the desktop application's launcher. An unavailable path fails installation before new Hook files are written.
+
+</details>
 
 ## Related
 

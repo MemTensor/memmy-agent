@@ -5,6 +5,7 @@ import {
   isCronProactiveMessage,
   type MemmyAgentClient,
   type MemmyAgentProject,
+  type MemmyAgentRequestErrorData,
   type MemmyAgentRunStatusSnapshot,
   type MemmyAgentSidebarState,
   type MemmyAgentUnsubscribe,
@@ -59,7 +60,8 @@ export interface AgentTaskStateCoordinator {
 export type ProjectMutationOperation =
   | {
       kind: "create";
-      input: { mode: "blank" | "existing"; path: string; name?: string };
+      /** `allowShared` gives a directory another project already uses its own record, so sessions stay apart. */
+      input: { mode: "blank" | "existing"; path: string; name?: string; allowShared?: boolean };
     }
   | {
       kind: "update";
@@ -74,7 +76,7 @@ export type ProjectMutationOutcome =
       project: MemmyAgentProject | null;
       deletedSessionKeys: string[];
     }
-  | { status: "rejected"; code: string }
+  | { status: "rejected"; code: string; data?: MemmyAgentRequestErrorData }
   | { status: "unknown" };
 
 type QueuedSidebarIntent = {
@@ -484,7 +486,8 @@ export function createAgentTaskStateCoordinator(
         if (error instanceof MemmyAgentRequestError) {
           return {
             status: "rejected",
-            code: error.code ?? "project_operation_failed"
+            code: error.code ?? "project_operation_failed",
+            ...(error.data ? { data: error.data } : {})
           };
         }
         if (error instanceof Error && error.message === "sidebar_sync_pending") {

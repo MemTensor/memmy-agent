@@ -6,6 +6,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 MEMMY_AGENT_DIR="$ROOT_DIR/App/memmy-agent"
 DESKTOP_DIR="$ROOT_DIR/App/shell/desktop"
 MEMORY_CLI_ENTRY="$ROOT_DIR/Memory/dist/src/cli/index.js"
+PROJECT_CLI_ENTRY="$ROOT_DIR/App/backend/dist/src/cli/memmy-project.js"
 NPM_DEPENDENCY_STAMP="${MEMMY_NPM_DEPENDENCY_STAMP:-$ROOT_DIR/node_modules/.memmy-dev-dependency-fingerprint}"
 MEMMY_CONFIG_PATH="${MEMMY_CONFIG:-$HOME/.memmy/config.yaml}"
 MEMMY_WORKSPACE_IS_EXPLICIT=0
@@ -196,18 +197,19 @@ ensure_npm_dependencies() {
   write_root_dependency_stamp
 }
 
-resolve_electron_package_dir() {
-  (
-    cd "$DESKTOP_DIR"
-    node --eval 'const path = require("node:path"); process.stdout.write(path.dirname(require.resolve("electron/package.json")));'
-  )
-}
-
 electron_runtime_available() {
   (
     cd "$DESKTOP_DIR"
     node --eval 'const fs = require("node:fs"); const executable = require("electron"); if (!fs.existsSync(executable)) process.exit(1);'
   ) >/dev/null 2>&1
+}
+
+resolve_electron_package_dir() {
+  node --eval '
+    const path = require("node:path");
+    const searchRoot = process.argv[1];
+    process.stdout.write(path.dirname(require.resolve("electron/package.json", { paths: [searchRoot] })));
+  ' "$DESKTOP_DIR"
 }
 
 ensure_electron_runtime() {
@@ -379,6 +381,35 @@ user_cli_path() {
   printf '%s/%s\n' "$MEMMY_BIN_DIR" "$name"
 }
 
+is_orphaned_packaged_mac_cli() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 1
+  node --input-type=module - "$1" "$2" <<'NODE'
+import { accessSync, constants, readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+
+const [name, launcher] = process.argv.slice(2);
+const lines = readFileSync(launcher, "utf8").split(/\r?\n/u);
+if (lines[0] !== "#!/usr/bin/env bash" || lines[2] !== "# Memmy CLI launcher"
+  || !lines.includes('  local launcher="$app/Contents/Resources/cli/' + name + '"')) process.exit(1);
+
+const candidates = lines.filter(line => line.startsWith("search_app "));
+if (!candidates.length) process.exit(1);
+for (const line of candidates) {
+  const match = /^search_app ('.*') "\$@"$/u.exec(line);
+  if (!match) process.exit(1);
+  const quoted = match[1];
+  const app = quoted.slice(1, -1).replaceAll("'\\''", "'");
+  if (!isAbsolute(app) || quoted !== "'" + app.replaceAll("'", "'\\''") + "'") process.exit(1);
+  try {
+    accessSync(join(app, "Contents", "Resources", "cli", name), constants.X_OK);
+    process.exit(1);
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") process.exit(1);
+  }
+}
+NODE
+}
+
 is_managed_user_cli_target() {
   local name="$1"
   local path="$2"
@@ -387,6 +418,7 @@ is_managed_user_cli_target() {
   case "$name" in
     memmy-memory) expected_suffix="Memory/dist/src/cli/index.js" ;;
     memmy) expected_suffix="App/memmy-agent/dist/main.js" ;;
+    memmy-project) expected_suffix="App/backend/dist/src/cli/memmy-project.js" ;;
     *) return 1 ;;
   esac
 
@@ -406,8 +438,24 @@ is_managed_user_cli_target() {
   if [[ "$contents" == $'#!/bin/sh\nexec env ELECTRON_RUN_AS_NODE=1 '*"$expected_suffix"*' "$@"' ]]; then
     return 0
   fi
+  if [[ "$contents" == *'# Memmy CLI launcher'* ]] && is_orphaned_packaged_mac_cli "$name" "$path"; then
+    return 0
+  fi
   [[ "$contents" == *'rem Managed by Memmy dev-start.'* ]] \
     && [[ "$contents" == *'node "'*"$expected_suffix"'" %*'* ]]
+}
+
+select_dev_cli_bin() {
+  local name target
+  for name in memmy-memory memmy memmy-project; do
+    target="$(user_cli_path "$name")"
+    if [[ -e "$target" || -L "$target" ]] && ! is_managed_user_cli_target "$name" "$target"; then
+      MEMMY_BIN_DIR="$LOG_DIR/bin"
+      export PATH="$MEMMY_BIN_DIR:$PATH"
+      log "keeping existing CLI at $target; using development commands in $MEMMY_BIN_DIR"
+      return
+    fi
+  done
 }
 
 install_user_cli_link() {
@@ -759,6 +807,7 @@ NODE
     export VITE_MEMMY_AGENT_WEBUI_URL
   fi
 
+  select_dev_cli_bin
   build_and_install_memory_cli
 
   ensure_electron_runtime
@@ -768,6 +817,13 @@ NODE
   install_user_cli_link "memmy" "$MEMMY_AGENT_DIR/dist/main.js"
   "$(user_cli_path "memmy")" --version >/dev/null
   log "memmy command is ready in $MEMMY_BIN_DIR"
+
+  # The project CLI is built with the desktop backend.
+  if [[ -f "$PROJECT_CLI_ENTRY" ]]; then
+    install_user_cli_link "memmy-project" "$PROJECT_CLI_ENTRY"
+  else
+    log "memmy-project is not built yet; the next dev-start links it"
+  fi
 
   if config_has_agent_model; then
     log "preserving existing model catalog; non-interactive onboard refresh is not required"

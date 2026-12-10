@@ -16,16 +16,16 @@ import sharedScreen from "../../assets/knowledge-shared-full.jpg";
 
 ## 创建并添加资料
 
-1. 在工作台左侧打开「知识库」，点击知识库列表标题旁的「+」（新建知识库）。
+1. 在左侧打开「知识库」，点击知识库列表标题旁的「+」（新建知识库）。
 2. 填写名称，例如“客户支持手册”，点击「确认创建」。
 3. 进入新建的知识库，点击「直接上传 → 本地文件」，选择资料；要一次添加整个文件夹，选择「本地文件夹」。也可以把文件拖进文件区。
 
 可以先下载这份 <a href="/docs-examples/support-handbook.md" download>客户支持手册示例</a> 练习。
 
 <ProductScreenSteps steps={[
-  { label: "创建知识库", src: createScreen, alt: "Memmy 完整窗口：创建个人知识库的名称表单", caption: "填好名称后点击「确认创建」。截图中的知识库、账号和共享者均为示例。" },
+  { label: "创建知识库", src: createScreen, alt: "Memmy 完整窗口：创建个人知识库的名称表单", caption: "填好名称后点击「确认创建」。" },
   { label: "选择上传方式", src: uploadScreen, alt: "Memmy 完整窗口：直接上传菜单中的本地文件与本地文件夹", caption: "「直接上传」会先展开菜单，再选择文件或文件夹。" },
-  { label: "查看处理状态", src: processingScreen, alt: "Memmy 完整窗口：文件上传完成后仍显示处理中的状态", caption: "上传完成后还需要处理文件。等待列表中的状态变为「可用」。" }
+  { label: "查看处理状态", src: processingScreen, alt: "Memmy 完整窗口：文件显示处理中的状态", caption: "等待列表中的状态变为「可用」。" }
 ]} />
 
 支持 PDF、Word、TXT、Markdown、JSON 和 XML，每个文件最多 100 MB。上传后查看文件的状态：
@@ -48,7 +48,7 @@ import sharedScreen from "../../assets/knowledge-shared-full.jpg";
 
 ## 根据资料完成任务
 
-回到工作台，说明要使用哪份资料，以及希望得到什么结果。例如：
+回到「对话与任务」，说明要使用哪份资料，以及希望得到什么结果。例如：
 
 <PromptExample composer={true} prompt="根据“客户支持手册”知识库，把收到一条信息不完整的客户问题后的处理步骤整理成检查清单。说明每一步需要补充什么信息，并引用对应资料。材料没有规定的响应时限和负责人，请标为待确认。" />
 
@@ -81,7 +81,7 @@ import sharedScreen from "../../assets/knowledge-shared-full.jpg";
 收到的库会标明「共享」，以及「仅可查看和参与召回」。要取消时，在「共享管理」里点击「移除」，再确认「确认取消分享」。
 
 <ProductScreenSteps steps={[
-  { label: "共享管理", src: shareScreen, alt: "Memmy 完整窗口：共享管理表单及成员账号输入框", caption: "在自己的知识库中点击「共享管理」。此图没有填写或提交真实账号。" },
+  { label: "共享管理", src: shareScreen, alt: "Memmy 完整窗口：共享管理表单及成员账号输入框", caption: "在自己的知识库中点击「共享管理」。" },
   { label: "对方看到的库", src: sharedScreen, alt: "Memmy 完整窗口：收到的共享知识库仅提供查看、搜索和参与召回", caption: "共享库显示来源人，以及「仅可查看和参与召回」。" }
 ]} />
 

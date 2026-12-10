@@ -1,0 +1,3792 @@
+/* Dialogs and the toast mount on the body, outside .page, so they declare the palette too. */
+.page,
+.createModal,
+.pickModal,
+.membersModal,
+.backdrop,
+.toast {
+  --collab-ink: var(--color-text-ink, #111d1c);
+  --collab-ink-2: #2a3a37;
+  --collab-muted: #5f716c;
+  --collab-ter: #8a9a96;
+  --collab-line: color-mix(in srgb, var(--color-border-stone, #d6dfdc) 80%, transparent);
+  --collab-line-soft: color-mix(in srgb, var(--color-border-stone, #d6dfdc) 45%, transparent);
+  --collab-surface: color-mix(in srgb, var(--color-canvas-oat, #f4f7f6) 60%, transparent);
+  --collab-active: var(--color-nav-active-bg, #e3f4f1);
+  --collab-accent: var(--color-accent-mint, #5cbfae);
+  --collab-accent-deep: var(--color-accent-deep, #2f8f7f);
+}
+
+.page {
+  display: flex;
+  /* Board and session list side by side: the session list on the left scrolls, the project settings on the right stay put */
+  position: relative;
+  flex-direction: row;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  /* Breakpoints follow the actual board width rather than the whole window: the sidebar already takes a share of it */
+  container: collab-board / inline-size;
+  color: var(--collab-ink);
+  font-family: var(--font-sans);
+  /* The board is mostly white: no theme canvas behind it, rows and dividers carry the layering themselves */
+  background: var(--color-background-paper, #fff);
+  /* Neutral light fills such as hover and pill backgrounds turn neutral gray as well, no longer tinted teal */
+  --collab-surface: color-mix(in srgb, var(--color-text-ink, #111d1c) 4%, var(--color-background-paper, #fff));
+}
+
+.scroller {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* Loading slot when there is no project: it still fills the row inside the horizontal container, centering is left to its own alignment */
+.page > .loading {
+  flex: 1;
+}
+
+.wrap {
+  max-width: 920px;
+  min-width: 0;
+  margin: 0 auto;
+  padding: 18px 40px 40px;
+}
+
+.overviewWrap {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+}
+
+.overviewPanel:not([hidden]) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+/* Switching tabs: the panel that appears fades in and rises 6px. Hidden panels do not run it, so it plays once per switch. */
+.tabPanel:not([hidden]),
+.overviewPanel:not([hidden]) {
+  animation: tab-panel-in 180ms ease-out;
+}
+@keyframes tab-panel-in {
+  from { opacity: 0; transform: translateY(6px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tabPanel:not([hidden]),
+  .overviewPanel:not([hidden]) { animation: none; }
+}
+
+.boardHeader {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  padding-top: 6px;
+}
+
+/*
+ * Header actions (invite / collapse settings / project settings): a button has to be large enough to be hit.
+ * Each button gets a 40px tall hit area, and icon buttons become 34x40 vertical strips: a 40-wide square leaves 12px blank on each side of the icon,
+ * which opens up nearly 30px to the neighbouring "invite" label, wider than the gaps between toolbar buttons. Narrowed to 34 it is 9px on each side.
+ * Visually only 2px sits between buttons and the hit areas fill that seam too: moving the mouse from "invite" to settings never lands in a gap and loses hover.
+ * The default ghost hover fill is barely visible, so this uses a light mint fill with accent text: sweeping over it shows it is clickable.
+ */
+.boardActions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+:global(.button).boardAction {
+  position: relative;
+  min-height: 40px;
+  gap: 7px;
+  padding: 0 10px;
+  color: var(--collab-ink-2);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+:global(.button).boardIconAction {
+  position: relative;
+  width: 34px;
+  min-width: 34px;
+  padding: 0;
+  color: var(--collab-muted);
+}
+
+/*
+ * The 2px seam between two buttons becomes hit area as well: the outset is measured from the **padding box**, not the visible edge,
+ * and a 1px transparent border sits in between, so -1px horizontally equals "0px beyond that border", with each button covering half the seam,
+ * meeting exactly with no gap and no overlap into the other mint block. (-2px would make them overlap, so a click in the seam would no longer hit the left one.)
+ * The vertical 1px works the same way: -1px also covers the transparent borders above and below, otherwise 1px at the top and bottom of the seam stays unclickable.
+ */
+:global(.button).boardAction::before {
+  content: "";
+  position: absolute;
+  inset: -1px -1px;
+  /* Hit area only, nothing is painted; hits still target the button itself, so hover styling and click behavior are unchanged. */
+  background: transparent;
+}
+
+:global(.button-ghost).boardAction:hover:not(:disabled) {
+  /*
+   * The hover fill needs a visible mint: --collab-accent points at --color-accent-mint, a very light fill such as #c8f0e0,
+   * which at 14% opacity over white is only a few levels off white and gives no feedback on hover. This uses --color-action-sky(#5cbfae) mixed with white instead.
+   */
+  background: color-mix(in srgb, var(--color-action-sky, #5cbfae) 20%, #fff);
+  color: var(--collab-accent-deep);
+  /* The global .button:hover lifts the button 1px, moving the hit area with it, so a cursor resting on the bottom edge flickers: these header buttons do not shift. */
+  transform: none;
+}
+
+:global(.button).boardAction:active:not(:disabled) {
+  background: color-mix(in srgb, var(--color-action-sky, #5cbfae) 30%, #fff);
+}
+
+.boardName {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.boardScopeGroup {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.boardScope {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(47, 125, 105, 0.08);
+  color: var(--collab-accent-deep);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.guideTrigger {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--collab-muted);
+  cursor: pointer;
+}
+
+.guideTrigger:hover,
+.guideTrigger:focus-visible,
+.guideTrigger[aria-expanded="true"] {
+  background: var(--collab-surface);
+  color: var(--collab-ink);
+}
+
+.guideTrigger:focus-visible {
+  outline: 2px solid var(--collab-accent-deep);
+  outline-offset: 1px;
+}
+
+:global(.modal).guideModal {
+  --guide-padding-inline: clamp(18px, 4vw, 28px);
+  width: min(680px, calc(100vw - 48px));
+  max-height: calc(100dvh - 96px);
+  overflow-y: auto;
+}
+
+:global(.modal-backdrop).guideBackdrop {
+  background: color-mix(in srgb, var(--color-text-ink) 18%, transparent);
+  backdrop-filter: none;
+}
+
+.guideModal :global(.modal-header) {
+  padding: 22px var(--guide-padding-inline) 16px;
+}
+
+.guideModal :global(.modal-header) h2 {
+  font-weight: 700;
+}
+
+.guideModal :global(.modal-body) {
+  gap: 18px;
+  padding: 0 var(--guide-padding-inline) 26px;
+}
+
+.guideTabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+:global(.button).guideTab {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+:global(.button).guideTab[aria-pressed="true"] {
+  background: var(--color-nav-active-bg);
+  color: var(--color-text-ink);
+}
+
+:global(.button).guideTab:hover {
+  transform: none;
+}
+
+:global(.button).guideTab:focus-visible {
+  outline: 2px solid var(--color-outline-ebony);
+  outline-offset: 2px;
+}
+
+.guidePanel,
+.guideMemmy {
+  display: grid;
+  align-content: start;
+}
+
+.guidePanel {
+  gap: 24px;
+  min-height: 248px;
+}
+
+.guideMemmy {
+  gap: 18px;
+}
+
+.guideFeature {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 20px;
+  min-height: 112px;
+  padding: 18px;
+  border-radius: var(--radius-card);
+  background: var(--color-canvas-oat);
+}
+
+.guidePanel h3,
+.guidePanel h4,
+.guidePanel p {
+  margin: 0;
+}
+
+.guidePanel h3 {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.guideFeature h3 {
+  margin-bottom: 6px;
+}
+
+.guidePanel p {
+  color: color-mix(in srgb, var(--color-text-ink) 72%, transparent);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.guideExample {
+  padding: 6px;
+  border: 1px solid var(--color-border-stone);
+  border-radius: var(--radius-menu);
+  background: var(--color-background-paper);
+  box-shadow: var(--shadow-soft);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.guideExampleHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 5px;
+  font-weight: 600;
+}
+
+.guideExampleMore {
+  flex: none;
+  border-radius: var(--radius-btn);
+  background: var(--color-nav-active-bg);
+}
+
+.guideExampleMenu {
+  display: grid;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--color-border-stone) 60%, transparent);
+}
+
+.guideExampleMenu > span,
+.guideExampleTarget {
+  padding: 3px 6px;
+  border-radius: var(--radius-btn);
+}
+
+.guideExampleTarget {
+  background: var(--color-nav-active-bg);
+  color: var(--color-text-ink);
+  font-weight: 600;
+}
+
+.guideRelated {
+  display: flex;
+  gap: 24px;
+  padding: 0 4px;
+}
+
+.guideRelated > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.guideRelated h4 {
+  margin-bottom: 5px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.guideExternal {
+  display: grid;
+  gap: 12px;
+}
+
+.guideExternal > h3 {
+  padding-inline: 4px;
+}
+
+@media (max-width: 530px) {
+  .guideFeature { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .guideRelated { flex-direction: column; gap: 14px; }
+  .guidePanel { min-height: 0; }
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 18px;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+
+/* Progress bar for linked sessions: shown while syncing in the background, with sessions appearing one by one as each upload progresses */
+.syncStrip {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--collab-line);
+  border-radius: 12px;
+  background: var(--collab-active);
+}
+
+.syncText {
+  color: var(--collab-accent-deep);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.syncBar {
+  display: block;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--collab-accent-deep) 18%, transparent);
+  overflow: hidden;
+}
+
+.syncBarFill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--collab-accent-deep);
+  transform-origin: left center;
+  transition: transform 440ms ease-out;
+}
+
+/* The real upload beyond the quota is still running: the bar is already full, so a slow pulse shows the work continues */
+.syncBarFillPending {
+  animation: collabSyncPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes collabSyncPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .syncBarFill { transition: none; }
+  .syncBarFillPending { animation: none; }
+}
+
+.deleteStatus {
+  margin: 8px 0 0;
+  color: var(--collab-muted);
+  font-size: 12.5px;
+}
+
+/* Fade-in when a session row appears, so sessions synced from the background enter the list naturally */
+@keyframes collabRowIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.list {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--collab-line);
+  border-radius: 14px;
+  background: var(--color-background-paper, #fff);
+  overflow: visible;
+}
+
+.row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 15px 20px;
+  animation: collabRowIn 220ms ease-out;
+  /* The fill follows selection and deselection instead of cutting hard */
+  transition: background-color 160ms ease;
+}
+
+.row + .row {
+  border-top: 1px solid var(--collab-line-soft);
+}
+
+.row:first-child {
+  border-radius: 13px 13px 0 0;
+}
+
+.row:last-child {
+  border-radius: 0 0 13px 13px;
+}
+
+/*
+ * Multi-select: the checkbox sits in the whitespace already present at the left of the row (see the 54px padding on .memberGroup), and the title does not move a pixel.
+ * Entering multi-select it slides in from the left and fades in; on exit it disappears together with the row, with no exit animation.
+ */
+.rowCheckSlot {
+  display: grid;
+  place-items: center;
+  animation: collabCheckIn 200ms cubic-bezier(0.2, 0.75, 0.3, 1) both;
+}
+
+/* Only translate and scale: centering comes from top rather than transform, so the position stays correct when animations are off */
+@keyframes collabCheckIn {
+  from {
+    opacity: 0;
+    transform: translateX(-7px) scale(0.82);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+/*
+ * The checkbox is drawn like the knowledge base file list: a 16px rounded square, a thin gray border when unselected, a mint fill with a white check when selected.
+ * The native control cannot take on this appearance, so appearance is cleared and it is drawn by hand; the checked state transitions together with the fill and the check.
+ */
+.rowCheck {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid color-mix(in srgb, var(--collab-ink) 22%, #fff);
+  border-radius: 4px;
+  background: #fff center / 11px 11px no-repeat;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.rowCheck:hover {
+  border-color: var(--collab-accent-deep);
+}
+
+/* --collab-accent is a very light #c8f0e0 fill in this theme and a white check on it is almost invisible, so the checked state uses the readable mint */
+.rowCheck:checked {
+  border-color: var(--color-action-sky, #5cbfae);
+  background-color: var(--color-action-sky, #5cbfae);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.2 6.2 4.8 8.8 9.8 3.2' fill='none' stroke='%23fff' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+.rowCheck:focus-visible {
+  outline: 1.5px solid var(--collab-accent-deep);
+  outline-offset: 2px;
+}
+
+/* Select-all with only part of the rows checked: a dash, like the knowledge base list */
+.rowCheck:indeterminate {
+  border-color: var(--color-action-sky, #5cbfae);
+  background-color: var(--color-action-sky, #5cbfae);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6h7' fill='none' stroke='%23fff' stroke-width='1.9' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+.rowCheck:disabled {
+  border-color: color-mix(in srgb, var(--collab-ink) 12%, #fff);
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row,
+  .rowCheck {
+    transition: none;
+  }
+
+  .assistRecordsList .row {
+    transition: none;
+  }
+
+  .rowCheckSlot,
+  .assistRecordsList .rowCheckSlot,
+  .selectActions {
+    animation: none;
+  }
+}
+
+.rowSelected {
+  background: var(--collab-active);
+}
+
+/*
+ * Delete in multi-select and "stop all" in the assist toolbar: they keep the alert color but use a text button, so a solid red block does not weigh down the toolbar.
+ * The class name is written twice to raise specificity: the global .button-ghost lives in styles.css, which loads after this module's styles,
+ * so a single class would be overridden by its gray and the button would look like an ordinary secondary button.
+ */
+.dangerGhost.dangerGhost {
+  color: var(--color-status-error, #c4413b);
+}
+
+.dangerGhost.dangerGhost:hover:not(:disabled) {
+  color: var(--color-status-error, #c4413b);
+  background: color-mix(in srgb, var(--color-status-error) 10%, transparent);
+}
+
+/* Selected count in selection mode, aligned with the buttons on the right */
+.selectCount {
+  color: var(--collab-muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+/* Action group in selection mode: the group neither wraps nor compresses, otherwise the last "delete" is pushed onto a line of its own */
+.selectActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  /* The toolbar switches from "multi-select" to "N selected" and the group fades in instead of cutting hard */
+  animation: collabFadeIn 160ms ease-out both;
+}
+
+@keyframes collabFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.row:only-child {
+  border-radius: 13px;
+}
+
+.avatar {
+  display: inline-grid;
+  flex: 0 0 30px;
+  place-items: center;
+  height: 30px;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.rowText {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rowTitle,
+.rowSummary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rowTitle {
+  color: var(--collab-ink);
+  font-size: 14px;
+  font-weight: 750;
+}
+
+.rowSummary {
+  color: var(--collab-muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.meta {
+  flex: none;
+  color: var(--collab-ter);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.moreButton {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  margin: -4px -8px -4px -6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--collab-ter);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+
+.row:hover .moreButton,
+.row:focus-within .moreButton,
+.rowMenuOpen .moreButton {
+  opacity: 1;
+}
+
+.moreButton:hover {
+  background: color-mix(in srgb, var(--collab-ink) 6%, transparent);
+  color: var(--collab-ink);
+}
+
+.groupToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  padding: 2px 6px 2px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+
+.groupToggle:hover {
+  color: var(--collab-ink-2);
+}
+
+/* The task list uses borderless rows so the page reads as one continuous sequence. */
+.stream {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.flatStream {
+  margin-top: 18px;
+}
+
+/*
+ * Grouped by member: one section per member, the header carrying the name and count, the section holding that member's tasks.
+ * Member identity appears once in the header; rows no longer repeat the avatar and nickname.
+ */
+.memberBoard {
+  margin-top: 6px;
+}
+
+.memberGroup {
+  min-width: 0;
+  padding-top: 10px;
+}
+
+/*
+ * The section header sticks: wherever the list is scrolled, it is clear whose rows these are.
+ * The background must be solid white, otherwise rows show through when the header sticks.
+ */
+.groupHead {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  /*
+   * Outset 14 on both sides (matching the -14 of the task row hover block), then the same 14 as left padding:
+   * the left edge of the avatar lands exactly on the content edge, on the same vertical line as the project title, tabs and search field above;
+   * the hover fill starts at the outset and lines up with the task row hover range, so it does not look shifted to the right.
+   */
+  width: calc(100% + 28px);
+  margin: 0 -14px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.groupHead:hover {
+  background: var(--collab-surface);
+}
+
+.groupHead:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--collab-accent-deep) 55%, transparent);
+  outline-offset: -1px;
+}
+
+.groupHeadAvatar {
+  flex: 0 0 30px;
+  height: 30px;
+  background: color-mix(in srgb, var(--member) 14%, var(--color-background-paper, #fff));
+  color: var(--member);
+  font-size: 12.5px;
+}
+
+.groupHeadName {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--collab-ink);
+  /* The section header identifies the section one size step above the task titles below (15 / 13.5), so scanning the list shows whose tasks these are first. */
+  font-size: 15px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.groupHeadCount {
+  flex: none;
+  color: var(--collab-ter);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.groupHeadCaret {
+  flex: none;
+  color: var(--collab-ter);
+  transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/*
+ * "Request assist" on the section header: normally hidden, leaving only the name and count; it appears when the mouse enters the row (or the keyboard moves in),
+ * just left of the collapse arrow. Frame and label use neutral gray rather than the accent, so no section carries a green button that pulls attention.
+ * A permanent placeholder (invisible through opacity rather than display:none) so appearing does not push the arrow to the left.
+ */
+.groupHeadAsk {
+  flex: none;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--collab-line);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--collab-muted);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.groupHead:hover .groupHeadAsk,
+.groupHead:focus-within .groupHeadAsk {
+  opacity: 1;
+}
+
+/*
+ * Rehearsal state: what the row looks like with the mouse resting on it.
+ *
+ * The "assist kickoff" screen only introduces the feature and nobody is going to hover there, so a normal render would show no button:
+ * this block therefore shows the hover fill and the button permanently. It uses the same fill as :hover, so hovering for real does not make it jump.
+ */
+.groupHeadPreview {
+  background: var(--collab-surface);
+}
+
+.groupHeadPreview .groupHeadAsk {
+  opacity: 1;
+}
+
+.groupHeadAsk:hover {
+  border-color: color-mix(in srgb, var(--collab-muted) 45%, transparent);
+  color: var(--collab-ink-2);
+}
+
+.groupHeadAsk:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--collab-accent-deep) 55%, transparent);
+  outline-offset: 1px;
+}
+
+.groupHeadCaretShut {
+  transform: rotate(-90deg);
+}
+
+/* Row titles align with the header nickname: hierarchy comes from alignment, not from repeating the name inside the row */
+.memberGroup .stream {
+  margin-top: 2px;
+}
+
+/* Row titles align with the header nickname: avatar 30 + gap 10 = 40, the row shifts left by 14, so the padding is 54 */
+.memberGroup .stream .row {
+  padding-left: 54px;
+}
+
+/*
+ * Selection mode places the checkbox only in the left 14px of that 54px: aligned with the header avatar and the left edge of the list.
+ * The row padding does not change, so entering multi-select, checking and unchecking never makes the title yield to the checkbox and the section does not jitter.
+ */
+.memberGroup .stream .row .rowCheckSlot {
+  position: absolute;
+  /* The checkbox is 16px tall: subtracting half of it centers it vertically without transform (the position must also be correct when animations are off) */
+  top: calc(50% - 8px);
+  left: 14px;
+}
+
+/* Assist history overrides the slot further down, where the row makes room for the checkbox instead of overlaying it. */
+
+/* "Show the other N": expands in place, no paging and no jumping */
+/*
+ * "Show the other N" is a plain text button with no container: no fill, no border, no radius.
+ * Its left edge sits on the same vertical line as the task title: row content starts at the container edge +48px (row -14 margin + 62 left padding),
+ * and the header nickname is also at +48 (8 padding + 30 avatar + 10 gap), so the same 48 aligns it here without horizontal padding pushing the text away.
+ * Hover only changes the text color: with no container there should be no fill feedback either.
+ */
+.groupFooter {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 2px 0 0 40px;
+}
+
+/*
+ * The board footer "show more members' tasks": one plain text button after the last section.
+ * It keeps the same 48px left edge as section footers and leaves the same quiet weight, since it is an optional way
+ * to reach further members rather than a primary action.
+ */
+.boardMore {
+  display: flex;
+  align-items: center;
+  margin: 6px 0 0 40px;
+}
+
+.groupMore {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 0;
+  border: 0;
+  background: none;
+  color: var(--collab-muted);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.groupCollapse {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 0;
+  border: 0;
+  background: none;
+  color: var(--collab-muted);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.groupMore:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.groupMore:hover,
+.groupCollapse:hover {
+  color: var(--collab-ink);
+}
+
+.groupMore:focus-visible,
+.groupCollapse:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--collab-accent-deep) 55%, transparent);
+  outline-offset: 2px;
+}
+
+.stream .row {
+  gap: 14px;
+  margin: 0 -14px;
+  padding: 11px 14px;
+  border-radius: 12px;
+}
+
+.stream .row + .row {
+  border-top: 0;
+}
+
+.stream .row:first-child,
+.stream .row:last-child,
+.stream .row:only-child {
+  border-radius: 12px;
+}
+
+/* Selection mode uses a continuous light list so adjacent rows do not form a jagged edge with their rounded corners. */
+.stream .row.rowSelecting {
+  border-radius: 0;
+}
+
+.stream .row.rowSelected {
+  background: color-mix(in srgb, var(--collab-active) 55%, var(--color-background-paper, #fff));
+}
+
+.stream .rowSelected + .rowSelected {
+  box-shadow: inset 0 1px var(--collab-line-soft);
+}
+
+.stream .rowOpenable:hover {
+  background: var(--color-background-paper, #fff);
+  box-shadow: 0 0 0 1px var(--collab-line-soft), 0 10px 24px -16px rgba(17, 29, 28, 0.16);
+}
+
+.stream .avatarSoft {
+  flex: 0 0 32px;
+  height: 32px;
+  background: color-mix(in srgb, var(--member) 14%, var(--color-background-paper, #fff));
+  color: var(--member);
+  font-size: 12.5px;
+}
+
+/* Task row: the title is heavier and one step darker than the summary, so the task name is seen first when scanning the list.
+   The size stays below the member header (13.5 / 12.5): tasks belong under a section header, and a title should not stand out more than the name of the member it belongs to. */
+.stream .rowTitle {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+/* The summary only hints at the content and sits one step lighter than the title; it must not share the title color or the two lines lose their hierarchy */
+.stream .rowSummary {
+  font-size: 12.5px;
+  color: color-mix(in srgb, var(--collab-muted) 78%, var(--color-background-paper, #fff));
+}
+
+.stream .meta {
+  /* The time is one step lighter still: it is only sorting information at the end of the row and should not weigh as much as the body. */
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  transition: opacity 120ms ease;
+}
+
+/* "More" floats at the right of the row and replaces the time on hover, so the row width does not jump */
+.stream .moreButton {
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  margin: 0;
+  translate: 0 -50%;
+}
+
+.stream .row:hover .meta,
+.stream .rowMenuOpen .meta {
+  opacity: 0;
+}
+
+/* Selection mode has no "more", so the time is always shown */
+.stream .rowSelecting .meta {
+  opacity: 1;
+}
+
+.menuScrim {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  border: 0;
+  background: transparent;
+  cursor: default;
+}
+
+.menu {
+  position: absolute;
+  z-index: 21;
+  min-width: 148px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  box-shadow: 0 14px 34px rgba(15, 26, 25, 0.16), 0 0 0 1px var(--collab-line);
+}
+
+.menu {
+  top: 44px;
+  right: 14px;
+}
+
+.menuItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--collab-ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.menuItem:hover {
+  background: var(--collab-surface);
+}
+
+.menuItemDanger {
+  color: #c4433a;
+}
+
+.menuSeparator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--collab-line-soft);
+}
+
+.pickerWrap {
+  position: relative;
+}
+
+/* The single line on an empty board: it sits on the page white with no frame and no card fill */
+.guide {
+  margin-top: 14px;
+  padding: 20px 0 4px;
+}
+
+/* Empty state without a heading or lead-in sentence: a single line of explanation, centered on the board */
+.guideBare {
+  display: flex;
+  min-height: min(46vh, 380px);
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  text-align: center;
+}
+
+/* The overview has no toolbar, so its empty line would sit lower than the one on the task panel. It keeps the same box as the
+   task panel's empty state (14px margin plus the 380px tall block) and starts below an offset equal to the task toolbar
+   (18px margin plus its 32px height), so both lines land on the same row. */
+.overviewPanel > .guideBare {
+  flex: none;
+  min-height: min(46vh, 380px);
+  margin-top: 64px;
+}
+
+/* The line on an empty board: lighter body color, with the two actions made into links inside the sentence */
+.guideEmptyLine {
+  max-width: 520px;
+  margin: 0;
+  color: var(--collab-muted);
+  font-size: 13px;
+  line-height: 1.9;
+}
+
+.guideEmptyAction {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--collab-accent-deep);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.guideEmptyAction:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.guideEmptyAction:focus-visible {
+  outline: 2px solid var(--collab-accent-deep);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.guideList {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 18px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.guideListBare {
+  margin: 0;
+}
+
+.guideItem {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.guideIcon {
+  display: grid;
+  flex: 0 0 28px;
+  place-items: center;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--collab-active);
+  color: var(--collab-accent-deep);
+}
+
+.guideText {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.guideText b {
+  color: var(--collab-ink-2);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.guideText span {
+  color: var(--collab-muted);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+/* Text button in the explanation that points at settings: on the same line as the explanation, accent color, no fill */
+.guideAction {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--collab-accent-deep);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.guideAction:hover {
+  text-decoration: underline;
+}
+
+
+.guideAction:focus-visible {
+  outline: 2px solid var(--collab-accent-deep);
+  outline-offset: 1px;
+}
+
+/* Assist waiting on you: shown as a notice bar, the button on the right uses the primary color and takes you straight to it */
+.assistWaiting {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 10px;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--collab-accent) 30%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--collab-active) 55%, var(--color-background-paper, #fff));
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.assistWaitingIcon {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  color: var(--collab-accent-deep);
+}
+
+.assistWaitingText {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--collab-ink-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assistWaitingAction {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--collab-accent-deep);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.assistWaitingAction:hover {
+  background: color-mix(in srgb, var(--collab-accent) 16%, transparent);
+}
+
+.assistFooterToggle {
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--collab-muted);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.assistFooterToggle:hover {
+  color: var(--collab-ink-2);
+  text-decoration: underline;
+}
+
+.assistFooterNote {
+  margin: 0;
+  color: var(--collab-ter);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* Assist history is wider than the settings tier: one record carries a title, a background and a route line.
+   640 px is fixed, not adaptive — the main window never gets narrower than 1024 px, so it always fits with ≥192 px on each side, and nothing inside the dialog may ever be scrolled sideways. */
+:global(.modal).createModal.settingsModal.assistRecordsModal {
+  display: flex;
+  flex-direction: column;
+  width: 640px;
+  max-height: calc(100dvh - 96px);
+}
+
+:global(.modal-body).assistRecordsBody {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0 24px 22px;
+  gap: 0;
+  overflow: hidden;
+}
+
+/* Keep search and selection controls above the scrolling list. A filtered selection can wrap below search. */
+.assistRecordsToolbar {
+  flex: none;
+  margin-top: 0;
+}
+
+.assistRecordsToolbar .searchBox {
+  flex: 1 1 min(140px, 100%);
+  min-width: 0;
+  max-width: 300px;
+}
+
+.assistRecordsToolbar .iconAction {
+  margin-inline-start: auto;
+}
+
+/* Selection mode starts on the same line as the title column: select-all, then the count, then cancel, with delete pushed to the right edge. */
+.assistRecordsToolbar .selectActions {
+  flex: 1 1 100%;
+  justify-content: flex-start;
+  margin-inline-start: 0;
+}
+
+.assistRecordsToolbar .selectActions .dangerGhost {
+  margin-inline-start: auto;
+}
+
+.assistRecordsScroll {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  /* The scroller owns the dialog's side padding, so a row can take its 16 px of hover room into it instead of overflowing: the text still sits on the same line as the search box, and nothing extends past the dialog. */
+  margin-inline: -24px;
+  padding-inline: 24px;
+  /* The list never scrolls sideways */
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+/* The "..." menu at the end of a row opens downward: while it is open the bottom leaves room so the last rows stay clickable. */
+.assistRecordsScrollMenu {
+  padding-bottom: 40px;
+}
+
+.assistRecordsList {
+  margin-top: 14px;
+}
+
+/* The board lets rows hang out of the page gutter. Here the text must line up with the search box on the left and the route line with the toolbar's right edge, so the row carries an equal 16 px on both sides — room for the hover surface and for the checkbox — instead of pushing the text inwards. */
+.assistRecordsList .row {
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 -16px;
+  padding: 10px 16px;
+  /* Like the knowledge base file list, multi-select widens the leading column instead of dropping a checkbox on top of the title: the whole line slides 28 px right and the checkbox fades in inside that new room. */
+  transition: padding-left 200ms cubic-bezier(0.2, 0.75, 0.3, 1), background-color 160ms ease;
+}
+
+.assistRecordsList .rowSelecting {
+  padding-left: 44px;
+}
+
+/* The checkbox sits on the line that the title used to start on, so the select-all box above and every row below align on one vertical line */
+.assistRecordsList .rowCheckSlot {
+  position: absolute;
+  top: 12px;
+  left: 16px;
+  width: 16px;
+  animation: collabCheckIn 200ms cubic-bezier(0.2, 0.75, 0.3, 1) both;
+}
+
+/* The text column takes the leftover room and ellipsises first: the title and the background are a preview, while the
+   route line is the only place that says who asked whom, so it must never be cut. */
+.assistRecordsList .rowText {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* The route line stays on the right of the row at its own width and does not shrink: names are short, and dropping
+   a name to "j..." loses the one thing the row cannot say anywhere else. Its right edge is the toolbar's right edge. */
+.assistRecordsList .meta {
+  flex: 0 0 auto;
+  max-width: none;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.assistRecordsList .rowOpenable:hover {
+  background: var(--collab-surface);
+  box-shadow: none;
+}
+
+.assistRecordsList .rowSelected + .rowSelected {
+  box-shadow: none;
+}
+
+/* The "..." replaces the route line on hover, exactly as the board's rows do: the swap must not let both share the space or the route line would jump inwards. Its right edge lands on the same line as the route line. */
+.assistRecordsList .moreButton {
+  position: absolute;
+  top: 50%;
+  right: 16px;
+  translate: 0 -50%;
+}
+
+.assistRecordsList .menu {
+  top: 38px;
+  right: 16px;
+  min-width: min(148px, calc(100% - 32px));
+  max-width: calc(100% - 32px);
+}
+
+.assistRecordsEmpty {
+  margin: 14px 0 0;
+  color: var(--collab-muted);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.configKnowledgeList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.configKnowledgeRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--collab-ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.configKnowledgeName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.configKnowledgeCount {
+  margin-left: 7px;
+  color: var(--collab-ter);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.searchBox {
+  display: flex;
+  /* On the same row as the member filter dropdown: search takes the width first and shrinks by the container rules below in narrow windows */
+  flex: 0 1 300px;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  min-width: 140px;
+  max-width: 420px;
+  padding: 0 10px;
+  border: 1px solid var(--collab-line-soft);
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  color: var(--collab-ter);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.searchBox:focus-within {
+  border-color: color-mix(in srgb, var(--collab-accent-deep) 45%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--collab-accent-deep) 12%, transparent);
+}
+
+.searchIcon {
+  flex: none;
+}
+
+.searchBox input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
+  color: var(--collab-ink);
+  font: inherit;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  outline: none;
+}
+
+.iconAction {
+  gap: 4px;
+}
+
+/*
+ * The two text actions in the toolbar (collapse all, multi-select) sit together: ghost buttons have no fill, so their own horizontal padding becomes visible whitespace.
+ * Laid out by button box, the gap between label and icon would be 30px, far wider than the 8px between the two mint blocks on the right.
+ * So the padding is cut to 4px with no gap between them: 10px between label and icon (including 1px transparent borders on each side), reading as tight as the pair on the right.
+ */
+.toolbarUtilities {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0;
+}
+
+:global(.button).toolbarUtility {
+  padding: 7px 4px;
+}
+
+.searchGo {
+  flex: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 3px 8px;
+  background: var(--collab-active);
+  color: var(--collab-accent-deep);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.rowOpenable {
+  cursor: pointer;
+}
+
+.rowOpenable:hover {
+  background: var(--collab-surface);
+}
+
+/*
+ * Reading the session record of someone else's task: a panel floating on the right, neither a drawer nor a centered dialog.
+ * The board stays readable (covered only by a barely visible haze) and the panel lifts on its own shadow and rounded corners.
+ * The panel is mounted on body, so it declares the palette itself.
+ */
+.readerLayer {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  --collab-ink: var(--color-text-ink, #111d1c);
+  --collab-ink-2: #2a3a37;
+  --collab-muted: #5f716c;
+  --collab-ter: #8a9a96;
+  --collab-line: color-mix(in srgb, var(--color-border-stone, #d6dfdc) 80%, transparent);
+  --collab-line-soft: color-mix(in srgb, var(--color-border-stone, #d6dfdc) 45%, transparent);
+  --collab-surface: color-mix(in srgb, var(--color-text-ink, #111d1c) 4%, var(--color-background-paper, #fff));
+  --collab-active: var(--color-nav-active-bg, #e3f4f1);
+  --collab-accent: var(--color-accent-mint, #5cbfae);
+  --collab-accent-deep: var(--color-accent-deep, #2f8f7f);
+}
+
+/*
+ * On Windows the title bar is a separate row at the top of the window (46px), where the system draws minimize / maximize / close on top.
+ * The panel and its overlay are mounted on body and start at the top of the window, so "continue task" and close in the top right land right under the system buttons:
+ * clicks do nothing and it looks like they overlap. The panel clears that row and shrinks accordingly.
+ */
+:global(body.memmy-platform-windows) .readerLayer,
+:global(body:has(.windows-titlebar)) .readerLayer {
+  top: var(--codex-toolbar-height, 46px);
+}
+
+/* Clicking outside closes the panel. The haze is only 6%: enough to show a layer is present without turning the board gray */
+.readerScrim {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  padding: 0;
+  background: color-mix(in srgb, var(--collab-ink) 8%, transparent);
+  cursor: default;
+}
+
+.readerPanel {
+  position: absolute;
+  top: 24px;
+  right: 24px;
+  bottom: 24px;
+  display: flex;
+  width: min(520px, calc(100vw - 48px));
+  flex-direction: column;
+  border-radius: 22px;
+  background: var(--color-background-paper, #fff);
+  /* Whitespace all around plus a wide soft shadow: it reads as a card floating over the board rather than a drawer against the edge */
+  box-shadow:
+    0 40px 90px -34px rgba(17, 29, 28, 0.5),
+    0 10px 28px -14px rgba(17, 29, 28, 0.18),
+    0 0 0 1px color-mix(in srgb, var(--collab-ink) 8%, transparent);
+  overflow: hidden;
+  animation: readerPanelIn 220ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.readerPanel:focus {
+  outline: none;
+}
+
+/*
+ * Resize handle on the left edge of the panel (shared by task reading and assist sessions, see collab-reader-resize.tsx): it reuses sidebar-resize-handle
+ * from the sidebar (a thin line and a col-resize cursor appear on hover and drag), only tucked inside the floating card. It stays clear of the rounded corners top and bottom so the line never runs outside them;
+ * the panel clips its overflow, so the handle's original negative margin is removed.
+ */
+.readerResizeEdge {
+  position: absolute;
+  top: 22px;
+  bottom: 22px;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  width: 8px;
+}
+
+.readerResizeEdge > :global(.sidebar-resize-handle) {
+  margin: 0;
+}
+
+@keyframes readerPanelIn {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scale(0.994);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .readerPanel {
+    animation: none;
+  }
+}
+
+/* Narrow window: the panel expands to almost the full area but keeps its rounded corners and surrounding whitespace so it still reads as floating */
+@media (max-width: 720px) {
+  .readerPanel {
+    top: 10px;
+    right: 10px;
+    bottom: 10px;
+    width: auto;
+    left: 10px;
+  }
+}
+
+.readerHead {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 18px 18px 15px 20px;
+  border-bottom: 1px solid var(--collab-line-soft);
+}
+
+/* The panel is mounted on body and cannot use the avatar colors under .stream in the list, so it draws them from the member color itself */
+.readerHeadAvatar {
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  margin-top: 2px;
+  background: color-mix(in srgb, var(--member) 14%, var(--color-background-paper, #fff));
+  color: var(--member);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.readerHeadText {
+  flex: 1;
+  min-width: 0;
+}
+
+.readerTitle {
+  margin: 0;
+  overflow: hidden;
+  color: var(--collab-ink);
+  font-size: 15.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.readerHeadMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 3px;
+  color: var(--collab-ter);
+  font-size: 12.5px;
+}
+
+/* "View only": explains this is someone else's task, which is information rather than a warning, so it uses no alert color */
+.readerBadge {
+  padding: 1px 8px;
+  border: 1px solid var(--collab-line-soft);
+  border-radius: 999px;
+  color: var(--collab-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.readerActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  margin: -2px -4px 0 0;
+}
+
+.readerAction {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--collab-ter);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.readerAction:hover {
+  background: var(--collab-surface);
+  color: var(--collab-ink);
+}
+
+/* The "official" marker next to the demo member's name: small text on a light fill, no saturated color. */
+.officialTag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-action-sky) 12%, transparent);
+  color: var(--color-action-sky-hover);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+
+/* During the guide: the settings dialog gives up its overlay to the guide mask so two dark layers do not stack. */
+:global(.modal-backdrop).backdropYield {
+  background: transparent;
+}
+
+/* "Continue task" in the read-only panel header: the same action as in the task row menu, shaped as a compact button. */
+.readerContinue {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--collab-ink, #1b2423) 14%, transparent);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--collab-ink);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.readerContinue:hover {
+  background: var(--collab-surface);
+}
+
+.readerBody {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 24px;
+  min-height: 0;
+  padding: 18px 22px 20px;
+  overflow-y: auto;
+  font-family: var(--font-chat, var(--font-sans));
+}
+
+/* Notice when a single session exceeds its size limit: distinguished from the turn content without pulling attention */
+.readerTrimmed {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, #d6dfdc 70%, transparent);
+  border-radius: 8px;
+  background: #f7f9f8;
+  color: #5f716c;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.readerTurn {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* Turn number: centered light text, no pill background */
+.readerTurnIndex {
+  align-self: center;
+  color: var(--collab-ter);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.readerUser {
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.readerUserBubble {
+  max-width: min(86%, 520px);
+  margin: 0;
+  padding: 9px 14px;
+  border-radius: 14px 14px 4px 14px;
+  background: color-mix(in srgb, var(--collab-accent) 11%, var(--color-background-paper, #fff));
+  color: var(--collab-ink);
+  font-size: 14.5px;
+  line-height: 1.72;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.readerAgent {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.readerAgentHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--collab-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.readerAgentLogo {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+.readerAgentMark {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: #e7f3f0;
+  color: var(--collab-accent-deep);
+  font-size: 10px;
+  font-weight: 800;
+}
+
+/* Footer note: explains the record is read-only and files cannot be opened, sitting quietly against the bottom edge of the panel */
+.readerFoot {
+  flex: none;
+  padding: 10px 22px 12px;
+  border-top: 1px solid var(--collab-line-soft);
+  color: var(--collab-ter);
+  font-size: 12px;
+}
+
+.noMatch {
+  padding: 40px 0;
+  color: var(--collab-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+/*
+ * Explanation card when filtering returns nothing: same border and icon as the assist empty state, content left aligned.
+ * Its own class: left aligned content, consistent with how the list lays out.
+ */
+.filterEmpty {
+  display: flex;
+  margin-top: 14px;
+  padding: 18px 20px;
+  align-items: flex-start;
+  gap: 12px;
+  border: 1px solid var(--collab-line);
+  border-radius: 14px;
+  background: var(--color-background-paper, #fff);
+}
+
+.loading {
+  margin: 24px 0;
+  color: var(--collab-muted);
+  font-size: 13px;
+}
+
+/*
+ * One dialog over the main window, so the window background stays the reference: a light scrim and no blur.
+ * The default .modal-backdrop blurs 8px and dims 32%, which reads as a separate page rather than the current one.
+ *
+ * The selector has to include .modal-backdrop to reliably beat the default styles: with two single classes the stylesheet order decides,
+ * and the element carries both `modal-backdrop` and this class, in an order we do not control.
+ * Written this tightly, an 8px blur over the whole window is not re-rasterized every frame while the dialog is open.
+ */
+:global(.modal-backdrop).backdrop {
+  background: rgba(17, 29, 28, 0.12);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:global(.modal).createModal {
+  width: min(540px, calc(100vw - 32px));
+}
+
+/* Project settings: same width and same heading set as project creation (see simpleCreateModal), with a column of fields as the body */
+:global(.modal).createModal.settingsModal {
+  width: min(520px, calc(100vw - 32px));
+}
+
+/* Focus lands on the dialog itself when it opens (there is no first input) and the dialog draws no focus ring; the controls inside have their own focus styles */
+:global(.modal).settingsModal:focus,
+:global(.modal).settingsModal:focus-visible {
+  outline: none;
+}
+
+:global(.modal).pickModal {
+  width: min(640px, calc(100vw - 32px));
+}
+
+/*
+ * Same spacing set as the project creation dialog: 24 on both sides of the header, body and footer, with only the footer's 20px bottom edge left.
+ * The body bottom is pressed to 4px and the footer contributes 16px above it, which adds up to the 20px you see: changing the footer alone will not let header
+ * and list, or list and buttons, fall a step out of line.
+ */
+:global(.modal).pickModal :global(.modal-header) {
+  padding: 22px 24px 16px;
+}
+
+:global(.modal-body).pickBodyWrap {
+  padding: 0 24px 4px;
+}
+
+:global(.modal-footer).pickFooter {
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px 20px;
+}
+
+/*
+ * Footer buttons use the same sizes as the project creation dialog: the default `.button` weight is 750 and ghosts carry no frame,
+ * which is much heavier than the body in this row. Unified to 36px tall, 14px, weight 400, matching the type used inside the dialog.
+ */
+:global(.button).pickFooterButton {
+  min-height: 36px;
+  padding: 0 16px;
+  border-radius: var(--radius-btn, 8px);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+/*
+ * Display mode in the guide: the dialog makes room for the explanation card on the left.
+ *
+ * The card is 340 wide and takes about 360 with its gaps and margins: as the window widens the dialog stays at 600, and as it narrows both shrink together,
+ * so the card is never pushed onto the dialog and covering the session list that was just scanned.
+ */
+:global(.modal).pickModalDemo {
+  width: min(600px, max(420px, calc(100vw - 620px)));
+}
+
+/*
+ * Display mode in the guide: the dialog makes room for the explanation card on the left.
+ *
+ * The card is 340 wide and takes about 360 with its gaps and margins: as the window widens the dialog stays at 600, and as it narrows both shrink together,
+ * so the card is never pushed onto the dialog and covering the session list that was just scanned.
+ */
+:global(.modal).pickModalDemo {
+  width: min(600px, max(420px, calc(100vw - 620px)));
+}
+
+:global(.modal).membersModal {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.membersModal > :global(.modal-header) > :global(.button) {
+  align-self: flex-start;
+}
+
+.footerButtons {
+  display: flex;
+  gap: 8px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 18px;
+}
+
+.field > span {
+  color: var(--collab-ink-2);
+  font-size: 13px;
+  /* Labels use the normal weight: this used to be 700, heavier than both the body and the input text, and read as emphasis */
+  font-weight: 400;
+}
+
+.field input {
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--collab-line);
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  color: inherit;
+  font: inherit;
+  font-size: 13.5px;
+}
+
+
+.joinNicknameInput::placeholder {
+  color: color-mix(in srgb, var(--collab-ter) 92%, transparent);
+  font-size: 13px;
+}
+
+.joinNicknameInvalid {
+  border-color: color-mix(in srgb, #c4553d 45%, #fff) !important;
+}
+
+.joinNicknameError {
+  margin: 0;
+  color: #c4553d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.fieldHint {
+  color: var(--collab-ter);  font-size: 12px;
+  line-height: 1.6;
+}
+
+
+.dirField {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 42px;
+  padding: 4px 4px 4px 12px;
+  border: 1px solid var(--collab-line);
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  font-size: 13.5px;
+}
+
+.dirIcon {
+  flex: none;
+  color: var(--collab-muted);
+}
+
+.dirPath {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dirPlaceholder {
+  color: var(--collab-ter);
+}
+
+/*
+ * Small button inside the folder field (requested by the user on 2026-11-18): no border, no fill, just gray text,
+ * with hover as the only feedback that it can be clicked. Its label color is toned down like the frames instead of pulling attention with mint.
+ */
+:global(.button).dirPickButton {
+  flex: none;
+  min-height: 30px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--collab-muted);
+  font-size: 13px;
+  font-weight: 400;
+  box-shadow: none;
+}
+
+:global(.button).dirPickButton:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--collab-ink) 6%, transparent);
+  color: var(--collab-ink);
+}
+
+.error {
+  margin: 8px 0 0;
+  color: var(--color-status-error, #c4413b);
+  font-size: 12.5px;
+}
+
+/* Notice that the cloud is unavailable: the project is on this machine, so the local board keeps working */
+.cloudNotice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--collab-line, #e2e2e2);
+  border-radius: 8px;
+  background: var(--collab-surface-2, #fafafa);
+  color: var(--collab-sec, #666);
+  font-size: 12.5px;
+}
+
+.cloudNotice span {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Link sessions from other Agents */
+.pickBody {
+  display: flex;
+  height: min(460px, 58vh);
+  border: 1px solid var(--collab-line);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+/* Authorization explanation inside the same dialog when not granted: a centered screen that lists no local records. */
+.gate {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 20px 80px;
+}
+
+.gateMascot {
+  display: block;
+}
+
+.gateTitle {
+  margin: 6px 0 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--collab-ink);
+}
+
+.gateText {
+  margin: 8px 0 0;
+  max-width: 470px;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--collab-muted);
+}
+
+.gateText + div {
+  margin-top: 14px;
+  justify-content: center;
+}
+
+.gateOff {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--collab-ter);
+}
+
+.gateSmall {
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: var(--collab-ter);
+}
+
+.agentList {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  min-height: 0;
+  background: transparent;
+  overflow-y: auto;
+}
+
+.agentColumn {
+  flex: 0 0 206px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--collab-line);
+  background: var(--collab-surface);
+}
+
+/* Link other Agents: the entry at the bottom of the list, kept apart from the Agent rows above so it does not take their place */
+.addAgent {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  padding: 11px 12px;
+  border: 0;
+  border-top: 1px solid var(--collab-line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--collab-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.addAgent:hover {
+  background: color-mix(in srgb, var(--collab-ink) 4%, transparent);
+}
+
+/* The entry sets the icon on a small mint fill: it is the only action in this column, visible without looking like an Agent row */
+.addAgentMark {
+  display: grid;
+  flex: 0 0 26px;
+  place-items: center;
+  height: 26px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--collab-accent) 16%, transparent);
+  color: var(--collab-accent-deep);
+}
+
+.addAgent:hover .addAgentMark {
+  background: color-mix(in srgb, var(--collab-accent) 26%, transparent);
+}
+
+/* The entry is one line only: the explanation moves into a hover tooltip because two lines do not fit in this column */
+.addAgentLabel {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
+.agentMark {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--collab-ink) 8%, transparent);
+  color: var(--collab-ink);
+  font-size: 12px;
+}
+
+.agentItem {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agentItem:hover {
+  background: color-mix(in srgb, var(--collab-ink) 4%, transparent);
+}
+
+.agentItemActive,
+.agentItemActive:hover {
+  background: var(--color-background-paper, #fff);
+  box-shadow: 0 1px 3px rgba(15, 26, 25, 0.08), 0 0 0 1px var(--collab-line);
+}
+
+.agentText {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.agentName {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.agentHint {
+  color: var(--collab-ter);
+  font-size: 11.5px;
+}
+
+.agentDot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--collab-accent);
+}
+
+.agentLogo {
+  display: grid;
+  flex: 0 0 30px;
+  place-items: center;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--color-background-paper, #fff);
+  box-shadow: inset 0 0 0 1px var(--collab-line);
+}
+
+.agentLogo img {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+
+.pickMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 18px 0;
+}
+
+.search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--collab-line-soft);
+  color: var(--collab-ter);
+}
+
+.search input {
+  flex: 1;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--collab-ink);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.pickList {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 0 12px;
+}
+
+.pickSection {
+  margin: 16px 2px 4px;
+  color: var(--collab-ter);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.groupBlock {
+  border-bottom: 1px solid var(--collab-line-soft);
+}
+
+.groupRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 2px;
+}
+
+.groupToggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--collab-ter);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.groupIcon {
+  display: grid;
+  flex: 0 0 28px;
+  place-items: center;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--collab-surface);
+  color: var(--collab-muted);
+  box-shadow: inset 0 0 0 1px var(--collab-line);
+}
+
+.groupText {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.groupName {
+  overflow: hidden;
+  color: var(--collab-ink);
+  font-size: 14px;
+  font-weight: 750;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.groupHint {
+  color: var(--collab-accent-deep);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pickRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 2px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.pickRow:hover {
+  background: var(--collab-surface);
+}
+
+.pickRowNested {
+  padding-left: 41px;
+}
+
+.pickTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pickTitleExcluded {
+  color: var(--collab-ter);
+  text-decoration: line-through;
+}
+
+/* One-off notice at the top: black text on white, thin border and light shadow, no dark block to catch the eye */
+.toast {
+  position: fixed;
+  left: 50%;
+  top: 24px;
+  z-index: 60;
+  max-width: min(560px, calc(100vw - 48px));
+  transform: translateX(-50%);
+  padding: 9px 16px;
+  border: 1px solid var(--collab-line);
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--collab-ink) 10%, transparent), 0 1px 2px color-mix(in srgb, var(--collab-ink) 6%, transparent);
+  color: var(--collab-ink);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+  pointer-events: none;
+}
+
+/* Project board: local sessions while not shared, plus the settings dialog */
+.localIcon {
+  display: grid;
+  flex: 0 0 28px;
+  place-items: center;
+  height: 28px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--collab-ink-2) 8%, transparent);
+  color: var(--collab-muted);
+}
+
+/* New project: the screen holds only the three things that must be done, explanations move into small question marks and the body explains nothing row by row */
+:global(.modal).simpleCreateModal {
+  width: min(520px, calc(100vw - 32px));
+}
+
+:global(.modal).simpleCreateModal :global(.modal-header) {
+  padding: 22px 24px 16px;
+}
+
+:global(.modal).simpleCreateModal :global(.modal-header) h2 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+:global(.modal-body).simpleCreateBody {
+  padding: 0 24px 4px;
+  gap: 0;
+}
+
+/* Footer: "join project" on the left, "cancel / create project" on the right */
+:global(.modal-footer).simpleCreateFooter {
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px 20px;
+}
+
+/*
+ * All three footer buttons share one size: the button itself sets no font size and inherits the 16px body, which does not match the 13.5px type in the dialog;
+ * "join project" used to be sm (30px, 12px), a step off from the two on the right. Here all of them are 36px tall, 14px, weight 400.
+ * Writing `:global(.button).xxx` overrides the min-height and padding of the global `.button-sm` / `.button-md`.
+ */
+:global(.button).simpleCreateFooterButton {
+  min-height: 36px;
+  padding: 0 16px;
+  border-radius: var(--radius-btn, 8px);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+/* Name: a full-row input with the icon and divider at its left, the whole field outlines in the theme color when focused */
+.simpleNameField {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--collab-line);
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  transition: border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
+}
+
+.simpleNameField:focus-within {
+  border-color: var(--collab-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--collab-accent) 18%, transparent);
+}
+
+.simpleNameIcon {
+  display: inline-flex;
+  flex: none;
+  color: var(--collab-ter);
+}
+
+.simpleNameDivider {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  background: var(--collab-line);
+}
+
+.simpleNameInput {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.simpleNameInput:focus {
+  outline: none;
+}
+
+.simpleNameInput::placeholder {
+  color: var(--collab-ter);
+}
+
+.simpleNameHint {
+  margin: 6px 0 0;
+  color: var(--color-status-error, #c4413b);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* Section heading: one size step below the body, grouped by the whitespace above it */
+.simpleSectionLabel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 20px 0 8px;
+  color: var(--collab-muted);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+/* Folder: a large centered box when nothing is selected, a single row once something is */
+.simpleFolderBox {
+  border: 1px solid var(--collab-line);
+  border-radius: 12px;
+  background: var(--color-background-paper, #fff);
+}
+
+.simpleFolderEmpty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 16px 18px;
+  color: var(--collab-muted);
+  font-size: 12.5px;
+}
+
+/* "Add" is a small button with 6px between icon and label; the default button has no gap */
+:global(.button).simpleFolderAdd {
+  gap: 6px;
+}
+
+.simpleFolderRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px 9px 12px;
+}
+
+.simpleFolderIcon {
+  flex: none;
+  color: var(--collab-ter);
+}
+
+/* The name itself is the button: clicking again changes the folder, and the full path goes into the hover tooltip */
+.simpleFolderName {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: var(--collab-ink-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.simpleFolderName:hover {
+  color: var(--collab-accent-deep);
+}
+
+.simpleFolderName:focus-visible {
+  border-radius: 6px;
+  outline: 2px solid color-mix(in srgb, var(--collab-accent) 60%, transparent);
+  outline-offset: 2px;
+}
+
+.simpleFolderRemove {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--collab-ter);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+
+.simpleFolderRemove:hover {
+  background: color-mix(in srgb, var(--collab-ink) 6%, transparent);
+  color: var(--collab-ink-2);
+}
+
+/* Sharing is a toggle row rather than another input: no border, no white fill, a light fill only on hover; the state is carried by the icon color and the switch itself */
+.simpleShareField {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  margin-top: 8px;
+  padding: 0 12px 0 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
+}
+
+.simpleShareField:hover {
+  background: color-mix(in srgb, var(--color-canvas-oat, #f2f2ec) 62%, transparent);
+}
+
+.simpleShareIcon {
+  flex: none;
+  color: var(--collab-ter);
+  transition: color var(--duration-fast) ease;
+}
+
+.simpleShareFieldOn .simpleShareIcon {
+  color: var(--collab-accent-deep);
+}
+
+.simpleShareLabel {
+  color: var(--collab-ink-2);
+  font-size: 13.5px;
+  user-select: none;
+}
+
+/* The question mark follows the text (6px, same as "folder ?") and the switch is pushed to the far right */
+.simpleShareHint {
+  display: inline-flex;
+  margin-left: -4px;
+  margin-right: auto;
+  cursor: default;
+}
+
+.simpleQuotaHint {
+  margin: 8px 0 0;
+  color: var(--collab-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* Small question mark and its popover: the popover appears next to the icon and closes on an outside click or Escape */
+.simpleHintRoot {
+  position: relative;
+  display: inline-flex;
+}
+
+.simpleHintButton {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--collab-ter);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+
+.simpleHintButton:hover,
+.simpleHintButton[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--collab-accent) 14%, transparent);
+  color: var(--collab-accent-deep);
+}
+
+.simpleHintButton:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--collab-accent) 60%, transparent);
+  outline-offset: 2px;
+}
+
+.simpleHintPopover {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 8px);
+  left: -8px;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 96px));
+  padding: 9px 11px;
+  border: 1px solid var(--collab-line);
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  /* The popover uses a tighter shadow than the dialog: a 52px halo over a white card looks dirty */
+  box-shadow: 0 6px 20px rgba(17, 29, 28, 0.12);
+  color: var(--collab-muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.65;
+  text-align: left;
+}
+
+/* The sharing row sits against the footer: its explanation expands upward so it does not cover the buttons below */
+.simpleHintPopoverAbove {
+  top: auto;
+  bottom: calc(100% + 8px);
+}
+
+/* Switch: a 36x20 rounded slider, consistent with the settings page */
+.settingsSwitch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--collab-ter) 42%, transparent);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
+}
+
+.settingsSwitch::after {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(17, 29, 28, 0.24);
+  content: "";
+  transition: transform var(--duration-fast) ease;
+}
+
+.settingsSwitchOn {
+  background: var(--collab-accent-deep);
+}
+
+.settingsSwitchOn::after {
+  transform: translateX(16px);
+}
+
+.settingsSwitch:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.settingsSwitch:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--collab-accent) 60%, transparent);
+  outline-offset: 2px;
+}
+
+/* Project settings: modeled on Codex's edit project, a group of rounded boxes under a small heading with one item per row; all explanations move into question marks */
+:global(.modal-body).settingsBody {
+  padding: 0 24px 4px;
+  gap: 0;
+}
+
+/* The small heading looks the same as "folder" in project creation; the first group sits against the title bar */
+.settingsSectionLabel {
+  margin: 18px 0 8px;
+  color: var(--collab-muted);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.settingsSectionLabel:first-child {
+  margin-top: 2px;
+}
+
+/* A group: one rounded box whose rows carry no frame and no divider, with the whole row filled on hover */
+.settingsGroup {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--collab-line);
+  border-radius: 12px;
+  background: var(--color-background-paper, #fff);
+}
+
+.settingsRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  transition: background-color var(--duration-fast) ease;
+}
+
+/* The whole row is clickable (open folder, select task, toggle switch) */
+.settingsRowAction {
+  cursor: pointer;
+}
+
+.settingsRowAction:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--collab-ink) 4%, transparent);
+}
+
+.settingsRowAction:hover:not(:disabled) .settingsRowTrail {
+  color: var(--collab-ink-2);
+}
+
+.settingsRowAction:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--collab-accent) 60%, transparent);
+  outline-offset: -2px;
+}
+
+.settingsRowAction:disabled {
+  cursor: default;
+}
+
+.settingsRowIcon {
+  flex: none;
+  color: var(--collab-ter);
+}
+
+.settingsRowLabel {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--collab-ink-2);
+  font-size: 13.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: none;
+}
+
+/* The folder name is the row content itself, one weight step higher (the "test" entry in Codex) */
+.settingsRowStrong {
+  flex: 1;
+  font-weight: 600;
+}
+
+/* API Key mode: the row is present but cannot be acted on, so the name drops a step */
+.settingsRowMuted .settingsRowLabel {
+  color: var(--collab-muted);
+}
+
+/* The question mark follows the name (6px, as in project creation) and the value or switch is pushed to the far right */
+.settingsRowHint {
+  display: inline-flex;
+  margin-left: -4px;
+  margin-right: auto;
+  cursor: default;
+}
+
+.settingsRowValue {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  margin-left: auto;
+  color: var(--collab-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.settingsRowHint + .settingsRowValue {
+  margin-left: 0;
+}
+
+.settingsRowTrail {
+  flex: none;
+  margin-left: auto;
+  color: var(--collab-ter);
+  transition: color var(--duration-fast) ease;
+}
+
+.settingsRowValue + .settingsRowTrail {
+  margin-left: -4px;
+}
+
+.settingsRowControl {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.settingsRowHint + .settingsRowControl {
+  margin-left: 0;
+}
+
+/* Receiving assist requests: a toggle row with the time-limited grants beneath it; the left edge aligns with the name (row padding 10 + icon 16 + gap 10) */
+.settingsAssist .grantList {
+  padding: 4px 10px 10px 36px;
+}
+
+.settingsRowError {
+  padding: 0 10px 8px 36px;
+  color: var(--color-status-error, #b44c42);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+/* Every action in the dialog is a button: it reuses the global secondary button shape, and a min width aligns the right edges of buttons in one column */
+:global(.button).settingsButton {
+  min-width: 84px;
+  padding: 0 12px;
+  font-weight: 650;
+}
+
+:global(.button).settingsButton:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--collab-accent) 55%, var(--color-border-stone, #d6dfdc));
+  color: var(--collab-accent-deep);
+}
+
+/* Footer: "stop sharing / leave project" on the left (or an action in progress), "done" on the right */
+:global(.modal-footer).settingsFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 24px 20px;
+}
+
+/* The destructive action follows Codex's "remove local project": light red fill, red text, no border, same height as "done". The error color is light on its own and needs a little body color mixed in to stay readable */
+.settingsDangerSoft {
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--radius-btn, 8px);
+  background: var(--color-status-error-soft, #fde4e7);
+  color: color-mix(in srgb, var(--color-status-error, #f87b8e) 62%, var(--color-text-ink, #111d1c));
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
+}
+
+/* "Done" shares the font size of the destructive button on the left; the default 16px of the primary button is too heavy on this screen */
+:global(.button).settingsDoneButton {
+  padding: 0 18px;
+  font-size: 14px;
+}
+
+/* "End grant" inside a grant row: the same look, one step shorter */
+.settingsDangerSoft.settingsDangerSoftCompact {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.settingsDangerSoft:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-status-error-soft, #fde4e7) 78%, var(--color-status-error, #b44c42) 22%);
+}
+
+.settingsDangerSoft:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-status-error, #b44c42) 50%, transparent);
+  outline-offset: 2px;
+}
+
+.settingsDangerSoft:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+/* A slow cloud should look like work happening, not a dead button. */
+.settingsFooterStatus {
+  margin: 0;
+  color: var(--collab-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* Confirmation for stopping sharing or leaving the project: it fills the footer, states what will happen and asks again */
+.settingsConfirm {
+  flex: 1;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--color-status-error, #b44c42) 35%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-status-error, #b44c42) 4%, var(--color-background-paper, #fff));
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.settingsConfirm b {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--collab-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settingsConfirm p {
+  margin: 0 0 10px;
+  color: var(--collab-muted);
+}
+
+.settingsConfirmButtons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Spinner while the switch state is read or written: it only says work is happening and never takes a row of its own */
+.settingsSpinner {
+  flex: none;
+  color: var(--collab-ter);
+  animation: settingsSpin 1s linear infinite;
+}
+
+@keyframes settingsSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Choose the sessions to sync: the project's own Memmy sessions, selectable one by one or all at once */
+/* One card for the select-all row and the sessions, so every box sits on the same left edge. */
+.tasksCard {
+  margin-top: 14px;
+  border: 1px solid var(--collab-line);
+  border-radius: 14px;
+  background: var(--color-background-paper, #fff);
+  overflow: hidden;
+}
+
+.tasksAll {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  /* Same inset as a session row, so the boxes line up. */
+  padding: 11px 20px;
+  border-bottom: 1px solid var(--collab-line-soft);
+  color: var(--collab-ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tasksAll input,
+.tasksCheck {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--color-action-sky, #2f81f7);
+  cursor: pointer;
+}
+
+.tasksList {
+  max-height: min(420px, 52vh);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.tasksCount {
+  color: var(--collab-ter);
+  font-size: 12.5px;
+}
+
+/* No tasks to sync: either none were created or all of them were archived, so one row in place of the card is enough. */
+.tasksEmpty {
+  margin: 14px 0 0;
+  padding: 18px 20px;
+  border: 1px solid var(--collab-line);
+  border-radius: 14px;
+  color: var(--collab-muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* Project members: copy invite link, people holding the link, join requests and member rows */
+.membersModal .inviteButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 42px;
+  font-weight: 400;
+}
+
+.joinModeRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: -4px;
+  color: var(--collab-muted);
+  font-size: 13px;
+}
+
+.inlinePicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 2px 4px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--collab-ink-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.inlinePicker:hover:not(:disabled) {
+  background: var(--collab-surface);
+}
+
+.inlinePicker:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.inlineMenu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 21;
+  min-width: 132px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  box-shadow: 0 14px 34px rgba(15, 26, 25, 0.16), 0 0 0 1px var(--collab-line);
+}
+
+/* The modal body is a 14px-gap grid with 16px sides; the line runs edge to edge like the prototype's. */
+.membersDivider {
+  height: 1px;
+  margin: 0 -16px;
+  background: var(--collab-line-soft);
+}
+
+.membersEmpty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  color: var(--collab-muted);
+  font-size: 13px;
+}
+
+.membersEmpty p {
+  margin: 0;
+}
+
+.memberSection + .memberSection {
+  padding-top: 6px;
+  border-top: 1px solid var(--collab-line-soft);
+}
+
+.memberSectionTitle {
+  margin: 8px 0 2px;
+  color: var(--collab-muted);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.memberRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 0;
+}
+
+.memberText {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.memberName,
+.memberHint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.memberName {
+  color: var(--collab-ink);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.memberHint {
+  color: var(--collab-ter);
+  font-size: 12px;
+}
+
+.roleTag {
+  flex: none;
+  padding: 3px 9px;
+  border: 1px solid var(--collab-line);
+  border-radius: 7px;
+  background: var(--collab-surface);
+  color: var(--collab-ink-2);
+  font-size: 12.5px;
+}
+
+/* Pending count on the "invite" entry: a small rounded number that signals someone is waiting for review without taking the title's place */
+.requestBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--collab-accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.roleText {
+  flex: none;
+  color: var(--collab-muted);
+  font-size: 13px;
+}
+
+/* Join project */
+.joinCard {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--collab-line);
+  border-radius: 14px;
+  background: var(--collab-surface);
+}
+
+.joinCardName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--collab-ink);
+  font-size: 16px;
+  font-weight: 750;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.avatarStack {
+  display: flex;
+  flex: none;
+}
+
+.avatarStack .avatar {
+  border: 2px solid var(--color-background-paper, #fff);
+}
+
+.avatarStack .avatar + .avatar {
+  margin-left: -8px;
+}
+
+/* The explanation is text only, with no icons (both icons on the left were removed in review on 2026-11-17, and the second sentence the same day). */
+.joinNote {
+  margin: 0;
+  color: var(--collab-muted);
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+
+/*
+ * Join project: the body is a single sentence now. The width still matches project creation (520) so the sentence fits on one line instead of wrapping onto
+ * two and leaving a few orphaned characters; with the second sentence gone the height closes up on its own and the width needs no further adjustment.
+ */
+:global(.modal).createModal.joinModal {
+  width: min(520px, calc(100vw - 32px));
+}
+
+/* The body uses the same side padding as the header (24) and 12px between card and explanation, a little tighter than the default 14. */
+:global(.modal-body).joinBody {
+  gap: 12px;
+  padding: 0 24px 4px;
+}
+
+/*
+ * The join project buttons follow the knowledge base dialog (create personal knowledge base).
+ * 34px tall, 8px radius, 13px / 400 with 10px between them; cancel is white with a border and the primary action is solid mint with white text and no shadow.
+ */
+:global(.modal).createModal.joinModal :global(.modal-footer) :global(.button) {
+  min-height: 34px;
+  padding: 0 16px;
+  border: 1px solid var(--collab-line);
+  border-radius: 8px;
+  background: var(--color-background-paper, #fff);
+  color: var(--collab-ink);
+  font-size: 13px;
+  font-weight: 400;
+  box-shadow: none;
+}
+
+:global(.modal).createModal.joinModal :global(.modal-footer) :global(.button-ghost):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--collab-line) 40%, #fff);
+  color: var(--collab-ink);
+}
+
+:global(.modal).createModal.joinModal :global(.modal-footer) :global(.button-primary) {
+  border-color: transparent;
+  background: var(--color-action-sky);
+  color: #fff;
+}
+
+:global(.modal).createModal.joinModal :global(.modal-footer) :global(.button-primary):hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--color-action-sky-hover);
+  color: #fff;
+}
+
+/* 10px between the two buttons, as in the knowledge base */
+:global(.modal).createModal.joinModal :global(.modal-footer) .footerButtons {
+  gap: 10px;
+}
+
+/*
+ * Frames are all neutral gray (user request on 2026-11-18: "make all frames gray and align them with the input on the session page"):
+ * the project card, nickname input and folder field no longer use the mint-tinted --collab-line. The color takes 9% of ink,
+ * the same light gray step as --border-content-panel on .agent-composer-shell, but not so faint that the outline disappears on a white dialog.
+ */
+:global(.modal).createModal.joinModal .joinCard,
+:global(.modal).createModal.joinModal .field input,
+:global(.modal).createModal.joinModal .dirField {
+  border-color: color-mix(in srgb, var(--collab-ink) 9%, transparent);
+}
+
+/* The card fill moves from mint to white as well, otherwise the gray frame would enclose a pale green block */
+:global(.modal).createModal.joinModal .joinCard {
+  background: var(--color-background-paper, #fff);
+}
+
+/* Project settings: a card list 300px wide that can be collapsed (PRD 3.8) */
+.config {
+  display: flex;
+  flex: 0 0 300px;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 18px 16px 24px;
+  /* Same background as the main window, separated only by a thin neutral line: the panel no longer lays down an oat background that makes it look like another window */
+  border-left: 1px solid rgba(0, 0, 0, 0.07);
+  overflow-y: auto;
+  background: transparent;
+}
+
+.configHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.configTitle {
+  color: var(--collab-ink);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.configCards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.configCard {
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--color-text-ink, #111d1c) 9%, transparent);
+  border-radius: 12px;
+  background: var(--color-background-paper, #fff);
+  /* The panel and card are both white, so this extremely light shadow lifts the card instead of a color difference */
+  box-shadow: 0 1px 2px rgba(17, 29, 28, 0.04);
+}
+
+.configCardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 0;
+}
+
+.configCardTitle {
+  color: var(--collab-ink-2);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.configIcon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--collab-ter);
+  cursor: pointer;
+}
+
+.configIcon:hover {
+  background: var(--collab-active);
+  color: var(--collab-accent-deep);
+}
+
+.configCardBody {
+  display: block;
+  width: 100%;
+  padding: 6px 12px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--collab-muted);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* The instructions card shows only the first three lines; the full text is read under "project instructions" */
+.configText {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--collab-ink-2);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.configEmpty {
+  color: var(--collab-ter);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.dialogHint {
+  margin: 0 0 12px;
+  color: var(--collab-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+/* Instructions input: the height allows a screen of readable lines so a long instruction need not be scrolled while writing */
+.instructionsInput {
+  width: 100%;
+  min-height: 148px;
+  padding: 11px 12px;
+  border: 1px solid var(--collab-line);
+  border-radius: 10px;
+  background: var(--color-background-paper, #fff);
+  color: var(--collab-ink);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.7;
+  resize: vertical;
+}
+
+.instructionsInput:focus {
+  border-color: var(--collab-accent);
+  outline: none;
+}
+
+.instructionsMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  color: var(--collab-ter);
+  font-size: 12px;
+}
+
+.instructionsOver,
+.instructionsError {
+  color: var(--color-danger, #c0392b);
+}
+
+
+.instructionsReadonly {
+  max-height: 46vh;
+  padding: 12px 14px;
+  border: 1px solid var(--collab-line-soft);
+  border-radius: 10px;
+  overflow-y: auto;
+  color: var(--collab-ink-2);
+  font-size: 13px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+}
+
+/* A narrow board still renders but takes no place by default; when the user opens it again it covers the task list instead of pushing the list out of the window. */
+.configScrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  border: 0;
+  padding: 0;
+  background: rgba(17, 29, 28, 0.18);
+  cursor: default;
+}
+
+/* Consistent with NARROW_BOARD_PX (860): any narrower and the settings become a popover. */
+@container collab-board (max-width: 859px) {
+  .configScrim {
+    display: block;
+  }
+
+  .config {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 6;
+    width: min(300px, 100%);
+    flex-basis: auto;
+    background: var(--color-content-bg, #fff);
+    box-shadow: -12px 0 32px rgba(17, 29, 28, 0.12);
+  }
+
+  .iconAction:not(.dangerGhost) {
+    display: none;
+  }
+
+  .searchBox {
+    max-width: 140px;
+    min-width: 80px;
+  }
+}
+
+@container collab-board (max-width: 999px) {
+  .wrap {
+    padding-right: 20px;
+    padding-left: 20px;
+  }
+
+  .searchBox {
+    flex: 1 1 160px;
+    min-width: min(120px, 100%);
+  }
+
+  /* Collapse and multi-select give up their labels, while the filter, search and linked tasks stay. */
+  .actionLabel {
+    display: none;
+  }
+}
+
+/*
+ * A row of assist on the board: an "assist" tag ahead of the title, and the end of the row states who asked whom, which Agent executes it and the current state.
+ * Only the existing mint theme variables are used.
+ */
+.assistTag {
+  display: inline-block;
+  margin-right: 7px;
+  padding: 0 6px;
+  border: 1px solid color-mix(in srgb, var(--color-accent-mint, #5cbfae) 45%, transparent);
+  border-radius: 5px;
+  color: var(--color-accent-deep, #2f8f7f);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 18px;
+  vertical-align: 1px;
+}
+
+/* Assists that have not ended: the state uses the theme color so the ongoing ones are obvious at a glance. */
+.assistMetaOpen {
+  color: var(--color-accent-deep, #2f8f7f);
+}
+
+/* Time-limited grants: one row per member under receiving assist requests, with the initial avatar, name and "which Agent · how long left" on the left and end on the right */
+.grantList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.grantRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.grantWho {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Initial avatar: recognizable at a glance even without a photo */
+.grantAvatar {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--collab-accent) 16%, #fff);
+  color: var(--collab-accent-deep);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1;
+}
+
+.grantText {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.grantName {
+  color: var(--collab-ink-2);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.grantDetail {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--collab-ter);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.grantLogo {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border-radius: 3px;
+}
+
+/* Switching Agent: the dropdown is the Agent name itself, like a word in the body text, only with a small arrow added */
+.grantSelectWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.grantSelect {
+  field-sizing: content;
+  height: 20px;
+  margin: 0;
+  padding: 0 16px 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--collab-muted);
+  font: inherit;
+  font-size: 12px;
+  appearance: none;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
+}
+
+.grantSelect:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--collab-accent) 14%, transparent);
+  color: var(--collab-accent-deep);
+}
+
+.grantSelect:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--collab-accent) 60%, transparent);
+  outline-offset: 1px;
+}
+
+.grantSelect:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.grantSelectChevron {
+  position: absolute;
+  right: 3px;
+  color: var(--collab-ter);
+  pointer-events: none;
+}
+
+/* Secondary actions in project dialogs use the shared outlined button. */
+:global(.modal).simpleCreateModal :global(.modal-footer) :global(.button-ghost),
+:global(.modal-footer) :global(.button-ghost).simpleCreateFooterButton {
+  --footer-button-line: var(--collab-line, color-mix(in srgb, var(--color-border-stone) 80%, transparent));
+  border: 1px solid var(--footer-button-line);
+  background: transparent;
+  color: var(--collab-ink, var(--color-text-ink));
+  box-shadow: none;
+}
+
+:global(.modal).simpleCreateModal :global(.modal-footer) :global(.button-ghost):hover:not(:disabled),
+:global(.modal-footer) :global(.button-ghost).simpleCreateFooterButton:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--footer-button-line) 40%, #fff);
+  color: var(--collab-ink, var(--color-text-ink));
+}

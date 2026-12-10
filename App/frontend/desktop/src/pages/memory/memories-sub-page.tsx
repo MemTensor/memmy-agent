@@ -2,9 +2,12 @@ import {readMemoryPanelDetail} from "../../api/memory-runtime-client.js";
 import { usePanelReadGuard, usePanelVisible, usePanelVisibilityLifecycle } from "./panel-visibility.js";
 import { canPreservePanelResult } from "./panel-view-status.js";
 import { usePanelViewStatus } from "./panel-view-status.js";
-import { useEffect, useRef, useState, type ReactNode } from "react";
 import { usePanelLoad } from "./use-panel-load.js";
 import { usePanelPoll } from "./use-panel-poll.js";
+import { useAppState } from "../../state/app-state.js";
+import { useCreditRefresh } from "../../app/use-credit-refresh.js";
+import { MemoryCreditsPausedNotice } from "../credits-status-notice.js";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { GetMemoryOutput, MemoryProcessingRecord, PanelItemsInput, PanelItemsOutput } from "@memmy/local-api-contracts";
 import type { MemoryRuntimeClient } from "../../api/memory-runtime-client.js";
 import { formatUserDateTime } from "../../lib/user-time-zone.js";
@@ -119,6 +122,9 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
   const visible = usePanelVisible();
   const { t } = useTranslation();
   const { track } = useAnalytics();
+  const { state: appState } = useAppState();
+  const readHealth = useCallback((signal: AbortSignal) => props.client!.health(signal), [props.client, appState.account.userId]);
+  const health = useCreditRefresh(readHealth, visible && !!props.client, appState.account.userId);
   const memoriesFilterLayer = (sourceAgent = "") => buildMemoryUiFilterLayer("L1", sourceAgent || undefined);
   const [query, setQuery] = useState("");
   const [sourceAgent, setSourceAgent] = useState("");
@@ -461,6 +467,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
 
   return (
     <MemoriesSubPageView
+      notice={health.data?.creditPaused ? <MemoryCreditsPausedNotice /> : undefined}
       state={state.status === "ready" ? { ...state, detail } : state}
       detail={detail}
       query={query}
@@ -470,8 +477,9 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
       onSearch={runSearch}
       onPageChange={changePage}
       onRefresh={async () => {
+        health.refresh();
         props.client?.refreshPanelView?.("L1");
-        const data = await refresh(page, sourceAgent, { useCache: false, preserve:true });
+        const data = await refresh(page, sourceAgent, { useCache: false, preserve: true });
         if (data) {
           track(buildMemoryUiPanelRefreshedEvent({
             subPage: "memories",
@@ -499,6 +507,7 @@ export function MemoriesSubPage(props: MemoriesSubPageProps) {
 }
 
 export interface MemoriesSubPageViewProps {
+  notice?: ReactNode;
   state: RemoteData<PanelItemsOutput> | ({ status: "ready"; data: PanelItemsOutput; detail: DetailState });
   detail?: DetailState;
   query: string;
@@ -534,6 +543,7 @@ export function MemoriesSubPageView(props: MemoriesSubPageViewProps) {
         </div>
         <MemoryRefreshButton onClick={props.onRefresh} />
       </div>
+      {props.notice}
       <div className="memory-toolbar">
         <div className="memory-source-search-control">
           <label className="memory-search">
@@ -588,7 +598,7 @@ function MemoryListState(input: { props: MemoriesSubPageViewProps }) {
     return <MemoryStateBox message={props.state.message} tone="error" />;
   }
 
-  const visibleItems = props.state.data.items;
+  const visibleItems = props.state.data.items.filter((item) => item.kind !== "span");
 
   return (
     <>
@@ -628,7 +638,7 @@ function MemoryListState(input: { props: MemoriesSubPageViewProps }) {
                   {item.kind === "observed_activity" && <span className="memory-pill">{t("memory.memories.observedActivity")}</span>}
                   {skippedObservation && <span className="memory-pill">{t("memory.memories.observationSkipped")}</span>}
                   <span>{formatDateTime(item.createdAt)}</span>
-                  {item.kind !== "observed_activity" && <span className="memory-card__score">{formatMemoryScore(item.metrics)}</span>}
+                  {item.kind !== "observed_activity" && formatMemoryScore(item.metrics) && <span className="memory-card__score">{formatMemoryScore(item.metrics)}</span>}
                   {processingStatus && (
                     <span className={`memory-pill memory-pill--processing${processingStatus === "failed" ? " memory-pill--failed" : ""}`}>
                       {t(item.kind === "observed_activity" && item.processing?.errorCode === "summary_model_unconfigured"
@@ -842,10 +852,13 @@ function MemoryProcessingFailureCard(props: {
   const feedback = props.retryFeedback?.memoryId === props.item.id ? props.retryFeedback : null;
   const retryError = feedback?.status === "error" ? feedback : null;
   const displayedErrorMessage = retryError?.message ?? processing?.errorMessage ?? null;
+  const callUncertain = processing?.errorCode === "CREDIT_CALL_UNCERTAIN";
   const settingsRequired = processing?.retryAction === "open_settings" && processing.state !== "ready" && processing.state !== "ready_text_only";
   // Background processing keeps its normal progress indicator, even when a
   // previous attempt failed. Only an explicit manual retry needs this feedback.
   const retryInProgress = feedback?.status === "running";
+  const quotaExhausted = processing?.errorCode === "quota_exhausted" ||
+    processing?.errorCode === "40308" || processing?.errorCode === "40309";
   if (
     processing?.state !== "failed" &&
     !retryInProgress &&
@@ -858,6 +871,7 @@ function MemoryProcessingFailureCard(props: {
 
   const retryDisabled = retryInProgress || feedback?.status === "succeeded";
   const showRetryAction = Boolean(
+    !callUncertain &&
     props.onRetryProcessing &&
     ((processing?.state === "failed" && processing.retryAction !== "none") ||
       retryInProgress ||
@@ -866,9 +880,11 @@ function MemoryProcessingFailureCard(props: {
   );
   const title = feedback?.status === "succeeded"
     ? t("memory.memories.processing.retrySucceeded")
+    : callUncertain
+      ? t("memory.memories.processing.creditsUncertain")
     : retryInProgress
       ? t("memory.memories.processing.retrying")
-      : processing?.errorCode === "40309"
+      : quotaExhausted
         ? t(ERROR_NOTICE_KEYS.memory.quotaExhausted)
         : settingsRequired && processing?.state !== "failed"
           ? t("memory.memories.processing.needsSettings")
@@ -895,7 +911,7 @@ function MemoryProcessingFailureCard(props: {
         </ErrorNoticeDetail>
       ) : null}
       <div className="memory-processing-failure__actions">
-        {(settingsRequired || processing?.errorCode === "40309") && props.onOpenSettings && !retryDisabled && (
+        {(settingsRequired || quotaExhausted) && props.onOpenSettings && !retryDisabled && (
           <button type="button" className="memory-processing-action" onClick={props.onOpenSettings}>
             <Settings2 size={14} />
             {t("memory.memories.processing.openSettings")}
@@ -1188,12 +1204,10 @@ function formatDateTime(value: string): string {
   return formatUserDateTime(value);
 }
 
-function formatMemoryScore(metrics: MemoryDetailOutput["item"]["metrics"] | undefined): string {
-  return `V ${formatScoreNumber(metrics?.value)} · α ${formatScoreNumber(metrics?.alpha)}`;
-}
-
-function formatScoreNumber(value: number | undefined): string {
-  return value === undefined ? "-" : value.toFixed(2);
+function formatMemoryScore(metrics: MemoryDetailOutput["item"]["metrics"] | undefined): string | null {
+  if (!metrics?.reflectionDone || metrics.valuePending || metrics.alphaPending
+    || metrics.value === undefined || metrics.alpha === undefined) return null;
+  return `V ${metrics.value.toFixed(2)} · α ${metrics.alpha.toFixed(2)}`;
 }
 
 function memoryProcessingStatus(item: Pick<PanelItemsOutput["items"][number], "processing">): MemoryProcessingStatus | null {
