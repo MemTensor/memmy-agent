@@ -189,7 +189,7 @@ export const PluginManifestSchema = z.object({
   platforms: z.array(z.enum(["win32", "darwin", "linux"])).min(1).optional(),
   requiredHostCapabilities: z.array(z.string().trim().min(1).max(128)).max(32).optional(),
   minimumHostVersion: z.string().regex(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/).optional(),
-  installMode: z.literal("manual").optional(),
+  installMode: z.enum(["manual", "automatic"]).optional(),
   updateMode: z.enum(["manual", "automatic"]).optional(),
   runtime: PluginRuntimeSchema,
   capabilities: z.array(PluginCapabilitySchema).min(1),
@@ -285,7 +285,7 @@ export const PluginCatalogItemSchema = z.object({
   version: z.string().min(1),
   platforms: z.array(z.enum(["win32", "darwin", "linux"])),
   minimumHostVersion: z.string().optional(),
-  installMode: z.literal("manual").default("manual"),
+  installMode: z.enum(["manual", "automatic"]).default("manual"),
   updateMode: z.enum(["manual", "automatic"]).default("manual")
 });
 export type PluginCatalogItem = z.infer<typeof PluginCatalogItemSchema>;
