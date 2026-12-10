@@ -1106,10 +1106,13 @@
   text-align: center;
 }
 
+/* The overview has no toolbar, so its empty line would sit lower than the one on the task panel. It keeps the same box as the
+   task panel's empty state (14px margin plus the 380px tall block) and starts below an offset equal to the task toolbar
+   (18px margin plus its 32px height), so both lines land on the same row. */
 .overviewPanel > .guideBare {
-  flex: 1;
-  min-height: 0;
-  margin-top: 0;
+  flex: none;
+  min-height: min(46vh, 380px);
+  margin-top: 64px;
 }
 
 /* The line on an empty board: lighter body color, with the two actions made into links inside the sentence */

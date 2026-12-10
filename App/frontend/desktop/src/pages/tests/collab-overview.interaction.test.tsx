@@ -93,12 +93,14 @@ describe("the project overview", () => {
     });
     await render();
     expect(host.textContent).toContain("最近动态");
-    expect(host.textContent).toContain("另有 1 条更新");
-    expect([...host.querySelectorAll("h2")].map((heading) => heading.textContent)).toEqual(["主要事项", "最近动态"]);
+    expect(host.textContent).toContain("+1 项进展");
+    const headings = [...host.querySelectorAll("h3")].map((heading) => heading.textContent);
+    expect(headings).toContain("主要事项");
+    expect(headings).toContain("最近动态");
     await click("全部 21 个事项");
     await click("下一页");
     await click("早期系统方案");
-    expect(host.querySelector("details summary")?.textContent).toBe("修改过 1 次");
+    expect(host.querySelector("details summary")?.textContent).toContain("修改过 1 次");
     expect(host.textContent).toContain("验证流程已上线。");
     await click("发布联调任务");
     expect(onSource).toHaveBeenCalledWith("session-1");
@@ -123,7 +125,7 @@ describe("the project overview", () => {
     await render({ ...project, createdAt: timestamp(today, 9) });
 
     const cells = [...host.querySelectorAll<HTMLButtonElement>("button[data-level]")];
-    expect(cells.map((cell) => host.querySelector(`[id='${cell.getAttribute("aria-describedby")}']`)?.getAttribute("data-day")))
+    expect(cells.map((cell) => cell.dataset.cell?.split("|")[1]))
       .toEqual([activityDay(yesterday), activityDay(oldestVisible)]);
     expect(cells.every((cell) => !cell.hasAttribute("data-before"))).toBe(true);
     expect(host.textContent).toContain("最近动态");
