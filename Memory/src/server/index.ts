@@ -140,11 +140,9 @@ async function runMemoryService(argv: string[], lifecycle: {
             config.storage.endpoint = url;
             config.storage.token = credential.token;
         }
-        writeRuntimeState(serviceHome, {
+        const runtimeIdentity = {
             pid: process.pid,
             endpoint: url,
-            status: "starting",
-            startupPhase: startupState.phase,
             serviceVersion: MEMORY_SERVICE_VERSION,
             buildId: MEMORY_RUNTIME_BUILD_ID,
             supportedSchemaVersion: SCHEMA_VERSION,
@@ -152,7 +150,12 @@ async function runMemoryService(argv: string[], lifecycle: {
             configPath,
             sqlitePath,
             startedAt: new Date(startupStartedAt).toISOString()
+        };
+        // Preserve the last observed phase for a Desktop that reopens while HTTP is unresponsive.
+        const recordPhase = (phase: string) => writeRuntimeState(serviceHome, {
+            ...runtimeIdentity, status: startupState.status, startupPhase: phase
         });
+        recordPhase(config.storage.backend === "openmem-cloud-rest" ? startupState.phase : "storage.preparing");
 
         if (config.storage.backend !== "openmem-cloud-rest") {
             startupState.phase = "storage.preparing";
@@ -167,6 +170,10 @@ async function runMemoryService(argv: string[], lifecycle: {
                         if ((stage.currentSchemaVersion ?? 0) > 0 && (stage.currentSchemaVersion ?? SCHEMA_VERSION) < SCHEMA_VERSION) {
                             startupState.status = "upgrading";
                         }
+                        if (startupState.status === "upgrading" && stage.phase === "migration.starting") {
+                            try { recordPhase(stage.phase); }
+                            catch (error) { logger.warn("runtime_state.phase_write_failed", memoryErrorFields(error)); }
+                        }
                     }
                 });
             } catch (error) {
@@ -174,6 +181,10 @@ async function runMemoryService(argv: string[], lifecycle: {
                 startupState.status = "failed";
                 startupState.phase = "storage.failed";
                 startupState.error = error instanceof Error ? error.message : String(error);
+                // The startup HTTP server closes immediately on failure. Deliver the cause to its supervising Desktop.
+                if (process.connected && process.send) {
+                    process.send({ type: "memmy-memory:startup-failed", error: startupState.error }, () => {});
+                }
                 throw error;
             }
         }
@@ -216,18 +227,7 @@ async function runMemoryService(argv: string[], lifecycle: {
         startupServer.activate(serviceServer);
         startupState.phase = "ready";
         service.startPanelWarmup();
-        writeRuntimeState(serviceHome, {
-            pid: process.pid,
-            endpoint: url,
-            status: "ready",
-            serviceVersion: MEMORY_SERVICE_VERSION,
-            buildId: MEMORY_RUNTIME_BUILD_ID,
-            supportedSchemaVersion: SCHEMA_VERSION,
-            protocolVersion: MEMORY_PROTOCOL_VERSION,
-            configPath,
-            sqlitePath,
-            startedAt: new Date(startupStartedAt).toISOString()
-        });
+        writeRuntimeState(serviceHome, { ...runtimeIdentity, status: "ready" });
 
         logger.info("service.listening", {
             url,

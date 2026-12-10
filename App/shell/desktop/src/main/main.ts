@@ -580,6 +580,12 @@ async function boot(): Promise<void> {
       // The first window is created only after the gateway can accept tasks.
       deferAgentGatewayStartup: true,
       deferBrowserPreparation: process.platform === "win32",
+      onMemoryStartup: (state) => {
+        if (state.status === "failed" && state.code === "credential_rejected") {
+          writeProcessDiagnostic(state.error);
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("memmy:memory-startup", state);
+      },
       onStartupStage: (stage, elapsedMs) => {
         bootStage = `runtime-services:${stage}`;
         void writePackagedStartupLog(`boot:runtime-stage:${JSON.stringify({ stage, elapsedMs })}`);
@@ -2005,6 +2011,12 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("memmy:install-cli-tools", async () => installCliTools());
 
+  ipcMain.handle("memmy:watch-memory-startup", (event, visible: boolean) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) return null;
+    const startup = runtimeServices?.memory.startup;
+    startup?.setVisible(visible === true);
+    return startup?.state ?? null;
+  });
   ipcMain.handle("memmy:restart-memory-service", async () => restartMemoryService());
 
   ipcMain.handle("memmy:open-logs-directory", async () => {
@@ -6638,6 +6650,7 @@ async function cleanupBeforeQuit(): Promise<void> {
   ipcMain.removeHandler("memmy:save-file");
   ipcMain.removeHandler("memmy:export-memory-database");
   ipcMain.removeHandler("memmy:install-cli-tools");
+  ipcMain.removeHandler("memmy:watch-memory-startup");
   ipcMain.removeHandler("memmy:restart-memory-service");
   ipcMain.removeHandler("memmy:open-logs-directory");
   ipcMain.removeHandler("memmy:export-diagnostics-report");
