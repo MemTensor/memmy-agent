@@ -13,6 +13,7 @@ import { finished } from "node:stream/promises";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { finished } from "node:stream/promises";
 import { createPackageWithOptions, listPackage } from "@electron/asar";
 import { afterEach, describe, expect, it } from "vitest";
 import { transpileModule, ModuleKind, ScriptTarget } from "typescript";
@@ -459,6 +460,24 @@ describe("packaged desktop runtime configuration", { timeout: 20_000 }, () => {
     });
     expect(good.status, good.stderr).toBe(0);
 
+    const projectHookRuntimePath =
+      "node_modules/@memmy/backend/dist/src/adapters/outbound/skill-writer/project-hook/memmy-project-runtime.mjs";
+    const withoutProjectHookRuntimeAsar = await createAsarFixture(
+      root,
+      "without-project-hook-runtime",
+      "1.0.8",
+      false,
+      true,
+      [[projectHookRuntimePath, null]],
+    );
+    const withoutProjectHookRuntime = spawnSync(
+      process.execPath,
+      [verifier, ...verifierArgs(withoutProjectHookRuntimeAsar, "1.0.8")],
+      { encoding: "utf8" },
+    );
+    expect(withoutProjectHookRuntime.status).not.toBe(0);
+    expect(withoutProjectHookRuntime.stderr).toContain(projectHookRuntimePath);
+
     const missingAgentSourceCoreAsar = await createAsarFixture(
       root,
       "without-agent-source-core",
@@ -833,6 +852,12 @@ async function createAsarFixture(
   );
   mkdirSync(dirname(lifecycleSidecar), { recursive: true });
   writeFileSync(lifecycleSidecar, "export {};\n");
+  const projectHookRuntime = join(
+    source,
+    "node_modules/@memmy/backend/dist/src/adapters/outbound/skill-writer/project-hook/memmy-project-runtime.mjs",
+  );
+  mkdirSync(dirname(projectHookRuntime), { recursive: true });
+  writeFileSync(projectHookRuntime, "export {};\n");
   for (const [relativePath, contents] of extraFiles) {
     const targetPath = join(source, relativePath);
     if (contents === null) { rmSync(targetPath, { force: true }); continue; }
@@ -864,7 +889,8 @@ function fixtureRoot() {
 }
 
 function seedMemoryBuildInputs(root) {
-  for (const path of ["Memory/src/storage", "Memory/viewer/src", "Memory/viewer/public", "Memory/adapters", "Memory/AgentSourceCore/src"]) {
+  for (const path of ["Memory/src/storage", "Memory/viewer/src", "Memory/viewer/public", "Memory/adapters", "Memory/AgentSourceCore/src",
+    "App/frontend/desktop/src/assets"]) {
     mkdirSync(join(root, path), { recursive: true });
   }
   for (const path of ["Memory/package.json", "Memory/tsconfig.json", "Memory/tsconfig.base.json",
@@ -873,6 +899,7 @@ function seedMemoryBuildInputs(root) {
   writeFileSync(join(root, "Memory/src/storage/schema.ts"), "export const SCHEMA_VERSION = 9;\n");
   writeFileSync(join(root, "Memory/viewer/vite.config.ts"), "export default {};\n");
   writeFileSync(join(root, "Memory/viewer/index.html"), "<html></html>\n");
+  writeFileSync(join(root, "App/frontend/desktop/src/assets/memmy-app-icon.png"), "fixture-icon");
   const relative = "scripts/internal/shared/memory-runtime-build-identity.mjs";
   mkdirSync(dirname(join(root, relative)), { recursive: true });
   writeFileSync(join(root, relative), readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", relative)));

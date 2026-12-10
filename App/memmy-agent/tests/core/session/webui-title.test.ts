@@ -91,6 +91,7 @@ describe("WebuiTitleService", () => {
     const sessions = new SessionManager(sessionRoot());
     createSession(sessions, "chat-1", "请帮我拆解 UI 53 的标题生成改造");
     const session = sessions.getOrCreate("websocket:chat-1");
+    session.messages[0]!.billing_query_id = "a".repeat(64);
     session.addMessage("assistant", "这里是长回答，不应该进入标题提示词");
     sessions.save(session);
     const provider = titleProvider("UI 标题生成改造");
@@ -104,7 +105,8 @@ describe("WebuiTitleService", () => {
     expect(saved?.metadata[WEBUI_TITLE_METADATA_KEY]).toBe("UI 标题生成改造");
     expect(provider.chatWithRetry).toHaveBeenCalledTimes(1);
     const request = provider.chatWithRetry.mock.calls[0]?.[0];
-    expect(request.maxTokens).toBeGreaterThanOrEqual(256);
+    expect(request.billingOperation).toBe("GENERATE_TITLE");
+    expect(request.billingTurn).toEqual({ id: "a".repeat(64), query: "请帮我拆解 UI 53 的标题生成改造" });
     expect(request.messages[1].content).toContain("请帮我拆解 UI 53 的标题生成改造");
     expect(request.messages[1].content).not.toContain("这里是长回答");
     expect(recorder.recordAgentChatUsage).toHaveBeenCalledWith(expect.objectContaining({
@@ -130,7 +132,7 @@ describe("WebuiTitleService", () => {
     session.metadata.webui = true;
     session.metadata.webuiProjectId = null;
     session.metadata.webuiWorkspaceCwd = fs.realpathSync(sessions.root);
-    session.addMessage("user", "", { media: [mediaPath] });
+    session.addMessage("user", "", { media: [mediaPath], billing_query_id: "b".repeat(64) });
     sessions.save(session);
     const provider = titleProvider("孙老师早上问候录音");
     const readMediaText = vi.fn(() => "[00:01] 【说话人 1】孙老师，早上好。");
@@ -141,8 +143,9 @@ describe("WebuiTitleService", () => {
     await scheduled[0];
 
     expect(readMediaText).toHaveBeenCalledExactlyOnceWith(mediaPath);
-    expect(provider.chatWithRetry.mock.calls[0]?.[0].messages[1].content)
-      .toContain("孙老师，早上好");
+    const request = provider.chatWithRetry.mock.calls[0]?.[0];
+    expect(request.messages[1].content).toContain("孙老师，早上好");
+    expect(request.billingTurn).toEqual({ id: "b".repeat(64), query: "" });
     expect(sessions.loadSession(sessionKey)?.metadata[WEBUI_TITLE_METADATA_KEY]).toBe("孙老师早上问候录音");
   });
 

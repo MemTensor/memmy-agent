@@ -16,6 +16,7 @@ import {
 import type { ActualModelContext } from "@memmy/local-api-contracts";
 import { CONTEXT_SAFETY_BUFFER_TOKENS } from "../../token-budget.js";
 import { MessageTool } from "./tools/message.js";
+import { ToolDiscovery, TOOL_DEFINITION_TOKEN_BUDGET } from "./tool-discovery.js";
 import { ToolRegistry } from "./tools/registry.js";
 import type { FileMutationOutcome, ToolExecutionContext } from "./tools/base.js";
 import { withToolExecutionRequestContext } from "./tools/context.js";
@@ -154,6 +155,7 @@ export class AgentRunSpec {
   onPrivateSkillRefsChanged?: (refs: PluginSkillRef[]) => void;
   messages: Record<string, any>[];
   initialMessages: Record<string, any>[];
+  toolDiscovery: ToolDiscovery;
   tools?: ToolRegistry | any;
   provider?: LLMProvider;
   model?: string | null;
@@ -201,6 +203,7 @@ export class AgentRunSpec {
     messages?: Record<string, any>[];
     initialMessages?: Record<string, any>[];
     provider?: LLMProvider;
+    toolDiscovery?: ToolDiscovery;
     tools?: ToolRegistry | any;
     model?: string | null;
     maxIterations?: number;
@@ -245,6 +248,7 @@ export class AgentRunSpec {
     this.messages = this.initialMessages = init.messages ?? init.initialMessages ?? [];
     this.provider = init.provider;
     this.tools = init.tools;
+    this.toolDiscovery = init.toolDiscovery ?? new ToolDiscovery();
     this.model = init.model ?? null;
     this.maxIterations = init.maxIterations ?? 200;
     this.maxTokens = init.maxTokens ?? 4096;
@@ -457,6 +461,7 @@ export class AgentRunner {
         delete providerMessage.client_request_id;
         delete providerMessage.webui_request_digest;
         delete providerMessage.turn_id;
+        delete providerMessage.billing_query_id;
         delete providerMessage.turn_source;
         delete providerMessage.memmy_prompt;
         delete providerMessage.internal_context;
@@ -482,7 +487,10 @@ export class AgentRunner {
 
   private toolDefinitions(spec: AgentRunSpec): Record<string, any>[] {
     const definitions = spec.tools?.getDefinitions?.() ?? [];
-    return spec.outputLocation ? withOutputPaths(definitions) : definitions;
+    const all = spec.outputLocation ? withOutputPaths(definitions) : definitions;
+    const inputBudget = this.inputTokenBudget(spec);
+    return spec.toolDiscovery.definitions(all, inputBudget == null
+      ? TOOL_DEFINITION_TOKEN_BUDGET : Math.max(0, Math.floor(inputBudget / 4)));
   }
 
   private withOutputInstruction(spec: AgentRunSpec, messages: Record<string, any>[]): Record<string, any>[] {
@@ -1092,6 +1100,7 @@ export class AgentRunner {
       toolCalls: response.toolCalls.map((call) => call.toOpenAIToolCall()),
       reasoningContent: response.reasoningContent,
       thinkingBlocks: response.thinkingBlocks,
+      protocolState: response.protocolState,
       finishReason: response.finishReason,
     });
   }
@@ -1170,6 +1179,14 @@ export class AgentRunner {
       const event = { name: call.name, status: "error", detail: "task cancelled" };
       return { call, result: "Error: task cancelled", event, error: spec.failOnToolError ? createAbortError() : null };
     }
+    if (call.name === "tool_search") {
+      // Discovery reads the allowed catalog; business calls still go through Host authorization.
+      this.toolDefinitions(spec);
+      const result = spec.toolDiscovery.search(call.arguments);
+      const failed = result.startsWith("Error:");
+      return { call, result, event: { name: call.name, status: failed ? "error" : "ok" },
+        error: failed && spec.failOnToolError ? new Error(result) : null };
+    }
     if (managedExecutionRequired()) {
       try {
         const authorized = await executeManagedTool(call.name, call.arguments, spec.abortSignal, call.id);
@@ -1226,7 +1243,7 @@ export class AgentRunner {
       const event = { name: call.name, status: "error", detail: eventDetail("", prepError, 120) };
       const handled = this.classifyViolation(prepError, prepError + hint, event, call, workspaceViolationCounts);
       if (handled) return { call, ...handled };
-      return { call, result: prepError + hint, event, error: spec.failOnToolError ? new Error(prepError) : null };
+      return { call, result: prepError + "\nUse tool_search to inspect the current tool definition before retrying." + hint, event, error: spec.failOnToolError ? new Error(prepError) : null };
     }
 
     const progressCallback = spec.progressCallback && onProgressAcceptsFileEditEvents(spec.progressCallback)
@@ -1315,8 +1332,17 @@ export class AgentRunner {
         raw = raw + hint;
       } else {
         spec.outputLocation?.record(outputFiles);
+        // The call that issued an assist request carries a marker line: once it has served its purpose (the model
+        // should not see it), it becomes a structured field on the tool event.
+        const assist = extractAssistRequestMarker(raw);
+        if (assist) raw = assist.text.trimEnd();
         const detail = toolEventDetail(raw);
-        event = { name: call.name, status: "ok", detail };
+        event = {
+          name: call.name,
+          status: "ok",
+          detail,
+          ...(assist ? { assist_request_id: assist.requestId } : {}),
+        };
       }
       if (spec.abortSignal?.aborted) throw createAbortError();
       if (progressCallback && fileEditTrackers.length) {
@@ -1592,6 +1618,7 @@ export class AgentRunner {
       estimatePromptTokens: (messages) => this.estimateMessagesBeforeSnip(spec, messages, options),
     });
     if (!update) return projection;
+    spec.toolDiscovery.reset();
     return {
       messages: update.messages.map((message) => ({ ...message })),
       transcriptLength: transcriptMessages.length,
@@ -1809,7 +1836,7 @@ export class AgentRunner {
         error = finalContent;
         break;
       }
-      const toolsForRequest = this.toolDefinitions(spec);
+      let toolsForRequest = this.toolDefinitions(spec);
       if (iteration > 0) {
         modelContextProjection = await this.updateProjectionBeforeFollowup(
           spec,
@@ -1829,6 +1856,7 @@ export class AgentRunner {
           break;
         }
       }
+      toolsForRequest = this.toolDefinitions(spec);
       const context = new AgentHookContext({ spec, messages, iteration, usage });
       const beforeIterationInjections = await hook.beforeIteration(context) ?? [];
       const requestOnlyInjections = [...pendingHookInjections, ...beforeIterationInjections];
@@ -1854,7 +1882,7 @@ export class AgentRunner {
         context,
         imageTextState,
         // A reply claiming delivery must not reach the user before it is verified.
-        { forceNonStreaming: requiresBufferedLlmContent || Boolean(spec.outputLocation?.hasFiles) },
+        { toolsOverride: toolsForRequest, forceNonStreaming: requiresBufferedLlmContent || Boolean(spec.outputLocation?.hasFiles) },
       );
       const iterationUsage = this.usageDict(response.usage);
       this.accumulateUsage(usage, iterationUsage);
@@ -2043,6 +2071,7 @@ export class AgentRunner {
           messages.push(buildAssistantMessage(clean, {
             reasoningContent: response.reasoningContent,
             thinkingBlocks: response.thinkingBlocks,
+            protocolState: response.protocolState,
             finishReason: response.finishReason,
           }));
           messages.push(withMemmyMemoryPrompt(buildLengthRecoveryMessage(), spec.memoryTurnContext, "length_recovery"));
@@ -2055,6 +2084,7 @@ export class AgentRunner {
         ? buildAssistantMessage(clean, {
           reasoningContent: response.reasoningContent,
           thinkingBlocks: response.thinkingBlocks,
+          protocolState: response.protocolState,
           finishReason: response.finishReason,
         })
         : null;
@@ -2084,6 +2114,7 @@ export class AgentRunner {
         finalContent = clean || spec.errorMessage || DEFAULT_ERROR_MESSAGE;
         stopReason = "error";
         error = finalContent;
+        if (response.partialContent) AgentRunner.appendFinalMessage(messages, response.partialContent);
         AgentRunner.appendModelErrorPlaceholder(messages);
         context.finalContent = finalContent;
         context.error = error;
@@ -2351,6 +2382,7 @@ function buildAssistantMessage(
     toolCalls?: Record<string, any>[];
     reasoningContent?: string | null;
     thinkingBlocks?: Record<string, any>[] | null;
+    protocolState?: Record<string, any> | null;
     finishReason?: string | null;
   } = {},
 ): Record<string, any> {
@@ -2358,6 +2390,7 @@ function buildAssistantMessage(
   if (opts.toolCalls?.length) message.tool_calls = opts.toolCalls;
   if (opts.reasoningContent) message.reasoning_content = opts.reasoningContent;
   if (opts.thinkingBlocks?.length) message.thinking_blocks = opts.thinkingBlocks;
+  if (opts.protocolState) message.memmy_protocol_state = opts.protocolState;
   if (typeof opts.finishReason === "string" && opts.finishReason.length > 0) message.finish_reason = opts.finishReason;
   return message;
 }
@@ -2431,6 +2464,24 @@ function toolEventDetail(result: any): string {
   detail = detail.replace(/\n/g, " ").trim();
   if (!detail) return "(empty)";
   return detail.length > 120 ? `${detail.slice(0, 120)}...` : detail;
+}
+
+/**
+ * A successful `memmy-project assist ask` ends its output with a machine-readable marker line, the same protocol
+ * value as ASSIST_REQUEST_MARKER in `App/backend/src/cli/memmy-project.ts`.
+ *
+ * The marker is matched instead of guessing at the command text: operations such as `grep assist ask` or
+ * `assist ask --help` would be misread, while this marker can only be written when the request is really sent and
+ * succeeds. The marker line is stripped from the output so it takes up no model context; the result is put on the
+ * tool event of this call (`assist_request_id`), and the UI uses it to know that the body of this turn belongs to
+ * the work process.
+ */
+const ASSIST_REQUEST_MARKER_PATTERN = /^[ \t]*memmy-assist-request[ \t]+(\S+)[ \t]*$/mu;
+
+function extractAssistRequestMarker(text: string): { requestId: string; text: string } | null {
+  const match = ASSIST_REQUEST_MARKER_PATTERN.exec(text);
+  if (!match) return null;
+  return { requestId: match[1]!, text: text.replace(ASSIST_REQUEST_MARKER_PATTERN, "") };
 }
 
 function eventDetail(prefix: string, text: string, limit: number): string {

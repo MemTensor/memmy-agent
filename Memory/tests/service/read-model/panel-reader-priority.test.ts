@@ -23,6 +23,20 @@ const tick = async () => { for (let i = 0; i < 10; i++) await Promise.resolve();
 afterEach(() => { workers.instances.length = 0; });
 
 describe("foreground reads during background statistics", () => {
+  it.each(["statsLoad", "statsSave"])("keeps ongoing statistics on the same worker while %s is queued", async method => {
+    const reader = new PanelReader("synthetic.sqlite");
+    const stats = reader.run("overviewStats", [{}], 1);
+    const worker = workers.instances[0]!;
+    const cache = reader.run(method, []);
+    worker.emit("message", { id: worker.messages[0]!.id, result: { safety: "safe", data: "overview" } });
+    expect(worker.messages.map(message => message.method)).toEqual(["overviewStats", method]);
+    worker.emit("message", { id: worker.messages[1]!.id, result: { safety: "safe", data: "cached" } });
+    await expect(stats).resolves.toMatchObject({ data: "overview" });
+    await expect(cache).resolves.toMatchObject({ data: "cached" });
+    expect(workers.instances).toHaveLength(1);
+    const stopped = reader.stop(); worker.finishTermination(); await stopped;
+  });
+
   it("terminates a cancelled active read before starting queued work and ignores its late reply", async () => {
     const reader = new PanelReader("synthetic.sqlite");
     const controller = new AbortController();

@@ -1,0 +1,439 @@
+/* Mask, highlight outline and explanation card of the onboarding guide. All colors come from existing theme
+   variables. */
+
+.root {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+}
+
+/* Temporary dimming while the anchor is not in place yet: it blocks the page so that during the few frames of a
+   page switch the user cannot click an interface the mask does not cover. */
+.pendingScrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(16, 26, 25, 0.52);
+  pointer-events: auto;
+  cursor: default;
+}
+
+/* The mask splits into four blocks and only those take clicks, so events inside the highlight reach the page
+   below. The dimming is not painted here; see .stroke. */
+.mask {
+  position: fixed;
+  background: transparent;
+  pointer-events: auto;
+  cursor: default;
+}
+
+/* Positions inside the highlight but outside the outlined target take no clicks either, leaving one clickable
+   control on a critical path. */
+.blocker {
+  position: fixed;
+  pointer-events: auto;
+  background: transparent;
+}
+
+/*
+ * The highlight paints the dimming itself: one 9999px shadow on the whole area darkens everything outside it,
+ * so the four mask blocks no longer have to fake the same shade.
+ * Radii come from the phase and are written into style by the component; the parameters are in the table in
+ * section four of the spec.
+ */
+.stroke {
+  position: fixed;
+  pointer-events: none;
+  box-shadow: 0 0 0 9999px rgba(16, 26, 25, 0.52);
+}
+
+/* The pulsing outline lives on a pseudo element so the dimming layer, the 9999px shadow of .stroke itself,
+   stays out of the animation. */
+.stroke::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: inherit;
+  border: 2px solid var(--color-action-sky);
+  animation: breathe 2.4s ease-in-out infinite;
+}
+
+@keyframes breathe {
+  0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-action-sky) 12%, transparent); }
+  50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--color-action-sky) 26%, transparent); }
+}
+
+/* With nothing for the user to click there is dimming but no outline: the entrance screen, the board tour, the
+   joined screen and the screens waiting for a result. */
+.stroke.quiet::after {
+  display: none;
+}
+
+/* The second outline around a clickable control inside the highlight: it does not dim anything and only rings
+   that control, with radii likewise written into style by the component. */
+.stroke2 {
+  position: fixed;
+  pointer-events: none;
+  border: 2px solid var(--color-action-sky);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-action-sky) 18%, transparent);
+}
+
+.shake {
+  animation: shake 320ms ease-in-out;
+}
+
+@keyframes shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-5px); }
+  50% { transform: translateX(4px); }
+  75% { transform: translateX(-3px); }
+}
+
+/*
+ * The click hint on the one control the user should press: a green arrow pointing at it, together with
+ * two ripples spreading from its tip. The whole thing takes no clicks, since an arrow resting on a control's
+ * edge must not block it, and only points the way.
+ *
+ * The tip is the positioning point of the outer span, as `clickHintPlacement` describes: the tip is drawn at the
+ * centre (24, 24) of the 48×48 SVG,
+ * the element shifts itself with a negative margin until the tip meets that point, and the scale origin is the
+ * tip as well.
+ * So **only the shaft grows and shrinks while breathing, and the tip never moves**; that is entirely different
+ * from the earlier version that used separate constants for the tip, the element offset and the scale origin.
+ */
+.clickHint {
+  position: fixed;
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* The ripples expand from the tip, with the outer one delayed by half a beat so it reads as two taps. */
+.clickRipple {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 46px;
+  height: 46px;
+  margin: -23px 0 0 -23px;
+  border-radius: 50%;
+  border: 2px solid var(--color-action-sky);
+  background: color-mix(in srgb, var(--color-action-sky) 14%, transparent);
+  transform: scale(0.36);
+  opacity: 0;
+  animation: clickRipple 1.9s ease-out infinite;
+}
+
+.clickRippleLate {
+  animation-delay: 0.95s;
+}
+
+@keyframes clickRipple {
+  0% { transform: scale(0.36); opacity: 0.85; }
+  70% { transform: scale(1.55); opacity: 0; }
+  100% { transform: scale(1.55); opacity: 0; }
+}
+
+/*
+ * The arrow itself, in a 48×48 box with the tip at the centre, so a negative margin aligns the tip to the
+ * positioning point.
+ * `--hint-turn` is written by the component from the side of the control the arrow sits on, at 180° below, 0°
+ * above, 90° right and 270° left,
+ * and since the tip is the rotation origin it does not shift whichever way it turns.
+ * Order matters: rotate to the direction first and scale afterwards, both about 50% 50%, the tip, so the tip
+ * stays pinned to the control's edge.
+ */
+.clickArrow {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 48px;
+  height: 48px;
+  margin: -24px 0 0 -24px;
+  transform-origin: 50% 50%;
+  transform: rotate(var(--hint-turn, 0deg)) scale(1);
+  animation: clickBreathe 1.9s ease-in-out infinite;
+  filter: drop-shadow(0 2px 5px rgba(16, 26, 25, 0.22));
+}
+
+/* Filled with the theme color and stroked white: it reads on both a white control and a dimmed background,
+   and paint-order keeps the white edge outside the fill. */
+.clickArrow path {
+  fill: var(--color-action-sky);
+  stroke: var(--color-background-paper, #fff);
+  stroke-width: 2.4;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  paint-order: stroke;
+}
+
+/* Breathing: the shaft grows a little along its direction and returns, which stands out more than a static
+   outline without being glaring. The origin is the tip, so the tip stays put. */
+@keyframes clickBreathe {
+  0%, 100% { transform: rotate(var(--hint-turn, 0deg)) scale(1); }
+  50% { transform: rotate(var(--hint-turn, 0deg)) scale(1.1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clickArrow { animation: none; }
+  .clickRipple { animation: none; opacity: 0.45; transform: scale(0.8); }
+}
+
+.card {
+  position: fixed;
+  /* The width is written into style by the component, 340 normally and 400 when widened, and no longer hard-coded
+     here. */
+  padding: 13px 16px 12px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--color-text-ink, #1b2423) 9%, transparent);
+  background: var(--color-background-paper, #fff);
+  box-shadow: 0 14px 34px rgba(16, 26, 25, 0.16), 0 2px 6px rgba(16, 26, 25, 0.06);
+  pointer-events: auto;
+  color: var(--color-text-ink, #1b2423);
+}
+
+.card[data-shake="true"] {
+  animation: shake 320ms ease-in-out;
+}
+
+/* The mascot sits just outside the top right corner of the card, since anything inside it would be clipped by
+   the card's scrolling. */
+.pet {
+  position: fixed;
+  z-index: 1;
+  pointer-events: none;
+  /* The thin outline layer gives the character a contour on a white background and keeps it legible against the
+     card. */
+  filter: drop-shadow(0 0 1px rgba(16, 26, 25, 0.3)) drop-shadow(0 6px 10px rgba(16, 26, 25, 0.16));
+}
+
+.arrow {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: var(--color-background-paper, #fff);
+  transform: rotate(45deg);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* Room is left on the right for the mascot, so it no longer overlaps the title row. */
+  padding-right: 52px;
+  margin-bottom: 5px;
+  min-width: 0;
+}
+
+.badge {
+  flex: none;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-action-sky) 14%, transparent);
+  color: color-mix(in srgb, var(--color-action-sky) 70%, var(--color-text-ink, #1b2423));
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 19px;
+  white-space: nowrap;
+}
+
+/* The introduction label of the tour: not progress, one step lighter than the step counter, to set it apart from
+   the hands-on part. */
+.badgeIntro {
+  background: color-mix(in srgb, var(--color-text-ink, #1b2423) 7%, transparent);
+  color: color-mix(in srgb, var(--color-text-ink, #1b2423) 58%, transparent);
+}
+
+.stepName {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.grow {
+  flex: 1;
+}
+
+.quiet {
+  border: 0;
+  background: none;
+  padding: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: color-mix(in srgb, var(--color-text-ink, #1b2423) 45%, transparent);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.quiet:hover {
+  color: color-mix(in srgb, var(--color-text-ink, #1b2423) 70%, transparent);
+}
+
+.title {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: color-mix(in srgb, var(--color-text-ink, #1b2423) 72%, transparent);
+}
+
+/* Emphasised text in the body: only weight and color change, never the size, so a sentence still reads as a
+   sentence and not as a heading. */
+.bodyStrong {
+  color: var(--color-text-ink, #1b2423);
+  font-weight: 650;
+}
+
+.status {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: color-mix(in srgb, var(--color-text-ink, #1b2423) 55%, transparent);
+}
+
+.error {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--color-status-error, #d1435b);
+}
+
+.foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  /* When one line does not fit it wraps to two rather than overflowing the card horizontally, which only happens
+     in extremely narrow windows. */
+  flex-wrap: wrap;
+}
+
+/* The two quiet actions on the left of the bottom row, exiting the guide and skipping this step, both on one
+   line. */
+.footLeft {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* The right side of the bottom row, back and the primary button, always on one line and aligned right. */
+.footRight {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.action {
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--color-action-sky);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.actionGhost {
+  border: 1px solid color-mix(in srgb, var(--color-text-ink, #1b2423) 16%, transparent);
+  border-radius: 8px;
+  padding: 5px 12px;
+  font-size: 12px;
+  background: transparent;
+  color: var(--color-text-ink, #1b2423);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.confirm {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-action-sky) 7%, transparent);
+}
+
+.confirmTitle {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.confirmText {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* The wrap-up dialog: the mask is gone and only a card remains in the centre. */
+.completeLayer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(16, 26, 25, 0.32);
+  pointer-events: auto;
+}
+
+.complete {
+  width: 400px;
+  max-width: calc(100vw - 40px);
+  padding: 22px 22px 18px;
+  border-radius: 16px;
+  background: var(--color-background-paper, #fff);
+  box-shadow: 0 18px 44px rgba(16, 26, 25, 0.2);
+}
+
+.completeTitle {
+  margin: 0 0 14px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+/* The completion dialog carries one line about what comes next, at close to body size and one step lighter than
+   the title color, so it no longer fades to unreadable. */
+.completeLead {
+  margin: 0 0 18px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--color-text-ink-2, #45514f);
+}
+
+.completeFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* A one-line notice from the guide: the overlay can be on any page, so the notice does not depend on the board. */
+.notice {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  z-index: 80;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(16, 26, 25, 0.86);
+  color: #fff;
+  font-size: 12.5px;
+  pointer-events: none;
+}

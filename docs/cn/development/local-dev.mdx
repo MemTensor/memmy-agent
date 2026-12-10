@@ -19,7 +19,7 @@ bash scripts/dev-start.sh    # 装依赖 → 构建 → 起全套服务
 
 ## 环境要求
 
-本地开发使用 Node.js 22 或更高版本，加上 npm。`App/memmy-agent` 的 `engines` 要求 `>=22`。根目录 `package.json` 的 `engines` 仍写着 `>=20`，本地开发以 22 为准。
+本地开发需要 Node.js 22 或更高版本和 npm。
 
 Linux CLI 安装器另有门槛：只接受 Node.js 22.23.4 及以上的 22.x、24.22.1 及以上的 24.x，或 26.12.1 及以上的 26.x。其他主版本会被拒绝。这个检查只在 `scripts/install.sh` 里，不改变上面的本地开发要求。
 

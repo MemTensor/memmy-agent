@@ -1,3 +1,4 @@
+import { creditErrorScenario, isCreditsPreviewMode } from "./app/credits-preview-mode.js";
 import { type AgentSourceScanStatusResponse, type ScanResult } from "@memmy/local-api-contracts";
 import { useComputerHistoryModelSync } from "./app/computer-history-model-sync.js";
 import { isComputerHistorySupported } from "./app/computer-history-platform.js";
@@ -21,13 +22,14 @@ import { AgentSourceScanReconciler } from "./app/agent-source-scan-reconciler.js
 import { AppRouter } from "./app/router.js";
 import { UpdateCoordinatorProvider } from "./app/update-coordinator.js";
 import { GithubStarPromptHost } from "./components/github-star-prompt-host.js";
+import { CollabLaunchPromptHost } from "./components/collab-launch-prompt-host.js";
 import { HistoryLaunchPromptHost } from "./components/history-launch-prompt-host.js";
 import { InviteResultToast } from "./components/invite-result-toast.js";
 import { NotificationCenterProvider } from "./components/notification-center.js";
-import { TokenCreditToastHost } from "./components/token-credit-toast-host.js";
 import { TaskTokenGiftPromptHost } from "./components/task-token-gift-prompt-host.js";
 import {
   FOCUSED_AGENT_CHAT_STORAGE_KEY,
+  GUIDANCE_PROGRESS_STORAGE_KEY,
   readGuidanceCompleted,
   readLaunchModeOverride,
   readPetIntentOverride,
@@ -58,6 +60,11 @@ import {
 import type { AgentState } from "./state/agent-chat-slice.js";
 import { useAppState } from "./state/app-state.js";
 import { useComputerHistoryTrayIndicator } from "./app/computer-history-tray-indicator.js";
+
+// Machine-level "guidance completed" mark. routes.ts owns the read/write side of this key
+// (readGuidanceCompleted / writeGuidanceCompleted) but keeps the literal module-private, so it is
+// repeated here. The two must stay identical.
+const GUIDANCE_COMPLETED_STORAGE_KEY = "memmy.guidanceCompleted";
 
 /** Handles app. */
 export function App() {
@@ -199,11 +206,22 @@ function RuntimeApp() {
       dispatch(appActions.startupLoading());
 
       try {
+        const creditsPreview = import.meta.env.DEV && !window.memmy && isCreditsPreviewMode();
+        const errorPreview = creditErrorScenario();
+        if (creditsPreview) {
+          const { creditErrorPreviewBootstrap } = await import("./app/credits-error-preview-bootstrap.js");
+          if (!isActive) return;
+          dispatch(appActions.accountUpdated({ userId: "credits-preview", nickname: t("credits.preview.example"), email: "" }));
+          const previewRoute = readLaunchRouteOverride(window.location.search)
+            ?? (errorPreview === "agent" ? "/limits" : errorPreview === "memory" ? "/memory" : errorPreview === "knowledge" ? "/knowledge" : "/plans");
+          dispatch(appActions.bootstrapLoaded(creditErrorPreviewBootstrap(), previewRoute));
+          return;
+        }
         const runtimeConfig = await getRuntimeConfig();
         const clients = createAppClients({ runtimeConfig });
         const bootstrap = await clients.bootstrap.getBootstrap();
         const currentRoute = readCurrentRoute(typeof window === "undefined" ? undefined : window.sessionStorage);
-        const guidanceCompleted = readGuidanceCompleted(typeof window === "undefined" ? undefined : window.localStorage);
+        let guidanceCompleted = readGuidanceCompleted(typeof window === "undefined" ? undefined : window.localStorage);
         const launchModeOverride = readLaunchModeOverride(typeof window === "undefined" ? undefined : window.location.search);
         const petIntent = readPetIntentOverride(typeof window === "undefined" ? undefined : window.location.search);
         const launchRouteOverride = readLaunchRouteOverride(typeof window === "undefined" ? undefined : window.location.search);
@@ -214,6 +232,22 @@ function RuntimeApp() {
           clients.agentSources.getScanStatus()
         ]);
         const effectiveBootstrap = reconcileInitialOnboarding({ bootstrap, accountSession });
+        // The guidance completion mark is machine-level and lives only in localStorage, while the account's
+        // hasFinishedGuide lives in the cloud. Reinstalling or clearing app data wipes localStorage but keeps
+        // the cloud flag, so an existing user would replay the product tour, the nickname step and the one-shot
+        // prompts. Stamp the same keys readGuidanceCompleted()/readDeferredGuidanceStep() read and carry the
+        // value into this boot, so resolveInitialView() below acts on it in the same pass. BYOK has no cloud
+        // account and therefore nothing to adopt.
+        const guidanceStorage = typeof window === "undefined" ? undefined : window.localStorage;
+        if (guidanceStorage && !guidanceCompleted && accountSession.authenticated && accountSession.profile.hasFinishedGuide === true) {
+          try {
+            guidanceStorage.setItem(GUIDANCE_COMPLETED_STORAGE_KEY, "1");
+            guidanceStorage.setItem(GUIDANCE_PROGRESS_STORAGE_KEY, "completed");
+            guidanceCompleted = true;
+          } catch {
+            // A storage that refuses writes only costs one extra showing of the guidance.
+          }
+        }
         const persistedPreferredMode = resolvePreferredLaunchMode({
           defaultLaunchMode: effectiveBootstrap.app.defaultLaunchMode,
           lastLaunchMode: effectiveBootstrap.app.lastLaunchMode
@@ -344,9 +378,9 @@ function RuntimeApp() {
         <NotificationCenterProvider>
         <AgentSourceScanReconciler />
           <AppRouter onRetry={retry} />
+          <CollabLaunchPromptHost />
           <TaskTokenGiftPromptHost />
           <HistoryLaunchPromptHost />
-          <TokenCreditToastHost />
           <GithubStarPromptHost />
           {state.invitationToast ? (
           <InviteResultToast

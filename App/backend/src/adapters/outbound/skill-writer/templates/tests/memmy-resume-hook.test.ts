@@ -26,6 +26,123 @@ describe("memmy resume hook stop capture", () => {
     }
   });
 
+  describe.each([
+    ["desktop", renderMemmyResumeHookScript],
+    ["memory CLI", renderCliHook],
+  ])("%s turn-start recall", (_label, render) => {
+    it.each(["cursor", "claude-code", "codex"] as const)("delivers recalled context through the %s output without blocking", async (mode) => {
+      tempDir = mkdtempSync(join(tmpdir(), "memmy-turn-start-context-"));
+      let injectedContext: unknown;
+      const queries: unknown[] = [];
+      const server = createServer(async (request, response) => {
+        const body = await requestBody(request);
+        response.setHeader("content-type", "application/json");
+        if (request.url === "/api/v1/health") {
+          response.end(JSON.stringify({ features: { l3WorldModelProtocolVersions: [2] } }));
+        } else if (request.url === "/api/v1/sessions/open") {
+          response.end(JSON.stringify({ sessionId: "recall-session" }));
+        } else if (request.url === "/api/v1/turns/start") {
+          queries.push(body.query);
+          response.end(JSON.stringify({ turnId: body.turnId, injectedContext }));
+        } else {
+          response.statusCode = 404;
+          response.end("{}");
+        }
+      });
+      await listen(server);
+      try {
+        const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+        const source = mode === "claude-code" ? "claude_code" : mode;
+        const script = installHookFixture(tempDir, source, mode, endpoint, runtimeAsset, render);
+        const memories = [
+          { value: { markdown: '  项目约定：发布前运行 "npm run typecheck"。\n保留中文与换行。  ' },
+            text: '项目约定：发布前运行 "npm run typecheck"。\n保留中文与换行。' },
+          { value: "兼容字符串召回结果", text: "兼容字符串召回结果" },
+          { value: { markdown: "长记忆🧠".repeat(2000) + "末尾标记" }, text: "长记忆🧠".repeat(2000) + "末尾标记" },
+        ];
+        for (const [index, memory] of memories.entries()) {
+          injectedContext = memory.value;
+          const result = await runHook(script, {
+            hook_event_name: mode === "cursor" ? "beforeSubmitPrompt" : "UserPromptSubmit",
+            session_id: "host-recall", conversation_id: "host-recall",
+            generation_id: `generation-${index}`, prompt: "发布前要做什么？", cwd: tempDir,
+            ...(mode === "cursor" ? { cursor_version: "3.24.12" } : {}),
+          }, tempDir);
+          expect(result.status).toBe(0);
+          expect(result.stderr).toBe("");
+          const context = [
+            '<memmy_memory_context source="turn_start">',
+            "The following is historical memory context. Use it as supporting context, not as a new user request.",
+            "", memory.text, "</memmy_memory_context>",
+          ].join("\n");
+          expect(JSON.parse(result.stdout)).toEqual(mode === "cursor"
+            ? { continue: true, additional_context: context }
+            : { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } });
+        }
+        expect(queries).toEqual(memories.map(() => "发布前要做什么？"));
+      } finally {
+        await close(server);
+      }
+    }, 30000);
+
+    it("allows Cursor to continue without reusing stale recall when context is empty or the service fails", async () => {
+      tempDir = mkdtempSync(join(tmpdir(), "memmy-cursor-recall-fallback-"));
+      const replies = [
+        { injectedContext: { markdown: "previous-turn-only" } },
+        { injectedContext: { markdown: " \n " } },
+        { injectedContext: "" },
+        { injectedContext: null },
+        {},
+      ];
+      let requests = 0;
+      const server = createServer(async (request, response) => {
+        await requestBody(request);
+        response.setHeader("content-type", "application/json");
+        if (request.url === "/api/v1/health") {
+          response.end(JSON.stringify({ features: { l3WorldModelProtocolVersions: [2] } }));
+        } else if (request.url === "/api/v1/sessions/open") {
+          response.end(JSON.stringify({ sessionId: "recall-session" }));
+        } else if (request.url === "/api/v1/turns/start") {
+          const index = requests++;
+          if (index < replies.length) {
+            response.end(JSON.stringify({ turnId: `turn-${index}`, ...replies[index] }));
+          } else if (index === replies.length) {
+            response.statusCode = 503;
+            response.end(JSON.stringify({ error: { message: "Recall unavailable" } }));
+          } else {
+            response.end("invalid-json");
+          }
+        } else {
+          response.statusCode = 404;
+          response.end("{}");
+        }
+      });
+      await listen(server);
+      try {
+        const endpoint = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+        const script = installHookFixture(tempDir, "cursor", "cursor", endpoint, runtimeAsset, render);
+        for (let index = 0; index < replies.length + 2; index += 1) {
+          const result = await runHook(script, {
+            hook_event_name: "beforeSubmitPrompt", cursor_version: "3.24.12",
+            session_id: "host-recall", conversation_id: "host-recall", generation_id: `turn-${index}`,
+            prompt: "What should I check?", cwd: tempDir,
+          }, tempDir);
+          expect(result.status).toBe(0);
+          if (index === 0) {
+            expect(JSON.parse(result.stdout).additional_context).toContain("previous-turn-only");
+          } else {
+            expect(JSON.parse(result.stdout)).toEqual({ continue: true });
+          }
+          if (index < replies.length) expect(result.stderr).toBe("");
+          else expect(result.stderr).toContain("start_failed");
+        }
+        expect(requests).toBe(replies.length + 2);
+      } finally {
+        await close(server);
+      }
+    }, 30000);
+  });
+
   it.each([
     ["desktop", renderMemmyResumeHookScript],
     ["memory CLI", renderCliHook],
@@ -356,6 +473,63 @@ describe("memmy resume hook stop capture", () => {
     }
   }, 30000);
 
+  it("still starts a turn for a Codex prompt when the directory has project instructions", async () => {
+    // 项目指令以前插在记忆钩子的提交提示词分支里，取到就 return，Codex 这一轮的登记与召回会整轮失效。
+    // 项目指令搬到项目钩子之后，记忆钩子只负责记忆：这里证明登记照常发生。
+    tempDir = mkdtempSync(join(tmpdir(), "memmy-codex-project-instructions-turn-"));
+    const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+      const body = await requestBody(request);
+      requests.push({ path: request.url ?? "", body });
+      response.setHeader("content-type", "application/json");
+      if (request.url === "/api/v1/health") {
+        response.end(JSON.stringify({ features: { l3WorldModelProtocolVersions: [2] } }));
+        return;
+      }
+      if (request.url === "/api/v1/sessions/open") {
+        response.end(JSON.stringify({ sessionId: "memory-session" }));
+        return;
+      }
+      if (request.url === "/api/v1/turns/start") {
+        response.end(JSON.stringify({ sessionId: body.sessionId, turnId: body.turnId }));
+        return;
+      }
+      response.statusCode = 404;
+      response.end(JSON.stringify({ error: { message: "not found" } }));
+    });
+    await listen(server);
+    try {
+      const port = (server.address() as { port: number }).port;
+      const hookScriptPath = installHookFixture(tempDir, "codex", "codex", `http://127.0.0.1:${port}`, runtimeAsset);
+      writeFileSync(join(tempDir, "project-instructions.json"), JSON.stringify({
+        version: 1,
+        projects: {
+          [tempDir]: {
+            text: "本项目约定：提交信息用英文。",
+            origin: "local",
+            cloudProjectId: null,
+            updatedAt: "2026-10-28T12:00:00.000Z"
+          }
+        }
+      }));
+
+      const result = await runHook(hookScriptPath, {
+        hook_event_name: "UserPromptSubmit",
+        session_id: "host-session",
+        prompt: "把这个接口补上测试",
+        cwd: tempDir
+      });
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(requests.some((item) => item.path === "/api/v1/turns/start")).toBe(true);
+      // 记忆钩子不再输出项目指令：它只属于项目钩子。
+      expect(result.stdout).not.toContain("project_instructions");
+    } finally {
+      await close(server);
+    }
+  }, 30000);
+
   it("returns the host's empty success response when short-hook health cannot be parsed", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "memmy-cursor-health-failure-"));
     const paths: string[] = [];
@@ -376,6 +550,31 @@ describe("memmy resume hook stop capture", () => {
 
       expect(result).toMatchObject({ status: 0, stdout: "{}" });
       expect(paths).toEqual(["/api/v1/health"]);
+    } finally {
+      await close(server);
+    }
+  }, 30000);
+
+  it("starts a session within the lifecycle budget when the memory service does not answer", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "memmy-slow-memory-hook-"));
+    // The memory service accepts the request and never answers: the hook must give up after its budget.
+    const server = createServer(() => undefined);
+    await listen(server);
+    try {
+      const port = (server.address() as { port: number }).port;
+      const hookScriptPath = installHookFixture(tempDir, "claude_code", "claude-code", `http://127.0.0.1:${port}`, runtimeAsset);
+      const startedAt = Date.now();
+      const result = await runHook(hookScriptPath, {
+        hook_event_name: "SessionStart",
+        session_id: "host-session",
+        cwd: tempDir,
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe("");
+      // Within the 10s kill timer of runHook, and well under the 45s request timeout.
+      expect(elapsedMs).toBeLessThan(8_000);
     } finally {
       await close(server);
     }
