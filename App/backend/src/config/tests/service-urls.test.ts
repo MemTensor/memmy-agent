@@ -25,6 +25,19 @@ describe("service URL config", () => {
       .toBe("https://gw.example.cn");
   });
 
+  it("uses bundled plugins for a public HTTP development Cloud", () => {
+    const baseUrl = "http://192.0.2.1:8101";
+    const env = { MEMMY_CLOUD_SERVICE: baseUrl, MEMMY_DEV_ALLOW_HTTP_CLOUD: "1" };
+
+    expect(resolveCloudClientConfig(env).baseUrl).toBe(baseUrl);
+    expect(resolvePluginRegistryBaseUrl(env)).toBeUndefined();
+    expect(resolvePluginRegistryBaseUrl({ MEMMY_CLOUD_SERVICE: baseUrl })).toBe(baseUrl);
+    expect(resolvePluginRegistryBaseUrl({ ...env, MEMMY_PLUGIN_REGISTRY_URL: "https://plugins.example.cn" }))
+      .toBe("https://plugins.example.cn");
+    expect(resolvePluginRegistryBaseUrl({ ...env, MEMMY_CLOUD_URL: "http://127.0.0.1:3000" }))
+      .toBe("http://127.0.0.1:3000");
+  });
+
   it("MEMMY_PLUGIN_REGISTRY_URL 可覆盖注册中心地址", () => {
     expect(
       resolvePluginRegistryBaseUrl({

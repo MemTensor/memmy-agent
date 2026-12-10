@@ -835,6 +835,7 @@ NODE
   log "starting agent API, frontend, and desktop backend; Electron manages Memory and supervises gateway"
   cd "$ROOT_DIR"
   mkdir -p "$LOG_DIR"
+  export MEMMY_DEV_ALLOW_HTTP_CLOUD=1
   export MEMMY_STABLE_ELECTRON_DEMO="${MEMMY_STABLE_ELECTRON_DEMO:-1}"
   if [[ "$MEMMY_STABLE_ELECTRON_DEMO" == "1" ]]; then
     log "frontend source watching disabled for a stable Electron demo; set MEMMY_STABLE_ELECTRON_DEMO=0 to enable it"

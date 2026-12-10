@@ -16,6 +16,12 @@ export function resolveCloudClientConfig(env: NodeJS.ProcessEnv): CloudClientCon
   };
 }
 
+export function isPublicHttpDevelopmentCloud(env: NodeJS.ProcessEnv, baseUrl: string): boolean {
+  if (env.MEMMY_DEV_ALLOW_HTTP_CLOUD !== "1") return false;
+  const url = new URL(baseUrl);
+  return url.protocol === "http:" && !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+}
+
 /**
  * Resolves the base URL of the plugin registry.
  *
@@ -23,15 +29,17 @@ export function resolveCloudClientConfig(env: NodeJS.ProcessEnv): CloudClientCon
  * registry defaults to the Cloud base URL instead of being configured (and
  * kept in sync) separately. `MEMMY_PLUGIN_REGISTRY_URL` overrides it, which is
  * what a loopback development registry uses.
+ * Development can use a public HTTP Cloud while relying on bundled plugins.
  *
  * @param env process environment.
- * @returns the registry base URL, or undefined when no Cloud service is configured either.
+ * @returns the remote registry base URL, or undefined when there is no remote registry for this mode.
  */
 export function resolvePluginRegistryBaseUrl(env: NodeJS.ProcessEnv): string | undefined {
   const override = env.MEMMY_PLUGIN_REGISTRY_URL?.trim();
   if (override) return override;
   try {
-    return resolveCloudClientConfig(env).baseUrl;
+    const baseUrl = resolveCloudClientConfig(env).baseUrl;
+    return isPublicHttpDevelopmentCloud(env, baseUrl) ? undefined : baseUrl;
   } catch {
     return undefined;
   }

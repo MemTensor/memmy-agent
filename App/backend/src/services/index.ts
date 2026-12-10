@@ -4,7 +4,7 @@ import { createPluginSkillContentService, type PluginSkillContentService } from 
 import type { AccountChannel } from "@memmy/local-api-contracts";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { resolveCloudClientConfig, resolvePluginRegistryBaseUrl } from "../config/service-urls.js";
+import { isPublicHttpDevelopmentCloud, resolveCloudClientConfig, resolvePluginRegistryBaseUrl } from "../config/service-urls.js";
 import type { AppStateStore } from "../infrastructure/app-state-store/index.js";
 import { type MemmyConfigWriter } from "../infrastructure/memmy-config/index.js";
 import type { ScanPreferencesStore } from "../infrastructure/memmy-config/agent-access.js";
@@ -184,6 +184,9 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
   const memmyConfigWriter = options.memmyConfigWriter ?? createUnavailableMemmyConfigWriter();
   const accountSessionRepository = options.appStateStore.repositories.accountSession;
   const pluginRepository = options.appStateStore.repositories.plugins;
+  const cloudBaseUrl = resolveCloudClientConfig(process.env).baseUrl;
+  const pluginRegistryBaseUrl = resolvePluginRegistryBaseUrl(process.env);
+  const privateCloudPluginsEnabled = !isPublicHttpDevelopmentCloud(process.env, cloudBaseUrl);
   const isEntitlementGranted = (entitlement: string) => accountSessionRepository.getEntitlements().includes(entitlement);
   /** Lets the plugin registry gate entitlement-restricted releases and downloads. */
   const pluginRegistryAuthHeaders = (): Record<string, string> => {
@@ -200,7 +203,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     getSession: asrService.getSession,
     bootstrapRepository: options.appStateStore.repositories.bootstrap,
     accountSessionRepository: options.appStateStore.repositories.accountSession,
-    cloudBaseUrl: resolveCloudClientConfig(process.env).baseUrl
+    cloudBaseUrl
   });
   const agentWorkspace = resolveAgentWorkspace(process.env);
   const uploadedMediaRoot = join(resolveAgentDataRoot(process.env), "media");
@@ -211,11 +214,12 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
   // ASR only needs audio upload locations; do not let it turn an arbitrary
   // workspace file into a base64 cloud request merely because it has a path.
   const pluginAudioRoots = [uploadedMediaRoot, join(agentWorkspace, "recordings")];
-  const pluginSkillContent = createPluginSkillContentService({
-    baseUrl: resolvePluginRegistryBaseUrl(process.env) ?? resolveCloudClientConfig(process.env).baseUrl,
+  const pluginSkillBaseUrl = pluginRegistryBaseUrl ?? (privateCloudPluginsEnabled ? cloudBaseUrl : undefined);
+  const pluginSkillContent = pluginSkillBaseUrl ? createPluginSkillContentService({
+    baseUrl: pluginSkillBaseUrl,
     getPlugin: (id) => plugins.list().find(plugin => plugin.id === id) ?? null,
     authHeaders: pluginRegistryAuthHeaders
-  });
+  }) : undefined;
   const pluginModelInference = createPluginModelInferenceService({
     resolveModel: (pluginId, requestedPreset) => resolvePluginModelSelection({
       accountOnly: pluginRepository.get(pluginId)?.manifest.modelPolicy?.requiredSource === "account",
@@ -230,12 +234,15 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
   });
   const pluginHostServices = options.pluginHostServices ?? createPluginHostServiceRouter([
     { services: ["model-inference", "embedding-inference"], invoker: pluginModelInference },
-    { services: ["asset-key"], invoker: createPluginAssetKeyService({
-      baseUrl: resolveCloudClientConfig(process.env).baseUrl,
-      getPlugin: (id) => pluginRepository.get(id),
-      authHeaders: pluginRegistryAuthHeaders,
-      isEntitlementGranted
-    }) },
+    ...(privateCloudPluginsEnabled ? [{
+      services: ["asset-key"],
+      invoker: createPluginAssetKeyService({
+        baseUrl: cloudBaseUrl,
+        getPlugin: (id) => pluginRepository.get(id),
+        authHeaders: pluginRegistryAuthHeaders,
+        isEntitlementGranted
+      })
+    }] : []),
     {
       services: ["asr"],
       invoker: createPluginAsrService({ asr: asrService, audioRoots: pluginAudioRoots })
@@ -267,10 +274,10 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     artifactManager: options.pluginArtifactManager ?? createPluginArtifactManager({
       installRoot: join(dirname(options.appStateStore.databasePath), "plugins"),
       trustedLocalRoots: options.trustedBundledPluginRoots,
-      authOrigin: resolvePluginRegistryBaseUrl(process.env),
+      authOrigin: pluginRegistryBaseUrl,
       authHeaders: pluginRegistryAuthHeaders
     }),
-    onSkillContentInvalidated: (id) => pluginSkillContent.clear(id),
+    onSkillContentInvalidated: (id) => pluginSkillContent?.clear(id),
     skillManager: createPluginSkillManager({ skillsRoot: join(resolveAgentWorkspace(process.env), "skills") }),
     localArtifactService: createPluginLocalArtifactService({
       pluginDataRoot: join(dirname(options.appStateStore.databasePath), "plugin-data"),
@@ -380,7 +387,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       memoryClient: options.memoryClient,
       accountChannel: options.accountChannel,
       onAccountGrantsRefreshed: async () => {
-        pluginSkillContent.clear();
+        pluginSkillContent?.clear();
         const failures = await reconcileEntitledPlugins({
           plugins,
           userUninstalledIds: new Set(pluginRepository.listUserUninstalledIds()),
