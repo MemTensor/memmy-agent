@@ -68,10 +68,9 @@ export interface SkillFrontmatter {
 export function parseSkillFrontmatter(content: string): SkillFrontmatter {
   const text = content.replace(/^\uFEFF/, "");
   if (!text.startsWith("---")) return { data: {} };
-  // Slice after LF at both delimiters so a CRLF line ending stays intact.
-  const end = text.search(/\n---[ \t]*(?:\r?\n|$)/);
+  const end = text.search(/\r?\n---[ \t]*(?:\r?\n|$)/);
   if (end < 0) return { data: {}, error: "frontmatter is not closed" };
-  const firstLineEnd = text.indexOf("\n");
+  const firstLineEnd = text.search(/\r?\n/);
   const block = text.slice(firstLineEnd + 1, end + 1);
   let data: Record<string, unknown> = {};
   let error: string | undefined;

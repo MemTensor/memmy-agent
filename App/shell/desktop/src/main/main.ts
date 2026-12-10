@@ -385,7 +385,6 @@ const WINDOWS_UPDATE_INSTALL_FORCE_EXIT_DELAY_MS = 4000;
 const WINDOWS_UPDATE_INSTALL_PROCESS_POLL_MS = 250;
 const WINDOWS_PREPARED_UPDATE_RELAUNCH_DELAY_MS = 500;
 const APP_QUIT_CLEANUP_FORCE_EXIT_DELAY_MS = 5000;
-const WINDOWS_UPDATE_HANDOFF_QUIT_DEADLINE_MS = 120_000;
 const APP_QUIT_ANALYTICS_GRACE_MS = 150;
 const SINGLE_INSTANCE_LOCK_RETRY_INTERVAL_MS = 500;
 const SINGLE_INSTANCE_LOCK_WAIT_DEADLINE_MS = 10000;
@@ -442,7 +441,6 @@ interface PreparedRequiredUpdate {
   downloadUrl?: string;
   latestVersion?: string;
   showUpdatePrompt?: boolean;
-  manualRetryOnly?: boolean;
 }
 
 interface BackgroundUpdateInstallOptions {
@@ -2324,7 +2322,6 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
  */
 async function waitForWindowsPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
   const lockPath = resolvePreparedRequiredUpdateLockPath();
-  let preparedUpdate: PreparedRequiredUpdate | null = null;
 
   try {
     if (existsSync(lockPath)) {
@@ -2336,8 +2333,8 @@ async function waitForWindowsPreparedRequiredUpdateBeforeBoot(): Promise<boolean
       return true;
     }
 
-    preparedUpdate = await readPreparedRequiredUpdate();
-    if (!preparedUpdate || preparedUpdate.manualRetryOnly) {
+    const preparedUpdate = await readPreparedRequiredUpdate();
+    if (!preparedUpdate) {
       await clearPreparedRequiredUpdateAttempt();
       return false;
     }
@@ -2368,50 +2365,11 @@ async function waitForWindowsPreparedRequiredUpdateBeforeBoot(): Promise<boolean
     return Boolean(installResult.willQuit);
   } catch (error) {
     console.warn("windows prepared update wait skipped:", error);
+    await clearPreparedRequiredUpdate();
+    await clearPreparedRequiredUpdateAttempt();
     await writePackagedStartupLog(`boot:prepared-required-update wait skipped win32\n${formatStartupError(error)}`);
-    const retryUpdate = error instanceof WindowsUpdateHandoffError ? preparedUpdate : null;
-    try {
-      if (retryUpdate) {
-        await keepWindowsUpdateForManualRetry(retryUpdate);
-      } else {
-        await clearPreparedRequiredUpdate();
-      }
-      await clearPreparedRequiredUpdateAttempt();
-    } catch (recoveryError) {
-      await writePackagedStartupLog(`boot:prepared-required-update recovery failed win32\n${formatStartupError(recoveryError)}`);
-    }
-    if (retryUpdate) {
-      void showWindowsUpdateRetryMessage().catch((promptError) => {
-        void writePackagedStartupLog(`windows-update-retry-prompt failed: ${String(promptError)}`);
-      });
-    }
     return false;
   }
-}
-
-/** Keep the verified package for the Settings action without retrying on every quit and launch. */
-async function keepWindowsUpdateForManualRetry(prepared: PreparedRequiredUpdate): Promise<void> {
-  const marker = resolvePreparedRequiredUpdatePath();
-  const temporaryPath = `${marker}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporaryPath, JSON.stringify({ ...prepared, manualRetryOnly: true }, null, 2), { flag: "wx" });
-    await rename(temporaryPath, marker);
-  } finally {
-    await rm(temporaryPath, { force: true });
-  }
-}
-
-async function showWindowsUpdateRetryMessage(): Promise<void> {
-  const chinese = resolveWindowsUpdatePromptLanguageFromAppSettings() === "zh-CN";
-  await dialog.showMessageBox({
-    type: "warning",
-    title: "Memmy",
-    message: chinese ? "无法启动更新安装程序" : "The update installer could not start",
-    detail: chinese
-      ? "安装包已保留。请打开「设置」里的「关于」，点击「重启安装」重试。"
-      : "The downloaded update is saved. To retry, open Settings → About and select “Restart to install”.",
-    buttons: [chinese ? "知道了" : "OK"]
-  });
 }
 
 /**
@@ -2430,14 +2388,8 @@ async function showWindowsUpdateInProgressMessage(): Promise<boolean> {
     return false;
   }
 
-  try {
-    const languagePath = await ensureWindowsUpdatePromptLanguageFile();
-    return await startWindowsUpdatePromptProcess(powerShellPath, promptScriptPath, languagePath);
-  } catch (error) {
-    // The installer still owns the update if the progress prompt cannot be shown.
-    await writePackagedStartupLog(`windows-update-prompt-failed:${String(error)}`);
-    return false;
-  }
+  const languagePath = await ensureWindowsUpdatePromptLanguageFile();
+  return startWindowsUpdatePromptProcess(powerShellPath, promptScriptPath, languagePath);
 }
 
 /**
@@ -2689,7 +2641,7 @@ async function installPreparedRequiredUpdateOnQuit(): Promise<void> {
 
   try {
     const preparedUpdate = await readPreparedRequiredUpdate();
-    if (!preparedUpdate || (process.platform === "win32" && preparedUpdate.manualRetryOnly)) {
+    if (!preparedUpdate) {
       return;
     }
 
@@ -2706,14 +2658,6 @@ async function installPreparedRequiredUpdateOnQuit(): Promise<void> {
     };
     if (process.platform === "win32") {
       installOptions.expectedVersion = preparedUpdate.latestVersion;
-      // Signature verification and the helper handshake can outlast ordinary quit cleanup.
-      armQuitCleanupForceExitTimer(WINDOWS_UPDATE_HANDOFF_QUIT_DEADLINE_MS);
-      try {
-        await openBackgroundUpdateInstaller(safeFilePath, installOptions);
-      } finally {
-        armQuitCleanupForceExitTimer();
-      }
-      return;
     }
     const installResult = await openBackgroundUpdateInstaller(safeFilePath, installOptions);
     if (process.platform === "darwin" && installResult.background && !(await waitForPreparedRequiredUpdateLockStart())) {
@@ -2917,7 +2861,6 @@ function isPreparedRequiredUpdate(value: unknown): value is PreparedRequiredUpda
     && value.preparedAt.trim().length > 0
     && (value.downloadUrl === undefined || typeof value.downloadUrl === "string")
     && (value.latestVersion === undefined || typeof value.latestVersion === "string")
-    && (value.manualRetryOnly === undefined || typeof value.manualRetryOnly === "boolean")
     && (value.showUpdatePrompt === undefined || typeof value.showUpdatePrompt === "boolean");
 }
 
@@ -3654,8 +3597,6 @@ async function runHelperScript(helperPath: string, args: string[]): Promise<void
   });
 }
 
-class WindowsUpdateHandoffError extends Error {}
-
 /**
  * Silently installs a Windows update in the background.
  *
@@ -3669,53 +3610,54 @@ async function installWindowsUpdateInBackground(
   const verification = await validateWindowsDownloadedUpdate(filePath, options.expectedVersion);
   if (!verification) throw new Error("Cannot validate the Windows update installer");
   const updatesDirectory = resolveUpdatesDirectory();
-  const attemptId = randomUUID();
-  const helperPath = join(updatesDirectory, `install-win-update-${attemptId}.ps1`);
-  const launcherPath = join(updatesDirectory, `launch-win-update-${attemptId}.ps1`);
-  const pendingPath = `${helperPath}.pending`;
-  const readyPath = `${helperPath}.ready`;
+  await mkdir(updatesDirectory, { recursive: true });
+  const helperPath = join(updatesDirectory, `install-win-update-${Date.now()}.ps1`);
+  const launcherPath = join(updatesDirectory, `launch-win-update-${Date.now()}.ps1`);
   const logPath = join(updatesDirectory, "win-update-install.log");
+  if (options.showUpdatePrompt) {
+    await writeWindowsUpdatePromptLanguage(resolveWindowsUpdatePromptLanguageFromAppSettings());
+    await writeWindowsUpdatePromptMarker();
+  } else {
+    await clearWindowsUpdatePromptMarker().catch(() => undefined);
+  }
+  await writeFile(helperPath, windowsUpdatePowerShellFile(createWindowsUpdateInstallScript(verification)), { mode: 0o700 });
+  await writeFile(launcherPath, createWindowsUpdateLauncherFile([
+    windowsUpdatePowerShellExecutable(),
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-WindowStyle",
+    "Hidden",
+    "-File",
+    helperPath,
+    filePath,
+    process.execPath,
+    logPath,
+    String(process.pid),
+    options.openAfterInstall ? "1" : "0",
+    resolvePreparedRequiredUpdatePath(),
+    verification.version
+  ]));
+  await appendFile(logPath, `[${new Date().toISOString()}] queued Memmy Windows update helper "${helperPath}"\n`).catch(() => undefined);
+
+  const helper = spawn(windowsUpdatePowerShellExecutable(), [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-WindowStyle",
+    "Hidden",
+    "-File",
+    launcherPath
+  ], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true
+  });
   try {
-    await mkdir(updatesDirectory, { recursive: true });
-    await writeFile(helperPath, windowsUpdatePowerShellFile(createWindowsUpdateInstallScript(verification)), { mode: 0o700 });
-    await writeFile(launcherPath, createWindowsUpdateLauncherFile([
-      windowsUpdatePowerShellExecutable(),
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-WindowStyle",
-      "Hidden",
-      "-File",
-      helperPath,
-      filePath,
-      process.execPath,
-      logPath,
-      String(process.pid),
-      options.openAfterInstall ? "1" : "0",
-      resolvePreparedRequiredUpdatePath(),
-      verification.version
-    ]));
-    await appendFile(logPath, `[${new Date().toISOString()}] queued Memmy Windows update helper "${helperPath}"\n`).catch(() => undefined);
-    await writeFile(pendingPath, "", { flag: "wx", mode: 0o600 });
-    // The short-lived launcher must stay attached. The install helper it starts outlives Memmy.
-    const launcher = spawn(windowsUpdatePowerShellExecutable(), [
-      "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", launcherPath
-    ], { stdio: "ignore", windowsHide: true });
-    await waitForWindowsUpdateLauncher(launcher, readyPath);
-    if (options.showUpdatePrompt) {
-      await writeWindowsUpdatePromptLanguage(resolveWindowsUpdatePromptLanguageFromAppSettings());
-      await writeWindowsUpdatePromptMarker();
-    } else {
-      await clearWindowsUpdatePromptMarker().catch(() => undefined);
-    }
-    await rename(readyPath, `${readyPath}.accepted`);
+    await waitForWindowsUpdateLauncher(helper);
   } catch (error) {
-    // Revoke the offer first, then any ready token the helper claimed just before cancellation.
-    await rm(pendingPath, { force: true }).catch(() => undefined);
-    await rm(readyPath, { force: true }).catch(() => undefined);
-    await Promise.allSettled([rm(launcherPath, { force: true }), rm(helperPath, { force: true })]);
     await appendFile(logPath, `[${new Date().toISOString()}] failed to start Memmy Windows update helper: ${String(error)}; launcher log: ${launcherPath}.log\n`).catch(() => undefined);
-    throw new WindowsUpdateHandoffError(`Windows update helper did not take over: ${String(error)}`, { cause: error });
+    throw error;
   }
   isManagedUpdateInstallerRunning = true;
   if (options.quitCurrentApp) {
@@ -3784,22 +3726,6 @@ try {
       exit 0
     }
   }
-
-  # Only the helper holding the update lock can acknowledge this attempt. If Memmy
-  # timed out, the pending token is gone and a late helper must not run Setup.
-  $readyPath = "$PSCommandPath.ready"
-  $acceptedPath = "$readyPath.accepted"
-  [System.IO.File]::Move("$PSCommandPath.pending", $readyPath)
-  $handoffDeadline = [DateTime]::UtcNow.AddSeconds(30)
-  while ([System.IO.File]::Exists($readyPath)) {
-    if ([DateTime]::UtcNow -ge $handoffDeadline -or -not (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) {
-      [System.IO.File]::Delete($readyPath)
-      break
-    }
-    Start-Sleep -Milliseconds 100
-  }
-  if (-not [System.IO.File]::Exists($acceptedPath)) { throw 'Memmy did not confirm this update handoff' }
-  [System.IO.File]::Delete($acceptedPath)
 
   $appDir = Split-Path -Parent $AppExe
   Write-MemmyUpdateLog "install dir $appDir"
@@ -3896,6 +3822,12 @@ try {
   if ($installExit -eq 0 -and $MarkerPath) {
     Remove-Item -LiteralPath $MarkerPath -Force -ErrorAction SilentlyContinue
   }
+  if ($installExit -eq 0 -and $OpenAfterInstall -eq '1') {
+    $started = Start-MemmyAfterUpdate -ExePath $AppExe -WorkingDir $appDir
+    if (-not $started) {
+      Write-MemmyUpdateLog 'failed to start app after install'
+    }
+  }
 } catch {
   Write-MemmyUpdateLog ('unexpected error: ' + ($_ | Out-String))
   $installExit = 1
@@ -3903,19 +3835,15 @@ try {
   if ($null -ne $MemmyInstallerVerificationHandle) {
     $MemmyInstallerVerificationHandle.Dispose()
   }
-  if ($lockAcquired -and $promptMarkerPath) {
-    Remove-Item -LiteralPath $promptMarkerPath -Force -ErrorAction SilentlyContinue
-  }
   if ($lockAcquired -and $lockPath) {
     Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+  }
+  if ($lockAcquired -and $promptMarkerPath) {
+    Remove-Item -LiteralPath $promptMarkerPath -Force -ErrorAction SilentlyContinue
   }
   Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }
 
-if ($installExit -eq 0 -and $OpenAfterInstall -eq '1') {
-  $started = Start-MemmyAfterUpdate -ExePath $AppExe -WorkingDir $appDir
-  if (-not $started) { Write-MemmyUpdateLog 'failed to start app after install' }
-}
 exit $installExit
 `;
 }
@@ -6532,7 +6460,7 @@ function relaunchAfterQuitCleanupIfRequested(): void {
   app.relaunch({ args });
 }
 
-function armQuitCleanupForceExitTimer(timeoutMs = APP_QUIT_CLEANUP_FORCE_EXIT_DELAY_MS): void {
+function armQuitCleanupForceExitTimer(): void {
   clearQuitCleanupForceExitTimer();
   // cleanupBeforeQuit clears the global while its asynchronous service close is pending.
   const services = runtimeServices;
@@ -6550,7 +6478,7 @@ function armQuitCleanupForceExitTimer(timeoutMs = APP_QUIT_CLEANUP_FORCE_EXIT_DE
     }
     relaunchAfterQuitCleanupIfRequested();
     app.exit(0);
-  }, timeoutMs);
+  }, APP_QUIT_CLEANUP_FORCE_EXIT_DELAY_MS);
   quitCleanupForceExitTimer.unref?.();
 }
 

@@ -186,7 +186,7 @@ describe("desktop pet window mode", () => {
     const whenReadyIndex = source.indexOf("app.whenReady()", secondInstanceIndex);
     const whenReadyBlock = source.slice(whenReadyIndex, source.indexOf('app.on("activate"', whenReadyIndex));
     const beforeQuitIndex = source.indexOf('app.on("before-quit"');
-    const beforeQuitBlock = source.slice(beforeQuitIndex, source.indexOf("function armQuitCleanupForceExitTimer(", beforeQuitIndex));
+    const beforeQuitBlock = source.slice(beforeQuitIndex, source.indexOf("function armQuitCleanupForceExitTimer(): void", beforeQuitIndex));
 
     // The replacement instance started by macOS "Quit & Reopen" retries the lock until the old
     // instance finishes cleanup, instead of quitting immediately or relaunching heuristically.
