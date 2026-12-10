@@ -205,6 +205,9 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
   }, []);
   const [showEditorApiKey, setShowEditorApiKey] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ModelConnection | null>(null);
+  useEffect(() => {
+    if (startup.blocked) setDeleteTarget(null);
+  }, [startup.blocked]);
   const [formError, setFormError] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const saveError = localError ?? (startup.blocked ? null : memoryRequestError);
@@ -869,8 +872,14 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
 
   return (
     <div className="model-workspace-layout" aria-busy={savePending}>
+      <div>
+      {startup.blocked && !startup.failed && (
+        <div className="mb-4" data-memory-startup-notice>
+          <Banner tone="info">{t("settings.modelWorkspace.waitingForMemory")}</Banner>
+        </div>
+      )}
       {props.onFinishSetup && (
-        <div className="flex items-center justify-between gap-4 rounded-card border border-action-sky/15 bg-action-sky/5 px-4 py-3">
+        <div className="mb-8 flex items-center justify-between gap-4 rounded-card border border-action-sky/15 bg-action-sky/5 px-4 py-3">
           <p className="text-xs leading-relaxed text-text-ink/55">
             {t("settings.modelWorkspace.onboardingContinueHint")}
           </p>
@@ -883,7 +892,6 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
           </button>
         </div>
       )}
-      <div>
       <section>
         <div className="mb-3 flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2">
@@ -895,7 +903,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
             size="sm"
             variant="secondary"
             onClick={openAddConnection}
-            disabled={!canAddConnection || savePending}
+            disabled={startup.blocked || !canAddConnection || savePending}
             title={!canAddConnection ? t("settings.modelWorkspace.allProvidersAdded") : undefined}
             aria-label={t("settings.modelWorkspace.addConnection")}
           >
@@ -970,15 +978,16 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
                     <button
                       type="button"
                       onClick={() => openEditConnection(connection)}
+                      disabled={startup.blocked}
                       aria-label={t("settings.modelWorkspace.editConnection", { provider: connection.provider })}
-                      className="rounded-btn p-1.5 text-text-ink/45 hover:bg-background-paper hover:text-text-ink/70"
+                      className="rounded-btn p-1.5 text-text-ink/45 hover:bg-background-paper hover:text-text-ink/70 disabled:cursor-not-allowed disabled:opacity-35"
                     >
                       <Pencil size={13} aria-hidden="true" />
                     </button>
                     <button
                       type="button"
                       onClick={() => setDeleteTarget(connection)}
-                      disabled={props.mode === "byok" && space.connections.length <= 1}
+                      disabled={startup.blocked || (props.mode === "byok" && space.connections.length <= 1)}
                       aria-label={t("settings.modelWorkspace.deleteConnection", { provider: connection.provider })}
                       className="rounded-btn p-1.5 text-text-ink/45 hover:bg-status-error-soft hover:text-status-error disabled:cursor-not-allowed disabled:opacity-35"
                     >
@@ -1017,7 +1026,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
         </div>
       </section>
 
-      {startup.blocked && <Banner tone={startup.failed ? "danger" : "info"}>{startup.message}</Banner>}
+      {startup.failed && <Banner tone="danger">{startup.message}</Banner>}
       {saveError && (
         <div className="mt-2 mb-5 flex items-center gap-2 rounded-card bg-status-error-soft px-3 py-2 text-xs text-status-error" role="alert">
           <AlertTriangle size={13} aria-hidden="true" />
@@ -1176,7 +1185,8 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
       </section>
       </div>
 
-      {editor && (
+      {/* Preserve an open draft or an explicit add-model deep link until Memory is ready. */}
+      {editor && !startup.blocked && props.visible !== false && (
         <Modal
           open
           title={t(editor.connectionId ? "settings.modelWorkspace.editTitle" : "settings.modelWorkspace.addTitle")}
@@ -1442,7 +1452,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
       )}
 
       <ConfirmDialog
-        open={Boolean(deleteTarget)}
+        open={Boolean(deleteTarget) && !startup.blocked}
         title={t("settings.modelWorkspace.deleteTitle")}
         message={t("settings.modelWorkspace.deleteConfirm", {
           provider: deleteTarget ? connectionProtocolLabel(deleteTarget.provider, t, editorIdentity(deleteTarget)) : ""

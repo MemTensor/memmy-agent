@@ -127,6 +127,13 @@ it.each(["disk full", "rejected credential", "process exited"])("preserves a def
   });
   await expect(start()).rejects.toThrow(reason === "disk full" ? /SQLITE_FULL/ : reason === "process exited" ? /exited/ : /authentication/);
   expect(startup.state.status).toBe("failed");
+  if (reason === "rejected credential") {
+    expect(startup.state).toEqual({
+      status: "failed", code: "credential_rejected", error: "Memory authentication rejected the configured credential"
+    });
+  } else {
+    expect(startup.state).not.toHaveProperty("code");
+  }
   expect(children).toHaveLength(0);
   const retry = vi.fn(async () => {});
   await startup.run(retry);

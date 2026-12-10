@@ -1,5 +1,11 @@
 import type { DesktopMemoryStartupState, MemoryStartupPhase } from "@memmy/desktop-interface";
 
+export class MemoryCredentialRejectedError extends Error {
+  constructor() {
+    super("Memory authentication rejected the configured credential");
+  }
+}
+
 export class MemoryStartup {
   state: DesktopMemoryStartupState = this.initialState();
   private visible = false;
@@ -24,7 +30,11 @@ export class MemoryStartup {
     this.pending = Promise.resolve().then(start).then(
       () => this.publish({ status: "ready" }),
       (error: unknown) => {
-        this.publish({ status: "failed", error: error instanceof Error ? error.message : String(error) });
+        this.publish({
+          status: "failed",
+          error: error instanceof Error ? error.message : String(error),
+          ...(error instanceof MemoryCredentialRejectedError ? { code: "credential_rejected" } : {})
+        });
         throw error;
       }
     ).finally(() => { this.pending = undefined; });

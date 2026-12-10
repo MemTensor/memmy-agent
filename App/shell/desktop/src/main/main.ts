@@ -581,6 +581,9 @@ async function boot(): Promise<void> {
       deferAgentGatewayStartup: true,
       deferBrowserPreparation: process.platform === "win32",
       onMemoryStartup: (state) => {
+        if (state.status === "failed" && state.code === "credential_rejected") {
+          writeProcessDiagnostic(state.error);
+        }
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("memmy:memory-startup", state);
       },
       onStartupStage: (stage, elapsedMs) => {

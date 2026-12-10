@@ -26,7 +26,7 @@ export type MemoryStartupPhase = "starting" | "preparing" | "upgrading" | "authe
 export type DesktopMemoryStartupState =
   | { status: "waiting"; startedAt: number; phase: MemoryStartupPhase; confirmed: boolean }
   | { status: "ready" }
-  | { status: "failed"; error: string };
+  | { status: "failed"; error: string; code?: "credential_rejected" };
 
 export interface DesktopMemoryServiceRestartResult {
   ok: true;

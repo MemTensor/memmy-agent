@@ -1,5 +1,5 @@
 import type { DesktopMemoryStartupState } from "@memmy/desktop-interface";
-import { MemoryStartup } from "./memory-startup.js";
+import { MemoryCredentialRejectedError, MemoryStartup } from "./memory-startup.js";
 import { probeMemoryAuthentication } from "./memory-auth.js";
 import { bindScreenCaptureIpc, type ScreenCaptureHandler } from './desktop-screen-capture.js';
 import { bindComputerUseWindowCaptureIpc } from './computer-use-window-capture.js';
@@ -2374,7 +2374,7 @@ async function waitForManagedMemory(
       // A transport error or a 503 leaves authentication undecided. Explicit rejection is terminal.
       const auth = await probeMemoryAuthentication(config.memoryBaseUrl, config.memoryToken).catch(() => "starting" as const);
       const sameOwner = checkOwner();
-      if (sameOwner && auth === "mismatch") throw new Error("Memory authentication rejected the configured credential");
+      if (sameOwner && auth === "mismatch") throw new MemoryCredentialRejectedError();
       if (sameOwner && auth !== "starting") return auth;
       startup.observe();
     } else if (probe === "unreachable") {

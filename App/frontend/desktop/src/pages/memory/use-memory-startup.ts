@@ -44,11 +44,16 @@ export function useMemoryStartup(active = true) {
 
   const failed = state?.status === "failed";
   const phase = state?.status === "waiting" ? state.phase : "starting";
+  let message: string;
+  if (failed) {
+    message = state.code === "credential_rejected" ? t("memory.startup.credentialRejected") : state.error;
+  } else {
+    message = t(deadline !== null && deadline <= Date.now() ? "memory.startup.longWait" : `memory.startup.${phase}`);
+  }
   return {
     managed: Boolean(bridge && state),
     blocked: Boolean(bridge && state !== null && state?.status !== "ready"),
     failed,
-    message: failed ? state.error : t(deadline !== null && deadline <= Date.now()
-      ? "memory.startup.longWait" : `memory.startup.${phase}`)
+    message
   };
 }

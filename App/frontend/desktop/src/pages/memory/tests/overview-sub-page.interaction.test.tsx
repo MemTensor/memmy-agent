@@ -23,6 +23,25 @@ describe("OverviewSubPage interaction", () => {
     container.remove();
   });
 
+  it.each([
+    ["zh-CN", "记忆服务验证失败，本地连接凭据未被接受。"],
+    ["en-US", "The memory service rejected the local connection credential."]
+  ])("localizes a rejected credential by its code in %s", async (language, message) => {
+    const failed: DesktopMemoryStartupState = { status: "failed", code: "credential_rejected", error: "Diagnostic detail" };
+    Object.defineProperty(window, "memmy", { configurable: true, value: {
+      watchMemoryStartup: async () => failed, onMemoryStartup: () => () => {}
+    } });
+    try {
+      await act(async () => root.render(<I18nProvider language={language}>
+        <OverviewSubPage client={null} onNavigate={() => {}} />
+      </I18nProvider>));
+      expect(container.textContent).toContain(message);
+      expect(container.textContent).not.toContain(failed.error);
+    } finally {
+      Reflect.deleteProperty(window, "memmy");
+    }
+  });
+
   it("shows long wait only after 300s without a confirmed phase, then loads the overview on readiness", async () => {
     vi.useFakeTimers();
     const startedAt = Date.now();
