@@ -1,6 +1,57 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHttpCloudClient } from "./http-cloud-client.js";
 
+describe("phone verification diagnostics", () => {
+  it("logs only the HTTP status and cloud code when sending fails", async () => {
+    const phoneNumber = "13800138000";
+    const cloudMessage = `phone=${phoneNumber} token=private-cloud-message`;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const fetchImpl = vi.fn(async () => new Response(
+        JSON.stringify({ code: 40114, message: cloudMessage, data: false }),
+        { status: 429, headers: { "content-type": "application/json" } },
+      ));
+      const client = createHttpCloudClient({
+        baseUrl: "https://cloud.test",
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        deviceId: "private-device-id",
+      });
+
+      await expect(client.sendPhoneCode({ phoneNumber, zhEnv: true })).rejects.toThrow();
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "[account] phone verification send failed",
+        { stage: "response", httpStatus: 429, cloudCode: 40114 },
+      );
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).not.toContain(phoneNumber);
+      expect(logged).not.toContain("private-cloud-message");
+      expect(logged).not.toContain("private-device-id");
+      expect(logged).not.toContain("https://cloud.test");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("records transport failures without logging the thrown error", async () => {
+    const phoneNumber = "13800138000";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const client = createHttpCloudClient({
+        baseUrl: "https://cloud.test",
+        fetchImpl: vi.fn(async () => { throw new Error(`network failure for ${phoneNumber}`); }) as unknown as typeof fetch,
+      });
+      await expect(client.sendPhoneCode({ phoneNumber, zhEnv: true })).rejects.toThrow();
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "[account] phone verification send failed",
+        { stage: "transport", httpStatus: null, cloudCode: null },
+      );
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(phoneNumber);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
 describe("verification request resilience", () => {
   it.each(["phone", "email"] as const)("preserves %s gateway timeout status", async channel => {
     const client = createHttpCloudClient({ baseUrl: "https://cloud.test", fetchImpl: async () => new Response("Gateway Timeout", { status: 504 }) });

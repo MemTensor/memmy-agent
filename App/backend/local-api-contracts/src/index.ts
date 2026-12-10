@@ -29,6 +29,7 @@ export * from "./credits.js";
 export * from "./desktop-content.js";
 export * from "./desktop-runtime-manifest.js";
 export * from "./plugin.js";
+export * from "./event-capture.js";
 export * from "./plugin-version.js";
 export * from "./computer-use-surface.js";
 export * from "./browser-profile-control.js";

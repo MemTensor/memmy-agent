@@ -272,31 +272,61 @@ describe("ComputerHistoryDemoService", () => {
     expect(service.snapshot().histories).toHaveLength(0);
   });
 
-  it("writes the summaries the model never reached, so their history returns", async () => {
+  it("restores pre-status captured Markdown to the timeline when its L1 is ready", async () => {
     const { service, root } = createService();
-    const historyDirectory = path.join(root, "histories");
-    fs.mkdirSync(historyDirectory, { recursive: true });
-    fs.writeFileSync(path.join(historyDirectory, "2026-09-08T11-30-00Z-10min-summary.md"), [
-      "---",
-      'title: "Computer History Review"',
-      "source_type: captured",
-      "---",
-      "",
-      "## Memory summary",
-      "",
-      "用户完成了一组电脑操作。",
-      "",
-    ].join("\n"), "utf8");
+    const id = "2026-09-08T11-30-00Z-10min-summary";
+    const file = path.join(root, "histories", id + ".md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const markdown = "---\ntitle: Procurement\nsource_type: captured\n---\n\n## Memory summary\n\nReviewed the procurement request.\n";
+    fs.writeFileSync(file, markdown);
+    const legacy = service as unknown as {
+      memoryEvidence(): Array<{ id: string; content: string; revision: string }>;
+      memoryAdapter: import("../../../../src/tools/computer-history/memory-adapter.js").HistoryMemoryAdapter;
+    };
     expect(service.snapshot().histories).toHaveLength(0);
+    const [source] = legacy.memoryEvidence();
+    expect(source).toMatchObject({ id, content: "Reviewed the procurement request." });
+    (service as unknown as { applyL1Summaries(items: Map<string, object>): void }).applyL1Summaries(new Map([
+      [id, { revision: source.revision, memoryId: "memory-procurement", title: "Procurement decision", text: "Request reviewed." }],
+    ]));
+    expect((await service.timelineSnapshot()).histories).toMatchObject([{ id, title: "Procurement decision", description: "Request reviewed." }]);
+    expect(fs.readFileSync(file, "utf8")).toContain("Reviewed the procurement request.");
+    expect(legacy.memoryEvidence()[0]).toEqual(source);
+    const edited = fs.readFileSync(file, "utf8").replace("Reviewed the procurement request.", "Modified the procurement request.");
+    const stamp = new Date(Date.now() + 1000);
+    fs.writeFileSync(file, edited);
+    fs.utimesSync(file, stamp, stamp);
+    const second = legacy.memoryEvidence()[0];
+    expect(second.revision).not.toBe(source.revision);
+    fs.writeFileSync(file, edited.replace("Modified", "Recorded"));
+    fs.utimesSync(file, stamp, stamp);
+    expect(legacy.memoryEvidence()[0].revision > second.revision).toBe(true);
+    (service as unknown as { applyL1Summaries(items: Map<string, object>): void }).applyL1Summaries(new Map([
+      [id, { revision: second.revision, memoryId: "memory-procurement", title: "Stale title", text: "Stale result" }],
+    ]));
+    expect(fs.readFileSync(file, "utf8")).not.toContain("Stale result");
+    expect((await service.timelineSnapshot()).histories[0]).toMatchObject({ summaryStatus: "pending" });
+    await service.shutdown();
+  });
 
-    service.setLlmRuntime(narratingRuntime());
-    const written = await service.backfillUnwrittenSummaries();
-
-    expect(written).toBe(1);
-    const histories = service.snapshot().histories;
-    expect(histories).toHaveLength(1);
-    expect(histories[0].markdown).toContain("summary_state: ready");
-    expect(histories[0].markdown).not.toContain("用户完成了一组电脑操作。");
+  it("publishes an openable first activity preview without clearing the missing-model hint", async () => {
+    const { service } = createService();
+    type Segment = { id: string; eventsFile: string; historyFile: string };
+    const capture = service as unknown as { openSegment(): Segment; segment: Segment | null };
+    service.setSummaryModelSource(null);
+    const segment = capture.openSegment();
+    capture.segment = segment;
+    try {
+      fs.writeFileSync(segment.eventsFile, JSON.stringify({ recordType: "human_event", eventType: "mouse_click",
+        application: { bundleId: "com.apple.Notes", name: "Notes" } }) + "\n");
+      const view = await service.timelineSnapshot();
+      expect(view.histories[0]?.filePath).toBe(segment.historyFile);
+      expect(fs.existsSync(segment.historyFile)).toBe(true);
+      expect(view.observation.narrationError).toMatch(/Configure a Memory summary model/u);
+    } finally {
+      capture.segment = null;
+      await service.shutdown();
+    }
   });
 
   it("never replaces a written summary with a placeholder while finalizing", async () => {
@@ -529,22 +559,6 @@ describe("ComputerHistoryDemoService", () => {
     expect(notes!.history.replayPlan?.status).toBe("not_replayable");
   });
 });
-
-/** A model that always writes, so the backfill can be checked without one. */
-function narratingRuntime() {
-  return (() => ({
-    model: "test-model",
-    provider: {
-      chatWithRetry: async () => ({
-        content: JSON.stringify({
-          title: "Computer History review",
-          description: "You looked over earlier Computer History entries.",
-          body: "## Memory summary\n\nYou looked over earlier Computer History entries.",
-        }),
-      }),
-    },
-  })) as unknown as Parameters<ComputerHistoryDemoService["setLlmRuntime"]>[0];
-}
 
 /** Closes a segment the way rotation and stopping both do. */
 function finalize(service: ComputerHistoryDemoService, segment: unknown): Promise<void> {

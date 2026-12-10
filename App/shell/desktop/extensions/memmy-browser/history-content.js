@@ -9,6 +9,7 @@
   // This isolated script may exist on a page while recording is disabled. It
   // reads no DOM until background has checked History consent and browser focus.
   let configuration = null, expiryTimer = null, refreshTimer = null, revision = 0, closed = false;
+  const sending = new Set();
   const stop = () => {
     configuration = null;
     clearTimeout(expiryTimer); expiryTimer = null;
@@ -20,19 +21,23 @@
       || !Number.isFinite(value.expiresAt) || value.expiresAt <= Date.now()
       || value.expiresAt > Date.now() + 1_500 || typeof value.captureText !== "boolean") { stop(); return; }
     const sameSensor = configuration?.generation === value.generation && configuration?.documentId === value.documentId
-      && configuration?.captureText === value.captureText;
+      && configuration.leaseId === value.leaseId && configuration.expiresAt > Date.now()
+      && configuration.captureText === value.captureText;
     configuration = value;
     clearTimeout(expiryTimer);
     expiryTimer = setTimeout(stop, Math.max(0, value.expiresAt - Date.now()));
     if (sameSensor) return;
     globalThis.__memmyInstallBrowserHistorySensor?.({ generation: value.generation,
       documentId: value.documentId, captureText: value.captureText }, payload => {
-      if (!configuration || configuration.expiresAt <= Date.now() || configuration.generation !== payload.generation) { stop(); return; }
-      const dispatchedLease = configuration.leaseId;
+      if (configuration?.leaseId !== value.leaseId) return;
+      if (configuration.expiresAt <= Date.now() || configuration.generation !== payload.generation) { stop(); return; }
+      const dispatchedLease = value.leaseId;
       // Only this isolated world can call the extension runtime. There is no window message bridge.
-      void chrome.runtime.sendMessage({ type: "memmy_history_event", leaseId: configuration.leaseId, payload })
+      const delivery = chrome.runtime.sendMessage({ type: "memmy_history_event", leaseId: dispatchedLease, payload })
         .then(result => { if (result?.accepted !== true && configuration?.leaseId === dispatchedLease) stop(); })
         .catch(() => { if (configuration?.leaseId === dispatchedLease) stop(); });
+      sending.add(delivery);
+      void delivery.finally(() => sending.delete(delivery));
     });
   };
   // A recording frame renews its short lease. An idle one waits: the worker
@@ -58,6 +63,13 @@
   };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
+    if (message?.type === "memmy_history_checkpoint") {
+      const sensor = globalThis.__memmyBrowserHistorySensor;
+      if (!sensor?.checkpoint || message.leaseId !== configuration?.leaseId) { respond({ complete: false }); return; }
+      void sensor.checkpoint().then(() => Promise.all([...sending])).then(() =>
+        respond({ complete: configuration?.leaseId === message.leaseId }), () => respond({ complete: false }));
+      return true;
+    }
     if (message?.type === "memmy_history_revoke") { ++revision; clearTimeout(refreshTimer); stop(); scheduleRecheck(false); }
     if (message?.type === "memmy_history_refresh" && !closed) { ++revision; clearTimeout(refreshTimer); void refresh(); }
     if (message?.type === "memmy_history_probe") { respond({ active: !closed, documentId: configuration?.documentId ?? null }); }

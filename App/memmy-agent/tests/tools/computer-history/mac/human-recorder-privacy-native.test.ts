@@ -145,6 +145,7 @@ struct CGPoint { var x: Double; var y: Double }
 enum EventType { case leftMouseDown, rightMouseDown, leftMouseUp, keyDown, scrollWheel, tapDisabledByTimeout, tapDisabledByUserInput, other }
 enum EventField { case mouseEventClickState, keyboardEventKeycode }
 final class CGEvent {
+  let timestamp = DispatchTime.now().uptimeNanoseconds
   let location = CGPoint(x: 0, y: 0)
   let text: String
   init(_ text: String) { self.text = text }
@@ -155,9 +156,11 @@ typealias CGEventTapCallBack = (Int, EventType, CGEvent, Any?) -> Unmanaged<CGEv
 func AXUIElementCreateSystemWide() -> AXUIElement { AXUIElement("AXApplication") }
 func AXUIElementCopyElementAtPosition(_ system: AXUIElement, _ x: Float, _ y: Float, _ element: inout AXUIElement?) -> AXResult { .noValue }
 func modifierList(_ event: CGEvent) -> [String] { [] }
-func requestScrollSample(application: [String: Any]) {}
+func requestScrollSample(application: [String: Any], occurredAt: Date = Date()) {}
 func characters(from event: CGEvent) -> String { event.text }
 func secureInputActive() -> Bool { false }
+let separatelyAuthorizedSourceBundleIds: Set<String> = []
+func weChatRecipients() -> [String: String] { [:] }
 func excludesUnconsentedWeChat(_ app: [String: Any]) -> Bool { false }
 func isSeparatelyAuthorizedSource(_ app: [String: Any]) -> Bool { false }
 let emitLock = NSLock()
@@ -167,7 +170,7 @@ func enqueueEnrichment(key: String? = nil, _ work: @escaping () -> Void) { enric
 let enrichmentQueueKey = DispatchSpecificKey<Bool>()
 enrichmentQueue.setSpecific(key: enrichmentQueueKey, value: true)
 var eventTap: Int?
-var dragOrigin: (point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
+var dragOrigin: (occurredAt: Date, point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
 var emitted: [[String: Any]] = []
 func timestamp() -> String { "2026-10-09T00:00:00Z" }
 func nextEventId() -> String { "synthetic-event" }
@@ -240,9 +243,11 @@ let enrichmentQueue = DispatchQueue(label: "native-selection-fixture")
 func enqueueEnrichment(key: String? = nil, _ work: @escaping () -> Void) { enrichmentQueue.async(execute: work) }
 var secure = false
 func secureInputActive() -> Bool { secure }
+let separatelyAuthorizedSourceBundleIds: Set<String> = []
+func weChatRecipients() -> [String: String] { [:] }
 func excludesUnconsentedWeChat(_ app: [String: Any]) -> Bool { false }
 var emitted: [[String: Any]] = []
-func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
   var event = extra; event["kind"] = kind; emitted.append(event)
 }
 ${production("func emitSelectionChanged(", "// MARK: - Accessibility tree snapshots")}
@@ -324,6 +329,8 @@ var snapshotReads = 0
 var switchAppDuringSnapshot = false
 func timestamp() -> String { "2026-10-09T00:00:00Z" }
 func nextEventId() -> String { "synthetic-event" }
+let separatelyAuthorizedSourceBundleIds: Set<String> = []
+func weChatRecipients() -> [String: String] { [:] }
 func excludesUnconsentedWeChat(_ app: [String: Any]) -> Bool { false }
 func applicationEnvelope(_ app: [String: Any]) -> [String: Any] { app }
 func emit(_ payload: [String: Any], expectedSession: UInt64? = nil) { emitted.append(payload) }
@@ -358,4 +365,49 @@ print(String(data: try JSONSerialization.data(withJSONObject: outcomes), encodin
     assert.equal(result[name].emitted, 0, name);
     assert.equal(result[name].baselineCleared, true, name);
   }
+}, 65_000);
+
+test.runIf(process.platform === "darwin")("admits foreground WeChat only for a bound, recording Teach manifest", () => {
+  const policy = production("private let foregroundScopeLock", "func timestamp()")
+    .replaceAll("fm.homeDirectoryForCurrentUser", "fixtureHome")
+    .replaceAll("FileManager.default.homeDirectoryForCurrentUser", "fixtureHome");
+  const result = runSwift(`
+let fixtureHome = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let emitLock = NSLock()
+var historyNativeSessionId = UUID().uuidString
+let separatelyAuthorizedSourceBundleIds: Set<String> = ["com.tencent.xinwechat"]
+${policy}
+let app: [String: Any] = ["bundleId": "com.tencent.xinWeChat"]
+let id = UUID().uuidString.lowercased()
+let fm = FileManager.default
+let folder = fixtureHome.appendingPathComponent(id)
+let streams = fixtureHome.appendingPathComponent(".memmy/computer-history/foreground-streams")
+try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+try fm.createDirectory(at: streams, withIntermediateDirectories: true)
+func put(_ value: Data, _ file: URL) throws {
+  try value.write(to: file)
+  try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+}
+func manifest(_ state: String) throws {
+  let data = try JSONSerialization.data(withJSONObject: ["pluginId": "teach-mode", "id": id, "state": state, "endedAt": NSNull()])
+  try put(data, folder.appendingPathComponent("session.json"))
+}
+setHistoryForegroundScope(history: false, teach: id)
+try manifest("recording")
+let noBinding = excludesUnconsentedWeChat(app)
+try put(Data(folder.path.utf8), streams.appendingPathComponent(historyNativeSessionId))
+try manifest("starting")
+let preflight = excludesUnconsentedWeChat(app)
+try manifest("recording")
+let recipients = weChatRecipients()
+try manifest("finalizing")
+let stopped = excludesUnconsentedWeChat(app)
+try manifest("recording")
+historyNativeSessionId = UUID().uuidString
+let restarted = excludesUnconsentedWeChat(app)
+let result: [String: Any] = ["noBinding": noBinding, "preflight": preflight, "onlyTeach": recipients == ["weChatTeachSession": id],
+  "stopped": stopped, "restarted": restarted, "ordinary": !excludesUnconsentedWeChat(["bundleId": "com.apple.Notes"])]
+print(String(data: try JSONSerialization.data(withJSONObject: result), encoding: .utf8)!)
+`);
+  assert.deepEqual(result, { noBinding: true, preflight: true, onlyTeach: true, stopped: true, restarted: true, ordinary: true });
 }, 65_000);

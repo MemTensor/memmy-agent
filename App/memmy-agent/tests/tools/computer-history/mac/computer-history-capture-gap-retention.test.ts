@@ -71,6 +71,8 @@ describe("capture failures remain retrievable without fabricated activity", () =
     expect(matches[0].matchedTerms).toContain(query);
     expect(matches[0].history.summaryStatus).toBe("pending");
     expect(matches[0].history.markdown).toContain(query);
+    expect(fs.existsSync(segment.historyFile)).toBe(false);
+    (service as unknown as { writeLiveSummary(value: typeof segment): void }).writeLiveSummary(segment);
     expect(fs.readFileSync(segment.historyFile, "utf8")).toContain("无法据此还原具体活动");
   });
 

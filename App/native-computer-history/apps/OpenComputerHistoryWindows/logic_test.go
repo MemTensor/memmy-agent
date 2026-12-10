@@ -40,6 +40,9 @@ func TestTypingSettlesOnceWithoutPerKeyTreeReads(t *testing.T) {
 	if !ok || !full || a.Kind != "keyboard.keydown" || a.Count != 30 || s.typing != nil {
 		t.Fatalf("invalid burst: %+v", a)
 	}
+	if !a.firstObservedAt.Equal(now) {
+		t.Fatal("typing burst lost its earliest occurrence time")
+	}
 	if len(s.pending) != 0 {
 		t.Fatal("burst emitted twice")
 	}
@@ -89,9 +92,9 @@ func TestAccessibilityAndScrollStormsRemainBounded(t *testing.T) {
 		t.Fatalf("change queue unbounded: %d", len(s.pending))
 	}
 	for i := 0; i < 100; i++ {
-		s.add(action{Kind: "mouse.scroll", Window: "1", PID: 1, Delta: 120}, now)
+		s.add(action{Kind: "mouse.scroll", Window: "1", PID: 1, Delta: 120}, now.Add(time.Duration(i)*time.Millisecond))
 	}
-	if len(s.pending) != 2 || s.pending[1].Delta != 12000 {
+	if len(s.pending) != 2 || s.pending[1].Delta != 12000 || !s.pending[1].firstObservedAt.Equal(now) {
 		t.Fatal("scroll events not coalesced")
 	}
 	for i := 0; i < 50; i++ {
@@ -371,5 +374,23 @@ func TestEmbeddedWorkerHasNoScreenshotOrRawKeyboardConversion(t *testing.T) {
 		if !strings.Contains(content, required) {
 			t.Fatalf("worker contract lost: %s", required)
 		}
+	}
+}
+
+func TestCheckpointFlushesTypingBeforeIdleDeadline(t *testing.T) {
+	s := scheduler{}
+	now := time.Now()
+	s.add(action{Kind: "keyboard.keydown", Key: "[typing]", Window: "123", PID: 42}, now)
+	if s.typing == nil {
+		t.Fatal("fixture did not queue typing")
+	}
+	s.flushTyping()
+	a, _, ok := s.next(now)
+	if !ok || a.Kind != "keyboard.keydown" || a.Count != 1 || s.typing != nil {
+		t.Fatal("checkpoint left a pending typing burst")
+	}
+	s.flushTyping()
+	if len(s.pending) != 0 {
+		t.Fatal("repeated checkpoint duplicated an action")
 	}
 }

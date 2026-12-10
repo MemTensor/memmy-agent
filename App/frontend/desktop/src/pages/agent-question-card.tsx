@@ -228,7 +228,8 @@ export function AgentQuestionCard(props: {
   const persistedResponse = props.response?.requestId === props.card.requestId ? props.response : null;
   const completedResponse = persistedResponse ?? submittedResponse;
   const answered = completedResponse != null;
-  const processRecordLabel = props.card.title ?? t("home.question.asked");
+  // The workflow record names the step, not the question; the question itself stays on the card.
+  const processRecordLabel = t("home.question.asked");
   const canSubmit = useMemo(
     () => props.card.questions.every((question) => hasAnswer(draft[question.id])),
     [draft, props.card.questions],
@@ -328,7 +329,7 @@ export function AgentQuestionCard(props: {
   if (props.interrupted || completedResponse?.cancelled || (!answered && props.processView && activeRequestId !== undefined && activeRequestId !== props.card.requestId)) {
     return <div className="agent-question-answer agent-question-answer--interrupted">
       <MessageCircleQuestionMark size={14} aria-hidden="true" />
-      <span>{props.processView ? processRecordLabel : t("home.question.asked")}</span>
+      <span>{processRecordLabel}</span>
     </div>;
   }
 
@@ -346,7 +347,7 @@ export function AgentQuestionCard(props: {
   if (!answered && props.processView && activeRequestId === props.card.requestId) {
     return <div className="agent-question-answer agent-question-answer--review" data-waiting-input-anchor={props.card.requestId}>
       <MessageCircleQuestionMark size={14} aria-hidden="true" />
-      <span>{questionWaitingLabel(props.card.title, language === "en-US")}</span>
+      <span>{questionWaitingLabel(null, language === "en-US")}</span>
     </div>;
   }
   const card = (

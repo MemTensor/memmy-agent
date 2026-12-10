@@ -119,7 +119,7 @@ def _validate_memmy_metadata(metadata: Optional[Dict[str, Any]]) -> Optional[str
     memmy = metadata["memmy"]
     if not memmy:
         return None
-    allowed = {"always", "manualOnly", "requires"}
+    allowed = {"always", "manualOnly", "requires", "displayName", "shortDescription", "userInvocable"}
     unexpected = sorted(set(str(key) for key in memmy) - allowed)
     if unexpected:
         return f"Unexpected metadata.memmy key(s): {', '.join(unexpected)}"
@@ -127,6 +127,13 @@ def _validate_memmy_metadata(metadata: Optional[Dict[str, Any]]) -> Optional[str
         return "metadata.memmy.always must be a boolean"
     if "manualOnly" in memmy and not isinstance(memmy["manualOnly"], bool):
         return "metadata.memmy.manualOnly must be a boolean"
+    if "userInvocable" in memmy and not isinstance(memmy["userInvocable"], bool):
+        return "metadata.memmy.userInvocable must be a boolean"
+    for key in ("displayName", "shortDescription"):
+        if key in memmy and (not isinstance(memmy[key], str) or not memmy[key].strip()):
+            return f"metadata.memmy.{key} must be a non-empty string"
+    if "displayName" in memmy and len(memmy["displayName"].strip()) > 64:
+        return "metadata.memmy.displayName must be at most 64 characters"
     if memmy.get("manualOnly") is True and memmy.get("always") is True:
         return "metadata.memmy.manualOnly and metadata.memmy.always cannot both be true"
     requires = memmy.get("requires")
@@ -134,10 +141,10 @@ def _validate_memmy_metadata(metadata: Optional[Dict[str, Any]]) -> Optional[str
         return None
     if not isinstance(requires, dict):
         return "metadata.memmy.requires must be a mapping"
-    unexpected_requires = sorted(set(str(key) for key in requires) - {"bins", "env"})
+    unexpected_requires = sorted(set(str(key) for key in requires) - {"bins", "env", "tools"})
     if unexpected_requires:
         return f"Unexpected metadata.memmy.requires key(s): {', '.join(unexpected_requires)}"
-    for key in ("bins", "env"):
+    for key in ("bins", "env", "tools"):
         values = requires.get(key)
         if values is None:
             continue

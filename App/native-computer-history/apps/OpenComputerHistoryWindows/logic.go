@@ -19,6 +19,7 @@ const inputSettle = time.Second
 const workerDeadline = 4 * time.Second
 
 var version = "dev"
+var checkpointID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var appIDPattern = regexp.MustCompile(`^win32\.[a-z0-9._-]{1,128}$`)
 var windowIDPattern = regexp.MustCompile(`^[0-9]{1,20}$`)
 
@@ -64,6 +65,8 @@ func rememberOrigin(event map[string]any) {
 // No typed characters, scan codes or raw printable virtual-key codes cross
 // this boundary. A burst is a count plus a small non-text action category.
 type action struct {
+	// Host-only lower bound for all inputs contributing to a coalesced action.
+	firstObservedAt time.Time
 	Kind            string   `json:"kind"`
 	Window          string   `json:"window"`
 	PID             uint32   `json:"pid"`
@@ -104,19 +107,23 @@ func safeKey(vk uint32) (string, uint32) {
 }
 
 type scheduler struct {
-	lastFull time.Time
-	lastPoll time.Time
-	typing   *action
-	typingAt time.Time
-	pending  []action
-	dropped  int
+	lastFull    time.Time
+	lastPoll    time.Time
+	typing      *action
+	typingAt    time.Time
+	pending     []action
+	dropped     int
+	droppedFrom time.Time
 }
 
 func (s *scheduler) add(a action, at time.Time) {
+	if a.Timestamp == "" && a.firstObservedAt.IsZero() {
+		a.firstObservedAt = at // scheduler-generated foreground sample
+	}
 	if a.Kind == "focus.changed" {
 		if s.typing != nil {
+			s.noteDrop(*s.typing, at)
 			s.typing = nil
-			s.dropped++
 		}
 		a.Kind = "accessibility.changed"
 	}
@@ -155,8 +162,8 @@ func (s *scheduler) add(a action, at time.Time) {
 		}
 	}
 	if len(s.pending) >= 16 {
+		s.noteDrop(s.pending[0], time.Now())
 		s.pending = s.pending[1:]
-		s.dropped++
 	}
 	s.pending = append(s.pending, a)
 }
@@ -166,8 +173,8 @@ func (s *scheduler) next(now time.Time) (action, bool, bool) {
 		a := *s.typing
 		s.typing = nil
 		if len(s.pending) >= 16 {
+			s.noteDrop(s.pending[0], now)
 			s.pending = s.pending[1:]
-			s.dropped++
 		}
 		s.pending = append(s.pending, a)
 	}
@@ -180,6 +187,7 @@ func (s *scheduler) next(now time.Time) (action, bool, bool) {
 			return a, false, false
 		}
 		a.Kind = "probe"
+		a.firstObservedAt = now
 	}
 	full := now.Sub(s.lastFull) >= fullTreeInterval &&
 		(a.Kind != "probe" || now.Sub(s.lastFull) >= idleInterval)
@@ -195,6 +203,9 @@ type workerRequest struct {
 	Action      action `json:"action"`
 	Full        bool   `json:"full"`
 	ConsentPath string `json:"consentPath,omitempty"`
+	History     bool   `json:"history"`
+	Teach       string `json:"teach,omitempty"`
+	Nonce       string `json:"nonce,omitempty"`
 }
 type workerResult struct {
 	ID                uint64         `json:"id"`
@@ -400,4 +411,25 @@ func pureSelfTest() error {
 		return fmt.Errorf("typing not coalesced")
 	}
 	return nil
+}
+
+// A boundary must not leave the last typing burst waiting for its idle timer.
+func (s *scheduler) flushTyping() {
+	if s.typing == nil {
+		return
+	}
+	if len(s.pending) >= 16 {
+		s.noteDrop(s.pending[0], time.Now())
+		s.pending = s.pending[1:]
+	}
+	s.pending = append(s.pending, *s.typing)
+	s.typing = nil
+}
+
+func (s *scheduler) noteDrop(a action, at time.Time) {
+	s.dropped++
+	from := actionTime(a, at)
+	if s.droppedFrom.IsZero() || from.Before(s.droppedFrom) {
+		s.droppedFrom = from
+	}
 }

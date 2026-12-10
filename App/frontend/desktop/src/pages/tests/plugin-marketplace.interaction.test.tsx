@@ -84,10 +84,46 @@ describe("live marketplace controller", () => {
     return found;
   }
   async function click(label: string, scope?: ParentNode) { await act(async () => button(label, scope).click()); }
+  async function openDetails(name = "文献综述") {
+    if (!document.querySelector("[role=dialog]")) await click(`查看${name}详情`);
+    return document.querySelector("[role=dialog]")!;
+  }
+  async function openDetailOptions(name = "文献综述") {
+    const detail = await openDetails(name);
+    await click(`${name}更多操作`, detail);
+    return detail;
+  }
 
   function addToChatButton() {
     return container.querySelector('article[aria-label="文献综述"] [aria-label="将文献综述加入对话"]');
   }
+
+  it("prefers the plugin-declared description over an interface-only capability entry", () => {
+    const teach = InstalledPluginSchema.parse({
+      id: "teach-mode", version: "0.5.18-local.8", state: "active", config: {},
+      approvedPermissions: [], lastError: null, createdAt: "2026-11-30T00:00:00Z", updatedAt: "2026-11-30T00:00:00Z",
+      manifest: { apiVersion: "memmy/v1", id: "teach-mode", name: "Teach Mode", version: "0.5.18-local.8",
+        description: "在当前对话中录制你演示的电脑操作，并默认把这段操作整理成可复用技能。",
+        runtime: { adapter: "command" }, permissions: [],
+        capabilities: [
+          { id: "recording", name: "录制控制", description: "对话录制状态条与悬浮控制使用的内部入口，由界面调用。",
+            inputSchema: {}, outputSchema: {}, execution: "request", agentVisible: false },
+          { id: "recording_start", name: "开始录制", description: "开始录制用户接下来的电脑操作。",
+            inputSchema: {}, outputSchema: {}, execution: "request" }
+        ] }
+    });
+    const eligibility = { visible: true, canInstall: true, canUse: true, reason: null };
+    const expectedCopy = {
+      "zh-CN": "在当前对话中录制你演示的电脑操作，并默认把这段操作整理成可复用技能。",
+      "en-US": "Record the computer actions you demonstrate in this conversation and, by default, turn them into a reusable skill."
+    } as const;
+    for (const language of ["zh-CN", "en-US"] as const) {
+      const fromCatalog = marketplacePlugins([{ manifest: teach.manifest, eligibility }], [], language)[0]!;
+      const fromRecord = marketplacePlugins(null, [{ ...teach, eligibility }], language)[0]!;
+      expect(fromCatalog.description).toBe(expectedCopy[language]);
+      expect(fromRecord.description).toBe(fromCatalog.description);
+    }
+  });
 
   it.each(["catalog", "installed"])("localizes official names and descriptions from %s without changing host records", (source) => {
     const review = { ...pending, manifest: { ...pending.manifest, name: "Literature Review" } };
@@ -97,7 +133,7 @@ describe("live marketplace controller", () => {
     const catalog = source === "catalog" ? records.map(({ manifest }) => ({ manifest, eligibility: { visible: true, canInstall: true, canUse: true, reason: null } })) : null;
     const installed = source === "installed" ? records : [];
     const chinese = marketplacePlugins(catalog, installed, "zh-CN");
-    expect(chinese.map(({ name }) => name)).toEqual(["文献综述", "office", "Custom plugin"]);
+    expect(chinese.map(({ name }) => name)).toEqual(["文献综述", "Office", "Custom plugin"]);
     expect(chinese[0].description).toBe("检索论文、整理证据，生成带参考文献的综述初稿。");
     expect(chinese[1].description).toBe("创建和编辑 Word、Excel、PPT 文档，并处理 PDF 文件。");
     expect(chinese[2].description).toBe("Review");
@@ -108,22 +144,79 @@ describe("live marketplace controller", () => {
     if (source === "installed") expect(chinese[0].installed).toBe(review);
   });
 
-  it.each(["list", "details"])("updates from %s and reads back the host version before removing the update action", async (source) => {
+  it("updates from detail options and reads back the host version", async () => {
     records = [{ ...pending, version: "0.5.17", manifest: { ...pending.manifest, version: "0.5.17" }, state: "active" }];
     await render();
-    if (source === "details") await click("查看文献综述详情");
-    await click("更新文献综述", source === "details" ? document.querySelector("[role=dialog]")! : container);
+    const detail = await openDetailOptions();
+    await click("更新至 v0.5.18", detail);
     expect(clients.plugins.update).toHaveBeenCalledExactlyOnceWith("literature-review", "0.5.18");
     expect(clients.plugins.install).not.toHaveBeenCalled();
     expect(clients.plugins.enable).not.toHaveBeenCalled();
     expect(records[0].state).toBe("active");
     expect(container.querySelector('[aria-label="更新文献综述"]')).toBeNull();
     expect(addToChatButton()).not.toBeNull();
-    if (source === "details") {
-      expect(document.querySelector('[role="dialog"]')).toBeNull();
-      await click("查看文献综述详情");
-      expect(document.querySelector(".plugin-marketplace-detail-status")?.textContent).toContain("已安装 · v0.5.18");
-    }
+    const updatedDetail = await openDetailOptions();
+    expect(button("检查更新", updatedDetail).querySelector(".plugin-marketplace-menu-version")?.textContent).toBe("当前版本：0.5.18");
+  });
+
+  it("checks one plugin for updates without installing the discovered release", async () => {
+    records = [{ ...pending, version: "0.5.17", manifest: { ...pending.manifest, version: "0.5.17" }, state: "active" }];
+    clients.plugins.catalog.mockResolvedValueOnce([{ manifest: { ...pending.manifest, version: "0.5.17" },
+      eligibility: { visible: true, canInstall: true, canUse: true, reason: null } }]);
+    await render();
+    expect(container.querySelector('[role="menuitem"]')).toBeNull();
+    const detail = await openDetailOptions();
+    await click("检查更新", detail);
+    expect(clients.account.getSession).toHaveBeenCalledTimes(2);
+    expect(clients.plugins.catalog).toHaveBeenCalledTimes(2);
+    expect(clients.plugins.list).toHaveBeenCalled();
+    expect(clients.plugins.update).not.toHaveBeenCalled();
+    expect(records[0].version).toBe("0.5.17");
+    expect(detail.querySelector("[role=menu]")).toBeNull();
+    expect(document.querySelector<HTMLElement>(".plugin-marketplace-floating-toast")?.textContent).toContain("发现新版本 v0.5.18");
+    expect(detail.querySelector(".plugin-marketplace-floating-toast")).toBeNull();
+    await openDetailOptions();
+    expect(button("检查更新", detail).querySelector(".plugin-marketplace-menu-version")?.textContent).toBe("当前版本：0.5.17");
+    expect(button("更新至 v0.5.18", detail)).toBeTruthy();
+  });
+
+  it("reports a failed manual update check instead of treating it as no update", async () => {
+    records = [{ ...pending, state: "active" }];
+    await render();
+    clients.plugins.catalog.mockRejectedValueOnce(new Error("catalog offline"));
+    const detail = await openDetailOptions();
+    await click("检查更新", detail);
+    expect(document.querySelector<HTMLElement>(".plugin-marketplace-floating-toast .banner-danger")?.textContent).toContain("文献综述");
+    expect(detail.querySelector(".banner-danger")).toBeNull();
+    expect(clients.plugins.update).not.toHaveBeenCalled();
+  });
+
+  it("closes the menu and briefly confirms when the installed version is current", async () => {
+    records = [{ ...pending, state: "active" }];
+    await render();
+    const detail = await openDetailOptions();
+    await click("检查更新", detail);
+    expect(detail.querySelector("[role=menu]")).toBeNull();
+    expect(document.querySelector<HTMLElement>(".plugin-marketplace-floating-toast")?.textContent).toContain("已是最新版本");
+    expect(detail.querySelector(".plugin-marketplace-floating-toast")).toBeNull();
+    expect(detail.querySelector(".banner-danger")).toBeNull();
+    expect(clients.plugins.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing", "ineligible"] as const)("does not call a %s catalog release the latest version", async (availability) => {
+    records = [{ ...pending, version: "0.5.17", manifest: { ...pending.manifest, version: "0.5.17" }, state: "active" }];
+    await render();
+    clients.plugins.catalog.mockResolvedValueOnce(availability === "missing" ? [] : [{
+      manifest: pending.manifest,
+      eligibility: { visible: true, canInstall: false, canUse: false, reason: "entitlement_required" }
+    }]);
+    const detail = await openDetailOptions();
+    await click("检查更新", detail);
+    expect(document.querySelector<HTMLElement>(".plugin-marketplace-floating-toast .banner-danger")?.textContent).toContain("暂时无法确认是否为最新版本");
+    expect(detail.querySelector(".banner-danger")).toBeNull();
+    await openDetailOptions();
+    expect(Array.from(detail.querySelectorAll("[role=menuitem]")).some((item) => item.textContent?.includes("更新至"))).toBe(false);
+    expect(clients.plugins.update).not.toHaveBeenCalled();
   });
 
   it("requests a manual marketplace update on click and shows the queued update until running tasks finish", async () => {
@@ -139,12 +232,13 @@ describe("live marketplace controller", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
       expect(clients.plugins.update).not.toHaveBeenCalled();
       expect(clients.plugins.install).not.toHaveBeenCalled();
-      await click("更新文献综述");
+      const detail = await openDetailOptions();
+      await click("更新至 v0.5.18", detail);
       await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
       expect(container.textContent).toContain("等待更新");
       expect(container.querySelector('[role="status"][aria-label="等待任务完成后更新"]')).not.toBeNull();
-      await click("查看文献综述详情");
-      expect(button("更新文献综述", document.querySelector("[role=dialog]")!).disabled).toBe(true);
+      const busyDetail = await openDetails();
+      expect(button("文献综述更多操作", busyDetail).disabled).toBe(true);
       await act(async () => {
         records = [{ ...records[0], activeCallCount: 0, update: { status: "installing", version: "0.5.18" } }];
         await vi.advanceTimersByTimeAsync(1_000);
@@ -164,7 +258,8 @@ describe("live marketplace controller", () => {
     records = [{ ...pending, version: "0.5.17", state }];
     clients.plugins.update.mockImplementationOnce(async () => { records = [pending]; return pending; });
     await render();
-    await click("更新文献综述");
+    const detail = await openDetailOptions();
+    await click("更新至 v0.5.18", detail);
     expect(clients.plugins.approvePermissions).toHaveBeenCalledExactlyOnceWith(pending.id, pending.manifest.permissions);
     expect(clients.plugins.enable).toHaveBeenCalledTimes(state === "active" ? 1 : 0);
   });
@@ -174,20 +269,19 @@ describe("live marketplace controller", () => {
     let rejectUpdate!: (error: Error) => void;
     clients.plugins.update.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectUpdate = reject; }));
     await render();
-    await click("查看文献综述详情");
-    const initialDialog = document.querySelector("[role=dialog]")!;
-    await act(async () => { button("更新文献综述", initialDialog).click(); button("更新文献综述", initialDialog).click(); });
+    const initialDialog = await openDetailOptions();
+    const updateOption = button("更新至 v0.5.18", initialDialog);
+    await act(async () => { updateOption.click(); updateOption.click(); });
     expect(clients.plugins.update).toHaveBeenCalledTimes(1);
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    await click("查看文献综述详情");
-    const dialog = document.querySelector("[role=dialog]")!;
-    expect(button("更新文献综述", dialog).disabled).toBe(true);
+    const dialog = await openDetails();
+    expect(button("文献综述更多操作", dialog).disabled).toBe(true);
     expect(button("刷新").disabled).toBe(true);
     await act(async () => rejectUpdate(new Error("download failed")));
-    expect(dialog.querySelector("[role=alert]")?.textContent).toContain("操作未完成，请重试");
-    expect(dialog.querySelector(".plugin-marketplace-detail-status")?.textContent).toContain("已安装 · v0.5.17");
-    expect(button("更新文献综述", dialog).disabled).toBe(false);
-    await click("更新文献综述", dialog);
+    expect(dialog.querySelector(".banner-danger")?.textContent).toContain("文献综述更新失败，请重试");
+    expect(button("文献综述更多操作", dialog).disabled).toBe(false);
+    await openDetailOptions();
+    expect(button("检查更新", dialog).querySelector(".plugin-marketplace-menu-version")?.textContent).toBe("当前版本：0.5.17");
+    await click("更新至 v0.5.18", dialog);
     expect(records[0].version).toBe("0.5.18");
     expect(document.querySelector("[role=alert]")).toBeNull();
   });
@@ -225,7 +319,7 @@ describe("live marketplace controller", () => {
       records = [{ ...records[0], state: "failed", lastError: "renderer preparation failed" }];
       await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
       expect(button("刷新").disabled).toBe(false);
-      expect(container.querySelector('[role="alert"]')?.textContent).toContain("操作未完成，请重试");
+      expect(container.querySelector(".banner-danger")?.textContent).toContain("文献综述安装失败，请重试");
       expect(addToChatButton()).toBeNull();
     } finally { vi.useRealTimers(); }
   });
@@ -258,6 +352,15 @@ describe("live marketplace controller", () => {
     expect(container.querySelector('article[aria-label="文献综述"]')).not.toBeNull();
     expect(container.querySelector('article[aria-label="用工合规诊断"]')).not.toBeNull();
     expect(addToChatButton()).not.toBeNull();
+  });
+
+  it("counts and filters only active plugins as installed", async () => {
+    records = [{ ...pending, state: "failed" }, legal];
+    await render();
+    expect(container.textContent).toContain("已安装 (1)");
+    await click("已安装 (1)");
+    expect(container.querySelector('article[aria-label="用工合规诊断"]')).not.toBeNull();
+    expect(container.querySelector('article[aria-label="文献综述"]')).toBeNull();
   });
 
   it("refreshes installed eligibility after account revocation even when the catalog fails", async () => {
@@ -360,22 +463,22 @@ describe("live marketplace controller", () => {
     await click("安装文献综述");
     expect(records[0].state).toBe(stage === "approvePermissions" ? "pending_approval" : "failed");
     expect(addToChatButton()).toBeNull();
-    expect(container.textContent).toContain("操作未完成，请重试");
-    expect(button("重试安装文献综述").disabled).toBe(false);
+    expect(container.textContent).toContain("文献综述安装失败，请重试");
+    expect(button("安装文献综述").disabled).toBe(false);
     if (stage === "approvePermissions") expect(clients.plugins.enable).not.toHaveBeenCalled();
 
-    await click("重试安装文献综述");
+    await click("安装文献综述");
     expect(clients.plugins.install).toHaveBeenCalledTimes(1);
     expect(clients.plugins.approvePermissions).toHaveBeenCalledTimes(2);
     expect(records[0].state).toBe("active");
     expect(addToChatButton()).not.toBeNull();
-    expect(container.textContent).not.toContain("操作未完成");
+    expect(container.textContent).not.toContain("安装失败");
   });
 
   it("completes a historical pending installation without another install request", async () => {
     records = [pending];
     await render();
-    await click("重试安装文献综述");
+    await click("安装文献综述");
     expect(clients.plugins.install).not.toHaveBeenCalled();
     expect(clients.plugins.approvePermissions).toHaveBeenCalledExactlyOnceWith("literature-review", pending.manifest.permissions);
     expect(clients.plugins.enable).toHaveBeenCalledExactlyOnceWith("literature-review");
@@ -437,7 +540,8 @@ describe("live marketplace controller", () => {
     await render();
     expect(container.textContent).toContain("无法读取模型配置");
     expect(container.textContent).not.toContain("配置官方模型");
-    await click("文献综述更多操作"); await click("卸载");
+    const detail = await openDetailOptions();
+    await click("卸载", detail);
     await click("卸载", document.querySelector("[role=dialog]")!);
     expect(clients.plugins.uninstall).toHaveBeenCalledWith("literature-review");
     expect(button("安装文献综述").disabled).toBe(false);
@@ -459,8 +563,8 @@ describe("live marketplace controller", () => {
     const legalCard = container.querySelector('article[aria-label="用工合规诊断"]')!;
     expect(legalCard).not.toBeNull();
     expect(legalCard.querySelector(".plugin-marketplace-icon--legal")).not.toBeNull();
-    await click("用工合规诊断更多操作");
-    await click("卸载");
+    const detail = await openDetailOptions("用工合规诊断");
+    await click("卸载", detail);
     await click("卸载", document.querySelector("[role=dialog]")!);
 
     expect(clients.plugins.uninstall).toHaveBeenCalledWith("legal-labor");
@@ -473,8 +577,14 @@ describe("live marketplace controller", () => {
     expect(container.querySelector('article[aria-label="用工合规诊断"] [aria-label="将用工合规诊断加入对话"]')).not.toBeNull();
   });
 
-  it("adds the plugin command to the current chat composer and opens the chat", async () => {
-    records = [{ ...pending, state: "active" }];
+  it("replaces the current chat draft with the declared capability command", async () => {
+    records = [{
+      ...pending, state: "active",
+      manifest: {
+        ...pending.manifest,
+        commands: [{ command: "/review", name: "Review", description: "Create a review", capabilityId: "review" }]
+      }
+    }];
     context.state.agent = {
       currentChatId: "chat-1",
       newChatRequestId: 3,
@@ -485,13 +595,32 @@ describe("live marketplace controller", () => {
     expect(context.dispatch).toHaveBeenCalledWith({
       type: "agent/composerDraftUpdated",
       scopeKey: "chat-1",
-      value: "/literature-review  比较两篇论文"
+      value: "/review  "
+    });
+    expect(context.dispatch).toHaveBeenCalledWith({ type: "navigation/changed", path: "/main" });
+  });
+
+  it("starts the request with the plugin's own sentence when the composer is empty", async () => {
+    records = [{
+      ...pending, state: "active",
+      manifest: {
+        ...pending.manifest,
+        commands: [{ command: "/review", name: "Review", description: "Create a review", capabilityId: "review", agentSkillId: "review" }]
+      }
+    }];
+    context.state.agent = { currentChatId: "chat-empty", newChatRequestId: 0, composerDraftsByScope: {} };
+    await render();
+    await click("将文献综述加入对话");
+    expect(context.dispatch).toHaveBeenCalledWith({
+      type: "agent/composerDraftUpdated",
+      scopeKey: "chat-empty",
+      value: "/review  使用文献综述帮我完成："
     });
     expect(context.dispatch).toHaveBeenCalledWith({ type: "navigation/changed", path: "/main" });
   });
 
   it.each([
-    ["zh-CN", "将office加入对话", "使用 Office 插件帮我制作办公文档。先根据我的需求确定文件格式，再生成、检查并交付文件。"],
+    ["zh-CN", "将Office加入对话", "使用 Office 插件帮我制作办公文档。先根据我的需求确定文件格式，再生成、检查并交付文件。"],
     ["en-US", "Add Office to chat", "Use the Office plugin to help me create office documents. First determine the file format from my requirements, then generate, check, and deliver the files."]
   ] as const)("adds the localized Office prompt to the current chat in %s", async (language, label, draft) => {
     records = [{ ...pending, id: "office", state: "active", manifest: { ...pending.manifest, id: "office", name: "Office" } }];
@@ -513,9 +642,70 @@ describe("live marketplace controller", () => {
     // No section-wide login wall: the catalog stays visible and gating is per plugin.
     expect(container.textContent).not.toContain("请先登录");
     expect(container.querySelector("article")).not.toBeNull();
-    expect(button("登录后使用文献综述")).toBeTruthy();
-    await click("登录后使用文献综述");
+    expect(button("安装文献综述")).toBeTruthy();
+    await click("安装文献综述");
     expect(context.dispatch).toHaveBeenCalledWith({ type: "navigation/changed", path: "/welcome" });
     expect(clients.plugins.install).not.toHaveBeenCalled();
+  });
+
+  it("shows a plugin list failure as a danger banner", async () => {
+    clients.plugins.list.mockRejectedValue(new Error("offline"));
+    await render();
+    const banner = container.querySelector<HTMLElement>(".banner-danger")!;
+    expect(banner.textContent).toContain("插件列表加载失败");
+  });
+
+  it("shows catalog and model reminders as warnings instead of errors", async () => {
+    clients.plugins.catalog.mockRejectedValue(new Error("catalog unavailable"));
+    clients.config.getModelConfig.mockRejectedValue(new Error("offline"));
+    await render();
+    const banners = Array.from(container.querySelectorAll<HTMLElement>(".banner"));
+    expect(banners).toHaveLength(2);
+    expect(banners.every((banner) => banner.className.includes("banner-warning"))).toBe(true);
+    expect(container.querySelector(".banner-danger")).toBeNull();
+    expect(container.textContent).toContain("远程插件目录暂不可用");
+    expect(container.textContent).toContain("无法读取模型配置");
+  });
+
+  it("keeps the catalog reminder out of the plugin detail", async () => {
+    records = [{ ...pending, state: "active" }];
+    clients.plugins.catalog.mockRejectedValueOnce(new Error("catalog unavailable"));
+    await render();
+    await click("刷新");
+    await click("查看文献综述详情");
+    const dialog = document.querySelector("[role=dialog]")!;
+    expect(dialog.querySelector(".banner")).toBeNull();
+    expect(dialog.textContent).not.toContain("远程插件目录暂不可用");
+  });
+
+  it("names a failed uninstall as an uninstall", async () => {
+    records = [{ ...pending, state: "active" }];
+    clients.plugins.uninstall.mockRejectedValueOnce(new Error("uninstall failed"));
+    await render();
+    const detail = await openDetailOptions();
+    await click("卸载", detail);
+    await click("卸载", document.querySelector("[role=dialog]")!);
+    expect(container.querySelector<HTMLElement>(".banner-danger")?.textContent).toContain("文献综述卸载失败，请重试");
+    expect(container.textContent).not.toContain("安装失败");
+    expect(container.textContent).not.toContain("更新失败");
+  });
+
+  it("carries the declared icon from the manifest into the catalog model", () => {
+    const manifest = {
+      ...pending.manifest,
+      commands: [
+        { command: "/review", name: "Review", description: "Create a review", capabilityId: "review" },
+        { command: "/digest", name: "Digest", description: "Digest papers", capabilityId: "review", icon: "book-open" }
+      ]
+    };
+    const eligibility = { visible: true, canInstall: true, canUse: true, reason: null };
+    const fromCatalog = marketplacePlugins([{ manifest, eligibility }], [], "zh-CN")[0]!;
+    const record = InstalledPluginSchema.parse({ ...pending, manifest });
+    const fromRecord = marketplacePlugins(null, [{ ...record, eligibility }], "zh-CN")[0]!;
+    for (const plugin of [fromCatalog, fromRecord]) {
+      // The first command that declares an icon wins, not the first command overall.
+      expect(plugin.icon).toBe("book-open");
+    }
+    expect(marketplacePlugins([{ manifest: pending.manifest, eligibility }], [], "zh-CN")[0]!.icon).toBeUndefined();
   });
 });

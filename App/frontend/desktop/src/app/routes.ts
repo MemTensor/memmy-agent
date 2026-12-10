@@ -15,6 +15,7 @@ export type AppRoutePath =
   | "/onboarding"
   | "/main"
   | "/pet"
+  | "/plugins"
   | "/tools"
   | "/memory"
   | "/knowledge"
@@ -74,6 +75,7 @@ export const routeTable: Record<AppRoutePath, AppRouteDefinition> = {
   "/onboarding": { path: "/onboarding", navKey: "nav.onboarding", requiresBootstrap: true },
   "/main": { path: "/main", navKey: "nav.chat", requiresBootstrap: true },
   "/pet": { path: "/pet", navKey: "nav.pet", requiresBootstrap: true },
+  "/plugins": { path: "/plugins", navKey: "nav.plugins", requiresBootstrap: true },
   "/tools": { path: "/tools", navKey: "nav.tools", requiresBootstrap: true },
   "/memory": { path: "/memory", navKey: "nav.memory", requiresBootstrap: true },
   "/knowledge": { path: "/knowledge", navKey: "nav.knowledge", requiresBootstrap: true },
@@ -767,7 +769,7 @@ export function resolveSettingsExitRoute(history: readonly AppRoutePath[]): AppR
 }
 
 function isRestorableRoute(path: AppRoutePath): boolean {
-  return path === "/main" || path === "/pet" || path === "/tools" || path === "/memory" || path === "/memory-sources" || SETTINGS_ROUTES.has(path);
+  return path === "/main" || path === "/pet" || path === "/tools" || path === "/plugins" || path === "/memory" || path === "/memory-sources" || SETTINGS_ROUTES.has(path);
 }
 
 function isPostOnboardingRoute(path: AppRoutePath): boolean {

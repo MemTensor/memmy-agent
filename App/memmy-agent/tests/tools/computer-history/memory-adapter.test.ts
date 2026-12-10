@@ -12,7 +12,7 @@ test("passive History only reaches Memory after opt-in, and deletion survives re
   roots.push(root);
   let enabled = false;
   const entry: HistoryEvidence = {
-    id: "2026-09-27T10-00-00-10min-summary", title: "Release note", summary: "Drafted the release note in the editor.", content: "Wrote release note",
+    id: "2026-09-27T10-00-00-10min-summary", title: "Release note", summary: "Drafted the release note in the editor.", content: "Wrote release note", sourceDigest: "a".repeat(64),
     revision: "2026-09-27T10:10:00.000Z", startedAt: "2026-09-27T10:00:00.000Z",
     endedAt: "2026-09-27T10:10:00.000Z", applications: ["win32.notepad"],
   };
@@ -36,6 +36,8 @@ test("passive History only reaches Memory after opt-in, and deletion survives re
   await adapter.close();
 
   const resumed = make();
+  expect(resumed.evidenceRevision(entry.id, entry.revision, "a".repeat(64))).toBe(entry.revision);
+  expect(resumed.evidenceRevision(entry.id, entry.revision, "b".repeat(64))).toBe("2026-09-27T10:10:00.001Z");
   await resumed.flushNow();
   expect(sent).toHaveLength(1);
   resumed.remove(entry.id);
@@ -67,6 +69,38 @@ test("a pre-upgrade sync state recovers the Memory ID without duplicating eviden
   await adapter.flushNow();
   expect(calls).toBe(1);
   expect(adapter.memoryIdFor(id)).toBe("existing-memory");
+  await adapter.close();
+});
+
+test("upgrades a digestless receipt once and journals the new input before a retry", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "history-memory-upgrade-"));
+  roots.push(root);
+  const id = "2026-09-27T10-00-00-10min-summary";
+  const revision = "2026-09-27T10:10:00.000Z";
+  const next = "2026-09-27T10:10:00.001Z";
+  const digest = "c".repeat(64);
+  const file = path.join(root, "memory-sync-state.json");
+  writeFileSync(file, JSON.stringify({ synced: { [id]: revision }, memoryIds: { [id]: "memory" }, deleted: {} }));
+  const sent: string[] = [];
+  const make = (): HistoryMemoryAdapter => new HistoryMemoryAdapter({ historyDirectory: root,
+    enabled: () => true, userId: () => "local-user",
+    listEvidence: () => [{ id, title: "Notes", content: "Changed activity", sourceDigest: digest,
+      revision: adapter.evidenceRevision(id, revision, digest), startedAt: revision, endedAt: revision, applications: [] }],
+    post: async payload => {
+      sent.push(payload.revision!);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ pendingUpserts: { [id]: next }, sourceDigests: { [id]: digest } });
+      if (sent.length === 1) throw new Error("interrupted");
+      return { id: "memory" };
+    },
+  });
+  let adapter = make();
+  await adapter.flushNow();
+  await adapter.close();
+  adapter = make();
+  await adapter.flushNow();
+  await adapter.flushNow();
+  expect(sent).toEqual([next, next]);
+  expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ synced: { [id]: next }, pendingUpserts: {} });
   await adapter.close();
 });
 
@@ -335,4 +369,66 @@ test("switching off Memory sync during an upload stops later uploads and retract
   expect(actions).toEqual(["upsert:first-10min-summary", "delete:first-10min-summary"]);
   expect(adapter.memoryIdFor("first-10min-summary")).toBeUndefined();
   await adapter.close();
+});
+
+test("delivers current L1 results in bounded background batches without persisting prose", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "history-l1-pages-"));
+  roots.push(root);
+  const ids = Array.from({ length: 405 }, (_, i) => "source-" + i);
+  const revision = "2026-11-01T12:00:00.000Z";
+  const pairs = (value: (id: string) => string) => Object.fromEntries(ids.map(id => [id, value(id)]));
+  const file = path.join(root, "memory-sync-state.json");
+  const before = JSON.stringify({ namespaceUserId: "fixture", synced: pairs(() => revision),
+    memoryIds: pairs(id => "memory-" + id), deleted: {}, deleteAck: {} });
+  writeFileSync(file, before);
+  const changedLink = ids[404];
+  const delivered = new Map<string, { title: string; text: string }>();
+  const batchSizes: number[] = [];
+  const adapter = new HistoryMemoryAdapter({ historyDirectory: root, enabled: () => true, listEvidence: () => [],
+    post: async () => { throw new Error("read-only test"); },
+    onSummaries: batch => { for (const [id, value] of batch) delivered.set(id, value); },
+    status: async ({ sourceRecordIds }) => {
+      batchSizes.push(sourceRecordIds.length);
+      return { evidence: sourceRecordIds.map(id => ({ sourceRecordId: id, id: id === changedLink ? "new-memory-id" : "memory-" + id, status: "activated",
+        l1Summary: { revision, title: id, text: "Processed " + id } })), skills: [] };
+    },
+  });
+  try {
+    await adapter.flushNow();
+    // A relink is confirmed before its first summary is accepted.
+    expect(delivered.has(changedLink)).toBe(false);
+    for (let round = 0; round < 4; round++) await adapter.flushNow();
+    expect(batchSizes.every(size => size <= 200)).toBe(true);
+    for (const id of ids) expect(delivered.get(id)).toMatchObject({ revision, title: id, text: "Processed " + id });
+    expect(readFileSync(file, "utf8")).not.toContain("Processed ");
+  } finally { await adapter.close(); }
+});
+
+test("polls a legacy rollup with its parents without starving other status pages", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "history-status-families-"));
+  roots.push(root);
+  const revision = "2026-11-01T12:00:00.000Z";
+  const rollup = "window-6h-summary";
+  const parent = "parent-10min-summary";
+  const ids = Array.from({ length: 600 }, (_, i) => i === 0 ? rollup : i === 300 ? parent : "other-" + i);
+  writeFileSync(path.join(root, "memory-sync-state.json"), JSON.stringify({
+    synced: Object.fromEntries(ids.map(id => [id, revision])), deleted: {},
+    memoryIds: Object.fromEntries(ids.map(id => [id, "mem-" + id])),
+  }));
+  const pages: string[][] = [];
+  const adapter = new HistoryMemoryAdapter({ historyDirectory: root, enabled: () => true,
+    listEvidence: () => [{ id: rollup, revision, title: "Rollup", content: "Activity", startedAt: revision,
+      endedAt: revision, applications: [], parentSourceRecordIds: [parent] }],
+    status: async ({ sourceRecordIds }) => {
+      pages.push(sourceRecordIds);
+      return { skills: [], evidence: sourceRecordIds.map(id => ({ sourceRecordId: id, id: "mem-" + id,
+        status: "activated", l1Summary: { revision, title: "Title", text: "Summary" } })) };
+    },
+  });
+  try {
+    for (let cycle = 0; cycle < 8; cycle++) await adapter.flushNow();
+    expect(pages.every(page => page.length <= 200)).toBe(true);
+    expect(new Set(pages.flat()).size).toBe(600);
+    expect(pages.some(page => page.includes(rollup) && page.includes(parent))).toBe(true);
+  } finally { await adapter.close(); }
 });

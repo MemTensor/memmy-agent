@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, beforeEach, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { nativePrivacyFixture } from "./native-privacy-fixture.js";
 
 const helper = vi.hoisted(() => ({
@@ -49,6 +49,13 @@ vi.mock("node:child_process", async () => {
   };
 });
 
+// Reuse the synthetic native stream for both standalone and subscribed writers.
+vi.mock("../../../../src/tools/desktop-capture/native-observer-input.js", async () => {
+  const { spawn } = await import("node:child_process");
+  return { subscribeNativeObserver: () => spawn("fixture") };
+});
+
+import { runDemonstration } from "../../../../src/tools/plugin-host/record-demonstration.js";
 import { run } from "../../../../src/tools/computer-history/mac/record-human-history.js";
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -68,6 +75,7 @@ afterEach(() => {
       if (!original.includes(listener)) process.removeListener(signal, listener);
     }
   }
+  vi.unstubAllEnvs();
   Object.defineProperty(process, "platform", platform);
   fs.rmSync(directory, { recursive: true, force: true });
 });
@@ -81,7 +89,7 @@ const third = { mode: "diffFromPrevious", windowKey: full.windowKey, text: "+ AX
 const firstTree = { ...full, text: `${full.text}\n${first.text.slice(2)}` };
 const secondTree = { ...full, text: `${firstTree.text}\n${second.text.slice(2)}` };
 const thirdTree = { ...full, text: `${secondTree.text}\n${third.text.slice(2)}` };
-async function record(policy?: unknown, { screenshots = false, flags = [] as string[] } = {}) {
+async function record(policy?: unknown, { screenshots = false, flags = [] as string[], recorder = run } = {}) {
   const output = path.join(directory, "events.jsonl");
   const args = ["node", "test", "--out", output, ...flags];
   if (!screenshots) args.push("--no-screenshots");
@@ -90,7 +98,7 @@ async function record(policy?: unknown, { screenshots = false, flags = [] as str
     fs.writeFileSync(settingsFile, JSON.stringify(policy));
     args.push("--observation-settings", settingsFile);
   }
-  await run(args);
+  await recorder(args);
   return fs.readFileSync(output, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 }
 
@@ -395,4 +403,242 @@ test("a failed final authorization invalidates an already committed baseline", a
   const events = await record(allow, { screenshots: true });
   assert.deepEqual(events.filter((event) => event.ax).map((event) => event.ax), [full, firstTree]);
   assert.equal(events.filter((event) => event.eventType === "mouse_click").length, 1);
+});
+
+test("assigns buffered events to exactly one file across consecutive writer checkpoints", async () => {
+  const ids = ["2026-11-25T01-00-00Z", "2026-11-25T01-10-00Z", "2026-11-25T01-20-00Z"];
+  const outputs = ids.map(id => {
+    const dir = path.join(directory, id);
+    fs.mkdirSync(dir);
+    return path.join(dir, "events.jsonl");
+  });
+  const control = new PassThrough();
+  const previous = Object.getOwnPropertyDescriptor(process, "stdin")!;
+  vi.stubEnv("MEMMY_HISTORY_CONTINUOUS_OUTPUT", "1");
+  Object.defineProperty(process, "stdin", { configurable: true, value: control });
+  helper.events = ["alpha", "bravo", "charlie"].map(text => ({ kind: "keyboard.text_input", app,
+    keyboard: { text }, timestamp: new Date().toISOString() }));
+  helper.afterEvent = index => {
+    if (index < 2) control.write(JSON.stringify({ kind: "rotate", id: `00000000-0000-0000-0000-00000000000${index}`,
+      title: ids[index + 1], eventsFile: outputs[index + 1] }) + "\n");
+  };
+  try {
+    await run(["node", "test", "--out", outputs[0], "--no-screenshots", "--capture-text"]);
+    for (const [index, output] of outputs.entries()) {
+      const rows = fs.readFileSync(output, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.equal(rows.filter(row => row.recordType === "human_history_metadata").length, 1);
+      assert.deepEqual(rows.filter(row => row.eventType === "text_input").map(row => row.details.text),
+        [["alpha", "bravo", "charlie"][index]]);
+      if (index > 0) assert.equal(rows[1].details.checkpointId, `00000000-0000-0000-0000-00000000000${index - 1}`);
+    }
+  } finally {
+    Object.defineProperty(process, "stdin", previous);
+    control.destroy();
+    vi.unstubAllEnvs();
+  }
+});
+
+test.each([
+  { stage: "candidate sync", failedSyncs: [1], failRollback: false, switched: false },
+  { stage: "candidate sync and first rollback", failedSyncs: [1], failRollback: true, switched: false },
+  { stage: "old file sync", failedSyncs: [2], failRollback: false, switched: true },
+  { stage: "old file sync twice", failedSyncs: [2, 3], failRollback: false, switched: true },
+])("retries $stage without duplicating checkpoint records or losing events", async ({ failedSyncs, failRollback, switched }) => {
+  const outputs = ["2026-11-25T01-00-00Z", "2026-11-25T01-10-00Z"].map(id => {
+    const dir = path.join(directory, id);
+    fs.mkdirSync(dir);
+    return path.join(dir, "events.jsonl");
+  });
+  const existing = JSON.stringify({ recordType: "existing_evidence" }) + "\n";
+  fs.writeFileSync(outputs[1], existing);
+  const control = new PassThrough();
+  const previous = Object.getOwnPropertyDescriptor(process, "stdin")!;
+  vi.stubEnv("MEMMY_HISTORY_CONTINUOUS_OUTPUT", "1");
+  Object.defineProperty(process, "stdin", { configurable: true, value: control });
+  const fsync = fs.fsyncSync;
+  let syncCount = 0;
+  vi.spyOn(fs, "fsyncSync").mockImplementation(fd => {
+    if (failedSyncs.includes(++syncCount)) {
+      fs.appendFileSync(outputs[0], JSON.stringify({ recordType: "concurrent_browser_event" }) + "\n");
+      throw Object.assign(new Error("injected sync failure"), { code: "EIO" });
+    }
+    fsync(fd);
+  });
+  if (failRollback) vi.spyOn(fs, "truncateSync").mockImplementationOnce(() => { throw new Error("injected rollback failure"); });
+  const ids = [0, 1, 2].map(index => `00000000-0000-0000-0000-00000000000${index}`);
+  helper.events = ["alpha", "bravo", "charlie", "delta"].map(text => ({ kind: "keyboard.text_input", app,
+    keyboard: { text }, timestamp: new Date().toISOString() }));
+  helper.afterEvent = index => {
+    if (index < ids.length) control.write(JSON.stringify({ kind: "rotate", id: ids[index],
+      title: "next", eventsFile: outputs[1] }) + "\n");
+  };
+  try {
+    await run(["node", "test", "--out", outputs[0], "--no-screenshots", "--capture-text"]);
+    const results = vi.mocked(console.log).mock.calls.map(([line]) => String(line))
+      .filter(line => line.startsWith("[recorder-rotation] ")).map(line => JSON.parse(line.slice("[recorder-rotation] ".length)));
+    assert.deepEqual(results, ids.map((id, index) => index < failedSyncs.length
+      ? { id, complete: false, ...(switched ? { retrySync: true } : {}) } : { id, complete: true }));
+    const [old, next] = outputs.map(file => fs.readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line)));
+    assert.equal(old.filter(row => row.recordType === "concurrent_browser_event").length, failedSyncs.length);
+    assert.deepEqual(old.filter(row => row.eventType === "text_input").map(row => row.details.text), switched ? ["alpha"] : ["alpha", "bravo"]);
+    assert.equal(next.filter(row => row.eventType === "text_input").map(row => row.details.text).join(""), switched ? "bravocharliedelta" : "charliedelta");
+    assert.equal(next[0].recordType, "existing_evidence");
+    assert.equal(next.filter(row => row.recordType === "human_history_metadata").length, 1);
+    const committedId = switched ? ids[0] : ids[1];
+    assert.deepEqual(old.filter(row => row.eventType === "recording_stopped").map(row => row.details.checkpointId), [committedId]);
+    assert.equal(old.filter(row => row.eventType).at(-1).eventType, "recording_stopped");
+    assert.deepEqual(next.filter(row => row.eventType === "recording_started").map(row => row.details.checkpointId), [committedId]);
+  } finally {
+    Object.defineProperty(process, "stdin", previous);
+    control.destroy();
+    vi.unstubAllEnvs();
+  }
+});
+
+test.each([
+  ["local", "reservation"], ["native", "reservation"], ["local", "marker"], ["native", "marker"],
+  ["native", "repair failure"],
+])("preserves neighboring events across a %s rotation with a short %s write", async (mode, fault) => {
+  const { createRecorderWriter } = await import("../../../../src/tools/computer-history/core/recorder-writer.js");
+  const [old, next] = ["2026-11-25T01-00-00Z", "2026-11-25T01-10-00Z"].map(id => {
+    const dir = path.join(directory, id);
+    fs.mkdirSync(dir);
+    return path.join(dir, "events.jsonl");
+  });
+  const stop = vi.fn((): never => { throw new Error("recorder stopped"); });
+  const writer = createRecorderWriter(old, { metadata: () => ({ title: "next" }), flushPending: async () => {},
+    onSegmentChanged() {}, onUnrecoverableWrite: stop });
+  writer.append({ click: "before" });
+  const command = { kind: "rotate" as const, id: "00000000-0000-0000-0000-000000000001", title: "next", eventsFile: next };
+  const rotate = async () => {
+    if (mode === "native") return writer.nativeRotation(command, new Date().toISOString(), () => "a".repeat(32))
+      .then(() => true, () => false);
+    return new Promise<boolean>(resolve => writer.checkpoint(command, ack => resolve(ack.complete)));
+  };
+  const write = fs.writeSync;
+  const browser = (name: string) => fs.appendFileSync(old, JSON.stringify({ browser: name }) + "\n");
+  const spy = vi.spyOn(fs, "writeSync").mockImplementation((...args: any[]) => {
+    const [fd, data, , length, position] = args;
+    if (Buffer.isBuffer(data) && data[0] === 0x09) {
+      browser("before reservation");
+      if (fault === "reservation") {
+        const partial = write(fd, data, 0, Math.floor(data.length / 2));
+        browser("during repair");
+        return partial;
+      }
+    }
+    if (fault === "repair failure" && Buffer.isBuffer(data) && data[0] === 0x20) throw new Error("repair failed");
+    if (Buffer.isBuffer(data) && data.includes("recording_stopped") && typeof position === "number") {
+      const partial = write(fd, data, 0, Math.floor(length / 2), position);
+      browser("during repair");
+      return partial;
+    }
+    return Reflect.apply(write, fs, args);
+  });
+  expect(await rotate()).toBe(false);
+  spy.mockRestore();
+  if (fault === "repair failure") {
+    expect(stop).toHaveBeenCalledOnce();
+    expect(fs.statSync(next).size).toBe(0);
+    const lines = fs.readFileSync(old, "utf8").trimEnd().split("\n");
+    expect(JSON.parse(lines[0]!)).toEqual({ click: "before" });
+    expect(JSON.parse(lines[1]!)).toEqual({ browser: "before reservation" });
+    expect(JSON.parse(lines.at(-1)!)).toEqual({ browser: "during repair" });
+    return;
+  }
+  expect(stop).not.toHaveBeenCalled();
+  writer.append({ click: "after failure" });
+  expect(await rotate()).toBe(true);
+  writer.append({ click: "after retry" });
+  const rows = (file: string) => fs.readFileSync(file, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  expect(rows(old)).toEqual([{ click: "before" }, { browser: "before reservation" }, { browser: "during repair" },
+    { click: "after failure" }, expect.objectContaining({ eventType: "recording_stopped" })]);
+  expect(rows(next)).toEqual([{ title: "next" }, expect.objectContaining({ eventType: "recording_started" }), { click: "after retry" }]);
+});
+
+test.each([false, true])("filters the two consumers before their first event write (demonstration=%s)", async demonstration => {
+  vi.stubEnv("MEMMY_HOME", directory);
+  helper.events = [
+    ["com.alibaba.DingTalkMac", "dingfixture"],
+    ["com.microsoft.VSCode", "editorfixture"],
+    ["test.explicitly-excluded", "excludedfixture"],
+    ["com.tencent.xinWeChat", "unconsentedfixture"],
+  ].map(([bundleIdentifier, marker]) => ({ kind: "mouse.click", app: { ...app, bundleIdentifier },
+    mouse: { target: { role: "AXButton", title: marker } } }));
+  helper.events.push({ kind: "mouse.click", app: { ...app, bundleIdentifier: "com.google.Chrome" },
+    window: { browser: true, url: "https://excluded.example/" }, mouse: { target: { role: "AXButton", title: "websitefixture" } } });
+  const policy = { observation: { defaultApplicationBehavior: "do_not_observe", defaultURLBehavior: "observe", rules: [
+    { scope: "app", bundleID: "com.alibaba.DingTalkMac", behavior: "observe" },
+    { scope: "app", bundleID: "test.explicitly-excluded", behavior: "do_not_observe" },
+    { scope: "app", bundleID: "com.google.Chrome", behavior: "observe" },
+    { scope: "url", urlDomain: "excluded.example", behavior: "do_not_observe" },
+  ] } };
+  const now = Date.now();
+  helper.events.forEach(event => { event.occurredAtMs = now; });
+  const records = await record(policy, { recorder: demonstration ? runDemonstration : run,
+    flags: demonstration ? ["--consented-at", new Date(now - 1).toISOString()] : [] });
+  const apps = records.filter(e => e.eventType === "mouse_click").map(e => e.application.bundleId);
+  expect(apps).toEqual(demonstration ? ["com.alibaba.DingTalkMac", "com.microsoft.VSCode", "test.explicitly-excluded", "com.google.Chrome"] : ["com.alibaba.DingTalkMac"]);
+  expect(JSON.stringify(records).includes("websitefixture")).toBe(demonstration);
+  expect(JSON.stringify(records)).not.toContain("unconsentedfixture");
+});
+
+test("excludes late, unproven and same-millisecond inputs before the first Teach write", async () => {
+  const consent = Date.now() - 100;
+  const cases = [["old", consent - 1], ["equal", consent], ["unknown", undefined],
+    ["bad", "invalid"], ["after", consent + 1]] as const;
+  helper.events = cases.map(([marker, occurredAtMs]) => ({ kind: "mouse.click", app,
+    timestamp: new Date().toISOString(), occurredAtMs, mouse: { target: { role: "AXButton", title: marker } } }));
+  const output = path.join(directory, "events.jsonl");
+  const observed: string[] = [];
+  helper.afterEvent = () => { observed.push(fs.readFileSync(output, "utf8")); };
+  await expect(record(undefined, { recorder: runDemonstration })).rejects.toThrow("consent time");
+  await record(undefined, { recorder: runDemonstration, flags: ["--consented-at", new Date(consent).toISOString()] });
+  expect(observed).toHaveLength(cases.length);
+  for (const content of observed) {
+    for (const [marker] of cases.slice(0, -1)) expect(content).not.toContain(JSON.stringify(marker));
+  }
+  expect(observed.at(-1)).toContain('"after"');
+});
+
+test("keeps delayed pre-consent keys out of a post-consent text burst", async () => {
+  const consent = Date.now() - 100;
+  const target = { role: "AXTextArea", description: "Editor" };
+  helper.events = [["BEFORE_CONSENT", consent - 1], ["after", consent + 1]].map(([text, occurredAtMs]) =>
+    ({ kind: "keyboard.text_input", app, timestamp: new Date().toISOString(), occurredAtMs, keyboard: { text, target } }));
+  const records = await record(undefined, { recorder: runDemonstration,
+    flags: ["--capture-text", "--consented-at", new Date(consent).toISOString()] });
+  expect(records.filter(event => event.eventType === "text_input").map(event => event.details.text)).toEqual(["after"]);
+  expect(JSON.stringify(records)).not.toContain("BEFORE_CONSENT");
+});
+
+test("assigns late Teach actions to their native operation time, using release time for a drag", async () => {
+  const began = Date.now() - 500;
+  const timestamp = new Date().toISOString();
+  helper.events = [
+    { kind: "mouse.click", mouse: { target: { role: "AXButton" } } },
+    { kind: "mouse.drag", completedAtMs: began + 50, mouse: { origin: {}, destination: {} } },
+    { kind: "keyboard.shortcut", keyboard: { keyEquivalent: "s", modifiers: ["cmd"] } },
+    { kind: "keyboard.text_input", keyboard: { text: "sample" } },
+  ].map(event => ({ ...event, app, occurredAtMs: began, timestamp }));
+  const records = await record(undefined, { recorder: runDemonstration,
+    flags: ["--capture-text", "--consented-at", new Date(began - 1).toISOString()] });
+  for (const [type, at] of [["mouse_click", began], ["mouse_drag", began + 50], ["key_press", began], ["text_input", began]] as const) {
+    expect(records.find(row => row.eventType === type)?.timestamp).toBe(new Date(at).toISOString());
+  }
+});
+
+test("writes only this Teach session's authorized foreground WeChat content without CH consent", async () => {
+  vi.stubEnv("MEMMY_HOME", directory);
+  const at = Date.now() - 10;
+  helper.events = [path.basename(directory), "previous-session", undefined].map((id, i) => ({
+    kind: "window.changed", app: { bundleIdentifier: "com.tencent.xinWeChat" },
+    weChatTeachSession: id, occurredAtMs: at, timestamp: new Date(at).toISOString(),
+    ax: { ...full, text: "CHAT_WINDOW_" + i },
+  }));
+  const flags = ["--shared-observer", "--consented-at", new Date(at - 1).toISOString()];
+  const output = JSON.stringify(await record(undefined, { recorder: runDemonstration, flags }));
+  expect(output).toContain("CHAT_WINDOW_0");
+  expect(output).not.toMatch(/CHAT_WINDOW_[12]/);
+  expect(fs.existsSync(path.join(directory, "computer-history/wechat/consent.json"))).toBe(false);
 });
