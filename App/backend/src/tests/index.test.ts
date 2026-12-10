@@ -167,6 +167,20 @@ afterEach(async () => {
 });
 
 describe("local api", () => {
+  it("starts with a public HTTP Cloud in desktop development mode", async () => {
+    vi.stubEnv("MEMMY_CLOUD_SERVICE", "http://192.0.2.1:8101");
+    vi.stubEnv("MEMMY_CLOUD_URL", undefined);
+    vi.stubEnv("MEMMY_PLUGIN_REGISTRY_URL", undefined);
+    vi.stubEnv("MEMMY_DEV_ALLOW_HTTP_CLOUD", "1");
+    try {
+      backend = await createTempBackend();
+      const response = await fetch(`${backend.runtimeConfig.baseUrl}/api/health`);
+      expect(response.status).toBe(200);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("requires an explicit Memmy config path instead of using the user's home directory", async () => {
     const previousMemmyConfig = process.env.MEMMY_CONFIG;
     delete process.env.MEMMY_CONFIG;
