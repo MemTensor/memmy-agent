@@ -212,7 +212,7 @@ describe("assists on the project board", () => {
 
     // Tasks remain the default tab, with no assist tab or assist row.
     expect(document.querySelector("[role='tab'][aria-selected='true']")?.textContent).toBe("任务");
-    expect([...document.querySelectorAll("[role='tab']")].map((tab) => tab.textContent)).toEqual(["概览", "任务"]);
+    expect([...document.querySelectorAll("[role='tab']")].map((tab) => tab.textContent)).toEqual(["任务", "概览"]);
     expect(document.body.textContent).toContain("分享弹窗的排查记录");
     expect(records()).toHaveLength(0);
     // The request waiting for your grant is announced above the list; finished ones are not.

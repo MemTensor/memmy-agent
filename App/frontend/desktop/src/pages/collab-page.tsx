@@ -179,16 +179,13 @@ interface BoardMember {
   mine: boolean;
   /** Fallback for backends whose session responses do not yet carry assist receivers. */
   acceptAssist: boolean;
-  role?: string;
-  joinedAt?: string | null;
 }
 
 /** Keep the old array while the member list is unchanged, so the board does not redraw on every poll. */
 function sameMembers(left: readonly BoardMember[], right: readonly BoardMember[]): boolean {
   return left.length === right.length
     && left.every((member, index) => member.userId === right[index]?.userId && member.name === right[index]?.name
-      && member.mine === right[index]?.mine && member.acceptAssist === right[index]?.acceptAssist
-      && member.role === right[index]?.role && member.joinedAt === right[index]?.joinedAt);
+      && member.mine === right[index]?.mine && member.acceptAssist === right[index]?.acceptAssist);
 }
 
 /** Group by account ID and add empty sections only for members in the loaded window. */
@@ -2083,7 +2080,7 @@ const CollabBoard = memo(function CollabBoard(props: {
           <>
             {/* Board and project settings side by side: settings belong to the project and do not scroll with the task list. */}
             <div className={styles.scroller}>
-              <div className={styles.wrap}>
+              <div className={showingOverview ? `${styles.wrap} ${styles.overviewWrap}` : styles.wrap}>
                 {notice !== null ? (
                   <div className={styles.cloudNotice} role="alert">
                     <span>{notice}</span>
@@ -2162,23 +2159,23 @@ const CollabBoard = memo(function CollabBoard(props: {
                   onKeyDown={(event) => {
                     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
                     event.preventDefault();
-                    const overview = event.key === "Home" || (event.key !== "End" && !showingOverview);
+                    const overview = event.key === "End" || (event.key !== "Home" && !showingOverview);
                     setOverviewProjectId(overview ? sharedId : null);
                     document.getElementById(`${boardTabsId}-${overview ? "overview" : "tasks"}`)?.focus();
                   }}>
-                  <button type="button" role="tab" id={`${boardTabsId}-overview`} aria-controls={`${boardTabsId}-overview-panel`}
-                    aria-selected={showingOverview} tabIndex={showingOverview ? 0 : -1} onClick={() => setOverviewProjectId(sharedId)}>
-                    {t("collab.tab.overview")}
-                  </button>
                   <button type="button" role="tab" id={`${boardTabsId}-tasks`} aria-controls={`${boardTabsId}-tasks-panel`}
                     aria-selected={!showingOverview} tabIndex={showingOverview ? -1 : 0} onClick={() => setOverviewProjectId(null)}>
                     {t("collab.tab.tasks")}
                   </button>
+                  <button type="button" role="tab" id={`${boardTabsId}-overview`} aria-controls={`${boardTabsId}-overview-panel`}
+                    aria-selected={showingOverview} tabIndex={showingOverview ? 0 : -1} onClick={() => setOverviewProjectId(sharedId)}>
+                    {t("collab.tab.overview")}
+                  </button>
                 </div> : null}
-                {hasOverview && shared && runtimeConfig ? <div role="tabpanel" id={`${boardTabsId}-overview-panel`}
+                {hasOverview && shared && runtimeConfig ? <div className={styles.overviewPanel} role="tabpanel" id={`${boardTabsId}-overview-panel`}
                   aria-labelledby={`${boardTabsId}-overview`} hidden={!showingOverview}>
                   {showingOverview ? <CollabOverview key={shared.id} config={runtimeConfig} project={shared} members={boardMembers}
-                    onMembers={() => setMembersOpen(true)} onSource={(id) => void readBoardSession(id, shared.id)} /> : null}
+                    onSource={(id) => void readBoardSession(id, shared.id)} /> : null}
                 </div> : null}
 
                 {shared ? (

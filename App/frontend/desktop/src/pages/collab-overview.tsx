@@ -1,5 +1,5 @@
 import type { RuntimeConfig } from "@memmy/local-api-contracts";
-import { ArrowLeft, ChevronDown, ChevronRight, Repeat2, Users } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, Repeat2 } from "lucide-react";
 import { useEffect, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { createProjectMemoryReader, MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
 import { Button } from "../components/button.js";
@@ -7,8 +7,9 @@ import { useTranslation } from "../i18n/use-translation.js";
 import { memberColor } from "./collab-member-color.js";
 import { activityDay, activityDays, loadOverview, newestFirst, overviewActivity, type ActivityKind, type DayActivity } from "./collab-overview-data.js";
 import styles from "./collab-overview.module.css";
+import boardStyles from "./collab-page.module.css";
 
-interface Member { userId: string; name: string; role?: string; joinedAt?: string | null }
+interface Member { userId: string; name: string }
 type Members = ReadonlyMap<string, Member>;
 type View = { kind: "overview" } | { kind: "all" } | { kind: "detail"; id: string; from: "overview" | "all" };
 const activityKeys = {
@@ -89,11 +90,10 @@ function DayCell({ day, date, data, level, before, today, roster, onOpen, topicN
   </span>;
 }
 
-export function CollabOverview({ config, project, members, onMembers, onSource }: {
+export function CollabOverview({ config, project, members, onSource }: {
   config: RuntimeConfig;
-  project: { id: string; createdAt: string | null; memberCount: number };
+  project: { id: string; createdAt: string | null };
   members: readonly Member[];
-  onMembers: () => void;
   onSource: (id: string) => void;
 }) {
   const { t } = useTranslation();
@@ -112,9 +112,6 @@ export function CollabOverview({ config, project, members, onMembers, onSource }
   const [view, setView] = useState<View>({ kind: "overview" });
   const [allPage, setAllPage] = useState(1);
   const open = (id: string, from: "overview" | "all") => setView({ kind: "detail", id, from });
-  const roleRank = (role?: string) => role === "owner" ? 0 : role === "admin" ? 1 : 2;
-  const faces = [...members].sort((a, b) => roleRank(a.role) - roleRank(b.role)
-    || (a.joinedAt ?? "").localeCompare(b.joinedAt ?? "")).slice(0, 10);
   const back = (kind: "overview" | "all") => <button className={styles.action} type="button" onClick={() => setView({ kind })}>
     <ArrowLeft size={14} />{t(kind === "all" ? "collab.overview.all" : "collab.tab.overview")}</button>;
 
@@ -125,14 +122,13 @@ export function CollabOverview({ config, project, members, onMembers, onSource }
     <TopicDetail key={view.id} id={view.id} reader={reader} roster={roster} onSource={onSource} />
   </div>;
 
+  if (result.data && !result.data.unbound && !result.data.partial && result.data.total === 0) {
+    return <div className={`${boardStyles.guide} ${boardStyles.guideBare}`}>
+      <p className={boardStyles.guideEmptyLine}>{t("collab.overview.empty")}</p>
+    </div>;
+  }
+
   return <div className={styles.overview}>
-    <section className={styles.members}>
-      <h2>{t("collab.overview.members")}</h2>
-      <button type="button" className={styles.membersButton} onClick={onMembers}>
-        {faces.length ? <Avatars members={faces} /> : <Users size={18} aria-hidden="true" />}
-        {t("collab.members", { count: project.memberCount })}<ChevronRight size={14} aria-hidden="true" />
-      </button>
-    </section>
     <section className={styles.activity} aria-busy={!result.data && !result.failed}>
       <div className={styles.heading}>
         <h2>{t("collab.overview.main")}</h2>
@@ -144,9 +140,6 @@ export function CollabOverview({ config, project, members, onMembers, onSource }
       {result.data?.partial ? <LoadState failed partial retry={result.retry} /> : null}
       {result.data?.unbound ? <div className={styles.empty}>
         <strong>{t("collab.overview.unboundTitle")}</strong><p>{t("collab.overview.unbound")}</p>
-      </div> : null}
-      {result.data && !result.data.unbound && !result.data.partial && !result.data.total ? <div className={styles.empty}>
-        <strong>{t("collab.overview.emptyTitle")}</strong><p>{t("collab.overview.empty")}</p>
       </div> : null}
       {result.data && !result.data.partial && result.data.total > 0 && !activity.lanes.length ?
         <p className={styles.empty}>{t("collab.overview.quiet")}</p> : null}

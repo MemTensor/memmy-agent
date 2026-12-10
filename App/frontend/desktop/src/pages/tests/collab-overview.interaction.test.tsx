@@ -8,7 +8,8 @@ import { CollabOverview } from "../collab-overview.js";
 import { activityDay, activityDays, loadOverview, overviewActivity } from "../collab-overview-data.js";
 
 const config = { baseUrl: "http://localhost:19060", localToken: "test" };
-const project = { id: "project-a", memberCount: 2, createdAt: "2026-09-01T12:00:00Z" };
+const project = { id: "project-a", createdAt: "2026-09-01T12:00:00Z" };
+const emptyOverview = "Memmy 整理出进展与结论后，项目相关事项会显示在这里";
 const timestamp = (date: Date, hour: number) => new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour).toISOString();
 const entry = (id: string, content: string, time: string, user_ids = ["u1"]) => ({ id, content, time, user_ids, reason: "" });
 const makeTopic = (now = new Date()): MemoryTopic => ({
@@ -56,7 +57,6 @@ it("rejects a mismatched project in an otherwise valid cloud response", async ()
 describe("the project overview", () => {
   let root: Root;
   let host: HTMLDivElement;
-  const onMembers = vi.fn();
   const onSource = vi.fn();
   beforeEach(() => {
     host = document.createElement("div");
@@ -71,8 +71,8 @@ describe("the project overview", () => {
   });
   async function render(selectedProject = project) {
     await act(async () => root.render(<I18nProvider language="zh-CN"><CollabOverview
-      config={config} project={selectedProject} members={[{ userId: "u1", name: "成员一", role: "owner" }]}
-      onMembers={onMembers} onSource={onSource} /></I18nProvider>));
+      config={config} project={selectedProject} members={[{ userId: "u1", name: "成员一" }]}
+      onSource={onSource} /></I18nProvider>));
   }
   async function click(label: string) {
     const button = [...host.querySelectorAll("button")].find((candidate) => candidate.textContent?.includes(label));
@@ -94,8 +94,7 @@ describe("the project overview", () => {
     await render();
     expect(host.textContent).toContain("最近动态");
     expect(host.textContent).toContain("另有 1 条更新");
-    await click("位成员");
-    expect(onMembers).toHaveBeenCalledOnce();
+    expect([...host.querySelectorAll("h2")].map((heading) => heading.textContent)).toEqual(["主要事项", "最近动态"]);
     await click("全部 21 个事项");
     await click("下一页");
     await click("早期系统方案");
@@ -139,7 +138,7 @@ describe("the project overview", () => {
     const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ topics: [], total: 0, space_bound: false }));
     await render();
     expect(host.textContent).toContain("尚未绑定项目记忆空间");
-    expect(host.textContent).not.toContain("还没有事项");
+    expect(host.textContent).not.toContain(emptyOverview);
     expect(host.querySelector("[role='alert']")).toBeNull();
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher.mock.calls[0]?.[1]?.method).toBe("GET");
@@ -150,9 +149,9 @@ describe("the project overview", () => {
       .mockResolvedValueOnce(Response.json({ topics: [], total: 0 }));
     await render();
     expect(host.querySelector("[role='alert']")?.textContent).toContain("暂时无法读取项目记忆");
-    expect(host.textContent).not.toContain("还没有事项");
+    expect(host.textContent).not.toContain(emptyOverview);
     await click("重试");
-    expect(host.textContent).toContain("还没有事项");
-    expect(host.textContent).not.toContain("最近动态");
+    expect(host.textContent).toBe(emptyOverview);
+    expect(host.querySelector("h2, button, svg")).toBeNull();
   });
 });

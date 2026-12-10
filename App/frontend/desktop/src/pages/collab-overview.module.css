@@ -4,7 +4,7 @@
   margin: 17px 0 0;
 }
 
-.tabs button, .action, .membersButton, .laneName, .feedRow, .topicCard, .source, .cell {
+.tabs button, .action, .laneName, .feedRow, .topicCard, .source, .cell {
   appearance: none;
   border: 0;
   background: transparent;
@@ -45,12 +45,10 @@
 .overview h2 { font-size: 15px; font-weight: 700; }
 .overview h3 { font-size: 13px; font-weight: 650; }
 .overview small, .overview time { color: var(--collab-muted); font-size: 11px; }
-.heading, .contributors, .action, .membersButton, .lanePeople, .cardFooter, .pagination { display: flex; align-items: center; }
+.heading, .contributors, .action, .lanePeople, .cardFooter, .pagination { display: flex; align-items: center; }
 .heading, .cardFooter { justify-content: space-between; gap: 8px; }
 .action { justify-self: start; gap: 5px; padding: 4px 0; color: var(--collab-muted); font-size: 12px; }
-.members { display: grid; justify-items: start; gap: 7px; }
-.membersButton { gap: 8px; padding: 3px 7px 3px 0; border-radius: 7px; color: var(--collab-muted); }
-.membersButton:hover, .source:hover, .laneName:hover { color: var(--overview-mint); }
+.source:hover, .laneName:hover { color: var(--overview-mint); }
 .avatars { display: inline-flex; align-items: center; padding-left: 0; }
 .avatar {
   display: grid;

@@ -25,7 +25,8 @@ const mocks = vi.hoisted(() => ({
   removeSession: vi.fn(),
   syncSessions: vi.fn(),
   getSyncProgress: vi.fn(),
-  dispatch: vi.fn()
+  dispatch: vi.fn(),
+  clients: { runtimeConfig: { baseUrl: "http://localhost:19060", localToken: "test" } }
 }));
 
 vi.mock("../../api/collab-client.js", async (importOriginal) => {
@@ -34,7 +35,7 @@ vi.mock("../../api/collab-client.js", async (importOriginal) => {
 });
 
 vi.mock("../../app/providers.js", () => ({
-  useApiClients: () => ({ clients: { runtimeConfig: {} }, setClients: vi.fn() })
+  useApiClients: () => ({ clients: mocks.clients, setClients: vi.fn() })
 }));
 
 /** Local projects are decided by the test: one local project, or one that has already been shared. */
@@ -92,6 +93,12 @@ describe("the project board with no tasks", () => {
   let root: Root;
 
   beforeEach(() => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/projects/instructions") return Response.json({ directory: localProject.rootPath, text: "", updatedAt: null, cloudProjectId: null });
+      if (path === "/api/project-memory/topics") return Response.json({ topics: [], total: 0 });
+      throw new Error(`Unexpected test request: ${path}`);
+    });
     resetCollabProjectsStore();
     mocks.listProjects.mockReset();
     mocks.knowledge.mockResolvedValue({ bases: [], maxBases: 10 });
@@ -118,6 +125,7 @@ describe("the project board with no tasks", () => {
     act(() => root.unmount());
     container.remove();
     resetCollabProjectsStore();
+    vi.restoreAllMocks();
   });
 
   async function render(language: "zh-CN" | "en-US"): Promise<void> {
@@ -145,22 +153,35 @@ describe("the project board with no tasks", () => {
     expect(container.querySelector('[role="tablist"]')).toBeNull();
   });
 
-  it("keeps the existing task panel mounted while viewing the online project overview", async () => {
+  it("puts Tasks first and keeps its panel mounted when switching to the overview", async () => {
     localProjects = [localProject];
     mocks.listProjects.mockResolvedValue({ projects: [sharedProject] });
     await render("zh-CN");
-    const taskTab = container.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')!;
-    const overviewTab = container.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="false"]')!;
+    const tabs = [...container.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]')];
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["任务", "概览"]);
+    const [taskTab, overviewTab] = tabs as [HTMLButtonElement, HTMLButtonElement];
+    expect(taskTab.getAttribute("aria-selected")).toBe("true");
     const taskPanel = document.getElementById(taskTab.getAttribute("aria-controls")!)!;
+    const overviewPanel = document.getElementById(overviewTab.getAttribute("aria-controls")!)!;
     const originalGroup = taskPanel.querySelector("[data-collab-member-group]");
-    expect(taskTab.textContent).toBe("任务");
-    expect(overviewTab.textContent).toBe("概览");
-    await act(async () => overviewTab.click());
+    expect(originalGroup).not.toBeNull();
+    const press = (tab: HTMLButtonElement, key: string) => act(async () => {
+      tab.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    });
+    await press(taskTab, "End");
+    expect(document.activeElement).toBe(overviewTab);
     expect(taskPanel.hidden).toBe(true);
-    expect(container.querySelector('[role="tabpanel"]:not([hidden])')?.textContent).toContain("主要事项");
-    await act(async () => taskTab.click());
+    expect(overviewPanel.hidden).toBe(false);
+    expect(overviewPanel.textContent).toBe("Memmy 整理出进展与结论后，项目相关事项会显示在这里");
+    expect(container.querySelector('[data-demo-guide="board-members"]')?.textContent).toBe("2 位成员");
+    await press(overviewTab, "Home");
+    expect(document.activeElement).toBe(taskTab);
     expect(taskPanel.hidden).toBe(false);
     expect(taskPanel.querySelector("[data-collab-member-group]")).toBe(originalGroup);
+    await press(taskTab, "ArrowRight");
+    expect(overviewTab.getAttribute("aria-selected")).toBe("true");
+    await press(overviewTab, "ArrowLeft");
+    expect(taskTab.getAttribute("aria-selected")).toBe("true");
   });
 
   it("lays out the members instead of the sentence on a shared project without tasks", async () => {
