@@ -76,7 +76,7 @@ async function fixture(options: {
     "  if (request.url === '/api/v1/health') {",
     "    const hasMemoryIdentity = process.env.FIXTURE_IDENTITY !== 'false' && !fs.existsSync(path.join(serviceHome, 'unexpected-service'));",
     // A non-Memory endpoint lacks the health contract; `ok: false` is valid for a degraded Memory service.
-    "    const health = hasMemoryIdentity ? { ok: true, protocolVersion: 1, serviceVersion: version } : { serviceVersion: version };",
+    "    const health = hasMemoryIdentity ? { ok: true, storage: { ready: true }, protocolVersion: 1, serviceVersion: version } : { serviceVersion: version };",
     "    response.setHeader('content-type', 'application/json'); response.end(JSON.stringify(health)); return;",
     "  }",
     "  if (request.url === '/api/v1/auth/check' && process.env.FIXTURE_LEGACY_AUTH !== 'true') {",

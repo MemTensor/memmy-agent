@@ -1,3 +1,5 @@
+import { useMemoryStartup } from "./memory/use-memory-startup.js";
+import { Banner } from "../components/banner.js";
 import { AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronUp, Database, Info, KeyRound, Loader2, Pencil, Plus, Trash2, Wrench, X, XCircle } from "lucide-react";
 import {
   BUILTIN_LOCAL_EMBEDDING_ASSIGNMENT_ID,
@@ -163,6 +165,7 @@ interface ConnectionEditorState {
 }
 
 export interface ModelWorkspaceSectionProps {
+  visible?: boolean;
   mode: ModelWorkspaceMode;
   seedConfig?: ModelProviderConfig | null;
   configClient?: Pick<ConfigClient, "getModelConfig" | "saveModelCatalog" | "testModelConfig">;
@@ -184,6 +187,8 @@ export function availableConnectionProtocols(connections: readonly ModelConnecti
  */
 export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
   const { t } = useTranslation();
+  const startup = useMemoryStartup(props.visible);
+  const [memoryRequestError, setMemoryRequestError] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState(() => createModelWorkspace(props.seedConfig));
   const [modelsExpanded, setModelsExpanded] = useState(true);
   const [taskPickerOpen, setTaskPickerOpen] = useState(false);
@@ -201,7 +206,21 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
   const [showEditorApiKey, setShowEditorApiKey] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ModelConnection | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const saveError = localError ?? (startup.blocked ? null : memoryRequestError);
+  function setSaveError(message: string | null) {
+    setLocalError(message);
+    setMemoryRequestError(null);
+  }
+  function showRequestError(error: unknown) {
+    const code = error && typeof error === "object" && "code" in error ? error.code : null;
+    const message = modelWorkspaceErrorText(error, t);
+    if (code === "memory_layer_unavailable" || code === "memory_starting" || code === "memory_upgrading") {
+      setMemoryRequestError(message);
+    } else {
+      setSaveError(message);
+    }
+  }
   const [savePending, setSavePending] = useState(false);
   const saveInFlightRef = useRef(false);
   const hasMutatedRef = useRef(false);
@@ -231,6 +250,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
 
   function commitWorkspace(next: typeof workspace, onSaved?: (savedWorkspace: typeof workspace) => void): boolean {
     if (saveInFlightRef.current) return false;
+    if (startup.blocked) return false;
     setWorkspace(next);
     setSaveError(null);
     hasMutatedRef.current = true;
@@ -245,7 +265,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
           props.onConfigSaved?.(saved);
           onSaved?.(savedWorkspace);
         } catch (error) {
-          setSaveError(modelWorkspaceErrorText(error, t));
+          showRequestError(error);
           try {
             const latest = await props.configClient!.getModelConfig();
             setWorkspace(createModelWorkspace(latest));
@@ -286,14 +306,15 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
 
   useEffect(() => {
     if (!props.configClient) return;
+    setMemoryRequestError(null);
     let active = true;
     void props.configClient.getModelConfig().then((saved) => {
       if (!active || hasMutatedRef.current) return;
       setWorkspace(createModelWorkspace(saved));
       props.onConfigSaved?.(saved);
-    }).catch((error) => setSaveError(modelWorkspaceErrorText(error, t)));
+    }).catch((error) => { if (active) showRequestError(error); });
     return () => { active = false; };
-  }, [props.configClient]);
+  }, [props.configClient, startup.blocked]);
 
   const openAddConnection = useCallback(() => {
     const provider = nextAvailableProvider;
@@ -996,6 +1017,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
         </div>
       </section>
 
+      {startup.blocked && <Banner tone={startup.failed ? "danger" : "info"}>{startup.message}</Banner>}
       {saveError && (
         <div className="mt-2 mb-5 flex items-center gap-2 rounded-card bg-status-error-soft px-3 py-2 text-xs text-status-error" role="alert">
           <AlertTriangle size={13} aria-hidden="true" />
@@ -1012,7 +1034,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
           <p className="text-xs leading-relaxed text-text-ink/45">
             {t("settings.modelWorkspace.bindingHint")}
           </p>
-          <div className="mt-2 space-y-1">
+          <fieldset disabled={startup.blocked} className="mt-2 space-y-1">
           <div className="flex items-center justify-between gap-4 bg-action-sky/5 px-3.5 py-3">
             <div className="min-w-0">
               <p className="text-sm text-text-ink/80">{t("settings.modelWorkspace.conversationModels")}</p>
@@ -1149,7 +1171,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
             options={imageOptions}
             onChange={updateAssignment}
           />
-          </div>
+          </fieldset>
         </div>
       </section>
       </div>
@@ -1186,7 +1208,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
                   type="button"
                   size="sm"
                   variant="primary"
-                  disabled={!canSaveConnection || editorTest.status === "testing" || savePending}
+                  disabled={startup.blocked || !canSaveConnection || editorTest.status === "testing" || savePending}
                   onClick={saveConnection}
                   aria-label={t("common.save")}
                 >
@@ -1429,6 +1451,7 @@ export function ModelWorkspaceSection(props: ModelWorkspaceSectionProps) {
         closeLabel={t("common.close")}
         confirmLabel={t("common.delete")}
         confirmVariant="danger"
+        confirmDisabled={startup.blocked}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={confirmDeleteConnection}
       />

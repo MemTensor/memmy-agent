@@ -1,3 +1,4 @@
+type DesktopMemoryStartupState = import("@memmy/desktop-interface").DesktopMemoryStartupState;
 /** Global.d module. */
 import type { DesktopAppInfo, DesktopImageActionRequest, DesktopImageSaveResult, DesktopMemoryServiceRestartResult, DesktopProjectDirectorySelection, DesktopSystemFileIconResult, DesktopSystemFolderIconKind, DesktopUpdateCheckResult, DesktopUpdateDownloadProgress, DesktopUpdateInstallResult } from "@memmy/desktop-interface";
 import type { AgentGatewayStartupIssue, BrowserAllowAllState, ComputerUseSurfaceAction, ComputerUseSurfaceMessage, ExternalBrowserInstallation } from "@memmy/local-api-contracts";
@@ -108,6 +109,8 @@ declare global {
       cancelCreditsExport?(id: string): void;
       exportMemoryDatabase(): Promise<{ canceled: true } | { canceled: false; exportPath: string; bytes: number }>;
       installCliTools(): Promise<MemmyCliInstallResult>;
+      watchMemoryStartup(visible: boolean): Promise<DesktopMemoryStartupState | null>;
+      onMemoryStartup(listener: (state: DesktopMemoryStartupState) => void): () => void;
       restartMemoryService(): Promise<DesktopMemoryServiceRestartResult>;
       openLogsDirectory(): Promise<void>;
       exportDiagnosticsReport(): Promise<MemmyDiagnosticsReportExportResult>;

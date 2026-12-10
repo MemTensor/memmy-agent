@@ -144,6 +144,32 @@ describe("ModelWorkspaceSection BYOK connection deletion", () => {
     expect(reopened.querySelector(".custom-thinking-level-options")).toBeNull();
   });
 
+  it("loads the model settings on readiness and surfaces a definite Memory failure", async () => {
+    const initial = { status: "waiting", phase: "authenticating", startedAt: Date.now(), confirmed: true } as const;
+    let notify!: (state: import("@memmy/desktop-interface").DesktopMemoryStartupState) => void;
+    Object.defineProperty(window, "memmy", { configurable: true, value: {
+      watchMemoryStartup: async () => initial,
+      onMemoryStartup: (cb: typeof notify) => { notify = cb; return () => {}; }
+    } });
+    const seedConfig = createSeedConfig(1);
+    const configClient = { getModelConfig: vi.fn(async () => seedConfig), saveModelCatalog: vi.fn(), testModelConfig: vi.fn() };
+    try {
+      await act(async () => root.render(<I18nProvider language="zh-CN"><ModelWorkspaceSection
+        mode="byok" seedConfig={seedConfig} configClient={configClient} /></I18nProvider>));
+      expect(container.textContent).toContain("正在确认记忆服务可用");
+      expect(container.querySelector("fieldset")?.disabled).toBe(true);
+      expect(configClient.getModelConfig).toHaveBeenCalledOnce();
+      act(() => notify({ status: "failed", error: "SQLITE_FULL" }));
+      expect(container.textContent).toContain("SQLITE_FULL");
+      await act(async () => notify({ status: "ready" }));
+      expect(configClient.getModelConfig).toHaveBeenCalledTimes(2);
+      expect(container.querySelector("fieldset")?.disabled).toBe(false);
+      expect(container.textContent).not.toContain("SQLITE_FULL");
+    } finally {
+      Reflect.deleteProperty(window, "memmy");
+    }
+  });
+
   it("shows an actionable save error above the model assignment title", async () => {
     const seedConfig = createSeedConfig(1);
     const configClient = {

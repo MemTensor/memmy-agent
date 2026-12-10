@@ -21,6 +21,13 @@ export interface DesktopMenuBarIconResult {
   enabled: boolean;
 }
 
+export type MemoryStartupPhase = "starting" | "preparing" | "upgrading" | "authenticating";
+
+export type DesktopMemoryStartupState =
+  | { status: "waiting"; startedAt: number; phase: MemoryStartupPhase; confirmed: boolean }
+  | { status: "ready" }
+  | { status: "failed"; error: string };
+
 export interface DesktopMemoryServiceRestartResult {
   ok: true;
   baseUrl: string;

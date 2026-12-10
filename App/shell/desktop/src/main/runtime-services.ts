@@ -1,3 +1,5 @@
+import type { DesktopMemoryStartupState } from "@memmy/desktop-interface";
+import { MemoryStartup } from "./memory-startup.js";
 import { probeMemoryAuthentication } from "./memory-auth.js";
 import { bindScreenCaptureIpc, type ScreenCaptureHandler } from './desktop-screen-capture.js';
 import { bindComputerUseWindowCaptureIpc } from './computer-use-window-capture.js';
@@ -38,8 +40,6 @@ const STOP_MANAGED_CHILD_GRACE_MS = 1_000;
 const MEMORY_STOP_COMMAND_TIMEOUT_MS = 10_000;
 const MEMORY_RESTART_STOP_TIMEOUT_MS = 10_000;
 const PROCESS_QUERY_TIMEOUT_MS = 10_000;
-const MEMORY_OWNER_PROGRESS_WINDOWS = 5;
-const MEMORY_OWNER_CPU_PROGRESS_MS = 1_000;
 const MEMORY_SERVER_ENTRY_SUFFIX = "/dist/src/server/index.js";
 // Elapsed-time columns and lock timestamps are second-granular on some systems.
 const STALE_LOCK_TOLERANCE_MS = 5_000;
@@ -54,6 +54,7 @@ export interface ManagedRuntimeServices {
     databasePath: string;
     configPath: string;
     ready: Promise<void>;
+    startup?: MemoryStartup;
   };
   agentGateway: {
     baseUrl: string;
@@ -84,6 +85,7 @@ export interface StartPackagedRuntimeServicesOptions {
 }
 
 export interface StartManagedRuntimeServicesOptions extends StartPackagedRuntimeServicesOptions {
+  onMemoryStartup?: (state: DesktopMemoryStartupState) => void;
   /** Privacy-safe progress for startup diagnostics; never contains runtime paths or config values. */
   onStartupStage?: (stage: "migration-start" | "migration-ready" | "config-ready" | "data-ready" | "skills-ready" | "gateway-start" | "gateway-recovery" | "gateway-settled", elapsedMs: number) => void;
   /** Publish lifecycle handles before the caller starts/waits for the Agent. Defaults to false. */
@@ -148,6 +150,7 @@ export interface ManagedChild {
   stdoutTail: string[];
   stderrTail: string[];
   exitDescription: string | null;
+  startupError?: string;
   logWriter: RotatingWriter | null;
   persistOnDesktopExit?: boolean;
 }
@@ -208,6 +211,7 @@ export interface MemoryServerLock {
   host?: string;
   port?: number;
   sqlitePath?: string;
+  startedAt?: number;
 }
 
 export async function startManagedRuntimeServices(
@@ -251,7 +255,7 @@ export async function startManagedRuntimeServices(
     browserPreparationAttemptId
   );
   let memoryRestart: Promise<void> | null = null;
-  let memoryStartup: Promise<void> | null = null;
+  const memoryStartup = new MemoryStartup(runtimeConfig.externalMemoryOrigin ? undefined : options.onMemoryStartup);
   let browserPreparation: PackagedBrowserPreparation | null = null;
   let closing = false;
   let stopMemoryOnClose = false;
@@ -287,19 +291,11 @@ export async function startManagedRuntimeServices(
 
   async function restartMemoryRuntime(): Promise<void> {
     if (closing) throw new Error("Memmy is shutting down");
-    await waitForMemoryStartupBeforeRestart(memoryStartup);
-    if (closing) throw new Error("Memmy is shutting down");
-    if (!memoryRestart) {
-      memoryRestart = restartManagedMemoryService(
-        entries,
-        runtimeConfig,
-        children,
-        options,
-        requestMemoryRestart
-      ).finally(() => {
-        memoryRestart = null;
-      });
-    }
+    const retry = memoryStartup.state.status === "failed" && !runtimeConfig.externalMemoryOrigin;
+    memoryRestart ??= memoryStartup.run(() => retry
+      ? ensureMemoryService(entries, runtimeConfig, children, options, true, requestMemoryRestart, () => closing, memoryStartup)
+      : restartManagedMemoryService(entries, runtimeConfig, children, options, requestMemoryRestart, memoryStartup)
+    ).finally(() => { memoryRestart = null; });
     await memoryRestart;
   }
   function requestMemoryRestart(): void {
@@ -315,16 +311,17 @@ export async function startManagedRuntimeServices(
     });
     reportStartupStage("skills-ready");
     if (!options.deferBrowserPreparation) startBrowserPreparation();
-    const memoryReady = ensureMemoryService(
+    const memoryReady = memoryStartup.run(() => ensureMemoryService(
       entries,
       runtimeConfig,
       children,
       options,
       memmyConfigPreexisting,
       requestMemoryRestart,
-      () => closing && stopMemoryOnClose
-    );
-    memoryStartup = memoryReady
+      () => closing,
+      memoryStartup
+    ));
+    void memoryReady
       .catch((error) => {
         console.warn(`Memory service unavailable during desktop startup: ${errorMessage(error)}`);
       })
@@ -346,6 +343,7 @@ export async function startManagedRuntimeServices(
         token: runtimeConfig.memoryToken,
         databasePath: runtimeConfig.memoryDatabasePath,
         configPath: runtimeConfig.configPath,
+        startup: runtimeConfig.externalMemoryOrigin ? undefined : memoryStartup,
         ready: memoryReady
       },
       agentGateway,
@@ -363,6 +361,7 @@ export async function startManagedRuntimeServices(
       },
       async close(closeOptions = {}) {
         closing = true;
+        memoryStartup.close();
         stopMemoryOnClose = closeOptions.stopMemory === true;
         stopBrowserPreparation();
         await memoryRestart?.catch(() => undefined);
@@ -387,6 +386,7 @@ export async function startManagedRuntimeServices(
       },
       terminateSync(terminateOptions = {}) {
         closing = true;
+        memoryStartup.close();
         stopMemoryOnClose = terminateOptions.stopMemory === true;
         stopBrowserPreparation();
         if (terminateOptions.stopMemory && options.offlineMemoryRuntimeDirectory) {
@@ -403,6 +403,7 @@ export async function startManagedRuntimeServices(
     };
   } catch (error) {
     closing = true;
+    memoryStartup.close();
     stopMemoryOnClose = true;
     stopBrowserPreparation();
     await gatewaySupervisor.close();
@@ -898,13 +899,14 @@ export async function ensureMemoryService(
   options: StartManagedRuntimeServicesOptions,
   memmyConfigPreexisting = true,
   onRestartRequested?: () => void,
-  shouldStop?: () => boolean
+  shouldStop?: () => boolean,
+  startup = new MemoryStartup()
 ): Promise<void> {
   if (shouldStop?.()) return;
   if (!runtimeConfig.memoryToken) throw new Error("Memory authentication requires a credential for the selected endpoint");
   const healthUrl = `${runtimeConfig.memoryBaseUrl}/api/v1/health`;
   const healthHeaders = {};
-  let probe = await probeMemoryService(healthUrl, healthHeaders);
+  let probe = await probeMemoryService(healthUrl, healthHeaders, runtimeConfig.externalMemoryOrigin ? undefined : startup);
   if (runtimeConfig.externalMemoryOrigin) {
     if (probe === "starting") await waitForCompatibleMemoryService(healthUrl, healthHeaders, MEMORY_STARTUP_TIMEOUT_MS);
     else if (probe !== "ready") throw new Error(`Overridden Memory endpoint is ${probe}: ${healthUrl}`);
@@ -922,13 +924,12 @@ export async function ensureMemoryService(
     if (lock) {
       // A legacy scheduled service may still be migrating its database. Wait
       // before repairing the launcher, because repair ends that scheduled task.
-      await adoptOrRecoverMemoryOwner(
+      await adoptMemoryOwner(
         runtimeConfig,
         await memoryVerificationEntry(runtimeConfig, entries),
-        healthUrl,
-        healthHeaders,
         lock,
-        options.runtimeExecutable
+        options.runtimeExecutable,
+        startup
       );
       const remainingLock = readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath);
       if (remainingLock && remainingLock.pid !== lock.pid) {
@@ -955,11 +956,9 @@ export async function ensureMemoryService(
     if (shouldStop?.()) return;
     probe = await probeMemoryService(healthUrl, healthHeaders);
   }
-  if (probe === "ready") {
-    const authentication = await probeMemoryAuthentication(runtimeConfig.memoryBaseUrl, runtimeConfig.memoryToken);
-    if (authentication === "mismatch" || authentication === "starting") {
-      throw new Error(`Memory authentication is ${authentication}; refusing to replace its owner`);
-    }
+  if (probe === "ready" || (probe === "starting" && !readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath))) {
+    const lock = readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath);
+    const authentication = await waitForManagedMemory(runtimeConfig, startup, { lock, initialProbe: probe });
     if (!(await stopOlderBundledMemoryRuntime(runtimeConfig, options, shouldStop))) {
       if (authentication === "authenticated") return;
       const lock = readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath);
@@ -979,13 +978,12 @@ export async function ensureMemoryService(
       // Never switch the stable pointer while an older service still owns
       // the database. It may be in migrations before its HTTP endpoint is
       // available; let that owner finish before activating a new runtime.
-      const existingReady = await adoptOrRecoverMemoryOwner(
+      const existingReady = await adoptMemoryOwner(
         runtimeConfig,
         await memoryVerificationEntry(runtimeConfig, entries),
-        healthUrl,
-        healthHeaders,
         existingLock,
-        options.runtimeExecutable
+        options.runtimeExecutable,
+        startup
       );
       if (existingReady && !(await stopOlderBundledMemoryRuntime(runtimeConfig, options, shouldStop))) return;
     }
@@ -1006,7 +1004,8 @@ export async function ensureMemoryService(
       children,
       options,
       onRestartRequested,
-      shouldStop
+      shouldStop,
+      startup
     );
     return;
   }
@@ -1019,7 +1018,8 @@ export async function ensureMemoryService(
     children,
     options,
     onRestartRequested,
-    shouldStop
+    shouldStop,
+    startup
   );
 }
 
@@ -1236,15 +1236,13 @@ async function startManagedMemoryService(
   children: ManagedChild[],
   options: StartManagedRuntimeServicesOptions,
   onRestartRequested?: () => void,
-  shouldStop?: () => boolean
+  shouldStop?: () => boolean,
+  startup = new MemoryStartup()
 ): Promise<void> {
   if (shouldStop?.()) return;
-  const healthUrl = runtimeConfig.memoryBaseUrl + "/api/v1/health";
-  const healthHeaders = {};
-  // A service can release its lock, or stop responding altogether, while the
-  // health waiter runs. Either way this Desktop instance then takes over.
+  // Recheck the owner after installation, before spawning a child.
   const existingLock = readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath);
-  if (existingLock && await adoptOrRecoverMemoryOwner(runtimeConfig, entry, healthUrl, healthHeaders, existingLock, options.runtimeExecutable)) {
+  if (existingLock && await adoptMemoryOwner(runtimeConfig, entry, existingLock, options.runtimeExecutable, startup)) {
     return;
   }
   if (shouldStop?.()) return;
@@ -1278,30 +1276,36 @@ async function startManagedMemoryService(
   });
   if (onRestartRequested) {
     memoryChild.process.on("message", (message) => {
-      if (isRecord(message) && message.type === MEMORY_RESTART_IPC_TYPE) onRestartRequested();
+      if (!isRecord(message)) return;
+      if (message.type === MEMORY_RESTART_IPC_TYPE) onRestartRequested();
+      if (message.type === "memmy-memory:startup-failed" && typeof message.error === "string") {
+        memoryChild.startupError = message.error;
+        startup.recheck();
+      }
     });
   }
+  const onExit = () => startup.recheck();
+  memoryChild.process.once("exit", onExit);
   children.push(memoryChild);
   try {
-    await waitForCompatibleMemoryService(healthUrl, healthHeaders, MEMORY_STARTUP_TIMEOUT_MS, memoryChild);
-    if (await probeMemoryAuthentication(runtimeConfig.memoryBaseUrl, runtimeConfig.memoryToken) !== "authenticated") {
+    const authentication = await waitForManagedMemory(runtimeConfig, startup, { child: memoryChild });
+    if (authentication !== "authenticated") {
       throw new Error("Memory started without the expected authentication; update the runtime or check its credential configuration");
     }
   } catch (error) {
+    // Closing a window detaches the observer. The exit policy owns process cleanup.
+    if (startup.closed) throw error;
     const lockOwner = readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath);
-    if (!lockOwner || lockOwner.pid === memoryChild.process.pid) {
-      await stopManagedChild(memoryChild).catch(() => undefined);
-      removeManagedChild(children, memoryChild);
-      throw error;
-    }
     await stopManagedChild(memoryChild).catch(() => undefined);
     removeManagedChild(children, memoryChild);
-    await waitForExistingMemoryService(healthUrl, healthHeaders, lockOwner);
-    if (await probeMemoryAuthentication(runtimeConfig.memoryBaseUrl, runtimeConfig.memoryToken) !== "authenticated") {
-      throw new Error("Existing Memory service authentication could not be verified");
-    }
+    if (!lockOwner || lockOwner.pid === memoryChild.process.pid) throw error;
+    const authentication = await waitForManagedMemory(runtimeConfig, startup, { lock: lockOwner });
+    if (authentication !== "authenticated") throw new Error("Existing Memory service authentication could not be verified");
+  } finally {
+    memoryChild.process.off("exit", onExit);
   }
 }
+
 async function runBundledMemoryCli(
   runtimeDirectory: string,
   runtimeConfig: PackagedRuntimeConfig,
@@ -1409,7 +1413,8 @@ async function restartManagedMemoryService(
   runtimeConfig: PackagedRuntimeConfig,
   children: ManagedChild[],
   options: StartManagedRuntimeServicesOptions,
-  onRestartRequested?: () => void
+  onRestartRequested: (() => void) | undefined,
+  startup: MemoryStartup
 ): Promise<void> {
   if (runtimeConfig.externalMemoryOrigin) {
     return restartExternalMemoryService({ baseUrl: runtimeConfig.memoryBaseUrl, token: runtimeConfig.memoryToken });
@@ -1422,6 +1427,16 @@ async function restartManagedMemoryService(
     : undefined;
   let managerStopAttempted = false;
 
+  const owner = readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath);
+  const initialProbe = await probeMemoryService(healthUrl, healthHeaders, startup);
+  if (initialProbe === "incompatible" || initialProbe === "unexpected") {
+    throw new Error("Memory endpoint is " + initialProbe + ": " + healthUrl);
+  }
+  if (initialProbe === "starting" || (initialProbe === "unreachable" && (owner || managedMemory.length))) {
+    const authentication = await waitForManagedMemory(runtimeConfig, startup, { lock: owner, child: managedMemory[0], initialProbe });
+    if (authentication !== "authenticated") throw new Error("Memory authentication could not be verified");
+    return;
+  }
   if (managedMemory.length > 0) {
     await Promise.all(managedMemory.map((child) => stopManagedMemoryChild(
       child,
@@ -1436,28 +1451,6 @@ async function restartManagedMemoryService(
     let probe = await probeHttpService(healthUrl, healthHeaders);
     if (probe === "unexpected") {
       throw new Error(`Memory endpoint is occupied by an unexpected service: ${healthUrl}`);
-    }
-    const lock = probe === "unreachable"
-      ? readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath)
-      : null;
-    if (lock) {
-      try {
-        await waitForExistingMemoryService(healthUrl, healthHeaders, lock);
-        probe = "ready";
-      } catch {
-        // If the owner is still alive, stop only after it has failed its
-        // bounded compatibility wait. If it exited, continue with install.
-        if (readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath)) {
-          await stopLockedMemoryService(
-            runtimeConfig,
-            installed?.entrypoint ?? entries.memoryEntry
-          );
-        }
-        probe = await probeHttpService(healthUrl, healthHeaders);
-        if (probe === "unexpected") {
-          throw new Error(`Memory endpoint is occupied by an unexpected service: ${healthUrl}`);
-        }
-      }
     }
     if (options.offlineMemoryRuntimeDirectory && hasPreviousMemoryRuntimeMarker(runtimeConfig.configPath)) {
       managerStopAttempted = await stopPreviouslyRegisteredMemoryService(
@@ -1491,18 +1484,9 @@ async function restartManagedMemoryService(
     } else if (probe === "unreachable") {
       const lockAfterProbe = readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath);
       if (lockAfterProbe) {
-        try {
-          await waitForExistingMemoryService(healthUrl, healthHeaders, lockAfterProbe);
-          await requestMemoryServiceShutdown({
-            baseUrl: runtimeConfig.memoryBaseUrl,
-            token: runtimeConfig.memoryToken
-          });
-        } catch {
-          await stopLockedMemoryService(
-            runtimeConfig,
-            installed?.entrypoint ?? entries.memoryEntry
-          );
-        }
+        const authentication = await waitForManagedMemory(runtimeConfig, startup, { lock: lockAfterProbe });
+        if (authentication !== "authenticated") throw new Error("Memory authentication could not be verified");
+        return;
       }
     }
   }
@@ -1522,25 +1506,7 @@ async function restartManagedMemoryService(
       throw error;
     }
   }
-  await ensureMemoryService(entries, runtimeConfig, children, options, true, onRestartRequested);
-}
-
-/** Bound a user-requested restart without racing the ongoing installer or migrations. */
-export async function waitForMemoryStartupBeforeRestart(startup: Promise<void> | null): Promise<void> {
-  if (!startup) return;
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      startup,
-      new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error(
-          "Memory startup is still in progress; restart was not started. Try again after the service becomes ready."
-        )), MEMORY_STARTUP_TIMEOUT_MS);
-      })
-    ]);
-  } finally {
-    if (timeout) clearTimeout(timeout);
-  }
+  await ensureMemoryService(entries, runtimeConfig, children, options, true, onRestartRequested, () => startup.closed, startup);
 }
 
 export async function restartExternalMemoryService(input: {
@@ -2328,43 +2294,101 @@ async function probeHttpService(url: string, headers: Record<string, string> = {
   }
 }
 
-async function probeMemoryService(url: string, headers: Record<string, string> = {}): Promise<HttpProbeResult | "incompatible" | "starting"> {
+type MemoryProbe = HttpProbeResult | "incompatible";
+
+async function probeMemoryService(url: string, headers: Record<string, string> = {}, startup?: MemoryStartup): Promise<MemoryProbe> {
+  let body: unknown;
   try {
-    const response = await fetch(url, {
-      cache: "no-store",
-      headers,
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
-    });
+    const response = await fetch(url, { cache: "no-store", headers, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+    if (response.status === 503 || response.status === 504) return "unreachable";
     if (!response.ok) return "unexpected";
-    const body: unknown = await response.json();
-    if (!isRecord(body) || typeof body.ok !== "boolean") return "unexpected";
-    if (body.status === "starting" || body.status === "upgrading") return "starting";
-    // `ok` also reflects model health. A degraded dev-start service still owns
-    // this endpoint and must be reused instead of starting a second listener.
-    return body.protocolVersion === SUPPORTED_MEMORY_PROTOCOL_VERSION ? "ready" : "incompatible";
+    body = await response.json().catch(error => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    });
   } catch {
+    startup?.observe();
     return "unreachable";
+  }
+  if (!isRecord(body) || typeof body.ok !== "boolean") return "unexpected";
+  if (body.protocolVersion !== SUPPORTED_MEMORY_PROTOCOL_VERSION) return "incompatible";
+  const details = isRecord(body.startup) ? body.startup : {};
+  if (body.status === "failed") throw new Error(stringValue(details.error) || "Memory storage preparation failed");
+  if (body.status === "starting" || body.status === "upgrading" || (isRecord(body.storage) && body.storage.ready === false)) {
+    const phase = stringValue(details.phase);
+    const migrating = phase === "migration.starting" && body.status === "upgrading";
+    const preparing = /^(database|storage|backup|schema|sqlite_vec|migration)\./u.test(phase ?? "");
+    startup?.observe(migrating ? "upgrading" : preparing ? "preparing" : phase ? "starting" : undefined);
+    return "starting";
+  }
+  if ((body.storage !== undefined || startup) && (!isRecord(body.storage) || body.storage.ready !== true)) return "unexpected";
+  return "ready";
+}
+
+async function waitForManagedMemory(
+  config: PackagedRuntimeConfig,
+  startup: MemoryStartup,
+  owner: { child?: ManagedChild; lock?: MemoryServerLock | null; initialProbe?: MemoryProbe }
+) {
+  const { child, lock } = owner;
+  const url = config.memoryBaseUrl + "/api/v1/health";
+  let probe = owner.initialProbe;
+  function checkOwner(): boolean {
+    startup.throwIfClosed();
+    if (child?.startupError) throw new Error(child.startupError);
+    if (child?.exitDescription) throw new Error("Memory exited during startup (" + child.exitDescription + ")");
+    const current = (lock || child) ? readLiveMemoryServerLock(config.memoryDatabasePath) : null;
+    if (child && current && current.pid !== child.process.pid) throw new Error("Another process acquired the Memory database");
+    if (lock && ((!current && !isProcessAlive(lock.pid)) ||
+      (current && (current.pid !== lock.pid || current.startedAt !== lock.startedAt)))) {
+      throw new Error("Memory database owner changed or exited during startup (pid " + lock.pid + ")");
+    }
+    return !lock || Boolean(current);
+  }
+  if (lock) {
+    if (lock.port && lock.port !== config.memoryListenPort) throw new Error("Memory database owner is listening on a different port");
+    if (probe !== "ready") {
+      // This file is atomically replaced by Memory. A previous PID's state belongs to another attempt.
+      const record = await readFile(join(dirname(config.configPath), "memory-service", "runtime.json"), "utf8")
+        .then(raw => JSON.parse(raw) as unknown).catch(() => null);
+      if (isRecord(record) && record.pid === lock.pid && record.endpoint === config.memoryBaseUrl &&
+        record.sqlitePath === config.memoryDatabasePath && record.configPath === config.configPath &&
+        (record.status === "starting" || record.status === "upgrading")) {
+        if (record.startupPhase === "storage.preparing") startup.observe("preparing");
+        if (record.startupPhase === "migration.starting") startup.observe("upgrading");
+      }
+      startup.observe(undefined, lock.startedAt);
+    }
+  }
+  for (;;) {
+    if (!checkOwner()) {
+      startup.observe();
+      await startup.nextCheck();
+      probe = undefined;
+      continue;
+    }
+    probe ??= await probeMemoryService(url, {}, startup);
+    if (probe === "incompatible" || probe === "unexpected") throw new Error("Memory endpoint is " + probe + ": " + url);
+    if (probe === "ready") {
+      startup.observe("authenticating");
+      // A transport error or a 503 leaves authentication undecided. Explicit rejection is terminal.
+      const auth = await probeMemoryAuthentication(config.memoryBaseUrl, config.memoryToken).catch(() => "starting" as const);
+      const sameOwner = checkOwner();
+      if (sameOwner && auth === "mismatch") throw new Error("Memory authentication rejected the configured credential");
+      if (sameOwner && auth !== "starting") return auth;
+      startup.observe();
+    } else if (probe === "unreachable") {
+      startup.observe();
+    }
+    await startup.nextCheck();
+    probe = undefined;
   }
 }
 
-async function waitForCompatibleMemoryService(
-  url: string,
-  headers: Record<string, string>,
-  timeoutMs: number,
-  child?: ManagedChild,
-  lock?: MemoryServerLock
-): Promise<void> {
+async function waitForCompatibleMemoryService(url: string, headers: Record<string, string>, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  let lastProbe: HttpProbeResult | "incompatible" | "starting" = "unreachable";
+  let lastProbe: MemoryProbe = "unreachable";
   while (Date.now() < deadline) {
-    if (child?.exitDescription) {
-      throw new Error(
-        "memory exited before it became compatible (" + child.exitDescription + "). " + formatChildTail(child)
-      );
-    }
-    if (lock && !isProcessAlive(lock.pid)) {
-      throw new Error("memory lock owner pid " + lock.pid + " exited before it became compatible");
-    }
     lastProbe = await probeMemoryService(url, headers);
     if (lastProbe === "ready") return;
     if (lastProbe === "incompatible") {
@@ -2372,7 +2396,7 @@ async function waitForCompatibleMemoryService(
     }
     await sleep(POLL_INTERVAL_MS);
   }
-  throw new Error("Memory did not become compatible at " + url + " (" + lastProbe + ")" + (child ? ". " + formatChildTail(child) : ""));
+  throw new Error("Memory did not become compatible at " + url + " (" + lastProbe + ")");
 }
 
 async function waitForHttpServiceStop(
@@ -2423,6 +2447,8 @@ export function readLiveMemoryServerLock(databasePath: string): MemoryServerLock
     }
     return {
       pid: parsed.pid,
+      ...(typeof parsed.startedAt === "string" && Number.isFinite(Date.parse(parsed.startedAt))
+        ? { startedAt: Date.parse(parsed.startedAt) } : {}),
       ...(typeof parsed.host === "string" ? { host: parsed.host } : {}),
       ...(typeof parsed.port === "number" ? { port: parsed.port } : {}),
       ...(typeof parsed.sqlitePath === "string" ? { sqlitePath: parsed.sqlitePath } : {})
@@ -2432,52 +2458,20 @@ export function readLiveMemoryServerLock(databasePath: string): MemoryServerLock
   }
 }
 
-/**
- * Reuses the live database owner, or stops one that no longer makes progress.
- * Migrations can outlast a single startup wait and run before the owner serves
- * HTTP, so an owner that still burns CPU or writes to the database keeps its
- * ownership for another window instead of being terminated mid-migration.
- *
- * @returns True when the existing owner became ready and can be reused.
- */
-async function adoptOrRecoverMemoryOwner(
+async function adoptMemoryOwner(
   runtimeConfig: PackagedRuntimeConfig,
   memoryEntry: string,
-  healthUrl: string,
-  healthHeaders: Record<string, string>,
   lock: MemoryServerLock,
-  desktopExecutable: string | undefined
+  desktopExecutable: string | undefined,
+  startup: MemoryStartup
 ): Promise<boolean> {
-  let progress = sampleMemoryOwnerProgress(lock.pid, runtimeConfig.memoryDatabasePath);
-  for (let window = 0; window < MEMORY_OWNER_PROGRESS_WINDOWS; window += 1) {
-    try {
-      await waitForExistingMemoryService(healthUrl, healthHeaders, lock);
-    } catch (error) {
-      // An owner that released the database, or a new one that replaced it,
-      // is left to the caller: it starts or adopts a service of its own.
-      const remaining = readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath);
-      if (!remaining || remaining.pid !== lock.pid) return false;
-      const current = sampleMemoryOwnerProgress(lock.pid, runtimeConfig.memoryDatabasePath);
-      if (!hasMemoryOwnerProgressed(progress, current)) {
-        console.warn(`Stopping unresponsive Memory owner pid ${lock.pid}: ${errorMessage(error)}`);
-        if (!(await desktopOwnsMemoryInstallation(runtimeConfig.configPath, desktopExecutable))) {
-          throw new Error("Refusing to stop an independently installed Memory service; use its own installer");
-        }
-        await stopLockedMemoryService(runtimeConfig, memoryEntry);
-        return false;
-      }
-      progress = current;
-      continue;
-    }
-    const authentication = await probeMemoryAuthentication(runtimeConfig.memoryBaseUrl, runtimeConfig.memoryToken);
-    if (authentication === "authenticated") return true;
-    if (authentication === "mismatch" || authentication === "starting") {
-      throw new Error(`Memory authentication is ${authentication}; refusing to replace its owner`);
-    }
-    await replaceLegacyMemoryOwner(runtimeConfig, memoryEntry, lock, desktopExecutable);
-    return false;
-  }
-  throw new Error(`Memory service pid ${lock.pid} kept working on the database without becoming ready at ${healthUrl}`);
+  const identity = readProcessIdentity(lock.pid);
+  if (identity && !matchesMemoryServiceCommandLine(identity.commandLine, memoryEntry, join(dirname(runtimeConfig.configPath), "memory-service"))
+    && removeStaleMemoryServerLock(runtimeConfig.memoryDatabasePath, lock, identity)) return false;
+  const authentication = await waitForManagedMemory(runtimeConfig, startup, { lock });
+  if (authentication === "authenticated") return true;
+  await replaceLegacyMemoryOwner(runtimeConfig, memoryEntry, lock, desktopExecutable);
+  return false;
 }
 
 async function desktopOwnsMemoryInstallation(configPath: string, desktopExecutable = process.execPath): Promise<boolean> {
@@ -2520,86 +2514,6 @@ async function memoryVerificationEntry(
   entries: RuntimeEntryPaths
 ): Promise<string> {
   return (await readInstalledMemoryRuntime(runtimeConfig.configPath))?.entrypoint ?? entries.memoryEntry;
-}
-
-export interface MemoryOwnerProgress {
-  cpuMs?: number;
-  databaseBytes: number;
-  databaseMtimeMs: number;
-}
-
-export function sampleMemoryOwnerProgress(pid: number, databasePath: string): MemoryOwnerProgress {
-  const base = resolve(databasePath);
-  let databaseBytes = 0;
-  let databaseMtimeMs = 0;
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
-    try {
-      const stats = statSync(`${base}${suffix}`);
-      databaseBytes += stats.size;
-      databaseMtimeMs = Math.max(databaseMtimeMs, stats.mtimeMs);
-    } catch {
-      // Journal companions only exist while a write transaction is open.
-    }
-  }
-  const cpuMs = readProcessCpuMs(pid);
-  return { ...(cpuMs === undefined ? {} : { cpuMs }), databaseBytes, databaseMtimeMs };
-}
-
-export function hasMemoryOwnerProgressed(previous: MemoryOwnerProgress, current: MemoryOwnerProgress): boolean {
-  if (previous.cpuMs !== undefined && current.cpuMs !== undefined
-    && current.cpuMs >= previous.cpuMs + MEMORY_OWNER_CPU_PROGRESS_MS) {
-    return true;
-  }
-  return current.databaseBytes !== previous.databaseBytes
-    || current.databaseMtimeMs > previous.databaseMtimeMs;
-}
-
-function readProcessCpuMs(pid: number): number | undefined {
-  try {
-    if (process.platform === "win32") {
-      // The counters are ASCII digits in 100-nanosecond units.
-      const query = [
-        "$ErrorActionPreference = 'Stop'",
-        `$process = Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}"`,
-        "if (-not $process) { exit 2 }",
-        "[string][math]::Floor(($process.KernelModeTime + $process.UserModeTime) / 10000)"
-      ].join("; ");
-      const total = Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", query], {
-        encoding: "utf8",
-        windowsHide: true,
-        timeout: PROCESS_QUERY_TIMEOUT_MS
-      }).trim());
-      return Number.isFinite(total) ? total : undefined;
-    }
-    const output = execFileSync("ps", ["-p", String(pid), "-o", "time="], {
-      encoding: "utf8",
-      timeout: PROCESS_QUERY_TIMEOUT_MS
-    });
-    const seconds = parseElapsedSeconds(output.trim());
-    return seconds === undefined ? undefined : seconds * 1_000;
-  } catch {
-    return undefined;
-  }
-}
-
-async function waitForExistingMemoryService(
-  healthUrl: string,
-  healthHeaders: Record<string, string>,
-  lock: MemoryServerLock
-): Promise<void> {
-  try {
-    await waitForCompatibleMemoryService(
-      healthUrl,
-      healthHeaders,
-      MEMORY_STARTUP_TIMEOUT_MS,
-      undefined,
-      lock
-    );
-  } catch (error) {
-    throw new Error(
-      `Existing Memory service pid ${lock.pid} did not become ready at ${healthUrl}: ${errorMessage(error)}`
-    );
-  }
 }
 
 async function stopLockedMemoryService(
