@@ -1,8 +1,11 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import Fastify from "fastify";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerProjectMemoryRoutes } from "../../../adapters/inbound/local-api/routes/project-memory.js";
+import { readCollaborationWorkspaces } from "../collaboration-workspaces.js";
 import { ProjectMemoryService } from "../service.js";
 
 const schema = ["0031-project-memory.sql", "0032-project-memory-workspace-roots.sql", "0033-project-memory-references.sql",
@@ -37,6 +40,53 @@ beforeEach(() => {
 afterEach(async () => { await app.close(); db.close(); });
 const post = (path: string, body: object) => app.inject({ method: "POST", url: "/api/project-memory/" + path, headers: { "x-memmy-local-token": "local" }, payload: body });
 const bind = (id: string, paths = ["/work/repo"], workspaces: string[] = []) => svc.scope.replace(account!, id, workspaces, paths);
+
+it("uses the joined project's registered workspace for new turns and drops it when the member leaves", async () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-collab-memory-"));
+  vi.stubEnv("MEMMY_AGENT_DATA_DIR", root);
+  try {
+    const projectsDir = join(root, "projects");
+    const workspace = join(root, "online-projects", "Joined");
+    mkdirSync(join(workspace, "src"), { recursive: true });
+    mkdirSync(join(root, "webui"));
+    writeFileSync(join(root, "webui", "projects.json"), JSON.stringify({
+      projects: [{ id: "local-project", state: "active", root_path: workspace }]
+    }));
+    function writeLink(projectId: string, accountId: string, localProjectId: string | null) {
+      const dir = join(projectsDir, projectId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "links.json"), JSON.stringify({ projectId, accountId, localProjectId, workingDirectory: workspace }));
+    }
+    writeLink("other-account", "another-member", "local-project");
+    writeLink("joined", "member", null);
+    svc.scope.setCollaborationWorkspaces(() => readCollaborationWorkspaces(projectsDir, "member"));
+
+    const session = { ...origin, source: "memmy-agent", cwd: join(workspace, "src") };
+    const start = (turn_id: string) => post("search", { ...query, ...session, turn_id });
+    const finish = (turn_id: string) => post("add", { ...add, ...session, turn_id, submission_id: turn_id });
+    expect((await start("before-binding")).json().project_mem.topics).toEqual([]);
+
+    writeLink("joined", "member", "local-project");
+    expect(svc.scope.bindings(account!, "joined").workspace_ids).toEqual(["local-project"]);
+    expect(bind("joined", []).workspace_ids).toEqual(["local-project"]);
+    expect(svc.scope.workspaceProjects(account!, workspace)).toEqual(["joined"]);
+    expect((await finish("before-binding")).json().submissions).toEqual([]);
+
+    expect((await start("after-binding")).json().project_mem.topics).toEqual([expect.objectContaining({ id: "joined" })]);
+    expect((await finish("after-binding")).json().submissions).toEqual([
+      expect.objectContaining({ project_id: "joined", task_id: "task-joined" })
+    ]);
+    expect(gateway.mock.calls.filter(call => call[2] === "add")).toHaveLength(1);
+
+    await start("before-leaving");
+    writeLink("joined", "member", null);
+    expect((await finish("before-leaving")).json().submissions).toEqual([]);
+    expect(svc.scope.bindings(account!, "joined").workspace_ids).toEqual([]);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it.each(["memmy-agent", "codex", "hermes", "claude-code"])("pins %s to its launch location and writes each still-bound project once", async source => {
   bind("A"); bind("B", ["/work/repo/src"]); bind("C", ["/work/repo-old"]);

@@ -8,6 +8,7 @@ import { DEFAULT_MEMORY_URL, MEMORY_CONNECTION_ENV_ALIASES, resolveMemoryConnect
 import { removeLegacyKnowledgeCredentials } from "@memmy/knowledge";
 import type { AddressInfo } from "node:net";
 import { createDefaultAgentAdapterRegistry, type AgentAdapterRegistry } from "./adapters/outbound/agent-adapter/index.js";
+import { getActiveAccountUuid } from "./infrastructure/app-state-store/account-context.js";
 import { createAppStateStore } from "./infrastructure/app-state-store/index.js";
 import { createHttpCloudClient, type CloudClient } from "./adapters/outbound/cloud-client/index.js";
 import {
@@ -31,6 +32,7 @@ import { createLocalApiServer } from "./adapters/inbound/local-api/server.js";
 import { createBackendServices, createCatalogAgentTaskModelResolver, type BootstrapScenario } from "./services/index.js";
 import { migrateLegacyCollabInstructions } from "./services/collab-instructions-service.js";
 import { createCollabCloudRequest, createCollabService } from "./services/collab-service.js";
+import { readCollaborationWorkspaces } from "./services/project-memory/collaboration-workspaces.js";
 import { LinkedProjectMemory } from "./services/project-memory/linked-sessions.js";
 import { createCollabAssistService } from "./services/collab-assist-service.js";
 import { createAcpAssistRunner, createAssistRunner } from "./services/assist/runner.js";
@@ -388,6 +390,13 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       // local project.
       projectInstructions: services.projectInstructions
     });
+    const collaborationProjectsDir = join(collabHome, "projects");
+    services.projectMemory.scope.setCollaborationWorkspaces(activeAccount => {
+      const account = getCollabAccount();
+      return account && getActiveAccountUuid(appStateStore.db) === activeAccount
+        ? readCollaborationWorkspaces(collaborationProjectsDir, account.accountId)
+        : new Map();
+    });
     const linkedProjectMemory = new LinkedProjectMemory({
       db: appStateStore.db,
       memory: services.projectMemory,
@@ -395,7 +404,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       reader: localSessions,
       getCollabAccount,
       agentAccess: () => collabAgentAccess.read(),
-      legacyProjectsDir: join(collabHome, "projects")
+      legacyProjectsDir: collaborationProjectsDir
     });
     // Groups associated with an online project pick up new sessions, and associated sessions their new turns.
     collabSyncTimer = setInterval(() => {

@@ -2,6 +2,8 @@
 
 项目管理页通过本机 Backend 保存工作区或文件夹与项目的绑定。Memmy 内置 Agent、第三方插件和 hook 都只上报会话的启动位置。绑定清单由 Backend 按账号保存在 SQLite 中。
 
+项目协作在本机登记了工作区后，项目记忆会自动使用该工作区，包括通过邀请加入的项目。工作区与协作项目解除关联后，自动绑定随之失效。
+
 Backend 按启动目录及其上级目录查找绑定。例如，只把 `/repo/api` 绑定到项目 A 和 B 后，在 `/repo/api/src` 开启会话，每轮都会检索两个项目的记忆，并在完成时向两个项目分别写入一次。在 `/repo/web` 开启的会话只使用普通本地记忆。会话中执行 `cd` 不改变归属。
 
 对于工作区绑定，Backend 也会用桌面工作区登记的目录匹配第三方会话。宿主提供具体启动目录时，以该目录为准。编辑器只提供多个已打开的工作区根目录时，合并这些目录命中的项目。没有可识别的启动位置时，只使用普通本地记忆。每轮开始确定项目范围，新增绑定在下一轮生效。解绑、切换账号或权限失效后，后续读写重新核对范围。
@@ -13,7 +15,7 @@ Backend 按启动目录及其上级目录查找绑定。例如，只把 `/repo/a
 | 方法与路径 | 参数 | 响应 |
 | --- | --- | --- |
 | `GET /bindings` | 查询参数 `project_id` | `project_id, workspace_ids[], folder_paths[]` |
-| `PUT /bindings` | JSON 含 `project_id, workspace_ids[], folder_paths[]`。传两组空数组可清除该项目的全部绑定 | 替换后的绑定。桌面工作区使用工作区选择器的 ID，文件夹使用绝对路径 |
+| `PUT /bindings` | JSON 含 `project_id, workspace_ids[], folder_paths[]`。传两组空数组可清除该项目的手动绑定 | 当前有效的绑定。桌面工作区使用工作区选择器的 ID，文件夹使用绝对路径 |
 | `GET /topics` | `project_id, page?, size?`。页码从 1 开始，每页默认 20，最多 50 | `topics[], page, size, total` |
 | `GET /topics/{id}` | 查询参数 `project_id` | 网关授权的主题详情、决策、分歧和来源 |
 | `GET /items/{id}` | 查询参数 `project_id`，同名消息可带 `source_conversation_id`、`kind` | `memory_id, project_id, kind, content` |
