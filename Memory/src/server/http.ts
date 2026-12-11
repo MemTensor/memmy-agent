@@ -1,4 +1,4 @@
-import { INTERACTIVE_RETRIEVAL_TIMEOUT_MS, RETRIEVAL_BUDGET_HEADER, withInteractiveModelRequest } from "../model/request-scope.js";
+import { INTERACTIVE_RETRIEVAL_TIMEOUT_MS, RETRIEVAL_BUDGET_HEADER, RetrievalDeadlineError, withInteractiveModelRequest } from "../model/request-scope.js";
 import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
@@ -337,6 +337,9 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
       });
     } catch (error) {
       if (response.destroyed) return;
+      if (error instanceof RetrievalDeadlineError) {
+        error = new MemoryServiceError("memory_retrieval_deadline_exceeded", error.message);
+      }
       const status = error instanceof MemoryServiceError ? error.status : 500;
       const fields = {
         requestId,

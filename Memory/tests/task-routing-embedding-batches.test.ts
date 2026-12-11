@@ -75,7 +75,7 @@ describe("routed embedding request batches", () => {
     });
     const router = new MemoryModelTaskRouter(() => task, controller);
     const permit = controller.tryAcquire({ resourceClass: "summary", embedding: true,
-      providers: providerDescriptor(task.embedding.config, controller.limits).providers, scopeKeys: [] })!;
+      providers: providerDescriptor(task.embedding.config, controller.limits, "embedding").providers, scopeKeys: [] })!;
     try {
       expect(await permit.run(() => router.runWith(task, () => router.embedder().embed(["0", "1", "2", "3", "4", "5", "6"], "query"))))
         .toEqual([[0], [1], [2], [3], [4], [5], [6]]);

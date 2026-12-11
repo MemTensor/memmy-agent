@@ -233,10 +233,12 @@ describe("interactive HTTP recall with ongoing worker jobs", () => {
       await modelCanceled.promise;
       expect(reason).toMatchObject({ name: mode === "budget" ? "TimeoutError" : "AbortError" });
       const response = await result;
-      if (mode === "budget") expect(await response.json()).toMatchObject({
-        error: { message: "Memory retrieval deadline exceeded" }
-      });
-      else expect(response).toMatchObject({ name: "AbortError" });
+      if (mode === "budget") {
+        expect(response.status).toBe(504);
+        expect(await response.json()).toMatchObject({
+          error: { code: "memory_retrieval_deadline_exceeded", message: "Memory retrieval deadline exceeded" }
+        });
+      } else expect(response).toMatchObject({ name: "AbortError" });
     } finally { abort.abort(); await result; }
   });
 });

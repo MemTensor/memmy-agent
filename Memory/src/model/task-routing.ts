@@ -69,7 +69,7 @@ export class MemoryModelTaskRouter {
       return result;
     };
     if (!this.concurrency && !this.observer) return invoke();
-    const descriptor = providerDescriptor(config, this.concurrency?.limits);
+    const descriptor = providerDescriptor(config, this.concurrency?.limits, embedding ? "embedding" : "llm");
     const measured = this.observer ? async () => {
       // Called only after actual request admission, never while waiting for a
       // provider permit. Delegate retries remain part of this logical request.

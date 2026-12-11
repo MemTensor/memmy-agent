@@ -273,7 +273,7 @@ describe.each(["cloud LLM", "Embedding", "local HTTP LLM"] as const)("%s retriev
     const invoke = (): Promise<string | number[]> => embedding
       ? router.embedder().embedOne("query", "query")
       : router.client("summary").complete([{ role: "user", content: "query" }], { operation: "test.retrieval" });
-    const descriptor = providerDescriptor((embedding ? task.embedding : task.summary).config, concurrency.limits);
+    const descriptor = providerDescriptor((embedding ? task.embedding : task.summary).config, concurrency.limits, embedding ? "embedding" : "llm");
     const block = () => {
       const controller = new AbortController();
       let finish!: () => void;

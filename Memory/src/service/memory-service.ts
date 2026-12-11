@@ -1076,7 +1076,7 @@ export class MemoryService {
   private observeModelTokens(event: MemoryModelUsageEvent): void {
     try {
       const descriptor = providerDescriptor({ provider: event.provider, endpoint: event.endpoint, model: event.model,
-        actualModelContext: event.actualModelContext }, this.concurrency.limits);
+        actualModelContext: event.actualModelContext }, this.concurrency.limits, event.kind === "embedding" ? "embedding" : "llm");
       observeWorker(this.workerMetrics, { type: "tokens", kind: event.kind === "memory_summary" ? "summary"
         : event.kind === "memory_evolution" ? "evolution" : "embedding",
         providerKey: descriptor.providers[0]!.key, modelKey: descriptor.providers.at(-1)!.key,
@@ -1269,7 +1269,8 @@ export class MemoryService {
     const roleKey = roles.join("/");
     let providers = cached.providers.get(roleKey);
     if (!providers) {
-      providers = roles.flatMap(role => providerDescriptor(context[role].config, this.concurrency.limits).providers);
+      providers = roles.flatMap(role =>
+        providerDescriptor(context[role].config, this.concurrency.limits, role === "embedding" ? "embedding" : "llm").providers);
       cached.providers.set(roleKey, providers);
     }
     return {

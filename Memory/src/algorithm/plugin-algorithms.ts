@@ -6130,9 +6130,14 @@ function normalizeRetrievalExtract(
 function literalRetrievalIdentifiers(raw: string): string[] {
   const quoted = [...raw.matchAll(/“([^”\n]{1,120})”|"([^"\n]{1,120})"|「([^」\n]{1,120})」|『([^』\n]{1,120})』|'([^'\n]{1,120})'/gu)]
     .map(match => match.slice(1).find(part => part !== undefined) ?? "");
-  const tokens = raw.match(/[\p{L}\p{N}](?:[\p{L}\p{N}_.:\-]*[\p{L}\p{N}])?/gu) ?? [];
+  // Omit short answer counts at their source positions. The same number can
+  // also occur as a real identifier elsewhere in the original query.
+  const identifierText = raw
+    .replace(/((?:给出|列出|提供|推荐|生成|写出|说出|给我|举出|举)[ \t]*)[0-9]{1,2}(?=[ \t]*(?:条|个|项|点|种))/gu, "$1 ")
+    .replace(/(\b(?:give(?: me)?|list|provide(?: me)?|show(?: me)?|suggest|recommend|generate|write)[ \t]+)[0-9]{1,2}(?=[ \t]+(?:tips?|suggestions?|examples?|ideas?|recommendations?|options?|ways?|points?|bullets?|steps?)\b)/giu, "$1 ");
+  const tokens = identifierText.match(/[\p{L}\p{N}](?:[\p{L}\p{N}_.:\-]*[\p{L}\p{N}])?/gu) ?? [];
   // An ASCII identifier can be adjacent to Chinese prose without whitespace.
-  const asciiTokens = raw.match(/[A-Za-z0-9](?:[A-Za-z0-9_.:\-]*[A-Za-z0-9])?/gu) ?? [];
+  const asciiTokens = identifierText.match(/[A-Za-z0-9](?:[A-Za-z0-9_.:\-]*[A-Za-z0-9])?/gu) ?? [];
   return mergeRetrievalKeywords([
     ...quoted,
     ...tokens.filter(token => token.length <= 96),

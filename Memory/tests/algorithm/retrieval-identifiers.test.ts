@@ -10,6 +10,9 @@ const rewrite = { queryVecText: "订单金额", keywords: ["订单", "金额"] }
 
 it.each([
   ["7", "7"],
+  ["请查编号 3", "3"],
+  ["请查编号“3”", "3"],
+  ["给出3条建议，并查编号 3", "3"],
   ["查询编号 419", "419"],
   ["查订单 青松ffcd00 的金额", "青松ffcd00"],
   ["请查订单 AB-20261030-419 的金额", "AB-20261030-419"],
@@ -53,9 +56,12 @@ it("uses the original turn when a prebuilt or rewritten query already removed th
   expect(compiled.structuralFragments).toContain("AB-20261030-419");
 });
 
-function trace(id: string, number: string, at: string): MemoryRow {
-  const summary = "订单 金额 付款记录";
-  const userText = `请查订单 ${number} 的金额`;
+function trace(id: string, number: string, at: string, details?: {
+  summary: string; userText: string; value: number;
+}): MemoryRow {
+  const summary = details?.summary ?? "订单 金额 付款记录";
+  const userText = details?.userText ?? `请查订单 ${number} 的金额`;
+  const value = details?.value ?? 0.5;
   return {
     id, timeline: at, userId: "identifier-user", memoryType: "LongTermMemory",
     status: "activated", visibility: "private", memoryKey: id,
@@ -63,7 +69,7 @@ function trace(id: string, number: string, at: string): MemoryRow {
     tags: [], info: {}, memoryLayer: "L1", version: 1, createdAt: at, updatedAt: at,
     properties: { internal_info: { memory_layer: "L1", memory_kind: "trace", trace: {
       key: id, ts: Date.parse(at), summary, userText, agentText: "已付款",
-      tool_calls: [], value: 0.5, priority: 0.5, vec_summary: [1, 0], vec_action: [0, 1]
+      tool_calls: [], value, priority: value, vec_summary: [1, 0], vec_action: [0, 1]
     } } }
   };
 }
@@ -113,5 +119,47 @@ it("retains a literal L1 candidate against 40 newer similar records and merges c
     expect(ordinary.memories.length).toBeGreaterThan(0);
     expect([...ordinary.channelScoresByMemory.values()].some(score => score.vec_summary)).toBe(true);
     expect([...ordinary.channelScoresByMemory.values()].every(score => score.structural === undefined)).toBe(true);
+  } finally { db.close(); }
+});
+
+it.each([
+  "给出 3 条地震应急建议",
+  "列出3个地震应急例子",
+  "Show me 3 tips about earthquake preparedness"
+])("skips the short answer count in %s when compiling a rewritten or raw query", query => {
+  const compiled = compileRetrievalQuery(query, { queryVecText: "地震 应急", keywords: ["地震", "应急"] });
+  expect(compiled.keywords).toEqual(["地震", "应急"]);
+  expect(compiled.patternTerms).not.toContain("3");
+  expect(compiled.structuralFragments).toEqual([]);
+  expect(compileRetrievalQuery(query).structuralFragments).toEqual([]);
+});
+
+it("keeps the prior three-digit literal matching behavior", () => {
+  expect(compileRetrievalQuery("给出 100 条建议").structuralFragments).toContain("100");
+});
+
+it("ranks earthquake preparedness ahead of an unrelated inventory record with the answer count", async () => {
+  const db = new MemoryDb({ path: ":memory:" });
+  try {
+    const repos = new Repositories(db.db);
+    repos.memories.insert(trace("trace-earthquake", "", "2026-10-01T00:00:00Z", {
+      summary: "earthquake preparedness", userText: "earthquake preparedness planning", value: 0.2
+    }));
+    repos.memories.insert(trace("trace-inventory", "", "2026-10-20T00:00:00Z", {
+      summary: "unrelated inventory batch 3", userText: "catalog batch 3", value: 0.9
+    }));
+    const query = "给出 3 条地震应急建议";
+    const queryExtract = { queryVecText: "earthquake preparedness", keywords: ["earthquake", "preparedness"] };
+    const config = { ...DEFAULT_MEMMY_CONFIG.algorithm.retrieval,
+      tagFilter: "off" as const, tier2TopK: 10, keywordTopK: 10, candidatePoolFactor: 1 };
+    const layers = ["L1" as const];
+    const pool = new IndexedCandidatePool({ repos, memoryHasImportPipeline: () => false });
+    const indexed = await pool.indexedRetrievalCandidatePool({
+      userId: "identifier-user", layers, config, compiledQuery: compileRetrievalQuery(query, queryExtract)
+    });
+    expect(indexed.channelScoresByMemory.get("trace-inventory")?.structural).toBeUndefined();
+    const result = retrievePluginMemories({ query, queryExtract, memories: indexed.memories,
+      channelScoresByMemory: indexed.channelScoresByMemory, layers, limit: 1, config, now: Date.parse("2026-10-22") });
+    expect(result.hits.map(hit => hit.id)).toEqual(["trace-earthquake"]);
   } finally { db.close(); }
 });

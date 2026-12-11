@@ -3,6 +3,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 export const INTERACTIVE_RETRIEVAL_TIMEOUT_MS = 8_000;
 export const RETRIEVAL_BUDGET_HEADER = "x-memmy-retrieval-budget-ms";
 
+export class RetrievalDeadlineError extends DOMException {
+  constructor() {
+    super("Memory retrieval deadline exceeded", "TimeoutError");
+  }
+}
+
 const requests = new AsyncLocalStorage<{ signal: AbortSignal; deadlineAt: number; expire: () => void } | undefined>();
 
 export function interactiveModelSignal(): AbortSignal | undefined {
@@ -52,7 +58,7 @@ export function withInteractiveModelTimeout<T>(run: () => Promise<T>, timeoutMs:
 async function runWithDeadline<T>(run: () => Promise<T>, timeoutMs: number, parent?: AbortSignal): Promise<T> {
   const controller = new AbortController();
   const deadlineAt = performance.now() + timeoutMs;
-  const expire = () => controller.abort(new DOMException("Memory retrieval deadline exceeded", "TimeoutError"));
+  const expire = () => controller.abort(new RetrievalDeadlineError());
   const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
   const timer = setTimeout(expire, Math.max(0, timeoutMs));
   try {

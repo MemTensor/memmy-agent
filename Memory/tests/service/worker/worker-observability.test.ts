@@ -197,7 +197,7 @@ describe("bounded worker diagnostics", () => {
   it("records per-slice batch sizes, reported tokens and timeout outcomes", async () => {
     const metrics = new WorkerObservability(), c = new WorkerConcurrencyController({}, {}); const { router, context } = routed(metrics, c);
     context.embedding.embed = async texts => texts.map(() => [1]);
-    await router.embedder().embed(Array.from({ length: 37 }, () => "private text"), "query"); const descriptor = providerDescriptor(context.embedding.config, c.limits);
+    await router.embedder().embed(Array.from({ length: 37 }, () => "private text"), "query"); const descriptor = providerDescriptor(context.embedding.config, c.limits, "embedding");
     metrics.record({ type: "tokens", providerKey: descriptor.providers[0]!.key, modelKey: descriptor.providers.at(-1)!.key,
       kind: "embedding", inputTokens: 12, outputTokens: 0, totalTokens: 12 });
     context.embedding.embedOne = async () => { throw new DOMException("private endpoint", "TimeoutError"); };

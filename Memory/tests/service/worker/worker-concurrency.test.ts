@@ -9,20 +9,20 @@ import { createCapturingEmbedder } from "../../fixtures/memory-service-fixture.j
 const req = (changes: Partial<WorkerRequirements> = {}): WorkerRequirements => ({ resourceClass: "summary", providers: [], scopeKeys: [], ...changes });
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 describe("atomic worker admission and real model requests", () => {
-  it("shares the Mistral service root across native embeddings and compatible chat without merging other bases", () => {
+  it("normalizes Mistral Embedding aliases while separating chat capacity", () => {
     const chat = providerDescriptor({ provider: "openai_compatible", endpoint: "https://api.mistral.ai/v1", model: "chat" });
-    const native = providerDescriptor({ provider: "mistral", model: "mistral-embed" });
-    const explicit = providerDescriptor({ provider: "mistral", endpoint: "https://api.mistral.ai/v1/embeddings", model: "mistral-embed" });
-    expect(native.providers[0]).toEqual(chat.providers[0]);
-    expect(explicit.providers[0]).toEqual(chat.providers[0]);
-    expect(native.providers[1]!.key).not.toBe(chat.providers[1]!.key);
-    const custom = providerDescriptor({ provider: "mistral", endpoint: "https://proxy.example.test/tenant/v1/embeddings" });
-    expect(custom.providers[0]).toEqual(providerDescriptor({ provider: "openai_compatible", endpoint: "https://proxy.example.test/tenant/v1" }).providers[0]);
-    expect(custom.providers[0]).not.toEqual(chat.providers[0]);
-    expect(custom.providers[0]).not.toEqual(providerDescriptor({ provider: "openai_compatible", endpoint: "https://proxy.example.test/other/v1" }).providers[0]);
+    const native = providerDescriptor({ provider: "mistral", model: "mistral-embed" }, undefined, "embedding");
+    const explicit = providerDescriptor({ provider: "mistral", endpoint: "https://api.mistral.ai/v1/embeddings", model: "mistral-embed" }, undefined, "embedding");
+    expect(native.providers).toEqual(explicit.providers);
+    expect(native.providers[0]?.physicalKey).toBe(chat.providers[0]?.key);
+    expect(native.providers[0]?.key).not.toBe(chat.providers[0]?.key);
+    const compatible = (endpoint: string) => providerDescriptor({ provider: "openai_compatible", endpoint }, undefined, "embedding");
+    const custom = providerDescriptor({ provider: "mistral", endpoint: "https://proxy.example.test/tenant/v1/embeddings" }, undefined, "embedding");
+    expect(custom.providers[0]).toEqual(compatible("https://proxy.example.test/tenant/v1").providers[0]);
+    expect(custom.providers[0]).not.toEqual(compatible("https://proxy.example.test/other/v1").providers[0]);
   });
 
-  it.each([undefined, "https://api.mistral.ai/v1/embeddings"])("caps real Mistral chat and native embedding calls together (embedding endpoint %s)", async endpoint => {
+  it.each([undefined, "https://api.mistral.ai/v1/embeddings"])("allows real Mistral chat and native embedding overlap (embedding endpoint %s)", async endpoint => {
     const summary = createLlmClient({ ...DEFAULT_MEMMY_CONFIG.summary, provider: "openai_compatible",
       sourceProvider: "mistral", endpoint: "https://api.mistral.ai/v1", model: "mistral-small-latest",
       apiKey: "synthetic-test-key", maxRetries: 0, malformedRetries: 0 });
@@ -49,7 +49,7 @@ describe("atomic worker admission and real model requests", () => {
       ]);
       expect(urls.filter(url => url === "https://api.mistral.ai/v1/chat/completions")).toHaveLength(2);
       expect(urls.filter(url => url === "https://api.mistral.ai/v1/embeddings")).toHaveLength(1);
-      expect(maximum).toBe(c.limits.cloudModelConcurrency);
+      expect(maximum).toBe(3);
       expect(c.snapshot()).toMatchObject({ providers: {}, embeddingRequests: 0 });
     } finally {
       globalThis.fetch = originalFetch;
@@ -320,21 +320,24 @@ describe("retrieval request pools", () => {
     await c.close();
   });
 
-  it("shares the single local provider slot across pools and cancels the queued recall", async () => {
+  it.each([false, true])("shares one physical local slot with Embedding (account proxy=%s)", async account => {
     const c = new WorkerConcurrencyController({}, {});
     const primary = providerDescriptor({ provider: "openai_compatible", endpoint: "http://localhost:11434/v1", model: "one" }, c.limits);
-    const other = providerDescriptor({ provider: "openai_compatible", endpoint: "http://127.0.0.1:11434/v1", model: "two" }, c.limits);
+    const other = providerDescriptor({
+      provider: "openai_compatible", endpoint: "http://127.0.0.1:11434/v1", model: "two",
+      ...(account ? { actualModelContext: { source: "account" } } : {})
+    }, c.limits, "embedding");
     const permit = c.tryAcquire(req({ providers: primary.providers }))!;
     const abort = new AbortController();
     let invoked = 0;
-    const waiting = c.runRequest(other, async () => { invoked++; }, false, abort.signal);
+    const waiting = c.runRequest(other, async () => { invoked++; }, true, abort.signal);
     await tick();
     expect(invoked).toBe(0);
     const rejection = expect(waiting).rejects.toMatchObject({ name: "AbortError" });
     abort.abort();
     await rejection;
     permit.release();
-    await c.runRequest(other, async () => { invoked++; }, false, new AbortController().signal);
+    await c.runRequest(other, async () => { invoked++; }, true, new AbortController().signal);
     expect(invoked).toBe(1);
     expect(c.snapshot().providers).toEqual({});
     await c.close();
@@ -350,4 +353,75 @@ describe("retrieval request pools", () => {
     });
     expect(() => new WorkerConcurrencyController({}, { MEMMY_WORKER_EMBEDDING_RETRIEVAL_CONCURRENCY: "0" })).toThrow();
   });
+});
+
+describe("same cloud endpoint request capacity", () => {
+  it.each([
+    { retrieval: false, embeddingFirst: false },
+    { retrieval: false, embeddingFirst: true },
+    { retrieval: true, embeddingFirst: false },
+    { retrieval: true, embeddingFirst: true }
+  ])("admits both capabilities with retrieval=$retrieval and embeddingFirst=$embeddingFirst", async ({ retrieval, embeddingFirst }) => {
+    const controller = new WorkerConcurrencyController({}, {});
+    const config = { provider: "openai_compatible", endpoint: "https://models.example.test/v1" };
+    const signal = retrieval ? new AbortController().signal : undefined;
+    const started: string[] = [];
+    let release!: () => void;
+    const running = new Promise<void>(resolve => { release = resolve; });
+    const descriptor = (embedding: boolean, model: string) => providerDescriptor({ ...config, model },
+      controller.limits, embedding ? "embedding" : "llm");
+    const busy = descriptor(embeddingFirst, "primary");
+    const reservations = retrieval ? [] : [1, 2].map(() => controller.tryAcquire(req({
+      resourceClass: embeddingFirst ? "embedding" : "summary", embedding: embeddingFirst, providers: busy.providers
+    }))!);
+    const call = (embedding: boolean, name: string, model = "primary") => controller
+      .runRequest(descriptor(embedding, model), async () => { started.push(name); await running; }, embedding, signal);
+    const primary = [0, 1].map(index => {
+      const operation = () => call(embeddingFirst, `first-${index}`);
+      return reservations[index]?.run(operation) ?? operation();
+    });
+    const others = [
+      call(!embeddingFirst, "second-0"),
+      call(!embeddingFirst, "second-1"),
+      call(embeddingFirst, "queued-first", "alias"),
+      call(!embeddingFirst, "queued-second", "alias")
+    ];
+    try {
+      await tick();
+      expect(started.sort()).toEqual(["first-0", "first-1", "second-0", "second-1"]);
+    } finally {
+      release();
+      await Promise.all(primary);
+      for (const permit of reservations) permit.release();
+      await Promise.all(others);
+      await controller.close();
+    }
+    expect(controller.snapshot()).toMatchObject({ activeJobs: 0, embeddingRequests: 0, providers: {} });
+  });
+});
+
+it("serializes both capabilities within a worker reservation on a single-slot local root", async () => {
+  const controller = new WorkerConcurrencyController({}, {});
+  const config = { provider: "openai_compatible", endpoint: "http://localhost:11434/v1" };
+  const llm = providerDescriptor({ ...config, model: "chat" }, controller.limits);
+  const embedding = providerDescriptor({ ...config, model: "vectors", actualModelContext: { source: "account" } },
+    controller.limits, "embedding");
+  const permit = controller.tryAcquire(req({ providers: [...llm.providers, ...embedding.providers], embedding: true }))!;
+  let active = 0;
+  let peak = 0;
+  const invoke = async () => {
+    peak = Math.max(peak, ++active);
+    await tick();
+    active--;
+  };
+  try {
+    await permit.run(() => Promise.all([
+      controller.runRequest(llm, invoke),
+      controller.runRequest(embedding, invoke, true)
+    ]));
+    expect(peak).toBe(1);
+  } finally {
+    permit.release();
+    await controller.close();
+  }
 });

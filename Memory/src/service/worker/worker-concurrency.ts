@@ -25,7 +25,14 @@ export interface WorkerConcurrencyLimits {
   readonly embeddingRetrievalConcurrency: number;
   readonly embeddingBatchSize: number;
 }
-export interface ProviderRequirement { key: string; limit: number; local?: boolean }
+export interface ProviderRequirement {
+  key: string;
+  limit: number;
+  local?: boolean;
+  /** Shared identity for checking the local cap across model capabilities. */
+  physicalKey?: string;
+}
+const cloudEmbeddingKey = (key: string) => `${key}:embedding`;
 type ModelPool = "ordinary" | "retrieval";
 /** Opaque, process-local keys used only to wake the waiters of a changed capacity. */
 export function workerCapacityKey(kind: "global" | "background" | "resource" | "scope" | "embedding_request" | "provider", key?: string): string {
@@ -121,7 +128,8 @@ export function resolveWorkerConcurrencyOptions(
 export function providerDescriptor(config: {
   provider?: string; sourceProvider?: string; endpoint?: string; model?: string; mode?: string;
   actualModelContext?: { source?: string };
-}, limits: Pick<WorkerConcurrencyLimits, "localModelConcurrency" | "cloudModelConcurrency"> = defaults): WorkerProviderDescriptor {
+}, limits: Pick<WorkerConcurrencyLimits, "localModelConcurrency" | "cloudModelConcurrency"> = defaults,
+  capability: "llm" | "embedding" = "llm"): WorkerProviderDescriptor {
   const source = (config.sourceProvider || config.provider || "unknown").trim().toLowerCase();
   const defaultEndpoints: Readonly<Record<string, string>> = {
     openai_compatible: "https://api.openai.com/v1", openai_responses: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta",
@@ -155,9 +163,13 @@ export function providerDescriptor(config: {
   const limit = local ? limits.localModelConcurrency : limits.cloudModelConcurrency;
   const hash = (value: string) => createHash("sha256").update(value).digest("hex");
   const root = `provider:${hash(endpoint || source)}`;
+  const requirement = (key: string): ProviderRequirement => Object.freeze(
+    !local && capability === "embedding" ? { key: cloudEmbeddingKey(key), limit, physicalKey: key }
+      : { key, limit, ...(local ? { local } : {}) }
+  );
   return Object.freeze({ local, providers: Object.freeze([
-    Object.freeze({ key: root, limit, ...(local ? { local } : {}) }),
-    Object.freeze({ key: `${root}:model:${hash(config.model ?? "default")}`, limit, ...(local ? { local } : {}) })
+    requirement(root),
+    requirement(`${root}:model:${hash(config.model ?? "default")}`)
   ]) });
 }
 
@@ -256,7 +268,11 @@ export class WorkerConcurrencyController {
       const limit = positive(provider.limit, "provider limit");
       const existing = providerMap.get(provider.key);
       const local = provider.local || existing?.local;
-      providerMap.set(provider.key, { key: provider.key, limit: Math.min(existing?.limit ?? limit, limit), ...(local ? { local } : {}) });
+      const physicalKey = provider.physicalKey ?? existing?.physicalKey;
+      providerMap.set(provider.key, {
+        key: provider.key, limit: Math.min(existing?.limit ?? limit, limit),
+        ...(local ? { local } : {}), ...(physicalKey ? { physicalKey } : {})
+      });
     }
     const providers = [...providerMap.values()].sort((a, b) => a.key.localeCompare(b.key));
     const scopeKeys = [...new Set(input.scopeKeys)];
@@ -279,16 +295,26 @@ export class WorkerConcurrencyController {
       const embeddingLimit = modelPool === "retrieval" ? this.limits.embeddingRetrievalConcurrency : this.limits.embeddingRequestConcurrency;
       if (requirements.embedding && this.embeddingRequests[modelPool] >= embeddingLimit) return reject("embedding_request", workerCapacityKey("embedding_request"));
       for (const provider of providers) {
+        const physicalKey = provider.physicalKey ?? provider.key;
         const active = [...this.providers.get(provider.key) ?? []];
-        const localLimits = active.filter(([, requirement]) => requirement.local).map(([, requirement]) => requirement.limit);
+        const localLimits = [...this.providers.get(physicalKey)?.values() ?? []]
+          .filter(requirement => requirement.local).map(requirement => requirement.limit);
         if (provider.local) localLimits.push(provider.limit);
+        if (localLimits.length > 0) {
+          // A local model shares its physical endpoint with both capabilities.
+          const physicalGroups = new Set([
+            ...this.providers.get(physicalKey)?.keys() ?? [],
+            ...this.providers.get(cloudEmbeddingKey(physicalKey))?.keys() ?? []
+          ]);
+          if (physicalGroups.size >= Math.min(...localLimits)) {
+            return reject("provider", workerCapacityKey("provider", physicalKey));
+          }
+          continue;
+        }
         const samePool = active.filter(([group]) => group.modelPool === modelPool);
-        // A local endpoint keeps its physical cap across both pools. Cloud roots
-        // and model keys each enforce their own per-pool limit.
-        const blocked = localLimits.length
-          ? active.length >= Math.min(...localLimits)
-          : samePool.length >= Math.min(provider.limit, ...samePool.map(([, requirement]) => requirement.limit));
-        if (blocked) return reject("provider", workerCapacityKey("provider", provider.key));
+        if (samePool.length >= Math.min(provider.limit, ...samePool.map(([, requirement]) => requirement.limit))) {
+          return reject("provider", workerCapacityKey("provider", provider.key));
+        }
       }
     }
     const group: ReservationGroup = parent?.group ?? { modelPool, providers, embedding: requirements.embedding === true,
@@ -358,7 +384,8 @@ export class WorkerConcurrencyController {
       active.delete(group); if (active.size === 0) this.providers.delete(provider.key);
     }
     if (group.embedding) this.embeddingRequests[group.modelPool]--;
-    return [...group.providers.map(provider => workerCapacityKey("provider", provider.key)),
+    return [...group.providers.flatMap(provider => [provider.key, ...(provider.physicalKey ? [provider.physicalKey] : [])]
+      .map(key => workerCapacityKey("provider", key))),
       ...(group.embedding && group.modelPool === "ordinary" ? [workerCapacityKey("embedding_request")] : [])];
   }
 
@@ -376,11 +403,12 @@ export class WorkerConcurrencyController {
   async runRequest<T>(descriptor: WorkerProviderDescriptor, operation: () => Promise<T>, embedding = false, retrievalSignal?: AbortSignal): Promise<T> {
     const state = this.context.getStore();
     if (state) {
-      const owned = new Set(state.group.providers.map(provider => provider.key));
+      const owned = new Map(state.group.providers.map(provider => [provider.key, provider]));
       if (state.released || descriptor.providers.some(provider => !owned.has(provider.key)) || (embedding && !state.group.embedding)) {
         throw new Error("Model provider request was not admitted by the worker permit");
       }
-      const keys = descriptor.providers.map(provider => provider.key);
+      const keys = descriptor.providers.map(({ key, physicalKey }) =>
+        physicalKey && owned.get(physicalKey)?.local ? physicalKey : key);
       if (embedding) keys.push("embedding-request");
       const previous = [...new Set(keys.map(key => state.group.serial.get(key)).filter(Boolean))];
       const request = Promise.all(previous.map(promise => promise!.catch(() => {}))).then(async () => {
