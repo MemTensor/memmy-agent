@@ -1,0 +1,137 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Fastify from "fastify";
+import { expect, it, vi } from "vitest";
+import { registerProjectMemoryRoutes } from "../../../adapters/inbound/local-api/routes/project-memory.js";
+import { readClaudeSessionFile } from "../../../adapters/outbound/agent-source/session-reference/claude-transcript.js";
+import { createAppStateStore } from "../../../infrastructure/app-state-store/index.js";
+import { LinkedProjectMemory } from "../linked-sessions.js";
+import { ProjectMemoryService } from "../service.js";
+
+it("queues only opted-in sessions through the project memory endpoint and resumes them in order after restart", async () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-linked-memory-"));
+  const databasePath = join(root, "app.sqlite");
+  const transcript = join(root, "session-1.jsonl");
+  writeFileSync(transcript, [
+    ["user", "Check the build"],
+    ["assistant", [{ type: "tool_use", id: "call-1", name: "Read", input: { path: "build.log" } }]],
+    ["user", [{ type: "tool_result", tool_use_id: "call-1", content: "Build passed" }]],
+    ["assistant", [{ type: "text", text: "The build passed." }]],
+    ["user", "Can we merge?"],
+    ["assistant", [{ type: "text", text: "Yes." }]]
+  ].map(([role, content], index) => JSON.stringify({
+    type: role, uuid: `message-${index}`, sessionId: "session-1", cwd: "/repo",
+    timestamp: `2026-12-11T02:00:0${index}Z`, message: { role, content }
+  })).join("\n"));
+  let store = createAppStateStore({ databasePath });
+  const writes: Array<Record<string, unknown>> = [];
+  const receiptPaths: string[] = [];
+  const setup = () => {
+    const memory = new ProjectMemoryService(store.db, () => ({ id: "active", credential: "member-token" }), {
+      async projectMemory(_credential, method, path, body) {
+        if (method === "GET") {
+          receiptPaths.push(path);
+          return { status: "not_accepted" };
+        }
+        expect(path).toBe("add");
+        writes.push(body!);
+        if (writes.length === 1) throw new Error("offline");
+        return { task_id: `task-${writes.length}` };
+      }
+    });
+    const collab = {
+      getLinks: vi.fn(async () => ({ groups: [], sessions: [{ sourceId: "claude_code", conversationId: "session-1" }] })),
+      listLocalSessions: vi.fn(async () => ({ sessions: [{
+        sourceId: "claude_code", conversationId: "session-1", updatedAt: "2026-12-11T02:00:05.000Z",
+        title: "", lastQuestion: "", agentName: "Claude Code", turnCount: 2, workspacePath: "/repo", group: null
+      }] }))
+    };
+    const reader = {
+      available: vi.fn(), read: vi.fn(), readMany: vi.fn(async ({ projectMemory }: { projectMemory?: boolean }) => {
+        const session = (await readClaudeSessionFile({
+          descriptor: { sourceId: "claude_code", displayName: "Claude Code", builtin: true, dataPath: root },
+          detect: async () => true, async *scan() {}
+        }, () => null, transcript, "/repo", projectMemory))!;
+        return { sessions: [{ ...session, turns: [...session.turns].reverse() }], missing: [], unreadable: [] };
+      })
+    };
+    const linked = new LinkedProjectMemory({
+      db: store.db, memory, collab, reader,
+      getCollabAccount: () => ({ accountId: "member", credential: "member-token" }),
+      agentAccess: async () => ({ granted: true, disabledAgents: [] })
+    });
+    return { memory, linked, reader };
+  };
+  const { memory, linked, reader } = setup();
+  const app = Fastify();
+  registerProjectMemoryRoutes(app, { services: { projectMemory: memory } as never,
+    async authenticateRuntimeToken(req, reply) {
+      if (req.headers["x-memmy-local-token"] !== "local") await reply.code(401).send();
+    }
+  }, linked);
+  let stopped = false;
+  try {
+    await app.ready();
+    await linked.sync();
+    expect(reader.readMany).not.toHaveBeenCalled();
+    const req = { method: "PUT" as const, url: "/api/project-memory/linked-sessions", payload: { project_id: "p-1" } };
+    expect((await app.inject(req)).statusCode).toBe(401);
+    expect((await app.inject({ ...req, headers: { "x-memmy-local-token": "local" } })).json()).toEqual({ ok: true });
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    await app.close();
+    stopped = true;
+    expect(store.db.prepare("SELECT count(*) AS count FROM project_memory_submissions WHERE request IS NOT NULL").get()?.count).toBe(2);
+    expect(writes[0]).toMatchObject({ conversation_id: "claude_code:session-1", messages: [
+      { role: "user", content: "Check the build" },
+      { role: "assistant", tool_calls: [{ id: "call-1", function: { name: "Read" } }] },
+      { role: "tool", tool_call_id: "call-1", content: "Build passed" },
+      { role: "assistant", content: "The build passed." }
+    ] });
+    rmSync(transcript);
+    store.close();
+    store = createAppStateStore({ databasePath });
+    const restarted = setup();
+    store.db.exec("UPDATE project_memory_submissions SET retry_at=0 WHERE request IS NOT NULL");
+    await restarted.memory.retryPending();
+    expect(receiptPaths).toEqual([`submissions/${writes[0]!.submission_id}?project_id=p-1`]);
+    expect(writes).toHaveLength(3);
+    expect(writes[1]).toEqual(writes[0]);
+    expect(writes[2]).toMatchObject({ conversation_id: "claude_code:session-1", messages: [
+      { role: "user", content: "Can we merge?", chat_time: "2026-12-11T02:00:04.000Z" },
+      { role: "assistant", content: "Yes.", chat_time: "2026-12-11T02:00:05.000Z" }
+    ] });
+    expect(restarted.reader.readMany).not.toHaveBeenCalled();
+  } finally {
+    if (!stopped) await app.close();
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("restores the previous memory selection without writing the collaboration links file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-linked-selection-"));
+  const store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
+  const legacy = join(root, "projects");
+  const optedIn = { groups: [], sessions: [{ sourceId: "codex", conversationId: "one" }] };
+  const legacyContents = JSON.stringify({ projectId: "project", accountId: "member", memoryLinks: optedIn });
+  mkdirSync(join(legacy, "project"), { recursive: true });
+  writeFileSync(join(legacy, "project", "links.json"), legacyContents);
+  const memory = new ProjectMemoryService(store.db, () => ({ id: "active", credential: "member-token" }), {});
+  const linked = new LinkedProjectMemory({
+    db: store.db, memory, legacyProjectsDir: legacy,
+    collab: { getLinks: vi.fn(), listLocalSessions: vi.fn() },
+    reader: { available: vi.fn(), read: vi.fn(), readMany: vi.fn() },
+    getCollabAccount: () => ({ accountId: "member", credential: "member-token" }),
+    agentAccess: async () => ({ granted: true, disabledAgents: [] })
+  });
+  try {
+    await linked.restoreSelections();
+    const row = store.db.prepare("SELECT project, selection FROM project_memory_linked_projects WHERE account=?").get("active");
+    expect(row).toEqual({ project: "project", selection: JSON.stringify(optedIn) });
+    expect(readFileSync(join(legacy, "project", "links.json"), "utf8")).toBe(legacyContents);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

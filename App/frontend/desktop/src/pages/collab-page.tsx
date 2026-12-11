@@ -21,6 +21,7 @@ import {
   type LocalAgentSession,
   type LocalSessionGroup
 } from "../api/collab-client.js";
+import { syncLinkedProjectMemory } from "../api/project-memory-links.js";
 import {
   addCollabProject,
   consumeTaskPickerRequest,
@@ -2603,6 +2604,10 @@ const CollabBoard = memo(function CollabBoard(props: {
               showToast(t("collab.pick.done"));
             }
             void refreshSessions(shared.id);
+            if (clients) {
+              void syncLinkedProjectMemory(clients.runtimeConfig, shared.id)
+                .catch(() => showToast(t("collab.pick.memorySyncFailed")));
+            }
           }}
         />
       ) : null}
@@ -4249,7 +4254,6 @@ export function AssociateSessionsModal(props: {
   );
   // Serializing both selection trees to JSON and sorting on every render is wasteful: when neither changes, the previous result is reused.
   const changed = useMemo(() => !linksEqual(links, saved), [links, saved]);
-  const canSave = changed || links.groups.length > 0 || links.sessions.length > 0;
   /** Number of tasks the current selection would link, used to warn before submitting that the cloud keeps only the latest {sessionsPerMember}. */
   const selectedCount = useMemo(
     () => (sessions ?? []).filter((session) => isSessionChecked(links, session)).length,
@@ -4266,7 +4270,7 @@ export function AssociateSessionsModal(props: {
   }
 
   async function confirm() {
-    if (!canSave || busy) return;
+    if (!changed || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -4280,7 +4284,7 @@ export function AssociateSessionsModal(props: {
   }
 
   function requestSave() {
-    if (!canSave || busy) return;
+    if (!changed || busy) return;
     // Only removing a previously saved whole group needs confirmation; exclusions of individual sessions do not.
     const removedGroup = saved.groups.some((group) => !findGroupLink(links, group.sourceId, group.groupId));
     if (removedGroup) setConfirmUnlinkGroup(true);
@@ -4394,7 +4398,7 @@ export function AssociateSessionsModal(props: {
             </Button>
             {/* Without a grant there is no selection to save: the button in this branch is "authorize and continue", and after clicking the body turns into the task list. */}
             {accessGranted ? (
-              <Button variant="primary" className={styles.pickFooterButton} disabled={!canSave || busy} onClick={requestSave}>
+              <Button variant="primary" className={styles.pickFooterButton} disabled={!changed || busy} onClick={requestSave}>
                 {busy ? t("collab.pick.saving") : t("collab.pick.save")}
               </Button>
             ) : (

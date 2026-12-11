@@ -62,7 +62,7 @@ export async function readClaudeSessionFile(
       }
       ordinal += 1;
       currentAt = iso(row.timestamp);
-      currentId = text(row.uuid) || `${conversationId}:${ordinal}`;
+      currentId = (captureProjectMemory ? text(row.uuid) : "") || `${conversationId}:${ordinal}`;
       currentDirectory = text(row.cwd) || currentDirectory;
       if (question) {
         emit(builder, { role: "user", content: question });

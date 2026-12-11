@@ -1216,7 +1216,7 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
         config,
         path: `/api/collab/projects/${encodeURIComponent(projectId)}/links`,
         schema: SyncResponseSchema,
-        body: { ...links, organizeMemory: true },
+        body: links,
         init: { method: "PUT" }
       });
     },
