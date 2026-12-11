@@ -40,7 +40,8 @@ export async function readArchivedSession(
   grouper: SessionGrouper,
   conversationId: string,
   filePath: string,
-  workspacePath: string | null = null
+  workspacePath: string | null = null,
+  captureProjectMemory?: boolean
 ): Promise<LocalSession> {
   if (!canReadArchive(adapter.descriptor.sourceId)) {
     throw new Error(`Cannot read an archived session of ${adapter.descriptor.sourceId}`);
@@ -51,7 +52,7 @@ export async function readArchivedSession(
     // stripped is what lets the parser treat it as the same session.
     const plainPath = join(workingDirectory, basename(filePath).replace(/\.(?:zst|zstd)$/iu, ""));
     await writeFile(plainPath, decompress(await readFile(filePath)));
-    const builder: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle: "" };
+    const builder: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle: "", captureProjectMemory };
     for await (const message of readCodexRollout(plainPath)) {
       appendMessage(builder, toConversationMessage(adapter, message));
     }

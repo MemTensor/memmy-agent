@@ -11,6 +11,7 @@ import { iso, redactSecrets, text } from "@memmy/agent-source-core";
 import { claudeQuestionText } from "./claude-question.js";
 import { claudeFileSessionId, trackClaudeFileScope, trackClaudeFileTitle } from "./claude-session-file.js";
 import type { LocalSession } from "./local-session-reader.js";
+import { memoryToolCall, memoryToolResult } from "./linked-memory-turn.js";
 import { appendMessage, finishSession, type SessionBuilder } from "./session-shape.js";
 import type { SessionGrouper } from "./session-group.js";
 
@@ -29,13 +30,14 @@ export async function readClaudeSessionFile(
   adapter: SourceAdapter,
   grouper: SessionGrouper,
   filePath: string,
-  workspacePath: string | null = null
+  workspacePath: string | null = null,
+  captureProjectMemory?: boolean
 ): Promise<LocalSession | null> {
   const conversationId = claudeFileSessionId(filePath);
   const titles = trackClaudeFileTitle();
   const scope = trackClaudeFileScope(conversationId);
-  const own: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle: "" };
-  const inherited: SessionBuilder = { workspacePath: null, updatedAt: "", turns: [], nativeTitle: "" };
+  const own: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle: "", captureProjectMemory };
+  const inherited: SessionBuilder = { workspacePath: null, updatedAt: "", turns: [], nativeTitle: "", captureProjectMemory };
   // Tool names arrive with the call and are needed again when its result is written; keeping them makes a step read
   // as the tool it was rather than as "tool".
   const toolNames = new Map<string, string>();
@@ -44,6 +46,7 @@ export async function readClaudeSessionFile(
   let ordinal = 0;
   // The row being read: its time and directory are what the message it produces belongs to.
   let currentAt = "";
+  let currentId = "";
   let currentDirectory = workspacePath;
   try {
     for await (const record of readJsonlObjects(filePath)) {
@@ -59,6 +62,7 @@ export async function readClaudeSessionFile(
       }
       ordinal += 1;
       currentAt = iso(row.timestamp);
+      currentId = text(row.uuid) || `${conversationId}:${ordinal}`;
       currentDirectory = text(row.cwd) || currentDirectory;
       if (question) {
         emit(builder, { role: "user", content: question });
@@ -79,12 +83,22 @@ export async function readClaudeSessionFile(
             toolNames.set(id, name);
             called.add(id);
           }
+          if (id) builder.memoryTarget?.projectMemory?.messages.push(memoryToolCall(id, name, block.input, currentAt));
           emit(builder, { role: "tool", content: `Tool: ${name}`, toolName: name });
         } else if (kind === "tool_result") {
           // The call already stepped once; repeating it would list the same tool twice in a row. A result whose call
           // was written before this read (a resumed window, a file that starts mid-turn) still names its step.
           const id = text(block.tool_use_id);
-          if (id && called.has(id)) continue;
+          if (id && called.has(id)) {
+            const messages = builder.memoryTarget?.projectMemory?.messages;
+            if (messages?.some(message => message.tool_calls?.some(call => call.id === id))) {
+              const output = Array.isArray(block.content)
+                ? block.content.filter(isPlainRecord).map(part => text(part.text)).filter(Boolean).join("\n")
+                : block.content;
+              messages.push(memoryToolResult(id, output, currentAt));
+            }
+            continue;
+          }
           emit(builder, { role: "tool", content: `Tool: ${toolNames.get(id) ?? "tool"}`, toolName: toolNames.get(id) ?? "tool" });
         }
       }
@@ -100,7 +114,7 @@ export async function readClaudeSessionFile(
   function emit(builder: SessionBuilder, parts: { role: ConversationMessage["role"]; content: string; toolName?: string }): void {
     if (!parts.content.trim()) return;
     appendMessage(builder, {
-      messageId: `${conversationId}:${ordinal}`,
+      messageId: currentId,
       sourceId: adapter.descriptor.sourceId,
       conversationId,
       role: parts.role,

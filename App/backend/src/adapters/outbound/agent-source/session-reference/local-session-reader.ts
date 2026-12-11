@@ -14,6 +14,7 @@ import { readRecentSessionsFromMetadata } from "./session-metadata/index.js";
 import { createSessionGrouper, type LocalSessionGroup, type SessionGrouper } from "./session-group.js";
 import { appendMessage, finishSession, type SessionBuilder } from "./session-shape.js";
 import { createStoreDigest, type StoreDigest } from "./store-digest.js";
+import type { LinkedMemoryTurn } from "../../../../services/project-memory/contracts.js";
 
 export type { LocalSessionGroup } from "./session-group.js";
 export { cleanQuestion, isHumanQuestion, isInternalUserMessage, stripInjectedContext } from "./session-shape.js";
@@ -52,6 +53,7 @@ export interface LocalSessionTurn {
   reply: string;
   steps: string[];
   startedAt: string;
+  projectMemory?: LinkedMemoryTurn;
 }
 
 /** A local agent session reduced to what association and reading need. */
@@ -114,13 +116,13 @@ export interface LocalSessionReader {
   /** The agents' sessions, most relevant first; answers from the last scan while a newer one runs. */
   available(input: LocalSessionAvailableInput): Promise<LocalSessionListing>;
   /** Rereads one session so an upload carries its latest turns. */
-  read(input: { sourceId: string; conversationId: string }): Promise<LocalSession>;
+  read(input: { sourceId: string; conversationId: string; projectMemory?: boolean }): Promise<LocalSession>;
   /**
    * Rereads several sessions of one agent with one pass over its store. Reading them one by one costs a pass each,
    * since a store is only read whole; `missing` lists the requested sessions it no longer has, and `unreadable` the
    * ones the agent has compressed into an archive the store cannot read back.
    */
-  readMany(input: { sourceId: string; conversationIds: readonly string[] }): Promise<LocalSessionBatch>;
+  readMany(input: { sourceId: string; conversationIds: readonly string[]; projectMemory?: boolean }): Promise<LocalSessionBatch>;
 }
 
 /** What one batch read found: the sessions, the ones gone, and the ones only an archive still holds. */
@@ -406,11 +408,11 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
         throw new LocalSessionReadError("not_found", `Session not found: ${input.sourceId}/${input.conversationId}`);
       }
       if (located && stillCompressed(located)) {
-        const archived = await readArchive(adapter, input.conversationId, located);
+        const archived = await readArchive(adapter, input.conversationId, located, input.projectMemory);
         if (archived) return archived;
         throw new LocalSessionReadError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
       }
-      const [session] = (await readSessions(adapter, [input.conversationId], sessionsPerSource)).sessions;
+      const [session] = (await readSessions(adapter, [input.conversationId], sessionsPerSource, input.projectMemory)).sessions;
       if (!session) {
         throw new LocalSessionReadError("not_found", `Session not found: ${input.sourceId}/${input.conversationId}`);
       }
@@ -443,11 +445,11 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
           readable.push(conversationId);
           continue;
         }
-        const session = await readArchive(adapter, conversationId, located);
+        const session = await readArchive(adapter, conversationId, located, input.projectMemory);
         if (session) decompressed.push(session);
         else unreadable.push(conversationId);
       }
-      const outcome = await readSessions(adapter, readable, sessionsPerSource);
+      const outcome = await readSessions(adapter, readable, sessionsPerSource, input.projectMemory);
       return {
         sessions: [...outcome.sessions, ...decompressed],
         missing: [...outcome.missing, ...blocked],
@@ -463,13 +465,15 @@ export function createLocalSessionReader(deps: CreateLocalSessionReaderDeps): Lo
   async function readArchive(
     adapter: SourceAdapter,
     conversationId: string,
-    located: LocatedSessionFile
+    located: LocatedSessionFile,
+    captureProjectMemory?: boolean
   ): Promise<LocalSession | null> {
     if (!canReadArchive(adapter.descriptor.sourceId)) return null;
     try {
       // Group by the directory the index recorded: a compressed file carries no ready-made directory information the
       // way a scan path does.
-      return await readArchivedSession(adapter, createSessionGrouper(adapter), conversationId, located.path, located.workspacePath ?? null);
+      return await readArchivedSession(adapter, createSessionGrouper(adapter), conversationId,
+        located.path, located.workspacePath ?? null, captureProjectMemory);
     } catch {
       return null;
     }
@@ -552,7 +556,8 @@ function recentScanWindow(limit: number): number {
 async function readSessions(
   adapter: SourceAdapter,
   conversationIds: readonly string[],
-  recentLimit: number
+  recentLimit: number,
+  captureProjectMemory?: boolean
 ): Promise<LocalSessionBatch> {
   try {
     if (!conversationIds.length || !(await adapter.detect())) {
@@ -566,7 +571,8 @@ async function readSessions(
       const missing: string[] = [];
       for (const id of conversationIds) {
         const file = byId.get(id);
-        const session = file && await readClaudeSessionFile(adapter, grouper, file.sessionFilePath, file.workspacePath);
+        const session = file && await readClaudeSessionFile(adapter, grouper, file.sessionFilePath, file.workspacePath,
+          captureProjectMemory);
         if (session) sessions.push(session);
         else missing.push(id);
       }
@@ -583,7 +589,7 @@ async function readSessions(
         }
         let builder = builders.get(message.conversationId);
         if (!builder) {
-          builder = { workspacePath: null, updatedAt: "", turns: [], nativeTitle: "" };
+          builder = { workspacePath: null, updatedAt: "", turns: [], nativeTitle: "", captureProjectMemory };
           builders.set(message.conversationId, builder);
         }
         appendMessage(builder, message);

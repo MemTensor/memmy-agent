@@ -5,7 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerProjectMemoryRoutes } from "../../../adapters/inbound/local-api/routes/project-memory.js";
 import { ProjectMemoryService } from "../service.js";
 
-const schema = ["0031-project-memory.sql", "0032-project-memory-workspace-roots.sql", "0033-project-memory-references.sql"]
+const schema = ["0031-project-memory.sql", "0032-project-memory-workspace-roots.sql", "0033-project-memory-references.sql",
+  "0034-project-memory-linked-submissions.sql"]
   .map(name => readFileSync(new URL("../../../infrastructure/app-state-store/migrations/" + name, import.meta.url), "utf8"))
   .join("\n");
 const origin = { source: "codex", conversation_id: "s", cwd: "/work/repo/src" };
@@ -102,6 +103,27 @@ it("recovers unknown acceptance without sending a duplicate and persists only ou
   expect((await post("add", add)).json().submissions.map(x => x.task_id)).toEqual(["task-A","task-B"]);
   expect(gateway.mock.calls.filter(c => c[2] === "add")).toHaveLength(2);
   expect(db.prepare("SELECT count(*) AS n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n).toBe(0);
+});
+
+it("pauses queued associated turns when access is disabled and drops them after unlinking", async () => {
+  let access: "linked" | "paused" | "unlinked" = "linked";
+  svc.setLinkedSessionAccess(async () => access);
+  gateway.mockRejectedValue(new Error("offline"));
+  const turns = ["one", "two"].map(id => ({
+    id, messages: [{ role: "user" as const, content: id }, { role: "assistant" as const, content: "Done" }]
+  }));
+  await svc.addLinkedTurns("A", "bearer-alice", origin, turns, null);
+  const count = () => db.prepare("SELECT count(*) AS n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n;
+  expect(count()).toBe(2);
+  expect(gateway).toHaveBeenCalledOnce();
+
+  for (const nextAccess of ["paused", "unlinked"] as const) {
+    access = nextAccess;
+    db.exec("UPDATE project_memory_submissions SET retry_at=0 WHERE request IS NOT NULL");
+    await svc.retryPending();
+    expect(gateway).toHaveBeenCalledOnce();
+    expect(count()).toBe(nextAccess === "paused" ? 2 : 0);
+  }
 });
 
 it("reads project details from the gateway every time and propagates revocation", async () => {

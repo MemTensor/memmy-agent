@@ -46,5 +46,6 @@ export const page = project.extend({ page: z.coerce.number().int().positive().de
 export type Session = z.infer<typeof session>;
 export type ProjectSearch = z.infer<typeof search>;
 export type ProjectAdd = z.infer<typeof add>;
+export type LinkedMemoryTurn = { id: string; messages: ProjectAdd["messages"] };
 export const record = z.record(z.string(), z.unknown());
 export const records = z.array(record);

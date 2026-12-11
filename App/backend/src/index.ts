@@ -355,6 +355,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     const collab = createCollabService({
       cloudBaseUrl: cloudConfig.baseUrl,
       getAccount: getCollabAccount,
+      projectMemory: services.projectMemory,
       userMode,
       // The backend reads this machine's agent sessions itself, so association works without the Memory service.
       localSessions: createLocalSessionReader({

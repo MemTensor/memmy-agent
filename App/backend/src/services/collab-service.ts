@@ -13,7 +13,7 @@ import { loadCollabAgents, submittedConversationId } from "./collab-added-agents
 import { locateRecordFile, readRecordFile, type RecordBinding } from "./collab-record-file.js";
 import type { ApiErrorCode } from "./error-envelope.js";
 import { CLAUDE_CODE_SOURCE_ID } from "../adapters/outbound/agent-source/session-reference/claude-session-file.js";
-import { ARCHIVED_SESSION_TEXT, LocalSessionReadError, type LocalSessionReader } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
+import { ARCHIVED_SESSION_TEXT, LocalSessionReadError, type LocalSessionReader, type LocalSessionTurn } from "../adapters/outbound/agent-source/session-reference/local-session-reader.js";
 import {
   formatAdded,
   formatAlready,
@@ -32,6 +32,8 @@ import { MAX_COLLAB_INSTRUCTIONS_CHARS, collabInstructionsDirectoryKey, type Col
 import { instructionScopesFrom } from "./collab-instruction-scopes.js";
 import type { CollabInstructionsService } from "./collab-instructions-service.js";
 import type { ProjectInstructionsService } from "./project-instructions-service.js";
+import type { LinkedMemoryTurn } from "./project-memory/contracts.js";
+import type { ProjectMemoryService } from "./project-memory/service.js";
 
 const CLOUD_TIMEOUT_MS = 20_000;
 /** A delete slower than this is worth a log line: the cloud call and the links write are the only things in it. */
@@ -166,6 +168,7 @@ export interface CollabServiceOptions {
   getAccount: () => CollabAccount | null;
   /** Reads this machine's agent sessions, in this process; null when they cannot be read here. */
   localSessions: LocalSessionReader | null;
+  projectMemory?: Pick<ProjectMemoryService, "addLinkedTurns" | "setLinkedSessionAccess">;
   /** Origin of session links; the cloud origin when absent. */
   linkBaseUrl?: string;
   /** Where this computer keeps each project's links file; ~/.memmy/projects by default. */
@@ -538,6 +541,7 @@ interface SyncedSession {
   title?: string;
   /** Revision of the Claude collaboration reader used to produce this snapshot. */
   claudeTranscriptRevision?: number;
+  projectMemoryUpdatedAt?: string;
 }
 
 interface StoredLinks extends CollabLinks {
@@ -562,6 +566,8 @@ interface StoredLinks extends CollabLinks {
   directoryChosen: boolean;
   /** Last upload of each session, by session key. */
   synced: Record<string, SyncedSession>;
+  /** Selections saved from the desktop picker after it disclosed project memory extraction. */
+  memoryLinks?: CollabLinks;
   /**
    * Why the previous upload did not finish, and when that happened. It is cleared after one success. It answers
    * only "why can't I see it although it is shared" and takes no part in the sync decision.
@@ -741,7 +747,7 @@ export interface CollabService {
   saveLinks(
     projectId: string,
     links: CollabLinks,
-    options?: { knownSessions?: readonly LocalAgentSession[] }
+    options?: { knownSessions?: readonly LocalAgentSession[]; organizeMemory?: boolean }
   ): Promise<CollabSyncResult>;
   /** How far the queued upload for this project has come. */
   getSyncProgress(projectId: string): Promise<CollabSyncProgress>;
@@ -1361,11 +1367,24 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       .slice(0, sessionsPerMember)
       .filter((session) => {
         const synced = stored.synced[sessionKey(session)];
-        const staleClaudeSnapshot = session.sourceId === CLAUDE_CODE_SOURCE_ID
-          && (synced?.claudeTranscriptRevision ?? 0) < CLAUDE_TRANSCRIPT_REVISION;
-        // A retitled session needs a new upload even when its turns did not change: the board shows the title.
-        return !synced || staleClaudeSnapshot || isNewer(session.updatedAt, synced.updatedAt) || session.title !== synced.title;
+        return needsSessionUpload(session, synced) || needsProjectMemory(stored, session);
       });
+  }
+
+  function needsSessionUpload(session: LocalAgentSession, synced: SyncedSession | undefined): boolean {
+    const staleClaudeSnapshot = session.sourceId === CLAUDE_CODE_SOURCE_ID
+      && (synced?.claudeTranscriptRevision ?? 0) < CLAUDE_TRANSCRIPT_REVISION;
+    return !synced || staleClaudeSnapshot || isNewer(session.updatedAt, synced.updatedAt) || session.title !== synced.title;
+  }
+
+  function hasMemoryLink(stored: StoredLinks, identity: LinkCandidate): boolean {
+    return Boolean(stored.memoryLinks && sessionInProject(stored, identity)
+      && linkedSessionKeys(stored.memoryLinks, [identity]).has(sessionKey(identity)));
+  }
+
+  function needsProjectMemory(stored: StoredLinks, session: LocalAgentSession): boolean {
+    return Boolean(options.projectMemory && hasMemoryLink(stored, { ...session, groupId: session.group?.id ?? null })
+      && stored.synced[sessionKey(session)]?.projectMemoryUpdatedAt !== session.updatedAt);
   }
 
   /**
@@ -1381,7 +1400,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     const result: CollabSyncResult = { uploaded: 0, removed: 0, failed: 0 };
     const synced: Record<string, SyncedSession> = {};
     const pending = sessionsToUpload(stored, local);
-    const preload = preloadSessions(pending);
+    const preload = preloadSessions(pending, pending.some(session => needsProjectMemory(stored, session)));
     let next = 0;
     let fatal: unknown = null;
 
@@ -1394,15 +1413,35 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         next += 1;
         const session = pending[index]!;
         try {
-          const cloudSessionId = await uploadSession(stored.projectId, session, await preload(session));
-          synced[sessionKey(session)] = {
-            cloudSessionId,
+          const key = sessionKey(session);
+          const prior = stored.synced[key];
+          const uploadMemory = needsProjectMemory(stored, session);
+          const account = uploadMemory ? requireAccount() : null;
+          if (account && account.accountId !== stored.accountId) throw new CollabError("unauthorized", "Account changed");
+          const memory = options.projectMemory;
+          const queueMemory = account && memory ? (turns: LinkedMemoryTurn[]) => memory.addLinkedTurns(
+            stored.projectId, account.credential, { source: session.sourceId, conversation_id: session.conversationId },
+            turns, session.group?.id ?? null) : undefined;
+          const { cloudSessionId, memoryQueued } = await uploadSession(stored.projectId, session, await preload(session),
+            needsSessionUpload(session, prior), queueMemory);
+          const receipt = cloudSessionId ? {
+            ...prior, cloudSessionId,
             updatedAt: session.updatedAt,
             groupId: session.group?.id ?? null,
             // The listed title is what the next sync compares against, so a retitled session uploads once more.
             title: session.title,
             ...(session.sourceId === CLAUDE_CODE_SOURCE_ID ? { claudeTranscriptRevision: CLAUDE_TRANSCRIPT_REVISION } : {})
-          };
+          } : prior && { ...prior };
+          if (!receipt) throw new CollabError("internal", "Cloud session upload did not return a session ID");
+          synced[key] = receipt;
+          if (queueMemory) {
+            if (!memoryQueued) {
+              result.failed += 1;
+              onProgress?.(result);
+              continue;
+            }
+            receipt.projectMemoryUpdatedAt = session.updatedAt;
+          }
           result.uploaded += 1;
         } catch (error) {
           if (error instanceof CollabError && (error.code === "unauthorized" || error.code === "forbidden")) {
@@ -1506,7 +1545,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
    * and shared by the others. A session resolves to its record, "missing" when the agent no longer has it, or null
    * when its batch could not be read, which leaves it to a read of its own.
    */
-  function preloadSessions(pending: readonly LocalAgentSession[]): (session: LocalAgentSession) => Promise<PreloadedSession> {
+  function preloadSessions(pending: readonly LocalAgentSession[], projectMemory: boolean): (session: LocalAgentSession) => Promise<PreloadedSession> {
     const chunkOf = new Map<string, string[]>();
     const bySource = new Map<string, string[]>();
     for (const session of pending) {
@@ -1527,7 +1566,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       if (!chunk) return null;
       let load = loads.get(chunk);
       if (!load) {
-        load = readLocal((reader) => reader.readMany({ sourceId: session.sourceId, conversationIds: chunk }))
+        load = readLocal((reader) => reader.readMany({ sourceId: session.sourceId, conversationIds: chunk,
+          ...(projectMemory ? { projectMemory: true } : {}) }))
           .then((data) => {
             const byId = new Map<string, PreloadedSession>(data.sessions.map((raw) => [raw.conversationId, record(raw)] as const));
             // An implementation without the unreadable field (the cloud memory service) reports nothing unreadable
@@ -1552,12 +1592,15 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   async function uploadSession(
     projectId: string,
     session: { sourceId: string; conversationId: string },
-    preloaded: PreloadedSession = null
-  ): Promise<string> {
+    preloaded: PreloadedSession,
+    uploadTranscript: boolean,
+    queueMemory?: (turns: LinkedMemoryTurn[]) => Promise<boolean>
+  ): Promise<{ cloudSessionId?: string; memoryQueued?: boolean }> {
     if (session.sourceId === MEMMY_SOURCE_ID) {
       // Memmy's own tasks are not an external agent source; their turns live in this agent's session files.
       const task = await readMemmyTask(session.conversationId);
-      return putCloudSession(projectId, MEMMY_SOURCE_ID, session.conversationId, task.title, task.updatedAt, task.turns);
+      return { cloudSessionId: await putCloudSession(projectId, MEMMY_SOURCE_ID, session.conversationId,
+        task.title, task.updatedAt, task.turns) };
     }
     if (preloaded === "missing") {
       throw new CollabError("not_found", "本机已找不到该任务");
@@ -1566,9 +1609,15 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       throw new CollabError("toolkit_unsupported", ARCHIVED_SESSION_TEXT);
     }
     const local = preloaded
-      ?? record(await readLocal((reader) => reader.read({ sourceId: session.sourceId, conversationId: session.conversationId })));
-    const turns = list(local.turns).slice(-MAX_UPLOAD_TURNS).map(toUploadTurn);
-    return putCloudSession(projectId, session.sourceId, session.conversationId, text(local.title), isoOrNull(local.updatedAt), turns);
+      ?? record(await readLocal((reader) => reader.read({ sourceId: session.sourceId, conversationId: session.conversationId,
+        ...(queueMemory ? { projectMemory: true } : {}) })));
+    const localTurns = list(local.turns) as LocalSessionTurn[];
+    const [memoryQueued, cloudSessionId] = await Promise.all([
+      queueMemory?.(localTurns.flatMap(({ projectMemory: turn }) => turn ? [turn] : [])),
+      uploadTranscript ? putCloudSession(projectId, session.sourceId, session.conversationId,
+        text(local.title), isoOrNull(local.updatedAt), localTurns.slice(-MAX_UPLOAD_TURNS).map(toUploadTurn)) : undefined
+    ]);
+    return { cloudSessionId, memoryQueued };
   }
 
   /**
@@ -2327,6 +2376,14 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     return { uploaded, failed };
   }
 
+  options.projectMemory?.setLinkedSessionAccess(async (projectId, credential, identity) => {
+    const account = options.getAccount();
+    if (account?.credential !== credential) return "paused";
+    const access = await (options.agentAccess?.() ?? PERMISSIVE_AGENT_ACCESS);
+    if (!hasMemoryLink(await readLinks(projectId, account.accountId), identity)) return "unlinked";
+    return access.granted && !access.disabledAgents.includes(identity.sourceId) ? "linked" : "paused";
+  });
+
   return {
     async listProjects() {
       const account = requireAccount();
@@ -2563,6 +2620,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         }
         stored.groups = links.groups;
         stored.sessions = links.sessions;
+        if (options?.organizeMemory) stored.memoryLinks = { groups: links.groups, sessions: links.sessions };
         // When the linked agent groups change, the scope of the existing instructions follows.
         await updateInstructionScopes(projectId, stored);
 
@@ -3540,6 +3598,7 @@ function parseStoredLinks(content: string): StoredLinks | null {
   const accountId = text(raw.accountId);
   if (!projectId || !accountId) return null;
   const synced: StoredLinks["synced"] = {};
+  const memoryLinks = record(raw.memoryLinks);
   const lastError = record(raw.lastUploadError);
   const lastUploadError = text(lastError.message)
     ? { message: text(lastError.message), at: text(lastError.at) }
@@ -3555,6 +3614,7 @@ function parseStoredLinks(content: string): StoredLinks | null {
         groupId: nullableText(entry.groupId),
         ...(nullableText(entry.title) === null ? {} : { title: text(entry.title) }),
         ...(typeof entry.claudeTranscriptRevision === "number" ? { claudeTranscriptRevision: entry.claudeTranscriptRevision } : {}),
+        ...(typeof entry.projectMemoryUpdatedAt === "string" ? { projectMemoryUpdatedAt: entry.projectMemoryUpdatedAt } : {}),
         // A task bound to a local record file must survive a read, otherwise the next sync stops following the file.
         ...(sourcePath && text(source.reader)
           ? {
@@ -3576,6 +3636,15 @@ function parseStoredLinks(content: string): StoredLinks | null {
     removedSessions: list(raw.removedSessions).filter((id): id is string => typeof id === "string"),
     workingDirectory: nullableText(raw.workingDirectory),
     directoryChosen: raw.directoryChosen === true,
+    ...parseLinks(raw),
+    ...(Array.isArray(memoryLinks.sessions) ? { memoryLinks: parseLinks(memoryLinks) } : {}),
+    synced,
+    ...(lastUploadError ? { lastUploadError } : {})
+  };
+}
+
+function parseLinks(raw: Record<string, unknown>): CollabLinks {
+  return {
     groups: list(raw.groups).map(record).map((group) => ({
       sourceId: text(group.sourceId),
       groupId: text(group.groupId),
@@ -3584,9 +3653,7 @@ function parseStoredLinks(content: string): StoredLinks | null {
     sessions: list(raw.sessions).map(record).map((session) => ({
       sourceId: text(session.sourceId),
       conversationId: text(session.conversationId)
-    })).filter((session) => session.sourceId && session.conversationId),
-    synced,
-    ...(lastUploadError ? { lastUploadError } : {})
+    })).filter((session) => session.sourceId && session.conversationId)
   };
 }
 
