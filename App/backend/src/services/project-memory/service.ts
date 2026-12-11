@@ -374,7 +374,12 @@ export class ProjectMemoryService {
         const marked = this.db.prepare("UPDATE project_memory_submissions SET result=?,retry_at=? WHERE account=? AND submission=? AND project=? AND request IS NOT NULL")
           .run(JSON.stringify(unknown), Date.now() + 30_000, ...key);
         if (!marked.changes) return unknown;
-        const result = await this.request(a, "add", body);
+        // MemOS rejects full SHA-256 message IDs. Shorten them on the wire so old
+        // queued submissions still match their original local digest on retry.
+        const messages = rows(body.messages).map(message => typeof message.id === "string" && /^[a-f0-9]{64}$/i.test(message.id)
+          ? { ...message, id: hash(message.id).slice(0, 32) }
+          : message);
+        const result = await this.request(a, "add", { ...body, messages });
         return result.task_id ? save(result) : save(unknown);
       } catch (e) {
         const code = codeOf(e);
