@@ -1,3 +1,4 @@
+import { withInteractiveModelRequest } from "../model/execution-continuity.js";
 import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
@@ -631,7 +632,7 @@ async function routeRequest(
   pluginRuntimeAnalytics: PluginRuntimeAnalytics,
   agentSources: AgentSourceExecutor,
   requestId: string,
-  signal?: AbortSignal
+  signal: AbortSignal
 ): Promise<unknown> {
   const localPanel=principal.kind==="local"||principal.kind==="anonymous"||principal.kind==="viewer";
   const panelEnvelope=localPanelRequest({namespace:principal.namespace,timeZone:principal.timeZone},localPanel);
@@ -826,7 +827,7 @@ async function routeRequest(
     };
     const result = await trackExternalHookRecall(pluginRuntimeAnalytics, request, () =>
       service.idempotent("turn.start", publicRequest, { request: publicRequest }, () =>
-        service.startTurn(publicRequest as TurnStartRequest & Record<string, unknown>)
+        withInteractiveModelRequest(signal, () => service.startTurn(publicRequest as TurnStartRequest & Record<string, unknown>))
       )
     );
     scheduleAutoWorkerForEvolution(result, autoWorker);
@@ -959,7 +960,7 @@ async function routeRequest(
       { ...request, toolName: "memmy_memory_search" },
       () =>
         service.idempotent("memory.search", publicRequest, { path, request: publicRequest }, () =>
-          service.search(publicRequest)
+          withInteractiveModelRequest(signal, () => service.search(publicRequest))
         ),
       (result) => ({ hit_count: hitCountFromSearchResponse(result) }),
     ));
@@ -968,7 +969,7 @@ async function routeRequest(
   if (method === "POST" && path === "/api/v1/models/embedding/infer") {
     requireMemoryRead(principal);
     const request = EmbeddingInferenceInputSchema.parse(body);
-    return service.embedTexts(request.texts, request.role);
+    return withInteractiveModelRequest(signal, () => service.embedTexts(request.texts, request.role));
   }
 
   const recallEvidence = match(path, /^\/api\/v1\/memory\/recalls\/([^/]+)$/);

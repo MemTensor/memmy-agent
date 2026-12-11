@@ -1,3 +1,4 @@
+import { MODEL_INTERRUPTION_CODE, MODEL_INTERRUPTION_GAP_MS, MODEL_INTERRUPTION_MESSAGE_PREFIX } from "../../model/execution-continuity.js";
 import { get_encoding } from "tiktoken";
 import type { LlmClient, LlmMessage } from "../../model/types.js";
 import { kindFromMemory, type EvolutionJobRecord, type Repositories } from "../../storage/repositories.js";
@@ -7,7 +8,7 @@ import { isRecord } from "../../utils/json.js";
 import { normalizeMemoryLanguage } from "../../config/index.js";
 import type { EnqueueWorkerJobInput, ScheduleEmbeddingAfterTextUpdateInput } from "../embedding/embedding-job-processor.js";
 import { SummaryModelUnconfiguredError } from "../embedding/embedding-job-processor.js";
-import { isObservationMemory, isObservationMemoryProcessed, observationJobPayload, observationMemoryState, OBSERVATION_MEMORY_SCHEMA_VERSION, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "../observation-memory-state.js";
+import { markObservationInterruptionRecovered, isObservationMemory, isObservationMemoryProcessed, observationJobPayload, observationMemoryState, OBSERVATION_MEMORY_SCHEMA_VERSION, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "../observation-memory-state.js";
 import { lookupExternalEvidence } from "../external-evidence-source.js";
 import { namespaceForMemory } from "../namespace/namespace-scope.js";
 import type { RuntimeNamespace } from "../../types.js";
@@ -67,6 +68,8 @@ Return 1-12 nonredundant items. Copy evidence_quote directly from source.content
 
 /** Uses the ordinary durable summary/embedding stages without fabricating a conversational turn. */
 export class ObservationMemoryPipeline {
+  private legacyInterruptionRecoveryChecked = false;
+
   constructor(private readonly deps: ObservationMemoryPipelineDeps) {}
 
   schedule(memory: MemoryRow, reason: string, at = this.deps.nowIso()): MemoryRow {
@@ -104,7 +107,7 @@ export class ObservationMemoryPipeline {
   }
 
   backfill(limit = 100, at = this.deps.nowIso()): number {
-    let enqueued = 0;
+    let enqueued = this.recoverLegacyInterruptedObservations(limit, at);
     this.deps.repos.transaction(() => {
       for (const memory of this.deps.repos.memories.listUnprocessedObservations(limit)) {
         this.schedule(memory, "startup.observation_backfill", at);
@@ -112,6 +115,36 @@ export class ObservationMemoryPipeline {
       }
     });
     return enqueued;
+  }
+
+  private recoverLegacyInterruptedObservations(limit: number, at: string): number {
+    if (this.legacyInterruptionRecoveryChecked || limit < 1) return 0;
+    const batchLimit = Math.min(Math.floor(limit), 1000);
+    const count = this.deps.repos.transaction(() => {
+      const candidates = this.deps.repos.runtime.listLegacyInterruptedObservationJobs(
+        MODEL_INTERRUPTION_CODE, MODEL_INTERRUPTION_MESSAGE_PREFIX, MODEL_INTERRUPTION_GAP_MS, batchLimit
+      );
+      for (const previous of candidates) {
+        const memory = this.deps.repos.memories.get(previous.targetMemoryId!)!;
+        const state = observationMemoryState(memory)!;
+        const processing = this.deps.repos.processing.get(memory.id)!;
+        const saved = this.deps.repos.memories.update(markObservationInterruptionRecovered(memory, state, previous.id, at));
+        const job = this.deps.enqueueJob({
+          jobType: "observation_extract", userId: saved.userId, sessionId: saved.sessionId,
+          targetMemoryId: saved.id,
+          dedupeKey: `observation_extract:interruption-recovery-v1:${saved.id}:${String(state.generation)}`,
+          payload: { source: "startup.observation_interruption_recovery", previousJobId: previous.id,
+            ...observationJobPayload(saved) },
+          maxAttempts: 1, createdAt: at
+        });
+        this.deps.repos.processing.save({ ...processing, state: "summary_pending", activeJobId: job.id,
+          attemptCount: 0, errorCode: null, errorMessage: null, failedAt: null, updatedAt: at });
+        this.appendChange(saved, memory, "startup.observation_interruption_recovery", at);
+      }
+      return candidates.length;
+    }, "immediate");
+    this.legacyInterruptionRecoveryChecked = count < batchLimit;
+    return count;
   }
 
   async extract(job: EvolutionJobRecord): Promise<void> {

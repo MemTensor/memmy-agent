@@ -5009,6 +5009,44 @@ export class RuntimeRepository {
     return row ? jobFromSql(row) : undefined;
   }
 
+  /** Only the latest, exhausted summary job for the current History source can be credited. */
+  listLegacyInterruptedObservationJobs(errorCode: string, messagePrefix: string, minGapMs: number, limit: number): EvolutionJobRecord[] {
+    const rows = this.db.prepare(`SELECT jobs.* FROM evolution_jobs AS jobs
+      JOIN memory_processing_state AS processing ON processing.memory_id = jobs.target_memory_id
+      JOIN memories AS memory ON memory.id = jobs.target_memory_id
+      WHERE jobs.job_type = 'observation_extract' AND jobs.status IN ('failed', 'dead_letter')
+        AND jobs.failure_count >= jobs.max_attempts AND jobs.attempts > 0
+        AND jobs.last_error GLOB (? || '[1-9]*ms)')
+        AND substr(jobs.last_error, length(?) + 1, length(jobs.last_error) - length(?) - 3) NOT GLOB '*[^0-9]*'
+        AND CAST(substr(jobs.last_error, length(?) + 1) AS INTEGER) >= ?
+        AND processing.state = 'failed' AND processing.stage = 'summary' AND processing.retry_action = 'retry'
+        AND processing.attempt_count = jobs.attempts AND processing.error_code = ? AND processing.error_message = jobs.last_error
+        AND (processing.active_job_id IS NULL OR processing.active_job_id = jobs.id)
+        AND memory.status = 'activated' AND memory.deleted_at IS NULL AND memory.memory_layer = 'L1'
+        AND json_extract(memory.properties_json, '$.internal_info.memory_kind') = 'observed_activity'
+        AND json_extract(memory.properties_json, '$.internal_info.external_evidence.source') = 'computer_history'
+        AND json_extract(memory.properties_json, '$.internal_info.observation_memory.schema_version') = 1
+        AND json_extract(memory.properties_json, '$.internal_info.observation_memory.status') = 'pending'
+        AND json_type(memory.properties_json, '$.internal_info.observation_memory.execution_interruption_recovery_v1') IS NULL
+        AND json_extract(memory.properties_json, '$.internal_info.observation_memory.source_revision')
+          = json_extract(memory.properties_json, '$.internal_info.external_evidence.revision')
+        AND json_extract(memory.properties_json, '$.internal_info.observation_memory.source_hash') = memory.content_hash
+        AND json_extract(jobs.payload_json, '$.contentHash') = memory.content_hash
+        AND json_type(jobs.payload_json, '$.observationGeneration') = 'text'
+        AND json_extract(jobs.payload_json, '$.observationGeneration')
+          = json_extract(memory.properties_json, '$.internal_info.observation_memory.generation')
+        AND jobs.rowid = (SELECT latest.rowid FROM evolution_jobs AS latest
+          WHERE latest.target_memory_id = jobs.target_memory_id AND latest.job_type = jobs.job_type
+          ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1)
+        AND NOT EXISTS (SELECT 1 FROM evolution_jobs AS active
+          WHERE active.target_memory_id = jobs.target_memory_id AND active.job_type = jobs.job_type
+            AND active.status IN ('queued', 'leased')
+            AND json_extract(active.payload_json, '$.observationGeneration') = json_extract(jobs.payload_json, '$.observationGeneration'))
+      ORDER BY jobs.updated_at DESC, jobs.id DESC LIMIT ?`)
+      .all(messagePrefix, messagePrefix, messagePrefix, messagePrefix, minGapMs, errorCode, limit) as SqlJobRow[];
+    return rows.map(jobFromSql);
+  }
+
   hasPendingJob(targetMemoryId: string, jobType: JobType, contentHash?: string): boolean {
     return Boolean(this.getPendingJob(targetMemoryId, jobType, contentHash));
   }
@@ -5248,7 +5286,7 @@ export class RuntimeRepository {
     if (result.changes !== 1) throw new Error("Model step lost its job lease");
   }
 
-  /** Waiting for a dependency is not a model failure and does not consume an attempt. */
+  /** Release a claim and refund its attempt without changing prior failure history. */
   deferProcessingJob(id: string, runAfter: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
     const where = this.jobClaimWhere(claim, at);
     const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'queued', leased_until = NULL,
@@ -6046,25 +6084,24 @@ export class RuntimeRepository {
     return (row?.count ?? 0) > 0;
   }
 
+  /** With no failure supplied, retain the current row's attempts and last error. */
   markEmbeddingRetryRetryClaimed(id: string, input: {
     workerId: string;
     leaseUntil: number;
     leaseToken: string;
-    attempts: number;
     nextAttemptAt: number;
-    error: string;
     now: number;
-  }): EmbeddingRetryRecord | undefined {
+  } & ({ attempts: number; error: string } | { attempts?: never; error?: never })): EmbeddingRetryRecord | undefined {
     const result = this.db
       .prepare(
         `UPDATE embedding_retry_queue
          SET status = 'pending', blocked_reason = NULL,
-             attempts = ?,
+             attempts = COALESCE(?, attempts),
              next_attempt_at = ?,
              claimed_by = NULL,
              lease_until = NULL,
              lease_token = NULL,
-             last_error = ?,
+             last_error = COALESCE(?, last_error),
              updated_at = ?
          WHERE id = ?
            AND status = 'in_progress'
@@ -6074,9 +6111,9 @@ export class RuntimeRepository {
            AND lease_until > ?`
       )
       .run(
-        input.attempts,
+        input.attempts ?? null,
         input.nextAttemptAt,
-        input.error,
+        input.error ?? null,
         input.now,
         id,
         input.workerId,
@@ -8622,11 +8659,11 @@ export class Repositories {
     return new Set([...inventory.skills, ...inventory.registrations].map(entry => entry.normalizedName));
   }
 
-  transaction<T>(fn: () => T): T {
+  transaction<T>(fn: () => T, mode: "deferred" | "immediate" = "deferred"): T {
     return this.db.transaction(() => {
       assertCurrentJobLease();
       return fn();
-    })();
+    })[mode]();
   }
 
   clearAllMemoryData(): Record<string, number> {

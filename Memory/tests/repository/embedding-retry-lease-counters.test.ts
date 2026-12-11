@@ -44,6 +44,29 @@ describe("Embedding retry lease counters", () => {
     });
   });
 
+  it("defers only the current claim and keeps the row's failure history", () => {
+    usingDatabase(repos => {
+      const runtime = repos.runtime;
+      const retry = enqueue(repos, "interrupted");
+      const first = runtime.claimEmbeddingRetryById(retry.id, { now, workerId: "A", leaseUntil: now + 1000 })!;
+      const firstClaim = { workerId: "A", leaseUntil: first.leaseUntil!, leaseToken: first.leaseToken! };
+      runtime.markEmbeddingRetryRetryClaimed(retry.id, {
+        ...firstClaim, attempts: 1, error: "prior provider failure", nextAttemptAt: now + 2, now: now + 1
+      });
+      const second = runtime.claimEmbeddingRetryById(retry.id, { now: now + 2, workerId: "A", leaseUntil: now + 1000 })!;
+      const secondClaim = { ...firstClaim, leaseToken: second.leaseToken! };
+      expect(runtime.markEmbeddingRetryRetryClaimed(retry.id, { ...firstClaim, nextAttemptAt: now + 2000, now: now + 3 })).toBeUndefined();
+      expect(runtime.markEmbeddingRetryRetryClaimed(retry.id, { ...secondClaim, nextAttemptAt: now + 2000, now: now + 1000 })).toBeUndefined();
+      expect(runtime.getEmbeddingRetry(retry.id)).toEqual(second);
+      const takeover = runtime.claimEmbeddingRetryById(retry.id, { now: now + 1001, workerId: "B", leaseUntil: now + 5000 })!;
+      expect(runtime.markEmbeddingRetryRetryClaimed(retry.id, {
+        workerId: "B", leaseUntil: takeover.leaseUntil!, leaseToken: takeover.leaseToken!,
+        nextAttemptAt: now + 32_000, now: now + 1002
+      })).toMatchObject({ status: "pending", attempts: 1, lastError: "prior provider failure",
+        nextAttemptAt: now + 32_000, leaseCount: 3, leaseRecoveryCount: 1, leaseToken: null });
+    });
+  });
+
   it("counts each restart recovery once, retains valid leases, and does not count the following claim as another recovery", () => {
     usingDatabase(repos => {
       enqueue(repos, "expired"); enqueue(repos, "valid");

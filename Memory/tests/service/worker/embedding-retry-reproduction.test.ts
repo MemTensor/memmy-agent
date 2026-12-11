@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { postJsonWithRetry } from "../../../src/model/http.js";
+import { ModelExecutionInterruptedError } from "../../../src/model/execution-continuity.js";
 import { createMemoryHttpServer, type MemoryRow } from "../../../src/index.js";
 import { closeMemoryHttpServer } from "../../../src/server/http.js";
 import { embeddingTextForMemory, updateMemoryVectorField } from "../../../src/service/embedding/embedding-pipeline.js";
@@ -6,9 +8,10 @@ import { Repositories } from "../../../src/storage/repositories.js";
 import { createCapturingEmbedder, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
 
 const { cleanup, createTestService, createTestRoot } = createMemoryServiceFixture();
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
-  cleanup();
+  await cleanup();
+  vi.useRealTimers();
 });
 
 function traceMemory(id: string): MemoryRow {
@@ -23,6 +26,81 @@ function traceMemory(id: string): MemoryRow {
 }
 
 describe("v1.2.6 embedding retry reproduction", () => {
+  it("requeues interrupted vector retries without consuming the prior failure history", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const embedder = createCapturingEmbedder([]);
+    const embed = vi.spyOn(embedder, "embed")
+      .mockRejectedValueOnce(new Error("provider temporarily unavailable"))
+      .mockRejectedValueOnce(new ModelExecutionInterruptedError(60_000));
+    const { db, service } = createTestService({ embedder });
+    const repos = new Repositories(db.db);
+    const memory = traceMemory("retry-interruption");
+    repos.memories.insert(memory);
+    const retry = repos.runtime.enqueueEmbeddingRetry({
+      targetKind: "trace", targetId: memory.id, vectorField: "vec_summary", sourceText: memory.memoryValue, now: Date.now()
+    });
+    const request = { targetMemoryIds: [memory.id] };
+    expect((await service.runWorkerOnce(1, request)).embeddingRetries).toMatchObject({ leased: 1, failed: 1 });
+    const previous = repos.runtime.getEmbeddingRetry(retry.id)!;
+    expect(previous).toMatchObject({ attempts: 1, lastError: "provider temporarily unavailable" });
+
+    vi.setSystemTime(previous.nextAttemptAt);
+    expect((await service.runWorkerOnce(1, request)).embeddingRetries).toMatchObject({ leased: 1, failed: 0, succeeded: 0 });
+    const deferred = repos.runtime.getEmbeddingRetry(retry.id)!;
+    expect(deferred).toMatchObject({ status: "pending", attempts: 1, lastError: previous.lastError, nextAttemptAt: Date.now() + 30_000 });
+    expect((await service.runWorkerOnce(1, request)).embeddingRetries.leased).toBe(0);
+
+    vi.setSystemTime(deferred.nextAttemptAt);
+    expect((await service.runWorkerOnce(1, request)).embeddingRetries).toMatchObject({ leased: 1, failed: 0, succeeded: 1 });
+    expect(repos.runtime.getEmbeddingRetry(retry.id)?.status).toBe("succeeded");
+    expect(embed).toHaveBeenCalledTimes(3);
+  });
+
+  it("propagates a disconnected inference caller to the in-flight model request", async () => {
+    const localFetch = globalThis.fetch;
+    let started!: () => void;
+    let canceled!: () => void;
+    const modelStarted = new Promise<void>(resolve => { started = resolve; });
+    const modelCanceled = new Promise<void>(resolve => { canceled = resolve; });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (_input, options) => {
+      const signal = options?.signal!;
+      return new Promise<Response>((_, reject) => {
+        signal.addEventListener("abort", () => { canceled(); reject(signal.reason); }, { once: true });
+        started();
+      });
+    }));
+    const embedder = createCapturingEmbedder([]);
+    vi.spyOn(embedder, "embed").mockImplementation(() => postJsonWithRetry({
+      provider: "test", url: "https://model.example/embeddings", body: {}, timeoutMs: 10_000, maxRetries: 0
+    }));
+    const { service } = createTestService({ embedder });
+    const server = createMemoryHttpServer({
+      auth: { allowAnonymous: true }, service, workerStartupFallbackMs: 3_600_000,
+      startAgentSourceAutomation: false
+    });
+    const caller = new AbortController();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected test TCP port");
+      const request = expect(localFetch(`http://127.0.0.1:${address.port}/api/v1/models/embedding/infer`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ texts: ["query"], role: "query" }), signal: caller.signal
+      })).rejects.toMatchObject({ name: "AbortError" });
+      await modelStarted;
+      caller.abort();
+      await Promise.all([request, modelCanceled]);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      caller.abort();
+      vi.unstubAllGlobals();
+      await closeMemoryHttpServer(server);
+    }
+  });
+
   it("repairs old dimensions even when they outnumber vectors from the current model", async () => {
     const { db, service } = createTestService();
     const repos = new Repositories(db.db);

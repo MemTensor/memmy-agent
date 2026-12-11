@@ -21,7 +21,7 @@ import { normalizeAgentIdKey } from "../../utils/agent-source-id.js";
 import { sanitizeMemmyProtocolText } from "../../utils/memmy-context-tags.js";
 import { clip, firstLine } from "../../utils/text.js";
 import { turnJudgeJobFlags } from "../evolution/turn-judge.js";
-import { isObservationMemory, observationJobPayload } from "../observation-memory-state.js";
+import { hasObservationInterruptionRecovery, isLegacyObservationInterruption, isObservationMemory, observationJobPayload } from "../observation-memory-state.js";
 import { externalSkillJobPayload } from "../evidence/history-skill-policy.js";
 import { canRetryMemoryProcessing, isManualRecoveryCandidate, processingWithRetryAction } from "./processing-retry-policy.js";
 import { importedSkillInfoFields, importedSkillInternalFields, isImportedSkillObservation, skillInternalFields, type ImportedSkillMemoryAddOptions } from "./memory-import-pipeline.js";
@@ -500,6 +500,10 @@ export class ImportJobProcessor {
       const result = d.transaction(() => {
         const current = d.processing.get(memory.id);
         if (!current || current.state !== "failed" || !current.stage || current.retryAction === "none") return undefined;
+        // The interruption upgrade grants one attempt to a verified source
+        // generation. Lifecycle retry must not silently grant a fresh budget.
+        if (current.stage === "summary" && isObservationMemory(memory) &&
+            (hasObservationInterruptionRecovery(memory) || isLegacyObservationInterruption(current.errorCode, current.errorMessage))) return undefined;
         const jobType = current.stage === "summary" ? summaryProcessingJobType(memory) : "embedding";
         const job = d.enqueueJob({ jobType, userId: memory.userId, sessionId: memory.sessionId, targetMemoryId: memory.id,
           payload: { source: "memory.processing.lifecycle_retry", previousErrorCode: current.errorCode ?? undefined, ...observationJobPayload(memory), ...externalSkillJobPayload(memory),
