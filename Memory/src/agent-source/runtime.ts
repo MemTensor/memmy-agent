@@ -538,9 +538,8 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         await checkpoint();
         const { stored, mode, sourceId } = stage;
         try {
-          if (mode === "initial_subset") {
-            if (!globalInitial) store.selectInitialTurns([sourceId], INITIAL_SCAN_MESSAGE_LIMIT, 0);
-            if (stage.replayedConversations.size) store.selectReplayedTurns(sourceId, stage.replayedConversations);
+          if (mode === "initial_subset" && !globalInitial) {
+            store.selectInitialTurns([sourceId], INITIAL_SCAN_MESSAGE_LIMIT, 0);
           }
           store.saveMeta({ jobId, sourceId: request.sourceId, mode, phase: "ingest", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
           store.saveSourceState({ ...store.getSourceState(sourceId)!, phase: "ingest", updatedAt: new Date().toISOString() });

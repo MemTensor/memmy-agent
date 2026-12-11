@@ -24,7 +24,6 @@ export interface MemoryAgentSourceScanStore extends ScanStore { readonly path: s
   beginSessionFile(): void;
   finishSessionFile(complete: boolean): void;
   resolveSessionFileErrors(sourceId: string): void;
-  selectReplayedTurns(sourceId: string, conversations: ReadonlySet<string>): void;
   requestedMode(): "initial_subset" | "incremental" | "full" | null | undefined;
   saveRequestedMode(mode: "initial_subset" | "incremental" | "full" | null): void;
   beginAttempt(attemptId: string, startedAt?: string): void;
@@ -122,10 +121,6 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
           AND error IS NOT NULL AND active=1`).run(sourceId);
     },
     path,
-    selectReplayedTurns: db.transaction((sourceId, conversations) => {
-      const select = cachedStatement(db, "UPDATE turn_meta SET selected=1 WHERE source_id=? AND conversation_id=?");
-      for (const conversationId of conversations) select.run(sourceId, conversationId);
-    }),
     savePreparedBatch: db.transaction((turns, conversations) => {
       for (const turn of turns) store.saveTurnMeta(turn);
       for (const conversation of conversations) store.saveConversationMeta(conversation);

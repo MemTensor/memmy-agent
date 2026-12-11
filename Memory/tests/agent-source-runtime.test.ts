@@ -14,6 +14,7 @@ import {
   createBuiltinSourceRegistry
 } from "../src/agent-source/runtime.js";
 import type { ScanOptions, SourceAdapter } from "../src/agent-source/adapters/types.js";
+import { createAntigravitySourceAdapter } from "../src/agent-source/adapters/antigravity/index.js";
 import { readSessionFile } from "../src/agent-source/adapters/session-file-io.js";
 import * as scanStoreModule from "../src/agent-source/scan-store.js";
 import { openSourceCheckpoints } from "../src/agent-source/source-checkpoints.js";
@@ -652,6 +653,130 @@ describe("standalone Agent source executor", () => {
     } finally {
       await executor.dispose();
       await fixture.cleanup();
+    }
+  });
+
+  it("recovers an unread Antigravity fallback only after importing the same conversation's full transcript", async () => {
+    const fixture = createMemoryServiceFixture();
+    const { root, service } = fixture.createTestService();
+    const app = join(root, "antigravity");
+    const statePath = join(root, "state.json");
+    const sourceId = "antigravity";
+    const fallback = join(app, "brain/recover/.system_generated/logs/transcript.jsonl");
+    const canonical = join(app, "brain/recover/.system_generated/logs/transcript_full.jsonl");
+    const writeTranscript = (path: string, startedAt: string, endedAt: string) => {
+      const rows = [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", step_index: 1, created_at: startedAt, content: "Synthetic question" },
+        { type: "PLANNER_RESPONSE", source: "MODEL", step_index: 2, created_at: endedAt, content: "Synthetic answer", status: "DONE" }
+      ];
+      writeFileSync(path, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    };
+    const seed = join(app, "brain/seed/.system_generated/logs");
+    mkdirSync(seed, { recursive: true });
+    mkdirSync(join(app, "brain/recover/.system_generated/logs"), { recursive: true });
+    writeTranscript(join(seed, "transcript_full.jsonl"), "2026-12-01T10:00:00Z", "2026-12-01T10:00:01Z");
+    const real = createAntigravitySourceAdapter(app);
+    const adapter: SourceAdapter = {
+      ...real,
+      scan(options) {
+        return real.scan({ ...options, onProgress(progress) {
+          options.onProgress?.(progress);
+          if (progress.phase === "read" && progress.message === fallback) rmSync(fallback);
+        } });
+      }
+    };
+    const executor = createAgentSourceExecutor({
+      service, statePath, configPath: join(root, "config.yaml"),
+      sourceRegistry: createSourceRegistry([adapter]), resolveAgentSkillRoot: () => null
+    });
+    const run = async (mode?: "full") => {
+      await executor.startScan({ sourceId, mode });
+      await waitForScan(executor);
+      return executor.scanStatus();
+    };
+    const checkpoints = () => {
+      const db = openSourceCheckpoints(`${statePath}.checkpoints.sqlite`);
+      try {
+        return { unread: db.unreadSessionFiles(sourceId), recovered: db.getCheckpoint(sourceId, "recover"), count: db.messageCount(sourceId) };
+      } finally {
+        db.close();
+      }
+    };
+    const unread = [{ path: fallback, reason: "ENOENT" }];
+    const previousWatermark = "2026-12-01T10:00:01.000Z";
+    const state = () => JSON.parse(readFileSync(statePath, "utf8")).sources[sourceId];
+    try {
+      expect((await run("full")).error).toBeNull();
+      expect(state().latestSeenAt).toBe(previousWatermark);
+      writeTranscript(fallback, "2026-12-01T08:00:00Z", "2026-12-01T08:00:01Z");
+      expect((await run("full")).error).toContain(fallback);
+      expect(checkpoints()).toMatchObject({ unread, recovered: null });
+
+      writeFileSync(canonical, "");
+      expect((await run()).error).toContain(fallback);
+      expect(checkpoints()).toMatchObject({ unread, recovered: null });
+
+      writeTranscript(canonical, "2026-12-01T08:00:00Z", "2026-12-01T08:00:01Z");
+      const capture = vi.spyOn(service, "completeSourceTurn").mockRejectedValueOnce(new Error("capture failed"));
+      expect((await run()).error).toContain("capture failed");
+      expect(checkpoints()).toMatchObject({ unread, recovered: null });
+      capture.mockRestore();
+
+      expect((await run()).error).toBeNull();
+      expect(checkpoints()).toMatchObject({
+        unread: [], count: 4, recovered: { lastCreatedAt: "2026-12-01T08:00:01.000Z" }
+      });
+      expect(state().latestSeenAt).toBe(previousWatermark);
+      expect((await run("full")).error).toBeNull();
+      expect(checkpoints().count).toBe(4);
+    } finally {
+      await executor.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  it("keeps restored history within the initial subset budget and allows a later full scan", async () => {
+    const root = tempRoot();
+    const statePath = join(root, "state.json");
+    const sourceId = "fixture-agent";
+    const path = join(root, "session.jsonl");
+    const startAt = Date.parse("2026-12-01T00:00:00Z");
+    const turns = Array.from({ length: 1002 }, (_, index) => {
+      const messages = completeTurn("restored", new Date(startAt + index * 120_000).toISOString());
+      return messages.map(message => ({ ...message, messageId: `${index}-${message.messageId}` }));
+    });
+    let unreadable = true;
+    const adapter: SourceAdapter = {
+      ...createFixtureAdapter(root),
+      async *scan(options) {
+        const input = (async function* () {
+          if (unreadable) throw Object.assign(new Error("read failed"), { code: "ENOENT", path });
+          for (const turn of turns) yield* turn;
+        })();
+        yield* readSessionFile(path, options, input);
+      }
+    };
+    const addMemory = vi.fn(() => ({ id: "memory", duplicate: false }));
+    const executor = createAgentSourceExecutor({
+      service: { withAgentSourceScanPermit: withUnrestrictedScanPermit, addMemory, enqueuePendingImportSummaries: vi.fn() } as unknown as MemoryService,
+      statePath, configPath: join(root, "config.yaml"), sourceRegistry: createSourceRegistry([adapter]), resolveAgentSkillRoot: () => null
+    });
+    const run = async (mode: "initial_subset" | "full") => {
+      await executor.startScan({ sourceId, mode });
+      await waitForScan(executor);
+      return executor.scanStatus();
+    };
+    try {
+      expect((await run("initial_subset")).error).toContain(path);
+      expect(addMemory).not.toHaveBeenCalled();
+      unreadable = false;
+      expect((await run("initial_subset")).error).toBeNull();
+      expect(addMemory).toHaveBeenCalledTimes(1000);
+      addMemory.mockClear();
+      expect((await run("full")).error).toBeNull();
+      expect(addMemory).toHaveBeenCalledTimes(1002);
+    } finally {
+      await executor.dispose();
     }
   });
 
