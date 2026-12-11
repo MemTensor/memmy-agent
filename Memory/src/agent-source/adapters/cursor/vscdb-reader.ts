@@ -1,4 +1,6 @@
 /** Vscdb reader module. */
+import { constants } from "node:fs";
+import { access } from "node:fs/promises";
 import Database from "better-sqlite3";
 import {
   readCursorComposer,
@@ -23,11 +25,22 @@ export async function* streamCursorVscdb(
   signal?: AbortSignal,
   recentLimit?: number
 ): AsyncIterable<RawCursorMessage> {
-  const db = new Database(path, { readonly: true });
   try {
-    yield* readComposers(createSource(db, recentLimit), signal);
-  } finally {
-    db.close();
+    signal?.throwIfAborted();
+    const db = new Database(path, { readonly: true });
+    try {
+      yield* readComposers(createSource(db, recentLimit), signal);
+    } finally {
+      db.close();
+    }
+  } catch (error) {
+    signal?.throwIfAborted();
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code?.startsWith("SQLITE_CANTOPEN") || code?.startsWith("SQLITE_IOERR") || code === "SQLITE_PERM") {
+      // SQLite strips errno and the path. Confirm a filesystem failure before isolating it.
+      await access(path, constants.R_OK);
+    }
+    throw error;
   }
 }
 

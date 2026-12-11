@@ -78,7 +78,7 @@ export function createWorkbuddySourceAdapter(deps: CreateWorkbuddySourceAdapterD
 
         for await (const rawMessage of readSessionFile(
           session.sessionFilePath,
-          options,
+          { ...options, sourceRoot: projectsRoot },
           readWorkbuddyHistory(session.sessionFilePath, options.signal),
           remainingMessageCapacity(options.maxMessages, emittedMessages)
         )) {

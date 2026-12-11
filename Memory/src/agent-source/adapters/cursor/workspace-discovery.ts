@@ -4,6 +4,8 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readDirectoryIfExists } from "../read-directory.js";
+import { inspectSessionFile } from "../session-file-io.js";
+import type { ScanOptions } from "../types.js";
 
 /** Contract for cursor workspace. */
 export interface CursorWorkspace {
@@ -15,7 +17,7 @@ export interface CursorWorkspace {
 }
 
 /** Contract for discover cursor workspaces options. */
-export interface DiscoverCursorWorkspacesOptions {
+export interface DiscoverCursorWorkspacesOptions extends Pick<ScanOptions, "signal" | "sessionFiles"> {
   storageRoot: string;
   order?: "hash_asc" | "recent_first";
   maxWorkspaces?: number;
@@ -23,7 +25,7 @@ export interface DiscoverCursorWorkspacesOptions {
 
 /** Handles discover cursor workspaces. */
 export async function discoverCursorWorkspaces(options: DiscoverCursorWorkspacesOptions): Promise<CursorWorkspace[]> {
-  const entries = await readDirectoryIfExists(options.storageRoot);
+  const entries = await readDirectoryIfExists(options.storageRoot, options.signal);
   const workspaces: Array<CursorWorkspace & { mtimeMs: number }> = [];
 
   for (const entry of entries) {
@@ -33,7 +35,17 @@ export async function discoverCursorWorkspaces(options: DiscoverCursorWorkspaces
 
     const storagePath = join(options.storageRoot, entry.name);
     const stateDbPath = join(storagePath, "state.vscdb");
-    const stateDbStat = await fileStat(stateDbPath);
+    const stateDbStat = options.sessionFiles
+      ? await inspectSessionFile(stateDbPath, { ...options, sourceRoot: options.storageRoot }, async () => {
+        try {
+          return await stat(stateDbPath);
+        } catch (error) {
+          // Some workspace directories have never had a conversation database.
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+          throw error;
+        }
+      })
+      : await fileStat(stateDbPath);
     if (!stateDbStat?.isFile()) {
       continue;
     }

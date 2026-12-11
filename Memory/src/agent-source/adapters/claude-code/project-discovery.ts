@@ -25,6 +25,7 @@ export async function discoverClaudeCodeSessions(
   options: DiscoverClaudeCodeSessionsOptions
 ): Promise<ClaudeCodeSessionFile[]> {
   const projectEntries = await readDirectoryIfExists(options.root, options.signal);
+  const fileOptions = { ...options, sourceRoot: options.root };
   const sessionFiles: Array<{ projectName: string; sessionFilePath: string; mtimeMs: number }> = [];
 
   for (const projectEntry of projectEntries) {
@@ -40,7 +41,7 @@ export async function discoverClaudeCodeSessions(
       }
 
       const sessionFilePath = join(projectPath, file.name);
-      const fileStat = await statSessionFile(sessionFilePath, options);
+      const fileStat = await statSessionFile(sessionFilePath, fileOptions);
       if (!fileStat?.isFile()) continue;
       sessionFiles.push({ projectName: projectEntry.name, sessionFilePath, mtimeMs: fileStat.mtimeMs });
     }
@@ -54,7 +55,7 @@ export async function discoverClaudeCodeSessions(
 
   const sessions: ClaudeCodeSessionFile[] = [];
   for (const file of orderedFiles) {
-    const cwd = await inspectSessionFile(file.sessionFilePath, options, () => readFirstCwd(file.sessionFilePath, options.signal));
+    const cwd = await inspectSessionFile(file.sessionFilePath, fileOptions, () => readFirstCwd(file.sessionFilePath, options.signal));
     if (cwd === undefined) continue;
     const workspacePath = cwd ?? decodeClaudeProjectSlug(file.projectName);
     sessions.push({

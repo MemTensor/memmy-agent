@@ -1,8 +1,10 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDeepseekHarnessSourceAdapter, readDeepseekHarnessSession } from "../../../../src/agent-source/adapters/deepseek-harness/index.js";
 
 const openAiKeyFixture = ["sk-", "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMN"].join("");
@@ -10,6 +12,8 @@ const secretMessageFixture = `Remember OPENAI_API_KEY=${openAiKeyFixture}`;
 let tempDir: string | undefined;
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
     tempDir = undefined;
@@ -17,6 +21,41 @@ afterEach(() => {
 });
 
 describe("DeepSeek Harness source adapter", () => {
+  it.each(["ENOENT", "EACCES"])("continues after one snapshot fails with %s and can replay it below the cursor", async code => {
+    const fixture = createFixture("session.jsonl");
+    const failedPath = fixture.sessionFilePath;
+    const content = readFileSync(failedPath, "utf8");
+    const other = join(dirname(dirname(failedPath)), "dsh-session-2", "session.jsonl");
+    mkdirSync(dirname(other), { recursive: true });
+    writeFileSync(other, content.replaceAll("dsh-session-1", "dsh-session-2"));
+    const readFile = fs.readFile;
+    vi.spyOn(fs, "readFile").mockImplementation(async (path, options) => {
+      if (path === failedPath && code === "EACCES") throw Object.assign(new Error("read denied"), { code });
+      return readFile(path, options);
+    });
+    syncBuiltinESMExports();
+    const sessionFiles = { begin: vi.fn(), finish: vi.fn(), failed: vi.fn(), shouldReplay: vi.fn((_path: string) => false) };
+    const adapter = createDeepseekHarnessSourceAdapter({ rootDirectory: fixture.rootDirectory });
+    const initial = await collect(adapter.scan({
+      sessionFiles,
+      onProgress: progress => {
+        if (code === "ENOENT" && progress.phase === "read" && progress.message === failedPath) unlinkSync(failedPath);
+      }
+    }));
+    expect(initial.map(message => message.conversationId)).toEqual(["dsh-session-2", "dsh-session-2"]);
+    expect(sessionFiles.failed).toHaveBeenCalledExactlyOnceWith(failedPath, expect.objectContaining({ code }));
+    vi.restoreAllMocks();
+    syncBuiltinESMExports();
+    writeFileSync(failedPath, content);
+    const backup = `${failedPath}.bak-1`;
+    writeFileSync(backup, content);
+    sessionFiles.shouldReplay.mockImplementation(path => path === failedPath || path === backup);
+    sessionFiles.begin.mockClear();
+    const replayed = await collect(adapter.scan({ since: "2027-01-01T00:00:00.000Z", sessionFiles }));
+    expect(replayed.map(message => message.conversationId)).toEqual(["dsh-session-1", "dsh-session-1"]);
+    expect(sessionFiles.begin).toHaveBeenCalledWith(failedPath, [backup]);
+  });
+
   it("reads independently compressed Zstandard frames and ignores plugin context", async () => {
     const fixture = createFixture("session.jsonl.zstd");
 

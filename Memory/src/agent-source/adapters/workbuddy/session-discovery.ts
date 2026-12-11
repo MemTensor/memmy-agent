@@ -21,18 +21,21 @@ export interface DiscoverWorkbuddySessionsOptions extends Pick<ScanOptions, "sig
 export async function discoverWorkbuddySessions(
   options: DiscoverWorkbuddySessionsOptions
 ): Promise<WorkbuddySessionFile[]> {
-  const files = await discoverJsonlSessionFiles({ ...options, root: options.projectsRoot });
+  const fileOptions = { ...options, sourceRoot: options.projectsRoot };
+  const files = await discoverJsonlSessionFiles({ ...fileOptions, root: options.projectsRoot });
   const sessions: WorkbuddySessionFile[] = [];
   for (const { sessionFilePath } of files) {
-    const workspacePath = await readWorkspacePath(sessionFilePath, options);
+    const workspacePath = await readWorkspacePath(sessionFilePath, fileOptions);
     if (workspacePath === undefined) continue;
     sessions.push({ sessionFilePath, workspacePath, gitRoot: workspacePath ? findGitRoot(workspacePath) : null });
   }
   return sessions;
 }
 
-async function readWorkspacePath(filePath: string, options: DiscoverWorkbuddySessionsOptions): Promise<string | null | undefined> {
-  const fromMeta = await readWorkspacePathFromMeta(filePath);
+async function readWorkspacePath(
+  filePath: string, options: DiscoverWorkbuddySessionsOptions & { sourceRoot: string }
+): Promise<string | null | undefined> {
+  const fromMeta = await readWorkspacePathFromMeta(filePath, options);
   if (fromMeta) {
     return fromMeta;
   }
@@ -46,15 +49,28 @@ async function readWorkspacePath(filePath: string, options: DiscoverWorkbuddySes
   });
 }
 
-async function readWorkspacePathFromMeta(filePath: string): Promise<string | null> {
+async function readWorkspacePathFromMeta(
+  filePath: string, options: Pick<ScanOptions, "signal"> & { sourceRoot: string }
+): Promise<string | null> {
   const metaPath = join(dirname(filePath), `${basename(filePath, ".jsonl")}.meta.json`);
+  // This sidecar only supplies optional workspace metadata. The transcript is
+  // still usable when the sidecar alone is unreadable.
+  const content = await inspectSessionFile(metaPath, { sourceRoot: options.sourceRoot, signal: options.signal }, async () => {
+    try {
+      return await readFile(metaPath, { encoding: "utf8", signal: options.signal });
+    } catch (error) {
+      if (isNodeError(error) && error.code === "ENOENT") return undefined;
+      throw error;
+    }
+  });
+  if (content === undefined) return null;
   try {
-    const parsed: unknown = JSON.parse(await readFile(metaPath, "utf8"));
+    const parsed: unknown = JSON.parse(content);
     if (isRecord(parsed) && typeof parsed.cwd === "string" && parsed.cwd.trim()) {
       return parsed.cwd;
     }
   } catch (error) {
-    if (error instanceof SyntaxError || (isNodeError(error) && error.code === "ENOENT")) {
+    if (error instanceof SyntaxError) {
       return null;
     }
     throw error;

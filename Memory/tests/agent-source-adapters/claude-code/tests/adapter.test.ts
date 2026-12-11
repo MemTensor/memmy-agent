@@ -1,5 +1,5 @@
 /** Adapter tests. */
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -135,6 +135,22 @@ describe("claude code source adapter", () => {
     expect(failed).not.toHaveBeenCalled();
     expect(fs.readdir).toHaveBeenCalledWith(projectsRoot, { withFileTypes: true });
   });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "keeps permission loss after discovery at source scope", async () => {
+      const { projectsRoot } = createFixture();
+      const failed = vi.fn();
+      try {
+        await expect(collect(createClaudeCodeSourceAdapter({ projectsRoot }).scan({
+          onProgress: progress => { if (progress.phase === "read") chmodSync(projectsRoot, 0o000); },
+          sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false }
+        }))).rejects.toMatchObject({ code: "EACCES", path: projectsRoot });
+        expect(failed).not.toHaveBeenCalled();
+      } finally {
+        chmodSync(projectsRoot, 0o700);
+      }
+    }
+  );
 
   it("treats a missing projects directory as an empty history", async () => {
     const projectsRoot = join(tmpdir(), `memmy-missing-claude-${crypto.randomUUID()}`);

@@ -1,10 +1,10 @@
 /** Adapter tests. */
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { sourceTurnFailureReason, sourceTurnFromMessages } from "@memmy/agent-source-core";
 import { createCursorSourceAdapter } from "../../../../src/agent-source/adapters/cursor/index.js";
 import { readCursorVscdb } from "../../../../src/agent-source/adapters/cursor/vscdb-reader.js";
@@ -21,6 +21,35 @@ afterEach(() => {
 });
 
 describe("cursor source adapter", () => {
+  it("continues reading other databases when one vanishes after discovery and can replay the restored file", async () => {
+    const global = createCursorGlobalStateFixture();
+    const first = join(global.storageRoot, "a", "state.vscdb");
+    const second = join(global.storageRoot, "z", "state.vscdb");
+    for (const hash of ["a", "z"]) mkdirSync(join(global.storageRoot, hash), { recursive: true });
+    for (const path of [first, second]) copyFileSync(global.stateDbPath, path);
+    const adapter = createCursorSourceAdapter({ storageRoot: global.storageRoot });
+    const sessionFiles = { begin: vi.fn(), finish: vi.fn(), failed: vi.fn(), shouldReplay: vi.fn((_path: string) => false) };
+    const messages = await collect(adapter.scan({
+      fullHistory: true,
+      sessionFiles,
+      onProgress: progress => {
+        if (progress.phase === "read" && progress.message === "a") unlinkSync(first);
+      }
+    }));
+    expect(messages.length).toBeGreaterThan(0);
+    expect(new Set(messages.map(message => message.rawMeta.cursorStorageHash))).toEqual(new Set(["z"]));
+    expect(sessionFiles.failed).toHaveBeenCalledExactlyOnceWith(first, expect.objectContaining({ code: "ENOENT" }));
+    copyFileSync(global.stateDbPath, first);
+    sessionFiles.shouldReplay.mockImplementation(path => path === first);
+    const replayed = await collect(adapter.scan({ since: "2027-01-01T00:00:00.000Z", sessionFiles }));
+    expect(replayed).toHaveLength(messages.length);
+    expect(new Set(replayed.map(message => message.rawMeta.cursorStorageHash))).toEqual(new Set(["a"]));
+    writeFileSync(first, "not a SQLite database");
+    sessionFiles.failed.mockClear();
+    await expect(collect(adapter.scan({ sessionFiles }))).rejects.toMatchObject({ code: "SQLITE_NOTADB" });
+    expect(sessionFiles.failed).not.toHaveBeenCalled();
+  });
+
   it("stages one native turn per user bubble with tools paired by tool call id", async () => {
     const globalState = createCursorGlobalStateFixture();
 

@@ -1,7 +1,9 @@
+import type { Stats } from "node:fs";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { decompress, ZstdErrorCode } from "fzstd";
 import type { DeepseekHarnessEvent } from "./deepseek-source-turn.js";
+import { isUnavailableSessionFile } from "./jsonl-lines.js";
 
 export interface DeepseekHarnessSessionFile {
   sessionFilePath: string;
@@ -29,14 +31,16 @@ export async function discoverDeepseekHarnessSessions(options: {
   signal?: AbortSignal;
   order?: "path_asc" | "recent_first";
   maxSessions?: number;
+  statSessionFile?: (path: string, sourceRoot: string) => Promise<Stats | undefined>;
 }): Promise<DeepseekHarnessSessionFile[]> {
   const byDirectory = new Map<string, { path: string; version: number; compressed: boolean; mtimeMs: number }>();
   const backups: Array<{ path: string; mtimeMs: number }> = [];
   const seenDirectories = new Set<string>();
-  const directories = [...new Set([...(options.root ? [options.root] : []), ...(options.roots ?? [])])];
+  const directories = [...new Set([...(options.root ? [options.root] : []), ...(options.roots ?? [])])]
+    .map(root => ({ directory: root, sourceRoot: root }));
   for (let index = 0; index < directories.length; index += 1) {
     options.signal?.throwIfAborted();
-    const directory = directories[index]!;
+    const { directory, sourceRoot } = directories[index]!;
     let entries;
     try {
       const canonical = await realpath(directory);
@@ -50,18 +54,15 @@ export async function discoverDeepseekHarnessSessions(options: {
     for (const entry of entries) {
       const path = join(directory, entry.name);
       if (entry.isDirectory()) {
-        directories.push(path);
+        directories.push({ directory: path, sourceRoot });
         continue;
       }
       if (!entry.isFile()) continue;
       const parsed = parseDeepseekHarnessLogName(entry.name);
       if (!parsed || (parsed.backupTimestamp !== undefined && !options.includeBackups)) continue;
-      let mtimeMs: number;
-      try { mtimeMs = (await stat(path)).mtimeMs; }
-      catch (error) {
-        if (isNodeError(error) && error.code === "ENOENT") continue;
-        throw error;
-      }
+      const info = options.statSessionFile ? await options.statSessionFile(path, sourceRoot) : await statIfPresent(path);
+      if (!info) continue;
+      const { mtimeMs } = info;
       if (parsed.backupTimestamp !== undefined) {
         backups.push({ path, mtimeMs });
         continue;
@@ -84,6 +85,15 @@ export async function discoverDeepseekHarnessSessions(options: {
   return [...[...byDirectory.values()].sort(compare), ...backups.sort(compare)]
     .slice(0, options.maxSessions)
     .map((file) => ({ sessionFilePath: file.path, gitRoot: null }));
+}
+
+async function statIfPresent(path: string): Promise<Stats | undefined> {
+  try {
+    return await stat(path);
+  } catch (error) {
+    if (isNodeError(error) && error.code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 
 /** Picks the newest generation in one session directory. Used by the plugin after flush. */
@@ -144,7 +154,14 @@ export async function loadDeepseekHarnessEvents(
   signal?: AbortSignal
 ): Promise<DeepseekHarnessEvent[]> {
   signal?.throwIfAborted();
-  const bytes = await readFile(filePath);
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(filePath, { signal });
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (isUnavailableSessionFile(error)) error.path ??= filePath;
+    throw error;
+  }
   signal?.throwIfAborted();
   const text = /\.jsonl\.zstd(?:\.bak-\d+)?$/u.test(filePath) ? decompressFrames(bytes) : bytes.toString("utf8");
   return parseDeepseekHarnessEvents(text);

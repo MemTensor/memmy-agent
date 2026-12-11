@@ -1483,7 +1483,7 @@ async function stageStandaloneSource(
   const batch: ConversationMessage[] = [];
   let batchBytes = 0;
   let file: {
-    path: string;
+    recoveryPaths: string[];
     conversations?: Set<string>;
     batchLength: number;
     batchBytes: number;
@@ -1520,9 +1520,10 @@ async function stageStandaloneSource(
   };
   const sessionFiles: NonNullable<ScanOptions["sessionFiles"]> = {
     shouldReplay: path => unreadFiles.has(path),
-    begin(path) {
+    begin(path, relatedPaths = []) {
+      const recoveryPaths = [path, ...relatedPaths].filter(candidate => unreadFiles.has(candidate));
       file = {
-        path, conversations: unreadFiles.has(path) ? new Set() : undefined,
+        recoveryPaths, conversations: recoveryPaths.length ? new Set() : undefined,
         batchLength: batch.length, batchBytes
       };
     },
@@ -1548,9 +1549,11 @@ async function stageStandaloneSource(
         }
       }
       if (keep && current.conversations) {
-        recoveredFiles.add(current.path);
         for (const conversationId of current.conversations) replayedConversations.add(conversationId);
-        store.resolveItem(sourceId, "scan", `file:${current.path}`);
+        for (const path of current.recoveryPaths) {
+          recoveredFiles.add(path);
+          store.resolveItem(sourceId, "scan", `file:${path}`);
+        }
       }
     },
     failed(path, error) {

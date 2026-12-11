@@ -1,8 +1,9 @@
 /** Adapter module. */
 import { access } from "node:fs/promises";
 import { resolveCursorDataPaths } from "../../agent-paths.js";
-import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
+import { remainingMessageCapacity } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
+import { inspectSessionFile, readSessionFile } from "../session-file-io.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
 import { readCursorVscdb, streamCursorVscdb, type RawCursorMessage } from "./vscdb-reader.js";
 import { discoverCursorWorkspaces, type CursorWorkspace } from "./workspace-discovery.js";
@@ -61,7 +62,7 @@ export function createCursorSourceAdapter(deps: CreateCursorSourceAdapterDeps = 
       const workspaces = await discoverAvailableCursorWorkspaces(storageRoot, options);
       const targets = [
         ...workspaces.map(toWorkspaceScanTarget),
-        ...(await discoverGlobalStateTarget(globalStateDbPath))
+        ...(await discoverGlobalStateTarget(globalStateDbPath, options))
       ];
       options.onProgress?.({
         sourceId: descriptor.sourceId,
@@ -84,7 +85,11 @@ export function createCursorSourceAdapter(deps: CreateCursorSourceAdapterDeps = 
           message: target.storageHash
         });
 
-        for await (const rawMessage of streamConversationWindow(
+        const sourceRoot = target.storageHash === "globalStorage" && target.stateDbPath === globalStateDbPath
+          ? undefined : storageRoot;
+        for await (const rawMessage of readSessionFile(
+          target.stateDbPath,
+          { ...options, sourceRoot },
           options.fullHistory
             ? streamCursorVscdb(
               target.stateDbPath,
@@ -92,10 +97,7 @@ export function createCursorSourceAdapter(deps: CreateCursorSourceAdapterDeps = 
               options.order === "recent_first" ? options.maxConversations : undefined
             )
             : readCursorVscdb(target.stateDbPath, options.signal),
-          options.since,
-          options.signal,
-          remainingMessageCapacity(options.maxMessages, emittedMessages),
-          options.fullHistory
+          remainingMessageCapacity(options.maxMessages, emittedMessages)
         )) {
           throwIfAborted(options.signal);
           options.onProgress?.({
@@ -136,13 +138,15 @@ async function discoverAvailableCursorWorkspaces(storageRoot: string, options: S
   return await discoverCursorWorkspaces({
     storageRoot,
     order: options.order === "recent_first" ? "recent_first" : "hash_asc",
-    maxWorkspaces: options.maxScanTargets
+    maxWorkspaces: options.maxScanTargets,
+    signal: options.signal,
+    sessionFiles: options.sessionFiles
   });
 }
 
 /** Handles discover global state target. */
-async function discoverGlobalStateTarget(stateDbPath: string | undefined): Promise<CursorScanTarget[]> {
-  if (!stateDbPath || !(await pathExists(stateDbPath))) {
+async function discoverGlobalStateTarget(stateDbPath: string | undefined, options: ScanOptions): Promise<CursorScanTarget[]> {
+  if (!stateDbPath || !(await inspectSessionFile(stateDbPath, options, () => pathExists(stateDbPath)))) {
     return [];
   }
 

@@ -1,8 +1,9 @@
 import { access } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { resolveDeepseekHarnessHomeDirectory, resolveDeepseekHarnessSessionsDirectory, resolveDeepseekHarnessSessionDirectories } from "../../agent-paths.js";
 import { collectConversationWindow } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
+import { inspectSessionFile, statSessionFile } from "../session-file-io.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
 import { discoverDeepseekHarnessSessions } from "./session-discovery.js";
 import { type RawDeepseekHarnessMessage } from "./session-reader.js";
@@ -58,6 +59,7 @@ export function createDeepseekHarnessSourceAdapter(
         includeBackups: true,
         signal: options.signal,
         order: options.order === "recent_first" ? "recent_first" : "path_asc",
+        statSessionFile: (path, sourceRoot) => statSessionFile(path, { ...options, sourceRoot })
       });
       options.onProgress?.({ sourceId: SOURCE_ID, phase: "discover", current: sessions.length, total: sessions.length });
 
@@ -76,26 +78,42 @@ export function createDeepseekHarnessSourceAdapter(
         options.signal?.throwIfAborted();
         if (options.maxMessages !== undefined && emittedMessages >= options.maxMessages) break;
         const snapshots: RawDeepseekHarnessMessage[][] = [];
+        const readPaths: string[] = [];
         for (const file of files) {
           options.onProgress?.({ sourceId: SOURCE_ID, phase: "read", current: sessionIndex,
             total: targets.length, message: file });
-          try { snapshots.push(await readHistory(file, options.signal)); }
-          catch (error) {
-            if (isNodeError(error) && error.code === "ENOENT") continue;
-            throw error;
-          }
+          const sourceRoot = sessionsRoots.find(root => {
+            const path = relative(root, file);
+            return !isAbsolute(path) && path.split(sep, 1)[0] !== "..";
+          });
+          const snapshot = await inspectSessionFile(file, { ...options, sourceRoot }, () => readHistory(file, options.signal));
+          if (snapshot === undefined) continue;
+          snapshots.push(snapshot);
+          readPaths.push(file);
         }
+        const [firstPath, ...relatedPaths] = readPaths;
+        if (!firstPath) continue;
         const merged = mergeDeepseekHistorySnapshots(snapshots);
         const input = (async function* () { yield* merged; })();
+        const replay = readPaths.some(path => options.sessionFiles?.shouldReplay(path));
         // Select after deduplication. Never truncate a native turn at the budget.
         const selected = await collectConversationWindow(input,
-          options.fullHistory ? undefined : options.since, options.signal,
+          options.fullHistory || replay ? undefined : options.since, options.signal,
           options.maxMessages === undefined ? undefined : options.maxMessages - emittedMessages);
-        for (const message of selected) {
+        // Each copy was read in full; the merged session is staged as one unit.
+        options.sessionFiles?.begin(firstPath, relatedPaths);
+        let complete = false;
+        try {
+          for (const message of selected) {
+            options.signal?.throwIfAborted();
+            emittedMessages += 1;
+            options.onProgress?.({ sourceId: SOURCE_ID, phase: "emit", current: emittedMessages, total: emittedMessages });
+            yield toConversationMessage(message, null);
+          }
           options.signal?.throwIfAborted();
-          emittedMessages += 1;
-          options.onProgress?.({ sourceId: SOURCE_ID, phase: "emit", current: emittedMessages, total: emittedMessages });
-          yield toConversationMessage(message, null);
+          complete = true;
+        } finally {
+          options.sessionFiles?.finish(complete);
         }
       }
       options.onProgress?.({ sourceId: SOURCE_ID, phase: "done", current: emittedMessages, total: emittedMessages });

@@ -77,7 +77,7 @@ export function createClaudeCodeSourceAdapter(deps: CreateClaudeCodeSourceAdapte
         const sessionTitle = await readJsonlSessionTitle(session.sessionFilePath);
         for await (const rawMessage of readSessionFile(
           session.sessionFilePath,
-          options,
+          { ...options, sourceRoot: projectsRoot },
           readClaudeCodeTranscript(session.sessionFilePath, options.signal),
           remainingMessageCapacity(options.maxMessages, emittedMessages)
         )) {

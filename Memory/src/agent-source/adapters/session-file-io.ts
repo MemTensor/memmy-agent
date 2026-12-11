@@ -1,9 +1,10 @@
 import { isUnavailableSessionFile } from "@memmy/agent-source-core";
-import { stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, stat } from "node:fs/promises";
 import { streamConversationWindow } from "./conversation-window.js";
 import type { ScanOptions } from "./types.js";
 
-type FileScanOptions = Pick<ScanOptions, "signal" | "sessionFiles">;
+type FileScanOptions = Pick<ScanOptions, "signal" | "sessionFiles"> & { sourceRoot?: string };
 
 export function statSessionFile(path: string, options: FileScanOptions) {
   return inspectSessionFile(path, options, () => stat(path));
@@ -16,21 +17,29 @@ export async function inspectSessionFile<T>(
   try {
     return await inspect();
   } catch (error) {
-    options.signal?.throwIfAborted();
-    if (!isUnavailableSessionFile(error, path)) throw error;
-    options.sessionFiles?.failed(path, error);
+    if (!await recordUnavailableSessionFile(path, options, error)) throw error;
     return undefined;
   }
 }
 
+async function recordUnavailableSessionFile(path: string, options: FileScanOptions, error: unknown): Promise<boolean> {
+  options.signal?.throwIfAborted();
+  if (!isUnavailableSessionFile(error, path)) return false;
+  // An open reports the target path even if directory traversal failed at the root.
+  if (options.sourceRoot) await access(options.sourceRoot, constants.R_OK | constants.X_OK);
+  options.signal?.throwIfAborted();
+  options.sessionFiles?.failed(path, error);
+  return true;
+}
+
 /** In a staged scan, an interrupted file can be rolled back after yielding rows. */
 export async function* readSessionFile<T extends { conversationId: string; createdAt: string }>(
-  path: string, options: ScanOptions, input: AsyncIterable<T>, maxMessages?: number
+  path: string, options: ScanOptions & FileScanOptions, input: AsyncIterable<T>, maxMessages?: number
 ): AsyncGenerator<T> {
   const files = options.sessionFiles;
   const replay = files?.shouldReplay(path);
   let complete = false;
-  let failure: Error | undefined;
+  let failure: unknown;
   let emitted = false;
   files?.begin(path);
   try {
@@ -50,5 +59,5 @@ export async function* readSessionFile<T extends { conversationId: string; creat
   } finally {
     files?.finish(complete);
   }
-  if (failure) files?.failed(path, failure);
+  if (failure && !await recordUnavailableSessionFile(path, options, failure)) throw failure;
 }

@@ -1,13 +1,17 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWorkbuddySourceAdapter } from "../../../../src/agent-source/adapters/workbuddy/index.js";
 import { readWorkbuddyHistory } from "../../../../src/agent-source/adapters/workbuddy/history-reader.js";
 
 let tempDir: string | undefined;
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
     tempDir = undefined;
@@ -15,6 +19,30 @@ afterEach(() => {
 });
 
 describe("workbuddy source adapter", () => {
+  it("falls back to the transcript when optional metadata is unreadable and reads later sessions", async () => {
+    const line = (sessionId: string, cwd: string) => JSON.stringify({
+      type: "message", role: "user", id: sessionId, sessionId, timestamp: 1_784_170_058_222, cwd, content: "History"
+    });
+    const fixture = createFixture([line("session-1", "/fallback-workspace")]);
+    const sidecar = join(dirname(fixture.sessionFilePath), "session-1.meta.json");
+    writeFileSync(join(dirname(fixture.sessionFilePath), "session-2.jsonl"), line("session-2", fixture.workspacePath));
+    const readFile = fs.readFile;
+    vi.spyOn(fs, "readFile").mockImplementation(async (path, options) => {
+      if (path === sidecar) throw Object.assign(new Error("sidecar denied"), { code: "EACCES", path });
+      return readFile(path, options);
+    });
+    syncBuiltinESMExports();
+    const failed = vi.fn();
+    const adapter = createWorkbuddySourceAdapter({ projectsRoot: fixture.projectsRoot, rootDirectory: fixture.rootDirectory });
+    const messages = await collect(adapter.scan({
+      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false }
+    }));
+    expect(messages.map(message => [message.conversationId, message.workspacePath])).toEqual([
+      ["session-1", "/fallback-workspace"], ["session-2", fixture.workspacePath]
+    ]);
+    expect(failed).not.toHaveBeenCalled();
+  });
+
   it("reads current WorkBuddy events and skips reasoning, snapshots, and corrupt lines", async () => {
     const fixture = createFixture([
       "not-json",
