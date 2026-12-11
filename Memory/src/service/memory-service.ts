@@ -72,6 +72,7 @@ import {
   MemoryModelTaskRouter,
   type MemoryModelTaskContext
 } from "../model/task-routing.js";
+import { withInteractiveModelRequest } from "../model/request-scope.js";
 import {
   jobTypeConsumesMemoryBudget,
   jobTypeBudgetRoles,
@@ -1972,8 +1973,10 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
-    return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
+    return withInteractiveModelRequest(async () => {
+      const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
+      return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
+    });
   }
 
   /** Keep a session write and its idempotency response between maintenance transactions. */
@@ -2134,7 +2137,8 @@ export class MemoryService {
     verbose: boolean;
     serverTime: string;
   }> {
-    return this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId);
+    return withInteractiveModelRequest(() =>
+      this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId));
   }
 
 

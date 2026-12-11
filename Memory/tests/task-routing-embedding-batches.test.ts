@@ -109,7 +109,7 @@ describe("routed embedding request batches", () => {
     } finally { await Promise.all([router.stop(), controller.close()]); }
   });
 
-  it("shares the single request limit across simultaneous business calls and their slices", async () => {
+  it("shares the two ordinary request slots across simultaneous business calls and their slices", async () => {
     let active = 0, peak = 0;
     const sizes: number[] = [];
     const task = context(async texts => {
@@ -123,7 +123,7 @@ describe("routed embedding request batches", () => {
       const input = Array.from({ length: 33 }, (_, i) => String(i));
       const results = await Promise.all([router.embedder().embed(input, "query"), router.embedder().embed(input, "document")]);
       for (const vectors of results) expect(vectors).toEqual(input.map(text => [Number(text)]));
-      expect(sizes).toHaveLength(6); expect(Math.max(...sizes)).toBe(16); expect(peak).toBe(1);
+      expect(sizes).toHaveLength(6); expect(Math.max(...sizes)).toBe(16); expect(peak).toBe(2);
     } finally { await Promise.all([router.stop(), controller.close()]); }
   });
 

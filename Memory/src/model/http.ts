@@ -1,3 +1,4 @@
+import { interactiveModelSignal } from "./request-scope.js";
 import { creditCheckpoint } from "./credit-checkpoint.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import type { ActualModelContext } from "../contracts/index.js";
@@ -54,11 +55,15 @@ export async function postJsonWithRetry<T>(
     businessEnvelope?: ProviderBusinessEnvelope;
   }
 ): Promise<T> {
+  const requestSignal = interactiveModelSignal();
+  requestSignal?.throwIfAborted();
   const checkpoint = creditCheckpoint(input.operation, input.body);
   const completed = checkpoint?.read();
   if (completed !== undefined) return completed as T;
   let lastError: unknown;
-  for (let attempt = 0; attempt <= input.maxRetries; attempt += 1) {
+  const maxRetries = requestSignal ? Math.min(1, input.maxRetries) : input.maxRetries;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    interactiveModelSignal()?.throwIfAborted();
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), input.timeoutMs);
@@ -70,9 +75,10 @@ export async function postJsonWithRetry<T>(
             ...(input.headers ?? {})
           },
           body: JSON.stringify(input.body),
-          signal: controller.signal
+          signal: requestSignal ? AbortSignal.any([controller.signal, requestSignal]) : controller.signal
         });
         const text = await response.text();
+        interactiveModelSignal()?.throwIfAborted();
         const failure = parseProviderFailure(text, input.businessEnvelope);
         if (!response.ok || failure.isBusinessError) {
           throw new ModelHttpError(
@@ -93,6 +99,7 @@ export async function postJsonWithRetry<T>(
         clearTimeout(timeout);
       }
     } catch (error) {
+      interactiveModelSignal()?.throwIfAborted();
       // Without a cloud call ID, transport failure cannot prove the paid request was not accepted.
       if (input.actualModelContext?.source === "account" &&
           (!(error instanceof ModelHttpError) || error.httpStatus >= 500)) {
@@ -100,7 +107,7 @@ export async function postJsonWithRetry<T>(
           "CREDIT_CALL_UNCERTAIN", "平台调用结果待核实；请先核对消费明细，再手动重试未完成步骤。", input.actualModelContext);
       }
       lastError = error;
-      if (!isCreditModelError(error) && input.actualModelContext?.source !== "account" && attempt < input.maxRetries && isRetryableModelRequestError(error)) {
+      if (!isCreditModelError(error) && input.actualModelContext?.source !== "account" && attempt < maxRetries && isRetryableModelRequestError(error)) {
         const delayMs = Math.min(1_000 * Math.pow(2, attempt), 8_000);
         logger.warn("request.retry_scheduled", {
           provider: input.provider,
@@ -108,11 +115,11 @@ export async function postJsonWithRetry<T>(
           model: input.model,
           endpoint: safeEndpoint(input.url),
           attempt: attempt + 1,
-          maxAttempts: input.maxRetries + 1,
+          maxAttempts: maxRetries + 1,
           delayMs,
           ...memoryErrorFields(error)
         });
-        await sleep(delayMs);
+        await sleep(delayMs, requestSignal);
         continue;
       }
       logger.error("request.failed", {
@@ -121,7 +128,7 @@ export async function postJsonWithRetry<T>(
         model: input.model,
         endpoint: safeEndpoint(input.url),
         attempt: attempt + 1,
-        maxAttempts: input.maxRetries + 1,
+        maxAttempts: maxRetries + 1,
         ...memoryErrorFields(error)
       });
       break;
@@ -142,8 +149,19 @@ export function bearer(apiKey?: string): Record<string, string> {
   return apiKey ? { authorization: `Bearer ${apiKey}` } : {};
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+  });
 }
 
 function isRetryableModelRequestError(error: unknown): boolean {

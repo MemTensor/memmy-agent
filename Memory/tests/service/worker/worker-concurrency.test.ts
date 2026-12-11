@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { WorkerConcurrencyController, providerDescriptor, workerModelBatchKey, type WorkerRequirements } from "../../../src/service/worker/worker-concurrency.js";
 import { DEFAULT_MEMMY_CONFIG } from "../../../src/config/index.js";
+import { interactiveModelSignal, withInteractiveModelRequest } from "../../../src/model/request-scope.js";
 import { createLlmClient } from "../../../src/model/llm.js";
 import { createEmbedder } from "../../../src/model/embedder.js";
 import { MemoryModelTaskRouter } from "../../../src/model/task-routing.js";
@@ -199,7 +200,7 @@ describe("atomic worker admission and real model requests", () => {
     const c = new WorkerConcurrencyController({}, {}), d = providerDescriptor({ provider: "openai_compatible", endpoint: "https://example.test", model: "e" });
     let active = 0, maximum = 0;
     const invoke = () => c.runRequest(d, async () => { maximum = Math.max(maximum, ++active); await tick(); active--; }, true);
-    await Promise.all([invoke(), invoke(), invoke()]); expect(maximum).toBe(1);
+    await Promise.all([invoke(), invoke(), invoke()]); expect(maximum).toBe(2);
     await expect(c.runRequest(d, async () => { throw new Error("remote failed"); }, true)).rejects.toThrow("remote failed");
     expect(c.snapshot()).toMatchObject({ activeJobs: 0, embeddingRequests: 0, providers: {} });
   });
@@ -261,5 +262,92 @@ describe("atomic worker admission and real model requests", () => {
     p.release(); await Promise.all([close, rejected]);
     expect(closed).toBe(true); expect(c.snapshot().providers).toEqual({});
     await expect(c.runRequest(d, async () => {})).rejects.toThrow(/clos/i);
+  });
+});
+
+describe("retrieval request pools", () => {
+  it.each([false, true])("keeps two retrieval permits independent from ordinary worker jobs (embedding=%s)", async embedding => {
+    const resourceClass = embedding ? "embedding" : "summary";
+    const c = new WorkerConcurrencyController({ resourceLimits: { [resourceClass]: 2 } }, {});
+    const config = { provider: "openai_compatible", endpoint: "https://models.example.test/v1" };
+    const primary = providerDescriptor({ ...config, model: "primary" }, c.limits);
+    const other = providerDescriptor({ ...config, model: "other" }, c.limits);
+    const requirements = { resourceClass, providers: primary.providers, scopeKeys: [], embedding } as const;
+    const first = c.tryAcquire(requirements)!;
+    const second = c.tryAcquire(requirements)!;
+    expect(c.tryAcquire(requirements)).toBeUndefined();
+
+    const started: string[] = [];
+    const gates = new Map<string, () => void>();
+    const model = (name: string) => () => {
+      started.push(name);
+      return new Promise<void>(resolve => gates.set(name, resolve));
+    };
+    const recall = (name: string, descriptor = primary, signal?: AbortSignal) =>
+      withInteractiveModelRequest(() => c.runRequest(descriptor, model(name), embedding, interactiveModelSignal()), { signal });
+    const abort = new AbortController();
+    const calls = [
+      first.run(() => c.runRequest(primary, model("ordinary-1"), embedding)),
+      second.run(() => c.runRequest(primary, model("ordinary-2"), embedding)),
+      recall("retrieval-1"),
+      recall("retrieval-2", other),
+    ];
+    const canceled = recall("canceled", primary, abort.signal);
+    const rejected = expect(canceled).rejects.toMatchObject({ name: "AbortError" });
+    const next = recall("retrieval-3");
+    await tick();
+    expect(started.sort()).toEqual(["ordinary-1", "ordinary-2", "retrieval-1", "retrieval-2"]);
+    abort.abort();
+    await rejected;
+    expect(c.tryAcquire(requirements)).toBeUndefined();
+    gates.get("ordinary-1")!();
+    await calls[0];
+    first.release();
+    const third = c.tryAcquire(requirements)!;
+    const ordinary = third.run(() => c.runRequest(primary, async () => "progress", embedding));
+    await expect(ordinary).resolves.toBe("progress");
+    third.release();
+    expect(started).not.toContain("retrieval-3");
+
+    gates.get("retrieval-1")!();
+    await tick();
+    expect(started).toContain("retrieval-3");
+    expect(started).not.toContain("canceled");
+    for (const finish of gates.values()) finish();
+    await Promise.all([...calls, next]);
+    second.release();
+    expect(c.snapshot()).toMatchObject({ activeJobs: 0, embeddingRequests: 0, providers: {} });
+    await c.close();
+  });
+
+  it("shares the single local provider slot across pools and cancels the queued recall", async () => {
+    const c = new WorkerConcurrencyController({}, {});
+    const primary = providerDescriptor({ provider: "openai_compatible", endpoint: "http://localhost:11434/v1", model: "one" }, c.limits);
+    const other = providerDescriptor({ provider: "openai_compatible", endpoint: "http://127.0.0.1:11434/v1", model: "two" }, c.limits);
+    const permit = c.tryAcquire(req({ providers: primary.providers }))!;
+    const abort = new AbortController();
+    let invoked = 0;
+    const waiting = c.runRequest(other, async () => { invoked++; }, false, abort.signal);
+    await tick();
+    expect(invoked).toBe(0);
+    const rejection = expect(waiting).rejects.toMatchObject({ name: "AbortError" });
+    abort.abort();
+    await rejection;
+    permit.release();
+    await c.runRequest(other, async () => { invoked++; }, false, new AbortController().signal);
+    expect(invoked).toBe(1);
+    expect(c.snapshot().providers).toEqual({});
+    await c.close();
+  });
+
+  it("parses independent request-pool limits", () => {
+    expect(new WorkerConcurrencyController({}, {
+      MEMMY_WORKER_CLOUD_RETRIEVAL_CONCURRENCY: "3",
+      MEMMY_WORKER_EMBEDDING_RETRIEVAL_CONCURRENCY: "4",
+    }).limits).toMatchObject({
+      cloudModelConcurrency: 2, cloudRetrievalConcurrency: 3,
+      embeddingRequestConcurrency: 2, embeddingRetrievalConcurrency: 4
+    });
+    expect(() => new WorkerConcurrencyController({}, { MEMMY_WORKER_EMBEDDING_RETRIEVAL_CONCURRENCY: "0" })).toThrow();
   });
 });

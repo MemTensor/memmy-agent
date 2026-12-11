@@ -136,7 +136,7 @@ describe("bounded worker diagnostics", () => {
     ["resource", { resourceLimits: { summary: 1 } }, req(), req()],
     ["scope", {}, req({ scopeKeys: ["secret-scope"] }), req({ scopeKeys: ["secret-scope"] })],
     ["provider", {}, req({ providers: [{ key: "secret-provider", limit: 1 }] }), req({ providers: [{ key: "secret-provider", limit: 1 }] })],
-    ["embedding_request", {}, req({ embedding: true }), req({ embedding: true })]
+    ["embedding_request", { embeddingRequestConcurrency: 1 }, req({ embedding: true }), req({ embedding: true })]
   ] as const)("reports exact %s denial without holding partial permits or private identities", async (reason, options, first, second) => {
     const c = new WorkerConcurrencyController(options, {}), metrics = new WorkerObservability(); c.observe(metrics);
     const permit = c.tryAcquire(first)!; expect(c.tryAcquire(second)).toBeUndefined(); let result = asSnapshot(metrics);

@@ -1,16 +1,22 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Server } from "node:http";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryHttpServer, type LlmClient, type LlmCompletionOptions, type LlmMessage } from "../src/index.js";
+import { RETRIEVAL_QUERY_EXTRACT_PROMPT } from "../src/algorithm/plugin-algorithms.js";
+import { interactiveModelSignal, RETRIEVAL_BUDGET_HEADER } from "../src/model/request-scope.js";
+import { Repositories } from "../src/storage/repositories.js";
 import { closeMemoryHttpServer } from "../src/server/http.js";
-import { addAgentSourceImport, createBatchReflectionLlm, createMemoryServiceFixture } from "./fixtures/memory-service-fixture.js";
+import { addAgentSourceImport, createBatchReflectionLlm, createMemoryServiceFixture, LEGACY_TEST_CONFIG } from "./fixtures/memory-service-fixture.js";
 
 const fixture = createMemoryServiceFixture();
 const servers: Server[] = [];
 const namespace = { source: "codex", profileId: "continuous-http", userId: "continuous-http-user" };
+beforeEach(() => {
+  vi.stubEnv("MEMMY_HOME", fixture.createTestRoot("continuous-http-memory-"));
+});
 afterEach(async () => {
   await Promise.all(servers.splice(0).map(closeMemoryHttpServer));
-  fixture.cleanup(); vi.restoreAllMocks();
+  await fixture.cleanup(); vi.restoreAllMocks(); vi.unstubAllEnvs();
 });
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
 async function listen(server: Server) {
@@ -119,5 +125,118 @@ describe("HTTP automatic continuous admission", () => {
       { status: "queued", attempts: 0, lease_token: null }
     ]);
     expect((db.db.prepare("SELECT COUNT(*) AS n FROM evolution_jobs WHERE status='leased'").get() as { n: number }).n).toBe(0);
+  });
+});
+
+describe("interactive HTTP recall with ongoing worker jobs", () => {
+  const identifier = "AB-20261030-419";
+  const extractOperation = `retrieval.${RETRIEVAL_QUERY_EXTRACT_PROMPT.id}.v${RETRIEVAL_QUERY_EXTRACT_PROMPT.version}`;
+  const config = { ...LEGACY_TEST_CONFIG, algorithm: { ...LEGACY_TEST_CONFIG.algorithm,
+    retrieval: { ...LEGACY_TEST_CONFIG.algorithm.retrieval, llmFilterEnabled: false, tier2TopK: 10, keywordTopK: 10 }
+  } };
+
+  function insertOrders(repos: Repositories) {
+    const insert = (id: string, order: string, at: string) => {
+      const summary = "订单 金额";
+      const userText = `查询订单 ${order} 的金额`;
+      repos.memories.insert({
+        id, timeline: at, createdAt: at, updatedAt: at, userId: namespace.userId,
+        memoryType: "LongTermMemory", memoryLayer: "L1", visibility: "private", status: "activated",
+        memoryKey: id, memoryValue: `${summary}\n${userText}\n已付款`, tags: [], info: {}, version: 1,
+        properties: { internal_info: { memory_layer: "L1", memory_kind: "trace", trace: {
+          key: id, ts: Date.parse(at), summary, userText, agentText: "已付款",
+          tool_calls: [], value: 0.5, priority: 0.5
+        } } }
+      });
+    };
+    insert("trace_old_order", identifier, "2026-10-01T00:00:00Z");
+    for (let index = 0; index < 40; index++) {
+      insert(`trace_recent_order_${index}`, `CD-20261031-${index}`, `2026-10-20T00:00:${String(index).padStart(2, "0")}Z`);
+    }
+  }
+
+  it.each(["search", "turn start"] as const)("recalls the older exact record via %s while two cloud summary jobs are blocked", async entry => {
+    const llm = controlledCloudLlm(), workerGate = deferred();
+    const complete = llm.completeJson.bind(llm);
+    let runningWorkers = 0;
+    const extraction: Array<{ activeWorkers: number; interactive: boolean }> = [];
+    llm.completeJson = async <T extends Record<string, unknown>>(messages: LlmMessage[], options: LlmCompletionOptions): Promise<T> => {
+      if (options.operation === extractOperation) {
+        extraction.push({ activeWorkers: runningWorkers, interactive: interactiveModelSignal()?.aborted === false });
+        return { queryVecText: "订单金额", keywords: ["订单", "金额"] } as unknown as T;
+      }
+      expect(interactiveModelSignal()).toBeUndefined();
+      runningWorkers++;
+      try {
+        await workerGate.promise;
+        return await complete<T>(messages, options);
+      } finally { runningWorkers--; }
+    };
+    const { service, db } = fixture.createTestService({ llm, config });
+    const targets = Array.from({ length: 2 }, (_, index) =>
+      addAgentSourceImport(service, namespace, `Import background note ${index}`, `retrieval-lane-${index}`).id);
+    const repos = new Repositories(db.db);
+    insertOrders(repos);
+    const base = await listen(createMemoryHttpServer({ auth: { allowAnonymous: true }, service, workerStartupFallbackMs: 60_000 }));
+    try {
+      const session = await post(base, "/api/v1/sessions/open", { namespace: { ...namespace, sessionKey: "order-recall" } });
+      expect(session.status).toBe(200);
+      const { sessionId } = await session.json() as { sessionId: string };
+      expect((await post(base, "/api/v1/worker/import-summaries/enqueue", { memoryIds: targets })).status).toBe(200);
+      await waitFor(() => runningWorkers === 2);
+      const started = performance.now();
+      const response = entry === "search"
+        ? await post(base, "/api/v1/memory/search", {
+            namespace, sessionId, query: `请查订单 ${identifier} 的金额`, layers: ["L1"], verbose: true, limit: 5
+          })
+        : await post(base, "/api/v1/turns/start", {
+            namespace, sessionId, turnId: "order-turn", layers: ["L1"],
+            query: `请查旧订单的金额。${"这是订单付款相关背景。".repeat(80)} 编号 ${identifier} ${"这是订单付款相关背景。".repeat(80)}`
+          });
+      expect(response.status).toBe(200);
+      const result = await response.json() as { debug?: { hits: Array<{ id: string }> }; hits?: Array<{ id: string }> };
+      expect((result.debug?.hits ?? result.hits)?.map(hit => hit.id)).toContain("trace_old_order");
+      expect(extraction).toEqual([{ activeWorkers: 2, interactive: true }]);
+      expect(performance.now() - started).toBeLessThan(8_000);
+      expect(runningWorkers).toBe(2);
+    } finally { workerGate.resolve(); }
+    await waitFor(() => targets.every(id => service.memoryProcessingStatus([id], { namespace }).items[0]?.state === "ready"));
+  });
+
+  it.each(["disconnect", "budget"] as const)("propagates the HTTP %s to the active model call", async mode => {
+    const llm = controlledCloudLlm();
+    const entered = deferred(), modelCanceled = deferred();
+    const abort = new AbortController();
+    let reason: unknown;
+    llm.completeJson = async () => {
+      const signal = interactiveModelSignal()!;
+      signal.throwIfAborted();
+      entered.resolve();
+      return new Promise((_, reject) => signal.addEventListener("abort", () => {
+        reason = signal.reason;
+        modelCanceled.resolve();
+        reject(reason);
+      }, { once: true }));
+    };
+    const { service, db } = fixture.createTestService({ llm, config });
+    insertOrders(new Repositories(db.db));
+    const base = await listen(createMemoryHttpServer({ auth: { allowAnonymous: true }, service, workerStartupFallbackMs: 60_000 }));
+    const result = fetch(`${base}/api/v1/memory/search`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(mode === "budget" ? { [RETRIEVAL_BUDGET_HEADER]: "300" } : {}) },
+      body: JSON.stringify({ namespace, query: identifier, layers: ["L1"], verbose: true }),
+      signal: abort.signal
+    }).catch(error => error);
+    try {
+      await entered.promise;
+      if (mode === "disconnect") abort.abort();
+      await modelCanceled.promise;
+      expect(reason).toMatchObject({ name: mode === "budget" ? "TimeoutError" : "AbortError" });
+      const response = await result;
+      if (mode === "budget") expect(await response.json()).toMatchObject({
+        error: { message: "Memory retrieval deadline exceeded" }
+      });
+      else expect(response).toMatchObject({ name: "AbortError" });
+    } finally { abort.abort(); await result; }
   });
 });
