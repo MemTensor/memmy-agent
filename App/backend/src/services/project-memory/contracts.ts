@@ -33,8 +33,17 @@ export const turnRead = session.extend({
   turn_id: id, memory_id: id, project_id: id.optional(), source_read: sourceRead.optional()
 });
 export type TurnRead = z.infer<typeof turnRead>;
+export const workspaceRead = z.object({
+  source: id, conversation_id: id.optional(), turn_id: id.optional(), cwd: folder,
+  memory_id: id, project_id: id.optional()
+}).strict();
+export type WorkspaceRead = z.infer<typeof workspaceRead>;
 export const add = session.extend({
   turn_id: id, submission_id: id, messages: z.array(message.refine(validMessage, "Invalid project message")).nonempty(), domains: z.array(id).nonempty().optional()
+}).strict();
+export const manualAdd = z.object({
+  source: id, conversation_id: id.optional(), cwd: folder, memory_id: id,
+  chat_time: z.iso.datetime({ offset: true }), content: z.string().trim().min(1)
 }).strict();
 export const historyImport = session.extend({
   confirmed: z.literal(true), submission_id: id, project_ids: z.array(id).nonempty(),
@@ -46,6 +55,7 @@ export const page = project.extend({ page: z.coerce.number().int().positive().de
 export type Session = z.infer<typeof session>;
 export type ProjectSearch = z.infer<typeof search>;
 export type ProjectAdd = z.infer<typeof add>;
+export type ManualProjectAdd = z.infer<typeof manualAdd>;
 export type LinkedMemoryTurn = { id: string; messages: ProjectAdd["messages"] };
 export const record = z.record(z.string(), z.unknown());
 export const records = z.array(record);

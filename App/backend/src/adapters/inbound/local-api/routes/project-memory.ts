@@ -72,7 +72,9 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
   app.post(base + "search", auth, withErrorEnvelope(async req =>
     service.search(service.account(), contract.search.parse(req.body))));
   app.post(base + "add", auth, withErrorEnvelope(async (req, reply) => {
-    const result = await service.add(service.account(), contract.add.parse(req.body));
+    const input = z.union([contract.add, contract.manualAdd]).parse(req.body);
+    const account = service.account();
+    const result = "memory_id" in input ? await service.addManual(account, input) : await service.add(account, input);
     if (result.submissions.some(s => s.status === "acceptance_unknown")) reply.code(202);
     return result;
   }));
@@ -90,6 +92,8 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
   app.post(base + "read", auth, withErrorEnvelope(async req => {
     return service.readTurnItem(service.account(), contract.turnRead.parse(req.body));
   }));
+  app.post(base + "read/workspace", auth, withErrorEnvelope(async req =>
+    service.readWorkspaceItem(service.account(), contract.workspaceRead.parse(req.body))));
   app.get(base + "items/:id", auth, withErrorEnvelope(async req => {
     const scope = contract.project.extend({ source_conversation_id: contract.id.optional(),
       kind: z.literal("window").optional() }).strict().parse(req.query);

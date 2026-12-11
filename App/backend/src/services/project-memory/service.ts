@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import type { CloudClient } from "../../adapters/outbound/cloud-client/types.js";
 import { ProjectMemoryScope } from "./scope.js";
-import { record, records, type HistoryImport, type LinkedMemoryTurn, type ProjectAdd, type ProjectSearch, type Session, type TurnRead } from "./contracts.js";
+import { record, records, type HistoryImport, type LinkedMemoryTurn, type ManualProjectAdd, type ProjectAdd, type ProjectSearch, type Session, type TurnRead, type WorkspaceRead } from "./contracts.js";
 
 type Data = Record<string, unknown>;
 type Account = { id: string; credential: string };
@@ -211,6 +211,21 @@ export class ProjectMemoryService {
     return { submissions: submissions.filter(row => visible.includes(String(row.project_id))) };
   }
 
+  async addManual(a: Account, input: ManualProjectAdd) {
+    if (this.localOnly()) return { submissions: [] };
+    const turn_id = `manual:${input.memory_id}`;
+    const session = { source: input.source, conversation_id: input.conversation_id ?? turn_id };
+    // A working directory supplied by the command must not override the scope of an open conversation.
+    const scope = this.scope.hasLocation(a.id, session) ? session
+      : { source: input.source, conversation_id: turn_id, cwd: input.cwd };
+    this.scope.open(a.id, scope);
+    this.scope.projects(a.id, scope, turn_id, true);
+    return this.add(a, {
+      ...scope, turn_id, submission_id: turn_id,
+      messages: [{ role: "user", content: input.content, chat_time: input.chat_time }]
+    });
+  }
+
   /** Persist the whole snapshot in chat order before the first request can reach MemOS. */
   async addLinkedTurns(project: string, credential: string, session: Session, turns: readonly LinkedMemoryTurn[],
     groupId: string | null): Promise<boolean> {
@@ -390,6 +405,33 @@ export class ProjectMemoryService {
     return data;
   }
 
+  async readWorkspaceItem(a: Account, s: WorkspaceRead) {
+    const session = s.conversation_id ? { source: s.source, conversation_id: s.conversation_id } : undefined;
+    if (session && s.turn_id) {
+      return this.readTurnItem(a, { ...session, turn_id: s.turn_id, memory_id: s.memory_id, project_id: s.project_id });
+    }
+    const allowed = () => this.scope.workspaceProjects(a.id, s.cwd, session)
+      .filter(project => !s.project_id || project === s.project_id);
+    const item = await this.findScopedItem(a, s.memory_id, allowed(), allowed);
+    if (!item) throw error("not_found", "Project memory is unavailable in this workspace");
+    return item;
+  }
+
+  private async findScopedItem(a: Account, id: string, projects: string[], allowed: () => string[]) {
+    const matches = await Promise.all(projects.map(async project => {
+      try {
+        return await this.item(a, project, id);
+      } catch (cause) {
+        if (codeOf(cause) !== "not_found" && codeOf(cause) !== "forbidden") throw cause;
+        return undefined;
+      }
+    }));
+    const current = allowed();
+    const visible = matches.filter(item => item && current.includes(String(item.project_id)));
+    if (visible.length > 1) throw error("conflict", "Ambiguous project memory ID");
+    return visible[0];
+  }
+
   async readTurnItem(a: Account, s: TurnRead) {
     const allowed = () => this.scope.projects(a.id, s, s.turn_id);
     const scopedProjects = allowed().filter(project => !s.project_id || project === s.project_id);
@@ -402,18 +444,8 @@ export class ProjectMemoryService {
     const ref = refs[0];
     const project = ref ? String(ref.project) : s.project_id;
     if (!project && !s.source_read && isStructuredProjectMemoryId(s.memory_id)) {
-      const matches = await Promise.all(scopedProjects.map(async projectId => {
-        try {
-          return await this.item(a, projectId, s.memory_id);
-        } catch (cause) {
-          if (codeOf(cause) !== "not_found" && codeOf(cause) !== "forbidden") throw cause;
-          return undefined;
-        }
-      }));
-      const current = allowed();
-      const visible = matches.filter(item => item && current.includes(String(item.project_id)));
-      if (visible.length > 1) throw error("conflict", "Ambiguous project memory ID");
-      if (visible[0]) return visible[0];
+      const item = await this.findScopedItem(a, s.memory_id, scopedProjects, allowed);
+      if (item) return item;
     }
     if (!project) throw error("not_found", "Project memory ID is unavailable in this turn");
     const origin = ref?.origin ? String(ref.origin) : undefined;

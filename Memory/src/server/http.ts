@@ -1,4 +1,5 @@
 import { DesktopProjectMemory, EvaluationProjectMemoryWriter, awaitLocalRecall, hasProjectRecall, mixProjectRecall, prepareProjectRecall } from "./project-memory.js";
+import { isLocalMemoryId, isStructuredProjectMemoryId } from "@memmy/agent-source-core/project-memory-id";
 import type { ProjectRecallSnapshot } from "../service/retrieval/retrieval-service.js";
 import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
@@ -1077,7 +1078,7 @@ async function routeRequest(
 
   if (method === "POST" && path === "/api/v1/memory/add") {
     requireMemoryWrite(principal);
-    const request = requestWithPrincipal<MemoryAddRequest>(body, "memory.add", principal);
+    const request = requestWithPrincipal<MemoryAddRequest & { workspacePath?: string }>(body, "memory.add", principal);
     requireStringField(request, "content", "memory.add");
     const publicRequest: MemoryAddRequest = {
       requestId: request.requestId,
@@ -1118,6 +1119,14 @@ async function routeRequest(
       const sessionId = publicRequest.sessionId || publicRequest.namespace?.sessionKey || result.id;
       return { ...result, projectMemory: await evaluation.submit(source, sessionId, result.id, result.createdAt,
         [{ role: "user", content: publicRequest.content }]) };
+    }
+    if (projects && typeof request.workspacePath === "string" && !isImportedSkillObservation(publicRequest)) {
+      const session = service.storedSessionForProjectMemory(publicRequest.sessionId);
+      const added = await projects.captureManual({ ...publicRequest, source: session?.source ?? publicRequest.source },
+        result, session?.workspacePath || request.workspacePath);
+      if (added.degraded || (Array.isArray(added.submissions) && added.submissions.length)) {
+        return { ...result, projectMemory: added };
+      }
     }
     return result;
   }
@@ -1358,6 +1367,18 @@ async function routeRequest(
   const memoryGet = match(path, /^\/api\/v1\/memory\/([^/]+)$/);
   if (method === "GET" && memoryGet) {
     requireMemoryRead(principal);
+    const id = decodeMatchSegment(memoryGet, 1);
+    const workspacePath = url.searchParams.get("workspacePath");
+    const readProject = projects && workspacePath ? () => {
+      const sessionId = sourceString(url.searchParams.get("sessionId"));
+      const session = service.storedSessionForProjectMemory(sessionId);
+      return projects.readWorkspaceItem(id, {
+        cwd: session?.workspacePath || workspacePath,
+        source: session?.source || sourceString(url.searchParams.get("projectSource")) || "memmy-agent",
+        sessionId,
+        turnId: sourceString(url.searchParams.get("turnId"))
+      });
+    } : undefined;
     return trackExternalToolCall(
       pluginRuntimeAnalytics,
       {
@@ -1366,12 +1387,21 @@ async function routeRequest(
         namespace: principal.namespace,
         toolName: "memmy_memory_get",
       },
-      () =>
-        service.getMemory(
-          decodeMatchSegment(memoryGet, 1),
-          ownerBoundRequest({ namespace: principal.namespace, timeZone: principal.timeZone }, principal),
-          localPanel
-        ),
+      async () => {
+        if (readProject && (isStructuredProjectMemoryId(id) || id.startsWith("project:"))) {
+          service.assertMemorySearchEnabled();
+          return readProject();
+        }
+        try {
+          return service.getMemory(id,
+            ownerBoundRequest({ namespace: principal.namespace, timeZone: principal.timeZone }, principal),
+            localPanel);
+        } catch (cause) {
+          // Episodes and source messages can have opaque IDs. Their project lookup is still scoped to the workspace.
+          if (!readProject || isLocalMemoryId(id) || !(cause instanceof MemoryServiceError) || cause.status !== 404) throw cause;
+          return readProject();
+        }
+      },
       (result) => ({ hit_count: hitCountFromGetResponse(result) }),
     );
   }

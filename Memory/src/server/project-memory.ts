@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
 import { readRuntimeConfig, resolveDefaultRuntimeConfigPath } from "../model/token-usage.js";
 import { countSummaryTokens } from "../model/llm.js";
-import type { InjectedContext, RecallHit, SessionOpenRequest, TurnStartRequest, TurnCompleteRequest, SourceTurnIdentity, RequestEnvelope } from "../types.js";
+import type { InjectedContext, MemoryAddRequest, RecallHit, SessionOpenRequest, TurnStartRequest, TurnCompleteRequest, SourceTurnIdentity, RequestEnvelope } from "../types.js";
 import { createMemoryLogger } from "../logging/logger.js";
 import { FOLLOW_UP_MEMORY_TOOLS, RECALLED_HISTORICAL_EVIDENCE, parallelMemoryLaneLimit, type ProjectRecallPreparation } from "../service/retrieval/retrieval-service.js";
 
@@ -85,6 +85,42 @@ export class DesktopProjectMemory {
         { role: "assistant", content: request.answer, chat_time: native?.completedAt }
       ].filter(m => m.role === "tool" || "tool_calls" in m || m.content?.trim())
     });
+  }
+
+  async captureManual(request: MemoryAddRequest, saved: { id: string; createdAt: string }, workspacePath: string): Promise<Row> {
+    if (!isAbsolute(workspacePath) || workspacePath.includes("\0")) return {};
+    return this.call("add", {
+      source: request.source?.trim() || request.namespace?.source?.trim() || "memmy-agent",
+      conversation_id: request.sessionId,
+      cwd: workspacePath,
+      memory_id: saved.id,
+      chat_time: saved.createdAt,
+      content: sanitizeMemmyProtocolText(request.content)
+    });
+  }
+
+  readWorkspaceItem(id: string, options: { cwd: string; source: string; sessionId?: string; turnId?: string }) {
+    if (!isAbsolute(options.cwd) || options.cwd.includes("\0")) {
+      throw new MemoryServiceError("invalid_argument", "Project memory needs an absolute workspace path");
+    }
+    let memoryId = id;
+    let projectId: string | undefined;
+    if (id.startsWith("project:")) {
+      const parts = id.split(":");
+      if (parts.length !== 3 || !parts[1] || !parts[2]) {
+        throw new MemoryServiceError("invalid_argument", "Invalid project memory ID");
+      }
+      try {
+        projectId = decodeURIComponent(parts[1]);
+        memoryId = decodeURIComponent(parts[2]);
+      } catch {
+        throw new MemoryServiceError("invalid_argument", "Invalid project memory ID");
+      }
+    }
+    return this.call("read/workspace", {
+      source: options.source, conversation_id: options.sessionId, turn_id: options.turnId, cwd: options.cwd,
+      memory_id: memoryId, project_id: projectId
+    }, true);
   }
 
   searchTurn(request: TurnStartRequest, turnId: string, limit: number) {

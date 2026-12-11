@@ -72,10 +72,23 @@ export class ProjectMemoryScope {
       .run(account, s.source, s.conversation_id, s.workspace_id ?? null, s.cwd ? canonical(s.cwd) : null, roots ? JSON.stringify(roots) : null);
   }
 
-  private matches(account: string, s: Session) {
-    const session = this.db.prepare("SELECT workspace,folder,workspace_roots FROM project_memory_sessions WHERE account=? AND source=? AND conversation=?")
+  hasLocation(account: string, session: Session): boolean {
+    const location = this.location(account, session);
+    return Boolean(location?.folder || location?.workspace || location?.workspace_roots);
+  }
+
+  workspaceProjects(account: string, cwd: string, session?: Session): string[] {
+    const stored = session && this.location(account, session);
+    const location = stored?.folder || stored?.workspace || stored?.workspace_roots ? stored : { folder: canonical(cwd) };
+    return [...new Set(this.matchesLocation(account, location).map(row => String(row.project)))];
+  }
+
+  private location(account: string, s: Session) {
+    return this.db.prepare("SELECT workspace,folder,workspace_roots FROM project_memory_sessions WHERE account=? AND source=? AND conversation=?")
       .get(account, s.source, s.conversation_id);
-    if (!session) return [];
+  }
+
+  private matchesLocation(account: string, session: NonNullable<ReturnType<ProjectMemoryScope["location"]>>) {
     const bindings = this.db.prepare("SELECT binding_id, project, kind, location FROM project_memory_bindings WHERE account=? ORDER BY project,binding_id").all(account);
     if (!bindings.length) return [];
     const folders: string[] = session.folder ? [String(session.folder)] : JSON.parse(String(session.workspace_roots ?? "[]"));
@@ -93,7 +106,8 @@ export class ProjectMemoryScope {
   }
 
   projects(account: string, s: Session, turn?: string, start = false) {
-    const matches = this.matches(account, s);
+    const location = this.location(account, s);
+    const matches = location ? this.matchesLocation(account, location) : [];
     if (!turn) return [...new Set(matches.map(row => String(row.project)))];
     const key = [account, s.source, s.conversation_id, turn];
     if (start) this.db.prepare("INSERT OR IGNORE INTO project_memory_turns(account,source,conversation,turn,bindings,started) VALUES(?,?,?,?,?,?)")

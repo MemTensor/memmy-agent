@@ -445,9 +445,7 @@ export const ProjectRecallSchema = z.object({
   followUp: z.string().optional(),
   tokenEstimate: z.number().int().nonnegative()
 });
-export function isStructuredProjectMemoryId(id: string): boolean {
-  return /^(?:topic|decision|experience|timeline)_.+$/u.test(id);
-}
+export { isStructuredProjectMemoryId } from "@memmy/agent-source-core/project-memory-id";
 const ProjectDegradationSchema = z.array(z.union([z.string(), UnknownRecordSchema]));
 export const ProjectCaptureSchema = z.object({
   submissions: z.array(z.object({
