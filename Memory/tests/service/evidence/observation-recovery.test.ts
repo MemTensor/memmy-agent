@@ -26,10 +26,10 @@ describe("History recovery across runtime lifecycle", () => {
       complete: async () => "",
       status: () => ({ provider: "test", configured: true, remote: false }),
       async completeJson<T extends Record<string, unknown>>(messages: LlmMessage[]) {
-        const input = JSON.parse(messages[1]!.content) as { sources: Array<{ id: string; content: string }> };
-        const source = input.sources.find((item) => item.content.includes("The A17 order review"))!;
+        const input = JSON.parse(messages[1]!.content) as { sources: Array<{ id: string; excerpts: Array<{ text: string }> }> };
+        const source = input.sources.find((item) => item.excerpts.some(({ text }) => text.includes("The A17 order review")))!;
         const fact = validOutput
-          ? source.content.match(/The A17 order review for source \d must retain locked production orders\./u)![0]
+          ? source.excerpts.map(({ text }) => /The A17 order review for source \d must retain locked production orders\./u.exec(text)).find(Boolean)![0]
           : "All locked production orders were rescheduled.";
         return { keep: true, title: "A17 production constraint", summary: fact,
           items: [{ category: "constraint", text: fact, source_memory_id: source.id, evidence_quote: fact }] } as unknown as T;

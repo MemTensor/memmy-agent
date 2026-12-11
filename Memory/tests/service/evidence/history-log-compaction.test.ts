@@ -21,7 +21,7 @@ const evidence = {
   startedAt: "2026-10-09T10:00:00.000Z", endedAt: "2026-10-09T10:10:00.000Z",
   provenance: { historyId: "2026-10-09T10-00-00Z-10min-summary", applications: ["com.TickTick.task.mac"] }
 };
-type Input = { aggregate: boolean; sources: Array<{ id: string; content: string }> };
+type Input = { aggregate: boolean; sources: Array<{ id: string; excerpts: Array<{ text: string }> }> };
 function model(generate: (input: Input) => unknown = semantic): LlmClient {
   return { config: DEFAULT_MEMMY_CONFIG.summary, isConfigured: () => true,
     complete: async () => "", status: () => ({ provider: "test", configured: true, remote: false }),
@@ -31,10 +31,10 @@ function model(generate: (input: Input) => unknown = semantic): LlmClient {
     } };
 }
 function semantic(input: Input): unknown {
-  const source = input.sources.find((item) => item.content.includes(fact) || item.content.includes(semanticFact))!;
+  const source = input.sources.find((item) => item.excerpts.some(({ text }) => text.includes(fact) || text.includes(semanticFact)))!;
   return { keep: true, title: "Hardware procurement approval", summary: semanticFact,
     items: [{ category: "blocker", text: semanticFact, source_memory_id: source.id,
-      evidence_quote: source.content.includes(fact) ? fact : semanticFact }] };
+      evidence_quote: source.excerpts.some(({ text }) => text.includes(fact)) ? fact : semanticFact }] };
 }
 function historySnapshots(changes: ChangeLogRecord[], memoryId: string): MemoryRow[] {
   return changes.filter((change) => change.memoryId === memoryId)
@@ -102,8 +102,8 @@ describe("History change-log compaction", () => {
       provenance: { historyId: "2026-10-09T06-00-00Z-6h-summary" } });
     await runWorkerRounds(service, 2);
     const aggregation = inputs.find((input) => input.aggregate)!;
-    expect(aggregation.sources.some((source) => source.id === synced.id && source.content.includes(semanticFact))).toBe(true);
-    expect(aggregation.sources.filter((source) => source.id === synced.id).map((source) => source.content).join(""))
+    expect(aggregation.sources.some((source) => source.id === synced.id && source.excerpts.some(({ text }) => text.includes(semanticFact)))).toBe(true);
+    expect(aggregation.sources.filter((source) => source.id === synced.id).flatMap((source) => source.excerpts).map(({ text }) => text).join(""))
       .not.toContain("RAW_HISTORY_CAPTURE_SENTINEL");
     expectCurrentSource(repos.memories.get(derived.id)!, rollupRaw);
     expect(observationMemoryState(repos.memories.get(derived.id)!)?.status).toBe("processed");

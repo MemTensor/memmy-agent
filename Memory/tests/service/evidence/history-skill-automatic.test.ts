@@ -26,9 +26,10 @@ function observationModel(): LlmClient {
   return { config: DEFAULT_MEMMY_CONFIG.summary, isConfigured: () => true,
     complete: async () => "", status: () => ({ provider: "test", configured: true, remote: false }),
     async completeJson<T extends Record<string, unknown>>(messages: LlmMessage[]) {
-      const source = (JSON.parse(messages[1]!.content) as { sources: Array<{ id: string; content: string }> }).sources[0]!;
-      return { keep: true, title: "Release review context", summary: source.content,
-        items: [{ category: "context", text: source.content, source_memory_id: source.id, evidence_quote: source.content }] } as unknown as T;
+      const source = (JSON.parse(messages[1]!.content) as { sources: Array<{ id: string; excerpts: Array<{ text: string }> }> }).sources[0]!;
+      const text = source.excerpts[0]!.text;
+      return { keep: true, title: "Release review context", summary: text,
+        items: [{ category: "context", text, source_memory_id: source.id, evidence_quote: text }] } as unknown as T;
     } };
 }
 function skillModel(generate: () => unknown = () => draft): LlmClient {

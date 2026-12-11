@@ -25,7 +25,7 @@ const evidence = {
   content: "Recording hardware purchase is awaiting approval. WINDOW_SWITCH_ONLY_SENTINEL",
   startedAt: "2026-10-09T10:00:00.000Z", endedAt: "2026-10-09T10:10:00.000Z"
 };
-type Input = { aggregate: boolean; language?: string; sources: Array<{ id: string; content: string }> };
+type Input = { aggregate: boolean; language?: string; sources: Array<{ id: string; excerpts: Array<{ text: string }> }> };
 function model(generate: (input: Input) => unknown | Promise<unknown> = semantic): LlmClient {
   return { config: DEFAULT_MEMMY_CONFIG.summary, isConfigured: () => true,
     complete: async () => "", status: () => ({ provider: "test", configured: true, remote: false }),
@@ -37,8 +37,8 @@ function model(generate: (input: Input) => unknown | Promise<unknown> = semantic
     } };
 }
 function semantic(input: Input): unknown {
-  const source = input.sources.find((item) => /purchase is awaiting approval/.test(item.content))!;
-  const quote = source.content.includes("Recording hardware purchase is awaiting approval.") ? "Recording hardware purchase is awaiting approval." : "recording hardware purchase is awaiting approval.";
+  const source = input.sources.find((item) => /purchase is awaiting approval/.test(item.excerpts.map((excerpt) => excerpt.text).join("")))!;
+  const quote = source.excerpts.some(({ text }) => text.includes("Recording hardware purchase is awaiting approval.")) ? "Recording hardware purchase is awaiting approval." : "recording hardware purchase is awaiting approval.";
   return { keep: true, title: "Recording hardware procurement approval",
     summary: "Procurement approval is pending for the recording hardware purchase.",
     items: [{ category: "blocker", text: "The recording hardware purchase is awaiting approval.", evidence_quote: quote, source_memory_id: source.id }] };
@@ -86,7 +86,7 @@ describe("History meaningful-memory processing", () => {
       title: `录音硬件采购与审批工作上下文第${index + 1}份记录`,
       summary: "观察到采购任务中的审批、购买和报销子任务，观察时未见完成证据。".repeat(35),
       content: `开始片段${index}：需核实录音硬件采购审批。${longChinese}结束片段${index}：报销前需核对采购凭据。`,
-      revision: evidence.revision, contentHash: `source-hash-${index}`
+      version: `source-version-${index}`
     }));
     const prepared = prepareObservationExtractionInput({ language: "zh-CN", observedAt: evidence.startedAt,
       aggregate: sourceCount > 1, sources });
@@ -94,27 +94,29 @@ describe("History meaningful-memory processing", () => {
     try {
       expect(prepared.messages.reduce((total, message) => total + encoder.encode(message.content, [], []).length, 0)).toBeLessThanOrEqual(5_000);
     } finally { encoder.free(); }
-    const payload = JSON.parse(prepared.messages[1]!.content) as { sources: Array<{ id: string; title: string; content: string; truncated: boolean }> };
+    const payload = JSON.parse(prepared.messages[1]!.content) as { sources: Array<{ id: string; title: string; excerpts: Array<{ evidence_ref: string; text: string }>; truncated: boolean }> };
     expect(payload.sources.map((source) => source.id)).toEqual(sources.map((source) => source.id));
     expect(payload.sources).toHaveLength(sourceCount);
-    for (const source of payload.sources) {
+    for (const [index, source] of payload.sources.entries()) {
       expect(source.title).not.toBe("");
       expect(source).not.toHaveProperty("summary");
-      expect(source.content).not.toBe("");
-      expect(source.content).not.toContain("\uFFFD");
       expect(source.truncated).toBe(true);
+      expect(source.excerpts.length).toBeGreaterThanOrEqual(2);
+      for (const excerpt of source.excerpts) {
+        expect(excerpt.text).not.toContain("\uFFFD");
+        expect(sources[index]!.content).toContain(excerpt.text);
+        expect(prepared.references.get(excerpt.evidence_ref)).toEqual({ source: sources[index], text: excerpt.text });
+      }
     }
-    for (const [index, source] of prepared.sources.entries()) {
-      expect(source.evidenceFragments).toHaveLength(2);
-      for (const fragment of source.evidenceFragments!) expect(sources[index]!.content).toContain(fragment);
-    }
+    expect(prepared.references.size).toBe(payload.sources.flatMap((source) => source.excerpts).length);
   });
 
   it("rejects a quote fabricated by joining the two retained ends of long evidence", async () => {
     const longContent = "录音硬件采购申请需要核实审批状态，采购和报销子任务的完成状态尚未确认。".repeat(420);
     const { service } = createTestService({ llm: model((input) => {
       const source = input.sources[0]!;
-      const [head, tail] = source.content.split("\n\n");
+      const fragments = source.excerpts.map((excerpt) => excerpt.text);
+      const head = fragments[0], tail = fragments.at(-1);
       expect(head).toBeTruthy(); expect(tail).toBeTruthy();
       return { keep: true, title: "拼接后的错误事实", summary: "该断言横跨被省略的原文。",
         items: [{ category: "context", text: "拼接断言不可作为连续证据。", source_memory_id: source.id,
@@ -348,8 +350,9 @@ describe("History meaningful-memory processing", () => {
       content: "Six hours of activity in the task app.", parentSourceRecordIds: [evidence.sourceRecordId] });
     await runWorkerRounds(service, 2);
     const aggregate = inputs.find((input) => input.aggregate)!;
-    expect(aggregate.sources[1]?.content).toContain("The recording hardware purchase is awaiting approval.");
-    expect(aggregate.sources[1]?.content).not.toContain("WINDOW_SWITCH_ONLY_SENTINEL");
+    const parentText = aggregate.sources[1]!.excerpts.map(({ text }) => text).join("");
+    expect(parentText).toContain("The recording hardware purchase is awaiting approval.");
+    expect(parentText).not.toContain("WINDOW_SWITCH_ONLY_SENTINEL");
     const repos = new Repositories(db.db);
     expect(observationMemoryState(repos.memories.get(derived.id)!)?.status).toBe("processed");
     service.syncExternalEvidence({ ...evidence, revision: "2026-10-09T10:20:00.000Z", content: `${evidence.content} New pending follow-up.` });
@@ -530,7 +533,7 @@ describe("History meaningful-memory processing", () => {
     const started = new Promise<void>((resolve) => { entered = resolve; });
     const wait = new Promise<void>((resolve) => { release = resolve; });
     const { service, db } = createTestService({ llm: model(async (input) => {
-      if (input.sources[0]!.content.includes("WINDOW_SWITCH_ONLY_SENTINEL")) {
+      if (input.sources[0]!.excerpts.map((excerpt) => excerpt.text).join("").includes("WINDOW_SWITCH_ONLY_SENTINEL")) {
         if (!available) throw new Error("observation extraction item is not grounded in its source");
         entered();
         await wait;

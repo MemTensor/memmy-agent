@@ -40,9 +40,10 @@ describe("external passive evidence", () => {
       ...skillLlm,
       async completeJson<T extends Record<string, unknown>>(messages: LlmMessage[], options: LlmCompletionOptions) {
         if (options.operation !== "capture.observation_extract") return {} as T;
-        const source = (JSON.parse(messages[1]!.content) as { sources: Array<{ id: string; content: string }> }).sources[0]!;
-        return { keep: true, title: "September release note", summary: source.content,
-          items: [{ category: "context", text: source.content, evidence_quote: source.content, source_memory_id: source.id }] } as unknown as T;
+        const source = (JSON.parse(messages[1]!.content) as { sources: Array<{ id: string; excerpts: Array<{ text: string }> }> }).sources[0]!;
+        const text = source.excerpts[0]!.text;
+        return { keep: true, title: "September release note", summary: text,
+          items: [{ category: "context", text, evidence_quote: text, source_memory_id: source.id }] } as unknown as T;
       }
     };
     const { service, db } = createTestService({ skillLlm, llm });

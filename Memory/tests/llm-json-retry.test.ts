@@ -190,7 +190,7 @@ describe("memory summary input budget", () => {
     const sources = Array.from({ length: 37 }, (_value, index) => ({ id: `observation_${index}_0123456789abcdef`,
       title: `采购审批观察第${index + 1}条`, summary: "观察时采购审批状态未确认，需核实采购单进度。".repeat(30),
       content: "录音硬件采购和报销任务的审批状态尚未确认，应核对采购凭据。".repeat(420),
-      revision: "2026-10-09T10:00:00.000Z", contentHash: `hash-${index}` }));
+      version: `version-${index}` }));
     const prepared = prepareObservationExtractionInput({ language: "zh-CN", observedAt: "2026-10-09T10:00:00.000Z",
       aggregate: true, sources });
     expect(prepared.messages.reduce((total, message) => total + encoding.encode(message.content, [], []).length, 0)).toBeGreaterThan(3_584);

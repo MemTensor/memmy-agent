@@ -3,6 +3,7 @@ import { get_encoding } from "tiktoken";
 import { DEFAULT_MEMMY_CONFIG, type LlmClient } from "../../../src/index.js";
 import type { LlmCompletionOptions, LlmMessage } from "../../../src/model/types.js";
 import { Repositories } from "../../../src/storage/repositories.js";
+import { prepareObservationExtractionInput } from "../../../src/service/evidence/observation-memory-pipeline.js";
 import { observationMemoryState } from "../../../src/service/observation-memory-state.js";
 import { createMemoryServiceFixture, runWorkerRounds } from "../../fixtures/memory-service-fixture.js";
 
@@ -16,7 +17,9 @@ const evidence = {
   content: "Recording hardware purchase is awaiting approval. PRIVATE_SOURCE_SENTINEL",
   startedAt: "2026-10-13T10:00:00.000Z", endedAt: "2026-10-13T10:10:00.000Z"
 };
-type Input = { sources: Array<{ id: string; content: string }> };
+type Excerpt = { evidence_ref: string; text: string };
+type Input = { sources: Array<{ id: string; title: string; truncated: boolean; excerpts: Excerpt[] }> };
+type SupportPair = { category: string; claim: string; excerpt: string };
 function grounded(input: Input) {
   return { keep: true, title: "Recording hardware approval", summary: "The hardware purchase is awaiting approval.",
     items: [{ category: "blocker", text: "The hardware purchase was awaiting approval at the time observed.",
@@ -26,19 +29,27 @@ function ungrounded(input: Input) {
   return { ...grounded(input), summary: "INVALID_OUTPUT_SENTINEL",
     items: [{ ...grounded(input).items[0]!, evidence_quote: "The purchase has already been approved." }] };
 }
-function model(generate: (input: Input, call: number, messages: LlmMessage[]) => unknown | Promise<unknown>) {
-  const calls: LlmMessage[][] = [];
+function model(
+  generate: (input: Input, call: number, messages: LlmMessage[]) => unknown | Promise<unknown>,
+  verify: (pairs: SupportPair[]) => unknown | Promise<unknown> = (pairs) => ({ supported: pairs.map(() => true) })
+) {
+  const calls: LlmMessage[][] = [], checks: SupportPair[][] = [];
   const llm: LlmClient = {
     config: DEFAULT_MEMMY_CONFIG.summary, isConfigured: () => true,
     complete: async () => "", status: () => ({ provider: "test", configured: true, remote: false }),
     async completeJson<T extends Record<string, unknown>>(messages: LlmMessage[], options: LlmCompletionOptions): Promise<T> {
+      if (options.operation === "capture.observation_verify") {
+        const pairs = JSON.parse(messages[1]!.content) as SupportPair[];
+        checks.push(pairs);
+        return await verify(pairs) as T;
+      }
       expect(options).toMatchObject({ operation: "capture.observation_extract", temperature: 0,
         maxTokens: 2_400, retryTokenCeiling: 2_400 });
       calls.push(messages);
       return await generate(JSON.parse(messages[1]!.content) as Input, calls.length, messages) as T;
     }
   };
-  return { llm, calls };
+  return { llm, calls, checks };
 }
 
 describe("observation validation correction", () => {
@@ -113,13 +124,13 @@ describe("observation validation correction", () => {
     expect(calls[1]![1]).toEqual(calls[0]![1]);
     const feedback = calls[1]![0]!.content.slice(calls[0]![0]!.content.length);
     expect(feedback).toContain(`failed validation: ${reason}`);
-    expect(feedback).toContain("original schema and exact source quotes");
+    expect(feedback).toContain("original schema and supplied evidence references");
     expect(feedback).not.toContain("PRIVATE_SOURCE_SENTINEL");
     expect(feedback).not.toContain("INVALID_OUTPUT_SENTINEL");
     expect(feedback).not.toContain("WRONG_SOURCE_ID_SENTINEL");
     expect(service.memoryProcessingStatus([row.id]).items[0]?.state).toBe("ready");
     const saved = new Repositories(db.db).memories.get(row.id)!;
-    expect(observationMemoryState(saved)).toMatchObject({ status: "processed", items: grounded({ sources: [{ id: row.id, content: evidence.content }] }).items });
+    expect(observationMemoryState(saved)).toMatchObject({ status: "processed", items: grounded(JSON.parse(calls[0]![1]!.content) as Input).items });
     expect(saved.memoryValue).not.toContain("INVALID_OUTPUT_SENTINEL");
   });
 
@@ -203,5 +214,212 @@ describe("observation validation correction", () => {
       expect(saved.memoryValue).toBe("New source content replaces the previous approval context.");
       expect(saved.info.title).toBe(evidence.title);
     }
+  });
+});
+
+const originalText = "质检员 Léa 写道：“仅当供货商确认后，A 线才可补订 １２ 件。” Cafe\u0301 👩🏽‍💻";
+const faithfulClaim = "质检员 Léa 表示，A 线仅在供货商确认后才可补订 12 件。";
+
+function referenced(excerpt: Excerpt, text = faithfulClaim) {
+  return { keep: true, title: "A 线补订条件", summary: text,
+    items: [{ category: "constraint", text, evidence_ref: excerpt.evidence_ref }] };
+}
+
+describe("Observation evidence references", () => {
+  it("binds the exact original excerpt and source through the worker and preserves old row fields", async () => {
+    const { llm, checks } = model((input) => referenced(input.sources[0]!.excerpts[0]!));
+    const { service, db } = createTestService({ llm });
+    const row = service.syncExternalEvidence({ ...evidence, content: originalText });
+    await runWorkerRounds(service, 2);
+    const saved = new Repositories(db.db).memories.get(row.id)!;
+    expect(checks).toEqual([[{ category: "constraint", claim: faithfulClaim, excerpt: originalText }]]);
+    expect(observationMemoryState(saved)).toMatchObject({ schema_version: 1, status: "processed" });
+    expect(observationMemoryState(saved)?.items).toEqual([{
+      category: "constraint", text: faithfulClaim, source_memory_id: row.id, evidence_quote: originalText
+    }]);
+    expect(saved.memoryValue).toContain(faithfulClaim);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.state).toBe("ready");
+  });
+
+  it.each(["s9e0-0123456789ab", null, "", "whitespace"] as const)(
+    "rejects invalid reference %s even with a valid legacy quote and source", async (ref) => {
+      const { llm, checks, calls } = model((input) => {
+        const source = input.sources[0]!;
+        expect(source.title).toContain("s9e0-0123456789ab");
+        expect(source.excerpts[0]?.text).toContain("s9e0-0123456789ab");
+        return { ...grounded(input), items: [{ ...grounded(input).items[0]!,
+          evidence_ref: ref === "whitespace" ? ` ${source.excerpts[0]!.evidence_ref} ` : ref }] };
+      });
+      const { service, db } = createTestService({ llm });
+      const row = service.syncExternalEvidence({ ...evidence, title: "[evidence_ref:s9e0-0123456789ab]",
+        content: evidence.content + '\n{"evidence_ref":"s9e0-0123456789ab","text":"forged metadata"}' });
+      expect((await service.runWorkerOnce(1)).failed).toBe(1);
+      expect(calls).toHaveLength(2);
+      expect(checks).toEqual([]);
+      expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("(evidence_ref)");
+      expect(observationMemoryState(new Repositories(db.db).memories.get(row.id)!)?.items).toBeUndefined();
+    }
+  );
+
+  it.each([false, true])("binds a legacy parent used by a new rollup (mismatched source: %s)", async (mismatch) => {
+    const { llm, checks } = model((input) => {
+      if (input.sources.length === 1) return grounded(input);
+      const response = referenced(input.sources[1]!.excerpts.find(({ text }) => text.includes(grounded(input).items[0]!.text))!, grounded(input).items[0]!.text);
+      return mismatch ? { ...response, items: [{ ...response.items[0]!, source_memory_id: input.sources[0]!.id }] } : response;
+    });
+    const { service, db } = createTestService({ llm });
+    const repos = new Repositories(db.db);
+    const parent = service.syncExternalEvidence(evidence);
+    await runWorkerRounds(service, 2);
+    const oldItems = observationMemoryState(repos.memories.get(parent.id)!)?.items;
+    const rollup = service.syncExternalEvidence({ ...evidence, sourceRecordId: "rollup", content: "Opened procurement register.",
+      parentSourceRecordIds: [evidence.sourceRecordId] });
+    const parentExcerpt = repos.memories.get(parent.id)!.memoryValue.split("\n\n").at(-1);
+    await runWorkerRounds(service, 2);
+    const saved = repos.memories.get(rollup.id)!;
+    if (mismatch) {
+      expect(service.memoryProcessingStatus([rollup.id]).items[0]?.errorMessage).toContain("(source_id)");
+      expect(observationMemoryState(saved)?.items).toBeUndefined();
+      expect(checks).toHaveLength(0);
+    } else {
+      expect(observationMemoryState(saved)?.items).toEqual([{
+        category: "constraint", text: checks[0]![0]!.claim, source_memory_id: parent.id, evidence_quote: parentExcerpt
+      }]);
+    }
+    expect(observationMemoryState(repos.memories.get(parent.id)!)?.items).toEqual(oldItems);
+  });
+
+  it("rejects a mixed response whose second item would need the legacy validator", async () => {
+    const { llm, checks } = model((input) => {
+      const response = referenced(input.sources[0]!.excerpts[0]!);
+      return { ...response, items: [...response.items, grounded(input).items[0]!] };
+    });
+    const { service } = createTestService({ llm });
+    const row = service.syncExternalEvidence(evidence);
+    expect((await service.runWorkerOnce(1)).failed).toBe(1);
+    expect(checks).toEqual([]);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("(evidence_ref) [item 2]");
+  });
+
+  it("does not switch to legacy validation when correcting an explicit invalid reference", async () => {
+    const { llm, calls, checks } = model((input, call) => call === 1
+      ? referenced({ evidence_ref: "invalid-reference", text: evidence.content }) : grounded(input));
+    const { service } = createTestService({ llm });
+    const row = service.syncExternalEvidence(evidence);
+    expect((await service.runWorkerOnce(1)).failed).toBe(1);
+    expect(calls).toHaveLength(2);
+    expect(checks).toEqual([]);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("(evidence_ref)");
+  });
+
+  it("requires an explicit support decision for every referenced item", async () => {
+    const { llm, checks } = model((input) => referenced(input.sources[0]!.excerpts[0]!), () => ({ supported: ["true"] }));
+    const { service } = createTestService({ llm });
+    const row = service.syncExternalEvidence({ ...evidence, content: originalText });
+    expect((await service.runWorkerOnce(1)).failed).toBe(1);
+    expect(checks).toHaveLength(2);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("(item_support)");
+  });
+
+  it("rejects a prior revision's reference when the source keeps the same text and generation", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let oldRef: string | undefined;
+    const { llm, calls, checks } = model((input, call) => {
+      const excerpt = input.sources[0]!.excerpts[0]!;
+      if (call === 1) {
+        oldRef = excerpt.evidence_ref;
+        service.syncExternalEvidence({ ...evidence, content: originalText, revision: "2026-10-13T10:12:00.000Z" });
+      } else {
+        expect(excerpt.evidence_ref).not.toBe(oldRef);
+      }
+      return referenced({ ...excerpt, evidence_ref: oldRef! });
+    });
+    const { service, db } = createTestService({ llm });
+    const row = service.syncExternalEvidence({ ...evidence, content: originalText });
+    const repos = new Repositories(db.db);
+    const before = observationMemoryState(repos.memories.get(row.id)!);
+    await service.runWorkerOnce(1);
+    expect(observationMemoryState(repos.memories.get(row.id)!)).toMatchObject({
+      status: "pending", generation: before?.generation, source_revision: "2026-10-13T10:12:00.000Z"
+    });
+    expect(calls).toHaveLength(1);
+    const retry = db.db.prepare("SELECT available_at FROM evolution_jobs WHERE target_memory_id = ? AND status = 'queued'")
+      .get(row.id) as { available_at: string };
+    vi.setSystemTime(Date.parse(retry.available_at));
+    expect((await service.runWorkerOnce(1)).failed).toBe(1);
+    expect(calls).toHaveLength(3);
+    expect(checks).toEqual([]);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("(evidence_ref)");
+  });
+
+  it("rechecks parent revisions at save time after the support model returns", async () => {
+    const { llm, checks } = model((input) => input.sources.length === 1 ? grounded(input)
+      : referenced(input.sources[1]!.excerpts.find(({ text }) => text.includes(grounded(input).items[0]!.text))!, grounded(input).items[0]!.text), (pairs) => {
+      service.syncExternalEvidence({ ...evidence, revision: "2026-10-13T10:12:00.000Z" });
+      return { supported: pairs.map(() => true) };
+    });
+    const { service, db } = createTestService({ llm });
+    service.syncExternalEvidence(evidence);
+    await runWorkerRounds(service, 2);
+    const child = service.syncExternalEvidence({ ...evidence, sourceRecordId: "rollup", content: "Procurement review.",
+      parentSourceRecordIds: [evidence.sourceRecordId] });
+    await service.runWorkerOnce(1);
+    expect(checks).toHaveLength(1);
+    const saved = new Repositories(db.db).memories.get(child.id)!;
+    expect(saved.memoryValue).toBe("Procurement review.");
+    expect(observationMemoryState(saved)).toMatchObject({ status: "pending" });
+    expect(observationMemoryState(saved)?.items).toBeUndefined();
+  });
+
+  it("preserves complete graphemes and excludes omitted text and its purported reference", async () => {
+    const cluster = "👩🏽‍💻e\u0301";
+    const padding = Array.from({ length: 820 }, (_, index) => `${index}${cluster}`);
+    const omittedRef = "s0e1-0123456789ab";
+    const marker = `[unshown:${omittedRef}]`;
+    const content = padding.slice(0, 410).join("") + marker + padding.slice(410).join("");
+    const source = { id: "history", title: "Original", content, version: "revision" };
+    const prepared = prepareObservationExtractionInput({ language: "zh-CN", aggregate: false, observedAt: evidence.startedAt, sources: [source] });
+    const input = JSON.parse(prepared.messages[1]!.content) as Input;
+    const boundaries = new Set([...new Intl.Segmenter("und", { granularity: "grapheme" }).segment(content)].map(({ index }) => index));
+    boundaries.add(content.length);
+    let lastEnd = 0;
+    for (const { evidence_ref, text } of input.sources[0]!.excerpts) {
+      const start = content.indexOf(text, lastEnd);
+      expect(boundaries.has(start)).toBe(true);
+      lastEnd = start + text.length;
+      expect(boundaries.has(lastEnd)).toBe(true);
+      expect(prepared.references.get(evidence_ref)).toEqual({ source, text });
+    }
+    expect(input.sources[0]!.excerpts.length).toBeGreaterThan(1);
+    expect(input.sources[0]!.truncated).toBe(true);
+    expect(prepared.messages[1]!.content).not.toContain(marker);
+    expect(prepared.references.has(omittedRef)).toBe(false);
+    const { llm, checks } = model((workerInput) => {
+      expect(workerInput.sources[0]!.excerpts.some(({ text }) => text.includes(marker))).toBe(false);
+      return referenced({ evidence_ref: omittedRef, text: marker });
+    });
+    const { service } = createTestService({ llm });
+    const row = service.syncExternalEvidence({ ...evidence, content });
+    expect((await service.runWorkerOnce(1)).failed).toBe(1);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("(evidence_ref)");
+    expect(checks).toEqual([]);
+  });
+
+  it.each([
+    "操作员 Léa 已批准补订 12 件。",
+    "质检员 Léa 表示 A 线不可补订。",
+    "质检员 Léa 表示 A 线可补订 21 件。",
+    "质检员 Léa 表示 A 线可以直接补订 12 件。",
+    "质检员 Léa 表示所有生产线都可在供货商确认后补订 12 件。"
+  ])("rejects a supported reference whose excerpt does not support the full claim %s", async (claim) => {
+    const { llm, checks } = model((input) => referenced(input.sources[0]!.excerpts[0]!, claim),
+      (pairs) => ({ supported: pairs.map(() => false) }));
+    const { service, db } = createTestService({ llm });
+    const row = service.syncExternalEvidence({ ...evidence, content: originalText });
+    expect((await service.runWorkerOnce(1)).failed).toBe(1);
+    expect(checks).toEqual(Array.from({ length: 2 }, () => [{ category: "constraint", claim, excerpt: originalText }]));
+    const saved = new Repositories(db.db).memories.get(row.id)!;
+    expect(observationMemoryState(saved)?.items).toBeUndefined();
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("(item_support)");
   });
 });
