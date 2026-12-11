@@ -401,6 +401,14 @@ is_managed_user_cli_target() {
 
   [[ -f "$path" ]] || return 1
   contents="$(<"$path")"
+  # Match the desktop-generated launcher, not just its marker comment.
+  if [[ "$contents" == $'#!/usr/bin/env bash\nset -euo pipefail\n# Memmy CLI launcher\n'* ]] \
+    && [[ "$contents" == *$'\nsearch_app() {\n  local app="$1"\n  shift\n'* ]] \
+    && [[ "$contents" == *$'\n  local launcher="$app/Contents/Resources/cli/'"$name"$'"\n'* ]] \
+    && [[ "$contents" == *$'\n  if [ -x "$launcher" ]; then\n    exec "$launcher" "$@"\n  fi\n}\nsearch_app '* ]] \
+    && [[ "$contents" == *$'\nexit 127' ]]; then
+    return 0
+  fi
   contents="$(printf '%s' "$contents" | tr '\\' '/')"
   if [[ "$contents" == '#!/usr/bin/env bash'* ]] && [[ "$contents" == *'exec node "'*"$expected_suffix"'" "$@"'* ]]; then
     return 0
@@ -483,12 +491,12 @@ build_and_install_memory_cli() {
       --config "$MEMMY_CONFIG_PATH" \
       --endpoint "$MEMMY_MEMORY_ENDPOINT" \
       --skip-agent-skills \
-      --token "$MEMMY_MEMORY_TOKEN_VALUE" >/dev/null
+      --token "$MEMMY_MEMORY_TOKEN_VALUE"
   else
     node "$MEMORY_CLI_ENTRY" init \
       --config "$MEMMY_CONFIG_PATH" \
       --endpoint "$MEMMY_MEMORY_ENDPOINT" \
-      --skip-agent-skills >/dev/null
+      --skip-agent-skills
   fi
 
   install_user_cli_link "memmy-memory" "$MEMORY_CLI_ENTRY"
