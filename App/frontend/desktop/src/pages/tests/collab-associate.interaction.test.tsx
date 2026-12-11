@@ -88,15 +88,9 @@ describe("associate other agents' tasks", () => {
     expect(checkbox.checked).toBe(true);
   });
 
-  it("can save an existing selection again to sync its project memory", async () => {
-    await render();
-    await act(async () => button("保存").click());
-    expect(saveLinks).toHaveBeenCalledExactlyOnceWith("p1", whole);
-    expect(onLinked).toHaveBeenCalledOnce();
-  });
-
   it("saves an individual exclusion without confirmation and retains the whole-group indication", async () => {
     await render();
+    expect(button("保存").disabled).toBe(true);
     await expand();
     await act(async () => taskCheckbox("任务 one").click());
     expect(groupCheckbox().indeterminate).toBe(true);

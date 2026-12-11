@@ -2,21 +2,55 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { withErrorEnvelope } from "../../../../services/error-envelope.js";
 import * as contract from "../../../../services/project-memory/contracts.js";
+import type { LinkedProjectMemory } from "../../../../services/project-memory/linked-sessions.js";
 import type { AgentRuntimeRouteDeps } from "./agent-runtime/index.js";
 
-export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRuntimeRouteDeps) {
+export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRuntimeRouteDeps,
+  linked?: LinkedProjectMemory) {
   const service = deps.services.projectMemory;
   let retry: Promise<void> | undefined;
   let timer: ReturnType<typeof setInterval>;
+  let linkedSync: Promise<void> | undefined;
+  let linkedTimer: ReturnType<typeof setInterval> | undefined;
+  let syncRequested = false;
+  function syncLinkedSessions() {
+    if (!linked) return;
+    syncRequested = true;
+    linkedSync ??= (async () => {
+      while (syncRequested) {
+        syncRequested = false;
+        await linked.sync().catch(e => app.log.warn(e));
+      }
+    })().finally(() => { linkedSync = undefined; });
+  }
   app.addHook("onReady", async () => {
     timer = setInterval(() => {
       if (!retry && service) retry = service.retryPending().catch(e => app.log.warn(e)).finally(() => { retry = undefined; });
     }, 10_000);
     timer.unref();
+    if (linked) {
+      await linked.restoreSelections().catch(e => app.log.warn(e));
+      syncLinkedSessions();
+      linkedTimer = setInterval(syncLinkedSessions, 60_000);
+      linkedTimer.unref();
+    }
   });
-  app.addHook("onClose", async () => { clearInterval(timer); await retry; });
+  app.addHook("onClose", async () => {
+    clearInterval(timer);
+    clearInterval(linkedTimer);
+    syncRequested = false;
+    await Promise.all([retry, linkedSync]);
+  });
   const auth = { preHandler: deps.authenticateRuntimeToken };
   const base = "/api/project-memory/";
+  if (linked) {
+    app.put(base + "linked-sessions", auth, withErrorEnvelope(async req => {
+      const input = contract.project.strict().parse(req.body);
+      await linked.save(input.project_id);
+      syncLinkedSessions();
+      return { ok: true };
+    }));
+  }
   app.get(base + "bindings", auth, withErrorEnvelope(async req =>
     service.scope.bindings(service.account().id, contract.project.parse(req.query).project_id)));
   app.put(base + "bindings", auth, withErrorEnvelope(async req => {

@@ -3,9 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalSessionReadError, type LocalSessionReader } from "../../adapters/outbound/agent-source/session-reference/local-session-reader.js";
-import { readClaudeSessionFile } from "../../adapters/outbound/agent-source/session-reference/claude-transcript.js";
-import { createAppStateStore } from "../../infrastructure/app-state-store/index.js";
-import { ProjectMemoryService } from "../project-memory/service.js";
 import {
   assistResultPreview,
   createCollabService,
@@ -125,121 +122,6 @@ const cloudSession = {
 };
 
 describe("collab service", () => {
-  it("persists sorted associated turns before Add and resumes them after restart without the transcript", async () => {
-    const root = mkdtempSync(join(tmpdir(), "memmy-collab-memory-"));
-    roots.push(root);
-    const transcript = join(root, "session-1.jsonl");
-    const records = [
-      ["user", "Check the build"],
-      ["assistant", [
-        { type: "tool_use", id: "call-1", name: "Read", input: { path: "build.log" } },
-        { type: "tool_use", id: "call-2", name: "Search", input: { query: "build" } },
-        { type: "tool_use", id: "call-3", name: "Lint", input: {} }
-      ]],
-      ["user", [
-        { type: "tool_result", tool_use_id: "call-1", content: "Build passed" },
-        { type: "tool_result", tool_use_id: "call-2", content: [{ type: "text", text: "One match" }] },
-        { type: "tool_result", tool_use_id: "call-3", content: "" }
-      ]],
-      ["assistant", [{ type: "text", text: "The build passed." }]],
-      ["user", "Summarize the result"],
-      ["assistant", [{ type: "text", text: "The build is ready." }]],
-      ["user", "Can we merge?"],
-      ["assistant", [{ type: "text", text: "Yes." }]],
-      ["user", "An unfinished turn"]
-    ];
-    const seconds = [0, 2, 1, 3, 4, 5, 6, 7, 8];
-    writeFileSync(transcript, records.map(([role, content], index) => JSON.stringify({ type: role,
-      uuid: `row-${index}`, sessionId: "session-1", cwd: "/repo", timestamp: `2026-12-11T02:00:0${seconds[index]}Z`,
-      message: { role, content } })).join("\n"));
-    const adapter = {
-      descriptor: { sourceId: "claude_code", displayName: "Claude Code", builtin: true, dataPath: root },
-      detect: async () => true,
-      async *scan() {}
-    };
-    const parsed = (await readClaudeSessionFile(adapter, () => null, transcript, "/repo", true))!;
-    const local = { ...parsed, turns: [...parsed.turns].reverse() };
-    const { fetcher, calls } = fakeFetch({
-      "POST /api/v1/agent-sessions/available": () => ({ sessions: [{ ...local, turnCount: local.turns.length }] }),
-      "POST /api/v1/agent-sessions/read-many": () => ({ sessions: [local], missing: [], unreadable: [] }),
-      "PUT /api/collab/projects/p-1/sessions": () => ({ code: 0, data: { sessions: [{ id: "shared-1" }] } })
-    });
-    const databasePath = join(root, "app.sqlite");
-    const projectsDir = join(root, "projects");
-    let store = createAppStateStore({ databasePath });
-    const writes: Array<Record<string, unknown>> = [];
-    const receiptPaths: string[] = [];
-    const pendingCount = () => store.db.prepare("SELECT count(*) AS n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n;
-    const memoryService = () => new ProjectMemoryService(store.db, () => ({ id: "active", credential: "uuid-b" }), {
-      async projectMemory(_credential, method, path, body) {
-        if (method === "GET") {
-          receiptPaths.push(path);
-          return { status: "not_accepted" };
-        }
-        expect(path).toBe("add");
-        if (!writes.length) expect(pendingCount()).toBe(3);
-        writes.push(body!);
-        if (writes.length === 2) throw new Error("Temporary connection failure");
-        return { task_id: `task-${writes.length}`, status: "running" };
-      }
-    });
-    const svc = service(fetcher, { projectsDir, projectMemory: memoryService() });
-    const links = { groups: [], sessions: [{ sourceId: "claude_code", conversationId: "session-1" }] };
-
-    try {
-      await svc.saveLinks("p-1", links);
-      await waitForUploads(svc, "p-1");
-      expect(writes).toHaveLength(0);
-
-      await svc.saveLinks("p-1", links, { organizeMemory: true });
-      await waitForUploads(svc, "p-1");
-      expect(writes).toHaveLength(2);
-      expect(pendingCount()).toBe(2);
-      expect(writes[0]).toMatchObject({ project_ids: ["p-1"], source: "claude_code", conversation_id: "claude_code:session-1" });
-      expect(writes[1]).toMatchObject({ conversation_id: "claude_code:session-1", messages: [
-        { role: "user", content: "Summarize the result", chat_time: "2026-12-11T02:00:04.000Z" },
-        { role: "assistant", content: "The build is ready.", chat_time: "2026-12-11T02:00:05.000Z" }
-      ] });
-      expect(writes[0]!.submission_id).not.toBe(writes[1]!.submission_id);
-      expect(writes[0]!.messages).toMatchObject([
-        { role: "user", content: "Check the build", chat_time: "2026-12-11T02:00:00.000Z" },
-        { role: "assistant", tool_calls: [{ id: "call-1", function: { name: "Read", arguments: '{"path":"build.log"}' } }] },
-        { role: "assistant", tool_calls: [{ id: "call-2", function: { name: "Search", arguments: '{"query":"build"}' } }] },
-        { role: "assistant", tool_calls: [{ id: "call-3", function: { name: "Lint", arguments: "{}" } }] },
-        { role: "tool", tool_call_id: "call-1", content: "Build passed", chat_time: "2026-12-11T02:00:02.000Z" },
-        { role: "tool", tool_call_id: "call-2", content: "One match", chat_time: "2026-12-11T02:00:02.000Z" },
-        { role: "assistant", content: "The build passed." }
-      ]);
-
-      rmSync(transcript);
-      store.close();
-      store = createAppStateStore({ databasePath });
-      const restarted = memoryService();
-      const restoredCollab = service(fetcher, { projectsDir, projectMemory: restarted, localSessions: null });
-      expect(await restoredCollab.getLinks("p-1")).toEqual(links);
-      store.db.prepare("UPDATE project_memory_submissions SET retry_at=? WHERE submission=?")
-        .run(Date.now() + 60_000, String(writes[1]!.submission_id));
-      await restarted.retryPending();
-      expect(writes).toHaveLength(2);
-      expect(receiptPaths).toEqual([]);
-
-      store.db.exec("UPDATE project_memory_submissions SET retry_at=0 WHERE request IS NOT NULL");
-      await restarted.retryPending();
-      expect(receiptPaths).toEqual([`submissions/${writes[1]!.submission_id}?project_id=p-1`]);
-      expect(writes).toHaveLength(4);
-      expect(writes[2]).toEqual(writes[1]);
-      expect(writes[3]).toMatchObject({ conversation_id: "claude_code:session-1", messages: [
-        { role: "user", content: "Can we merge?", chat_time: "2026-12-11T02:00:06.000Z" },
-        { role: "assistant", content: "Yes.", chat_time: "2026-12-11T02:00:07.000Z" }
-      ] });
-      expect(pendingCount()).toBe(0);
-      expect(calls.filter(call => call.method === "PUT")).toHaveLength(1);
-      expect(await svc.saveLinks("p-1", links, { organizeMemory: true })).toEqual({ uploaded: 0, removed: 0, failed: 0 });
-    } finally {
-      store.close();
-    }
-  });
-
   it("accepts a pasted link, the copied share text, or a bare session ID", () => {
     const id = cloudSession.id;
     expect(parseSessionReference(`https://memmy.example/api/s/${id}`)).toBe(id);

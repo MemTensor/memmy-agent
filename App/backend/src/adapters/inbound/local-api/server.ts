@@ -1,4 +1,5 @@
 import { registerProjectMemoryRoutes } from "./routes/project-memory.js";
+import type { LinkedProjectMemory } from "../../../services/project-memory/linked-sessions.js";
 /** Memmy local API contract. */
 import { SseEventSchema, type SseEvent } from "@memmy/local-api-contracts";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
@@ -41,6 +42,7 @@ const FILE_ORIGIN = "file://";
 
 export interface CreateLocalApiServerOptions {
   knowledge?: ManagedKnowledgeOptions;
+  linkedProjectMemory?: LinkedProjectMemory;
   /** Online projects; absent in tests that do not exercise them. */
   collab?: CollabService;
   /**
@@ -228,7 +230,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     authenticateRuntimeToken,
     refreshAgentTools: options.pluginCapabilitiesChanged
   });
-  registerProjectMemoryRoutes(app, { services: options.services, authenticateRuntimeToken });
+  registerProjectMemoryRoutes(app, { services: options.services, authenticateRuntimeToken }, options.linkedProjectMemory);
   registerAgentRuntimeRoutes(app, {
     services: options.services,
     timeZone: options.timeZone,
