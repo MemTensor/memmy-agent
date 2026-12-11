@@ -77,7 +77,7 @@ describe("AgentRunner model input budget", () => {
     expect(result.messages.slice(0, messages.length)).toEqual(original);
     const [instructions] = convertMessages(request);
     expect(instructions).toContain(original[0].content);
-    expect(instructions).toContain("omitted to fit the model input budget");
+    expect(instructions).toContain("Earlier completed tool exchanges were omitted");
   });
 
   it.each(["user", "system", "tools"])("rejects an irreducible oversized %s input before calling the provider", async (largePart) => {

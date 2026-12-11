@@ -1,5 +1,6 @@
 import { executeManagedTool, emitManagedToolEvent, managedExecutionRequired, ManagedExecutionError } from "./managed-execution.js";
 import { requestTiming } from "../../utils/request-timing.js";
+import { compactMemmyModelRequest, isModelContextOverflow } from "./model-context-recovery.js";
 import { collectPrivateSkillRefs, normalizePrivateSkillRefs, projectPrivateSkillInstructions } from "./private-plugin-skills.js";
 import type { PluginSkillRef } from "@memmy/local-api-contracts";
 import { withMemmyMemoryTurnContext, withMemmyMemoryPrompt, projectMemmyMemoryPrompt, type MemmyMemoryTurnContext } from "../../memmy-memory/protocol.js";
@@ -848,14 +849,25 @@ export class AgentRunner {
     );
   }
 
-  private async callProvider(provider: any, args: any, stream = false): Promise<LLMResponse> {
-    requestTiming("model.call_start");
-    if (stream) {
-      if (typeof provider.chatStreamWithRetry === "function") return provider.chatStreamWithRetry(args);
-      if (typeof provider.chatStream === "function") return provider.chatStream(args);
-    }
-    if (typeof provider.chatWithRetry === "function") return provider.chatWithRetry(args);
-    return provider.chat(args);
+  private async callProvider(spec: AgentRunSpec, context: AgentHookContext, provider: any, args: any, stream = false, isCurrent = () => true): Promise<LLMResponse> {
+    const send = (request: Record<string, any>): Promise<LLMResponse> => {
+      requestTiming("model.call_start");
+      if (stream) {
+        if (typeof provider.chatStreamWithRetry === "function") return provider.chatStreamWithRetry(request);
+        if (typeof provider.chatStream === "function") return provider.chatStream(request);
+      }
+      if (typeof provider.chatWithRetry === "function") return provider.chatWithRetry(request);
+      return provider.chat(request);
+    };
+    const response = await send(args);
+    if (response.finishReason !== "error" || response.errorStatusCode !== 400
+      || !isModelContextOverflow(`${response.errorCode ?? ""} ${response.content ?? ""}`)
+      || response.toolCalls.length || context.streamedContent || context.streamedReasoning
+      || !isCurrent() || spec.abortSignal?.aborted || spec.boundary?.isAborted()) return response;
+    const compacted = compactMemmyModelRequest(Buffer.from(JSON.stringify({ messages: args.messages })));
+    if (!compacted) return response;
+    // Retry only the rejected request, never the tool loop or persisted history.
+    return send({ ...args, messages: JSON.parse(Buffer.from(compacted).toString("utf8")).messages });
   }
 
   private async requestModel(
@@ -983,7 +995,7 @@ export class AgentRunner {
         await hook.emitReasoning(delta);
       };
       try {
-        return finishLiveFileEdits(await withAbort(this.callProvider(provider, args, true), spec.abortSignal));
+        return finishLiveFileEdits(await withAbort(this.callProvider(spec, context, provider, args, true), spec.abortSignal));
       } catch (error) {
         if (isAbortError(error)) {
           await abortLiveFileEdits();
@@ -1020,7 +1032,7 @@ export class AgentRunner {
       };
       let response: LLMResponse;
       try {
-        response = await finishLiveFileEdits(await withAbort(this.callProvider(provider, args, true), spec.abortSignal));
+        response = await finishLiveFileEdits(await withAbort(this.callProvider(spec, context, provider, args, true), spec.abortSignal));
       } catch (error) {
         if (isAbortError(error)) {
           await abortLiveFileEdits();
@@ -1032,9 +1044,10 @@ export class AgentRunner {
       return response;
     }
 
+    let requestActive = true;
     try {
       if (spec.abortSignal) args.signal = spec.abortSignal;
-      const promise = this.callProvider(provider, args, false);
+      const promise = this.callProvider(spec, context, provider, args, false, () => requestActive);
       const timed = timeoutS == null ? promise : withTimeout(promise, timeoutS);
       return await withAbort(timed, spec.abortSignal);
     } catch (error) {
@@ -1047,6 +1060,8 @@ export class AgentRunner {
         });
       }
       throw error;
+    } finally {
+      requestActive = false;
     }
   }
 
@@ -1603,106 +1618,8 @@ export class AgentRunner {
     );
     const estimate = Array.isArray(estimateResult) ? estimateResult[0] : estimateResult;
     if (estimate <= budget) return messages;
-    const system = messages.filter((msg) => msg.role === "system");
-    const rest = messages.filter((msg) => msg.role !== "system");
-    if (!rest.length) return messages;
-    const count = (candidate: Record<string, any>[]): number => {
-      const result = estimatePromptTokensChain(
-        spec.provider ?? this.provider,
-        spec.model ?? null,
-        withMemmyMemoryTurnContext(candidate, spec.memoryTurnContext),
-        options.toolsForRequest ?? [],
-      );
-      return Array.isArray(result) ? result[0] : result;
-    };
-    const fits = (candidate: Record<string, any>[]): boolean => {
-      const tokens = count(candidate);
-      return Number.isFinite(tokens) && tokens <= budget;
-    };
-    const isCurrentRequest = (message: Record<string, any>): boolean => Boolean(spec.memoryTurnContext
-      && message.role === "user"
-      && message.memmy_prompt?.turnId === spec.memoryTurnContext.turnId
-      && ["user_request", "user_followup"].includes(message.memmy_prompt.kind));
-    const currentRequestIndex = rest.findIndex(isCurrentRequest);
-    const latestUserIndex = rest.findLastIndex((message) => message.role === "user"
-      && message.internal_context !== "runtime_notification"
-      && message.internal_context !== "memmy_internal_prompt"
-      && (!message.memmy_prompt || ["user_request", "user_followup"].includes(message.memmy_prompt.kind)));
-    // A steer supplements the current request. Keep its original constraints
-    // even when large intervening tool outputs prevent replaying the full turn.
-    const anchorIndex = currentRequestIndex >= 0 ? currentRequestIndex : latestUserIndex;
-    const anchor = anchorIndex >= 0 ? [rest[anchorIndex]] : [];
-    const currentTurn = rest.slice(anchorIndex + 1);
-    // An assistant tool-call message and all of its results form one exchange.
-    // Cutting between them can lose the latest observation or invent a backfill.
-    const exchanges: Record<string, any>[][] = [];
-    for (let index = 0; index < currentTurn.length; index += 1) {
-      const exchange = [currentTurn[index]];
-      if (currentTurn[index].role === "assistant" && currentTurn[index].tool_calls?.length) {
-        while (currentTurn[index + 1]?.role === "tool") exchange.push(currentTurn[++index]);
-      }
-      exchanges.push(exchange);
-    }
-    const retained = new Set<number>();
-    if (exchanges.length) retained.add(exchanges.length - 1);
-    exchanges.forEach((exchange, index) => {
-      if (exchange.some(isCurrentRequest)) retained.add(index);
-    });
-    const latestImage = exchanges.findLastIndex((exchange) => exchange.some((message) => (
-      Array.isArray(message.content) && message.content.some((block: any) => block?.type === "image_url")
-    )));
-    if (latestImage >= 0) retained.add(latestImage);
-    const contextNote = "Earlier completed conversation exchanges were omitted to fit the model input budget.";
-    const retainedSystem = system.map((message) => ({ ...message }));
-    if (retainedSystem.length) {
-      const lastSystem = retainedSystem.at(-1)!;
-      lastSystem.content = AgentRunner.mergeMessageContent(lastSystem.content, contextNote);
-    } else {
-      retainedSystem.push({ role: "system", content: contextNote });
-    }
-    let olderHistory: Record<string, any>[] = [];
-    const build = (): Record<string, any>[] => [
-      ...retainedSystem,
-      ...olderHistory,
-      ...anchor,
-      ...exchanges.flatMap((exchange, index) => retained.has(index) ? exchange : []),
-    ];
-    // Preserve all current user requests, final exchange and newest screenshot even if
-    // they cannot fit. The final request guard then returns a local error.
-    const ensureLegalStart = (candidate: Record<string, any>[]): Record<string, any>[] => {
-      const firstNonSystem = candidate.findIndex((message) => message.role !== "system");
-      const firstUser = candidate.findIndex((message) => message.role === "user");
-      if (firstNonSystem >= 0 && firstUser > firstNonSystem) {
-        return [...candidate.slice(0, firstNonSystem), ...candidate.slice(firstUser)];
-      }
-      return candidate;
-    };
-    const mandatory = build();
-    if (!fits(mandatory)) return ensureLegalStart(mandatory).map((message) => ({ ...message }));
-    for (let index = exchanges.length - 1; index >= 0; index -= 1) {
-      if (retained.has(index)) continue;
-      retained.add(index);
-      if (!fits(build())) retained.delete(index);
-    }
-    // Recover older context only at whole user-turn boundaries, after keeping
-    // as much of the current turn as fits.
-    if (anchorIndex > 0) {
-      const previous = rest.slice(0, anchorIndex);
-      let end = previous.length;
-      while (end > 0) {
-        let start = end - 1;
-        while (start > 0 && previous[start].role !== "user") start -= 1;
-        if (previous[start].role !== "user") break;
-        const before = olderHistory;
-        olderHistory = [...previous.slice(start, end), ...olderHistory];
-        if (!fits(build())) {
-          olderHistory = before;
-          break;
-        }
-        end = start;
-      }
-    }
-    return ensureLegalStart(build()).map((message) => ({ ...message }));
+    const compacted = compactMemmyModelRequest(Buffer.from(JSON.stringify({ messages })));
+    return compacted ? JSON.parse(Buffer.from(compacted).toString("utf8")).messages : messages;
   }
 
   private prepareMessagesForModel(
