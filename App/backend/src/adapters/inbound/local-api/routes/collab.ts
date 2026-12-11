@@ -85,7 +85,8 @@ const LinksSchema = z.object({
     groupId: z.string().min(1).max(1_000),
     excluded: z.array(ConversationIdSchema).max(500)
   }).strict()).max(100),
-  sessions: z.array(z.object({ sourceId: SourceIdSchema, conversationId: ConversationIdSchema }).strict()).max(500)
+  sessions: z.array(z.object({ sourceId: SourceIdSchema, conversationId: ConversationIdSchema }).strict()).max(500),
+  organizeMemory: z.boolean().optional()
 }).strict();
 const LocalSessionsSchema = z.object({
   query: z.string().max(200).optional(),
@@ -311,8 +312,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
 
   app.put<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/links", guard, withErrorEnvelope(async (request, reply) => {
     const projectId = ProjectIdSchema.parse((request.params as { projectId: string }).projectId);
-    const input = LinksSchema.parse(request.body ?? {});
-    return reply.send(await options.collab.saveLinks(projectId, input));
+    const { organizeMemory, ...links } = LinksSchema.parse(request.body ?? {});
+    return reply.send(await options.collab.saveLinks(projectId, links, organizeMemory ? { organizeMemory } : undefined));
   }));
 
   app.delete<{ Params: { projectId: string } }>("/api/collab/projects/:projectId", guard, withErrorEnvelope(async (request, reply) =>

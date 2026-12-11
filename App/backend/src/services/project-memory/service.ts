@@ -3,10 +3,13 @@ import type { DatabaseSync } from "node:sqlite";
 import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import type { CloudClient } from "../../adapters/outbound/cloud-client/types.js";
 import { ProjectMemoryScope } from "./scope.js";
-import { record, records, type HistoryImport, type ProjectAdd, type ProjectSearch, type Session, type TurnRead } from "./contracts.js";
+import { record, records, type HistoryImport, type LinkedMemoryTurn, type ProjectAdd, type ProjectSearch, type Session, type TurnRead } from "./contracts.js";
 
 type Data = Record<string, unknown>;
 type Account = { id: string; credential: string };
+type Submission = { session: Session & { turn_id: string }; body: Data; link?: { groupId: string | null } };
+type LinkedSessionAccess = (project: string, credential: string,
+  identity: { sourceId: string; conversationId: string; groupId: string | null }) => Promise<"linked" | "paused" | "unlinked">;
 const error = (code: string, message: string) => Object.assign(new Error(message), { code });
 const codeOf = (e: unknown) => e instanceof Error && "code" in e ? String(e.code) : "memory_layer_unavailable";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -30,12 +33,42 @@ function cleanMessage(text: string) {
     .replace(/<\/?current_user_request\b[^>]*>/gi, "").trim();
 }
 
+function projectMessages(s: Session & { turn_id: string }, messages: ProjectAdd["messages"],
+  times?: { started: string; completed: string }) {
+  return messages.map(({ message_id, ...message }, index) => ({
+    ...message,
+    content: cleanMessage(message.content),
+    chat_time: message.chat_time ?? (message.role === "user" ? times?.started : times?.completed),
+    id: message_id ?? hash([s.source, s.conversation_id, s.turn_id, index])
+  })).filter(message => message.content || message.role === "tool" || message.tool_calls?.length);
+}
+
+function linkedTurnStart(turn: LinkedMemoryTurn): string | undefined {
+  return turn.messages.find(message => message.role === "user")?.chat_time
+    ?? turn.messages.find(message => message.chat_time)?.chat_time;
+}
+
+function linkedMessages(turn: LinkedMemoryTurn, start: string | undefined): ProjectAdd["messages"] {
+  let previous = start;
+  // MemOS sorts each Add by chat_time. Resolve missing times and backward clock jumps so a tool result follows its call.
+  return turn.messages.map(message => {
+    const time = message.chat_time;
+    if (time && (!previous || Date.parse(time) >= Date.parse(previous))) previous = time;
+    return { ...message, chat_time: previous };
+  });
+}
+
 export class ProjectMemoryService {
   readonly scope: ProjectMemoryScope;
   private readonly pending = new Map<string, Promise<Data>>();
+  private linkedSessionAccess?: LinkedSessionAccess;
 
   constructor(private db: DatabaseSync, private current: () => Account | null, private cloud: Pick<CloudClient, "projectMemory">, private localOnly = () => false) {
     this.scope = new ProjectMemoryScope(db);
+  }
+
+  setLinkedSessionAccess(check: LinkedSessionAccess) {
+    this.linkedSessionAccess = check;
   }
 
   account() {
@@ -167,10 +200,7 @@ export class ProjectMemoryService {
     const key = [a.id, s.source, s.conversation_id, s.turn_id];
     const times = this.db.prepare("UPDATE project_memory_turns SET completed=coalesce(completed,?) WHERE account=? AND source=? AND conversation=? AND turn=? RETURNING started,completed")
       .get(new Date().toISOString(), ...key)!;
-    const messages = s.messages.map(({ message_id, ...m }, i) => ({
-      ...m, content: cleanMessage(m.content), chat_time: m.chat_time ?? String(m.role === "user" ? times.started : times.completed),
-      id: message_id ?? hash([s.source, s.conversation_id, s.turn_id, i])
-    })).filter(m => m.content || m.role === "tool" || m.tool_calls?.length);
+    const messages = projectMessages(s, s.messages, { started: String(times.started), completed: String(times.completed) });
     if (!messages.length) return { submissions: [] };
     const submissions = await Promise.all(ids.map(project_id => this.submit(a, s, project_id, {
       project_ids: [project_id], submission_id: hash([s.source, s.conversation_id, s.submission_id, project_id]),
@@ -181,64 +211,167 @@ export class ProjectMemoryService {
     return { submissions: submissions.filter(row => visible.includes(String(row.project_id))) };
   }
 
+  /** Persist the whole snapshot in chat order before the first request can reach MemOS. */
+  async addLinkedTurns(project: string, credential: string, session: Session, turns: readonly LinkedMemoryTurn[],
+    groupId: string | null): Promise<boolean> {
+    const account = this.account();
+    if (account.credential !== credential || this.localOnly()) return false;
+    const link = { groupId };
+    if (await this.linkAccess(account, project, session, link) !== "linked") return false;
+    if (this.current()?.credential !== credential || this.localOnly()) return false;
+    // MemOS appends the next message_seq for each Add. Order the whole snapshot before sending the first turn.
+    const ordered = turns.map(turn => ({ turn, start: linkedTurnStart(turn) }));
+    ordered.sort((left, right) => (left.start ? Date.parse(left.start) : Infinity)
+      - (right.start ? Date.parse(right.start) : Infinity));
+    const conversation = conversationId(session);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const { turn, start } of ordered) {
+        const final = turn.messages.at(-1);
+        if (final?.role !== "assistant" || !final.content.trim() || final.tool_calls) continue;
+        const s = { ...session, turn_id: `linked:${turn.id}` };
+        const messages = projectMessages(s, linkedMessages(turn, start));
+        const reply = messages.at(-1);
+        if (!messages.some(message => message.role === "user") || reply?.role !== "assistant"
+          || !reply.content || reply.tool_calls?.length) continue;
+        this.queueSubmission(account, project, { session: s, link, body: {
+          project_ids: [project], submission_id: hash([s.source, s.conversation_id, s.turn_id, project]),
+          source: s.source, conversation_id: conversation,
+          messages: messages.filter(message => message.role !== "tool" || message.content)
+        } });
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    await this.flushLinked(account, project, conversation);
+    return true;
+  }
+
   async retryPending() {
     const a = this.current();
     if (!a || this.localOnly()) return;
-    const due = this.db.prepare("SELECT submission,project,request FROM project_memory_submissions WHERE account=? AND retry_at<=? ORDER BY retry_at LIMIT 20").all(a.id, Date.now());
+    const due = this.db.prepare(`SELECT submission,project,linked_conversation FROM project_memory_submissions AS entry
+      WHERE account=? AND retry_at<=? AND request IS NOT NULL
+      AND (linked_conversation IS NULL OR rowid=(SELECT MIN(head.rowid) FROM project_memory_submissions AS head
+        WHERE head.account=entry.account AND head.project=entry.project AND head.linked_conversation=entry.linked_conversation
+        AND head.request IS NOT NULL)) ORDER BY retry_at LIMIT 20`).all(a.id, Date.now());
     for (const row of due) {
-      if (!row.request || this.current()?.id !== a.id) continue;
-      const { session, body } = JSON.parse(String(row.request)) as { session: Session & { turn_id: string }; body: Data };
-      if (!this.scope.projects(a.id, session, session.turn_id).includes(String(row.project))) {
-        this.db.prepare("UPDATE project_memory_submissions SET retry_at=NULL,request=NULL WHERE account=? AND submission=? AND project=?").run(a.id, String(row.submission), String(row.project));
-        continue;
+      if (this.current()?.id !== a.id || this.localOnly()) return;
+      const project = String(row.project);
+      if (typeof row.linked_conversation === "string") {
+        await this.flushLinked(a, project, row.linked_conversation, 20);
+      } else {
+        await this.sendSubmission(a, project, String(row.submission)).catch(() => {});
       }
-      await this.submit(a, session, String(row.project), body).catch(() => {});
     }
   }
 
-  private submit(a: Account, s: Session & { turn_id: string }, project: string, body: Data): Promise<Data> {
+  private async flushLinked(a: Account, project: string, conversation: string, limit = Infinity) {
+    for (let sent = 0; sent < limit; sent++) {
+      const head = this.db.prepare(`SELECT submission,retry_at FROM project_memory_submissions
+        WHERE account=? AND project=? AND linked_conversation=? AND request IS NOT NULL ORDER BY rowid LIMIT 1`)
+        .get(a.id, project, conversation);
+      if (!head || head.retry_at === null || Number(head.retry_at) > Date.now()) return;
+      const result = await this.sendSubmission(a, project, String(head.submission)).catch(() => null);
+      if (!result?.task_id) return;
+    }
+  }
+
+  private linkAccess(a: Account, project: string, session: Session, link: NonNullable<Submission["link"]>) {
+    return this.linkedSessionAccess?.(project, a.credential, {
+      sourceId: session.source, conversationId: session.conversation_id, groupId: link.groupId
+    });
+  }
+
+  private submit(a: Account, session: Submission["session"], project: string, body: Data) {
+    const submission = this.queueSubmission(a, project, {
+      session: { source: session.source, conversation_id: session.conversation_id, turn_id: session.turn_id }, body
+    });
+    return this.sendSubmission(a, project, submission);
+  }
+
+  private queueSubmission(a: Account, project: string, request: Submission): string {
+    const { session, body, link } = request;
     const submission = String(body.submission_id);
     const key = [a.id, submission, project];
     const digest = hash(body);
-    const stored = this.db.prepare("SELECT digest,result,attempts FROM project_memory_submissions WHERE account=? AND submission=? AND project=?").get(...key);
-    const unknown = { project_id: project, submission_id: submission, status: "acceptance_unknown" };
-    if (stored && stored.digest !== digest) throw error("conflict", "Submission ID already used with different messages");
-    const pending = this.pending.get(JSON.stringify(key));
-    if (pending) return pending;
+    const stored = this.db.prepare("SELECT digest,result,request FROM project_memory_submissions WHERE account=? AND submission=? AND project=?").get(...key);
     const previous: Data | undefined = stored ? JSON.parse(String(stored.result)) : undefined;
-    if (previous?.task_id) return Promise.resolve(previous);
-    const session = { source: s.source, conversation_id: s.conversation_id, turn_id: s.turn_id };
-    this.db.prepare("INSERT INTO project_memory_submissions(account,submission,project,digest,result,request,retry_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(account, submission, project) DO UPDATE SET request=excluded.request,retry_at=excluded.retry_at")
-      .run(...key, digest, JSON.stringify(unknown), JSON.stringify({ session, body }), Date.now() + 30_000);
+    // An associated session can be rescanned while its original snapshot is still in flight.
+    if (link && (stored?.request || previous?.task_id)) return submission;
+    if (stored && stored.digest !== digest) throw error("conflict", "Submission ID already used with different messages");
+    if (previous?.task_id) return submission;
+    this.db.prepare(`INSERT INTO project_memory_submissions(account,submission,project,digest,result,request,retry_at,linked_conversation)
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account,submission,project) DO UPDATE SET request=excluded.request,
+      retry_at=excluded.retry_at,linked_conversation=excluded.linked_conversation WHERE project_memory_submissions.request IS NULL`)
+      .run(...key, digest, JSON.stringify({ project_id: project, submission_id: submission, status: "queued" }),
+        JSON.stringify(request), Date.now(), link ? conversationId(session) : null);
+    return submission;
+  }
+
+  private sendSubmission(a: Account, project: string, submission: string): Promise<Data> {
+    const key = [a.id, submission, project];
+    const pendingKey = JSON.stringify(key);
+    const pending = this.pending.get(pendingKey);
+    if (pending) return pending;
+    const stored = this.db.prepare("SELECT result,request,attempts FROM project_memory_submissions WHERE account=? AND submission=? AND project=?").get(...key)!;
+    const previous: Data = JSON.parse(String(stored.result));
+    if (!stored.request) return Promise.resolve(previous);
+    const { session, body, link } = JSON.parse(String(stored.request)) as Submission;
+    const unknown = { project_id: project, submission_id: submission, status: "acceptance_unknown" };
     const save = (result: Data) => {
       const row = { ...result, project_id: project, submission_id: submission };
       const retry = result.status === "acceptance_unknown" || result.error === "rate_limited";
-      const delay = Math.min(300_000, 5_000 * 2 ** Math.min(6, Number(stored?.attempts ?? 0)));
+      const delay = Math.min(300_000, 5_000 * 2 ** Math.min(6, Number(stored.attempts)));
+      const keepRequest = retry || Boolean(link && !result.task_id);
       this.db.prepare("UPDATE project_memory_submissions SET result=?, attempts=attempts+1, retry_at=CASE WHEN request IS NULL THEN NULL ELSE ? END, request=CASE WHEN ? THEN request ELSE NULL END WHERE account=? AND submission=? AND project=?")
-        .run(JSON.stringify(row), retry ? Date.now() + delay : null, Number(retry), ...key);
+        .run(JSON.stringify(row), retry ? Date.now() + delay : null, Number(keepRequest), ...key);
       return row;
+    };
+    const authorized = async () => {
+      if (!link) {
+        if (this.scope.projects(a.id, session, session.turn_id).includes(project)) return true;
+        this.db.prepare("UPDATE project_memory_submissions SET request=NULL,retry_at=NULL WHERE account=? AND submission=? AND project=?").run(...key);
+        return false;
+      }
+      const access = await this.linkAccess(a, project, session, link);
+      if (access === "linked" && !this.localOnly() && this.current()?.credential === a.credential) return true;
+      if (access === "unlinked") {
+        this.db.prepare("UPDATE project_memory_submissions SET request=NULL,retry_at=NULL WHERE account=? AND project=? AND linked_conversation=?")
+          .run(a.id, project, conversationId(session));
+      } else {
+        this.db.prepare("UPDATE project_memory_submissions SET retry_at=? WHERE account=? AND submission=? AND project=? AND request IS NOT NULL")
+          .run(Date.now() + 10_000, ...key);
+      }
+      return false;
     };
     const run = async () => {
       try {
         if (previous?.status === "acceptance_unknown") {
+          if (!await authorized()) return unknown;
           const status = await this.request(a, "submissions/" + segment(submission) + "?project_id=" + segment(project));
           if (status.task_id) return save(status);
           if (status.status !== "not_accepted") return save(unknown);
         }
-        if (!this.scope.projects(a.id, s, s.turn_id).includes(project)) return unknown;
+        if (!await authorized()) return unknown;
+        const marked = this.db.prepare("UPDATE project_memory_submissions SET result=?,retry_at=? WHERE account=? AND submission=? AND project=? AND request IS NOT NULL")
+          .run(JSON.stringify(unknown), Date.now() + 30_000, ...key);
+        if (!marked.changes) return unknown;
         const result = await this.request(a, "add", body);
         return result.task_id ? save(result) : save(unknown);
       } catch (e) {
         const code = codeOf(e);
         if (code === "conflict") { save({ status: "failed", error: code }); throw e; }
-        if (["invalid_argument", "unauthorized", "forbidden", "not_found", "rate_limited"].includes(code) && previous?.status !== "acceptance_unknown") {
+        if (["invalid_argument", "unauthorized", "forbidden", "not_found", "rate_limited"].includes(code) && previous.status !== "acceptance_unknown") {
           return save({ status: "failed", error: code });
         }
         return save(unknown);
       }
     };
-    const promise = run().finally(() => this.pending.delete(JSON.stringify(key)));
-    this.pending.set(JSON.stringify(key), promise);
+    const promise = run().finally(() => this.pending.delete(pendingKey));
+    this.pending.set(pendingKey, promise);
     return promise;
   }
 

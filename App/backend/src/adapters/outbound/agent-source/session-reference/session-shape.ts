@@ -7,7 +7,9 @@
  * uploaded. The rules therefore live here, once, and both paths finish a session through {@link finishSession}.</p>
  */
 import type { ConversationMessage, SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
+import { hasStagedSourceTurn, redactSecrets, sourceTurnFromMessages } from "@memmy/agent-source-core";
 import type { LocalSession, LocalSessionTurn } from "./local-session-reader.js";
+import { memoryChatTime, nativeMemoryTurn } from "./linked-memory-turn.js";
 import { directoryName } from "./session-group.js";
 import type { SessionGrouper } from "./session-group.js";
 
@@ -22,6 +24,9 @@ export interface SessionBuilder {
   inheritedTurns?: LocalSessionTurn[];
   /** The title the agent generated; the last one seen wins, since an agent may retitle as the work changes. */
   nativeTitle: string;
+  captureProjectMemory?: boolean;
+  memoryTarget?: LocalSessionTurn;
+  memorySourceTurnId?: unknown;
 }
 
 /**
@@ -44,10 +49,23 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
     return;
   }
   if (message.role === "user") {
+    builder.memoryTarget = undefined;
+    builder.memorySourceTurnId = undefined;
     // What the host and the agent itself write into a user message does not count as a question: interrupt markers,
     // workspace descriptions, skill bodies.
     if (isInternalUserMessage(message.content)) return;
-    builder.turns.push({ question: stripInjectedContext(message.content), reply: "", steps: [], startedAt: message.createdAt });
+    const question = stripInjectedContext(message.content);
+    const turn: LocalSessionTurn = { question, reply: "", steps: [], startedAt: message.createdAt };
+    if (builder.captureProjectMemory && question) {
+      builder.memoryTarget = turn;
+      builder.memorySourceTurnId = message.rawMeta.sourceTurnId;
+      if (!hasStagedSourceTurn(message)) {
+        turn.projectMemory = { id: message.messageId, messages: [
+          { role: "user", content: redactSecrets(question), chat_time: memoryChatTime(message.createdAt) }
+        ] };
+      }
+    }
+    builder.turns.push(turn);
     return;
   }
   let turn = builder.turns.at(-1);
@@ -55,10 +73,19 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
     turn = { question: "", reply: "", steps: [], startedAt: message.createdAt };
     builder.turns.push(turn);
   }
+  if (builder.memoryTarget === turn && hasStagedSourceTurn(message)) {
+    const native = sourceTurnFromMessages([message]);
+    if (native?.status === "succeeded" && native.turnId === builder.memorySourceTurnId) {
+      turn.projectMemory = nativeMemoryTurn(native);
+    }
+  }
   if (message.role === "assistant") {
     const text = message.content.trim();
     if (text) {
       turn.reply = turn.reply ? `${turn.reply}\n\n${text}` : text;
+      if (builder.memoryTarget === turn && turn.projectMemory && !hasStagedSourceTurn(message)) turn.projectMemory.messages.push({
+        role: "assistant", content: redactSecrets(text), chat_time: memoryChatTime(message.createdAt)
+      });
     }
     return;
   }
