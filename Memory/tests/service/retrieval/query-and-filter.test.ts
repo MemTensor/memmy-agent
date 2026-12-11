@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryDb, type LlmClient, type LlmCompletionOptions, type LlmMessage, type MemoryRow, type RecallHit } from "../../../src/index.js";
 import { Repositories, type RawTurnRecord } from "../../../src/storage/repositories.js";
+import { DEVICE_MEMORY_OWNER } from "../../../src/service/namespace/memory-owner.js";
 import {
   policyIsEligibleForDownstream,
   policyMetaFromMemory
@@ -515,14 +516,29 @@ describe("MemoryService / retrieval / query and filtering", () => {
       embedder: createCapturingEmbedder(seenEmbeddings)
     });
     const repos = new Repositories(db.db);
+    const sourceTime = "2026-08-04T00:05:00.000Z";
+    repos.runtime.createSession({
+      id: "time-filter-source", userId: DEVICE_MEMORY_OWNER, source: "cursor", profileId: "jiang",
+      workspacePath: "/recorded/time-filter", status: "closed", meta: {}, openedAt: sourceTime, updatedAt: sourceTime
+    });
+    repos.runtime.insertRawTurn({
+      id: "raw-time-filter-source", sessionId: "time-filter-source", turnId: "turn-time-filter", userId: DEVICE_MEMORY_OWNER,
+      toolCalls: [{ name: "read_file", input: { path: "/recorded/time-filter/report.txt" } }],
+      toolResults: ["earlier report"], sourceMemoryIds: [], usage: {}, status: "succeeded", createdAt: sourceTime
+    });
     for (let index = 0; index < 25; index += 1) {
-      repos.memories.insert(timeFilteredTraceMemory({
+      const memory = timeFilteredTraceMemory({
         id: `trace-time-filter-${index}`,
         at: new Date(Date.UTC(2026, 7, 4, 0, index)).toISOString(),
         value: 25 - index,
         agentId: index % 2 === 0 ? "codex" : "cursor",
         summary: `time-filtered activity ${index}`
-      }));
+      });
+      if (index === 5) {
+        memory.sessionId = "time-filter-source";
+        memory.properties.internal_info.source_raw_turn_id = "raw-time-filter-source";
+      }
+      repos.memories.insert(memory);
     }
     repos.memories.insert(timeFilteredTraceMemory({
       id: "trace-time-filter-outside",
@@ -557,7 +573,10 @@ describe("MemoryService / retrieval / query and filtering", () => {
     expect(recall.hits.every((hit) => hit.score === 0)).toBe(true);
     expect(recall.hits.map((hit) => hit.id)).not.toContain("trace-time-filter-outside");
     expect(recall.sourceMemoryIds).toEqual(recall.hits.map((hit) => hit.id));
-    const lines = recall.injectedContext.markdown.split("\n");
+    expect(recall.injectedContext.markdown).toContain("Historical source and verification:");
+    expect(recall.injectedContext.markdown).toContain('Source workspace: "/recorded/time-filter"');
+    expect(recall.injectedContext.markdown).toContain('Historical tool targets: ["/recorded/time-filter/report.txt"]');
+    const lines = recall.injectedContext.markdown.split("\n").filter(line => /^\[\d{4}-/u.test(line));
     expect(lines).toHaveLength(20);
     expect(lines[0]).toMatch(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] \[Cursor\] time-filtered activity 5$/);
     expect(recall.injectedContext.markdown).not.toContain("Time-filtered L1 traces");

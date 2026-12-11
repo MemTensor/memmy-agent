@@ -737,7 +737,7 @@ describe("MemoryService / session / turn capture", () => {
         "</memmy_memory_context>",
         "",
         "<current_user_request>",
-        "Current task",
+        "Fix the login problem in the current project",
         "</current_user_request>",
       ].join("\n"),
       answer: "<current_user_request>Done with the current task.</current_user_request>",
@@ -770,7 +770,7 @@ describe("MemoryService / session / turn capture", () => {
       tool_calls_json: string;
       tool_results_json: string;
     };
-    expect(rawTurn.user_text).toBe("Current task");
+    expect(rawTurn.user_text).toBe("Fix the login problem in the current project");
     expect(rawTurn.assistant_text).toBe("Done with the current task.");
     expect(rawTurn.user_text).not.toContain("Historical User");
 
@@ -785,12 +785,26 @@ describe("MemoryService / session / turn capture", () => {
     expect(toolCalls[0]?.output).toBe("[memmy memory result omitted from capture: memmy_memory_search]");
 
     const detail = service.getMemory(complete.l1MemoryId);
-    expect(detail.item.body).toContain("User:\nCurrent task");
+    expect(detail.item.body).toContain("User:\nFix the login problem in the current project");
     expect(detail.item.body).toContain("Agent:\nDone with the current task.");
     expect(detail.item.body).not.toContain("Historical User");
     expect(detail.item.body).not.toContain("memmy_memory_context");
 
     db.close();
+  });
+
+  it("retains a new tool observation when the same turn also recalls history", async () => {
+    const { service } = createTestService();
+    const session = service.openSession({ namespace: { source: "codex", profileId: "default", userId: "mixed-recall-user" } });
+    const complete = await service.completeTurn("mixed-recall", {
+      sessionId: session.sessionId,
+      query: "Do you remember the last login investigation? Check the current config.",
+      answer: "The current config uses port 443.",
+      toolCalls: [{ id: "recall", name: "memmy_memory_get" }, { id: "read", name: "read_file" }],
+      toolResults: [{ toolCallId: "recall", output: "Earlier login investigation" }, { toolCallId: "read", output: "port: 443" }]
+    });
+    expect(complete.l1MemoryIds).toHaveLength(1);
+    expect(service.getMemory(complete.l1MemoryId).item.body).toContain("The current config uses port 443.");
   });
 
   it("keeps raw attachment turns but sends normalized input to capture summary", async () => {

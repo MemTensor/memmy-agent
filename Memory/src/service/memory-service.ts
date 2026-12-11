@@ -1,5 +1,6 @@
 import { accountHasCredits } from "../model/credit-checkpoint.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
+import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
 import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
 import { PolicyEvidenceMaintenance, type PolicyEvidenceRecovery } from "./evolution/policy-evidence-maintenance.js";
 import { finishStartupSteps, runStartupSteps } from "./worker/startup-reconciliation.js";
@@ -3595,6 +3596,7 @@ export class MemoryService {
     const rawTurnNamespace = session ? namespaceForSession(session) : namespaceForRawTurn(rawTurn);
     const at = nowIso();
     const mode = request.mode ?? "redact";
+    const turnJudge = rawTurn.messagePayload?.turn_judge;
     const redacted: RawTurnRecord = {
       ...rawTurn,
       userText: undefined,
@@ -3604,6 +3606,7 @@ export class MemoryService {
       toolResults: [],
       messagePayload: {
         ...(rawTurn.messagePayload ?? {}),
+        ...(isRecord(turnJudge) ? { turn_judge: { ...turnJudge, input: prunedTurnJudgeInput(turnJudge.input) } } : {}),
         governance: {
           redacted: true,
           mode,

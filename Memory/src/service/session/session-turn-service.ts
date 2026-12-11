@@ -8,6 +8,7 @@ import {
   captureTurnSteps,
   classifyIntent,
   steeredPromptLanguage,
+  classifyFeedbackText,
   classifyTurnFeedback,
   classifyTurnRelation,
   classifyTurnRelationWithLlm,
@@ -59,9 +60,10 @@ import type {
 } from "../../types.js";
 import { MemoryServiceError } from "../../utils/error.js";
 import { newId,stableHash,stableStringify } from "../../utils/id.js";
-import { isRecord } from "../../utils/json.js";
+import { isRecord, stringifyForMemory } from "../../utils/json.js";
 import { memoryCaptureQaHash, normalizeMemoryCaptureSource } from "../../utils/memory-capture-claim.js";
 import { isMemmyRecallToolName } from "../../utils/memmy-context-tags.js";
+import { pairedToolResults } from "../read-model/memory-provenance.js";
 import { clip } from "../../utils/text.js";
 import { nowIso } from "../../utils/time.js";
 import {
@@ -328,6 +330,7 @@ function endTopicDecisionFromRawTurn(rawTurn: RawTurnRecord): EndTopicDecision |
 }
 
 function rawTurnIsExcludedFromL1(rawTurn: RawTurnRecord): boolean {
+  const userText = rawTurn.userText ?? "";
   const turnStart = isRecord(rawTurn.messagePayload?.turn_start)
     ? rawTurn.messagePayload.turn_start
     : undefined;
@@ -336,23 +339,20 @@ function rawTurnIsExcludedFromL1(rawTurn: RawTurnRecord): boolean {
     : undefined;
   const kind = typeof intentDecision?.kind === "string"
     ? intentDecision.kind
-    : classifyIntent(rawTurn.userText ?? "").kind;
-  if (kind === "chitchat" || kind === "meta" || kind === "memory_probe") return true;
-  if (isUserMemoryQuestion(rawTurn.userText ?? "")) return true;
-  if (isDynamicCurrentFactQuery(rawTurn.userText ?? "")) return true;
-  const taskLinkedFeedback = isTaskLinkedUserFeedback(rawTurn.userText ?? "");
-  const hasOnlyRecalledMemoryEvidence = rawTurn.sourceMemoryIds.length > 0 && (
-    (rawTurn.toolCalls.length === 0 && rawTurn.toolResults.length === 0) ||
+    : classifyIntent(userText).kind;
+  if (kind === "chitchat" || kind === "meta") return true;
+  if (isUserMemoryQuestion(userText) || isDynamicCurrentFactQuery(userText)) return true;
+  const taskLinkedFeedback = isTaskLinkedUserFeedback(userText);
+  const hasOnlyRecalledMemoryEvidence =
+    (rawTurn.sourceMemoryIds.length > 0 && rawTurn.toolCalls.length === 0 && rawTurn.toolResults.length === 0) ||
     (rawTurn.toolCalls.length > 0 && rawTurn.toolCalls.every((call) =>
       isToolCallPayload(call) && isMemmyRecallToolName(call.name)
-    ))
-  );
+    ));
+  const recallWithoutNewObservation = kind === "memory_probe" && !pairedToolResults(rawTurn).length;
+  if ((recallWithoutNewObservation || hasOnlyRecalledMemoryEvidence) && !taskLinkedFeedback &&
+    kind !== "task" && classifyFeedbackText(userText).shape !== "correction") return true;
   if (
-    !taskLinkedFeedback &&
-    hasOnlyRecalledMemoryEvidence
-  ) return true;
-  if (
-    isPureUserMemoryStatement(rawTurn.userText ?? "") &&
+    isPureUserMemoryStatement(userText) &&
     rawTurn.toolCalls.length === 0 &&
     rawTurn.toolResults.length === 0 &&
     rawTurn.sourceMemoryIds.length === 0
@@ -371,9 +371,11 @@ function l1ObservationMetadata(
   internal: Record<string, unknown>;
 } {
   const text = rawTurn.userText ?? "";
-  const hasToolEvidence = rawTurn.toolCalls.length > 0 && rawTurn.toolResults.length > 0;
-  const deviceMemoryObservation = hasToolEvidence &&
-    /(?:(?:电脑|计算机|设备|机器).{0,16}(?:内存|ram)|(?:内存|ram).{0,16}(?:电脑|计算机|设备|机器))|\b(?:computer|device|machine)\b.{0,24}\b(?:memory|ram)\b/i.test(text);
+  const observations = pairedToolResults(rawTurn);
+  const deviceMemoryObservation = /(?:(?:电脑|计算机|设备|机器).{0,16}(?:内存|ram)|(?:内存|ram).{0,16}(?:电脑|计算机|设备|机器))|\b(?:computer|device|machine)\b.{0,24}\b(?:memory|ram)\b/i.test(text)
+    ? observations.find(({ output, error }) => !error &&
+      /\b(?:memtotal|totalmemory|physicalmemory|memory|ram)\b|内存/iu.test(stringifyForMemory(output)))
+    : undefined;
   if (deviceMemoryObservation) {
     const deviceId = stringFromMaybeRecord(session.meta, "device_id") ??
       stringFromMaybeRecord(session.meta, "deviceId") ??
@@ -385,6 +387,7 @@ function l1ObservationMetadata(
       key: "device.total_memory",
       source_role: "tool",
       evidence_status: "verified",
+      tool_call_id: deviceMemoryObservation.callId,
       observed_at: at,
       scope_key: scopeKey,
       policy_eligible: false
@@ -406,17 +409,20 @@ function l1ObservationMetadata(
       }
     };
   }
-  if (hasToolEvidence) {
+  if (observations.length) {
     return {
-      info: { observed_at: at, evidence_status: "verified" },
+      info: { observed_at: at, evidence_status: "verified", evidence_status_scope: "tool_observation_only" },
       internal: {
         observed_at: at,
         evidence_status: "verified",
-        claims: [{ source_role: "tool", evidence_status: "verified", observed_at: at }]
+        evidence_status_scope: "tool_observation_only",
+        claims: observations.map(result => ({
+          source_role: "tool", evidence_status: "verified", observed_at: at, tool_call_id: result.callId
+        }))
       }
     };
   }
-  // With turn.judge.v1 the model decides whether an L1 is unverified.
+  // With turn judgment the model decides whether an L1 is unverified.
   if (!options.modelJudgesUnverified && isQuestionLike(text) && !isTaskLinkedUserFeedback(text)) {
     return {
       info: { observed_at: at, evidence_status: "provisional", policy_eligible: false },
