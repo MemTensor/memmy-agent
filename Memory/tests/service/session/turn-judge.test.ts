@@ -1,6 +1,7 @@
 import { assignedEpisodeId } from "../../fixtures/memory-service-fixture.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
+import type { LlmCompletionOptions, LlmMessage } from "../../../src/model/types.js";
 import {
   captureJob,
   createTurnJudgeLlm,
@@ -15,7 +16,7 @@ const { cleanup, createTestService } = createMemoryServiceFixture();
 
 afterEach(async () => { vi.useRealTimers(); await cleanup(); });
 
-describe("turn.judge.v1 capture (switch on)", () => {
+describe("turn.judge.v2 capture (switch on)", () => {
   it("keeps the capture-only decision while the switch is off", async () => {
     const { llm, judgeCalls, otherCalls } = createTurnJudgeLlm();
     const { service, db } = createTestService({ llm, config: turnJudgeConfig(false) });
@@ -34,7 +35,7 @@ describe("turn.judge.v1 capture (switch on)", () => {
     const { service, db } = createTestService({ llm, config: turnJudgeConfig() });
     const session = openSession(service, "turn-judge-first");
     const turn = (await service.completeTurn("t1", { sessionId: session.sessionId, query: "帮我写一个部署脚本", answer: "好的，脚本如下。" }));
-    expect(captureJob(db, turn.l1MemoryId)).toMatchObject({ turnJudge: true, promptVersion: "turn.judge.v1", decideCapture: true });
+    expect(captureJob(db, turn.l1MemoryId)).toMatchObject({ turnJudge: true, promptVersion: "turn.judge.v2", decideCapture: true });
 
     await service.runWorkerOnce(20);
 
@@ -42,12 +43,12 @@ describe("turn.judge.v1 capture (switch on)", () => {
     expect(judgeCalls[0]!.options).toMatchObject({ maxTokens: 1024, inputTokenBudget: 12_800, thinkingMode: "disabled" });
     expect(judgeCalls[0]!.messages.at(-1)!.content).toContain("<first_user_message></first_user_message>");
     const payload = rawTurnPayload(db, turn.rawTurnId);
-    expect(payload.turn_judge).toMatchObject({ prompt_version: "turn.judge.v1", status: "judged", relation: null, feedback: null });
+    expect(payload.turn_judge).toMatchObject({ prompt_version: "turn.judge.v2", status: "judged", relation: null, feedback: null });
     expect(payload.turn_judge.input).toMatchObject({ taskEmpty: true, filedByRule: "first_turn" });
     const decision = memoryProperties(db, turn.l1MemoryId).internal_info.capture_decision;
     expect(decision).toMatchObject({
       status: "accepted",
-      prompt_version: "turn.judge.v1",
+      prompt_version: "turn.judge.v2",
       unverified_answer: false,
       turn_judge: { relation: null, feedback: null }
     });
@@ -107,7 +108,7 @@ describe("turn.judge.v1 capture (switch on)", () => {
     await service.runWorkerOnce(20);
 
     const input = rawTurnPayload(db, turn.rawTurnId).turn_judge.input;
-    expect(input).toMatchObject({ promptVersion: "turn.judge.v1", taskEmpty: true, inputPruned: true });
+    expect(input).toMatchObject({ promptVersion: "turn.judge.v2", taskEmpty: true, inputPruned: true });
     expect(input.inputTokens).toBeGreaterThan(0);
     expect(input).not.toHaveProperty("messages");
     expect(input).not.toHaveProperty("visible");
@@ -166,7 +167,7 @@ describe("turn.judge.v1 capture (switch on)", () => {
     });
   });
 
-  it("marks an L1 unverified only when the model says so and the turn has no tool result", async () => {
+  it("preserves the model's unverified answer alongside a verified tool observation", async () => {
     const unverified = (user: string) => ({
       relation: null,
       feedback: null,
@@ -205,13 +206,117 @@ describe("turn.judge.v1 capture (switch on)", () => {
     expect(generalMemory.internal_info.capture_decision.unverified_answer).toBe(true);
 
     const toolMemory = memoryProperties(db, withTool.l1MemoryId);
-    expect(toolMemory.info.evidence_status).toBe("verified");
+    expect(toolMemory.info).toMatchObject({
+      evidence_status: "provisional", evidence_status_scope: "tool_observation_only", policy_eligible: false
+    });
+    expect(toolMemory.internal_info.claims).toEqual([
+      expect.objectContaining({ source_role: "tool", tool_call_id: "call-1", evidence_status: "verified" }),
+      expect.objectContaining({ source_role: "agent", evidence_status: "provisional" })
+    ]);
     expect(toolMemory.internal_info.capture_decision.unverified_answer).toBe(true);
 
     // A question no longer becomes provisional by keyword.
     const questionMemory = memoryProperties(db, question.l1MemoryId);
     expect(questionMemory.info.evidence_status).toBeUndefined();
     expect(questionMemory.internal_info.capture_decision.original_evidence_status).toBeUndefined();
+  });
+
+  it("rebuilds a pending v1 input with provenance and keeps only supported evidence", async () => {
+    const query = "核对项目配置并记录结果";
+    const { llm, judgeCalls } = createTurnJudgeLlm({
+      "核对": [{ relation: null, feedback: null, reason: "r", user: null, l1: l1For(query, {
+        evidence: [
+          { quote: "port: 443", role: "tool", kind: "verified_tool_result" },
+          { quote: "file read denied", role: "tool", kind: "verified_tool_result" },
+          { quote: "/project-A/config.yaml", role: "tool", kind: "task_outcome" },
+          { quote: "recall-only result", role: "tool", kind: "verified_tool_result" },
+          { quote: "unpaired-result", role: "tool", kind: "verified_tool_result" },
+          { quote: "所有登录测试通过", role: "assistant", kind: "verified_tool_result" },
+          { quote: "所有登录测试通过", role: "assistant", kind: "task_outcome" }
+        ]
+      }) }]
+    });
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig() });
+    const session = service.openSession({
+      namespace: { source: "codex", profileId: "default", userId: "source-v2" },
+      workspacePath: "/project-A"
+    });
+    const completed = await service.completeTurn("t1", {
+      sessionId: session.sessionId, query, answer: "助手报告所有登录测试通过。",
+      toolCalls: [
+        { id: "read", name: "read_file", input: { path: "/project-A/config.yaml" } },
+        { id: "denied", name: "read_file", input: { path: "./relative" } },
+        { id: "recall", name: "mcp__memmy__memmy_memory_get", input: { path: "/unrelated/history" } },
+        { id: "missing", name: "read_file", output: "unpaired-result" }
+      ],
+      toolResults: [
+        { toolCallId: "denied", error: "file read denied", success: false },
+        { toolCallId: "recall", output: "recall-only result" },
+        { toolCallId: "read", output: "port: 443" }
+      ]
+    });
+    const stale = rawTurnPayload(db, completed.rawTurnId);
+    stale.turn_judge = {
+      prompt_version: "turn.judge.v1", status: "pending",
+      input: { promptVersion: "turn.judge.v1", messages: [{ role: "user", content: "stale v1 input" }], visible: {} }
+    };
+    db.db.prepare("UPDATE raw_turns SET message_payload_json = ? WHERE id = ?")
+      .run(JSON.stringify(stale), completed.rawTurnId);
+    await service.runWorkerOnce(20);
+
+    expect(judgeCalls).toHaveLength(1);
+    const messages = judgeCalls[0]!.messages;
+    expect(messages[0]!.content).toContain("Source and verification:");
+    expect(messages.at(-1)!.content).toContain('Source workspace: "/project-A"');
+    expect(messages.at(-1)!.content).toContain('Historical tool targets: ["/project-A/config.yaml"]');
+    expect(messages.at(-1)!.content).not.toMatch(/stale v1 input|recall-only result|unpaired-result/);
+    const stored = memoryProperties(db, completed.l1MemoryId);
+    expect(stored.info).toMatchObject({ evidence_status_scope: "tool_observation_only", policy_eligible: false });
+    expect(stored.internal_info.capture_decision).toMatchObject({ prompt_version: "turn.judge.v2", l1_evidence: [
+      expect.objectContaining({ quote: "port: 443", source_role: "tool" }),
+      expect.objectContaining({ quote: "file read denied", source_role: "tool" }),
+      expect.objectContaining({ quote: "所有登录测试通过", source_role: "assistant", kind: "task_outcome" })
+    ] });
+  });
+
+  it("keeps exact legacy tool quotes only when the complete rendered input reaches the model", async () => {
+    const { llm } = createTurnJudgeLlm();
+    const completeJson = llm.completeJson.bind(llm);
+    let trimmed = false;
+    llm.completeJson = async <T extends Record<string, unknown>>(messages: LlmMessage[], options: LlmCompletionOptions): Promise<T> => {
+      if (!messages[0]?.content.startsWith("Judge L1 and User Memory independently")) {
+        return completeJson(messages, options);
+      }
+      expect(messages.at(-1)!.content).toContain("actual tool output");
+      if (trimmed) {
+        options.onInputPrepared?.(messages.map(message => message.role === "user"
+          ? { ...message, content: message.content.replace("actual tool output", "[... input truncated ...]") } : message));
+      }
+      return { l1: { title: "Legacy result", summary: "Earlier check required follow-up.", evidence: [
+        { quote: "actual tool output", role: "tool", kind: "task_outcome" },
+        { quote: "Actual Tool Output", role: "tool", kind: "task_outcome" },
+        { quote: "/legacy/argument.txt", role: "tool", kind: "task_outcome" }
+      ] }, user: null } as unknown as T;
+    };
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig(false) });
+    const capture = (id: string) => service.completeTurn("t1", {
+      sessionId: openSession(service, id).sessionId,
+      query: "Inspect the legacy configuration", answer: "I checked the file.",
+      toolCalls: [{ id: "read", name: "read_file", input: { path: "/legacy/argument.txt" } }],
+      toolResults: [{ toolCallId: "read", output: "actual tool output" }]
+    });
+    const intactTurn = await capture("legacy-intact");
+    await service.runWorkerOnce(20);
+    expect(memoryProperties(db, intactTurn.l1MemoryId).internal_info.capture_decision.l1_evidence).toEqual([
+      { quote: "actual tool output", source_role: "tool", kind: "task_outcome" }
+    ]);
+
+    trimmed = true;
+    const trimmedTurn = await capture("legacy-trimmed");
+    await service.runWorkerOnce(20);
+    expect(memoryProperties(db, trimmedTurn.l1MemoryId).internal_info.capture_decision).toMatchObject({
+      status: "accepted", policy_eligible: false, l1_evidence: []
+    });
   });
 
   it("no longer forces L1 for an ordinary tool result", async () => {

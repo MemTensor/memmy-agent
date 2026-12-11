@@ -187,6 +187,24 @@ describe("turnJudgeToolText", () => {
     expect(text).toContain("END11");
     expect(text).toContain("[... input truncated ...]");
   });
+
+  it("does not retain tool evidence from the middle removed by the input budget", () => {
+    const output = `visible head ${"x".repeat(900)} omitted quote ${"y".repeat(900)} visible tail`;
+    const built = buildTurnJudgeMessages(judgeInput({
+      toolCalls: [{ id: "read", name: "read_file", input: { path: "/repo/input-only" } }],
+      provenance: {
+        sourceWorkspace: "/repo", toolTargetPaths: ["/repo/input-only"],
+        toolResults: [{ callId: "read", callIndex: 0, output }]
+      }
+    }));
+    const answer = structuredClone(validAnswer);
+    answer.l1.evidence = ["visible head", "omitted quote", "visible tail", "/repo/input-only", "input truncated"]
+      .map(quote => ({ quote, role: "tool", kind: "verified_tool_result" }));
+    const parsed = parseTurnJudgment(answer, { ...parseContext, visible: built.visible });
+    expect(built.messages.at(-1)!.content).toContain("[... input truncated ...]");
+    expect(parsed.l1?.evidence.map(item => item.quote)).toEqual(["visible head", "visible tail"]);
+    expect(built.inputTokens).toBe(totalTokens(built.messages));
+  });
 });
 
 describe("alignQuote", () => {
