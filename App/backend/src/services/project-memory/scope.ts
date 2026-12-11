@@ -36,19 +36,26 @@ function workspaceFolders() {
 }
 
 export class ProjectMemoryScope {
+  private collaborationWorkspaces?: (account: string) => ReadonlyMap<string, string>;
+
   constructor(private db: DatabaseSync) {}
 
+  setCollaborationWorkspaces(read: (account: string) => ReadonlyMap<string, string>) {
+    this.collaborationWorkspaces = read;
+  }
+
   bindings(account: string, project: string) {
+    this.syncCollaborationWorkspaces(account, this.collaborationWorkspaces ? workspaceFolders() : undefined);
     const rows = this.db.prepare("SELECT kind, location FROM project_memory_bindings WHERE account=? AND project=? ORDER BY location").all(account, project);
-    const locations = (kind: string) => rows.filter(row => row.kind === kind).map(row => String(row.location));
-    return { project_id: project, workspace_ids: locations("workspace"), folder_paths: locations("folder") };
+    const locations = (...kinds: string[]) => [...new Set(rows.filter(row => kinds.includes(String(row.kind))).map(row => String(row.location)))];
+    return { project_id: project, workspace_ids: locations("workspace", "collab_workspace"), folder_paths: locations("folder") };
   }
 
   replace(account: string, project: string, workspaces: string[], folders: string[]) {
     const requested = { workspace: new Set(workspaces), folder: new Set(folders.map(canonical)) };
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const rows = this.db.prepare("SELECT binding_id, kind, location FROM project_memory_bindings WHERE account=? AND project=?").all(account, project);
+      const rows = this.db.prepare("SELECT binding_id, kind, location FROM project_memory_bindings WHERE account=? AND project=? AND kind IN ('workspace','folder')").all(account, project);
       for (const row of rows) {
         if (!requested[row.kind as keyof typeof requested].has(String(row.location))) {
           this.db.prepare("DELETE FROM project_memory_bindings WHERE binding_id=?").run(Number(row.binding_id));
@@ -88,19 +95,45 @@ export class ProjectMemoryScope {
       .get(account, s.source, s.conversation_id);
   }
 
+  private syncCollaborationWorkspaces(account: string, registry?: ReadonlyMap<string, string>) {
+    if (!registry || !this.collaborationWorkspaces) return;
+    const current = this.collaborationWorkspaces(account);
+    const rows = this.db.prepare("SELECT binding_id, project, location FROM project_memory_bindings WHERE account=? AND kind='collab_workspace'").all(account);
+    const stored = new Map(rows.map(row => [String(row.project), String(row.location)]));
+    const obsolete = rows.filter(row => !registry.has(String(row.location)) || current.get(String(row.project)) !== row.location);
+    const added = [...current].filter(([project, workspace]) => registry.has(workspace) && stored.get(project) !== workspace);
+    if (!obsolete.length && !added.length) return;
+
+    // Keep binding IDs stable so turns in progress retain their original scope.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const remove = this.db.prepare("DELETE FROM project_memory_bindings WHERE binding_id=?");
+      for (const row of obsolete) remove.run(Number(row.binding_id));
+      const insert = this.db.prepare("INSERT OR IGNORE INTO project_memory_bindings(account,project,kind,location) VALUES(?,?,'collab_workspace',?)");
+      for (const [project, workspace] of added) insert.run(account, project, workspace);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   private matchesLocation(account: string, session: NonNullable<ReturnType<ProjectMemoryScope["location"]>>) {
+    let registry = this.collaborationWorkspaces ? workspaceFolders() : undefined;
+    this.syncCollaborationWorkspaces(account, registry);
     const bindings = this.db.prepare("SELECT binding_id, project, kind, location FROM project_memory_bindings WHERE account=? ORDER BY project,binding_id").all(account);
     if (!bindings.length) return [];
     const folders: string[] = session.folder ? [String(session.folder)] : JSON.parse(String(session.workspace_roots ?? "[]"));
     const workspaceOnly = !folders.length && !!session.workspace;
-    const registry = workspaceOnly || bindings.some(row => row.kind === "workspace") ? workspaceFolders() : undefined;
+    if (workspaceOnly || bindings.some(row => row.kind === "workspace")) registry ??= workspaceFolders();
     if (workspaceOnly) {
       const root = registry?.get(String(session.workspace));
       if (root) folders.push(root);
     }
     return bindings.filter(row => {
-      if (row.kind === "workspace" && session.workspace === row.location) return true;
-      const folder = row.kind === "workspace" ? registry?.get(String(row.location)) : String(row.location);
+      const isWorkspace = row.kind === "workspace" || row.kind === "collab_workspace";
+      if (isWorkspace && session.workspace === row.location) return true;
+      const folder = isWorkspace ? registry?.get(String(row.location)) : String(row.location);
       return folder && folders.some(cwd => contains(folder, cwd));
     });
   }
