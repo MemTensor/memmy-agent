@@ -89,6 +89,7 @@ const KnowledgePage = lazy(() => import("../pages/knowledge-page.js").then(({ Kn
 const CollabPage = lazy(() => import("../pages/collab-page.js").then(({ CollabPage }) => ({ default: CollabPage })));
 const SettingsPage = lazy(() => import("../pages/settings-page.js").then(({ SettingsPage }) => ({ default: SettingsPage })));
 const ToolsPage = lazy(() => import("../pages/tools-page.js").then(({ ToolsPage }) => ({ default: ToolsPage })));
+const SchedulesPage = lazy(() => import("../pages/schedules-page.js").then(({ SchedulesPage }) => ({ default: SchedulesPage })));
 
 function readWorkspaceGuidanceOverlay(step: DeferredGuidanceStep | null): Extract<DeferredGuidanceStep, "product_tour" | "nickname"> | null {
   return step === "product_tour" || step === "nickname" ? step : null;
@@ -458,6 +459,8 @@ function renderRoute(path: AppRoutePath, creditsEnabled: boolean) {
       return <OnboardingPage />;
     case "/tools":
       return <ToolsPage />;
+    case "/schedules":
+      return <SchedulesPage />;
     case "/memory":
       return creditErrorScenario() === "memory" ? <CreditsMemoryPausedPage /> : <MemoryPage />;
     case "/knowledge":

@@ -12,6 +12,7 @@ const ROUTE_PAGE_TITLES: Record<AppRoutePath, string> = {
   "/api-key-optional": "API Key Optional Models",
   "/onboarding": "Onboarding",
   "/main": "Home",
+  "/schedules": "Schedules",
   "/pet": "Pet",
   "/tools": "Tools",
   "/memory": "Memory",
