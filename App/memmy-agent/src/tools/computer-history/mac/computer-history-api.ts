@@ -39,6 +39,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import timers from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { ApplicationIconReader } from "./application-icon.js";
 import { WindowsApplicationIconReader } from "../win/application-icon.js";
@@ -210,6 +211,7 @@ interface SegmentState {
 export type ObservationState = "running" | "paused" | "stopped" | "stopping" | "failed";
 
 const SEGMENT_DURATION_MS = 10 * 60 * 1000;
+const PERMISSION_START_RETRY_MS = 500;
 const RECORDER_RECONNECT_DELAYS_MS = [500, 1_500, 5_000] as const;
 const RECORDER_RECONNECT_STABLE_MS = 60_000;
 const RECORDER_EXIT_DRAIN_MS = 1_000;
@@ -428,8 +430,10 @@ function recorderUserStopReason(file: string, startedAtByte: number): string | n
   } catch { return null; }
 }
 
-function isHistoryStreamDisconnect(message: string): boolean {
-  return /(?:^|\n)Memmy (?:Computer (?:History stream disconnected unexpectedly|Use\.app closed the History connection)|Windows History stream disconnected unexpectedly)\.(?:\r?$)/m.test(message);
+function isRetryableHistoryConnectionFailure(message: string): boolean {
+  if (computerHistoryPermissionError(message)) return false;
+  return /(?:^|\n)Memmy (?:Computer (?:History stream disconnected unexpectedly|Use\.app closed the History connection)|Windows History stream disconnected unexpectedly)\.(?:\r?$)/m.test(message)
+    || /(?:^|\n)(?:human history recording failed: )?Timed out waiting for (?:the Memmy-owned native agent|Memmy Computer Use\.app agent to start)\.(?:\r?$)/m.test(message);
 }
 
 /** Whether the summary on disk has already been written by the model. */
@@ -519,7 +523,7 @@ export class ComputerHistoryDemoService {
   private readonly markdownCache = new Map<string, Map<string, CachedEntry>>();
   private permissions: HistoryPermissions | undefined;
   private readonly permissionReader: typeof readHistoryPermissions;
-  private permissionStartVersion = 0;
+  private permissionStart: AbortController | null = null;
   private readonly weChatConsent: WeChatHistoryConsentStore;
   private weChatPollTimer: ReturnType<typeof setInterval> | null = null;
   private weChatPollInFlight = false;
@@ -690,8 +694,7 @@ export class ComputerHistoryDemoService {
       return;
     }
     if (intent !== "running") return;
-    try { await this.startObservationWithPermissions(); }
-    catch (error) { this.failObservation(error instanceof Error ? error.message : String(error)); }
+    await this.startWithPermissionPreflight(false, true);
   }
 
   private saveRecordingIntent(state: "running" | "paused" | "stopped"): void {
@@ -1698,13 +1701,8 @@ export class ComputerHistoryDemoService {
       this.clearLiveSummaryTimer();
       this.clearRotationTimer();
       this.clearWeChatPolling();
-      const message = segment.output.trim() || `recorder exited with code ${code}`;
-      if (!isHistoryStreamDisconnect(message) || computerHistoryPermissionError(message)) {
-        this.observationError = message;
-        this.observationState = "failed";
-      }
-      // Exit can precede the last stderr chunk. Keep this child's output until
-      // close before deciding whether the native socket failure is retryable.
+      // Exit can precede the last stderr chunk. Keep capture health in
+      // reconnecting until close (or the drain limit) gives us a diagnosis.
       // A user transition can cancel this wait immediately: the writer exited,
       // so Stop/Pause need not wait for an inherited stdout/stderr descriptor.
       const version = this.recorderReconnectVersion;
@@ -1718,7 +1716,7 @@ export class ComputerHistoryDemoService {
         cancel();
         if (version !== this.recorderReconnectVersion || this.shuttingDown || this.segment?.child !== child) return;
         const completeMessage = segment.output.trim() || `recorder exited with code ${code}`;
-        if (!stopReason && isHistoryStreamDisconnect(completeMessage) && !computerHistoryPermissionError(completeMessage)) {
+        if (!stopReason && isRetryableHistoryConnectionFailure(completeMessage)) {
           this.scheduleRecorderReconnect(segment, completeMessage);
         } else {
           if (stopReason) this.saveRecordingIntent("stopped");
@@ -1872,8 +1870,19 @@ export class ComputerHistoryDemoService {
     const current = () => version === this.recorderReconnectVersion && !this.shuttingDown
       && this.observationState === "running" && this.segment === previous && !previous.child;
     if (!current()) return;
-    const permissions = await this.checkPermissions();
+    let permissions: HistoryPermissions;
+    try {
+      permissions = await this.readPermissions();
+    } catch (error) {
+      if (!current()) return;
+      const message = error instanceof Error ? error.message : String(error);
+      if (!isRetryableHistoryConnectionFailure(message)) throw error;
+      // Replacement permission probes spend the same reconnect budget as recorder exits.
+      this.scheduleRecorderReconnect(previous, message);
+      return;
+    }
     if (!current()) return;
+    this.permissions = permissions;
     if (!permissions.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
     if (!permissions.accessibility || !permissions.inputMonitoring) {
       void this.finalizeSegment(previous);
@@ -2406,13 +2415,17 @@ export class ComputerHistoryDemoService {
   }
 
   async checkPermissions(): Promise<HistoryPermissions> {
-    // Windows UI Automation needs a signed-in desktop, but no TCC-style grant.
-    // The app's recording confirmation remains the explicit consent boundary.
-    const status = isWindows11()
-      ? { supported: true, accessibility: true, inputMonitoring: true }
-      : await this.permissionReader();
+    const status = await this.readPermissions();
     this.permissions = status;
     return status;
+  }
+
+  private async readPermissions(): Promise<HistoryPermissions> {
+    // Windows UI Automation needs a signed-in desktop, but no TCC-style grant.
+    // The app's recording confirmation remains the explicit consent boundary.
+    return isWindows11()
+      ? { supported: true, accessibility: true, inputMonitoring: true }
+      : this.permissionReader();
   }
 
   async openPermission(permission: HistoryPermission, mode: "request" | "settings" = "settings"): Promise<HistoryPermissions> {
@@ -2423,21 +2436,55 @@ export class ComputerHistoryDemoService {
   }
 
   /** Missing consent is an onboarding state, before creating any recording. */
-  async startObservationWithPermissions(resume = false): Promise<ComputerHistorySnapshot> {
-    this.assertNativeRecordingCompatibility();
-    const version = ++this.permissionStartVersion;
-    const status = await this.checkPermissions();
-    if (version !== this.permissionStartVersion || this.shuttingDown) return this.snapshot();
-    if (!status.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
-    if (!status.accessibility || !status.inputMonitoring) {
-      this.observationError = null;
-      if (this.observationState === "failed") {
-        if (this.segment) void this.finalizeSegment(this.segment);
-        this.completeObservationStop();
+  startObservationWithPermissions(resume = false): Promise<ComputerHistorySnapshot> {
+    return this.startWithPermissionPreflight(resume);
+  }
+
+  private async startWithPermissionPreflight(resume: boolean, restoring = false): Promise<ComputerHistorySnapshot> {
+    if (this.shuttingDown) return this.snapshot();
+    this.cancelPermissionStart();
+    const request = new AbortController();
+    this.permissionStart = request;
+    try {
+      this.assertNativeRecordingCompatibility();
+      let status: HistoryPermissions;
+      try {
+        status = await this.readPermissions();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (request.signal.aborted || !isRetryableHistoryConnectionFailure(message)) throw error;
+        await timers.setTimeout(PERMISSION_START_RETRY_MS, undefined, { signal: request.signal });
+        if (request.signal.aborted) return this.snapshot();
+        status = await this.readPermissions();
       }
+      // Stop, pause, shutdown or a newer start may have superseded the probe.
+      if (request.signal.aborted) return this.snapshot();
+      this.permissions = status;
+      if (!status.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
+      if (!status.accessibility || !status.inputMonitoring) {
+        this.observationError = null;
+        if (this.observationState === "failed") {
+          if (this.segment) void this.finalizeSegment(this.segment);
+          this.completeObservationStop();
+        }
+        return this.snapshot();
+      }
+      return resume ? this.resumeObservation() : this.startObservation();
+    } catch (error) {
+      if (request.signal.aborted) return this.snapshot();
+      if (!restoring) throw error;
+      this.failObservation(error instanceof Error ? error.message : String(error));
       return this.snapshot();
+    } finally {
+      if (this.permissionStart === request) this.permissionStart = null;
     }
-    return resume ? this.resumeObservation() : this.startObservation();
+  }
+
+  private cancelPermissionStart(): boolean {
+    const request = this.permissionStart;
+    this.permissionStart = null;
+    request?.abort();
+    return request !== null;
   }
 
   private assertNativeRecordingCompatibility(): void {
@@ -2499,13 +2546,12 @@ export class ComputerHistoryDemoService {
     if (this.recorderTransition || this.shuttingDown) {
       throw new ComputerHistoryApiError(409, "Computer History is finishing a recorder transition");
     }
-    const drainingExit = this.recorderExitDrain !== null;
-    if (this.observationState !== "running" && !(drainingExit && this.observationState === "failed")) {
+    if (this.observationState !== "running") {
       throw new ComputerHistoryApiError(409, "Computer History is not running");
     }
     this.browserAuthoritySuspended = true;
     this.clearBrowserAuthority();
-    ++this.permissionStartVersion;
+    this.cancelPermissionStart();
     this.cancelRecorderReconnect();
     this.clearLiveSummaryTimer();
     this.clearRotationTimer();
@@ -2547,7 +2593,7 @@ export class ComputerHistoryDemoService {
   async stopObservation(): Promise<ComputerHistorySnapshot> {
     this.browserAuthoritySuspended = true;
     this.clearBrowserAuthority();
-    ++this.permissionStartVersion;
+    const canceledStart = this.cancelPermissionStart();
     this.cancelRecorderReconnect();
     // A stop also waits for an in-flight pause/rotation to release its child.
     // Concurrent stops share that work instead of clearing each other's state.
@@ -2555,7 +2601,9 @@ export class ComputerHistoryDemoService {
     if (transitioning && this.observationState !== "stopped") this.observationState = "stopping";
     while (this.recorderTransition) await this.recorderTransition;
     if (this.observationState === "stopped") {
-      if (transitioning) return this.snapshot();
+      // Stop must revoke a restored running intent even before a recorder exists.
+      if (canceledStart && !this.shuttingDown) this.saveRecordingIntent("stopped");
+      if (canceledStart || transitioning) return this.snapshot();
       throw new ComputerHistoryApiError(409, "Computer History is not running");
     }
     // Explicitly switching History off also switches its optional reader off.
@@ -2582,8 +2630,8 @@ export class ComputerHistoryDemoService {
 
   /** Called when the desktop app exits: recording does not outlive the app. */
   async shutdown(): Promise<void> {
-    ++this.permissionStartVersion;
     this.shuttingDown = true;
+    this.cancelPermissionStart();
     this.browserHistoryBridge?.close();
     this.browserHistoryBridge = null;
     this.browserAuthoritySuspended = true;

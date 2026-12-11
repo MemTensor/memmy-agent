@@ -172,6 +172,7 @@ describe("recorder transition ordering", () => {
     await vi.advanceTimersByTimeAsync(0);
     service.startObservation();
     state.children[1].exit();
+    state.children[1].emit("close", 0);
     expect(service.snapshot().observation.state).toBe("failed");
   });
 
@@ -179,6 +180,7 @@ describe("recorder transition ordering", () => {
     service.startObservation();
     writeStop("helper_exit:1");
     state.children[0].exit(code);
+    state.children[0].emit("close", code);
     expect(service.snapshot().observation.state).toBe("failed");
   });
 
@@ -186,6 +188,7 @@ describe("recorder transition ordering", () => {
     service.startObservation();
     writeStop("stop_hotkey");
     state.children[0].exit(1);
+    state.children[0].emit("close", 1);
     expect(service.snapshot().observation.state).toBe("failed");
   });
 
