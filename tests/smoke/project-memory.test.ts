@@ -11,6 +11,7 @@ import { ProjectMemoryService } from "../../App/backend/src/services/project-mem
 import { openRuntimeSession } from "../../Memory/src/agent-source/integration/workspace-bridge/runtime.js";
 import { listenMemoryHttpServer, closeMemoryHttpServer } from "../../Memory/src/server/http.js";
 import { DesktopProjectMemory } from "../../Memory/src/server/project-memory.js";
+import { runCommand } from "../../Memory/src/cli/commands.js";
 import { RETRIEVAL_FILTER_PROMPT } from "../../Memory/src/algorithm/plugin-algorithms.js";
 import type { LlmClient, LlmCompletionOptions, LlmMessage } from "../../Memory/src/model/types.js";
 import { createMemoryServiceFixture, LEGACY_TEST_CONFIG } from "../../Memory/tests/fixtures/memory-service-fixture.js";
@@ -398,5 +399,125 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     expect((await post("turns/readonly/complete", { ...readOnly, answer })).projectMemory).toBeUndefined();
   } finally {
     await closeMemoryHttpServer(server); await desktop.close(); await mock.close(); state.close();
+  }
+}, 30000);
+
+it("routes CLI add and get by workspace, gives a registered session priority, and retries the cloud write", async () => {
+  const { service, root } = fixture.createTestService({ config: LEGACY_TEST_CONFIG });
+  const state = createAppStateStore({ databasePath: join(root, "desktop.db") });
+  const gateway = Fastify();
+  const desktop = Fastify();
+  const submissions: Record<string, unknown>[] = [];
+  const reads: string[] = [];
+  let offline = false;
+  gateway.post("/api/memmy/project-memory/add", (request, reply) => {
+    submissions.push(request.body as Record<string, unknown>);
+    if (offline) return reply.code(503).send({ code: 503, message: "offline" });
+    return { code: 0, data: { task_id: `task-${submissions.length}`, status: "running" } };
+  });
+  gateway.get("/api/memmy/project-memory/submissions/:id", () => ({ code: 0, data: { status: "not_accepted" } }));
+  gateway.get("/api/memmy/project-memory/items/:id", request => {
+    const { id } = request.params as { id: string };
+    const { project_id } = request.query as { project_id: string };
+    reads.push(project_id);
+    const kind = id.includes("_") ? id.split("_")[0] : "episode";
+    return { code: 0, data: { project_id, memory_id: id, kind, content: { topic_summary: "Project detail" } } };
+  });
+  const gatewayUrl = await gateway.listen({ host: "127.0.0.1", port: 0 });
+  vi.stubEnv("MEMMY_PROJECT_MEMORY_GATEWAY_URL", gatewayUrl);
+  const projects = new ProjectMemoryService(state.db, () => ({ id: "account", credential: "test-only" }),
+    createHttpCloudClient({ baseUrl: gatewayUrl }));
+  registerProjectMemoryRoutes(desktop, { services: { projectMemory: projects } as never,
+    async authenticateRuntimeToken(req, reply) {
+      if (req.headers["x-memmy-local-token"] !== "local-test") await reply.code(401).send();
+    }
+  });
+  const desktopUrl = await desktop.listen({ host: "127.0.0.1", port: 0 });
+  const config = join(root, "desktop-runtime.json");
+  writeFileSync(config, JSON.stringify({ baseUrl: desktopUrl, localToken: "local-test" }));
+  vi.stubEnv("MEMMY_RUNTIME_CONFIG_PATH", config);
+  const { url, server } = await listenMemoryHttpServer({ service, apiKey: "memory-test", port: 0, startAgentSourceAutomation: false });
+  const cli = (...argv: string[]) => runCommand({
+    argv: [...argv, "--url", url, "--token", "memory-test", "--user-id", "cli-test"]
+  });
+  try {
+    const bound = join(root, "repository");
+    const sibling = join(root, "repository-old");
+    mkdirSync(bound);
+    mkdirSync(sibling);
+    projects.scope.replace("account", "project-a", [], [bound]);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(bound);
+    try {
+      expect(await cli("add", "A fact saved from the working directory")).toMatchObject({
+        memoryLayer: "L1", id: expect.any(String),
+        projectMemory: { submissions: [expect.objectContaining({ project_id: "project-a", task_id: "task-1" })] }
+      });
+    } finally {
+      cwd.mockRestore();
+    }
+    expect(submissions[0]).toMatchObject({
+      project_ids: ["project-a"],
+      messages: [{ role: "user", content: "A fact saved from the working directory" }]
+    });
+    expect(submissions[0]).not.toHaveProperty("cwd");
+
+    const localOnly = await cli("add", "A fact from an unbound directory", "--workspace-path", sibling) as { id: string };
+    expect(localOnly).toMatchObject({ memoryLayer: "L1", id: expect.any(String) });
+    expect(localOnly).not.toHaveProperty("projectMemory");
+    const open = (name: string, workspace: string) => cli("session", "open", "--source", "codex",
+      "--session-id", name, "--workspace-path", workspace) as Promise<{ sessionId: string }>;
+    const outside = await open("outside", sibling);
+    const outsideResult = await cli("add", "Use the unbound session workspace", "--session-id", outside.sessionId,
+      "--workspace-path", bound);
+    expect(outsideResult).not.toHaveProperty("projectMemory");
+    expect(submissions).toHaveLength(1);
+
+    const inside = await open("inside", bound);
+    offline = true;
+    const saved = await cli("add", "Use the bound session workspace", "--session-id", inside.sessionId,
+      "--workspace-path", sibling);
+    expect(saved).toMatchObject({ id: expect.any(String), memoryLayer: "L1",
+      projectMemory: { submissions: [expect.objectContaining({ status: "acceptance_unknown" })] } });
+    expect(submissions[1]).toMatchObject({ source: "codex", conversation_id: `codex:${inside.sessionId}` });
+    expect(state.db.prepare("SELECT count(*) AS count FROM project_memory_submissions WHERE request IS NOT NULL").get()?.count).toBe(1);
+    offline = false;
+    state.db.exec("UPDATE project_memory_submissions SET retry_at=0 WHERE request IS NOT NULL");
+    await projects.retryPending();
+    expect(submissions).toHaveLength(3);
+    expect(submissions[2]).toEqual(submissions[1]);
+    expect(state.db.prepare("SELECT count(*) AS count FROM project_memory_submissions WHERE request IS NOT NULL").get()?.count).toBe(0);
+
+    expect(await cli("get", localOnly.id, "--workspace-path", bound)).toContain("A fact from an unbound directory");
+    expect(reads).toEqual([]);
+    const localGet = vi.spyOn(service, "getMemory");
+    const detail = { project_id: "project-a", memory_id: "topic_1", kind: "topic", content: { topic_summary: "Project detail" } };
+    const boundCwd = vi.spyOn(process, "cwd").mockReturnValue(bound);
+    try {
+      for (const kind of ["topic", "decision", "experience", "timeline"]) {
+        const id = `${kind}_1`;
+        expect(await cli("get", id)).toEqual({ ...detail, memory_id: id, kind });
+      }
+    } finally {
+      boundCwd.mockRestore();
+    }
+    expect(await cli("get", "project:project-a:topic_1", "--session-id", inside.sessionId, "--workspace-path", sibling)).toEqual(detail);
+    await expect(cli("get", "topic_1", "--workspace-path", sibling)).rejects.toThrow("Project memory unavailable");
+    await expect(cli("get", "topic_1", "--session-id", outside.sessionId, "--workspace-path", bound)).rejects.toThrow("Project memory unavailable");
+    await expect(cli("get", "project:other:topic_1", "--workspace-path", bound)).rejects.toThrow("Project memory unavailable");
+    expect(localGet).not.toHaveBeenCalled();
+    expect(reads).toEqual(Array(5).fill("project-a"));
+
+    await expect(cli("get", "memory_missing", "--workspace-path", bound)).rejects.toThrow("memory not found");
+    expect(localGet).toHaveBeenCalledOnce();
+    expect(reads).toHaveLength(5);
+    const episodeId = "9f9a1916-ec2d-42ee-8c01-c8b5c3626b55";
+    expect(await cli("get", episodeId, "--workspace-path", bound)).toEqual({ ...detail, memory_id: episodeId, kind: "episode" });
+    expect(reads).toEqual(Array(6).fill("project-a"));
+    localGet.mockRestore();
+  } finally {
+    await closeMemoryHttpServer(server);
+    await desktop.close();
+    await gateway.close();
+    state.close();
   }
 }, 30000);

@@ -15,6 +15,7 @@ API shape:
 - the CLI sends a JSON body;
 - `content` is required;
 - `layer`, `title`, `tags`, `source`, `sessionId`, and `turnId` are optional;
+- A bound workspace also saves the entry to project memory. The CLI uses the session workspace when available and the working directory otherwise.
 - installed agent skills should always pass `--source <agent-source>`;
 - `--tags` is parsed as a comma-separated string array.
 
@@ -39,6 +40,7 @@ Common flags:
 - `--source <text>`
 - `--session-id <id>`
 - `--turn-id <id>`
+- `--workspace-path <path>`
 
 Example:
 

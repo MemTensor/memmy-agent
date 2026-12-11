@@ -161,14 +161,16 @@ describe("memmy CLI command map", () => {
       path: "/api/v1/memory/add",
       body: {
         content: "remember this",
-        source: "manual"
+        source: "manual",
+        workspacePath: process.cwd()
       }
     },
     {
       name: "get",
       argv: ["get", "mem_l1_1"],
       method: "GET",
-      path: "/api/v1/memory/mem_l1_1"
+      path: "/api/v1/memory/mem_l1_1",
+      query: { workspacePath: process.cwd() }
     },
     {
       name: "delete",

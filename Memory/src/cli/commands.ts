@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import {
   hasOption,
   isRecord,
@@ -224,6 +225,7 @@ async function buildMemorySearchRequest(args: string[], parsed: ParsedArgs): Pro
 
 async function addMemoryRequest(args: string[], parsed: ParsedArgs): Promise<CliRequest> {
   const content = optionString(parsed.options, "content") ?? args[0];
+  const workspace = optionString(parsed.options, "workspace-path");
   return {
     method: "POST",
     path: "/memory/add",
@@ -234,16 +236,24 @@ async function addMemoryRequest(args: string[], parsed: ParsedArgs): Promise<Cli
       tags: stringArrayOption(parsed, "tags"),
       source: optionString(parsed.options, "source"),
       sessionId: optionString(parsed.options, "session-id"),
-      turnId: optionString(parsed.options, "turn-id")
-    })
+      turnId: optionString(parsed.options, "turn-id"),
+      workspacePath: workspace ? resolve(workspace) : undefined
+    }, body => { body.workspacePath ??= process.cwd(); })
   };
 }
 
 function getMemoryRequest(args: string[], parsed: ParsedArgs): CliRequest {
   const id = optionString(parsed.options, "id") ?? args[0];
+  const workspace = optionString(parsed.options, "workspace-path");
   return {
     method: "GET",
-    path: `/memory/${encodeURIComponent(requireValue("id", id))}`
+    path: `/memory/${encodeURIComponent(requireValue("id", id))}`,
+    query: {
+      workspacePath: workspace ? resolve(workspace) : process.cwd(),
+      sessionId: optionString(parsed.options, "session-id"),
+      turnId: optionString(parsed.options, "turn-id"),
+      projectSource: optionString(parsed.options, "source")
+    }
   };
 }
 

@@ -1314,6 +1314,11 @@ export class MemoryService {
     return { ...turn, source: this.requireSession(turn.sessionId).source };
   }
 
+  storedSessionForProjectMemory(sessionId?: string): Pick<SessionRecord, "source" | "workspacePath"> | undefined {
+    const session = sessionId ? this.repos.runtime.getSession(sessionId) : undefined;
+    return session && { source: session.source, workspacePath: session.workspacePath };
+  }
+
   private projectEnvironmentScanEnabled(): boolean {
     return this.mode !== "cloud" &&
       this.memoryAddEnabled() &&
@@ -4336,7 +4341,7 @@ export class MemoryService {
     }
   }
 
-  private assertMemorySearchEnabled(): void {
+  assertMemorySearchEnabled(): void {
     if (!this.memorySearchEnabled()) {
       throw new MemoryServiceError("forbidden", "memory search is disabled by config");
     }

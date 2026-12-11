@@ -248,3 +248,45 @@ it("reads a topic page and direct details forwarded by the authorized gateway", 
   gateway.mockResolvedValueOnce({ ...topic, id: "other" });
   await expect(svc.item(svc.account(), "A", topic.id)).rejects.toThrow();
 });
+
+it("reads exact IDs from the bound workspace without creating a session or widening the existing turn scope", async () => {
+  bind("A");
+  bind("B", ["/other"]);
+  const input = { source: "codex", cwd: "/work/repo/src", memory_id: "opaque-id" };
+  const item = { project_id: "A", memory_id: input.memory_id, kind: "message", content: "Evidence" };
+  gateway.mockResolvedValueOnce(item);
+  const fromFolder = await post("read/workspace", input);
+  expect(fromFolder.statusCode).toBe(200);
+  expect(fromFolder.json()).toEqual(item);
+  expect(gateway.mock.lastCall?.[2]).toBe("items/opaque-id?project_id=A");
+  expect(db.prepare("SELECT count(*) AS count FROM project_memory_sessions").get()?.count).toBe(0);
+
+  gateway.mockClear();
+  expect((await post("read/workspace", { ...input, cwd: "/work/repo-old" })).statusCode).toBe(404);
+  expect((await post("read/workspace", { ...input, project_id: "B" })).statusCode).toBe(404);
+  expect(gateway).not.toHaveBeenCalled();
+
+  gateway.mockResolvedValueOnce(projectMemory([], [{
+    project_id: "A", message_id: input.memory_id, conversation_id: "source-1", content: "Evidence"
+  }]));
+  await post("search", query);
+  gateway.mockResolvedValueOnce({ ...item, conversation_key: "source-1" });
+  const fromTurn = await post("read/workspace", { ...input, conversation_id: query.conversation_id, turn_id: query.turn_id, cwd: "/other" });
+  expect(fromTurn.statusCode).toBe(200);
+  expect(gateway.mock.lastCall?.[2]).toBe("items/opaque-id?project_id=A&source_conversation_id=source-1&kind=message");
+  expect((await post("read/workspace", { ...input, conversation_id: query.conversation_id, turn_id: query.turn_id,
+    cwd: "/other", project_id: "B" })).statusCode).toBe(404);
+});
+
+it("returns a conflict for an ID in two bound projects and respects a binding revoked during the read", async () => {
+  bind("A"); bind("B");
+  const input = { source: "codex", cwd: "/work/repo", memory_id: "topic_1" };
+  const item = (id: string) => ({ project_id: id, memory_id: input.memory_id, kind: "topic", content: { topic_name: id } });
+  gateway.mockResolvedValueOnce(item("A")).mockResolvedValueOnce(item("B"));
+  expect((await post("read/workspace", input)).statusCode).toBe(409);
+  gateway.mockImplementationOnce(async () => {
+    bind("A", []);
+    return item("A");
+  });
+  expect((await post("read/workspace", { ...input, project_id: "A" })).statusCode).toBe(404);
+});
