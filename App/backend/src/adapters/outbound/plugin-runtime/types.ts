@@ -12,6 +12,7 @@ export interface PluginHostServiceCall {
   conversationId: string;
   /** Exact Agent preset selected for the conversation turn, when available. */
   modelPreset?: string;
+  billingTurn?: CapabilityCall["billingTurn"];
   service: string;
   input: unknown;
   deadline?: string;

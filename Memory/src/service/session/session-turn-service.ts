@@ -1,10 +1,13 @@
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
 import { turnMigrationMemoryIds } from "../../storage/memory-relations.js";
+import { episodeTitleMeta } from "../episode-title/episode-title-service.js";
+import { matchesGeneratedLanguage } from "../../algorithm/generated-language.js";
 import { EpisodeSelectionRequired, selectionInput, selectionKey, selectEpisode, type EpisodeSelectionContext, type EpisodeSelectionResult } from "./episode-selection.js";
 import {
   captureTurnSteps,
   classifyIntent,
+  steeredPromptLanguage,
   classifyTurnFeedback,
   classifyTurnRelation,
   classifyTurnRelationWithLlm,
@@ -115,6 +118,13 @@ type SessionTurnDependencies = {
   readonly skillLlm: LlmClient;
   synthesizeDecisionRepairDraft: SynthesizeDecisionRepairDraft;
 } & Record<string, any>;
+interface LegacyCaptureRow {
+  id: string;
+  session_id: string | null;
+  user_id: string;
+  payload_json: string;
+  created_at: string;
+}
 type CompleteTurnResponse = TurnCompletionResult;
 type EndTopicDecision = TurnRelationDecision & { relation: "end_topic" };
 interface EpisodeTurnRoute { episode: EpisodeRecord; endTopicDecision?: EndTopicDecision; }
@@ -509,7 +519,7 @@ export class SessionTurnService {
 
   constructor(private readonly deps: SessionTurnDependencies) {}
 
-  private selectionScope?: { context: EpisodeSelectionContext; results: Map<string, EpisodeSelectionResult>; selectedEpisodeId?: string };
+  private selectionScope?: { context: EpisodeSelectionContext; results: Map<string, EpisodeSelectionResult>; selectedEpisodeId?: string; deferTitleUntilBound?: boolean };
 
   private async writeTransaction<T>(operation: () => T, signal?: AbortSignal): Promise<T> {
     if (this.deps.writeTransaction) return this.deps.writeTransaction(operation, signal);
@@ -565,73 +575,174 @@ export class SessionTurnService {
 
   // One-time data conversion, not a worker or public-interface replay. Legacy
   // commands are removed only in the transaction that creates their formal rows.
-  migrateLegacyCaptures(): void {
-    const rows = this.deps.repos.db.prepare("SELECT id, session_id, user_id, payload_json, created_at FROM evolution_jobs WHERE job_type='capture_replay' ORDER BY created_at, rowid").all() as Array<{ id: string; session_id: string | null; user_id: string; payload_json: string; created_at: string }>;
-    for (const row of rows) this.deps.repos.transaction(() => {
-      const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
-      const command = isRecord(payload.command) ? payload.command : undefined;
-      if (!command || payload.rawTextExcluded) {
-        this.deps.repos.db.prepare("DELETE FROM evolution_jobs WHERE id=?").run(row.id);
-        return;
+  hasLegacyCapturesFor(sessionId?: string, source?: SourceTurnIdentity): boolean {
+    // Pending commands can predate the session_id column being populated.
+    const runtime = this.deps.repos.runtime;
+    const sessions = source ? runtime.sourceConversationSessions(source).map(item => item.id) : [];
+    if (sessionId) sessions.push(sessionId);
+    const session = !source && sessionId ? runtime.getSession(sessionId) : undefined;
+    const sourceId = source?.source ?? session?.source;
+    const profile = source?.profileId ?? session?.profileId;
+    const conversation = source?.conversationId ?? session?.conversationId ?? session?.hostSessionKey;
+    return !!this.deps.repos.db.prepare(`WITH target(id) AS (SELECT value FROM json_each(@sessions))
+      SELECT 1 FROM evolution_jobs WHERE job_type='capture_replay'
+      AND (session_id IN target OR CASE WHEN json_valid(payload_json) THEN
+        json_extract(payload_json,'$.command.args[0].sessionId') IN target OR
+        json_extract(payload_json,'$.command.args[1].sessionId') IN target OR
+        (json_extract(payload_json,'$.command.operation')='compactSession' AND json_extract(payload_json,'$.command.args[0]') IN target) OR
+        (json_extract(payload_json,'$.command.operation')='completeSourceTurn'
+          AND json_extract(payload_json,'$.command.args[0].sourceTurn.source')=@source
+          AND json_extract(payload_json,'$.command.args[0].sourceTurn.profileId')=@profile
+          AND json_extract(payload_json,'$.command.args[0].sourceTurn.conversationId')=@conversation)
+      END) LIMIT 1`).get({ sessions: JSON.stringify(sessions), source: sourceId ?? null,
+        profile: profile ?? null, conversation: conversation ?? null });
+  }
+
+  private legacyCaptureKeys(row: LegacyCaptureRow): string[] {
+    const keys = new Set<string>(row.session_id ? [row.session_id] : []);
+    let payload: unknown;
+    try { payload = JSON.parse(row.payload_json); } catch { return [...keys]; }
+    if (!isRecord(payload) || !isRecord(payload.command) || !Array.isArray(payload.command.args)) return [...keys];
+    const [first, second] = payload.command.args;
+    const request = isRecord(second) ? second : isRecord(first) ? first : {};
+    if (typeof request.sessionId === "string") keys.add(request.sessionId);
+    if (payload.command.operation === "compactSession" && typeof first === "string") keys.add(first);
+    const source = request.sourceTurn;
+    if (isRecord(source) && typeof source.source === "string" && typeof source.profileId === "string" && typeof source.conversationId === "string") {
+      keys.add(JSON.stringify([source.source, source.profileId, source.conversationId]));
+      for (const session of this.deps.repos.runtime.sourceConversationSessions({
+        source: source.source, profileId: source.profileId, conversationId: source.conversationId
+      })) keys.add(session.id);
+    }
+    return [...keys];
+  }
+
+  *migrateLegacyCaptures(onFailure?: (id: string, error: unknown) => void): Generator<void> {
+    const db = this.deps.repos.db;
+    const page = db.prepare(`SELECT rowid, created_at FROM evolution_jobs WHERE job_type='capture_replay'
+      AND (created_at, rowid) > (?, ?) ORDER BY created_at, rowid LIMIT 32`);
+    const read = db.prepare(`SELECT id, session_id, user_id, payload_json, created_at FROM evolution_jobs
+      WHERE rowid=? AND created_at=? AND job_type='capture_replay'`);
+    const blocked = new Set<string>();
+    let at = "";
+    let cursor = 0;
+    for (;;) {
+      const rows = page.all(at, cursor) as Array<{ rowid: number; created_at: string }>;
+      if (!rows.length) return;
+      for (const key of rows) {
+        cursor = key.rowid;
+        at = key.created_at;
+        if (!this.deps.memoryAddEnabled()) return;
+        this.deps.repos.transaction(() => {
+          // An import or a second service may have consumed this page between turns.
+          const row = read.get(cursor, at) as LegacyCaptureRow | undefined;
+          if (!row || (blocked.size && this.legacyCaptureKeys(row).some(key => blocked.has(key)))) return;
+          try {
+            this.deps.repos.transaction(() => this.convertLegacyCapture(row));
+          } catch (error) {
+            if (!onFailure) throw error;
+            // Retain the original command for another startup, outside the ordinary job queue.
+            db.prepare(`UPDATE evolution_jobs SET status='dead_letter', leased_until=NULL, lease_owner=NULL,
+              lease_token=NULL, available_at=NULL, blocked_reason=NULL WHERE id=?`).run(row.id);
+            for (const key of this.legacyCaptureKeys(row)) blocked.add(key);
+            onFailure(row.id, error);
+          }
+        });
+        yield;
       }
-      const args = Array.isArray(command.args) ? command.args : [];
-      const operation = String(command.operation);
-      const request = { ...(isRecord(args[1]) ? args[1] : isRecord(args[0]) ? args[0] : {}) };
-      let sessionId = typeof request.sessionId === "string" ? request.sessionId : row.session_id ?? undefined;
-      const source = operation === "completeSourceTurn" && isRecord(request.sourceTurn) ? request.sourceTurn as unknown as SourceTurnIdentity : undefined;
-      let scope: SourceTurnCaptureScope | undefined;
-      if (source) {
-        const namespace = normalizeNamespace({ source: source.source, profileId: source.profileId,
-          sessionKey: source.conversationId, ...(isRecord(request.namespace) ? request.namespace : {}), userId: row.user_id });
-        request.namespace = namespace;
-        scope = { userId: row.user_id, source: source.source, profileId: source.profileId, conversationId: source.conversationId,
-          namespaceKey: stableHash({ tenantId: namespace.tenantId ?? null, projectId: namespace.projectId ?? null, workspaceId: namespace.workspaceId ?? null }) };
-        const existing = this.deps.repos.runtime.getSourceTurnCapture(scope, source.turnId);
-        if (existing) { this.deps.repos.db.prepare("DELETE FROM evolution_jobs WHERE id=?").run(row.id); return; }
-        sessionId = this.deps.repos.runtime.sourceConversationSessions(scope)[0]?.id;
-        if (!sessionId) sessionId = this.openSession({ namespace, source: source.source, profileId: source.profileId,
-          meta: { conversationId: source.conversationId, source_namespace_key: scope.namespaceKey } }, { createNew: true, at: source.startedAt }).sessionId;
-      } else if (operation === "compactSession") sessionId = String(args[0]);
-      const session = sessionId ? this.deps.repos.runtime.getSession(sessionId) : undefined;
-      // A removed Session must not be resurrected by legacy recovery.
-      if (!session) { this.deps.repos.db.prepare("DELETE FROM evolution_jobs WHERE id=?").run(row.id); return; }
-      if (operation === "completeTurn" || source || operation === "subagentComplete") {
-        const turnId = source?.turnId ?? (operation === "completeTurn" ? String(args[0]) : `subagent:complete:${request.subagentId ?? row.id}`);
-        const normalized = sanitizeTurnCompleteRequest({ ...request, sessionId: session.id,
-          ...(operation === "subagentComplete" ? { query: `[Subagent completed] ${request.subagentId ?? ""}`, answer: String(request.summary ?? "") } : {}) } as TurnCompleteRequest & Record<string, unknown>);
-        const result = this.completeTurn(turnId, { ...normalized }, source, row.created_at);
-        if (source && scope) {
-          const contentHash = stableHash({ query: normalized.query, answer: normalized.answer, status: normalized.status ?? "succeeded",
-            reasoningSummary: normalized.reasoningSummary ?? null, toolCalls: normalizeCompleteTurnToolCalls(normalized), toolResults: normalizeCompleteTurnToolResults(normalized) });
-          this.deps.repos.runtime.insertSourceTurnCapture({ ...scope, turnId, contentHash, sessionId: session.id,
-            rawTurnId: result.rawTurnId, episodeId: result.episodeId, startedAt: new Date(source.startedAt).toISOString(),
-            completedAt: new Date(source.completedAt).toISOString(), sequence: source.sequence,
-            response: { status: "stored", result }, createdAt: row.created_at });
-        }
-      } else if (operation === "compactSession") {
-        this.compactSession(session.id, request as SessionCompactRequest, row.created_at);
-      } else {
-        const turnId = typeof request.turnId === "string" ? request.turnId : `legacy-event:${row.id}`;
-        let raw = this.deps.repos.runtime.getRawTurnBySessionTurn(session.id, turnId);
-        if (!raw) {
-          const observation = operation === "observeTool" ? toolObservationEvent(request as unknown as ToolObserveRequest) : undefined;
-          raw = this.deps.repos.runtime.insertRawTurn({ id: rawTurnIdForSessionTurn(session.id, turnId), sessionId: session.id,
-            userId: DEVICE_MEMORY_OWNER, conversationId: session.conversationId, turnId,
-            userText: typeof request.task === "string" ? request.task : undefined,
-            toolCalls: observation ? [observation.toolCall] : [], toolResults: observation?.toolResult ? [observation.toolResult] : [],
-            sourceMemoryIds: [], usage: {}, messagePayload: { legacy_event: { operation, subagentId: request.subagentId, metadata: request.metadata } },
-            status: operation === "subagentStart" ? "started" : "observed", createdAt: row.created_at });
-          this.deps.repos.runtime.insertArtifact({ sessionId: session.id, rawTurnId: raw.id, userId: DEVICE_MEMORY_OWNER,
-            kind: operation === "observeTool" ? "tool_call" : operation === "useSkill" ? "skill_use" : "subagent_start",
-            payload: observation ? { phase: observation.phase, value: observation.event } : { subagentId: request.subagentId, task: request.task, skillId: args[0], metadata: request.metadata }, createdAt: row.created_at });
-          this.queueAssignment(raw);
-          if (operation === "useSkill") this.deps.repos.runtime.insertSkillTrial({ id: `trial_${stableHash(row.id).slice(0, 20)}`,
-            userId: DEVICE_MEMORY_OWNER, sessionId: session.id, skillMemoryId: String(args[0]), rawTurnId: raw.id,
-            turnId, status: "pending", outcome: "unknown", createdAt: row.created_at });
-        }
-      }
+    }
+  }
+
+  private convertLegacyCapture(row: LegacyCaptureRow): void {
+    const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    const command = isRecord(payload.command) ? payload.command : undefined;
+    if (!command || payload.rawTextExcluded) {
       this.deps.repos.db.prepare("DELETE FROM evolution_jobs WHERE id=?").run(row.id);
+      return;
+    }
+    const args = Array.isArray(command.args) ? command.args : [];
+    const operation = String(command.operation);
+    const request = { ...(isRecord(args[1]) ? args[1] : isRecord(args[0]) ? args[0] : {}) };
+    let sessionId = typeof request.sessionId === "string" ? request.sessionId : row.session_id ?? undefined;
+    const source = operation === "completeSourceTurn" && isRecord(request.sourceTurn) ? request.sourceTurn as unknown as SourceTurnIdentity : undefined;
+    let scope: SourceTurnCaptureScope | undefined;
+    if (source) {
+      const namespace = normalizeNamespace({ source: source.source, profileId: source.profileId,
+        sessionKey: source.conversationId, ...(isRecord(request.namespace) ? request.namespace : {}), userId: row.user_id });
+      request.namespace = namespace;
+      scope = { userId: row.user_id, source: source.source, profileId: source.profileId, conversationId: source.conversationId,
+        namespaceKey: stableHash({ tenantId: namespace.tenantId ?? null, projectId: namespace.projectId ?? null, workspaceId: namespace.workspaceId ?? null }) };
+      const existing = this.deps.repos.runtime.getSourceTurnCapture(scope, source.turnId);
+      if (existing) { this.deps.repos.db.prepare("DELETE FROM evolution_jobs WHERE id=?").run(row.id); return; }
+      sessionId = this.deps.repos.runtime.sourceConversationSessions(scope)[0]?.id;
+      if (!sessionId) sessionId = this.openSession({ namespace, source: source.source, profileId: source.profileId,
+        meta: { conversationId: source.conversationId, source_namespace_key: scope.namespaceKey } }, { createNew: true, at: source.startedAt }).sessionId;
+    } else if (operation === "compactSession") sessionId = String(args[0]);
+    const session = sessionId ? this.deps.repos.runtime.getSession(sessionId) : undefined;
+    // A removed Session must not be resurrected by legacy recovery.
+    if (!session) { this.deps.repos.db.prepare("DELETE FROM evolution_jobs WHERE id=?").run(row.id); return; }
+    if (operation === "completeTurn" || source || operation === "subagentComplete") {
+      const turnId = source?.turnId ?? (operation === "completeTurn" ? String(args[0]) : `subagent:complete:${request.subagentId ?? row.id}`);
+      const normalized = sanitizeTurnCompleteRequest({ ...request, sessionId: session.id,
+        ...(operation === "subagentComplete" ? { query: `[Subagent completed] ${request.subagentId ?? ""}`, answer: String(request.summary ?? "") } : {}) } as TurnCompleteRequest & Record<string, unknown>);
+      const result = this.completeTurn(turnId, { ...normalized }, source, row.created_at);
+      if (source && scope) {
+        const contentHash = stableHash({ query: normalized.query, answer: normalized.answer, status: normalized.status ?? "succeeded",
+          reasoningSummary: normalized.reasoningSummary ?? null, toolCalls: normalizeCompleteTurnToolCalls(normalized), toolResults: normalizeCompleteTurnToolResults(normalized) });
+        this.deps.repos.runtime.insertSourceTurnCapture({ ...scope, turnId, contentHash, sessionId: session.id,
+          rawTurnId: result.rawTurnId, episodeId: result.episodeId, startedAt: new Date(source.startedAt).toISOString(),
+          completedAt: new Date(source.completedAt).toISOString(), sequence: source.sequence,
+          response: { status: "stored", result }, createdAt: row.created_at });
+      }
+    } else if (operation === "compactSession") {
+      this.compactSession(session.id, request as SessionCompactRequest, row.created_at);
+    } else {
+      const turnId = typeof request.turnId === "string" ? request.turnId : `legacy-event:${row.id}`;
+      let raw = this.deps.repos.runtime.getRawTurnBySessionTurn(session.id, turnId);
+      const created = !raw;
+      if (!raw) {
+        raw = this.deps.repos.runtime.insertRawTurn({ id: rawTurnIdForSessionTurn(session.id, turnId), sessionId: session.id,
+          userId: DEVICE_MEMORY_OWNER, conversationId: session.conversationId, turnId,
+          userText: typeof request.task === "string" ? request.task : undefined,
+          toolCalls: [], toolResults: [], sourceMemoryIds: [], usage: {},
+          messagePayload: { legacy_event: { operation, subagentId: request.subagentId, metadata: request.metadata } },
+          status: operation === "subagentStart" ? "started" : "observed", createdAt: row.created_at });
+      }
+      // A completed turn can predate its recovered tool event. Never restore redacted content.
+      if (operation === "observeTool" && !raw.deletedAt && !raw.redactedAt) {
+        this.restoreLegacyToolEvent(row, request as unknown as ToolObserveRequest, raw);
+      } else if (created) {
+        this.deps.repos.runtime.insertArtifact({ sessionId: session.id, rawTurnId: raw.id, userId: DEVICE_MEMORY_OWNER,
+          kind: operation === "useSkill" ? "skill_use" : "subagent_start",
+          payload: { subagentId: request.subagentId, task: request.task, skillId: args[0], metadata: request.metadata }, createdAt: row.created_at });
+        if (operation === "useSkill") this.deps.repos.runtime.insertSkillTrial({ id: `trial_${stableHash(row.id).slice(0, 20)}`,
+          userId: DEVICE_MEMORY_OWNER, sessionId: session.id, skillMemoryId: String(args[0]), rawTurnId: raw.id,
+          turnId, status: "pending", outcome: "unknown", createdAt: row.created_at });
+      }
+      if (created) this.queueAssignment(this.deps.repos.runtime.getRawTurn(raw.id)!);
+    }
+    this.deps.repos.db.prepare("DELETE FROM evolution_jobs WHERE id=?").run(row.id);
+  }
+
+  private restoreLegacyToolEvent(row: LegacyCaptureRow, request: ToolObserveRequest, raw: RawTurnRecord): void {
+    const { phase, event, toolCall, toolResult } = toolObservationEvent(request);
+    const identity = request.toolCallId ? ["call", request.toolCallId] : ["command", row.id];
+    const id = `artifact_${stableHash([raw.id, identity, phase]).slice(0, 32)}`;
+    const db = this.deps.repos.db;
+    if (db.prepare("SELECT 1 FROM artifacts WHERE id=?").get(id)) return;
+    const matchesCall = (value: unknown) => Boolean(request.toolCallId) && isRecord(value) && value.id === request.toolCallId;
+    const hasResult = raw.toolResults.some(value => matchesCall(value) && isRecord(value) &&
+      (phase === "error" ? value.error === event.error : value.output !== undefined && value.error == null));
+    this.deps.repos.runtime.updateRawTurn({ ...raw,
+      toolCalls: raw.toolCalls.some(matchesCall) ? raw.toolCalls : [...raw.toolCalls, toolCall],
+      toolResults: !toolResult || hasResult ? raw.toolResults : [...raw.toolResults, toolResult]
     });
+    // Older runtimes assigned random artifact IDs. Match their stored call identity as well.
+    if (request.toolCallId && db.prepare(`SELECT 1 FROM artifacts WHERE session_id=? AND raw_turn_id=? AND kind='tool_call'
+      AND json_extract(payload_json,'$.phase')=? AND json_extract(payload_json,'$.value.id')=? LIMIT 1`)
+      .get(raw.sessionId, raw.id, phase, request.toolCallId)) return;
+    this.deps.repos.runtime.insertArtifact({ id, sessionId: raw.sessionId, episodeId: raw.episodeId, rawTurnId: raw.id,
+      userId: DEVICE_MEMORY_OWNER, kind: "tool_call", payload: { phase, value: event }, createdAt: row.created_at });
   }
 
   async assignEpisode(job: EvolutionJobRecord): Promise<void> {
@@ -647,11 +758,11 @@ export class SessionTurnService {
       : latest?.status === "open" ? latest : undefined;
     let selection: EpisodeSelectionResult | undefined;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const input = selectionInput(this.deps.repos, session, { userText: raw.userText ?? "", rawTurnId: raw.id });
+      const input = selectionInput(this.deps.repos, session, { userText: raw.userText ?? "", rawTurnId: raw.id }, this.deps.config.language);
       const proposed = requested
-        ? { episodeId: requested.id, title: requested.title || "Task", summary: requested.summary || raw.userText || "Task" }
+        ? { episodeId: requested.id, title: requested.title, summary: requested.summary }
         : await selectEpisode(this.deps.llm, input);
-      if (requested || stableHash(input) === stableHash(selectionInput(this.deps.repos, session, { userText: raw.userText ?? "", rawTurnId: raw.id }))) {
+      if (requested || stableHash(input) === stableHash(selectionInput(this.deps.repos, session, { userText: raw.userText ?? "", rawTurnId: raw.id }, this.deps.config.language))) {
         selection = proposed;
         break;
       }
@@ -685,9 +796,10 @@ export class SessionTurnService {
       const judgment = state.judgment as Parameters<SessionTurnService["applyTurnJudgment"]>[0] | undefined;
       const at = nowIso();
       let legacyRoute: CommittedTurnRoute | undefined;
+      let legacySelectionId: string | undefined;
       if (!state.turnJudge && isRecord(raw.messagePayload?.turn_complete)) {
         const context = { userText: raw.userText ?? "", rawTurnId: raw.id };
-        this.selectionScope = { context, results: new Map([[selectionKey(session, selectionInput(this.deps.repos, session, context)), selection]]) };
+        this.selectionScope = { context, deferTitleUntilBound: true, results: new Map([[selectionKey(session, selectionInput(this.deps.repos, session, context, this.deps.config.language)), selection]]) };
         try {
           if (typeof state.requestedEpisodeId === "string") {
             const episode = this.ensureEpisode(session, state.requestedEpisodeId, raw.createdAt);
@@ -700,6 +812,7 @@ export class SessionTurnService {
               ? saved : this.proposeEpisodeRoute(session, raw.userText ?? "", explicitEndTopicDecision(raw.userText ?? ""), raw.createdAt);
             legacyRoute = this.commitTurnRouteProposal(session, proposal, raw.userText ?? "", "episode.assignment", at, false, raw.createdAt);
           }
+          legacySelectionId = this.selectionScope.selectedEpisodeId;
         } finally { this.selectionScope = undefined; }
       }
       const baseId = judgment?.baseEpisodeId ?? (judgment?.filedByRule === "previous_task_closed"
@@ -721,10 +834,11 @@ export class SessionTurnService {
       } else if (target.status !== "open" && !late) {
         target = this.deps.repos.runtime.reopenEpisode(target.id, { reopenReason: "episode_selection", reopenedAt: at }, at)!;
       }
-      if (!legacyRoute && (!continueBase || selection.episodeId === target.id)) {
+      // Bind evidence before enqueuing a title retry so historical captures inherit the import lane.
+      this.deps.repos.runtime.bindRawTurnEpisode(raw.id, target.id, at);
+      if (legacyRoute ? legacySelectionId === target.id : (!continueBase || selection.episodeId === target.id)) {
         this.writeSelectionTitle(target, selection, at, { rawTurnId: raw.id, userText: raw.userText ?? "" });
       }
-      this.deps.repos.runtime.bindRawTurnEpisode(raw.id, target.id, at);
       // New-task closure must precede feedback application, but evidence freezes
       // below only after the feedback has been persisted.
       if (base && base.id !== target.id && judgment?.relation === "new_task" && !late && base.status === "open") {
@@ -1534,7 +1648,7 @@ export class SessionTurnService {
     };
   }
 
-  completeSourceTurn(request: SourceTurnCompleteRequest): SourceTurnCompleteResponse {
+  completeSourceTurn(request: SourceTurnCompleteRequest, onEvolutionScheduled?: () => void): SourceTurnCompleteResponse {
     const identity = request.sourceTurn;
     if (!identity || ![identity.source, identity.profileId, identity.conversationId, identity.turnId,
       identity.startedAt, identity.completedAt, identity.completionEvidence].every((value) => typeof value === "string" && value.trim())) {
@@ -1576,7 +1690,9 @@ export class SessionTurnService {
       reasoningSummary: normalized.reasoningSummary ?? null,
       toolCalls: normalizeCompleteTurnToolCalls(normalized), toolResults: normalizeCompleteTurnToolResults(normalized)
     });
-    return this.deps.repos.transaction(() => {
+    let recoveredWorkScheduled = false;
+    const onBatchesFrozen = () => { recoveredWorkScheduled = true; };
+    const response = this.deps.repos.transaction<SourceTurnCompleteResponse>(() => {
       // Native captures belong to the local source conversation, not the cloud account
       // currently sending them. Check before opening a Session or scheduling any work.
       const existing = this.deps.repos.runtime.getSourceTurnCapture(scope, identity.turnId);
@@ -1606,7 +1722,34 @@ export class SessionTurnService {
         if (existing.response.status === "rejected") {
           return { ...existing.response, result: responseResult };
         }
+        const session = this.deps.repos.runtime.getSession(result.sessionId);
+        if (session) this.prepareScannedL3Session(request, session, sourceTurn.completedAt, onBatchesFrozen);
         return { status: "existing", result: responseResult };
+      }
+      // A copied dialogue can arrive under another native agent source with a new
+      // conversation and turn id. Reuse the original capture before opening a
+      // session or running another capture decision.
+      const crossSource = identity.externalImport
+        ? this.deps.repos.runtime.findSourceTurnCaptureByContentHash(scope, contentHash)
+        : undefined;
+      if (crossSource) {
+        const result = crossSource.response.result;
+        if (crossSource.response.legacyImportMemoryId) {
+          return { status: "existing", legacyImportMemoryId: crossSource.response.legacyImportMemoryId };
+        }
+        if (!result) return { ...crossSource.response };
+        const assigned = this.deps.repos.runtime.getRawTurn(result.rawTurnId);
+        const responseResult = {
+          ...result,
+          episodeId: assigned?.episodeId,
+          assignmentStatus: assigned?.episodeId ? "assigned" as const : "pending" as const,
+          duplicate: true,
+          scheduledEvolution: false,
+          jobs: []
+        };
+        return crossSource.response.status === "rejected"
+          ? { ...crossSource.response, result: responseResult }
+          : { status: "existing", result: responseResult };
       }
       const activation = this.deps.repos.runtime.getKv("source_turn_capture_activated_at")?.value;
       if (typeof activation !== "string" || !Number.isFinite(Date.parse(activation))) {
@@ -1665,13 +1808,13 @@ export class SessionTurnService {
         gapEpisode = candidate;
         targetSessionId = before.sessionId;
       }
-      const resolved = this.resolveSourceSession({ ...request, namespace }, sourceTurn, scope, targetSessionId);
+      const resolved = this.resolveSourceSession({ ...request, namespace }, sourceTurn, scope, targetSessionId, onBatchesFrozen);
       if ("status" in resolved && resolved.status === "pending") {
         return resolved.reason === "source_session_closed"
           ? detachLegacyHistory(resolved.reason)
           : resolved;
       }
-      const session = resolved as SessionRecord;
+      const session = this.prepareScannedL3Session(request, resolved as SessionRecord, sourceTurn.completedAt, onBatchesFrozen);
       // A scan may be the first completion of a Hook Session opened by another account.
       // Keep the Session owner and all persisted capture references consistent.
       const observed = this.deps.repos.runtime.getRawTurnBySessionTurn(session.id, identity.turnId);
@@ -1730,6 +1873,11 @@ export class SessionTurnService {
       });
       return response;
     });
+    // The observer only records request-local work; acceptance publishes after its outer transaction commits.
+    if (recoveredWorkScheduled) onEvolutionScheduled?.();
+    return recoveredWorkScheduled && response.result
+      ? { ...response, result: { ...response.result, scheduledEvolution: true } }
+      : response;
   }
 
   private adoptLegacyImport(
@@ -1794,6 +1942,8 @@ export class SessionTurnService {
       },
       timeZone: request.timeZone
     }, { createNew: true, at: sourceTurn.startedAt });
+    // Select the scan protocol before completeTurn registers its first retained input.
+    this.prepareScannedL3Session(request, this.deps.repos.runtime.getSession(opened.sessionId)!, sourceTurn.completedAt);
     const withoutEpisode = { ...normalized };
     delete withoutEpisode.episodeId;
     const result = this.completeTurn(sourceTurn.turnId, {
@@ -1906,7 +2056,8 @@ export class SessionTurnService {
     request: SourceTurnCompleteRequest,
     identity: SourceTurnIdentity,
     scope: SourceTurnCaptureScope,
-    mappedSessionId?: string
+    mappedSessionId?: string,
+    onBatchesFrozen?: () => void
   ): SessionRecord | { status: "pending"; reason: string } {
     const namespace = normalizeNamespace(request.namespace);
     const inScope = (candidate: SessionRecord): boolean =>
@@ -1920,23 +2071,44 @@ export class SessionTurnService {
       (!namespace.tenantId || candidate.meta.source_namespace_key === scope.namespaceKey);
     const canStartAfter = (candidate: SessionRecord): boolean => candidate.status === "closed" &&
       Date.parse(identity.startedAt) >= Date.parse(candidate.closedAt ?? candidate.updatedAt);
+    let sourceCandidates: SessionRecord[] | undefined;
+    const candidatesInScope = () => sourceCandidates ??=
+      this.deps.repos.runtime.sourceConversationSessions(scope).filter(inScope);
+    const recoverClosedCandidates = () => {
+      if (request.channel !== "agent_source_scan" || !this.deps.memoryAddEnabled() || !this.deps.l3FieldActive()) return;
+      // The latest Session can remain open while older Sessions still need their retained inputs.
+      for (const candidate of candidatesInScope()) {
+        if (candidate.status !== "open") this.prepareScannedL3Session(request, candidate, identity.completedAt, onBatchesFrozen);
+      }
+    };
     if (mappedSessionId) {
       const mapped = this.deps.repos.runtime.getSession(mappedSessionId);
       if (!mapped) return { status: "pending", reason: "source_session_missing" };
       if (!inScope(mapped)) throw new MemoryServiceError("forbidden", "source_session_scope_conflict");
-      if (mapped.status === "open") return mapped;
+      if (mapped.status === "open") {
+        const live = this.hookTakeoverOfScannedSession(request, mapped, inScope);
+        if (live) return live;
+        recoverClosedCandidates();
+        return mapped;
+      }
+      this.prepareScannedL3Session(request, mapped, identity.completedAt, onBatchesFrozen);
       if (!canStartAfter(mapped)) return { status: "pending", reason: "source_session_closed" };
     }
     if (request.sessionId) {
       const supplied = this.deps.repos.runtime.getSession(request.sessionId);
       if (!supplied) return { status: "pending", reason: "source_session_missing" };
       if (!inScope(supplied)) throw new MemoryServiceError("forbidden", "source_session_scope_conflict");
-      if (supplied.status === "open") return supplied;
+      if (supplied.status === "open") {
+        recoverClosedCandidates();
+        return supplied;
+      }
+      this.prepareScannedL3Session(request, supplied, identity.completedAt, onBatchesFrozen);
       if (!canStartAfter(supplied)) return { status: "pending", reason: "source_session_closed" };
     }
-    const candidates = this.deps.repos.runtime.sourceConversationSessions(scope).filter(inScope);
+    const candidates = candidatesInScope();
     const open = candidates.filter((candidate) => candidate.status === "open");
     if (open.length > 1) return { status: "pending", reason: "source_session_ambiguous" };
+    recoverClosedCandidates();
     if (candidates.some((candidate) => candidate.status !== "open" && !canStartAfter(candidate))) {
       return { status: "pending", reason: "source_session_closed" };
     }
@@ -1952,6 +2124,54 @@ export class SessionTurnService {
       timeZone: request.timeZone
     }, { createNew: true, at: identity.startedAt });
     return this.deps.repos.runtime.getSession(opened.sessionId)!;
+  }
+
+  /** Adopt a scanner-created Session once, including turns deduplicated before the v2 capture path. */
+  private prepareScannedL3Session(
+    request: SourceTurnCompleteRequest,
+    session: SessionRecord,
+    at: string,
+    onBatchesFrozen?: () => void
+  ): SessionRecord {
+    if (request.channel !== "agent_source_scan" || !this.deps.memoryAddEnabled() || !this.deps.l3FieldActive() ||
+        session.meta.l3_world_model_protocol_version === 2) return session;
+    // Explicit Hook Sessions retain their protocol. Auto-created source Sessions
+    // carry this namespace marker and use the native conversation id as their host key.
+    if (typeof session.meta.source_namespace_key !== "string" ||
+        session.hostSessionKey !== request.sourceTurn.conversationId) return session;
+    const updated = this.deps.repos.runtime.updateSessionMeta(session.id, {
+      l3_world_model_protocol_version: 2,
+      work_memory_disabled: true
+    }, at)!;
+    const backfilled = this.deps.repos.l3WorldModels.backfillSourceInputTraces(session.id);
+    if (backfilled > 0) {
+      if (updated.status === "open") {
+        this.deps.armWorkMemoryIdleFlush(session.id,
+          this.deps.repos.l3WorldModels.latestInputTraceCreatedAt(session.id) ?? at);
+      } else {
+        const frozen = this.deps.repos.l3WorldModels.freezeBatches({ sessionId: session.id, trigger: "session_close", at });
+        if (frozen.batchIds.length > 0) onBatchesFrozen?.();
+      }
+    }
+    return updated;
+  }
+
+  /**
+   * A conversation first seen by a scan, then continued live under a Hook: the Hook's own Session
+   * takes over, so its turns, compaction, close and Work Memory all act on one Session. The scan's
+   * Session is closed, which freezes what it still holds into L3.
+   */
+  private hookTakeoverOfScannedSession(
+    request: SourceTurnCompleteRequest,
+    mapped: SessionRecord,
+    inScope: (candidate: SessionRecord) => boolean
+  ): SessionRecord | undefined {
+    if (request.channel !== "hook" || !request.sessionId || request.sessionId === mapped.id) return undefined;
+    if (mapped.meta.work_memory_disabled !== true) return undefined;
+    const live = this.deps.repos.runtime.getSession(request.sessionId);
+    if (!live || live.status !== "open" || !inScope(live)) return undefined;
+    this.closeSession(mapped.id);
+    return live;
   }
 
   completeTurn(
@@ -2118,8 +2338,8 @@ export class SessionTurnService {
           (recalledProposal?.action === "create_first" || recalledProposal?.action === "end_topic") &&
           recalledProposal.baseEpisodeId === undefined &&
           existingRawTurn &&
-          latest?.id === existingRawTurn.episodeId &&
-          !this.episodeRelationContext(latest!).prevUserText
+          latest && latest.id === existingRawTurn.episodeId &&
+          !this.episodeRelationContext(latest).prevUserText
         );
         const proposalIsCurrent = Boolean(recalledProposal) &&
           !(sourceTurn && latest && latest.status !== "open") &&
@@ -2127,7 +2347,7 @@ export class SessionTurnService {
           !(recalledProposal?.action === "append" &&
             latest?.status === "closed" &&
             latest.meta.closeReason === "end_topic");
-        if (!recalledProposal && existingRawTurn) {
+        if (!recalledProposal && existingRawTurn?.episodeId) {
           const episode = this.deps.requireEpisode(existingRawTurn.episodeId);
           const decision = endTopicDecision ?? classifyTurnRelation({
             prevUserText: "",
@@ -2170,12 +2390,11 @@ export class SessionTurnService {
       const closedEpisodeIds = [...route.closedEpisodeIds];
       if (episode) this.deps.assertEpisodeInScope(episode, request.namespace);
       if (episode && existingRawTurn && existingRawTurn.episodeId !== episode.id) {
-        this.deps.repos.runtime.rebindRawTurnEpisode(
-          existingRawTurn.id,
-          existingRawTurn.episodeId!,
-          episode.id,
-          at
-        );
+        if (existingRawTurn.episodeId) {
+          this.deps.repos.runtime.rebindRawTurnEpisode(existingRawTurn.id, existingRawTurn.episodeId, episode.id, at);
+        } else {
+          this.deps.repos.runtime.bindRawTurnEpisode(existingRawTurn.id, episode.id, at);
+        }
       }
       let activityAt = at;
       if (sourceTurn) {
@@ -4497,7 +4716,17 @@ export class SessionTurnService {
 
   private writeSelectionTitle(episode: EpisodeRecord, selection: EpisodeSelectionResult, at: string, selectionContext?: EpisodeSelectionContext): EpisodeRecord {
     if (this.selectionScope) this.selectionScope.selectedEpisodeId = episode.id;
+    if (this.selectionScope?.deferTitleUntilBound) return episode;
     const context = selectionContext ?? this.selectionScope!.context;
+    const language = steeredPromptLanguage(this.deps.config.language, [context.userText]);
+    if (!selection.title || !selection.summary || (selection.language && selection.language !== language)
+      || !matchesGeneratedLanguage(selection.title, language) || !matchesGeneratedLanguage(selection.summary, language)) {
+      this.deps.enqueueJob({
+        jobType: "episode_title", userId: episode.userId, sessionId: episode.sessionId, episodeId: episode.id,
+        payload: { stage: "provisional", selectionSourceHash: episodeTitleMeta(episode)?.sourceHash }, createdAt: at
+      });
+      return episode;
+    }
     const current = context.rawTurnId ? this.deps.repos.runtime.getRawTurn(context.rawTurnId) : undefined;
     const before = current ? new Set(this.deps.repos.runtime.completedRawTurnsBefore(current.id).map(t => t.id)) : undefined;
     const coveredUserTurns = episode.rawTurnIds.map(id => this.deps.repos.runtime.getRawTurn(id))
@@ -4510,7 +4739,7 @@ export class SessionTurnService {
       // Selection sees user messages, not the complete assistant outcomes. Never
       // mark it final or suppress the normal final title pass.
       meta: { episodeSelection: { model: this.deps.llm.config.model ?? "", at, episodeId: selection.episodeId },
-        episodeTitle: { stage: "provisional", generatedAt: at, model: this.deps.llm.config.model ?? "",
+        episodeTitle: { stage: "provisional", language, generatedAt: at, model: this.deps.llm.config.model ?? "",
           sourceTurnCount: coveredUserTurns.length, sourceHash: stableHash({ selection, coveredUserTurns }), coveredUserTurns } }
     }, at) ?? episode;
     const session = this.deps.requireSession(episode.sessionId);
@@ -4543,7 +4772,7 @@ export class SessionTurnService {
     if (this.deps.llm.isConfigured()) {
       const scope = this.selectionScope;
       if (!scope) throw new Error("episode creation requires withEpisodeSelection");
-      const input = selectionInput(this.deps.repos, session, scope.context);
+      const input = selectionInput(this.deps.repos, session, scope.context, this.deps.config.language);
       const key = selectionKey(session, input);
       selection = scope.results.get(key);
       if (!selection) throw new EpisodeSelectionRequired(key, input);
@@ -4627,7 +4856,7 @@ function optionalMetaString(meta: Record<string, unknown>, key: string): string 
 }
 
 /** Historical backfill is limited to initial and full scans. Hooks cannot opt in. */
-function allowsLegacyHistoryCapture(request: SourceTurnCompleteRequest): boolean {
+export function allowsLegacyHistoryCapture(request: SourceTurnCompleteRequest): boolean {
   return request.channel === "agent_source_scan" && request.captureLegacyHistory === true;
 }
 

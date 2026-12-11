@@ -1,9 +1,38 @@
 /** Bootstrap service tests. */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AppStateStore } from "../../infrastructure/app-state-store/index.js";
 import { createBootstrapService } from "../bootstrap-service.js";
+import { MEMMY_VERSION } from "../../project-version.js";
 
 describe("BootstrapService", () => {
+  it("includes published content using the actual client version and tolerates an old cloud", async () => {
+    const getDesktopContent = vi.fn(async (query: { locale: string }) => ({ locale: query.locale, agreements: [], pages: [], promotions: [] }));
+    const options = createUnauthenticatedOptions({ getDesktopContent });
+    await expect(createBootstrapService(options).getBootstrap()).resolves.toHaveProperty("desktopContent.promotions", []);
+    expect(getDesktopContent).toHaveBeenCalledWith(expect.objectContaining({ clientVersion: MEMMY_VERSION,
+      locale: expect.stringMatching(/^(zh-CN|en-US)$/), region: expect.stringMatching(/^(CN|INTL)$/) }));
+    const legacy = await createBootstrapService(createUnauthenticatedOptions({})).getBootstrap();
+    expect(legacy.desktopContent).toBeUndefined();
+  });
+  it("includes the remote lottery status in bootstrap for logged-out clients", async () => {
+    const lotteryStatus = {
+      shouldShow: true,
+      startAt: 1790121600000,
+      endAt: 1790812800000,
+      serverNow: 1790456789000,
+      landingUrl: "https://memmy.cn/activity/mid-autumn"
+    };
+    const service = createBootstrapService(createUnauthenticatedOptions({
+      async getLotteryStatus() {
+        return lotteryStatus;
+      }
+    }));
+
+    await expect(service.getBootstrap()).resolves.toMatchObject({
+      lotteryStatus
+    });
+  });
+
   it("refreshes token usage from cloud for authenticated account sessions", async () => {
     const calls: unknown[] = [];
     const cloudTokenUsage = {

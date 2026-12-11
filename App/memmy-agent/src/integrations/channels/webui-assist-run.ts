@@ -11,6 +11,10 @@
 import { ASSIST_SKIPPED_MARKER } from "../../assist-request/safety.js";
 
 
+/** The stop reason a turn ends with when it can hand back a result; anything else means the work was not done. */
+const COMPLETED_STOP_REASON = "completed";
+
+
 /** 给发起方看的一步：做了什么，以及（结束后）产出的一行摘要。 */
 export interface AssistRunStep {
   text: string;
@@ -75,6 +79,8 @@ export class AssistRunRecorder {
   finishedAt: number | null = null;
   /** 在自己那条消息被接受之前，事件都不算这一轮的。 */
   private armed = false;
+  /** The turn ended without finishing the work (fatal tool error, no answer, steps exhausted): an error and nothing to hand back. */
+  private incomplete = false;
   private readonly stepByCall = new Map<string, number>();
   private readonly toolByCall = new Map<string, Extract<AssistTranscriptItem, { kind: "tool" }>>();
   /** 正在接收的一段思考：reasoning_end 或其他内容插进来之后，下一段另起一项。 */
@@ -150,11 +156,26 @@ export class AssistRunRecorder {
       const progress = event.kind === "progress" || event.kind === "tool_hint";
       const text = typeof event.text === "string" ? event.text.trim() : "";
       if (event.model_error && typeof event.model_error === "object") {
+        // A final model error can carry a user-facing message, but it is not a reply.
         this.error = String(event.model_error.detail ?? event.model_error.category ?? "model_failed");
+        return;
+      }
+      // How this turn ended, carried by its final message: only a completed turn produced a result worth sending
+      // back, whatever text the runtime wrote into it.
+      const stopReason = messageStopReason(event);
+      const failedTurn = stopReason !== null && stopReason !== COMPLETED_STOP_REASON;
+      if (stopReason === "cancelled") {
+        this.reply = "";
+        this.finish("stopped");
+        return;
+      }
+      if (failedTurn) {
+        this.incomplete = true;
+        if (stopReason === "emptyFinalResponse" && this.error === null) this.error = "empty_final_response";
       }
       // 说明文字与回答都按顺序记进执行过程；工具提示（tool_hint）只是工具调用的另一种写法，不重复记。
       if (text && event.kind !== "tool_hint") this.addText(text);
-      if (!progress && text) this.reply = text;
+      if (!progress && text && !failedTurn) this.reply = text;
       return;
     }
     if (name === "stream_end") {
@@ -170,8 +191,14 @@ export class AssistRunRecorder {
       return;
     }
     if (name === "turn_end" || (name === "run_status" && event.status === "idle")) {
-      // 模型报错时这一轮也会正常收尾：有错误、又没有回答，就算失败。
-      this.finish(this.error && !this.reply ? "failed" : "done");
+      // The turn can end normally after an error, and it can end normally without having finished the work, even
+      // if the model already streamed some text: neither outcome is a result.
+      if (this.error !== null || this.incomplete) {
+        this.reply = "";
+        this.finish("failed");
+      } else {
+        this.finish("done");
+      }
     }
   }
 
@@ -332,6 +359,18 @@ export class AssistRunRecorder {
  */
 export function isAssistSkipped(value: unknown): boolean {
   return fullText(value).includes(ASSIST_SKIPPED_MARKER);
+}
+
+/**
+ * How the turn ended, as the runtime writes it into the final message's metadata (completed, error, toolError,
+ * emptyFinalResponse, cancelled, maxIterations). A turn whose final message is missing, because the reply went out
+ * through the message tool, carries none of this.
+ */
+function messageStopReason(event: Record<string, any>): string | null {
+  const metadata = event.metadata;
+  if (!metadata || typeof metadata !== "object") return null;
+  const value = (metadata as Record<string, any>).stopReason;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 /** 一次工具调用写成给人看的一句话：做了什么、对着什么做。 */

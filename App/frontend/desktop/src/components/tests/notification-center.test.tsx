@@ -4,6 +4,7 @@ import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
+import { NOTIFICATION_EXIT_MS } from "../notification-toast.js";
 import {
   NOTIFICATION_STACK_MAX_VISIBLE,
   NotificationCenterProvider,
@@ -52,6 +53,25 @@ describe("NotificationCenter", () => {
     document.body.replaceChildren();
   });
 
+  it("slides out and dismisses itself after autoDismissMs", () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    act(() => {
+      center?.notify({ title: "签到成功", autoDismissMs: 1000, onClose });
+    });
+    expect(stackItems()).toHaveLength(1);
+
+    act(() => vi.advanceTimersByTime(1000));
+    // Still mounted while the exit animation plays, then removed.
+    expect(stackItems()[0]?.classList.contains("memmy-notification--leaving")).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+
+    act(() => vi.advanceTimersByTime(NOTIFICATION_EXIT_MS));
+    expect(stackItems()).toHaveLength(0);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
   it("caps visible notifications and queues the overflow", () => {
     act(() => {
       for (let i = 1; i <= NOTIFICATION_STACK_MAX_VISIBLE + 1; i += 1) {
@@ -62,6 +82,26 @@ describe("NotificationCenter", () => {
     expect(stackItems()).toHaveLength(NOTIFICATION_STACK_MAX_VISIBLE);
     // The 4th is queued, not shown yet.
     expect(document.body.textContent).not.toContain("通知 4");
+  });
+
+  it("shows bottom-left feedback even when the default stack is full", () => {
+    const onClose = vi.fn();
+    act(() => {
+      for (let i = 1; i <= NOTIFICATION_STACK_MAX_VISIBLE + 1; i += 1) {
+        center?.notify({ title: `通知 ${i}` });
+      }
+      center?.notify({ title: "积分已到账", placement: "bottom-left", onClose });
+    });
+    const top = document.querySelector(".memmy-notification-stack--top-right")!;
+    const bottom = document.querySelector(".memmy-notification-stack--bottom-left")!;
+    expect(top.querySelectorAll(".memmy-notification")).toHaveLength(NOTIFICATION_STACK_MAX_VISIBLE);
+    expect(bottom.textContent).toContain("积分已到账");
+    expect(top.textContent).not.toContain("积分已到账");
+    act(() => bottom.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.querySelector(".memmy-notification-stack--bottom-left")).toBeNull();
+    expect(top.querySelectorAll(".memmy-notification")).toHaveLength(NOTIFICATION_STACK_MAX_VISIBLE);
+    expect(top.textContent).not.toContain("通知 4");
   });
 
   it("runs onClose on dismiss and reveals the next queued notification", () => {

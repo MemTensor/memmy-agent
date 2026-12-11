@@ -1,3 +1,4 @@
+import { savedBillingTurn, type BillingTurn } from "../../providers/billing-turn.js";
 import { randomUUID } from "node:crypto";
 import { OutboundMessage } from "../runtime-messages/events.js";
 import type { MessageBus } from "../runtime-messages/queue.js";
@@ -123,12 +124,12 @@ export class WebuiTitleService {
       const session = this.sessions.loadSession(pending.sessionKey);
       if (!this.canWriteModelTitle(session)) return false;
       if (countTitleUserInputs(session) !== 1) return false;
-      // Text remains authoritative when the user supplied it. An attachment
-      // excerpt is used only for a file-only first message.
-      const userText = firstTitleUserMessage(session) || this.firstMediaText(pending.mediaPaths);
+      const original = session.messages.find(message => webuiTitleUserText(message) || titleMessageMediaPaths(message).length > 0);
+      // An attachment excerpt is used only for a file-only first message.
+      const userText = (original && webuiTitleUserText(original)) || this.firstMediaText(pending.mediaPaths);
       if (!userText) return false;
 
-      const response = await this.requestModelTitle(pending.provider, pending.model, userText);
+      const response = await this.requestModelTitle(pending.provider, pending.model, userText, savedBillingTurn(original));
       this.recordTitleUsage(pending, response?.usage);
 
       const title = cleanGeneratedTitle(response?.content);
@@ -175,7 +176,7 @@ export class WebuiTitleService {
     }
   }
 
-  private async requestModelTitle(provider: LLMProvider | any, model: string, userText: string): Promise<any> {
+  private async requestModelTitle(provider: LLMProvider | any, model: string, userText: string, billingTurn?: BillingTurn): Promise<any> {
     const prompt = [
       "Generate a concise title for this chat.",
       "Rules:",
@@ -198,6 +199,8 @@ export class WebuiTitleService {
       ],
       tools: null,
       model,
+      billingOperation: "GENERATE_TITLE" as const,
+      billingTurn,
       maxTokens: TITLE_GENERATION_MAX_TOKENS,
       temperature: 0.2,
       reasoningEffort: TITLE_GENERATION_REASONING_EFFORT,

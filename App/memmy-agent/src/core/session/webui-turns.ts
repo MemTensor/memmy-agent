@@ -1,3 +1,4 @@
+import { savedBillingTurn, type BillingTurn } from "../../providers/billing-turn.js";
 import { InboundMessage, OutboundMessage } from "../runtime-messages/events.js";
 import { MessageBus } from "../runtime-messages/queue.js";
 import { LLMProvider } from "../../providers/base.js";
@@ -48,7 +49,8 @@ export function cleanGeneratedTitle(raw?: string | null): string {
   return text;
 }
 
-function titleInputs(session: Session | any): [string, string] {
+function titleInputs(session: Session | any): [string, string, BillingTurn | undefined] {
+  let billingTurn: BillingTurn | undefined;
   let userText = "";
   let assistantText = "";
   for (const message of session?.messages ?? []) {
@@ -57,11 +59,14 @@ function titleInputs(session: Session | any): [string, string] {
     const role = message?.role;
     const content = message?.content;
     if (typeof content !== "string" || !content.trim()) continue;
-    if (role === "user" && !userText) userText = content.trim();
+    if (role === "user" && !userText) {
+      userText = content.trim();
+      billingTurn = savedBillingTurn(message);
+    }
     else if (role === "assistant" && !assistantText) assistantText = content.trim();
     if (userText && assistantText) break;
   }
-  return [userText, assistantText];
+  return [userText, assistantText, billingTurn];
 }
 
 export async function maybeGenerateWebuiTitle({ sessions, sessionKey, provider, model }: { sessions: SessionManager; sessionKey?: string; provider: LLMProvider | any; model: string }): Promise<boolean> {
@@ -74,7 +79,7 @@ export async function maybeGenerateWebuiTitle({ sessions, sessionKey, provider, 
   const currentTitle = session.metadata?.[WEBUI_TITLE_METADATA_KEY];
   if (typeof currentTitle === "string" && currentTitle.trim()) return false;
 
-  const [userText, assistantText] = titleInputs(session);
+  const [userText, assistantText, billingTurn] = titleInputs(session);
   if (!userText) return false;
   let prompt = [
     "Generate a concise title for this chat.",
@@ -101,6 +106,8 @@ export async function maybeGenerateWebuiTitle({ sessions, sessionKey, provider, 
       ],
       tools: null,
       model,
+      billingOperation: "GENERATE_TITLE" as const,
+      billingTurn,
       maxTokens: TITLE_GENERATION_MAX_TOKENS,
       temperature: 0.2,
       reasoningEffort: TITLE_GENERATION_REASONING_EFFORT,

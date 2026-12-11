@@ -1,11 +1,10 @@
 import {
   policyMetaFromMemory,
   skillMetaFromMemory,
-  traceMetaFromMemory,
-  worldModelMetaFromMemory
+  traceMetaFromMemory
 } from "../../algorithm/plugin-algorithms.js";
 import type { MemmyConfig } from "../../config/index.js";
-import type { LlmClient } from "../../model/types.js";
+import type { Embedder, LlmClient } from "../../model/types.js";
 import type {
   EpisodeRecord,
   EvolutionJobRecord,
@@ -42,18 +41,12 @@ import type { TurnJudgeSnapshot, TurnJudgment } from "./turn-judge.js";
 type TraceMeta = NonNullable<ReturnType<typeof traceMetaFromMemory>>;
 type PolicyMeta = NonNullable<ReturnType<typeof policyMetaFromMemory>>;
 
-export interface PolicyEvidencePreflightReport {
-  orphanPolicyIds: string[];
-  affectedWorldModelIds: string[];
-  affectedSkillIds: string[];
-  restorablePolicyIds: string[];
-}
-
 export interface EvolutionJobProcessorDeps {
   repos: Repositories;
   config: MemmyConfig;
   llm: LlmClient;
   skillLlm: LlmClient;
+  embedder: Embedder;
   traceMeta(memory: MemoryRow | undefined | null): TraceMeta | null;
   namespaceIdFromMemory(memory: MemoryRow): string;
   buildMemory(input: Record<string, unknown>): MemoryRow;
@@ -120,6 +113,7 @@ export class EvolutionJobProcessor {
       repos: deps.repos,
       nowIso,
       get skillLlm() { return owner.deps.skillLlm; },
+      get embedder() { return owner.deps.embedder; },
       traceMeta: deps.traceMeta,
       projectIdFromMemory,
       profileIdFromMemory,
@@ -128,7 +122,8 @@ export class EvolutionJobProcessor {
       enqueueJob: deps.enqueueJob,
       enqueueChange: deps.repos.runtime.appendChange.bind(deps.repos.runtime),
       namespaceIdFromMemory: deps.namespaceIdFromMemory,
-      onSkillRewardDrift: this.skill.applySkillRewardDriftForPolicy.bind(this.skill)
+      onSkillRewardDrift: this.skill.applySkillRewardDriftForPolicy.bind(this.skill),
+      onPolicyRevised: this.skill.suspendForPolicyRevision.bind(this.skill)
     });
     this.l3WorldModel = new L3WorldModelTraceFieldPipeline({
       repos: deps.repos,
@@ -170,6 +165,7 @@ export class EvolutionJobProcessor {
       synthesizeDecisionRepairDraft: deps.synthesizeDecisionRepairDraft,
       isTraceEligibleForL2: this.policy.isTraceEligibleForL2.bind(this.policy),
       recordCandidatePoolTrace: this.policy.recordCandidatePoolTrace.bind(this.policy),
+      recomputePolicyStats: this.policy.recomputePolicyStats.bind(this.policy),
       repairEvidenceValueDiff: deps.repairEvidenceValueDiff
     });
     this.negativeExperience = new NegativeExperiencePipeline({
@@ -187,7 +183,7 @@ export class EvolutionJobProcessor {
     return this.policy.induceL2(job);
   }
 
-  associateL2(job: EvolutionJobRecord): void {
+  associateL2(job: EvolutionJobRecord): Promise<void> {
     return this.policy.associateL2(job);
   }
 
@@ -271,112 +267,9 @@ export class EvolutionJobProcessor {
     return this.skill.findExistingSkillForPolicy(policy);
   }
 
-  previewPolicyEvidenceReconciliation(limit = 10000): PolicyEvidencePreflightReport {
-    const orphanPolicyIds: string[] = [];
-    const restorablePolicyIds: string[] = [];
-    for (const { policy, linkedTraceIds, validTraces } of this.activePolicyEvidenceStates(limit)) {
-      if (validTraces.length === 0) {
-        orphanPolicyIds.push(policy.id);
-      } else if (validTraces.some((trace) => !linkedTraceIds.has(trace.id))) {
-        restorablePolicyIds.push(policy.id);
-      }
-    }
-
-    const orphanIds = new Set(orphanPolicyIds);
-    const affectedWorldModelIds = this.deps.repos.memories
-      .list({ memoryLayer: "L3", status: ["activated", "resolving"] }, limit)
-      .filter((memory) => worldModelMetaFromMemory(memory)?.policyIds.some((id) => orphanIds.has(id)))
-      .map((memory) => memory.id);
-    const affectedSkillIds = this.deps.repos.memories
-      .list({ memoryLayer: "Skill", status: ["activated", "resolving"] }, limit)
-      .filter((memory) => skillMetaFromMemory(memory)?.sourcePolicyIds.some((id) => orphanIds.has(id)))
-      .map((memory) => memory.id);
-
-    return {
-      orphanPolicyIds: orphanPolicyIds.sort(),
-      affectedWorldModelIds: affectedWorldModelIds.sort(),
-      affectedSkillIds: affectedSkillIds.sort(),
-      restorablePolicyIds: restorablePolicyIds.sort()
-    };
-  }
-
-  reconcileOrphanedPolicies(at: string, limit = 10000): number {
-    let reconciled = 0;
-    for (const { memory, policy, linkedTraceIds, validTraces } of this.activePolicyEvidenceStates(limit)) {
-      if (validTraces.length === 0) {
-        const updated = this.policy.recomputePolicyStats(policy.id, at);
-        if (updated && policyMetaFromMemory(updated)?.status !== "active") {
-          this.invalidatePolicyDependencies(policy.id, at);
-          reconciled += 1;
-        }
-        continue;
-      }
-
-      let restored = false;
-      for (const trace of validTraces) {
-        if (linkedTraceIds.has(trace.id)) continue;
-        this.deps.repos.runtime.insertTracePolicyLink({
-          userId: memory.userId,
-          l1MemoryId: trace.id,
-          l2MemoryId: policy.id,
-          relation: "supports",
-          strength: 1,
-          createdAt: at
-        });
-        restored = true;
-      }
-      if (!restored) continue;
-      this.deps.repos.runtime.appendChange({
-        memoryId: memory.id,
-        namespaceId: this.deps.namespaceIdFromMemory(memory),
-        kind: "policy",
-        op: "updated",
-        entityId: memory.id,
-        userId: memory.userId,
-        changeType: "policy_evidence_links_restored",
-        before: { linkedTraceIds: Array.from(linkedTraceIds) },
-        after: { linkedTraceIds: validTraces.map((trace) => trace.id) },
-        source: "startup.policy_evidence_reconciliation",
-        createdAt: at
-      });
-      reconciled += 1;
-    }
-    return reconciled;
-  }
-
-  private activePolicyEvidenceStates(limit: number): Array<{
-    memory: MemoryRow;
-    policy: PolicyMeta;
-    linkedTraceIds: Set<string>;
-    validTraces: TraceMeta[];
-  }> {
-    return this.deps.repos.memories
-      .list({ memoryLayer: "L2", status: "activated" }, limit)
-      .map((memory) => ({ memory, policy: policyMetaFromMemory(memory) }))
-      .filter((item): item is { memory: MemoryRow; policy: PolicyMeta } =>
-        item.policy?.status === "active"
-      )
-      .map(({ memory, policy }) => {
-        const linkedTraceIds = new Set(this.deps.repos.runtime.listTracePolicyLinks({
-          l2MemoryId: policy.id,
-          limit: 1000
-        }).map((link) => link.l1MemoryId));
-        const candidateTraceIds = Array.from(new Set([
-          ...policy.sourceTraceIds,
-          ...linkedTraceIds
-        ]));
-        const validTraces = this.deps.repos.memories
-          .getMany(candidateTraceIds)
-          .map((candidate) => this.deps.traceMeta(candidate))
-          .filter((trace): trace is TraceMeta => Boolean(
-            trace && this.policy.isTraceEligibleForL2(trace)
-          ));
-        return { memory, policy, linkedTraceIds, validTraces };
-      });
-  }
-
   invalidateMemoryDependencies(memory: MemoryRow, at: string): void {
     if (memory.memoryLayer === "L1") {
+      this.deps.repos.runtime.invalidateUnifiedL2Source(memory.id, memory.userId, at);
       const policyIds = Array.from(new Set(
         this.deps.repos.runtime
           .listTracePolicyLinks({ l1MemoryId: memory.id, limit: 1000 })

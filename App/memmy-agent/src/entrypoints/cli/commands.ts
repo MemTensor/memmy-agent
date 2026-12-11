@@ -1163,6 +1163,7 @@ export async function gateway({
     cronService: cron,
     projectStore,
   });
+  loop.startL3UserProjectSync?.();
   reportStartupStage("agent-loop-created");
   if (loop.sessions instanceof SessionManager) {
     loop.guiTranscriptMirror = new GuiTranscriptMirror(loop.sessions, canonicalWorkspace);
@@ -1461,9 +1462,7 @@ export async function gateway({
           sessionKey: `cron:${job.id}`,
           channel,
           chatId,
-          metadata: channel === "websocket"
-            ? cronExecutionMetadata(channel, job.payload.channelMeta ?? {})
-            : {},
+          metadata: { ...(channel === "websocket" ? cronExecutionMetadata(channel, job.payload.channelMeta ?? {}) : {}), automatedCreditUsage: true },
           onProgress: async () => undefined,
           messageSendCallback,
           sessionBindingOverride: targetSessionBinding,
@@ -1552,6 +1551,7 @@ export async function gateway({
       const [channel, chatId] = pickHeartbeatTarget(manager, loop);
       const response = await loop.processDirect(heartbeatPreamble + tasks, {
         sessionKey: "heartbeat",
+        metadata: { automatedCreditUsage: true },
         channel,
         chatId,
         onProgress: async () => undefined,

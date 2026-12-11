@@ -3,6 +3,7 @@
 (function restoreLiteratureReviewCards() {
   const app = document.getElementById("app");
   if (!app) return;
+  const uiText = (zh, en) => document.documentElement.lang === "en-US" ? en : zh;
   let queued = false;
   let cardType = "";
   let guidanceSequence = 0;
@@ -21,10 +22,10 @@
   const trashSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M9 6V4h6v2M5 6l1 14h12l1-14M10 10v6M14 10v6"/></svg>';
   const uploadSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4m-4 4 4-4 4 4M4 16v4h16v-4"/></svg>';
   const replaceSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.8 9a7 7 0 0 1 11.9-2L20 12M4 12l2.3 5a7 7 0 0 0 11.9-2"/></svg>';
-  const titles = { keywords: "检索关键词", outline: "综述大纲", "paper-selection": "参考文献来源", "review-spec": "确认综述范围", "fulltext-recovery": "补充文献全文" };
-  const hints = { keywords: "确认或调整检索关键词，可增删", outline: "上下拖动调整同级顺序；聚焦手柄后也可用方向键移动。", "paper-selection": "选择参与综述的参考文献", "fulltext-recovery": "上传可获取的全文，或跳过剩余文献" };
-  const helpText = { keywords: "调整检索词、同义词和权重后确认。", "paper-selection": "选中参与写作的文献；可以搜索或只勾选有全文的文献。", "fulltext-recovery": "复制文献链接获取全文，再上传对应文件；已上传的文件可以更换。" };
-  const confirms = { keywords: "确认关键词", outline: "确认大纲", "paper-selection": "确认文献", "review-spec": "确认范围" };
+  const titles = () => ({ keywords: uiText("检索关键词", "Search keywords"), outline: uiText("综述大纲", "Review outline"), "paper-selection": uiText("参考文献来源", "Reference sources"), "review-spec": uiText("确认综述范围", "Confirm review scope"), "fulltext-recovery": uiText("补充文献全文", "Add full text") });
+  const hints = () => ({ keywords: uiText("确认或调整检索关键词，可增删", "Confirm or edit search keywords"), outline: uiText("上下拖动调整同级顺序；聚焦手柄后也可用方向键移动。", "Drag to reorder within a level, or focus the handle and use arrow keys."), "paper-selection": uiText("选择参与综述的参考文献", "Select references for the review"), "fulltext-recovery": uiText("上传可获取的全文，或跳过剩余文献", "Upload available full text or skip the remaining papers") });
+  const helpText = () => ({ keywords: uiText("调整检索词、同义词和权重后确认。", "Edit search terms, synonyms, and weights, then confirm."), "paper-selection": uiText("选中参与写作的文献；可以搜索或只勾选有全文的文献。", "Select papers for writing. Search or select only papers with full text."), "fulltext-recovery": uiText("复制文献链接获取全文，再上传对应文件；已上传的文件可以更换。", "Copy paper links to obtain full text, then upload each file. Uploaded files can be replaced.") });
+  const confirms = () => ({ keywords: uiText("确认关键词", "Confirm keywords"), outline: uiText("确认大纲", "Confirm outline"), "paper-selection": uiText("确认文献", "Confirm papers"), "review-spec": uiText("确认范围", "Confirm scope") });
   const node = (tag, className, text) => {
     const item = document.createElement(tag);
     if (className) item.className = className;
@@ -48,7 +49,7 @@
     const tooltip = node("div", "review-description__tooltip");
     info.type = "button";
     info.innerHTML = infoSvg;
-    info.setAttribute("aria-label", "查看说明");
+    info.setAttribute("aria-label", uiText("查看说明", "View help"));
     info.setAttribute("aria-describedby", tooltip.id = `review-description-${++helpSequence}`);
     info.addEventListener("keydown", (event) => { if (event.key === "Escape") info.blur(); });
     if (content) tooltip.append(content);
@@ -64,8 +65,8 @@
     const fold = app.querySelector(".review-spec__fold");
     if (fold) {
       fold.setAttribute("aria-expanded", String(!scopeCollapsed));
-      fold.setAttribute("aria-label", scopeCollapsed ? "展开综述范围" : "收起综述范围");
-      fold.title = scopeCollapsed ? "展开综述范围" : "收起综述范围";
+      fold.setAttribute("aria-label", scopeCollapsed ? uiText("展开综述范围", "Expand review scope") : uiText("收起综述范围", "Collapse review scope"));
+      fold.title = scopeCollapsed ? uiText("展开综述范围", "Expand review scope") : uiText("收起综述范围", "Collapse review scope");
     }
   }
   function restoreShell() {
@@ -82,13 +83,13 @@
       }
       header.classList.add("litrev-wizard-card__head");
       const title = header.querySelector("h2");
-      if (title && titles[cardType]) { title.removeAttribute("title"); title.textContent = titles[cardType]; }
+      if (title && titles()[cardType]) { title.removeAttribute("title"); title.textContent = titles()[cardType]; }
       const description = header.querySelector(".description");
       const bodyDescription = body.querySelector(":scope > .card-description");
       description?.remove(); bodyDescription?.remove();
-      if (titles[cardType]) {
-        if (helpText[cardType]) body.prepend(descriptionHelp(hints[cardType], node("p", "description", helpText[cardType])));
-        else if (hints[cardType]) body.prepend(node("p", "litrev-section-hint", hints[cardType]));
+      if (titles()[cardType]) {
+        if (helpText()[cardType]) body.prepend(descriptionHelp(hints()[cardType], node("p", "description", helpText()[cardType])));
+        else if (hints()[cardType]) body.prepend(node("p", "litrev-section-hint", hints()[cardType]));
       }
       const actionGroups = actions ? Array.from(actions.querySelectorAll(":scope > div")) : [];
       const cancel = actionGroups.length > 1
@@ -110,8 +111,8 @@
         }
         cancel.className = "litrev-wizard-card__close";
         cancel.innerHTML = closeSvg;
-        cancel.setAttribute("aria-label", "返回聊天调整");
-        cancel.title = "返回聊天调整";
+        cancel.setAttribute("aria-label", uiText("返回聊天调整", "Return to chat to revise"));
+        cancel.title = uiText("返回聊天调整", "Return to chat to revise");
         controls.append(cancel);
         header.append(controls);
       }
@@ -120,7 +121,7 @@
         const confirm = actionGroups.at(-1)?.querySelector("button");
         if (confirm) {
           confirm.classList.add("button", "button-primary", "button-sm");
-          if (confirms[cardType]) confirm.textContent = confirms[cardType];
+          if (confirms()[cardType]) confirm.textContent = confirms()[cardType];
         }
       }
     }
@@ -147,7 +148,7 @@
         const field = term.parentElement;
         field.before(term); field.remove();
       }
-      term.title = term.value; term.setAttribute("aria-label", "关键词");
+      term.title = term.value; term.setAttribute("aria-label", uiText("关键词", "Keyword"));
     }
     let divider = row.querySelector(":scope > .litrev-keyword-row__divider");
     if (!divider) {
@@ -166,20 +167,20 @@
       if (range) weight.style.setProperty("--litrev-weight-progress", `${(Number(range.value) - 1) / 9 * 100}%`);
     }
     const aliases = row.querySelector(".aliases");
-    aliases?.querySelector("input")?.setAttribute("aria-label", "同义词（逗号分隔）");
+    aliases?.querySelector("input")?.setAttribute("aria-label", uiText("同义词（逗号分隔）", "Synonyms (comma-separated)"));
     let details = row.querySelector(".review-keyword-details");
     if (!details && aliases) {
       details = aliases.tagName === "DETAILS" ? aliases : node("details", "review-keyword-details");
       details.classList.add("review-keyword-details");
       const summary = details.querySelector(":scope > summary") || node("summary");
       summary.innerHTML = moreSvg;
-      summary.setAttribute("aria-label", "编辑同义词或删除关键词");
-      summary.title = "编辑同义词或删除关键词";
+      summary.setAttribute("aria-label", uiText("编辑同义词或删除关键词", "Edit synonyms or remove keyword"));
+      summary.title = uiText("编辑同义词或删除关键词", "Edit synonyms or remove keyword");
       if (details !== aliases) details.append(summary, aliases);
       const remove = row.querySelector(":scope > button.danger");
       if (remove) details.append(remove);
       if (details !== aliases) row.append(details);
-      details.addEventListener("toggle", () => { if (details.open) summary.textContent = "同义词与编辑"; else summary.innerHTML = moreSvg; });
+      details.addEventListener("toggle", () => { if (details.open) summary.textContent = uiText("同义词与编辑", "Synonyms and editing"); else summary.innerHTML = moreSvg; });
     }
   }
   function restoreAddForm(body, originalButton) {
@@ -188,19 +189,19 @@
     const row = node("div", "litrev-keyword-add-row");
     const field = node("div", "litrev-keyword-add-row__field");
     const draft = node("input"); draft.type = "text"; draft.maxLength = 100;
-    draft.placeholder = "输入新关键词后回车"; draft.setAttribute("aria-label", "新关键词");
+    draft.placeholder = uiText("输入新关键词后回车", "Enter a new keyword and press Enter"); draft.setAttribute("aria-label", uiText("新关键词", "New keyword"));
     const count = node("small", "", "0 / 100");
     field.append(draft, count);
     const weight = node("label", "litrev-keyword-row__weight");
     const range = node("input"); range.type = "range"; range.min = "1"; range.max = "10"; range.value = "6";
-    range.setAttribute("aria-label", "新关键词权重");
+    range.setAttribute("aria-label", uiText("新关键词权重", "New keyword weight"));
     const value = node("output", "", "6");
     weight.style.setProperty("--litrev-weight-progress", `${5 / 9 * 100}%`);
     range.addEventListener("input", () => { value.textContent = range.value; weight.style.setProperty("--litrev-weight-progress", `${(Number(range.value) - 1) / 9 * 100}%`); });
-    weight.append(node("span", "", "权重"), range, value);
+    weight.append(node("span", "", uiText("权重", "Weight")), range, value);
     row.append(checkboxGlyph(true), field, node("span", "litrev-keyword-row__divider"), weight);
     originalButton.className = "button button-secondary button-sm";
-    originalButton.innerHTML = `${plusSvg}<span>添加关键词</span>`;
+    originalButton.innerHTML = `${plusSvg}<span>${uiText("添加关键词", "Add keyword")}</span>`;
     originalButton.disabled = true;
     draft.addEventListener("input", () => { count.textContent = `${draft.value.length} / 100`; originalButton.disabled = !draft.value.trim(); });
     let addition = null;
@@ -242,14 +243,14 @@
     let selection = body.querySelector(".review-keyword-selection");
     if (!selection) {
       selection = node("label", "review-keyword-selection litrev-keyword-select-all");
-      const all = node("input"); all.type = "checkbox"; all.setAttribute("aria-label", "全选关键词");
+      const all = node("input"); all.type = "checkbox"; all.setAttribute("aria-label", uiText("全选关键词", "Select all keywords"));
       all.addEventListener("change", () => {
         for (const row of app.querySelectorAll(".keyword-row")) {
           const box = row.querySelector('input[type="checkbox"]');
           if (box) { box.checked = all.checked; box.dispatchEvent(new Event("change", { bubbles: true })); }
         }
       });
-      selection.append(all, checkboxGlyph(false), node("strong", "", "全选"), node("output"));
+      selection.append(all, checkboxGlyph(false), node("strong", "", uiText("全选", "Select all")), node("output"));
       if (list) list.before(selection); else body.prepend(selection);
     }
     const enabled = rows.filter((row) => row.querySelector('input[type="checkbox"]')?.checked).length;
@@ -277,7 +278,7 @@
     if (toolbar) {
       body.append(toolbar);
       const add = toolbar.querySelector("button");
-      if (add) { add.classList.add("button", "button-secondary", "button-sm"); add.innerHTML = `${plusSvg}<span>添加一级大纲</span>`; }
+      if (add) { add.classList.add("button", "button-secondary", "button-sm"); add.innerHTML = `${plusSvg}<span>${uiText("添加一级大纲", "Add section")}</span>`; }
       toolbar.querySelector(".meta")?.remove();
     }
     const restoreRow = (row, guidance, addChild) => {
@@ -298,13 +299,13 @@
         panel.append(guidance);
         if (row.classList.contains("child")) row.append(panel); else row.after(panel);
         const edit = node("button", "litrev-icon-button litrev-icon-button--edit"); edit.type = "button"; edit.innerHTML = guidanceSvg;
-        edit.title = "编辑写作要求"; edit.setAttribute("aria-label", "编辑写作要求");
+        edit.title = uiText("编辑写作要求", "Edit writing guidance"); edit.setAttribute("aria-label", uiText("编辑写作要求", "Edit writing guidance"));
         edit.setAttribute("aria-controls", panel.id); edit.setAttribute("aria-expanded", "false");
         edit.addEventListener("click", () => {
           panel.hidden = !panel.hidden;
           row.classList.toggle("litrev-outline-row--guidance-open", !panel.hidden);
           edit.setAttribute("aria-expanded", String(!panel.hidden));
-          edit.title = panel.hidden ? "编辑写作要求" : "收起写作要求";
+          edit.title = panel.hidden ? uiText("编辑写作要求", "Edit writing guidance") : uiText("收起写作要求", "Collapse writing guidance");
           if (!panel.hidden) guidance.focus({ preventScroll: true });
           schedule();
         });
@@ -312,14 +313,14 @@
         if (notes && !notes.querySelector("textarea, input")) notes.remove();
       }
       if (addChild) {
-        addChild.innerHTML = plusSvg; addChild.title = "添加二级大纲"; addChild.setAttribute("aria-label", "添加二级大纲");
+        addChild.innerHTML = plusSvg; addChild.title = uiText("添加二级大纲", "Add subsection"); addChild.setAttribute("aria-label", uiText("添加二级大纲", "Add subsection"));
         addChild.className = "litrev-icon-button litrev-icon-button--add"; actions.append(addChild);
       }
-      const level = tools?.querySelector('button[aria-label="降为二级标题"], button[aria-label="升为一级标题"]');
+      const level = tools?.querySelector(`button[aria-label="${uiText("降为二级标题", "Demote to subsection")}"], button[aria-label="${uiText("升为一级标题", "Promote to section")}"]`);
       level?.remove();
       const remove = row.querySelector(":scope > button.danger") || tools?.querySelector("button.danger");
       if (remove) {
-        remove.setAttribute("aria-label", "删除章节"); remove.title = "删除章节"; remove.className = "litrev-icon-button litrev-icon-button--delete";
+        remove.setAttribute("aria-label", uiText("删除章节", "Remove section")); remove.title = uiText("删除章节", "Remove section"); remove.className = "litrev-icon-button litrev-icon-button--delete";
         remove.innerHTML = trashSvg;
         actions.append(remove);
       }
@@ -331,7 +332,7 @@
       const head = panel.querySelector(".outline-head");
       restoreRow(head,
         panel.querySelector(":scope > textarea") || panel.querySelector(":scope > .outline-notes textarea"),
-        children?.querySelector(":scope > button.secondary") || head?.querySelector('.outline-tools > button[aria-label="增加子标题"]'));
+        children?.querySelector(":scope > button.secondary") || head?.querySelector(".outline-tools > button:first-child"));
       for (const child of children?.querySelectorAll(".child") || []) {
         restoreRow(child, child.querySelector(":scope > .guidance") || child.querySelector(":scope > .outline-notes .guidance"), null);
       }
@@ -352,11 +353,11 @@
         const searchPanel = node("div", "review-paper-controls__search");
         searchPanel.id = `review-paper-search-${++helpSequence}`;
         searchPanel.hidden = true;
-        search.setAttribute("aria-label", "搜索文献");
+        search.setAttribute("aria-label", uiText("搜索文献", "Search papers"));
         searchPanel.append(search);
         const searchToggle = node("button", "review-paper-controls__icon");
         searchToggle.type = "button"; searchToggle.innerHTML = searchSvg;
-        searchToggle.title = "搜索文献"; searchToggle.setAttribute("aria-label", "搜索文献");
+        searchToggle.title = uiText("搜索文献", "Search papers"); searchToggle.setAttribute("aria-label", uiText("搜索文献", "Search papers"));
         searchToggle.setAttribute("aria-controls", searchPanel.id); searchToggle.setAttribute("aria-expanded", "false");
         searchToggle.addEventListener("click", () => {
           searchPanel.hidden = !searchPanel.hidden;
@@ -364,9 +365,9 @@
           if (!searchPanel.hidden) search.focus({ preventScroll: true });
           schedule();
         });
-        const selectFullText = node("button", "review-paper-controls__fulltext", "勾选有全文");
+        const selectFullText = node("button", "review-paper-controls__fulltext", uiText("勾选有全文", "Select papers with full text"));
         selectFullText.type = "button";
-        selectFullText.title = "只勾选有全文的文献";
+        selectFullText.title = uiText("只勾选有全文的文献", "Select only papers with full text");
         selectFullText.addEventListener("click", () => {
           for (const paper of list.querySelectorAll(".paper")) {
             const box = paper.querySelector('input[type="checkbox"]');
@@ -386,7 +387,7 @@
     if (!header) {
       header = node("div", "litrev-ref-table__head");
       const label = node("label", "litrev-ref-table__select-all");
-      const select = node("input"); select.type = "checkbox"; select.setAttribute("aria-label", "全选当前文献");
+      const select = node("input"); select.type = "checkbox"; select.setAttribute("aria-label", uiText("全选当前文献", "Select all current papers"));
       select.addEventListener("change", () => {
         for (const paper of list.querySelectorAll(".paper")) {
           if (paper.hidden) continue;
@@ -395,7 +396,7 @@
         }
       });
       label.append(select, checkboxGlyph(false));
-      header.append(node("span"), label, node("strong", "", "参考文献"), node("strong", "", "文献状态"));
+      header.append(node("span"), label, node("strong", "", uiText("参考文献", "References")), node("strong", "", uiText("文献状态", "Availability")));
       list.prepend(header);
     }
     const papers = Array.from(list.querySelectorAll(".paper"));
@@ -412,8 +413,8 @@
           if (summary) {
             summary.innerHTML = chevronSvg;
             const label = () => {
-              summary.setAttribute("aria-label", abstract.open ? "收起摘要" : "展开摘要");
-              summary.title = abstract.open ? "收起摘要" : "展开摘要";
+              summary.setAttribute("aria-label", abstract.open ? uiText("收起摘要", "Collapse abstract") : uiText("展开摘要", "Expand abstract"));
+              summary.title = abstract.open ? uiText("收起摘要", "Collapse abstract") : uiText("展开摘要", "Expand abstract");
             };
             label();
             abstract.addEventListener("toggle", label);
@@ -440,7 +441,7 @@
     const enabled = shown.filter((paper) => paper.querySelector('input[type="checkbox"]')?.checked).length;
     const all = header.querySelector("input"); all.checked = shown.length > 0 && enabled === shown.length;
     all.indeterminate = enabled > 0 && enabled < shown.length;
-    all.setAttribute("aria-label", all.checked ? "取消全选当前文献" : "全选当前文献");
+    all.setAttribute("aria-label", all.checked ? uiText("取消全选当前文献", "Deselect all current papers") : uiText("全选当前文献", "Select all current papers"));
     setGlyph(header.querySelector(".litrev-checkbox"), all.checked);
   }
   function restoreOtherCards(body) {
@@ -456,10 +457,10 @@
       const help = body.querySelector(":scope > .review-description");
       if (help && !help.classList.contains("review-recovery-help")) {
         const descriptions = Array.from(body.querySelectorAll(":scope > .description"));
-        const count = descriptions.find((item) => item.textContent.startsWith("已上传 "));
+        const count = descriptions.find((item) => item.textContent.startsWith(uiText("已上传 ", "Uploaded ")));
         help.classList.add("review-recovery-help");
-        help.querySelector(".litrev-section-hint").textContent = count?.textContent || "补充缺失的全文";
-        help.querySelector(".review-description__tooltip")?.replaceChildren(node("p", "", helpText[cardType]));
+        help.querySelector(".litrev-section-hint").textContent = count?.textContent || uiText("补充缺失的全文", "Add missing full text");
+        help.querySelector(".review-description__tooltip")?.replaceChildren(node("p", "", helpText()[cardType]));
         descriptions.forEach((item) => item.remove());
       }
       body.querySelectorAll(".recovery-row").forEach((row, index) => {
@@ -478,10 +479,10 @@
         titleLine.append(title, copy);
         copy.classList.add("review-recovery-copy");
         copy.querySelector("span")?.classList.add("sr-only");
-        copy.title = "复制全文链接";
+        copy.title = uiText("复制全文链接", "Copy full-text link");
         actions.querySelector(".badge")?.remove();
-        const filename = reason.textContent.startsWith("已上传：") ? reason.textContent.slice(4) : "";
-        const uploadPending = upload.textContent.includes("上传中") || upload.textContent.includes("替换中");
+        const filename = reason.textContent.startsWith(uiText("已上传：", "Uploaded: ")) ? reason.textContent.slice(uiText("已上传：", "Uploaded: ").length) : "";
+        const uploadPending = upload.textContent.includes(uiText("上传中", "Uploading")) || upload.textContent.includes(uiText("替换中", "Replacing"));
         row.classList.toggle("review-recovery-row--uploaded", Boolean(filename));
         if (filename) {
           const name = node("span", "review-recovery-file__name", filename);
@@ -489,24 +490,24 @@
           check.innerHTML = checkSvg;
           reason.classList.add("review-recovery-file");
           upload.classList.add("review-recovery-replace");
-          upload.innerHTML = uploadPending ? "更换中…" : replaceSvg;
+          upload.innerHTML = uploadPending ? uiText("更换中…", "Replacing…") : replaceSvg;
           upload.classList.toggle("review-recovery-replace--pending", uploadPending);
-          upload.title = "更换全文文件";
-          upload.setAttribute("aria-label", `更换“${title.textContent}”的全文文件`);
+          upload.title = uiText("更换全文文件", "Replace full-text file");
+          upload.setAttribute("aria-label", uiText(`更换“${title.textContent}”的全文文件`, `Replace full text for “${title.textContent}”`));
           reason.replaceChildren(check, name, picker, upload);
           actions.remove();
         } else {
           const original = reason.textContent;
           reason.title = original;
-          if (original.includes("交互验证")) reason.textContent = "需在网页验证后下载";
-          else if (original.includes("自动下载失败")) reason.textContent = "自动下载失败，请手动下载";
-          else if (original.includes("白名单")) reason.textContent = "请在网页下载全文";
-          else if (original.includes("插件无法自动获取")) reason.textContent = "需手动下载全文";
-          else if (original.includes("解析失败")) reason.textContent = "解析失败，请换一个文件";
+          if (original.includes(uiText("交互验证", "verification"))) reason.textContent = uiText("需在网页验证后下载", "Verify on the website before downloading");
+          else if (original.includes(uiText("自动下载失败", "Automatic download failed"))) reason.textContent = uiText("自动下载失败，请手动下载", "Automatic download failed. Download manually");
+          else if (original.includes(uiText("白名单", "not permitted"))) reason.textContent = uiText("请在网页下载全文", "Download full text from the website");
+          else if (original.includes(uiText("插件无法自动获取", "Automatic retrieval is unavailable"))) reason.textContent = uiText("需手动下载全文", "Download full text manually");
+          else if (original.includes(uiText("解析失败", "could not be parsed"))) reason.textContent = uiText("解析失败，请换一个文件", "Parsing failed. Choose another file");
           upload.classList.add("review-recovery-upload");
-          upload.innerHTML = uploadPending ? "上传中…" : `${uploadSvg}<span>上传</span>`;
-          upload.title = "上传全文文件";
-          upload.setAttribute("aria-label", `上传“${title.textContent}”的全文文件`);
+          upload.innerHTML = uploadPending ? uiText("上传中…", "Uploading…") : `${uploadSvg}<span>${uiText("上传", "Upload")}</span>`;
+          upload.title = uiText("上传全文文件", "Upload full-text file");
+          upload.setAttribute("aria-label", uiText(`上传“${title.textContent}”的全文文件`, `Upload full text for “${title.textContent}”`));
         }
       });
     }
@@ -531,6 +532,7 @@
   app.addEventListener("toggle", schedule, true);
   window.addEventListener("message", (event) => {
     if (event.source !== parent || event.data?.type !== "memmy.plugin.render") return;
+    document.documentElement.lang = event.data.presentation?.language === "en-US" ? "en-US" : "zh-CN";
     const interaction = [...(event.data.events || [])].reverse().find((item) => item.type === "interaction");
     cardType = interaction?.request?.payload?.cardType || cardType;
     const nextInteractionId = interaction?.request?.interactionId || "";

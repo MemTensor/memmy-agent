@@ -104,6 +104,8 @@ declare global {
       getSystemFolderIcon(kind: DesktopSystemFolderIconKind): Promise<DesktopSystemFileIconResult>;
       showItemInFolder(filePath: string): Promise<void>;
       saveFile(request: DesktopImageActionRequest): Promise<DesktopImageSaveResult>;
+      saveCreditsExport?(id: string, query: import("@memmy/local-api-contracts").CreditsUsageExportQuery): Promise<import("@memmy/desktop-interface").DesktopCreditsExportResult>;
+      cancelCreditsExport?(id: string): void;
       exportMemoryDatabase(): Promise<{ canceled: true } | { canceled: false; exportPath: string; bytes: number }>;
       installCliTools(): Promise<MemmyCliInstallResult>;
       restartMemoryService(): Promise<DesktopMemoryServiceRestartResult>;

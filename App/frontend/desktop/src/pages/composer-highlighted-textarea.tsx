@@ -82,6 +82,8 @@ export function ComposerHighlightedTextarea(props: {
   placeholder?: string;
   rows?: number;
   highlightedCommands?: readonly string[];
+  /** Read-only: the value is written by the UI; the user can only move focus with the keyboard and press send, and cannot change the text inside. */
+  readOnly?: boolean;
   textareaRef?: Ref<HTMLTextAreaElement>;
   onChange?: ChangeEventHandler<HTMLTextAreaElement>;
   onKeyDown?: KeyboardEventHandler<HTMLTextAreaElement>;
@@ -172,6 +174,7 @@ export function ComposerHighlightedTextarea(props: {
         placeholder={props.placeholder}
         rows={props.rows}
         style={props.style}
+        readOnly={props.readOnly}
         onChange={props.onChange}
         onKeyDown={handleKeyDown}
         onPaste={props.onPaste}

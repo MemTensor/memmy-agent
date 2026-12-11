@@ -31,6 +31,8 @@ function completedExchange(id: string, content: string): Record<string, any>[] {
 function setup(memory = true, respond?: (args: any, call: number) => LLMResponse | Promise<LLMResponse>) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "turn-memory-replay-"));
   roots.push(workspace);
+  // Keep the automatic knowledge hook away from the installed desktop runtime.
+  vi.stubEnv("MEMMY_HOME", workspace);
   const client = {
     openSession: vi.fn(async () => ({ sessionId: "memory-session" })),
     startTurn: vi.fn(async (turnId: string) => ({ injectedContext: `MEMORY_${turnId}`, sourceMemoryIds: [turnId] })),
@@ -93,6 +95,7 @@ afterEach(async () => {
   for (const hook of hooks.splice(0)) await hook.flushPendingWrites();
   for (const loop of loops.splice(0)) await loop.closeRuntimeTools();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 

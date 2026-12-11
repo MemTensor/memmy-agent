@@ -55,6 +55,9 @@ export function createMockCloudClient(options: CreateMockCloudClientOptions = {}
       return { text: "", modelId: QWEN_ASR_MODEL_ID, provider: ASR_PROVIDER };
     },
 
+    async postCredits() { throw new Error("Reward response must be provided by the test"); },
+    async getCredits() { throw new Error("Credits response must be provided by the test"); },
+    async streamCreditsDownload() { throw new Error("Credits CSV stream must be provided by the test"); },
     async health() {
       return (
         options.health ?? {

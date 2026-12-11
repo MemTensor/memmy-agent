@@ -40,7 +40,16 @@ export const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = SETTINGS_NAV_S
   (section) => section.items
 );
 
-/** Deep-link that opens Token settings and scrolls to the memory budget card. */
+/** BYOK usage lives under Model configuration; the separate sidebar page is for account credits. */
+export function settingsNavItemsForMode(userMode: string | undefined): ReadonlyArray<SettingsNavItem> {
+  return userMode === "byok" ? SETTINGS_NAV_ITEMS.filter((item) => item.id !== "tokens") : SETTINGS_NAV_ITEMS;
+}
+
+export function settingsTabForMode(tab: SettingsTabId, userMode: string | undefined): SettingsTabId {
+  return userMode === "byok" && tab === "tokens" ? "model" : tab;
+}
+
+/** Deep-link to the memory budget in account Token settings or BYOK Model usage. */
 export const SETTINGS_MEMORY_BUDGET_HASH = "#token-usage-memory-budget";
 /** Same-window event used when Settings is already mounted. */
 export const SETTINGS_MEMORY_BUDGET_EVENT = "memmy:settings-focus-memory-budget";
@@ -171,7 +180,7 @@ export function writeSettingsBrowserExtensionFocus(): void {
   window.dispatchEvent(new CustomEvent(SETTINGS_BROWSER_EXTENSION_EVENT));
 }
 
-/** Opens Token usage and asks Settings to locate the memory budget card. */
+/** Opens the available usage view and asks Settings to locate the memory budget card. */
 export function writeSettingsMemoryBudgetFocus(): void {
   if (typeof window === "undefined") {
     return;

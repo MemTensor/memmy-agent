@@ -8,7 +8,9 @@
  */
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import type { LocalSession } from "../local-session-reader.js";
+import { listCodexIndexSessions } from "./codex-index.js";
 import { listCursorSessions, planCursorSessions } from "./cursor-facts.js";
+import { createSessionScanCaches, type SessionScanCaches } from "./file-facts-cache.js";
 import { listJsonlSessions } from "./jsonl-facts.js";
 import { planJsonlSessions } from "./jsonl-sources.js";
 
@@ -17,7 +19,18 @@ export interface MetadataListOptions {
   limit: number;
   /** Files one source may look at, from `recentScanWindow`. */
   window: number;
+  /** Conclusions from the previous scan; when omitted, the set shared by this thread is used. */
+  cache?: SessionScanCaches;
 }
+
+/**
+ * File facts cache shared within this thread.
+ *
+ * <p>The same files get listed again and again (the once-a-minute sync, every time the picker opens) and they are
+ * only appended to. The cache lives here rather than with the caller because worker threads need it too: the scan
+ * actually happens there, so each thread keeps its own copy and they do not affect each other.</p>
+ */
+const sharedCaches = createSessionScanCaches();
 
 /**
  * The most recent sessions of one source, read from its store's metadata.
@@ -26,10 +39,20 @@ export interface MetadataListOptions {
  */
 export async function readRecentSessionsFromMetadata(adapter: SourceAdapter, options: MetadataListOptions): Promise<LocalSession[] | null> {
   try {
-    const jsonl = await planJsonlSessions(adapter, options.window);
+    // The Codex index database answers with every field in a single query, so no session file is read; when it
+    // cannot be read, the file scan below runs as before.
+    const indexed = adapter.descriptor.sourceId === "codex"
+      ? await listCodexIndexSessions(adapter, options.limit)
+      : null;
+    if (indexed) {
+      return indexed;
+    }
+    const caches = options.cache ?? sharedCaches;
+    const jsonl = await planJsonlSessions(adapter, options.window, caches.titles);
     if (jsonl && jsonl.files.length) {
-      const listed = await listJsonlSessions(adapter, jsonl.source, jsonl.files, options.limit);
-      // 一个会话也没读出来，可能是这份存储的格式对不上：交给完整扫描，宁可慢也不漏。
+      const listed = await listJsonlSessions(adapter, jsonl.source, jsonl.files, options.limit, caches.facts);
+      // Not a single session came out, which may mean this store's format does not line up: hand it to the full
+      // scan, slower beats missing.
       if (listed.length) {
         return listed;
       }
@@ -40,7 +63,7 @@ export async function readRecentSessionsFromMetadata(adapter: SourceAdapter, opt
     }
     return null;
   } catch {
-    // 读不出来就交给完整扫描：这条路慢，但结果一定对。
+    // When nothing can be read, hand it to the full scan: that path is slow, but its result is always right.
     return null;
   }
 }

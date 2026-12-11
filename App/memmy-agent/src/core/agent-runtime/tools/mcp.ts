@@ -1,3 +1,4 @@
+import { billingScope } from "../../../providers/billing-turn.js";
 import { PluginSkillRefSchema, type PluginSkillRef } from "@memmy/local-api-contracts";
 import { createHash } from "node:crypto";
 import net from "node:net";
@@ -523,7 +524,7 @@ export class MCPToolWrapper extends Tool {
   private toolTimeout: number;
   private sendMemmyContext: boolean;
 
-  constructor(session: any, serverName: string, toolDef: any, toolTimeout = 30, private readonly permissionPreflight?: MacPermissionPreflight, private readonly managed?: ManagedOcuHost) {
+  constructor(session: any, serverName: string, toolDef: any, toolTimeout = 30, private readonly permissionPreflight?: MacPermissionPreflight, private readonly managed?: ManagedOcuHost, private readonly localPluginBridge = false) {
     super();
     this.session = session;
     this.serverName = serverName;
@@ -696,7 +697,15 @@ export class MCPToolWrapper extends Tool {
     }
     if (context?.abortSignal?.aborted) return "(MCP tool call was cancelled)";
     const meta = this.sendMemmyContext ? pluginCallMeta(context) : undefined;
-    const turnId = this.requestContext.get()?.metadata?.turn_id;
+    const owner = this.localPluginBridge && billingScope.getStore()?.turn;
+    if (meta && owner) {
+      meta["memmy.dev/billing-turn-id"] = owner.id;
+      meta["memmy.dev/billing-query"] = owner.query;
+    }
+    const requestMetadata = this.requestContext.get()?.metadata;
+    const uiLanguage = requestMetadata?.webui_language;
+    if (meta && (uiLanguage === "zh-CN" || uiLanguage === "en-US")) meta["memmy.dev/ui-language"] = uiLanguage;
+    const turnId = requestMetadata?.turn_id;
     if (meta && typeof turnId === "string") meta["memmy.dev/turn-id"] = turnId;
     const ready = PRIVATE_SKILL_READY.get(this.session)?.get(context?.sessionKey ?? "default");
     if (meta && ready?.size) meta["memmy.dev/private-skills-ready"] = JSON.stringify([...ready.values()]);
@@ -1020,6 +1029,9 @@ export async function connectMcpServers(
       const allowAll = enabledTools.has("*");
       const registeredTools = new Set<string>();
       let registeredRegistry = registry;
+      const localPluginBridge = name === "plugins" && transport === "streamableHttp"
+        && /^http:\/\/127\.0\.0\.1:\d+\/mcp\/plugins$/.test(url ?? "")
+        && Boolean(cfgValue(cfg, "headers")?.["x-memmy-mcp-token"]);
       const registerTools = (tools: any, targetRegistry = registeredRegistry) => {
         for (const toolName of registeredTools) {
           registeredRegistry.unregister(toolName);
@@ -1032,7 +1044,7 @@ export async function connectMcpServers(
         for (const toolDef of tools?.tools ?? []) {
           const wrapped = sanitizeName(`mcp_${name}_${toolDef.name}`);
           if (!allowAll && !enabledTools.has(toolDef.name) && !enabledTools.has(wrapped)) continue;
-          targetRegistry.register(new MCPToolWrapper(liveSession, name, toolDef, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30, undefined, managed));
+          targetRegistry.register(new MCPToolWrapper(liveSession, name, toolDef, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30, undefined, managed, localPluginBridge));
           registeredTools.add(wrapped);
           if (enabledTools.has(toolDef.name)) matched.add(toolDef.name);
           if (enabledTools.has(wrapped)) matched.add(wrapped);

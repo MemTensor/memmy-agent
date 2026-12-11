@@ -6,6 +6,7 @@ import { createAgentSourceExecutor } from "../src/agent-source/runtime.js";
 import { createSourceRegistry } from "../src/agent-source/adapters/source-registry.js";
 import type { ConversationMessage, SourceAdapter } from "../src/agent-source/adapters/types.js";
 import * as checkpointModule from "../src/agent-source/source-checkpoints.js";
+import * as scanStoreModule from "../src/agent-source/scan-store.js";
 import { createMemoryServiceFixture } from "./fixtures/memory-service-fixture.js";
 
 const fixture = createMemoryServiceFixture();
@@ -111,8 +112,23 @@ describe("executor recovery at checkpoint publication", () => {
     expect(jobs()).toEqual(savedJobs);
     expect(state(root).latestSeenAt).toBe(messages.at(-1)!.createdAt);
     expect(state(root).messageCount).toBe(savedMemories.length * 2);
+    // This verifies the content after a second traversal, not its wall-clock latency.
+    // Observe its real, persisted terminal state under the test's existing 30s budget.
+    const openStore = scanStoreModule.openMemoryAgentSourceScanStore;
+    const terminal = new Promise<void>(resolve => {
+      vi.spyOn(scanStoreModule, "openMemoryAgentSourceScanStore").mockImplementation(async (...args) => {
+        const store = await openStore(...args);
+        const saveMeta = store.saveMeta;
+        store.saveMeta = meta => {
+          saveMeta(meta);
+          if (meta.phase === "done" || meta.phase === "failed") resolve();
+        };
+        return store;
+      });
+    });
     await scan.startScan({ sourceId: "fixture", mode: "incremental" });
-    await vi.waitFor(() => expect(scan.scanStatus().completedAt).not.toBeNull());
+    await terminal;
+    expect(scan.scanStatus().completedAt).not.toBeNull();
     expect(scan.scanStatus().error).toBeNull();
     expect(memories()).toEqual(savedMemories);
     expect(jobs()).toEqual(savedJobs);

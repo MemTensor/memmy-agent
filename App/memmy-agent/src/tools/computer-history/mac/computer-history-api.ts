@@ -13,10 +13,12 @@ import {
   applicationsFromMarkdown,
   applyNarrative,
   compactEventEvidence,
+  RETENTION_EVIDENCE_VERSION,
   isNarrated,
   writeSegmentNarrative,
   type WeChatNameMap,
 } from "./summary-writer.js";
+import { SummaryRetries, SUMMARY_RETRY_INTERVAL_MS, SUMMARY_MAX_ATTEMPTS } from "./summary-retry.js";
 import type { LLMRuntimeResolver } from "../../../utils/llm-runtime.js";
 import { discoverMemmyOutputLanguage, type MemmyOutputLanguage } from "../../../memmy-memory/discovery.js";
 import { readHistoryPermissions, openHistoryPermission, type HistoryPermissions, type HistoryPermission } from "./permissions.js";
@@ -143,6 +145,8 @@ export interface ComputerHistorySnapshot {
     /** Why the last summary kept its mechanical wording, if it did. */
     narrationError: string | null;
     narrationErrorCategory?: "quota_exhausted" | null;
+    /** Raw files remain available while their durable archive needs recovery. */
+    retentionDeferred?: boolean;
     modelSource?: "account" | "byok" | null;
     permissions?: HistoryPermissions;
     captureHealth?: ComputerHistoryCaptureHealth;
@@ -223,6 +227,7 @@ const CAPTURE_ISSUE_CODES = new Set([
 
 interface RetainedSegmentEvidence {
   version: 1;
+  projectionVersion?: number;
   segmentId: string;
   rawBytes: number;
   rawMtimeMs: number;
@@ -256,6 +261,7 @@ function completeRawEvidence(raw: Buffer): string {
 }
 // How many preceding windows the model is shown, so it can relate this one to them.
 const PRIOR_SUMMARY_COUNT = 2;
+const SUMMARY_BACKFILL_BATCH_SIZE = 5;
 // Reads retry every poll; only this many failures in a row ask the user to reconnect.
 const WECHAT_READ_FAILURES_BEFORE_ERROR = 4;
 // The saved keys no longer open the databases, so retrying cannot recover.
@@ -492,6 +498,8 @@ export class ComputerHistoryDemoService {
   /** Coalesce only an active pass, so failures remain eligible for retry. */
   private backfill: Promise<number> | null = null;
   private summaryRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly summaryRetries: SummaryRetries;
+  private summaryAttempts = 0;
   private shuttingDown = false;
   /** A deletion or a newer input invalidates every older model response. */
   private readonly summaryVersions = new Map<string, number>();
@@ -503,6 +511,8 @@ export class ComputerHistoryDemoService {
   }>();
   private narrationError: string | null = null;
   private narrationErrorCategory: "quota_exhausted" | null = null;
+  private retentionDeferred = false;
+  private readonly verifiedRetentionSources = new Map<string, string>();
   private modelSource: "account" | "byok" | null = null;
   /** Coalesce open-segment narration without suppressing later input versions. */
   private readonly narratedOpenSegments = new Set<string>();
@@ -554,6 +564,7 @@ export class ComputerHistoryDemoService {
     const memmyHome = process.env.MEMMY_HOME?.trim() || path.join(os.homedir(), ".memmy");
     this.historyDirectory = path.resolve(input.historyDirectory
       ?? path.join(memmyHome, "computer-history", "histories"));
+    this.summaryRetries = new SummaryRetries(path.join(this.historyDirectory, ".summary-retries.json"));
     this.recordingDirectory = path.resolve(input.recordingDirectory
       ?? path.join(memmyHome, "computer-history", "recordings"));
     this.workflowDirectory = path.resolve(input.workflowDirectory
@@ -949,12 +960,23 @@ export class ComputerHistoryDemoService {
       if (this.observationState === "running") this.startWeChatPolling();
       if (this.llmRuntime) this.retrySummariesInBackground();
     } else {
-      this.weChatConsent.revoke();
-      this.clearWeChatPolling();
+      this.disableWeChatChatAccess();
     }
     this.weChatError = null;
     this.weChatReadFailures = 0;
     return this.snapshot();
+  }
+
+  /** Revocation persists across restart and invalidates in-flight reads/setup. */
+  private disableWeChatChatAccess(): void {
+    this.clearWeChatPolling();
+    this.weChatConsent.revoke();
+    const connection = this.weChatConnectionChild;
+    this.weChatConnectionChild = null;
+    connection?.kill("SIGINT");
+    this.weChatPhase = null;
+    this.weChatError = null;
+    this.weChatReadFailures = 0;
   }
 
   /** User-initiated setup: the helper reports phases while it restores WeChat. */
@@ -996,6 +1018,7 @@ export class ComputerHistoryDemoService {
     this.weChatConnectionChild = child;
     let pending = "";
     const readStatus = (line: string) => {
+      if (this.weChatConnectionChild !== child || !this.weChatConsent.read().enabled) return;
       try {
         const status = JSON.parse(line) as { event?: unknown; category?: unknown; detail?: unknown };
         const failedPhase = this.weChatPhase;
@@ -1058,12 +1081,15 @@ export class ComputerHistoryDemoService {
     return this.snapshot();
   }
 
+  private activeWeChatReader: WeChatMessageBatchReader | null = null;
+
   private async pollWeChatMessages(): Promise<void> {
     if (this.weChatPollInFlight || this.weChatConnectionChild || this.observationState !== "running" || !this.segment
       || !this.weChatConsent.read().enabled) return;
     const reader = this.weChatReader();
     if (!reader) return;
     this.weChatPollInFlight = true;
+    this.activeWeChatReader = reader;
     const generation = this.weChatPollGeneration;
     try {
       // The durable cursor decides first connection versus resume. Recorder
@@ -1084,6 +1110,7 @@ export class ComputerHistoryDemoService {
     } catch (error) {
       if (generation === this.weChatPollGeneration) this.recordWeChatReadFailure(error);
     } finally {
+      if (this.activeWeChatReader === reader) this.activeWeChatReader = null;
       this.weChatPollInFlight = false;
     }
   }
@@ -1116,6 +1143,7 @@ export class ComputerHistoryDemoService {
 
   private clearWeChatPolling(): void {
     this.weChatPollGeneration += 1;
+    this.activeWeChatReader?.cancel();
     if (this.weChatPollTimer) clearInterval(this.weChatPollTimer);
     this.weChatPollTimer = null;
   }
@@ -1260,9 +1288,17 @@ export class ComputerHistoryDemoService {
     llmRuntime: LLMRuntimeResolver | null,
     source: "account" | "byok" | null = null,
     unavailableReason: string | null = null,
+    retryScope?: string,
   ): void {
     this.modelSource = source;
     if (this.llmRuntime !== llmRuntime) {
+      if (llmRuntime) {
+        try { this.summaryRetries.setModel(retryScope, this.llmRuntime !== null); }
+        catch (error) {
+          this.setNarrationError(error instanceof Error ? error.message : String(error));
+          return;
+        }
+      }
       this.backfill = null;
       this.summaryJobs.clear();
       this.narratedOpenSegments.clear();
@@ -1293,13 +1329,13 @@ export class ComputerHistoryDemoService {
       this.summaryRetryTimer = setTimeout(() => {
         this.summaryRetryTimer = null;
         this.retrySummariesInBackground();
-      }, 60_000);
+      }, SUMMARY_RETRY_INTERVAL_MS);
       this.summaryRetryTimer.unref();
     });
   }
 
   /**
-   * Writes every machine summary the model never got to.
+   * Writes a bounded batch of machine summaries the model never got to.
    *
    * A summary is only shown once written, so one the model never reached is not
    * merely plainer — it is absent from the timeline. That covers summaries from
@@ -1308,7 +1344,12 @@ export class ComputerHistoryDemoService {
    * so a backlog does not go out as a burst of concurrent requests.
    */
   async backfillUnwrittenSummaries(): Promise<number> {
-    if (!this.llmRuntime) return 0;
+    if (!this.llmRuntime || this.shuttingDown) return 0;
+    try { if (Date.now() < this.summaryRetries.retryAt) return 0; }
+    catch (error) {
+      this.setNarrationError(error instanceof Error ? error.message : String(error));
+      return 0;
+    }
     if (this.backfill) return this.backfill;
     const pending = this.writeUnwrittenSummaries();
     this.backfill = pending;
@@ -1322,6 +1363,7 @@ export class ComputerHistoryDemoService {
   private async writeUnwrittenSummaries(): Promise<number> {
     this.recoverInterruptedSegments();
     let written = 0;
+    const started = this.summaryAttempts;
     const runtime = this.llmRuntime;
     const entries = this.readMarkdownDirectory(this.historyDirectory).reverse();
     // A failed replacement keeps its full evidence beside the standing entry.
@@ -1334,19 +1376,13 @@ export class ComputerHistoryDemoService {
         pending.set(staged.slice(0, -".staging".length), staged);
       }
     }
-    // Finish ten-minute evidence before deriving its six-hour account.
-    const files = [...pending.entries()].sort(([left], [right]) => (
-      Number(left.endsWith("-6h-summary.md")) - Number(right.endsWith("-6h-summary.md"))
-        || left.localeCompare(right)
-    ));
+    // Eligible old records keep their place even when new windows keep arriving.
+    const files = [...pending.entries()].sort(([left], [right]) => left.localeCompare(right));
     const rollups = new Map<string, string>();
     for (const [destination, file] of files) {
-      if (this.shuttingDown || this.llmRuntime !== runtime) break;
+      if (this.shuttingDown || this.llmRuntime !== runtime || Date.now() < this.summaryRetries.retryAt
+        || this.summaryAttempts - started >= SUMMARY_BACKFILL_BATCH_SIZE) return written;
       const id = path.basename(destination, ".md");
-      if (id.endsWith("-6h-summary")) {
-        rollups.set(destination, file);
-        continue;
-      }
       const markdown = readText(file);
       if (!markdown) continue;
       const entry = { id, filePath: destination, markdown };
@@ -1355,11 +1391,13 @@ export class ComputerHistoryDemoService {
       if (file === destination && isNarrated(entry.markdown)) continue;
       // The open segment is still being written to; it is narrated in place.
       if (entry.filePath === this.segment?.historyFile) continue;
-      if (await this.writeSummaryWith(file, "10min", this.eventStreamPathFor(entry.id))) {
+      const window = id.endsWith("-6h-summary") ? "6h" : "10min";
+      if (await this.writeSummaryWith(file, window, window === "6h" ? null : this.eventStreamPathFor(entry.id))) {
         written += 1;
       }
     }
-    if (this.shuttingDown || this.llmRuntime !== runtime) return written;
+    if (this.shuttingDown || this.llmRuntime !== runtime || Date.now() < this.summaryRetries.retryAt
+      || this.summaryAttempts - started >= SUMMARY_BACKFILL_BATCH_SIZE) return written;
     // Include windows whose ten-minute entries were already ready before this
     // process started. Retrying only newly narrated entries left missing and
     // legacy rollups stranded forever. Stable input hashes avoid model churn.
@@ -1367,7 +1405,8 @@ export class ComputerHistoryDemoService {
       rollups.set(file.replace(/\.staging$/u, ""), file);
     }
     for (const [destination, file] of rollups) {
-      if (this.shuttingDown || this.llmRuntime !== runtime) break;
+      if (this.shuttingDown || this.llmRuntime !== runtime || Date.now() < this.summaryRetries.retryAt
+        || this.summaryAttempts - started >= SUMMARY_BACKFILL_BATCH_SIZE) return written;
       const markdown = readText(file);
       if (!markdown || !isMachineSummary(readSourceType(markdown))) continue;
       if (file === destination && isNarrated(markdown)) continue;
@@ -1396,6 +1435,11 @@ export class ComputerHistoryDemoService {
     const standingCurrent = historyEntries.find((entry) => entry.id === currentId);
     const currentRaw = (!standingCurrent || !isNarrated(standingCurrent.markdown)) ? this.currentRawHistory() : null;
     const skillIdsByHistory = this.readSkillLinks();
+    let retryWarning: string | null = null;
+    try {
+      const stopped = this.summaryRetries.stoppedCount;
+      if (stopped) retryWarning = `Computer History: ${stopped} summaries stopped after ${SUMMARY_MAX_ATTEMPTS} automatic attempts. Change the summary model or update their evidence to retry.`;
+    } catch (error) { retryWarning = error instanceof Error ? error.message : String(error); }
     return {
       memorySync: this.memoryAdapter.status(),
       observation: {
@@ -1404,8 +1448,9 @@ export class ComputerHistoryDemoService {
         segmentId: this.segment?.id ?? null,
         segmentStartedAt: this.segment?.startedAt ?? null,
         error: this.observationError,
-        narrationError: this.narrationError,
+        narrationError: retryWarning ?? this.narrationError,
         narrationErrorCategory: this.narrationErrorCategory,
+        retentionDeferred: this.retentionDeferred,
         modelSource: this.modelSource,
         ...(this.permissions ? { permissions: this.permissions } : {}),
         captureHealth: this.captureHealth(),
@@ -2048,6 +2093,29 @@ export class ComputerHistoryDemoService {
     const weChatConsentId = this.weChatConsent.read().consentId;
     if (containsWeChat && !weChatConsentId) return Promise.resolve(false);
     if (window === "6h" && !this.preservesRollupCoverage(destination, markdown)) return Promise.resolve(false);
+    const retryId = path.basename(destination);
+    const retained = window === "10min" ? this.readRetentionCheckpoint(retryId.slice(0, -3)) : null;
+    let rawVersion: [number, number] | null = null;
+    if (eventsFile) {
+      try { const stat = fs.statSync(eventsFile); rawVersion = [stat.size, stat.mtimeMs]; } catch { /* Raw retention may have run. */ }
+    }
+    // Expiring raw JSONL must not reset attempts for the same archived evidence.
+    const evidenceVersion = retained && (!rawVersion
+      || (rawVersion[0] === retained.rawBytes && rawVersion[1] === retained.rawMtimeMs))
+      ? [retained.rawSha256, retained.evidenceSha256] : rawVersion;
+    const retryInput = hashText(JSON.stringify([language, applicationsFromMarkdown(markdown),
+      evidenceVersion ?? markdown]));
+    let retryEpoch: number;
+    try {
+      if (!this.summaryRetries.eligible(retryId, retryInput)
+        || (this.summaryRetries.needsProbe && this.summaryJobs.size > 0)) return Promise.resolve(false);
+      retryEpoch = this.summaryRetries.epoch;
+      this.summaryAttempts++;
+      this.summaryRetries.start(retryId, retryInput);
+    } catch (error) {
+      this.setNarrationError(error instanceof Error ? error.message : String(error));
+      return Promise.resolve(false);
+    }
     const isCurrent = () => !this.shuttingDown
       && this.llmRuntime === llmRuntime
       && this.summaryLanguage() === language
@@ -2056,6 +2124,7 @@ export class ComputerHistoryDemoService {
       && readText(file) === markdown;
     const promise = this.narratePreparedSummary(
       file, destination, window, eventsFile, summaryId, markdown, llmRuntime, language, isCurrent,
+      retryId, retryInput, retryEpoch,
     ).finally(() => {
       if (this.summaryJobs.get(destination)?.promise === promise) this.summaryJobs.delete(destination);
     });
@@ -2073,6 +2142,9 @@ export class ComputerHistoryDemoService {
     llmRuntime: LLMRuntimeResolver,
     language: MemmyOutputLanguage | undefined,
     isCurrent: () => boolean,
+    retryId: string,
+    retryInput: string,
+    retryEpoch: number,
   ): Promise<boolean> {
     // A segment is narrated from its own event stream, compacted into activity
     // arcs. A rollup has no stream of its own and is narrated from the
@@ -2096,10 +2168,11 @@ export class ComputerHistoryDemoService {
       window,
       language,
       priorSummaries: this.priorSummaries(summaryId ?? path.basename(destination, ".md")),
-      onError: (reason, category) => {
+      onError: (reason, category, kind = "input") => {
         // Narration is best effort, but a silent no-op is indistinguishable
         // from a feature that was never wired, so say why it produced nothing.
         if (!isCurrent()) return;
+        this.summaryRetries.fail(retryId, retryInput, category === "quota_exhausted" ? "service" : kind);
         this.setNarrationError(reason, category);
         console.warn(`[computer-history] summary narration skipped: ${reason}`);
       },
@@ -2113,10 +2186,14 @@ export class ComputerHistoryDemoService {
       // combine an old response with a file another pass has since rewritten.
       atomicWriteText(destination, applyNarrative(markdown, narrative));
       if (file !== destination) fs.rmSync(file, { force: true });
-      this.setNarrationError(null);
+      this.summaryRetries.success(retryId, retryInput, retryEpoch);
+      if (!this.summaryRetries.needsProbe) {
+        this.setNarrationError(null);
+      }
       if (window === "10min") this.memoryAdapter.schedule();
       return true;
     } catch (error) {
+      this.summaryRetries.fail(retryId, retryInput, "storage");
       this.setNarrationError(error instanceof Error ? error.message : String(error));
       return false;
     }
@@ -2481,6 +2558,11 @@ export class ComputerHistoryDemoService {
       if (transitioning) return this.snapshot();
       throw new ComputerHistoryApiError(409, "Computer History is not running");
     }
+    // Explicitly switching History off also switches its optional reader off.
+    // App shutdown preserves preferences for the next launch.
+    if (!this.shuttingDown && (this.weChatConsent.read().enabled || this.weChatConnectionChild)) {
+      this.disableWeChatChatAccess();
+    }
     const segment = this.segment;
     this.observationState = "stopping";
     this.clearLiveSummaryTimer();
@@ -2600,13 +2682,23 @@ export class ComputerHistoryDemoService {
         if (prepared && readFrontmatterValue(prepared, "capture_complete") === "true"
           && Number(readFrontmatterValue(prepared, "summary_input_bytes")) === stat.size
           && checkpoint?.rawBytes === stat.size && checkpoint.rawMtimeMs === stat.mtimeMs
-          && readFrontmatterValue(prepared, "summary_input_sha256") === checkpoint.rawSha256) continue;
+          && readFrontmatterValue(prepared, "summary_input_sha256") === checkpoint.rawSha256) {
+          if (this.retentionCheckpointMatches(directory)) continue;
+          // The raw source is unchanged, but an upgrade may extract more
+          // evidence. Refresh only its archive; keep ready summaries and any
+          // in-flight narration intact. Never expire raw using an old projection.
+          const source = fs.readFileSync(eventsFile);
+          if (hashBytes(source) === checkpoint.rawSha256) {
+            this.persistRetentionCheckpoint(entry.name, eventsFile, source, stat, completeRawEvidence(source));
+            continue;
+          }
+        }
         let metadata: Record<string, unknown> = {};
         try { metadata = JSON.parse(readText(path.join(directory, "metadata.json")) ?? "{}") ?? {}; } catch { /* Legacy segment. */ }
         // Legacy metadata has no open/closed state or byte marker. A completed
         // summary is safe to retain only if the stream ended before it was
         // written, rather than reopening after an earlier recording_stopped.
-        if (checkpoint && prepared && !readFrontmatterValue(prepared, "summary_input_bytes")
+        if (this.retentionCheckpointMatches(directory) && checkpoint && prepared && !readFrontmatterValue(prepared, "summary_input_bytes")
           && readFrontmatterValue(prepared, "status") === "completed"
           && metadata.state !== "open"
           && recordingEnded(fs.readFileSync(eventsFile, "utf8"))
@@ -2621,10 +2713,10 @@ export class ComputerHistoryDemoService {
         };
         this.invalidateSummary(historyFile);
         const error = this.writeSegmentSummary(segment, standing && isNarrated(standing) ? staging : historyFile, true);
-        if (error) this.setNarrationError(error);
+        if (error) this.retentionDeferred = true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          this.setNarrationError(error instanceof Error ? error.message : String(error));
+          this.retentionDeferred = true;
         }
       }
     }
@@ -2651,17 +2743,7 @@ export class ComputerHistoryDemoService {
       fs.mkdirSync(path.dirname(destination), { recursive: true });
       atomicWriteText(destination, pending);
       if (closed) {
-        const currentStat = fs.statSync(segment.eventsFile);
-        if (currentStat.size !== source.length || currentStat.mtimeMs !== sourceStat.mtimeMs) {
-          throw new Error("Computer History raw evidence changed while finalizing; retaining the event stream");
-        }
-        const checkpointFile = this.retentionCheckpointPath(`${segment.id}-10min-summary`);
-        if (!checkpointFile) throw new Error("Computer History retention source has an invalid segment identifier");
-        const checkpoint: RetainedSegmentEvidence = { version: 1, segmentId: segment.id,
-          rawBytes: source.length, rawMtimeMs: sourceStat.mtimeMs, rawSha256: hashBytes(source),
-          evidenceSha256: hashText(retained!), evidence: retained! };
-        atomicWriteText(checkpointFile, `${JSON.stringify(checkpoint)}\n`);
-        this.retentionCache.delete(checkpointFile);
+        this.persistRetentionCheckpoint(segment.id, segment.eventsFile, source, sourceStat, retained!);
         let metadata = {};
         try { metadata = JSON.parse(readText(segment.metadataFile) ?? "{}"); } catch { /* Legacy segment. */ }
         atomicWriteText(segment.metadataFile, `${JSON.stringify({ ...metadata, startedAt: segment.startedAt, state: "closed" }, null, 2)}\n`);
@@ -2670,6 +2752,22 @@ export class ComputerHistoryDemoService {
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
+  }
+
+  private persistRetentionCheckpoint(segmentId: string, eventsFile: string, source: Buffer,
+    sourceStat: fs.Stats, evidence: string): void {
+    const currentStat = fs.statSync(eventsFile);
+    if (currentStat.size !== source.length || currentStat.mtimeMs !== sourceStat.mtimeMs) {
+      throw new Error("Computer History raw evidence changed while finalizing; retaining the event stream");
+    }
+    const file = this.retentionCheckpointPath(`${segmentId}-10min-summary`);
+    if (!file) throw new Error("Computer History retention source has an invalid segment identifier");
+    const checkpoint: RetainedSegmentEvidence = { version: 1, projectionVersion: RETENTION_EVIDENCE_VERSION, segmentId,
+      rawBytes: source.length, rawMtimeMs: sourceStat.mtimeMs, rawSha256: hashBytes(source),
+      evidenceSha256: hashText(evidence), evidence };
+    atomicWriteText(file, `${JSON.stringify(checkpoint)}\n`);
+    this.retentionCache.delete(file);
+    this.retentionCheckpointMatches(path.dirname(eventsFile));
   }
 
   private retentionCheckpointPath(historyId: string): string | null {
@@ -2698,18 +2796,37 @@ export class ComputerHistoryDemoService {
     } catch { return null; }
   }
 
+  /** Shared by recovery and deletion; always verify the persisted archive. */
+  private retentionCheckpointMatches(directory: string, verifyPersisted = false): boolean {
+    try {
+      const rawFile = path.join(directory, "events.jsonl");
+      const checkpointFile = this.retentionCheckpointPath(`${path.basename(directory)}-10min-summary`);
+      if (!checkpointFile) return false;
+      const rawStat = fs.statSync(rawFile);
+      const checkpointStat = fs.statSync(checkpointFile);
+      const signature = `${rawStat.size}:${rawStat.mtimeMs}:${rawStat.ctimeMs}:${checkpointStat.size}:${checkpointStat.mtimeMs}:${checkpointStat.ctimeMs}`;
+      if (!verifyPersisted && this.verifiedRetentionSources.get(directory) === signature) return true;
+      const raw = fs.readFileSync(rawFile);
+      const checkpoint = this.readRetentionCheckpoint(`${path.basename(directory)}-10min-summary`, true);
+      const valid = !!checkpoint && checkpoint.projectionVersion === RETENTION_EVIDENCE_VERSION
+        && checkpoint.rawBytes === raw.length && checkpoint.rawSha256 === hashBytes(raw)
+        && checkpoint.evidence === completeRawEvidence(raw);
+      if (valid) this.verifiedRetentionSources.set(directory, signature);
+      else this.verifiedRetentionSources.delete(directory);
+      return valid;
+    } catch { return false; }
+  }
+
   private canExpireRaw(directory: string): boolean {
     const eventsFile = path.join(directory, "events.jsonl");
     if (!fs.existsSync(eventsFile)) return true;
     try {
       const raw = fs.readFileSync(eventsFile);
-      const evidence = completeRawEvidence(raw);
+      completeRawEvidence(raw);
       if (!segmentHasActivity(eventsFile)) return true;
-      const checkpoint = this.readRetentionCheckpoint(`${path.basename(directory)}-10min-summary`, true);
-      if (checkpoint && checkpoint.rawBytes === raw.length && checkpoint.rawSha256 === hashBytes(raw)
-        && checkpoint.evidence === evidence) return true;
+      if (this.retentionCheckpointMatches(directory, true)) return true;
     } catch { /* Keep incomplete or unreadable evidence. Never expose its contents. */ }
-    this.setNarrationError("Computer History raw retention is deferred until complete evidence is safely persisted");
+    this.retentionDeferred = true;
     return false;
   }
 
@@ -2929,6 +3046,8 @@ export class ComputerHistoryDemoService {
     this.invalidateSummary(file);
     fs.rmSync(file, { force: true });
     fs.rmSync(`${file}.staging`, { force: true });
+    try { this.summaryRetries.remove(path.basename(file)); }
+    catch (error) { this.setNarrationError(error instanceof Error ? error.message : String(error)); }
     const checkpoint = this.retentionCheckpointPath(id);
     if (checkpoint) {
       fs.rmSync(checkpoint, { force: true });
@@ -3186,6 +3305,7 @@ export class ComputerHistoryDemoService {
    * still being written to.
    */
   private cleanupExpiredRecordings(): void {
+    this.retentionDeferred = false;
     if (!fs.existsSync(this.recordingDirectory)) return;
     this.recoverInterruptedSegments();
     const cutoff = Date.now() - RAW_RETENTION_MS;

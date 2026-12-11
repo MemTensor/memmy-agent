@@ -78,6 +78,10 @@ describe("SourcesSubPage", () => {
     expect(agentSourceLogoUrl("workbuddy")).toContain("workbuddy.png");
   });
 
+  it("使用 Antigravity 品牌图标", () => {
+    expect(agentSourceLogoUrl("antigravity")).toContain("antigravity.svg");
+  });
+
   it("使用用户提供的 Pi、QwenWork 与黑色 DeepSeek Harness 图标", () => {
     expect(agentSourceLogoUrl("pi")).toContain("%3ctitle%3ePi%3c/title%3e");
     expect(agentSourceLogoUrl("qwenwork")).toContain("%3ctitle%3eQwen%3c/title%3e");
@@ -95,6 +99,20 @@ describe("SourcesSubPage", () => {
         dataPath: MANAGED_AGENT_DISCOVERY_PENDING_DATA_PATH
       }
     ]).map((source) => source.sourceId)).toEqual(["codex", "manual-1"]);
+  });
+
+  it.each([
+    ["workbuddy", "skill_installed", "remove_skill"],
+    ["codex", "plugin_installed", "remove_hook"]
+  ] as const)("保留不可用但待移除的 %s %s 来源且只允许清理", (sourceId, status, removalAction) => {
+    const pending = { ...createSource(sourceId, status), available: false };
+    expect(visibleAgentSources([pending])).toEqual([pending]);
+    const action = resolveAgentSourceConnectionAction(pending);
+    expect(action).toBe(removalAction);
+    expect(isAgentSourceConnectionActionDisabled(pending, action)).toBe(false);
+    expect(isAgentSourceConnectionActionDisabled(pending, "install_hook")).toBe(true);
+    expect(visibleAgentSources([{ ...pending, status: "not_connected" }])).toEqual([]);
+    expect(pending.available).toBe(false);
   });
 
   it("复用跨 Agent 接入源主体内容", () => {

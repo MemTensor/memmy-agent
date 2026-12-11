@@ -27,6 +27,14 @@ export interface ConfirmDialogProps {
   minHeight?: ConfirmDialogSizeValue;
   title?: string;
   width?: ConfirmDialogSizeValue;
+  /**
+   * Why this attempt did not succeed, written directly below the body.
+   *
+   * When an operation behind a confirm dialog fails, the dialog stays open and the reason is shown in place: the
+   * person already confirmed once, and pushing them back to the previous screen to hunt for another hint would
+   * leave them guessing what just happened.
+   */
+  error?: ReactNode;
   onCancel?: () => void;
   onConfirm: () => void;
 }
@@ -123,6 +131,9 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
       >
         {props.message}
       </div>
+      {props.error ? (
+        <p className="confirm-dialog__error" role="alert">{props.error}</p>
+      ) : null}
     </Modal>
   );
 }

@@ -19,6 +19,13 @@ export interface AgentToolProgressEvent {
   error?: unknown;
   files?: unknown[];
   embeds?: unknown[];
+  /**
+   * This call really issued a member-assist request: a successful `memmy-project assist ask` carries a marker line in
+   * its output, the runtime recognizes it, writes it onto this field and strips the marker from the output. The UI
+   * uses it to put the body of this turn under the work process instead of guessing from the command text. A call
+   * that is not an assist request has no such field.
+   */
+  assist_request_id?: string;
   function?: {
     name?: unknown;
     arguments?: unknown;

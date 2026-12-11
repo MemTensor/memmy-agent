@@ -65,11 +65,16 @@ describe("event-driven policy maintenance", () => {
     h.db.transaction(() => { for (let i = 0; i < 1_000; i++) { h.job(`main-${i}`); h.retry(`retry-${i}`, `target-${i}`); } })();
     const prepare = h.db.prepare.bind(h.db), plans: string[] = [];
     const spy = vi.spyOn(h.db, "prepare").mockImplementation(sql => {
+      const statement = prepare(sql);
       if (sql.includes("previous_queue_lane")) {
         const rows = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(64) as Array<{ detail: string }>;
-        plans.push(...rows.map(row => row.detail));
+        const execute = statement.all.bind(statement);
+        vi.spyOn(statement, "all").mockImplementation((...params) => {
+          plans.push(...rows.map(row => row.detail));
+          return execute(...params);
+        });
       }
-      return prepare(sql);
+      return statement;
     });
     const store = h.runtime().scheduling;
     for (let i = 0; i < 10; i++) expect(store.refreshActivePolicies({ maxRows: 64 }).refreshed).toBe(0);

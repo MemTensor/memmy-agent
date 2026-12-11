@@ -41,6 +41,7 @@ import { createBuiltinAgentSourceRegistry } from "./builtin-agent-source-registr
 import { createBuiltinSkillTargetRegistry } from "./builtin-skill-target-registry.js";
 import { createAppConfigService, type AppConfigService } from "./app-config-service.js";
 import { createAccountService, type AccountService } from "./account-service.js";
+import { createCreditsService, type CreditsService } from "./credits-service.js";
 import { createAsrService, type AsrService } from "./asr-service.js";
 import { createAsrStreamService, type AsrStreamService } from "./asr-stream-service.js";
 import { createTokenQuotaService, type TokenQuotaService } from "./token-quota-service.js";
@@ -92,6 +93,7 @@ import { createPluginHostServiceRouter } from "./plugin-host-service-router.js";
 import { resolvePluginModelSelection } from "./plugin-model-policy.js";
 
 export interface BackendServices {
+  credits: CreditsService;
   memoryClient: MemoryClient;
   agentAdapterRegistry: AgentAdapterRegistry;
   bootstrap: BootstrapService;
@@ -192,6 +194,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     cloudClient: options.cloudClient
   });
   const asrStreamService = createAsrStreamService({
+    getSession: asrService.getSession,
     bootstrapRepository: options.appStateStore.repositories.bootstrap,
     accountSessionRepository: options.appStateStore.repositories.accountSession,
     cloudBaseUrl: resolveCloudClientConfig(process.env).baseUrl
@@ -346,6 +349,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
 
   return {
     memoryClient: options.memoryClient,
+    credits: createCreditsService(options.cloudClient, options.appStateStore.repositories.accountSession),
     agentAdapterRegistry: options.agentAdapterRegistry,
     bootstrap: createBootstrapService({
       ...options,
@@ -407,6 +411,11 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     agentSources,
     agentSourceAutoInject: createAgentSourceAutoInjectService({
       agentSources,
+      isScanAllowed: () => {
+        const permission = options.scanPreferencesStore?.getScanPermission()
+          ?? options.appStateStore.repositories.bootstrap.getOnboardingState().scanPermission;
+        return permission === "scan_only" || permission === "scan_and_write_skill";
+      },
       permissionManager: options.permissionManager,
       isAutoInjectSuppressed: (sourceId) => options.appStateStore.repositories.agentSources.isAutoInjectSuppressed(sourceId),
       getScanPreferences: () => options.scanPreferencesStore?.getScanPreferences()

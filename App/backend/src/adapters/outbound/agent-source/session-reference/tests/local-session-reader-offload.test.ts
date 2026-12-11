@@ -17,15 +17,15 @@ describe("local session reader with the scan offloaded", () => {
       // 按来源分开返回：调用方必须按适配器顺序拼回来。
       return new Map<string, readonly LocalSession[]>([
         ["codex", [session("codex", "c-2")]],
-        ["claude_code", [session("claude_code", "s-1"), session("claude_code", "s-0")]]
+        ["pi", [session("pi", "s-1"), session("pi", "s-0")]]
       ]);
     });
 
     const listing = await reader.available({});
 
     expect(asked).toEqual([[
-      { sourceId: "codex", dataPath: "/fake/codex", limit: 30 },
-      { sourceId: "claude_code", dataPath: "/fake/claude_code", limit: 30 }
+      { sourceId: "codex", dataPath: "/fake/codex", limit: 100 },
+      { sourceId: "pi", dataPath: "/fake/pi", limit: 100 }
     ]]);
     // 交出去的源不再在本线程读：这正是省下来的时间。
     expect(scans).toEqual([]);
@@ -34,7 +34,7 @@ describe("local session reader with the scan offloaded", () => {
 
   it("reads a source itself when the offload did not answer for it", async () => {
     const scans: string[] = [];
-    const reader = readerWith(adapters(scans), async () => new Map([["claude_code", [session("claude_code", "s-1")]]]));
+    const reader = readerWith(adapters(scans), async () => new Map([["pi", [session("pi", "s-1")]]]));
 
     const listing = await reader.available({});
 
@@ -50,7 +50,7 @@ describe("local session reader with the scan offloaded", () => {
 
     const listing = await reader.available({});
 
-    expect(scans).toEqual(["codex", "claude_code"]);
+    expect(scans).toEqual(["codex", "pi"]);
     expect(listing.sessions.map((entry) => entry.conversationId)).toEqual(["c-1", "s-1"]);
   });
 
@@ -59,7 +59,7 @@ describe("local session reader with the scan offloaded", () => {
     // 同一份存储，本线程自己读出来的会话：代读原样交回这一份，列表必须一模一样。
     const read = await Promise.all([
       onThread.read({ sourceId: "codex", conversationId: "c-1" }),
-      onThread.read({ sourceId: "claude_code", conversationId: "s-1" })
+      onThread.read({ sourceId: "pi", conversationId: "s-1" })
     ]);
     const replace = async (_requests: readonly LocalSessionScanRequest[]) =>
       new Map(read.map((entry) => [entry.sourceId, [entry]]));
@@ -84,10 +84,10 @@ describe("local session reader with the scan offloaded", () => {
     });
 
     await reader.available({});
-    digestOf = (sourceId) => (sourceId === "codex" ? "v2-codex" : "v1-claude_code");
+    digestOf = (sourceId) => (sourceId === "codex" ? "v2-codex" : "v1-pi");
     await reader.available({ fresh: true });
 
-    expect(asked).toEqual([["codex", "claude_code"], ["codex"]]);
+    expect(asked).toEqual([["codex", "pi"], ["codex"]]);
   });
 
   it("answers from the last scan while the offloaded scan runs, and waits only when asked for fresh", async () => {
@@ -157,7 +157,7 @@ function readerWith(list: SourceAdapter[], offloadScan?: LocalSessionScanOffload
 function adapters(scans: string[]): SourceAdapter[] {
   return [
     counting("codex", "c-1", "第一个问题", scans),
-    counting("claude_code", "s-1", "另一个问题", scans)
+    counting("pi", "s-1", "另一个问题", scans)
   ];
 }
 

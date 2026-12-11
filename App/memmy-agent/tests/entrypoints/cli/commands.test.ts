@@ -1115,6 +1115,7 @@ describe("CLI command helpers", () => {
         chatId: "chat-1",
         metadata: {
           webui_language: "zh-CN",
+          automatedCreditUsage: true,
         },
         messageSendCallback: expect.any(Function),
       }));

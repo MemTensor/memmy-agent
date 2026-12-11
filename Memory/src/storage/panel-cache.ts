@@ -5,7 +5,7 @@ import { memoryDisplayedSourceSql } from "./panel-source-sql.js";
 import { RAW_SOURCE_SQL } from "./memory-relations.js";
 import type { MemoryStatsRow } from "../types.js";
 /** Rebuildable presentation data. Source tables and their authorization remain authoritative. */
-export const PANEL_CACHE_VERSION = 3;
+export const PANEL_CACHE_VERSION = 4;
 export type PanelCachePart = "memories" | "logs" | "metrics" | "visibility";
 const cacheConnections = new WeakMap<Database.Database, Database.Database>();
 export function bindPanelCache(source: Database.Database, cache: Database.Database): void { cacheConnections.set(source,cache); }
@@ -151,7 +151,9 @@ export function fillPanelCacheBatch(source: Database.Database, part: PanelCacheP
       :part==="memories"?`WITH projected AS MATERIALIZED (
         SELECT id,memory_layer,status,created_at,updated_at,session_id,conversation_id,agent_id,app_id,
           jsonb(info_json) AS info_json,jsonb(properties_json) AS properties_json
-        FROM memories WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL)
+        FROM memories WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL
+          AND COALESCE(json_extract(properties_json,'$.internal_info.memory_kind'),'') != 'span'
+          AND NOT (memory_layer='Skill' AND COALESCE(json_extract(properties_json,'$.internal_info.source_kind'),'')='plugin'))
         SELECT m.id,m.memory_layer,m.status,m.created_at,m.updated_at,
         panel_source(${displayed},CASE WHEN json_type(properties_json,'$.internal_info.source')='text' THEN json_extract(properties_json,'$.internal_info.source') END,session_id,conversation_id,agent_id,app_id),${RAW_SOURCE_SQL},m.session_id FROM projected m`
       :`SELECT id,tool_name,source_agent,called_at,duration_ms,success,
@@ -201,18 +203,22 @@ export function panelLogIdsPending(db: Database.Database, ids: readonly number[]
 }
 /** Shared management predicate. Source state is read live through its primary key;
  * only the declared source pointer is cached, so raw privacy changes need no JSON scan. */
-export function visibleFactSql(fact: string): string {
-  return `${fact}.status!='deleted' AND (${fact}.raw_id IS NULL OR EXISTS(
+export function visibleFactSql(fact: string, skillList = false): string {
+  const visible = `${fact}.status!='deleted' AND (${fact}.raw_id IS NULL OR EXISTS(
     SELECT 1 FROM raw_turns r WHERE r.id=${fact}.raw_id AND r.deleted_at IS NULL AND r.redacted_at IS NULL
       AND (${fact}.session_id IS NULL OR ${fact}.session_id=r.session_id)))`;
+  if (!skillList) return visible;
+  return `${visible} AND NOT EXISTS (
+    SELECT 1 FROM memories skill WHERE skill.id=${fact}.id
+      AND json_extract(skill.properties_json,'$.internal_info.archive_reason')='invocation_policy')`;
 }
-export function panelVisibleMemorySql(memory = "memories"): string {
-  return `EXISTS(SELECT 1 FROM panel_memory_facts panel_fact WHERE panel_fact.id=${memory}.id AND ${visibleFactSql("panel_fact")})`;
+export function panelVisibleMemorySql(skillList = false): string {
+  return `EXISTS(SELECT 1 FROM panel_memory_facts panel_fact WHERE panel_fact.id=memories.id AND ${visibleFactSql("panel_fact", skillList)})`;
 }
-export function panelVisibleMemoryIds(db: Database.Database, ids: readonly string[]): Set<string> {
+export function panelVisibleMemoryIds(db: Database.Database, ids: readonly string[], skillList = false): Set<string> {
   ensurePanelCache(db,["memories"]);
   if (!ids.length) return new Set();
-  return new Set(db.prepare(`SELECT f.id FROM panel_memory_facts f WHERE f.id IN(SELECT value FROM json_each(?)) AND ${visibleFactSql("f")}`)
+  return new Set(db.prepare(`SELECT f.id FROM panel_memory_facts f WHERE f.id IN(SELECT value FROM json_each(?)) AND ${visibleFactSql("f", skillList)}`)
     .pluck().all(JSON.stringify(ids)) as string[]);
 }
 export function* panelMemoryStats(db: Database.Database, prepared = false): IterableIterator<MemoryStatsRow> {
