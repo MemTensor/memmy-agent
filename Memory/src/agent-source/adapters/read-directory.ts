@@ -1,10 +1,12 @@
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 
-export async function readDirectoryIfExists(path: string): Promise<Dirent[]> {
+export async function readDirectoryIfExists(path: string, signal?: AbortSignal): Promise<Dirent[]> {
+  signal?.throwIfAborted();
   try {
     return await readdir(path, { withFileTypes: true });
   } catch (error) {
+    signal?.throwIfAborted();
     if (isNodeError(error) && error.code === "ENOENT") {
       return [];
     }

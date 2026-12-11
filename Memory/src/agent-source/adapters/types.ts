@@ -26,7 +26,16 @@ export interface ScanResult {
 }
 
 /** Contract for source adapter. */
-export type SourceAdapter = CoreSourceAdapter;
+export interface SourceAdapter extends CoreSourceAdapter {
+  scan(options: ScanOptions): AsyncIterable<ConversationMessage>;
+}
 
 /** Contract for scan options. */
-export type ScanOptions = CoreScanOptions;
+export interface ScanOptions extends CoreScanOptions {
+  sessionFiles?: {
+    begin(path: string): void;
+    finish(complete: boolean): void;
+    failed(path: string, error: Error): void;
+    shouldReplay(path: string): boolean;
+  };
+}

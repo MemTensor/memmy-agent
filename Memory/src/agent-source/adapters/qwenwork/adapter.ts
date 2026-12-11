@@ -2,8 +2,9 @@ import { existsSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { resolveQwenworkHomeDirectory, resolveQwenworkProjectsDirectory } from "../../agent-paths.js";
-import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
+import { remainingMessageCapacity } from "../conversation-window.js";
 import { discoverJsonlSessionFiles } from "../jsonl-session-files.js";
+import { readSessionFile } from "../session-file-io.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
 import { readQwenworkHistory } from "./history-reader.js";
@@ -44,7 +45,9 @@ export function createQwenworkSourceAdapter(deps: CreateQwenworkSourceAdapterDep
       const sessions = await discoverJsonlSessionFiles({
         root: projectsRoot,
         order: options.order === "recent_first" ? "recent_first" : "path_asc",
-        maxSessions: options.maxScanTargets
+        maxSessions: options.maxScanTargets,
+        signal: options.signal,
+        sessionFiles: options.sessionFiles
       });
       options.onProgress?.({ sourceId: descriptor.sourceId, phase: "discover", current: sessions.length, total: sessions.length });
 
@@ -59,12 +62,11 @@ export function createQwenworkSourceAdapter(deps: CreateQwenworkSourceAdapterDep
           total: sessions.length,
           message: session.sessionFilePath
         });
-        for await (const rawMessage of streamConversationWindow(
+        for await (const rawMessage of readSessionFile(
+          session.sessionFilePath,
+          options,
           readQwenworkHistory(session.sessionFilePath, options.signal),
-          options.since,
-          options.signal,
-          remainingMessageCapacity(options.maxMessages, emittedMessages),
-          options.fullHistory
+          remainingMessageCapacity(options.maxMessages, emittedMessages)
         )) {
           emittedMessages += 1;
           options.onProgress?.({ sourceId: descriptor.sourceId, phase: "emit", current: emittedMessages, total: emittedMessages });

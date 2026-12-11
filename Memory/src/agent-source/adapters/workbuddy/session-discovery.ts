@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { discoverJsonlSessionFiles } from "../jsonl-session-files.js";
+import { inspectSessionFile } from "../session-file-io.js";
+import type { ScanOptions } from "../types.js";
 import { readWorkbuddyHistory } from "./history-reader.js";
 
 export interface WorkbuddySessionFile {
@@ -9,7 +12,7 @@ export interface WorkbuddySessionFile {
   gitRoot: string | null;
 }
 
-export interface DiscoverWorkbuddySessionsOptions {
+export interface DiscoverWorkbuddySessionsOptions extends Pick<ScanOptions, "signal" | "sessionFiles"> {
   projectsRoot: string;
   order?: "path_asc" | "recent_first";
   maxSessions?: number;
@@ -18,67 +21,29 @@ export interface DiscoverWorkbuddySessionsOptions {
 export async function discoverWorkbuddySessions(
   options: DiscoverWorkbuddySessionsOptions
 ): Promise<WorkbuddySessionFile[]> {
-  const files = await listJsonlFiles(options.projectsRoot);
-  const selected = files
-    .sort((left, right) => options.order === "recent_first"
-      ? right.mtimeMs - left.mtimeMs || right.path.localeCompare(left.path)
-      : left.path.localeCompare(right.path))
-    .slice(0, options.maxSessions ?? files.length);
-
-  return Promise.all(selected.map(async (file) => {
-    const workspacePath = await readWorkspacePath(file.path);
-    return {
-      sessionFilePath: file.path,
-      workspacePath,
-      gitRoot: workspacePath ? findGitRoot(workspacePath) : null
-    };
-  }));
-}
-
-async function listJsonlFiles(root: string): Promise<Array<{ path: string; mtimeMs: number }>> {
-  const files: Array<{ path: string; mtimeMs: number }> = [];
-  const directories = [root];
-
-  for (let index = 0; index < directories.length; index += 1) {
-    const directory = directories[index]!;
-    let entries;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch (error) {
-      if (isNodeError(error) && error.code === "ENOENT") {
-        continue;
-      }
-      throw error;
-    }
-
-    for (const entry of entries) {
-      const path = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        directories.push(path);
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl") && !/\.jsonl\.bak-/u.test(entry.name)) {
-        files.push({ path, mtimeMs: (await stat(path)).mtimeMs });
-      }
-    }
+  const files = await discoverJsonlSessionFiles({ ...options, root: options.projectsRoot });
+  const sessions: WorkbuddySessionFile[] = [];
+  for (const { sessionFilePath } of files) {
+    const workspacePath = await readWorkspacePath(sessionFilePath, options);
+    if (workspacePath === undefined) continue;
+    sessions.push({ sessionFilePath, workspacePath, gitRoot: workspacePath ? findGitRoot(workspacePath) : null });
   }
-
-  return files;
+  return sessions;
 }
 
-async function readWorkspacePath(filePath: string): Promise<string | null> {
+async function readWorkspacePath(filePath: string, options: DiscoverWorkbuddySessionsOptions): Promise<string | null | undefined> {
   const fromMeta = await readWorkspacePathFromMeta(filePath);
   if (fromMeta) {
     return fromMeta;
   }
-  try {
-    for await (const message of readWorkbuddyHistory(filePath)) {
+  return inspectSessionFile(filePath, options, async () => {
+    for await (const message of readWorkbuddyHistory(filePath, options.signal)) {
       if (message.workspacePath) {
         return message.workspacePath;
       }
     }
-  } catch {
     return null;
-  }
-  return null;
+  });
 }
 
 async function readWorkspacePathFromMeta(filePath: string): Promise<string | null> {

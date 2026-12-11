@@ -3,13 +3,15 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import {
+  ANTIGRAVITY_FULL_TRANSCRIPT_NAME,
   ANTIGRAVITY_SOURCE_ID,
+  ANTIGRAVITY_TRANSCRIPT_NAME,
   antigravityAppDirectory,
-  findAntigravityTranscript,
   readAntigravityTranscript
 } from "@memmy/agent-source-core";
-import { remainingMessageCapacity, streamConversationWindow } from "../conversation-window.js";
+import { remainingMessageCapacity } from "../conversation-window.js";
 import { readDirectoryIfExists } from "../read-directory.js";
+import { inspectSessionFile, readSessionFile } from "../session-file-io.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { SourceAdapter } from "../types.js";
 
@@ -40,11 +42,17 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
       options.signal?.throwIfAborted();
       options.onProgress?.({ sourceId, phase: "discover", current: 0, total: 1 });
       const files: TranscriptFile[] = [];
-      for (const entry of await readDirectoryIfExists(brain)) {
+      for (const entry of await readDirectoryIfExists(brain, options.signal)) {
         options.signal?.throwIfAborted();
         if (!entry.isDirectory()) continue;
-        const file = await findAntigravityTranscript(join(brain, entry.name, ".system_generated", "logs"));
-        if (file) files.push({ conversationId: entry.name, ...file });
+        const logs = join(brain, entry.name, ".system_generated", "logs");
+        for (const name of [ANTIGRAVITY_FULL_TRANSCRIPT_NAME, ANTIGRAVITY_TRANSCRIPT_NAME]) {
+          const path = join(logs, name);
+          const file = await inspectSessionFile(path, options, () => stat(path).catch(ignoreMissingPath));
+          if (!file?.isFile()) continue;
+          files.push({ conversationId: entry.name, path, mtime: file.mtimeMs });
+          break;
+        }
       }
       files.sort((left, right) =>
         (options.order === "recent_first" ? right.mtime - left.mtime : 0)
@@ -70,13 +78,9 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
             || (!!summary.status && summary.status !== "CASCADE_RUN_STATUS_IDLE")),
           signal: options.signal
         });
-        try {
-          for await (const message of streamConversationWindow(input, options.since, options.signal, remaining, options.fullHistory)) {
-            emitted += 1;
-            yield { ...message, sourceId, workspacePath: workspacePath ?? null, gitRoot: null, ...(title ? { sessionTitle: title } : {}) };
-          }
-        } catch (error) {
-          ignoreMissingPath(error);
+        for await (const message of readSessionFile(file.path, options, input, remaining)) {
+          emitted += 1;
+          yield { ...message, sourceId, workspacePath: workspacePath ?? null, gitRoot: null, ...(title ? { sessionTitle: title } : {}) };
         }
       }
       options.onProgress?.({ sourceId, phase: "done", current: emitted, total: emitted });

@@ -1,8 +1,10 @@
 /** Adapter tests. */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { sourceTurnFailureReason, sourceTurnFromMessages } from "@memmy/agent-source-core";
 import { createClaudeCodeSourceAdapter } from "../../../../src/agent-source/adapters/claude-code/index.js";
 import { discoverClaudeCodeSessions } from "../../../../src/agent-source/adapters/claude-code/project-discovery.js";
@@ -11,6 +13,8 @@ import { readClaudeCodeTranscript } from "../../../../src/agent-source/adapters/
 let tempDir: string | undefined;
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
     tempDir = undefined;
@@ -79,6 +83,57 @@ describe("claude code source adapter", () => {
     ]);
     expect(messages.every((message) => message.rawMeta.sourceTurnState === "complete")).toBe(true);
     expect(phases).toEqual(expect.arrayContaining(["discover", "read", "redact", "emit", "done"]));
+  });
+
+  it("continues when a discovered file disappears before open and preserves the next title", async () => {
+    const fixture = createFixture();
+    const gone = join(dirname(fixture.sessionFilePath), "0-gone.jsonl");
+    copyFileSync(fixture.sessionFilePath, gone);
+    const titled = join(dirname(fixture.sessionFilePath), "1-titled.jsonl");
+    copyFileSync(fixture.sessionFilePath, titled);
+    unlinkSync(fixture.sessionFilePath);
+    await fs.appendFile(titled, '\n{"type":"custom-title","customTitle":"A useful session title"}\n');
+    const failed = vi.fn();
+    const messages = await collect(createClaudeCodeSourceAdapter({ projectsRoot: fixture.projectsRoot }).scan({
+      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false },
+      onProgress(progress) {
+        if (progress.phase === "read" && progress.message === gone) unlinkSync(gone);
+      }
+    }));
+    expect(failed).toHaveBeenCalledExactlyOnceWith(gone, expect.objectContaining({ code: "ENOENT" }));
+    expect(messages).toHaveLength(4);
+    expect(messages.every(message => message.sessionTitle === "A useful session title")).toBe(true);
+  });
+
+  it.each(["ENOENT", "EACCES"])("continues discovery when stat on one listed file returns %s", async code => {
+    const fixture = createFixture();
+    const unstable = join(dirname(fixture.sessionFilePath), "unstable.jsonl");
+    copyFileSync(fixture.sessionFilePath, unstable);
+    const stat = fs.stat;
+    vi.spyOn(fs, "stat").mockImplementation(async (path, options) => {
+      if (path === unstable) throw Object.assign(new Error("session unavailable"), { code, path });
+      return stat(path, options);
+    });
+    syncBuiltinESMExports();
+    const failed = vi.fn();
+    const sessions = await discoverClaudeCodeSessions({
+      root: fixture.projectsRoot,
+      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false }
+    });
+    expect(failed).toHaveBeenCalledExactlyOnceWith(unstable, expect.objectContaining({ code }));
+    expect(sessions.map(session => session.sessionFilePath)).toEqual([fixture.sessionFilePath]);
+  });
+
+  it("keeps directory permission errors at source scope", async () => {
+    const { projectsRoot } = createFixture();
+    const denied = Object.assign(new Error("projects root denied"), { code: "EACCES", path: projectsRoot });
+    vi.spyOn(fs, "readdir").mockRejectedValueOnce(denied);
+    syncBuiltinESMExports();
+    const failed = vi.fn();
+    const options = { sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false } };
+    await expect(collect(createClaudeCodeSourceAdapter({ projectsRoot }).scan(options))).rejects.toBe(denied);
+    expect(failed).not.toHaveBeenCalled();
+    expect(fs.readdir).toHaveBeenCalledWith(projectsRoot, { withFileTypes: true });
   });
 
   it("treats a missing projects directory as an empty history", async () => {

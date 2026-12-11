@@ -43,6 +43,39 @@ describe("standalone durable scan store retry", () => {
     store.close();
   });
 
+  it("rolls back cursor, error resolution, inserted rows and refreshed rows for one file", async () => {
+    directory = mkdtempSync(join(tmpdir(), "memmy-file-savepoint-"));
+    const store = await openMemoryAgentSourceScanStore(join(directory, "job.sqlite"), {
+      jobId: "job", sourceId: "codex", mode: "full", phase: "stage", createdAt: "2026-09-09", updatedAt: "2026-09-09"
+    });
+    const original = {
+      sourceId: "codex", conversationId: "original", messageId: "m", content: "original",
+      createdAt: "2026-09-09T00:00:00Z", role: "user" as const, workspacePath: null, gitRoot: null,
+      rawMeta: { sourceTurnState: "identity_unresolved" }
+    };
+    const cursor = { conversationId: original.conversationId, messageId: original.messageId, createdAt: original.createdAt, ordinal: 0 };
+    try {
+      store.stage(original);
+      store.saveScanCursor("codex", cursor);
+      store.saveResult({ sourceId: "codex", conversationId: "original", itemKey: "read:m", error: "earlier failure" });
+      expect(store.count("codex")).toBe(1);
+      store.beginSessionFile();
+      store.stageBatch([{ ...original, content: "refreshed" }, { ...original, messageId: "partial" }]);
+      store.resolveItem("codex", "original", "read:m");
+      store.saveScanCursor("codex", { ...cursor, messageId: "partial" });
+      expect(store.count("codex")).toBe(2);
+      store.finishSessionFile(false);
+      expect([...store.messages("codex")]).toEqual([{ ...original, ordinal: 0 }]);
+      expect(store.count("codex")).toBe(1);
+      expect(store.getScanCursor("codex")).toEqual(cursor);
+      expect(store.errorDetails("codex")).toEqual([{ conversationId: "original", reason: "earlier failure" }]);
+      store.beginSessionFile();
+      store.stageBatch([{ ...original, messageId: "complete" }]);
+      store.finishSessionFile(true);
+      expect(store.count("codex")).toBe(2);
+    } finally { store.close(); }
+  });
+
   it("refreshes unresolved Codex rows in the same job without counting them as new messages", async () => {
     directory = mkdtempSync(join(tmpdir(), "memmy-codex-scan-retry-"));
     const path = join(directory, "job.sqlite");

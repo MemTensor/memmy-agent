@@ -1,9 +1,11 @@
 /** Session discovery module. */
 import { existsSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { readJsonlObjects } from "../jsonl-lines.js";
 import { readDirectoryIfExists } from "../read-directory.js";
+import { inspectSessionFile, statSessionFile } from "../session-file-io.js";
+import type { ScanOptions } from "../types.js";
 
 export interface CodexSessionFile {
   /** Session file path. */
@@ -13,7 +15,7 @@ export interface CodexSessionFile {
   externalImport?: { sourcePath: string; contentHash?: string; importedThreadId: string };
 }
 
-export interface DiscoverCodexSessionsOptions {
+export interface DiscoverCodexSessionsOptions extends Pick<ScanOptions, "signal" | "sessionFiles"> {
   /** Root. */
   root: string;
   order?: "path_asc" | "recent_first";
@@ -22,12 +24,14 @@ export interface DiscoverCodexSessionsOptions {
 
 /** Handles discover codex sessions. */
 export async function discoverCodexSessions(options: DiscoverCodexSessionsOptions): Promise<CodexSessionFile[]> {
-  const files = await listRolloutFiles(options.root, options.order ?? "path_asc", options.maxSessions);
+  const files = await listRolloutFiles(options);
   const imports = await readCodexImportLedger(join(dirname(options.root), "external_agent_session_imports.json"));
   const sessions: CodexSessionFile[] = [];
 
   for (const filePath of files) {
-    const { workspacePath, threadId } = await readSessionMetadata(filePath);
+    const metadata = await inspectSessionFile(filePath, options, () => readSessionMetadata(filePath, options.signal));
+    if (!metadata) continue;
+    const { workspacePath, threadId } = metadata;
     const externalImport = imports.get(threadId);
     sessions.push({
       sessionFilePath: filePath,
@@ -71,16 +75,15 @@ function rolloutThreadId(filePath: string): string {
 
 /** Handles list rollout files. */
 async function listRolloutFiles(
-  root: string,
-  order: "path_asc" | "recent_first",
-  maxSessions: number | undefined
+  options: DiscoverCodexSessionsOptions
 ): Promise<string[]> {
+  const { root, order, maxSessions } = options;
   const files: Array<{ path: string; mtimeMs: number }> = [];
   const directories = [root];
 
   for (let directoryIndex = 0; directoryIndex < directories.length; directoryIndex += 1) {
     const currentDirectory = directories[directoryIndex]!;
-    const entries = await readDirectoryIfExists(currentDirectory);
+    const entries = await readDirectoryIfExists(currentDirectory, options.signal);
 
     for (const entry of entries) {
       const path = join(currentDirectory, entry.name);
@@ -90,7 +93,8 @@ async function listRolloutFiles(
       }
 
       if (entry.isFile() && entry.name.startsWith("rollout-") && (entry.name.indexOf(".jsonl") === entry.name.length - 6) && !/\.jsonl\.bak-/u.test(entry.name)) {
-        const fileStat = await stat(path);
+        const fileStat = await statSessionFile(path, options);
+        if (!fileStat?.isFile()) continue;
         files.push({ path, mtimeMs: fileStat.mtimeMs });
       }
     }
@@ -104,25 +108,21 @@ async function listRolloutFiles(
     .map((file) => file.path);
 }
 
-async function readSessionMetadata(filePath: string): Promise<{ workspacePath: string | null; threadId: string }> {
+async function readSessionMetadata(filePath: string, signal?: AbortSignal): Promise<{ workspacePath: string | null; threadId: string }> {
   let workspacePath: string | null = null;
   let threadId = rolloutThreadId(filePath);
   let foundSessionMetadata = false;
-  try {
-    for await (const record of readJsonlObjects(filePath)) {
-      const payload = isRecord(record.payload) ? record.payload : undefined;
-      if (record.type === "session_meta") {
-        if (typeof payload?.id === "string" && payload.id.trim()) threadId = payload.id.trim();
-        foundSessionMetadata = true;
-      }
-      if (workspacePath === null) {
-        if (typeof record.cwd === "string") workspacePath = record.cwd;
-        else if (typeof payload?.cwd === "string") workspacePath = payload.cwd;
-      }
-      if (foundSessionMetadata && workspacePath !== null) break;
+  for await (const record of readJsonlObjects(filePath, signal)) {
+    const payload = isRecord(record.payload) ? record.payload : undefined;
+    if (record.type === "session_meta") {
+      if (typeof payload?.id === "string" && payload.id.trim()) threadId = payload.id.trim();
+      foundSessionMetadata = true;
     }
-  } catch {
-    // Keep filename fallback and any metadata recovered before a corrupt line.
+    if (workspacePath === null) {
+      if (typeof record.cwd === "string") workspacePath = record.cwd;
+      else if (typeof payload?.cwd === "string") workspacePath = payload.cwd;
+    }
+    if (foundSessionMetadata && workspacePath !== null) break;
   }
   return { workspacePath, threadId };
 }

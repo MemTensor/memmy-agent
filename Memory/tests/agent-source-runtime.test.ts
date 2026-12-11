@@ -13,7 +13,10 @@ import {
   createAgentSourceExecutor,
   createBuiltinSourceRegistry
 } from "../src/agent-source/runtime.js";
-import type { SourceAdapter } from "../src/agent-source/adapters/types.js";
+import type { ScanOptions, SourceAdapter } from "../src/agent-source/adapters/types.js";
+import { readSessionFile } from "../src/agent-source/adapters/session-file-io.js";
+import * as scanStoreModule from "../src/agent-source/scan-store.js";
+import { openSourceCheckpoints } from "../src/agent-source/source-checkpoints.js";
 import { createSourceRegistry } from "../src/agent-source/adapters/source-registry.js";
 import { createCursorSkillTarget } from "../src/agent-source/integration/cursor/index.js";
 import { createCodexSkillTarget } from "../src/agent-source/integration/codex/index.js";
@@ -556,6 +559,187 @@ describe("standalone Agent source executor", () => {
     }
   });
 
+  it.each(["ENOENT", "EACCES"])("rolls back a session after the first staged batch fails with %s and retries older rows", async code => {
+    const fixture = createMemoryServiceFixture();
+    const { root, service, db } = fixture.createTestService();
+    const path = join(root, "older.jsonl");
+    const statePath = join(root, "state.json");
+    const scanStoreDirectory = join(root, "scans");
+    const initial = completeTurn("seed", "2026-08-28T01:00:00Z");
+    const newer = completeTurn("newer", "2026-08-30T01:00:00Z");
+    const latest = completeTurn("latest", "2026-08-31T01:00:00Z");
+    const older = completeTurn("older", "2026-08-25T01:00:00Z");
+    const sourceId = "fixture-agent";
+    let step: "seed" | "fail" | "missing" | "restored" = "seed";
+    const seen: ScanOptions[] = [];
+    const adapter: SourceAdapter = {
+      ...createFixtureAdapter(root),
+      async *scan(options) {
+        seen.push(options);
+        if (step === "seed") {
+          yield* initial;
+          return;
+        }
+        for (const messages of [newer, older, latest]) {
+          const broken = messages === older;
+          if (broken && step === "missing") continue;
+          const filename = broken ? path : join(root, `${messages[0]!.conversationId}.jsonl`);
+          const input = (async function* () {
+            yield* messages;
+            if (broken && step === "fail") {
+              for (let i = 0; i < 120; i++) {
+                yield { ...older[1]!, role: "tool" as const, messageId: `partial-${i}` };
+              }
+              throw Object.assign(new Error("injected read failure"), { code, path });
+            }
+          })();
+          yield* readSessionFile(filename, options, input);
+        }
+      }
+    };
+    const create = () => createAgentSourceExecutor({
+      service, statePath, scanStoreDirectory, configPath: join(root, "config.yaml"),
+      sourceRegistry: createSourceRegistry([adapter]), resolveAgentSkillRoot: () => null
+    });
+    let executor = create();
+    const state = () => JSON.parse(readFileSync(statePath, "utf8")).sources[sourceId];
+    const memoryIds = () => db.db.prepare("SELECT id FROM memories ORDER BY id").all();
+    try {
+      await executor.startScan({ sourceId, mode: "full" });
+      await waitForScan(executor);
+      const previous = state();
+      const seed = memoryIds();
+      expect(seed).toHaveLength(1);
+
+      step = "fail";
+      const failed = await executor.startScan({ sourceId, mode: "full" });
+      await waitForScan(executor);
+      expect(executor.scanStatus().results).toEqual([expect.objectContaining({ sourceId, errorCount: 1, emittedMessages: 4 })]);
+      expect(executor.scanStatus().error).toContain(code);
+      expect(state()).toMatchObject({ latestSeenAt: previous.latestSeenAt, lastScannedAt: previous.lastScannedAt });
+      expect(memoryIds()).toHaveLength(3);
+      const checkpointDb = openSourceCheckpoints(`${statePath}.checkpoints.sqlite`);
+      try {
+        expect(checkpointDb.getCheckpoint(sourceId, "older")).toBeNull();
+        expect(checkpointDb.getCheckpoint(sourceId, "latest")).toBeNull();
+        expect(checkpointDb.unreadSessionFiles(sourceId)).toEqual([{ path, reason: code }]);
+      } finally { checkpointDb.close(); }
+
+      // A different scan target makes a fresh job. The unread file still pins the watermark.
+      step = "missing";
+      await executor.dispose();
+      executor = create();
+      await executor.startScan({ sourceId: "all" });
+      await waitForScan(executor);
+      expect(state().latestSeenAt).toBe(previous.latestSeenAt);
+      expect(executor.scanStatus().error).toContain(path);
+      expect(memoryIds()).toHaveLength(3);
+
+      step = "restored";
+      const retried = await executor.startScan({ sourceId });
+      expect(retried.jobId).toBe(failed.jobId);
+      await waitForScan(executor);
+      expect(seen.at(-1)).toMatchObject({ since: previous.latestSeenAt, fullHistory: false });
+      expect(executor.scanStatus().error).toBeNull();
+      expect(memoryIds()).toHaveLength(4);
+      expect(state().latestSeenAt).toBe(latest[1]!.createdAt);
+      expect(state().messageCount).toBe(8);
+      const refreshed = memoryIds();
+      await executor.startScan({ sourceId });
+      await waitForScan(executor);
+      expect(executor.scanStatus().error).toBeNull();
+      expect(memoryIds()).toEqual(refreshed);
+    } finally {
+      await executor.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  it.each(["detect", "reader", "prepare", "ingest"] as const)("isolates a source failure during %s while other sources publish their progress", async phase => {
+    const fixture = createMemoryServiceFixture();
+    const { root, service, db } = fixture.createTestService();
+    const statePath = join(root, "state.json");
+    const messages = (sourceId: string, updated: boolean) => completeTurn(`${sourceId}-${updated}`,
+      updated ? "2026-08-30T01:00:00Z" : "2026-08-28T01:00:00Z");
+    let fail = false;
+    let updated = false;
+    const received = new Map<string, ScanOptions>();
+    const failure = new Error(`injected ${phase} failure`);
+    const open = scanStoreModule.openMemoryAgentSourceScanStore;
+    vi.spyOn(scanStoreModule, "openMemoryAgentSourceScanStore").mockImplementation(async (...args) => {
+      const store = await open(...args);
+      const read = store.messages;
+      vi.spyOn(store, "messages").mockImplementation((sourceId, ...params) => {
+        if (fail && sourceId === "broken" && store.getSourceState(sourceId)?.phase === phase) throw failure;
+        return read(sourceId, ...params);
+      });
+      return store;
+    });
+    const makeSource = (sourceId: string): SourceAdapter => ({
+      descriptor: { ...createFixtureAdapter(root).descriptor, sourceId },
+      async detect() {
+        if (sourceId === "broken" && fail && phase === "detect") throw failure;
+        return true;
+      },
+      async *scan(options) {
+        received.set(sourceId, options);
+        yield* messages(sourceId, updated);
+        if (sourceId === "broken" && fail && phase === "reader") throw failure;
+      }
+    });
+    const executor = createAgentSourceExecutor({
+      service, statePath, configPath: join(root, "config.yaml"), resolveAgentSkillRoot: () => null,
+      sourceRegistry: createSourceRegistry([makeSource("broken"), makeSource("healthy")])
+    });
+    const scan = async (mode?: "full") => {
+      const job = await executor.startScan({ sourceId: "all", mode });
+      await waitForScan(executor);
+      return job;
+    };
+    const state = () => JSON.parse(readFileSync(statePath, "utf8")).sources;
+    const memoryIds = () => db.db.prepare("SELECT id FROM memories ORDER BY id").all();
+    try {
+      await scan("full");
+      const previous = state();
+      expect(memoryIds()).toHaveLength(2);
+      fail = true;
+      updated = true;
+      const failed = await scan("full");
+      expect(executor.scanStatus().error).toContain(failure.message);
+      expect(executor.scanStatus().results).toEqual(expect.arrayContaining([
+        expect.objectContaining({ sourceId: "broken", errorCount: 1 }),
+        expect.objectContaining({ sourceId: "healthy", errorCount: 0 })
+      ]));
+      const afterFailure = state();
+      expect(afterFailure.broken).toEqual(previous.broken);
+      expect(afterFailure.healthy.latestSeenAt).toBe(messages("healthy", true)[1]!.createdAt);
+      expect(memoryIds()).toHaveLength(3);
+      const checkpoints = openSourceCheckpoints(`${statePath}.checkpoints.sqlite`);
+      try {
+        expect(checkpoints.getCheckpoint("broken", "broken-false")).not.toBeNull();
+        expect(checkpoints.getCheckpoint("broken", "broken-true")).toBeNull();
+        expect(checkpoints.getCheckpoint("healthy", "healthy-true")).not.toBeNull();
+      } finally { checkpoints.close(); }
+
+      // Repeating an explicitly requested full scan still runs both sources in full.
+      expect((await scan("full")).jobId).toBe(failed.jobId);
+      expect(received.get("healthy")).toMatchObject({ fullHistory: true });
+      expect(memoryIds()).toHaveLength(3);
+
+      fail = false;
+      const retried = await scan();
+      expect(retried.jobId).toBe(failed.jobId);
+      expect(executor.scanStatus().error).toBeNull();
+      expect(received.get("broken")).toMatchObject({ since: previous.broken.latestSeenAt, fullHistory: false });
+      expect(received.get("healthy")).toMatchObject({ since: afterFailure.healthy.latestSeenAt, fullHistory: false });
+      expect(memoryIds()).toHaveLength(4);
+    } finally {
+      vi.restoreAllMocks();
+      await executor.dispose();
+      await fixture.cleanup();
+    }
+  });
+
   it("stops an active scan and rejects new scans until clearing has removed its writers", async () => {
     const root = tempRoot();
     let releaseDetection!: () => void;
@@ -601,14 +785,13 @@ describe("standalone Agent source executor", () => {
       finishClear(cleared);
       await clearing;
       expect(clearMemory).toHaveBeenCalledOnce();
-      expect(scan).toHaveBeenCalledOnce();
-      expect(scan.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+      expect(scan).not.toHaveBeenCalled();
       expect(addMemory).not.toHaveBeenCalled();
       expect(executor.scanStatus()).toMatchObject({ running: false, status: "idle", progress: null });
 
       await executor.startScan({ sourceId: "fixture-agent" });
       await waitForScan(executor);
-      expect(scan).toHaveBeenCalledTimes(2);
+      expect(scan).toHaveBeenCalledOnce();
       expect(addMemory).toHaveBeenCalledOnce();
     } finally {
       releaseDetection();

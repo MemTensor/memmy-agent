@@ -1,7 +1,8 @@
 /** Adapter module. */
 import { access } from "node:fs/promises";
 import { resolveCodexSessionsDirectory } from "../../agent-paths.js";
-import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
+import { remainingMessageCapacity } from "../conversation-window.js";
+import { readSessionFile } from "../session-file-io.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
 import { readCodexRollout, type RawCodexMessage } from "./rollout-reader.js";
@@ -50,7 +51,9 @@ export function createCodexSourceAdapter(deps: CreateCodexSourceAdapterDeps = {}
       const sessions = await discoverCodexSessions({
         root: sessionsRoot,
         order: options.order === "recent_first" ? "recent_first" : "path_asc",
-        maxSessions: options.maxScanTargets
+        maxSessions: options.maxScanTargets,
+        signal: options.signal,
+        sessionFiles: options.sessionFiles
       });
       options.onProgress?.({ sourceId: descriptor.sourceId, phase: "discover", current: sessions.length, total: sessions.length });
       // Titles live in one index beside the session files, so they are read once per scan.
@@ -70,12 +73,11 @@ export function createCodexSourceAdapter(deps: CreateCodexSourceAdapterDeps = {}
           message: session.sessionFilePath
         });
 
-        for await (const rawMessage of streamConversationWindow(
+        for await (const rawMessage of readSessionFile(
+          session.sessionFilePath,
+          options,
           readCodexRollout(session.sessionFilePath, options.signal),
-          options.since,
-          options.signal,
-          remainingMessageCapacity(options.maxMessages, emittedMessages),
-          options.fullHistory
+          remainingMessageCapacity(options.maxMessages, emittedMessages)
         )) {
           throwIfAborted(options.signal);
           options.onProgress?.({ sourceId: descriptor.sourceId, phase: "redact", current: emittedMessages, total: emittedMessages + 1 });

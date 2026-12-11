@@ -1,8 +1,10 @@
 /** Session discovery module. */
 import { existsSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { readJsonlObjects } from "../jsonl-lines.js";
+import { discoverJsonlSessionFiles } from "../jsonl-session-files.js";
+import { inspectSessionFile } from "../session-file-io.js";
+import type { ScanOptions } from "../types.js";
 
 /** Contract for hermes session file. */
 export interface HermesSessionFile {
@@ -12,7 +14,7 @@ export interface HermesSessionFile {
 }
 
 /** Contract for discover hermes sessions options. */
-export interface DiscoverHermesSessionsOptions {
+export interface DiscoverHermesSessionsOptions extends Pick<ScanOptions, "signal" | "sessionFiles"> {
   root: string;
   order?: "path_asc" | "recent_first";
   maxSessions?: number;
@@ -20,13 +22,14 @@ export interface DiscoverHermesSessionsOptions {
 
 /** Handles discover hermes sessions. */
 export async function discoverHermesSessions(options: DiscoverHermesSessionsOptions): Promise<HermesSessionFile[]> {
-  const files = await listJsonlFiles(join(options.root, "sessions"), options.order ?? "path_asc", options.maxSessions);
+  const files = await discoverJsonlSessionFiles({ ...options, root: join(options.root, "sessions") });
   const sessions: HermesSessionFile[] = [];
 
-  for (const filePath of files) {
-    const metadata = await readFirstWorkspaceMetadata(filePath);
+  for (const { sessionFilePath } of files) {
+    const metadata = await inspectSessionFile(sessionFilePath, options, () => readFirstWorkspaceMetadata(sessionFilePath, options.signal));
+    if (!metadata) continue;
     sessions.push({
-      sessionFilePath: filePath,
+      sessionFilePath,
       workspacePath: metadata.workspacePath,
       gitRoot: metadata.gitRoot ?? (metadata.workspacePath ? findGitRoot(metadata.workspacePath) : null)
     });
@@ -35,56 +38,12 @@ export async function discoverHermesSessions(options: DiscoverHermesSessionsOpti
   return sessions;
 }
 
-async function listJsonlFiles(root: string, order: "path_asc" | "recent_first", maxSessions: number | undefined): Promise<string[]> {
-  let entries;
-  try {
-    entries = await readdir(root, { withFileTypes: true });
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") {
-      return [];
-    }
-
-    throw error;
+async function readFirstWorkspaceMetadata(filePath: string, signal?: AbortSignal): Promise<{ workspacePath: string | null; gitRoot: string | null }> {
+  for await (const record of readJsonlObjects(filePath, signal)) {
+    const workspacePath = getString(record.cwd) ?? getString(record.workspacePath) ?? getString(record.payload, "cwd");
+    const gitRoot = getString(record.gitRoot) ?? getString(record.payload, "gitRoot");
+    if (workspacePath || gitRoot) return { workspacePath, gitRoot };
   }
-
-  const files: Array<{ path: string; mtimeMs: number }> = [];
-  for (const entry of entries) {
-    const path = join(root, entry.name);
-    if (entry.isDirectory()) {
-      for (const childPath of await listJsonlFiles(path, order, maxSessions)) {
-        const fileStat = await stat(childPath);
-        files.push({ path: childPath, mtimeMs: fileStat.mtimeMs });
-      }
-      continue;
-    }
-
-    if (entry.isFile() && entry.name.endsWith(".jsonl") && !/\.jsonl\.bak-/u.test(entry.name)) {
-      const fileStat = await stat(path);
-      files.push({ path, mtimeMs: fileStat.mtimeMs });
-    }
-  }
-
-  return files
-    .sort((left, right) => order === "recent_first"
-      ? right.mtimeMs - left.mtimeMs || right.path.localeCompare(left.path)
-      : left.path.localeCompare(right.path))
-    .slice(0, maxSessions ?? files.length)
-    .map((file) => file.path);
-}
-
-async function readFirstWorkspaceMetadata(filePath: string): Promise<{ workspacePath: string | null; gitRoot: string | null }> {
-  try {
-    for await (const record of readJsonlObjects(filePath)) {
-      const workspacePath = getString(record.cwd) ?? getString(record.workspacePath) ?? getString(record.payload, "cwd");
-      const gitRoot = getString(record.gitRoot) ?? getString(record.payload, "gitRoot");
-      if (workspacePath || gitRoot) {
-        return { workspacePath, gitRoot };
-      }
-    }
-  } catch {
-    return { workspacePath: null, gitRoot: null };
-  }
-
   return { workspacePath: null, gitRoot: null };
 }
 
@@ -116,8 +75,4 @@ function getString(record: unknown, key?: string): string | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && "code" in error;
 }

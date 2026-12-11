@@ -17,6 +17,10 @@ export function openSourceCheckpoints(path: string) {
       source_id TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL,
       PRIMARY KEY (source_id, conversation_id, message_id)
     );
+    CREATE TABLE IF NOT EXISTS unread_session_files (
+      source_id TEXT NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL,
+      PRIMARY KEY (source_id, path)
+    );
     CREATE TABLE IF NOT EXISTS conversations (
       source_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
       last_message_id TEXT NOT NULL, last_created_at TEXT NOT NULL,
@@ -48,7 +52,22 @@ export function openSourceCheckpoints(path: string) {
     }
     return written;
   });
+  // The next scan may use a different job ID. Remember failed files alongside
+  // source progress so a restored older file can bypass the incremental filter.
+  const unread = db.prepare("SELECT path, reason FROM unread_session_files WHERE source_id=?");
+  const markUnread = db.prepare(`INSERT INTO unread_session_files VALUES (?, ?, ?)
+    ON CONFLICT(source_id, path) DO UPDATE SET reason=excluded.reason`);
+  const markRead = db.prepare("DELETE FROM unread_session_files WHERE source_id=? AND path=?");
   return {
+    unreadSessionFiles(sourceId: string): Array<{ path: string; reason: string }> {
+      return unread.all(sourceId) as Array<{ path: string; reason: string }>;
+    },
+    markSessionFileUnread(sourceId: string, path: string, reason: string): void {
+      markUnread.run(sourceId, path, reason);
+    },
+    resolveSessionFiles: db.transaction((sourceId: string, paths: ReadonlySet<string>) => {
+      for (const path of paths) markRead.run(sourceId, path);
+    }),
     hasSource(sourceId: string): boolean {
       return Boolean(db.prepare("SELECT 1 FROM sources WHERE source_id=?").get(sourceId));
     },

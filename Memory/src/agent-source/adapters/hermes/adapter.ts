@@ -3,6 +3,7 @@ import { access } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveHermesHomeDirectory } from "../../agent-paths.js";
 import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
+import { readSessionFile } from "../session-file-io.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
 import { readHermesRollout, type RawHermesRolloutMessage } from "./rollout-reader.js";
@@ -74,18 +75,11 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
           message: target.kind === "jsonl" ? target.session.sessionFilePath : target.stateDbPath
         });
 
-        const iterable =
-          target.kind === "jsonl"
-            ? streamJsonlMessages(target.session, options.signal)
-            : streamStateDbMessages(target.stateDbPath);
-
-        for await (const message of streamConversationWindow(
-          iterable,
-          options.since,
-          options.signal,
-          remainingMessageCapacity(options.maxMessages, emittedMessages),
-          options.fullHistory
-        )) {
+        const remaining = remainingMessageCapacity(options.maxMessages, emittedMessages);
+        const iterable = target.kind === "jsonl"
+          ? readSessionFile(target.session.sessionFilePath, options, streamJsonlMessages(target.session, options.signal), remaining)
+          : streamConversationWindow(streamStateDbMessages(target.stateDbPath), options.since, options.signal, remaining, options.fullHistory);
+        for await (const message of iterable) {
           throwIfAborted(options.signal);
           options.onProgress?.({
             sourceId: descriptor.sourceId,
@@ -118,7 +112,9 @@ async function discoverHermesTargets(rootDirectory: string, options: ScanOptions
   const sessions = await discoverHermesSessions({
     root: rootDirectory,
     order: options.order === "recent_first" ? "recent_first" : "path_asc",
-    maxSessions: options.maxScanTargets
+    maxSessions: options.maxScanTargets,
+    signal: options.signal,
+    sessionFiles: options.sessionFiles
   });
   const targets: HermesScanTarget[] = sessions.map((session) => ({ kind: "jsonl", session }));
   const stateDbPath = join(rootDirectory, "state.db");

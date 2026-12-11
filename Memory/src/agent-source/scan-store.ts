@@ -21,6 +21,10 @@ export function readScanRequestedMode(db: InstanceType<typeof Database>): "initi
 export interface MemoryScanJobMeta { jobId: string; sourceId: string; mode: string; phase: string; createdAt: string; updatedAt: string; error?: string; attemptId?: string; attemptStartedAt?: string; completion?: string; }
 export interface MemoryAgentSourceScanStore extends ScanStore { readonly path: string;
   savePreparedBatch(turns: readonly PreparedTurn[], conversations: readonly PreparedConversation[]): void;
+  beginSessionFile(): void;
+  finishSessionFile(complete: boolean): void;
+  resolveSessionFileErrors(sourceId: string): void;
+  selectReplayedTurns(sourceId: string, conversations: ReadonlySet<string>): void;
   requestedMode(): "initial_subset" | "incremental" | "full" | null | undefined;
   saveRequestedMode(mode: "initial_subset" | "incremental" | "full" | null): void;
   beginAttempt(attemptId: string, startedAt?: string): void;
@@ -98,8 +102,30 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
     (db.prepare("SELECT source_id AS sourceId, COUNT(*) AS count FROM staged_messages WHERE job_id=? GROUP BY source_id").all(job.jobId) as Array<{ sourceId: string; count: number }>)
       .map((row) => [row.sourceId, Number(row.count)])
   );
+  let sessionFileOrdinal = 0;
   const store: MemoryAgentSourceScanStore = {
+    beginSessionFile() {
+      db.exec("SAVEPOINT session_file");
+      sessionFileOrdinal = ordinal;
+    },
+    finishSessionFile(complete) {
+      if (!complete) {
+        db.exec("ROLLBACK TO session_file");
+        messageCounts = undefined;
+        ordinal = sessionFileOrdinal;
+      }
+      db.exec("RELEASE session_file");
+    },
+    resolveSessionFileErrors(sourceId) {
+      cachedStatement(db, `UPDATE scan_results SET active=0
+        WHERE source_id=? AND conversation_id='scan' AND item_key GLOB 'file:*'
+          AND error IS NOT NULL AND active=1`).run(sourceId);
+    },
     path,
+    selectReplayedTurns: db.transaction((sourceId, conversations) => {
+      const select = cachedStatement(db, "UPDATE turn_meta SET selected=1 WHERE source_id=? AND conversation_id=?");
+      for (const conversationId of conversations) select.run(sourceId, conversationId);
+    }),
     savePreparedBatch: db.transaction((turns, conversations) => {
       for (const turn of turns) store.saveTurnMeta(turn);
       for (const conversation of conversations) store.saveConversationMeta(conversation);

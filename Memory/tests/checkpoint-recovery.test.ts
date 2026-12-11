@@ -91,7 +91,7 @@ describe("executor recovery at checkpoint publication", () => {
     expect(savedMemories).toHaveLength(mode === "initial_subset" ? 1001 : count + 1);
     expect(savedJobs.length).toBeGreaterThan(0);
     if (stopAt === "resume") {
-      const resumed = await scan.startScan({ sourceId: "fixture", mode });
+      const resumed = await scan.startScan({ sourceId: "fixture" });
       expect(resumed.jobId).toBe(first.jobId);
       expect(resumed.attemptId).toBe(first.attemptId);
     } else {
@@ -101,12 +101,12 @@ describe("executor recovery at checkpoint publication", () => {
       vi.restoreAllMocks();
       scan = create();
       // Cancel deletes the job; shutdown retains its staged candidates for recovery.
-      const retried = await scan.startScan({ sourceId: "fixture", mode });
+      const retried = await scan.startScan({ sourceId: "fixture", ...(stopAt === "partial" ? { mode } : {}) });
       if (stopAt === "partial") expect(retried.jobId).not.toBe(first.jobId);
       else expect(retried.jobId).toBe(first.jobId);
     }
     await vi.waitFor(() => expect(scan.scanStatus().completedAt).not.toBeNull(), { timeout: 15000 });
-    expect(scan.scanStatus().error).toBeNull();
+    expect(scan.scanStatus()).toMatchObject({ error: null, mode });
     expect(checkpointCount(root)).toBe(count + 1);
     expect(memories()).toEqual(savedMemories);
     expect(jobs()).toEqual(savedJobs);

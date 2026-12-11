@@ -14,7 +14,8 @@ export type JsonObject = { readonly [key: string]: JsonValue };
  * @returns The JSON objects parsed line by line.
  */
 export async function* readJsonlObjects(filePath: string, signal?: AbortSignal, onInvalidRecord?: (reason: string) => void): AsyncIterable<JsonObject> {
-  const stream = createReadStream(filePath);
+  throwIfAborted(signal, filePath);
+  const stream = createReadStream(filePath, { signal });
   const maxRecordBytes = 64 * 1024 * 1024;
   let segments: Buffer[] = [];
   let recordBytes = 0;
@@ -42,15 +43,16 @@ export async function* readJsonlObjects(filePath: string, signal?: AbortSignal, 
     const line = segments.length === 1 ? segments[0]! : Buffer.concat(segments, recordBytes);
     const text = line.toString("utf8").trim();
     if (!text) return null;
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(text) as unknown;
-      if (isJsonObject(parsed)) return parsed;
-      onInvalidRecord?.("source_record_invalid");
-      return null;
+      parsed = JSON.parse(text);
     } catch {
       onInvalidRecord?.("source_record_invalid");
       return null;
     }
+    if (isJsonObject(parsed)) return parsed;
+    onInvalidRecord?.("source_record_invalid");
+    return null;
   };
 
   try {
@@ -67,12 +69,22 @@ export async function* readJsonlObjects(filePath: string, signal?: AbortSignal, 
         append(buffer.subarray(start, newline));
         const parsed = parseSegments();
         reset();
+        throwIfAborted(signal, filePath);
         if (parsed) yield parsed;
         start = newline + 1;
       }
     }
+    throwIfAborted(signal, filePath);
     const parsed = parseSegments();
     if (parsed) yield parsed;
+  } catch (error) {
+    throwIfAborted(signal, filePath);
+    if (stream.errored === error && isUnavailableSessionFile(error)) {
+      // A read(2) failure after open may omit the path. Preserve the errno for
+      // existing callers while attaching the file that actually failed.
+      error.path ??= filePath;
+    }
+    throw error;
   } finally {
     stream.destroy();
   }
@@ -98,4 +110,12 @@ function throwIfAborted(signal: AbortSignal | undefined, filePath: string): void
  */
 function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Recoverable filesystem errors, used only around operations on a session file. */
+export function isUnavailableSessionFile(error: unknown, path?: string): error is NodeJS.ErrnoException {
+  if (!(error instanceof Error)) return false;
+  const { code, path: failedPath } = error as NodeJS.ErrnoException;
+  return (code === "ENOENT" || code === "EACCES" || code === "EPERM") &&
+    (path === undefined || path === failedPath);
 }

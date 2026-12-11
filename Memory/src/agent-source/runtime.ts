@@ -39,7 +39,7 @@ import { createOpencodeSourceAdapter } from "./adapters/opencode/index.js";
 import { createPiSourceAdapter } from "./adapters/pi/index.js";
 import { createQwenworkSourceAdapter } from "./adapters/qwenwork/index.js";
 import { createSourceRegistry, type SourceRegistry } from "./adapters/source-registry.js";
-import type { ConversationMessage, ScanProgress, SourceAdapter } from "./adapters/types.js";
+import type { ConversationMessage, ScanOptions, ScanProgress, SourceAdapter } from "./adapters/types.js";
 import {
   antigravityConfigDirectory,
   hasStagedSourceTurn,
@@ -400,7 +400,6 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     const state = await readState();
     let store: MemoryAgentSourceScanStore | undefined;
     let checkpoints: SourceCheckpoints | undefined;
-    const preparedContentHashes = new Map<string, string>();
     const checkpoint = createScanCheckpoint(signal, () => waitWhilePaused(signal));
     const persistCompletion = (error: string | null) => {
       if (!store) return;
@@ -417,38 +416,85 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         jobId, sourceId: request.sourceId, mode: request.mode ?? "incremental", phase: "stage",
         createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
       });
+      const reusedFailedJob = store.getMeta()?.phase === "failed";
       const requestedMode = store.requestedMode();
-      if (request.mode === undefined && requestedMode !== undefined) request.mode = requestedMode ?? undefined;
-      if (requestedMode === undefined) store.saveRequestedMode(request.mode ?? null);
+      if (request.mode === undefined && !reusedFailedJob && requestedMode !== undefined) request.mode = requestedMode ?? undefined;
+      if (requestedMode === undefined || reusedFailedJob) store.saveRequestedMode(request.mode ?? null);
       setScan({ ...scan, mode: request.mode ?? null });
       store.beginAttempt(scan.attemptId!, scan.startedAt ?? undefined);
       // Legacy waitForProcessing requests/options no longer change scan completion.
       // Processing belongs to durable background jobs, independently of this scan.
-      const available: SourceAdapter[] = [];
-      // detect() looks for conversation data; an Agent can have skills before it
-      // has any conversations, so its skills are still imported.
-      const skillOnly: SourceAdapter[] = [];
-      for (const adapter of adapters) {
-        await waitWhilePaused(signal);
-        signal.throwIfAborted();
-        if (await adapter.detect()) available.push(adapter);
-        else if (resolveAgentSkillRoot(adapter.descriptor.sourceId)) skillOnly.push(adapter);
-        else if (request.sourceId !== "all") throw new MemoryServiceError("not_found", `${adapter.descriptor.displayName} is not installed`);
-      }
-      for (const adapter of available) {
-        const sourceId = adapter.descriptor.sourceId;
-        if (checkpoints.hasSource(sourceId)) continue;
-        const previous = state.sources[sourceId];
-        if (previous && (previous.lastScannedAt || previous.latestSeenAt || previous.messageCount > 0)) {
-          // Older states have no durable per-message identities. Reconcile once
-          // using the same safe replay policy as legacy desktop tasks.
-          state.sources[sourceId] = { ...previous, recoveryPending: true };
-          await persist(state);
+      const jobStore = store;
+      const sourceCheckpoints = checkpoints;
+      const reportProgress = (progress: ScanProgress) => {
+        if (scan.jobId === jobId && !signal.aborted && !scanPaused) {
+          progressBeforePause = progress;
+          setScan({ ...scan, progress });
         }
-        checkpoints.initializeSource(sourceId);
+      };
+      const reportSourceResult = (sourceId: string, skipped = 0) => {
+        const summary = jobStore.resultSummary(sourceId);
+        const errors = jobStore.errorDetails(sourceId);
+        const details = [...jobStore.results(sourceId, "0", 500)];
+        failureCount += summary.errors;
+        failures.push(...errors.slice(0, Math.max(0, 1000 - failures.length))
+          .map(item => `${item.conversationId === "scan" ? sourceId : item.conversationId}: ${item.reason}`));
+        setScan({ ...scan, results: [...(scan.results ?? []), {
+          sourceId, discoveredConversations: summary.conversations, emittedMessages: jobStore.count(sourceId),
+          skipped, memoryIdCount: summary.memories, errorCount: summary.errors,
+          memoryIds: details.flatMap(row => row.memoryId ? [row.memoryId] : []),
+          detailsTruncated: jobStore.resultCount(sourceId) > 500, errors
+        }] });
+      };
+      const recordSourceFailure = (sourceId: string, mode: SourceScanMode, phase: string, error: unknown) => {
+        signal.throwIfAborted();
+        if (!canScan() || scan.jobId !== jobId || (error instanceof Error && error.name === "AbortError")) throw error;
+        const reason = error instanceof Error ? error.message : String(error);
+        jobStore.saveResult({ sourceId, conversationId: "scan", itemKey: phase, error: reason });
+        jobStore.saveSourceState({
+          ...jobStore.getSourceState(sourceId),
+          sourceId, mode, phase: "failed", messageCount: jobStore.count(sourceId),
+          resultCount: jobStore.resultCount(sourceId), errorCount: jobStore.resultSummary(sourceId).errors,
+          updatedAt: new Date().toISOString(), error: reason
+        });
+        reportSourceResult(sourceId);
+        logger.warn("scan.source_failed", { jobId, sourceId, phase, ...memoryErrorFields(error) });
+      };
+      const available: SourceAdapter[] = [];
+      // An Agent can have skills before it has conversation data.
+      const skillOnly: SourceAdapter[] = [];
+      const defaultMode = (sourceId: string): SourceScanMode => {
+        const stored = state.sources[sourceId];
+        return stored?.recoveryPending ? "full" : request.mode ?? (stored?.lastScannedAt ? "incremental" : "initial_subset");
+      };
+      for (const adapter of adapters) {
+        await checkpoint();
+        const { sourceId, displayName } = adapter.descriptor;
+        try {
+          if (await adapter.detect()) {
+            if (!sourceCheckpoints.hasSource(sourceId)) {
+              const previous = state.sources[sourceId];
+              if (previous && (previous.lastScannedAt || previous.latestSeenAt || previous.messageCount > 0)) {
+                // Legacy states lack durable message identities and need one safe replay.
+                state.sources[sourceId] = { ...previous, recoveryPending: true };
+                await persist(state);
+              }
+              sourceCheckpoints.initializeSource(sourceId);
+            }
+            jobStore.resolveItem(sourceId, "scan", "detect");
+            available.push(adapter);
+          } else if (resolveAgentSkillRoot(sourceId)) {
+            jobStore.resolveItem(sourceId, "scan", "detect");
+            skillOnly.push(adapter);
+          } else if (request.sourceId !== "all") {
+            throw new MemoryServiceError("not_found", `${displayName} is not installed`);
+          }
+        } catch (error) {
+          recordSourceFailure(sourceId, defaultMode(sourceId), "detect", error);
+        }
       }
-      const preservedModes = new Map<string, "initial_subset" | "incremental" | "full">();
-      if (!request.mode) {
+      const preservedModes = new Map<string, SourceScanMode>();
+      if (!request.mode && !reusedFailedJob) {
         for (const adapter of available) {
           const existing = store.getSourceState(adapter.descriptor.sourceId);
           if (existing && existing.phase !== "done" && (existing.mode === "initial_subset" || existing.mode === "incremental" || existing.mode === "full")) {
@@ -460,155 +506,134 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         (request.mode === "initial_subset" || (request.mode === undefined && preservedModes.size === 0 && available.every((adapter) => !state.sources[adapter.descriptor.sourceId]?.lastScannedAt)));
       const stages: StandaloneSourceStage[] = [];
       for (const adapter of available) {
-        const stored = state.sources[adapter.descriptor.sourceId] ?? emptySourceState();
-        const mode = stored.recoveryPending ? "full" : request.mode ?? preservedModes.get(adapter.descriptor.sourceId) ?? (stored.lastScannedAt ? "incremental" : "initial_subset");
-        store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "stage", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
-        stages.push(await stageStandaloneSource(adapter, stored, mode, store, signal, checkpoint, (progress) => {
-          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; setScan({ ...scan, progress }); }
-        }));
+        await checkpoint();
+        const { sourceId } = adapter.descriptor;
+        const stored = state.sources[sourceId] ?? emptySourceState();
+        const mode = stored.recoveryPending ? "full" : preservedModes.get(sourceId) ?? defaultMode(sourceId);
+        try {
+          store.saveMeta({ jobId, sourceId: request.sourceId, mode, phase: "stage", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
+          const files = await stageStandaloneSource(adapter, stored, mode, store, sourceCheckpoints, signal, checkpoint, reportProgress);
+          stages.push({ sourceId, stored, mode, ...files });
+        } catch (error) {
+          recordSourceFailure(sourceId, mode, "reader", error);
+        }
       }
+      const preparedStages: Array<StandaloneSourceStage & { contentHash: string }> = [];
       for (const stage of stages) {
-        await waitWhilePaused(signal);
-        signal.throwIfAborted();
+        await checkpoint();
         const { sourceId, mode } = stage;
-        store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "prepare", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
-        const sourceState = store.getSourceState(sourceId);
-        store.saveSourceState({ ...(sourceState ?? { sourceId, mode, messageCount: store.count(sourceId), resultCount: store.resultCount(sourceId), errorCount: stage.scanErrorCount, updatedAt: new Date().toISOString() }), phase: "prepare", updatedAt: new Date().toISOString() });
-        preparedContentHashes.set(sourceId, await prepareStandaloneSource(store, checkpoints, sourceId, mode, stage.stored.latestSeenAt, checkpoint, (progress) => {
-          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; setScan({ ...scan, progress }); }
-        }));
+        try {
+          store.saveMeta({ jobId, sourceId: request.sourceId, mode, phase: "prepare", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
+          store.saveSourceState({ ...store.getSourceState(sourceId)!, phase: "prepare", updatedAt: new Date().toISOString() });
+          const contentHash = await prepareStandaloneSource(store, checkpoints, sourceId, mode,
+            stage.stored.latestSeenAt, stage.replayedConversations, checkpoint, reportProgress);
+          store.resolveItem(sourceId, "scan", "prepare");
+          preparedStages.push({ ...stage, contentHash });
+        } catch (error) {
+          recordSourceFailure(sourceId, mode, "prepare", error);
+        }
       }
-      if (globalInitial) store.selectInitialTurns(stages.map((stage) => stage.sourceId), INITIAL_SCAN_MESSAGE_LIMIT, 200);
-      for (const stage of stages) {
-        await waitWhilePaused(signal);
-        signal.throwIfAborted();
+      if (globalInitial) store.selectInitialTurns(preparedStages.map((stage) => stage.sourceId), INITIAL_SCAN_MESSAGE_LIMIT, 200);
+      for (const stage of preparedStages) {
+        await checkpoint();
         const { stored, mode, sourceId } = stage;
-        if (mode === "initial_subset" && !globalInitial) store.selectInitialTurns([sourceId], INITIAL_SCAN_MESSAGE_LIMIT, 0);
-        store.saveMeta({ jobId, sourceId: store.getMeta()?.sourceId ?? request.sourceId, mode, phase: "ingest", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
-        const preparedState = store.getSourceState(sourceId);
-        store.saveSourceState({ ...(preparedState ?? { sourceId, mode, messageCount: store.count(sourceId), resultCount: store.resultCount(sourceId), errorCount: stage.scanErrorCount, updatedAt: new Date().toISOString() }), phase: "ingest", updatedAt: new Date().toISOString() });
-        const result = await ingestStagedMessages(options.service, store, checkpoints, sourceId, signal, checkpoint, (progress) => {
-          if (scan.jobId === jobId && !signal.aborted && !scanPaused) { progressBeforePause = progress; setScan({ ...scan, progress }); }
-        }, options.scheduleWorker, options.memoryAddAnalytics, persistentScanMode(mode));
-        const skillResult = await ingestAgentSkills(
-          options.service,
-          sourceId,
-          store,
-          checkpoint,
-          options.resolveAgentSkillRoot,
-          options.scheduleWorker,
-          options.memoryAddAnalytics,
-          persistentScanMode(mode),
-          () => skillsDisconnected(sourceId, state.sources[sourceId]),
-          signal,
-          () => waitWhilePaused(signal)
-        );
-        await checkpoint();
-        const sourceErrorCount = store.resultSummary(sourceId).errors;
-        const sourceErrors = store.errorDetails(sourceId);
-        // Skill import errors are reported with the source, but a skill that keeps
-        // failing must not hold back the conversation watermark.
-        const conversationScanSucceeded = store.conversationErrorCount(sourceId) === 0 && !result.hasUncommittedSkips;
-        failureCount += sourceErrorCount;
-        for (const detail of sourceErrors.map((item) => `${item.conversationId}: ${item.reason}`)) {
-          if (failures.length >= 1000) break;
-          failures.push(detail);
+        try {
+          if (mode === "initial_subset") {
+            if (!globalInitial) store.selectInitialTurns([sourceId], INITIAL_SCAN_MESSAGE_LIMIT, 0);
+            if (stage.replayedConversations.size) store.selectReplayedTurns(sourceId, stage.replayedConversations);
+          }
+          store.saveMeta({ jobId, sourceId: request.sourceId, mode, phase: "ingest", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
+          store.saveSourceState({ ...store.getSourceState(sourceId)!, phase: "ingest", updatedAt: new Date().toISOString() });
+          const result = await ingestStagedMessages(options.service, store, checkpoints, sourceId, signal, checkpoint, reportProgress,
+            options.scheduleWorker, options.memoryAddAnalytics, persistentScanMode(mode), stage.replayedConversations);
+          const skillResult = await ingestAgentSkills(
+            options.service, sourceId, store, checkpoint, options.resolveAgentSkillRoot, options.scheduleWorker,
+            options.memoryAddAnalytics, persistentScanMode(mode), () => skillsDisconnected(sourceId, state.sources[sourceId]),
+            signal, () => waitWhilePaused(signal)
+          );
+          await checkpoint();
+          store.resolveItem(sourceId, "scan", "ingest");
+          store.resolveItem(sourceId, "scan", "skills");
+          const sourceErrorCount = store.resultSummary(sourceId).errors;
+          const conversationErrors = store.conversationErrorCount(sourceId);
+          // Skill outcomes are independent of the conversation watermark.
+          const conversationScanSucceeded = conversationErrors === 0 && !result.hasUncommittedSkips;
+          const now = new Date().toISOString();
+          signal.throwIfAborted();
+          if (conversationScanSucceeded) {
+            // Raw records and required jobs are durable now; model outcomes cannot invalidate this checkpoint.
+            // Cancellation may retain committed batches. Keep source-wide completion below
+            // publication so an interrupted scan can safely replay the remaining conversations.
+            await publishSourceCheckpoints(store, checkpoints, sourceId, () => waitWhilePaused(signal));
+          }
+          // A recovered file can be older than an established incremental boundary.
+          const latestSeenAt = result.latestSeenAt &&
+            (mode !== "incremental" || !stored.latestSeenAt || isAtOrAfter(result.latestSeenAt, stored.latestSeenAt))
+            ? result.latestSeenAt : stored.latestSeenAt;
+          const nextSourceState: PersistedSourceState = {
+            ...stored,
+            messageCount: checkpoints.messageCount(sourceId),
+            ...(conversationScanSucceeded ? {
+              recoveryPending: false,
+              syncBoundaryAt: stored.syncBoundaryAt ?? result.latestSeenAt,
+              lastScannedAt: now,
+              contentHash: stage.contentHash,
+              // Re-read an unfinished turn when its partner has not arrived yet.
+              latestSeenAt: result.retryFrom ?? latestSeenAt
+            } : {})
+          };
+          await writeState(statePath, { ...state, sources: { ...state.sources, [sourceId]: nextSourceState } }, signal);
+          // A pause can arrive while the source state is being published. Keep
+          // its stopped progress until resumed, before publishing source-done.
+          await checkpoint();
+          if (scan.jobId !== jobId) throw new MemoryServiceError("conflict", "Agent source scan was replaced");
+          state.sources[sourceId] = nextSourceState;
+          // Keep the file replay if an unfinished turn could still be older
+          // than the durable watermark, or any non-file import failed.
+          if (stage.recoveredFiles.size && !result.hasUncommittedSkips &&
+            conversationErrors === stage.unreadFileCount && (!result.retryFrom || conversationScanSucceeded)) {
+            checkpoints.resolveSessionFiles(sourceId, stage.recoveredFiles);
+          }
+          store.saveSourceState({
+            sourceId, mode, phase: sourceErrorCount > 0 || result.hasUncommittedSkips ? "failed" : "done",
+            messageCount: result.messageCount, resultCount: store.resultCount(sourceId), errorCount: sourceErrorCount, updatedAt: now
+          });
+          reportSourceResult(sourceId, result.skipped);
+          setScan({ ...scan, progress: { sourceId, phase: "done", current: store.count(sourceId), total: store.count(sourceId), message: `Imported ${result.written} memories and ${skillResult.written} skills` } });
+        } catch (error) {
+          recordSourceFailure(sourceId, mode, "ingest", error);
         }
-        const now = new Date().toISOString();
-        signal.throwIfAborted();
-        if (conversationScanSucceeded) {
-          // Raw records and required jobs are durable now; model outcomes cannot invalidate this checkpoint.
-          // Cancellation may retain committed batches. Keep source-wide completion below
-          // publication so an interrupted scan can safely replay the remaining conversations.
-          await publishSourceCheckpoints(store, checkpoints, sourceId, () => waitWhilePaused(signal));
-        }
-        const nextSourceState: PersistedSourceState = {
-          ...stored,
-          ...(conversationScanSucceeded ? { recoveryPending: false, syncBoundaryAt: stored.syncBoundaryAt ?? result.latestSeenAt } : {}),
-          messageCount: checkpoints.messageCount(sourceId),
-          ...(conversationScanSucceeded
-            ? { lastScannedAt: now }
-            : stored.lastScannedAt ? { lastScannedAt: stored.lastScannedAt } : {}),
-          ...(conversationScanSucceeded && preparedContentHashes.has(sourceId)
-            ? { contentHash: preparedContentHashes.get(sourceId) }
-            : stored.contentHash ? { contentHash: stored.contentHash } : {}),
-          // An unfinished recent turn keeps the watermark at its latest activity,
-          // so the next incremental scan re-reads its conversation and captures it.
-          latestSeenAt: conversationScanSucceeded
-            ? (result.retryFrom ?? result.latestSeenAt ?? stored.latestSeenAt)
-            : stored.latestSeenAt
-        };
-        await writeState(statePath, { ...state, sources: { ...state.sources, [sourceId]: nextSourceState } }, signal);
-        // A pause can arrive while the source state is being published. Keep
-        // its stopped progress until resumed, before publishing source-done.
-        await checkpoint();
-        if (scan.jobId !== jobId) throw new MemoryServiceError("conflict", "Agent source scan was replaced");
-        state.sources[sourceId] = nextSourceState;
-        const details = [...store.results(sourceId, "0", 500)];
-        const summary = store.resultSummary(sourceId);
-        setScan({ ...scan, results: [...(scan.results ?? []), {
-          sourceId, discoveredConversations: summary.conversations,
-          emittedMessages: store.count(sourceId), skipped: result.skipped,
-          memoryIds: details.flatMap((row) => row.memoryId ? [row.memoryId] : []),
-          memoryIdCount: summary.memories, errorCount: Math.max(sourceErrorCount, summary.errors),
-          detailsTruncated: store.resultCount(sourceId) > 500,
-          errors: sourceErrors
-        }] });
-        store.saveSourceState({
-          sourceId,
-          mode,
-          phase: sourceErrorCount > 0 || result.hasUncommittedSkips ? "failed" : "done",
-          messageCount: result.messageCount,
-          resultCount: store.resultCount(sourceId),
-          errorCount: sourceErrorCount,
-          updatedAt: now
-        });
-        setScan({ ...scan, progress: { sourceId, phase: "done", current: store.count(sourceId), total: store.count(sourceId), message: `Imported ${result.written} memories and ${skillResult.written} skills` } });
       }
       for (const adapter of skillOnly) {
-        await waitWhilePaused(signal);
-        signal.throwIfAborted();
-        const skillResult = await ingestAgentSkills(
-          options.service,
-          adapter.descriptor.sourceId,
-          store,
-          checkpoint,
-          options.resolveAgentSkillRoot,
-          options.scheduleWorker,
-          options.memoryAddAnalytics,
-          persistentScanMode(request.mode),
-          () => skillsDisconnected(adapter.descriptor.sourceId, state.sources[adapter.descriptor.sourceId]),
-          signal,
-          () => waitWhilePaused(signal)
-        );
-        failureCount += skillResult.errorCount;
-        for (const detail of skillResult.errors) {
-          if (failures.length >= 1000) break;
-          failures.push(detail);
+        await checkpoint();
+        const { sourceId } = adapter.descriptor;
+        try {
+          await ingestAgentSkills(
+            options.service, sourceId, store, checkpoint, options.resolveAgentSkillRoot, options.scheduleWorker,
+            options.memoryAddAnalytics, persistentScanMode(request.mode),
+            () => skillsDisconnected(sourceId, state.sources[sourceId]), signal, () => waitWhilePaused(signal)
+          );
+          store.resolveItem(sourceId, "scan", "skills");
+          const previous = store.getSourceState(sourceId);
+          if (previous?.phase === "failed" && previous.messageCount === 0 && store.resultSummary(sourceId).errors === 0) {
+            store.saveSourceState({ ...previous, phase: "done", error: undefined, errorCount: 0, updatedAt: new Date().toISOString() });
+          }
+        } catch (error) {
+          recordSourceFailure(sourceId, defaultMode(sourceId), "skills", error);
         }
       }
-      // A source disappearing between attempts must not erase its unresolved failures.
+      // Retain unresolved sources even when their paths disappear between attempts.
       for (const sourceId of store.unresolvedSourceIds()) {
-        if (scan.results?.some((result) => result.sourceId === sourceId)) continue;
-        // Skill-only sources were just imported again and reported their current errors.
-        if (skillOnly.some((adapter) => adapter.descriptor.sourceId === sourceId)) continue;
-        const summary = store.resultSummary(sourceId);
-        const errors = store.errorDetails(sourceId);
-        failureCount += summary.errors;
-        failures.push(...errors.slice(0, 3).map((item) => `${sourceId}: ${item.reason}`));
-        setScan({ ...scan, results: [...(scan.results ?? []), { sourceId, discoveredConversations: summary.conversations, emittedMessages: store.count(sourceId),
-          skipped: 0, memoryIdCount: summary.memories, errorCount: summary.errors, errors }] });
+        if (!scan.results?.some(result => result.sourceId === sourceId)) reportSourceResult(sourceId);
       }
       await checkpoint();
-      // A recovered job can contain staged work for a source whose path is
-      // temporarily unavailable (or no longer registered). Keep the job
-      // retryable rather than publishing success for only the visible sources.
+      if (failureCount > 0) {
+        throw new Error(`Agent source scan completed with ${failureCount} import failure${failureCount === 1 ? "" : "s"}: ${failures.slice(0, 3).join("; ")}`);
+      }
+      // Keep recovered work for sources that disappeared or are no longer registered.
       const unavailableSources = store.unfinishedSourceIds().filter(sourceId => !available.some(adapter => adapter.descriptor.sourceId === sourceId));
       if (unavailableSources.length > 0) {
         throw new Error(`Agent source scan has unfinished unavailable sources: ${unavailableSources.join(", ")}`);
-      }
-      if (failureCount > 0) {
-        throw new Error(`Agent source scan completed with ${failureCount} import failure${failureCount === 1 ? "" : "s"}: ${failures.slice(0, 3).join("; ")}`);
       }
       persistCompletion(null);
     } catch (error) {
@@ -1430,103 +1455,141 @@ export function createBuiltinIntegrationRegistry(configPath: string): SkillTarge
   ]);
 }
 
+type SourceScanMode = "initial_subset" | "incremental" | "full";
+
 interface StandaloneSourceStage {
-  adapter: SourceAdapter;
   stored: PersistedSourceState;
   sourceId: string;
-  mode: "initial_subset" | "incremental" | "full";
-  staged: number;
-  scanErrorCount: number;
-  errors: string[];
+  mode: SourceScanMode;
+  unreadFileCount: number;
+  recoveredFiles: Set<string>;
+  replayedConversations: Set<string>;
 }
 
 async function stageStandaloneSource(
   adapter: SourceAdapter,
   stored: PersistedSourceState,
-  mode: "initial_subset" | "incremental" | "full",
+  mode: SourceScanMode,
   store: MemoryAgentSourceScanStore,
+  checkpoints: SourceCheckpoints,
   signal: AbortSignal,
   checkpoint: () => Promise<void>,
   onProgress: (progress: ScanProgress) => void
-): Promise<StandaloneSourceStage> {
-  const sourceId = adapter.descriptor.sourceId;
-  const errors: string[] = [];
-  let scanErrorCount = 0;
+): Promise<Pick<StandaloneSourceStage, "recoveredFiles" | "unreadFileCount" | "replayedConversations">> {
+  const { sourceId } = adapter.descriptor;
+  const unreadFiles = new Map(checkpoints.unreadSessionFiles(sourceId).map(({ path, reason }) => [path, reason]));
+  const recoveredFiles = new Set<string>();
+  const replayedConversations = new Set<string>();
   const batch: ConversationMessage[] = [];
   let batchBytes = 0;
-  let staged = 0;
-  let emittedOrdinal = 0;
+  let file: {
+    path: string;
+    conversations?: Set<string>;
+    batchLength: number;
+    batchBytes: number;
+    savedPrefix?: ConversationMessage[];
+  } | undefined;
   store.saveSourceState({
-    sourceId,
-    mode,
-    phase: "stage",
-    messageCount: store.count(sourceId),
-    resultCount: store.resultCount(sourceId),
-    errorCount: 0,
-    updatedAt: new Date().toISOString(),
+    sourceId, mode, phase: "stage", messageCount: store.count(sourceId), resultCount: store.resultCount(sourceId),
+    errorCount: 0, updatedAt: new Date().toISOString(),
     ...(stored.latestSeenAt ? { watermarkedSince: stored.latestSeenAt } : {})
   });
-  try {
-    for await (const message of adapter.scan({
-      ...(mode === "incremental" && stored.latestSeenAt ? { since: stored.latestSeenAt } : {}),
-      order: mode === "initial_subset" ? "recent_first" : "source_default",
-      // Incremental scans must honor the persisted boundary. Initial and full
-      // scans read every historical message; initial scans still select only
-      // the recent memory subset before capture.
-      fullHistory: mode === "initial_subset" || mode === "full",
-      signal,
-      onProgress
-    })) {
-      await checkpoint();
-      const normalizedMessage = message.sourceId === sourceId ? message : { ...message, sourceId };
-      const bytes = Buffer.byteLength(JSON.stringify(normalizedMessage));
-      if (bytes > 64 * 1024 * 1024) {
-        recordScanItemSkip(store, sourceId, message.conversationId, "record exceeds 64 MiB", `read:${message.messageId}`);
-        continue;
+  store.resolveSessionFileErrors(sourceId);
+  const reportFileError = (path: string, reason: string) =>
+    store.saveResult({ sourceId, conversationId: "scan", itemKey: `file:${path}`, error: `${path}: ${reason}` });
+  for (const [path, reason] of unreadFiles) reportFileError(path, reason);
+
+  const clearBatch = () => {
+    batch.length = 0;
+    batchBytes = 0;
+  };
+  const beforeWrite = () => {
+    if (!file || file.savedPrefix) return;
+    store.beginSessionFile();
+    file.savedPrefix = batch.slice(0, file.batchLength);
+  };
+  const flushBatch = () => {
+    const last = batch.at(-1);
+    if (!last) return;
+    // Small completed files use the regular batch transaction. A file that
+    // already flushed rows stays in its savepoint until the reader finishes.
+    store.stageBatch(batch);
+    for (const item of batch) store.resolveItem(sourceId, item.conversationId, `read:${item.messageId}`);
+    store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
+    clearBatch();
+  };
+  const sessionFiles: NonNullable<ScanOptions["sessionFiles"]> = {
+    shouldReplay: path => unreadFiles.has(path),
+    begin(path) {
+      file = {
+        path, conversations: unreadFiles.has(path) ? new Set() : undefined,
+        batchLength: batch.length, batchBytes
+      };
+    },
+    finish(complete) {
+      const current = file!;
+      let keep = false;
+      try {
+        if (complete) {
+          if (current.savedPrefix) flushBatch();
+          keep = true;
+        }
+      } finally {
+        file = undefined;
+        if (current.savedPrefix) store.finishSessionFile(keep);
+        if (!keep) {
+          if (current.savedPrefix) {
+            batch.length = 0;
+            batch.push(...current.savedPrefix);
+          } else {
+            batch.length = current.batchLength;
+          }
+          batchBytes = current.batchBytes;
+        }
       }
-      if (batch.length > 0 && (batch.length >= 100 || batchBytes + bytes > 8 * 1024 * 1024)) {
-        staged += store.stageBatch(batch);
-        const last = batch[batch.length - 1]!;
-        store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
-        batch.length = 0;
-        batchBytes = 0;
+      if (keep && current.conversations) {
+        recoveredFiles.add(current.path);
+        for (const conversationId of current.conversations) replayedConversations.add(conversationId);
+        store.resolveItem(sourceId, "scan", `file:${current.path}`);
       }
-      store.resolveItem(sourceId, message.conversationId, `read:${message.messageId}`);
-      batch.push({ ...normalizedMessage, ordinal: emittedOrdinal++ });
-      batchBytes += bytes;
-      if (batch.length >= 100 || batchBytes >= 8 * 1024 * 1024) {
-        staged += store.stageBatch(batch);
-        const last = batch[batch.length - 1]!;
-        store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
-        batch.length = 0;
-        batchBytes = 0;
-      }
+    },
+    failed(path, error) {
+      const reason = (error as NodeJS.ErrnoException).code ?? error.message;
+      checkpoints.markSessionFileUnread(sourceId, path, reason);
+      unreadFiles.set(path, reason);
+      reportFileError(path, reason);
     }
-    if (batch.length > 0) {
-      staged += store.stageBatch(batch);
-      const last = batch[batch.length - 1]!;
-      store.saveScanCursor(sourceId, { conversationId: last.conversationId, createdAt: last.createdAt, messageId: last.messageId, ordinal: last.ordinal ?? 0 });
+  };
+  for await (const message of adapter.scan({
+    ...(mode === "incremental" && stored.latestSeenAt ? { since: stored.latestSeenAt } : {}),
+    order: mode === "initial_subset" ? "recent_first" : "source_default",
+    fullHistory: mode !== "incremental",
+    signal, onProgress, sessionFiles
+  })) {
+    await checkpoint();
+    const normalizedMessage = message.sourceId === sourceId ? message : { ...message, sourceId };
+    const bytes = Buffer.byteLength(JSON.stringify(normalizedMessage));
+    if (bytes > 64 * 1024 * 1024) {
+      beforeWrite();
+      recordScanItemSkip(store, sourceId, message.conversationId, "record exceeds 64 MiB", `read:${message.messageId}`);
+      continue;
     }
-    store.resolveItem(sourceId, "scan", "reader");
-    if (!store.getConversationMeta(sourceId, "scan")) store.resolveItem(sourceId, "scan", "legacy");
-  } catch (error) {
-    if (signal.aborted) throw error;
-    scanErrorCount += 1;
-    const reason = error instanceof Error ? error.message : "Agent source scan failed";
-    if (errors.length < 1000) errors.push(`${sourceId}: ${reason}`);
-    store.saveResult({ sourceId, conversationId: "scan", itemKey: "reader", error: reason });
+    if (batch.length && batchBytes + bytes > 8 * 1024 * 1024) {
+      beforeWrite();
+      flushBatch();
+    }
+    file?.conversations?.add(message.conversationId);
+    batch.push(normalizedMessage);
+    batchBytes += bytes;
+    if (batch.length >= 100 || batchBytes >= 8 * 1024 * 1024) {
+      beforeWrite();
+      flushBatch();
+    }
   }
-  store.saveSourceState({
-    sourceId,
-    mode,
-    phase: scanErrorCount > 0 ? "failed" : "stage",
-    messageCount: store.count(sourceId),
-    resultCount: store.resultCount(sourceId),
-    errorCount: scanErrorCount,
-    updatedAt: new Date().toISOString(),
-    ...(stored.latestSeenAt ? { watermarkedSince: stored.latestSeenAt } : {})
-  });
-  return { adapter, stored, sourceId, mode, staged, scanErrorCount, errors };
+  flushBatch();
+  store.resolveItem(sourceId, "scan", "reader");
+  if (!store.getConversationMeta(sourceId, "scan")) store.resolveItem(sourceId, "scan", "legacy");
+  return { recoveredFiles, replayedConversations, unreadFileCount: unreadFiles.size - recoveredFiles.size };
 }
 
 /** Ingests a source's staged turns; the Sessions it touched go to L3 even when the pass stops early. */
@@ -1543,12 +1606,13 @@ async function ingestStagedMessages(
     MemoryDesktopAddAnalytics,
     "trackAddStarted" | "trackAddSucceeded" | "trackAddFailed"
   >,
-  scanMode?: MemoryDesktopAddScanMode
+  scanMode?: MemoryDesktopAddScanMode,
+  replayedConversations: ReadonlySet<string> = new Set()
 ): ReturnType<typeof ingestStagedTurns> {
   const scannedSessionIds: string[] = [];
   try {
     return await ingestStagedTurns(
-      service, store, checkpoints, sourceId, signal, checkpoint, onProgress, scannedSessionIds, scheduleWorker, memoryAddAnalytics, scanMode
+      service, store, checkpoints, sourceId, signal, checkpoint, onProgress, scannedSessionIds, scheduleWorker, memoryAddAnalytics, scanMode, replayedConversations
     );
   } finally {
     // Frozen batches are new queued jobs; wake the worker in case its drain already finished.
@@ -1575,7 +1639,8 @@ async function ingestStagedTurns(
     MemoryDesktopAddAnalytics,
     "trackAddStarted" | "trackAddSucceeded" | "trackAddFailed"
   >,
-  scanMode?: MemoryDesktopAddScanMode
+  scanMode?: MemoryDesktopAddScanMode,
+  replayedConversations: ReadonlySet<string> = new Set()
 ): Promise<{ written: number; skipped: number; messageCount: number; errors: string[]; errorCount: number; latestSeenAt: string | null; retryFrom: string | null; hasUncommittedSkips: boolean }> {
   const resolvedScanMode = persistentScanMode(store.getSourceState(sourceId)?.mode ?? scanMode);
   let written = 0;
@@ -1697,14 +1762,15 @@ async function ingestStagedTurns(
         };
         addStartedAt = Date.now();
         let recoveredEvolutionScheduled = false;
+        const captureLegacyHistory = scanMode === "initial_subset" || scanMode === "full" || replayedConversations.has(turn.conversationId);
         const result = await service.completeSourceTurn({
           ...buildSourceTurnRequest(sourceTurn, "agent_source_scan"),
           ...(legacyImportTurnId ? { legacyImportTurnId } : {}),
-          ...(scanMode === "initial_subset" || scanMode === "full" ? { captureLegacyHistory: true } : {})
+          ...(captureLegacyHistory ? { captureLegacyHistory: true } : {})
         }, () => { recoveredEvolutionScheduled = true; });
         // Recovery can enqueue committed work even when this turn remains pending.
         if (result.status === "stored" || recoveredEvolutionScheduled || result.result?.scheduledEvolution === true) scheduleWorker?.();
-        if (result.status === "rejected" && result.reason === "legacy_before_activation" && (scanMode === "initial_subset" || scanMode === "full")) {
+        if (result.status === "rejected" && result.reason === "legacy_before_activation" && captureLegacyHistory) {
           recordScanItemSkip(store, sourceId, turn.conversationId, result.reason, itemKey, turnLatest);
           noteUncommittedSkip(result.reason, turnLatest);
           processed += turn.messages.length;
@@ -1827,6 +1893,7 @@ async function prepareStandaloneSource(
   sourceId: string,
   mode: "initial_subset" | "incremental" | "full",
   latestSeenAt: string | null,
+  replayedConversations: ReadonlySet<string>,
   checkpoint: () => Promise<void>,
   onProgress: (progress: ScanProgress) => void
 ): Promise<string> {
@@ -1868,7 +1935,7 @@ async function prepareStandaloneSource(
       lastCreatedAt: lastMessage.createdAt,
       // A conversation may contain years of history but only one new turn.
       // Select turns at the watermark, not every turn in that conversation.
-      selected: mode !== "incremental" || !latestSeenAt ||
+      selected: mode !== "incremental" || replayedConversations.has(firstMessage.conversationId) || !latestSeenAt ||
         isAtOrAfter(lastMessage.createdAt, latestSeenAt)
     });
   };
@@ -1877,7 +1944,7 @@ async function prepareStandaloneSource(
     hash.update("]");
     const contentHash = hash.digest("hex");
     const previous = mode === "incremental" ? checkpoints.getCheckpoint(sourceId, currentConversation) : null;
-    const selected = mode !== "incremental" || !previous
+    const selected = mode !== "incremental" || replayedConversations.has(currentConversation) || !previous
       || previous.contentHash !== contentHash
       || previous.lastCreatedAt !== latest.createdAt
       || previous.lastMessageId !== latest.messageId;
