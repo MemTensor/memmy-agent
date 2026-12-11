@@ -155,6 +155,38 @@ it("recovers unknown acceptance without sending a duplicate and persists only ou
   expect(db.prepare("SELECT count(*) AS n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n).toBe(0);
 });
 
+it("sends compatible message IDs on every attempt while retaining the queued payload", async () => {
+  bind("A");
+  const turn = { ...add, source: "memmy-agent", messages: [
+    { role: "user", content: "Check the build" },
+    { role: "assistant", message_id: "a".repeat(64), content: "",
+      tool_calls: [{ id: "call-1", type: "function", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", message_id: "a".repeat(63) + "b", tool_call_id: "call-1", content: "Build passed" },
+    { role: "assistant", message_id: "existing-short-id", content: "The build passed." }
+  ] };
+  await post("search", { ...query, source: turn.source });
+  gateway.mockImplementationOnce(async () => { throw new Error("lost response"); });
+  expect((await post("add", turn)).statusCode).toBe(202);
+
+  const first = gateway.mock.lastCall![3];
+  expect(first.conversation_id).toBe("memmy-agent:s");
+  const ids = first.messages.map(message => message.id);
+  expect(ids.slice(0, 3)).toEqual(Array(3).fill(expect.stringMatching(/^[a-f0-9]{32}$/)));
+  expect(ids[3]).toBe("existing-short-id");
+  expect(new Set(ids).size).toBe(4);
+  expect(first.messages.map(({ role }) => role)).toEqual(["user", "assistant", "tool", "assistant"]);
+  expect(first.messages[1].tool_calls[0].id).toBe(first.messages[2].tool_call_id);
+  const queued = JSON.parse(String(db.prepare("SELECT request FROM project_memory_submissions").get()?.request));
+  expect(queued.body.messages[1].id).toBe(turn.messages[1]!.message_id);
+
+  gateway.mockImplementationOnce(async () => ({ status: "not_accepted" }));
+  db.exec("UPDATE project_memory_submissions SET retry_at=0 WHERE request IS NOT NULL");
+  await svc.retryPending();
+  expect(gateway.mock.lastCall![3]).toEqual(first);
+  expect((await post("add", turn)).json().submissions).toEqual([expect.objectContaining({ task_id: "task-A" })]);
+  expect(gateway.mock.calls.filter(call => call[2] === "add")).toHaveLength(2);
+});
+
 it("pauses queued associated turns when access is disabled and drops them after unlinking", async () => {
   let access: "linked" | "paused" | "unlinked" = "linked";
   svc.setLinkedSessionAccess(async () => access);

@@ -326,7 +326,7 @@ it("captures a Memmy turn, recalls it from Codex, and routes a native completion
     await post("turns/start", inputA);
     const toolSearch = await post("memory/search", { ...inputA, query: "restored-v1", verbose: true });
     expect(toolSearch.injectedContext).toContain("restored-v1");
-    const messageId = toolSearch.debug.projectMemory.selectedIds.find(id => /^[a-f0-9]{64}$/.test(id));
+    const messageId = toolSearch.debug.projectMemory.selectedIds.find(id => /^[a-f0-9]{32}$/.test(id));
     expect(messageId).toBeDefined();
     const sourceConversation = "memmy-agent:memmy-1";
     expect(state.db.prepare("SELECT origin FROM project_memory_references WHERE project=? AND memory=? AND kind='message'")
