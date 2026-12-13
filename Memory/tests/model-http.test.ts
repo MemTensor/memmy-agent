@@ -434,7 +434,7 @@ const continuityRequest = {
   body: {}, timeoutMs: 2_000, maxRetries: 2
 };
 
-function fetchUntilAbort(_input: Parameters<typeof fetch>[0], options?: RequestInit): Promise<Response> {
+function fetchUntilAbort(_input: Parameters<typeof fetch>[0], options?: RequestInit): Promise<never> {
   const signal = options?.signal!;
   return new Promise((_, reject) => {
     signal.throwIfAborted();
@@ -559,22 +559,34 @@ describe("model HTTP execution continuity", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it("does not automatically replay a sent account request with an unknown charge outcome", async () => {
-    const fetch = vi.fn<typeof globalThis.fetch>(fetchUntilAbort);
-    vi.stubGlobal("fetch", fetch);
-    const account = {
-      ...continuityRequest, actualModelContext: {
-        presetId: "summary-account", provider: "openai", endpointId: "memory", protocol: "openai-chat-completions",
-        model: "summary", source: "account", ownerAccountId: "test", capability: "memory_summary", capabilities: ["memory_summary"]
-      } as const
-    };
-    const result = expect(postJsonWithRetry(account)).rejects.toMatchObject({
-      errorCode: "CREDIT_CALL_UNCERTAIN", cause: expect.any(ModelExecutionInterruptedError)
+  it.each([undefined, 200, 401, 503])("preserves known account rejections on pause (received status: %s)", async (status) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, options) => {
+      if (status === undefined) return fetchUntilAbort(input, options);
+      const response = new Response(null, { status });
+      response.text = () => fetchUntilAbort(input, options);
+      return response;
     });
+    vi.stubGlobal("fetch", fetch);
+    const actualModelContext = {
+      presetId: "summary-account", provider: "openai", endpointId: "memory", protocol: "openai-chat-completions",
+      model: "summary", source: "account", ownerAccountId: "test", capability: "memory_summary", capabilities: ["memory_summary"]
+    } as const;
+    const result = postJsonWithRetry({ ...continuityRequest, actualModelContext }).catch(error => error);
     await vi.advanceTimersByTimeAsync(0);
     vi.setSystemTime(Date.now() + 6_000);
     await vi.advanceTimersByTimeAsync(1_000);
-    await result;
+    const error = await result;
+    expect(error).toBeInstanceOf(ModelHttpError);
+    expect(error).toMatchObject({ actualModelContext });
+    if (status === 401) {
+      expect(error).toMatchObject({ httpStatus: 401 });
+      expect(isCreditModelError(error)).toBe(false);
+      expect(classifyProcessingError(error).retryAction).toBe("open_settings");
+    } else {
+      expect(error).toMatchObject({
+        httpStatus: 502, errorCode: "CREDIT_CALL_UNCERTAIN", cause: expect.any(ModelExecutionInterruptedError)
+      });
+    }
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

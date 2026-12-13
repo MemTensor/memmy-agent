@@ -93,11 +93,12 @@ async function postJsonAttempts<T>(
     assertCurrentJobLease();
     const controller = new AbortController();
     const attemptSignal = AbortSignal.any([signal, controller.signal]);
+    let response: Response | undefined;
     let receivedBody = false;
     try {
       const timeout = setTimeout(() => controller.abort(interruption()), input.timeoutMs);
       try {
-        const response = await fetch(input.url, {
+        response = await fetch(input.url, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -134,8 +135,14 @@ async function postJsonAttempts<T>(
       requestSignal?.throwIfAborted();
       const pause = interruption();
       if (!receivedBody && !(error instanceof ModelHttpError)) {
-        // Fetch/body callbacks can run before the heartbeat or timeout callback on wake.
-        error = pause ?? (controller.signal.aborted ? controller.signal.reason : error);
+        // A 401 already confirms rejection even if a local pause aborts the body read.
+        if (pause && response?.status === 401) {
+          error = new ModelHttpError(`${input.provider} HTTP 401`, input.provider, response.status,
+            undefined, response.statusText, input.actualModelContext);
+        } else {
+          // Fetch/body callbacks can run before the heartbeat or timeout callback on wake.
+          error = pause ?? (controller.signal.aborted ? controller.signal.reason : error);
+        }
       }
       if (error instanceof ModelExecutionInterruptedError && input.actualModelContext?.source !== "account") throw error;
       // Without a cloud call ID, transport failure cannot prove the paid request was not accepted.
