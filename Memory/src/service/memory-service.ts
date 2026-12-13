@@ -72,6 +72,7 @@ import {
   MemoryModelTaskRouter,
   type MemoryModelTaskContext
 } from "../model/task-routing.js";
+import { withInteractiveModelRequest } from "../model/request-scope.js";
 import {
   jobTypeConsumesMemoryBudget,
   jobTypeBudgetRoles,
@@ -1075,7 +1076,7 @@ export class MemoryService {
   private observeModelTokens(event: MemoryModelUsageEvent): void {
     try {
       const descriptor = providerDescriptor({ provider: event.provider, endpoint: event.endpoint, model: event.model,
-        actualModelContext: event.actualModelContext }, this.concurrency.limits);
+        actualModelContext: event.actualModelContext }, this.concurrency.limits, event.kind === "embedding" ? "embedding" : "llm");
       observeWorker(this.workerMetrics, { type: "tokens", kind: event.kind === "memory_summary" ? "summary"
         : event.kind === "memory_evolution" ? "evolution" : "embedding",
         providerKey: descriptor.providers[0]!.key, modelKey: descriptor.providers.at(-1)!.key,
@@ -1268,7 +1269,8 @@ export class MemoryService {
     const roleKey = roles.join("/");
     let providers = cached.providers.get(roleKey);
     if (!providers) {
-      providers = roles.flatMap(role => providerDescriptor(context[role].config, this.concurrency.limits).providers);
+      providers = roles.flatMap(role =>
+        providerDescriptor(context[role].config, this.concurrency.limits, role === "embedding" ? "embedding" : "llm").providers);
       cached.providers.set(roleKey, providers);
     }
     return {
@@ -1972,8 +1974,10 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
-    return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
+    return withInteractiveModelRequest(async () => {
+      const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
+      return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
+    });
   }
 
   /** Keep a session write and its idempotency response between maintenance transactions. */
@@ -2134,7 +2138,8 @@ export class MemoryService {
     verbose: boolean;
     serverTime: string;
   }> {
-    return this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId);
+    return withInteractiveModelRequest(() =>
+      this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId));
   }
 
 

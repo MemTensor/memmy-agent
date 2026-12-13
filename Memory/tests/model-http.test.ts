@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ModelExecutionInterruptedError, withInteractiveModelRequest } from "../src/model/execution-continuity.js";
+import { ModelExecutionInterruptedError } from "../src/model/execution-continuity.js";
+import { interactiveModelSignal, withInteractiveModelRequest, withModelRequestSignal } from "../src/model/request-scope.js";
 import { isCreditModelError, ModelHttpError, postJsonWithRetry } from "../src/model/http.js";
 import { JobLeaseLostError, withJobLeaseGuard } from "../src/storage/job-lease-context.js";
 import { classifyProcessingError } from "../src/service/worker/job-handlers.js";
@@ -516,7 +517,7 @@ describe("model HTTP execution continuity", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each(["deadline", "caller cancellation"])("honors an interactive %s during background recovery", async (kind) => {
+  it.each(["deadline", "caller cancellation", "direct inference disconnect"])("honors %s during background recovery", async (kind) => {
     const fetch = vi.fn<typeof globalThis.fetch>(fetchUntilAbort);
     vi.stubGlobal("fetch", fetch);
     const interrupted = expect(postJsonWithRetry(continuityRequest)).rejects.toBeInstanceOf(ModelExecutionInterruptedError);
@@ -527,8 +528,11 @@ describe("model HTTP execution continuity", () => {
 
     const caller = new AbortController();
     const reason = new DOMException(kind, kind === "deadline" ? "TimeoutError" : "AbortError");
-    const result = expect(withInteractiveModelRequest(caller.signal, () => postJsonWithRetry(continuityRequest)))
-      .rejects.toBe(reason);
+    const invoke = () => postJsonWithRetry(continuityRequest);
+    const request = kind === "direct inference disconnect"
+      ? withModelRequestSignal(caller.signal, invoke)
+      : withInteractiveModelRequest(invoke, { signal: caller.signal });
+    const result = expect(request).rejects.toBe(reason);
     if (kind === "deadline") setTimeout(() => caller.abort(reason), 250);
     else caller.abort(reason);
     await vi.advanceTimersByTimeAsync(250);
@@ -536,11 +540,27 @@ describe("model HTTP execution continuity", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["retrieval", "direct inference"])("keeps the retry limit and capacity for %s", async (kind) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("unavailable", { status: 503 }));
+    vi.stubGlobal("fetch", fetch);
+    const invoke = () => {
+      expect(Boolean(interactiveModelSignal())).toBe(kind === "retrieval");
+      return postJsonWithRetry(continuityRequest);
+    };
+    const request = kind === "retrieval" ? withInteractiveModelRequest(invoke)
+      : withModelRequestSignal(new AbortController().signal, invoke);
+    const result = expect(request).rejects.toMatchObject({ httpStatus: 503 });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(kind === "retrieval" ? 2 : 3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("cancels an interactive request during retry backoff without leaving timers", async () => {
     const caller = new AbortController();
     const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValueOnce(new TypeError("fetch failed"));
     vi.stubGlobal("fetch", fetch);
-    const result = expect(withInteractiveModelRequest(caller.signal, () => postJsonWithRetry(continuityRequest)))
+    const result = expect(withInteractiveModelRequest(() => postJsonWithRetry(continuityRequest), { signal: caller.signal }))
       .rejects.toMatchObject({ name: "AbortError" });
     await vi.advanceTimersByTimeAsync(0);
     caller.abort();

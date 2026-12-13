@@ -277,6 +277,8 @@ export class IndexedCandidatePool {
           addRoute(() => this.deps.repos.memories.searchImportedSkillBodyIds(importedBodyTerms, filter, keywordPool));
         }
         if (layer === "L1" && input.compiledQuery.structuralFragments.length > 0) {
+          // Exact identifiers and error signatures have their own shortlist before
+          // the channel hits are merged by memory ID.
           addRoute(() => refill(filter, Math.max(input.config.tier2TopK, 10), "structural", (scoped, limit) =>
             this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit)));
         }

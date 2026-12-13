@@ -25,7 +25,7 @@ describe("imported Skill body candidates", () => {
     expect(terms).toHaveLength(16);
     expect(new Set(terms).size).toBe(16);
     expect(terms.slice(0, 2)).toEqual(["npm:deploy:verify", "release%canary_stage"]);
-    expect(compileRetrievalQuery("deploymentcanaryround7").patternTerms).toEqual([]);
+    expect(compileRetrievalQuery("deploymentcanaryround").patternTerms).toEqual([]);
   });
 
   it("preserves raw and extracted literals even when vector text paraphrases them", () => {

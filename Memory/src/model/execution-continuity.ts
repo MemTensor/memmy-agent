@@ -1,5 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
-
 const HEARTBEAT_MS = 1_000;
 export const MODEL_INTERRUPTION_GAP_MS = 5_000;
 export const MODEL_BACKGROUND_RECOVERY_MS = 30_000;
@@ -13,17 +11,6 @@ export class ModelExecutionInterruptedError extends Error {
   constructor(readonly interruptionMs: number) {
     super(`${MODEL_INTERRUPTION_MESSAGE_PREFIX}${Math.round(interruptionMs)}ms)`);
   }
-}
-
-const interactiveRequest = new AsyncLocalStorage<AbortSignal>();
-
-/** Carry the existing caller deadline and disconnect signal into model calls. */
-export function withInteractiveModelRequest<T>(signal: AbortSignal, run: () => T): T {
-  return interactiveRequest.run(signal, run);
-}
-
-export function interactiveModelSignal(): AbortSignal | undefined {
-  return interactiveRequest.getStore();
 }
 
 /** Observe model work and the recovery window with a shared process heartbeat. */

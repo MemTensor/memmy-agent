@@ -1579,6 +1579,8 @@ export type ReadOnlyInjectionProfile =
 
 export interface RetrievalQueryBuildOptions {
   domain?: string;
+  /** Original user text when the semantic query was already built or rewritten. */
+  identifierSource?: string;
 }
 
 export interface HumanScore {
@@ -4392,6 +4394,7 @@ export function priorityFor(value: number, ts: number, decayHalfLifeDays = 30, n
 
 export function retrievePluginMemories(input: {
   query: string;
+  compiledQuery?: CompiledRetrievalQuery;
   queryVector?: number[];
   queryExtract?: RetrievalQueryExtract | null;
   memories: MemoryRow[];
@@ -4412,7 +4415,7 @@ export function retrievePluginMemories(input: {
     ? input.layers.filter((layer) => allowedLayers.has(layer))
     : [...allowedLayers];
   const layers = requestedLayers;
-  const compiledQuery = compileRetrievalQuery(input.query, input.queryExtract, {
+  const compiledQuery = input.compiledQuery ?? compileRetrievalQuery(input.query, input.queryExtract, {
     domain: config.domain
   });
   const queryVec = input.queryVector && input.queryVector.length > 0
@@ -6045,11 +6048,19 @@ export function compileRetrievalQuery(
   extract?: RetrievalQueryExtract | null,
   opts: RetrievalQueryBuildOptions = {}
 ): CompiledRetrievalQuery {
-  return finalizeRetrievalQuery(focusResearchRetrievalQuery(raw, opts.domain).text, extract);
+  const focused = focusResearchRetrievalQuery(raw, opts.domain).text;
+  const identifierSource = opts.identifierSource === undefined ? focused
+    : focusResearchRetrievalQuery(opts.identifierSource, opts.domain).text;
+  return finalizeRetrievalQuery(focused, extract, identifierSource);
 }
 
-function finalizeRetrievalQuery(raw: string, extract?: RetrievalQueryExtract | null): CompiledRetrievalQuery {
-  const normalized = normalizeRetrievalExtract(raw, extract);
+function finalizeRetrievalQuery(
+  raw: string,
+  extract?: RetrievalQueryExtract | null,
+  identifierSource = raw
+): CompiledRetrievalQuery {
+  const identifiers = literalRetrievalIdentifiers(identifierSource);
+  const normalized = normalizeRetrievalExtract(raw, extract, identifiers);
   const importedSkillTerms = extractImportedSkillTerms([raw, ...(extract?.keywords ?? []), normalized.queryText].join(" "));
   const trimmed = normalized.queryText;
   const keywords = normalized.keywords;
@@ -6058,19 +6069,20 @@ function finalizeRetrievalQuery(raw: string, extract?: RetrievalQueryExtract | n
   const ftsMatch = prepareMemoryFtsMatch(keywordText) ?? prepareMemoryFtsMatch(trimmed);
   const ftsTerms = extractMemoryFtsTerms(ftsSource);
   const keywordPatternTerms = extractMemoryPatternTerms(keywordText);
-  const patternTerms = keywordPatternTerms.length > 0
+  const semanticPatternTerms = keywordPatternTerms.length > 0
     ? keywordPatternTerms
     : extractMemoryPatternTerms(trimmed);
+  const literalKeys = new Set(identifiers.map(identifier => identifier.toLowerCase()));
+  const patternTerms = [...identifiers, ...semanticPatternTerms.filter(term => !literalKeys.has(term.toLowerCase()))];
+  const structuralFragments = distinct([...identifiers, ...extractErrorSignatures({
+    toolCalls: [], rawReflection: null, agentText: trimmed
+  })]);
   if (trimmed.length <= MAX_QUERY_CHARS) {
     return {
       text: trimmed,
       importedSkillTerms,
       tags: extractTagsFromText(trimmed),
-      structuralFragments: extractErrorSignatures({
-        toolCalls: [],
-        rawReflection: null,
-        agentText: trimmed
-      }),
+      structuralFragments,
       ftsMatch,
       ftsTerms,
       patternTerms,
@@ -6084,11 +6096,7 @@ function finalizeRetrievalQuery(raw: string, extract?: RetrievalQueryExtract | n
     text,
     importedSkillTerms,
     tags: extractTagsFromText(trimmed),
-    structuralFragments: extractErrorSignatures({
-      toolCalls: [],
-      rawReflection: null,
-      agentText: trimmed
-    }),
+    structuralFragments,
     ftsMatch,
     ftsTerms,
     patternTerms,
@@ -6099,12 +6107,16 @@ function finalizeRetrievalQuery(raw: string, extract?: RetrievalQueryExtract | n
 
 function normalizeRetrievalExtract(
   raw: string,
-  extract?: RetrievalQueryExtract | null
+  extract: RetrievalQueryExtract | null | undefined,
+  identifiers: string[]
 ): { queryText: string; keywords: string[] } {
   const fallback = fallbackRetrievalExtract(raw);
-  if (!extract) return { queryText: fallback.queryVecText, keywords: fallback.keywords };
+  if (!extract) {
+    return { queryText: fallback.queryVecText, keywords: mergeRetrievalKeywords([...identifiers, ...fallback.keywords]) };
+  }
   const queryVecText = String(extract.queryVecText ?? "").trim();
   const keywords = mergeRetrievalKeywords([
+    ...identifiers,
     ...expandCjkPreferenceKeywords(fallback.queryVecText),
     ...sanitizeRetrievalKeywords(extract.keywords)
   ]);
@@ -6112,6 +6124,25 @@ function normalizeRetrievalExtract(
     queryText: isUsableRetrievalQueryText(queryVecText) ? queryVecText : fallback.queryVecText,
     keywords: keywords.length > 0 ? keywords : fallback.keywords
   };
+}
+
+/** Keep literal identifiers available even when the semantic query omits them. */
+function literalRetrievalIdentifiers(raw: string): string[] {
+  const quoted = [...raw.matchAll(/“([^”\n]{1,120})”|"([^"\n]{1,120})"|「([^」\n]{1,120})」|『([^』\n]{1,120})』|'([^'\n]{1,120})'/gu)]
+    .map(match => match.slice(1).find(part => part !== undefined) ?? "");
+  // Omit short answer counts at their source positions. The same number can
+  // also occur as a real identifier elsewhere in the original query.
+  const identifierText = raw
+    .replace(/((?:给出|列出|提供|推荐|生成|写出|说出|给我|举出|举)[ \t]*)[0-9]{1,2}(?=[ \t]*(?:条|个|项|点|种))/gu, "$1 ")
+    .replace(/(\b(?:give(?: me)?|list|provide(?: me)?|show(?: me)?|suggest|recommend|generate|write)[ \t]+)[0-9]{1,2}(?=[ \t]+(?:tips?|suggestions?|examples?|ideas?|recommendations?|options?|ways?|points?|bullets?|steps?)\b)/giu, "$1 ");
+  const tokens = identifierText.match(/[\p{L}\p{N}](?:[\p{L}\p{N}_.:\-]*[\p{L}\p{N}])?/gu) ?? [];
+  // An ASCII identifier can be adjacent to Chinese prose without whitespace.
+  const asciiTokens = identifierText.match(/[A-Za-z0-9](?:[A-Za-z0-9_.:\-]*[A-Za-z0-9])?/gu) ?? [];
+  return mergeRetrievalKeywords([
+    ...quoted,
+    ...tokens.filter(token => token.length <= 96),
+    ...asciiTokens.filter(token => token.length >= 3 && token.length <= 96)
+  ].filter(term => /\p{Nd}/u.test(term)));
 }
 
 export function fallbackRetrievalExtract(raw: string): RetrievalQueryExtract {

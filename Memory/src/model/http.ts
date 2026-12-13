@@ -1,4 +1,5 @@
-import { interactiveModelSignal, ModelExecutionInterruptedError, modelExecutionContinuity } from "./execution-continuity.js";
+import { interactiveModelSignal, modelRequestSignal } from "./request-scope.js";
+import { ModelExecutionInterruptedError, modelExecutionContinuity } from "./execution-continuity.js";
 import { creditCheckpoint } from "./credit-checkpoint.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { assertCurrentJobLease } from "../storage/job-lease-context.js";
@@ -56,7 +57,7 @@ export async function postJsonWithRetry<T>(
     businessEnvelope?: ProviderBusinessEnvelope;
   }
 ): Promise<T> {
-  const requestSignal = interactiveModelSignal();
+  const requestSignal = modelRequestSignal();
   requestSignal?.throwIfAborted();
   const checkpoint = creditCheckpoint(input.operation, input.body);
   const completed = checkpoint?.read();
@@ -66,7 +67,7 @@ export async function postJsonWithRetry<T>(
   const execution = modelExecutionContinuity.watch(error => executionAbort.abort(error));
   const signal = requestSignal ? AbortSignal.any([requestSignal, executionAbort.signal]) : executionAbort.signal;
   try {
-    return await postJsonAttempts<T>(input, signal, requestSignal, execution.interruption, checkpoint);
+    return await postJsonAttempts<T>(input, signal, execution.interruption, checkpoint);
   } catch (error) {
     if (error instanceof ModelExecutionInterruptedError && input.actualModelContext) {
       Object.assign(error, { actualModelContext: input.actualModelContext });
@@ -80,13 +81,13 @@ export async function postJsonWithRetry<T>(
 async function postJsonAttempts<T>(
   input: Parameters<typeof postJsonWithRetry>[0],
   signal: AbortSignal,
-  requestSignal: AbortSignal | undefined,
   interruption: () => ModelExecutionInterruptedError | undefined,
   checkpoint: ReturnType<typeof creditCheckpoint>
 ): Promise<T> {
   let lastError: unknown;
-  for (let attempt = 0; attempt <= input.maxRetries; attempt += 1) {
-    requestSignal?.throwIfAborted();
+  const maxRetries = interactiveModelSignal() ? Math.min(1, input.maxRetries) : input.maxRetries;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    modelRequestSignal()?.throwIfAborted();
     const interrupted = interruption();
     if (interrupted) throw interrupted;
     // Background admission or retry backoff can outlive the originating claim.
@@ -109,7 +110,7 @@ async function postJsonAttempts<T>(
         });
         const text = await response.text();
         receivedBody = true;
-        requestSignal?.throwIfAborted();
+        modelRequestSignal()?.throwIfAborted();
         const failure = parseProviderFailure(text, input.businessEnvelope);
         if (!response.ok || failure.isBusinessError) {
           throw new ModelHttpError(
@@ -132,7 +133,7 @@ async function postJsonAttempts<T>(
         clearTimeout(timeout);
       }
     } catch (error) {
-      requestSignal?.throwIfAborted();
+      modelRequestSignal()?.throwIfAborted();
       const pause = interruption();
       if (!receivedBody && !(error instanceof ModelHttpError)) {
         // A 401 already confirms rejection even if a local pause aborts the body read.
@@ -154,7 +155,7 @@ async function postJsonAttempts<T>(
         error = uncertain;
       }
       lastError = error;
-      if (!isCreditModelError(error) && input.actualModelContext?.source !== "account" && attempt < input.maxRetries && isRetryableModelRequestError(error)) {
+      if (!isCreditModelError(error) && input.actualModelContext?.source !== "account" && attempt < maxRetries && isRetryableModelRequestError(error)) {
         const delayMs = Math.min(1_000 * Math.pow(2, attempt), 8_000);
         logger.warn("request.retry_scheduled", {
           provider: input.provider,
@@ -162,7 +163,7 @@ async function postJsonAttempts<T>(
           model: input.model,
           endpoint: safeEndpoint(input.url),
           attempt: attempt + 1,
-          maxAttempts: input.maxRetries + 1,
+          maxAttempts: maxRetries + 1,
           delayMs,
           ...memoryErrorFields(error)
         });
@@ -175,7 +176,7 @@ async function postJsonAttempts<T>(
         model: input.model,
         endpoint: safeEndpoint(input.url),
         attempt: attempt + 1,
-        maxAttempts: input.maxRetries + 1,
+        maxAttempts: maxRetries + 1,
         ...memoryErrorFields(error)
       });
       break;
