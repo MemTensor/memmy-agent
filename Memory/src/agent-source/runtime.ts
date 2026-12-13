@@ -394,6 +394,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
     const failures: string[] = [];
     setScan({ ...scan, results: [] });
     let failureCount = 0;
+    let emptySourceFailure = false;
     const adapters = request.sourceId === "all"
       ? registry.list()
       : [registry.require(request.sourceId)];
@@ -449,7 +450,9 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
       const recordSourceFailure = (sourceId: string, mode: SourceScanMode, phase: string, error: unknown) => {
         signal.throwIfAborted();
         if (!canScan() || scan.jobId !== jobId || (error instanceof Error && error.name === "AbortError")) throw error;
-        const reason = error instanceof Error ? error.message : String(error);
+        const message = error instanceof Error ? error.message : String(error);
+        const reason = message || "Agent source import failed";
+        if (!message) emptySourceFailure = true;
         jobStore.saveResult({ sourceId, conversationId: "scan", itemKey: phase, error: reason });
         jobStore.saveSourceState({
           ...jobStore.getSourceState(sourceId),
@@ -627,6 +630,9 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
       }
       await checkpoint();
       if (failureCount > 0) {
+        if (emptySourceFailure && failureCount === 1 && request.sourceId !== "all") {
+          throw new Error("Agent source import failed");
+        }
         throw new Error(`Agent source scan completed with ${failureCount} import failure${failureCount === 1 ? "" : "s"}: ${failures.slice(0, 3).join("; ")}`);
       }
       // Keep recovered work for sources that disappeared or are no longer registered.

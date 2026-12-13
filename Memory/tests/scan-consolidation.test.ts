@@ -448,6 +448,9 @@ it("does not turn an infrastructure exception with an empty message into success
   await scan.startScan({ sourceId: "fixture" });
   const completed = await done(scan);
   expect(completed.error).toBe("Agent source import failed");
+  expect(completed.results).toEqual([expect.objectContaining({
+    sourceId: "fixture", errorCount: 1, errors: [{ conversationId: "scan", reason: "Agent source import failed" }]
+  })]);
   await scan.dispose();
   expect(executor(directory).scanStatus().error).toBe(completed.error);
 });
