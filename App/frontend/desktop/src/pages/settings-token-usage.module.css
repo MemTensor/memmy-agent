@@ -1174,6 +1174,7 @@ button.creditsAction:hover:not(:disabled) {
 .creditPaginationControls > span { min-width:40px; text-align:center; font-variant-numeric:tabular-nums; }
 
 .modelUsageTabs { display:inline-flex; gap:4px; max-width:100%; padding:4px; margin-bottom:24px; border:0; border-radius:var(--radius-input); background:var(--color-canvas-oat); }
+.modelUsageTabs:has(+ [role="tabpanel"]:not([hidden]) [data-memory-startup-notice]) { margin-bottom:var(--space-4); }
 .modelUsageTabs button { min-width:104px; padding:7px 16px; border:0; border-radius:calc(var(--radius-input) - 3px); background:transparent; color:var(--usage-secondary); font-family:inherit; font-size:var(--codex-text-base); line-height:20px; font-weight:400; cursor:pointer; transition:background .15s,color .15s; }
 .modelUsageTabs button:hover { color:var(--usage-ink); }
 .modelUsageTabs button[aria-selected="true"] { color:var(--usage-ink); background:var(--color-background-paper); font-weight:500; box-shadow:none; }
