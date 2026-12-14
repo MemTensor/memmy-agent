@@ -365,6 +365,11 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
   app.post<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/leave", guard, withErrorEnvelope(async (request, reply) =>
     reply.send(await options.collab.leaveProject(ProjectIdSchema.parse((request.params as { projectId: string }).projectId)))));
 
+  // Opening a board makes sure the project has a project memory space: one created before this existed has none, and
+  // the cloud builds it in the background. Nothing here waits for that.
+  app.post<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/memory-space/ensure", guard, withErrorEnvelope(async (request, reply) =>
+    reply.send(await options.collab.ensureMemorySpace(ProjectIdSchema.parse((request.params as { projectId: string }).projectId)))));
+
   app.post<{ Params: { projectId: string; userId: string } }>("/api/collab/projects/:projectId/requests/:userId/approve", guard, withErrorEnvelope(async (request, reply) => {
     const params = request.params as { projectId: string; userId: string };
     return reply.send(await options.collab.approveRequest(ProjectIdSchema.parse(params.projectId), UserIdSchema.parse(params.userId)));

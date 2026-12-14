@@ -17,7 +17,25 @@ export function activityDays(now: Date, createdAt: string | null) {
   return { createdDay, windowDays, days: windowDays.slice((start - windowStart) / DAY_MS) };
 }
 
-export async function loadOverview(reader: ProjectMemoryReader, firstDay: string, signal: AbortSignal) {
+// Browsers cap same-origin HTTP/1.1 connections at six, so this is as wide as the detail reads can go.
+const DETAIL_CONCURRENCY = 6;
+const CACHE_TTL_MS = 30_000;
+
+export interface OverviewResult { topics: MemoryTopic[]; total: number; partial: boolean; unbound: boolean }
+
+const cache = new Map<string, { at: number; data: OverviewResult }>();
+
+/** A recent result for this project, so reopening the overview does not repeat a dozen cloud round trips. */
+export function readOverviewCache(projectId: string) {
+  const hit = cache.get(projectId);
+  return hit && Date.now() - hit.at < CACHE_TTL_MS ? hit.data : undefined;
+}
+
+export function clearOverviewCache() {
+  cache.clear();
+}
+
+export async function loadOverview(reader: ProjectMemoryReader, projectId: string, firstDay: string, signal: AbortSignal) {
   const topics: MemoryTopic[] = [];
   const seen = new Set<string>();
   let total = 0;
@@ -48,9 +66,9 @@ export async function loadOverview(reader: ProjectMemoryReader, firstDay: string
       seen.add(topic.id);
       return true;
     });
-    for (let start = 0; start < pending.length; start += 4) {
+    for (let start = 0; start < pending.length; start += DETAIL_CONCURRENCY) {
       signal.throwIfAborted();
-      const details = await Promise.allSettled(pending.slice(start, start + 4).map((topic) => reader.detail(topic.id, signal)));
+      const details = await Promise.allSettled(pending.slice(start, start + DETAIL_CONCURRENCY).map((topic) => reader.detail(topic.id, signal)));
       signal.throwIfAborted();
       for (const detail of details) {
         if (detail.status === "fulfilled") topics.push(detail.value);
@@ -59,7 +77,10 @@ export async function loadOverview(reader: ProjectMemoryReader, firstDay: string
     }
     if (!result.topics.length || recent.length < result.topics.length || total <= page * MEMORY_TOPIC_PAGE_SIZE) break;
   }
-  return unbound ? { topics: [], total: 0, partial: false, unbound: true } : { topics, total, partial, unbound: false };
+  if (unbound) return { topics: [], total: 0, partial: false, unbound: true };
+  const result = { topics, total, partial, unbound: false };
+  cache.set(projectId, { at: Date.now(), data: result });
+  return result;
 }
 
 const rank = { rewrite: 0, decision: 1, progress: 2, experience: 3 };

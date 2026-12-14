@@ -790,6 +790,12 @@ export interface CollabClient {
   /** Records which local Memmy project runs this online project's tasks. */
   bindLocalProject(projectId: string, localProjectId: string): Promise<void>;
   /**
+   * Makes sure the project has a project memory space. A project created before project memory existed has none, and
+   * the cloud builds it in the background, so opening the board never waits for it. `queued` says whether this call
+   * is what put it in the queue.
+   */
+  ensureMemorySpace?(projectId: string): Promise<{ queued: boolean }>;
+  /**
    * Deletes the shared project and keeps the local project, so its tasks stay on this computer.
    * `instructions` says where the background and rules went: `saved` means they were written into the local project,
    * `none` means there was nothing to write back.
@@ -1097,6 +1103,17 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
         body: { localProjectId },
         init: { method: "PUT" }
       });
+    },
+
+    async ensureMemorySpace(projectId) {
+      const result = await requestJson({
+        config,
+        path: `/api/collab/projects/${encodeURIComponent(projectId)}/memory-space/ensure`,
+        schema: z.object({ queued: z.boolean().optional() }),
+        body: {},
+        init: { method: "POST" }
+      });
+      return { queued: result.queued === true };
     },
 
     async listSessions(projectId, options) {

@@ -403,6 +403,10 @@ export class ProjectMemoryService {
     return { page: input.page, size: input.size, ...page, topics };
   }
 
+  async conversation(a: Account, input: { project_id: string; conversation_id: string }) {
+    return this.request(a, "get/message", { ...input, message_limit_number: 50 });
+  }
+
   async detail(a: Account, type: "topics" | "status", id: string, project?: string) {
     const data = await this.request(a, type + "/" + segment(id) + (project ? "?project_id=" + segment(project) : ""));
     if (type === "topics" && (data.project_id !== project || (data.id ?? data.topic_id) !== id)) throw error("not_found", "Topic unavailable");

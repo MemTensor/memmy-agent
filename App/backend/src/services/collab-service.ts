@@ -685,6 +685,12 @@ export interface CollabService {
   /** Records which local Memmy project runs this online project's tasks. */
   bindLocalProject(projectId: string, localProjectId: string): Promise<{ ok: true }>;
   /**
+   * Makes sure the project has a project memory space. A project created before this existed has none; the cloud
+   * queues one and builds it in the background, so opening the board never waits on it. `queued` says whether this
+   * call is what put it in the queue.
+   */
+  ensureMemorySpace(projectId: string): Promise<{ queued: boolean }>;
+  /**
    * The Memmy project this cloud project corresponds to on this computer; null while unbound. When Memmy executes a
    * member assist it creates the task here.
    */
@@ -2433,6 +2439,13 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         await writeLinks(stored);
         return { ok: true as const };
       });
+    },
+
+    async ensureMemorySpace(projectId) {
+      // Fire-and-forget on the cloud side: it only queues the space for a project that has none, so a failure here
+      // must never keep the board from opening. The caller decides what to do with `queued`.
+      const data = await cloud(`/projects/${encodeURIComponent(projectId)}/memory-space/ensure`, { method: "POST", body: {} });
+      return { queued: data.queued === true };
     },
 
     async localProjectIdFor(projectId) {

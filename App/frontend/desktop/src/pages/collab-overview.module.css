@@ -6,7 +6,7 @@
   padding-bottom: 6px;
 }
 
-:where(.tabs button, .overview button, .back, .more, .label, .feedRow, .topicCard, .source, .cell) {
+:where(.tabs button, .overview button, .entryList button, .back, .more, .label, .feedRow, .topicCard, .source, .cell) {
   appearance: none;
   border: 0;
   background: transparent;
@@ -48,13 +48,16 @@
 }
 .tabs button:focus-visible,
 .overview button:focus-visible,
-.overview summary:focus-visible {
+.overview summary:focus-visible,
+.entryList button:focus-visible,
+.entryList summary:focus-visible {
   outline: 2px solid var(--collab-accent-deep);
   outline-offset: 2px;
 }
 
 /* The overview follows the v16 prototype: two cards, a day-per-cell heat board, and a detail page built around 现状. */
-.overview {
+/* The entry panel is mounted on body, so it declares the same palette as the page it lists. */
+.overview, .entryList {
   --ov-ink: var(--collab-ink);
   --ov-ink-2: color-mix(in srgb, var(--collab-ink) 66%, transparent);
   --ov-ink-3: color-mix(in srgb, var(--collab-ink) 46%, transparent);
@@ -68,6 +71,8 @@
   --ov-ember: var(--color-icon-ember, #f59e6b);
   --ov-paper: var(--color-background-paper, #fff);
   --ov-ease: cubic-bezier(.2, .8, .2, 1);
+}
+.overview {
   display: grid;
   gap: 18px;
   min-width: 0;
@@ -78,8 +83,8 @@
   container: collab-overview / inline-size;
 }
 
-.overview h2, .overview h3, .overview p { margin: 0; }
-.overview small { color: var(--ov-ink-3); font-size: 12px; font-weight: 500; }
+.overview h2, .overview h3, .overview p, .entryList p { margin: 0; }
+.overview small, .entryList small { color: var(--ov-ink-3); font-size: 12px; font-weight: 500; }
 
 .card {
   padding: 14px 8px 8px;
@@ -91,11 +96,23 @@
 .cardHead {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 8px;
   padding: 0 10px 2px;
 }
 
-.cardHead h3 { font-size: 15px; font-weight: 700; }
+.cardHead h3 { flex: none; font-size: 15px; font-weight: 700; }
+
+/* What fills the board: a caption after the title, set apart by a hyphen. */
+.cardNote {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ov-ink-3);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cardNote::before { content: "-"; margin-right: 8px; }
 
 .more {
   display: inline-flex;
@@ -443,8 +460,8 @@
 }
 .now p {
   color: var(--ov-ink);
-  font-size: 16.5px;
-  line-height: 1.9;
+  font-size: 15px;
+  line-height: 1.75;
   white-space: pre-wrap;
   text-wrap: pretty;
 }
@@ -563,7 +580,7 @@
 .historyItem p { margin-top: 10px; color: var(--ov-ink-3); font-size: 14px; line-height: 1.7; }
 .historyItem small { display: block; margin-top: 6px; color: var(--ov-ink-4); font-size: 12px; }
 
-.conflict { margin: -10px 0 22px; }
+.conflict { margin: 8px 0 22px 20px; }
 .conflict summary {
   display: inline-flex;
   align-items: center;
@@ -657,14 +674,115 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.sourceText span { color: var(--ov-ink-3); font-size: 12px; }
+.sourceText span {
+  display: block;
+  overflow: hidden;
+  color: var(--ov-ink-3);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .source svg { flex: none; color: var(--ov-ink-4); }
+
+.sourceBody { overscroll-behavior: contain; }
+.sourceState { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.sourceNote {
+  margin: 0;
+  color: var(--collab-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.sourceFooter {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding: 8px 22px 14px;
+  color: var(--collab-muted);
+  font-size: 12px;
+}
+.entryList { display: grid; min-width: 0; color: var(--ov-ink); font-size: 13px; line-height: 1.55; }
+.entryList .exp:first-child { padding-top: 0; }
+.entryList .exp:last-child { border-bottom: 0; }
+.entryList > div:last-child > .decision:last-child { margin-bottom: 0; }
+.entryFooter {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 22px 12px;
+  border-top: 1px solid var(--collab-line-soft);
+  color: var(--collab-ter);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.entryLoadMore {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--collab-accent-deep);
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.entryLoadMore:hover { text-decoration: underline; }
+.entryMeta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.sourceSwitch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 4px;
+  color: var(--collab-ter);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.sourceSwitch button:disabled { opacity: .35; cursor: default; }
+.overview .entrySource, .entryList .entrySource {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  color: var(--ov-mint-deep);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.entrySource:hover, .evidenceLink:hover { text-decoration: underline; }
+.evidence { display: grid; gap: 6px; }
+/* An excerpt is a quotation, not a chat bubble: a rule on the left instead of a filled block that spans the panel. */
+.evidence blockquote {
+  margin: 0;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--collab-line);
+  color: var(--collab-muted);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.evidenceLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-self: start;
+  align-self: flex-start;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-accent-deep, #2f8f7f);
+  cursor: pointer;
+  font-size: 12px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
 
 @container collab-overview (max-width: 760px) {
   .cols { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .rail { position: static; }
   .hero h2 { font-size: 23px; }
-  .now p { font-size: 15px; }
 }
 @container collab-overview (max-width: 670px) {
   .axis, .lane { column-gap: 10px; grid-template-columns: minmax(0, 1fr) var(--heat, auto) 48px; }
