@@ -1,9 +1,12 @@
-import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
+import { createWindowsUpdateLauncherFile, waitForWindowsUpdateLauncher } from "../src/main/windows-update-launcher.js";
+import { createWindowsUpdateVerificationScript, windowsUpdatePowerShellExecutable, windowsUpdatePowerShellFile } from "../src/main/windows-update-validation.js";
 
 const installer = readFileSync(new URL("../build/installer-win-unsigned.nsh", import.meta.url), "utf8");
 const roots: string[] = [];
@@ -96,6 +99,84 @@ async function readLaunchResult(path: string): Promise<string> {
   await expect.poll(() => existsSync(path), { timeout: 10_000 }).toBe(true);
   return readFileSync(path, "utf8").replace(/^\uFEFF/, "");
 }
+
+// The helper is embedded in Electron's main module. Materialize its shipping script
+// without starting Electron or passing a real installer to PowerShell.
+function prepareUpdateHelper() {
+  const root = mkdtempSync(join(tmpdir(), "memmy-handoff-"));
+  roots.push(root);
+  const helperPath = join(root, "helper.ps1");
+  const markerPath = join(root, "prepared.json");
+  const logPath = join(root, "update.log");
+  const main = readFileSync(new URL("../src/main/main.ts", import.meta.url), "utf8");
+  const template = /function createWindowsUpdateInstallScript\([\s\S]*?return `([\s\S]*?)`;/.exec(main)?.[1];
+  const pollMs = /const WINDOWS_UPDATE_INSTALL_PROCESS_POLL_MS = (\d+);/.exec(main)?.[1];
+  if (!template || !pollMs) throw new Error("Windows install helper template or polling interval missing");
+  const script = template.replace("${createWindowsUpdateVerificationScript(verification)}", () =>
+    createWindowsUpdateVerificationScript({ version: "1.2.9", signerSubject: null, sha256: "0".repeat(64) }))
+    .replaceAll("${WINDOWS_UPDATE_INSTALL_PROCESS_POLL_MS}", pollMs);
+  writeFileSync(helperPath, windowsUpdatePowerShellFile(script));
+  writeFileSync(`${helperPath}.pending`, "");
+  writeFileSync(markerPath, "{}");
+  const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helperPath,
+    "-Installer", join(root, "missing.exe"), "-AppExe", join(root, "Memmy.exe"),
+    "-LogPath", logPath, "-MarkerPath", markerPath, "-OpenAfterInstall", "0"];
+  return { root, helperPath, readyPath: `${helperPath}.ready`, lockPath: `${markerPath}.lock`, logPath, args };
+}
+
+describe.runIf(process.platform === "win32")("Windows install helper handoff", () => {
+  it("rejects a successful launcher exit when another helper already owns the lock", async () => {
+    const { root, readyPath, lockPath, logPath, args } = prepareUpdateHelper();
+    mkdirSync(lockPath);
+    const launcherPath = join(root, "launcher.ps1");
+    const powershell = windowsUpdatePowerShellExecutable();
+    writeFileSync(launcherPath, createWindowsUpdateLauncherFile([powershell, ...args]));
+    const launcher = spawn(powershell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", launcherPath],
+      { stdio: "ignore", windowsHide: true });
+    await expect(waitForWindowsUpdateLauncher(launcher, readyPath, 10_000)).rejects.toThrow("before acknowledging the handoff");
+    expect(launcher.exitCode).toBe(0);
+    expect(readFileSync(logPath, "utf8")).toContain("another Memmy update installer is already running");
+    expect(existsSync(lockPath)).toBe(true);
+    expect(existsSync(readyPath)).toBe(false);
+  }, 30_000);
+
+  it.each(["accept", "revoke"] as const)("holds the lock while the desktop decides to %s the handoff", async (decision) => {
+    const { helperPath, readyPath, lockPath, logPath, args } = prepareUpdateHelper();
+    // The script checks the desktop PID while waiting for its decision, then waits for that PID to exit.
+    const desktop = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+    const helper = spawn(windowsUpdatePowerShellExecutable(), [...args, "-AppPid", String(desktop.pid)],
+      { stdio: "ignore", windowsHide: true, timeout: 20_000 });
+    const closed = once(helper, "close");
+    try {
+      await expect.poll(() => existsSync(readyPath), { timeout: 10_000 }).toBe(true);
+      expect(existsSync(lockPath)).toBe(true);
+      expect(existsSync(`${helperPath}.pending`)).toBe(false);
+      expect(readFileSync(logPath, "utf8")).not.toContain("install dir ");
+      if (decision === "accept") {
+        renameSync(readyPath, `${readyPath}.accepted`);
+        desktop.stdin.end();
+      } else {
+        rmSync(readyPath);
+      }
+      const [code] = await closed;
+      const log = readFileSync(logPath, "utf8");
+      if (decision === "accept") {
+        expect(code, log).toBe(2);
+        expect(log).toContain("installer missing");
+      } else {
+        expect(code, log).toBe(1);
+        expect(log).toContain("Memmy did not confirm this update handoff");
+        expect(log).not.toContain("install dir ");
+      }
+      expect(existsSync(lockPath)).toBe(false);
+      expect(existsSync(`${readyPath}.accepted`)).toBe(false);
+    } finally {
+      desktop.kill();
+      helper.kill();
+      await closed;
+    }
+  }, 30_000);
+});
 
 describe.runIf(process.platform === "win32")("installed Windows GUI launch proxy", () => {
   it("starts the GUI without a console and starts the upgrade guard hidden when locked", async () => {
