@@ -62,7 +62,7 @@ describe("MemMate channel delivery boundary", () => {
     const bytes = readFileSync(path.join(directory, "im-channels", "pending-replies.local.bin"));
     expect(bytes.includes(Buffer.from("private final reply"))).toBe(false);
     const second = setup(); second.channel.send = vi.fn().mockResolvedValue(undefined);
-    await (second.manager as any).retryPendingReplies();
+    await second.manager.outbound.retryPendingReplies();
     expect(second.channel.send).toHaveBeenCalledOnce();
     expect(new PendingImReplies().list()).toEqual([]);
   });
@@ -70,7 +70,7 @@ describe("MemMate channel delivery boundary", () => {
     const first = setup(); first.channel.send = vi.fn().mockRejectedValue(Error("offline"));
     await first.manager.sendWithRetry(first.channel, reply());
     const second = setup(); second.channel.config.token = "replacement-account"; second.channel.send = vi.fn();
-    await (second.manager as any).retryPendingReplies();
+    await second.manager.outbound.retryPendingReplies();
     expect(second.channel.send).not.toHaveBeenCalled();
     expect(new PendingImReplies().list()).toEqual([]);
   });
@@ -83,7 +83,7 @@ describe("MemMate channel delivery boundary", () => {
     await manager.sendWithRetry(channel, new OutboundMessage({ channel: "discord", chatId: "recipient", content: "hello ", metadata: { streamDelta: true, streamId: "turn-1" } }));
     await manager.sendWithRetry(channel, new OutboundMessage({ channel: "discord", chatId: "recipient", content: "world", metadata: { streamEnd: true, streamId: "turn-1" } }));
     expect(new PendingImReplies().list()[0].message.content).toBe("hello world");
-    await (manager as any).retryPendingReplies();
+    await manager.outbound.retryPendingReplies();
     expect(connector.stream).toHaveBeenLastCalledWith(expect.objectContaining({ text: "hello world" }), expect.any(String), true);
     expect(new PendingImReplies().list()).toEqual([]);
     runtime.stop();
@@ -101,7 +101,7 @@ describe("MemMate channel delivery boundary", () => {
     const folder = path.join(directory, "im-channels"); mkdirSync(folder);
     const file = path.join(folder, "pending-replies.local.bin"); writeFileSync(file, "corrupt");
     const { manager, channel } = setup(); channel.send = vi.fn();
-    await (manager as any).retryPendingReplies();
+    await manager.outbound.retryPendingReplies();
     expect(channel.send).not.toHaveBeenCalled();
     expect(channel.lastError).toContain("could not be read");
     expect(readFileSync(file, "utf8")).toBe("corrupt");

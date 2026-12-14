@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,14 +10,12 @@ import type {
 } from "../../core/agent-runtime/loop.js";
 import { consumeRestartNoticeFromEnv, formatRestartCompletedMessage } from "../../utils/restart.js";
 import { BaseChannel } from "./runtime/base-channel.js";
-import { PendingImReplies } from "./runtime/pending-replies.js";
+import { OutboundDispatcher } from "./runtime/outbound-dispatcher.js";
 import { ImSessionRouter } from "./runtime/session-router.js";
 import type { Session } from "../../core/session/manager.js";
-import { isGuiImChannel } from "../../entrypoints/frontend-bridge/gui-session-projection.js";
+import { isGuiImChannel } from "./runtime/channel-names.js";
 import { discoverChannelNames, discoverEnabled, normalizeChannelName } from "./registry.js";
 
-const SEND_RETRY_DELAYS = [1, 2, 4];
-const MEMMATE_CHANNELS = new Set(["telegram", "discord", "feishu", "dingtalk", "wecom", "weixin", "imessage"]);
 function defaultConfig(): any {
   return {
     channels: {
@@ -28,13 +25,6 @@ function defaultConfig(): any {
       sendMaxRetries: 3,
     },
   };
-}
-
-function sleep(seconds: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, seconds * 1000);
-    timer.unref?.();
-  });
 }
 
 function defaultWebuiDist(): string | null {
@@ -53,14 +43,15 @@ function defaultWebuiDist(): string | null {
 }
 
 export class ChannelManager {
-  private readonly pendingImReplies = new PendingImReplies();
+  readonly outbound = new OutboundDispatcher(this);
   private imSessionRouter?: ImSessionRouter;
   private readonly createImSession?: (key: string) => Promise<Session>;
   config: any;
   bus: MessageBus;
   channels: Record<string, BaseChannel> = {};
   dispatchTask: Promise<void> | null = null;
-  originReplyFingerprints = new Map<string, string>();
+  get originReplyFingerprints() { return this.outbound.originReplyFingerprints; }
+  set originReplyFingerprints(value: Map<string, string>) { this.outbound.originReplyFingerprints = value; }
   sessionManager: any = null;
   webuiRuntimeModelName: (() => string | null) | null = null;
   webuiRuntimeToolNames: (() => string[]) | null = null;
@@ -429,22 +420,6 @@ export class ChannelManager {
     this.dispatchTask = null;
   }
 
-  async dispatch(message: OutboundMessage): Promise<void> {
-    const channel = this.channels[message.channel];
-    if (!channel) throw new Error(`Channel ${message.channel} is not available`);
-    if (MEMMATE_CHANNELS.has(message.channel)) await ChannelManager.sendOnce(channel, message);
-    else await this.sendWithRetry(channel, message);
-  }
-
-  shouldSendProgress(
-    channelName: string,
-    { toolHint = false }: { toolHint?: boolean } = {},
-  ): boolean {
-    const channel = this.channels[channelName];
-    if (!channel) return false;
-    return toolHint ? channel.sendToolHints : channel.sendProgress;
-  }
-
   resolveBoolOverride(section: any, key: string, fallback: boolean): boolean {
     let value: any;
     if (section && typeof section === "object") {
@@ -453,175 +428,35 @@ export class ChannelManager {
     return typeof value === "boolean" ? value : fallback;
   }
 
-  static fingerprintContent(content: string): string {
-    const normalized = content.split(/\s+/).filter(Boolean).join(" ");
-    return normalized ? crypto.createHash("sha1").update(normalized).digest("hex") : "";
+  dispatch(message: OutboundMessage): Promise<void> {
+    return this.outbound.dispatch(message);
   }
+
+  shouldSendProgress(channel: string, options: { toolHint?: boolean } = {}): boolean {
+    return this.outbound.shouldSendProgress(channel, options);
+  }
+
+  static fingerprintContent = OutboundDispatcher.fingerprintContent;
+  static sendOnce = OutboundDispatcher.sendOnce;
 
   fingerprintContent(content: string): string {
-    return ChannelManager.fingerprintContent(content);
+    return this.outbound.fingerprintContent(content);
   }
 
-  shouldSuppressOutbound(msg: OutboundMessage): boolean {
-    if (msg.metadata?.agentProgress) return false;
-    const fingerprint = this.fingerprintContent(msg.content);
-    if (!fingerprint) return false;
-    const origin = msg.metadata?.originMessageId;
-    if (typeof origin === "string" && origin) {
-      const key = `${msg.channel}\0${msg.chatId}\0${origin}`;
-      if (this.originReplyFingerprints.get(key) === fingerprint) return true;
-      this.originReplyFingerprints.set(key, fingerprint);
-    }
-    const messageId = msg.metadata?.message_id;
-    if (typeof messageId === "string" && messageId) {
-      const key = `${msg.channel}\0${msg.chatId}\0${messageId}`;
-      this.originReplyFingerprints.set(key, fingerprint);
-    }
-    return false;
+  shouldSuppressOutbound(message: OutboundMessage): boolean {
+    return this.outbound.shouldSuppressOutbound(message);
   }
 
-  coalesceStreamDeltas(firstMsg: OutboundMessage): [OutboundMessage, OutboundMessage[]] {
-    const targetKey = `${firstMsg.channel}\0${firstMsg.chatId}`;
-    let combined = firstMsg.content;
-    const finalMetadata = { ...(firstMsg.metadata ?? {}) };
-    const pending: OutboundMessage[] = [];
-    while (true) {
-      const next = this.bus.outbound.getNowait();
-      if (!next) break;
-      const sameTarget = `${next.channel}\0${next.chatId}` === targetKey;
-      const sameStream = next.metadata?.streamId === firstMsg.metadata?.streamId
-        && next.metadata?.wecomReqId === firstMsg.metadata?.wecomReqId;
-      const isDelta = Boolean(next.metadata?.streamDelta);
-      const isEnd = Boolean(next.metadata?.streamEnd);
-      if (sameTarget && sameStream && isDelta && !finalMetadata.streamEnd) {
-        combined += next.content;
-        if (isEnd) {
-          finalMetadata.streamEnd = true;
-          break;
-        }
-      } else {
-        pending.push(next);
-        break;
-      }
-    }
-    return [
-      new OutboundMessage({
-        channel: firstMsg.channel,
-        chatId: firstMsg.chatId,
-        content: combined,
-        metadata: finalMetadata,
-      }),
-      pending,
-    ];
+  coalesceStreamDeltas(message: OutboundMessage): [OutboundMessage, OutboundMessage[]] {
+    return this.outbound.coalesceStreamDeltas(message);
   }
 
-  static async sendOnce(channel: BaseChannel, msg: OutboundMessage): Promise<void> {
-    if (msg.metadata?.reasoningEnd) await channel.sendReasoningEnd(msg.chatId, msg.metadata);
-    else if (msg.metadata?.reasoningDelta)
-      await channel.sendReasoningDelta(msg.chatId, msg.content, msg.metadata);
-    else if (msg.metadata?.reasoning) await channel.sendReasoning(msg);
-    else if (msg.metadata?.streamDelta || msg.metadata?.streamEnd)
-      await channel.sendDelta(msg.chatId, msg.content, msg.metadata);
-    else if (!msg.metadata?.streamed) await channel.send(msg);
+  sendWithRetry(channel: BaseChannel, message: OutboundMessage): Promise<void> {
+    return this.outbound.sendWithRetry(channel, message);
   }
 
-  async sendWithRetry(channel: BaseChannel, msg: OutboundMessage): Promise<void> {
-    if (MEMMATE_CHANNELS.has(msg.channel)) {
-      // One attempt per runtime update, as in MemMate's snapshot router. WeCom owns its receipts.
-      try {
-        await ChannelManager.sendOnce(channel, msg);
-      }
-      catch (error) {
-        if (error instanceof Error && (error.name === "AbortError" || error.name === "CancelledError")) throw error;
-        channel.lastError = error instanceof Error ? error.message : String(error);
-        if (msg.channel !== "wecom") {
-          try { this.pendingImReplies.remember(channel.deliveryRetryMessage(msg), channel.config); }
-          catch (storageError) { channel.lastError += `; pending reply storage failed: ${String(storageError)}`; }
-        }
-        return;
-      }
-      if (msg.channel !== "wecom") {
-        try { this.pendingImReplies.forget(PendingImReplies.key(msg)); channel.lastError = null; }
-        catch (error) { channel.lastError = `Pending reply receipt could not be saved: ${String(error)}`; }
-      }
-      return;
-    }
-    const maxAttempts = Math.max(Number(this.config?.channels?.sendMaxRetries ?? 3), 1);
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      try {
-        await ChannelManager.sendOnce(channel, msg);
-        return;
-      } catch (err) {
-        if (err instanceof Error && (err.name === "AbortError" || err.name === "CancelledError"))
-          throw err;
-        if (attempt === maxAttempts - 1) return;
-        await sleep(SEND_RETRY_DELAYS[Math.min(attempt, SEND_RETRY_DELAYS.length - 1)]);
-      }
-    }
-  }
-
-  private async retryPendingReplies(): Promise<void> {
-    if (!Object.values(this.channels).some(channel => channel.isRunning && MEMMATE_CHANNELS.has(channel.name) && channel.name !== "wecom")) return;
-    let entries;
-    try { entries = this.pendingImReplies.list(); }
-    catch (error) {
-      for (const channel of Object.values(this.channels)) if (MEMMATE_CHANNELS.has(channel.name)) {
-        channel.lastError = `Pending reply storage could not be read: ${String(error)}`;
-      }
-      return;
-    }
-    for (const entry of entries) {
-      const channel = this.channels[entry.message.channel];
-      if (!channel?.isRunning) continue;
-      try {
-        if (entry.identity !== PendingImReplies.identity(channel.config)) {
-          this.pendingImReplies.forget(entry.key);
-          continue;
-        }
-        await ChannelManager.sendOnce(channel, new OutboundMessage(entry.message));
-        this.pendingImReplies.forget(entry.key);
-        channel.lastError = null;
-      } catch (error) {
-        channel.lastError = error instanceof Error ? error.message : String(error);
-      }
-    }
-  }
-
-  async dispatchOutbound(): Promise<void> {
-    const pending: OutboundMessage[] = [];
-    await this.retryPendingReplies();
-    while (true) {
-      let msg = pending.length ? pending.shift()! : await this.bus.consumeOutbound();
-      await this.retryPendingReplies();
-      if (msg.metadata?.reasoningDelta || msg.metadata?.reasoningEnd || msg.metadata?.reasoning) {
-        const channel = this.channels[msg.channel];
-        if (channel?.showReasoning) await this.sendWithRetry(channel, msg);
-        continue;
-      }
-      if (msg.metadata?.agentProgress) {
-        if (msg.metadata?.toolHint && !this.shouldSendProgress(msg.channel, { toolHint: true }))
-          continue;
-        if (!msg.metadata?.toolHint && !this.shouldSendProgress(msg.channel)) continue;
-      }
-      if (msg.metadata?.retryWait && msg.channel !== "websocket") continue;
-      if (
-        msg.metadata?.runtimeModelUpdated &&
-        msg.channel === "websocket" &&
-        !this.channels.websocket
-      )
-        continue;
-      if (msg.metadata?.streamDelta && !msg.metadata?.streamEnd) {
-        const [merged, extraPending] = this.coalesceStreamDeltas(msg);
-        msg = merged;
-        pending.push(...extraPending);
-      }
-      const channel = this.channels[msg.channel];
-      if (!channel) continue;
-      if (!msg.metadata?.streamDelta && !msg.metadata?.streamEnd && !msg.metadata?.streamed) {
-        if (this.shouldSuppressOutbound(msg)) continue;
-      }
-      await this.sendWithRetry(channel, msg);
-    }
+  dispatchOutbound(): Promise<void> {
+    return this.outbound.dispatchOutbound();
   }
 
   notifyRestartDoneIfNeeded(): void {

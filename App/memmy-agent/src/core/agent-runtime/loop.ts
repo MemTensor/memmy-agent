@@ -155,7 +155,7 @@ import {
   ProjectStore,
   WebuiProjectError,
 } from "../../entrypoints/frontend-bridge/projects.js";
-import { isGuiImChannel } from "../../entrypoints/frontend-bridge/gui-session-projection.js";
+import { isGuiImChannel } from "../../integrations/channels/runtime/channel-names.js";
 
 export const UNIFIED_SESSION_KEY = "unified:default";
 const WEBUI_CHAT_COMPOSER_QUEUE_SURFACE = "chat_composer";
