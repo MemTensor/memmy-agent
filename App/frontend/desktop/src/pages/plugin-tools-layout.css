@@ -11,21 +11,20 @@
   margin-top: 8px;
 }
 
-.tools-page-heading {
-  margin-top: 12px;
-  margin-bottom: 20px;
-}
-
 .tools-page-navigation {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 20px;
+  gap: 12px;
   margin-bottom: 24px;
 }
 
+.tools-page-content { container: tools-page / inline-size; }
+
 .tools-page-navigation .plugin-marketplace-tabs {
+  flex: none;
+  flex-wrap: nowrap;
   margin-bottom: 0;
 }
 
@@ -33,6 +32,7 @@
   border-radius: 6px;
   color: color-mix(in srgb, var(--color-text-ink) 66%, transparent);
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .tools-page-navigation .plugin-marketplace-tabs [aria-selected="true"] {
@@ -43,21 +43,24 @@
 
 .tools-page-navigation-actions {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   align-items: center;
   justify-content: flex-end;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
   min-width: 0;
 }
 
 .tools-page-navigation-actions .extension-catalog-search {
-  flex: 0 1 240px;
+  flex: 1 1 0;
+  min-width: 0;
   margin-left: 0;
 }
 
 .tools-page-navigation-actions .extension-catalog-category {
   position: relative;
+  flex: none;
+  min-width: 0;
   margin-left: 0;
 }
 
@@ -77,6 +80,18 @@
 .tools-page-navigation-actions .memory-log-filter--active {
   background: color-mix(in srgb, var(--color-action-sky) 8%, var(--color-background-paper));
   color: color-mix(in srgb, var(--color-action-sky-hover) 52%, var(--color-text-ink));
+}
+
+.tools-page-navigation-actions .tools-page-status-filter { flex: none; white-space: nowrap; }
+
+/* Keep all three sections on one row at the desktop window minimum. */
+@container tools-page (max-width: 760px) {
+  .tools-page-navigation { gap: 8px; }
+  .tools-page-navigation .plugin-marketplace-tabs { gap: 2px; }
+  .tools-page-navigation .plugin-marketplace-tabs [role="tab"] { gap: 4px; padding-inline: 7px; }
+  .tools-page-navigation-actions { gap: 6px; }
+  .tools-page-navigation-actions .extension-catalog-category select { max-width: 110px; }
+  .tools-page-navigation-actions .tools-page-status-filter { padding-inline: 10px; }
 }
 
 .tools-page-status-filter:disabled {

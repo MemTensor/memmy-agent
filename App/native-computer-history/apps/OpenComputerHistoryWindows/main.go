@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -124,7 +125,7 @@ func diagnosticCount(code string, count int) {
 	_ = emit(map[string]any{"type": "recorder.diagnostic", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "code": code, "count": count})
 }
 
-func observe(parent int, consent string) error {
+func observe(parent int, consent string, shared bool) error {
 	if parent <= 0 {
 		return errors.New("parent pid required")
 	}
@@ -136,18 +137,44 @@ func observe(parent int, consent string) error {
 	if err := watchParent(ctx, parent, cancel); err != nil {
 		return err
 	}
+	type checkpointRequest struct {
+		Kind    string `json:"kind"`
+		ID      string `json:"id"`
+		From    string `json:"from"`
+		Through string `json:"through"`
+		History bool   `json:"history"`
+		Teach   string `json:"teach"`
+	}
+	checkpoints := make(chan checkpointRequest, 16)
+	history, teach := !shared, ""
+	nonce := ""
+	if shared {
+		var challenge [16]byte
+		if _, err := rand.Read(challenge[:]); err != nil {
+			return err
+		}
+		nonce = fmt.Sprintf("%x", challenge)
+		if err := emit(map[string]any{"kind": "foreground.challenge", "nonce": nonce}); err != nil {
+			return err
+		}
+	}
 	// EOF is a lifetime signal as well as an explicit stop. No untrusted stdin
 	// instruction can disable native consent checks or introduce typed text.
 	go func() {
 		s := bufio.NewScanner(os.Stdin)
 		s.Buffer(make([]byte, 4096), 65536)
 		for s.Scan() {
-			var command struct {
-				Kind string `json:"kind"`
-			}
+			var command checkpointRequest
 			if json.Unmarshal(s.Bytes(), &command) == nil && command.Kind == "stop" {
 				cancel()
 				return
+			}
+			if (command.Kind == "checkpoint" && checkpointID.MatchString(command.ID)) || (shared && command.Kind == "foreground.scope" && (command.Teach == "" || checkpointID.MatchString(command.Teach))) {
+				select {
+				case checkpoints <- command:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 		cancel()
@@ -163,7 +190,11 @@ func observe(parent int, consent string) error {
 		return err
 	}
 	actions := make(chan action, 128)
+	coverage := coverageTracker{}
+	processStarted := time.Now()
+	coverage.begin("observer_starting", processStarted)
 	if err := installHooks(ctx, actions); err != nil {
+		coverage.begin("input_monitoring_unavailable", processStarted)
 		diagnostic("input_monitoring_unavailable")
 	}
 	var current *worker
@@ -173,7 +204,7 @@ func observe(parent int, consent string) error {
 		}
 		_ = emit(map[string]any{"kind": "session.ended", "timestamp": time.Now().UTC().Format(time.RFC3339Nano)})
 	}()
-	_ = emit(map[string]any{"kind": "session.started", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "runtimeId": runtimeID})
+	_ = emit(map[string]any{"kind": "session.started", "occurredAtMs": processStarted.UnixMilli(), "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "runtimeId": runtimeID})
 	diagnostic("heartbeat")
 	schedule := scheduler{}
 	tick := time.NewTicker(50 * time.Millisecond)
@@ -184,10 +215,80 @@ func observe(parent int, consent string) error {
 	failures := 0
 	ready := false
 	lastWindow := ""
+	type checkpoint struct {
+		id                string
+		at, from, through time.Time
+		ranged            bool
+	}
+	var pendingCheckpoints []checkpoint
+	lastQueueCheck := processStarted
 	for {
+		// Drain current hooks once; a barrier waits for its own cutoff, not
+		// for an indefinitely idle desktop after the user has stopped.
+		for count := len(actions); count > 0; count-- {
+			schedule.add(<-actions, time.Now())
+		}
+		now := time.Now()
+		hookLoss := hookDropped()
+		if schedule.dropped > 0 || hookLoss > 0 {
+			from := lastQueueCheck
+			if !schedule.droppedFrom.IsZero() && schedule.droppedFrom.Before(from) {
+				from = schedule.droppedFrom
+			}
+			coverage.missing(from, now)
+			diagnostic("enrichment_backlog")
+			schedule.dropped = 0
+			schedule.droppedFrom = time.Time{}
+		}
+		lastQueueCheck = now
+		if len(pendingCheckpoints) > 0 {
+			remaining := pendingCheckpoints[:0]
+			for _, point := range pendingCheckpoints {
+				settled := !schedule.pendingThrough(point.through)
+				if settled || time.Since(point.at) >= 8*time.Second {
+					if err := emit(map[string]any{"kind": "session.checkpoint", "id": point.id, "complete": settled && coverage.complete(point.from, point.through), "rangeEvaluated": point.ranged, "sequence": sequence}); err != nil {
+						return err
+					}
+				} else {
+					remaining = append(remaining, point)
+				}
+			}
+			pendingCheckpoints = remaining
+		}
 		select {
 		case <-ctx.Done():
 			return nil
+		case request := <-checkpoints:
+			if request.Kind == "foreground.scope" {
+				history, teach = request.History, request.Teach
+				continue
+			}
+			at := time.Now()
+			from, through := processStarted, at
+			ranged := false
+			if request.From != "" {
+				parsed, parseErr := time.Parse(time.RFC3339Nano, request.From)
+				if parseErr != nil {
+					continue
+				}
+				from = parsed
+				ranged = true
+			}
+			if request.Through != "" {
+				parsed, parseErr := time.Parse(time.RFC3339Nano, request.Through)
+				if parseErr != nil || parsed.Before(from) {
+					continue
+				}
+				through = parsed
+			}
+			if len(pendingCheckpoints) < 16 {
+				pendingCheckpoints = append(pendingCheckpoints, checkpoint{request.ID, at, from, through, ranged})
+			}
+			// Drain the already queued hooks before sealing the native watermark.
+			for count := len(actions); count > 0; count-- {
+				schedule.add(<-actions, time.Now())
+			}
+			schedule.flushTyping()
 		case a := <-actions:
 			schedule.add(a, time.Now())
 		case now := <-tick.C:
@@ -205,6 +306,7 @@ func observe(parent int, consent string) error {
 			if current == nil {
 				current, err = startWorker(ctx, script)
 				if err != nil {
+					coverage.begin("observer_unavailable", now)
 					diagnostic("observer_unavailable")
 					restartAt = now.Add(2 * time.Second)
 					continue
@@ -216,15 +318,17 @@ func observe(parent int, consent string) error {
 			}
 			sequence++
 			requestCtx, requestCancel := context.WithTimeout(ctx, workerDeadline)
-			result, readErr := current.request(requestCtx, workerRequest{ID: sequence, Action: a, Full: full, ConsentPath: consent})
+			result, readErr := current.request(requestCtx, workerRequest{ID: sequence, Action: a, Full: full, ConsentPath: consent, History: history, Teach: teach, Nonce: nonce})
 			requestCancel()
 			if snapshotFailed(full, result, readErr) {
 				diagnostic("ax_snapshot_failed")
 			}
 			if gap := actionCaptureGap(a, result, readErr); gap != nil {
+				gap["occurredAtMs"] = a.firstObservedAt.UnixMilli()
 				_ = emit(gap)
 			}
 			if readErr != nil {
+				coverage.begin("observer_unavailable", actionTime(a, now))
 				current.stop()
 				current = nil
 				ready = false
@@ -238,9 +342,11 @@ func observe(parent int, consent string) error {
 				continue
 			}
 			if result.Truncated {
+				coverage.missing(actionTime(a, now), time.Now())
 				diagnostic("ax_snapshot_budget_exceeded")
 			}
 			if !result.OK {
+				coverage.begin("observer_unavailable", actionTime(a, now))
 				failures++
 				if failures >= 2 {
 					ready = false
@@ -252,6 +358,10 @@ func observe(parent int, consent string) error {
 				if len(result.Reason) >= 13 && result.Reason[:13] == "action_origin" {
 					schedule.add(action{Kind: "sampling.changed"}, time.Now())
 				}
+				if result.Reason == "privacy_unknown" {
+					coverage.missing(actionTime(a, now), time.Now())
+					diagnostic("privacy_unknown")
+				}
 				if result.Reason != "unchanged" {
 					verifiedOrigin.Store(nil)
 					lastWindow = ""
@@ -259,6 +369,11 @@ func observe(parent int, consent string) error {
 				continue
 			}
 			failures = 0
+			coverage.recover("observer_starting", time.Now())
+			coverage.recover("observer_unavailable", time.Now())
+			if result.ReadFailures > 0 {
+				coverage.missing(actionTime(a, now), time.Now())
+			}
 			if !ready {
 				diagnostic("observer_ready")
 				ready = true
@@ -281,6 +396,7 @@ func observe(parent int, consent string) error {
 				}
 			}
 			lastWindow = windowID
+			event["occurredAtMs"] = a.firstObservedAt.UnixMilli()
 			if err := emit(event); err != nil {
 				return err
 			}
@@ -290,6 +406,7 @@ func observe(parent int, consent string) error {
 
 func main() {
 	self := flag.Bool("self-test", false, "pure protocol/scheduler check; never access desktop")
+	shared := flag.Bool("shared-observer", false, "receive Host subscriber updates")
 	observeFlag := flag.Bool("observe", false, "record foreground accessibility and actions")
 	parent := flag.Int("parent-pid", 0, "owning Node process PID")
 	consent := flag.String("wechat-consent", "", "live version 1 WeChat consent file")
@@ -307,7 +424,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "--observe or --self-test required")
 		os.Exit(2)
 	}
-	if err := observe(*parent, *consent); err != nil {
+	if err := observe(*parent, *consent, *shared); err != nil {
 		fmt.Fprintln(os.Stderr, "Windows History observer unavailable")
 		os.Exit(1)
 	}

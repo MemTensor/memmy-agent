@@ -100,7 +100,7 @@ export type ComputerHistoryEntry = {
   id: string;
   title: string;
   sourceType: ComputerHistorySourceType;
-  summaryStatus?: "ready" | "pending";
+  summaryStatus?: "ready" | "pending" | "skipped";
   createdAt: string;
   /** Not sent to the client: the timeline shows the description, never the body. */
   markdown?: string;
@@ -426,7 +426,14 @@ const SlashCommandSchema = z.object({
 });
 
 const SlashCommandsResponseSchema = z.object({
-  commands: z.array(SlashCommandSchema)
+  commands: z.array(SlashCommandSchema),
+  // Older agents return commands only.
+  skills: z.array(z.object({
+    name: z.string(),
+    title: z.string(),
+    description: z.string(),
+    source: z.string()
+  })).optional()
 });
 
 const SidebarStateSchema = z.object({
@@ -616,6 +623,11 @@ export type MemmyAgentSlashCommand = {
   description: string;
   icon: string;
   argHint: string;
+  /** Set for a skill offered as `/name`; sending it becomes the explicit `$name` reference. */
+  kind?: "skill";
+  skillName?: string;
+  /** Where the skill comes from (`workspace`, `plugin` or `builtin`), so the menu can list the person's own skills first. */
+  source?: string;
 };
 
 export type HistoryDagSourceRef = {
@@ -1534,7 +1546,7 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
 
   async listSlashCommands(): Promise<MemmyAgentSlashCommand[]> {
     const response = await this.request("/api/commands", SlashCommandsResponseSchema);
-    return response.commands
+    const commands: MemmyAgentSlashCommand[] = response.commands
       .map((command) => ({
         command: command.command,
         title: command.title,
@@ -1542,6 +1554,17 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
         icon: command.icon,
         argHint: command.arg_hint
       }));
+    const skills: MemmyAgentSlashCommand[] = (response.skills ?? []).map((skill) => ({
+      command: `/${skill.name}`,
+      title: skill.title,
+      description: skill.description,
+      icon: "wand",
+      argHint: "",
+      kind: "skill",
+      skillName: skill.name,
+      source: skill.source
+    }));
+    return [...commands, ...skills];
   }
 
   async readSidebarState(): Promise<MemmyAgentSidebarState> {

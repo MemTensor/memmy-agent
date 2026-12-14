@@ -1,3 +1,4 @@
+type DesktopMemoryStartupState = import("@memmy/desktop-interface").DesktopMemoryStartupState;
 /** Global.d module. */
 import type { DesktopAppInfo, DesktopImageActionRequest, DesktopImageSaveResult, DesktopMemoryServiceRestartResult, DesktopProjectDirectorySelection, DesktopSystemFileIconResult, DesktopSystemFolderIconKind, DesktopUpdateCheckResult, DesktopUpdateDownloadProgress, DesktopUpdateInstallResult } from "@memmy/desktop-interface";
 import type { AgentGatewayStartupIssue, BrowserAllowAllState, ComputerUseSurfaceAction, ComputerUseSurfaceMessage, ExternalBrowserInstallation } from "@memmy/local-api-contracts";
@@ -108,6 +109,8 @@ declare global {
       cancelCreditsExport?(id: string): void;
       exportMemoryDatabase(): Promise<{ canceled: true } | { canceled: false; exportPath: string; bytes: number }>;
       installCliTools(): Promise<MemmyCliInstallResult>;
+      watchMemoryStartup(visible: boolean): Promise<DesktopMemoryStartupState | null>;
+      onMemoryStartup(listener: (state: DesktopMemoryStartupState) => void): () => void;
       restartMemoryService(): Promise<DesktopMemoryServiceRestartResult>;
       openLogsDirectory(): Promise<void>;
       exportDiagnosticsReport(): Promise<MemmyDiagnosticsReportExportResult>;
@@ -135,6 +138,10 @@ declare global {
       takeInviteLinks?(): Promise<string[]>;
       setMenuBarIcon(enabled: boolean): Promise<{ enabled: boolean }>;
       setComputerHistoryTrayIndicator?(state: { enabled: boolean; recording: boolean }): void;
+      updateTeachingRecordingControls?(state: { id: string; startedAt: string; state: 'starting' | 'recording' | 'finalizing'; conversationId: string; pluginId?: string; capabilityId?: string; labels: { stop: string; discard: string; drag: string; error?: string; confirmTitle?: string; confirmMessage?: string; confirmDiscard?: string; confirmCancel?: string } } | null): Promise<void>;
+      onTeachingRecordingControlAction?(callback: (action: { id: string; action: 'stop' | 'cancel' }) => void): () => void;
+      onTeachingRecordingControlsVisibility?(callback: (visible: boolean) => void): () => void;
+      onTeachingRecordingFinished?(callback: (finished: { id: string; conversationId: string; state: 'finalizing' | 'ready' | 'failed'; endReason: string | null; eventCount: number | null; source: 'control' | 'limit' | 'interruption' | 'conversation' }) => boolean): () => void;
       onMainWindowActionRequest(
         callback: (request: { id: string; action: "close" | "minimize" }) => void
       ): () => void;

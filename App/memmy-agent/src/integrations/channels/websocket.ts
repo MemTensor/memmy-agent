@@ -1,5 +1,7 @@
 import { agentTaskActivity } from "../../core/agent-runtime/task-activity.js";
-import { historySummaryRuntime } from "../../providers/history-summary-runtime.js";
+import { invokeNativePluginService, shutdownNativePlugins } from "../../tools/plugin-host/native-services.js";
+import { SkillsLoader } from "../../core/agent-runtime/skills.js";
+import { PluginUpdateLease } from "../../core/agent-runtime/plugin-update-lease.js";
 import crypto from "node:crypto";
 import * as childProcess from "node:child_process";
 import fs from "node:fs";
@@ -876,11 +878,12 @@ export class WebSocketChannel extends BaseChannel {
   private pendingCronOutbox: CronNotificationOutbox | null = null;
   private flushingPendingCron = false;
   terminalRunControl: TerminalRunControl | null = null;
+  private pluginUpdateLease: PluginUpdateLease;
   staticDistPath: string | null = null;
   runtimeModelName: RuntimeModelNameResolver = null;
   runtimeToolNames: RuntimeToolNamesResolver = null;
   private readonly runtimeReady: (() => boolean) | null;
-  private computerHistoryModelSignature: string | null = null;
+  private computerHistoryModelSource: "account" | "byok" | "unavailable" | "disabled" | null = null;
   private computerHistoryModelTimer: ReturnType<typeof setInterval> | null = null;
   modelSelectionResolver: WebSocketChannelOptions["modelSelectionResolver"] = null;
   workspacePath: string;
@@ -929,6 +932,7 @@ export class WebSocketChannel extends BaseChannel {
     this.terminalRunControl = this.sessionManager?.root
       ? new TerminalRunControl(this.sessionManager.root)
       : null;
+    this.pluginUpdateLease = new PluginUpdateLease(agentTaskActivity, this.terminalRunControl);
     this.projectStore = options.projectStore ?? config?.projectStore ?? null;
     const staticDistPath = options.staticDistPath ?? config?.staticDistPath ?? null;
     this.staticDistPath = staticDistPath ? path.resolve(String(staticDistPath)) : null;
@@ -955,6 +959,7 @@ export class WebSocketChannel extends BaseChannel {
     this.standaloneTaskRoot = standaloneTaskRoot ? path.resolve(String(standaloneTaskRoot)) : null;
     this.computerHistory = getComputerHistoryDemoService();
     if (process.env.MEMMY_COMPUTER_HISTORY !== "0" && isComputerHistorySupported()) {
+      this.computerHistory.startHistoryMaintenance();
       void this.computerHistory.restoreObservationOnLaunch();
     }
   }
@@ -973,30 +978,24 @@ export class WebSocketChannel extends BaseChannel {
     if (process.env.MEMMY_COMPUTER_HISTORY === "0") {
       if (this.computerHistoryModelTimer) clearInterval(this.computerHistoryModelTimer);
       this.computerHistoryModelTimer = null;
-      if (this.computerHistoryModelSignature !== "disabled") {
-        this.computerHistory.setLlmRuntime(null);
-        this.computerHistoryModelSignature = "disabled";
+      if (this.computerHistoryModelSource !== "disabled") {
+        this.computerHistory.setSummaryModelSource(null);
+        this.computerHistoryModelSource = "disabled";
       }
       return false;
     }
     try {
       const selection = this.modelSelectionResolver?.({ capability: "memory_summary" });
       if (!selection) throw new Error("summary_model_selection_unavailable");
-      // Include credentials through the provider signature, retaining only a
-      // digest so unchanged polling does not restart summaries or expose keys.
-      const signature = crypto.createHash("sha256").update(JSON.stringify([
-        selection.presetId, selection.source, selection.ownerAccountId, selection.snapshot.signature,
-      ])).digest("hex");
-      if (signature !== this.computerHistoryModelSignature) {
-        this.computerHistory.setLlmRuntime(historySummaryRuntime(selection), selection.source, null, signature);
-        this.computerHistoryModelSignature = signature;
+      if (selection.source !== this.computerHistoryModelSource) {
+        this.computerHistory.setSummaryModelSource(selection.source);
+        this.computerHistoryModelSource = selection.source;
       }
       return true;
     } catch {
-      if (this.computerHistoryModelSignature !== "unavailable") {
-        this.computerHistory.setLlmRuntime(null, null,
-          "Computer History summary model is unavailable. Configure a Memory summary model in Memmy settings.");
-        this.computerHistoryModelSignature = "unavailable";
+      if (this.computerHistoryModelSource !== "unavailable") {
+        this.computerHistory.setSummaryModelSource(null);
+        this.computerHistoryModelSource = "unavailable";
       }
       return false;
     }
@@ -1689,7 +1688,18 @@ export class WebSocketChannel extends BaseChannel {
         sessionDagEnabled,
         fileMemoryEnabled: this.fileMemoryEnabled,
       }),
+      skills: this.userInvocableSkills(),
     });
+  }
+
+  /** Skills the composer can offer; a broken skills folder must not hide the commands. */
+  private userInvocableSkills(): Array<{ name: string; title: string; description: string; source: string }> {
+    try {
+      return new SkillsLoader(this.workspacePath).listUserInvocableSkills();
+    } catch (error) {
+      console.warn("[websocket] skills unavailable for the command palette", error);
+      return [];
+    }
   }
 
   handleWebuiSidebarState(request: any): HttpLikeResponse {
@@ -3764,11 +3774,52 @@ export class WebSocketChannel extends BaseChannel {
       if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
       return httpJsonResponse({ busy: agentTaskActivity.busy || Boolean(this.terminalRunControl?.hasActiveRuns()) });
     }
+    if (got === "/api/runtime/plugin-update-lease") {
+      if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
+      if (request.method !== "POST") return httpError(405, "Method not allowed");
+      let body: { token?: unknown; action?: unknown; ownerPid?: unknown };
+      try { body = JSON.parse(String(request.body ?? "{}")); }
+      catch { return httpError(400, "Invalid lease request"); }
+      if (!body || typeof body.token !== "string" || !/^[a-f0-9-]{36}$/.test(body.token)
+        || !["acquire", "release"].includes(String(body.action))) return httpError(400, "Invalid lease request");
+      if (body.action === "release") {
+        await this.pluginUpdateLease.release(body.token);
+        return httpJsonResponse({ released: true });
+      }
+      if (typeof body.ownerPid !== "number" || !Number.isSafeInteger(body.ownerPid) || body.ownerPid <= 0) {
+        return httpError(400, "Invalid lease owner");
+      }
+      return httpJsonResponse({ acquired: await this.pluginUpdateLease.acquire(body.token, body.ownerPid) });
+    }
     if (got === "/api/sessions") return this.handleSessionsList(request);
     if (got === "/api/sessions/reassign-project") return this.handleSessionReassignProject(request);
     if (got === "/api/projects") return this.handleProjectCreate(request);
     if (got === "/api/settings") return this.handleSettings(request);
     if (got === "/api/commands") return this.handleCommands(request);
+    if (got === "/api/plugin-host/services") {
+      if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
+      if (String(request?.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "Method not allowed");
+      try {
+        const raw = JSON.parse(String(request.body ?? "{}"));
+        let skills: Array<{ name: string; path: string }> | undefined;
+        let evidenceWorkspace: string | undefined;
+        if (raw.service === "event-sessions" && raw.input?.action === "evidence-files") {
+          // Backend Host services strip websocket: before forwarding conversationId.
+          const key = typeof raw.input.conversationId === "string"
+            ? `websocket:${raw.input.conversationId.replace(/^websocket:/, "")}` : null;
+          const selected = key ? this.workspaceEnvironmentSession(key) : null;
+          if (!selected?.ok || !selected.context.cwd) throw new Error("capture_workspace_unavailable");
+          evidenceWorkspace = selected.context.cwd;
+        }
+        if (raw.service === "event-sessions" && raw.input?.action === "configuration") {
+          const selected = typeof raw.input.conversationId === "string" ? this.workspaceEnvironmentSession(`websocket:${raw.input.conversationId.replace(/^websocket:/, "")}`) : null;
+          const workspace = selected?.ok && selected.context.cwd ? selected.context.cwd : this.workspacePath;
+          skills = new SkillsLoader(workspace).listSkills(false).map(({ name, path }) => ({ name, path }));
+        }
+        return httpJsonResponse(await invokeNativePluginService(raw,
+          { history: this.computerHistory, toolNames: this.runtimeToolNames?.() ?? [], skills, evidenceWorkspace }));
+      } catch (error) { return httpError(409, error instanceof Error ? error.message : "Plugin host service failed"); }
+    }
     if (got === "/api/computer-history") return this.handleComputerHistory(request, "snapshot");
     if (got === "/api/computer-history/observation/status") return this.handleComputerHistory(request, "observation-status");
     if (got === "/api/computer-history/settings") return this.handleComputerHistory(request, "settings");
@@ -3938,6 +3989,7 @@ export class WebSocketChannel extends BaseChannel {
   }
 
   override async stop(): Promise<void> {
+    await this.pluginUpdateLease.close();
     if (this.computerHistoryModelTimer) clearInterval(this.computerHistoryModelTimer);
     this.computerHistoryModelTimer = null;
     if (!this.running && !this.server) return;
@@ -3945,6 +3997,7 @@ export class WebSocketChannel extends BaseChannel {
     nativeExcelControl.stop();
     // Recording is scoped to the app: closing it finalizes the open segment
     // rather than leaving a recorder running behind the user's back.
+    await shutdownNativePlugins();
     await this.computerHistory.shutdown();
     if (typeof this.server?.close === "function") {
       await new Promise<void>((resolve) => this.server.close(() => resolve()));
@@ -3999,7 +4052,7 @@ export class WebSocketChannel extends BaseChannel {
     const method = (request.method ?? "GET").toUpperCase();
     if (action === "snapshot") {
       return method === "GET"
-        ? httpJsonResponse(clientSnapshot(this.computerHistory.snapshot()) as unknown as Record<string, any>)
+        ? httpJsonResponse(clientSnapshot(await this.computerHistory.timelineSnapshot()) as unknown as Record<string, any>)
         : httpError(405, "method not allowed");
     }
     if (action === "observation-status") {

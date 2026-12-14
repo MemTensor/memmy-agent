@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { lstatSync } from "node:fs";
 
 /**
  * Creates the PowerShell script that launches the Windows update helper hidden.
@@ -47,27 +48,47 @@ export const createWindowsUpdateLauncherFile = (command: string[]): Buffer => {
   return Buffer.from(`\uFEFF${script}`, "utf16le");
 };
 
-/** Do not quit the application until PowerShell confirms the helper was started. */
+/** Wait for both the launcher exit and the ready file created by this attempt’s install helper. */
 export const waitForWindowsUpdateLauncher = (
   child: Pick<ChildProcess, "once" | "removeListener" | "kill">,
+  readyPath: string,
   timeoutMs = 10_000
 ): Promise<void> => new Promise((resolve, reject) => {
-  let settled = false;
+  let launcherExited = false;
+  let readyPoll: NodeJS.Timeout | undefined;
   const finish = (error?: Error) => {
-    if (settled) return;
-    settled = true;
+    clearInterval(readyPoll);
     clearTimeout(timer);
     child.removeListener("error", onError);
     child.removeListener("close", onClose);
     if (error) reject(error); else resolve();
   };
+  const checkReady = (): boolean => {
+    try {
+      if (!lstatSync(readyPath, { throwIfNoEntry: false })?.isFile()) return false;
+      finish();
+    } catch (error) {
+      finish(error as Error);
+    }
+    return true;
+  };
   const onError = (error: Error) => finish(error);
   const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
-    finish(code === 0 ? undefined : new Error(`Windows update launcher exited with code ${code ?? "unknown"}${signal ? ` (${signal})` : ""}`));
+    if (code !== 0) {
+      finish(new Error(`Windows update launcher exited with code ${code ?? "unknown"}${signal ? ` (${signal})` : ""}`));
+      return;
+    }
+    launcherExited = true;
+    if (!checkReady()) readyPoll = setInterval(checkReady, 100);
   };
   const timer = setTimeout(() => {
-    finish(new Error("Windows update launcher timed out before starting the helper"));
-    try { child.kill(); } catch { /* The launcher may have exited at the deadline. */ }
+    if (launcherExited && checkReady()) return;
+    finish(new Error(launcherExited
+      ? "Windows update helper timed out before acknowledging the handoff"
+      : "Windows update launcher timed out before starting the helper"));
+    if (!launcherExited) {
+      try { child.kill(); } catch { /* The launcher may have exited at the deadline. */ }
+    }
   }, timeoutMs);
   child.once("error", onError);
   child.once("close", onClose);

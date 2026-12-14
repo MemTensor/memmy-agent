@@ -59,6 +59,8 @@ metadata:
 
 Set `metadata.memmy.manualOnly: true` for a Skill that must stay out of the normal Skill index and load only when the current task explicitly references `$skill-name`. Do not combine it with startup initialization.
 
+The composer's `/` menu lists Skills for people to start directly. It shows `metadata.memmy.displayName` (a short name in the user's language, at most 64 characters) and `metadata.memmy.shortDescription` (one sentence on what the user gets); without them it falls back to the first `#` heading and `description`. Set `metadata.memmy.userInvocable: false` for a Skill that only guides the agent and makes no sense as a user action. Manual-only Skills never appear in the menu.
+
 ## Creation Workflow
 
 1. Clarify the real use cases and triggering phrases.

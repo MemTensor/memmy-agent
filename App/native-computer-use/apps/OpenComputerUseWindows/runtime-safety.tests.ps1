@@ -78,6 +78,33 @@ $WM_MOUSEMOVE = 0x0200
 $WM_KEYDOWN = 0x0100
 $WM_KEYUP = 0x0101
 
+Case "Unknown foreground permits observation but requires explicit foreground input for dispatch" {
+    function Read-ForegroundClickState { [pscustomobject]@{ hwnd = [IntPtr]::Zero; processId = 0; inputTick = 100 } }
+    $focus = Read-FocusState -AllowUnknown
+    Assert ($focus.hwnd -eq [IntPtr]::Zero -and $focus.inputTick -eq 100) "Observation lost the unknown focus state"
+    foreach ($explicit in @($false, $true)) {
+        foreach ($tool in @('click', 'type_text', 'press_key', 'scroll', 'drag', 'set_value', 'perform_secondary_action')) {
+            $operation = [pscustomobject]@{ tool = $tool; foreground = $explicit }
+            $allowed = $true
+            try { [void](Read-ActionFocus) } catch { $allowed = $false }
+            Assert ($allowed -eq ($explicit -and @('click','type_text','press_key').Contains($tool))) "Unexpected permission for $tool (foreground=$explicit)"
+        }
+    }
+}
+Case "Locked or disconnected desktop blocks observation and foreground recovery" {
+    function Test-InteractiveDesktop { $false }
+    function Resolve-App { throw 'Unexpected app lookup' }
+    $operation = [pscustomobject]@{ tool = 'press_key'; foreground = $true }
+    foreach ($mode in @('snapshot', 'foreground')) {
+        $errorText = ''
+        try {
+            if ($mode -eq 'snapshot') { [void](Build-Snapshot 'Editor') }
+            else { [void](Read-ActionFocus) }
+        } catch { $errorText = $_.Exception.Message }
+        Assert ($errorText.Contains('unlocked input desktop')) "Unavailable desktop did not block $mode"
+    }
+}
+
 Case "Embedded C# compiles without invoking Win32" {
     Assert ($null -ne ("OCUWin32" -as [type])) "C# native declarations did not compile"
 }
@@ -376,21 +403,18 @@ Case "Desktop aliases use executable metadata and never a spoofed window title" 
     $app = Get-RunningAppIdentity $process @([pscustomobject]@{ appId = 'notepad'; displayName = "Injected`napp" })
     Assert ($app.displayName -eq 'Notepad') "A malformed installed app name displaced the executable metadata"
 }
-Case "Native app selectors resolve the unique installed name AUMID process name or PID" {
+Case "Only an exact PID selects a running window" {
     $script:operation = [pscustomobject]@{ expected_app_id = ''; window_id = 123 }
     $script:testAppIds = @{ 711 = 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' }
     $script:testVersionNames = @{ 711 = @('Calculator', 'Microsoft Calculator') }
     $localizedName = ([string][char]0x8ba1 + [char]0x7b97 + [char]0x5668)
     $script:testInstalledEntries = @([pscustomobject]@{ launchId = $script:testAppIds[711]; name = $localizedName })
     $script:testProcesses = @([pscustomobject]@{ ProcessName = 'CalculatorApp'; Id = 711; MainWindowHandle = 123; MainWindowTitle = 'spoofed document title' })
-    foreach ($selector in @($script:testAppIds[711], $localizedName, 'Calculator', 'CalculatorApp', 'CalculatorApp.exe', '711')) {
-        $resolved = Resolve-App $selector
-        Assert ($resolved.Id -eq 711) "A listed exact selector did not resolve its running process: $selector"
-    }
-    foreach ($selector in @('spoofed document title', 'Calculat')) {
+    Assert ((Resolve-App '711').Id -eq 711) "Exact PID did not select the running process"
+    foreach ($selector in @($script:testAppIds[711], $localizedName, 'Calculator', 'CalculatorApp', 'CalculatorApp.exe', 'spoofed document title', 'Calculat')) {
         $rejected = $false
         try { [void](Resolve-App $selector) } catch { $rejected = $true }
-        Assert $rejected "A document title or substring became an app selector"
+        Assert $rejected "A name selected a running window: $selector"
     }
     $script:testProcesses += [pscustomobject]@{ ProcessName = 'CalculatorApp'; Id = 714; MainWindowHandle = 124; MainWindowTitle = 'other' }
     $script:testAppIds[714] = $script:testAppIds[711]
@@ -473,6 +497,19 @@ function Set-InstalledAppFixture {
         [pscustomobject]@{ ProcessName = 'svchost'; Id = 4 },
         [pscustomobject]@{ ProcessName = 'notepad'; Id = 901; MainWindowHandle = 77 })
 }
+Case "Numeric app metadata never substitutes for a current or exited PID" {
+    Set-InstalledAppFixture
+    $script:testProcesses = @(
+        [pscustomobject]@{ ProcessName = 'acmeedit'; Id = 2048; MainWindowHandle = 71 },
+        [pscustomobject]@{ ProcessName = 'acmeedit'; Id = 8140; MainWindowHandle = 72 },
+        [pscustomobject]@{ ProcessName = '2048'; Id = 6080; MainWindowHandle = 73 })
+    $script:testInstalledEntries = @([pscustomobject]@{ name = '2048'; launchId = 'C:\Apps\2048.exe' })
+    Assert ((Resolve-App '2048').Id -eq 2048 -and (Resolve-AppIdentity '2048').pid -eq 2048) "Numeric name displaced the selected PID"
+    $script:testProcesses = @($script:testProcesses | Where-Object { $_.Id -ne 2048 })
+    $rejected = $false
+    try { [void](Resolve-App '2048') } catch { $rejected = $_.Exception.Message.Contains('list_apps') }
+    Assert ($rejected -and (Resolve-AppIdentity '2048').status -eq 'not-found' -and $script:launched.Count -eq 0) "A missing PID selected or opened its namesake"
+}
 Case "Installed entries carry the identity their opened process reports" {
     Assert ((Get-InstalledAppIdentity 'Microsoft.Paint_8wekyb3d8bbwe!App' $null) -eq 'Microsoft.Paint_8wekyb3d8bbwe!App') "A packaged app lost its AUMID"
     Assert ((Get-InstalledAppIdentity '{6D809377-6AF0-444B-8957-A3773F02200E}\Tencent\Weixin\Weixin.exe' $null) -eq 'Weixin') "A desktop program path did not name its process"
@@ -548,7 +585,9 @@ Case "Installed apps also resolve by the names their own package or executable g
     Assert ($opened.Id -eq 902 -and $script:launched.Count -eq 1 -and $script:launched[0] -eq $calculatorId) "The app was not opened through the Start entry its metadata name selects"
     $app = @((List-Apps).runningApps.apps | Where-Object { $_.pid -eq 902 })[0]
     Assert ($app.displayName -eq $calculatorName -and $app.aliases -contains 'Calculator') "The running app lost the name its package gives it"
-    Assert ((Resolve-App 'Calculator').Id -eq 902 -and $script:launched.Count -eq 1) "A running app was opened again instead of selected by its metadata name"
+    $rejected = $false
+    try { [void](Resolve-App 'Calculator') } catch { $rejected = $_.Exception.Message.Contains('PID') }
+    Assert ($rejected -and (Resolve-App '902').Id -eq 902 -and $script:launched.Count -eq 1) "Running app accepted an alias or opened a second time"
 }
 Case "App windows exclude the shell desktop, owned windows and tool windows such as the taskbar" {
     Assert ([OCUWin32]::IsAppWindowStyle($true, [IntPtr]::Zero, 0x100, $false)) "An ordinary top-level window was rejected"
@@ -967,6 +1006,58 @@ Case "A key chord is pressed with its modifiers in one real input and an active 
     $rejected = $false
     try { [void](Get-ForegroundKeyChord "hyper+a") } catch { $rejected = $true }
     Assert $rejected "An unknown modifier was accepted"
+}
+
+Case "Explicit foreground recovery from no active window sends one key and does not restore HWND zero" {
+    Reset-ForegroundDesktop
+    $script:desk.foreground = [IntPtr]::Zero; $script:desk.foregroundPid = 0
+    $script:operation | Add-Member NoteProperty tool 'press_key'
+    $script:operation | Add-Member NoteProperty foreground $true
+    $initial = Read-ActionFocus
+    Assert ($initial.hwnd -eq [IntPtr]::Zero) "Explicit recovery failed before the foreground session"
+    $failure = Invoke-ForegroundTestTyping '' 'ESC'
+    Assert ($null -eq $failure -and $script:desk.typed.Count -eq 1) "Recovery did not send exactly one key: $failure"
+    Assert (($script:desk.activations -join ',') -eq '101' -and $script:desk.foreground -eq [IntPtr]101) "Recovery tried to activate HWND zero"
+    Assert ($script:foregroundClick -eq 'notNeeded') "Recovery claimed to restore a nonexistent foreground"
+}
+Case "Recovery from no active window still waits for ongoing user input" {
+    Reset-ForegroundDesktop
+    $script:desk.foreground = [IntPtr]::Zero; $script:desk.foregroundPid = 0
+    Invoke-UserInput; $script:desk.onStep = @({ Invoke-UserInput })
+    $failure = Invoke-ForegroundTestTyping '' 'ESC'
+    Assert ($null -ne $failure -and $script:focusGuardYield -and -not $script:dispatched) "Zero foreground bypassed user input protection"
+    Assert ($script:desk.activations.Count -eq 0 -and $script:desk.typed.Count -eq 0) "Recovery interrupted the user's input"
+}
+Case "An input or foreground change after the idle check cancels recovery from HWND zero" {
+    foreach ($change in @('input', 'window')) {
+        Reset-ForegroundDesktop
+        $script:desk.foreground = [IntPtr]::Zero; $script:desk.foregroundPid = 0
+        $session = Start-ForegroundSession ([IntPtr]101)
+        if ($change -eq 'input') { Invoke-UserInput } else { Show-DeskWindow ([IntPtr]800) }
+        $blocked = $false
+        try { Enter-ForegroundSession $session ([IntPtr]101) } catch { $blocked = $true }
+        Assert ($blocked -and $script:focusGuardYield) "Recovery ignored a change before activation: $change"
+        Assert ($script:desk.claims -eq 0 -and $script:desk.activations.Count -eq 0) "Recovery took foreground after $change"
+    }
+}
+
+foreach ($newForeground in @(800, 101, 0)) {
+    Case "Recovery from HWND zero yields after the claim (new HWND=$newForeground, held input if zero)" {
+        Reset-ForegroundDesktop
+        $script:desk.foreground = [IntPtr]::Zero; $script:desk.foregroundPid = 0
+        function Send-ForegroundClaim {
+            $script:desk.claims++
+            $script:desk.tick++
+            if ($newForeground -eq 0) { $script:desk.held = $true }
+            else { Show-DeskWindow ([IntPtr]$newForeground) }
+            Invoke-UserInput
+            return $true
+        }
+        $failure = Invoke-ForegroundTestTyping '' 'ESC'
+        Assert ($null -ne $failure -and $script:focusGuardYield -and -not $script:dispatched) "Recovery did not yield before sending the key"
+        Assert ($script:desk.claims -eq 1 -and $script:desk.activations.Count -eq 0 -and $script:desk.typed.Count -eq 0) "Recovery activated a window or sent a key"
+        Assert ($script:desk.foreground -eq [IntPtr]$newForeground) "Recovery changed the foreground"
+    }
 }
 
 $failed = @($results | Where-Object { -not $_.passed })

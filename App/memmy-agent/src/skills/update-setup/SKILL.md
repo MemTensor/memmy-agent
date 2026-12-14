@@ -1,6 +1,7 @@
 ---
 name: update-setup
-description: One-time setup wizard for the memmy upgrade skill. Triggers: setup update, configure update, 切设置更新, 初始化更新.
+description: "One-time setup wizard for the memmy upgrade skill. Triggers: setup update, configure update, 切设置更新, 初始化更新."
+metadata: {"memmy":{"userInvocable":false}}
 ---
 
 # Update Setup

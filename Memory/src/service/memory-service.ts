@@ -118,6 +118,7 @@ import type {
   MemoryAddRequest,
   ExternalEvidenceSyncRequest,
   ExternalEvidenceStatusRequest,
+  ExternalEvidenceStatusEntry,
   ExternalEvidenceSkillSuggestionRequest,
   MemoryDetailItem,
   MemoryExportRequest,
@@ -2229,9 +2230,9 @@ export class MemoryService {
     return this.importJobs.addMemory(this.withTimeZone(request));
   }
 
-  /** Let an optional producer discover deletions made in Memory's own UI. */
+  /** Reconcile a producer's links and optionally return its processed L1 summaries. */
   externalEvidenceStatus(request: ExternalEvidenceStatusRequest): {
-    evidence: Array<{ sourceRecordId: string; id?: string; status: "activated" | "deleted" | "missing" }>;
+    evidence: ExternalEvidenceStatusEntry[];
     skills: Array<{ id: string; status: "activated" | "resolving" | "archived" | "deleted" | "missing" }>;
   } {
     const invalid = (message: string): never => { throw new MemoryServiceError("invalid_argument", message); };
@@ -2247,14 +2248,46 @@ export class MemoryService {
       invalid("evidence.skillIds must contain at most 200 Skill IDs");
     }
     const namespace = normalizeNamespace(request.namespace);
-    const evidence = [...new Set(request.sourceRecordIds)].map((sourceRecordId) => {
+    const evidence = this.repos.transaction(() => [...new Set(request.sourceRecordIds)].map((sourceRecordId) => {
       const memory = lookupExternalEvidence(this.repos.memories, namespace, request.source, sourceRecordId).memory;
       if (!memory || kindFromMemory(memory) !== "observed_activity") {
         return { sourceRecordId, status: "missing" as const };
       }
-      return { sourceRecordId, id: memory.id,
-        status: memory.status === "deleted" || memory.deletedAt ? "deleted" as const : "activated" as const };
-    });
+      if (memory.status === "deleted" || memory.deletedAt) {
+        return { sourceRecordId, id: memory.id, status: "deleted" as const };
+      }
+      if (request.includeL1Summary !== true) return { sourceRecordId, id: memory.id, status: "activated" as const };
+      const state = observationMemoryState(memory);
+      const revision = state?.source_revision;
+      const active = { sourceRecordId, id: memory.id, status: "activated" as const,
+        ...(typeof revision === "string" ? { sourceRevision: revision } : {}) };
+      if (typeof revision !== "string" || (state?.status !== "skipped" && !isObservationMemoryProcessed(memory))) return active;
+      // Content updates invalidate dependent observations in the same transaction. Read the
+      // terminal result and its ordered parent versions together, even across status pages.
+      const origin = memory.properties.internal_info.external_evidence;
+      const parentIds = isRecord(origin) ? origin.parentSourceRecordIds : undefined;
+      const parentRevisions: Array<[string, string]> = [];
+      if (Array.isArray(parentIds)) {
+        if (parentIds.length > 50) return active;
+        for (const id of parentIds) {
+          if (typeof id !== "string") return active;
+          const parent = lookupExternalEvidence(this.repos.memories, namespace, request.source, id).memory;
+          const parentState = parent && observationMemoryState(parent);
+          if (!parent || parent.deletedAt || parent.status === "deleted" || typeof parentState?.source_revision !== "string"
+            || (parentState.status !== "skipped" && !isObservationMemoryProcessed(parent))) return active;
+          parentRevisions.push([id, parentState.source_revision]);
+        }
+      }
+      // An explicit empty rollup membership rules out parents returned elsewhere on this status page.
+      const knownEmptyRollup = Array.isArray(parentIds) && parentIds.length === 0
+        && sourceRecordId.endsWith("-6h-summary") && externalEvidenceSourceMatchesMemory(memory, "computer_history");
+      const dependencies = parentRevisions.length || knownEmptyRollup ? { parentRevisions } : {};
+      if (state?.status === "skipped") return { ...active, ...dependencies, skippedSummaryRevision: revision };
+      const { title, summary } = memory.info;
+      const l1Summary = typeof title === "string" && typeof summary === "string" && summary.trim()
+        ? { revision, title, text: summary } : undefined;
+      return { ...active, ...dependencies, ...(l1Summary ? { l1Summary } : {}) };
+    }));
     const skills = [...new Set(request.skillIds ?? [])].map((id) => {
       const memory = this.repos.memories.getIncludingDeleted(id);
       const origin = memory?.properties.internal_info.external_evidence_candidate;

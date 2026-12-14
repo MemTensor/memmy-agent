@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { postAnalyticsEvents } from "../analytics/analytics-transport.js";
 import { MEMMY_VERSION } from "../project-version.js";
 
 describe("project version", () => {
@@ -18,5 +19,25 @@ describe("project version", () => {
       const consumer = JSON.parse(readFileSync(resolve(repoRoot, path), "utf8"));
       expect(MEMMY_VERSION, path).toBe(consumer.version);
     }
+  });
+
+  it("reports the installed release version for every event in a batch", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+    await postAnalyticsEvents({
+      baseUrl: "https://analytics.test",
+      installationId: "test-installation",
+      events: [
+        { eventName: "app_started" },
+        { eventName: "update_checked", params: { app_version: "stale-version" } },
+      ],
+      fetchImpl,
+    });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(fetchImpl.mock.calls[0][1]?.body));
+    expect(body.events).toMatchObject([
+      { eventName: "app_started", params: { app_version: MEMMY_VERSION } },
+      { eventName: "update_checked", params: { app_version: MEMMY_VERSION } },
+    ]);
   });
 });
