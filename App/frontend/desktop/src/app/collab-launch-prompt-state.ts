@@ -81,6 +81,7 @@ export function shouldOfferCollabLaunchPrompt(input: {
 
 const COLLAB_LAUNCH_SURFACE_PATHS = new Set([
   "/main",
+  "/schedules",
   "/memory",
   "/memory-sources",
   "/knowledge",

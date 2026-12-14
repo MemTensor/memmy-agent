@@ -1,0 +1,190 @@
+/* Ported verbatim from MemMate (ClawForce-Desktop) App/frontend/desktop/src/styles.css.
+ * Scoped strictly to selectors used by Ticket 1 (page shell, two-tab toolbar, empty placeholders,
+ * responsive toolbar wrapping, and .operation-feedback-shell). Styles for list/form/batch/runs are added in Tickets 3-6. */
+.schedule-page {
+  --schedule-page-padding-x: var(--codex-content-padding-x);
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  /* 顶部留白与 MemMate 对齐（--codex-content-padding-top: 36px），由内容区直接起算，不额外预留空顶栏。
+     Start at the content pane; Windows chrome is already outside this pane. */
+  padding: var(--codex-content-padding-top) var(--schedule-page-padding-x) 32px;
+}
+
+/* macOS 收起侧栏时，红绿灯和侧栏展开按钮会停在首行左侧；排除 Windows 自定义标题栏，
+   仅给首行工具栏补左侧内边距以横向避让，保持顶部 36px 高度不变。
+   A collapsed macOS sidebar leaves its native controls beside the first row.
+   Keep the row at the same height and move only its content horizontally. */
+.sidebar-shell:not(.sidebar-shell--windows-titlebar) .app-frame-main--sidebar-hidden .schedule-page .schedule-toolbar {
+  padding-left: max(0px, calc(var(--codex-sidebar-hidden-topbar-padding) - var(--schedule-page-padding-x)));
+}
+
+/* 允许工具栏在窄窗口下自然折行，保证「定时任务 / 运行记录」两页签工具栏高度齐平且右侧按钮不被挤出。 */
+.schedule-toolbar,
+.schedule-toolbar__trailing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.schedule-toolbar {
+  width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.schedule-toolbar__trailing {
+  min-width: 0;
+  flex: 1 1 420px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.schedule-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone) 55%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-canvas-oat) 55%, white);
+}
+
+.schedule-tab {
+  min-height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-text-ink) 62%, transparent);
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.schedule-tab--active {
+  background: var(--color-background-paper);
+  color: var(--color-text-ink);
+  box-shadow: 0 1px 4px rgb(17 29 28 / 6%);
+}
+
+.schedule-toolbar > .schedule-tabs > .schedule-tab,
+.schedule-page .schedule-add-action {
+  font-weight: 400;
+}
+
+.schedule-search {
+  display: flex;
+  min-width: min(180px, 100%);
+  max-width: 280px;
+  height: 34px;
+  flex: 1 1 180px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone) 55%, transparent);
+  border-radius: 10px;
+  background: var(--color-background-paper);
+  color: color-mix(in srgb, var(--color-text-ink) 45%, transparent);
+}
+
+.schedule-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--color-text-ink);
+  font-size: 13px;
+}
+
+.schedule-search:focus-within {
+  border-color: color-mix(in srgb, var(--color-action-sky) 55%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-action-sky) 10%, transparent);
+}
+
+.schedule-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  padding-top: 24px;
+}
+
+.schedule-empty__hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 36px 16px 12px;
+}
+
+.schedule-empty__hero > span {
+  display: inline-flex;
+  width: 76px;
+  height: 76px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 24px;
+  background: color-mix(in srgb, var(--color-action-sky) 10%, white);
+  color: var(--color-action-sky);
+}
+
+.schedule-empty__hero h2 {
+  margin: 0;
+  color: color-mix(in srgb, var(--color-text-ink) 55%, transparent);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.schedule-empty-copy {
+  color: color-mix(in srgb, var(--color-text-ink) 45%, transparent);
+  font-size: 13px;
+}
+
+.schedule-empty-copy--pad {
+  padding: 48px 8px;
+  text-align: center;
+}
+
+/* 窄内容区容器查询：<=900px 时右侧搜索与操作区独占一行左对齐；<=640px 时纵向排布并收窄左右边距，避免窄窗口按钮重叠。 */
+@container app-content (max-width: 900px) {
+  .schedule-toolbar__trailing {
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+
+  .schedule-search {
+    max-width: none;
+  }
+}
+
+@container app-content (max-width: 640px) {
+  .schedule-page {
+    --schedule-page-padding-x: 14px;
+  }
+
+  .schedule-toolbar__trailing {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .schedule-toolbar__trailing .schedule-search {
+    flex: 0 0 34px;
+    width: 100%;
+    max-width: none;
+  }
+}
+
+/* Memmy 原有 styles.css 中没有定义 .operation-feedback-shell；照抄自 MemMate，
+   为定时任务页提供 position: relative 容器并撑满内容区高度。 */
+.operation-feedback-shell {
+  position: relative;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}

@@ -86,6 +86,8 @@
   --codex-scrollbar-thumb: color-mix(in srgb, var(--color-border-stone) 36%, transparent);
   --codex-radius-lg: 10px;
   --codex-content-padding-x: 32px;
+  /* Aligned with MemMate `theme/tokens.css` so `.schedule-page` top inset matches 36px. */
+  --codex-content-padding-top: 36px;
 
   /* Radius card token. */
   --radius-card: 12px;

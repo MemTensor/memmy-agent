@@ -1,6 +1,6 @@
 import type { UserMode } from "@memmy/local-api-contracts";
 
-const WORKSPACE_PATHS = new Set(["/main", "/memory", "/memory-sources", "/knowledge", "/tools", "/settings"]);
+const WORKSPACE_PATHS = new Set(["/main", "/schedules", "/memory", "/memory-sources", "/knowledge", "/tools", "/settings"]);
 
 export function isWorkspacePromptSessionReady(input: {
   userMode: UserMode | null | undefined;

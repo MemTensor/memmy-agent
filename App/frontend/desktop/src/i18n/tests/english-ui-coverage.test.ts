@@ -9,6 +9,7 @@ const srcDir = resolve(__dirname, "..", "..");
 const allowedSourceFiles = new Set([
   "i18n/error-notice-messages.ts",
   "i18n/messages.ts",
+  "i18n/schedule-messages.ts",
   // These two legacy plugin renderers explicitly select English or Chinese; locale behavior is covered separately.
   "app/plugin-interaction-waiting-label.ts",
   "pages/literature-review-source-card.tsx",

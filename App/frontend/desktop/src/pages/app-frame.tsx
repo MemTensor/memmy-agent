@@ -125,7 +125,7 @@ import {
 } from "./memory/memory-prototype-icons.js";
 import { AppContentTopbar } from "./app-content-topbar.js";
 import { SETTINGS_BROWSER_EXTENSION_EVENT, SETTINGS_EXCEL_CONNECTION_EVENT, settingsNavItemsForMode, writeSettingsMemoryBudgetFocus, writeSettingsTabHash, type SettingsTabId } from "./settings-nav.js";
-import { ArrowDown, ArrowUpRight, Check, CheckCheck, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CloudOff, Folder, FolderOpen, FolderPlus, ListFilter, LogOut, Mic, MoreHorizontal, MousePointer2, Pencil, Play, Plus, RotateCcw, UserPlus, Users } from "lucide-react";
+import { ArrowDown, ArrowUpRight, CalendarClock, Check, CheckCheck, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CloudOff, Folder, FolderOpen, FolderPlus, ListFilter, LogOut, Mic, MoreHorizontal, MousePointer2, Pencil, Play, Plus, RotateCcw, UserPlus, Users } from "lucide-react";
 
 export interface SettingsSidebarNav {
   activeTab: SettingsTabId;
@@ -279,6 +279,7 @@ interface SidebarUpdateActionView {
 
 const navItems: NavItem[] = [
   { path: "/main", icon: <MessageSquarePlus size={16} /> },
+  { path: "/schedules", icon: <CalendarClock size={16} /> },
   { path: "/tools", icon: <Link2 size={16} /> },
   { path: "/knowledge", icon: <BookOpen size={16} /> },
   { action: "record", icon: <Mic size={16} />, labelKey: "recording.page.title" }
