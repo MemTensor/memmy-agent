@@ -26,7 +26,7 @@ vi.mock("../../../src/config/loader.js", async (importOriginal) => {
     loadConfig: () => ({ app: { userId: mock.accountId }, channels: new ChannelsConfig(mock.channels) }),
   };
 });
-vi.mock("../../../src/integrations/office/office-integrations.js", () => ({
+vi.mock("../../../src/integrations/office/service.js", () => ({
   OfficeIntegrations: class {
     dispose = vi.fn(async () => undefined);
     getEngineBinding = mock.binding;

@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ensureOfficeRuntime, officeProcessEnvironment, runOfficeProcess } from "../../../src/integrations/office/office-integrations-runtime.js";
+import { ensureOfficeRuntime, officeProcessEnvironment, runOfficeProcess } from "../../../src/integrations/office/cli-runtime.js";
 import type { OfficeProvider } from "@memmy/local-api-contracts";
 
 // Explicit opt-in: downloads official runtimes/Skills into a disposable directory, never logs in.

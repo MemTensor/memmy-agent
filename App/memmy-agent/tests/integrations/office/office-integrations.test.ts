@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { OfficeIntegrations, type OfficeChannelConfig } from "../../../src/integrations/office/office-integrations.js";
-import { compatibleOfficeVersion, ensureOfficeRuntime, OFFICE_CLI_ADAPTERS, officeProcessEnvironment, parseOfficeAuthorization, parseOfficeJson, runOfficeProcess, type OfficeRun, type OfficeRunOptions } from "../../../src/integrations/office/office-integrations-runtime.js";
+import { OfficeIntegrations, type OfficeChannelConfig } from "../../../src/integrations/office/service.js";
+import { compatibleOfficeVersion, ensureOfficeRuntime, OFFICE_CLI_ADAPTERS, officeProcessEnvironment, parseOfficeAuthorization, parseOfficeJson, runOfficeProcess, type OfficeRun, type OfficeRunOptions } from "../../../src/integrations/office/cli-runtime.js";
 import type { OfficeProvider } from "@memmy/local-api-contracts";
 
 const temporary: string[] = [], services: OfficeIntegrations[] = [];

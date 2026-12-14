@@ -4,7 +4,7 @@ import path from "node:path";
 import { loadConfig } from "../../config/loader.js";
 import { readChannelSection } from "../../config/schema.js";
 import { getDataDir } from "../../config/paths.js";
-import { OfficeIntegrations } from "./office-integrations.js";
+import { OfficeIntegrations } from "./service.js";
 
 let refreshSequence = 0;
 let current: { root: string; service: OfficeIntegrations; instructions: string } | undefined;

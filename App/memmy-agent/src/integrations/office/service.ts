@@ -1,16 +1,12 @@
-import { agentInstruction } from "./native-copy.js";
+import { buildOfficeBinding, type OfficeEngineBinding, type VerifiedOfficeCommand } from "./agent-binding.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import QRCode from "qrcode";
 import { OfficeIntegrationStateSchema, type OfficeProvider, type OfficeIntegrationState, type OfficeCapability, type OfficeIntegrationStartOptions } from "@memmy/local-api-contracts";
-import { OFFICE_CLI_ADAPTERS, cliVersion, compatibleOfficeVersion, ensureOfficeRuntime, isolatedOfficeEnvironment, officeProcessEnvironment, parseOfficeAuthorization, parseOfficeJson, runOfficeProcess, shellQuote, structuredString, writeOfficeWrapper, type InstalledOfficeRuntime, type OfficeRun, type OfficeRunResult } from "./office-integrations-runtime.js";
+import { OFFICE_CLI_ADAPTERS, cliVersion, compatibleOfficeVersion, ensureOfficeRuntime, isolatedOfficeEnvironment, officeProcessEnvironment, parseOfficeAuthorization, parseOfficeJson, runOfficeProcess, structuredString, writeOfficeWrapper, type InstalledOfficeRuntime, type OfficeRun, type OfficeRunResult } from "./cli-runtime.js";
 
 export type OfficeChannelConfig = { appId?: string; appSecret?: string; domain?: string; clientId?: string; clientSecret?: string; botId?: string; botSecret?: string; secret?: string; organizationId?: string };
-export type OfficeEngineBinding = {
-  environment: Record<string, string>; skillsDirectories: string[]; instructions: string;
-  commands: Array<{ provider: OfficeProvider; executable: string; arguments: string[]; environment: Record<string, string> }>;
-};
 export type OfficeIntegrationsOptions = {
   getStateDirectory(): string | Promise<string>;
   getChannelConfig(provider: OfficeProvider): OfficeChannelConfig | null | undefined | Promise<OfficeChannelConfig | null | undefined>;
@@ -29,7 +25,6 @@ type Operation = { controller: AbortController; before: OfficeIntegrationState; 
 const providers: OfficeProvider[] = ["feishu", "dingtalk", "wecom"];
 const capabilityIds = [{ id: "messages", label: "Messages" }, { id: "calendar", label: "Calendar" }, { id: "documents", label: "Documents" }];
 const active = (state: OfficeIntegrationState) => state.status === "ready" || state.status === "partial";
-const emptyBinding = (): OfficeEngineBinding => ({ environment: {}, skillsDirectories: [], instructions: "", commands: [] });
 const text = (value: unknown) => typeof value === "string" && value ? value : undefined;
 const cleanError = (value: string, config: OfficeChannelConfig) => {
   let clean = value.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
@@ -351,21 +346,17 @@ export class OfficeIntegrations {
     this.update(entry, { status: "disabled", ...clearAuthorization, lastError: undefined }); await entry.persist; return structuredClone(entry.state);
   }
   async getEngineBinding(): Promise<OfficeEngineBinding> {
-    if (this.disposed) return emptyBinding();
-    const binding = emptyBinding();
+    if (this.disposed) return buildOfficeBinding([]);
+    const verified: VerifiedOfficeCommand[] = [];
     for (const provider of providers) {
       const entry = await this.entry(provider);
       if (!active(entry.state) || !entry.authorized || !entry.runtime || !entry.lastCheckedAt) continue;
       if (provider === "feishu" && await this.feishuAuthorizationStamp(entry) !== entry.verifiedAuthorizationStamp) continue;
       const environment = isolatedOfficeEnvironment(provider, entry.directory);
       const wrapper = entry.wrapper ??= await writeOfficeWrapper(entry.directory, provider, entry.runtime.executable, environment, provider === "dingtalk" ? entry.profile : undefined);
-      binding.commands.push({ provider, executable: wrapper, arguments: [], environment });
-      binding.skillsDirectories.push(entry.runtime.skillsDirectory); Object.assign(binding.environment, environment);
-      const invocation = process.platform === "win32" ? `cmd.exe /d /s /c '"${wrapper}" --help'` : `${shellQuote(wrapper)} --help`;
-      binding.instructions += agentInstruction(`\n${entry.state.cliName} 已绑定${entry.state.identity === "bot" ? "机器人" : "用户"}：${entry.state.accountLabel ?? "平台已核验账号"}${entry.state.organizationLabel ? "（" + entry.state.organizationLabel + "）" : ""}。查看命令：${invocation}。后续业务命令必须用此绝对入口，它已固定本次员工的配置${provider === "dingtalk" ? "与精确账号" : ""}；不要调用其他全局安装、切换全局profile或重新安装。官方Skills目录：${entry.runtime.skillsDirectory}。仅在用户提出该平台办公需求时读取其中对应SKILL.md及必要引用，不在普通对话加载全部正文。${provider === "feishu" ? "业务命令使用 --as user。" : provider === "wecom" ? "消息以机器人身份发送，对象取平台允许的真实会话。" : "OAuth已核验。"}身份已连接不等于每项写权限已实测；PAT及具体业务权限按CLI原生动态授权gate与真实执行结果处理。沿既有执行与确认机制处理用户授权的操作；接口失败、权限申请或投递未知时保留真实结果，避免重复写入。\n`);
+      verified.push({ provider, state: entry.state, wrapper, skillsDirectory: entry.runtime.skillsDirectory, environment });
     }
-    if (binding.commands.length) binding.environment.PATH = [...new Set(binding.commands.map(command => path.dirname(command.executable))), process.env.PATH ?? ""].join(path.delimiter);
-    return this.disposed ? emptyBinding() : binding;
+    return buildOfficeBinding(this.disposed ? [] : verified);
   }
   async dispose() { this.disposed = true; for (const operation of this.operations.values()) operation.controller.abort(); await Promise.allSettled(this.starts.values()); const operations = [...this.operations.values()]; for (const operation of operations) operation.controller.abort(); await Promise.allSettled(operations.map(operation => operation.done)); this.operations.clear(); const entries = await Promise.allSettled(this.entries.values()); await Promise.allSettled(entries.flatMap(entry => entry.status === "fulfilled" ? [entry.value.persist] : [])); }
 }
