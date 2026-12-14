@@ -180,6 +180,8 @@ func copyAXAttribute(_ app: AXUIElement, _ attribute: String, _ value: inout Any
 }
 func axElement(_ value: Any?) -> AXUIElement? { value as? AXUIElement }
 func CFEqual(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool { lhs === rhs }
+func applicationPayload() -> [String: Any] { ["pid": pid_t(1)] }
+func excludesUnconsentedWeChat(_ application: [String: Any]) -> Bool { false }
 ${production("func refreshFocusedElement(", "// Selected text is")}
 refreshFocusedElement(pid: 1)
 let stable = focusedElementGeneration == 5 && focusedElementCache === first
@@ -226,6 +228,7 @@ func emit(_ value: [String: Any], expectedSession: UInt64? = nil) {
   if expectedSession == nil || expectedSession == historySessionId { diagnostics.append(value) }
 }
 func timestamp() -> String { "2026-10-09T12:00:00Z" }
+${production("func timestampAt(", "// Diagnostics never carry")}
 ${production("// Diagnostics never carry", "func modifierNames(")}
 ${production("func accessibilityString(", "func hasSemanticLabel(")}
 ${production("let AX_TREE_MAX_NODES =", "let axObserverCallback:")}
@@ -314,7 +317,7 @@ func emitRecorderDiagnostic(code: String, count: Int? = nil, minimumInterval: Ti
 func applicationPayload() -> [String: Any] { ["pid": pid_t(1)] }
 func isSeparatelyAuthorizedSource(_ application: [String: Any]) -> Bool { excluded }
 func observeApplication(pid: pid_t, refreshFocus: Bool = true) { observed.append(pid) }
-func emitEvent(kind: String, application: [String: Any]? = nil, extra: [String: Any]) { samples.append(["kind": kind]) }
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, extra: [String: Any]) { samples.append(["kind": kind]) }
 ${production("let samplingLock =", "let callback:")}
 ${production("var historySamplingTimer:", "public func startHistoryRecorder(")}
 currentSession = 2; historySamplingTick(expectedSession: 1)

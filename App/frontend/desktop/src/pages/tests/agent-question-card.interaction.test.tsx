@@ -65,14 +65,14 @@ describe("AgentQuestionCard", () => {
     </I18nProvider>));
     const details = container.querySelector<HTMLDetailsElement>(".agent-question-answer--process")!;
     expect(details.open).toBe(true);
-    expect(details.querySelector("summary")?.textContent).toBe("继续前请确认");
+    expect(details.querySelector("summary")?.textContent).toBe("向用户提问");
     expect(details.textContent).toContain("已全部上传，继续");
 
     await act(async () => details.querySelector("summary")!.click());
     expect(details.open).toBe(false);
   });
 
-  it("changes a research requirements question from waiting to its completed title", async () => {
+  it("labels the workflow step generically instead of repeating the card title", async () => {
     const researchCard = { ...card, title: "确认研究需求" };
     const response: AgentQuestionResponse = {
       requestId: researchCard.requestId,
@@ -86,10 +86,10 @@ describe("AgentQuestionCard", () => {
       </I18nProvider>
     );
     await act(async () => root.render(renderCard()));
-    expect(container.querySelector(".agent-question-answer--review")?.textContent).toBe("等待确认研究需求");
+    expect(container.querySelector(".agent-question-answer--review")?.textContent).toBe("等待用户回答");
 
     await act(async () => root.render(renderCard(response)));
-    expect(container.querySelector(".agent-question-answer summary")?.textContent).toBe("确认研究需求");
+    expect(container.querySelector(".agent-question-answer summary")?.textContent).toBe("向用户提问");
     expect(container.querySelector(".agent-question-answer__details")?.textContent).toContain("已全部上传，继续");
   });
 
@@ -97,8 +97,8 @@ describe("AgentQuestionCard", () => {
     await act(async () => root.render(<I18nProvider language="zh-CN">
       <AgentQuestionCard card={card} interrupted processView />
     </I18nProvider>));
-    expect(container.textContent).toContain("继续前请确认");
-    expect(container.textContent).not.toContain("等待继续前请确认");
+    expect(container.textContent).toContain("向用户提问");
+    expect(container.textContent).not.toContain("继续前请确认");
     expect(container.textContent).not.toContain(card.questions[0]!.prompt);
     expect(container.querySelector(".agent-confirmation-card")).toBeNull();
     expect(hasPendingAgentQuestion([{ role: "assistant", content: "", turnId: "turn-1", agentUi: { questionCard: card }, questionInterrupted: true }], "turn-1")).toBe(false);
@@ -252,7 +252,7 @@ describe("AgentQuestionCard", () => {
       requestId: "question-1",
       answers: [{ questionId: "uploads", selectedOptionIds: [] }],
     });
-    expect(container.querySelector(".agent-question-answer summary")?.textContent).toBe("继续前请确认");
+    expect(container.querySelector(".agent-question-answer summary")?.textContent).toBe("向用户提问");
     expect(container.querySelector(".agent-question-answer__details")?.textContent).toContain("还有其他文件需要上传吗？未回答");
   });
 
@@ -279,7 +279,7 @@ describe("AgentQuestionCard", () => {
         { questionId: "kind", selectedOptionIds: [] },
       ],
     });
-    expect(container.querySelector(".agent-question-answer summary")?.textContent).toBe("继续前请确认");
+    expect(container.querySelector(".agent-question-answer summary")?.textContent).toBe("向用户提问");
     expect(container.querySelectorAll(".agent-question-answer__details dd")).toHaveLength(2);
     expect([...container.querySelectorAll(".agent-question-answer__details dd")].map((answer) => answer.textContent)).toEqual(["未回答", "未回答"]);
   });

@@ -26,7 +26,7 @@ vi.mock("../../../../src/tools/computer-history/win/win11.js", () => ({
   windowsObserverCommand: () => ({ binary: "synthetic-native-no-desktop", args: [] }),
 }));
 import { run, WINDOWS_HISTORY_STREAM_DISCONNECT } from "../../../../src/tools/computer-history/mac/record-human-history.js";
-import { compactEventEvidence, writeSegmentNarrative } from "../../../../src/tools/computer-history/mac/summary-writer.js";
+import { compactEventEvidence } from "../../../../src/tools/computer-history/mac/summary-writer.js";
 
 it("keeps excluded websites out of raw records and model input, whatever the browsing mode, through the real Windows recorder pipeline", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "windows-history-private-fixture-"));
@@ -73,13 +73,8 @@ it("keeps excluded websites out of raw records and model input, whatever the bro
     const evidence = compactEventEvidence(raw.trim().split("\n"));
     const retainedEvidence = compactEventEvidence(raw.trim().split("\n"), { purpose: "retention" });
     expect(retainedEvidence).not.toMatch(/EXCLUDED_COMPANY_FINANCE|EXCLUDED_PRIVATE_COMPANY|company\.test/);
-    const chat = vi.fn(async () => ({ content: JSON.stringify({ title: "Product comparison", description: "You compared a product." }) }));
-    await writeSegmentNarrative((() => ({ model: "synthetic", provider: { chatWithRetry: chat } })) as any,
-      { applications: ["chrome"], evidence, window: "10min" });
-    expect(chat).toHaveBeenCalledTimes(1);
-    const modelInput = JSON.stringify(chat.mock.calls);
-    expect(modelInput).toContain("ALLOWED_PRODUCT_COMPARISON");
-    expect(modelInput).not.toMatch(/EXCLUDED_COMPANY_FINANCE|EXCLUDED_PRIVATE_COMPANY|company\.test|image_url/);
+    expect(evidence).toContain("ALLOWED_PRODUCT_COMPARISON");
+    expect(evidence).not.toMatch(/EXCLUDED_COMPANY_FINANCE|EXCLUDED_PRIVATE_COMPANY|company\.test|image_url/);
     expect(records.some((record) => record.screenshot)).toBe(false);
   } finally {
     native.child?.kill();

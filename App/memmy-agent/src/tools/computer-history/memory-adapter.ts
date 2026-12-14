@@ -3,8 +3,12 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { discoverMemmyMemoryConnection, discoverMemmyMemoryUserId } from "../../memmy-memory/discovery.js";
 
+export type ChatSource = "wechat" | "other" | "unknown";
+
 export interface HistoryEvidence {
   id: string;
+  historyId?: string;
+  sourceDigest?: string;
   title: string;
   summary?: string;
   content: string;
@@ -13,6 +17,10 @@ export interface HistoryEvidence {
   endedAt: string;
   applications: string[];
   summaryWindow?: "10min" | "6h";
+  requiresWeChatConsent?: string;
+  chatSource?: ChatSource;
+  rawDigest?: string;
+  summarySource?: "computer_history_evidence" | "model_narrated_computer_history";
   parentSourceRecordIds?: string[];
 }
 
@@ -23,10 +31,21 @@ export interface HistorySkillGroup {
   actions: Array<{ sourceRecordId: string; text: string }>;
 }
 
+interface ParentReceipt {
+  rawDigest?: string;
+  revision: string;
+  source: ChatSource;
+}
+
 interface SyncState {
+  clearedWindow?: { segmentId: string; rollupId: string };
   /** The local namespace this machine's History evidence already uses. */
   namespaceUserId?: string;
   synced: Record<string, string>;
+  /** At most one server-reported version per synced segment, independent of upload deduplication. */
+  parentReceipts: Record<string, ParentReceipt>;
+  skipped: Record<string, string>;
+  sourceDigests?: Record<string, string>;
   /** Persist source IDs before posting, so a crash cannot lose revocations. */
   pendingUpserts: Record<string, string>;
   /** Permanent source tombstones prevent stale directory scans from re-uploading. */
@@ -52,19 +71,26 @@ type SyncPayload = {
   namespace: { source: "memmy"; profileId: "default"; userId: string };
 };
 
+type ProcessedL1Summary = { revision: string; title: string; text: string };
+export type LinkedL1Summary = ProcessedL1Summary & { memoryId: string; parentRevisions?: Array<[string, string]> };
+type HistoryL1Summary = (ProcessedL1Summary & { status: "ready" })
+  | { status: "skipped"; revision: string };
+
 type StatusPayload = {
+  includeL1Summary?: boolean;
   source: "computer_history";
   sourceRecordIds: string[];
   skillIds: string[];
   namespace: SyncPayload["namespace"];
 };
 type StatusResult = {
-  evidence: Array<{ sourceRecordId: string; id?: string; status: "activated" | "deleted" | "missing" }>;
+  evidence: Array<{ sourceRecordId: string; id?: string; status: "activated" | "deleted" | "missing";
+    sourceRevision?: string; parentRevisions?: Array<[string, string]>; l1Summary?: ProcessedL1Summary; skippedSummaryRevision?: string }>;
   skills: Array<{ id: string; status: "activated" | "resolving" | "archived" | "deleted" | "missing" }>;
 };
 
 /** History text never leaves the machine through this adapter. */
-async function postEvidence(payload: SyncPayload): Promise<{ id: string; status?: "activated" | "deleted" }> {
+async function postEvidence(payload: SyncPayload): Promise<{ id: string; status?: "activated" | "deleted"; revision?: string }> {
   const connection = discoverMemmyMemoryConnection();
   const url = new URL("/api/v1/evidence/sync", connection.baseUrl);
   const host = url.hostname.replace(/^\[|\]$/gu, "");
@@ -160,14 +186,18 @@ export class HistoryMemoryAdapter {
   private lastSkillError: string | null = null;
   private lastSyncedAt: string | null = null;
   private statusCursor = 0;
+  private needsGroupedStatus = false;
 
   constructor(private readonly input: {
     historyDirectory: string;
     enabled(): boolean;
-    listEvidence(): HistoryEvidence[];
+    listEvidence(onError?: (error: unknown) => void): HistoryEvidence[];
+    chatConsentId?: () => string | null;
+    onSummaries?: (items: ReadonlyMap<string, LinkedL1Summary>, consentAtRequest: string | null, pageRevisions: ReadonlyMap<string, string>) => void;
     listSkillGroups?: () => HistorySkillGroup[];
     onSkillCandidate?: (group: HistorySkillGroup, skillId: string | null, previousSkillId?: string) => void;
-    post?: (payload: SyncPayload) => Promise<void | { id: string; status?: "activated" | "deleted" }>;
+    mayUpload?: (item: HistoryEvidence) => boolean;
+    post?: (payload: SyncPayload) => Promise<void | Awaited<ReturnType<typeof postEvidence>>>;
     suggest?: typeof suggestSkill;
     status?: typeof fetchStatus;
     userId?: () => string;
@@ -213,15 +243,75 @@ export class HistoryMemoryAdapter {
         .filter(([id, revision]) => this.state.deleteAck[id] !== revision).length };
   }
 
+  recordClear(segmentId: string, rollupId: string): void {
+    this.state.clearedWindow = { segmentId, rollupId };
+    this.writeState();
+  }
+
+  /** A time bucket still names its Markdown after a clear. A new recording
+   * must never reuse an external source key that Memory may have tombstoned. */
+  newSourceId(historyId: string): string {
+    const window = this.state.clearedWindow;
+    if (!this.state.deleted[historyId] && historyId !== window?.segmentId && historyId !== window?.rollupId) return historyId;
+    return historyId.replace(/-(10min|6h)-summary$/u, (suffix) => `~${randomUUID()}${suffix}`);
+  }
+
   memoryIdFor(historyId: string): string | undefined {
     return this.input.enabled() && !this.state.deleted[historyId]
       ? this.state.memoryIds[historyId] : undefined;
+  }
+
+  /** A local file supplies its own version. Without it, only an exact server receipt can stand in. */
+  rollupParent(id: string, file?: ParentReceipt): ParentReceipt | undefined {
+    if (this.stateCorrupt || this.stateNeedsPersistence || this.state.deleted[id] || this.state.pendingUpserts[id]) return;
+    const submitted = this.state.synced[id];
+    const receipt = this.state.parentReceipts[id];
+    if (receipt && receipt.revision !== submitted) return;
+    if (file && submitted && submitted !== file.revision) return;
+    return file ?? receipt;
+  }
+
+  /** A newer server version invalidates local provenance, including state written before receipts existed. */
+  private observeParentRevision(id: string, revision: string): void {
+    const submitted = this.state.synced[id];
+    if (!submitted || !id.endsWith("-10min-summary") || this.state.deleted[id]) return;
+    if (revision > (this.state.parentReceipts[id]?.revision ?? submitted)) {
+      this.state.parentReceipts[id] = { revision, source: "unknown" };
+      this.writeState();
+    }
+  }
+
+  /** Resolve equal or restored file timestamps against the last submitted input.
+   * Record its digest in the same durable write as the pending revision. */
+  evidenceRevision(id: string, revision: string, digest: string): string {
+    const last = this.state.pendingUpserts[id] ?? this.state.synced[id];
+    const previous = this.state.sourceDigests?.[id];
+    // A receipt predating sourceDigests cannot authenticate today's file,
+    // even when a restore preserved the exact modification time.
+    if (!last || revision > last) return revision;
+    return previous === digest ? last : new Date(Date.parse(last) + 1).toISOString();
+  }
+
+  isSkipped(id: string, revision: string): boolean {
+    return !!this.memoryIdFor(id) && this.state.skipped[id] === revision && this.state.synced[id] === revision;
+  }
+
+  private readSummary(item: StatusResult["evidence"][number]): HistoryL1Summary | undefined {
+    if (item.status !== "activated" || !item.id) return undefined;
+    if (typeof item.skippedSummaryRevision === "string") return { status: "skipped", revision: item.skippedSummaryRevision };
+    const summary = item.l1Summary;
+    if (summary && typeof summary.revision === "string" && typeof summary.title === "string"
+      && typeof summary.text === "string" && summary.text.trim()) return { ...summary, status: "ready" };
+    return undefined;
   }
 
   /** A deleted History must not be re-uploaded after a retry or restart. */
   remove(id: string): void {
     if (!id.endsWith("-10min-summary") && !id.endsWith("-6h-summary")) return;
     if (!this.input.enabled() && !this.state.synced[id] && !this.state.pendingUpserts[id]) return;
+    delete this.state.skipped[id];
+    delete this.state.parentReceipts[id];
+    if (this.state.sourceDigests) delete this.state.sourceDigests[id];
     this.state.deleted[id] = new Date().toISOString();
     delete this.state.pendingUpserts[id];
     delete this.state.memoryIds[id];
@@ -240,6 +330,9 @@ export class HistoryMemoryAdapter {
 
   /** Turning off sync retracts earlier evidence, even while recording stays on. */
   revokeAll(): void {
+    this.state.skipped = {};
+    this.state.parentReceipts = {};
+    this.state.sourceDigests = {};
     for (const id of new Set([...Object.keys(this.state.synced), ...Object.keys(this.state.pendingUpserts)])) {
       this.state.deleted[id] ??= new Date().toISOString();
       delete this.state.memoryIds[id];
@@ -297,6 +390,7 @@ export class HistoryMemoryAdapter {
           await post({ action: "delete", source: "computer_history", sourceRecordId: id, revision, namespace });
           this.lastSyncedAt = new Date().toISOString();
           this.state.deleteAck[id] = revision;
+          delete this.state.parentReceipts[id];
           delete this.state.synced[id];
           delete this.state.memoryIds[id];
           delete this.state.pendingUpserts[id];
@@ -349,30 +443,91 @@ export class HistoryMemoryAdapter {
         try {
           const ids = Object.keys(this.state.synced).filter((id) => !this.state.deleted[id]).reverse();
           const start = ids.length ? this.statusCursor % ids.length : 0;
-          const sourceRecordIds = ids.length <= 200 ? ids : [
+          let sourceRecordIds = ids.length <= 200 ? ids : [
             ...ids.slice(start, start + 200), ...ids.slice(0, Math.max(0, start + 200 - ids.length))
           ];
-          this.statusCursor = start + sourceRecordIds.length;
+          if (ids.length > 200 && this.needsGroupedStatus) {
+            // Older services report revisions only on each parent's own row. Keep families in
+            // one response and advance by primary rows consumed, including at wrap-around.
+            const parents = new Map(this.input.listEvidence(error => errors.add(errorMessage(error)))
+              .map(item => [item.id, item.parentSourceRecordIds ?? []]));
+            const page = new Set<string>();
+            let consumed = 0;
+            for (const id of sourceRecordIds) {
+              const family = new Set([id, ...(parents.get(id) ?? [])]);
+              if (page.size + [...family].filter(member => !page.has(member)).length > 200) break;
+              for (const member of family) page.add(member);
+              consumed++;
+            }
+            sourceRecordIds = [...page];
+            this.statusCursor = start + consumed;
+          } else {
+            this.statusCursor = start + sourceRecordIds.length;
+          }
           const skillIds = [...new Set(Object.values(this.state.skillGroups)
             .flatMap((group) => group.skillId ? [group.skillId] : []))].slice(0, 200);
           if (sourceRecordIds.length || skillIds.length) {
+            const consentAtRequest = this.input.chatConsentId?.() ?? null;
             const result = await (this.input.status ?? fetchStatus)({
-              source: "computer_history", sourceRecordIds, skillIds, namespace });
+              source: "computer_history", includeL1Summary: true, sourceRecordIds, skillIds, namespace });
             const evidenceById = new Map(result.evidence.map((item) => [item.sourceRecordId, item]));
+            const pageRevisions = new Map<string, string>();
+            const ready = new Map<string, LinkedL1Summary>();
             for (const id of sourceRecordIds) {
               const item = evidenceById.get(id);
+              if (!this.state.synced[id] || this.state.deleted[id]) continue;
               if (!item || !["activated", "deleted", "missing"].includes(item.status)) {
                 throw new Error("local Memory evidence status omitted a source");
               }
+
               if (item.status === "deleted") this.remove(id);
               else if (item.status === "missing") {
+                delete this.state.skipped[id];
+                delete this.state.parentReceipts[id];
                 delete this.state.synced[id];
+                if (this.state.sourceDigests) delete this.state.sourceDigests[id];
                 delete this.state.memoryIds[id];
                 this.writeState();
-              } else if (item.id && this.state.memoryIds[id] !== item.id) {
-                this.state.memoryIds[id] = item.id;
-                this.writeState();
+              } else if (item.id && !this.state.deleted[id]) {
+                const relinked = this.state.memoryIds[id] !== item.id;
+                if (relinked) {
+                  delete this.state.skipped[id];
+                  delete this.state.parentReceipts[id];
+                  this.state.memoryIds[id] = item.id;
+                  this.writeState();
+                }
+                const summary = this.readSummary(item);
+                const remote = item.sourceRevision ?? summary?.revision;
+                if (typeof remote === "string" && id.endsWith("-10min-summary")) {
+                  if (!relinked) pageRevisions.set(id, remote);
+                  this.observeParentRevision(id, remote);
+                }
+                if (Array.isArray(item.parentRevisions)) {
+                  for (const pair of item.parentRevisions) {
+                    if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string")
+                      this.observeParentRevision(pair[0], pair[1]);
+                  }
+                }
+                if (relinked || !summary || summary.revision !== this.state.synced[id]) continue;
+                if (summary.status === "ready") {
+                  if (id.endsWith("-6h-summary") && item.parentRevisions === undefined) this.needsGroupedStatus = true;
+                  ready.set(id, { ...summary, memoryId: item.id, parentRevisions: item.parentRevisions });
+                }
+                const skipped = summary.status === "skipped" ? summary.revision : undefined;
+                if (this.state.skipped[id] !== skipped) {
+                  if (skipped) this.state.skipped[id] = skipped;
+                  else delete this.state.skipped[id];
+                  // This terminal hint is advisory. A failed hint write must
+                  // not hold the durable upsert/delete acknowledgements hostage.
+                  try { this.writeState(false); } catch (error) {
+                    errors.add(errorMessage(error));
+                  }
+                }
               }
+            }
+            if (ready.size) {
+              try { this.input.onSummaries?.(ready, consentAtRequest, pageRevisions); }
+              catch (error) { errors.add(errorMessage(error)); }
             }
             const skillsById = new Map(result.skills.map((item) => [item.id, item]));
             for (const [groupId, group] of Object.entries(this.state.skillGroups)) {
@@ -395,9 +550,15 @@ export class HistoryMemoryAdapter {
           errors.add(errorMessage(error));
         }
       }
-      for (const item of this.input.listEvidence()) {
+      const evidence = this.input.listEvidence(error => errors.add(errorMessage(error)));
+      const revisions = new Map(evidence.map(item => [item.id, item.revision]));
+      for (const item of evidence) {
         if (!this.input.enabled()) { this.revokeAll(); break; }
         if (this.stateNeedsPersistence) break;
+        if (this.input.mayUpload && !this.input.mayUpload(item)) continue;
+        if (item.parentSourceRecordIds?.some(id => !this.state.synced[id] || this.state.deleted[id]
+          || (this.state.parentReceipts[id] && this.state.parentReceipts[id].revision !== this.state.synced[id])
+          || failedEvidence.has(id) || (revisions.has(id) && revisions.get(id) !== this.state.synced[id]))) continue;
         // Older sync state did not retain the Memory ID. Replaying the same
         // revision is idempotent and recovers the direct History → Memory link.
         if (this.state.deleted[item.id] || (this.state.synced[item.id] >= item.revision
@@ -408,15 +569,14 @@ export class HistoryMemoryAdapter {
           // after a crash before the local acknowledgement is saved.
           this.state.namespaceUserId ??= discoveredUserId;
           this.state.pendingUpserts[item.id] = item.revision;
+          if (item.sourceDigest) (this.state.sourceDigests ??= {})[item.id] = item.sourceDigest;
           this.writeState();
           const result = await post({ action: "upsert", source: "computer_history", sourceRecordId: item.id,
             revision: item.revision, title: item.title, summary: item.summary, content: item.content,
             startedAt: item.startedAt, endedAt: item.endedAt,
-            provenance: { applications: item.applications, historyId: item.id,
+            provenance: { applications: item.applications, historyId: item.historyId ?? item.id,
               summaryWindow: item.summaryWindow ?? "10min",
-              // Memory receives the narrated account, not the raw event stream.
-              // This marker describes its evidentiary limit, not task completion.
-              summarySource: "model_narrated_computer_history",
+              summarySource: item.summarySource ?? "model_narrated_computer_history",
               summaryFactCheck: "not_independently_verified" },
             ...(item.parentSourceRecordIds?.length ? { parentSourceRecordIds: item.parentSourceRecordIds } : {}),
             namespace });
@@ -427,7 +587,17 @@ export class HistoryMemoryAdapter {
             continue;
           }
           this.lastSyncedAt = new Date().toISOString();
+          delete this.state.skipped[item.id];
           this.state.synced[item.id] = item.revision;
+          if (item.summaryWindow === "10min" && !this.state.deleted[item.id] && result?.status === "activated"
+            && typeof result.revision === "string" && result.revision) {
+            this.state.parentReceipts[item.id] = { revision: result.revision,
+              source: result.revision === item.revision ? item.chatSource ?? "unknown" : "unknown",
+              ...(result.revision === item.revision && item.rawDigest && /^[a-f0-9]{64}$/u.test(item.rawDigest)
+                ? { rawDigest: item.rawDigest } : {}) };
+          } else {
+            delete this.state.parentReceipts[item.id];
+          }
           delete this.state.pendingUpserts[item.id];
           if (result?.id) this.state.memoryIds[item.id] = result.id;
           this.writeState();
@@ -510,6 +680,20 @@ export class HistoryMemoryAdapter {
             && ((value as { skillId?: unknown }).skillId === undefined
               || typeof (value as { skillId?: unknown }).skillId === "string"))))) {
         return { ...(parsed.namespaceUserId ? { namespaceUserId: parsed.namespaceUserId } : {}),
+          ...(typeof parsed.clearedWindow?.segmentId === "string" && typeof parsed.clearedWindow?.rollupId === "string"
+            ? { clearedWindow: { segmentId: parsed.clearedWindow.segmentId, rollupId: parsed.clearedWindow.rollupId } } : {}),
+          sourceDigests: Object.fromEntries(Object.entries(parsed.sourceDigests ?? {}).filter((pair): pair is [string, string] =>
+            typeof pair[1] === "string" && /^[a-f0-9]{64}$/u.test(pair[1])
+            && !parsed.deleted[pair[0]] && Boolean(parsed.synced[pair[0]] || parsed.pendingUpserts?.[pair[0]]))),
+          skipped: Object.fromEntries(Object.entries(parsed.skipped ?? {}).filter((pair): pair is [string, string] =>
+            typeof pair[1] === "string" && parsed.synced[pair[0]] === pair[1] && !parsed.deleted[pair[0]])),
+          parentReceipts: Object.fromEntries(Object.entries(parsed.parentReceipts ?? {}).filter(([id, value]) => {
+            const receipt = value as Partial<ParentReceipt> | null;
+            return receipt && typeof receipt.revision === "string" && receipt.revision.length > 0
+              && (receipt.source === "wechat" || receipt.source === "other" || receipt.source === "unknown")
+              && (receipt.rawDigest === undefined || (typeof receipt.rawDigest === "string" && /^[a-f0-9]{64}$/u.test(receipt.rawDigest)))
+              && typeof parsed.synced[id] === "string" && !parsed.deleted[id];
+          })) as SyncState["parentReceipts"],
           synced: { ...parsed.synced }, deleted: { ...parsed.deleted },
           pendingUpserts: { ...parsed.pendingUpserts },
           memoryIds: parsed.memoryIds && typeof parsed.memoryIds === "object" && !Array.isArray(parsed.memoryIds)
@@ -525,21 +709,18 @@ export class HistoryMemoryAdapter {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.stateCorrupt = true;
     }
-    return { synced: {}, pendingUpserts: {}, deleted: {}, deleteAck: {}, memoryIds: {}, skillGroups: {}, pendingSkillGroups: {} };
+    return { synced: {}, parentReceipts: {}, skipped: {}, pendingUpserts: {}, deleted: {}, deleteAck: {}, memoryIds: {}, skillGroups: {}, pendingSkillGroups: {} };
   }
 
-  private writeState(): void {
+  private writeState(durable = true): void {
     if (this.stateCorrupt) throw new Error("History Memory sync state is unreadable; refusing to overwrite it");
-    this.stateNeedsPersistence = true;
+    if (durable) this.stateNeedsPersistence = true;
     fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
     const temp = `${this.stateFile}.${randomUUID()}.tmp`;
     try {
       fs.writeFileSync(temp, JSON.stringify(this.state), { encoding: "utf8", mode: 0o600, flag: "wx" });
       fs.renameSync(temp, this.stateFile);
       this.stateNeedsPersistence = false;
-    } catch (error) {
-      this.stateNeedsPersistence = true;
-      throw error;
     } finally { fs.rmSync(temp, { force: true }); }
   }
 }

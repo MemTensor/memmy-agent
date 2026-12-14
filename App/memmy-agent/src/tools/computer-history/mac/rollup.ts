@@ -14,6 +14,7 @@ export const SIX_HOUR_MS = 6 * 60 * 60 * 1000;
 export interface SummaryInput {
   /** File name, e.g. `2026-09-08T03-30-00Z-10min-summary.md`. */
   name: string;
+  revision?: string;
   markdown: string;
 }
 
@@ -22,7 +23,7 @@ export interface RollupResult {
   fileName: string;
   markdown: string;
   citedSummaries: string[];
-  /** Ready, completed ten-minute entries actually used by this rollup. */
+  /** Completed ten-minute captures that supply the L1 parents for this rollup. */
   coveredHistoryIds: string[];
 }
 
@@ -70,7 +71,7 @@ export function isSixHourWindowClosed(start: Date, now = new Date()): boolean {
   return now.getTime() >= start.getTime() + SIX_HOUR_MS;
 }
 
-function frontmatterValue(markdown: string, key: string): string | null {
+export function frontmatterValue(markdown: string, key: string): string | null {
   const frontmatter = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u)?.[1];
   if (!frontmatter) return null;
   const match = frontmatter.match(new RegExp(`^${key}:[ \\t]*(.+)$`, "m"));
@@ -116,7 +117,6 @@ export function rollupCoveredHistoryIds(markdown: string, historyId: string): st
 export function isCompletedCapturedSummary(summary: SummaryInput): boolean {
   const source = frontmatterValue(summary.markdown, "source_type");
   return (source === "captured" || source === "human_computer_history")
-    && frontmatterValue(summary.markdown, "summary_state") === "ready"
     && frontmatterValue(summary.markdown, "status") === "completed";
 }
 
