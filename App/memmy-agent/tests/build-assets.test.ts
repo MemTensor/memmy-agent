@@ -88,11 +88,25 @@ describe("build runtime assets", () => {
       "dist/core/agent-runtime/tools/runtime-state.js",
       "dist/core/agent-runtime/tools/runtime-state.js.map",
       "dist/core/agent-runtime/tools/runtime-state.d.ts",
+      "dist/integrations/channels/wecom.js",
+      "dist/integrations/channels/webui-assist-run.d.ts",
+      "dist/integrations/channels/dingtalk-registration.js.map",
+      "dist/integrations/channels/memmate/dingtalk-connector.js",
+      "dist/integrations/channels/memmate-delivery/im-gateway.js",
+      "dist/integrations/office/office-integrations-runtime.js",
+      "dist/integrations/office/native-copy.d.ts",
     ];
     for (const relativePath of staleFiles) {
       const staleFile = path.join(root, relativePath);
       fs.mkdirSync(path.dirname(staleFile), { recursive: true });
       fs.writeFileSync(staleFile, "stale build output", "utf8");
+    }
+    const currentModules = ["integrations/channels/index", "integrations/office/runtime"];
+    for (const module of currentModules) {
+      const source = path.join(root, "src", module + ".ts");
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.writeFileSync(source, "export {};");
+      fs.writeFileSync(path.join(root, "dist", module + ".js"), "export {};");
     }
 
     copyAssets(root);
@@ -106,6 +120,9 @@ describe("build runtime assets", () => {
     expect(fs.existsSync(path.join(root, "dist/skills/my"))).toBe(false);
     for (const relativePath of staleFiles.slice(2)) {
       expect(fs.existsSync(path.join(root, relativePath))).toBe(false);
+    }
+    for (const module of currentModules) {
+      expect(fs.existsSync(path.join(root, "dist", module + ".js"))).toBe(true);
     }
     expect(fs.existsSync(path.join(root, "dist/templates/agent/subagent-announce.md"))).toBe(true);
     expect(fs.existsSync(path.join(root, "dist/templates/agent/verification-contract.md"))).toBe(true);
