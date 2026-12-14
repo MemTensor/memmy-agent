@@ -11,17 +11,7 @@ const chat = { choices: [{ message: { content: "OK" }, finish_reason: "stop" }] 
 const response = { status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "OK" }] }] };
 const rejected = (status = 400, message = "Responses API is not supported for this model") =>
   Object.assign(new Error(message), { status, error: { message } });
-function provider(providerName = "custom", model = "unknown-model") {
-  const p = makeProvider(new Config({
-    agents: { defaults: { modelPreset: "selected" } },
-    providers: { [providerName]: {
-      apiKey: "key",
-      endpoints: { chat: { apiBase: "https://llm.example/v1", protocol: "openai-chat-completions" } },
-    } },
-    modelPresets: { selected: {
-      provider: providerName, endpoint: "chat", model, source: "byok", capabilities: ["agent"],
-    } },
-  })) as OpenAICompatProvider;
+function provider(p = new OpenAICompatProvider({ apiBase: "https://llm.example/v1", apiKey: "key", defaultModel: "unknown-model" })) {
   p.client = { responses: { create: vi.fn().mockResolvedValue(response) }, chat: { completions: { create: vi.fn().mockResolvedValue(chat) } } };
   return p;
 }
@@ -30,7 +20,13 @@ beforeEach(() => chatExceptions.clear());
 
 describe("Responses first with verified Chat exceptions", () => {
   it.each(["openai", "custom"])("uses Responses for a saved %s preset with tools and reasoning", async providerName => {
-    const p = provider(providerName, "gpt-6-sol");
+    const p = provider(makeProvider(new Config({
+      agents: { defaults: { modelPreset: "selected" } },
+      providers: { [providerName]: { apiKey: "key", endpoints: {
+        responses: { apiBase: "https://llm.example/v1", protocol: "openai-responses" },
+      } } },
+      modelPresets: { selected: { provider: providerName, endpoint: "responses", model: "gpt-6-sol", source: "byok", capabilities: ["agent"] } },
+    })) as OpenAICompatProvider);
     p.client.responses.create.mockImplementation(() => stream([
       { type: "response.completed", response },
     ]));
@@ -63,23 +59,6 @@ describe("Responses first with verified Chat exceptions", () => {
     expect(p.client.responses.create).toHaveBeenCalledOnce();
     expect(p.client.chat.completions.create).toHaveBeenCalledTimes(2);
     expect(p.client.chat.completions.create.mock.calls[0][0].reasoning_effort).toBe("high");
-  });
-
-  it("recovers a Chat-only model when Responses rejects the exact requested ID", async () => {
-    const model = "MiniMax/MiniMax-M4";
-    const p = provider("openai", model);
-    p.client.responses.create.mockRejectedValue(rejected(400, `Unsupported model: ${model}.`));
-    p.client.chat.completions.create.mockImplementation(() => stream([
-      { choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] },
-    ]));
-    expect((await p.chatStream(args)).content).toBe("OK");
-    expect((await p.chatStream(args)).content).toBe("OK");
-    expect(p.client.responses.create).toHaveBeenCalledOnce();
-    expect(p.client.chat.completions.create).toHaveBeenCalledTimes(2);
-    expect(p.client.chat.completions.create.mock.calls[0][0].model).toBe(model);
-
-    await p.chatStream({ ...args, model: "another-model" });
-    expect(p.client.chat.completions.create).toHaveBeenCalledTimes(2);
   });
 
   it("preserves explicit reasoning none on the Chat fallback", async () => {
@@ -200,6 +179,11 @@ describe("Responses first with verified Chat exceptions", () => {
     p.client.responses.create.mockRejectedValue(rejected());
     await p.chat({ ...args, messages: history });
     expect(p.client.chat.completions.create).not.toHaveBeenCalled();
+    p.apiType = "chatCompletions";
+    expect((await p.chat({ ...args, messages: history })).content).toBe("OK");
+    const chatHistory = p.client.chat.completions.create.mock.calls[0][0].messages;
+    expect(chatHistory.at(-1)).toMatchObject({ role: "tool", content: "result" });
+    expect(JSON.stringify(chatHistory)).not.toContain("encrypted_content");
     p.apiKeyForClient = "different-scope";
     expect(p.buildResponsesBody({ ...args, messages: history }).input.some((item: any) => item.type === "reasoning")).toBe(false);
   });
@@ -235,6 +219,6 @@ describe("bounded fixed-expiry exception cache", () => {
     expect(first).toMatch(/^[a-f0-9]{64}$/);
   });
   it.each(["/v1/responses-disabled is not supported", "Unknown parameter tools for Responses API", "Do not use /v1/responses it is not supported", "Not found"])("rejects ambiguous evidence: %s", message => {
-    expect(rejectsProtocol(rejected(404, message), true, "unknown-model")).toBe(false);
+    expect(rejectsProtocol(rejected(404, message), true)).toBe(false);
   });
 });
