@@ -3,10 +3,10 @@ import { mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
-import { BaseChannel } from "../../../src/integrations/channels/base.js";
+import { BaseChannel } from "../../../src/integrations/channels/runtime/base-channel.js";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
-import { PendingImReplies } from "../../../src/integrations/channels/memmate-delivery/pending-im-replies.js";
-import { RuntimeStreamDelivery } from "../../../src/integrations/channels/memmate-delivery/runtime-adapter.js";
+import { PendingImReplies } from "../../../src/integrations/channels/runtime/pending-replies.js";
+import { RuntimeStreamDelivery } from "../../../src/integrations/channels/runtime/stream-delivery.js";
 
 describe("MemMate channel delivery boundary", () => {
   let directory: string;

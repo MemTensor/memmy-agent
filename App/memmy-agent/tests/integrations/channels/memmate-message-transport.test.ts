@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createDecipheriv } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
-import { sendTelegramMessage, sendDiscordMessage, sendFeishuMessage, sendDingTalkMessage, sendWeixinMedia, guardedMessageFetch, withMessageDelivery, validateMediaUrl } from '../../../src/integrations/channels/memmate-delivery/desktop-message-tool-transport.js';
-import { FeishuMessageFormat, markdownToTelegramHtml } from '../../../src/integrations/channels/memmate-delivery/desktop-message-tool-format.js';
+import { sendTelegramMessage, sendDiscordMessage, sendFeishuMessage, sendDingTalkMessage, sendWeixinMedia, guardedMessageFetch, withMessageDelivery, validateMediaUrl } from '../../../src/integrations/channels/transport/message.js';
+import { FeishuMessageFormat, markdownToTelegramHtml } from '../../../src/integrations/channels/transport/message-format.js';
 const roots: string[] = [];
 afterEach(async () => {
     await Promise.all(roots.splice(0).map(root => rm(root, {

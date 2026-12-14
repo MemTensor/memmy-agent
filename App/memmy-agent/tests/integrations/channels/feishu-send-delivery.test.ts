@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
-import { FeishuChannel } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel } from "../../../src/integrations/channels/providers/feishu/channel.js";
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 function fixture() {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { FeishuChannel, FeishuConfig, FeishuStreamBuffer } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel, FeishuConfig, FeishuStreamBuffer } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 function reactionResponse(reactionId = "reaction_001", success = true): any {
   return {

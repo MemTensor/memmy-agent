@@ -8,7 +8,7 @@ import { loadConfig } from "../../../src/config/loader.js";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { createChannelAdmin } from "../../../src/entrypoints/frontend-bridge/channels-api.js";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
-import { WecomChannel } from "../../../src/integrations/channels/wecom.js";
+import { WecomChannel } from "../../../src/integrations/channels/providers/wecom/channel.js";
 
 // Load the writer across the backend's separate TypeScript project boundary.
 const { patchChannelConfigInMemmyConfig } = await vi.importActual<{

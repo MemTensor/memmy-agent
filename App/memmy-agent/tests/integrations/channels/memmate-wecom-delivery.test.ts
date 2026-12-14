@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WecomConnector } from "../../../src/integrations/channels/memmate-delivery/wecom-connector.js";
+import { WecomConnector } from "../../../src/integrations/channels/providers/wecom/connector.js";
 
 vi.mock("node:dns/promises", () => ({ lookup: async () => [{ address: "93.184.216.34", family: 4 }] }));
 

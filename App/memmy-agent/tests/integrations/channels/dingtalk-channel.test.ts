@@ -8,11 +8,11 @@ import { OutboundMessage, MessageBus } from "../../../src/core/runtime-messages/
 import {
   DingtalkChannel,
   dingtalkPermissionHint,
-} from "../../../src/integrations/channels/dingtalk.js";
+} from "../../../src/integrations/channels/providers/dingtalk/channel.js";
 import {
   sendDingTalkMessage,
   readMessageMedia,
-} from "../../../src/integrations/channels/memmate-delivery/desktop-message-tool-transport.js";
+} from "../../../src/integrations/channels/transport/message.js";
 
 const sdk = vi.hoisted(() => ({ clients: [] as any[] }));
 vi.mock("dingtalk-stream", () => ({

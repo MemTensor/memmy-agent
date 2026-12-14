@@ -9,7 +9,7 @@ import {
   DiscordChannel,
   DiscordConfig,
   MAX_MESSAGE_LEN,
-} from "../../../src/integrations/channels/discord.js";
+} from "../../../src/integrations/channels/providers/discord/channel.js";
 
 const discordSdkMock = vi.hoisted(() => {
   const api: any = { instances: [] as any[] };

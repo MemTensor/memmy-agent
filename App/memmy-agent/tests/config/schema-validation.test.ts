@@ -4,7 +4,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigLoadError, loadConfig, saveConfig } from "../../src/config/loader.js";
-import { WebSocketConfig } from "../../src/integrations/channels/websocket.js";
+import { WebSocketConfig } from "../../src/integrations/channels/providers/websocket/channel.js";
 import { DEFAULT_MAX_TOKENS } from "../../src/token-budget.js";
 import { systemUtcOffset } from "../../src/utils/time-zone.js";
 import {

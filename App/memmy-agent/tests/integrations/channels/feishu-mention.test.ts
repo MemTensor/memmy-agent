@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FeishuChannel } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 describe("Feishu bot mention detection", () => {
   it("matches the exact bot open id", () => {

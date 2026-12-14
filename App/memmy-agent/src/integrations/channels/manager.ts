@@ -10,9 +10,9 @@ import type {
   WebuiQueueSnapshotDescriptor,
 } from "../../core/agent-runtime/loop.js";
 import { consumeRestartNoticeFromEnv, formatRestartCompletedMessage } from "../../utils/restart.js";
-import { BaseChannel } from "./base.js";
-import { PendingImReplies } from "./memmate-delivery/pending-im-replies.js";
-import { ImSessionRouter } from "./memmate-delivery/im-session-router.js";
+import { BaseChannel } from "./runtime/base-channel.js";
+import { PendingImReplies } from "./runtime/pending-replies.js";
+import { ImSessionRouter } from "./runtime/session-router.js";
 import type { Session } from "../../core/session/manager.js";
 import { isGuiImChannel } from "../../entrypoints/frontend-bridge/gui-session-projection.js";
 import { discoverChannelNames, discoverEnabled, normalizeChannelName } from "./registry.js";

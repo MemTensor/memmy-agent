@@ -20,7 +20,7 @@ import {
   parseQuery,
   parseRequestPath,
   stripTrailingSlash,
-} from "../../../src/integrations/channels/websocket.js";
+} from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { webuiTranscriptPath } from "../../../src/entrypoints/frontend-bridge/transcript.js";
 import { toGuiChatId } from "../../../src/entrypoints/frontend-bridge/gui-session-projection.js";
 import { websocketTurnWallStartTimes } from "../../../src/core/session/webui-turns.js";

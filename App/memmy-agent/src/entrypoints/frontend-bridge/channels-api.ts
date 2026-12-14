@@ -1,7 +1,7 @@
 import { OfficeIntegrationStartOptionsSchema } from "@memmy/local-api-contracts";
-import { WecomChannel } from "../../integrations/channels/wecom.js";
+import { WecomChannel } from "../../integrations/channels/providers/wecom/channel.js";
 import type { ConnectChannelInput, ConnectChannelResponse } from "@memmy/local-api-contracts";
-import { DingtalkRegistration } from "../../integrations/channels/dingtalk-registration.js";
+import { DingtalkRegistration } from "../../integrations/channels/providers/dingtalk/registration.js";
 import { officeRuntime, refreshOfficeInstructions } from "../../integrations/office/runtime.js";
 import { ChannelManager } from "../../integrations/channels/manager.js";
 import { loadConfig } from "../../config/loader.js";
@@ -9,7 +9,7 @@ import { readChannelSection } from "../../config/schema.js";
 import {
   pollFeishuRegistration,
   startFeishuRegistration,
-} from "../../integrations/channels/feishu-registration.js";
+} from "../../integrations/channels/providers/feishu/registration.js";
 
 /** Definition for imessage enabled. */
 const IMESSAGE_ENABLED = process.platform === "darwin";

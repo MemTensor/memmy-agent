@@ -4,7 +4,7 @@ const state = vi.hoisted(() => ({ owner: "alice", poll: vi.fn(), cancel: vi.fn()
 vi.mock("../../../src/config/loader.js", async importOriginal => ({
   ...await importOriginal<object>(), loadConfig: () => ({ app: { userId: state.owner } })
 }));
-vi.mock("../../../src/integrations/channels/dingtalk-registration.js", () => ({
+vi.mock("../../../src/integrations/channels/providers/dingtalk/registration.js", () => ({
   DingtalkRegistration: class {
     start = async () => ({ status: "pendingQr", pollToken: "scan" });
     poll = state.poll;

@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
-import { WebSocketChannel, normalizeConfigPath, stripTrailingSlash } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel, normalizeConfigPath, stripTrailingSlash } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { Session, SessionManager } from "../../../src/core/session/manager.js";
 import { appendTranscriptObject, webuiTranscriptPath } from "../../../src/entrypoints/frontend-bridge/transcript.js";
 import { ProjectStore } from "../../../src/entrypoints/frontend-bridge/projects.js";

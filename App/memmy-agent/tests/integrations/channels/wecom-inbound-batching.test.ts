@@ -6,7 +6,7 @@ import path from "node:path";
 import type WebSocket from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
-import { WecomChannel } from "../../../src/integrations/channels/wecom.js";
+import { WecomChannel } from "../../../src/integrations/channels/providers/wecom/channel.js";
 
 vi.mock("node:dns/promises", () => ({ lookup: async () => [{ address: "93.184.216.34", family: 4 }] }));
 

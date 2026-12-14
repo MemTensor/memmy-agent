@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { DingtalkRegistration } from "../../../src/integrations/channels/dingtalk-registration.js";
+import { DingtalkRegistration } from "../../../src/integrations/channels/providers/dingtalk/registration.js";
 
 describe("DingTalk official bot QR registration", () => {
   it("preserves an explicitly provisioned product source override", async () => {

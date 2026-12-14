@@ -1,5 +1,5 @@
 import { refreshOfficeInstructions } from "../../integrations/office/runtime.js";
-import { isNewSessionCommand } from "../../integrations/channels/memmate-delivery/im-session-router.js";
+import { isNewSessionCommand } from "../../integrations/channels/runtime/session-router.js";
 import { computerUseRequestContext } from "./computer-use-request-context.js";
 import { agentTaskActivity } from "./task-activity.js";
 import { OUTPUT_FEEDBACK_KEY, OutputDelivery, clearOutputDelivery, DELIVERY_NOT_CONFIRMED, hasOutputObligations } from "./tools/output-location.js";

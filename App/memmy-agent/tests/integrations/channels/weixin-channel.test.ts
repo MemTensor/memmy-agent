@@ -19,7 +19,7 @@ import {
   WeixinConfig,
   decryptAesEcb,
   encryptAesEcb,
-} from "../../../src/integrations/channels/weixin.js";
+} from "../../../src/integrations/channels/providers/weixin/channel.js";
 
 const oldConfig = process.env.MEMMY_CONFIG;
 const roots: string[] = [];

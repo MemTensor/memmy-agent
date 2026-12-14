@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
-import { markdownToTelegramHtml, stripMdBlock, TelegramChannel, TelegramConfig } from "../../../src/integrations/channels/telegram.js";
+import { markdownToTelegramHtml, stripMdBlock, TelegramChannel, TelegramConfig } from "../../../src/integrations/channels/providers/telegram/channel.js";
 
 const grammyMock = vi.hoisted(() => {
   const api: any = { instances: [] as any[] };

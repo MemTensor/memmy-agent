@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { createChannelAdmin } from "../../../src/entrypoints/frontend-bridge/channels-api.js";
-import { BaseChannel } from "../../../src/integrations/channels/base.js";
+import { BaseChannel } from "../../../src/integrations/channels/runtime/base-channel.js";
 
 class FakeManager {
   sections: Record<string, any> = {};

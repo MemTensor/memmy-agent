@@ -4,9 +4,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { WecomChannel, WecomConfig } from "../../../src/integrations/channels/wecom.js";
+import { WecomChannel, WecomConfig } from "../../../src/integrations/channels/providers/wecom/channel.js";
 const fixture = vi.hoisted(() => ({ instances: [] as any[] }));
-vi.mock("../../../src/integrations/channels/memmate-delivery/wecom-connector.js", async importOriginal => {
+vi.mock("../../../src/integrations/channels/providers/wecom/connector.js", async importOriginal => {
   const original = await importOriginal<any>();
   return { ...original, WecomConnector: class {
     running = true;
@@ -85,7 +85,7 @@ describe("WeCom MemMate runtime adapter", () => {
   });
   it("retries only unwritten checkpoint failures at 250, 1000 and 3000ms", async () => {
     vi.useFakeTimers();
-    const { WecomReplyWriteError } = await import("../../../src/integrations/channels/memmate-delivery/wecom-connector.js");
+    const { WecomReplyWriteError } = await import("../../../src/integrations/channels/providers/wecom/connector.js");
     const current = await channel(); const stream = fixture.instances[0].stream;
     stream.mockRejectedValue(new WecomReplyWriteError(Error("disk full")));
     await expect(current.send(message())).rejects.toThrow("disk full");

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
-import { FeishuChannel, FeishuConfig } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel, FeishuConfig } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 const larkSdkMock = vi.hoisted(() => {
   const api: any = {

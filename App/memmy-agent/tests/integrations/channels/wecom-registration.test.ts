@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WecomRegistration } from "../../../src/integrations/channels/wecom-registration.js";
+import { WecomRegistration } from "../../../src/integrations/channels/providers/wecom/registration.js";
 
 const generated = () => Response.json({ data: { scode: "scan-code", auth_url: "https://work.weixin.qq.com/scan/test" } });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });

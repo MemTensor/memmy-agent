@@ -6,11 +6,11 @@ import { InboundMessage, MessageBus, OutboundMessage } from "../../../src/core/r
 import { SessionManager } from "../../../src/core/session/manager.js";
 import { AgentLoop } from "../../../src/core/agent-runtime/loop.js";
 import { Config } from "../../../src/config/schema.js";
-import { BaseChannel } from "../../../src/integrations/channels/base.js";
-import { SignalChannel } from "../../../src/integrations/channels/signal.js";
+import { BaseChannel } from "../../../src/integrations/channels/runtime/base-channel.js";
+import { SignalChannel } from "../../../src/integrations/channels/providers/signal/channel.js";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
-import { IM_SESSION_IDLE_MS, ImSessionRouter } from "../../../src/integrations/channels/memmate-delivery/im-session-router.js";
-import { createLocalCredentialEncryption } from "../../../src/integrations/channels/memmate-delivery/local-credential-encryption.js";
+import { IM_SESSION_IDLE_MS, ImSessionRouter } from "../../../src/integrations/channels/runtime/session-router.js";
+import { createLocalCredentialEncryption } from "../../../src/integrations/channels/runtime/credential-encryption.js";
 import { GuiTranscriptMirror } from "../../../src/entrypoints/frontend-bridge/gui-transcript-sync.js";
 import { GUI_IM_CHANNELS, GuiSessionProjection } from "../../../src/entrypoints/frontend-bridge/gui-session-projection.js";
 

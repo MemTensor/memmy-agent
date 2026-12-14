@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { FeishuChannel, FeishuConfig, FeishuStreamBuffer } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel, FeishuConfig, FeishuStreamBuffer } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 function currentSeconds(): number {
   return Date.now() / 1000;

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { FeishuChannel, FeishuConfig } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel, FeishuConfig } from "../../../src/integrations/channels/providers/feishu/channel.js";
 import { OutboundMessage } from "../../../src/core/runtime-messages/events.js";
 
 function makeChannel(): FeishuChannel {

@@ -36,7 +36,7 @@ import {
 } from "../openai-like-api/server.js";
 import { ChannelManager } from "../../integrations/channels/manager.js";
 import { discoverAll, discoverChannelNames } from "../../integrations/channels/registry.js";
-import { WebSocketChannel } from "../../integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../integrations/channels/providers/websocket/channel.js";
 import { createByokTokenUsageRecorder } from "../../integrations/byok-token-usage/index.js";
 import {
   loadConfig,
