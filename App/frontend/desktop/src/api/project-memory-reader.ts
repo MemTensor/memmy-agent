@@ -4,21 +4,44 @@ import { requestJson } from "./http.js";
 
 const users = z.array(z.string()).nullish().transform((value) => value ?? []);
 const text = z.string().nullish().transform((value) => value ?? "");
-const entry = z.object({ id: text, content: z.string(), time: text, user_ids: users, reason: text });
+const source = z.object({
+  user_id: z.union([z.string(), z.array(z.string())]).nullish(),
+  agent_id: z.union([z.string(), z.array(z.string())]).nullish(),
+  conversation_id: z.string().nullish(),
+  conversation_key: z.string().nullish(),
+  source_title: z.string().nullish(),
+  source_session_id: z.string().nullish(),
+  source_last_active_at: z.string().nullish(),
+  source_shared: z.boolean().nullish(),
+  message_id: z.string().nullish(),
+  chat_time: z.string().nullish(),
+  role: z.string().nullish(),
+  quote: z.string().nullish(),
+  content: z.string().nullish()
+});
+const sources = z.array(source).nullish().transform((value) => value ?? []);
+const entry = z.object({
+  id: text, content: z.string(), time: text, user_ids: users, reason: text,
+  sources: z.array(source).nullish(), source: source.nullish(), change_source: source.nullish(),
+  ...source.pick({ conversation_id: true, conversation_key: true, source_title: true }).shape
+});
 const decision = entry.extend({
   history: z.array(entry).nullish().transform((value) => value ?? []),
   conflicts: z.array(entry).nullish().transform((value) => value ?? [])
 });
+const sourceMessage = z.object({
+  role: z.string(),
+  content: z.string().or(z.array(z.unknown())).nullish(),
+  chat_time: text,
+  message_id: z.string().nullish(),
+  id: z.string().nullish()
+});
+const sourceMessages = z.object({ message_detail_list: z.array(sourceMessage) });
 const topic = z.object({
   id: z.string(), project_id: z.string(), topic_name: z.string(),
   topic_summary: text, topic_description: text, update_time: text,
   decisions: z.array(decision), experiences: z.array(entry), timeline: z.array(entry),
-  sources: z.array(z.object({
-    user_id: z.union([z.string(), z.array(z.string())]).nullish(),
-    agent_id: z.union([z.string(), z.array(z.string())]).nullish(),
-    source_session_id: z.string().nullish(),
-    source_title: z.string().nullish()
-  })).nullish().transform((value) => value ?? [])
+  sources
 });
 const preview = topic.extend({
   decisions: topic.shape.decisions.optional(),
@@ -29,6 +52,8 @@ const page = z.object({
   topics: z.array(preview), total: z.number().int().nonnegative(), space_bound: z.boolean().optional()
 });
 
+export type MemorySource = z.infer<typeof source>;
+export type SourceMessage = z.infer<typeof sourceMessage>;
 export type MemoryEntry = z.infer<typeof entry>;
 export type MemoryTopic = z.infer<typeof topic>;
 export type MemoryTopicPreview = z.infer<typeof preview>;
@@ -48,7 +73,12 @@ export function createProjectMemoryReader(config: RuntimeConfig, projectId: stri
         path: `/api/project-memory/topics/${encodeURIComponent(id)}?${params}` });
       if (result.project_id !== projectId || result.id !== id) throw new Error("Topic mismatch");
       return result;
-    }
+    },
+    async messages(conversationId: string, signal: AbortSignal) {
+      const result = await requestJson({ config, schema: sourceMessages, init: { signal },
+        path: "/api/project-memory/get/message", body: { project_id: projectId, conversation_id: conversationId } });
+      return result.message_detail_list;
+    },
   };
 }
 

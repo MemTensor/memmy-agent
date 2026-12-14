@@ -41,6 +41,23 @@ afterEach(async () => { await app.close(); db.close(); });
 const post = (path: string, body: object) => app.inject({ method: "POST", url: "/api/project-memory/" + path, headers: { "x-memmy-local-token": "local" }, payload: body });
 const bind = (id: string, paths = ["/work/repo"], workspaces: string[] = []) => svc.scope.replace(account!, id, workspaces, paths);
 
+it("reads source messages through the authenticated project gateway", async () => {
+  const scope = { project_id: "A", conversation_id: "canonical-source-key" };
+  const data = { message_detail_list: [{ role: "assistant", content: "Source message" }] };
+  expect((await app.inject({ method: "POST", url: "/api/project-memory/get/message", payload: scope })).statusCode).toBe(401);
+  expect((await post("get/message", { project_id: "A" })).statusCode).toBe(400);
+  expect(gateway).not.toHaveBeenCalled();
+
+  gateway.mockResolvedValueOnce(data);
+  const result = await post("get/message", scope);
+  expect(result.statusCode).toBe(200);
+  expect(result.json()).toEqual(data);
+  expect(gateway).toHaveBeenCalledWith("bearer-alice", "POST", "get/message", { ...scope, message_limit_number: 50 });
+
+  gateway.mockRejectedValueOnce(Object.assign(new Error("Forbidden"), { code: "forbidden" }));
+  expect((await post("get/message", scope)).statusCode).toBe(403);
+});
+
 it("uses the joined project's registered workspace for new turns and drops it when the member leaves", async () => {
   const root = mkdtempSync(join(tmpdir(), "memmy-collab-memory-"));
   vi.stubEnv("MEMMY_AGENT_DATA_DIR", root);

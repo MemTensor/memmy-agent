@@ -19,7 +19,8 @@ const makeTopic = (now = new Date()): MemoryTopic => ({
     history: [{ ...entry("h", "发布后验证。", timestamp(now, 10)), reason: "提前发现错误。" }] }],
   experiences: [], timeline: [entry("t1", "联调完成。", timestamp(now, 11), ["u1", "u2"]),
     entry("t2", "上线验证完成。", timestamp(now, 12))],
-  sources: [{ user_id: ["u1"], agent_id: "memmy", source_session_id: "session-1", source_title: "发布联调任务" }]
+  sources: [{ user_id: ["u1"], agent_id: "memmy", conversation_id: "memmy:1", conversation_key: "scoped-source-key", source_title: "发布联调任务" },
+    { user_id: "u1", agent_id: "codex", conversation_id: "codex:2" }]
 });
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -57,7 +58,6 @@ it("rejects a mismatched project in an otherwise valid cloud response", async ()
 describe("the project overview", () => {
   let root: Root;
   let host: HTMLDivElement;
-  const onSource = vi.fn();
   beforeEach(() => {
     clearOverviewCache();
     host = document.createElement("div");
@@ -72,8 +72,7 @@ describe("the project overview", () => {
   });
   async function render(selectedProject = project) {
     await act(async () => root.render(<I18nProvider language="zh-CN"><CollabOverview
-      config={config} project={selectedProject} members={[{ userId: "u1", name: "成员一" }]}
-      onSource={onSource} /></I18nProvider>));
+      config={config} project={selectedProject} members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
   }
   async function click(label: string) {
     const button = [...host.querySelectorAll("button")].find((candidate) => candidate.textContent?.includes(label));
@@ -81,11 +80,22 @@ describe("the project overview", () => {
     await act(async () => { button!.click(); });
   }
 
-  it("loads the overview, paginates all topics, and opens read-only detail and linked sources", async () => {
+  it("loads the overview, paginates topics, and reads messages for titled sources", async () => {
     const first = makeTopic();
     const second = { ...first, id: "older", topic_name: "早期系统方案" };
-    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input));
+      if (url.pathname === "/api/project-memory/get/message") {
+        expect(init?.method).toBe("POST");
+        expect(JSON.parse(String(init?.body))).toEqual({ project_id: project.id, conversation_id: "scoped-source-key" });
+        return Response.json({ message_detail_list: [
+          { role: "assistant", content: JSON.stringify([{ type: "text", text: "**已验证发布流程。**\n\n```bash\nnpm test\n```" }]), chat_time: "2026-12-14T10:00:01Z" },
+          { role: "user", content: JSON.stringify("请验证发布流程。"), chat_time: "2026-12-14T10:00:00Z" },
+          { role: "tool", content: JSON.stringify({ status: "ok" }), chat_time: "2026-12-14T10:00:02Z" },
+          { role: "assistant", content: JSON.stringify("[此消息只包含工具调用]"), chat_time: "2026-12-14T10:00:03Z" }
+        ] });
+      }
+      expect(init?.method).toBe("GET");
       expect(url.searchParams.get("project_id")).toBe(project.id);
       if (url.pathname.endsWith("/older")) return Response.json(second);
       if (url.pathname.endsWith("/topic_1")) return Response.json(first);
@@ -104,8 +114,204 @@ describe("the project overview", () => {
     expect(host.querySelector("details summary")?.textContent).toContain("修改过 1 次");
     expect(host.textContent).toContain("验证流程已上线。");
     await click("发布联调任务");
-    expect(onSource).toHaveBeenCalledWith("session-1");
-    expect(fetcher.mock.calls.every(([, init]) => init?.method === "GET")).toBe(true);
+    const dialog = document.body.querySelector("[role='dialog']")!;
+    expect(dialog.querySelector("strong")?.textContent).toBe("已验证发布流程。");
+    expect(dialog.querySelector("[data-collab-role=agent]")?.textContent).toContain("npm test");
+    expect([...dialog.querySelectorAll("[data-collab-role]")].map(node => node.getAttribute("data-collab-role"))).toEqual(["user", "agent"]);
+    expect(dialog.querySelector("[data-collab-role=user]")?.textContent).toBe("请验证发布流程。");
+    expect(dialog.querySelector("details")).toBeNull();
+    expect(dialog.textContent).not.toContain("此消息只包含工具调用");
+    expect(dialog.textContent).not.toContain("status");
+  });
+
+  it("opens the first of several sources and steps between them, keeping unrelated references out", async () => {
+    const topic = makeTopic();
+    const decision = topic.decisions[0]!;
+    decision.sources = [{ conversation_key: "scoped-source-key", quote: "决策的原始依据" }];
+    decision.history[0]!.source = { conversation_id: "codex:history", quote: "旧结论依据" };
+    decision.history[0]!.change_source = { conversation_id: "codex:change", quote: "变更依据" };
+    topic.experiences = [{ ...entry("e1", "记录一次经验", timestamp(new Date(), 12)),
+      sources: [{ conversation_id: "codex:experience", content: "验证原文" }] }];
+    topic.timeline[0] = { ...topic.timeline[0]!, conversation_id: "codex:timeline" };
+    const messages = vi.fn().mockImplementation(async () => Response.json({ message_detail_list: [] }));
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/project-memory/get/message") return messages(JSON.parse(String(init?.body)));
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    expect(fetcher.mock.calls.filter(([input]) => new URL(String(input)).pathname.endsWith("/topic_1"))).toHaveLength(1);
+    const evidenceButtons = [...host.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === "查看来源");
+    const history = host.querySelector("details")!;
+    const summary = history.querySelector("summary")!;
+    history.open = true;
+    expect(evidenceButtons).toHaveLength(4);
+    const decisionButton = evidenceButtons.find(button => summary.contains(button))!;
+    const historyButton = evidenceButtons.find(button => history.contains(button) && !summary.contains(button))!;
+    await act(async () => historyButton.click());
+    const historyDialog = document.body.querySelector("[role='dialog']")!;
+    expect(historyDialog.textContent).toContain("1 / 2");
+    expect(historyDialog.querySelector("blockquote")?.textContent).toBe("旧结论依据");
+    expect(historyDialog.textContent).not.toContain("变更依据");
+    await act(async () => { [...historyDialog.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === "下一条来源")!.click(); });
+    const nextDialog = document.body.querySelector("[role='dialog']")!;
+    expect(nextDialog.textContent).toContain("2 / 2");
+    expect(nextDialog.querySelector("blockquote")?.textContent).toBe("变更依据");
+    expect(messages.mock.calls.map(([body]) => body.conversation_id)).toEqual(["codex:history", "codex:change"]);
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    await act(async () => decisionButton.click());
+    // The link lives in the card that folds the history: reading a source leaves the card as it was.
+    expect(history.open).toBe(true);
+    const dialog = document.body.querySelector("[role='dialog']")!;
+    expect(dialog.querySelector("blockquote")?.textContent).toBe("决策的原始依据");
+    expect(dialog.textContent).toContain("发布联调任务");
+    expect(dialog.textContent).not.toContain("验证原文");
+    expect(dialog.textContent).not.toContain("1 / 2");
+    expect(messages).toHaveBeenLastCalledWith({ project_id: project.id, conversation_id: "scoped-source-key" });
+    expect(document.body.querySelector("[role='dialog'] [role='status']")?.textContent).toBe("未找到来源消息");
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(document.activeElement).toBe(decisionButton);
+  });
+
+  it("shows the whole conversation with the cited turn marked, leaving tool output out", async () => {
+    const topic = makeTopic();
+    topic.decisions[0]!.sources = [{ conversation_key: "scoped-source-key", message_id: "reply", quote: "仅作摘录" }];
+    const row = (role: string, content: string, second: number, message_id?: string) => ({
+      role, content, message_id, chat_time: `2026-12-14T10:00:0${second}Z`
+    });
+    const messages = [
+      row("user", "前一轮问题", 0), row("assistant", "前一轮答复", 1),
+      row("user", JSON.stringify("请验证发布流程。"), 2),
+      row("assistant", JSON.stringify([{ type: "text", text: "=== build output === run build [长内容已截断]" }]), 3),
+      row("assistant", JSON.stringify("[可能含凭据的内容未上传]"), 4),
+      row("assistant", JSON.stringify([{ type: "text", text: "**已验证发布流程。**" }]), 5, "reply"),
+      row("user", "后一轮问题", 6)
+    ].reverse();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/get/message")) return Response.json({ message_detail_list: messages });
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    await click("查看来源");
+    const reader = document.body.querySelector("[data-collab-reader]")!;
+    const turn = reader.querySelector("[data-source-reference]")!;
+    expect(turn.querySelector("[data-collab-role=user]")?.textContent).toBe("请验证发布流程。");
+    expect(turn.querySelector("strong")?.textContent).toBe("已验证发布流程。");
+    expect(turn.querySelector("[data-collab-role=agent]")?.textContent).not.toContain("build output");
+    expect(turn.querySelector("details")).toBeNull();
+    expect(turn.textContent).not.toContain("build output");
+    expect(turn.textContent).not.toContain("可能含凭据的内容未上传");
+    expect(turn.textContent).toContain("本条来源");
+    expect(reader.querySelectorAll("[data-source-reference]")).toHaveLength(1);
+    // Every reply names its speaker, not only the first one in the panel.
+    const replies = [...reader.querySelectorAll("[data-collab-role=agent]")];
+    expect(replies).toHaveLength(2);
+    expect(replies.every((block) => block.querySelector("[class*=readerAgentHead]")?.textContent === "助手")).toBe(true);
+    expect(reader.textContent).toContain("前一轮问题");
+    expect(reader.textContent).toContain("后一轮问题");
+    expect([...reader.querySelectorAll("button")].some(button => button.textContent?.includes("查看会话"))).toBe(false);
+  });
+
+  it("locates a unique quote without message IDs and makes a missing later reply explicit", async () => {
+    const topic = makeTopic();
+    topic.decisions[0]!.sources = [{ conversation_key: "scoped-source-key", message_id: "not-returned", role: "user", quote: "请再验证" }];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/get/message")) return Response.json({ message_detail_list: [
+        { role: "user", content: "请再验证。", chat_time: "2026-12-14T10:00:02Z" },
+        { role: "assistant", content: "上一轮的答复。请再验证。", chat_time: "2026-12-14T10:00:01Z" }
+      ] });
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    await click("查看来源");
+    const reader = document.body.querySelector("[data-collab-reader]")!;
+    const turn = reader.querySelector("[data-source-reference]")!;
+    expect(turn.textContent).toContain("请再验证。");
+    expect(turn.querySelector("[role=status]")?.textContent).toBe("这轮提问暂无可显示的回复");
+    expect(turn.textContent).not.toContain("上一轮的答复。");
+    expect(reader.textContent).toContain("上一轮的答复。");
+  });
+
+  it("opens sources without a board task and distinguishes a failed read from an empty result", async () => {
+    const topic = makeTopic();
+    const attempts = vi.fn().mockResolvedValueOnce(Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ message_detail_list: [] }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/project-memory/get/message") {
+        expect(JSON.parse(String(init?.body))).toEqual({ project_id: project.id, conversation_id: "codex:2" });
+        return attempts();
+      }
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    expect(attempts).not.toHaveBeenCalled();
+    await click("来源会话");
+    const dialog = document.body.querySelector("[role='dialog']")!;
+    expect(dialog.querySelector("[role='alert']")?.textContent).toContain("加载失败，请重试");
+    await act(async () => { [...dialog.querySelectorAll("button")].find(button => button.textContent === "重试")!.click(); });
+    expect(dialog.querySelector("[role='status']")?.textContent).toBe("未找到来源消息");
+    expect(dialog.querySelector("[role='alert']")).toBeNull();
+    expect(attempts).toHaveBeenCalledTimes(2);
+  });
+
+  it("names each source by its task or latest excerpt, with the member, date and cited count", async () => {
+    const topic = makeTopic();
+    topic.decisions[0]!.sources = [{ conversation_key: "scoped-source-key", quote: "**不需要这两个配置啊**", chat_time: "2026-12-09T06:39:02Z" }];
+    topic.experiences = [{ ...entry("e1", "记录一次经验", "2026-12-10T08:05:07Z"),
+      sources: [{ conversation_id: "codex:2", content: "我需要测试下 `token` 消耗", chat_time: "2026-12-10T00:05:07Z" }] }];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const path = new URL(String(input)).pathname;
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    const rows = [...host.querySelectorAll("button")].filter(button => button.textContent?.includes("支撑"));
+    expect(rows).toHaveLength(2);
+    const [task, excerpt] = rows.map(row => row.textContent);
+    expect(task).toContain("发布联调任务");
+    expect(task).toContain("成员一");
+    expect(task).toContain("支撑 1 条");
+    expect(excerpt).toContain("我需要测试下 token 消耗");
+    expect(excerpt).not.toContain("`");
+    expect(excerpt).toContain("成员一 · 12月10日 · 支撑 1 条");
+    expect(host.textContent).not.toContain("不需要这两个配置啊");
+  });
+
+  it("opens all entries of one kind in the side panel, twenty at a time", async () => {
+    const now = new Date();
+    const topic = makeTopic(now);
+    topic.decisions = Array.from({ length: 23 }, (_, i) => ({
+      ...entry(`d${i}`, `决策 ${i}`, timestamp(now, 9 + (i % 10))), conflicts: [], history: []
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const path = new URL(String(input)).pathname;
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    expect(host.textContent).not.toContain("决策 20");
+    await click("查看全部 23 条");
+    const panel = document.body.querySelector("[data-collab-reader]")!;
+    expect(panel.querySelector("h2")?.textContent).toBe("决策 23 条");
+    expect(panel.textContent).toContain("发布流程");
+    expect(panel.textContent).toContain("已显示 20 / 23 条");
+    expect(panel.textContent).toContain("决策 19");
+    expect(panel.textContent).not.toContain("决策 20");
+    await act(async () => { [...panel.querySelectorAll("button")].find(button => button.textContent === "加载更多")!.click(); });
+    expect(panel.textContent).toContain("已显示 23 / 23 条");
+    expect(panel.textContent).toContain("决策 20");
+    expect([...panel.querySelectorAll("button")].some(button => button.textContent === "加载更多")).toBe(false);
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(document.body.querySelector("[data-collab-reader]")).toBeNull();
+    expect(document.activeElement?.textContent).toContain("查看全部 23 条");
+    expect(host.textContent).not.toContain("决策 20");
   });
 
   it("shows pre-creation history on its original date within the four-week window", async () => {
