@@ -31,6 +31,14 @@ export class WecomReplyWriteError extends Error {
 }
 export type WecomInboundHandoff = { isCurrent(): boolean; commit(): void };
 type Inbound = (message: ImInboundMessage, resolveMedia: (() => Promise<InboundMedia[]>) | undefined, handoff: WecomInboundHandoff) => Promise<void>;
+type InboundBatch = {
+  message: ImInboundMessage;
+  files: WecomFile[];
+  messageKeys: string[];
+  at: number;
+  timer: NodeJS.Timeout;
+  flush(): void;
+};
 type ReplyContext = { reqId: string; at: number };
 type FinalDelivery = "delivered" | "unknown";
 type StreamChunk = { id: string; at: number; closed: boolean; text?: string; final?: FinalDelivery | "expired" };
@@ -49,6 +57,9 @@ export type WecomStreamReplies = Map<string, Reply>;
 const REPLY_CONTEXT_TTL_MS = 24 * 3600_000;
 const INBOUND_DEDUPE_TTL_MS = 5 * 60_000;
 const INBOUND_DEDUPE_LIMIT = 1000;
+// shortcut: Separate callbacks have no verified send-group ID. Coalesce nearby
+// media/caption callbacks for one sender, with a fixed deadline and at most one caption.
+const INBOUND_BATCH_WINDOW_MS = 300;
 const WECOM_DUPLICATE_REPLY = 846606;
 const WECOM_STREAM_EXPIRED = 846608;
 export function isWecomInvalidCallback(error: unknown): boolean {
@@ -415,6 +426,7 @@ export class WecomConnector {
     const socket = this.socket = this.options.createWebSocket?.() ?? new WebSocket(WECOM_WEBSOCKET_URL, { maxPayload: 1024 * 1024 });
     // Unfinished downloads belong to this socket. Replays can be admitted by its replacement.
     const inboundInFlight = new Set<string>();
+    const inboundBatches = new Map<string, InboundBatch>();
     await new Promise<void>((resolve, reject) => {
       let authenticated = false;
       const timer = setTimeout(() => { reject(Error("WeCom connection timed out. Check the network or bot credentials.")); socket.terminate(); }, 20_000);
@@ -436,8 +448,10 @@ export class WecomConnector {
           reject(Error(error instanceof WecomApiError ? "WeCom bot authentication failed. Check Bot ID and Secret." : "The WeCom connection did not complete. Check the network.")); socket.terminate();
         });
       });
-      socket.on("message", (raw: RawData) => this.receive(socket, raw, inboundInFlight));
+      socket.on("message", (raw: RawData) => this.receive(socket, raw, inboundInFlight, inboundBatches));
       socket.on("close", () => {
+        for (const batch of inboundBatches.values()) clearTimeout(batch.timer);
+        inboundBatches.clear();
         clearTimeout(timer); this.rejectPending(socket, new WecomDeliveryUnknownError("The WeCom connection was interrupted. Message delivery may be unconfirmed."));
         if (this.socket !== socket) return;
         this.timedOutReplies.clear();
@@ -447,7 +461,7 @@ export class WecomConnector {
       });
     });
   }
-  private receive(socket: WebSocket, raw: RawData, inboundInFlight: Set<string>): void {
+  private receive(socket: WebSocket, raw: RawData, inboundInFlight: Set<string>, inboundBatches: Map<string, InboundBatch>): void {
     if (this.socket !== socket || this.stopped) return;
     let frame: Frame;
     try { frame = JSON.parse(raw.toString()); } catch { return; }
@@ -497,19 +511,49 @@ export class WecomConnector {
     const { text, files } = inboundContent(body);
     if (!text && !files.length) return;
     inboundInFlight.add(messageKey);
-    void this.inbound({ provider: "wecom", runtimeChannel: "wecom", chatId, senderId: String(body.from.userid),
+    const message: ImInboundMessage = { provider: "wecom", runtimeChannel: "wecom", chatId, senderId: String(body.from.userid),
       text, messageId, timestamp: new Date(at).toISOString(),
-      metadata: { chatType: chatType === 2 ? "group" : "single", botId: this.config.botId, wecomReqId: reqId, wecomCallbackAt: at } },
-    files.length ? () => Promise.all(files.map(file => this.download(file))) : undefined, {
+      metadata: { chatType: chatType === 2 ? "group" : "single", botId: this.config.botId, wecomReqId: reqId, wecomCallbackAt: at } };
+    const batchKey = JSON.stringify([chatType, chatId, message.senderId]);
+    const previous = inboundBatches.get(batchKey);
+    if (previous) {
+      if (at - previous.at < INBOUND_BATCH_WINDOW_MS && !(text && previous.message.text)
+        && (files.length || previous.files.length)) {
+        previous.message.text ||= text;
+        previous.files.push(...files);
+        previous.messageKeys.push(messageKey);
+        return;
+      }
+      previous.flush();
+    }
+    const flush = () => {
+      clearTimeout(batch.timer);
+      inboundBatches.delete(batchKey);
+      if (!isCurrent()) {
+        for (const key of batch.messageKeys) inboundInFlight.delete(key);
+        return;
+      }
+      this.deliverInbound(batch, isCurrent, inboundInFlight);
+    };
+    const batch: InboundBatch = { message, files, messageKeys: [messageKey], at,
+      timer: setTimeout(flush, INBOUND_BATCH_WINDOW_MS), flush };
+    batch.timer.unref?.();
+    inboundBatches.set(batchKey, batch);
+  }
+  private deliverInbound(batch: InboundBatch, isCurrent: () => boolean, inboundInFlight: Set<string>): void {
+    void this.inbound(batch.message,
+    batch.files.length ? () => Promise.all(batch.files.map(file => this.download(file))) : undefined, {
       isCurrent,
       commit: () => {
-        this.inboundReceipts.delete(messageKey);
-        this.inboundReceipts.set(messageKey, Date.now());
+        for (const key of batch.messageKeys) {
+          this.inboundReceipts.delete(key);
+          this.inboundReceipts.set(key, Date.now());
+        }
         while (this.inboundReceipts.size > INBOUND_DEDUPE_LIMIT) this.inboundReceipts.delete(this.inboundReceipts.keys().next().value!);
       }
     }).catch(() => {
       if (isCurrent()) this.options.onStatus?.("error", "WeCom message processing failed. Send the message again.");
-    }).finally(() => inboundInFlight.delete(messageKey));
+    }).finally(() => { for (const key of batch.messageKeys) inboundInFlight.delete(key); });
   }
   private async download(file: WecomFile): Promise<InboundMedia> {
     const encrypted = await remoteInboundMedia({ url: file.url, name: file.name, type: "application/octet-stream" }, this.fetcher);
