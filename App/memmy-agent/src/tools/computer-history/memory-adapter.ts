@@ -1,3 +1,4 @@
+import type { CaptureQualityFields } from "./mac/capture-quality.js";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -9,6 +10,7 @@ export interface HistoryEvidence {
   id: string;
   historyId?: string;
   sourceDigest?: string;
+  captureQuality?: CaptureQualityFields;
   title: string;
   summary?: string;
   content: string;
@@ -29,6 +31,20 @@ export interface HistorySkillGroup {
   revision: string;
   sourceRecordIds: string[];
   actions: Array<{ sourceRecordId: string; text: string }>;
+}
+
+function evidenceProvenance(item: HistoryEvidence) {
+  const provenance = {
+    applications: item.applications, historyId: item.historyId ?? item.id,
+    summaryWindow: item.summaryWindow ?? "10min",
+    summarySource: item.summarySource ?? "model_narrated_computer_history",
+    summaryFactCheck: "not_independently_verified",
+  };
+  if (!item.captureQuality) return provenance;
+  // The evidence body already includes capture statistics. The optional structured
+  // copy must fit Memory's provenance limit without changing existing source fields.
+  const withQuality = { ...provenance, ...item.captureQuality };
+  return JSON.stringify(withQuality).length <= 4_000 ? withQuality : provenance;
 }
 
 interface ParentReceipt {
@@ -574,10 +590,7 @@ export class HistoryMemoryAdapter {
           const result = await post({ action: "upsert", source: "computer_history", sourceRecordId: item.id,
             revision: item.revision, title: item.title, summary: item.summary, content: item.content,
             startedAt: item.startedAt, endedAt: item.endedAt,
-            provenance: { applications: item.applications, historyId: item.historyId ?? item.id,
-              summaryWindow: item.summaryWindow ?? "10min",
-              summarySource: item.summarySource ?? "model_narrated_computer_history",
-              summaryFactCheck: "not_independently_verified" },
+            provenance: evidenceProvenance(item),
             ...(item.parentSourceRecordIds?.length ? { parentSourceRecordIds: item.parentSourceRecordIds } : {}),
             namespace });
           if (result?.status === "deleted") {

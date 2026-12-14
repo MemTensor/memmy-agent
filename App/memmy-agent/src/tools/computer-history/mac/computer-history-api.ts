@@ -2,6 +2,7 @@ import { legacyHistoryUsageRecovery } from "../../../integrations/byok-token-usa
 import type { EventCaptureSubscription, CaptureCheckpoint, CaptureRange } from "../core/event-capture-source.js";
 import { CaptureCoverageGaps } from "../core/coverage-gaps.js";
 import { checkpointWriter, type RecorderFence } from "../core/writer-checkpoint.js";
+import { captureQualityFrontmatter, captureQualityFromMarkdown, summarizeCaptureQuality } from "./capture-quality.js";
 import { CAPTURE_ISSUE_CODES } from "./recorder-health.js";
 import { startEventWriter } from "../../desktop-capture/native-observer.js";
 import { CONTINUOUS_RECORDER_CAPABILITY, RECORDER_MARKER_REPAIR_EXIT, RecorderRotationDeclined, rotateRecorderOutput } from "../core/recorder-rotation.js";
@@ -182,6 +183,8 @@ export interface ComputerHistoryCaptureHealth {
   lastEventAt: string | null;
   lastHeartbeatAt: string | null;
   issues: Array<{ code: string; count: number }>;
+  /** Recorder diagnostics since start, including recovered issues. */
+  diagnosticTotals: Array<{ code: string; count: number }>;
   limitations: string[];
 }
 
@@ -574,6 +577,7 @@ export class ComputerHistoryDemoService {
     // here would turn a recoverable snapshot error into a real recording stop.
     const current = this.segment?.child;
     const boundaryConfirmed = current === child && (fence.complete || (!!fence.watermark && !fence.issues?.includes("native_checkpoint_incomplete")));
+    if (!boundaryConfirmed) this.captureCoverageGaps.add("native_checkpoint_incomplete", Date.parse(fence.through));
     return { streams: streams.sort((a, b) => a.id.localeCompare(b.id)),
       running: !released() && this.observationState === "running" && !this.shuttingDown && !!current
         && current.exitCode === null && current.signalCode === null,
@@ -1510,6 +1514,7 @@ export class ComputerHistoryDemoService {
         });
         return [{ id: sources.get(entry.id)!, historyId: entry.id, sourceDigest: entry.sourceDigest, title: entry.title.slice(0, 160), content: content.slice(0, 16_000),
           ...(entry.summaryWindow === "10min" ? { chatSource: access.source,
+            captureQuality: captureQualityFromMarkdown(entry.markdown),
             rawDigest: readFrontmatterValue(entry.markdown, "summary_input_sha256") ?? undefined } : {}),
           ...(access.requiresChat && consent.consentId ? { requiresWeChatConsent: consent.consentId } : {}),
           summary: legacy ? historyEvidenceSummary(entry.markdown, entry.description) : undefined,
@@ -2142,6 +2147,7 @@ export class ComputerHistoryDemoService {
       : "healthy";
     return { status, lastEventAt: this.captureLastEventAt, lastHeartbeatAt: this.captureLastHeartbeatAt,
       issues: status === "inactive" ? [] : issues,
+      diagnosticTotals: Array.from(this.captureIssues, ([code, issue]) => ({ code, count: issue.count })),
       limitations: [windows ? "foreground_events_and_accessibility_only" : "foreground_accessibility_only",
         "screenshots_and_audio_not_recorded"] };
   }
@@ -2918,10 +2924,13 @@ export class ComputerHistoryDemoService {
       const interrupted = closed && !recordingEnded(raw);
       const id = segment.id + "-10min-summary";
       const sourceId = recordingSourceId(id, segment.metadataFile) ?? evidenceSourceId(id, readText(segment.historyFile) ?? "");
-      const markdown = renderSummary({ file: segment.eventsFile, ...parsedRawRecords(raw), title: `Computer History ${segment.id}` })
+      const parsed = parsedRawRecords(raw);
+      const quality = summarizeCaptureQuality(parsed.records, parsed.malformedLines.length);
+      const markdown = renderSummary({ file: segment.eventsFile, ...parsed, title: `Computer History ${segment.id}` })
         .replace(/^source_type:\s*human_computer_history\s*$/m, "source_type: captured")
         .replace(/^status:.*$/m, `status: ${closed ? "completed" : "incomplete"}`)
         .replace(/^---\n/, "---\ncapture_policy: accessibility_events_and_page_urls_no_screenshots\n"
+          + captureQualityFrontmatter(quality)
           + sourceIdentityHeader(id, sourceId) + `capture_complete: ${closed}\nsummary_input_bytes: ${source.length}\nsummary_input_sha256: ${hashBytes(source)}\n`
           + (interrupted ? "capture_end_reason: interrupted\n" : ""));
       // Keep the bounded extraction input available after raw-event retention expires.
@@ -3057,10 +3066,13 @@ export class ComputerHistoryDemoService {
       }
       const raw = fs.readFileSync(segment.eventsFile, "utf8");
       if (!rawHasEvidence(raw)) return null;
-      const pending = renderSummary({ file: segment.eventsFile, ...parsedRawRecords(raw), title: `Computer History ${segment.id}` })
+      const parsed = parsedRawRecords(raw);
+      const quality = summarizeCaptureQuality(parsed.records, parsed.malformedLines.length);
+      const pending = renderSummary({ file: segment.eventsFile, ...parsed, title: `Computer History ${segment.id}` })
         .replace(/^source_type:\s*human_computer_history\s*$/mu, "source_type: captured")
         .replace(/^status:.*$/mu, "status: incomplete")
-        .replace(/^---\n/u, `---\ncapture_complete: false\nsummary_input_bytes: ${Buffer.byteLength(raw, "utf8")}\n`);
+        .replace(/^---\n/u, `---\ncapture_complete: false\nsummary_input_bytes: ${Buffer.byteLength(raw, "utf8")}\n`
+          + captureQualityFrontmatter(quality));
       const evidence = compactEventEvidence(raw.split("\n"));
       const markdown = evidence ? pending.replace("（尚未生成）", () => evidence) : pending;
       // A candidate can be constructed before its first timer tick. In that

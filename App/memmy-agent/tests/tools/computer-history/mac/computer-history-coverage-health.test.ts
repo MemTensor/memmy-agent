@@ -368,6 +368,31 @@ describe("capture health protocol", () => {
     expect(status()).toMatchObject({ status: "healthy", lastEventAt: null, issues: [] });
   });
 
+  it("retains reported faults and totals after recovery without extending them to unreported times", async () => {
+    active(); health("observer_ready");
+    await vi.advanceTimersByTimeAsync(1000);
+    const fault = Date.now();
+    health("ax_snapshot_failed", 4);
+    await vi.advanceTimersByTimeAsync(1000);
+    const during = Date.now();
+    await vi.advanceTimersByTimeAsync(1000);
+    health("ax_snapshot_ready");
+    health("ax_snapshot_failed", 2, new Date(during - 500).toISOString());
+    health("ax_snapshot_failed", -1);
+    health("unknown", 30);
+    const gaps = (service as unknown as { captureCoverageGaps: { within(a: number, b: number): string[] } }).captureCoverageGaps;
+    expect(status()).toMatchObject({ status: "healthy", issues: [], diagnosticTotals: [{ code: "ax_snapshot_failed", count: 6 }] });
+    expect(gaps.within(fault, fault)).toEqual(["ax_snapshot_failed"]);
+    expect(gaps.within(during, during)).toEqual([]);
+    expect(gaps.within(Date.now() + 1, Date.now() + 10)).toEqual([]);
+    await service.stopObservation();
+    expect(status().diagnosticTotals).toEqual([{ code: "ax_snapshot_failed", count: 6 }]);
+    service.startObservation();
+    expect(status().diagnosticTotals).toEqual([]);
+    expect(gaps.within(fault, fault)).toEqual(["ax_snapshot_failed"]);
+    expect(gaps.within(during, during)).toEqual([]);
+  });
+
   it("reports missing macOS heartbeat and recovers without requiring user events", async () => {
     active(); await vi.advanceTimersByTimeAsync(60_001);
     expect(status()).toMatchObject({ status: "degraded", issues: [{ code: "heartbeat_missing", count: 1 }] });

@@ -186,6 +186,30 @@ describe("content-free recorder health", () => {
     assert.equal(captureGapRecord({ ...gap, count: -1 }), null);
   });
 
+  test("keeps authorized Windows control context and deduplication across a reported input gap", async () => {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    const app = { name: "Synthetic Notes", bundleIdentifier: "win32.notes" };
+    const observedAt = "2026-10-15T12:00:00.500Z";
+    const snapshot = { kind: "sampling.changed", timestamp: observedAt, app,
+      ax: { mode: "fullTree", windowKey: "fixture", observedAt, text: "AXButton||Finish|||", truncated: false, readFailures: 0 } };
+    fixture.lines = [snapshot,
+      { type: "recorder.capture_gap", actionTimestamp: "2026-10-15T12:00:00.700Z",
+        actionKind: "keyboard.keydown", reason: "focus_changed" },
+      { kind: "mouse.click", timestamp: "2026-10-15T12:00:01Z", app, ax: { windowKey: "fixture" },
+        mouse: { target: { role: "AXUnknown" }, previousControlsAtPoint: { observedAt,
+          interpretation: "previously_observed_not_confirmed_target", controls: [{ role: "AXButton", title: "Finish" }] } } },
+      { ...snapshot, timestamp: "2026-10-15T12:00:02Z" },
+    ].map(event => JSON.stringify(event));
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const output = path.join(directory, "events.jsonl");
+    await assert.rejects(run(["node", "synthetic", "--out", output, "--no-screenshots"]), /stream disconnected/u);
+    const records = fs.readFileSync(output, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const click = records.find(record => record.eventType === "mouse_click");
+    assert.equal(click.details.previousControlsAtPoint?.controls[0].title, "Finish");
+    assert.equal(records.filter(record => record.eventType === "accessibility_snapshot").length, 1);
+    assert.equal(records.filter(record => record.recordType === "capture_gap").length, 1);
+  });
+
   test("reauthorizes earlier controls after exclusions instead of admitting the native excluded cache", async () => {
     Object.defineProperty(process, "platform", { ...platform, value: "win32" });
     const app = { name: "Synthetic Notes", bundleIdentifier: "win32.notes" };
