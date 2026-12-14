@@ -1,5 +1,6 @@
 import { OutboundMessage } from "../../../core/runtime-messages/index.js";
-import type { ChannelProvider, ImOutboundMessage } from "./gateway.js";
+import type { ChannelProvider } from "@memmy/local-api-contracts";
+import type { ImOutboundMessage } from "./messages.js";
 import { withMessageDelivery } from "../transport/message.js";
 
 export function outboundMessage(message: OutboundMessage): ImOutboundMessage {

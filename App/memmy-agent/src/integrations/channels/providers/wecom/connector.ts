@@ -1,10 +1,10 @@
 // Source: ClawForce-Desktop 13267488c9ec6a6180e180e350c0397c76a8e05d / App/shell/desktop/src/main/wecom-connector.ts
 import { createDecipheriv, createHash, randomUUID } from "node:crypto";
 import WebSocket, { type RawData } from "ws";
-import type { ChannelStatus } from "../../runtime/gateway.js";
-import type { ImInboundMessage, ImOutboundMessage } from "../../runtime/gateway.js";
-import type { ImChannelStore, StoredWecomReply } from "./reply-store.js";
-import { mediaDataUrl, remoteInboundMedia, type InboundMedia } from "../../transport/inbound-media.js";
+import type { ChannelStatus } from "@memmy/local-api-contracts";
+import type { ImAttachment, ImInboundMessage, ImOutboundMessage } from "../../runtime/messages.js";
+import type { WecomReplyStore, StoredWecomReply } from "./reply-store.js";
+import { mediaDataUrl, remoteInboundMedia } from "../../transport/inbound-media.js";
 import { authorizeMessageNetwork, checkMessageDelivery, readMessageMedia } from "../../transport/message.js";
 import { ImTextStreams } from "../../runtime/text-stream.js";
 
@@ -30,7 +30,7 @@ export class WecomReplyWriteError extends Error {
   }
 }
 export type WecomInboundHandoff = { isCurrent(): boolean; commit(): void };
-type Inbound = (message: ImInboundMessage, resolveMedia: (() => Promise<InboundMedia[]>) | undefined, handoff: WecomInboundHandoff) => Promise<void>;
+type Inbound = (message: ImInboundMessage, resolveMedia: (() => Promise<ImAttachment[]>) | undefined, handoff: WecomInboundHandoff) => Promise<void>;
 type InboundBatch = {
   message: ImInboundMessage;
   files: WecomFile[];
@@ -72,7 +72,7 @@ export type WecomConnectorOptions = {
   onStatus?: (status: ChannelStatus, error?: string) => void;
   onStreamError?: (error: unknown) => void;
   onReplyReady?: (target: WecomReplyReady) => void;
-  replyStore?: Pick<ImChannelStore, "loadWecomReply" | "saveWecomReply">;
+  replyStore?: Pick<WecomReplyStore, "loadWecomReply" | "saveWecomReply">;
 };
 
 /** Official aibot WS protocol (developer.work.weixin.qq.com/document/path/101463,
@@ -555,7 +555,7 @@ export class WecomConnector {
       if (isCurrent()) this.options.onStatus?.("error", "WeCom message processing failed. Send the message again.");
     }).finally(() => { for (const key of batch.messageKeys) inboundInFlight.delete(key); });
   }
-  private async download(file: WecomFile): Promise<InboundMedia> {
+  private async download(file: WecomFile): Promise<ImAttachment> {
     const encrypted = await remoteInboundMedia({ url: file.url, name: file.name, type: "application/octet-stream" }, this.fetcher);
     const data = Buffer.from(encrypted.url.slice(encrypted.url.indexOf(",") + 1), "base64");
     const key = Buffer.from(file.aeskey, "base64");

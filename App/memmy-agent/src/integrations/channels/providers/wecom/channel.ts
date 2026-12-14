@@ -7,10 +7,10 @@ import { BaseChannel } from "../../runtime/base-channel.js";
 import { WecomReplyWriteError, type WecomConnectorOptions, type WecomInboundHandoff } from "./connector.js";
 import { outboundMessage } from "../../runtime/stream-delivery.js";
 import { WecomDeliveryStore } from "./delivery-store.js";
-import { ImGateway, type ImInboundMessage, type ImOutboundMessage } from "../../runtime/gateway.js";
+import type { ImInboundMessage, ImOutboundMessage } from "../../runtime/messages.js";
+import { WecomGateway } from "./gateway.js";
 import { mutateRuntimeConfigSync } from "@memmy/migrations";
 import { getConfigPath, loadConfig } from "../../../../config/loader.js";
-import { readChannelSection } from "../../../../config/schema.js";
 import type { ChannelConnection, ConnectChannelInput } from "@memmy/local-api-contracts";
 
 export const WECOM_AVAILABLE = true;
@@ -31,7 +31,7 @@ export class WecomChannel extends BaseChannel {
   override name = "wecom";
   override displayName = "WeCom";
   declare config: WecomConfig;
-  private readonly gateway: ImGateway;
+  private readonly gateway: WecomGateway;
   connection?: ChannelConnection;
   private readonly owner: string;
   private store?: WecomDeliveryStore;
@@ -45,17 +45,11 @@ export class WecomChannel extends BaseChannel {
     private readonly options: { createWebSocket?: WecomConnectorOptions["createWebSocket"]; dataDir?: string; fetch?: typeof fetch } = {}) {
     super("wecom", new WecomConfig(config), bus);
     this.owner = String(loadConfig().app.userId || "local-user");
-    this.gateway = new ImGateway({
-      createWecomWebSocket: options.createWebSocket, fetchFn: options.fetch,
-      stateDirectory: options.dataDir ?? getDataDir(),
-      loadConfig: () => {
+    this.gateway = new WecomGateway({
+      createWebSocket: options.createWebSocket,
+      fetch: options.fetch,
+      saveCredentials: credentials => {
         this.assertOwner();
-        const section = readChannelSection(loadConfig().channels, "wecom");
-        return section?.enabled ? { wecom: { botId: section.botId, botSecret: section.secret } } : {};
-      },
-      saveConfig: configs => {
-        this.assertOwner();
-        const credentials = configs.wecom;
         mutateRuntimeConfigSync(getConfigPath(), current => {
           const sections = (current.channels ??= {}) as Record<string, any>;
           if (credentials) sections.wecom = { ...sections.wecom, enabled: true, botId: credentials.botId, secret: credentials.botSecret, allowFrom: sections.wecom?.allowFrom ?? ["*"] };
@@ -65,23 +59,30 @@ export class WecomChannel extends BaseChannel {
           ? new WecomConfig({ ...this.config, enabled: true, botId: credentials.botId, secret: credentials.botSecret, allowFrom: this.config.allowFrom.length ? this.config.allowFrom : ["*"] })
           : new WecomConfig();
       },
-      onWecomConfig: credentials => {
+      bindBot: credentials => {
         this.assertOwner();
         if (this.config.botId !== credentials.botId || !this.store) {
           this.pending.clear();
-          this.store = new WecomDeliveryStore(options.dataDir ?? getDataDir(), credentials.botId!);
+          this.store = new WecomDeliveryStore(options.dataDir ?? getDataDir(), credentials.botId);
           for (const { key, message } of this.store.listPending()) this.pending.set(key, message);
         }
         Object.assign(this.config, { botId: credentials.botId, secret: credentials.botSecret });
+        const store = this.store;
+        const generation = this.generation;
+        return {
+          loadWecomReply: key => {
+            try { return store.loadWecomReply(key); }
+            catch (error) { this.report(error); throw error; }
+          },
+          saveWecomReply: (key, reply) => {
+            this.assertOwner();
+            if (this.generation !== generation) throw new Error("WeCom reply owner changed.");
+            store.saveWecomReply(key, reply);
+          },
+        };
       },
-      wecomReplyStore: {
-        loadWecomReply: key => this.store?.loadWecomReply(key),
-        saveWecomReply: (key, reply) => {
-          this.assertOwner();
-          if (!this.store) throw Error("WeCom reply storage is unavailable.");
-          this.store.saveWecomReply(key, reply);
-        },
-      },
+      onReplyReady: target => this.resume(
+        "turnKey" in target ? target.turnKey : undefined, "requestId" in target ? target.requestId : undefined),
       onStatus: connection => {
         this.connection = connection;
         this.running = connection.running;
@@ -89,44 +90,45 @@ export class WecomChannel extends BaseChannel {
         if (this.running) this.resume();
       },
       onError: error => this.report(error),
-      admitWecomInbound: (message, handoff) => this.receive(message, handoff),
+      onInbound: (message, handoff) => this.receive(message, handoff),
     });
-    this.gateway.subscribeWecomReplyReady((_botId, target) => this.resume(
-      "turnKey" in target ? target.turnKey : undefined, "requestId" in target ? target.requestId : undefined));
   }
   private assertOwner(): void {
     if (String(loadConfig().app.userId || "local-user") !== this.owner) throw Error("WeCom account changed. Reconnect with the current account.");
   }
-  listConnections() { return this.gateway.listConnections(); }
-  private async syncConnection(): Promise<void> {
-    this.connection = (await this.gateway.listConnections()).connections.find(connection => connection.provider === "wecom");
+  async listConnections(): Promise<{ connections: ChannelConnection[] }> {
+    const connection = this.gateway.connection;
+    return { connections: connection ? [connection] : [] };
+  }
+  private syncConnection(): void {
+    this.connection = this.gateway.connection;
     this.running = this.connection?.running ?? false;
     this.lastError = this.connection?.lastError ?? null;
   }
   async connect(input: ConnectChannelInput = {}) {
     this.assertOwner();
-    try { return await this.gateway.connect("wecom", { botId: input.botId, botSecret: input.secret }); }
-    finally { await this.syncConnection(); }
+    try { return await this.gateway.connect({ botId: input.botId, botSecret: input.secret }); }
+    finally { this.syncConnection(); }
   }
   async pollConnect(token: string) {
     this.assertOwner();
-    try { return await this.gateway.pollConnect("wecom", token); }
-    finally { await this.syncConnection(); }
+    try { return await this.gateway.pollConnect(token); }
+    finally { this.syncConnection(); }
   }
   async cancelPendingConnect(): Promise<void> {
-    await this.gateway.cancelPendingConnect("wecom");
-    await this.syncConnection();
+    this.gateway.cancelPendingConnect();
+    this.syncConnection();
   }
   async disconnect(): Promise<void> {
     this.assertOwner();
-    await this.gateway.disconnect("wecom");
-    await this.syncConnection();
+    await this.gateway.disconnect();
+    this.syncConnection();
   }
   override async start(): Promise<void> {
     this.assertOwner();
     if (!this.config.botId || !this.config.secret) throw Error("WeCom requires Bot ID and Secret.");
-    try { await this.gateway.connect("wecom", { botId: this.config.botId, botSecret: this.config.secret }, false); }
-    finally { await this.syncConnection(); }
+    try { await this.gateway.connect({ botId: this.config.botId, botSecret: this.config.secret }, false); }
+    finally { this.syncConnection(); }
   }
   override async stop(): Promise<void> {
     ++this.generation; this.running = false; this.connection = undefined;

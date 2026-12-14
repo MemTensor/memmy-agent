@@ -109,7 +109,12 @@ describe("WeCom full runtime integration review", () => {
     const pending = await admin.wecomLogin("start");
     expect(pending.status).toBe("pendingQr");
     expect((await admin.status()).connections).toEqual([]);
-    const connected = await admin.wecomLogin("poll", pending.pollToken);
+    const [connected, concurrent] = await Promise.all([
+      admin.wecomLogin("poll", pending.pollToken),
+      admin.wecomLogin("poll", pending.pollToken),
+    ]);
+    expect(concurrent).toEqual(connected);
+    expect(fetcher).toHaveBeenCalledTimes(2);
     expect(connected.status).toBe("connected");
     expect(JSON.stringify(connected)).not.toContain("scanned-secret");
     expect((await admin.status()).connections).toContainEqual(expect.objectContaining({ provider: "wecom", status: "connected", running: true }));
@@ -161,7 +166,20 @@ describe("WeCom full runtime integration review", () => {
     expect(target.channel.isRunning).toBe(false);
   });
 
-  it.each([{ botId: "partial" }, { secret: "partial" }, { botId: " ", secret: "secret" }])("validates manual credentials in the copied gateway: %j", async input => {
+  it("discards a superseded QR start after a manual connection has taken over", async () => {
+    let finish!: (value: Response) => void;
+    const fetcher = vi.fn<typeof fetch>(() => new Promise(resolve => { finish = resolve; }));
+    const { channel } = transport(undefined, {}, fetcher);
+    const pending = channel.connect();
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
+    await channel.connect({ botId: "manual-bot", secret: "manual-secret" });
+    finish(Response.json({ data: { scode: "late", auth_url: "https://work.weixin.qq.com/late" } }));
+    expect((await pending).status).toBe("expired");
+    expect(channel.connection?.status).toBe("connected");
+    expect(channel.config.botId).toBe("manual-bot");
+  });
+
+  it.each([{ botId: "partial" }, { secret: "partial" }, { botId: " ", secret: "secret" }])("validates manual credentials: %j", async input => {
     const target = transport();
     await expect(target.channel.connect(input)).rejects.toThrow(/botId|botSecret/);
     expect(target.channel.connection).toBeUndefined();

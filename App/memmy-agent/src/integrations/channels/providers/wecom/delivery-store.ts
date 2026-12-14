@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, w
 import path from "node:path";
 import { z } from "zod";
 import { createLocalCredentialEncryption } from "../../runtime/credential-encryption.js";
-import { StoredWecomReplySchema, type ImChannelStore, type StoredWecomReply } from "./reply-store.js";
-import type { ImOutboundMessage } from "../../runtime/gateway.js";
+import { StoredWecomReplySchema, type WecomReplyStore, type StoredWecomReply } from "./reply-store.js";
+import type { ImOutboundMessage } from "../../runtime/messages.js";
 
 const pendingSchema = z.object({
   key: z.string().min(1),
@@ -16,7 +16,7 @@ const pendingSchema = z.object({
 });
 
 /** Memmy's runtime owns its data directory; reuse MemMate's encrypted receipt format. */
-export class WecomDeliveryStore implements ImChannelStore {
+export class WecomDeliveryStore implements WecomReplyStore {
   private readonly encryption;
   private readonly directory: string;
   constructor(root: string, botId: string) {

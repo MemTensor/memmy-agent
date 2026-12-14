@@ -1,20 +1,9 @@
-import { remoteInboundMedia, type InboundMedia } from "../../transport/inbound-media.js";
+import type { ImAttachment, ImInboundMessage, ImOutboundMessage } from "../../runtime/messages.js";
+import { remoteInboundMedia } from "../../transport/inbound-media.js";
 import { sendDingTalkMessage } from "../../transport/message.js";
 const dynamicImport = (specifier: string): Promise<any> => import(specifier);
-export interface ImInboundMessage {
-  provider: "dingtalk"; runtimeChannel: "dingtalk"; chatId: string; conversationId?: string;
-  senderId?: string; senderName?: string; text: string; messageId?: string;
-  threadKey?: string; timestamp: string; metadata?: Record<string, unknown>;
-  media?: Array<{ url: string; type?: string; name?: string }>; raw?: unknown;
-}
-export interface ImOutboundMessage {
-  buttons?: string[][];
-  provider: "dingtalk"; chatId: string; conversationId?: string; text: string;
-  replyToMessageId?: string; threadKey?: string; metadata?: Record<string, unknown>;
-  media?: Array<{ url: string; type?: string; name?: string }>;
-}
 type Config = { clientId?: string; clientSecret?: string };
-type Inbound = (message: ImInboundMessage, download?: () => Promise<InboundMedia[]>) => Promise<void>;
+type Inbound = (message: ImInboundMessage, download?: () => Promise<ImAttachment[]>) => Promise<void>;
 class BaseConnector {
   protected active = false;
   constructor(protected readonly onInbound: Inbound, protected readonly fetchImpl: typeof fetch) {}

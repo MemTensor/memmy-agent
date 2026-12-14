@@ -4,13 +4,13 @@ import { randomUUID } from "node:crypto";
 import type { OutboundMessage, MessageBus } from "../../../../core/runtime-messages/index.js";
 import { getMediaDir } from "../../../../config/paths.js";
 import { BaseChannel } from "../../runtime/base-channel.js";
-import { DingTalkConnector, type ImInboundMessage } from "./connector.js";
+import { DingTalkConnector } from "./connector.js";
+import type { ImAttachment, ImInboundMessage } from "../../runtime/messages.js";
 import {
   checkMessageDelivery,
   guardedMessageFetch,
   withMessageDelivery,
 } from "../../transport/message.js";
-import type { InboundMedia } from "../../transport/inbound-media.js";
 
 /** DingTalk permission-error keywords for both API shapes: code/message and errcode/errmsg. */
 const DINGTALK_PERMISSION_PATTERN =
@@ -123,7 +123,7 @@ export class DingtalkChannel extends BaseChannel {
   }
   private async receive(
     message: ImInboundMessage,
-    download?: () => Promise<InboundMedia[]>,
+    download?: () => Promise<ImAttachment[]>,
   ): Promise<void> {
     // Apply Memmy's sender policy before fetching attachments or exposing them to the agent.
     if (!this.isAllowed(message.senderId ?? "")) return;

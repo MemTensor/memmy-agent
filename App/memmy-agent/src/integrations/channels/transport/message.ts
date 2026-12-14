@@ -9,7 +9,7 @@ import { lookup } from 'node:dns/promises';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import path from 'node:path';
-import type { ImOutboundMessage } from '../runtime/gateway.js';
+import type { ImOutboundMessage } from '../runtime/messages.js';
 export type DeliveryGuard = {
     assertCurrent(): void;
     signal?: AbortSignal;

@@ -4,7 +4,7 @@ import { sendWeixinMedia } from "./message.js";
 import { ImTextStreams } from "../runtime/text-stream.js";
 import { FeishuMessageFormat, markdownToTelegramHtml } from "./message-format.js";
 import { authorizeMessageNetwork, checkMessageDelivery, sendTelegramMessage, sendDiscordMessage, sendFeishuMessage } from "./message.js";
-import type { ImOutboundMessage } from "../runtime/gateway.js";
+import type { ImOutboundMessage } from "../runtime/messages.js";
 
 type Config = { token?: string; inlineKeyboards?: boolean; domain?: string };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);

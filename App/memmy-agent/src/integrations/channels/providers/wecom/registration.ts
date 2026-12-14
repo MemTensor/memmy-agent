@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import QRCode from "qrcode";
 
-type Credentials = { botId: string; botSecret: string };
-type Session = { token: string; code: string; expiresAt: number; nextPollAt: number; controller: AbortController; qrCodeDataUrl: string; credentials?: Credentials };
+export type WecomCredentials = { botId: string; botSecret: string };
+type Session = { token: string; code: string; expiresAt: number; nextPollAt: number; controller: AbortController; qrCodeDataUrl: string; credentials?: WecomCredentials };
 
 /** Official QR protocol, pinned to WecomTeam/wecom-cli 1d48b6c9 (auth/qrcode.rs).
  * The application owns the returned credentials; they never pass through the renderer.

@@ -10,7 +10,7 @@ export const StoredWecomReplySchema = z.object({
 });
 export type StoredWecomReply = z.infer<typeof StoredWecomReplySchema>;
 
-export interface ImChannelStore {
+export interface WecomReplyStore {
   loadWecomReply(turnKey: string): StoredWecomReply | undefined;
   saveWecomReply(turnKey: string, reply: StoredWecomReply): void;
 }
