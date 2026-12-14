@@ -205,14 +205,19 @@ describe("Windows updater identity and exact version checks", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
-  it("runs verification before quit and before the detached helper starts an installer", () => {
+  it("verifies the package and confirms this helper's handoff before scheduling quit", () => {
     const main = readFileSync(new URL("../src/main/main.ts", import.meta.url), "utf8");
     const installStart = main.indexOf("async function installWindowsUpdateInBackground(");
     const installEnd = main.indexOf("function createWindowsUpdateInstallScript(", installStart);
     const installBody = main.slice(installStart, installEnd);
     expect(installBody.indexOf("await validateWindowsDownloadedUpdate(")).toBeLessThan(installBody.indexOf("spawn(windowsUpdatePowerShellExecutable()"));
     expect(installBody.indexOf("await validateWindowsDownloadedUpdate(")).toBeLessThan(installBody.indexOf("scheduleQuitForManualUpdateInstall()"));
-    expect(installBody.indexOf("await waitForWindowsUpdateLauncher(helper)")).toBeLessThan(installBody.indexOf("scheduleQuitForManualUpdateInstall()"));
+    const ready = installBody.indexOf("await waitForWindowsUpdateLauncher(launcher, readyPath)");
+    const accepted = installBody.indexOf('await rename(readyPath, `${readyPath}.accepted`)');
+    expect(ready).toBeGreaterThan(installBody.indexOf("spawn(windowsUpdatePowerShellExecutable()"));
+    expect(accepted).toBeGreaterThan(ready);
+    expect(installBody.indexOf("scheduleQuitForManualUpdateInstall()")).toBeGreaterThan(accepted);
+    expect(installBody).not.toMatch(/detached:\s*true/);
     const scriptBody = main.slice(installEnd, main.indexOf("function shouldQuitForManualUpdateInstall(", installEnd));
     expect(scriptBody.indexOf("Assert-MemmyUpdateInstaller $Installer")).toBeLessThan(scriptBody.indexOf("Start-Process -FilePath $Installer"));
     expect(scriptBody).toContain("Test-MemmyExactUpdateVersion $actual $MemmyVerifiedUpdateVersion");
