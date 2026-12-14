@@ -57,13 +57,15 @@ export function responsesState(value: any, scope?: string): ResponsesState | nul
     ? value : null;
 }
 
-export function rejectsProtocol(error: any, responses: boolean): boolean {
+export function rejectsProtocol(error: any, responses: boolean, model: string): boolean {
   const status = Number(error?.status ?? error?.statusCode ?? error?.response?.status ?? error?.response?.statusCode);
   if (![400, 404, 422].includes(status)) return false;
   let payload = error?.body ?? error?.error ?? error?.doc ?? error?.response?.text ?? error?.message ?? "";
   if (typeof payload === "string") { try { payload = JSON.parse(payload); } catch { /* Plain route errors. */ } }
-  const message = String(payload?.error?.message ?? payload?.message ?? payload?.error ?? payload)
-    .toLowerCase().replace(/[`"']/g, " ").replace(/\s+/g, " ");
+  const detail = String(payload?.error?.message ?? payload?.message ?? payload?.error ?? payload).trim();
+  // Some gateways reject the model on Responses even though their Chat route serves it.
+  if (responses && status === 400 && (detail === `Unsupported model: ${model}.` || detail === `Unsupported model: ${model}`)) return true;
+  const message = detail.toLowerCase().replace(/[`"']/g, " ").replace(/\s+/g, " ");
   if (/do not use|don t use/.test(message)) return false;
   if (!responses) {
     return message.includes("/chat/completions") && /not supported|unsupported|not compatible/.test(message)

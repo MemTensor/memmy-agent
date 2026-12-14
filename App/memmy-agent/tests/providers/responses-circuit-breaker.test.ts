@@ -65,6 +65,23 @@ describe("Responses first with verified Chat exceptions", () => {
     expect(p.client.chat.completions.create.mock.calls[0][0].reasoning_effort).toBe("high");
   });
 
+  it("recovers a Chat-only model when Responses rejects the exact requested ID", async () => {
+    const model = "MiniMax/MiniMax-M4";
+    const p = provider("openai", model);
+    p.client.responses.create.mockRejectedValue(rejected(400, `Unsupported model: ${model}.`));
+    p.client.chat.completions.create.mockImplementation(() => stream([
+      { choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] },
+    ]));
+    expect((await p.chatStream(args)).content).toBe("OK");
+    expect((await p.chatStream(args)).content).toBe("OK");
+    expect(p.client.responses.create).toHaveBeenCalledOnce();
+    expect(p.client.chat.completions.create).toHaveBeenCalledTimes(2);
+    expect(p.client.chat.completions.create.mock.calls[0][0].model).toBe(model);
+
+    await p.chatStream({ ...args, model: "another-model" });
+    expect(p.client.chat.completions.create).toHaveBeenCalledTimes(2);
+  });
+
   it("preserves explicit reasoning none on the Chat fallback", async () => {
     const p = provider(); p.client.responses.create.mockRejectedValue(rejected());
     await p.chat({ ...args, reasoningEffort: "none" });
@@ -218,6 +235,6 @@ describe("bounded fixed-expiry exception cache", () => {
     expect(first).toMatch(/^[a-f0-9]{64}$/);
   });
   it.each(["/v1/responses-disabled is not supported", "Unknown parameter tools for Responses API", "Do not use /v1/responses it is not supported", "Not found"])("rejects ambiguous evidence: %s", message => {
-    expect(rejectsProtocol(rejected(404, message), true)).toBe(false);
+    expect(rejectsProtocol(rejected(404, message), true, "unknown-model")).toBe(false);
   });
 });

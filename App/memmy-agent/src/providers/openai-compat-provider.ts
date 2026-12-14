@@ -794,7 +794,8 @@ export class OpenAICompatProvider extends LLMProvider {
       } catch (error) {
         SitModelAttempt.current(args)?.error(error);
         if (isProviderAbortError(error)) throw error;
-        if (automatic && !chatOnlyParameters && !pinned && !attempt.accepted && index === 0 && !args.signal?.aborted && rejectsProtocol(error, useResponses)) {
+        if (automatic && !chatOnlyParameters && !pinned && !attempt.accepted && index === 0 && !args.signal?.aborted
+          && rejectsProtocol(error, useResponses, this.normalizeModel(args.model ?? this.defaultModel))) {
           if (!useResponses) chatExceptions.forget(key);
           useResponses = !useResponses;
           continue;
