@@ -1,3 +1,4 @@
+import { useMemoryStartup } from "./use-memory-startup.js";
 import {usePanelStats} from "./use-panel-stats.js";
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { PanelOverviewOutput } from "@memmy/local-api-contracts";
@@ -63,6 +64,15 @@ export function loadOverviewData(client: MemoryRuntimeClient): Promise<PanelOver
 }
 
 export function OverviewSubPage(props: OverviewSubPageProps) {
+  const startup = useMemoryStartup();
+  if (startup.blocked) {
+    return <OverviewSubPageView state={startup.failed ? { status: "error", message: startup.message } : { status: "loading" }}
+      loadingMessage={startup.message} onNavigate={props.onNavigate} />;
+  }
+  return <LoadedOverview {...props} />;
+}
+
+function LoadedOverview(props: OverviewSubPageProps) {
   const { t } = useTranslation();
   const {state}=usePanelStats<PanelOverviewOutput>(props.client,"overview",()=>{if(!props.client)throw new Error(t("memory.clientNotReady"));return loadOverviewData(props.client);});
 
@@ -71,6 +81,7 @@ export function OverviewSubPage(props: OverviewSubPageProps) {
 
 export function OverviewSubPageView(props: {
   state: RemoteData<PanelOverviewOutput>;
+  loadingMessage?: string;
   onNavigate: (page: OverviewCountTargetPage) => void;
 }) {
   const { t } = useTranslation();
@@ -84,7 +95,7 @@ export function OverviewSubPageView(props: {
         </h3>
       </header>
 
-      {props.state.status === "loading" && <StateBox message={t("memory.overview.loading")} />}
+      {props.state.status === "loading" && <StateBox message={props.loadingMessage ?? t("memory.overview.loading")} />}
       {props.state.status === "error" && <StateBox message={props.state.message} tone="error" />}
       {props.state.status === "ready" && <OverviewContent data={props.state.data} onNavigate={props.onNavigate} />}
     </section>
