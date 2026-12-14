@@ -1,9 +1,12 @@
+import { officeProviders } from "../../../src/integrations/office/providers/index.js";
+import { parseOfficeAuthorization, parseOfficeJson } from "../../../src/integrations/office/cli-output.js";
+import type { OfficeChannelConfig } from "../../../src/integrations/office/provider.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { OfficeIntegrations, type OfficeChannelConfig } from "../../../src/integrations/office/service.js";
-import { compatibleOfficeVersion, ensureOfficeRuntime, OFFICE_CLI_ADAPTERS, officeProcessEnvironment, parseOfficeAuthorization, parseOfficeJson, runOfficeProcess, type OfficeRun, type OfficeRunOptions } from "../../../src/integrations/office/cli-runtime.js";
+import { OfficeIntegrations } from "../../../src/integrations/office/service.js";
+import { compatibleOfficeVersion, ensureOfficeRuntime, officeProcessEnvironment, runOfficeProcess, type OfficeRun, type OfficeRunOptions } from "../../../src/integrations/office/cli-runtime.js";
 import type { OfficeProvider } from "@memmy/local-api-contracts";
 
 const temporary: string[] = [], services: OfficeIntegrations[] = [];
@@ -18,7 +21,7 @@ async function fixture(provider: OfficeProvider, override?: OfficeRun) {
   const run: OfficeRun = async (executable, args, options) => {
     calls.push({ args, options });
     if (override) return override(executable, args, options);
-    if (args[0] === "--version") return { ...ok, stdout: OFFICE_CLI_ADAPTERS[provider].name + " " + OFFICE_CLI_ADAPTERS[provider].version };
+    if (args[0] === "--version") return { ...ok, stdout: officeProviders[provider].cli.name + " " + officeProviders[provider].cli.version };
     if (args[0] === "config") { await writeFile(path.join(options.cwd, "config.json"), JSON.stringify({ fixture: true })); return ok; }
     if (provider === "feishu") {
       if (args.includes("--no-wait")) return json({ device_code: "private-device-code", verification_url: "https://accounts.feishu.cn/oauth/device?user_code=public-code", expires_in: 600 });
@@ -34,13 +37,38 @@ async function fixture(provider: OfficeProvider, override?: OfficeRun) {
     }
     throw new Error("Unexpected fixture command: " + args.join(" "));
   };
-  const runtime = { executable: path.join(root, "official-cli"), version: OFFICE_CLI_ADAPTERS[provider].version, skillsDirectory: path.join(root, "official-skills") };
+  const runtime = { executable: path.join(root, "official-cli"), version: officeProviders[provider].cli.version, skillsDirectory: path.join(root, "official-skills") };
   const ensureRuntime = vi.fn(async () => { await mkdir(runtime.skillsDirectory, { recursive: true }); return runtime; });
   const make = () => { const service = new OfficeIntegrations({ getStateDirectory: () => root, getChannelConfig: value => value === provider ? channel : null, ensureRuntime, run }); services.push(service); return service; };
   return { root, make, run, calls, ensureRuntime, setChannel(value: OfficeChannelConfig | null) { channel = value; } };
 }
 
 describe("employee-scoped Office CLI lifecycle", () => {
+  it.each([
+    { provider: "wecom", fingerprint: "a6d67f93722ea8217ea61858", cliName: "wecom-cli", version: "1.3.4", accountId: "bot-a", profile: undefined },
+    { provider: "dingtalk", fingerprint: "4854b45b602674df599410f2", cliName: "dws", version: "1.0.67", accountId: "corp-a:user-a", profile: "corp-a:user-a" },
+    { provider: "feishu", fingerprint: "8d6c6e7c2464bd398259f563", cliName: "lark-cli", version: "1.0.99", accountId: "user-a", profile: "memmate" },
+  ] as const)("reuses a saved $provider installation and identity after upgrading", async ({ provider, fingerprint, cliName, version, accountId, profile }) => {
+    const f = await fixture(provider);
+    // These are the persisted account keys for this fixture before provider extraction.
+    const account = path.join(f.root, "office-integrations", "accounts", provider, fingerprint);
+    await mkdir(account, { recursive: true });
+    await writeFile(path.join(account, "integration.json"), JSON.stringify({
+      state: { provider, status: "disabled", cliName, version },
+      runtime: { executable: path.join(f.root, cliName), version, skillsDirectory: path.join(f.root, "official-skills") },
+      authorized: true, accountId, profile,
+    }));
+    const service = f.make();
+    expect((await service.getState(provider)).status).toBe("disabled");
+    expect((await service.getEngineBinding()).commands).toEqual([]);
+    await service.start(provider);
+    await expect.poll(async () => (await service.getState(provider)).status).toBe("ready");
+    const binding = await service.getEngineBinding();
+    expect(binding.commands.map(command => command.provider)).toEqual([provider]);
+    expect(f.ensureRuntime).not.toHaveBeenCalled();
+    expect(f.calls.some(({ args }) => args.includes("init") || args.includes("login"))).toBe(false);
+  });
+
   it("keeps a previously connected DingTalk identity when a recommended permission adjustment is cancelled", async () => {
     const f = await fixture("dingtalk"); let logins = 0;
     const service = new OfficeIntegrations({ getStateDirectory: () => f.root, getChannelConfig: () => ({ clientId: "ding-app", clientSecret: "secret" }), ensureRuntime: f.ensureRuntime,
@@ -340,7 +368,7 @@ describe("employee-scoped Office CLI lifecycle", () => {
 
 describe("CLI installation and process isolation", () => {
   it("uses a compatible already installed binary without downloading or mutating global Skills", async () => {
-    const root = await directory(), adapter = OFFICE_CLI_ADAPTERS.feishu;
+    const root = await directory(), adapter = officeProviders.feishu.cli;
     const managed = path.join(root, "runtimes", "feishu", adapter.version, `${process.platform}-${process.arch}`, "lark-cli");
     await mkdir(path.dirname(managed), { recursive: true }); await writeFile(managed, "fixture");
     const skillsDirectory = path.join(root, "skills", "feishu", adapter.version); await mkdir(skillsDirectory, { recursive: true }); await writeFile(path.join(skillsDirectory, ".installed"), "fixture");
@@ -387,14 +415,14 @@ describe("CLI installation and process isolation", () => {
   it("parses both supported DingTalk presentation formats and prefers the complete URL", () => {
     const manual = "https://login.dingtalk.com/oauth/device", complete = manual + "?user_code=ABCD1234";
     const boxed = `╭────╮\n│ 链接: ${manual} │\n│ 授权码: \u001b[33mABCD1234\u001b[0m │\n│ ${complete} │\n│ 授权码将在 900 秒后过期。 │\n╰────╯`;
-    expect(parseOfficeAuthorization("dingtalk", boxed)).toEqual({ url: complete, userCode: "ABCD1234", expiresIn: 900 });
-    expect(parseOfficeAuthorization("dingtalk", `Authorization code: ABCD-1234\n${complete}\n${manual}\nCode expires in 300 seconds`)).toEqual({ url: complete, userCode: "ABCD-1234", expiresIn: 300 });
-    expect(parseOfficeAuthorization("dingtalk", JSON.stringify({ verification_uri: manual, device_code: "private-device-token" })).userCode).toBeUndefined();
-    expect(parseOfficeAuthorization("dingtalk", manual + "?device_code=private-device-token").url).toBeUndefined();
-    expect(parseOfficeAuthorization("dingtalk", "https://fixture-user@login.dingtalk.com/oauth/device").url).toBeUndefined();
-    expect(parseOfficeAuthorization("dingtalk", manual + "?access_token=private-access").url).toBeUndefined();
+    expect(parseOfficeAuthorization(officeProviders.dingtalk.authorizationLinks, boxed)).toEqual({ url: complete, userCode: "ABCD1234", expiresIn: 900 });
+    expect(parseOfficeAuthorization(officeProviders.dingtalk.authorizationLinks, `Authorization code: ABCD-1234\n${complete}\n${manual}\nCode expires in 300 seconds`)).toEqual({ url: complete, userCode: "ABCD-1234", expiresIn: 300 });
+    expect(parseOfficeAuthorization(officeProviders.dingtalk.authorizationLinks, JSON.stringify({ verification_uri: manual, device_code: "private-device-token" })).userCode).toBeUndefined();
+    expect(parseOfficeAuthorization(officeProviders.dingtalk.authorizationLinks, manual + "?device_code=private-device-token").url).toBeUndefined();
+    expect(parseOfficeAuthorization(officeProviders.dingtalk.authorizationLinks, "https://fixture-user@login.dingtalk.com/oauth/device").url).toBeUndefined();
+    expect(parseOfficeAuthorization(officeProviders.dingtalk.authorizationLinks, manual + "?access_token=private-access").url).toBeUndefined();
     const permissionUrl = "https://mcp.dingtalk.com/fe/old?hash=public#/personalAuthorization?flowId=public-flow&userCode=EFGH5678";
-    expect(parseOfficeAuthorization("dingtalk", `${complete}\n授权码: ABCD1234\n授权码将在 900 秒后过期。\n授权链接: ${permissionUrl}\n等待用户授权`)).toEqual({ url: permissionUrl, userCode: "EFGH5678", stage: "permissions" });
+    expect(parseOfficeAuthorization(officeProviders.dingtalk.authorizationLinks, `${complete}\n授权码: ABCD1234\n授权码将在 900 秒后过期。\n授权链接: ${permissionUrl}\n等待用户授权`)).toEqual({ url: permissionUrl, userCode: "EFGH5678", stage: "permissions" });
   });
   it("keeps version compatibility bounded and parses JSON without assuming a shared CLI envelope", () => {
     expect(compatibleOfficeVersion("feishu", "1.0.96")).toBe(true); expect(compatibleOfficeVersion("feishu", "1.1.0")).toBe(false);

@@ -1,22 +1,17 @@
+import { officeProviders } from "./providers/index.js";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, copyFile, cp, mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { OfficeProvider } from "@memmy/local-api-contracts";
+import type { OfficeRunResult } from "./provider.js";
 
-export type OfficeRunResult = { code: number; stdout: string; stderr: string };
 export type OfficeRunOptions = {
   cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal; stdin?: string; timeoutMs?: number;
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;
 };
 export type OfficeRun = (executable: string, args: string[], options: OfficeRunOptions) => Promise<OfficeRunResult>;
-export const OFFICE_CLI_ADAPTERS = {
-  feishu: { name: "lark-cli", version: "1.0.99", minimum: "1.0.96", repo: "larksuite/cli", skillsRef: "v1.0.99", skillsFolder: "skills" },
-  dingtalk: { name: "dws", version: "1.0.67", minimum: "1.0.61", repo: "DingTalk-Real-AI/dingtalk-workspace-cli", skillsRef: "v1.0.67", skillsFolder: "skills/multi" },
-  wecom: { name: "wecom-cli", version: "1.3.4", minimum: "1.3.4", repo: "WecomTeam/wecom-cli", skillsRef: "1d48b6c9ecd1b4897c4bf728d564bfda1d62fbde", skillsFolder: "skills" }
-} as const;
-
 /** No shell, bounded output, and an abort which waits for the child to finish. */
 export const runOfficeProcess: OfficeRun = (executable, args, options) => new Promise((resolve, reject) => {
   options.signal?.throwIfAborted();
@@ -73,12 +68,10 @@ export const runOfficeProcess: OfficeRun = (executable, args, options) => new Pr
 export function cliVersion(text: string): string | undefined { return text.match(/\b(?:v)?(\d+\.\d+\.\d+)(?:\b|[-+])/i)?.[1]; }
 function compare(a: string, b: string) { const x = a.split(".").map(Number), y = b.split(".").map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i]! - y[i]!; return 0; }
 export function compatibleOfficeVersion(provider: OfficeProvider, version: string) {
-  const adapter = OFFICE_CLI_ADAPTERS[provider]; return compare(version, adapter.minimum) >= 0 && compare(version, adapter.version) <= 0;
+  const adapter = officeProviders[provider].cli; return compare(version, adapter.minimum) >= 0 && compare(version, adapter.version) <= 0;
 }
 export function isolatedOfficeEnvironment(provider: OfficeProvider, directory: string): Record<string, string> {
-  if (provider === "feishu") return { LARKSUITE_CLI_CONFIG_DIR: directory, LARKSUITE_CLI_PROFILE: "memmate", LARKSUITE_CLI_DEFAULT_AS: "user", LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1" };
-  if (provider === "dingtalk") return { DWS_CONFIG_DIR: directory, DWS_KEYCHAIN_DIR: path.join(directory, "keychain"), DWS_AGENT_PRODUCT: "MemMate" };
-  return { WECOM_CLI_CONFIG_DIR: directory, WECOM_CLI_LOG_LEVEL: "warn" };
+  return officeProviders[provider].environment(directory);
 }
 /** Never inherit another Agent's app/token, sidecar, workspace or endpoint overrides. */
 export function officeProcessEnvironment(provider: OfficeProvider, directory: string): NodeJS.ProcessEnv {
@@ -88,55 +81,6 @@ export function officeProcessEnvironment(provider: OfficeProvider, directory: st
 }
 const wrapperClearedEnvironment = ["LARKSUITE_CLI_APP_ID", "LARKSUITE_CLI_APP_SECRET", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "LARKSUITE_CLI_TENANT_ACCESS_TOKEN", "LARKSUITE_CLI_AUTH_PROXY", "LARKSUITE_CLI_PROXY_KEY", "LARKSUITE_CLI_STRICT_MODE", "LARKSUITE_CLI_BRAND", "LARKSUITE_CLI_PROFILE", "LARKSUITE_CLI_DEFAULT_AS", "DWS_CLIENT_ID", "DWS_CLIENT_SECRET", "DWS_KEYCHAIN_TEST_NAMESPACE", "DWS_DISABLE_KEYCHAIN", "DWS_CHANNEL", "DINGTALK_DWS_AGENTCODE", "WECOM_CLI_ACCESS_TOKEN", "WECOM_CLI_BASE_URL", "WECOM_CLI_AUTH_ENDPOINT", "WECOM_CLI_ADDITIONAL_HEADERS", "OPENCLAW_HOME", "HERMES_HOME", "LARK_CHANNEL"];
 export function shellQuote(value: string) { return "'" + value.replace(/'/g, "'\\''") + "'"; }
-export function parseOfficeJson(output: string): any {
-  const clean = output.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "").trim();
-  try { return JSON.parse(clean); } catch {}
-  const lines = clean.split(/\r?\n/); let result: unknown;
-  for (let i = 0; i < lines.length; i++) {
-    if (!/^[\[{]/.test(lines[i]!.trim())) continue;
-    for (let j = i + 1; j <= lines.length; j++) try { result = JSON.parse(lines.slice(i, j).join("\n")); i = j - 1; break; } catch {}
-  }
-  return result;
-}
-export function structuredString(value: any, keys: string[]): string | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  for (const key of keys) if (typeof value[key] === "string" && value[key]) return value[key];
-  for (const child of Object.values(value)) { const found = structuredString(child, keys); if (found) return found; }
-}
-
-/** Only public device-flow presentation data; private device_code is intentionally excluded. */
-export function parseOfficeAuthorization(provider: OfficeProvider, output: string): { url?: string; userCode?: string; expiresIn?: number; stage?: "permissions" } {
-  const clean = output.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
-  const parsed = parseOfficeJson(clean);
-  const complete = structuredString(parsed, ["verification_uri_complete", "verificationUriComplete"]);
-  const fallback = structuredString(parsed, ["verification_url", "verification_uri", "verificationUri", "authorization_url", "auth_url"]);
-  const candidates = [...(complete ? [complete] : []), ...(fallback ? [fallback] : []), ...(clean.match(/https:\/\/[^\s<>"'\u001b\u2500-\u257f]+/g) ?? [])];
-  const links: Array<{ value: string; url: URL }> = [];
-  for (const value of [...new Set(candidates)]) try {
-    const url = new URL(value);
-    const allowed = provider === "feishu" ? /(^|\.)(feishu\.cn|larksuite\.com|larkoffice\.com)$/ : provider === "dingtalk" ? /(^|\.)dingtalk\.(com|io)$/ : /(^|\.)(work\.weixin\.qq\.com|work\.weixin\.com|wecom\.qq\.com)$/;
-    const privateParameter = [...url.searchParams.keys()].some(key => ["devicecode", "accesstoken", "refreshtoken", "clientsecret", "appsecret", "secret", "token"].includes(key.replace(/[-_]/g, "").toLowerCase()));
-    if (url.protocol === "https:" && !url.username && !url.password && !privateParameter && allowed.test(url.hostname) && !/\/document\/|\/help2\//.test(url.pathname)) links.push({ value, url });
-  } catch {}
-  // DWS 1.0.61 prints the manual URL before the complete URL; the complete one must win.
-  // DWS emits a second, separate PAT consent URL after account login. Never keep showing the earlier device QR.
-  const decodeFragment = (hash: string) => { try { return decodeURIComponent(hash); } catch { return hash; } };
-  const permissionLink = provider === "dingtalk" ? links.filter(item => /personalAuthorization/i.test(decodeFragment(item.url.hash)) || /\/personalAuthorization(?:\/|$)/i.test(item.url.pathname)).at(-1) : undefined;
-  const link = permissionLink ?? links.find(item => item.value === complete) ?? links.find(item => item.url.searchParams.has("user_code") || item.url.searchParams.has("userCode")) ?? links[0];
-  if (permissionLink) {
-    const fragment = decodeFragment(permissionLink.url.hash);
-    const query = new URLSearchParams(fragment.slice(fragment.indexOf("?") + 1));
-    return { url: permissionLink.value, userCode: permissionLink.url.searchParams.get("userCode") ?? query.get("userCode") ?? undefined, stage: "permissions" };
-  }
-  const publicCode = structuredString(parsed, ["user_code", "userCode"])
-    ?? clean.match(/(?:授权码|User\s+code|Authorization\s+code)\s*[:：]\s*([A-Za-z0-9]{4}-[A-Za-z0-9]{4}|[A-Za-z0-9]{8})(?=$|[^A-Za-z0-9-])/im)?.[1]
-    ?? link?.url.searchParams.get("user_code") ?? link?.url.searchParams.get("userCode") ?? undefined;
-  const number = parsed?.expires_in ?? parsed?.expiresIn ?? parsed?.data?.expires_in ?? parsed?.data?.expiresIn;
-  const countdown = clean.match(/授权码将在\s*(\d+)\s*秒|(?:code\s+)?expires?\s+in\s+(\d+)\s+seconds?/i);
-  const expiresIn = typeof number === "number" && Number.isFinite(number) && number > 0 ? number : countdown ? Number(countdown[1] ?? countdown[2]) : undefined;
-  return { url: link?.value, userCode: publicCode, expiresIn };
-}
-
 type RuntimeOptions = { root: string; provider: OfficeProvider; fetchImpl: typeof fetch; run: OfficeRun; signal: AbortSignal; platform?: NodeJS.Platform; arch?: string };
 export type InstalledOfficeRuntime = { executable: string; version: string; skillsDirectory: string };
 async function isFile(file: string) { try { return (await stat(file)).isFile(); } catch { return false; } }
@@ -166,9 +110,9 @@ async function unpack(options: RuntimeOptions, archive: string, destination: str
 
 /** Fixed official release, verified archive, atomic install. It never runs an installer targeting global Agent homes. */
 export async function ensureOfficeRuntime(options: RuntimeOptions): Promise<InstalledOfficeRuntime> {
-  const { provider, root, run, signal } = options, adapter = OFFICE_CLI_ADAPTERS[provider];
+  const { provider, root, run, signal } = options, adapter = officeProviders[provider].cli;
   const platform = options.platform ?? process.platform, arch = options.arch ?? process.arch;
-  if (!["darwin", "linux", "win32"].includes(platform) || !["x64", "arm64"].includes(arch) || (provider === "wecom" && platform === "win32" && arch !== "x64")) throw new Error("This CLI is not available for this platform and architecture");
+  if (!["darwin", "linux", "win32"].includes(platform) || !["x64", "arm64"].includes(arch) || (!adapter.supportsWindowsArm64 && platform === "win32" && arch !== "x64")) throw new Error("This CLI is not available for this platform and architecture");
   const executableName = adapter.name + (platform === "win32" ? ".exe" : "");
   const runtimeDir = path.join(root, "runtimes", provider, adapter.version, `${platform}-${arch}`);
   const managed = path.join(runtimeDir, executableName);
@@ -188,9 +132,9 @@ export async function ensureOfficeRuntime(options: RuntimeOptions): Promise<Inst
   if (!executable) {
     const staging = path.join(root, ".install-" + randomUUID()); await mkdir(staging, { recursive: true, mode: 0o700 });
     try {
-      const archive = path.join(staging, platform === "win32" && provider !== "wecom" ? "cli.zip" : "cli.tar.gz");
-      if (provider === "wecom") {
-        const packageName = `@wecom/cli-${platform}-${arch}`;
+      const archive = path.join(staging, platform === "win32" && adapter.source.kind === "github" ? "cli.zip" : "cli.tar.gz");
+      if (adapter.source.kind === "npm") {
+        const packageName = `${adapter.source.packagePrefix}-${platform}-${arch}`;
         const response = await options.fetchImpl(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/${adapter.version}`, { signal });
         if (!response.ok) throw new Error(`CLI package metadata unavailable (${response.status})`);
         const metadata = await response.json() as any;
@@ -200,7 +144,7 @@ export async function ensureOfficeRuntime(options: RuntimeOptions): Promise<Inst
         if (!integrity || createHash("sha512").update(body).digest("base64") !== integrity) throw new Error("CLI archive checksum mismatch");
       } else {
         const osName = platform === "win32" ? "windows" : platform, cpu = arch === "x64" ? "amd64" : arch;
-        const asset = `${adapter.name}${provider === "feishu" ? "-" + adapter.version : ""}-${osName}-${cpu}.${platform === "win32" ? "zip" : "tar.gz"}`;
+        const asset = `${adapter.name}${adapter.source.versionInFilename ? "-" + adapter.version : ""}-${osName}-${cpu}.${platform === "win32" ? "zip" : "tar.gz"}`;
         const base = `https://github.com/${adapter.repo}/releases/download/v${adapter.version}`;
         const checks = await options.fetchImpl(`${base}/checksums.txt`, { signal });
         if (!checks.ok) throw new Error("Official CLI checksum list unavailable");
@@ -223,7 +167,7 @@ export async function ensureOfficeRuntime(options: RuntimeOptions): Promise<Inst
   if (!await isFile(path.join(skillsDirectory, ".installed"))) {
     const staging = path.join(root, ".skills-" + randomUUID()); await mkdir(staging, { recursive: true, mode: 0o700 });
     try {
-      const ref = provider === "wecom" ? adapter.skillsRef : `v${version}`;
+      const ref = adapter.skillsRef ?? `v${version}`;
       const archive = path.join(staging, "skills.tar.gz");
       await downloaded(options, `https://codeload.github.com/${adapter.repo}/tar.gz/${ref}`, archive);
       const expanded = path.join(staging, "expanded"); await unpack(options, archive, expanded);
@@ -240,7 +184,7 @@ export async function ensureOfficeRuntime(options: RuntimeOptions): Promise<Inst
 
 export async function writeOfficeWrapper(root: string, provider: OfficeProvider, executable: string, environment: Record<string, string>, profile?: string) {
   const directory = path.join(root, "bin"); await mkdir(directory, { recursive: true, mode: 0o700 });
-  const name = OFFICE_CLI_ADAPTERS[provider].name;
+  const name = officeProviders[provider].cli.name;
   const wrapper = path.join(directory, name + (process.platform === "win32" ? ".cmd" : ""));
   const args = profile ? ["--profile", profile] : [];
   if (process.platform === "win32") {
