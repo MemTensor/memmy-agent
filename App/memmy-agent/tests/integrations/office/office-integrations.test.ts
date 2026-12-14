@@ -234,6 +234,43 @@ describe("employee-scoped Office CLI lifecycle", () => {
     expect(f.calls.filter(call => call.args.includes("login"))).toHaveLength(1);
     expect((await service.getEngineBinding()).commands).toHaveLength(1);
   });
+  it.each(["disable", "change account"] as const)("drops a stale Agent binding after %s during lookup", async action => {
+    const f = await fixture("dingtalk");
+    let clientId = "ding-app";
+    let reachedLastProvider!: () => void;
+    let resumeLookup!: () => void;
+    const reached = new Promise<void>(resolve => { reachedLastProvider = resolve; });
+    const paused = new Promise<void>(resolve => { resumeLookup = resolve; });
+    const service = new OfficeIntegrations({
+      getStateDirectory: () => f.root,
+      getChannelConfig: async provider => {
+        if (provider === "wecom") {
+          reachedLastProvider();
+          await paused;
+        }
+        return provider === "dingtalk" ? { clientId, clientSecret: "test-secret" } : null;
+      },
+      run: f.run,
+      ensureRuntime: f.ensureRuntime,
+    });
+    services.push(service);
+    await service.start("dingtalk");
+    await expect.poll(async () => (await service.getState("dingtalk")).status).toBe("ready");
+
+    const binding = service.getEngineBinding();
+    await reached;
+    try {
+      if (action === "disable") {
+        await service.disable("dingtalk");
+      } else {
+        clientId = "different-ding-app";
+        await service.start("dingtalk");
+      }
+    } finally {
+      resumeLookup();
+    }
+    expect((await binding).commands).toEqual([]);
+  });
   it("keeps missing Feishu write scopes partial and requests incremental authorization on explicit retry", async () => {
     const f = await fixture("feishu");
     const service = new OfficeIntegrations({ getStateDirectory: () => f.root, getChannelConfig: () => ({ appId: "app-a", appSecret: "never-render-app-secret" }), ensureRuntime: f.ensureRuntime, run: async (executable, args, options) => {

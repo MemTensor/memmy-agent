@@ -636,11 +636,14 @@ export class OfficeIntegrations {
   }
   async getEngineBinding(): Promise<OfficeEngineBinding> {
     if (this.disposed) return buildOfficeBinding([]);
-    const verified: VerifiedOfficeCommand[] = [];
+    const verified: Array<VerifiedOfficeCommand & { isCurrent(): boolean }> = [];
     for (const provider of officeProviderIds) {
       const entry = await this.entry(provider);
-      if (!active(entry.state) || !entry.authorized || !entry.runtime || !entry.lastCheckedAt)
-        continue;
+      const { state, runtime } = entry;
+      if (!active(state) || !entry.authorized || !runtime || !entry.lastCheckedAt) continue;
+      const selectionKey = `${entry.root}:${provider}`;
+      const selection = this.selections.get(selectionKey);
+      if ((await selection)?.fingerprint !== entry.fingerprint) continue;
       const adapter = officeProviders[provider];
       if (
         adapter.externalAuthorization &&
@@ -649,22 +652,28 @@ export class OfficeIntegrations {
       )
         continue;
       const environment = isolatedOfficeEnvironment(provider, entry.directory);
-      const wrapper = (entry.wrapper ??= await writeOfficeWrapper(
-        entry.directory,
-        provider,
-        entry.runtime.executable,
-        environment,
-        adapter.pinProfile ? entry.profile : undefined,
-      ));
+      const wrapper =
+        entry.wrapper ??
+        (await writeOfficeWrapper(
+          entry.directory,
+          provider,
+          runtime.executable,
+          environment,
+          adapter.pinProfile ? entry.profile : undefined,
+        ));
+      if (entry.state !== state) continue;
+      entry.wrapper = wrapper;
       verified.push({
         provider,
-        state: entry.state,
+        state,
         wrapper,
-        skillsDirectory: entry.runtime.skillsDirectory,
+        skillsDirectory: runtime.skillsDirectory,
         environment,
+        isCurrent: () => entry.state === state && this.selections.get(selectionKey) === selection,
       });
     }
-    return buildOfficeBinding(this.disposed ? [] : verified);
+    // Reading the next provider can yield while an earlier account is disabled or replaced.
+    return buildOfficeBinding(this.disposed ? [] : verified.filter((command) => command.isCurrent()));
   }
   async dispose() {
     this.disposed = true;
