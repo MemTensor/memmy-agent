@@ -2,13 +2,14 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { loadConfig } from "../../config/loader.js";
+import { readChannelSection } from "../../config/schema.js";
 import { getDataDir } from "../../config/paths.js";
 import { OfficeIntegrations } from "./office-integrations.js";
 
 let refreshSequence = 0;
 let current: { root: string; service: OfficeIntegrations; instructions: string } | undefined;
-function officeStateRoot(): string {
-  const owner = String(loadConfig().app.userId || "local-user");
+function officeStateRoot(config = loadConfig()): string {
+  const owner = String(config.app.userId || "local-user");
   return path.join(getDataDir(), "office-users", createHash("sha256").update(owner).digest("hex"));
 }
 
@@ -21,10 +22,11 @@ export function officeRuntime(): OfficeIntegrations {
       instructions: "",
       service: new OfficeIntegrations({
         getStateDirectory: () => root,
-        getChannelConfig: (provider) =>
-          (provider === "dingtalk" || provider === "wecom") && officeStateRoot() === root
-            ? (loadConfig().channels.modelExtra[provider] ?? null)
-            : null,
+        getChannelConfig: (provider) => {
+          if (provider !== "dingtalk" && provider !== "wecom") return null;
+          const config = loadConfig();
+          return officeStateRoot(config) === root ? readChannelSection(config.channels, provider) : null;
+        },
       }),
     };
   }

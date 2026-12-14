@@ -19,6 +19,7 @@ import {
   MCPServerConfig,
   ModelPresetConfig,
   SessionDagConfig,
+  readChannelSection,
 } from "../../src/config/schema.js";
 
 const roots: string[] = [];
@@ -39,6 +40,14 @@ function configFile(contents = ""): string {
 }
 
 describe("config schema validation", () => {
+  it("prefers current channel fields and supports extension-only runtime configs", () => {
+    const current = { botId: "current" };
+    const modelExtra = { wecom: { botId: "cached" } };
+    expect(readChannelSection({ wecom: current, modelExtra }, "wecom")).toBe(current);
+    expect(readChannelSection({ modelExtra }, "wecom")).toBe(modelExtra.wecom);
+    expect(readChannelSection({}, "wecom")).toBeNull();
+  });
+
   it.each([{}, { wecom: { botId: "old-bot", secret: "old-secret" } }])(
     "loads current channel credentials despite a stale modelExtra snapshot: %j",
     (modelExtra) => {

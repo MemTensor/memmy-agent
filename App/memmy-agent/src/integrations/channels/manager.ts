@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readChannelSection } from "../../config/schema.js";
 import { MessageBus, OutboundMessage } from "../../core/runtime-messages/index.js";
 import type {
   RemoveQueuedWebuiMessageResult,
@@ -166,9 +167,8 @@ export class ChannelManager {
     return { supportsStreaming: channel.config?.streaming === true };
   }
 
-  channelSection(name: string): any {
-    const channels = this.config?.channels ?? {};
-    return channels[name] ?? channels.modelExtra?.[name] ?? null;
+  channelSection(name: string): Record<string, any> | null {
+    return readChannelSection(this.config?.channels, name);
   }
 
   resolveTranscriptionKey(provider: string): string {

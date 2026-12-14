@@ -10,6 +10,7 @@ import { WecomDeliveryStore } from "./memmate-delivery/wecom-delivery-store.js";
 import { ImGateway, type ImInboundMessage, type ImOutboundMessage } from "./memmate-delivery/im-gateway.js";
 import { mutateRuntimeConfigSync } from "@memmy/migrations";
 import { getConfigPath, loadConfig } from "../../config/loader.js";
+import { readChannelSection } from "../../config/schema.js";
 import type { ChannelConnection, ConnectChannelInput } from "@memmy/local-api-contracts";
 
 export const WECOM_AVAILABLE = true;
@@ -49,8 +50,8 @@ export class WecomChannel extends BaseChannel {
       stateDirectory: options.dataDir ?? getDataDir(),
       loadConfig: () => {
         this.assertOwner();
-        const section = loadConfig().channels as unknown as { wecom?: WecomConfig };
-        return section.wecom?.enabled ? { wecom: { botId: section.wecom.botId, botSecret: section.wecom.secret } } : {};
+        const section = readChannelSection(loadConfig().channels, "wecom");
+        return section?.enabled ? { wecom: { botId: section.botId, botSecret: section.secret } } : {};
       },
       saveConfig: configs => {
         this.assertOwner();

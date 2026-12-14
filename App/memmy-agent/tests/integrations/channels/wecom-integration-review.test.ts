@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type WebSocket from "ws";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../../src/config/loader.js";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { createChannelAdmin } from "../../../src/entrypoints/frontend-bridge/channels-api.js";
@@ -68,6 +68,7 @@ describe("WeCom full runtime integration review", () => {
     const manager = new ChannelManager(loadConfig(configPath), new MessageBus());
     managers.push(manager);
     const section = manager.channelSection("wecom");
+    assert(section);
     expect(section).toMatchObject({ enabled: true, botId: "bot", secret: "secret" });
     const target = transport(manager.bus, section);
     vi.spyOn(manager, "buildChannel").mockReturnValue(target.channel);
@@ -77,7 +78,7 @@ describe("WeCom full runtime integration review", () => {
     expect((await admin.status()).connections).toContainEqual(expect.objectContaining({ provider: "wecom", status: "connected" }));
     expect(JSON.stringify(await admin.status())).not.toContain("secret");
     await patchChannelConfigInMemmyConfig("wecom", { enabled: false }, configPath);
-    expect(new ChannelManager(loadConfig(configPath), new MessageBus()).channelSection("wecom").enabled).toBe(false);
+    expect(new ChannelManager(loadConfig(configPath), new MessageBus()).channelSection("wecom")?.enabled).toBe(false);
     await admin.stop("wecom");
     expect(target.peer().readyState).toBe(3);
     expect(manager.channelSection("wecom")).toMatchObject({ enabled: false, botId: "bot", secret: "secret" });

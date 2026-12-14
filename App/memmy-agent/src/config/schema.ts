@@ -125,6 +125,11 @@ export class Base {
   }
 }
 
+export function readChannelSection(channels: Dict | undefined, name: string): Dict | null {
+  const section = channels?.[name] ?? channels?.modelExtra?.[name];
+  return isRecord(section) ? section : null;
+}
+
 export class ChannelsConfig extends Base {
   modelExtra: Dict;
   sendProgress = true;

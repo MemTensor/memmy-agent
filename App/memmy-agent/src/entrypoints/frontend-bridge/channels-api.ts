@@ -5,6 +5,7 @@ import { DingtalkRegistration } from "../../integrations/channels/dingtalk-regis
 import { officeRuntime, refreshOfficeInstructions } from "../../integrations/office/runtime.js";
 import { ChannelManager } from "../../integrations/channels/manager.js";
 import { loadConfig } from "../../config/loader.js";
+import { readChannelSection } from "../../config/schema.js";
 import {
   pollFeishuRegistration,
   startFeishuRegistration,
@@ -304,12 +305,6 @@ async function ensureWeixinChannel(
 }
 
 function loadRuntimeChannelSection(runtimeChannel: string): Record<string, any> | null {
-  const config = loadConfig();
-  const channels = (config as any)?.channels ?? {};
-  const section = channels[runtimeChannel] ?? channels.modelExtra?.[runtimeChannel] ?? null;
-  return isRecord(section) ? { ...section } : null;
-}
-
-function isRecord(value: unknown): value is Record<string, any> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  const section = readChannelSection(loadConfig().channels, runtimeChannel);
+  return section && { ...section };
 }
