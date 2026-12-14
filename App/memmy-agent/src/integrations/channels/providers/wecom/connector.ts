@@ -5,7 +5,8 @@ import type { ChannelStatus } from "@memmy/local-api-contracts";
 import type { ImAttachment, ImInboundMessage, ImOutboundMessage } from "../../runtime/messages.js";
 import type { WecomReplyStore, StoredWecomReply } from "./reply-store.js";
 import { mediaDataUrl, remoteInboundMedia } from "../../transport/inbound-media.js";
-import { authorizeMessageNetwork, checkMessageDelivery, readMessageMedia } from "../../transport/message.js";
+import { authorizeMessageNetwork, checkMessageDelivery } from "../../transport/network.js";
+import { readMessageMedia } from "../../transport/media.js";
 import { ImTextStreams } from "../../runtime/text-stream.js";
 
 export const WECOM_WEBSOCKET_URL = "wss://openws.work.weixin.qq.com";

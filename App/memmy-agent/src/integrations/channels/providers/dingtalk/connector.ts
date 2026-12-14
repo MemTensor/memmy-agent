@@ -1,6 +1,7 @@
+import { jsonResponse } from "../../transport/network.js";
 import type { ImAttachment, ImInboundMessage, ImOutboundMessage } from "../../runtime/messages.js";
 import { remoteInboundMedia } from "../../transport/inbound-media.js";
-import { sendDingTalkMessage } from "../../transport/message.js";
+import { sendDingTalkMessage } from "./delivery.js";
 const dynamicImport = (specifier: string): Promise<any> => import(specifier);
 type Config = { clientId?: string; clientSecret?: string };
 type Inbound = (message: ImInboundMessage, download?: () => Promise<ImAttachment[]>) => Promise<void>;
@@ -8,16 +9,6 @@ class BaseConnector {
   protected active = false;
   constructor(protected readonly onInbound: Inbound, protected readonly fetchImpl: typeof fetch) {}
   get running() { return this.active; }
-}
-async function jsonResponse(response: Response, label: string): Promise<Record<string, any>> {
-  if (!response.ok) throw new Error(`${label} failed (${response.status})`);
-  const body = await response.json() as Record<string, any>;
-  if ((body.code !== undefined && body.code !== 0 && body.code !== "0")
-    || (body.ret !== undefined && body.ret !== 0 && body.ret !== "0")
-    || (body.errcode !== undefined && body.errcode !== 0 && body.errcode !== "0")) {
-    throw new Error(`${label} failed: ${body.msg ?? body.message ?? body.errmsg ?? body.code ?? body.ret ?? body.errcode}`);
-  }
-  return body;
 }
 class DingTalkConnector extends BaseConnector {
   private client: any; private stopped = false;

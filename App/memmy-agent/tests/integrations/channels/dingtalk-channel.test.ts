@@ -9,10 +9,8 @@ import {
   DingtalkChannel,
   dingtalkPermissionHint,
 } from "../../../src/integrations/channels/providers/dingtalk/channel.js";
-import {
-  sendDingTalkMessage,
-  readMessageMedia,
-} from "../../../src/integrations/channels/transport/message.js";
+import { sendDingTalkMessage } from "../../../src/integrations/channels/providers/dingtalk/delivery.js";
+import { readMessageMedia } from "../../../src/integrations/channels/transport/media.js";
 
 const sdk = vi.hoisted(() => ({ clients: [] as any[] }));
 vi.mock("dingtalk-stream", () => ({

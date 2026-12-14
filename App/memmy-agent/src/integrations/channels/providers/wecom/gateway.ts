@@ -1,6 +1,6 @@
 import type { ChannelConnection, ConnectChannelResponse } from "@memmy/local-api-contracts";
 import type { ImInboundMessage, ImOutboundMessage } from "../../runtime/messages.js";
-import { guardedMessageFetch, withMessageDelivery, type DeliveryGuard } from "../../transport/message.js";
+import { guardedMessageFetch, withMessageDelivery, type DeliveryGuard } from "../../transport/network.js";
 import { WecomConnector, type WecomConnectorOptions, type WecomInboundHandoff, type WecomReplyReady, type WecomStreamReplies } from "./connector.js";
 import { WecomRegistration, type WecomCredentials } from "./registration.js";
 import type { WecomReplyStore } from "./reply-store.js";

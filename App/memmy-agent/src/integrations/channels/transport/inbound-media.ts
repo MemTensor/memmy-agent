@@ -1,6 +1,6 @@
 // Source: ClawForce-Desktop 13267488c9ec6a6180e180e350c0397c76a8e05d / App/shell/desktop/src/main/im-inbound-media.ts
 import type { ImAttachment } from '../runtime/messages.js';
-import { readMessageMedia } from './message.js';
+import { readMessageMedia } from "./media.js";
 
 const MAX_BYTES = 100 * 1024 * 1024;
 

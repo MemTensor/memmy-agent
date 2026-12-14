@@ -1,6 +1,6 @@
-import { FeishuDelivery } from "../../transport/provider-delivery.js";
+import { FeishuDelivery } from "./delivery.js";
 import { RuntimeStreamDelivery } from "../../runtime/stream-delivery.js";
-import { guardedMessageFetch } from "../../transport/message.js";
+import { guardedMessageFetch } from "../../transport/network.js";
 import fs from "node:fs";
 import path from "node:path";
 import { BaseChannel } from "../../runtime/base-channel.js";

@@ -1,6 +1,6 @@
-import { DiscordDelivery } from "../../transport/provider-delivery.js";
+import { DiscordDelivery } from "./delivery.js";
 import { RuntimeStreamDelivery } from "../../runtime/stream-delivery.js";
-import { guardedMessageFetch } from "../../transport/message.js";
+import { guardedMessageFetch } from "../../transport/network.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { OutboundMessage } from "../../../../core/runtime-messages/index.js";

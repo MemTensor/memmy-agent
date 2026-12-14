@@ -4,8 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { createDecipheriv } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
-import { sendTelegramMessage, sendDiscordMessage, sendFeishuMessage, sendDingTalkMessage, sendWeixinMedia, guardedMessageFetch, withMessageDelivery, validateMediaUrl } from '../../../src/integrations/channels/transport/message.js';
-import { FeishuMessageFormat, markdownToTelegramHtml } from '../../../src/integrations/channels/transport/message-format.js';
+import { sendTelegramMessage } from "../../../src/integrations/channels/providers/telegram/delivery.js";
+import { sendDiscordMessage } from "../../../src/integrations/channels/providers/discord/delivery.js";
+import { sendFeishuMessage } from "../../../src/integrations/channels/providers/feishu/delivery.js";
+import { sendDingTalkMessage } from "../../../src/integrations/channels/providers/dingtalk/delivery.js";
+import { sendWeixinMedia } from "../../../src/integrations/channels/providers/weixin/delivery.js";
+import { guardedMessageFetch, withMessageDelivery, validateMediaUrl } from "../../../src/integrations/channels/transport/network.js";
+import { FeishuMessageFormat } from "../../../src/integrations/channels/providers/feishu/format.js";
+import { markdownToTelegramHtml } from "../../../src/integrations/channels/providers/telegram/format.js";
 const roots: string[] = [];
 afterEach(async () => {
     await Promise.all(roots.splice(0).map(root => rm(root, {

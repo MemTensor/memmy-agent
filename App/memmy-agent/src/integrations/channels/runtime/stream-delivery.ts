@@ -1,7 +1,7 @@
 import { OutboundMessage } from "../../../core/runtime-messages/index.js";
 import type { ChannelProvider } from "@memmy/local-api-contracts";
 import type { ImOutboundMessage } from "./messages.js";
-import { withMessageDelivery } from "../transport/message.js";
+import { withMessageDelivery } from "../transport/network.js";
 
 export function outboundMessage(message: OutboundMessage): ImOutboundMessage {
   const metadata = message.metadata ?? {};

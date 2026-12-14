@@ -72,3 +72,13 @@ export class ImTextStreams {
     }
   }
 }
+
+export class StreamingDelivery {
+  protected readonly lifecycle = new AbortController();
+  protected readonly streams: ImTextStreams;
+  constructor(protected readonly fetchImpl: typeof fetch, private readonly isRunning: () => boolean, onError: (error: unknown) => void) {
+    this.streams = new ImTextStreams(onError);
+  }
+  get active(): boolean { return !this.lifecycle.signal.aborted && this.isRunning(); }
+  stop(): void { this.lifecycle.abort(); this.streams.stop(); }
+}

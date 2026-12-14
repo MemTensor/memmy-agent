@@ -1,6 +1,6 @@
-import { WeixinDelivery } from "../../transport/provider-delivery.js";
+import { WeixinDelivery } from "./delivery.js";
 import { outboundMessage } from "../../runtime/stream-delivery.js";
-import { guardedMessageFetch, withMessageDelivery } from "../../transport/message.js";
+import { guardedMessageFetch, withMessageDelivery } from "../../transport/network.js";
 /**
  * Memmy WeChat channel implementation.
  *

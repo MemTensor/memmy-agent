@@ -6,11 +6,7 @@ import { getMediaDir } from "../../../../config/paths.js";
 import { BaseChannel } from "../../runtime/base-channel.js";
 import { DingTalkConnector } from "./connector.js";
 import type { ImAttachment, ImInboundMessage } from "../../runtime/messages.js";
-import {
-  checkMessageDelivery,
-  guardedMessageFetch,
-  withMessageDelivery,
-} from "../../transport/message.js";
+import { checkMessageDelivery, guardedMessageFetch, withMessageDelivery } from "../../transport/network.js";
 
 /** DingTalk permission-error keywords for both API shapes: code/message and errcode/errmsg. */
 const DINGTALK_PERMISSION_PATTERN =
