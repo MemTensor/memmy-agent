@@ -1,5 +1,4 @@
 import "./plugin-tools-layout.css";
-import { usePluginUpdateAvailable, PluginUpdateDot } from "./plugin-update-indicator.js";
 /** Tools page module. */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, Link2, MessageCircle, Puzzle, RefreshCw } from "lucide-react";
@@ -10,13 +9,13 @@ import type { ChannelsClient } from "../api/channels-client.js";
 import type { IntegrationsClient } from "../api/integrations-client.js";
 import { ConnectChannelModal } from "../components/connect-channel-modal.js";
 import { ConnectIntegrationModal } from "../components/connect-integration-modal.js";
-import { Memmy } from "../components/mascot/memmy.js";
 import { CATEGORY_TABS, getAllIntegrationMeta, type IntegrationCategoryTab, type IntegrationMeta } from "../integrations/integration-meta.js";
 import { deriveIntegrationState } from "../integrations/connection-state.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { appActions, loadToolConnectionRecords, toolsActions } from "../state/app-actions.js";
 import { useAppState } from "../state/app-state.js";
 import { selectConnectionForIntegration, selectStatusPrioritizedIntegrations, selectVisibleIntegrations, type ToolsState } from "../state/tools-slice.js";
+import { isWindowsDesktopPlatform } from "../utils/window-fullscreen.js";
 import { AppFrame } from "./app-frame.js";
 import { PluginMarketplace } from "./plugin-marketplace.js";
 import { ConnectionCatalogSection } from "./connection-catalog-section.js";
@@ -24,6 +23,28 @@ import "./plugin-marketplace.css";
 
 export type ToolsSection = "connections" | "channels" | "plugins";
 export type ConnectionCatalogFilter = "all" | "connected";
+
+const TOOLS_SECTION_HASH_RE = /^#tools-(connections|channels|plugins)$/;
+
+/** The URL hash that opens the tools page on one section, used by entries outside the page such as the slash menu. */
+export function toolsSectionHash(section: ToolsSection): string {
+  return `#tools-${section}`;
+}
+
+/**
+ * Reads the section a link asked for and clears the hash, so the next visit from the sidebar starts on the default.
+ *
+ * @returns The requested section, or `connections` when the hash names none.
+ */
+export function takeInitialToolsSection(
+  locationLike: Pick<Location, "hash" | "pathname" | "search"> | undefined = typeof window === "undefined" ? undefined : window.location,
+  historyLike: Pick<History, "replaceState" | "state"> | undefined = typeof window === "undefined" ? undefined : window.history
+): ToolsSection {
+  const match = TOOLS_SECTION_HASH_RE.exec(locationLike?.hash ?? "");
+  if (!match || !locationLike) return "connections";
+  historyLike?.replaceState(historyLike.state, "", `${locationLike.pathname}${locationLike.search}`);
+  return match[1] as ToolsSection;
+}
 
 const CONNECTION_REFRESH_INTERVAL_MS = 5_000;
 
@@ -40,7 +61,6 @@ export interface ToolsPageViewProps {
   connectionFilter?: ConnectionCatalogFilter;
   onConnectionFilterChange?: (filter: ConnectionCatalogFilter, section?: "connections" | "channels") => void;
   marketplace?: ReactNode;
-  pluginUpdatesAvailable?: boolean;
   pluginFilter?: "all" | "installed";
   pluginInstalledCount?: number;
   onPluginFilterChange?: (filter: "all" | "installed") => void;
@@ -59,11 +79,10 @@ export interface ToolsPageViewProps {
 export function ToolsPage() {
   const { state, dispatch } = useAppState();
   const { clients } = useApiClients();
-  const pluginUpdatesAvailable = usePluginUpdateAvailable(clients?.plugins, state.account.userId);
   const [searchBySection, setSearchBySection] = useState({ connections: "", channels: "" });
   const [filterBySection, setFilterBySection] = useState<Record<"connections" | "channels", ConnectionCatalogFilter>>({ connections: "all", channels: "all" });
   const [activeCategory, setActiveCategory] = useState<IntegrationCategoryTab>("All");
-  const [section, setSection] = useState<ToolsSection>("connections");
+  const [section, setSection] = useState<ToolsSection>(() => takeInitialToolsSection());
   const [pluginFilter, setPluginFilter] = useState<"all" | "installed">("all");
   const [pluginInstalledCount, setPluginInstalledCount] = useState(0);
   const [pluginSearch, setPluginSearch] = useState("");
@@ -116,7 +135,6 @@ export function ToolsPage() {
   }, []);
   return (
     <ToolsPageView
-      pluginUpdatesAvailable={pluginUpdatesAvailable}
       tools={state.tools}
       client={clients?.integrations}
       channelsClient={clients?.channels}
@@ -218,19 +236,12 @@ export function ToolsPageView(props: ToolsPageViewProps) {
       && deriveIntegrationState(selectConnectionForIntegration(props.tools, item)) === "connected").length;
 
   return (
-    <AppFrame title={t("tools.hubTitle")} topBarInset={true} topBarInsetOffsetPx={-20}>
+    <AppFrame title={t("tools.hubTitle")} topBarInset={!isWindowsDesktopPlatform()} topBarInsetOffsetPx={-20}>
       <div
         className="app-frame-page-content h-full overflow-y-auto tools-page-content"
         style={{ paddingBottom: 24 }}
       >
-        <header className="tools-page-heading extension-catalog-heading">
-          <Memmy pose="connect" size={56} />
-          <div className="extension-catalog-heading-copy">
-            <h1 className="memory-panel__title">{t("tools.hubTitle")}</h1>
-            <p className="memory-panel__subtitle">{t("tools.hubSubtitle")}</p>
-          </div>
-        </header>
-        <div className="tools-page-navigation" data-window-drag-exclusion="tools-tabs">
+        <div className="tools-page-navigation" data-window-drag-exclusion="tools-tabs" data-section={section}>
         <div role="tablist" aria-label={t("tools.hubTitle")} className="plugin-marketplace-tabs">
           {(["connections", "channels", "plugins"] as const).map((item) => (
             <button key={item} type="button" role="tab" id={`tools-tab-${item}`}
@@ -243,7 +254,6 @@ export function ToolsPageView(props: ToolsPageViewProps) {
                   ? <MessageCircle size={17} strokeWidth={1.8} aria-hidden="true" />
                   : <Puzzle size={17} strokeWidth={1.8} aria-hidden="true" />}
               {t(item === "plugins" ? "tools.hubPluginsTab" : item === "channels" ? "tools.hubChannelsTab" : "tools.connectionsTab")}
-              {item === "plugins" && props.pluginUpdatesAvailable ? <PluginUpdateDot /> : null}
             </button>
           ))}
         </div>
