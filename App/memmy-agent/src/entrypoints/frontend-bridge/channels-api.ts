@@ -1,4 +1,4 @@
-import { OfficeIntegrationStartOptionsSchema } from "@memmy/local-api-contracts";
+import { OfficeIntegrationStartOptionsSchema, type OfficeIntegrationState } from "@memmy/local-api-contracts";
 import { WecomChannel } from "../../integrations/channels/providers/wecom/channel.js";
 import type { ConnectChannelInput, ConnectChannelResponse } from "@memmy/local-api-contracts";
 import { DingtalkRegistration } from "../../integrations/channels/providers/dingtalk/registration.js";
@@ -40,11 +40,13 @@ export interface ChannelAdminOptions {
   loadChannelSection?: (runtimeChannel: string) => Record<string, any> | null;
 }
 
+type OfficeAction = "state" | "start" | "cancel" | "disable";
+
 export interface ChannelAdminApi {
   wecomLogin(action: "start" | "poll" | "cancel" | "disconnect", token?: string, input?: ConnectChannelInput): Promise<ConnectChannelResponse>;
   dingtalkLogin(action: "start" | "poll" | "cancel", token?: string): Promise<Record<string, any>>;
-  dingtalkOffice(action: "state" | "start" | "cancel" | "disable", options?: unknown): Promise<import("@memmy/local-api-contracts").OfficeIntegrationState>;
-  wecomOffice(action: "state" | "start" | "cancel" | "disable", options?: unknown): Promise<import("@memmy/local-api-contracts").OfficeIntegrationState>;
+  dingtalkOffice(action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState>;
+  wecomOffice(action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState>;
   definitions(): { channels: ChannelDefinition[] };
   status(): Promise<{ connections: Array<Record<string, any>> }>;
   configure(runtimeChannel: string): Promise<{ status: ChannelStatus; running: boolean }>;
@@ -130,6 +132,15 @@ const CHANNEL_DEFINITIONS: ChannelDefinition[] = [
   },
 ];
 
+async function handleOfficeAction(provider: "dingtalk" | "wecom", action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState> {
+  const office = officeRuntime();
+  const state = action === "state" ? await office.getState(provider)
+    : action === "start" ? await office.start(provider, OfficeIntegrationStartOptionsSchema.parse(options ?? {}))
+    : await office[action](provider);
+  await refreshOfficeInstructions();
+  return state;
+}
+
 /**
  * Create the memmy-agent channel admin API.
  *
@@ -178,22 +189,8 @@ export function createChannelAdmin(
         if (channel.isRunning) manager.ensureOutboundDispatchStarted();
       }
     },
-    async dingtalkOffice(action, options) {
-      const office = officeRuntime();
-      const state = action === "state" ? await office.getState("dingtalk")
-        : action === "start" ? await office.start("dingtalk", OfficeIntegrationStartOptionsSchema.parse(options ?? {}))
-        : await office[action]("dingtalk");
-      await refreshOfficeInstructions();
-      return state;
-    },
-    async wecomOffice(action, options) {
-      const office = officeRuntime();
-      const state = action === "state" ? await office.getState("wecom")
-        : action === "start" ? await office.start("wecom", OfficeIntegrationStartOptionsSchema.parse(options ?? {}))
-        : await office[action]("wecom");
-      await refreshOfficeInstructions();
-      return state;
-    },
+    dingtalkOffice: (action, options) => handleOfficeAction("dingtalk", action, options),
+    wecomOffice: (action, options) => handleOfficeAction("wecom", action, options),
     definitions() {
       return {
         channels: CHANNEL_DEFINITIONS.map((definition) => ({

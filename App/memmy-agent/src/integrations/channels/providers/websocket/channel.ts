@@ -12,7 +12,6 @@ import os from "node:os";
 import path from "node:path";
 import { lookup as lookupMime } from "mime-types";
 import {
-  ConnectChannelInputSchema,
   ModelCapabilitySchema,
   ModelEndpointProtocolSchema,
 } from "@memmy/local-api-contracts";
@@ -141,6 +140,9 @@ import {
   rewriteLocalMarkdownImages,
 } from "../../../../entrypoints/frontend-bridge/transcript.js";
 import type { ChannelAdminApi } from "../../../../entrypoints/frontend-bridge/channels-api.js";
+import { channelAdminAction, matchChannelRoute, type ChannelRoute } from "../../../../entrypoints/frontend-bridge/channel-routes.js";
+import { httpError, httpJsonResponse, httpResponse, requestBodyText, type HttpLikeResponse } from "../../../../entrypoints/frontend-bridge/http.js";
+export { httpError, httpJsonResponse, httpResponse } from "../../../../entrypoints/frontend-bridge/http.js";
 import {
   ComputerHistoryApiError,
   getComputerHistoryDemoService,
@@ -155,7 +157,6 @@ import {
 
 type Query = Record<string, string[]>;
 type HttpRequestLike = { path: string; method?: string; headers?: http.IncomingHttpHeaders | Record<string, any>; body?: Buffer | string };
-type HttpLikeResponse = { status: number; headers: Record<string, string>; body: Buffer | string };
 type WorkspaceEnvironmentContextResult =
   | { ok: true; context: WorkspaceEnvironmentContext }
   | { ok: false; response: HttpLikeResponse };
@@ -730,36 +731,6 @@ export function isWebsocketUpgrade(request: any): boolean {
   const upgrade = getHeader(request?.headers, "upgrade");
   const connection = getHeader(request?.headers, "connection");
   return upgrade.toLowerCase().includes("websocket") && connection.toLowerCase().includes("upgrade");
-}
-
-export function httpResponse(
-  body: Buffer | string,
-  { status = 200, contentType = "text/plain; charset=utf-8", extraHeaders = {} }: {
-    status?: number;
-    contentType?: string;
-    extraHeaders?: Record<string, string>;
-  } = {},
-): HttpLikeResponse {
-  const buffer = typeof body === "string" ? Buffer.from(body, "utf8") : body;
-  return {
-    status,
-    headers: {
-      date: new Date().toUTCString(),
-      connection: "close",
-      "content-length": String(buffer.length),
-      "content-type": contentType,
-      ...extraHeaders,
-    },
-    body: buffer,
-  };
-}
-
-export function httpJsonResponse(data: Record<string, any>, { status = 200 }: { status?: number } = {}): HttpLikeResponse {
-  return httpResponse(JSON.stringify(data), { status, contentType: "application/json; charset=utf-8" });
-}
-
-export function httpError(status: number, message?: string): HttpLikeResponse {
-  return httpResponse(message ?? `HTTP ${status}`, { status });
 }
 
 export class WebSocketConfig {
@@ -2428,32 +2399,13 @@ export class WebSocketChannel extends BaseChannel {
   }
 
   async handleChannelAdmin(request: any, action: string, value: string | null = null): Promise<HttpLikeResponse> {
+    return this.dispatchChannelAdmin(request, channelAdminAction(action, value ?? ""));
+  }
+
+  private async dispatchChannelAdmin(request: HttpRequestLike, route: ChannelRoute): Promise<HttpLikeResponse> {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
     if (!this.channelAdmin) return httpError(503, "channel admin unavailable");
-    try {
-      switch (action) {
-        case "definitions":
-          return httpJsonResponse(this.channelAdmin.definitions());
-        case "status":
-          return httpJsonResponse(await this.channelAdmin.status());
-        case "configure":
-          return httpJsonResponse(await this.channelAdmin.configure(String(value ?? "")));
-        case "stop":
-          return httpJsonResponse(await this.channelAdmin.stop(String(value ?? "")));
-        case "weixin-login-start":
-          return httpJsonResponse(await this.channelAdmin.startWeixinLogin());
-        case "weixin-login-poll":
-          return httpJsonResponse(await this.channelAdmin.pollWeixinLogin(String(value ?? "")));
-        case "feishu-login-start":
-          return httpJsonResponse(await this.channelAdmin.startFeishuLogin());
-        case "feishu-login-poll":
-          return httpJsonResponse(await this.channelAdmin.pollFeishuLogin(String(value ?? "")));
-        default:
-          return httpError(404, "Not Found");
-      }
-    } catch (error: any) {
-      return httpError(error?.status ?? 500, error?.message ?? String(error));
-    }
+    return route(this.channelAdmin, request);
   }
 
   isWebsocketChannelSessionKey(key: string): boolean {
@@ -3749,40 +3701,10 @@ export class WebSocketChannel extends BaseChannel {
       return this.handleTokenIssueHttp(connection, request);
     }
     if (got === "/webui/bootstrap") return this.handleBootstrap(connection, request);
-    const dingLogin = got.match(/^\/api\/channels\/dingtalk\/login\/(start|poll|cancel)$/);
-    const wecomLogin = got.match(/^\/api\/channels\/wecom\/login\/(start|poll|cancel|disconnect)$/);
-    const dingOffice = got.match(/^\/api\/channels\/dingtalk\/office\/(state|start|cancel|disable)$/);
-    const wecomOffice = got.match(/^\/api\/channels\/wecom\/office\/(state|start|cancel|disable)$/);
-    if (dingLogin || wecomLogin || dingOffice || wecomOffice) {
-      if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
-      if (!this.channelAdmin) return httpError(503, "channel admin unavailable");
-      if (String(request.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "Method Not Allowed");
-      try {
-        const body = JSON.parse(requestBodyText(request) || "{}");
-        if (!body || typeof body !== "object" || Array.isArray(body)) return httpError(400, "Invalid channel request");
-        if ((dingLogin ?? wecomLogin)?.[1] === "poll" && (typeof body.pollToken !== "string" || !body.pollToken.trim())) return httpError(400, "pollToken is required");
-        const result = wecomLogin
-          ? await this.channelAdmin.wecomLogin(wecomLogin[1] as "start" | "poll" | "cancel" | "disconnect", body.pollToken, ConnectChannelInputSchema.parse(body.input ?? {}))
-          : dingLogin
-          ? await this.channelAdmin.dingtalkLogin(dingLogin[1] as "start" | "poll" | "cancel", body.pollToken)
-          : wecomOffice
-          ? await this.channelAdmin.wecomOffice(wecomOffice[1] as "state" | "start" | "cancel" | "disable", body)
-          : await this.channelAdmin.dingtalkOffice(dingOffice![1] as "state" | "start" | "cancel" | "disable", body);
-        return httpJsonResponse(result);
-      } catch (error: any) { return httpError(500, error?.message ?? String(error)); }
+    if (got.startsWith("/api/channels/")) {
+      const route = matchChannelRoute(got);
+      if (route) return this.dispatchChannelAdmin(request, route);
     }
-    if (got === "/api/channels/definitions") return this.handleChannelAdmin(request, "definitions");
-    if (got === "/api/channels/status") return this.handleChannelAdmin(request, "status");
-    let channelAdminMatch = got.match(/^\/api\/channels\/([^/]+)\/configure$/);
-    if (channelAdminMatch) return this.handleChannelAdmin(request, "configure", decodeURIComponent(channelAdminMatch[1]));
-    channelAdminMatch = got.match(/^\/api\/channels\/([^/]+)\/stop$/);
-    if (channelAdminMatch) return this.handleChannelAdmin(request, "stop", decodeURIComponent(channelAdminMatch[1]));
-    if (got === "/api/channels/weixin/login/start") return this.handleChannelAdmin(request, "weixin-login-start");
-    channelAdminMatch = got.match(/^\/api\/channels\/weixin\/login\/([^/]+)$/);
-    if (channelAdminMatch) return this.handleChannelAdmin(request, "weixin-login-poll", decodeURIComponent(channelAdminMatch[1]));
-    if (got === "/api/channels/feishu/login/start") return this.handleChannelAdmin(request, "feishu-login-start");
-    channelAdminMatch = got.match(/^\/api\/channels\/feishu\/login\/([^/]+)$/);
-    if (channelAdminMatch) return this.handleChannelAdmin(request, "feishu-login-poll", decodeURIComponent(channelAdminMatch[1]));
     if (got === "/api/runtime/task-activity") {
       if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
       return httpJsonResponse({ busy: agentTaskActivity.busy || Boolean(this.terminalRunControl?.hasActiveRuns()) });
@@ -6265,10 +6187,6 @@ function safeCompare(left: string, right: string): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-function requestBodyText(request: HttpRequestLike): string {
-  if (Buffer.isBuffer(request.body)) return request.body.toString("utf8");
-  return typeof request.body === "string" ? request.body : "";
-}
 
 /**
  * An artifact request names exactly one authorization scope: the session it belongs to, or (for a task
