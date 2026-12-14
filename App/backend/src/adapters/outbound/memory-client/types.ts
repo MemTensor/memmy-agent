@@ -50,6 +50,8 @@ import type {
 
 /** Contract for memory client. */
 export interface MemoryRequestContext {
+  /** Gateway-local monotonic deadline. Only remaining milliseconds cross HTTP. */
+  retrievalDeadlineAt?: number;
   signal?: AbortSignal;
   timeZone?: string;
   userId?: string;

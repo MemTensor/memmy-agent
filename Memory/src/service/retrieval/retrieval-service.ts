@@ -1,4 +1,4 @@
-import { interactiveModelSignal, withInteractiveModelTimeout } from "../../model/request-scope.js";
+import { interactiveModelSignal, interactiveWorkBudget, withInteractiveModelTimeout } from "../../model/request-scope.js";
 import { isCreditModelError } from "../../model/http.js";
 import { importedSkillDescription, importedSkillSourceDir, isImportedSkill } from "../../storage/imported-skill.js";
 import { budgetInjection } from "./injection-budget.js";
@@ -109,6 +109,8 @@ const QUERY_REWRITE_TIMEOUT_MS = 30_000;
 const QUERY_REWRITE_MAX_RETRIES = 1;
 
 const QUERY_VECTOR_TIMEOUT_MS = 3_000;
+
+const CANDIDATE_TIMEOUT_MS = 5_000;
 
 const QUERY_REWRITE_COUNT = 3;
 
@@ -2087,7 +2089,7 @@ export class RetrievalService {
       return {memories, retrieval};
     };
     let {memories, retrieval} = prepare(retrievalOutput);
-    const userMemoryBudget = {deadlineAt: Date.now() + 5_000, rows: 0};
+    const userMemoryBudget = { ...interactiveWorkBudget(CANDIDATE_TIMEOUT_MS), rows: 0 };
     const userMemoryOutput = includeUserMemory && !timeFilter
       ? await this.retrieveUserMemories({
           userId: context.userId,
@@ -2455,7 +2457,9 @@ export class RetrievalService {
     budget?: {deadlineAt: number; rows: number};
   }): Promise<{ hits: RecallHit[]; memories: UserMemoryRecord[]; diagnostics: RecallRouteDiagnostic[] }> {
     const diagnostics: RecallRouteDiagnostic[] = [];
-    if (input.limit <= 0) return { hits: [], memories: [], diagnostics };
+    const budget = input.budget ?? { ...interactiveWorkBudget(CANDIDATE_TIMEOUT_MS), rows: 0 };
+    interactiveModelSignal()?.throwIfAborted();
+    if (input.limit <= 0 || Date.now() >= budget.deadlineAt) return { hits: [], memories: [], diagnostics };
     const compiled = compileRetrievalQuery(input.query, input.queryExtract, {
       domain: this.retrievalTuningConfig().domain,
       identifierSource: input.identifierSource
@@ -2464,8 +2468,8 @@ export class RetrievalService {
     const queryVector = repo.hasRecallVectors(input.userId) ? await this.queryVector(input.queryVectorText) : undefined;
     const candidates = new Map<string, UserMemoryRecord>();
     const bestScoreById = new Map<string, number>();
-    const budget = input.budget ?? {deadlineAt: Date.now() + 5_000, rows: 0};
     for (const channel of ["fts", "pattern", "vec"] as const) {
+      interactiveModelSignal()?.throwIfAborted();
       if ((channel === "fts" && !compiled.ftsMatch) || (channel === "pattern" && !compiled.patternTerms.length) ||
         (channel === "vec" && !queryVector?.length)) continue;
       const started = Date.now();
@@ -2497,6 +2501,7 @@ export class RetrievalService {
         }
       }
       for (let round = 0; round < 128; round++) {
+        interactiveModelSignal()?.throwIfAborted();
         if (Date.now() >= budget.deadlineAt) { diagnostic.stopReason = "deadline"; break; }
         if (budget.rows >= 10_000) { diagnostic.stopReason = "work_budget_limited"; break; }
         const take = Math.max(1, Math.min(256, input.limit, 10_000 - budget.rows));
@@ -2511,6 +2516,7 @@ export class RetrievalService {
             : channel === "pattern" ? repo.searchPatternIds(input.userId, compiled.patternTerms, take + 1, options)
             : repo.searchVectorIds(input.userId, queryVector!, take, undefined, options);
         } catch { diagnostic.stopReason = "error"; break; }
+        interactiveModelSignal()?.throwIfAborted();
         diagnostic.rounds++;
         if (!window) hasMore = batch.length > take;
         else if (batch.length >= take && window.length > take) hasMore = true;
@@ -2578,10 +2584,11 @@ export class RetrievalService {
     const queries = this.deps.queryRewriteEnabled() ? await this.planQueryRewrite(input.query) : [input.query];
     const planned = queries.length ? queries : [input.query];
     const vectors = new Map<string, Promise<number[] | undefined>>();
-    let deadlineAt: number | undefined;
+    let budget: ReturnType<typeof interactiveWorkBudget> | undefined;
     const usage = {rows: 0, metadataRows: 0};
     let expansion = 0;
     const runQuery = async (query: string, extra: number): Promise<SearchMemoryOutput> => {
+      interactiveModelSignal()?.throwIfAborted();
       const original = query === input.query;
       const queryVectorText = original ? input.queryVectorText : query;
       const queryExtract = original ? input.queryExtract : null;
@@ -2594,13 +2601,14 @@ export class RetrievalService {
       });
       if (hasVectorCandidates && !vectors.has(queryVectorText)) vectors.set(queryVectorText, this.queryVector(queryVectorText));
       const queryVector = hasVectorCandidates ? await vectors.get(queryVectorText) : undefined;
-      deadlineAt ??= Date.now() + 5_000;
+      budget ??= interactiveWorkBudget(CANDIDATE_TIMEOUT_MS);
       const candidatePool = await this.candidatePool.indexedRetrievalCandidatePool({
         userId: input.userId, compiledQuery, queryVector, layers: input.layers,
         projectId: input.projectId, tags: input.tags, targetSkillId: input.targetSkillId,
         currentAgentId: input.currentAgentId, excludeTraceRawTurnIds: input.excludeTraceRawTurnIds,
-        budget: {deadlineAt, usage}, config: tuning
+        budget: {...budget, usage}, config: tuning
       });
+      interactiveModelSignal()?.throwIfAborted();
       const memories = candidatePool.memories;
       return {memories, diagnostics: candidatePool.diagnostics,
         retrieval: memories.length ? retrievePluginMemories({
@@ -2612,6 +2620,7 @@ export class RetrievalService {
     };
     const run = async (): Promise<SearchMemoryOutput> => {
       const outputs = await Promise.all(planned.map(query => runQuery(query, expansion)));
+      interactiveModelSignal()?.throwIfAborted();
       const allMemories = uniqMemories(outputs.flatMap(output => output.memories));
       const scores = new Map<string, SeededChannelScores>();
       for (const output of outputs) for (const hit of output.retrieval.hits) scores.set(hit.id, {fts: hit.score});
@@ -2631,12 +2640,18 @@ export class RetrievalService {
         });
         return {...output.retrieval, hits};
       });
-      return {
+      const output: SearchMemoryOutput = {
         retrieval: outputs.length === 1 ? retrievals[0]! : mergeRetrievalResults(retrievals, input.limit + expansion, QUERY_REWRITE_RRF_CONSTANT, QUERY_REWRITE_PER_QUERY_MIN_KEEP),
         memories: uniqMemories([...dedup.memories, ...allMemories.filter(memory => !dedup.memoryIdByMemoryId.has(memory.id))]),
         diagnostics: outputs.flatMap(output => output.diagnostics ?? []),
-        refill: Date.now() < (deadlineAt ?? Infinity) && expansion < 200 ? async missing => {expansion += Math.max(1, missing); return run();} : undefined
+        refill: Date.now() < (budget?.deadlineAt ?? Infinity) && expansion < 200 ? async missing => {
+          interactiveModelSignal()?.throwIfAborted();
+          if (budget && Date.now() >= budget.deadlineAt) return { ...output, refill: undefined };
+          expansion += Math.max(1, missing);
+          return run();
+        } : undefined
       };
+      return output;
     };
     return run();
   }

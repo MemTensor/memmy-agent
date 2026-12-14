@@ -47,6 +47,7 @@ import { MemoryLayerError, MemoryLayerNetworkError } from "./errors.js";
 import { buildMemoryLayerUrl, MEMORY_LAYER_PATHS } from "./memory-layer-endpoints.js";
 import { retryWithBackoff } from "./retry.js";
 import type { MemoryClient, MemoryRequestContext } from "./types.js";
+import { RETRIEVAL_BUDGET_HEADER, RETRIEVAL_TIMEOUT_MS } from "../../../utils/retrieval-budget.js";
 import { normalizeTimeZoneOffset } from "../../../utils/time-zone.js";
 
 export interface MemoryLayerConfig {
@@ -68,8 +69,6 @@ export interface CreateHttpMemoryClientOptions {
 }
 
 type PathKey = keyof typeof MEMORY_LAYER_PATHS;
-const RETRIEVAL_TIMEOUT_MS = 8_000;
-const RETRIEVAL_BUDGET_HEADER = "x-memmy-retrieval-budget-ms";
 
 const ObservedSkillApprovalOutputSchema = z.object({
   id: z.string().min(1),
@@ -105,13 +104,16 @@ export function createHttpMemoryClient(
     const callerSignal = requestOptions.signal ?? requestOptions.context?.signal;
     const timeoutMs = requestOptions.timeoutMs ?? config.timeoutMs;
     const retrieval = pathKey === "search" || pathKey === "startTurn";
-    const retrievalTimeoutMs = Math.min(RETRIEVAL_TIMEOUT_MS, timeoutMs);
-    const deadlineAt = retrieval ? performance.now() + retrievalTimeoutMs : undefined;
+    const startedAt = performance.now();
+    const deadlineAt = retrieval ? Math.min(
+      startedAt + Math.min(RETRIEVAL_TIMEOUT_MS, timeoutMs),
+      requestOptions.context?.retrievalDeadlineAt ?? Infinity
+    ) : undefined;
     const deadline = retrieval ? new AbortController() : undefined;
     const expire = () => deadline?.abort(new MemoryLayerError(
       "memory_retrieval_deadline_exceeded", 504, "Memory retrieval deadline exceeded"
     ));
-    const timer = deadline ? setTimeout(expire, retrievalTimeoutMs) : undefined;
+    const timer = deadlineAt === undefined ? undefined : setTimeout(expire, Math.max(0, deadlineAt - startedAt));
     const signal = deadline ? combineAbortSignals(deadline.signal, callerSignal) : callerSignal;
     function remainingBudget(): number | undefined {
       if (deadlineAt === undefined) return undefined;

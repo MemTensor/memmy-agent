@@ -323,6 +323,24 @@ describe("HttpMemoryClient", () => {
       }
     });
 
+    it("does not retry if the upstream caller disconnects during backoff", async () => {
+      vi.useFakeTimers();
+      try {
+        const controller = new AbortController();
+        const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}, { status: 503 }));
+        const client = createHttpMemoryClient({
+          baseUrl: "http://memory.test", token: "", timeoutMs: 8_000, maxRetries: 2
+        }, { fetchImpl });
+        const input = { sessionId: "session-1", query: "find the order" };
+        const result = client[entry](input, { signal: controller.signal }).catch(error => error);
+        await vi.advanceTimersByTimeAsync(1);
+        controller.abort();
+        await vi.advanceTimersByTimeAsync(500);
+        expect(await result).toBe(controller.signal.reason);
+        expect(fetchImpl).toHaveBeenCalledOnce();
+      } finally { vi.useRealTimers(); }
+    });
+
     it("does not send a retry after the deadline expires during backoff", async () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
       try {

@@ -203,6 +203,29 @@ describe("interactive HTTP recall with ongoing worker jobs", () => {
     await waitFor(() => targets.every(id => service.memoryProcessingStatus([id], { namespace }).items[0]?.state === "ready"));
   });
 
+  it.each(["/api/v1/memory/search", "/api/v1/turns/start"])("keeps the deadline error while %s waits to write", async path => {
+    const { service } = fixture.createTestService({ config });
+    const base = await listen(createMemoryHttpServer({ auth: { allowAnonymous: true }, service, workerStartupFallbackMs: 60_000 }));
+    const session = await post(base, "/api/v1/sessions/open", { namespace: { ...namespace, sessionKey: "write-wait" } });
+    const { sessionId } = await session.json() as { sessionId: string };
+    const body = { namespace, sessionId, query: "查一下订单金额", turnId: "blocked-write" };
+    const held = deferred(), release = deferred();
+    const writing = service.withForegroundWrite(async () => { held.resolve(); await release.promise; });
+    await held.promise;
+    try {
+      const result = await fetch(base + path, {
+        method: "POST", headers: { "content-type": "application/json", [RETRIEVAL_BUDGET_HEADER]: "200" },
+        body: JSON.stringify(body)
+      });
+      expect(result.status).toBe(504);
+      expect(await result.json()).toMatchObject({ error: { code: "memory_retrieval_deadline_exceeded" } });
+    } finally {
+      release.resolve();
+      await writing;
+    }
+    expect((await post(base, path, body)).status).toBe(200);
+  });
+
   it.each(["disconnect", "budget"] as const)("propagates the HTTP %s to the active model call", async mode => {
     const llm = controlledCloudLlm();
     const entered = deferred(), modelCanceled = deferred();
