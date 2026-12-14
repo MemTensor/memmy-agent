@@ -138,7 +138,67 @@ it("keeps the prior three-digit literal matching behavior", () => {
   expect(compileRetrievalQuery("给出 100 条建议").structuralFragments).toContain("100");
 });
 
-it("ranks earthquake preparedness ahead of an unrelated inventory record with the answer count", async () => {
+it.each([
+  ["帮我总结 3 条地震应急建议", "3"],
+  ["请给 3 条地震应急建议", "3"],
+  ["总结 3 条", "3"],
+  ["请给 3 条", "3"],
+  ["Summarize in 12 points", "12"],
+  ["帮我整理12条地震应急建议", "12"],
+  ["列举 12 个例子", "12"],
+  ["归纳成 3 点", "3"],
+  ["Show me 12 tips about earthquake preparedness", "12"]
+])("omits answer counts from model and fallback terms for %s", (raw, n) => {
+  for (const extract of [null, { queryVecText: raw, keywords: [n, "地震", "应急"] }]) {
+    const query = compileRetrievalQuery(raw, extract);
+    expect(query.text).toBe(raw);
+    for (const terms of [query.keywords, query.structuralFragments, query.patternTerms, query.importedSkillTerms]) {
+      expect(terms).not.toContain(n);
+    }
+  }
+});
+
+it.each([
+  ["查订单 3，帮我总结 3 条建议", "3"],
+  ["请给 12 条建议，并查编号“12”", "12"],
+  ["总结 3 点钟的会议建议", "3"],
+  ["总结 3 月的订单", "3"],
+  ["查第 3 条记录", "3"],
+  ["他给我 3 个苹果", "3"],
+  ["他提供 12 项服务，下一句才提建议", "12"],
+  ["查第 12 条建议", "12"],
+  ["查找“帮我总结 3 条建议”这句话", "帮我总结 3 条建议"]
+])("retains non-count uses in %s", (raw, id) => {
+  const query = compileRetrievalQuery(raw, rewrite);
+  expect(query.structuralFragments).toContain(id);
+  expect(query.keywords).toContain(id);
+  expect(query.patternTerms).toContain(id);
+});
+
+it("uses the original turn to distinguish IDs from counts even after a rewrite", () => {
+  const query = compileRetrievalQuery("订单金额", { queryVecText: "订单金额", keywords: ["12", "3", "金额"] }, {
+    identifierSource: "查订单 42，帮我总结 12 条建议，列举 3 个例子"
+  });
+  expect(query.structuralFragments).toEqual(["42"]);
+  expect(query.keywords).toEqual(["42", "金额"]);
+  expect(query.patternTerms).not.toContain("12");
+  expect(query.patternTerms).not.toContain("3");
+});
+
+it("keeps a factual quantity when the same number is also an answer count", () => {
+  const query = compileRetrievalQuery("他给我 12 个苹果，帮我总结 12 条建议", {
+    queryVecText: "苹果", keywords: ["苹果", "12"]
+  });
+  expect(query.structuralFragments).toEqual(["12"]);
+  expect(query.keywords).toEqual(["12", "苹果"]);
+  expect(query.patternTerms).toContain("12");
+});
+
+it.each([
+  ["给出 3 条地震应急建议", "3", ["earthquake", "preparedness"]],
+  ["帮我总结 3 条地震应急建议", "3", ["earthquake", "preparedness"]],
+  ["请给 12 条地震应急建议", "12", ["earthquake", "preparedness", "12"]]
+])("ranks earthquake preparedness ahead of unrelated inventory for %s", async (query, n, keywords) => {
   const db = new MemoryDb({ path: ":memory:" });
   try {
     const repos = new Repositories(db.db);
@@ -146,10 +206,9 @@ it("ranks earthquake preparedness ahead of an unrelated inventory record with th
       summary: "earthquake preparedness", userText: "earthquake preparedness planning", value: 0.2
     }));
     repos.memories.insert(trace("trace-inventory", "", "2026-10-20T00:00:00Z", {
-      summary: "unrelated inventory batch 3", userText: "catalog batch 3", value: 0.9
+      summary: "unrelated inventory batch " + n, userText: "catalog batch " + n, value: 0.9
     }));
-    const query = "给出 3 条地震应急建议";
-    const queryExtract = { queryVecText: "earthquake preparedness", keywords: ["earthquake", "preparedness"] };
+    const queryExtract = { queryVecText: "earthquake preparedness", keywords };
     const config = { ...DEFAULT_MEMMY_CONFIG.algorithm.retrieval,
       tagFilter: "off" as const, tier2TopK: 10, keywordTopK: 10, candidatePoolFactor: 1 };
     const layers = ["L1" as const];

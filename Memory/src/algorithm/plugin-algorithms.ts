@@ -6059,11 +6059,15 @@ function finalizeRetrievalQuery(
   extract?: RetrievalQueryExtract | null,
   identifierSource = raw
 ): CompiledRetrievalQuery {
-  const identifiers = literalRetrievalIdentifiers(identifierSource);
+  const { identifierText, answerCountOnly } = maskAnswerCounts(identifierSource);
+  const identifiers = literalRetrievalIdentifiers(identifierText);
+  const keepTerm = (term: string) => !answerCountOnly.has(term);
   const normalized = normalizeRetrievalExtract(raw, extract, identifiers);
-  const importedSkillTerms = extractImportedSkillTerms([raw, ...(extract?.keywords ?? []), normalized.queryText].join(" "));
+  const importedSkillTerms = extractImportedSkillTerms(
+    [raw, ...(extract?.keywords ?? []), normalized.queryText].join(" ")
+  ).filter(keepTerm);
   const trimmed = normalized.queryText;
-  const keywords = normalized.keywords;
+  const keywords = normalized.keywords.filter(keepTerm);
   const keywordText = keywords.join(" ");
   const ftsSource = keywordText || trimmed;
   const ftsMatch = prepareMemoryFtsMatch(keywordText) ?? prepareMemoryFtsMatch(trimmed);
@@ -6073,7 +6077,10 @@ function finalizeRetrievalQuery(
     ? keywordPatternTerms
     : extractMemoryPatternTerms(trimmed);
   const literalKeys = new Set(identifiers.map(identifier => identifier.toLowerCase()));
-  const patternTerms = [...identifiers, ...semanticPatternTerms.filter(term => !literalKeys.has(term.toLowerCase()))];
+  const patternTerms = [
+    ...identifiers,
+    ...semanticPatternTerms.filter(term => keepTerm(term) && !literalKeys.has(term.toLowerCase()))
+  ];
   const structuralFragments = distinct([...identifiers, ...extractErrorSignatures({
     toolCalls: [], rawReflection: null, agentText: trimmed
   })]);
@@ -6126,15 +6133,38 @@ function normalizeRetrievalExtract(
   };
 }
 
+const QUOTED_LITERAL = /(“[^”\n]{1,120}”|"[^"\n]{1,120}"|「[^」\n]{1,120}」|『[^』\n]{1,120}』|'[^'\n]{1,120}')/gu;
+
+function maskAnswerCounts(raw: string) {
+  const answerCountOnly = new Set<string>();
+  const zh = /(?:给出|列出|提供|推荐|生成|写出|说出|给我|举出|举|请给|总结|整理|归纳|概括|列举)(成|为)?[ \t]*(\d{1,2})[ \t]*(条|个|项|点|种)/gu;
+  const en = /\b(?:give(?: me)?|list|provide(?: me)?|show(?: me)?|suggest|recommend|generate|write|summarize in)[ \t]+(\d{1,2})(?=[ \t]+(?:tips?|suggestions?|examples?|ideas?|recommendations?|options?|ways?|points?|bullets?|steps?)\b)/giu;
+  const output = /建议|办法|要点|例子|示例|提示|措施|步骤|方案|理由|注意事项|结论/u;
+  const mask = (span: string, n: string) => {
+    answerCountOnly.add(n);
+    return span.replace(n, " ".repeat(n.length));
+  };
+
+  // 只看量词后同一分句的前 32 个字符，避免跨句误判。
+  const identifierText = raw.split(QUOTED_LITERAL).map((part, i) => {
+    if (i % 2) return part; // 引号内按原文检索。
+    return part.replace(zh, (span, format, n, unit, offset) => {
+      const start = offset + span.length;
+      const tail = part.slice(start, start + 32).split(/[，,。！？!?；;\n]/u, 1)[0]?.trim() ?? "";
+      if (unit === "点" && /^(?:钟|半|的|\d|[一三]刻)/u.test(tail)) return span;
+      if (!format && tail && !output.test(tail)) return span;
+      return mask(span, n);
+    }).replace(en, mask);
+  }).join("");
+
+  // 同一个数还出现在别处时，保留其检索资格。
+  for (const n of identifierText.match(/\d+/g) ?? []) answerCountOnly.delete(n);
+  return { identifierText, answerCountOnly };
+}
+
 /** Keep literal identifiers available even when the semantic query omits them. */
-function literalRetrievalIdentifiers(raw: string): string[] {
-  const quoted = [...raw.matchAll(/“([^”\n]{1,120})”|"([^"\n]{1,120})"|「([^」\n]{1,120})」|『([^』\n]{1,120})』|'([^'\n]{1,120})'/gu)]
-    .map(match => match.slice(1).find(part => part !== undefined) ?? "");
-  // Omit short answer counts at their source positions. The same number can
-  // also occur as a real identifier elsewhere in the original query.
-  const identifierText = raw
-    .replace(/((?:给出|列出|提供|推荐|生成|写出|说出|给我|举出|举)[ \t]*)[0-9]{1,2}(?=[ \t]*(?:条|个|项|点|种))/gu, "$1 ")
-    .replace(/(\b(?:give(?: me)?|list|provide(?: me)?|show(?: me)?|suggest|recommend|generate|write)[ \t]+)[0-9]{1,2}(?=[ \t]+(?:tips?|suggestions?|examples?|ideas?|recommendations?|options?|ways?|points?|bullets?|steps?)\b)/giu, "$1 ");
+function literalRetrievalIdentifiers(identifierText: string): string[] {
+  const quoted = [...identifierText.matchAll(QUOTED_LITERAL)].map(match => match[0].slice(1, -1));
   const tokens = identifierText.match(/[\p{L}\p{N}](?:[\p{L}\p{N}_.:\-]*[\p{L}\p{N}])?/gu) ?? [];
   // An ASCII identifier can be adjacent to Chinese prose without whitespace.
   const asciiTokens = identifierText.match(/[A-Za-z0-9](?:[A-Za-z0-9_.:\-]*[A-Za-z0-9])?/gu) ?? [];
