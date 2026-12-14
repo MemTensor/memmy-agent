@@ -44,6 +44,14 @@ describe("parseSkillFrontmatter", () => {
     expect(parsed.data).toMatchObject({ name: "quoted-name", version: "1.0" });
   });
 
+  it.each(["\n", "\r\n"])("reads a final quoted field with %j line endings", (newline) => {
+    const description = ["---", "name: sample", 'description: "Use when: testing."', "---", "Body"].join(newline);
+    expect(parseSkillFrontmatter(description)).toEqual({ data: { name: "sample", description: "Use when: testing." } });
+
+    const metadata = ["---", "name: sample", "metadata:", '  short-description: "A sample skill."', "---"].join(newline);
+    expect(parseSkillFrontmatter(metadata)).toEqual({ data: { name: "sample", metadata: { "short-description": "A sample skill." } } });
+  });
+
   it("falls back to top-level key lines when the YAML is invalid", () => {
     const parsed = parseSkillFrontmatter("---\nname: context-degradation\ndescription: Use when: the context grows\nversion: 1.0.0\n---\nBody\n");
     expect(parsed.error).toBeUndefined();
@@ -70,6 +78,7 @@ describe("parseSkillFrontmatter", () => {
     "---\nname: sample\ndisable-model-invocation: true\nBody"
   ])("marks untrustworthy invocation metadata as unknown", (content) => {
     expect(parseSkillFrontmatter(content).error).toBeTruthy();
+    expect(parseSkillFrontmatter(content.replaceAll("\n", "\r\n")).error).toBeTruthy();
   });
 
   it("retains valid quoted, nested and multiline YAML metadata", () => {

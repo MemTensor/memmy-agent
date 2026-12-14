@@ -1,3 +1,4 @@
+type DesktopMemoryStartupState = import("@memmy/desktop-interface").DesktopMemoryStartupState;
 const { contextBridge, ipcRenderer, webUtils }: typeof import("electron") = require("electron");
 type IpcRendererEvent = import("electron").IpcRendererEvent;
 type DesktopAppInfo = import("@memmy/desktop-interface").DesktopAppInfo;
@@ -97,6 +98,8 @@ interface MemmyPreloadApi {
   cancelCreditsExport(id: string): void;
   exportMemoryDatabase(): Promise<unknown>;
   installCliTools(): Promise<unknown>;
+  watchMemoryStartup(visible: boolean): Promise<DesktopMemoryStartupState | null>;
+  onMemoryStartup(listener: (state: DesktopMemoryStartupState) => void): () => void;
   restartMemoryService(): Promise<DesktopMemoryServiceRestartResult>;
   openLogsDirectory(): Promise<void>;
   exportDiagnosticsReport(): Promise<DiagnosticsReportExportResult>;
@@ -405,6 +408,14 @@ const memmyPreloadApi: MemmyPreloadApi = {
     return ipcRenderer.invoke("memmy:install-cli-tools");
   },
 
+  watchMemoryStartup(visible) {
+    return ipcRenderer.invoke("memmy:watch-memory-startup", visible);
+  },
+  onMemoryStartup(listener) {
+    const handler = (_event: IpcRendererEvent, state: DesktopMemoryStartupState) => listener(state);
+    ipcRenderer.on("memmy:memory-startup", handler);
+    return () => { ipcRenderer.off("memmy:memory-startup", handler); };
+  },
   async restartMemoryService(): Promise<DesktopMemoryServiceRestartResult> {
     return ipcRenderer.invoke("memmy:restart-memory-service");
   },
