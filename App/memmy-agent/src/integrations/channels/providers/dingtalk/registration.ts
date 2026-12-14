@@ -4,7 +4,7 @@ import QRCode from "qrcode";
 type Credentials = { clientId: string; clientSecret: string };
 type Session = { token: string; code: string; expiresAt: number; interval: number; nextPollAt: number; controller: AbortController; qrCodeDataUrl: string; credentials?: Credentials };
 
-const MEMMATE_SOURCE = "MEMMATE";
+const MEMMY_SOURCE = "MEMMY";
 const COMPATIBLE_SOURCE = "DING_DWS_CLAW";
 // Discovery should not hold up a usable scan when the new source is unavailable.
 const SOURCE_DISCOVERY_TIMEOUT_MS = 3_000;
@@ -38,16 +38,15 @@ export class DingtalkRegistration {
     } else {
       try {
         const discoverySignal = AbortSignal.any([controller.signal, AbortSignal.timeout(SOURCE_DISCOVERY_TIMEOUT_MS)]);
-        const candidate = await this.begin(MEMMATE_SOURCE, discoverySignal);
+        const candidate = await this.begin(MEMMY_SOURCE, discoverySignal);
         // Unknown sources currently return errcode=0 but lose the source in the
         // URL. Do not display that unbranded candidate or rewrite its URL.
-        if (recognizesSource(candidate.verificationUrl, MEMMATE_SOURCE)) registration = candidate;
+        if (recognizesSource(candidate.verificationUrl, MEMMY_SOURCE)) registration = candidate;
       } catch {
         controller.signal.throwIfAborted();
       }
       controller.signal.throwIfAborted();
-      // Recheck on every new scan: a platform rollout can enable MemMate without
-      // a client update, restart, cached flag, or GitHub issue polling.
+      // A later scan can pick up the product source once DingTalk registers it.
       registration ??= await this.begin(COMPATIBLE_SOURCE, controller.signal);
     }
     controller.signal.throwIfAborted();

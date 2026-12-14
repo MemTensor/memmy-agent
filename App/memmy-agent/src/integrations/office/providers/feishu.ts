@@ -9,7 +9,7 @@ import {
 } from "../cli-output.js";
 import { capabilityIds, OfficeIdentityChangedError, type OfficeAdapter } from "../provider.js";
 
-const profile = "memmate";
+const profile = "memmy";
 const authorizationLinks = { hosts: /(^|\.)(feishu\.cn|larksuite\.com|larkoffice\.com)$/ };
 const scopeGrants = {
   messages: [["im:message.send_as_user", "im:message"]],
@@ -32,6 +32,13 @@ export const feishu: OfficeAdapter = {
   authorizationLinks,
   externalAuthorization: {
     profile,
+    async migrateProfile({ account, command }) {
+      const { appId } = account.config;
+      if (!appId) throw new Error("Cannot rename the Feishu profile without its app ID");
+      // The CLI can resolve the app ID both before and after a partially completed migration.
+      const result = await command(["profile", "rename", appId, profile]);
+      if (result.code !== 0) throw errorOf(result, account.config);
+    },
     async stamp(directory) {
       try {
         const info = await stat(path.join(directory, "config.json"), { bigint: true });

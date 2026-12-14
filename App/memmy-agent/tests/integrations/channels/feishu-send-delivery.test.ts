@@ -18,7 +18,7 @@ function imagePath() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-delivery-")); roots.push(root);
   const file = path.join(root, "image.png"); fs.writeFileSync(file, "image-fixture"); return file;
 }
-describe("Feishu MemMate delivery", () => {
+describe("Feishu delivery", () => {
   it("uses the SDK params/data payload", async () => {
     const { channel, create } = fixture();
     await channel.send(new OutboundMessage({ channel: "feishu", chatId: "ou_user", content: "hi" }));

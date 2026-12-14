@@ -4,7 +4,7 @@ import { WecomRegistration } from "../../../src/integrations/channels/providers/
 const generated = () => Response.json({ data: { scode: "scan-code", auth_url: "https://work.weixin.qq.com/scan/test" } });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
-describe("WeCom QR registration from MemMate", () => {
+describe("WeCom QR registration", () => {
   it("generates a QR and retrieves bot credentials from successful authorization", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(generated()).mockResolvedValueOnce(Response.json({ data: {
       status: "success", bot_info: { botid: "bot", secret: "private-secret" },

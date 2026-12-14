@@ -40,7 +40,7 @@ const callback = (id = "message", text = "hello") => ({ cmd: "aibot_msg_callback
 } });
 
 
-describe("MemMate WeCom delivery parity", () => {
+describe("WeCom delivery", () => {
 it("authenticates, receives, sends and finishes cumulative stream snapshots over the same callback", async () => {
     const mock = await transport(); const inbound: any[] = [];
     const connector = new WecomConnector({ botId: "bot", botSecret: "fixture-secret" }, async message => { inbound.push(message); }, fetch, mock);

@@ -18,8 +18,6 @@ const staleDirectories = [
   "dist/skills/my",
   // Computer History moved under src/tools/.
   "dist/core/agent-runtime/computer-history",
-  "dist/integrations/channels/memmate",
-  "dist/integrations/channels/memmate-delivery",
 ];
 const compiled = (stem) => [`${stem}.js`, `${stem}.js.map`, `${stem}.d.ts`];
 const staleFiles = [
@@ -37,12 +35,16 @@ const staleFiles = [
   "dist/tools/computer-use/replay-cua.sh",
 ];
 
-// tsc leaves the former flat modules in dist when a source moves into a provider directory.
+// tsc leaves compiled modules and directories behind when integration sources move.
 for (const area of ["channels", "office"]) {
   const relative = path.join("integrations", area);
   const output = path.join("dist", relative);
   if (!fs.existsSync(output)) continue;
   for (const file of fs.readdirSync(output, { withFileTypes: true })) {
+    if (file.isDirectory() && !fs.existsSync(path.join("src", relative, file.name))) {
+      staleDirectories.push(path.join(output, file.name));
+      continue;
+    }
     const stem = file.name.replace(/\.(?:d\.ts|js(?:\.map)?)$/, "");
     if (file.isFile() && stem !== file.name && !fs.existsSync(path.join("src", relative, stem + ".ts"))) {
       staleFiles.push(path.join(output, file.name));

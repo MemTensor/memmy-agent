@@ -20,7 +20,6 @@ const bindingSchema = z.object({
 });
 type Binding = z.infer<typeof bindingSchema>;
 
-/** Adapts MemMate's route binding to Memmy's persisted Sessions and inbound message bus. */
 export class ImSessionRouter {
   readonly #routes = new Map<string, Binding>();
   readonly #inFlight = new Map<string, Promise<InboundMessage | null>>();

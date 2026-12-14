@@ -81,7 +81,7 @@ export async function sendWeixinMedia(
       msg: {
         from_user_id: "",
         to_user_id: m.chatId,
-        client_id: `memmate-${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        client_id: `memmy-${randomUUID().replace(/-/g, "").slice(0, 12)}`,
         message_type: 2,
         message_state: 2,
         item_list: [
@@ -131,7 +131,7 @@ export class WeixinDelivery {
         msg: {
           from_user_id: "",
           to_user_id: recipient,
-          client_id: `memmate-${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          client_id: `memmy-${randomUUID().replace(/-/g, "").slice(0, 12)}`,
           message_type: 2,
           message_state: 2,
           ...(itemList.length ? { item_list: itemList } : {}),

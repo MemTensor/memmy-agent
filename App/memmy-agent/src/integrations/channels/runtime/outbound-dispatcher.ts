@@ -4,7 +4,7 @@ import type { BaseChannel } from "./base-channel.js";
 import { PendingImReplies } from "./pending-replies.js";
 
 const SEND_RETRY_DELAYS = [1, 2, 4];
-const MEMMATE_CHANNELS = new Set(["telegram", "discord", "feishu", "dingtalk", "wecom", "weixin", "imessage"]);
+const PERSISTENT_REPLY_CHANNELS = new Set(["telegram", "discord", "feishu", "dingtalk", "wecom", "weixin", "imessage"]);
 
 function sleep(seconds: number): Promise<void> {
   return new Promise((resolve) => {
@@ -28,7 +28,7 @@ export class OutboundDispatcher {
   async dispatch(message: OutboundMessage): Promise<void> {
     const channel = this.runtime.channels[message.channel];
     if (!channel) throw new Error(`Channel ${message.channel} is not available`);
-    if (MEMMATE_CHANNELS.has(message.channel)) await OutboundDispatcher.sendOnce(channel, message);
+    if (PERSISTENT_REPLY_CHANNELS.has(message.channel)) await OutboundDispatcher.sendOnce(channel, message);
     else await this.sendWithRetry(channel, message);
   }
 
@@ -114,8 +114,8 @@ export class OutboundDispatcher {
   }
 
   async sendWithRetry(channel: BaseChannel, msg: OutboundMessage): Promise<void> {
-    if (MEMMATE_CHANNELS.has(msg.channel)) {
-      // One attempt per runtime update, as in MemMate's snapshot router. WeCom owns its receipts.
+    if (PERSISTENT_REPLY_CHANNELS.has(msg.channel)) {
+      // Attempt each update once. WeCom stores its own delivery receipts.
       try {
         await OutboundDispatcher.sendOnce(channel, msg);
       }
@@ -149,11 +149,11 @@ export class OutboundDispatcher {
   }
 
   async retryPendingReplies(): Promise<void> {
-    if (!Object.values(this.runtime.channels).some(channel => channel.isRunning && MEMMATE_CHANNELS.has(channel.name) && channel.name !== "wecom")) return;
+    if (!Object.values(this.runtime.channels).some(channel => channel.isRunning && PERSISTENT_REPLY_CHANNELS.has(channel.name) && channel.name !== "wecom")) return;
     let entries;
     try { entries = this.pendingImReplies.list(); }
     catch (error) {
-      for (const channel of Object.values(this.runtime.channels)) if (MEMMATE_CHANNELS.has(channel.name)) {
+      for (const channel of Object.values(this.runtime.channels)) if (PERSISTENT_REPLY_CHANNELS.has(channel.name)) {
         channel.lastError = `Pending reply storage could not be read: ${String(error)}`;
       }
       return;

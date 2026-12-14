@@ -203,7 +203,9 @@ export class OfficeIntegrations {
       if (["installing", "authorizing", "checking"].includes(entry.state.status))
         entry.state.status = entry.runtime ? "needsAuthorization" : "notInstalled";
       if (active(entry.state) && entry.authorized && entry.runtime) {
-        entry.verifiedState = structuredClone(entry.state);
+        const expectedProfile = officeProviders[provider].externalAuthorization?.profile;
+        if (!expectedProfile || entry.profile === expectedProfile)
+          entry.verifiedState = structuredClone(entry.state);
         entry.state.status = "checking";
         queueMicrotask(() => this.begin(entry, false));
       }
@@ -453,6 +455,10 @@ export class OfficeIntegrations {
     // Never probe a global/default token slot before this product's own successful authorization.
     const adapter = officeProviders[entry.provider];
     const external = adapter.externalAuthorization;
+    if (external && entry.profile && entry.profile !== external.profile) {
+      await external.migrateProfile(this.providerContext(entry, operation));
+      entry.profile = external.profile;
+    }
     if (entry.authorized || (!authorize && external && entry.profile === external.profile)) {
       const verified = await this.verify(entry, operation);
       if (verified && (!authorize || !reauthorize)) return;
@@ -553,7 +559,7 @@ export class OfficeIntegrations {
     if (
       external &&
       entry.runtime &&
-      entry.profile === external.profile &&
+      entry.profile &&
       entry.state.status !== "disabled" &&
       !this.operations.has(entry.key) &&
       !this.starts.has(provider)

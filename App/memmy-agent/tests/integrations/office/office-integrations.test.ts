@@ -13,7 +13,7 @@ const temporary: string[] = [], services: OfficeIntegrations[] = [];
 afterEach(async () => { await Promise.all(services.splice(0).map(service => service.dispose())); await Promise.all(temporary.splice(0).map(directory => rm(directory, { recursive: true, force: true }))); vi.unstubAllEnvs(); });
 const json = (data: unknown) => ({ code: 0, stdout: JSON.stringify(data), stderr: "" });
 const ok = { code: 0, stdout: "", stderr: "" };
-async function directory() { const value = await mkdtemp(path.join(tmpdir(), "memmate-office-")); temporary.push(value); return value; }
+async function directory() { const value = await mkdtemp(path.join(tmpdir(), "memmy-office-")); temporary.push(value); return value; }
 async function fixture(provider: OfficeProvider, override?: OfficeRun) {
   const root = await directory();
   let channel: OfficeChannelConfig | null = provider === "feishu" ? { appId: "app-a", appSecret: "never-render-app-secret" } : provider === "dingtalk" ? { clientId: "ding-app", clientSecret: "never-render-ding-secret" } : { botId: "bot-a", botSecret: "never-render-bot-secret" };
@@ -24,6 +24,7 @@ async function fixture(provider: OfficeProvider, override?: OfficeRun) {
     if (args[0] === "--version") return { ...ok, stdout: officeProviders[provider].cli.name + " " + officeProviders[provider].cli.version };
     if (args[0] === "config") { await writeFile(path.join(options.cwd, "config.json"), JSON.stringify({ fixture: true })); return ok; }
     if (provider === "feishu") {
+      if (args[0] === "profile" && args[1] === "rename") return ok;
       if (args.includes("--no-wait")) return json({ device_code: "private-device-code", verification_url: "https://accounts.feishu.cn/oauth/device?user_code=public-code", expires_in: 600 });
       if (args.includes("--device-code")) return json({ event: "authorization_complete", user_open_id: "user-a" });
       if (args.includes("status")) return json({ appId: "app-a", identity: "user", identities: { user: { available: true, verified: true, openId: "user-a", userName: "示例用户", scope: "im:message.send_as_user im:message calendar:calendar.event:create docx:document:create" } } });
@@ -33,7 +34,7 @@ async function fixture(provider: OfficeProvider, override?: OfficeRun) {
     } else {
       if (args.includes("init")) return ok;
       if (args.includes("show")) return { ...ok, stdout: "Status: authorized\nBot ID: bot-a\n" };
-      if (args[0] === "identity") return json({ bot_name: "MemMate", corp_name: "示例企业" });
+      if (args[0] === "identity") return json({ bot_name: "Memmy", corp_name: "示例企业" });
     }
     throw new Error("Unexpected fixture command: " + args.join(" "));
   };
@@ -47,7 +48,7 @@ describe("employee-scoped Office CLI lifecycle", () => {
   it.each([
     { provider: "wecom", fingerprint: "a6d67f93722ea8217ea61858", cliName: "wecom-cli", version: "1.3.4", accountId: "bot-a", profile: undefined },
     { provider: "dingtalk", fingerprint: "4854b45b602674df599410f2", cliName: "dws", version: "1.0.67", accountId: "corp-a:user-a", profile: "corp-a:user-a" },
-    { provider: "feishu", fingerprint: "8d6c6e7c2464bd398259f563", cliName: "lark-cli", version: "1.0.99", accountId: "user-a", profile: "memmate" },
+    { provider: "feishu", fingerprint: "8d6c6e7c2464bd398259f563", cliName: "lark-cli", version: "1.0.99", accountId: "user-a", profile: "previous-profile" },
   ] as const)("reuses a saved $provider installation and identity after upgrading", async ({ provider, fingerprint, cliName, version, accountId, profile }) => {
     const f = await fixture(provider);
     // These are the persisted account keys for this fixture before provider extraction.
@@ -58,6 +59,9 @@ describe("employee-scoped Office CLI lifecycle", () => {
       runtime: { executable: path.join(f.root, cliName), version, skillsDirectory: path.join(f.root, "official-skills") },
       authorized: true, accountId, profile,
     }));
+    const executable = path.join(account, "bin", cliName + (process.platform === "win32" ? ".cmd" : ""));
+    await mkdir(path.dirname(executable), { recursive: true });
+    await writeFile(executable, "stale wrapper");
     const service = f.make();
     expect((await service.getState(provider)).status).toBe("disabled");
     expect((await service.getEngineBinding()).commands).toEqual([]);
@@ -65,8 +69,41 @@ describe("employee-scoped Office CLI lifecycle", () => {
     await expect.poll(async () => (await service.getState(provider)).status).toBe("ready");
     const binding = await service.getEngineBinding();
     expect(binding.commands.map(command => command.provider)).toEqual([provider]);
+    const wrapper = await readFile(executable, "utf8");
+    expect(wrapper).not.toContain("stale wrapper");
+    if (provider === "feishu") {
+      expect(f.calls.filter(call => call.args[0] === "profile").map(call => call.args))
+        .toEqual([["profile", "rename", "app-a", "memmy"]]);
+      expect(binding.environment.LARKSUITE_CLI_PROFILE).toBe("memmy");
+      await expect.poll(async () => JSON.parse(await readFile(path.join(account, "integration.json"), "utf8")).profile)
+        .toBe("memmy");
+    }
+    if (provider === "dingtalk") {
+      expect(binding.environment.DWS_AGENT_PRODUCT).toBe("Memmy");
+      expect(wrapper).toMatch(/DWS_AGENT_PRODUCT=['"]?Memmy\b/);
+    }
     expect(f.ensureRuntime).not.toHaveBeenCalled();
     expect(f.calls.some(({ args }) => args.includes("init") || args.includes("login"))).toBe(false);
+  });
+
+  it("withholds a saved Feishu binding when its profile cannot be renamed", async () => {
+    const f = await fixture("feishu", async (_executable, args) => {
+      if (args[0] === "--version") return { ...ok, stdout: "lark-cli 1.0.99" };
+      if (args[0] === "profile") return { ...ok, code: 1, stderr: "profile name already exists" };
+      throw new Error("Unexpected command: " + args.join(" "));
+    });
+    const account = path.join(f.root, "office-integrations", "accounts", "feishu", "8d6c6e7c2464bd398259f563");
+    await mkdir(account, { recursive: true });
+    await writeFile(path.join(account, "integration.json"), JSON.stringify({
+      state: { provider: "feishu", status: "ready", cliName: "lark-cli" },
+      runtime: { executable: path.join(f.root, "lark-cli"), version: "1.0.99", skillsDirectory: f.root },
+      authorized: true, accountId: "user-a", profile: "previous-profile",
+    }));
+    const service = f.make();
+    await expect.poll(async () => (await service.getState("feishu")).status).toBe("error");
+    expect((await service.getState("feishu")).lastError).toContain("profile name already exists");
+    expect((await service.getEngineBinding()).commands).toEqual([]);
+    expect(JSON.parse(await readFile(path.join(account, "integration.json"), "utf8")).profile).toBe("previous-profile");
   });
 
   it("keeps a previously connected DingTalk identity when a recommended permission adjustment is cancelled", async () => {
@@ -159,6 +196,8 @@ describe("employee-scoped Office CLI lifecycle", () => {
     const login = f.calls.findIndex(call => call.args.includes("login")), check = f.calls.findIndex(call => call.args.includes("status"));
     expect(login).toBeLessThan(check); expect(f.calls[check]!.args).toEqual(["auth", "status", "--profile", "corp-a:user-a", "--format", "json"]);
     expect(f.calls[check]!.options.env.DWS_KEYCHAIN_DIR).toContain(f.root);
+    expect(f.calls[login]!.options.env.DWS_AGENT_PRODUCT).toBe("Memmy");
+    expect(f.calls[check]!.options.env.DWS_AGENT_PRODUCT).toBe("Memmy");
     expect(f.calls[check]!.options.env.DWS_KEYCHAIN_TEST_NAMESPACE).toBeUndefined();
     expect((await service.getState("dingtalk")).capabilities?.every(capability => capability.status === "unknown")).toBe(true);
     const binding = await service.getEngineBinding();

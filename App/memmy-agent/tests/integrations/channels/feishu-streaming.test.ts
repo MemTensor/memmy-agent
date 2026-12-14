@@ -192,7 +192,7 @@ function deliveryChannel() {
   api.patch = vi.fn(async () => response());
   return { channel, api };
 }
-describe("MemMate Feishu stream delivery", () => {
+describe("Feishu stream delivery", () => {
   it("edits the same message using cumulative text and flushes the final snapshot", async () => {
     const { channel, api } = deliveryChannel();
     await channel.sendDelta("oc_chat", "hello", { streamId: "turn" });
@@ -222,7 +222,7 @@ describe("MemMate Feishu stream delivery", () => {
     await channel.sendDelta("oc_chat", "x".repeat(20001), { streamId: "turn", streamEnd: true });
     expect(api.create).toHaveBeenCalledTimes(2);
   });
-  it("falls back to a final send after a rejected final edit, as MemMate does", async () => {
+  it("falls back to a final send after a rejected final edit", async () => {
     const { channel, api } = deliveryChannel();
     await channel.sendDelta("oc_chat", "first", { streamId: "turn" });
     api.patch.mockRejectedValue(Error("edit failed"));

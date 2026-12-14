@@ -45,7 +45,7 @@ export const dingtalk: OfficeAdapter = {
   environment: (directory) => ({
     DWS_CONFIG_DIR: directory,
     DWS_KEYCHAIN_DIR: path.join(directory, "keychain"),
-    DWS_AGENT_PRODUCT: "MemMate",
+    DWS_AGENT_PRODUCT: "Memmy",
   }),
   credentials: (config) => ({
     fields: [config.clientId, config.clientSecret],

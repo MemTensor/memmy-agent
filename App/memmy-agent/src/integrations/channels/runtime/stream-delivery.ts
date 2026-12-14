@@ -23,7 +23,7 @@ export interface StreamDelivery {
   stop(): void;
 }
 
-/** Memmy publishes deltas; MemMate's sending code takes cumulative snapshots. */
+/** Accumulate runtime deltas into the full text expected by the channel connector. */
 export class RuntimeStreamDelivery {
   private readonly lifecycle = new AbortController();
   private readonly snapshots = new Map<string, string>();
@@ -41,7 +41,6 @@ export class RuntimeStreamDelivery {
     const finished = Boolean(message.metadata?.streamEnd);
     const outbound = { ...outboundMessage(message), text };
     await withMessageDelivery({ assertCurrent: this.assertCurrent, signal: this.lifecycle.signal }, async () => {
-      // The final-update fallback is the same as MemMate ImGateway.sendStream.
       try { await this.connector.stream({ ...outbound, media: undefined }, key, finished); }
       catch (error) {
         this.assertCurrent();

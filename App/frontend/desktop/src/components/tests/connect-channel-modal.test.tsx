@@ -80,7 +80,7 @@ describe("ConnectChannelModal", () => {
     expect(html).toContain("View authorization steps");
   });
 
-  it("DingTalk defaults to MemMate's scan flow with manual setup and office opt-in", () => {
+  it("DingTalk defaults to the scan flow with manual setup and office opt-in", () => {
     const html = renderModal({ ...baseChannel, slug: "dingtalk", name: "DingTalk", authKind: "qrCode" });
     expect(html).toContain("Connect DingTalk by QR");
     expect(html).toContain("Already have a DingTalk bot?");

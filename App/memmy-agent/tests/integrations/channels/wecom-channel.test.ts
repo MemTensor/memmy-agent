@@ -30,7 +30,7 @@ async function channel() {
   channels.push(value); await value.start(); return value;
 }
 const message = () => new OutboundMessage({ channel: "wecom", chatId: "user", content: "private reply", metadata: { wecomReqId: "request", wecomCallbackAt: Date.now() } });
-describe("WeCom MemMate runtime adapter", () => {
+describe("WeCom runtime adapter", () => {
   it("uses authenticated status and preserves the incoming callback identity", async () => {
     const current = await channel(); const transport = fixture.instances[0]; const commit = vi.fn();
     await transport.inbound({ chatId: "user", senderId: "user", text: "hello", messageId: "message", metadata: { wecomReqId: "request", chatType: "single" } }, undefined, { isCurrent: () => true, commit });

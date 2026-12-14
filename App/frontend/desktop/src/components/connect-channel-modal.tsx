@@ -289,7 +289,7 @@ export function ConnectChannelModal(props: ConnectChannelModalProps) {
     }
   }, [credentials, setupMethod, props, provider, autoQrProvider, t]);
 
-  // MemMate replaces an expired QR at most three times while the dialog is open.
+  // Replace an expired QR at most three times while the dialog is open.
   const replaceExpiredQr = useCallback(async () => {
     if (replacingQr.current) return;
     replacingQr.current = true;

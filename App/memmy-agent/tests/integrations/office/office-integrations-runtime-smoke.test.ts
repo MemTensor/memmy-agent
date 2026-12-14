@@ -8,8 +8,8 @@ import type { OfficeProvider } from "@memmy/local-api-contracts";
 // Explicit opt-in: downloads official runtimes/Skills into a disposable directory, never logs in.
 const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true }))); });
-it.runIf(process.env.MEMMATE_OFFICE_RUNTIME_SMOKE === "1").each<OfficeProvider>(["feishu", "dingtalk", "wecom"])("installs or reuses the real official %s CLI with isolated Skills", async provider => {
-  const root = await mkdtemp(path.join(tmpdir(), "memmate-office-real-")); directories.push(root);
+it.runIf(process.env.MEMMY_OFFICE_RUNTIME_SMOKE === "1").each<OfficeProvider>(["feishu", "dingtalk", "wecom"])("installs or reuses the real official %s CLI with isolated Skills", async provider => {
+  const root = await mkdtemp(path.join(tmpdir(), "memmy-office-real-")); directories.push(root);
   const controller = new AbortController();
   const installed = await ensureOfficeRuntime({ root, provider, fetchImpl: fetch, run: runOfficeProcess, signal: controller.signal });
   const result = await runOfficeProcess(installed.executable, ["--version"], { cwd: root, env: officeProcessEnvironment(provider, path.join(root, "config")), timeoutMs: 15_000 });

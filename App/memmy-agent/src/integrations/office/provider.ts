@@ -55,6 +55,7 @@ export interface OfficeAdapter {
   authorizationLinks: AuthorizationLinks;
   externalAuthorization?: {
     profile: string;
+    migrateProfile(context: OfficeProviderContext): Promise<void>;
     stamp(directory: string): Promise<string | undefined>;
   };
   environment(directory: string): Record<string, string>;

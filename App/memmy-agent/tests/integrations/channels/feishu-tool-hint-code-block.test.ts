@@ -35,7 +35,7 @@ describe("Feishu tool hint code block", () => {
     expect(JSON.stringify(post)).toContain("src/main.ts");
   });
 
-  it("sends formatted tool hints through the MemMate transport", async () => {
+  it("sends formatted tool hints through the Feishu transport", async () => {
     const { send, text } = await sendToolHint('web_search("test query")');
 
     expect(send).toHaveBeenCalledOnce();

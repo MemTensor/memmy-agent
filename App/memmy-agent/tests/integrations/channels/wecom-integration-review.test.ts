@@ -98,7 +98,7 @@ describe("WeCom full runtime integration review", () => {
     expect((await admin.status()).connections.some(connection => connection.provider === "wecom")).toBe(false);
   });
 
-  it("uses MemMate records for QR, cancellation, disconnect and cleared credentials", async () => {
+  it("uses channel records for QR, cancellation, disconnect and cleared credentials", async () => {
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ data: { scode: "code", auth_url: "https://work.weixin.qq.com/test" } }))
       .mockResolvedValueOnce(Response.json({ data: { status: "success", bot_info: { botid: "scanned-bot", secret: "scanned-secret" } } }));

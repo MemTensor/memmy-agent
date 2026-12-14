@@ -15,7 +15,6 @@ const pendingSchema = z.object({
   }),
 });
 
-/** Memmy's runtime owns its data directory; reuse MemMate's encrypted receipt format. */
 export class WecomDeliveryStore implements WecomReplyStore {
   private readonly encryption;
   private readonly directory: string;

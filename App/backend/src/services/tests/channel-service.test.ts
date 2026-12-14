@@ -326,7 +326,7 @@ describe("DingTalk registration activation", () => {
   });
 });
 
-describe("WeCom MemMate gateway boundary", () => {
+describe("WeCom gateway boundary", () => {
   it("forwards office actions without changing messaging credentials", async () => {
     const { service, memmyAgentAdminClient, patchCalls } = createHarness();
     for (const action of ["state", "start", "cancel", "disable"] as const) {

@@ -28,8 +28,15 @@ describe.each(languages)("IM copy in %s", language => {
     expect(html).toContain(formatMessage(messageCatalogs[language]["tools.channel.connected"], { name: catalog.channel[provider].name }));
     if (provider !== "wecom") expect(html).toContain(messageCatalogs[language][`tools.channel.${provider}ConnectedHint` as MessageKey]);
     else expect(html).toContain(language === "en-US" ? "Open the connected smart bot in WeCom" : "在企业微信中打开刚连接的智能机器人");
-    expect(html).not.toContain("MemMate");
     if (language === "en-US") expect(html).not.toMatch(/\p{Script=Han}/u);
+  });
+
+  it("names Memmy in the WeChat setup instructions", () => {
+    const html = renderToStaticMarkup(<I18nProvider language={language}><ConnectChannelModal
+      open channel={getIntegrationMeta("wechat", "channel")!} client={client}
+      onClose={vi.fn()} onChanged={vi.fn()} forcedPhase="idle"
+    /></I18nProvider>);
+    expect(html).toContain(language === "en-US" ? "Memmy checks the connection automatically." : "Memmy 会自动检测连接结果。");
   });
 
   it.each(["wechat", "feishu", "dingtalk", "wecom"] as const)("renders %s QR instructions and the manual check action", provider => {

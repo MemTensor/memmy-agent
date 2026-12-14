@@ -91,8 +91,8 @@ describe("build runtime assets", () => {
       "dist/integrations/channels/wecom.js",
       "dist/integrations/channels/webui-assist-run.d.ts",
       "dist/integrations/channels/dingtalk-registration.js.map",
-      "dist/integrations/channels/memmate/dingtalk-connector.js",
-      "dist/integrations/channels/memmate-delivery/im-gateway.js",
+      "dist/integrations/channels/retired/dingtalk-connector.js",
+      "dist/integrations/channels/retired-delivery/im-gateway.js",
       "dist/integrations/office/office-integrations-runtime.js",
       "dist/integrations/office/native-copy.d.ts",
     ];
@@ -101,12 +101,14 @@ describe("build runtime assets", () => {
       fs.mkdirSync(path.dirname(staleFile), { recursive: true });
       fs.writeFileSync(staleFile, "stale build output", "utf8");
     }
-    const currentModules = ["integrations/channels/index", "integrations/office/runtime"];
+    const currentModules = ["integrations/channels/index", "integrations/channels/providers/dingtalk/channel", "integrations/office/runtime"];
     for (const module of currentModules) {
       const source = path.join(root, "src", module + ".ts");
       fs.mkdirSync(path.dirname(source), { recursive: true });
       fs.writeFileSync(source, "export {};");
-      fs.writeFileSync(path.join(root, "dist", module + ".js"), "export {};");
+      const output = path.join(root, "dist", module + ".js");
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.writeFileSync(output, "export {};");
     }
 
     copyAssets(root);

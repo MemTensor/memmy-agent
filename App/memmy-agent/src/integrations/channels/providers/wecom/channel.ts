@@ -26,7 +26,6 @@ export class WecomConfig {
   constructor(init: Partial<WecomConfig> = {}) { Object.assign(this, init); }
 }
 
-/** MemMate owns connection lifecycle; Memmy adapts config storage and agent messages. */
 export class WecomChannel extends BaseChannel {
   override name = "wecom";
   override displayName = "WeCom";

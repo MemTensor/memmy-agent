@@ -7,7 +7,7 @@ import { readMessageMedia, mediaBlob } from "../../transport/media.js";
 import { buttonText, hasMarkdownFormatting } from "../../transport/text.js";
 import { zipSingleFile } from "./file-archive.js";
 
-const dingTalkReplyTitle = "MemMate Reply";
+const dingTalkReplyTitle = "Memmy Reply";
 
 export async function sendDingTalkSessionReply(
   webhook: string,

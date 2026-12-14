@@ -14,7 +14,6 @@ const entrySchema = z.object({
 });
 type Entry = z.infer<typeof entrySchema>;
 
-/** MemMate rechecks unfinished delivery on host snapshots; Memmy uses outbound runtime events. */
 export class PendingImReplies {
   private entries?: Map<string, Entry>;
   private root?: string;

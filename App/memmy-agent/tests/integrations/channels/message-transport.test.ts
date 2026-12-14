@@ -216,6 +216,7 @@ it('uses the actual WeChat encrypted CDN protocol for image, video, voice and fi
     const prepares = posts.filter(p => p.route === 'getuploadurl'), messages = posts.filter(p => p.route === 'sendmessage');
     expect(prepares.map(p => p.body.media_type)).toEqual([1, 2, 4, 3]);
     expect(messages.map(p => p.body.msg.item_list[0].type)).toEqual([2, 5, 3, 4]);
+    for (const message of messages) expect(message.body.msg.client_id).toMatch(/^memmy-[a-f0-9]{12}$/);
     for (let i = 0; i < media.length; i++) {
         const aes = Buffer.from(prepares[i].body.aeskey, 'hex');
         const decipher = createDecipheriv('aes-128-ecb', aes, null);

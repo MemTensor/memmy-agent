@@ -68,7 +68,7 @@ function fakeCompact(
 }
 
 describe("AutoCompact session preparation", () => {
-  it("preserves MemMate-routed IM history even when legacy idle compaction is enabled", async () => {
+  it("preserves routed IM history even when legacy idle compaction is enabled", async () => {
     const root = tmpRoot();
     try {
       const sessions = new SessionManager(root);

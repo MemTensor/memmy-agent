@@ -29,7 +29,7 @@ const messages = () => [
 const overflow = () => new LLMResponse({ content: rejection, finishReason: "error", errorStatusCode: 400, errorShouldRetry: false });
 const compact = (body: Record<string, any>) => compactMemmyModelRequest(Buffer.from(JSON.stringify(body)));
 
-describe("MemMate request context recovery", () => {
+describe("request context recovery", () => {
   it("preserves instructions, user messages, latest image, recent pairs and the original body", () => {
     const original = { model: "auto", stream: true, tools: [{ type: "function", function: { name: "exec" } }], messages: messages() };
     const snapshot = structuredClone(original);

@@ -14,7 +14,7 @@ import { createLocalCredentialEncryption } from "../../../src/integrations/chann
 import { GuiTranscriptMirror } from "../../../src/entrypoints/frontend-bridge/gui-transcript-sync.js";
 import { GUI_IM_CHANNELS, GuiSessionProjection } from "../../../src/entrypoints/frontend-bridge/gui-session-projection.js";
 
-describe("MemMate IM session policy", () => {
+describe("IM session policy", () => {
   let root: string;
   let sessions: SessionManager;
   let router: ImSessionRouter;
@@ -63,7 +63,7 @@ describe("MemMate IM session policy", () => {
   });
   it("starts fresh on /new without deleting the old Session or forwarding the command", async () => {
     const first = (await router.route(inbound(), reply))!;
-    for (const text of ["/new", " /NEW@memmate_bot "]) {
+    for (const text of ["/new", " /NEW@memmy_bot "]) {
       expect(await router.route(inbound(text), reply)).toBeNull();
       expect(reply).toHaveBeenLastCalledWith(expect.objectContaining({ content: "A new session has started. Following messages will use the new conversation." }));
       expect((await router.route(inbound(), reply))?.sessionKey).not.toBe(first.sessionKey);

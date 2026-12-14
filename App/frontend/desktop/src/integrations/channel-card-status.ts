@@ -1,8 +1,7 @@
-// Copied from MemMate main 20074bb6, im-connections-page.tsx.
+// Adapted from ClawForce-Desktop 20074bb6, im-connections-page.tsx.
 import type { ChannelConnection, ChannelDefinition } from "@memmy/local-api-contracts";
 type ChannelCardStatus = "connected" | "connecting" | "expired" | "error" | "disconnected" | "unsupported";
 
-// MemMate card text, using Memmy's normalized pending state.
 export const IM_CHANNEL_CARD_TEXT = {
   connected: { label: "cardConnected", action: "manageConnection", description: "cardStateManage" },
   pending: { label: "cardConnecting", action: "viewProgress", description: "cardStateConnecting" },

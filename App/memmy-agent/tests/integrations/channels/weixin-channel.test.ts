@@ -1235,6 +1235,9 @@ describe("Weixin media transfer", () => {
 
     await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/WeChat send failed/);
     await expect(channel.sendText("wx-user", "ok", "ctx")).resolves.toBeUndefined();
+    expect(channel.apiPost).toHaveBeenLastCalledWith("ilink/bot/sendmessage", expect.objectContaining({
+      msg: expect.objectContaining({ client_id: expect.stringMatching(/^memmy-[a-f0-9]{12}$/) }),
+    }));
   });
 
   it("raises when send text returns nonzero ret even with zero errcode", async () => {

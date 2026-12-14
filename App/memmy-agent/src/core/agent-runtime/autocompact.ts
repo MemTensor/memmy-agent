@@ -50,7 +50,7 @@ export class AutoCompact {
 
   async archiveExpiredSession(key: string): Promise<void> {
     try {
-      // MemMate rotates IM bindings after inactivity; it does not compact the previous Session on idle.
+      // The IM router rotates idle bindings and preserves the previous session history.
       if (this.sessions.get(key)?.metadata.imRoute) return;
       const summary = await this.consolidator?.compactIdleSession?.(key, AutoCompact.RECENT_SUFFIX_MESSAGES);
       if (summary && summary !== "(nothing)") {

@@ -8,7 +8,7 @@ import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/
 import { PendingImReplies } from "../../../src/integrations/channels/runtime/pending-replies.js";
 import { RuntimeStreamDelivery } from "../../../src/integrations/channels/runtime/stream-delivery.js";
 
-describe("MemMate channel delivery boundary", () => {
+describe("channel delivery boundary", () => {
   let directory: string;
   beforeEach(() => {
     directory = mkdtempSync(path.join(tmpdir(), "memmy-im-recovery-"));

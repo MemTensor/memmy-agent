@@ -46,7 +46,6 @@ export class DingtalkConfig {
   }
 }
 
-/** Memmy bus/lifecycle adapter; the DingTalk protocol is copied from MemMate. */
 export class DingtalkChannel extends BaseChannel {
   override name = "dingtalk";
   override displayName = "DingTalk";

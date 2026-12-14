@@ -58,7 +58,7 @@ const packet = (data: object) => ({
   data: JSON.stringify(data),
 });
 
-describe("MemMate DingTalk connector in Memmy", () => {
+describe("DingTalk connector", () => {
   it("registers the robot callback and preserves direct/group identity and metadata", async () => {
     const { client, inbound } = await fixture();
     expect(client.config).toEqual({ clientId: "app", clientSecret: "secret", debug: false });
@@ -138,7 +138,7 @@ describe("MemMate DingTalk connector in Memmy", () => {
       text: { content: "reply" },
     });
   });
-  it.each(["alice", "group:team"])("uses MemMate's markdown API payload for %s", async (chatId) => {
+  it.each(["alice", "group:team"])("uses the DingTalk markdown API payload for %s", async (chatId) => {
     const { channel, fetcher } = await fixture();
     await channel.send(new OutboundMessage({ channel: "dingtalk", chatId, content: "**reply**" }));
     const [url, init] = fetcher.mock.calls[1]!;
@@ -151,7 +151,7 @@ describe("MemMate DingTalk connector in Memmy", () => {
       msgKey: "sampleMarkdown",
       ...(chatId.startsWith("group:") ? { openConversationId: "team" } : { userIds: ["alice"] }),
     });
-    expect(JSON.parse(body.msgParam)).toEqual({ title: "MemMate Reply", text: "**reply**" });
+    expect(JSON.parse(body.msgParam)).toEqual({ title: "Memmy Reply", text: "**reply**" });
   });
   it("stops the SDK and does not falsely report a failed startup as connected", async () => {
     const { channel, client } = await fixture();
