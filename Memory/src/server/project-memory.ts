@@ -12,7 +12,7 @@ import { projectMemoryGatewayUrl, type ProjectMemoryConfig } from "../config/ind
 import type { RawTurnRecord } from "../storage/repositories.js";
 import { stableHash } from "../utils/id.js";
 import { sanitizeMemmyProtocolText } from "../utils/memmy-context-tags.js";
-import { conventionWeight, isToolEvidence, needsOriginalEvidence, wantsCurrentConventions } from "../service/retrieval/project-evidence.js";
+import { conventionWeight, isTeamPractice, isToolEvidence, needsOriginalEvidence, practiceSentences, wantsCurrentConventions } from "../service/retrieval/project-evidence.js";
 
 type Row = Record<string, unknown>;
 const logger = createMemoryLogger("project-memory");
@@ -290,6 +290,7 @@ type Candidate = {
   relevance?: number;
   weight?: number;
   tool?: boolean;
+  practice?: boolean;
   projectId?: string;
   section?: Section;
   recentTopic?: boolean;
@@ -377,6 +378,7 @@ function projectRecallCandidates(cloud: Row, conventions = false, allowPreview =
     seen.add(id);
     const header = `id: ${id}`;
     const content = string(item.content);
+    const practice = conventions && message && (!item.role || item.role === "user") && isTeamPractice(content);
     const tool = allowPreview && message && isToolEvidence(content, item);
     // Compact only recalled logs. The original remains available by ID for follow-up reads.
     // For current decisions omit superseded history, but retain unresolved conflicts and sources.
@@ -391,8 +393,8 @@ function projectRecallCandidates(cloud: Row, conventions = false, allowPreview =
       : structuredRenderings(evidence, header);
     candidates.push({
       key: id, rankingText: () => projectRankingText(evidence, group),
-      weight: tool ? 0.25 : conventions ? conventionWeight(group, content) : 1,
-      tool,
+      weight: tool ? 0.25 : conventions ? conventionWeight(group, content, practice) : 1,
+      tool, practice: practice && !tool,
       label: "PROJECT " + group.toUpperCase(), parts, recentTopic, projectId: project,
       relevance: typeof item.relativity === "number" && Number.isFinite(item.relativity) ? item.relativity : undefined
     });
@@ -412,6 +414,45 @@ type MixOptions = {
   rank?: (descriptions: string[]) => Promise<{ indices: number[]; status: string[] }>;
   currentLocalIds?: () => ReadonlySet<string>;
 };
+
+// Multiple requirements can share a message ID and change independently.
+// Expand only for the joint ranking call, then charge the original source once.
+async function rankEvidence(
+  candidates: { candidate: Candidate; text: string }[],
+  rank: MixOptions["rank"]
+) {
+  const excerpts = new Map<number, string>();
+  if (!rank) return { indices: candidates.map((_, i) => i), status: [], excerpts };
+  let remaining = 16;
+  const parts = candidates.map(({ candidate, text }) => {
+    const sentences = candidate.practice ? practiceSentences(text) : [text];
+    if (sentences.length - 1 > remaining) return [text];
+    remaining -= sentences.length - 1;
+    return sentences;
+  });
+  const rows = parts.flatMap((sentences, source) => sentences.map((text, position) => {
+    const label = candidates[source]!.candidate.label;
+    const group = sentences.length === 1 ? "" : ` [source ${source + 1}, part ${position + 1}/${sentences.length}]`;
+    return { source, position, description: `[${label}]${group} ${text}` };
+  }));
+  const result = await rank(rows.map(row => row.description));
+  const kept = new Map<number, Set<number>>();
+  for (const index of result.indices) {
+    const row = rows[index];
+    if (!row) continue;
+    if (!kept.has(row.source)) kept.set(row.source, new Set());
+    kept.get(row.source)!.add(row.position);
+  }
+  for (const [source, positions] of kept) {
+    const sentences = parts[source]!;
+    if (positions.size === sentences.length) continue;
+    // Preserve source order and make gaps visible, including at either end.
+    const lines = sentences.flatMap((sentence, i) => positions.has(i) ? [sentence] :
+      i === 0 || positions.has(i - 1) ? ["…"] : []);
+    excerpts.set(source, lines.join(" "));
+  }
+  return { indices: [...kept.keys()], status: result.status, excerpts };
+}
 
 export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: string, options: MixOptions) {
   const allowPreview = !!options.rank && !needsOriginalEvidence(query);
@@ -475,9 +516,7 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
     bodies.add(text);
     return true;
   });
-  const ranking = options.rank
-    ? await options.rank(candidates.map(({ candidate, text }) => `[${candidate.label}] ${text}`))
-    : { indices: candidates.map((_, i) => i), status: [] };
+  const ranking = await rankEvidence(candidates, options.rank);
   const currentIds = options.currentLocalIds?.();
   const selected: Candidate[] = [], blocks: string[] = [];
   // Ranking text omits source IDs. For the same statement from a local trace and a single
@@ -491,7 +530,9 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
       ? text.trim() : undefined;
     if (statement && statements.has(statement)) continue;
     if (currentIds && candidate.section?.memoryIds.some(id => !currentIds.has(id))) continue;
-    for (const block of candidate.parts()) {
+    const excerpt = ranking.excerpts.get(i);
+    const renderings = excerpt ? [`id: ${candidate.key}\n${excerpt}`] : candidate.parts();
+    for (const block of renderings) {
       const proposed = join([RECALLED_HISTORICAL_EVIDENCE, ...blocks, block, FOLLOW_UP_MEMORY_TOOLS]);
       if (countSummaryTokens(proposed) > Math.min(3000, options.budget ?? 3000)) continue;
       if (statement) statements.add(statement);

@@ -271,3 +271,66 @@ it("recognizes native shell and file results without mistaking a filename or a u
   expect(full).toContain("id: m0\n" + shell);
   expect(full).toContain(file);
 });
+
+it("ranks independent practices in a message and retains one original ID for its surviving clauses", async () => {
+  const cloud = { project_mem: { messages: [
+    { project_id: "p", conversation_id: "c", message_id: "rules", role: "user", relativity: 0.6,
+      content: "Team conventions. Export all public names. Keep timestamps in UTC. Use tabs for indentation." },
+    { project_id: "p", conversation_id: "c", message_id: "update", role: "user", relativity: 0.6,
+      content: "We agreed to replace tabs with spaces going forward." },
+    { project_id: "p", conversation_id: "c", message_id: "echo", role: "tool", relativity: 1,
+      content: "Team conventions. Use tabs for indentation." }
+  ] } };
+  const rank = vi.fn(async (descriptions: string[]) => ({
+    indices: ["replace tabs", "timestamps", "Export all"].map(term => descriptions.findIndex(s => s.includes(term))),
+    status: ["llm_filter:llm_filtered"]
+  }));
+  const result = await mixProjectRecall(local, cloud, "Apply team conventions", { limit: 2, rank });
+  expect(rank).toHaveBeenCalledTimes(1);
+  expect(result.projectMemory?.selectedIds).toEqual(["update", "rules"]);
+  expect(result.projectMemory?.blocks[1]).toMatch(/id: rules[\s\S]*Export all public names\.[\s\S]*Keep timestamps in UTC\./u);
+  expect(result.injectedContext.markdown).not.toContain("Use tabs");
+  expect(result.injectedContext.tokenEstimate).toBe(countSummaryTokens(result.injectedContext.markdown));
+});
+
+it("keeps one-off exceptions, code, and historical evidence intact when ranking", async () => {
+  const messages = ["团队规范。统一用 UTC。本次例外。", "Team rules. Use fenced code.\n```\nA. B.\n```"];
+  const cloud = { project_mem: { messages: messages.map((content,i) => ({
+    project_id: "p", conversation_id: "c", message_id: "r"+i, content
+  })) } };
+  for (const query of ["当前团队规范", "show previous team conventions"]) {
+    const rank = vi.fn(async (_: string[]) => ({ indices: [0, 1], status: [] }));
+    await mixProjectRecall(local, cloud, query, { limit: 2, rank });
+    expect(rank.mock.calls[0]![0].filter(row => row.startsWith("[PROJECT"))).toHaveLength(2);
+  }
+});
+
+it("does not splice an excerpt across projects or split tool output and assistant statements", async () => {
+  const message = { conversation_id: "c", content: "Team rules. Use UTC. Record offsets.", relativity: 0.95 };
+  const cloud = { project_mem: { messages: [
+    ...["p", "q"].map(project_id => ({ ...message, project_id, message_id: "ambiguous", role: "user" })),
+    { ...message, project_id: "p", message_id: "tool", role: "tool", content: "Team rules. Use YAML. Keep spelling." },
+    { ...message, project_id: "p", message_id: "assistant", role: "assistant", content: "Team rules. Use JSON. Quote keys." }
+  ] } };
+  const rank = vi.fn(async (input: string[]) => ({ indices: input.map((_, i) => i), status: [] }));
+  const result = await mixProjectRecall(local, cloud, "Use team conventions", { limit: 4, rank });
+  const input = rank.mock.calls[0]![0];
+  expect(input).toHaveLength(3);
+  expect(input.join(" ")).not.toContain("UTC");
+  expect(result.projectMemory?.selectedIds).not.toContain("ambiguous");
+});
+
+it("retains the original message on ranking fallback and charges the budget per source", async () => {
+  const content = "团队要求如下。时间戳使用 UTC。保留原时区。";
+  const cloud = { project_mem: { messages: [{
+    project_id: "p", conversation_id: "c", message_id: "user", content, relativity: 0.9
+  }] } };
+  const rank = vi.fn(async (input: string[]) => ({
+    indices: input.map((_, i) => i), status: ["llm_filter:llm_failed_fallback_cap"]
+  }));
+  const run = (budget?: number) => mixProjectRecall(local, cloud, "按团队规范修改", { limit: 1, rank, budget });
+  const result = await run();
+  expect(rank.mock.calls[0]![0].filter(x => x.includes("[source"))).toHaveLength(3);
+  expect(result.projectMemory?.blocks).toEqual(["id: user\n" + content]);
+  expect((await run(1)).projectMemory?.blocks).toHaveLength(0);
+});
