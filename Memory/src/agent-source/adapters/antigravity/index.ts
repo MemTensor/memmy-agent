@@ -7,6 +7,7 @@ import {
   ANTIGRAVITY_SOURCE_ID,
   ANTIGRAVITY_TRANSCRIPT_NAME,
   antigravityAppDirectory,
+  isUnavailableSessionFile,
   readAntigravityTranscript
 } from "@memmy/agent-source-core";
 import { remainingMessageCapacity } from "../conversation-window.js";
@@ -78,9 +79,15 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
             || (!!summary.status && summary.status !== "CASCADE_RUN_STATUS_IDLE")),
           signal: options.signal
         });
-        for await (const message of readSessionFile(file.path, options, input, remaining)) {
-          emitted += 1;
-          yield { ...message, sourceId, workspacePath: workspacePath ?? null, gitRoot: null, ...(title ? { sessionTitle: title } : {}) };
+        try {
+          for await (const message of readSessionFile(file.path, options, input, remaining)) {
+            emitted += 1;
+            yield { ...message, sourceId, workspacePath: workspacePath ?? null, gitRoot: null, ...(title ? { sessionTitle: title } : {}) };
+          }
+        } catch (error) {
+          // Unstaged readers historically kept the streamed prefix and continued with the next transcript.
+          options.signal?.throwIfAborted();
+          if (options.sessionFiles || !isUnavailableSessionFile(error, file.path) || error.code !== "ENOENT") throw error;
         }
       }
       options.onProgress?.({ sourceId, phase: "done", current: emitted, total: emitted });
