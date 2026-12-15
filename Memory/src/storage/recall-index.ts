@@ -7,6 +7,7 @@ const logger = createMemoryLogger("recall-index");
 const VERSION = 1;
 const BATCH_SIZE = 32;
 const initialized = new WeakSet<Database.Database>();
+const pendingInstalls = new WeakSet<Database.Database>();
 const lastWrite = new WeakMap<Database.Database, number>();
 
 // This is a disposable projection. Old clients need no extensions or JS functions
@@ -60,10 +61,25 @@ function changeTriggers(): string {
   return statements.join("\n");
 }
 
+function isLockConflict(code: string): boolean {
+  return code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED");
+}
+
+// Index work must never spend the foreground connection's busy timeout waiting for a writer.
+function withoutLockWait<T>(db: Database.Database, work: () => T): T {
+  const timeout = db.pragma("busy_timeout", {simple: true}) as number;
+  try {
+    db.pragma("busy_timeout = 0");
+    return work();
+  } finally {
+    db.pragma(`busy_timeout = ${timeout}`);
+  }
+}
+
 export function installRecallIndex(db: Database.Database): void {
   if (db.readonly) return;
   try {
-    db.transaction(() => {
+    const install = db.transaction(() => {
       const tables = db.prepare(`SELECT count(*) FROM sqlite_master WHERE type='table'
         AND name IN ('recall_meta_v1','recall_vectors_v1','recall_grams_v1','recall_pending_v1')`).pluck().get();
       const triggers = db.prepare(`SELECT count(*) FROM sqlite_master
@@ -76,11 +92,20 @@ export function installRecallIndex(db: Database.Database): void {
         // Never clear a partially surviving index on the startup path.
         db.prepare("UPDATE recall_index_state SET phase='repair', readable=0 WHERE target=?").run(VERSION);
       }
-    })();
+    });
+    withoutLockWait(db, install);
+    pendingInstalls.delete(db);
     initialized.add(db);
   } catch (error) {
     initialized.delete(db);
-    logger.warn("recall_index.install_failed", { code: errorCode(error) });
+    const code = errorCode(error);
+    if (isLockConflict(code)) {
+      if (pendingInstalls.has(db)) return;
+      pendingInstalls.add(db);
+    } else {
+      pendingInstalls.delete(db);
+    }
+    logger.warn("recall_index.install_failed", { code });
   }
 }
 
@@ -358,33 +383,36 @@ export function buildRecallIndexBatch(db: Database.Database): boolean {
 const running = new WeakSet<Database.Database>();
 
 export function startRecallIndexMaintenance(db: Database.Database, signal: AbortSignal, busy: () => boolean): void {
-  if (!initialized.has(db) || running.has(db) || signal.aborted) return;
+  if (running.has(db) || signal.aborted || !db.open || db.readonly) return;
+  if (!initialized.has(db) && !pendingInstalls.has(db)) return;
   running.add(db);
   let timer: NodeJS.Timeout;
   let failures = 0;
+  const stop = () => {
+    clearTimeout(timer);
+    running.delete(db);
+    signal.removeEventListener("abort", stop);
+  };
   const schedule = (delay: number) => {
     timer = setTimeout(tick, delay);
     timer.unref();
   };
   const tick = () => {
-    if (signal.aborted || !db.open) return;
+    if (signal.aborted || !db.open) return stop();
     if (db.inTransaction || busy() || Date.now() - (lastWrite.get(db) ?? 0) < 100) return schedule(500);
+    if (pendingInstalls.has(db)) {
+      installRecallIndex(db);
+      if (pendingInstalls.has(db)) return schedule(500);
+      if (!initialized.has(db)) return stop();
+    }
     const start = performance.now();
     try {
-      // Never spend the foreground connection's 5 s busy timeout on maintenance.
-      const timeout = db.pragma("busy_timeout", {simple: true}) as number;
-      let finished: boolean;
-      try {
-        db.pragma("busy_timeout = 0");
-        finished = buildRecallIndexBatch(db);
-      } finally {
-        db.pragma(`busy_timeout = ${timeout}`);
-      }
+      const finished = withoutLockWait(db, () => buildRecallIndexBatch(db));
       failures = 0;
       schedule(finished ? 5_000 : Math.max(20, (performance.now() - start) * 12));
     } catch (error) {
       const code = errorCode(error);
-      if (!code.startsWith("SQLITE_BUSY") && !code.startsWith("SQLITE_LOCKED")) {
+      if (!isLockConflict(code)) {
         if (failures++ === 0) logger.warn("recall_index.retry", {code});
         if (code.startsWith("SQLITE_CORRUPT") || (error instanceof Error && /no such table: .*recall_/.test(error.message))) {
           requestRepair(db);
@@ -393,9 +421,6 @@ export function startRecallIndexMaintenance(db: Database.Database, signal: Abort
       schedule(Math.min(60_000, 500 * 2 ** Math.min(failures, 7)));
     }
   };
-  signal.addEventListener("abort", () => {
-    clearTimeout(timer);
-    running.delete(db);
-  }, {once: true});
+  signal.addEventListener("abort", stop, {once: true});
   schedule(500);
 }

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CandidateReads } from "../../src/service/retrieval/candidate-reads.js";
 import { IndexedCandidatePool } from "../../src/service/retrieval/indexed-candidate-pool.js";
@@ -11,6 +12,7 @@ import {
 } from "../../src/storage/recall-index.js";
 import { RecallVectorWindows } from "../../src/storage/recall-vector-window.js";
 import { Repositories } from "../../src/storage/repositories.js";
+import { migrate } from "../../src/storage/schema.js";
 import { vectorToBuffer } from "../../src/storage/sqlite-vec-store.js";
 import type { MemoryFilter, MemoryRow } from "../../src/types.js";
 
@@ -191,6 +193,88 @@ describe("L1 text projections", () => {
 });
 
 describe("live index upgrade", () => {
+  function lockedFirstInstall(withMemory = false) {
+    const path = temporaryDatabase();
+    const writer = new Database(path);
+    cleanup.push(() => writer.close());
+    writer.pragma("journal_mode = WAL");
+    migrate(writer);
+    if (withMemory) new Repositories(writer).memories.insert(memory("a"));
+    writer.exec("BEGIN IMMEDIATE");
+    const {db} = new MemoryDb({path, skipMigrations: true});
+    cleanup.push(() => { if (db.open) db.close(); });
+    const controller = new AbortController();
+    cleanup.push(() => controller.abort());
+    vi.useFakeTimers();
+    return {writer, db, controller};
+  }
+
+  it("retries a locked first install on the same connection and serves canonical reads until publication", () => {
+    const {writer, db, controller} = lockedFirstInstall(true);
+    const m = new Repositories(db).memories;
+    const search = (term: string) => m.searchPatternIds([term], l1, 10).map(hit => hit.id);
+    expect(recallIndexReady(db)).toBe(false);
+    expect(search("检索")).toEqual(["a"]);
+    db.pragma("busy_timeout = 137");
+    let busy = false;
+    startRecallIndexMaintenance(db, controller.signal, () => busy);
+    startRecallIndexMaintenance(db, controller.signal, () => busy);
+    vi.advanceTimersByTime(1500);
+    expect(db.pragma("busy_timeout", {simple: true})).toBe(137);
+    expect(vi.getTimerCount()).toBe(1);
+    writer.exec("UPDATE memories SET memory_value='并发修改' WHERE id='a'; COMMIT");
+    busy = true;
+    vi.advanceTimersByTime(1000);
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name='recall_index_state'").get()).toBeUndefined();
+    expect(search("并发")).toEqual(["a"]);
+    busy = false;
+    vi.advanceTimersByTime(2000);
+    expect(recallIndexReady(db)).toBe(true);
+    expect(db.pragma("busy_timeout", {simple: true})).toBe(137);
+    expect(db.prepare("SELECT rowid FROM recall_grams_v1 WHERE recall_grams_v1 MATCH '并发'").all()).toHaveLength(1);
+    expect(search("并发")).toEqual(["a"]);
+    expect(search("检索")).toEqual([]);
+  });
+
+  it("cancels a pending install on shutdown and can resume on an empty database", () => {
+    const {writer, db, controller} = lockedFirstInstall();
+    startRecallIndexMaintenance(db, controller.signal, () => false);
+    controller.abort();
+    writer.exec("ROLLBACK");
+    vi.advanceTimersByTime(5000);
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name='recall_index_state'").get()).toBeUndefined();
+    const next = new AbortController();
+    cleanup.push(() => next.abort());
+    startRecallIndexMaintenance(db, next.signal, () => false);
+    vi.advanceTimersByTime(1000);
+    expect(recallIndexReady(db)).toBe(true);
+  });
+
+  it("stops retrying if a lock clears but the schema is incompatible", () => {
+    const {writer, db, controller} = lockedFirstInstall(true);
+    startRecallIndexMaintenance(db, controller.signal, () => false);
+    writer.exec("CREATE TABLE recall_meta_v1 (id TEXT PRIMARY KEY); COMMIT");
+    vi.advanceTimersByTime(1000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(recallIndexReady(db)).toBe(false);
+    expect(db.pragma("busy_timeout", {simple: true})).toBe(5000);
+    expect(new Repositories(db).memories.searchPatternIds(["检索"], l1)).toHaveLength(1);
+  });
+
+  it("does not retry on read-only or closed connections", () => {
+    const {writer, db, controller} = lockedFirstInstall();
+    const reader = new MemoryDb({path: db.name, readonly: true});
+    cleanup.push(() => reader.close());
+    startRecallIndexMaintenance(reader.db, controller.signal, () => false);
+    expect(vi.getTimerCount()).toBe(0);
+    startRecallIndexMaintenance(db, controller.signal, () => false);
+    db.close();
+    writer.exec("ROLLBACK");
+    vi.advanceTimersByTime(1000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(writer.prepare("SELECT 1 FROM sqlite_master WHERE name='recall_index_state'").get()).toBeUndefined();
+  });
+
   it("continues by stable ID after restart and replays changes behind the cursor before publishing", () => {
     const path = temporaryDatabase();
     const {db, m, repos} = open(path);
