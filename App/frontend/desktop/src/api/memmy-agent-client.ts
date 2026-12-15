@@ -60,6 +60,17 @@ export type AgentGoalControlResult = {
   warning?: "turn_cancel_failed";
 };
 
+const AgentSubagentTaskSchema = z.object({
+  taskId: z.string(), parentTurnId: z.string().nullable(), label: z.string(),
+  state: z.enum(["running", "complete", "failed", "cancelled", "interrupted"]),
+  startedAt: z.string(), updatedAt: z.string(),
+});
+export type AgentSubagentTask = z.infer<typeof AgentSubagentTaskSchema>;
+export function parseSubagentTasks(value: unknown): AgentSubagentTask[] | null {
+  const result = z.array(AgentSubagentTaskSchema).safeParse(value);
+  return result.success ? result.data : null;
+}
+
 export type AgentTaskPlanItemStatus = "pending" | "in_progress" | "completed" | "blocked";
 export type AgentTaskPlanStatus = "active" | "completed" | "blocked";
 
@@ -800,6 +811,7 @@ export type MemmyAgentWsEvent = {
   edits?: unknown;
   goal_state?: AgentGoalState;
   task_plan_state?: AgentTaskPlanState;
+  subagent_tasks?: AgentSubagentTask[];
   goal_id?: string;
   goal_outcome?: AgentGoalStatus;
   compaction_id?: string;

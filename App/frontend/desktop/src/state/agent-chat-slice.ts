@@ -18,6 +18,7 @@ import type {
   MemmyAgentWsEvent,
   AgentGoalState,
   AgentTaskPlanState,
+  AgentSubagentTask,
   AgentGoalControlAction,
   WebuiSessionTarget,
   WebuiQueuedMessage,
@@ -31,6 +32,7 @@ import {
   isAgentTaskPlanState,
   isAgentGoalStatus,
   parseAgentTurnSource,
+  parseSubagentTasks,
   parseMemmyAgentModelSelection
 } from "../api/memmy-agent-client.js";
 import type { PendingAttachment } from "./agent-composer-state.js";
@@ -286,6 +288,7 @@ export interface AgentState {
   proactiveNotifications: Array<{ deliveryId: string; chatId: string; content: string }>;
   goalStatesByChatId: Record<string, AgentGoalState>;
   goalState: AgentGoalState | null;
+  subagentTasksByChatId: Record<string, AgentSubagentTask[]>;
   taskPlanStatesByChatId: Record<string, AgentTaskPlanState>;
   taskPlanState: AgentTaskPlanState | null;
   goalRunClockByChatId: Record<string, AgentGoalRunClock | null>;
@@ -472,6 +475,7 @@ export const initialAgentState: AgentState = {
   proactiveNotifications: [],
   goalStatesByChatId: {},
   goalState: null,
+  subagentTasksByChatId: {},
   taskPlanStatesByChatId: {},
   taskPlanState: null,
   goalRunClockByChatId: {},
@@ -3116,6 +3120,12 @@ function reduceWsEvent(state: AgentState, event: MemmyAgentWsEvent): AgentState 
       return updateRunStatus(state, event);
     case "goal_state":
       return updateGoalState(state, event.chat_id, event.goal_state);
+    case "subagent_state": {
+      const tasks = parseSubagentTasks(event.subagent_tasks);
+      return event.chat_id && tasks ? { ...state, subagentTasksByChatId: {
+        ...state.subagentTasksByChatId, [event.chat_id]: tasks,
+      } } : state;
+    }
     case "task_plan_state":
       return updateTaskPlanState(state, event.chat_id, event.task_plan_state);
     case "turn_end":

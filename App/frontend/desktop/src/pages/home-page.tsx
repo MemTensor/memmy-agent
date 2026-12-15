@@ -1,3 +1,4 @@
+import { AgentSubagentBar } from "./agent-subagent-bar.js";
 import { HomeCheckinCard } from "./credits-in-app.js";
 import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
 import { requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
@@ -4029,6 +4030,11 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           <div ref={composerOverlayRef} className="agent-conversation-composer">
             <div className="agent-conversation-content agent-conversation-content--composer agent-conversation-column">
               <div className="agent-composer-flow">
+                <AgentSubagentBar
+                  tasks={state.agent.currentChatId ? state.agent.subagentTasksByChatId[state.agent.currentChatId] ?? [] : []}
+                  disabled={recommendationSendDisabled}
+                  onResume={task => void sendMessage(t("home.subagents.resumePrompt", { id: task.taskId, label: task.label }))}
+                />
                 {mentionOpen && (
                   <div className="agent-composer-popover absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
                     <CollabSessionMentionMenu
