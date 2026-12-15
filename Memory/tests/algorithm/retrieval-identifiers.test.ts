@@ -10,17 +10,18 @@ const rewrite = { queryVecText: "订单金额", keywords: ["订单", "金额"] }
 
 it.each([
   ["7", "7"],
-  ["请查编号 3", "3"],
+  ["42", "42"],
   ["请查编号“3”", "3"],
-  ["给出3条建议，并查编号 3", "3"],
+  ["请查编号「3」", "3"],
   ["查询编号 419", "419"],
-  ["查订单 青松ffcd00 的金额", "青松ffcd00"],
+  ["青松ffcd00", "青松ffcd00"],
+  ["查订单 青松ffcd00 的金额", "ffcd00"],
   ["请查订单 AB-20261030-419 的金额", "AB-20261030-419"],
   ["请查订单AB-20261030-419的金额", "AB-20261030-419"],
   ["记得版本 v1.2.401 的问题吗？", "v1.2.401"],
-  ["查询订单 rc_42:beta.", "rc_42:beta"],
+  ["查询订单 rc_42:beta", "rc_42:beta"],
   ["搜索“订单青松 9e24ac”的记录", "订单青松 9e24ac"],
-  ["search for 'batch 7'", "batch 7"],
+  ['search for "batch 7"', "batch 7"],
 ])("keeps the original identifier in an untruncated query: %s", (raw, identifier) => {
   const compiled = compileRetrievalQuery(raw, rewrite);
   expect(compiled).toMatchObject({ text: rewrite.queryVecText, truncated: false });
@@ -44,7 +45,6 @@ it("keeps a literal identifier from the middle of a truncated query without a mo
   const compiled = compileRetrievalQuery(`${"context ".repeat(200)} AB-20261030-419 ${"context ".repeat(200)}`);
   expect(compiled.truncated).toBe(true);
   expect(compiled.text).not.toContain("AB-20261030-419");
-  expect(compiled.keywords[0]).toBe("AB-20261030-419");
   expect(compiled.patternTerms).toContain("AB-20261030-419");
   expect(compiled.structuralFragments).toContain("AB-20261030-419");
 });
@@ -123,81 +123,68 @@ it("retains a literal L1 candidate against 40 newer similar records and merges c
 });
 
 it.each([
-  "给出 3 条地震应急建议",
-  "列出3个地震应急例子",
+  "请查订单 7 的金额",
+  "帮我总结 3 条地震应急建议",
+  "请给 3 条地震应急建议",
+  "列出 3 个地震应急物品",
+  "给出 3 条地震应急预案",
+  "他给我 3 个苹果",
+  "请查订单 42 的金额",
+  "查订单 3，给出 3 条地震应急预案",
+  "请给 12 条建议",
+  "查找『7』",
+  "search for 'batch 7'",
+  "查订单 ７ 的金额",
   "Show me 3 tips about earthquake preparedness"
-])("skips the short answer count in %s when compiling a rewritten or raw query", query => {
-  const compiled = compileRetrievalQuery(query, { queryVecText: "地震 应急", keywords: ["地震", "应急"] });
-  expect(compiled.keywords).toEqual(["地震", "应急"]);
-  expect(compiled.patternTerms).not.toContain("3");
+])("does not turn short fragments inside prose into literal identifiers: %s", raw => {
+  const compiled = compileRetrievalQuery(raw, rewrite);
+  expect(compiled.keywords).toEqual(rewrite.keywords);
+  expect(compiled.patternTerms).toEqual(rewrite.keywords);
   expect(compiled.structuralFragments).toEqual([]);
-  expect(compileRetrievalQuery(query).structuralFragments).toEqual([]);
+  expect(compileRetrievalQuery(raw).structuralFragments).toEqual([]);
 });
 
-it("keeps the prior three-digit literal matching behavior", () => {
-  expect(compileRetrievalQuery("给出 100 条建议").structuralFragments).toContain("100");
+it("retains the existing model and fallback keywords without classifying answer counts", () => {
+  const raw = "请给 12 条建议";
+  const compiled = compileRetrievalQuery(raw, { queryVecText: raw, keywords: ["地震", "12"] });
+  expect(compiled.keywords).toEqual(["地震", "12"]);
+  expect(compiled.patternTerms).toContain("12");
+  expect(compiled.importedSkillTerms).toContain("12");
+  expect(compiled.structuralFragments).toEqual([]);
+  expect(compileRetrievalQuery(raw).keywords).toContain("12");
 });
 
-it.each([
-  ["帮我总结 3 条地震应急建议", "3"],
-  ["请给 3 条地震应急建议", "3"],
-  ["总结 3 条", "3"],
-  ["请给 3 条", "3"],
-  ["Summarize in 12 points", "12"],
-  ["帮我整理12条地震应急建议", "12"],
-  ["列举 12 个例子", "12"],
-  ["归纳成 3 点", "3"],
-  ["Show me 12 tips about earthquake preparedness", "12"]
-])("omits answer counts from model and fallback terms for %s", (raw, n) => {
-  for (const extract of [null, { queryVecText: raw, keywords: [n, "地震", "应急"] }]) {
-    const query = compileRetrievalQuery(raw, extract);
-    expect(query.text).toBe(raw);
-    for (const terms of [query.keywords, query.structuralFragments, query.patternTerms, query.importedSkillTerms]) {
-      expect(terms).not.toContain(n);
-    }
-  }
+it("keeps the original whole-input, quoted, and ASCII fragment boundaries", () => {
+  const fragments = (raw: string) => compileRetrievalQuery(raw, rewrite).structuralFragments;
+  expect(fragments("给出3条建议")).toEqual(["给出3条建议"]);
+  expect(fragments("查订单 青松B_57EAB 的金额")).toEqual(["B_57EAB"]);
+  expect(fragments("请查订单42的金额")).toEqual(["请查订单42的金额"]);
+  expect(fragments("请查编号“3”，并列出 3 条建议")).toEqual(["3"]);
+  expect(fragments("给出 100 条建议")).toEqual(["100"]);
+  expect(fragments("青".repeat(63) + "7")).toEqual(["青".repeat(63) + "7"]);
+  expect(fragments("青".repeat(64) + "7")).toEqual([]);
 });
 
-it.each([
-  ["查订单 3，帮我总结 3 条建议", "3"],
-  ["请给 12 条建议，并查编号“12”", "12"],
-  ["总结 3 点钟的会议建议", "3"],
-  ["总结 3 月的订单", "3"],
-  ["查第 3 条记录", "3"],
-  ["他给我 3 个苹果", "3"],
-  ["他提供 12 项服务，下一句才提建议", "12"],
-  ["查第 12 条建议", "12"],
-  ["查找“帮我总结 3 条建议”这句话", "帮我总结 3 条建议"]
-])("retains non-count uses in %s", (raw, id) => {
-  const query = compileRetrievalQuery(raw, rewrite);
-  expect(query.structuralFragments).toContain(id);
-  expect(query.keywords).toContain(id);
-  expect(query.patternTerms).toContain(id);
+it("applies the keyword limit separately from structural fragments", () => {
+  const ids = Array.from({ length: 10 }, (_, i) => "ID" + (10 + i));
+  const q = compileRetrievalQuery(ids.join(" "), rewrite);
+  expect(q.keywords).toEqual(ids.slice(0, 8));
+  expect(q.patternTerms).toEqual(ids.slice(0, 8));
+  expect(q.structuralFragments).toEqual(ids);
 });
 
-it("uses the original turn to distinguish IDs from counts even after a rewrite", () => {
-  const query = compileRetrievalQuery("订单金额", { queryVecText: "订单金额", keywords: ["12", "3", "金额"] }, {
-    identifierSource: "查订单 42，帮我总结 12 条建议，列举 3 个例子"
-  });
-  expect(query.structuralFragments).toEqual(["42"]);
-  expect(query.keywords).toEqual(["42", "金额"]);
-  expect(query.patternTerms).not.toContain("12");
-  expect(query.patternTerms).not.toContain("3");
-});
-
-it("keeps a factual quantity when the same number is also an answer count", () => {
-  const query = compileRetrievalQuery("他给我 12 个苹果，帮我总结 12 条建议", {
-    queryVecText: "苹果", keywords: ["苹果", "12"]
-  });
-  expect(query.structuralFragments).toEqual(["12"]);
-  expect(query.keywords).toEqual(["12", "苹果"]);
-  expect(query.patternTerms).toContain("12");
+it("keeps the full semantic pattern list for a Memmy query with no literal identifiers", () => {
+  const raw = "请列出地震应急物品清单和救援方法";
+  const q = compileRetrievalQuery(raw, { queryVecText: raw, keywords: [raw] });
+  expect(q.patternTerms.length).toBeGreaterThan(8);
+  expect(q.structuralFragments).toEqual([]);
 });
 
 it.each([
   ["给出 3 条地震应急建议", "3", ["earthquake", "preparedness"]],
   ["帮我总结 3 条地震应急建议", "3", ["earthquake", "preparedness"]],
-  ["请给 12 条地震应急建议", "12", ["earthquake", "preparedness", "12"]]
+  ["请给 12 条地震应急建议", "12", ["earthquake", "preparedness"]],
+  ["列出 3 个地震应急物品", "3", ["earthquake", "preparedness"]]
 ])("ranks earthquake preparedness ahead of unrelated inventory for %s", async (query, n, keywords) => {
   const db = new MemoryDb({ path: ":memory:" });
   try {
