@@ -544,3 +544,29 @@ it("bounds concurrent requests and leaves unsent turns durable on shutdown", asy
   await svc.retryPending();
   expect(gateway).toHaveBeenCalledTimes(48);
 });
+
+it("validates retained turns using one index read, their original bindings and current membership", async () => {
+  bind("A");
+  const first = (await post("search", query)).json();
+  const next = (await post("search", { ...query, turn_id: "next" })).json();
+  const validate = async () => (await post("validate", { ...origin, turn_ids: ["t", "next"] })).json().scopes;
+  gateway.mockClear();
+  expect(await validate()).toEqual([first.recall_scope, next.recall_scope]);
+  expect(gateway).toHaveBeenCalledExactlyOnceWith("bearer-alice", "POST", "index", { project_ids: ["A"], size: 1 });
+  gateway.mockResolvedValueOnce({ projects: [], degraded: [{ project_id: "A", code: "memory_layer_unavailable" }] });
+  expect(await validate()).toEqual([first.recall_scope, next.recall_scope]);
+  gateway.mockResolvedValueOnce({ projects: [], degraded: [{ project_id: "A", code: "forbidden" }] });
+  expect(await validate()).toEqual([]);
+  account = "bob";
+  bind("A");
+  await post("search", query);
+  expect(await validate()).not.toContain(first.recall_scope);
+  account = "alice";
+  gateway.mockImplementationOnce(async () => {
+    bind("A", []);
+    return { projects: [{ project_id: "A" }] };
+  });
+  expect(await validate()).toEqual([]);
+  bind("A");
+  expect(await validate()).toEqual([]);
+});

@@ -59,6 +59,7 @@ memmyMemory:
 | --- | --- | --- |
 | `/sessions/open` | `cwd?` 为宿主报告的启动绝对路径，`workspace_id?` 为 Memmy 工作区 ID。只有工作区根目录列表时可传 `workspace_roots[]` | 固定会话归属，返回 `ok` |
 | `/index` | `size?`，每个项目默认 8 | `projects[], degraded[]` |
+| `/validate` | `turn_ids`，单批最多 128 轮 | `scopes[]` 只返回仍可访问的轮次摘要。复查原绑定和云端成员权限，不重新搜索或排序 |
 | `/search` | `turn_id, query, limit?, include_index?`。每组默认 10 条，最多 30 条 | `project_mem` 按类型返回候选，并附 `degraded[]`。自动检索在首轮和压缩后的检索中附最近主题索引 |
 | `/add` | `turn_id, submission_id, messages[], domains?`。目标取本轮开始时确定且仍有效的绑定 | `submissions[]`，含 `project_id, submission_id, status`，受理后含 `task_id`。受理状态未知时 HTTP 202 |
 | `/import` | 用户确认后传 `confirmed=true, submission_id, project_ids[], messages[], domains?`。按同一来源会话提交 | 仅导入指定且仍绑定的项目，按消息时间排序，每批最多 40,000 token。返回逐项目、逐批受理结果 |
@@ -79,7 +80,11 @@ Memmy 的 `memmy_memory_search` 返回混排结果。主题、决策、经验和
 
 `/api/v1/turns/start` 的 `injectedContext.markdown` 是宿主本轮收到的文本。混排时 `projectMemory.selectedIds` 和 `blocks` 采用 LLM 排序，`header` 是开头的历史证据使用说明，`followUp` 保存取详情和补搜提示，`tokenEstimate` 包含正文和两处提示。`sourceMemoryIds` 记录本地记忆。统一评测可以按轮次将这些字段与宿主的实际提示、回答和用量关联。
 
-内置 Agent 和 upstream/main 一样，把当轮召回放进一个 Markdown 块。混排正文只在当前轮发送一次，按 LLM 顺序排列，工具提示位于正文末尾。旧混排正文由客户端省略。每次仍核对当前授权，同一会话的查询、候选顺序、正文和模型配置完全相同时才复用排序结果。第三方宿主使用每轮返回的完整文本。
+内置 Agent 每个新用户轮次检索一次。本地与项目候选按统一排序组成一个 Markdown 块，工具提示位于末尾。普通查询中的历史工具消息在初选时按 0.25 加权，正文预览最多 64 token，ID 仍可用于取原文。明确查日志、排错或查历史原文时保留完整候选。当前工具的真实输出继续使用 Agent 原有的工具结果压缩机制。
+
+同一轮工具续调不重新混排、不追加同一段召回，也不改短已注入的工具记忆。历史记忆随所属用户消息保留，历史裁剪或摘要移除该消息时一起移除。新轮次重新召回相同证据时，历史段落仍归原轮次，只有当前 `active_turn_id` 对应的记忆可作为当轮依据。
+
+混排正文只保存在当前会话的进程内，持久化消息只含不透明标记。发模型前通过本地 `/api/v1/project-memory/validate` 批量校验旧快照和续调快照。校验包含账号、原轮次项目绑定、成员权限以及本地记忆可见性。后台为普通记忆补充元数据不影响原文，用户记忆和导入技能还核对内容版本。权限失效、校验失败或进程重启时不恢复旧混排正文。纯本地记忆沿用主分支的持久化方式。
 
 ## 网关联调
 

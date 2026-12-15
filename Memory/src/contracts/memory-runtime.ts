@@ -436,7 +436,14 @@ export const StartTurnInputSchema = RuntimeRequestFieldsSchema.extend({
 });
 export type StartTurnInput = z.infer<typeof StartTurnInputSchema>;
 
+const ProjectReplaySchema = z.object({
+  turnId: NonEmptyStringSchema,
+  scope: z.string().regex(/^[a-f0-9]{64}$/),
+  local: z.array(z.tuple([NonEmptyStringSchema, NonEmptyStringSchema])).max(256)
+});
+export const ProjectReplayChecksSchema = z.array(ProjectReplaySchema).min(1).max(128);
 export const ProjectRecallSchema = z.object({
+  replay: ProjectReplaySchema.optional(),
   selectedIds: z.array(NonEmptyStringSchema),
   blocks: z.array(z.string()),
   header: z.string().optional(),

@@ -2192,6 +2192,29 @@ export class MemoryService {
       .map(memory => memory.id));
   }
 
+  // Once rendered, a trace can be enriched in the background without changing
+  // its access. Preserve the original text unless it is removed or restricted.
+  // User memory and imported skills still require the exact authorized revision.
+  projectReplayAccess(ids: string[], request: RequestEnvelope & { sessionId?: string }): ProjectRecallSnapshot {
+    if (!ids.length) return [];
+    const source = this.resolveContext(request).namespace.source;
+    const checks: ProjectRecallSnapshot = [];
+    for (const row of this.repos.memories.getMany(ids)) {
+      // Match the candidate pool: a resolving policy is still readable.
+      if (row.status !== "activated" && row.status !== "resolving") continue;
+      if (isImportedSkill(row)) {
+        if (this.repos.isImportedSkillEligibleForRecall(row, source) && this.isMemoryReadyForRetrieval(row)) {
+          checks.push([row.id, recallCandidateRevision(row)]);
+        }
+      } else {
+        checks.push([row.id, stableHash([row.userId, row.agentId, row.appId, row.sessionId,
+          row.conversationId, row.visibility, row.status, row.memoryType])]);
+      }
+    }
+    for (const row of this.repos.userMemories.getMany(ids)) checks.push([row.id, recallCandidateRevision(row)]);
+    return checks;
+  }
+
   async recordProjectRecallSelection(eventId: string, sections: InjectedContext["sections"], hits: RecallHit[]): Promise<void> {
     if (!this.memoryAddEnabled()) return;
     const injectedIds = new Set(sections.flatMap(section => section.memoryIds));

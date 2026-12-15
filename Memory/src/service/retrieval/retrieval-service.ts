@@ -2742,7 +2742,7 @@ export class RetrievalService {
       const candidateBudget = joint
         ? Math.floor((6500 - countSummaryTokens(system + userPrefix)) / hits.length) - 8
         : undefined;
-      const candidates = hits.map((hit, index) => {
+      const candidates = () => hits.map((hit, index) => {
         const text = describe(hit, bodyChars);
         return `${index + 1}. ${candidateBudget !== undefined ? truncateSummaryTextMiddle(text, candidateBudget) : text}`;
       }).join("\n");
@@ -2758,7 +2758,7 @@ export class RetrievalService {
           },
           {
             role: "user",
-            content: userPrefix + candidates
+            content: userPrefix + candidates()
           }
         ],
         {
@@ -2784,6 +2784,10 @@ export class RetrievalService {
           ? this.deps.skillLlm
           : undefined;
         if (!evolutionFallback) throw primaryError;
+        // The primary call may have waited while an imported skill was revoked.
+        // Rebuild both the numbered prompt and the index mapping from live hits.
+        if (refresh) hits = refresh(hits);
+        if (!hits.length || hits.length < config.llmFilterMinCandidates) return { hits, status: [] };
         pipelineLogger.warn("fallback.used", {
           operation: `${RETRIEVAL_FILTER_PROMPT.id}.v${RETRIEVAL_FILTER_PROMPT.version}`,
           pipeline: "retrieval.filter",

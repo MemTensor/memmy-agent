@@ -1,4 +1,5 @@
 import "../fixtures/isolated-user-home.js";
+import { DesktopProjectMemory } from "../../src/server/project-memory.js";
 import { assignedEpisodeId } from "../fixtures/memory-service-fixture.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -581,6 +582,57 @@ describe("MemoryService / REST contract", () => {
       expect(invalid.status).toBe(400);
       expect((await invalid.json() as { error: { code: string } }).error.code).toBe("invalid_argument");
       expect(counts()).toEqual(afterRecorded);
+    });
+    db.close();
+  });
+
+  it("checks project and local access without retrieving or ranking again", async () => {
+    const { db, service } = createTestService();
+    const projectMemory = new DesktopProjectMemory();
+    const scope = "a".repeat(64);
+    const call = vi.spyOn(projectMemory, "call").mockResolvedValue({ scopes: [scope] });
+    const search = vi.spyOn(projectMemory, "searchTurn").mockResolvedValue({
+      recall_scope: scope, project_mem: { episodes: [{ id: "e", project_id: "p", content: "summary" }] }
+    });
+    const rank = vi.spyOn(service, "rankProjectRecall").mockResolvedValue({ indices: [0], status: [] });
+    const server = createMemoryHttpServer({ auth: { localServiceToken: "replay-test" }, service, projectMemory });
+    await withServerClosed(server, async () => {
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP address");
+      const post = async (path: string, fields: Record<string, unknown>) => {
+        const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/${path}`, {
+          method: "POST", headers: { "content-type": "application/json", authorization: "Bearer replay-test" },
+          body: JSON.stringify({ adapterId: "memmy-agent", source: "memmy-agent", sessionId: "replay", ...fields })
+        });
+        expect(response.status).toBe(200);
+        return await response.json() as { sessionId: string; valid: string[]; projectMemory: { replay: object } };
+      };
+      const { sessionId } = await post("sessions/open", {});
+      const first = await post("turns/start", { sessionId, turnId: "one", query: "Apply team conventions" });
+      const check = first.projectMemory.replay;
+      expect(check).toEqual({ scope, turnId: "one", local: [] });
+      const validate = async (entry: object) => (await post("project-memory/validate", { sessionId, checks: [entry] })).valid;
+      expect(await validate(check)).toEqual([scope]);
+      expect(await validate({ ...check, local: [["removed", "revision"]] })).toEqual([]);
+      const req = { namespace: { source: "memmy-agent", profileId: "default", userId: "local-user" } };
+      const memory = service.addMemory({ ...req, layer: "L1", content: "original trace" });
+      const local = service.projectReplayAccess([memory.id], req);
+      expect(local).toHaveLength(1);
+      db.db.prepare("UPDATE memories SET version = version + 1, updated_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), memory.id);
+      expect(await validate({ ...check, local })).toEqual([scope]);
+      db.db.prepare("UPDATE memories SET status = 'resolving' WHERE id = ?").run(memory.id);
+      const resolving = service.projectReplayAccess([memory.id], req);
+      expect(resolving).toHaveLength(1);
+      expect(await validate({ ...check, local: resolving })).toEqual([scope]);
+      db.db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(memory.id);
+      expect(await validate({ ...check, local: resolving })).toEqual([]);
+      expect(await validate({ ...check, local })).toEqual([]);
+      call.mockResolvedValueOnce({ scopes: [] });
+      expect(await validate(check)).toEqual([]);
+      expect(search).toHaveBeenCalledOnce();
+      expect(rank).toHaveBeenCalledOnce();
     });
     db.close();
   });

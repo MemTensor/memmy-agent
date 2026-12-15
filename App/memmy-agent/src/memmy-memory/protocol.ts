@@ -19,10 +19,10 @@ export type MemmyMemoryTurnContext = {
     blocks: string[];
     header?: string;
     followUp?: string;
-    invalidate: () => void;
-    refresh: () => Promise<void>;
-    compacted?: boolean;
   };
+  snapshotKey?: string;
+  history?: Map<string, string>;
+  validateRecall?: () => Promise<void>;
 };
 
 export type MemmyMemoryPromptKind = "user_request" | "user_followup" | "runtime_notification" | "hook_continuation"
@@ -67,14 +67,18 @@ export function withMemmyMemoryTurnContext(
     if (next.role === "user" && Array.isArray(next.content)) {
       const activeRequest = (message.memmy_prompt?.kind === "user_request" && message.memmy_prompt.turnId === context.turnId) ||
         next.content.some(block => block?.text === `<${CURRENT_USER_REQUEST_TAG}${turnIdAttribute(context.turnId)}>`);
-      const content = next.content.filter(block => !block?.memmyRecall &&
-        !(context.recall && !activeRequest && block?.type === "text" &&
-          /^<memmy_memory_context source="turn_start"/u.test(block.text)));
+      // Only the runtime can resolve an opaque project marker. Local memory
+      // stays with its original request, including during tool microcompaction.
+      const content = next.content.flatMap(block => {
+        if (!block?.memmyRecall) return [block];
+        const packet = context.history?.get(block.memmyRecall);
+        return packet ? [{ type: "text", text: packet }] : [];
+      });
       if (recallPacket && activeRequest && !activeRecallRendered) {
         content.unshift({ type: "text", text: recallPacket });
         activeRecallRendered = true;
       }
-      if (content.length !== next.content.length || activeRequest) next = { ...next, content };
+      if (activeRequest || next.content.some(block => block?.memmyRecall)) next = { ...next, content };
     }
     const previous = projected.at(-1);
     // Providers may otherwise replace adjacent multimodal user messages. Merge
@@ -102,7 +106,7 @@ export function withMemmyMemoryTurnContext(
   return projected;
 }
 
-function renderMixedRecall(context: MemmyMemoryTurnContext): string {
+export function renderMixedRecall(context: MemmyMemoryTurnContext): string {
   const evidence = [...new Set((context.recall?.blocks ?? []).map(block => block.trim()).filter(Boolean))];
   if (!evidence.length) return "";
   const parts = evidence.map(body => body

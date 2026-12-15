@@ -183,7 +183,8 @@ it("weights current team rules before the cutoff without guaranteeing any decisi
     (await mixProjectRecall(empty, cloud, query, { limit: 2, rank: useRanker ? rank : undefined })).projectMemory?.selectedIds;
   expect(await top("Fix file.py using team conventions")).toEqual(["d0", "d1"]);
   expect(await top("按团队规范修改 file.py")).toEqual(["d0", "d1"]);
-  expect(await top("show me file.py")).toEqual(["m0", "m1"]);
+  expect(await top("show me file.py")).toEqual(["m1", "m2"]);
+  expect(await top("show me file.py test output")).toEqual(["m0", "m1"]);
   expect(await top("按团队规范修改 file.py", false)).toEqual(["m0", "m1"]);
   decisions[0]!.relativity = 0.01;
   decisions[1]!.relativity = 0.02;
@@ -200,7 +201,7 @@ it("limits historical tool evidence, retains the exit status and preserves verba
   expect(block).toContain("id: output\n[输出] start");
   expect(block).toContain("[退出码] 7");
   expect(block).not.toContain("�");
-  expect(countSummaryTokens(block)).toBeLessThan(180);
+  expect(countSummaryTokens(block.slice("id: output\n".length))).toBeLessThanOrEqual(64);
   expect(rank.mock.calls[0]![0][0]).toContain("[退出码] 7");
   const full = await mixProjectRecall(local, cloud, "按项目规范检查原始日志", { limit: 1, rank });
   expect(rank.mock.calls[1]![0][0]).toContain(content);
@@ -230,4 +231,43 @@ it("keeps the first ranked copy of a repeated statement and fills the remaining 
   const result = await mixProjectRecall(local, cloud, "team rules", { limit: 2, rank });
   expect(result.projectMemory!.selectedIds).toEqual(["memory-trace_log", "m1"]);
   expect(result.sourceMemoryIds).toEqual(["trace_log"]);
+});
+
+it("downweights tool echoes including exact filenames, but keeps requested diagnostic evidence", async () => {
+  const source = { project_id: "p", conversation_id: "c" };
+  const cloud = { project_mem: { messages: [
+    { ...source, message_id: "output", content: "[输出] app.ts " + "log ".repeat(250), relativity: 0.99 },
+    { ...source, message_id: "call", content: "[工具调用] app.ts", relativity: 0.97 },
+    { ...source, message_id: "tool", content: "app.ts", role: "tool", relativity: 0.95 },
+    { ...source, message_id: "rule", content: "Our package uses strict mode.", role: "user", relativity: 0.36 }
+  ] } };
+  const rank = async () => ({ indices: [0], status: [] });
+  for (const query of ["Update app.ts", "Update app.ts using team rules"]) {
+    const result = await mixProjectRecall(local, cloud, query, { limit: 1, rank });
+    expect(result.projectMemory?.selectedIds).toEqual(["rule"]);
+  }
+  for (const query of ["按团队规范排查 app.ts 的日志", "Show the terminal output for app.ts"]) {
+    const result = await mixProjectRecall(local, cloud, query, { limit: 1, rank });
+    expect(result.projectMemory?.selectedIds).toEqual(["output"]);
+    expect(result.projectMemory?.blocks[0]).toContain("log ".repeat(250));
+  }
+});
+
+it("recognizes native shell and file results without mistaking a filename or a user quote for a tool request", async () => {
+  const shell = "result ".repeat(180) + "\n\nExit code: 0\nElapsed: 1.2s";
+  const file = " 1| start\n 2| " + "source ".repeat(180) + "\n\nEnd of file";
+  const cloud = { project_mem: { messages: [shell, file, "[输出] quoted " + shell].map((content, i) => ({
+    message_id: "m" + i, conversation_id: "c", project_id: "p", content, role: i === 2 ? "user" : undefined
+  })) } };
+  const run = async (query: string) => (await mixProjectRecall(local, cloud, query, {
+    limit: 3, rank: async () => ({ indices: [0, 1, 2], status: [] })
+  })).projectMemory!.blocks.join("\n");
+  const short = await run("Follow team conventions in debug.py");
+  expect(short).toContain("[输出] quoted " + shell);
+  expect(short).not.toContain("id: m0\n" + shell);
+  expect(short).not.toContain(file);
+  expect(short).toContain("End of file");
+  const full = await run("Debug this failure in debug.py using team conventions");
+  expect(full).toContain("id: m0\n" + shell);
+  expect(full).toContain(file);
 });

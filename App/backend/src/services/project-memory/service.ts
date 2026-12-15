@@ -132,6 +132,32 @@ export class ProjectMemoryService {
     return { lists, degraded: results.flatMap(r => r.degraded) };
   }
 
+  private recallScope(a: Account, s: Session, turn: string, projects: string[]) {
+    return hash([a.id, s.source, s.conversation_id, turn, [...projects].sort()]);
+  }
+
+  async validateRecall(a: Account, s: Session & { turn_ids: string[] }) {
+    // Check the original binding IDs, including after the remote membership check.
+    // One minimal index read per batch covers all retained turns. No semantic search.
+    const turns = [...new Set(s.turn_ids)];
+    const projects = (turn: string) => this.scope.projects(a.id, s, turn);
+    const ids = [...new Set(turns.flatMap(projects))];
+    const read = () => this.readBatches(a, s, ids, "index", { size: 1 }, ["projects"]);
+    let result = await read();
+    if (result.degraded.length && result.degraded.every(item =>
+      record.safeParse(item).data?.code === "memory_layer_unavailable")) {
+      // Retry only transient errors, never a membership or account change.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      result = await read();
+    }
+    const visible = new Set(result.lists.projects!.map(row => String(row.project_id)));
+    return { scopes: turns.flatMap(turn => {
+      const current = projects(turn);
+      return current.length && current.every(id => visible.has(id))
+        ? [this.recallScope(a, s, turn, current)] : [];
+    }) };
+  }
+
   async search(a: Account, s: ProjectSearch) {
     this.scope.open(a.id, s, true);
     const ids = this.scope.projects(a.id, s, s.turn_id, true);
@@ -167,6 +193,7 @@ export class ProjectMemoryService {
     }
     return {
       project_mem: projectMemory,
+      ...(current.length ? { recall_scope: this.recallScope(a, s, s.turn_id, current) } : {}),
       ...(wantIndex ? { projects: indexedProjects } : {}), degraded: [...found.degraded, ...index.degraded]
     };
   }

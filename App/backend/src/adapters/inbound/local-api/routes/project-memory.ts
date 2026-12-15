@@ -76,6 +76,8 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
     const s = contract.index.parse(req.body);
     return service.index(service.account(), s, s.size);
   }));
+  app.post(base + "validate", auth, withErrorEnvelope(async req =>
+    service.validateRecall(service.account(), contract.validateRecall.parse(req.body))));
   app.post(base + "search", auth, withErrorEnvelope(async req =>
     service.search(service.account(), contract.search.parse(req.body))));
   app.post(base + "add", auth, withErrorEnvelope(async (req, reply) => {
