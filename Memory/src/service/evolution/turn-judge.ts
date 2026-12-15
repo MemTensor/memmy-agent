@@ -303,13 +303,13 @@ export function renderCaptureTool(
   call: ToolCallPayload,
   result: PairedToolResult | undefined,
   outputHalfChars: number,
-  inputChars: number,
-  showUnpaired = false
+  inputChars: number
 ): { text: string; results: VisibleToolResult[] } {
   const request = `${call.name}(${clip(stringifyForMemory(call.input), inputChars)})`;
   if (isMemmyRecallToolName(call.name)) return { text: `${request} -> ${memmyRecallToolPlaceholder(call.name)}`, results: [] };
-  const output = stringifyForMemory(result ? result.output : showUnpaired ? call.output : undefined);
-  const error = result?.error ?? (showUnpaired ? call.error : undefined) ?? "";
+  // Stored inline output remains context. Only a paired result supplies quote ranges.
+  const output = stringifyForMemory(result ? result.output : call.output);
+  const error = result ? result.error : typeof call.error === "string" ? call.error : undefined;
   const results: VisibleToolResult[] = [];
   let text = request;
   const append = (value: string) => {
@@ -331,15 +331,34 @@ export function renderCaptureTool(
   return { text, results };
 }
 
+// A message can already contain the marker. Only a cut that explains both
+// retained ends of the message can locate the client's second truncation.
+function inputCut(original: string, sent: string) {
+  for (const marker of [`\n${SUMMARY_TRUNCATION_MARKER}\n`, SUMMARY_TRUNCATION_MARKER]) {
+    for (let cut = sent.indexOf(marker); cut >= 0; cut = sent.indexOf(marker, cut + marker.length)) {
+      const suffix = sent.slice(cut + marker.length);
+      if (original.startsWith(sent.slice(0, cut)) && original.endsWith(suffix)) {
+        return { cut, tail: original.length - suffix.length, marker };
+      }
+    }
+  }
+  return undefined;
+}
+
 // The summary client may cut the middle again when retrying a JSON response.
 export function visibleToolResultsAfterBudget<T extends { start: number; text: string }>(
   results: T[], original: string, sent: string
 ): T[] {
   if (original === sent) return results;
-  const marker = sent.includes(`\n${SUMMARY_TRUNCATION_MARKER}\n`) ? `\n${SUMMARY_TRUNCATION_MARKER}\n` : SUMMARY_TRUNCATION_MARKER;
-  const cut = sent.indexOf(marker);
-  if (cut < 0 || !original.startsWith(sent.slice(0, cut)) || !original.endsWith(sent.slice(cut + marker.length))) return [];
-  const tail = original.length - (sent.length - cut - marker.length);
+  const change = inputCut(original, sent);
+  if (!change) return [];
+  return retainedFragments(results, change);
+}
+
+function retainedFragments<T extends { start: number; text: string }>(
+  results: T[], change: { cut: number; tail: number; marker: string }
+): T[] {
+  const { cut, tail, marker } = change;
   return results.flatMap(result => {
     const { start, text } = result;
     const parts: T[] = [];
@@ -352,6 +371,50 @@ export function visibleToolResultsAfterBudget<T extends { start: number; text: s
   });
 }
 
+export function turnJudgeVisibleAfterBudget(
+  visible: TurnJudgeVisibleText, original: string, sent: string
+): TurnJudgeVisibleText {
+  if (sent === original) return visible;
+  const change = inputCut(original, sent);
+  const sourcePaths = { sourceWorkspace: "", toolTargetPaths: [] as string[] };
+  if (!change) return { userText: "", agentText: "", toolText: "", sourcePaths, toolResults: [] };
+  // Locate the rendered turn as a block. The same words may occur in the
+  // task history, in an argument or in a different speaker's message.
+  const user = visible.userText ? ` USER: ${visible.userText}` : "";
+  const agent = visible.agentText ? ` ASSISTANT: ${visible.agentText}` : "";
+  const tools = visible.toolText ? ` TOOLS: ${visible.toolText}` : "";
+  const provenance = visible.sourcePaths ? renderSourceProvenance(visible.sourcePaths) : "";
+  const block = user + agent + tools + (provenance ? ` ${provenance}` : "");
+  const start = original.indexOf(block, original.indexOf("\n\nTHIS TURN\nCAPTURED AT:"));
+  const toolResults = retainedFragments(visible.toolResults ?? [], change);
+  if (start < 0) return { userText: "", agentText: "", toolText: "", sourcePaths, toolResults };
+  let cursor = start;
+  const retain = (field: string, text: string) => {
+    cursor += field.length;
+    if (!text) return "";
+    return retainedFragments([{ start: cursor - text.length, text }], change)
+      .map(fragment => fragment.text).join(change.marker);
+  };
+  const userText = retain(user, visible.userText);
+  const agentText = retain(agent, visible.agentText);
+  const toolText = retain(tools, visible.toolText);
+  if (visible.sourcePaths && provenance) {
+    // Only complete recorded paths can be retained. A cut can remove the
+    // workspace but leave later targets intact, or vice versa.
+    const intact = (path: string) => {
+      const value = JSON.stringify(path);
+      const index = original.indexOf(value, cursor);
+      if (index < 0 || index >= start + block.length) return false;
+      cursor = index + value.length;
+      return cursor <= change.cut || index >= change.tail;
+    };
+    const { sourceWorkspace, toolTargetPaths } = visible.sourcePaths;
+    if (sourceWorkspace && intact(sourceWorkspace)) sourcePaths.sourceWorkspace = sourceWorkspace;
+    sourcePaths.toolTargetPaths = toolTargetPaths.filter(intact);
+  }
+  return { userText, agentText, toolText, sourcePaths, toolResults };
+}
+
 function renderTurnJudgeTools(
   calls: ToolCallPayload[],
   results: PairedToolResult[] | undefined,
@@ -361,7 +424,7 @@ function renderTurnJudgeTools(
 ): { text: string; results: VisibleToolResult[] } {
   const byPosition = new Map(results?.map(result => [result.callIndex, result]));
   const rendered = calls.map((call, index) =>
-    renderCaptureTool(call, byPosition.get(index), outputHalfChars, inputChars, results === undefined)
+    renderCaptureTool(call, byPosition.get(index), outputHalfChars, inputChars)
   );
   const join = (entries: typeof rendered) => {
     let text = "";
@@ -507,7 +570,7 @@ export function buildTurnJudgeMessages(
       ...systemMessages.map((content) => ({ role: "system" as const, content })),
       { role: "user" as const, content: renderUser() }
     ],
-    visible: { userText: seg.user, agentText: seg.asst, toolText: seg.tools.text,
+    visible: { userText: seg.user, agentText: collapseWhitespace(seg.asst), toolText: seg.tools.text,
       sourcePaths: seg.sources, toolResults: seg.tools.results.map(item => ({ ...item, start: toolStart + item.start })) },
     inputTokens,
     truncationSteps: steps,
@@ -611,14 +674,38 @@ export function alignQuote(quote: string, source: string): AlignedQuote {
 }
 
 function alignToolQuote(quote: string, results: readonly VisibleToolResult[]): AlignedQuote {
-  let partial: AlignedQuote | undefined;
+  const byCall = new Map<string, VisibleToolResult[]>();
   for (const result of results) {
     const aligned = alignQuote(quote, result.text);
     if (!aligned.spans.length) continue;
     if (aligned.missingParts === 0) return aligned;
-    if (!partial || aligned.missingParts < partial.missingParts) partial = aligned;
+    const fragments = byCall.get(result.callId) ?? [];
+    fragments.push(result);
+    byCall.set(result.callId, fragments);
   }
-  return partial ?? { spans: [], missingParts: 1 };
+  if (!byCall.size) return { spans: [], missingParts: 1 };
+  // An explicit omission can cross visible fragments of one call. Never
+  // concatenate the fragments into a continuous quote or mix invocations.
+  const parts = quote.split(ELLIPSIS_PATTERN).filter(part => normalizeWithIndex(part).text);
+  let best: string[] = [];
+  for (const fragments of byCall.values()) {
+    fragments.sort((a, b) => a.start - b.start);
+    const spans: string[] = [];
+    let index = 0;
+    let from = 0;
+    for (const part of parts) {
+      for (let i = index; i < fragments.length; i++) {
+        const found = alignEarliest(part.trim(), fragments[i]!.text, i === index ? from : 0);
+        if (!found) continue;
+        spans.push(found.span);
+        index = i;
+        from = found.end;
+        break;
+      }
+    }
+    if (spans.length > best.length) best = spans;
+  }
+  return { spans: best, method: "split", missingParts: parts.length - best.length };
 }
 
 // ---------- Output parsing ----------

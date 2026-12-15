@@ -28,9 +28,12 @@ export interface MemoryProvenance extends SourcePaths {
 
 type ProvenanceRuntime = Pick<Repositories["runtime"], "getRawTurn"> & Partial<Pick<Repositories["runtime"], "getSession">>;
 
+// A legacy positional return may be a bare object. A tool-call or result
+// envelope, however, must supply an explicit output or error.
 const TOOL_RESULT_ENVELOPE_KEYS = new Set([
   "id", "call_id", "tool_call_id", "toolCallId", "name", "toolName", "tool_name", "status", "success",
-  "input", "args", "arguments", "error", "errorCode", "error_code", "output", "result", "content"
+  "input", "args", "arguments", "parameters", "function", "error", "errorCode", "error_code", "output", "result", "content",
+  "assistantTextBefore", "assistant_text_before", "thinkingBefore", "thinking_before", "startedAt", "started_at", "endedAt", "ended_at"
 ]);
 
 function readStored<T>(read: () => T | undefined): T | undefined {
@@ -42,10 +45,10 @@ function readStored<T>(read: () => T | undefined): T | undefined {
 }
 
 /** Preserve stored provenance; never derive a path from assistant prose or the current request. */
-function sourceWorkspace(runtime: ProvenanceRuntime, sessionId: string | undefined, userId: string): string {
+function sourceWorkspace(runtime: ProvenanceRuntime, sessionId: string | undefined, userId: string, localMemory: boolean): string {
   if (!sessionId) return "";
   const session = readStored(() => runtime.getSession?.(sessionId));
-  if (!session || session.userId !== userId) return "";
+  if (!session || session.id !== sessionId || (!localMemory && session.userId !== userId)) return "";
   const path = session.workspacePath;
   if (typeof path === "string" && (posix.isAbsolute(path) || win32.isAbsolute(path))) return path;
   const uri = session.meta?.workspace_uri;
@@ -91,16 +94,15 @@ export function pairedToolResults(raw: Pick<RawTurnRecord, "toolCalls" | "toolRe
     const record = isRecord(result) ? result : undefined;
     const resultName = record?.name ?? record?.toolName ?? record?.tool_name;
     if (typeof resultName === "string" && resultName !== call.name) continue;
-    let output = record ? record.output ?? record.result ?? record.content : result;
+    const callId = toolInvocationId(call);
+    const output = record ? record.output ?? record.result ?? record.content : result;
     const errorValue = record?.error ?? (record?.success === false ? record.message : undefined);
     const error = isRecord(errorValue) ? errorValue.message : errorValue;
     const errorText = typeof error === "string" && error.trim() ? error : undefined;
-    if (record && output === undefined && !errorText) {
-      const fields = Object.entries(record).filter(([key]) => !TOOL_RESULT_ENVELOPE_KEYS.has(key));
-      if (fields.length) output = Object.fromEntries(fields);
-    }
-    if ((output === undefined || output === null || output === "") && !errorText) continue;
-    results.push({ callIndex: position, callId: toolInvocationId(call) ?? `tool-${position + 1}`, output, error: errorText });
+    const keys = !callId && record ? Object.keys(record) : [];
+    const value = keys.length && !keys.some(key => TOOL_RESULT_ENVELOPE_KEYS.has(key)) ? record : output;
+    if ((value == null || value === "") && !errorText) continue;
+    results.push({ callIndex: position, callId: callId ?? `tool-${position + 1}`, output: value, error: errorText });
   }
   return results;
 }
@@ -119,39 +121,62 @@ export function toolObservationMetadata(observations: PairedToolResult[], at: st
   };
 }
 
-export function readTurnProvenance(runtime: ProvenanceRuntime, raw: RawTurnRecord | undefined): MemoryProvenance {
+export function readTurnProvenance(runtime: ProvenanceRuntime, raw: RawTurnRecord | undefined, localMemory = false): MemoryProvenance {
   const source: MemoryProvenance = { sourceWorkspace: "", toolTargetPaths: [], toolResults: [] };
   if (!raw || raw.deletedAt || raw.redactedAt) return source;
-  source.sourceWorkspace = sourceWorkspace(runtime, raw.sessionId, raw.userId);
+  source.sourceWorkspace = sourceWorkspace(runtime, raw.sessionId, raw.userId, localMemory);
   Object.assign(source, storedToolTargetPaths(raw.toolCalls));
   source.toolResults = pairedToolResults(raw);
   return source;
 }
 
+export function provenanceRawTurnId(memory: MemoryRow): string | undefined {
+  const span = memory.properties.internal_info.span;
+  return [rawTurnIdFromMemory(memory), memory.info?.raw_turn_id, isRecord(span) && span.raw_turn_id]
+    .find((id): id is string => typeof id === "string" && Boolean(id));
+}
+
 export function readMemorySourceTurn(
   runtime: ProvenanceRuntime,
   memory: MemoryRow,
-  canRead?: (raw: RawTurnRecord) => boolean
+  canRead?: (raw: RawTurnRecord) => boolean,
+  localMemory = false
 ): RawTurnRecord | undefined {
-  const id = rawTurnIdFromMemory(memory);
-  if (!id) return undefined;
-  const raw = readStoredSourceTurn(runtime, id);
-  return raw && !raw.deletedAt && !raw.redactedAt && raw.userId === memory.userId &&
-    (!memory.sessionId || raw.sessionId === memory.sessionId) && (!canRead || readStored(() => canRead(raw))) ? raw : undefined;
+  const id = provenanceRawTurnId(memory);
+  if (!id || memory.deletedAt || memory.status === "deleted") return undefined;
+  const raw = readStoredSourceTurn(runtime, id, canRead);
+  if (!raw || (memory.sessionId && raw.sessionId !== memory.sessionId)) return undefined;
+  // Historical local account IDs may differ, but the stored session must still match.
+  if (raw.userId !== memory.userId && !(localMemory && memory.sessionId && raw.sessionId === memory.sessionId)) return undefined;
+  if (memory.properties.internal_info.memory_kind !== "span") return raw;
+  const span = memory.properties.internal_info.span;
+  if (!isRecord(span) || raw.id !== span.raw_turn_id) return undefined;
+  const { tool_call_start: start, tool_call_end: end } = span;
+  const calls = Array.isArray(raw.toolCalls) && typeof start === "number" && typeof end === "number"
+    && Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end >= start && end < raw.toolCalls.length
+    ? raw.toolCalls.slice(start, end + 1) : [];
+  return { ...raw, toolCalls: calls, toolResults: [] };
 }
 
-export function readStoredSourceTurn(runtime: ProvenanceRuntime, id: string): RawTurnRecord | undefined {
-  return readStored(() => runtime.getRawTurn(id));
+export function readStoredSourceTurn(
+  runtime: ProvenanceRuntime, id: string, canRead?: (raw: RawTurnRecord) => boolean
+): RawTurnRecord | undefined {
+  return readStored(() => {
+    const raw = runtime.getRawTurn(id);
+    return raw && raw.id === id && !raw.redactedAt && !raw.deletedAt && (!canRead || canRead(raw)) ? raw : undefined;
+  });
 }
 
 export function readMemoryProvenance(
-  runtime: ProvenanceRuntime, memory: MemoryRow, canRead?: (raw: RawTurnRecord) => boolean
+  runtime: ProvenanceRuntime, memory: MemoryRow, canRead?: (raw: RawTurnRecord) => boolean, localMemory = false
 ): MemoryProvenance {
   if (memory.deletedAt || memory.status === "deleted") return readTurnProvenance(runtime, undefined);
-  if (rawTurnIdFromMemory(memory)) return readTurnProvenance(runtime, readMemorySourceTurn(runtime, memory, canRead));
+  if (provenanceRawTurnId(memory) || memory.properties.internal_info.memory_kind === "span") {
+    return readTurnProvenance(runtime, readMemorySourceTurn(runtime, memory, canRead, localMemory), localMemory);
+  }
   // Older traces without a raw turn still carry tool inputs, but no separately paired results.
   return {
-    sourceWorkspace: sourceWorkspace(runtime, memory.sessionId, memory.userId),
+    sourceWorkspace: sourceWorkspace(runtime, memory.sessionId, memory.userId, localMemory),
     ...storedToolTargetPaths(readStored(() => traceMetaFromMemory(memory)?.toolCalls) ?? []),
     toolResults: []
   };

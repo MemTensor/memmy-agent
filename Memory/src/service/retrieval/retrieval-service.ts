@@ -10,6 +10,7 @@ import type {
   RetrievalResult
 } from "../../algorithm/plugin-algorithms.js";
 import { isRecord } from "../../utils/json.js";
+import type { EpisodeReadAccess } from "../read-model/episode.js";
 import {
   HISTORICAL_EVIDENCE_BOUNDARY,
   readMemoryProvenance,
@@ -1874,6 +1875,8 @@ export function emptyInjectedContext(): InjectedContext {
 
 interface RetrievalDependencies {
   repos: Repositories;
+  localMemory: boolean;
+  nonlocalReadAccess(namespace: RuntimeNamespace): EpisodeReadAccess;
   writeTransaction?: <T>(operation: () => T, signal?: AbortSignal) => Promise<T>;
   readonly config: MemmyConfig;
   readonly llm: LlmClient;
@@ -1906,11 +1909,28 @@ interface SearchMemoryOutput {
 export class RetrievalService {
   private readonly candidatePool: IndexedCandidatePool;
 
-  private recalledSourcePaths(memories: readonly MemoryRow[]): Map<string, SourcePaths> {
+  private recalledSourcePaths(memories: readonly MemoryRow[], namespace?: RuntimeNamespace): Map<string, SourcePaths> {
     const sources = new Map<string, SourcePaths>();
+    const local = this.deps.localMemory;
+    let access: EpisodeReadAccess | undefined;
+    if (!local) {
+      if (!namespace?.userId) return sources;
+      try {
+        access = this.deps.nonlocalReadAccess(namespace);
+        if (!access?.rawTurn) return sources;
+      } catch {
+        return sources;
+      }
+    }
     for (const memory of memories) {
       if (memory.status === "deleted" || memory.deletedAt || kindFromMemory(memory) !== "trace") continue;
-      const { sourceWorkspace, toolTargetPaths, toolTargetPathsOmitted } = readMemoryProvenance(this.deps.repos.runtime, memory);
+      try {
+        if (access && !access.memory(memory)) continue;
+      } catch {
+        continue;
+      }
+      const { sourceWorkspace, toolTargetPaths, toolTargetPathsOmitted } =
+        readMemoryProvenance(this.deps.repos.runtime, memory, access?.rawTurn, local);
       if (sourceWorkspace || toolTargetPaths.length || toolTargetPathsOmitted) {
         sources.set(memory.id, { sourceWorkspace, toolTargetPaths, toolTargetPathsOmitted });
       }
@@ -1964,7 +1984,7 @@ export class RetrievalService {
     const selectedMemories = contextMemoriesForRecallHits(hits, memories);
     const contextPacket = buildInjectedContext(hits, request.contextBudget ?? 1800,
       selectedMemories, retrievalMode, request.contextHints, request.query,
-      { ...this.retrievalTuningConfig(), timeZone: resolveTimeZone(request.timeZone), sourcePaths: this.recalledSourcePaths(selectedMemories) });
+      { ...this.retrievalTuningConfig(), timeZone: resolveTimeZone(request.timeZone), sourcePaths: this.recalledSourcePaths(selectedMemories, request.namespace) });
     const removed = new Set(originalHits.filter(hit => !hits.includes(hit)).map(hit => hit.id));
     return { ...response, hits,
       ...(Array.isArray(response.candidateMemoryIds) ? { candidateMemoryIds: response.candidateMemoryIds.filter(id => !removed.has(String(id))) } : {}),
@@ -2264,7 +2284,7 @@ export class RetrievalService {
     }
     hits=verifiedHits;
     const selectedMemories = contextMemoriesForRecallHits(hits, memories);
-    const sourcePaths = this.recalledSourcePaths(selectedMemories);
+    const sourcePaths = this.recalledSourcePaths(selectedMemories, request.namespace);
     const contextPacket = timeFilter
       ? buildTimeFilteredInjectedContext(
           memories.filter((memory) => hits.some((hit) => hit.id === memory.id)),

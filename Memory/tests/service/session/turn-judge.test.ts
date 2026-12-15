@@ -199,6 +199,33 @@ describe("turn.judge.v2 capture (switch on)", () => {
     });
   });
 
+  it("rejects an invalid saved result range pointing to the argument on retry", async () => {
+    const query = "核对端口";
+    const { llm } = createTurnJudgeLlm({
+      [query]: [new Error("retry"), {
+        relation: null, feedback: null, reason: "r", user: null, l1: l1For(query, {
+          evidence: ["argument only", "port 443"].map(quote => ({ role: "tool", kind: "verified_tool_result", quote }))
+        })
+      }]
+    });
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig() });
+    const turn = await service.completeTurn("retry", {
+      sessionId: openSession(service, "retry-result").sessionId, query, answer: "已核对。",
+      toolCalls: [{ id: "read", name: "read_file", input: "argument only" }],
+      toolResults: [{ toolCallId: "read", output: "port 443" }]
+    });
+    await service.runWorkerOnce(20);
+    const payload = rawTurnPayload(db, turn.rawTurnId);
+    const input = payload.turn_judge.input;
+    input.visible.toolResults.push({ callId: "read", text: "argument only", start: input.messages.at(-1).content.indexOf("argument only") });
+    db.db.prepare("UPDATE raw_turns SET message_payload_json = ? WHERE id = ?").run(JSON.stringify(payload), turn.rawTurnId);
+    db.db.prepare("UPDATE evolution_jobs SET available_at = ? WHERE job_type = 'trace_summary' AND target_memory_id = ?")
+      .run(new Date(0).toISOString(), turn.l1MemoryId);
+    await service.runWorkerOnce(20);
+    expect(memoryProperties(db, turn.l1MemoryId).internal_info.capture_decision.l1_evidence)
+      .toEqual([{ quote: "port 443", source_role: "tool", kind: "verified_tool_result" }]);
+  });
+
   it("preserves the model's unverified answer alongside a verified tool observation", async () => {
     const unverified = (user: string) => ({
       relation: null,
@@ -336,7 +363,8 @@ describe("turn.judge.v2 capture (switch on)", () => {
     expect(messages[0]!.content).toContain("Source and verification:");
     expect(messages.at(-1)!.content).toContain('Source workspace: "/project-A"');
     expect(messages.at(-1)!.content).toContain('Historical tool targets: ["/project-A/config.yaml"]');
-    expect(messages.at(-1)!.content).not.toMatch(/stale v1 input|recall-only result|unpaired-result/);
+    expect(messages.at(-1)!.content).not.toMatch(/stale v1 input|recall-only result/);
+    expect(messages.at(-1)!.content).toContain("unpaired-result");
     const stored = memoryProperties(db, completed.l1MemoryId);
     expect(stored.info).toMatchObject({ evidence_status_scope: "tool_observation_only", policy_eligible: false });
     expect(stored.internal_info).toMatchObject({
@@ -351,6 +379,34 @@ describe("turn.judge.v2 capture (switch on)", () => {
     await service.runWorkerOnce(20);
     expect(judgeCalls).toHaveLength(1);
     expect(memoryProperties(db, completed.l1MemoryId).internal_info.capture_decision).toEqual(stored.internal_info.capture_decision);
+  });
+
+  it.each([true, false])("does not verify call metadata or arguments without an output (turnJudge=%s)", async turnJudge => {
+    const { llm } = createTurnJudgeLlm();
+    const completeJson = llm.completeJson.bind(llm);
+    llm.completeJson = async <T extends Record<string, unknown>>(messages: LlmMessage[], options: LlmCompletionOptions): Promise<T> => {
+      if (options.operation !== "capture.summarize") return completeJson(messages, options);
+      return {
+        relation: null, feedback: null, reason: "check configuration", user: null,
+        l1: l1For("核对项目配置", { evidence: [
+          { role: "tool", kind: "task_outcome", quote: "Assistant guessed result" },
+          { role: "tool", kind: "verified_tool_result", quote: "argument only" }
+        ] })
+      } as unknown as T;
+    };
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig(turnJudge) });
+    const turn = await service.completeTurn("metadata", {
+      sessionId: openSession(service, "metadata").sessionId, query: "核对项目配置", answer: "助手报告已核对配置。",
+      toolCalls: [{ id: "a", name: "read_file" }, { id: "b", name: "read_file" }],
+      toolResults: [
+        { toolCallId: "a", assistantTextBefore: "Assistant guessed result" },
+        { toolCallId: "b", function: { arguments: "argument only" } }
+      ]
+    });
+    await service.runWorkerOnce(20);
+    const stored = memoryProperties(db, turn.l1MemoryId);
+    expect(stored.internal_info.capture_decision).toMatchObject({ status: "accepted", policy_eligible: false, l1_evidence: [] });
+    expect(stored.info.evidence_status).toBeUndefined();
   });
 
   it("drops an unpaired v1 tool observation when accepting the pending summary", async () => {
@@ -369,6 +425,51 @@ describe("turn.judge.v2 capture (switch on)", () => {
     expect(stored.internal_info.capture_decision.original_evidence_status).toBeUndefined();
     expect(stored.internal_info.claims).toEqual([]);
     expect(stored.info.evidence_status).toBeUndefined();
+  });
+
+  it.each([
+    { turnJudge: false, source: "v1" },
+    { turnJudge: true, source: "v1" },
+    { turnJudge: true, source: "retry" },
+    { turnJudge: true, source: "redact" },
+    { turnJudge: true, source: "delete" }
+  ])("rechecks a pending device claim before forcing L1 ($source, turnJudge=$turnJudge)", async ({ turnJudge, source }) => {
+    const { llm } = createTurnJudgeLlm();
+    const completeJson = llm.completeJson.bind(llm);
+    const calls: LlmMessage[][] = [];
+    llm.completeJson = async <T extends Record<string, unknown>>(messages: LlmMessage[], options: LlmCompletionOptions): Promise<T> => {
+      if (options.operation !== "capture.summarize") return completeJson(messages, options);
+      calls.push(messages);
+      return { relation: null, feedback: null, reason: "unpaired", l1: null, user: null } as unknown as T;
+    };
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig(turnJudge) });
+    const turn = await service.completeTurn("old-device", {
+      sessionId: openSession(service, "old-device").sessionId,
+      query: "我的电脑内存多大？", answer: "无法确定。",
+      toolCalls: [{ id: "read", name: "shell" }],
+      toolResults: [{ toolCallId: "read", output: "17179869184" }]
+    });
+    if (source === "redact" || source === "delete") {
+      service.redactRawTurn(turn.rawTurnId, { mode: source });
+    } else {
+      // v1 kept a verified claim even when the result belonged to another call.
+      db.db.prepare(`UPDATE memories SET properties_json = json_remove(properties_json,
+        '$.internal_info.claims[0].tool_call_id') WHERE id = ?`).run(turn.l1MemoryId);
+      const snapshot = source === "retry"
+        ? { promptVersion: "turn.judge.v2", mustKeep: true, messages: [{ role: "user", content: "stale request" }], visible: {} }
+        : { promptVersion: "turn.judge.v1", mustKeep: true };
+      db.db.prepare(`UPDATE raw_turns SET tool_results_json = json_set(tool_results_json, '$[0].toolCallId', 'other'),
+        message_payload_json = json_set(message_payload_json, '$.turn_judge.input', json(?))
+        WHERE id = ?`).run(JSON.stringify(snapshot), turn.rawTurnId);
+    }
+    await service.runWorkerOnce(20);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.some(message => message.content.includes("This turn has verified durable tool evidence"))).toBe(false);
+    expect(calls[0]!.at(-1)?.content).not.toContain("stale request");
+    const stored = memoryProperties(db, turn.l1MemoryId).internal_info;
+    expect(stored.capture_decision.status).toBe("rejected");
+    expect(stored.capture_decision.original_evidence_status).toBeUndefined();
+    expect(stored.claims).toEqual([]);
   });
 
   it("retains only the output fragments visible after a client cut, even if the input repeats the missing text", async () => {
@@ -444,8 +545,11 @@ describe("turn.judge.v2 capture (switch on)", () => {
   it.each([
     { quote: "report A.txt", eligible: false },
     { quote: "report  A.txt", eligible: true },
+    { quote: "middle.txt", eligible: true },
     { quote: "hidden.txt", eligible: false },
-    { quote: "[... input truncated ...]", eligible: false },
+    { quote: "...", eligible: false },
+    { quote: "output", eligible: false },
+    { quote: "inline context", eligible: false },
     { quote: "read  denied", eligible: true },
     { quote: "read denied", eligible: false }
   ])("checks legacy tool quotes against the visible whitespace in '$quote'", async ({ quote, eligible }) => {
@@ -462,15 +566,18 @@ describe("turn.judge.v2 capture (switch on)", () => {
     const turn = await service.completeTurn("files", {
       sessionId: openSession(service, "legacy-filenames").sessionId,
       query: "Check the report", answer: "I checked the directory.",
-      toolCalls: [{ id: "list", name: "list_dir" }, { id: "read", name: "read_file" }],
+      toolCalls: [{ id: "list", name: "list_dir" }, { id: "read", name: "read_file" },
+        { id: "inline", name: "read_file", output: "inline context" }],
       toolResults: [
-        { toolCallId: "list", output: "report  A.txt\n" + "x".repeat(225) + "hidden.txt" + "y".repeat(225) },
+        { toolCallId: "list", output: "report  A.txt\n" + "x".repeat(250) + "middle.txt" + "y".repeat(300) + "hidden.txt" },
         { toolCallId: "read", error: "read  denied" }
       ]
     });
     await service.runWorkerOnce(20);
     expect(prompt).toContain("report  A.txt");
-    expect(prompt).toContain("[... input truncated ...]");
+    expect(prompt).toContain("middle.txt");
+    expect(prompt).toContain("...; read_file");
+    expect(prompt).toContain("inline context");
     expect(prompt).not.toContain("hidden.txt");
     expect(prompt).toContain("read  denied");
     expect(memoryProperties(db, turn.l1MemoryId).internal_info.capture_decision).toMatchObject({
@@ -530,6 +637,24 @@ describe("turn.judge.v2 capture (switch on)", () => {
     expect(judgeCalls).toHaveLength(2);
     expect(judgeCalls[0]!.messages.filter((message) => message.role === "system")).toHaveLength(3);
     expect(memoryProperties(db, turn.l1MemoryId).internal_info.capture_decision.status).toBe("accepted");
+  });
+
+  it("keeps the device claim without assigning the first of several observations to it", async () => {
+    const { llm, judgeCalls } = createTurnJudgeLlm();
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig() });
+    const turn = await service.completeTurn("multiple", {
+      sessionId: openSession(service, "device-multiple").sessionId,
+      query: "我的电脑内存多大？", answer: "16GB。",
+      toolCalls: [{ id: "date", name: "date" }, { id: "ram", name: "system_info" }],
+      toolResults: [{ toolCallId: "date", output: "Monday" }, { toolCallId: "ram", output: "17179869184" }]
+    });
+    const claim = () => memoryProperties(db, turn.l1MemoryId).internal_info.claims[0];
+    expect(claim()).toMatchObject({ key: "device.total_memory", evidence_status: "verified" });
+    expect(claim().tool_call_id).toBeUndefined();
+    await service.runWorkerOnce(20);
+    expect(judgeCalls[0]!.messages.filter(message => message.role === "system")).toHaveLength(3);
+    expect(memoryProperties(db, turn.l1MemoryId).internal_info.capture_decision.status).toBe("accepted");
+    expect(claim().tool_call_id).toBeUndefined();
   });
 
   it.each([

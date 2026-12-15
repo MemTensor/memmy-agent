@@ -21,6 +21,7 @@ import {
 import type { MemoryRow,ToolCallPayload,UserMemoryType } from "../../types.js";
 import { stableStringify } from "../../utils/id.js";
 import { isRecord,stringifyForMemory } from "../../utils/json.js";
+import { isMemmyRecallToolName, memmyRecallToolPlaceholder } from "../../utils/memmy-context-tags.js";
 import { clip,firstLine } from "../../utils/text.js";
 import { formatZonedTime, nowIso } from "../../utils/time.js";
 import type { ScheduleEmbeddingAfterTextUpdateInput } from "../embedding/embedding-job-processor.js";
@@ -29,7 +30,7 @@ import {
   memoryHasImportPipeline,
   updateImportPipelineStatus
 } from "../import/import-job-processor.js";
-import { readMemoryProvenance, readMemorySourceTurn, readTurnProvenance, renderSourceProvenance } from "../read-model/memory-provenance.js";
+import { provenanceRawTurnId, readMemoryProvenance, readMemorySourceTurn, readTurnProvenance, renderSourceProvenance } from "../read-model/memory-provenance.js";
 import { summarizeTurn as sessionSummarizeTurn } from "../session/session-turn-service.js";
 import type { EnqueueJobInput } from "../worker/job-handlers.js";
 import {
@@ -41,7 +42,7 @@ import {
 import {
   buildTurnJudgeMessages,
   parseTurnJudgment,
-  renderCaptureTool,
+  turnJudgeVisibleAfterBudget,
   visibleToolResultsAfterBudget,
   TURN_JUDGE_INPUT_TOKEN_BUDGET,
   TURN_JUDGE_MAX_TOKENS,
@@ -82,6 +83,7 @@ export interface TraceCaptureSummary {
 
 export interface SpanPipelineDeps {
   repos: Repositories;
+  localMemory?: boolean;
   config: MemmyConfig;
   llm: LlmClient;
   skillLlm: LlmClient;
@@ -732,7 +734,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
       },
       {
         role: "user" as const,
-        content: traceSummaryPayload(this.deps.repos.runtime, input, "summary").text
+        content: traceSummaryPayload(this.deps.repos.runtime, input, "summary", this.deps.localMemory).text
       }
     ];
     const summarizeWith = async (llm: LlmClient): Promise<TraceCaptureSummary> => {
@@ -810,7 +812,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
     mustKeep?: boolean;
   }): Promise<TurnMemoryCaptureDecision> {
     const userMemoryCandidates = this.userMemoryCandidatesForCapture(input.trace);
-    const payload = traceSummaryPayload(this.deps.repos.runtime, input, "decision");
+    const payload = traceSummaryPayload(this.deps.repos.runtime, input, "decision", this.deps.localMemory);
     const userContent = turnMemoryCapturePayload(payload.text, userMemoryCandidates);
     let visibleToolResults = payload.toolResults;
     const mustKeep = input.mustKeep === true;
@@ -933,11 +935,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
       onInputPrepared: messages => { sent = messages.at(-1)?.content ?? ""; }
     });
     if (sent !== original) {
-      const text = snapshot.visible.toolText;
-      const start = original.indexOf(text);
-      snapshot.visible.toolText = visibleToolResultsAfterBudget([{ start, text }], original, sent)
-        .map(part => part.text).join("\n[... input truncated ...]\n");
-      snapshot.visible.toolResults = visibleToolResultsAfterBudget(snapshot.visible.toolResults ?? [], original, sent);
+      snapshot.visible = turnJudgeVisibleAfterBudget(snapshot.visible, original, sent);
       snapshot.messages[snapshot.messages.length - 1] = { role: "user", content: sent };
     }
     const judgment = parseTurnJudgment(result, {
@@ -980,7 +978,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
       userText,
       assistantText,
       toolCalls,
-      provenance: readTurnProvenance(this.deps.repos.runtime, input.rawTurn),
+      provenance: readTurnProvenance(this.deps.repos.runtime, input.rawTurn, this.deps.localMemory),
       candidates,
       mustKeep: input.mustKeep,
       languageLine: languageSteeringLine(steeredPromptLanguage(this.deps.config.language, [userText, assistantText]))
@@ -1615,12 +1613,13 @@ function rawTurnToolCalls(rawTurn: RawTurnRecord): ToolCallPayload[] {
 function traceSummaryPayload(
   runtime: Repositories["runtime"],
   input: { trace: TraceMeta; userText: string; agentText: string; toolCalls: ToolCallPayload[]; reflectionText: string },
-  mode: "summary" | "decision"
+  mode: "summary" | "decision",
+  localMemory = false
 ): { text: string; toolResults: VisibleToolResult[] } {
   const maxChars = mode === "decision" ? 5_000 : 3_500;
-  const hasRawTurn = Boolean(rawTurnIdFromMemory(input.trace.memory));
-  const raw = hasRawTurn ? readMemorySourceTurn(runtime, input.trace.memory) : undefined;
-  const provenance = hasRawTurn ? readTurnProvenance(runtime, raw) : readMemoryProvenance(runtime, input.trace.memory);
+  const hasRawTurn = Boolean(provenanceRawTurnId(input.trace.memory));
+  const raw = hasRawTurn ? readMemorySourceTurn(runtime, input.trace.memory, undefined, localMemory) : undefined;
+  const provenance = hasRawTurn ? readTurnProvenance(runtime, raw, localMemory) : readMemoryProvenance(runtime, input.trace.memory, undefined, localMemory);
   const toolCalls = raw ? rawTurnToolCalls(raw) : hasRawTurn ? [] : input.toolCalls;
   const parts: string[] = [`CAPTURED AT: ${formatZonedTime(input.trace.ts, input.trace.timeZone)}`];
   const normalizedUser = normalizeCaptureSummaryUserText(input.userText);
@@ -1644,23 +1643,43 @@ function traceSummaryPayload(
   const sourceBlock = renderSourceProvenance(provenance, maxChars - sections.join(" ").length - 1);
   if (sourceBlock) sections.splice(toolPartIndex, 0, sourceBlock);
   let tools = "";
-  const toolResults: VisibleToolResult[] = [];
+  const ranges: VisibleToolResult[] = [];
   const byPosition = new Map(provenance.toolResults.map(result => [result.callIndex, result]));
   const toolStart = sections.slice(0, toolPartIndex).join(" ").length + " TOOLS: ".length;
   const remaining = Math.min(mode === "decision" ? 1_600 : 400, maxChars - sections.join(" ").length - " TOOLS: ".length);
   for (const [index, call] of toolCalls.entries()) {
-    if (remaining <= 0) break;
-    const rendered = renderCaptureTool(call, byPosition.get(index), 225, mode === "decision" ? 180 : 120);
-    if (mode === "summary") {
-      tools = clip([tools, rendered.text].filter(Boolean).join("; "), remaining);
-      if (tools.length >= remaining) break;
+    if (tools.length > remaining) break;
+    if (tools) tools += "; ";
+    tools += `${call.name}(${clip(stringifyForMemory(call.input), mode === "decision" ? 180 : 120)}) -> `;
+    if (isMemmyRecallToolName(call.name)) {
+      tools += memmyRecallToolPlaceholder(call.name);
       continue;
     }
-    if (tools.length + (tools ? 2 : 0) + rendered.text.length > remaining) break;
-    if (tools) tools += "; ";
-    for (const result of rendered.results) toolResults.push({ ...result, start: toolStart + tools.length + result.start });
-    tools += rendered.text;
+    // Preserve the legacy JSON and forward cut. Only returned values can be quoted.
+    const paired = byPosition.get(index);
+    const { output, error } = paired ?? call;
+    const body = stringifyForMemory({ output, error });
+    const visibleLength = body.length > 500 ? 497 : body.length;
+    if (paired && mode === "decision") {
+      let offset = 1;
+      for (const [key, value] of Object.entries({ output, error })) {
+        if (value === undefined) continue;
+        offset += `"${key}":`.length;
+        const encoded = JSON.stringify(value);
+        const trim = typeof value === "string" ? 1 : 0;
+        const start = offset + trim;
+        const text = body.slice(start, Math.min(visibleLength, offset + encoded.length - trim));
+        if (text) ranges.push({ callId: paired.callId, start: tools.length + start, text });
+        offset += encoded.length + 1;
+      }
+    }
+    tools += body.length > visibleLength ? body.slice(0, visibleLength) + "..." : body;
   }
+  const end = tools.length > remaining ? Math.max(0, remaining - 3) : tools.length;
+  if (tools.length > remaining) tools = remaining >= 3 ? tools.slice(0, end) + "..." : "";
+  const toolResults = ranges.filter(range => range.start < end).map(range => ({
+    ...range, start: toolStart + range.start, text: range.text.slice(0, end - range.start)
+  }));
   if (tools) sections.splice(toolPartIndex, 0, `TOOLS: ${tools}`);
   return { text: sections.join(" ").slice(0, maxChars), toolResults };
 }

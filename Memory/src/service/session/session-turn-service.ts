@@ -373,7 +373,8 @@ function l1ObservationMetadata(
 } {
   const text = rawTurn.userText ?? "";
   const observations = pairedToolResults(rawTurn);
-  const deviceMemoryObservation = /(?:(?:电脑|计算机|设备|机器).{0,16}(?:内存|ram)|(?:内存|ram).{0,16}(?:电脑|计算机|设备|机器))|\b(?:computer|device|machine)\b.{0,24}\b(?:memory|ram)\b/i.test(text) && observations[0];
+  const deviceMemoryObservation = observations.length > 0 &&
+    /(?:(?:电脑|计算机|设备|机器).{0,16}(?:内存|ram)|(?:内存|ram).{0,16}(?:电脑|计算机|设备|机器))|\b(?:computer|device|machine)\b.{0,24}\b(?:memory|ram)\b/i.test(text);
   if (deviceMemoryObservation) {
     const deviceId = stringFromMaybeRecord(session.meta, "device_id") ??
       stringFromMaybeRecord(session.meta, "deviceId") ??
@@ -384,7 +385,7 @@ function l1ObservationMetadata(
     const claim = {
       key: "device.total_memory",
       source_role: "tool",
-      tool_call_id: deviceMemoryObservation.callId,
+      ...(observations.length === 1 ? { tool_call_id: observations[0]!.callId } : {}),
       evidence_status: "verified",
       observed_at: at,
       scope_key: scopeKey,

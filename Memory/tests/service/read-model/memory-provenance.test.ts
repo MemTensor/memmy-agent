@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readMemoryProvenance, readTurnProvenance, renderSourceProvenance } from "../../../src/service/read-model/memory-provenance.js";
 import type { MemoryRow } from "../../../src/types.js";
 import type { RawTurnRecord, SessionRecord } from "../../../src/storage/repositories.js";
@@ -101,6 +101,88 @@ describe("stored memory provenance", () => {
     const overflow = read(["/" + "x".repeat(1595), "/too-long", "/ok"]);
     expect(overflow.toolTargetPaths).toEqual(["/" + "x".repeat(1595), "/ok"]);
     expect(overflow.toolTargetPathsOmitted).toBe(true);
+  });
+
+  it("uses the recorded session across historical local owner IDs but rejects another session", async () => {
+    const { service, db } = createTestService();
+    const namespace = { source: "codex", profileId: "default", userId: "reader" };
+    const original = service.openSession({ namespace, workspacePath: "/historical" });
+    const current = service.openSession({ namespace, workspacePath: "/current" });
+    const turn = await service.completeTurn("historical-uid", {
+      sessionId: original.sessionId, query: "Inspect the Orchid report", answer: "Orchid report complete",
+      toolCalls: [{ name: "read_file", input: { path: "/historical/report" } }]
+    });
+    db.db.prepare("UPDATE raw_turns SET user_id = 'historical' WHERE id = ?").run(turn.rawTurnId);
+    const expected = { sourceWorkspace: "/historical", toolTargetPaths: ["/historical/report"] };
+    expect(service.getMemory(turn.l1MemoryId, { namespace }).refs).toMatchObject(expected);
+    expect(service.getPanelMemory(turn.l1MemoryId, { namespace }).refs).toMatchObject(expected);
+    const request = { sessionId: current.sessionId, query: "Orchid report", layers: ["L1" as const] };
+    const recalled = await service.search(request);
+    expect(recalled.injectedContext.markdown).toContain('[path1]: "/historical"');
+    expect(recalled.injectedContext.markdown).toContain('[path2]: "/historical/report"');
+    db.db.prepare("UPDATE raw_turns SET session_id = ? WHERE id = ?").run(current.sessionId, turn.rawTurnId);
+    expect(service.getMemory(turn.l1MemoryId, { namespace }).refs).toMatchObject({
+      sourceWorkspace: "", toolTargetPaths: [], rawTurn: undefined
+    });
+  });
+
+  it("checks cloud access to the memory and its source before injecting stored paths", async () => {
+    const { service } = createTestService({ mode: "cloud" });
+    const namespace = { source: "codex", profileId: "default", userId: "reader" };
+    const original = service.openSession({ namespace, workspacePath: "/restricted" });
+    const turn = await service.completeTurn("cloud-source", {
+      sessionId: original.sessionId, query: "Inspect the Orchid report", answer: "Orchid report complete",
+      toolCalls: [{ name: "read_file", input: { path: "/restricted/report" } }]
+    });
+    const request = { namespace, query: "Orchid report", layers: ["L1" as const] };
+    const access = service["nonlocalReadAccess"](namespace);
+    vi.spyOn(service["retrieval"]["deps"], "nonlocalReadAccess").mockReturnValue(access);
+    const raw = vi.spyOn(access, "rawTurn").mockImplementation(() => { throw new Error("access lookup failed"); });
+    const denied = await service.search(request);
+    expect(denied.sourceMemoryIds).toContain(turn.l1MemoryId);
+    expect(raw).toHaveBeenCalled();
+    expect(denied.injectedContext.markdown).not.toContain("/restricted");
+    raw.mockRestore();
+    expect((await service.search(request)).injectedContext.markdown).toContain("/restricted/report");
+    vi.spyOn(access, "memory").mockReturnValue(false);
+    expect((await service.search(request)).injectedContext.markdown).not.toContain("/restricted");
+  });
+
+  it.each(["redact", "delete"] as const)("limits span details and hides span and info-only sources on lookup failure or %s", async mode => {
+    const { service } = createTestService();
+    const namespace = { source: "codex", profileId: "default", userId: "reader" };
+    const session = service.openSession({ namespace, workspacePath: "/recorded" });
+    const turn = await service.completeTurn("old-source", {
+      sessionId: session.sessionId, query: "Check both files", answer: "Both files checked",
+      toolCalls: ["first", "second"].map(id => ({ id, name: "read_file", input: { path: "/recorded/" + id } }))
+    });
+    const { runtime, memories } = service["repos"];
+    const base = memories.getForDisplay(turn.l1MemoryId)!;
+    const span = memories.insert({ ...base, id: "span_source", info: {}, properties: { internal_info: {
+      memory_layer: "L1", memory_kind: "span", span: { raw_turn_id: turn.rawTurnId, tool_call_start: 1, tool_call_end: 1 }
+    } } });
+    const legacy = memories.insert({ ...base, id: "trace_legacy", info: { raw_turn_id: turn.rawTurnId },
+      properties: { internal_info: { memory_layer: "L1", memory_kind: "trace", trace: {
+        tool_calls: [{ name: "read_file", input: { path: "/stale" } }]
+      } } }
+    });
+    const detail = () => service.getMemory(span.id, { namespace });
+    expect(detail().refs).toMatchObject({ sourceWorkspace: "/recorded", toolTargetPaths: ["/recorded/second"] });
+    expect(detail().item.metadata.spanDetail).toMatchObject({ toolCalls: [{ id: "second" }] });
+    expect(service.getMemory(legacy.id, { namespace }).refs).toMatchObject({
+      sourceWorkspace: "/recorded", toolTargetPaths: ["/recorded/first", "/recorded/second"]
+    });
+    const hidden = { sourceWorkspace: "", toolTargetPaths: [] };
+    const lookup = vi.spyOn(runtime, "getRawTurn").mockImplementation(() => { throw new Error("source unavailable"); });
+    expect(detail().refs).toMatchObject(hidden);
+    expect(detail().item.metadata.spanDetail).toMatchObject({ toolCalls: [] });
+    expect(service.getMemory(legacy.id, { namespace }).refs).toMatchObject(hidden);
+    expect(service.getMemory(turn.l1MemoryId, { namespace }, false).refs).toMatchObject(hidden);
+    lookup.mockRestore();
+    service.redactRawTurn(turn.rawTurnId, { namespace, mode });
+    expect(detail().refs).toMatchObject(hidden);
+    expect(detail().item.metadata.spanDetail).toMatchObject({ toolCalls: [] });
+    expect(service.getMemory(legacy.id, { namespace }).refs).toMatchObject(hidden);
   });
 
   it.each(["redact", "delete"] as const)("shows recorded paths across workspaces until %s", async mode => {
