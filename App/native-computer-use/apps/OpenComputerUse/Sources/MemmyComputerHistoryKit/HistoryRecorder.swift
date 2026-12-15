@@ -711,12 +711,14 @@ func enqueueEnrichment(key: String? = nil, _ capture: @escaping () -> Void) {
 let privateWindowTitleMarkers = [
   "(incognito)", "(private)", "(inprivate)", "(无痕)", "（无痕）", "无痕模式",
   "无痕浏览", "隐私浏览", "私密浏览", "(シークレット", "シークレット モード",
-  "(プライベート", "private browsing", "private browsing", "navegação privada",
+  "(プライベート", "private browsing", "[private]", "navegação privada",
   "navigation privée", "navigazione privata", "navegación privada", "inkognito",
-  "incognito", "inprivate", "anonym", "privat", "privé", "privado", "prywat",
+  "incognito", "inprivate", "privates fenster", "navigation privata", "privatus",
+  "privé", "privado", "prywat",
   "privatno", "gizli", "súkrom", "частн", "инкогнито", "приват", "приватний",
   "개인정보 보호", "시크릿", "プライベート",
 ]
+let privateWindowTitleStems = ["anonym", "privat"]
 
 func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: Bool = false) -> Bool? {
   guard pageDetected || browserBundleIds.contains(bundleId) else { return false }
@@ -737,7 +739,11 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
   default:
     views = nil
   }
-  if let views, !title.hasSuffix(views.suffix) {
+  // A normal Chrome/Edge suffix puts "Private Cloud" or "Anonymous Survey"
+  // in the page title. Still require the native toolbar evidence below.
+  let hasNormalSuffix = views.map { title.hasSuffix($0.suffix) } ?? false
+  if !hasNormalSuffix && privateWindowTitleStems.contains(where: { markerText.contains($0) }) { return true }
+  if let views, !hasNormalSuffix {
     // Only the browser's mode suffix identifies a guest. The page title can
     // contain the same word, e.g. "Calendar (Guest) - Google Chrome".
     let modes = [" (Guest)", "（访客）", "（訪客）", " (来宾)", " (來賓)", " (Incognito)", " (InPrivate)", "（无痕）"]

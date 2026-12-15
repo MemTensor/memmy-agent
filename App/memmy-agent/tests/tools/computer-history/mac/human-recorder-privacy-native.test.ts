@@ -162,6 +162,17 @@ check("noMenu", [primary])
 you.fields["AXPopupValue"] = "menu"
 check("named", [chrome])
 check("edge", [edge], edge: true)
+check("privateCloud", [chrome], title: "Private Cloud - Google Chrome")
+check("anonymousSurvey", [edge], edge: true, title: "Anonymous Survey - Microsoft Edge")
+check("privateCloudNoAvatar", [toolbar([chromeAddress])], title: "Private Cloud - Google Chrome")
+check("surveyUnknownMode", [edge], edge: true, title: "Anonymous Survey - Microsoft Edge (Other)")
+check("explicitPrivate", [chrome], title: "Private Cloud [Private] - Google Chrome", isPrivate: true)
+check("explicitBrowsing", [edge], edge: true, title: "Private Browsing - Microsoft Edge", isPrivate: true)
+check("privateCloudIncognito", [chrome], title: "Private Cloud - Google Chrome (Incognito)", isPrivate: true)
+check("surveyInPrivate", [edge], edge: true, title: "Anonymous Survey - Microsoft Edge (InPrivate)", isPrivate: true)
+check("surveyGuest", [edge], edge: true, title: "Anonymous Survey - Microsoft Edge (Guest)", isPrivate: true)
+let otherBrowser = AXUIElement("AXWindow", title: "Private Cloud - Google Chrome", children: [normalToolbar()])
+precondition(frontWindowIsPrivate(window: otherBrowser, bundleId: "com.apple.Safari") == true)
 check("guestPage", [primary], title: "Calendar (Guest) - Google Chrome")
 check("guestPageCN", [edge], edge: true, title: "会议（访客） - Microsoft Edge")
 check("guestName", [toolbar([chromeAddress, control("AXButton", "view_1018", "Guest Relations")])])
@@ -191,6 +202,8 @@ print(String(data: try JSONSerialization.data(withJSONObject: captured), encodin
 `);
   assert.deepEqual(result, {
     default: true, legacy: true, named: true, edge: true,
+    privateCloud: true, anonymousSurvey: true, privateCloudNoAvatar: false, surveyUnknownMode: false,
+    explicitPrivate: false, explicitBrowsing: false, privateCloudIncognito: false, surveyInPrivate: false, surveyGuest: false,
     unexpectedSuffix: false, legacyUnexpectedSuffix: false, wrongDefaultID: false, wrongDefaultAddress: false,
     wrongToolbar: false, partialIDs: false, readError: false, noValue: false, toolbarError: false, noMenu: false,
     guestPage: true, guestPageCN: true, guestName: true, unrelatedButton: true,
