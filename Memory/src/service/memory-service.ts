@@ -527,6 +527,7 @@ export class MemoryService {
     const serviceOwner = this;
     this.workMemory = new WorkMemoryPipeline({
       repos: this.repos,
+      get language() { return serviceOwner.config.language; },
       get llm() { return serviceOwner.llm; },
       get embedder() { return serviceOwner.embedder; },
       get embedAfterCapture() { return serviceOwner.config.algorithm.capture.embedAfterCapture; },

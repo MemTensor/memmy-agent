@@ -623,7 +623,9 @@ export class PanelReadModel {
         const listed = panelListItemFromMemory(
           this.deps.repos.memories.toListItem(memory),
           memory,
-          processingById.get(memory.id)
+          processingById.get(memory.id),
+          memory.properties.internal_info.memory_kind === "work_memory" && memory.sessionId
+            ? this.deps.repos.runtime.getSession(memory.sessionId) : undefined
         );
         const sourceText = memory.memoryLayer === "L2" && !listed.generatedTitle
           ? waitingSourceText(memory, evidenceMemoryIds(memory).flatMap((id) => {

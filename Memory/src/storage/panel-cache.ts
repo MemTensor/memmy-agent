@@ -5,7 +5,7 @@ import { memoryDisplayedSourceSql } from "./panel-source-sql.js";
 import { RAW_SOURCE_SQL } from "./memory-relations.js";
 import type { MemoryStatsRow } from "../types.js";
 /** Rebuildable presentation data. Source tables and their authorization remain authoritative. */
-export const PANEL_CACHE_VERSION = 4;
+export const PANEL_CACHE_VERSION = 5;
 export type PanelCachePart = "memories" | "logs" | "metrics" | "visibility";
 const cacheConnections = new WeakMap<Database.Database, Database.Database>();
 export function bindPanelCache(source: Database.Database, cache: Database.Database): void { cacheConnections.set(source,cache); }
@@ -146,10 +146,10 @@ export function fillPanelCacheBatch(source: Database.Database, part: PanelCacheP
       db.prepare(`DELETE FROM ${dirty} WHERE id IN (SELECT value FROM json_each(?))`).run(keys);
     })();
   } else {
-    const displayed=memoryDisplayedSourceSql("CASE WHEN json_type(info_json,'$.source')='text' THEN json_extract(info_json,'$.source') END");
+    const displayed=memoryDisplayedSourceSql("CASE WHEN json_type(info_json,'$.source')='text' THEN json_extract(info_json,'$.source') END", "m");
     const query=part==="visibility"?`SELECT m.id,${RAW_SOURCE_SQL} FROM memories m WHERE m.id IN (SELECT value FROM json_each(?))`
       :part==="memories"?`WITH projected AS MATERIALIZED (
-        SELECT id,memory_layer,status,created_at,updated_at,session_id,conversation_id,agent_id,app_id,
+        SELECT id,user_id,memory_layer,status,created_at,updated_at,session_id,conversation_id,agent_id,app_id,
           jsonb(info_json) AS info_json,jsonb(properties_json) AS properties_json
         FROM memories WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL
           AND COALESCE(json_extract(properties_json,'$.internal_info.memory_kind'),'') != 'span'

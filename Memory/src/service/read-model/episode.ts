@@ -99,6 +99,7 @@ export interface EpisodeReadModelRepositories {
     get(memoryId: string): MemoryProcessingRecord | undefined;
   };
   runtime: {
+    getSession(id: string): SessionRecord | undefined;
     listUnassignedRawTurnsBySession(sessionId: string): RawTurnRecord[];
     l1MemoryIdsForRawTurn(rawTurnId: string): string[];
     getEpisode(id: string): EpisodeRecord | undefined;
@@ -160,7 +161,7 @@ export interface EpisodeReadModelDependencies {
   rawTurnIdFromMemory(memory: MemoryRow): string | undefined;
   episodeIdFromMemory(memory: MemoryRow): string | undefined;
   traceSortKey(memory: MemoryRow): number;
-  detailFromMemory(memory: MemoryRow, processing?: MemoryProcessingRecord): MemoryDetailItem;
+  detailFromMemory(memory: MemoryRow, processing?: MemoryProcessingRecord, sourceSession?: SessionRecord): MemoryDetailItem;
   memoryDetailWithLayerPayload(detail: MemoryDetailItem, memory: MemoryRow): MemoryDetailItem & Record<string, unknown>;
   memoryEtag(memory: MemoryRow): string;
   stableHash(value: unknown): string;
@@ -328,7 +329,9 @@ export class EpisodeReadModel {
       : rawMemory;
     if (!this.memoryVisible(memory)) throw this.deps.notFound("Memory is unavailable");
     (panelRead ? this.deps.assertPanelMemoryInScope ?? this.deps.assertMemoryInScope : this.deps.assertMemoryInScope)(memory, request.namespace);
-    const detail = this.deps.detailFromMemory(memory, this.deps.repos.processing.get(memory.id));
+    const sourceSession = memory.properties.internal_info.memory_kind === "work_memory" && memory.sessionId
+      ? this.deps.repos.runtime.getSession(memory.sessionId) : undefined;
+    const detail = this.deps.detailFromMemory(memory, this.deps.repos.processing.get(memory.id), sourceSession);
     const refs = this.refsForMemory(memory,panelRead);
     const item = this.deps.memoryDetailWithLayerPayload(detail, memory);
     // An imported skill whose directory holds scripts or references points

@@ -1481,7 +1481,7 @@ export class MemoryRepository {
                 memory_layer,
                 created_at,
                 updated_at,
-                ${memoryDisplayedSourceSql("CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END")} AS info_source,
+                ${memoryDisplayedSourceSql("CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END", "memories")} AS info_source,
                 CASE WHEN json_type(properties_json, '$.internal_info.source')='text'
                   THEN json_extract(properties_json, '$.internal_info.source') END AS internal_source
          FROM memories
@@ -9664,7 +9664,7 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where:
     // displays, including History records written by the old HTTP envelope.
     const displayedSource = memoryDisplayedSourceSql(filter.panelSource
       ? "panel_source(CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END, CASE WHEN json_type(properties_json, '$.internal_info.source')='text' THEN json_extract(properties_json, '$.internal_info.source') END, session_id, conversation_id, agent_id, app_id)"
-      : "agent_id");
+      : "agent_id", filter.panelSource ? "memories" : undefined);
     if (value?.trim()) {
       const match = agentIdMatchClause(displayedSource, value);
       clauses.push(match.sql);

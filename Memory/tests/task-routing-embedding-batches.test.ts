@@ -136,7 +136,8 @@ describe("routed embedding request batches", () => {
     });
     task.summary.completeJson = async <T extends Record<string, unknown>>(_messages: unknown, options: { operation: string }) => {
       if (options.operation === "capture.work_memory_extract") return { work_memories: Array.from({ length: 37 }, (_, i) => ({
-        requirement: `Requirement ${i}`, reason: `Reproducibility reason ${i}` })) } as unknown as T;
+        requirement: `Requirement ${i}`, reason: `Reproducibility reason ${i}`,
+        evidence: [{ qa_ref: "qa_1", role: "user", quote: "Use the reproducible build pipeline." }] })) } as unknown as T;
       if (options.operation === "capture.work_memory_merge") return { decisions: Array.from({ length: 37 }, (_, i) => ({
         candidate_ref: `new_${i + 1}`, action: "create", matched_memory_ref: null, work_topic: `Topic ${i}` })) } as unknown as T;
       throw new Error(`Unexpected test LLM operation ${options.operation}`);
