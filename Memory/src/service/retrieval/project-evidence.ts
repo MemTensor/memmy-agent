@@ -29,9 +29,26 @@ export function isToolEvidence(content: string, item: Record<string, unknown>): 
     || (typeof item.source_path === "string" && item.source_path.startsWith("/tool_calls/"));
 }
 
+// The gateway can omit the original role. Explicit team language is a ranking
+// signal, never proof of authority. Keep exceptions together with their scope.
+const teamPractice = /团队(?:规范|要求|决定|约定)|统一(?:使用|改为|要求)|一致同意|从今以后|评审要求|\b(?:team(?:'s)? (?:rules?|conventions?|standards?|now)|reviewers?|maintainers|review (?:requires?|bounced|rejected)|(?:message|word|update) from the|we (?:all|agreed|decided)|(?:was|is) (?:agreed|decided|settled)|everyone|going forward|from now on|(?:rule|policy|convention) (?:changed|from|about))\b/iu;
+const limitedScope = /(?:这次|本次|临时|例外|仅限|除非|我个人)|\b(?:except|unless|only if|this time|for now|for this (?:one|patch|branch|change)|on my (?:machine|branch)|my own)\b/iu;
+
+export function isTeamPractice(content: string): boolean {
+  return teamPractice.test(content) && !limitedScope.test(content);
+}
+
+// Only split short prose. A model selects indices, never generates or rewrites
+// evidence. Metadata for a source is visible alongside its numbered parts.
+export function practiceSentences(text: string): string[] {
+  if (text.length > 2400 || /\x60\x60\x60|~~~|\n\s*(?:[-*]|\d+[.)])\s/u.test(text)) return [text];
+  const parts = text.split(/(?<=[.!?])\s+(?=[A-Z\u4e00-\u9fff])|(?<=[。！？])\s*/u).filter(Boolean);
+  return parts.length >= 3 && parts.length <= 10 ? parts : [text];
+}
+
 // These are relative preferences before the project candidate limit. No type is guaranteed a slot.
-export function conventionWeight(group: string, content: string): number {
-  if (group === "messages") return 0.85;
+export function conventionWeight(group: string, content: string, practice = false): number {
+  if (group === "messages") return practice ? 2.5 : 0.85;
   if (group === "decisions" && ruleStatement.test(content)) return 2;
   return 1;
 }
