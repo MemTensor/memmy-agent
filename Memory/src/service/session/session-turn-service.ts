@@ -71,6 +71,7 @@ import {
   isDynamicCurrentFactQuery,
   isPureUserMemoryStatement,
   isQuestionLike,
+  isTaskFeedbackDuringRecall,
   isTaskLinkedUserFeedback,
   isUserMemoryQuestion
 } from "../user-memory/user-memory.js";
@@ -341,20 +342,19 @@ function rawTurnIsExcludedFromL1(rawTurn: RawTurnRecord): boolean {
     : classifyIntent(userText).kind;
   if (kind === "chitchat" || kind === "meta") return true;
   if (isUserMemoryQuestion(userText) || isDynamicCurrentFactQuery(userText)) return true;
-  const taskLinkedFeedback = isTaskLinkedUserFeedback(userText);
   const hasOnlyRecalledMemoryEvidence =
     (rawTurn.sourceMemoryIds.length > 0 && rawTurn.toolCalls.length === 0 && rawTurn.toolResults.length === 0) ||
     (rawTurn.toolCalls.length > 0 && rawTurn.toolCalls.every((call) =>
       isToolCallPayload(call) && isMemmyRecallToolName(call.name)
     ));
   const recallWithoutNewObservation = kind === "memory_probe" && !pairedToolResults(rawTurn).length;
-  if ((recallWithoutNewObservation || hasOnlyRecalledMemoryEvidence) && !taskLinkedFeedback) return true;
+  if (recallWithoutNewObservation || hasOnlyRecalledMemoryEvidence) return !isTaskFeedbackDuringRecall(userText);
   if (
     isPureUserMemoryStatement(userText) &&
     rawTurn.toolCalls.length === 0 &&
     rawTurn.toolResults.length === 0 &&
     rawTurn.sourceMemoryIds.length === 0
-  ) return !taskLinkedFeedback;
+  ) return !isTaskLinkedUserFeedback(userText);
   return false;
 }
 

@@ -83,10 +83,59 @@ export function isPureUserMemoryStatement(text: string): boolean {
   return classifyUserMemory(text).length > 0;
 }
 
+const TASK_REFERENCE = /(?:刚才|前面|这次|你(?:写|做|给|生成|回答)|代码|实现|修改|方案|文档|测试|输出|结果|兜底)|\b(?:your|the|this|previous)\s+(?:code|implementation|answer|output|result|document|test|fallback)\b/i;
+
 export function isTaskLinkedUserFeedback(text: string): boolean {
   const feedback = /(?:以后|下次|不要|别再|应该|改成|保持|避免|更喜欢)|\b(?:next time|from now on|do not|don't|should|prefer)\b/i.test(text);
-  const artifact = /(?:刚才|前面|这次|你(?:写|做|给|生成|回答)|代码|实现|修改|方案|文档|测试|输出|结果|兜底)|\b(?:your|the|this|previous)\s+(?:code|implementation|answer|output|result|document|test|fallback)\b/i.test(text);
-  return feedback && artifact;
+  return feedback && TASK_REFERENCE.test(text);
+}
+
+const QUOTE_END: Record<string, string> = { "“": "”", "‘": "’", "「": "」", "『": "』", '"': '"', "'": "'", "`": "`" };
+
+// A passage identifying an old memory is not feedback. Mask only balanced quotes
+// so an unmatched delimiter cannot swallow a correction later in the request.
+function unquotedRequest(text: string): string {
+  const request = text.replace(/^[ \t]*>.*$/gm, "");
+  const ends: string[] = [];
+  let result = "";
+  let start = 0;
+  for (let i = 0; i < request.length; i++) {
+    const char = request[i]!;
+    if (char === "\\") {
+      i++;
+      continue;
+    }
+    if ((char === "'" || char === "’") && /\w/.test(request[i - 1] ?? "") && /\w/.test(request[i + 1] ?? "")) continue;
+    if (char === ends.at(-1)) {
+      ends.pop();
+      if (!ends.length) {
+        result += "…";
+        start = i + 1;
+      }
+    } else if (QUOTE_END[char]) {
+      if (!ends.length) {
+        result += request.slice(start, i);
+        start = i;
+      }
+      ends.push(QUOTE_END[char]);
+    }
+  }
+  return result + request.slice(start);
+}
+
+export function isTaskFeedbackDuringRecall(text: string): boolean {
+  const request = unquotedRequest(text);
+  if (isTaskLinkedUserFeedback(request)) return true;
+
+  // Accept direct corrections only when the user links them to the task in the same sentence.
+  return request.split(/(?<=[。！？.!?；;\n])/u).some(sentence => {
+    const linked = TASK_REFERENCE.test(sentence) || /你(?:说|答)|刚刚|上条|上一条/.test(sentence);
+    if (!linked) return false;
+    return sentence.split(/[，,]/u).some(clause =>
+      !isQuestionLike(clause) &&
+      /(?<!不)错了|(?<!对)不对(?=\s|[。！；…]|$)|不正确|有误|\b(?:wrong|incorrect|not correct)\b/i.test(clause)
+    );
+  });
 }
 
 export function isQuestionLike(text: string): boolean {

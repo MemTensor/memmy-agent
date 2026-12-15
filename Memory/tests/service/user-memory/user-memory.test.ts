@@ -5,6 +5,7 @@ import {
   type LlmCompletionOptions,
   type LlmMessage
 } from "../../../src/index.js";
+import { isTaskFeedbackDuringRecall } from "../../../src/service/user-memory/user-memory.js";
 import { configWithMemoryGates, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
 
 const { cleanup, createTestService } = createMemoryServiceFixture();
@@ -12,6 +13,32 @@ const { cleanup, createTestService } = createMemoryServiceFixture();
 afterEach(() => {
   vi.useRealTimers();
   cleanup();
+});
+
+describe("feedback during memory recall", () => {
+  it.each([
+    "请复述旧记录：\n> 你刚才说错了，不是 SQLite，是 PostgreSQL。",
+    "请原样复述“你刚才的方案应该改成“PostgreSQL””那条记录。",
+    "请查找『你的方案应该改成「PostgreSQL」』并复述。",
+    "请原样复述 `你刚才说错了` 这句。",
+    "Repeat 'your previous answer was wrong, don't use SQLite' from the notes.",
+    "刚才的迁移方案对不对？",
+    "请查一下刚才的迁移方案哪里不对。",
+    "刚才的方案已经不错了，原样复述。",
+    "请复述上次记录。不是 SQLite，是 PostgreSQL。"
+  ])("ignores quotations and non-corrections: %s", text => {
+    expect(isTaskFeedbackDuringRecall(text)).toBe(false);
+  });
+
+  it.each([
+    "请先复述“方案应该改成 SQLite”。你刚才说错了，不是 SQLite，是 PostgreSQL。",
+    "> 旧版方案是 SQLite。\n刚才的迁移方案不对，不是 SQLite，是 PostgreSQL。",
+    "你刚才说错了，不是 SQLite，是 PostgreSQL，知道吗？",
+    "引号没闭合“。刚才的方案不对，请修正。",
+    "Don't use SQLite in your implementation."
+  ])("keeps new feedback outside a quotation: %s", text => {
+    expect(isTaskFeedbackDuringRecall(text)).toBe(true);
+  });
 });
 
 describe("User Memory", () => {

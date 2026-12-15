@@ -797,8 +797,11 @@ describe("MemoryService / session / turn capture", () => {
 
   it.each([
     ["Orchid 迁移风险", "请查看记忆里的 Orchid 迁移风险，原样复述。", "Orchid 迁移风险是数据库回滚前未完成备份。"],
-    ["Orchid 迁移结论", "请查看记忆里“不是 SQLite，是 PostgreSQL”那条 Orchid 迁移结论，原样复述。", "Orchid 迁移结论：不是 SQLite，是 PostgreSQL。"]
-  ])("keeps pure recall of %s in raw history without duplicating L1", async (topic, query, answer) => {
+    ["Orchid 迁移结论", "请查看记忆里“不是 SQLite，是 PostgreSQL”那条 Orchid 迁移结论，原样复述。", "Orchid 迁移结论：不是 SQLite，是 PostgreSQL。"],
+    ["Orchid 迁移结论", "请查看记忆里“你刚才的方案应该改成 PostgreSQL”那条 Orchid 迁移结论，原样复述。", "Orchid 迁移结论：你刚才的方案应该改成 PostgreSQL。"],
+    ["Orchid 方案", "请复述 Orchid 方案中「你刚才说错了，不是 SQLite，是 PostgreSQL」这句话。", "你刚才说错了，不是 SQLite，是 PostgreSQL。"],
+    ["Orchid 方案", "请复述刚才的 Orchid 方案里 \"应该改成 PostgreSQL\" 那句。", "Orchid 方案应该改成 PostgreSQL。"]
+  ])("keeps pure recall in raw history without duplicating L1: %s / %s", async (topic, query, answer) => {
     const { service, db } = createTestService();
     const namespace = { source: "codex", profileId: "default", userId: "orchid-recall" };
     const seed = await service.completeTurn("seed", {
@@ -814,25 +817,38 @@ describe("MemoryService / session / turn capture", () => {
       toolCalls: [{ id: "get", name: "memmy_memory_get", input: { id: seed.l1MemoryId } }],
       toolResults: [{ toolCallId: "get", output: answer }]
     });
-    expect(db.db.prepare("SELECT assistant_text FROM raw_turns WHERE id = ?").get(repeated.rawTurnId))
-      .toEqual({ assistant_text: answer });
+    expect(db.db.prepare("SELECT user_text, assistant_text FROM raw_turns WHERE id = ?").get(repeated.rawTurnId))
+      .toEqual({ user_text: query, assistant_text: answer });
     expect(repeated.l1MemoryIds).toEqual([]);
     const next = await service.search({ ...request, sessionId: service.openSession({ namespace }).sessionId });
     expect(next.hits.map(hit => hit.id)).toEqual([seed.l1MemoryId]);
   });
 
-  it("keeps a correction linked to the current task even when the only tool is recall", async () => {
+  it.each([
+    "你刚才的方案应该改成 PostgreSQL，不是 SQLite，是 PostgreSQL。",
+    "你刚才说错了，不是 SQLite，是 PostgreSQL。",
+    "刚才的迁移方案不对，不是 SQLite，是 PostgreSQL。",
+    "刚才的方案里“使用 SQLite”不对，请换成“PostgreSQL”。",
+    "你刚才说错了，应该用‘PostgreSQL’。",
+    "Your previous answer was wrong. Use PostgreSQL."
+  ])("keeps current task feedback when the only tool is recall: %s", async query => {
     const { service } = createTestService();
-    const session = service.openSession({ namespace: { source: "codex", profileId: "default", userId: "orchid-feedback" } });
+    const namespace = { source: "codex", profileId: "default", userId: "orchid-feedback" };
+    const { sessionId } = service.openSession({ namespace });
+    const answer = "Orchid 迁移方案使用 SQLite。";
+    const seed = await service.completeTurn("seed", { sessionId, query: "请检查 Orchid 迁移方案", answer });
     const corrected = await service.completeTurn("correct", {
-      sessionId: session.sessionId,
-      query: "你刚才的方案应该改成 PostgreSQL，不是 SQLite，是 PostgreSQL。",
-      answer: "已将方案中的数据库改为 PostgreSQL。",
-      toolCalls: [{ id: "get", name: "memmy_memory_get" }],
-      toolResults: [{ toolCallId: "get", output: "Orchid 迁移方案使用 SQLite。" }]
+      sessionId, query, answer: "已将 Orchid 迁移方案中的数据库改为 PostgreSQL。",
+      toolCalls: [{ id: "get", name: "memmy_memory_get", input: { id: seed.l1MemoryId } }],
+      toolResults: [{ toolCallId: "get", output: answer }]
     });
     expect(corrected.l1MemoryIds).toHaveLength(1);
-    expect(service.getMemory(corrected.l1MemoryId).item.body).toContain("你刚才的方案应该改成 PostgreSQL");
+    const next = await service.search({
+      sessionId: service.openSession({ namespace }).sessionId, query: "Orchid 迁移方案", layers: ["L1"]
+    });
+    expect(next.sourceMemoryIds).toContain(corrected.l1MemoryId);
+    expect(next.injectedContext.markdown).toContain(query);
+    expect(next.injectedContext.markdown).toContain("PostgreSQL");
   });
 
   it("retains a new tool observation when the same turn also recalls history", async () => {
