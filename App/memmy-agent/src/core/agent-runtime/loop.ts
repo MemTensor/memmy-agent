@@ -5623,6 +5623,24 @@ export class AgentLoop {
     } catch (error) {
       if (
         error instanceof SessionWorkspaceError
+        && error.code === "model_selection_unavailable"
+        && isGuiImChannel(effectiveMsg.channel)
+      ) {
+        const language = effectiveMsg.metadata?.[WEBUI_LANGUAGE_METADATA_KEY]
+          ?? this.sessions.get(sessionKey)?.metadata?.[WEBUI_LANGUAGE_METADATA_KEY];
+        await this.bus.publishOutbound(new OutboundMessage({
+          channel: effectiveMsg.channel,
+          chatId: effectiveMsg.chatId,
+          content: usesChineseWebuiLanguage(language)
+            ? "当前会话绑定的模型已不可用。请在 Memmy 中选择可用模型，或发送 /new 后重试。"
+            : "The model selected for this conversation is unavailable. Choose an available model in Memmy, or send /new and try again.",
+          metadata: effectiveMsg.metadata,
+        }));
+        if (slot) slot.rootDelivery = "rejected";
+        return;
+      }
+      if (
+        error instanceof SessionWorkspaceError
         && effectiveMsg.channel === "websocket"
         && typeof effectiveMsg.metadata?.client_request_id === "string"
       ) {
