@@ -270,6 +270,7 @@ export class GuiTranscriptMirror {
       failedProvider?: string;
       failedModel?: string;
     } | null = null,
+    mediaPaths: string[] = [],
   ): void {
     this.appendTurn(turn, {
       event: "message",
@@ -279,6 +280,7 @@ export class GuiTranscriptMirror {
       turn_id: turn.turnId,
       ...(latencyMs == null ? {} : { latency_ms: latencyMs }),
       ...(agentUi != null ? { agent_ui: agentUi } : {}),
+      ...(mediaPaths.length ? { media_paths: mediaPaths } : {}),
       ...(modelError || errorCategory
         ? { model_error: modelError ?? { category: errorCategory } }
         : {}),

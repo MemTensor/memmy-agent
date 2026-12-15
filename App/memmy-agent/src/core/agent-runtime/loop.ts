@@ -225,6 +225,7 @@ type GuiTranscriptMirrorLike = {
     agentUi?: unknown,
     errorCategory?: ProviderErrorCategory | null,
     modelError?: UserFacingModelError | null,
+    mediaPaths?: string[],
   ) => void;
   ended: (
     turn: GuiMirrorTurn,
@@ -3902,8 +3903,16 @@ export class AgentLoop {
       ?? this.contextWindowTokens;
     const activeTools = tools ?? this.tools;
     const deliveryMessageTool = activeTools.get("message");
+    const sentToCurrentIm = () => isGuiImChannel(channel ?? "")
+      && deliveryMessageTool instanceof MessageTool && deliveryMessageTool.sentInTurn;
+    let suppressedDeliveryStream = false;
     let heldDeliveryStream = "";
     const deliveryAwareStream = onStream ? async (delta: string) => {
+      if (sentToCurrentIm()) {
+        suppressedDeliveryStream = true;
+        heldDeliveryStream = "";
+        return;
+      }
       if (deliveryMessageTool instanceof MessageTool && deliveryMessageTool.hasPendingPluginFiles()) {
         heldDeliveryStream += delta;
       } else {
@@ -3915,6 +3924,11 @@ export class AgentLoop {
       }
     } : null;
     const deliveryAwareStreamEnd = onStream || onStreamEnd ? async (options: { resuming?: boolean } = {}) => {
+      if (sentToCurrentIm()) {
+        suppressedDeliveryStream = true;
+        heldDeliveryStream = "";
+        return;
+      }
       if (heldDeliveryStream) {
         if (!options.resuming) await onStream?.(heldDeliveryStream);
         heldDeliveryStream = "";
@@ -4086,7 +4100,7 @@ export class AgentLoop {
       result.messages ?? [],
       result.stopReason ?? "",
       Boolean(result.hadInjections),
-      Boolean(result.finalContentStreamed),
+      Boolean(result.finalContentStreamed) && !suppressedDeliveryStream,
       firstString(result.response?.actualProvider, activeProvider?.spec?.name),
       firstString(result.response?.actualModel, activeModel),
       result.response?.errorCategory ?? null,
@@ -4134,7 +4148,7 @@ export class AgentLoop {
       : null;
     const messageTool = (tools ?? this.tools).get("message");
     if (messageTool instanceof MessageTool && messageTool.sentInTurn && !finalContent?.startsWith(DELIVERY_NOT_CONFIRMED)) {
-      if (stopReason !== "maxIterations" && (!hadInjections || stopReason === "emptyFinalResponse")) return null;
+      if (!["maxIterations", "error", "toolError"].includes(stopReason) && (!hadInjections || stopReason === "emptyFinalResponse")) return null;
     }
     return new OutboundMessage({
       channel: msg.channel,
@@ -4638,6 +4652,10 @@ export class AgentLoop {
 
   async stateSave(ctx: TurnContext): Promise<string> {
     if (!ctx.finalContent?.trim()) ctx.finalContent = EMPTY_FINAL_RESPONSE_MESSAGE;
+    const messageTool = ctx.tools?.get("message");
+    const deliveredMedia = ctx.mirrorTurn && messageTool instanceof MessageTool
+      ? [...new Set(messageTool.turnDeliveredMediaPaths())] : [];
+    const savedMessageStart = ctx.session!.messages.length;
     ctx.saveSkip = 1 + ctx.history.length + (ctx.userPersistedEarly ? 1 : 0);
     ctx.turnLatencyMs = Math.max(0, Math.trunc((Date.now() / 1000 - ctx.turnWallStartedAt) * 1000));
     const dagMessageStart = Math.max(0, ctx.session!.messages.length - (ctx.userPersistedEarly ? 1 : 0));
@@ -4654,6 +4672,14 @@ export class AgentLoop {
           })
         : null,
     });
+    if (deliveredMedia.length) {
+      const finalMessage = ctx.session!.messages.at(-1);
+      if (ctx.session!.messages.length > savedMessageStart && finalMessage?.role === "assistant" && !finalMessage.tool_calls?.length) {
+        finalMessage.media = [...new Set([...(finalMessage.media ?? []), ...deliveredMedia])];
+      } else {
+        ctx.session!.addMessage("assistant", ctx.finalContent, { media: deliveredMedia });
+      }
+    }
     this.clearPendingUserTurn(ctx.session!);
     this.clearRuntimeCheckpoint(ctx.session!);
     ctx.session!.enforceFileCap((messages) =>
@@ -4698,6 +4724,7 @@ export class AgentLoop {
               failedModel: ctx.failedModel,
             })
           : null,
+        deliveredMedia,
       );
     }
     if (
