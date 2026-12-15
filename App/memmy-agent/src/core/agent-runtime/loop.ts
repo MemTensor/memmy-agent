@@ -1878,6 +1878,24 @@ export class AgentLoop {
     return lock;
   }
 
+  private async tryAdmitSubagentResult(sessionKey: string, message: InboundMessage): Promise<boolean> {
+    if (message.channel !== "system" || message.senderId !== "subagent"
+      || message.metadata?.injectedEvent !== "subagentResult") return false;
+    const record = this.subagents.store.get(message.metadata.subagentTaskId);
+    if (!record || record.parentSessionKey !== sessionKey) return false;
+    if (record.consumed) return true;
+    return this.queueMutationLockFor(sessionKey).runExclusive(async () => {
+      const slots = this.turnSlots.get(sessionKey) ?? [];
+      const activeSlot = slots.find(slot => slot.state === "running" && slot.acceptingSteer);
+      const pending = activeSlot?.pendingSteer
+        ?? (slots.length === 0 ? this.pendingQueues.get(sessionKey) : null);
+      if (!pending) return false;
+      // A parent may be waiting for this report, so it cannot queue behind that turn.
+      pending.put(message);
+      return true;
+    });
+  }
+
   private async tryAdmitDirectSteer(
     sessionKey: string,
     message: InboundMessage,
@@ -5812,6 +5830,7 @@ export class AgentLoop {
         await this.publishWebuiMessageQueued(deferred);
         continue;
       }
+      if (await this.tryAdmitSubagentResult(effectiveKey, msg)) continue;
       if (this.commands.isPriority(raw)) {
         if (
           sharedTurnSource(msg)?.kind === "tui"
