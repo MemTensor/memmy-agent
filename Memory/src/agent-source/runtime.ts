@@ -1617,8 +1617,9 @@ async function ingestStagedTurns(
   scanMode?: MemoryDesktopAddScanMode
 ): Promise<{ written: number; skipped: number; messageCount: number; errors: string[]; errorCount: number; latestSeenAt: string | null; retryFrom: string | null; hasUncommittedSkips: boolean }> {
   const resolvedScanMode = persistentScanMode(store.getSourceState(sourceId)?.mode ?? scanMode);
-  // A reused job can retain write errors for turns outside this incremental scan.
-  const hasPriorErrors = resolvedScanMode === "incremental" && store.conversationErrorCount(sourceId) > 0;
+  // A reused job can retain write errors for turns outside the current scan range.
+  const hasPriorErrors = (resolvedScanMode === "incremental" || resolvedScanMode === "initial_subset")
+    && store.conversationErrorCount(sourceId) > 0;
   let written = 0;
   let messageCount = 0;
   let skipped = 0;

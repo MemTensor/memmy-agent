@@ -1,4 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAntigravityTranscript } from "@memmy/agent-source-core";
@@ -23,6 +25,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
   vi.mocked(readAntigravityTranscript).mockReset();
   rmSync(root, { recursive: true, force: true });
 });
@@ -65,6 +69,23 @@ it("still marks an interrupted staged file incomplete and reports its path", asy
 it("propagates a permission failure after streaming a partial transcript", async () => {
   interruptSecondFile("EACCES");
   await expect(scan()).rejects.toMatchObject({ code: "EACCES" });
+});
+
+it.each(["discovery", "read"])("stops when the brain directory becomes inaccessible during %s", async phase => {
+  interruptSecondFile("EACCES");
+  const denied = Object.assign(new Error("brain denied"), { code: "EACCES", path: join(root, "brain") });
+  vi.spyOn(fs, "access").mockRejectedValue(denied);
+  if (phase === "discovery") {
+    vi.spyOn(fs, "stat").mockImplementationOnce(async path => {
+      throw Object.assign(new Error("file denied"), { code: "EACCES", path });
+    });
+  }
+  syncBuiltinESMExports();
+  const sessionFiles = { begin: vi.fn(), finish: vi.fn(), failed: vi.fn() };
+  await expect(scan({ sessionFiles })).rejects.toBe(denied);
+  expect(fs.access).toHaveBeenCalledExactlyOnceWith(join(root, "brain"), expect.any(Number));
+  expect(sessionFiles.failed).not.toHaveBeenCalled();
+  expect(readAntigravityTranscript).toHaveBeenCalledTimes(phase === "read" ? 2 : 0);
 });
 
 it("does not suppress a missing path unrelated to the current transcript", async () => {

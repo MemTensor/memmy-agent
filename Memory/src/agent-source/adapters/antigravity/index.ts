@@ -42,6 +42,7 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
     async *scan(options) {
       options.signal?.throwIfAborted();
       options.onProgress?.({ sourceId, phase: "discover", current: 0, total: 1 });
+      const fileOptions = { ...options, sourceRoot: brain };
       const files: TranscriptFile[] = [];
       for (const entry of await readDirectoryIfExists(brain, options.signal)) {
         options.signal?.throwIfAborted();
@@ -49,7 +50,7 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
         const logs = join(brain, entry.name, ".system_generated", "logs");
         for (const name of [ANTIGRAVITY_FULL_TRANSCRIPT_NAME, ANTIGRAVITY_TRANSCRIPT_NAME]) {
           const path = join(logs, name);
-          const file = await inspectSessionFile(path, options, () => stat(path).catch(ignoreMissingPath));
+          const file = await inspectSessionFile(path, fileOptions, () => stat(path).catch(ignoreMissingPath));
           if (!file?.isFile()) continue;
           files.push({ conversationId: entry.name, path, mtime: file.mtimeMs });
           break;
@@ -80,7 +81,7 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
           signal: options.signal
         });
         try {
-          for await (const message of readSessionFile(file.path, options, input, remaining)) {
+          for await (const message of readSessionFile(file.path, fileOptions, input, remaining)) {
             emitted += 1;
             yield { ...message, sourceId, workspacePath: workspacePath ?? null, gitRoot: null, ...(title ? { sessionTitle: title } : {}) };
           }
