@@ -42,6 +42,7 @@ class DingTalkConnector extends BaseConnector {
   }
   async stop() { this.stopped = true; this.active = false; await this.client?.disconnect?.(); this.client = undefined; }
   async send(m: ImOutboundMessage) {
+    if (!m.text.trim() && !m.media?.length && !m.buttons?.length) return;
     const webhook=String(m.metadata?.sessionWebhook??'');
     if(webhook&&!m.media?.length&&!m.buttons?.length){const r=await this.fetchImpl(webhook,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({msgtype:'text',text:{content:m.text}})});await jsonResponse(r,'DingTalk reply');return;}
     await sendDingTalkMessage(m, this.config.clientId!, () => this.accessToken(), this.fetchImpl);

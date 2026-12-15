@@ -168,6 +168,32 @@ describe("DingTalk connector", () => {
       text: { content: "reply" },
     });
   });
+  it.each([undefined, "https://oapi.dingtalk.com/robot/send"])("skips empty text without attachments (webhook: %s)", async sessionWebhook => {
+    const { channel, fetcher } = await fixture();
+    for (const content of ["", " \n "]) {
+      await channel.send(new OutboundMessage({ channel: "dingtalk", chatId: "alice", content, metadata: { sessionWebhook } }));
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it("still sends an image-only reply when the text is empty", async () => {
+    const { channel, fetcher } = await fixture();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "ding-image-only-"));
+    roots.push(root);
+    const file = path.join(root, "image.png");
+    await fs.writeFile(file, Buffer.from("89504e470d0a1a0a", "hex"));
+    fetcher.mockImplementation(async url => Response.json(
+      String(url).includes("accessToken") ? { accessToken: "token" }
+        : String(url).includes("media/upload") ? { errcode: 0, media_id: "image-id" } : { errcode: 0 },
+    ));
+    await channel.send(new OutboundMessage({
+      channel: "dingtalk", chatId: "alice", content: "", media: [file],
+      metadata: { sessionWebhook: "https://oapi.dingtalk.com/robot/send" },
+    }));
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    const body = JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body));
+    expect(body.msgKey).toBe("sampleImageMsg");
+    expect(JSON.parse(body.msgParam)).toEqual({ photoURL: "image-id" });
+  });
   it.each(["alice", "group:team"])("uses the DingTalk markdown API payload for %s", async (chatId) => {
     const { channel, fetcher } = await fixture();
     await channel.send(new OutboundMessage({ channel: "dingtalk", chatId, content: "**reply**" }));
