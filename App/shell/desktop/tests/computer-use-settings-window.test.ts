@@ -19,10 +19,19 @@ it('only executes the helper at the host-owned packaged or development location'
 it('positions a responsive accessory inside the actual System Settings window and display', () => {
   const frame = { x: 614, y: 106, width: 723, height: 721 };
   expect(permissionPanelBounds(frame, { x: 0, y: 0, width: 1512, height: 982 }))
-    .toEqual({ x: 786, y: 684, width: 545, height: 136 });
+    .toEqual({ x: 771, y: 620, width: 560, height: 200 });
   expect(permissionPanelBounds({ x: -950, y: 20, width: 900, height: 760 },
     { x: -1024, y: 0, width: 1024, height: 768 }))
-    .toEqual({ x: -601, y: 626, width: 545, height: 136 });
+    .toEqual({ x: -616, y: 562, width: 560, height: 200 });
+});
+
+it('fits narrow Settings windows and caps tall content to the available display', () => {
+  expect(permissionPanelBounds({ x: 100, y: 50, width: 500, height: 500 },
+    { x: 0, y: 0, width: 1024, height: 768 }, 270))
+    .toEqual({ x: 106, y: 273, width: 488, height: 270 });
+  expect(permissionPanelBounds({ x: -200, y: -100, width: 700, height: 900 },
+    { x: 0, y: 0, width: 400, height: 300 }, 600))
+    .toEqual({ x: 6, y: 6, width: 388, height: 288 });
 });
 
 it('validates native frames and stops the window watcher on guide disposal', () => {

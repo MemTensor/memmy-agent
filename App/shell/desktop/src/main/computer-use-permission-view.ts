@@ -4,26 +4,28 @@ export function computerUsePermissionHtml(nonce: string): string {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'">
 <title>Memmy 权限</title><style>
 *{box-sizing:border-box}
-html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#353535}
+html,body{width:100%;margin:0;background:transparent;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#353535}
+html{height:100%;overflow:auto}
 button{font:inherit;cursor:pointer}
-button:focus-visible,[draggable=true]:focus-visible{outline:3px solid #1685ee;outline-offset:3px}
-.panel{position:relative;width:1090px;height:272px;transform:scale(.5);transform-origin:top left;overflow:hidden;background:#e5e5e5;border:1px solid #bdbdbd;border-radius:34px;box-shadow:0 12px 30px #0003,inset 0 1px #fff9}
-.arrow{position:absolute;left:133px;top:0;width:64px;height:80px;filter:drop-shadow(0 2px 2px #0005);pointer-events:none}
-.heading{position:absolute;left:208px;right:118px;top:38px;height:42px;padding:0;border:0;background:transparent;text-align:left;color:#616161;font-size:27px;font-weight:400;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button:focus-visible,[draggable=true]:focus-visible{outline:2px solid #1685ee;outline-offset:2px}
+.panel{width:100%;padding:12px;display:grid;grid-template-columns:32px minmax(0,1fr) auto;align-items:center;gap:10px;background:#e5e5e5;border:1px solid #bdbdbd;border-radius:17px;box-shadow:inset 0 1px #fff9}
+.arrow{width:32px;height:40px;filter:drop-shadow(0 1px 1px #0005);pointer-events:none}
+.heading{min-width:0;padding:0;border:0;background:transparent;text-align:left;color:#616161;font-size:14px;font-weight:400;line-height:1.5;overflow-wrap:anywhere}
 .heading:hover:not(:disabled){color:#484848}.heading:disabled{cursor:default}
-.close{position:absolute;right:22px;top:32px;height:52px;padding:0 18px;border:0;border-radius:14px;background:#dedede;color:#444;font-size:24px;line-height:52px;white-space:nowrap}
+.close{min-height:32px;padding:5px 10px;border:0;border-radius:7px;background:#dedede;color:#444;font-size:13px;white-space:nowrap}
 .close:hover{background:#d3d3d3}
-.back{position:absolute;left:36px;top:112px;width:58px;height:58px;border:0;border-radius:50%;background:#dedede;color:#444;display:grid;place-items:center;padding:0}
-.back:hover{background:#d3d3d3}.back svg{width:21px;height:28px}
-.tile{position:absolute;left:128px;right:20px;top:99px;height:84px;padding:12px 15px;border:1px solid #dcdae0;border-radius:12px;background:#f6f6f6;display:flex;align-items:center;gap:14px;user-select:none;cursor:grab;text-align:left}
+.back{width:32px;height:32px;border:0;border-radius:50%;background:#dedede;color:#444;display:grid;place-items:center;padding:0}
+.back:hover{background:#d3d3d3}.back svg{width:11px;height:14px}
+.tile{grid-column:2/-1;min-width:0;min-height:48px;padding:8px;border:1px solid #dcdae0;border-radius:6px;background:#f6f6f6;display:flex;align-items:center;gap:8px;user-select:none;cursor:grab;text-align:left}
 .tile:active{cursor:grabbing}.tile[aria-disabled=true]{cursor:default}.tile:hover{background:#f8f8f8}
-.tile img{flex:none;width:54px;height:54px;object-fit:contain;pointer-events:none}
-.tile strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:27px;line-height:34px;font-weight:400;color:#343434}
-.aftercare{position:absolute;left:128px;right:20px;bottom:16px;display:flex;align-items:center;gap:20px;color:#666;font-size:24px;line-height:32px}
-.aftercare[hidden]{display:none}.message{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.link{padding:6px 4px;border:0;background:transparent;color:#555;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
-.primary{min-width:144px;padding:10px 22px;border:0;border-radius:8px;background:#147ce9;color:#fff;white-space:nowrap;font-size:24px;line-height:32px}
+.tile img{flex:none;width:30px;height:30px;object-fit:contain;pointer-events:none}
+.tile strong{min-width:0;overflow-wrap:anywhere;font-size:16px;line-height:1.5;font-weight:400;color:#343434}
+.aftercare{grid-column:2/-1;min-width:0;display:flex;align-items:center;gap:10px;color:#666;font-size:13px;line-height:1.5}
+.aftercare[hidden]{display:none}.message{flex:1;min-width:0;overflow-wrap:anywhere}
+.link{min-height:32px;padding:5px 2px;border:0;background:transparent;color:#555;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
+.primary{min-height:32px;padding:5px 11px;border:0;border-radius:6px;background:#147ce9;color:#fff;white-space:nowrap;font-size:13px}
 .primary:hover{background:#086bd5}.primary:disabled{opacity:.5;cursor:default}
+@media(max-width:420px){.aftercare{grid-column:1/-1;flex-wrap:wrap}.message{flex-basis:100%}}
 </style></head><body><main class="panel" role="dialog" aria-label="Memmy 权限">
 <svg class="arrow" viewBox="0 0 64 80" aria-hidden="true"><path d="M32 4 5 37c-2 3 0 6 4 6h10v27c0 3 2 5 5 5h16c3 0 5-2 5-5V43h10c4 0 6-3 4-6L32 4Z" fill="#0785f5" stroke="#fff" stroke-width="4" stroke-linejoin="round"/></svg>
 <button id="settings" class="heading" title="打开系统设置">将 Memmy 拖入上方列表，允许辅助功能</button>
@@ -34,6 +36,9 @@ button:focus-visible,[draggable=true]:focus-visible{outline:3px solid #1685ee;ou
 </main><script nonce="${nonce}">
 const bridge=window.computerUsePermissions, el=id=>document.getElementById(id);
 let state=null,ready=false;
+// Measure content, not the viewport: the host may cap its height to the display.
+const panel=document.querySelector('.panel');
+new ResizeObserver(()=>bridge.resize(Math.ceil(panel.getBoundingClientRect().height))).observe(panel);
 const labels={accessibility:'辅助功能',screenRecording:'屏幕录制',inputMonitoring:'输入监控'};
 function render(){if(!state)return;
   const required=state.requiredPermission;
