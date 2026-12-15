@@ -767,10 +767,31 @@ describe("ComputerHistorySubPage", () => {
     expect(client.startComputerHistoryObservation).toHaveBeenCalledOnce();
   });
 
-  it("restores setup after app restart and automatically turns recording on after fresh permission checks", async () => {
+  it.each(["stop", "poll"])("does not reopen permission setup on %s when only Input Monitoring is missing", async (action) => {
+    vi.useFakeTimers();
+    const permissions = { supported: true, accessibility: true, inputMonitoring: false };
+    const stopped = snapshot({ observation: { ...snapshot().observation, state: "stopped", permissions } });
+    const running = snapshot({ observation: { ...snapshot().observation, state: "running", permissions } });
+    const client = await renderWith(running, {
+      stopComputerHistoryObservation: vi.fn().mockResolvedValue(stopped),
+      checkComputerHistoryPermissions: vi.fn().mockResolvedValue(permissions),
+    });
+    if (action === "stop") {
+      await act(async () => container.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+      expect(client.stopComputerHistoryObservation).toHaveBeenCalledOnce();
+    } else {
+      vi.mocked(client.getComputerHistory).mockResolvedValue(stopped);
+      await act(async () => vi.advanceTimersByTimeAsync(5000));
+    }
+    expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(document.querySelector(".ch__permission-dialog")).toBeNull();
+    expect(readHistoryPermissionSetup()).toBeNull();
+  });
+
+  it.each([true, false])("restores setup after app restart with Input Monitoring=%s", async (inputMonitoring) => {
     saveHistoryPermissionSetup("start", "old-process");
     window.memmy = { getComputerHistoryPermissionSessionId: vi.fn().mockResolvedValue("new-process") } as unknown as NonNullable<Window["memmy"]>;
-    const ready = { supported: true, accessibility: true, inputMonitoring: true };
+    const ready = { supported: true, accessibility: true, inputMonitoring };
     const client = await renderWith(snapshot(), {
       checkComputerHistoryPermissions: vi.fn().mockResolvedValue(ready),
       openComputerHistoryPermission: vi.fn(),

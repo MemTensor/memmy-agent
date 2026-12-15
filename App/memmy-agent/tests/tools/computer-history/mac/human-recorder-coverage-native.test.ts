@@ -24,6 +24,93 @@ function runNative(script: string): any {
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
+test.runIf(process.platform === "darwin").each([
+  "../../../../src/tools/computer-history/mac/human-recorder.swift",
+  "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift",
+])("recorder lifecycle and sampling survive an absent event tap: %s", (relativePath) => {
+  const recorder = fs.readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
+  const lifecycle = recorder.slice(recorder.indexOf("var historyRunLoopSource:"));
+  const result = runNative(`
+typealias CFRunLoopSource = Int
+enum NativeOption { case cgSessionEventTap, headInsertEventTap, listenOnly, commonModes }
+let kCFAllocatorDefault = 0, eventMask = 1, callback = 0
+func CGEventMask(_ value: Int) -> Int { value }
+var monitoring = false, tapAvailable = true, tapAttempts = 0, tapEnables: [Bool] = []
+func CGPreflightListenEventAccess() -> Bool { monitoring }
+func AXIsProcessTrusted() -> Bool { true }
+enum CGEvent {
+  static func tapCreate(tap: NativeOption, place: NativeOption, options: NativeOption,
+    eventsOfInterest: Int, callback: Int, userInfo: Int?) -> Int? {
+    tapAttempts += 1; return tapAvailable ? 1 : nil
+  }
+  static func tapEnable(tap: Int, enable: Bool) { tapEnables.append(enable) }
+}
+var attached: Set<Int> = []
+func CFRunLoopGetMain() -> Int { 0 }
+func CFMachPortCreateRunLoopSource(_ allocator: Int, _ tap: Int, _ order: Int) -> Int { tap }
+func CFRunLoopAddSource(_ loop: Int, _ source: Int?, _ mode: NativeOption) { if let source { attached.insert(source) } }
+func CFRunLoopRemoveSource(_ loop: Int, _ source: Int, _ mode: NativeOption) { attached.remove(source) }
+func AXObserverGetRunLoopSource(_ observer: Int) -> Int { observer }
+final class NSRunningApplication {}
+final class NSWorkspace {
+  static let shared = NSWorkspace()
+  static let didActivateApplicationNotification = Notification.Name("synthetic.activation")
+  static let applicationUserInfoKey = "application"
+  let notificationCenter = NotificationCenter()
+}
+func applicationPayload(_ application: NSRunningApplication? = nil) -> [String: Any] { ["pid": pid_t(1)] }
+func isSeparatelyAuthorizedSource(_ application: [String: Any]) -> Bool { false }
+var observed: [pid_t] = [], samples: [String] = [], diagnostics: [String] = []
+func observeApplication(pid: pid_t, refreshFocus: Bool = true) { observed.append(pid) }
+func emitEvent(kind: String, application: [String: Any]? = nil, extra: [String: Any]) { samples.append(kind) }
+func emitRecorderDiagnostic(code: String, count: Int? = nil, minimumInterval: TimeInterval = 10) { diagnostics.append(code) }
+let enrichmentQueue = DispatchQueue(label: "synthetic.enrichment"), enrichmentQueueKey = DispatchSpecificKey<Bool>()
+struct Scheduler { func cancelPending() {} }
+let enrichmentScheduler = Scheduler()
+let emitLock = NSLock(), diagnosticLock = NSLock(), samplingLock = NSLock(), axStateLock = NSLock()
+var historyEventSink: ((String) -> Void)?, historySessionId: UInt64 = 0
+func recorderSession() -> UInt64 { historySessionId }
+var eventTap: Int?, dragOrigin: Int?, lastScrollSampleAt: Date?
+var diagnosticLastAt: [String: Date] = [:], diagnosticCounts: [String: Int] = [:]
+var pendingDiagnostics: [String: Int] = [:], pendingDiagnosticOrder: [String] = []
+var registeredObserverNotifications: Set<String> = []
+var observerNotificationAttemptAt: [String: Date] = [:], observerNotificationFailures: [String: Int] = [:]
+var observerWasReady: Bool?, observedPid: pid_t?, observedObserver: Int?, focusedElementCache: Int?
+var focusedNotificationsAvailable = false, enrichmentStateSession: UInt64?
+func resetAXSamplingCache() {}
+${lifecycle}
+var cases: [[String: Any]] = []
+for (allowed, available) in [(false, true), (true, false), (true, true)] {
+  monitoring = allowed; tapAvailable = available
+  try startHistoryRecorder { _ in }
+  let session = recorderSession(), timer = historySamplingTimer!
+  var duplicateRejected = false
+  do { try startHistoryRecorder { _ in } } catch { duplicateRejected = true }
+  historySamplingTick(expectedSession: session)
+  let sampled = samples.last == "sampling.changed"
+  let inputStatusAccurate = diagnostics.last == (allowed && available ? "input_monitoring_ready" : "input_monitoring_unavailable")
+  NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+  let switched = samples.last == "window.changed"
+  stopHistoryRecorder()
+  enrichmentQueue.sync {}
+  let count = samples.count
+  historySamplingTick(expectedSession: session)
+  NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+  stopHistoryRecorder()
+  cases.append(["sampled": sampled, "switched": switched, "duplicateRejected": duplicateRejected, "inputStatusAccurate": inputStatusAccurate,
+    "stopped": !historyRecording && !timer.isValid && historyEventSink == nil && historyWorkspaceObserver == nil
+      && eventTap == nil && attached.isEmpty && samples.count == count])
+}
+print(String(data: try JSONSerialization.data(withJSONObject: ["cases": cases, "tapAttempts": tapAttempts,
+  "tapEnables": tapEnables]), encoding: .utf8)!)
+`);
+  assert.equal(result.tapAttempts, 2);
+  assert.deepEqual(result.tapEnables, [true, false]);
+  assert.deepEqual(result.cases, Array.from({ length: 3 }, () => ({
+    sampled: true, switched: true, duplicateRejected: true, stopped: true, inputStatusAccurate: true,
+  })));
+}, 65_000);
+
 // Every AX object, event, permission, and run-loop API in these fixtures is
 // synthetic. Only production functions are executed; no desktop tap is made.
 test.runIf(process.platform === "darwin")("observer switches retain the old source on failure and retry degraded subscriptions", () => {
@@ -316,10 +403,11 @@ func isSeparatelyAuthorizedSource(_ application: [String: Any]) -> Bool { exclud
 func observeApplication(pid: pid_t, refreshFocus: Bool = true) { observed.append(pid) }
 func emitEvent(kind: String, application: [String: Any]? = nil, extra: [String: Any]) { samples.append(["kind": kind]) }
 ${production("let samplingLock =", "let callback:")}
-${production("var historySamplingTimer:", "public func startHistoryRecorder(")}
+${production("var historyRecording =", "public func startHistoryRecorder(")}
 currentSession = 2; historySamplingTick(expectedSession: 1)
-eventTap = nil; historySamplingTick(expectedSession: 2)
+historyRecording = false; historySamplingTick(expectedSession: 2)
 let staleTimersBlocked = diagnostics.isEmpty && samples.isEmpty
+historyRecording = true
 eventTap = 1
 for _ in 0..<20 { requestScrollSample(application: applicationPayload()) }
 let scrollBurst = samples.count
@@ -328,7 +416,7 @@ requestScrollSample(application: applicationPayload())
 let nextScroll = samples.count
 samples.removeAll()
 historySamplingTick()
-monitoring = false; historySamplingTick()
+monitoring = false; historySamplingTick(expectedSession: 2)
 monitoring = true; historySamplingTick()
 let allowed = samples.count
 trusted = false; historySamplingTick()

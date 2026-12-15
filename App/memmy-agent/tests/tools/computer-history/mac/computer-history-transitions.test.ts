@@ -46,7 +46,7 @@ afterEach(async () => {
 });
 
 describe("recorder transition ordering", () => {
-  it("restores an explicitly running recorder after agent restart, and keeps pause across restarts", async () => {
+  it.each([true, false])("restores running and paused intent across restarts with Input Monitoring=%s", async (inputMonitoring) => {
     service.startObservation();
     const intentFile = path.join(root, "histories", "recording-intent.json");
     expect(JSON.parse(fs.readFileSync(intentFile, "utf8"))).toEqual({ state: "running" });
@@ -59,7 +59,7 @@ describe("recorder transition ordering", () => {
     const reopen = () => new ComputerHistoryDemoService({ recorderScript,
       historyDirectory: path.join(root, "histories"), recordingDirectory: path.join(root, "recordings"),
       workflowDirectory: path.join(root, "workflows"), observationSettingsFile: path.join(root, "settings.json"),
-      permissionReader: async () => ({ supported: true, accessibility: true, inputMonitoring: true }),
+      permissionReader: async () => ({ supported: true, accessibility: true, inputMonitoring }),
     });
     service = reopen();
     await service.restoreObservationOnLaunch();
