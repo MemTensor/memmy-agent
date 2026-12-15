@@ -10,6 +10,7 @@ import {
   policyMetaFromMemory
 } from "../../../src/algorithm/plugin-algorithms.js";
 import {
+  buildInjectedContext,
   mergeSameTurnRecallHits,
   mmrRecallHits,
   parallelMemoryLaneLimit,
@@ -505,6 +506,77 @@ describe("MemoryService / retrieval / query and filtering", () => {
     db.close();
   });
 
+  it("numbers only retained trace paths in each ordinary recall packet", () => {
+    const rows = ["first", "second", "third"].map(id => ({ ...seededScoreTraceMemory(), id }));
+    const hits = rows.map(({ id }): RecallHit => ({
+      id, kind: "trace", memoryLayer: "L1", status: "activated", snippet: id, score: 1, tags: [], source: "search"
+    }));
+    const sourcePaths = new Map(rows.map(({ id }) => [id, {
+      sourceWorkspace: "/workspace", toolTargetPaths: [id === "third" ? "/b/report.txt" : "/a/report.txt"]
+    }]));
+    const render = (count: number, budget: number) =>
+      buildInjectedContext(hits.slice(0, count), budget, rows, "search", undefined, undefined, { sourcePaths });
+    expect(render(1, 512).sourceMemoryIds).toEqual(["first"]);
+    const full = render(3, 1800).injectedContext.markdown;
+    expect(full).toContain('[path1]: "/workspace"');
+    expect(full).toContain('[path2]: "/a/report.txt"');
+    expect(full).toContain('[path3]: "/b/report.txt"');
+    expect(full.match(/Historical tool targets: \[path2\]/g)).toHaveLength(2);
+    expect(full).toContain("Historical tool targets: [path3]");
+    const pair = render(2, 1800);
+    const bounded = render(3, pair.injectedContext.tokenEstimate!);
+    expect(bounded.sourceMemoryIds).toEqual(["first", "second"]);
+    expect(bounded.injectedContext).toEqual(pair.injectedContext);
+    expect(bounded.injectedContext.markdown).not.toContain("/b/report.txt");
+  });
+
+  it.each([false, true])("keeps 20 time-filtered summaries with shared paths = %s", async (withPaths) => {
+    const startAt = "2026-08-04T00:00:00.000Z";
+    const { db, service } = createTestService({
+      llm: createTimeFilterLlm([], { startAt, endAt: "2026-08-05T00:00:00.000Z" })
+    });
+    const repos = new Repositories(db.db);
+    const workspacePath = "/Users/reviewer/Documents/projects/Orchid/engineering/release";
+    const path = workspacePath + "/docs/release/checklist/history/migration/reconciliation/reports/status/2026-12-14/report.txt";
+    const sessionId = "orchid-session";
+    if (withPaths) repos.runtime.createSession({
+      id: sessionId, userId: DEVICE_MEMORY_OWNER, source: "codex", profileId: "jiang", workspacePath,
+      status: "closed", meta: {}, openedAt: startAt, updatedAt: startAt
+    });
+    for (let index = 0; index < 20; index++) {
+      const at = new Date(Date.UTC(2026, 7, 4, 0, index)).toISOString();
+      const memory = timeFilteredTraceMemory({
+        id: "trace-" + index, at, agentId: "codex", value: 20 - index,
+        summary: "Orchid migration #" + String(index).padStart(2, "0")
+      });
+      if (withPaths) {
+        const id = "raw-" + index;
+        repos.runtime.insertRawTurn({
+          id, sessionId, turnId: "turn-" + index, userId: DEVICE_MEMORY_OWNER,
+          toolCalls: [{ name: "read_file", input: { path } }], toolResults: ["read OK"],
+          sourceMemoryIds: [], usage: {}, status: "succeeded", createdAt: at
+        });
+        memory.sessionId = sessionId;
+        memory.properties.internal_info.source_raw_turn_id = id;
+      }
+      repos.memories.insert(memory);
+    }
+    for (const contextBudget of withPaths ? [undefined] : [512, 516, 517, 520]) {
+      const recall = await service.search({
+        namespace: { source: "codex", profileId: "jiang", userId: "user-time-filter" },
+        timeZone: "Asia/Shanghai", query: "我今天做了什么，总结一下", limit: 100, contextBudget
+      });
+      expect(recall.hits).toHaveLength(20);
+      expect(recall.sourceMemoryIds).toHaveLength(20);
+      expect(recall.injectedContext.markdown.match(/Orchid migration #/g)).toHaveLength(20);
+      expect(recall.injectedContext.tokenEstimate).toBeLessThanOrEqual(contextBudget ?? 1800);
+      if (withPaths) {
+        expect(recall.injectedContext.markdown.split(path)).toHaveLength(2);
+        expect(recall.injectedContext.markdown.match(/Historical tool targets: \[path2\]/g)).toHaveLength(20);
+      }
+    }
+  });
+
   it("uses an extracted time range to inject at most 20 recent L1 summaries", async () => {
     const calls: Array<{ messages: LlmMessage[]; options: LlmCompletionOptions }> = [];
     const seenEmbeddings: string[] = [];
@@ -573,9 +645,10 @@ describe("MemoryService / retrieval / query and filtering", () => {
     expect(recall.hits.every((hit) => hit.score === 0)).toBe(true);
     expect(recall.hits.map((hit) => hit.id)).not.toContain("trace-time-filter-outside");
     expect(recall.sourceMemoryIds).toEqual(recall.hits.map((hit) => hit.id));
-    expect(recall.injectedContext.markdown).toContain("Historical source and verification:");
-    expect(recall.injectedContext.markdown).toContain('Source workspace: "/recorded/time-filter"');
-    expect(recall.injectedContext.markdown).toContain('Historical tool targets: ["/recorded/time-filter/report.txt"]');
+    expect(recall.injectedContext.markdown).toContain("Historical assistant responses and summaries are claims");
+    expect(recall.injectedContext.markdown).toContain('[path1]: "/recorded/time-filter"');
+    expect(recall.injectedContext.markdown).toContain('[path2]: "/recorded/time-filter/report.txt"');
+    expect(recall.injectedContext.markdown).toContain("Source workspace: [path1]\nHistorical tool targets: [path2]");
     const lines = recall.injectedContext.markdown.split("\n").filter(line => /^\[\d{4}-/u.test(line));
     expect(lines).toHaveLength(20);
     expect(lines[0]).toMatch(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] \[Cursor\] time-filtered activity 5$/);
@@ -607,12 +680,21 @@ describe("MemoryService / retrieval / query and filtering", () => {
       stats: { llmFilter: { durationMs?: number } };
     }).stats;
     expect(timeFilterStats.llmFilter.durationMs).toBeUndefined();
-    const bounded = await service.search({
+    const searchWithBudget = (contextBudget: number) => service.search({
       namespace: { source: "codex", profileId: "jiang", userId: "user-time-filter" },
-      timeZone: "Asia/Shanghai", query: "我今天做了什么，总结一下", limit: 100, contextBudget: 40
+      timeZone: "Asia/Shanghai", query: "我今天做了什么，总结一下", limit: 100, contextBudget
     });
+    const tiny = await searchWithBudget(40);
+    expect(tiny.hits.map(hit => hit.id)).toEqual(recall.hits.map(hit => hit.id));
+    expect(tiny.injectedContext.tokenEstimate).toBeLessThanOrEqual(40);
+    expect(tiny.injectedContext.markdown).toBe("");
+    expect(tiny.sourceMemoryIds).toEqual([]);
+    expect(tiny.droppedDueToBudget).toHaveLength(20);
+    const bounded = await searchWithBudget(180);
     expect(bounded.hits.map(hit => hit.id)).toEqual(recall.hits.map(hit => hit.id));
-    expect(bounded.injectedContext.tokenEstimate).toBeLessThanOrEqual(40);
+    expect(bounded.injectedContext.tokenEstimate).toBeLessThanOrEqual(180);
+    expect(bounded.sourceMemoryIds).not.toContain("trace-time-filter-5");
+    expect(bounded.injectedContext.markdown).not.toContain("/recorded/time-filter");
     expect(bounded.sourceMemoryIds.length).toBeGreaterThan(0);
     expect(bounded.sourceMemoryIds.length).toBeLessThan(recall.sourceMemoryIds.length);
     expect(bounded.droppedDueToBudget.length + bounded.sourceMemoryIds.length).toBe(20);

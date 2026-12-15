@@ -6,6 +6,8 @@ import { isMemmyRecallToolName } from "../../utils/memmy-context-tags.js";
 import { matchToolResultIndices, toolInvocationId } from "../../utils/tool-call-pairing.js";
 import { rawTurnIdFromMemory } from "../evolution/trace-meta-with-source.js";
 
+export const HISTORICAL_EVIDENCE_BOUNDARY = "Historical assistant responses and summaries are claims, not independent verification. A past tool result describes only its recorded target and time. A missing file in the current workspace, an access error, or a recalled assertion does not establish that the original file was deleted. Answer supported historical facts without adding a current file-state claim; if current state matters, check the recorded original path with a current tool result. Never expand an abbreviated path or substitute the current workspace for the source workspace.";
+
 export interface PairedToolResult {
   callIndex: number;
   callId: string;
@@ -139,6 +141,24 @@ export function readMemoryProvenance(
     toolTargetPaths: [],
     toolResults: []
   };
+}
+
+/** One packet can refer to the same complete stored path without repeating it per trace. */
+export function renderSourcePaths(paths: ReadonlyMap<string, string>): string {
+  return paths.size ? ["Recorded source paths (historical, not current checks):",
+    ...[...paths].map(([path, ref]) => `${ref}: ${JSON.stringify(path)}`)].join("\n") : "";
+}
+
+export function renderTraceProvenance(source: SourcePaths, paths: Map<string, string>): string[] {
+  const reference = (path: string): string => {
+    if (!paths.has(path)) paths.set(path, `[path${paths.size + 1}]`);
+    return paths.get(path)!;
+  };
+  const lines = source.sourceWorkspace ? [`Source workspace: ${reference(source.sourceWorkspace)}`] : [];
+  if (source.toolTargetPaths.length) {
+    lines.push(`Historical tool targets: ${source.toolTargetPaths.map(reference).join(", ")}`);
+  }
+  return lines;
 }
 
 export function renderSourceProvenance(source: SourcePaths, maxChars = Infinity): string {

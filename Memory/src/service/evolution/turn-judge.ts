@@ -302,14 +302,15 @@ export function renderCaptureTool(
   result: PairedToolResult | undefined,
   outputHalfChars: number,
   inputChars: number,
-  showUnpaired = false
+  { showUnpaired = false, preserveWhitespace = false }: { showUnpaired?: boolean; preserveWhitespace?: boolean } = {}
 ): { text: string; results: VisibleToolResult[] } {
   const request = `${call.name}(${clip(stringifyForMemory(call.input), inputChars)})`;
   if (isMemmyRecallToolName(call.name)) return { text: `${request} -> ${memmyRecallToolPlaceholder(call.name)}`, results: [] };
-  const output = collapseWhitespace(stringifyForMemory(result ? result.output : showUnpaired ? call.output : undefined));
-  const error = collapseWhitespace(result?.error ?? (showUnpaired ? call.error : undefined) ?? "");
+  const output = stringifyForMemory(result ? result.output : showUnpaired ? call.output : undefined);
+  const error = result?.error ?? (showUnpaired ? call.error : undefined) ?? "";
   const results: VisibleToolResult[] = [];
-  const renderResult = (value: string): string => {
+  const renderResult = (raw: string): string => {
+    const value = preserveWhitespace ? raw : collapseWhitespace(raw);
     if (result && value) {
       const fragments = value.length > outputHalfChars * 2
         ? [value.slice(0, outputHalfChars).trimEnd(), value.slice(-outputHalfChars).trimStart()]
@@ -318,7 +319,9 @@ export function renderCaptureTool(
     }
     return headTailChars(value, outputHalfChars);
   };
-  const response = [output && renderResult(output), error && `ERROR ${renderResult(error)}`].filter(Boolean).join(" ");
+  const renderedOutput = renderResult(output);
+  const renderedError = renderResult(error);
+  const response = [renderedOutput, renderedError && `ERROR ${renderedError}`].filter(Boolean).join(" ");
   return { text: response ? `${request} -> ${response}` : request, results };
 }
 
@@ -331,7 +334,7 @@ function renderTurnJudgeTools(
 ): { text: string; results: VisibleToolResult[] } {
   const byPosition = new Map(results?.map(result => [result.callIndex, result]));
   const rendered = calls.map((call, index) =>
-    renderCaptureTool(call, byPosition.get(index), outputHalfChars, inputChars, results === undefined)
+    renderCaptureTool(call, byPosition.get(index), outputHalfChars, inputChars, { showUnpaired: results === undefined })
   );
   const total = rendered.reduce((sum, entry) => sum + entry.text.length, 0);
   if (total <= windowChars * 2) {

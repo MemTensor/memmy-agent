@@ -60,7 +60,7 @@ import type {
 } from "../../types.js";
 import { MemoryServiceError } from "../../utils/error.js";
 import { newId,stableHash,stableStringify } from "../../utils/id.js";
-import { isRecord, stringifyForMemory } from "../../utils/json.js";
+import { isRecord } from "../../utils/json.js";
 import { memoryCaptureQaHash, normalizeMemoryCaptureSource } from "../../utils/memory-capture-claim.js";
 import { isMemmyRecallToolName } from "../../utils/memmy-context-tags.js";
 import { pairedToolResults } from "../read-model/memory-provenance.js";
@@ -350,7 +350,7 @@ function rawTurnIsExcludedFromL1(rawTurn: RawTurnRecord): boolean {
     ));
   const recallWithoutNewObservation = kind === "memory_probe" && !pairedToolResults(rawTurn).length;
   if ((recallWithoutNewObservation || hasOnlyRecalledMemoryEvidence) && !taskLinkedFeedback &&
-    kind !== "task" && classifyFeedbackText(userText).shape !== "correction") return true;
+    classifyFeedbackText(userText).shape !== "correction") return true;
   if (
     isPureUserMemoryStatement(userText) &&
     rawTurn.toolCalls.length === 0 &&
@@ -373,8 +373,7 @@ function l1ObservationMetadata(
   const text = rawTurn.userText ?? "";
   const observations = pairedToolResults(rawTurn);
   const deviceMemoryObservation = /(?:(?:电脑|计算机|设备|机器).{0,16}(?:内存|ram)|(?:内存|ram).{0,16}(?:电脑|计算机|设备|机器))|\b(?:computer|device|machine)\b.{0,24}\b(?:memory|ram)\b/i.test(text)
-    ? observations.find(({ output, error }) => !error &&
-      /\b(?:memtotal|totalmemory|physicalmemory|memory|ram)\b|内存/iu.test(stringifyForMemory(output)))
+    ? observations.find(({ output, error }) => !error && output !== undefined)
     : undefined;
   if (deviceMemoryObservation) {
     const deviceId = stringFromMaybeRecord(session.meta, "device_id") ??

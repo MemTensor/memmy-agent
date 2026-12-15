@@ -53,8 +53,10 @@ describe("stored memory provenance", () => {
     const request = { sessionId: current.sessionId, query: "Orchid migration report", layers: ["L1" as const] };
     const recalled = await service.search(request);
     expect(recalled.sourceMemoryIds).toContain(completed.l1MemoryId);
-    expect(recalled.injectedContext.markdown).toContain('Source workspace: "/original/project-A"');
-    expect(recalled.injectedContext.markdown).toContain('Historical tool targets: ["/original/project-A/report.txt"]');
+    expect(recalled.injectedContext.markdown).toContain('[path1]: "/original/project-A"');
+    expect(recalled.injectedContext.markdown).toContain('[path2]: "/original/project-A/report.txt"');
+    expect(recalled.injectedContext.markdown).toContain("Source workspace: [path1]");
+    expect(recalled.injectedContext.markdown).toContain("Historical tool targets: [path2]");
     expect(recalled.injectedContext.markdown).not.toContain("/current/project-B");
 
     service.redactRawTurn(completed.rawTurnId, { namespace });

@@ -749,14 +749,16 @@ describe("MemoryService / session / turn capture", () => {
             name: "memmy_memory_search",
             arguments: JSON.stringify({ query: "old task" })
           }
-        }
+        },
+        { id: "call-test", name: "run_tests" }
       ],
       toolResults: [
         {
           toolCallId: "call-memory",
           name: "memmy_memory_search",
           output: '<memmy_memory_context source="tool_search">\nHistorical User: old task\n</memmy_memory_context>'
-        }
+        },
+        { toolCallId: "call-test", output: "login tests passed" }
       ]
     }));
 
@@ -791,6 +793,29 @@ describe("MemoryService / session / turn capture", () => {
     expect(detail.item.body).not.toContain("memmy_memory_context");
 
     db.close();
+  });
+
+  it("keeps a task-shaped recall-only turn in raw history without duplicating L1", async () => {
+    const { service, db } = createTestService();
+    const namespace = { source: "codex", profileId: "default", userId: "orchid-recall" };
+    const answer = "Orchid 迁移风险是数据库回滚前未完成备份。";
+    const seed = await service.completeTurn("seed", {
+      sessionId: service.openSession({ namespace }).sessionId, query: "请检查 Orchid 迁移风险", answer
+    });
+    const request = { namespace, query: "Orchid 迁移风险", layers: ["L1" as const] };
+    const recalled = await service.search(request);
+    expect(recalled.sourceMemoryIds).toEqual([seed.l1MemoryId]);
+    const repeated = await service.completeTurn("repeat", {
+      sessionId: service.openSession({ namespace }).sessionId,
+      query: "请查看记忆里的 Orchid 迁移风险，原样复述。", answer,
+      sourceMemoryIds: recalled.sourceMemoryIds,
+      toolCalls: [{ id: "get", name: "memmy_memory_get", input: { id: seed.l1MemoryId } }],
+      toolResults: [{ toolCallId: "get", output: answer }]
+    });
+    expect(db.db.prepare("SELECT assistant_text FROM raw_turns WHERE id = ?").get(repeated.rawTurnId))
+      .toEqual({ assistant_text: answer });
+    expect(repeated.l1MemoryIds).toEqual([]);
+    expect((await service.search(request)).hits.map(hit => hit.id)).toEqual([seed.l1MemoryId]);
   });
 
   it("retains a new tool observation when the same turn also recalls history", async () => {

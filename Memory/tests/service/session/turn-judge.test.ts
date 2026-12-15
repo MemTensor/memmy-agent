@@ -319,6 +319,44 @@ describe("turn.judge.v2 capture (switch on)", () => {
     });
   });
 
+  it.each([
+    { quote: "report A.txt", eligible: false },
+    { quote: "report  A.txt", eligible: true },
+    { quote: "hidden.txt", eligible: false },
+    { quote: "[... input truncated ...]", eligible: false },
+    { quote: "read  denied", eligible: true },
+    { quote: "read denied", eligible: false }
+  ])("checks legacy tool quotes against the visible whitespace in '$quote'", async ({ quote, eligible }) => {
+    const { llm } = createTurnJudgeLlm();
+    const completeJson = llm.completeJson.bind(llm);
+    let prompt = "";
+    llm.completeJson = async <T extends Record<string, unknown>>(messages: LlmMessage[], options: LlmCompletionOptions): Promise<T> => {
+      if (!messages[0]?.content.startsWith("Judge L1 and User Memory independently")) return completeJson(messages, options);
+      prompt = messages.at(-1)!.content;
+      return { l1: { title: "Check report", summary: "The report could not be read.",
+        evidence: [{ role: "tool", kind: "task_outcome", quote }] }, user: null } as unknown as T;
+    };
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig(false) });
+    const turn = await service.completeTurn("files", {
+      sessionId: openSession(service, "legacy-filenames").sessionId,
+      query: "Check the report", answer: "I checked the directory.",
+      toolCalls: [{ id: "list", name: "list_dir" }, { id: "read", name: "read_file" }],
+      toolResults: [
+        { toolCallId: "list", output: "report  A.txt\n" + "x".repeat(225) + "hidden.txt" + "y".repeat(225) },
+        { toolCallId: "read", error: "read  denied" }
+      ]
+    });
+    await service.runWorkerOnce(20);
+    expect(prompt).toContain("report  A.txt");
+    expect(prompt).toContain("[... input truncated ...]");
+    expect(prompt).not.toContain("hidden.txt");
+    expect(prompt).toContain("read  denied");
+    expect(memoryProperties(db, turn.l1MemoryId).internal_info.capture_decision).toMatchObject({
+      policy_eligible: eligible,
+      l1_evidence: eligible ? [{ quote, source_role: "tool", kind: "task_outcome" }] : []
+    });
+  });
+
   it("no longer forces L1 for an ordinary tool result", async () => {
     const { llm, judgeCalls } = createTurnJudgeLlm({
       "看看": [{ relation: null, feedback: null, reason: "r", l1: null, user: null }]
@@ -338,7 +376,11 @@ describe("turn.judge.v2 capture (switch on)", () => {
     expect(decision).toMatchObject({ status: "rejected", create_l1: false });
   });
 
-  it("still forces L1 for a device memory observation and retries an answer without one", async () => {
+  it.each([
+    { name: "system_info", input: {}, output: "MemTotal: 16GB" },
+    { name: "shell", input: { command: "sysctl hw.memsize" }, output: "hw.memsize: 17179869184" },
+    { name: "shell", input: { command: "sysctl -n hw.memsize" }, output: "17179869184" }
+  ])("forces device L1 and retries a missing summary for $output", async ({ name, input, output }) => {
     const { llm, judgeCalls } = createTurnJudgeLlm({
       "我的电脑": [
         { relation: null, feedback: null, reason: "r", l1: null, user: null },
@@ -350,10 +392,13 @@ describe("turn.judge.v2 capture (switch on)", () => {
     const turn = (await service.completeTurn("t1", {
       sessionId: session.sessionId,
       query: "我的电脑内存多大？",
-      answer: "你的电脑内存是 32GB。",
-      toolCalls: [{ id: "call-1", name: "system_info", input: {} }],
-      toolResults: [{ toolCallId: "call-1", output: "MemTotal: 32GB", success: true }]
+      answer: "你的电脑内存是 16GB。",
+      toolCalls: [{ id: "call-1", name, input }],
+      toolResults: [{ toolCallId: "call-1", output, success: true }]
     }));
+    expect(memoryProperties(db, turn.l1MemoryId).internal_info.claims).toContainEqual(
+      expect.objectContaining({ key: "device.total_memory", tool_call_id: "call-1" })
+    );
     await service.runWorkerOnce(20);
     const retry = db.db.prepare("SELECT available_at FROM evolution_jobs WHERE job_type='trace_summary' AND target_memory_id=?").get(turn.l1MemoryId) as { available_at: string };
     expect(Date.parse(retry.available_at)).toBeGreaterThan(Date.now());
@@ -363,6 +408,23 @@ describe("turn.judge.v2 capture (switch on)", () => {
     expect(judgeCalls).toHaveLength(2);
     expect(judgeCalls[0]!.messages.filter((message) => message.role === "system")).toHaveLength(3);
     expect(memoryProperties(db, turn.l1MemoryId).internal_info.capture_decision.status).toBe("accepted");
+  });
+
+  it.each([
+    { name: "memmy_memory_get", toolCallId: "call-1" },
+    { name: "shell", toolCallId: "unrelated" }
+  ])("does not force device L1 for $name with result $toolCallId", async ({ name, toolCallId }) => {
+    const { llm } = createTurnJudgeLlm({
+      "我的电脑": [{ relation: null, feedback: null, reason: "r", l1: null, user: null }]
+    });
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig() });
+    const turn = await service.completeTurn("device", {
+      sessionId: openSession(service, "device-no-observation").sessionId,
+      query: "我的电脑内存多大？", answer: "你的电脑内存是 16GB。",
+      toolCalls: [{ id: "call-1", name }], toolResults: [{ toolCallId, output: "MemTotal: 16GB" }]
+    });
+    await service.runWorkerOnce(20);
+    expect(memoryProperties(db, turn.l1MemoryId).internal_info.capture_decision.status).toBe("rejected");
   });
 
   it("stores quotes aligned to the text the model saw and records what it dropped", async () => {

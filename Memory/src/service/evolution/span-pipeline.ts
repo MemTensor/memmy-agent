@@ -731,7 +731,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
       },
       {
         role: "user" as const,
-        content: traceSummaryPayload(this.deps.repos.runtime, input, 3_500).text
+        content: traceSummaryPayload(this.deps.repos.runtime, input, "summary").text
       }
     ];
     const summarizeWith = async (llm: LlmClient): Promise<TraceCaptureSummary> => {
@@ -809,7 +809,7 @@ private reflectionDownstreamPreview(job: EvolutionJobRecord, memory: MemoryRow):
     mustKeep?: boolean;
   }): Promise<TurnMemoryCaptureDecision> {
     const userMemoryCandidates = this.userMemoryCandidatesForCapture(input.trace);
-    const payload = traceSummaryPayload(this.deps.repos.runtime, input, 5_000);
+    const payload = traceSummaryPayload(this.deps.repos.runtime, input, "decision");
     const userContent = turnMemoryCapturePayload(payload.text, userMemoryCandidates);
     let visibleToolResults = payload.toolResults;
     const mustKeep = input.mustKeep === true;
@@ -1603,8 +1603,9 @@ function rawTurnToolCalls(rawTurn: RawTurnRecord): ToolCallPayload[] {
 function traceSummaryPayload(
   runtime: Repositories["runtime"],
   input: { trace: TraceMeta; userText: string; agentText: string; toolCalls: ToolCallPayload[]; reflectionText: string },
-  maxChars: number
+  mode: "summary" | "decision"
 ): { text: string; toolResults: VisibleToolResult[] } {
+  const maxChars = mode === "decision" ? 5_000 : 3_500;
   const raw = readMemorySourceTurn(runtime, input.trace.memory);
   const provenance = raw ? readTurnProvenance(runtime, raw) : readMemoryProvenance(runtime, input.trace.memory);
   const toolCalls = raw ? rawTurnToolCalls(raw) : input.trace.rawTurnId ? [] : input.toolCalls;
@@ -1635,12 +1636,18 @@ function traceSummaryPayload(
   const byPosition = new Map(provenance.toolResults.map(result => [result.callIndex, result]));
   let remaining = Math.min(1600, maxChars - parts.join("\n\n").length - "\n\nTOOLS:\n".length);
   for (const [index, call] of toolCalls.entries()) {
-    const rendered = renderCaptureTool(call, byPosition.get(index), 225, 180);
+    const rendered = renderCaptureTool(call, byPosition.get(index), 225, 180, { preserveWhitespace: mode === "decision" });
     const length = rendered.text.length + (tools.length ? 2 : 0);
     if (length > remaining) break;
     tools.push(rendered.text);
     toolResults.push(...rendered.results);
     remaining -= length;
+  }
+  // Whole tool entries already fit the budget. clip() would change the exact quotes used by parseL1Evidence.
+  if (mode === "decision" && toolResults.length) {
+    const sections = parts.map(part => clip(part, maxChars));
+    sections.splice(toolPartIndex, 0, `TOOLS: ${tools.join("; ")}`);
+    return { text: sections.join(" "), toolResults };
   }
   if (tools.length) parts.splice(toolPartIndex, 0, `TOOLS:\n${tools.join("; ")}`);
   return { text: clip(parts.join("\n\n"), maxChars), toolResults };
