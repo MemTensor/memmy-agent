@@ -268,6 +268,7 @@ export interface AgentState {
   runStatusVersionByChatId: Record<string, number>;
   currentSessionsRequestRunStatusVersionByChatId: Record<string, number> | null;
   activeTurnIdByChatId: Record<string, string | null>;
+  interruptedByChatId: Record<string, boolean>;
   activeTurnSourceByChatId: Record<string, AgentTurnSource | null>;
   transcriptOffsetByChatId: Record<string, number>;
   closedTurnIdsByChatId: Record<string, Record<string, "stopped" | "ended">>;
@@ -457,6 +458,7 @@ export const initialAgentState: AgentState = {
   runStatusVersionByChatId: {},
   currentSessionsRequestRunStatusVersionByChatId: null,
   activeTurnIdByChatId: {},
+  interruptedByChatId: {},
   activeTurnSourceByChatId: {},
   transcriptOffsetByChatId: {},
   closedTurnIdsByChatId: {},
@@ -1310,23 +1312,28 @@ function completeRecoveryChatLoad(
   const recoveryTurnClosed = action.thread
     ? threadClosesCurrentTurn(action.thread, recoveryActiveTurnId)
     : false;
-  const runningSnapshotCompletedBeforeHistory = action.runSnapshot?.status === "running"
-    && recoveryTurnClosed
+  const recoveryTurnInterrupted = action.thread?.last_turn_interrupted === true
+    && (!recoveryActiveTurnId || action.thread.last_turn_id === recoveryActiveTurnId);
+  const runningSnapshotSettledBeforeHistory = action.runSnapshot?.status === "running"
+    && (recoveryTurnClosed || recoveryTurnInterrupted)
     && canonicalContainsPendingUser
     && !runVersionChanged;
   const idleSnapshotHasClosedHistory = action.runSnapshot?.status === "idle"
-    && (!recoveryActiveTurnId || recoveryTurnClosed);
+    && (!recoveryActiveTurnId || recoveryTurnClosed || recoveryTurnInterrupted);
   let nextState: AgentState = { ...state, currentRecoveryChatRequest: null, isLoadingHistory: false };
 
   if (snapshotMessages
     && !runVersionChanged
-    && (idleSnapshotHasClosedHistory || runningSnapshotCompletedBeforeHistory)) {
+    && (idleSnapshotHasClosedHistory || runningSnapshotSettledBeforeHistory)) {
     nextState = replaceChatMessages(nextState, action.chatId,
       preserveConcurrentProactiveDeliveries(state, action.chatId, action.requestId, snapshotMessages, localMessages));
     nextState = markChatIdle(nextState, action.chatId, {
       source: "session_hydrate",
       turnId: action.thread?.last_turn_id ?? recoveryActiveTurnId,
+      countsAsCompletion: action.thread?.last_turn_interrupted !== true,
+      interrupted: action.thread?.last_turn_interrupted === true,
     });
+    if (action.thread) nextState = settleHistoryTurn(nextState, action.chatId, action.thread);
     nextState = {
       ...nextState,
       deliveryUncertainByChatId: clearChatMapValue(nextState.deliveryUncertainByChatId, action.chatId)
@@ -1354,6 +1361,7 @@ function completeRecoveryChatLoad(
     const guardedThread = {
       ...action.thread!,
       last_turn_closed: !runVersionChanged && recoveryTurnClosed,
+      last_turn_interrupted: !runVersionChanged && action.thread!.last_turn_interrupted,
     };
     nextState = completeHistoryHydrateLoad({
       ...nextState,
@@ -1370,7 +1378,7 @@ function completeRecoveryChatLoad(
     }
   }
 
-  if (action.runSnapshot?.status === "running" && !runVersionChanged && !runningSnapshotCompletedBeforeHistory) {
+  if (action.runSnapshot?.status === "running" && !runVersionChanged && !runningSnapshotSettledBeforeHistory) {
     nextState = applyRecoveryRunningSnapshot(nextState, action.chatId, action.runSnapshot);
   } else if (action.runSnapshot?.status === "idle" && !runVersionChanged) {
     nextState = markChatIdle(nextState, action.chatId, {
@@ -1946,6 +1954,29 @@ function threadClosesCurrentTurn(
   return typeof thread.last_turn_id === "string" && thread.last_turn_id === activeTurnId;
 }
 
+function threadInterruptsCurrentTurn(state: AgentState, chatId: string, thread: MemmyAgentWebuiThread): boolean {
+  if (thread.last_turn_interrupted !== true || state.optimisticSendingByChatId[chatId]) return false;
+  const activeTurnId = state.activeTurnIdByChatId[chatId];
+  return !activeTurnId || thread.last_turn_id === activeTurnId;
+}
+
+function settleHistoryTurn(state: AgentState, chatId: string, thread: MemmyAgentWebuiThread): AgentState {
+  const interrupted = threadInterruptsCurrentTurn(state, chatId, thread);
+  if (!interrupted && !threadClosesCurrentTurn(thread, state.activeTurnIdByChatId[chatId] ?? null)) return state;
+  const next = markChatIdle(state, chatId, {
+    source: "session_hydrate",
+    turnId: thread.last_turn_id ?? null,
+    countsAsCompletion: !interrupted,
+    interrupted,
+  });
+  return {
+    ...next,
+    interruptedByChatId: interrupted
+      ? { ...next.interruptedByChatId, [chatId]: true }
+      : clearChatMapValue(next.interruptedByChatId, chatId),
+  };
+}
+
 function messagesContainTurn(messages: AgentChatMessage[], turnId: string | null): boolean {
   return Boolean(turnId && messages.some((message) => message.turnId === turnId));
 }
@@ -1979,7 +2010,8 @@ function completeHistoryLoad(state: AgentState, thread: MemmyAgentWebuiThread, r
   const snapshot = normalizeThreadMessages(thread.messages);
   const currentMessages = state.messages;
   const activeTurnId = state.activeTurnIdByChatId[chatId] ?? null;
-  const historyTurnClosed = threadClosesCurrentTurn(thread, activeTurnId);
+  const historyTurnClosed = threadClosesCurrentTurn(thread, activeTurnId)
+    || threadInterruptsCurrentTurn(state, chatId, thread);
   const chatBusy = isChatBusy(state, chatId);
   const hasLiveStream = hasLiveStreamingMessage(currentMessages);
   const shouldKeepLiveStream = !historyTurnClosed && hasLiveStream && currentMessages.length > 0;
@@ -2029,9 +2061,7 @@ function completeHistoryLoad(state: AgentState, thread: MemmyAgentWebuiThread, r
     isLoadingHistory: false,
     refreshRequested: false
   }), chatId, messages, historyTurnClosed);
-  return historyTurnClosed
-    ? markChatIdle(nextState, chatId, { source: "session_hydrate", turnId: thread.last_turn_id ?? null })
-    : nextState;
+  return settleHistoryTurn(nextState, chatId, thread);
 }
 
 function completeHistoryOpenMissing(state: AgentState, sessionKey: string, chatId: string, requestId: string): AgentState {
@@ -2074,7 +2104,8 @@ function completeHistoryHydrateLoad(state: AgentState, thread: MemmyAgentWebuiTh
   const snapshot = normalizeThreadMessages(thread.messages);
   const currentMessages = chatId === state.currentChatId ? state.messages : state.messagesByChatId[chatId] ?? [];
   const activeTurnId = state.activeTurnIdByChatId[chatId] ?? null;
-  const hydrateTurnClosed = threadClosesCurrentTurn(thread, activeTurnId);
+  const hydrateTurnClosed = threadClosesCurrentTurn(thread, activeTurnId)
+    || threadInterruptsCurrentTurn(state, chatId, thread);
   const chatBusy = isChatBusy(state, chatId);
   const hasLiveStream = hasLiveStreamingMessage(currentMessages);
   const shouldKeepLiveStream = !hydrateTurnClosed && hasLiveStream && currentMessages.length > 0;
@@ -2119,9 +2150,7 @@ function completeHistoryHydrateLoad(state: AgentState, thread: MemmyAgentWebuiTh
   }, chatId, messages, hydrateTurnClosed);
 
   const hydrated = deriveTasks(nextState);
-  return hydrateTurnClosed
-    ? markChatIdle(hydrated, chatId, { source: "session_hydrate", turnId: thread.last_turn_id ?? null })
-    : hydrated;
+  return settleHistoryTurn(hydrated, chatId, thread);
 }
 
 function failHistoryHydrateLoad(
@@ -2530,7 +2559,7 @@ function reconcileAssistantStreamSuppressionForOpenTurn(
   return setSuppressAssistantStreamUntilTurnEnd(state, chatId, lastOpenTurnHasAssistantMedia(messages));
 }
 
-function finishToolEventsForTurnEnd(events: AgentToolProgressEvent[] | undefined): AgentToolProgressEvent[] | undefined {
+function finishToolEventsForTurnEnd(events: AgentToolProgressEvent[] | undefined, interrupted = false): AgentToolProgressEvent[] | undefined {
   if (!events?.length) {
     return events;
   }
@@ -2541,12 +2570,14 @@ function finishToolEventsForTurnEnd(events: AgentToolProgressEvent[] | undefined
       return event;
     }
     changed = true;
-    return { ...event, phase: "end" as const };
+    return interrupted
+      ? { ...event, phase: "error" as const, error: "Execution interrupted; outcome unknown." }
+      : { ...event, phase: "end" as const };
   });
   return changed ? finishedEvents : events;
 }
 
-function finishFileEditsForTurnEnd(edits: AgentFileEdit[] | undefined): AgentFileEdit[] | undefined {
+function finishFileEditsForTurnEnd(edits: AgentFileEdit[] | undefined, interrupted = false): AgentFileEdit[] | undefined {
   if (!edits?.length) {
     return edits;
   }
@@ -2557,14 +2588,16 @@ function finishFileEditsForTurnEnd(edits: AgentFileEdit[] | undefined): AgentFil
       return edit;
     }
     changed = true;
-    return { ...edit, phase: "end" as const, status: "done" as const };
+    return interrupted
+      ? { ...edit, phase: "error" as const, status: "error" as const, error: "Execution interrupted; outcome unknown." }
+      : { ...edit, phase: "end" as const, status: "done" as const };
   });
   return changed ? finishedEdits : edits;
 }
 
-function finishActivityProgressForTurnEnd(message: AgentChatMessage): AgentChatMessage {
-  const toolEvents = finishToolEventsForTurnEnd(message.toolEvents);
-  const fileEdits = finishFileEditsForTurnEnd(message.fileEdits);
+function finishActivityProgressForTurnEnd(message: AgentChatMessage, interrupted = false): AgentChatMessage {
+  const toolEvents = finishToolEventsForTurnEnd(message.toolEvents, interrupted);
+  const fileEdits = finishFileEditsForTurnEnd(message.fileEdits, interrupted);
   if (toolEvents === message.toolEvents && fileEdits === message.fileEdits) {
     return message;
   }
@@ -2576,7 +2609,7 @@ function finishActivityProgressForTurnEnd(message: AgentChatMessage): AgentChatM
   };
 }
 
-function finishStreamingMessages(messages: AgentChatMessage[], latencyMs?: number, finishedAt?: number): AgentChatMessage[] {
+function finishStreamingMessages(messages: AgentChatMessage[], latencyMs?: number, finishedAt?: number, interrupted = false): AgentChatMessage[] {
   let lastAssistantIndex = -1;
   if (latencyMs != null || finishedAt != null) {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -2590,7 +2623,7 @@ function finishStreamingMessages(messages: AgentChatMessage[], latencyMs?: numbe
 
   let changed = false;
   const nextMessages = messages.map((message, index) => {
-    const finishedMessage = finishActivityProgressForTurnEnd(message);
+    const finishedMessage = finishActivityProgressForTurnEnd(message, interrupted);
     const shouldFinishStreaming = Boolean(message.isStreaming || message.reasoningStreaming);
     const shouldSetLatency = latencyMs != null && index === lastAssistantIndex;
     const shouldStampFinishedAt = finishedAt != null && index === lastAssistantIndex && message.createdAt !== finishedAt;
@@ -2610,13 +2643,13 @@ function finishStreamingMessages(messages: AgentChatMessage[], latencyMs?: numbe
   return changed ? nextMessages : messages;
 }
 
-function finishChatStreaming(state: AgentState, chatId: string, latencyMs?: number, finishedAt?: number): AgentState {
+function finishChatStreaming(state: AgentState, chatId: string, latencyMs?: number, finishedAt?: number, interrupted = false): AgentState {
   const messages = state.currentChatId === chatId ? state.messages : state.messagesByChatId[chatId];
   if (!messages) {
     return state;
   }
 
-  const finishedMessages = finishStreamingMessages(messages, latencyMs, finishedAt);
+  const finishedMessages = finishStreamingMessages(messages, latencyMs, finishedAt, interrupted);
   if (finishedMessages === messages) {
     return state;
   }
@@ -4762,6 +4795,7 @@ function markChatRunning(
   delete optimisticSendingByChatId[chatId];
   return {
     ...state,
+    interruptedByChatId: clearChatMapValue(state.interruptedByChatId, chatId),
     runStartedAtByChatId: { ...state.runStartedAtByChatId, [chatId]: startedAt },
     goalRunClockByChatId: updateGoalRunClockForRunning(state, chatId, startedAt, turnId),
     runStatusVersionByChatId: bumpRunStatusVersion(state, chatId),
@@ -4798,6 +4832,7 @@ function markChatIdle(state: AgentState, chatId: string, options: {
   latencyMs?: number;
   turnId?: string | null;
   countsAsCompletion?: boolean;
+  interrupted?: boolean;
 }): AgentState {
   const activeTurnId = state.activeTurnIdByChatId[chatId] ?? null;
   if (
@@ -4811,7 +4846,8 @@ function markChatIdle(state: AgentState, chatId: string, options: {
         state,
         chatId,
         latencyForSource(options.source, options.latencyMs),
-        options.source === "turn_end" ? Date.now() : undefined
+        options.source === "turn_end" ? Date.now() : undefined,
+        options.interrupted
       )
     : state;
   const retryFinishedState = finishRetryWaitStatusForTurn(finishedState, chatId, options.turnId ?? null);

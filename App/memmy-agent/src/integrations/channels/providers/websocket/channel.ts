@@ -2712,8 +2712,13 @@ export class WebSocketChannel extends BaseChannel {
         );
       }
     }
+    const terminalRun = this.terminalRunStateForChatId(resolved.guiChatId);
+    const running = websocketTurnWallStartedAt(resolved.guiChatId) != null || terminalRun != null;
     const data = buildWebuiThreadResponse(resolved.guiSessionKey, {
       surface,
+      runningTurn: running
+        ? { turnId: this.activeTurnIdByChatId.get(resolved.guiChatId) ?? terminalRun?.turnId ?? null }
+        : null,
       isQuestionPending: (requestId) => isAgentQuestionPending(requestId, resolved.guiChatId),
       sessionMessages,
       augmentUserMedia: (paths: string[]) => this.augmentTranscriptUserMedia(paths, resolved.canonicalSessionKey),

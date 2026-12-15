@@ -1,3 +1,4 @@
+import { AgentInterruptedTaskBar } from "./agent-interrupted-task-bar.js";
 import { AgentSubagentBar } from "./agent-subagent-bar/agent-subagent-bar.js";
 import { HomeCheckinCard } from "./credits-in-app.js";
 import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
@@ -4121,6 +4122,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 ) : null}
                 <AgentOperationErrorSlot message={agentError} />
                 <div className="agent-composer-stack">
+                  {state.agent.currentChatId && state.agent.interruptedByChatId[state.agent.currentChatId] && !isCurrentAgentRunning ? (
+                    <AgentInterruptedTaskBar disabled={recommendationSendDisabled} onResume={() => void sendMessage(t("home.agent.resumeInterruptedPrompt"))} />
+                  ) : null}
                   <div ref={setQuestionDockTarget} className="agent-question-dock">
                     {pendingNativeCard ? <AgentQuestionCard key={pendingNativeCard.requestId} card={pendingNativeCard}
                       onSubmit={(response) => answerQuestion(pendingNativeCard, response)} /> : null}
