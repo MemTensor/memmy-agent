@@ -7,7 +7,7 @@ export function computerUsePermissionHtml(nonce: string): string {
 html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#353535}
 button{font:inherit;cursor:pointer}
 button:focus-visible,[draggable=true]:focus-visible{outline:3px solid #1685ee;outline-offset:3px}
-.panel{position:relative;width:1090px;height:316px;transform:scale(.5);transform-origin:top left;overflow:hidden;background:#e5e5e5;border:1px solid #bdbdbd;border-radius:34px;box-shadow:0 12px 30px #0003,inset 0 1px #fff9}
+.panel{position:relative;width:1090px;height:272px;transform:scale(.5);transform-origin:top left;overflow:hidden;background:#e5e5e5;border:1px solid #bdbdbd;border-radius:34px;box-shadow:0 12px 30px #0003,inset 0 1px #fff9}
 .arrow{position:absolute;left:133px;top:0;width:64px;height:80px;filter:drop-shadow(0 2px 2px #0005);pointer-events:none}
 .heading{position:absolute;left:208px;right:118px;top:38px;height:42px;padding:0;border:0;background:transparent;text-align:left;color:#616161;font-size:27px;font-weight:400;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .heading:hover:not(:disabled){color:#484848}.heading:disabled{cursor:default}
@@ -19,8 +19,8 @@ button:focus-visible,[draggable=true]:focus-visible{outline:3px solid #1685ee;ou
 .tile:active{cursor:grabbing}.tile[aria-disabled=true]{cursor:default}.tile:hover{background:#f8f8f8}
 .tile img{flex:none;width:54px;height:54px;object-fit:contain;pointer-events:none}
 .tile strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:27px;line-height:34px;font-weight:400;color:#343434}
-.aftercare{position:absolute;left:128px;right:20px;bottom:16px;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:12px 20px;color:#666;font-size:24px;line-height:32px}
-.aftercare[hidden]{display:none}.message{flex:0 0 100%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.aftercare{position:absolute;left:128px;right:20px;bottom:16px;display:flex;align-items:center;gap:20px;color:#666;font-size:24px;line-height:32px}
+.aftercare[hidden]{display:none}.message{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .link{padding:6px 4px;border:0;background:transparent;color:#555;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
 .primary{min-width:144px;padding:10px 22px;border:0;border-radius:8px;background:#147ce9;color:#fff;white-space:nowrap;font-size:24px;line-height:32px}
 .primary:hover{background:#086bd5}.primary:disabled{opacity:.5;cursor:default}
