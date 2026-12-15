@@ -1473,9 +1473,11 @@ async function stageStandaloneSource(
   const { sourceId } = adapter.descriptor;
   const batch: ConversationMessage[] = [];
   let batchBytes = 0;
+  let emittedOrdinal = 0;
   let file: {
     batchLength: number;
     batchBytes: number;
+    ordinal: number;
     savedPrefix?: ConversationMessage[];
   } | undefined;
   store.saveSourceState({
@@ -1506,7 +1508,7 @@ async function stageStandaloneSource(
   };
   const sessionFiles: NonNullable<ScanOptions["sessionFiles"]> = {
     begin() {
-      file = { batchLength: batch.length, batchBytes };
+      file = { batchLength: batch.length, batchBytes, ordinal: emittedOrdinal };
     },
     finish(complete) {
       const current = file!;
@@ -1527,6 +1529,7 @@ async function stageStandaloneSource(
             batch.length = current.batchLength;
           }
           batchBytes = current.batchBytes;
+          emittedOrdinal = current.ordinal;
         }
       }
     },
@@ -1553,7 +1556,7 @@ async function stageStandaloneSource(
       beforeWrite();
       flushBatch();
     }
-    batch.push(normalizedMessage);
+    batch.push({ ...normalizedMessage, ordinal: emittedOrdinal++ });
     batchBytes += bytes;
     if (batch.length >= 100 || batchBytes >= 8 * 1024 * 1024) {
       beforeWrite();

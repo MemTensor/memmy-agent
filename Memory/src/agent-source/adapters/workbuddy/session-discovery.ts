@@ -23,13 +23,12 @@ export async function discoverWorkbuddySessions(
 ): Promise<WorkbuddySessionFile[]> {
   const fileOptions = { ...options, sourceRoot: options.projectsRoot };
   const files = await discoverJsonlSessionFiles({ ...fileOptions, root: options.projectsRoot });
-  const sessions: WorkbuddySessionFile[] = [];
-  for (const { sessionFilePath } of files) {
+  const sessions = await Promise.all(files.map(async ({ sessionFilePath }) => {
     const workspacePath = await readWorkspacePath(sessionFilePath, fileOptions);
-    if (workspacePath === undefined) continue;
-    sessions.push({ sessionFilePath, workspacePath, gitRoot: workspacePath ? findGitRoot(workspacePath) : null });
-  }
-  return sessions;
+    if (workspacePath === undefined) return undefined;
+    return { sessionFilePath, workspacePath, gitRoot: workspacePath ? findGitRoot(workspacePath) : null };
+  }));
+  return sessions.filter(session => session !== undefined);
 }
 
 async function readWorkspacePath(
