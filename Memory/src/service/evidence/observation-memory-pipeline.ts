@@ -284,14 +284,14 @@ export function prepareObservationExtractionInput(input: {
       const source = input.sources[index]!;
       const tokens = bodyTokens[index]!;
       const retained = retainedTokenFragments(source.content, tokens, shares[index]!);
-      const spans = retained.map(continuousEvidenceSpans);
-      // Old quotes can cross adjacent excerpts from the same original span.
-      // Never join across a head/tail gap or text omitted by segmentation.
-      legacyFragments.set(source.id, spans.flatMap((parts, index) => {
-        const fragment = retained[index]!;
-        return parts.join("") === fragment ? [fragment] : parts;
-      }));
-      const excerpts = spans.flat().map((text, excerptIndex) => {
+      const legacy: string[] = [];
+      const texts = retained.flatMap(fragment => {
+        const spans = continuousEvidenceSpans(fragment);
+        legacy.push(...legacyQuoteFragments(fragment, spans));
+        return spans.map(({ from, to }) => fragment.slice(from, to));
+      });
+      legacyFragments.set(source.id, legacy);
+      const excerpts = texts.map((text, excerptIndex) => {
         const digest = stableHash([source.id, source.version, excerptIndex, text]).slice(0, 12);
         const evidence_ref = `s${index}e${excerptIndex}-${digest}`;
         references.set(evidence_ref, { source, text });
@@ -319,15 +319,32 @@ function encode(text: string): Uint32Array {
 
 function countTokens(text: string): number { return encode(text).length; }
 
+type EvidenceSpan = { from: number; to: number };
+
+/** Restore separators from the original fragment, never across omitted content or a token cut. */
+function legacyQuoteFragments(fragment: string, spans: EvidenceSpan[]): string[] {
+  const parts: string[] = [];
+  let start = 0, end = 0;
+  for (const span of spans) {
+    if (fragment.slice(end, span.from).trim()) {
+      if (end > start) parts.push(fragment.slice(start, end));
+      start = span.from;
+    }
+    end = span.to;
+  }
+  if (end > start) parts.push(fragment.slice(start, fragment.slice(end).trim() ? end : fragment.length));
+  return parts;
+}
+
 /** Split at natural boundaries where possible, preserving exact original characters. */
-function continuousEvidenceSpans(fragment: string): string[] {
-  const spans: string[] = [];
+function continuousEvidenceSpans(fragment: string): EvidenceSpan[] {
+  const spans: EvidenceSpan[] = [];
   const segments = graphemes.segment(fragment);
   const paragraphEnds = [...fragment.matchAll(/\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*/gu)]
     .map((match) => match.index + match[0].length);
   paragraphEnds.push(fragment.length);
   // Group short answers before emitting excerpts, so they stay with the preceding question.
-  const blocks: Array<{ from: number; to: number }> = [];
+  const blocks: EvidenceSpan[] = [];
   let from = 0;
   for (const paragraphEnd of paragraphEnds) {
     if (fragment.slice(from, paragraphEnd).trim().length < MIN_QUOTE_LENGTH) {
@@ -379,7 +396,7 @@ function continuousEvidenceSpans(fragment: string): string[] {
         continue;
       }
       const text = fragment.slice(start, end);
-      if (text.trim().length >= MIN_QUOTE_LENGTH) spans.push(text);
+      if (text.trim().length >= MIN_QUOTE_LENGTH) spans.push({ from: start, to: end });
       start = end;
     }
   }

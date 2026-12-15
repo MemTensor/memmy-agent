@@ -218,6 +218,64 @@ function referenced(excerpt: Excerpt, text = faithfulClaim) {
 }
 
 describe("Observation evidence references", () => {
+  it.each([[799, "before"], [799, "after"], [856, "before"], [856, "after"]] as const)(
+    "keeps legacy quotes when %i-character paragraphs %s them omit a separator", async (size, position) => {
+      const notes = ["a".repeat(size), "b".repeat(size)].join("\n\n");
+      const date = "**业务时点**: 2026-10-22 开工前";
+      const steps = "批次必须核实。\n\n质检签字后收货。";
+      const details = "- " + date + "\n\n" + steps;
+      const content = "# 采购记录\n\n" + (position === "before" ? [notes, details] : [details, notes]).join("\n\n");
+      const { llm, calls } = model(input => ({
+        keep: true, title: "采购记录", summary: "开工前核实批次。",
+        items: ["业务时点: 2026-10-22 开工前", steps].map(quote => ({
+          category: "constraint", text: quote, source_memory_id: input.sources[0]!.id, evidence_quote: quote
+        }))
+      }));
+      const { service, db } = createTestService({ llm });
+      const row = service.syncExternalEvidence({ ...evidence, content });
+      await service.runWorkerOnce(1);
+      expect(calls).toHaveLength(1);
+      expect(observationMemoryState(new Repositories(db.db).memories.get(row.id)!)).toMatchObject({
+        status: "processed", items: [date, steps].map(evidence_quote => ({ evidence_quote, source_memory_id: row.id }))
+      });
+    }
+  );
+
+  it("rejects a legacy quote that adds an omitted short answer to visible text", async () => {
+    const content = "审批答复".padStart(800, "x") + "否".padEnd(800, " ") + "备料说明";
+    const { llm, calls } = model(input => ({
+      ...grounded(input), items: [{ ...grounded(input).items[0]!, evidence_quote: "审批答复否" }]
+    }));
+    const { service, db } = createTestService({ llm });
+    const row = service.syncExternalEvidence({ ...evidence, content });
+    expect((await service.runWorkerOnce(1)).failed).toBe(1);
+    const input = JSON.parse(calls[0]![1]!.content) as Input;
+    expect(input.sources[0]!.excerpts.some(({ text }) => text.includes("否"))).toBe(false);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("quote_grounding");
+    expect(observationMemoryState(new Repositories(db.db).memories.get(row.id)!)?.items).toBeUndefined();
+  });
+
+  it.each(["oversized grapheme", "token limit"])("rejects a legacy quote spanning a gap (%s)", async kind => {
+    const left = "Only after approval", right = "the order can proceed";
+    const omitted = kind === "oversized grapheme" ? "e" + "\u0301".repeat(800)
+      : Array.from({ length: 1200 }, (_, i) => "批次编号" + i).join("");
+    const content = left + omitted + right;
+    const { llm, calls } = model(input => {
+      const { excerpts } = input.sources[0]!;
+      const gap = excerpts.findIndex(({ text }, i) => i > 0 && !content.includes(excerpts[i - 1]!.text + text));
+      expect(gap).toBeGreaterThan(0);
+      const quote = excerpts[gap - 1]!.text.slice(-24) + excerpts[gap]!.text.slice(0, 24);
+      expect(content).not.toContain(quote);
+      return { ...grounded(input), items: [{ ...grounded(input).items[0]!, evidence_quote: quote }] };
+    });
+    const { service, db } = createTestService({ llm });
+    const row = service.syncExternalEvidence({ ...evidence, content });
+    expect((await service.runWorkerOnce(1)).failed).toBe(1);
+    expect(calls).toHaveLength(2);
+    expect(service.memoryProcessingStatus([row.id]).items[0]?.errorMessage).toContain("quote_grounding");
+    expect(observationMemoryState(new Repositories(db.db).memories.get(row.id)!)?.items).toBeUndefined();
+  });
+
   it.each([
     [799, "", "\n\n## 引用列表\n- 采购记录"],
     [800, "", "\n\n## 引用列表\n- 采购记录"],
