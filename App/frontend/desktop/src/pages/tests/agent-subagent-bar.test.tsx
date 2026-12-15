@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
-import { AgentSubagentBar } from "../agent-subagent-bar.js";
+import { AgentSubagentBar } from "../agent-subagent-bar/agent-subagent-bar.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

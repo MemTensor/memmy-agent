@@ -1,5 +1,5 @@
-import type { AgentSubagentTask } from "../api/memmy-agent-client.js";
-import { useTranslation } from "../i18n/use-translation.js";
+import type { AgentSubagentTask } from "../../api/memmy-agent-client.js";
+import { useTranslation } from "../../i18n/use-translation.js";
 import "./agent-subagent-bar.css";
 
 export function AgentSubagentBar({ tasks, disabled, onResume }: {

@@ -1,4 +1,4 @@
-import { AgentSubagentBar } from "./agent-subagent-bar.js";
+import { AgentSubagentBar } from "./agent-subagent-bar/agent-subagent-bar.js";
 import { HomeCheckinCard } from "./credits-in-app.js";
 import { isCreditsPreviewMode } from "../app/credits-preview-mode.js";
 import { requestCreditsExhaustedPrompt } from "../app/credits-exhausted-prompt.js";
