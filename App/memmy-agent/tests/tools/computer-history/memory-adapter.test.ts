@@ -324,19 +324,25 @@ test("an offline Memory service can retry staged semantic steps after raw events
   await recovered.close();
 });
 
-test.each(["pause", "delete"])("%s during Skill suggestion only retracts an explicit deletion", async (action) => {
+test.each([
+  ["pause", "candidate"], ["pause", "skipped"], ["delete", "candidate"],
+] as const)("%s during Skill suggestion ignores a late %s result", async (action, status) => {
   let enabled = true;
   const root = mkdtempSync(path.join(tmpdir(), "history-memory-race-"));
   roots.push(root);
   const ids = ["first-10min-summary", "second-10min-summary"];
-  let releaseSuggestion!: (value: { status: "candidate"; id: string }) => void;
+  const file = path.join(root, "memory-sync-state.json");
+  const previous = { revision: "old", skillId: "prior-skill", sourceRecordIds: ids };
+  if (action === "pause") writeFileSync(file, JSON.stringify({ synced: {}, deleted: {}, skillGroups: { group: previous } }));
+  type Suggestion = { status: "candidate"; id: string } | { status: "skipped" };
+  let releaseSuggestion!: (value: Suggestion) => void;
   let suggestionStarted!: () => void;
   const started = new Promise<void>((resolve) => { suggestionStarted = resolve; });
-  const awaitingSuggestion = new Promise<{ status: "candidate"; id: string }>((resolve) => {
+  const awaitingSuggestion = new Promise<Suggestion>((resolve) => {
     releaseSuggestion = resolve;
   });
   const sent: string[] = [];
-  const linked: string[] = [];
+  const linked: (string | null)[] = [];
   const adapter = new HistoryMemoryAdapter({ historyDirectory: root, enabled: () => enabled,
     userId: () => "local-user",
     listEvidence: () => ids.map((id) => ({ id, title: id, content: id,
@@ -347,14 +353,19 @@ test.each(["pause", "delete"])("%s during Skill suggestion only retracts an expl
         { sourceRecordId: id, text: "Open editor" }, { sourceRecordId: id, text: "Save" }]) }],
     post: async (payload) => { sent.push(`${payload.action}:${payload.sourceRecordId}`); return { id: payload.sourceRecordId }; },
     suggest: async () => { suggestionStarted(); return awaitingSuggestion; },
-    onSkillCandidate: (_group, id) => { if (id) linked.push(id); },
+    onSkillCandidate: (_group, id) => { linked.push(id); },
   });
   await started;
   if (action === "pause") enabled = false;
   else adapter.remove(ids[0]!);
-  releaseSuggestion({ status: "candidate", id: "in-flight-skill" });
+  releaseSuggestion(status === "candidate" ? { status, id: "in-flight-skill" } : { status });
   await adapter.flushNow();
-  expect(linked).toEqual(action === "pause" ? ["in-flight-skill"] : []);
+  expect(linked).toEqual([]);
+  if (action === "pause") {
+    const state = JSON.parse(readFileSync(file, "utf8"));
+    expect(state.skillGroups.group).toEqual(previous);
+    expect(state.pendingSkillGroups.group.id).toBe("group");
+  }
   expect(sent.filter(item => item.startsWith("delete:"))).toEqual(action === "pause" ? [] : [`delete:${ids[0]}`]);
   await adapter.close();
 });

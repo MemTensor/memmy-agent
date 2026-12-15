@@ -640,8 +640,8 @@ export class HistoryMemoryAdapter {
           const result = await (this.input.suggest ?? suggestSkill)({ source: "computer_history",
             groupId: group.id, revision: group.revision, sourceRecordIds: group.sourceRecordIds,
             actions: group.actions, namespace });
-          // Keep the in-flight result on pause, unless a source was explicitly deleted.
-          if (group.sourceRecordIds.some((id) => this.state.deleted[id])) continue;
+          // Do not change existing Skill links if sync paused while the model was deciding.
+          if (!this.input.enabled() || group.sourceRecordIds.some((id) => this.state.deleted[id])) continue;
           // Acknowledged evidence may still be awaiting semantic extraction.
           // Keep the durable group, including after raw events expire, until
           // the service can make a final decision on the workflow.
