@@ -35,7 +35,7 @@ describe("workbuddy source adapter", () => {
     const failed = vi.fn();
     const adapter = createWorkbuddySourceAdapter({ projectsRoot: fixture.projectsRoot, rootDirectory: fixture.rootDirectory });
     const messages = await collect(adapter.scan({
-      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false }
+      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed }
     }));
     expect(messages.map(message => [message.conversationId, message.workspacePath])).toEqual([
       ["session-1", "/fallback-workspace"], ["session-2", fixture.workspacePath]

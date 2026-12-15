@@ -95,7 +95,7 @@ describe("claude code source adapter", () => {
     await fs.appendFile(titled, '\n{"type":"custom-title","customTitle":"A useful session title"}\n');
     const failed = vi.fn();
     const messages = await collect(createClaudeCodeSourceAdapter({ projectsRoot: fixture.projectsRoot }).scan({
-      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false },
+      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed },
       onProgress(progress) {
         if (progress.phase === "read" && progress.message === gone) unlinkSync(gone);
       }
@@ -118,7 +118,7 @@ describe("claude code source adapter", () => {
     const failed = vi.fn();
     const sessions = await discoverClaudeCodeSessions({
       root: fixture.projectsRoot,
-      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false }
+      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed }
     });
     expect(failed).toHaveBeenCalledExactlyOnceWith(unstable, expect.objectContaining({ code }));
     expect(sessions.map(session => session.sessionFilePath)).toEqual([fixture.sessionFilePath]);
@@ -130,7 +130,7 @@ describe("claude code source adapter", () => {
     vi.spyOn(fs, "readdir").mockRejectedValueOnce(denied);
     syncBuiltinESMExports();
     const failed = vi.fn();
-    const options = { sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false } };
+    const options = { sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed } };
     await expect(collect(createClaudeCodeSourceAdapter({ projectsRoot }).scan(options))).rejects.toBe(denied);
     expect(failed).not.toHaveBeenCalled();
     expect(fs.readdir).toHaveBeenCalledWith(projectsRoot, { withFileTypes: true });
@@ -143,7 +143,7 @@ describe("claude code source adapter", () => {
       try {
         await expect(collect(createClaudeCodeSourceAdapter({ projectsRoot }).scan({
           onProgress: progress => { if (progress.phase === "read") chmodSync(projectsRoot, 0o000); },
-          sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed, shouldReplay: () => false }
+          sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed }
         }))).rejects.toMatchObject({ code: "EACCES", path: projectsRoot });
         expect(failed).not.toHaveBeenCalled();
       } finally {

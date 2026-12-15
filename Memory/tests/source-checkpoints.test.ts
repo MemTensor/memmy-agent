@@ -30,24 +30,6 @@ async function setup() {
 }
 
 describe("bounded checkpoint publication", () => {
-  it("keeps unread files across jobs and resolves each path within its own source", async () => {
-    const { path, checkpoints } = await setup();
-    checkpoints.markSessionFileUnread("fixture", "/history/retry.jsonl", "EACCES");
-    checkpoints.markSessionFileUnread("fixture", "/history/still-unread.jsonl", "ENOENT");
-    checkpoints.markSessionFileUnread("other", "/history/retry.jsonl", "EACCES");
-
-    const reopened = openSourceCheckpoints(path);
-    try {
-      expect(reopened.unreadSessionFiles("fixture")).toEqual(expect.arrayContaining([
-        { path: "/history/retry.jsonl", reason: "EACCES" },
-        { path: "/history/still-unread.jsonl", reason: "ENOENT" }
-      ]));
-      reopened.resolveSessionFiles("fixture", new Set(["/history/retry.jsonl"]));
-      expect(checkpoints.unreadSessionFiles("fixture")).toEqual([{ path: "/history/still-unread.jsonl", reason: "ENOENT" }]);
-      expect(checkpoints.unreadSessionFiles("other")).toEqual([{ path: "/history/retry.jsonl", reason: "EACCES" }]);
-    } finally { reopened.close(); }
-  });
-
   it("pages in stable order, scopes sources, and writes no more than 100 rows per transaction", async () => {
     const { store, checkpoints } = await setup();
     for (let i = 204; i >= 0; i--) store.saveCheckpoint(checkpoint(i));

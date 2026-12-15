@@ -78,7 +78,6 @@ export function createDeepseekHarnessSourceAdapter(
         options.signal?.throwIfAborted();
         if (options.maxMessages !== undefined && emittedMessages >= options.maxMessages) break;
         const snapshots: RawDeepseekHarnessMessage[][] = [];
-        const readPaths: string[] = [];
         for (const file of files) {
           options.onProgress?.({ sourceId: SOURCE_ID, phase: "read", current: sessionIndex,
             total: targets.length, message: file });
@@ -89,19 +88,16 @@ export function createDeepseekHarnessSourceAdapter(
           const snapshot = await inspectSessionFile(file, { ...options, sourceRoot }, () => readHistory(file, options.signal));
           if (snapshot === undefined) continue;
           snapshots.push(snapshot);
-          readPaths.push(file);
         }
-        const [firstPath, ...relatedPaths] = readPaths;
-        if (!firstPath) continue;
+        if (!snapshots.length) continue;
         const merged = mergeDeepseekHistorySnapshots(snapshots);
         const input = (async function* () { yield* merged; })();
-        const replay = readPaths.some(path => options.sessionFiles?.shouldReplay(path));
         // Select after deduplication. Never truncate a native turn at the budget.
         const selected = await collectConversationWindow(input,
-          options.fullHistory || replay ? undefined : options.since, options.signal,
+          options.fullHistory ? undefined : options.since, options.signal,
           options.maxMessages === undefined ? undefined : options.maxMessages - emittedMessages);
         // Each copy was read in full; the merged session is staged as one unit.
-        options.sessionFiles?.begin(firstPath, relatedPaths);
+        options.sessionFiles?.begin();
         let complete = false;
         try {
           for (const message of selected) {

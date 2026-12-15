@@ -34,20 +34,15 @@ async function recordUnavailableSessionFile(path: string, options: FileScanOptio
 
 /** In a staged scan, an interrupted file can be rolled back after yielding rows. */
 export async function* readSessionFile<T extends { conversationId: string; createdAt: string }>(
-  path: string, options: ScanOptions & FileScanOptions, input: AsyncIterable<T>, maxMessages?: number,
-  replaces?: string
+  path: string, options: ScanOptions & FileScanOptions, input: AsyncIterable<T>, maxMessages?: number
 ): AsyncGenerator<T> {
   const files = options.sessionFiles;
-  const recoveringReplacement = replaces !== undefined && files?.shouldReplay(replaces);
-  const replay = recoveringReplacement || files?.shouldReplay(path);
   let complete = false;
   let failure: unknown;
   let emitted = false;
-  files?.begin(path, recoveringReplacement ? [replaces] : undefined);
+  files?.begin();
   try {
-    const messages = streamConversationWindow(
-      input, replay ? undefined : options.since, options.signal, maxMessages, replay || options.fullHistory
-    );
+    const messages = streamConversationWindow(input, options.since, options.signal, maxMessages, options.fullHistory);
     for await (const message of messages) {
       emitted = true;
       yield message;
@@ -59,8 +54,7 @@ export async function* readSessionFile<T extends { conversationId: string; creat
     if (!isUnavailableSessionFile(error, path) || (!files && emitted)) throw error;
     failure = error;
   } finally {
-    // An empty replacement has no evidence that it covers the unread file.
-    files?.finish(complete && (!recoveringReplacement || emitted));
+    files?.finish(complete);
   }
   if (failure && !await recordUnavailableSessionFile(path, options, failure)) throw failure;
 }

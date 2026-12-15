@@ -21,7 +21,7 @@ afterEach(() => {
 });
 
 describe("DeepSeek Harness source adapter", () => {
-  it.each(["ENOENT", "EACCES"])("continues after one snapshot fails with %s and can replay it below the cursor", async code => {
+  it.each(["ENOENT", "EACCES"])("continues after one snapshot fails with %s and honors the cursor after restoration", async code => {
     const fixture = createFixture("session.jsonl");
     const failedPath = fixture.sessionFilePath;
     const content = readFileSync(failedPath, "utf8");
@@ -34,7 +34,7 @@ describe("DeepSeek Harness source adapter", () => {
       return readFile(path, options);
     });
     syncBuiltinESMExports();
-    const sessionFiles = { begin: vi.fn(), finish: vi.fn(), failed: vi.fn(), shouldReplay: vi.fn((_path: string) => false) };
+    const sessionFiles = { begin: vi.fn(), finish: vi.fn(), failed: vi.fn() };
     const adapter = createDeepseekHarnessSourceAdapter({ rootDirectory: fixture.rootDirectory });
     const initial = await collect(adapter.scan({
       sessionFiles,
@@ -49,11 +49,9 @@ describe("DeepSeek Harness source adapter", () => {
     writeFileSync(failedPath, content);
     const backup = `${failedPath}.bak-1`;
     writeFileSync(backup, content);
-    sessionFiles.shouldReplay.mockImplementation(path => path === failedPath || path === backup);
-    sessionFiles.begin.mockClear();
-    const replayed = await collect(adapter.scan({ since: "2027-01-01T00:00:00.000Z", sessionFiles }));
-    expect(replayed.map(message => message.conversationId)).toEqual(["dsh-session-1", "dsh-session-1"]);
-    expect(sessionFiles.begin).toHaveBeenCalledWith(failedPath, [backup]);
+    expect(await collect(adapter.scan({ since: "2027-01-01T00:00:00.000Z", sessionFiles }))).toEqual([]);
+    const restored = await collect(adapter.scan({ fullHistory: true, sessionFiles }));
+    expect(restored.filter(message => message.conversationId === "dsh-session-1")).toHaveLength(2);
   });
 
   it("reads independently compressed Zstandard frames and ignores plugin context", async () => {

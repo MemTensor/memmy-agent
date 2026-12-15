@@ -19,7 +19,6 @@ interface TranscriptFile {
   conversationId: string;
   path: string;
   mtime: number;
-  replaces?: string;
 }
 
 interface ConversationSummary {
@@ -51,10 +50,7 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
           const path = join(logs, name);
           const file = await inspectSessionFile(path, options, () => stat(path).catch(ignoreMissingPath));
           if (!file?.isFile()) continue;
-          files.push({
-            conversationId: entry.name, path, mtime: file.mtimeMs,
-            ...(name === ANTIGRAVITY_FULL_TRANSCRIPT_NAME ? { replaces: join(logs, ANTIGRAVITY_TRANSCRIPT_NAME) } : {})
-          });
+          files.push({ conversationId: entry.name, path, mtime: file.mtimeMs });
           break;
         }
       }
@@ -82,7 +78,7 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
             || (!!summary.status && summary.status !== "CASCADE_RUN_STATUS_IDLE")),
           signal: options.signal
         });
-        for await (const message of readSessionFile(file.path, options, input, remaining, file.replaces)) {
+        for await (const message of readSessionFile(file.path, options, input, remaining)) {
           emitted += 1;
           yield { ...message, sourceId, workspacePath: workspacePath ?? null, gitRoot: null, ...(title ? { sessionTitle: title } : {}) };
         }

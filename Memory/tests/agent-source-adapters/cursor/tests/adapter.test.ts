@@ -21,14 +21,14 @@ afterEach(() => {
 });
 
 describe("cursor source adapter", () => {
-  it("continues reading other databases when one vanishes after discovery and can replay the restored file", async () => {
+  it("continues reading other databases when one vanishes after discovery and respects the cursor after restoration", async () => {
     const global = createCursorGlobalStateFixture();
     const first = join(global.storageRoot, "a", "state.vscdb");
     const second = join(global.storageRoot, "z", "state.vscdb");
     for (const hash of ["a", "z"]) mkdirSync(join(global.storageRoot, hash), { recursive: true });
     for (const path of [first, second]) copyFileSync(global.stateDbPath, path);
     const adapter = createCursorSourceAdapter({ storageRoot: global.storageRoot });
-    const sessionFiles = { begin: vi.fn(), finish: vi.fn(), failed: vi.fn(), shouldReplay: vi.fn((_path: string) => false) };
+    const sessionFiles = { begin: vi.fn(), finish: vi.fn(), failed: vi.fn() };
     const messages = await collect(adapter.scan({
       fullHistory: true,
       sessionFiles,
@@ -40,10 +40,9 @@ describe("cursor source adapter", () => {
     expect(new Set(messages.map(message => message.rawMeta.cursorStorageHash))).toEqual(new Set(["z"]));
     expect(sessionFiles.failed).toHaveBeenCalledExactlyOnceWith(first, expect.objectContaining({ code: "ENOENT" }));
     copyFileSync(global.stateDbPath, first);
-    sessionFiles.shouldReplay.mockImplementation(path => path === first);
-    const replayed = await collect(adapter.scan({ since: "2027-01-01T00:00:00.000Z", sessionFiles }));
-    expect(replayed).toHaveLength(messages.length);
-    expect(new Set(replayed.map(message => message.rawMeta.cursorStorageHash))).toEqual(new Set(["a"]));
+    expect(await collect(adapter.scan({ since: "2027-01-01T00:00:00.000Z", sessionFiles }))).toEqual([]);
+    const restored = await collect(adapter.scan({ fullHistory: true, sessionFiles }));
+    expect(new Set(restored.map(message => message.rawMeta.cursorStorageHash))).toEqual(new Set(["a", "z"]));
     writeFileSync(first, "not a SQLite database");
     sessionFiles.failed.mockClear();
     await expect(collect(adapter.scan({ sessionFiles }))).rejects.toMatchObject({ code: "SQLITE_NOTADB" });

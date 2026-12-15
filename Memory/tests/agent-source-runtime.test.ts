@@ -560,7 +560,7 @@ describe("standalone Agent source executor", () => {
     }
   });
 
-  it.each(["ENOENT", "EACCES"])("rolls back a session after the first staged batch fails with %s and retries older rows", async code => {
+  it.each(["ENOENT", "EACCES"])("rolls back a partial file on %s without carrying the error into another job", async code => {
     const fixture = createMemoryServiceFixture();
     const { root, service, db } = fixture.createTestService();
     const path = join(root, "older.jsonl");
@@ -581,9 +581,12 @@ describe("standalone Agent source executor", () => {
           yield* initial;
           return;
         }
+        if (step === "missing") {
+          yield* completeTurn("next", "2026-09-01T01:00:00Z");
+          return;
+        }
         for (const messages of [newer, older, latest]) {
           const broken = messages === older;
-          if (broken && step === "missing") continue;
           const filename = broken ? path : join(root, `${messages[0]!.conversationId}.jsonl`);
           const input = (async function* () {
             yield* messages;
@@ -623,28 +626,35 @@ describe("standalone Agent source executor", () => {
       try {
         expect(checkpointDb.getCheckpoint(sourceId, "older")).toBeNull();
         expect(checkpointDb.getCheckpoint(sourceId, "latest")).toBeNull();
-        expect(checkpointDb.unreadSessionFiles(sourceId)).toEqual([{ path, reason: code }]);
       } finally { checkpointDb.close(); }
 
-      // A different scan target makes a fresh job. The unread file still pins the watermark.
+      // A fresh job only reports files that actually failed during that scan.
       step = "missing";
       await executor.dispose();
       executor = create();
       await executor.startScan({ sourceId: "all" });
       await waitForScan(executor);
-      expect(state().latestSeenAt).toBe(previous.latestSeenAt);
-      expect(executor.scanStatus().error).toContain(path);
-      expect(memoryIds()).toHaveLength(3);
+      expect(executor.scanStatus().error).toBeNull();
+      const advanced = state().latestSeenAt;
+      expect(advanced).toBe("2026-09-01T01:01:00.000Z");
+      expect(memoryIds()).toHaveLength(4);
 
+      // Reusing the failed job honors the newer checkpoint. Only a full scan includes the older file.
       step = "restored";
       const retried = await executor.startScan({ sourceId });
       expect(retried.jobId).toBe(failed.jobId);
       await waitForScan(executor);
-      expect(seen.at(-1)).toMatchObject({ since: previous.latestSeenAt, fullHistory: false });
+      expect(seen.at(-1)).toMatchObject({ since: advanced, fullHistory: false });
       expect(executor.scanStatus().error).toBeNull();
+      expect(state().latestSeenAt).toBe(advanced);
       expect(memoryIds()).toHaveLength(4);
+
+      await executor.startScan({ sourceId, mode: "full" });
+      await waitForScan(executor);
+      expect(executor.scanStatus().error).toBeNull();
+      expect(memoryIds()).toHaveLength(5);
       expect(state().latestSeenAt).toBe(latest[1]!.createdAt);
-      expect(state().messageCount).toBe(8);
+      expect(state().messageCount).toBe(10);
       const refreshed = memoryIds();
       await executor.startScan({ sourceId });
       await waitForScan(executor);
@@ -656,9 +666,59 @@ describe("standalone Agent source executor", () => {
     }
   });
 
-  it("recovers an unread Antigravity fallback only after importing the same conversation's full transcript", async () => {
+  it("retries only eligible turns and skips an unchanged conversation after a file read failure", async () => {
+    const root = tempRoot();
+    const path = join(root, "chat.jsonl");
+    const old = completeTurn("chat", "2026-08-28T09:00:00Z");
+    const recent = completeTurn("chat", "2026-08-28T11:00:00Z")
+      .map(message => ({ ...message, messageId: `new-${message.messageId}` }));
+    let step: "seed" | "fail" | "retry" = "seed";
+    const adapter: SourceAdapter = {
+      ...createFixtureAdapter(root),
+      async *scan(options) {
+        if (step === "seed") {
+          yield* completeTurn("seed", "2026-08-28T10:00:00Z");
+          return;
+        }
+        const input = (async function* () {
+          yield* old;
+          if (step === "fail") throw Object.assign(new Error("unreadable"), { code: "EACCES", path });
+          yield* recent;
+        })();
+        yield* readSessionFile(path, options, input);
+      }
+    };
+    const addMemory = vi.fn(() => ({ id: "memory", duplicate: false }));
+    const executor = createAgentSourceExecutor({
+      service: { withAgentSourceScanPermit: withUnrestrictedScanPermit, addMemory, enqueuePendingImportSummaries: vi.fn() } as unknown as MemoryService,
+      statePath: join(root, "state.json"), configPath: join(root, "config.yaml"),
+      sourceRegistry: createSourceRegistry([adapter]), resolveAgentSkillRoot: () => null
+    });
+    const run = async () => {
+      await executor.startScan({ sourceId: adapter.descriptor.sourceId });
+      await waitForScan(executor);
+      return executor.scanStatus().error;
+    };
+    try {
+      expect(await run()).toBeNull();
+      addMemory.mockClear();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        step = "fail";
+        expect(await run()).toContain("EACCES");
+        step = "retry";
+        expect(await run()).toBeNull();
+        expect(addMemory).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ createdAt: recent[0]!.createdAt }));
+      }
+    } finally {
+      await executor.dispose();
+    }
+  });
+
+  it("retries an Antigravity fallback from the saved boundary without enabling historical backfill", async () => {
     const fixture = createMemoryServiceFixture();
-    const { root, service } = fixture.createTestService();
+    const { root, service, db } = fixture.createTestService();
+    db.db.prepare("UPDATE runtime_kv SET value_json = ? WHERE key = 'source_turn_capture_activated_at'")
+      .run(JSON.stringify("2026-12-01T09:00:00Z"));
     const app = join(root, "antigravity");
     const statePath = join(root, "state.json");
     const sourceId = "antigravity";
@@ -697,36 +757,35 @@ describe("standalone Agent source executor", () => {
     const checkpoints = () => {
       const db = openSourceCheckpoints(`${statePath}.checkpoints.sqlite`);
       try {
-        return { unread: db.unreadSessionFiles(sourceId), recovered: db.getCheckpoint(sourceId, "recover"), count: db.messageCount(sourceId) };
+        return { recovered: db.getCheckpoint(sourceId, "recover"), count: db.messageCount(sourceId) };
       } finally {
         db.close();
       }
     };
-    const unread = [{ path: fallback, reason: "ENOENT" }];
     const previousWatermark = "2026-12-01T10:00:01.000Z";
     const state = () => JSON.parse(readFileSync(statePath, "utf8")).sources[sourceId];
     try {
       expect((await run("full")).error).toBeNull();
       expect(state().latestSeenAt).toBe(previousWatermark);
-      writeTranscript(fallback, "2026-12-01T08:00:00Z", "2026-12-01T08:00:01Z");
+      writeTranscript(fallback, "2026-12-01T11:00:00Z", "2026-12-01T11:00:01Z");
       expect((await run("full")).error).toContain(fallback);
-      expect(checkpoints()).toMatchObject({ unread, recovered: null });
+      expect(checkpoints().recovered).toBeNull();
+      expect(state().latestSeenAt).toBe(previousWatermark);
 
-      writeFileSync(canonical, "");
-      expect((await run()).error).toContain(fallback);
-      expect(checkpoints()).toMatchObject({ unread, recovered: null });
-
-      writeTranscript(canonical, "2026-12-01T08:00:00Z", "2026-12-01T08:00:01Z");
+      writeTranscript(canonical, "2026-12-01T11:00:00Z", "2026-12-01T11:00:01Z");
       const capture = vi.spyOn(service, "completeSourceTurn").mockRejectedValueOnce(new Error("capture failed"));
       expect((await run()).error).toContain("capture failed");
-      expect(checkpoints()).toMatchObject({ unread, recovered: null });
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(capture.mock.calls[0]![0]).not.toHaveProperty("captureLegacyHistory");
+      expect(checkpoints().recovered).toBeNull();
+      expect(state().latestSeenAt).toBe(previousWatermark);
       capture.mockRestore();
 
       expect((await run()).error).toBeNull();
       expect(checkpoints()).toMatchObject({
-        unread: [], count: 4, recovered: { lastCreatedAt: "2026-12-01T08:00:01.000Z" }
+        count: 4, recovered: { lastCreatedAt: "2026-12-01T11:00:01.000Z" }
       });
-      expect(state().latestSeenAt).toBe(previousWatermark);
+      expect(state().latestSeenAt).toBe("2026-12-01T11:00:01.000Z");
       expect((await run("full")).error).toBeNull();
       expect(checkpoints().count).toBe(4);
     } finally {

@@ -33,9 +33,8 @@ export interface SourceAdapter extends CoreSourceAdapter {
 /** Contract for scan options. */
 export interface ScanOptions extends CoreScanOptions {
   sessionFiles?: {
-    begin(path: string, relatedPaths?: readonly string[]): void;
+    begin(): void;
     finish(complete: boolean): void;
     failed(path: string, error: Error): void;
-    shouldReplay(path: string): boolean;
   };
 }
