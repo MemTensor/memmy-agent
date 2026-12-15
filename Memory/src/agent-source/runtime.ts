@@ -447,7 +447,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
           detailsTruncated: jobStore.resultCount(sourceId) > 500, errors
         }] });
       };
-      const recordSourceFailure = (sourceId: string, mode: SourceScanMode, phase: string, error: unknown) => {
+      const recordSourceFailure = (sourceId: string, mode: SourceScanMode, phase: string, error: unknown, deferReport = false) => {
         signal.throwIfAborted();
         if (!canScan() || scan.jobId !== jobId || (error instanceof Error && error.name === "AbortError")) throw error;
         const message = error instanceof Error ? error.message : String(error);
@@ -460,7 +460,7 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
           resultCount: jobStore.resultCount(sourceId), errorCount: jobStore.resultSummary(sourceId).errors,
           updatedAt: new Date().toISOString(), error: reason
         });
-        reportSourceResult(sourceId);
+        if (!deferReport) reportSourceResult(sourceId);
         logger.warn("scan.source_failed", { jobId, sourceId, phase, ...memoryErrorFields(error) });
       };
       const available: SourceAdapter[] = [];
@@ -500,6 +500,8 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
       if (!request.mode && !reusedFailedJob) {
         for (const adapter of available) {
           const existing = store.getSourceState(adapter.descriptor.sourceId);
+          // Detection can be interrupted before an automatic retry replaces the failed attempt's mode.
+          if (requestedMode === null && existing?.phase === "failed") continue;
           if (existing && existing.phase !== "done" && (existing.mode === "initial_subset" || existing.mode === "incremental" || existing.mode === "full")) {
             preservedModes.set(adapter.descriptor.sourceId, existing.mode);
           }
@@ -513,13 +515,18 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         const { sourceId } = adapter.descriptor;
         const stored = state.sources[sourceId] ?? emptySourceState();
         const mode = stored.recoveryPending ? "full" : preservedModes.get(sourceId) ?? defaultMode(sourceId);
+        const stage: StandaloneSourceStage = { sourceId, stored, mode };
         try {
           store.saveMeta({ jobId, sourceId: request.sourceId, mode, phase: "stage", createdAt: store.getMeta()?.createdAt ?? new Date().toISOString(), updatedAt: new Date().toISOString() });
-          await stageStandaloneSource(adapter, stored, mode, store, signal, checkpoint, reportProgress);
-          stages.push({ sourceId, stored, mode });
+          await stageStandaloneSource(adapter, stage, store, signal, checkpoint, reportProgress);
         } catch (error) {
-          recordSourceFailure(sourceId, mode, "reader", error);
+          // Hermes opens state.db after JSONL. Keep committed files, with the reader error blocking progress.
+          const keepFiles = sourceId === "hermes" && stage.committedFile === true
+            && error instanceof Database.SqliteError && error.code === "SQLITE_CANTOPEN";
+          recordSourceFailure(sourceId, mode, "reader", error, keepFiles);
+          if (!keepFiles) continue;
         }
+        stages.push(stage);
       }
       const preparedStages: Array<StandaloneSourceStage & { contentHash: string }> = [];
       for (const stage of stages) {
@@ -1459,18 +1466,18 @@ interface StandaloneSourceStage {
   stored: PersistedSourceState;
   sourceId: string;
   mode: SourceScanMode;
+  committedFile?: boolean;
 }
 
 async function stageStandaloneSource(
   adapter: SourceAdapter,
-  stored: PersistedSourceState,
-  mode: SourceScanMode,
+  stage: StandaloneSourceStage,
   store: MemoryAgentSourceScanStore,
   signal: AbortSignal,
   checkpoint: () => Promise<void>,
   onProgress: (progress: ScanProgress) => void
 ): Promise<void> {
-  const { sourceId } = adapter.descriptor;
+  const { sourceId, stored, mode } = stage;
   const batch: ConversationMessage[] = [];
   let batchBytes = 0;
   let emittedOrdinal = 0;
@@ -1520,7 +1527,10 @@ async function stageStandaloneSource(
         }
       } finally {
         file = undefined;
-        if (current.savedPrefix) store.finishSessionFile(keep);
+        if (current.savedPrefix) {
+          store.finishSessionFile(keep);
+          if (keep) stage.committedFile = true;
+        }
         if (!keep) {
           if (current.savedPrefix) {
             batch.length = 0;

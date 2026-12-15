@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -53,6 +53,32 @@ async function scan(options: ScanOptions = {}) {
 it("keeps already streamed messages and reads later conversations when a transcript disappears", async () => {
   interruptSecondFile("ENOENT");
   await expect(scan()).resolves.toEqual(["a", "b", "c"]);
+});
+
+it("keeps completed sessions for unstaged readers when the brain directory disappears", async () => {
+  vi.mocked(readAntigravityTranscript).mockImplementation(async function* ({ conversationId, transcriptPath }) {
+    await fs.access(transcriptPath);
+    yield { conversationId, messageId: conversationId, role: "user", content: "question",
+      createdAt: "2026-12-01T00:00:00Z", ordinal: 1, rawMeta: {} };
+  });
+  await expect(scan({ onProgress(progress) {
+    if (progress.phase === "read" && progress.current === 1) renameSync(join(root, "brain"), join(root, "moved"));
+  } })).resolves.toEqual(["a"]);
+  expect(readAntigravityTranscript).toHaveBeenCalledTimes(2);
+});
+
+it("fails a staged scan if brain disappears after listing and before probing transcripts", async () => {
+  const brain = join(root, "brain");
+  const list = fs.readdir;
+  vi.spyOn(fs, "readdir").mockImplementationOnce(async (path, options) => {
+    const entries = await list(path, options);
+    renameSync(brain, join(root, "moved"));
+    return entries;
+  });
+  syncBuiltinESMExports();
+  const sessionFiles = { begin: vi.fn(), finish: vi.fn(), failed: vi.fn() };
+  await expect(scan({ sessionFiles })).rejects.toMatchObject({ code: "ENOENT", path: brain });
+  expect(sessionFiles.failed).not.toHaveBeenCalled();
 });
 
 it("still marks an interrupted staged file incomplete and reports its path", async () => {

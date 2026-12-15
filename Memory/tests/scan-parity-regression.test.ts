@@ -1,8 +1,9 @@
 import { withUnrestrictedScanPermit } from "./fixtures/scan-admission-fixture.js";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentSourceExecutor } from "../src/agent-source/runtime.js";
+import { createHermesSourceAdapter } from "../src/agent-source/adapters/hermes/index.js";
 import { createPiSourceAdapter } from "../src/agent-source/adapters/pi/index.js";
 import { createSourceRegistry } from "../src/agent-source/adapters/source-registry.js";
 import type { ConversationMessage, SourceAdapter } from "../src/agent-source/adapters/types.js";
@@ -210,6 +211,54 @@ it.each(["stage", "prepare", "ingest", "failed", "missing"])("retains unavailabl
   expect(db.db.prepare("SELECT COUNT(*) AS count FROM memories WHERE deleted_at IS NULL").get()).toEqual({ count: 1 });
   expect((await run(next, "all", "full")).error).toBeNull();
   expect(db.db.prepare("SELECT COUNT(*) AS count FROM memories WHERE deleted_at IS NULL").get()).toEqual({ count: 1 });
+});
+
+it("does not restore a failed full scan when an automatic retry stops during detection", async () => {
+  const root = fixture.createTestRoot();
+  const source = adapter(turn("old"));
+  const service = stub({ addMemory: vi.fn().mockImplementationOnce(() => { throw new Error("write failed"); })
+    .mockReturnValue({ id: "saved", duplicate: false }) });
+  const first = create(root, service, [source]);
+  const failed = await run(first, "fixture", "full");
+  expect(failed.error).toContain("write failed");
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  source.detect = vi.fn(async () => { await gate; return true; });
+  await first.startScan({ sourceId: "fixture" });
+  await vi.waitFor(() => expect(source.detect).toHaveBeenCalledOnce());
+  const stopping = first.dispose();
+  release();
+  await stopping;
+
+  const reader = vi.spyOn(source, "scan");
+  const resumed = create(root, service, [source]);
+  expect((await resumed.startScan({ sourceId: "fixture" })).jobId).toBe(failed.jobId);
+  await vi.waitFor(() => expect(resumed.scanStatus().running).toBe(false));
+  expect(resumed.scanStatus().error).toBeNull();
+  expect(reader.mock.calls[0]![0]).toMatchObject({ fullHistory: true, order: "recent_first" });
+});
+
+it("imports committed Hermes JSONL turns when the following state.db disappears", async () => {
+  const root = fixture.createTestRoot();
+  const sessions = join(root, "sessions");
+  mkdirSync(sessions);
+  const file = join(root, "state.db");
+  writeFileSync(file, "");
+  const rows = Array.from({ length: 250 }, (_, i) => turn(String(i), i)).flat()
+    .map(message => JSON.stringify({ ...message, id: message.messageId, timestamp: message.createdAt }));
+  writeFileSync(join(sessions, "complete.jsonl"), rows.join("\n"));
+  const source = createHermesSourceAdapter({ rootDirectory: root });
+  const scan = source.scan.bind(source);
+  source.scan = options => scan({ ...options, onProgress(progress) {
+    options.onProgress?.(progress);
+    if (progress.phase === "read" && progress.message === file) renameSync(file, file + ".gone");
+  } });
+  const service = stub();
+  const result = await run(create(root, service, [source]), "hermes", "full");
+  expect(result.results).toMatchObject([{ sourceId: "hermes", errorCount: 1 }]);
+  expect(service.addMemory).toHaveBeenCalledTimes(250);
+  expect(state(root).sources.hermes.lastScannedAt).toBeNull();
 });
 
 it("preserves full scope for unstarted sources when resuming the confirmed mode", async () => {

@@ -1,4 +1,4 @@
-import { stat } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
@@ -51,6 +51,8 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
         for (const name of [ANTIGRAVITY_FULL_TRANSCRIPT_NAME, ANTIGRAVITY_TRANSCRIPT_NAME]) {
           const path = join(logs, name);
           const file = await inspectSessionFile(path, fileOptions, () => stat(path).catch(ignoreMissingPath));
+          // Both transcript names are optional, but the directory we just listed must still exist.
+          if (!file && name === ANTIGRAVITY_TRANSCRIPT_NAME && options.sessionFiles) await access(brain);
           if (!file?.isFile()) continue;
           files.push({ conversationId: entry.name, path, mtime: file.mtimeMs });
           break;
@@ -88,6 +90,7 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
         } catch (error) {
           // Unstaged readers historically kept the streamed prefix and continued with the next transcript.
           options.signal?.throwIfAborted();
+          if (!options.sessionFiles && isUnavailableSessionFile(error, brain) && error.code === "ENOENT") break;
           if (options.sessionFiles || !isUnavailableSessionFile(error, file.path) || error.code !== "ENOENT") throw error;
         }
       }
