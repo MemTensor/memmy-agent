@@ -47,7 +47,7 @@ const channel = 'memmy:computer-use-permission-panel';
 const helperApp = '/Users/test/Applications/Memmy Development/Memmy Computer Use.app';
 const icon = { isEmpty: () => false, toDataURL: () => 'data:image/png;base64,aWNvbg==' };
 const initial = (): PermissionPanelState => ({
-  helperApp, busy: false, canContinue: true, showActions: false, requiredPermission: 'screenRecording', message: '',
+  helperApp, busy: false, canContinue: true, requiredPermission: 'screenRecording', message: '',
   permissions: { accessibility: 'granted', screenRecording: 'required' },
 });
 let panel: PermissionPanel;
