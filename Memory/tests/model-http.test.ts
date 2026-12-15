@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ModelExecutionInterruptedError } from "../src/model/execution-continuity.js";
-import { interactiveModelSignal, withInteractiveModelRequest, withModelRequestSignal } from "../src/model/request-scope.js";
+import { modelExecutionContinuity, ModelExecutionInterruptedError } from "../src/model/execution-continuity.js";
+import { interactiveModelSignal, withDirectInference, withInteractiveModelRequest } from "../src/model/request-scope.js";
 import { isCreditModelError, ModelHttpError, postJsonWithRetry } from "../src/model/http.js";
 import { JobLeaseLostError, withJobLeaseGuard } from "../src/storage/job-lease-context.js";
 import { classifyProcessingError } from "../src/service/worker/job-handlers.js";
 
-afterEach(async () => {
-  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(31_000);
+afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -445,6 +444,12 @@ function fetchUntilAbort(_input: Parameters<typeof fetch>[0], options?: RequestI
 
 describe("model HTTP execution continuity", () => {
   beforeEach(() => vi.useFakeTimers());
+  afterEach(async () => {
+    // Finish pending recovery explicitly since idle time no longer counts.
+    const ready = modelExecutionContinuity.waitForBackgroundAdmission();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await ready;
+  });
 
   it.each(["headers", "body"])("detects a pause while reading %s before classifying the expired timer", async (phase) => {
     const fetch = vi.fn<typeof globalThis.fetch>(phase === "headers" ? fetchUntilAbort : async (input, options) => ({
@@ -459,8 +464,27 @@ describe("model HTTP execution continuity", () => {
     await vi.advanceTimersByTimeAsync(2_000);
     await result;
     expect(fetch).toHaveBeenCalledTimes(1);
-    // Only the shared recovery heartbeat remains after the request settles.
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("requires a fresh recovery window after the last request goes idle", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(fetchUntilAbort)
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetch);
+    const paused = expect(postJsonWithRetry(continuityRequest)).rejects.toBeInstanceOf(ModelExecutionInterruptedError);
+    await vi.advanceTimersByTimeAsync(0);
+    vi.setSystemTime(Date.now() + 6_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await paused;
+
+    await vi.advanceTimersByTimeAsync(31_000);
+    const next = postJsonWithRetry(continuityRequest);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(next).resolves.toEqual({ ok: true });
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("interrupts retry backoff and restarts the recovery window after a short wake", async () => {
@@ -517,7 +541,7 @@ describe("model HTTP execution continuity", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each(["deadline", "caller cancellation", "direct inference disconnect"])("honors %s during background recovery", async (kind) => {
+  it.each(["deadline", "caller cancellation"])("honors %s during background recovery", async (kind) => {
     const fetch = vi.fn<typeof globalThis.fetch>(fetchUntilAbort);
     vi.stubGlobal("fetch", fetch);
     const interrupted = expect(postJsonWithRetry(continuityRequest)).rejects.toBeInstanceOf(ModelExecutionInterruptedError);
@@ -528,10 +552,7 @@ describe("model HTTP execution continuity", () => {
 
     const caller = new AbortController();
     const reason = new DOMException(kind, kind === "deadline" ? "TimeoutError" : "AbortError");
-    const invoke = () => postJsonWithRetry(continuityRequest);
-    const request = kind === "direct inference disconnect"
-      ? withModelRequestSignal(caller.signal, invoke)
-      : withInteractiveModelRequest(invoke, { signal: caller.signal });
+    const request = withInteractiveModelRequest(() => postJsonWithRetry(continuityRequest), { signal: caller.signal });
     const result = expect(request).rejects.toBe(reason);
     if (kind === "deadline") setTimeout(() => caller.abort(reason), 250);
     else caller.abort(reason);
@@ -540,15 +561,18 @@ describe("model HTTP execution continuity", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["retrieval", "direct inference"])("keeps the retry limit and capacity for %s", async (kind) => {
+  it.each(["retrieval", "direct inference"])("keeps the retry limit and capacity for %s during recovery", async (kind) => {
+    const work = modelExecutionContinuity.watch(() => {});
+    vi.setSystemTime(Date.now() + 6_000);
+    expect(work.interruption()).toBeInstanceOf(ModelExecutionInterruptedError);
+    work.dispose();
     const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("unavailable", { status: 503 }));
     vi.stubGlobal("fetch", fetch);
     const invoke = () => {
       expect(Boolean(interactiveModelSignal())).toBe(kind === "retrieval");
       return postJsonWithRetry(continuityRequest);
     };
-    const request = kind === "retrieval" ? withInteractiveModelRequest(invoke)
-      : withModelRequestSignal(new AbortController().signal, invoke);
+    const request = kind === "retrieval" ? withInteractiveModelRequest(invoke) : withDirectInference(invoke);
     const result = expect(request).rejects.toMatchObject({ httpStatus: 503 });
     await vi.advanceTimersByTimeAsync(3_000);
     await result;

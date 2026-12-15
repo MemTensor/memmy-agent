@@ -1,4 +1,4 @@
-import { INTERACTIVE_RETRIEVAL_TIMEOUT_MS, RETRIEVAL_BUDGET_HEADER, RetrievalDeadlineError, withInteractiveModelRequest, withModelRequestSignal } from "../model/request-scope.js";
+import { INTERACTIVE_RETRIEVAL_TIMEOUT_MS, RETRIEVAL_BUDGET_HEADER, RetrievalDeadlineError, withDirectInference, withInteractiveModelRequest } from "../model/request-scope.js";
 import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
@@ -647,7 +647,7 @@ async function routeRequest(
   pluginRuntimeAnalytics: PluginRuntimeAnalytics,
   agentSources: AgentSourceExecutor,
   requestId: string,
-  signal: AbortSignal
+  signal?: AbortSignal
 ): Promise<unknown> {
   const localPanel=principal.kind==="local"||principal.kind==="anonymous"||principal.kind==="viewer";
   const panelEnvelope=localPanelRequest({namespace:principal.namespace,timeZone:principal.timeZone},localPanel);
@@ -984,7 +984,7 @@ async function routeRequest(
   if (method === "POST" && path === "/api/v1/models/embedding/infer") {
     requireMemoryRead(principal);
     const request = EmbeddingInferenceInputSchema.parse(body);
-    return withModelRequestSignal(signal, () => service.embedTexts(request.texts, request.role));
+    return withDirectInference(() => service.embedTexts(request.texts, request.role));
   }
 
   const recallEvidence = match(path, /^\/api\/v1\/memory\/recalls\/([^/]+)$/);

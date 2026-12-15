@@ -9,24 +9,28 @@ export class RetrievalDeadlineError extends DOMException {
   }
 }
 
-type ModelRequestContext = { signal: AbortSignal; deadline?: { at: number; expire: () => void } };
-const requests = new AsyncLocalStorage<ModelRequestContext | undefined>();
+type RetrievalRequest = { signal: AbortSignal; deadlineAt: number; expire: () => void };
+const requests = new AsyncLocalStorage<RetrievalRequest | "direct-inference" | undefined>();
 
-/** Both retrieval and direct inference are owned by a caller that can disconnect. */
-export function modelRequestSignal(): AbortSignal | undefined {
+function retrievalRequest(): RetrievalRequest | undefined {
   const request = requests.getStore();
-  // Check the clock even if the deadline timer has not had a turn to run yet.
-  if (request?.deadline && performance.now() >= request.deadline.at) request.deadline.expire();
-  return request?.signal;
+  return request === "direct-inference" ? undefined : request;
 }
 
-/** Only retrieval uses the reserved capacity and the shared deadline. */
+export function isBackgroundModelRequest(): boolean {
+  return requests.getStore() === undefined;
+}
+
+/** Direct inference skips background recovery and keeps its ordinary model budget. */
+export function withDirectInference<T>(run: () => T): T {
+  return requests.run("direct-inference", run);
+}
+
 export function interactiveModelSignal(): AbortSignal | undefined {
-  return requests.getStore()?.deadline ? modelRequestSignal() : undefined;
-}
-
-export function withModelRequestSignal<T>(signal: AbortSignal, run: () => T): T {
-  return requests.run({ signal }, run);
+  const request = retrievalRequest();
+  // Check the clock even if the deadline timer has not had a turn to run yet.
+  if (request && performance.now() >= request.deadlineAt) request.expire();
+  return request?.signal;
 }
 
 export function withoutInteractiveModelRequest<T>(run: () => T): T {
@@ -37,7 +41,7 @@ export async function withInteractiveModelRequest<T>(
   run: () => Promise<T>,
   options: { signal?: AbortSignal; timeoutMs?: number } = {}
 ): Promise<T> {
-  if (requests.getStore()?.deadline) {
+  if (retrievalRequest()) {
     interactiveModelSignal()?.throwIfAborted();
     return run();
   }
@@ -47,8 +51,8 @@ export async function withInteractiveModelRequest<T>(
 
 /** Preserve the existing per-stage fallback deadline within the caller's budget. */
 export function withInteractiveModelTimeout<T>(run: () => Promise<T>, timeoutMs: number): Promise<T> {
-  const parent = requests.getStore();
-  if (!parent?.deadline) return run();
+  const parent = retrievalRequest();
+  if (!parent) return run();
   return runWithDeadline(async () => {
     const signal = interactiveModelSignal()!;
     let onAbort!: () => void;
@@ -63,7 +67,7 @@ export function withInteractiveModelTimeout<T>(run: () => Promise<T>, timeoutMs:
     } finally {
       signal.removeEventListener("abort", onAbort);
     }
-  }, Math.min(timeoutMs, parent.deadline.at - performance.now()), parent.signal);
+  }, Math.min(timeoutMs, parent.deadlineAt - performance.now()), parent.signal);
 }
 
 async function runWithDeadline<T>(run: () => Promise<T>, timeoutMs: number, parent?: AbortSignal): Promise<T> {
@@ -73,7 +77,7 @@ async function runWithDeadline<T>(run: () => Promise<T>, timeoutMs: number, pare
   const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
   const timer = setTimeout(expire, Math.max(0, timeoutMs));
   try {
-    return await requests.run({ signal, deadline: { at: deadlineAt, expire } }, async () => {
+    return await requests.run({ signal, deadlineAt, expire }, async () => {
       interactiveModelSignal()?.throwIfAborted();
       const result = await run();
       interactiveModelSignal()?.throwIfAborted();

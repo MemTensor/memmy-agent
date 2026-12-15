@@ -1,4 +1,4 @@
-import { interactiveModelSignal, modelRequestSignal } from "./request-scope.js";
+import { interactiveModelSignal, isBackgroundModelRequest } from "./request-scope.js";
 import { ModelExecutionInterruptedError, modelExecutionContinuity } from "./execution-continuity.js";
 import { creditCheckpoint } from "./credit-checkpoint.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -57,12 +57,12 @@ export async function postJsonWithRetry<T>(
     businessEnvelope?: ProviderBusinessEnvelope;
   }
 ): Promise<T> {
-  const requestSignal = modelRequestSignal();
+  const requestSignal = interactiveModelSignal();
   requestSignal?.throwIfAborted();
   const checkpoint = creditCheckpoint(input.operation, input.body);
   const completed = checkpoint?.read();
   if (completed !== undefined) return completed as T;
-  if (!requestSignal) await modelExecutionContinuity.waitForBackgroundAdmission();
+  if (isBackgroundModelRequest()) await modelExecutionContinuity.waitForBackgroundAdmission();
   const executionAbort = new AbortController();
   const execution = modelExecutionContinuity.watch(error => executionAbort.abort(error));
   const signal = requestSignal ? AbortSignal.any([requestSignal, executionAbort.signal]) : executionAbort.signal;
@@ -87,7 +87,7 @@ async function postJsonAttempts<T>(
   let lastError: unknown;
   const maxRetries = interactiveModelSignal() ? Math.min(1, input.maxRetries) : input.maxRetries;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    modelRequestSignal()?.throwIfAborted();
+    interactiveModelSignal()?.throwIfAborted();
     const interrupted = interruption();
     if (interrupted) throw interrupted;
     // Background admission or retry backoff can outlive the originating claim.
@@ -110,7 +110,7 @@ async function postJsonAttempts<T>(
         });
         const text = await response.text();
         receivedBody = true;
-        modelRequestSignal()?.throwIfAborted();
+        interactiveModelSignal()?.throwIfAborted();
         const failure = parseProviderFailure(text, input.businessEnvelope);
         if (!response.ok || failure.isBusinessError) {
           throw new ModelHttpError(
@@ -133,7 +133,7 @@ async function postJsonAttempts<T>(
         clearTimeout(timeout);
       }
     } catch (error) {
-      modelRequestSignal()?.throwIfAborted();
+      interactiveModelSignal()?.throwIfAborted();
       const pause = interruption();
       if (!receivedBody && !(error instanceof ModelHttpError)) {
         // A 401 already confirms rejection even if a local pause aborts the body read.

@@ -56,18 +56,15 @@ describe("v1.2.6 embedding retry reproduction", () => {
     expect(embed).toHaveBeenCalledTimes(3);
   });
 
-  it("propagates a disconnected inference caller to the in-flight model request", async () => {
+  it("keeps direct inference running after the HTTP caller disconnects", async () => {
     const localFetch = globalThis.fetch;
-    let started!: () => void;
-    let canceled!: () => void;
-    const modelStarted = new Promise<void>(resolve => { started = resolve; });
-    const modelCanceled = new Promise<void>(resolve => { canceled = resolve; });
+    let started!: (signal: AbortSignal) => void;
+    let finish!: (response: Response) => void;
+    const modelStarted = new Promise<AbortSignal>(resolve => { started = resolve; });
+    const modelResponse = new Promise<Response>(resolve => { finish = resolve; });
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (_input, options) => {
-      const signal = options?.signal!;
-      return new Promise<Response>((_, reject) => {
-        signal.addEventListener("abort", () => { canceled(); reject(signal.reason); }, { once: true });
-        started();
-      });
+      started(options!.signal!);
+      return modelResponse;
     }));
     const embedder = createCapturingEmbedder([]);
     vi.spyOn(embedder, "embed").mockImplementation(() => postJsonWithRetry({
@@ -86,15 +83,20 @@ describe("v1.2.6 embedding retry reproduction", () => {
       });
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("expected test TCP port");
+      const disconnected = new Promise<void>(resolve => {
+        server.once("request", (_request, response) => response.once("close", resolve));
+      });
       const request = expect(localFetch(`http://127.0.0.1:${address.port}/api/v1/models/embedding/infer`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ texts: ["query"], role: "query" }), signal: caller.signal
       })).rejects.toMatchObject({ name: "AbortError" });
-      await modelStarted;
+      const signal = await modelStarted;
       caller.abort();
-      await Promise.all([request, modelCanceled]);
+      await Promise.all([request, disconnected]);
+      expect(signal.aborted).toBe(false);
       expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     } finally {
+      finish(Response.json([[1, 0]]));
       caller.abort();
       vi.unstubAllGlobals();
       await closeMemoryHttpServer(server);
