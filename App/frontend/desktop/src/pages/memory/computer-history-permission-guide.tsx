@@ -44,15 +44,14 @@ export function ComputerHistoryPermissionGuide(props: {
       setStatus(next);
       const intent = readHistoryPermissionIntent();
       const restarted = sessionId && intent?.sessionId && intent.sessionId !== sessionId;
-      const ready = next.supported && next.accessibility && next.inputMonitoring;
+      const ready = next.supported && next.accessibility;
       if (ready && restarted && (!autoStartAttempted.current || retry)) {
         // A process change resumes the enable action; remounts and reloads do not.
         autoStartAttempted.current = true;
         setStarting(true);
         await onStart.current();
       } else if (sessionId && intent && (!intent.sessionId || !next.accessibility)) {
-        // A missing grant needs setup and a new restart in this process. Keep a
-        // completed restart's intent while input listening is still refreshing.
+        // A missing Accessibility grant needs setup and a new restart in this process.
         saveHistoryPermissionSetup(intent.action, sessionId);
       }
     } catch (cause) {
@@ -122,8 +121,7 @@ export function ComputerHistoryPermissionGuide(props: {
       const next = await props.client.checkComputerHistoryPermissions();
       if (!mounted.current) return;
       setStatus(next);
-      // Accessibility is the only grant in this flow. The existing native
-      // process may not report input listening until the app is restarted.
+      // Restart applies Accessibility changes to the native recorder.
       if (next.supported && next.accessibility) {
         await window.memmy?.restartForComputerHistoryPermissions?.();
       }
