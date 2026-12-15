@@ -1,3 +1,4 @@
+import { buildBudgetedModelRequest, ModelRequestTooLargeError } from "./model-request-budget.js";
 import { SitModelAttempt } from "./sit-model-attempt.js";
 import { chatExceptions, protocolScope, protocolPreferenceKey, rejectsProtocol, responsesState } from "./protocol-preference.js";
 import { billingScope } from "./billing-turn.js";
@@ -799,6 +800,7 @@ export class OpenAICompatProvider extends LLMProvider {
           useResponses = !useResponses;
           continue;
         }
+        if (error instanceof ModelRequestTooLargeError) return error.response();
         const result = OpenAICompatProvider.handleError(error, this.spec, this.apiBase);
         if (error instanceof Error && error.message === "stream_idle_timeout") {
           result.content = `Error calling LLM: stream stalled for more than ${Number(process.env.MEMMY_AGENT_STREAM_IDLE_TIMEOUT_S ?? "90")} seconds`;
@@ -1222,10 +1224,13 @@ export class OpenAICompatProvider extends LLMProvider {
 
   async chat(args: ChatArgs): Promise<LLMResponse> {
     return this.negotiate(args, false, async (responses, attempt) => {
-      const body = responses ? this.buildResponsesBody(args) : flattenChatExtraBody(this.buildKwargs(args));
+      const body = buildBudgetedModelRequest(args, request => {
+        const body = responses ? this.buildResponsesBody(request) : flattenChatExtraBody(this.buildKwargs(request));
+        const retry = this.creditRetries.get(args);
+        if (!responses && retry) Object.assign(body, { callId: retry.callId, resumeToken: retry.resumeToken });
+        return body;
+      });
       const options = this.requestOptions(args);
-      const retry = this.creditRetries.get(args);
-      if (!responses && retry) Object.assign(body, { callId: retry.callId, resumeToken: retry.resumeToken });
       const api = responses ? this.client.responses : this.client.chat.completions;
       SitModelAttempt.current(args)?.event("http_start");
       const pending = options ? api.create(body, options) : api.create(body);
@@ -1258,7 +1263,7 @@ export class OpenAICompatProvider extends LLMProvider {
       const onThinkingDelta = args.onThinkingDelta;
       const onToolCallDelta = args.onToolCallDelta;
       if (responses) {
-        const body = { ...this.buildResponsesBody(args), stream: true };
+        const body = buildBudgetedModelRequest(args, request => ({ ...this.buildResponsesBody(request), stream: true }));
         const options = this.requestOptions(args);
         SitModelAttempt.current(args)?.event("http_start");
         const stream = options ? await this.client.responses.create(body, options) : await this.client.responses.create(body);
@@ -1274,16 +1279,16 @@ export class OpenAICompatProvider extends LLMProvider {
         return new LLMResponse({ content: content || null, toolCalls, finishReason, usage, reasoningContent,
           protocolState: { version: 1, protocol: "responses", scope: this.responsesScope(args), items } });
       }
-      const kwargs: Record<string, any> = flattenChatExtraBody({
-        ...this.buildKwargs(args),
-        stream: true,
-        stream_options: { include_usage: true },
+      const kwargs = buildBudgetedModelRequest(args, request => {
+        const body = flattenChatExtraBody({ ...this.buildKwargs(request), stream: true, stream_options: { include_usage: true } });
+        const retry = this.creditRetries.get(args);
+        if (retry) Object.assign(body, { callId: retry.callId, resumeToken: retry.resumeToken });
+        if (specName(this.spec) === "zhipu" && args.tools?.length && onToolCallDelta) {
+          body.extra_body = { ...(body.extra_body ?? {}), tool_stream: true };
+        }
+        return body;
       });
       const retry = this.creditRetries.get(args);
-      if (retry) Object.assign(kwargs, { callId: retry.callId, resumeToken: retry.resumeToken });
-      if (specName(this.spec) === "zhipu" && args.tools?.length && onToolCallDelta) {
-        kwargs.extra_body = { ...(kwargs.extra_body ?? {}), tool_stream: true };
-      }
       if (args.signal?.aborted) throw createProviderAbortError();
       const options = this.requestOptions(args);
       requestTiming("model.http_start");

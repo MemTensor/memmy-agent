@@ -1,3 +1,4 @@
+import { ToolImageHistory } from "../../providers/model-request-budget.js";
 import { executeManagedTool, emitManagedToolEvent, managedExecutionRequired, ManagedExecutionError } from "./managed-execution.js";
 import { requestTiming } from "../../utils/request-timing.js";
 import { compactMemmyModelRequest, isModelContextOverflow } from "./model-context-recovery.js";
@@ -342,6 +343,7 @@ export class AgentRunResult {
 
 export class AgentRunner {
   provider?: LLMProvider;
+  private readonly toolImageHistories = new WeakMap<AgentRunSpec, ToolImageHistory>();
   private readonly legacyImageResults = new WeakMap<object, Array<Record<string, any>>>();
 
   constructor(provider?: LLMProvider | null) {
@@ -861,7 +863,7 @@ export class AgentRunner {
   }
 
   private async callProvider(spec: AgentRunSpec, context: AgentHookContext, provider: any, args: any, stream = false, isCurrent = () => true): Promise<LLMResponse> {
-    const send = (request: Record<string, any>): Promise<LLMResponse> => {
+    const invoke = (request: Record<string, any>): Promise<LLMResponse> => {
       requestTiming("model.call_start");
       if (stream) {
         if (typeof provider.chatStreamWithRetry === "function") return provider.chatStreamWithRetry(request);
@@ -869,6 +871,14 @@ export class AgentRunner {
       }
       if (typeof provider.chatWithRetry === "function") return provider.chatWithRetry(request);
       return provider.chat(request);
+    };
+    const send = async (request: Record<string, any>): Promise<LLMResponse> => {
+      const history = this.toolImageHistories.get(spec);
+      const modelImageRequest = history ? { history, complete: undefined as (() => void) | undefined } : undefined;
+      const response = await invoke({ ...request, modelImageRequest });
+      if (["stop", "tool_calls", "function_call"].includes(response.finishReason)
+        && isCurrent() && !spec.abortSignal?.aborted && !spec.boundary?.isAborted()) modelImageRequest?.complete?.();
+      return response;
     };
     const sendAndConfirm = async (request: Record<string, any>): Promise<LLMResponse> => {
       const response = await send(request);
@@ -1131,7 +1141,7 @@ export class AgentRunner {
     });
   }
 
-  private normalizeToolResult(spec: AgentRunSpec, callId: string, name: string, result: any): any {
+  private normalizeToolResult(spec: AgentRunSpec, callId: string, name: string, result: any, trackImages = false): any {
     const wasEmpty =
       result == null ||
       (typeof result === "string" && (!result.trim() || /^\(.+ completed with no output\)$/.test(result.trim()))) ||
@@ -1146,6 +1156,7 @@ export class AgentRunner {
         content = converted;
       }
     }
+    if (trackImages) content = this.toolImageHistories.get(spec)?.prepare(callId, content) ?? content;
     if (!spec.toolResultCompressionEnabled) return content;
     const maxChars = resolveToolResultMaxChars(name, spec.maxToolResultChars, spec.toolResultMaxCharsByName);
     try {
@@ -1381,7 +1392,7 @@ export class AgentRunner {
           )),
         );
       }
-      const result = preparedText?.content === raw ? raw : this.normalizeToolResult(spec, call.id, call.name, raw);
+      const result = preparedText?.content === raw ? raw : this.normalizeToolResult(spec, call.id, call.name, raw, true);
       if (preparedText?.displayText !== undefined) event.display_text = preparedText.displayText;
       if (outputFile) event.output_file = outputFile;
       const messageTool = spec.tools?.get?.("message");
@@ -1702,6 +1713,7 @@ export class AgentRunner {
   }
 
   async run(spec: AgentRunSpec): Promise<AgentRunResult> {
+    this.toolImageHistories.set(spec, new ToolImageHistory());
     spec.turnId ??= crypto.randomUUID();
     spec.memoryTurnContext = null;
     spec.provider ??= this.provider;

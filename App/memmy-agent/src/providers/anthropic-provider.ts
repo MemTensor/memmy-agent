@@ -1,3 +1,4 @@
+import { buildBudgetedModelRequest, ModelRequestTooLargeError } from "./model-request-budget.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { anthropicRequestModelId } from "@memmy/local-api-contracts";
 import { createProviderAbortError, isProviderAbortError, LLMProvider, LLMResponse, providerAbortOptions, ToolCallRequest } from "./base.js";
@@ -474,8 +475,8 @@ export class AnthropicProvider extends LLMProvider {
   }): Promise<LLMResponse> {
     const apiKey = this.apiKey ?? process.env.ANTHROPIC_API_KEY ?? null;
     if (this.inheritProviderDefaults && !apiKey) return new LLMResponse({ content: "Error calling LLM: missing Anthropic API key", finishReason: "error" });
-    const kwargs = this.buildKwargs(args);
     try {
+      const kwargs = buildBudgetedModelRequest(args, request => this.buildKwargs(request));
       if (args.signal?.aborted) throw createProviderAbortError();
       const options = providerAbortOptions(args.signal);
       const response = options
@@ -484,6 +485,7 @@ export class AnthropicProvider extends LLMProvider {
       return this.parseResponse(response);
     } catch (error: any) {
       if (isProviderAbortError(error)) throw error;
+      if (error instanceof ModelRequestTooLargeError) return error.response();
       if (AnthropicProvider.isStreamingRequiredError(error)) return this.chatStream(args);
       return AnthropicProvider.handleError(error, this.spec?.name ?? null);
     }
@@ -496,13 +498,14 @@ export class AnthropicProvider extends LLMProvider {
   }): Promise<LLMResponse> {
     const apiKey = this.apiKey ?? process.env.ANTHROPIC_API_KEY ?? null;
     if (this.inheritProviderDefaults && !apiKey) return new LLMResponse({ content: "Error calling LLM: missing Anthropic API key", finishReason: "error" });
-    const kwargs = { ...this.buildKwargs(args), stream: true };
+
     const onContentDelta = args.onContentDelta;
     const onThinkingDelta = args.onThinkingDelta;
     const onToolCallDelta = args.onToolCallDelta;
     try {
       if (args.signal?.aborted) throw createProviderAbortError();
       const options = providerAbortOptions(args.signal);
+      const kwargs = buildBudgetedModelRequest(args, request => ({ ...this.buildKwargs(request), stream: true }));
       const stream = options
         ? await this.client.messages.create(kwargs as any, options as any)
         : await this.client.messages.create(kwargs as any);
@@ -510,6 +513,7 @@ export class AnthropicProvider extends LLMProvider {
       return final ?? new LLMResponse({ content: null, finishReason: "stop" });
     } catch (error: any) {
       if (isProviderAbortError(error)) throw error;
+      if (error instanceof ModelRequestTooLargeError) return error.response();
       return AnthropicProvider.handleError(error, this.spec?.name ?? null);
     }
   }
