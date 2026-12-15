@@ -1,3 +1,4 @@
+import { interactiveModelSignal, interactiveWorkBudget, withInteractiveModelTimeout } from "../../model/request-scope.js";
 import { isCreditModelError } from "../../model/http.js";
 import { importedSkillDescription, importedSkillSourceDir, isImportedSkill } from "../../storage/imported-skill.js";
 import { budgetInjection } from "./injection-budget.js";
@@ -108,6 +109,8 @@ const QUERY_REWRITE_TIMEOUT_MS = 30_000;
 const QUERY_REWRITE_MAX_RETRIES = 1;
 
 const QUERY_VECTOR_TIMEOUT_MS = 3_000;
+
+const CANDIDATE_TIMEOUT_MS = 5_000;
 
 const QUERY_REWRITE_COUNT = 3;
 
@@ -1835,7 +1838,7 @@ export function emptyInjectedContext(): InjectedContext {
 
 interface RetrievalDependencies {
   repos: Repositories;
-  writeTransaction?: <T>(operation: () => T) => Promise<T>;
+  writeTransaction?: <T>(operation: () => T, signal?: AbortSignal) => Promise<T>;
   readonly config: MemmyConfig;
   readonly llm: LlmClient;
   readonly skillLlm: LlmClient;
@@ -2024,6 +2027,7 @@ export class RetrievalService {
           projectId: context.namespace.projectId?.trim() || null
         }) + userMemoryCount;
     const retrievalQuery = focusResearchRetrievalQuery(request.query, tuning.domain).text;
+    const identifierSource = request.injectedContextQuery ?? request.query;
     const queryExtractHistory = retrievalMode === "turn_start"
       ? queryExtractHistoryFromRawTurns(recentRawTurns, {
           currentTurnId: request.turnId,
@@ -2059,6 +2063,7 @@ export class RetrievalService {
           userId: context.userId,
           projectId: context.namespace.projectId?.trim() || null,
           query: retrievalQuery,
+          identifierSource,
           queryVectorText,
           queryExtract,
           layers,
@@ -2084,11 +2089,12 @@ export class RetrievalService {
       return {memories, retrieval};
     };
     let {memories, retrieval} = prepare(retrievalOutput);
-    const userMemoryBudget = {deadlineAt: Date.now() + 5_000, rows: 0};
+    const userMemoryBudget = { ...interactiveWorkBudget(CANDIDATE_TIMEOUT_MS), rows: 0 };
     const userMemoryOutput = includeUserMemory && !timeFilter
       ? await this.retrieveUserMemories({
           userId: context.userId,
           query: retrievalQuery,
+          identifierSource,
           queryVectorText,
           queryExtract,
           limit: retrievalLimit,
@@ -2188,7 +2194,7 @@ export class RetrievalService {
         }
         if (userMemoryRecallEnabled && includeUserMemory && Date.now() < userMemoryBudget.deadlineAt) {
           Object.assign(userMemoryOutput, await this.retrieveUserMemories({userId: context.userId,
-            query: retrievalQuery, queryVectorText, queryExtract, limit: retrievalLimit,
+            query: retrievalQuery, identifierSource, queryVectorText, queryExtract, limit: retrievalLimit,
             excludeSourceTurnIds: recentRawTurnIds, budget: userMemoryBudget}));
         }
         expectedMemories.clear(); currentMemories.clear();
@@ -2261,6 +2267,7 @@ export class RetrievalService {
           reason: "rank_threshold" as const
         }))
     ];
+    interactiveModelSignal()?.throwIfAborted();
     const shouldRecordEvent = this.deps.memoryAddEnabled() && request.recordEvent !== false;
     if (shouldRecordEvent) {
       const injectedIds = new Set(injectedContext.sections.flatMap((section) => section.memoryIds));
@@ -2274,37 +2281,40 @@ export class RetrievalService {
           ...(hit.members ? { members } : {})
         }];
       });
-      const persistRecall = () => this.deps.repos.runtime.insertRecallEvent({
-        id: recallEventId,
-        namespaceId: this.deps.namespaceIdFromContext(context.namespace),
-        sessionId: request.sessionId,
-        episodeId: episode?.id,
-        turnId: request.turnId,
-        userId: context.userId,
-        query: request.query,
-        queryHash: stableHash(request.query),
-        queryId,
-        layers,
-        candidateMemoryIds,
-        userMemoryCandidateIds,
-        l1CandidateIds,
-        mergedSourceTurnIds: merged.mergedSourceTurnIds,
-        memberMemoryIdsBySourceTurnId: merged.membersBySourceTurnId,
-        injectedMemoryIds: sourceMemoryIds,
-        hitMemoryIds: hits.flatMap((hit) => hit.memberMemoryIds ?? [hit.id]),
-        dropped,
-        outcome: "pending",
-        request: {
-          ...request,
-          ...(timeFilter ? { timeFilter } : {}),
-          recallEvidence: {
-            hits: injectedHits,
-            sections: injectedContext.sections
-          }
-        },
-        createdAt: nowIso()
-      });
-      if (this.deps.writeTransaction) await this.deps.writeTransaction(persistRecall);
+      const persistRecall = () => {
+        interactiveModelSignal()?.throwIfAborted();
+        this.deps.repos.runtime.insertRecallEvent({
+          id: recallEventId,
+          namespaceId: this.deps.namespaceIdFromContext(context.namespace),
+          sessionId: request.sessionId,
+          episodeId: episode?.id,
+          turnId: request.turnId,
+          userId: context.userId,
+          query: request.query,
+          queryHash: stableHash(request.query),
+          queryId,
+          layers,
+          candidateMemoryIds,
+          userMemoryCandidateIds,
+          l1CandidateIds,
+          mergedSourceTurnIds: merged.mergedSourceTurnIds,
+          memberMemoryIdsBySourceTurnId: merged.membersBySourceTurnId,
+          injectedMemoryIds: sourceMemoryIds,
+          hitMemoryIds: hits.flatMap((hit) => hit.memberMemoryIds ?? [hit.id]),
+          dropped,
+          outcome: "pending",
+          request: {
+            ...request,
+            ...(timeFilter ? { timeFilter } : {}),
+            recallEvidence: {
+              hits: injectedHits,
+              sections: injectedContext.sections
+            }
+          },
+          createdAt: nowIso()
+        });
+      };
+      if (this.deps.writeTransaction) await this.deps.writeTransaction(persistRecall, interactiveModelSignal());
       else persistRecall();
     }
 
@@ -2439,6 +2449,7 @@ export class RetrievalService {
   private async retrieveUserMemories(input: {
     userId: string;
     query: string;
+    identifierSource: string;
     queryVectorText: string;
     queryExtract: RetrievalQueryExtract | null;
     limit: number;
@@ -2446,16 +2457,19 @@ export class RetrievalService {
     budget?: {deadlineAt: number; rows: number};
   }): Promise<{ hits: RecallHit[]; memories: UserMemoryRecord[]; diagnostics: RecallRouteDiagnostic[] }> {
     const diagnostics: RecallRouteDiagnostic[] = [];
-    if (input.limit <= 0) return { hits: [], memories: [], diagnostics };
+    const budget = input.budget ?? { ...interactiveWorkBudget(CANDIDATE_TIMEOUT_MS), rows: 0 };
+    interactiveModelSignal()?.throwIfAborted();
+    if (input.limit <= 0 || Date.now() >= budget.deadlineAt) return { hits: [], memories: [], diagnostics };
     const compiled = compileRetrievalQuery(input.query, input.queryExtract, {
-      domain: this.retrievalTuningConfig().domain
+      domain: this.retrievalTuningConfig().domain,
+      identifierSource: input.identifierSource
     });
     const repo = this.deps.repos.userMemories;
     const queryVector = repo.hasRecallVectors(input.userId) ? await this.queryVector(input.queryVectorText) : undefined;
     const candidates = new Map<string, UserMemoryRecord>();
     const bestScoreById = new Map<string, number>();
-    const budget = input.budget ?? {deadlineAt: Date.now() + 5_000, rows: 0};
     for (const channel of ["fts", "pattern", "vec"] as const) {
+      interactiveModelSignal()?.throwIfAborted();
       if ((channel === "fts" && !compiled.ftsMatch) || (channel === "pattern" && !compiled.patternTerms.length) ||
         (channel === "vec" && !queryVector?.length)) continue;
       const started = Date.now();
@@ -2487,6 +2501,7 @@ export class RetrievalService {
         }
       }
       for (let round = 0; round < 128; round++) {
+        interactiveModelSignal()?.throwIfAborted();
         if (Date.now() >= budget.deadlineAt) { diagnostic.stopReason = "deadline"; break; }
         if (budget.rows >= 10_000) { diagnostic.stopReason = "work_budget_limited"; break; }
         const take = Math.max(1, Math.min(256, input.limit, 10_000 - budget.rows));
@@ -2501,6 +2516,7 @@ export class RetrievalService {
             : channel === "pattern" ? repo.searchPatternIds(input.userId, compiled.patternTerms, take + 1, options)
             : repo.searchVectorIds(input.userId, queryVector!, take, undefined, options);
         } catch { diagnostic.stopReason = "error"; break; }
+        interactiveModelSignal()?.throwIfAborted();
         diagnostic.rounds++;
         if (!window) hasMore = batch.length > take;
         else if (batch.length >= take && window.length > take) hasMore = true;
@@ -2552,6 +2568,7 @@ export class RetrievalService {
     userId: string;
     projectId?: string | null;
     query: string;
+    identifierSource: string;
     queryVectorText: string;
     queryExtract: RetrievalQueryExtract | null;
     layers: MemoryLayer[];
@@ -2567,31 +2584,35 @@ export class RetrievalService {
     const queries = this.deps.queryRewriteEnabled() ? await this.planQueryRewrite(input.query) : [input.query];
     const planned = queries.length ? queries : [input.query];
     const vectors = new Map<string, Promise<number[] | undefined>>();
-    let deadlineAt: number | undefined;
+    let budget: ReturnType<typeof interactiveWorkBudget> | undefined;
     const usage = {rows: 0, metadataRows: 0};
     let expansion = 0;
     const runQuery = async (query: string, extra: number): Promise<SearchMemoryOutput> => {
+      interactiveModelSignal()?.throwIfAborted();
       const original = query === input.query;
       const queryVectorText = original ? input.queryVectorText : query;
       const queryExtract = original ? input.queryExtract : null;
       const tuning = {...config, tier2TopK: config.tier2TopK + extra};
-      const compiledQuery = compileRetrievalQuery(query, queryExtract, {domain: config.domain});
+      const compiledQuery = compileRetrievalQuery(query, queryExtract, {
+        domain: config.domain, identifierSource: input.identifierSource
+      });
       const hasVectorCandidates = this.candidatePool.hasRetrievalVectorCandidates({
         userId: input.userId, layers: input.layers, tags: input.tags, projectId: input.projectId
       });
       if (hasVectorCandidates && !vectors.has(queryVectorText)) vectors.set(queryVectorText, this.queryVector(queryVectorText));
       const queryVector = hasVectorCandidates ? await vectors.get(queryVectorText) : undefined;
-      deadlineAt ??= Date.now() + 5_000;
+      budget ??= interactiveWorkBudget(CANDIDATE_TIMEOUT_MS);
       const candidatePool = await this.candidatePool.indexedRetrievalCandidatePool({
         userId: input.userId, compiledQuery, queryVector, layers: input.layers,
         projectId: input.projectId, tags: input.tags, targetSkillId: input.targetSkillId,
         currentAgentId: input.currentAgentId, excludeTraceRawTurnIds: input.excludeTraceRawTurnIds,
-        budget: {deadlineAt, usage}, config: tuning
+        budget: {...budget, usage}, config: tuning
       });
+      interactiveModelSignal()?.throwIfAborted();
       const memories = candidatePool.memories;
       return {memories, diagnostics: candidatePool.diagnostics,
         retrieval: memories.length ? retrievePluginMemories({
-          query, queryVector, queryExtract, memories, layers: input.layers,
+          query, compiledQuery, queryVector, queryExtract, memories, layers: input.layers,
           limit: input.limit + extra, mode: input.mode,
           excludeTraceRawTurnIds: input.excludeTraceRawTurnIds, targetSkillId: input.targetSkillId,
           channelScoresByMemory: candidatePool.channelScoresByMemory, config: tuning
@@ -2599,6 +2620,7 @@ export class RetrievalService {
     };
     const run = async (): Promise<SearchMemoryOutput> => {
       const outputs = await Promise.all(planned.map(query => runQuery(query, expansion)));
+      interactiveModelSignal()?.throwIfAborted();
       const allMemories = uniqMemories(outputs.flatMap(output => output.memories));
       const scores = new Map<string, SeededChannelScores>();
       for (const output of outputs) for (const hit of output.retrieval.hits) scores.set(hit.id, {fts: hit.score});
@@ -2618,12 +2640,18 @@ export class RetrievalService {
         });
         return {...output.retrieval, hits};
       });
-      return {
+      const output: SearchMemoryOutput = {
         retrieval: outputs.length === 1 ? retrievals[0]! : mergeRetrievalResults(retrievals, input.limit + expansion, QUERY_REWRITE_RRF_CONSTANT, QUERY_REWRITE_PER_QUERY_MIN_KEEP),
         memories: uniqMemories([...dedup.memories, ...allMemories.filter(memory => !dedup.memoryIdByMemoryId.has(memory.id))]),
         diagnostics: outputs.flatMap(output => output.diagnostics ?? []),
-        refill: Date.now() < (deadlineAt ?? Infinity) && expansion < 200 ? async missing => {expansion += Math.max(1, missing); return run();} : undefined
+        refill: Date.now() < (budget?.deadlineAt ?? Infinity) && expansion < 200 ? async missing => {
+          interactiveModelSignal()?.throwIfAborted();
+          if (budget && Date.now() >= budget.deadlineAt) return { ...output, refill: undefined };
+          expansion += Math.max(1, missing);
+          return run();
+        } : undefined
       };
+      return output;
     };
     return run();
   }
@@ -2708,6 +2736,7 @@ export class RetrievalService {
       try {
         result = await completeFilter(filterLlm, usesSummaryLlm);
       } catch (primaryError) {
+        interactiveModelSignal()?.throwIfAborted();
         if (isCreditModelError(primaryError)) throw primaryError;
         const evolutionFallback = usesSummaryLlm &&
           this.deps.skillLlm.isConfigured() &&
@@ -2775,6 +2804,7 @@ export class RetrievalService {
         status: kept.length === hits.length ? ["llm_filter:llm_kept_all"] : ["llm_filter:llm_filtered"]
       };
     } catch (error) {
+      interactiveModelSignal()?.throwIfAborted();
       if (isCreditModelError(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: `${RETRIEVAL_FILTER_PROMPT.id}.v${RETRIEVAL_FILTER_PROMPT.version}`,
@@ -2827,6 +2857,7 @@ export class RetrievalService {
       });
       return [raw];
     } catch (error) {
+      interactiveModelSignal()?.throwIfAborted();
       if (isCreditModelError(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: "retrieval.query_rewrite.v1",
@@ -2889,6 +2920,7 @@ export class RetrievalService {
         ...(timeFilter ? { timeFilter } : {})
       };
     } catch (error) {
+      interactiveModelSignal()?.throwIfAborted();
       if (isCreditModelError(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: `${RETRIEVAL_QUERY_EXTRACT_PROMPT.id}.v${RETRIEVAL_QUERY_EXTRACT_PROMPT.version}`,
@@ -3008,8 +3040,12 @@ export class RetrievalService {
 
   async queryVector(query: string): Promise<number[] | undefined> {
     try {
-      return await this.deps.withTimeout(this.deps.embedder.embedOne(query, "query"), QUERY_VECTOR_TIMEOUT_MS);
+      const embed = () => this.deps.embedder.embedOne(query, "query");
+      return await (interactiveModelSignal()
+        ? withInteractiveModelTimeout(embed, QUERY_VECTOR_TIMEOUT_MS)
+        : this.deps.withTimeout(embed(), QUERY_VECTOR_TIMEOUT_MS));
     } catch (error) {
+      interactiveModelSignal()?.throwIfAborted();
       if (isCreditModelError(error)) throw error;
       pipelineLogger.warn("fallback.used", {
         operation: "retrieval.query_embedding",

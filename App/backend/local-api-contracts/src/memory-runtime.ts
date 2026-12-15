@@ -1131,6 +1131,7 @@ export const ApiErrorCodeSchema = z.enum([
   "rate_limited",
   "internal",
   "memory_layer_unavailable",
+  "memory_retrieval_deadline_exceeded",
   "memory_starting",
   "memory_upgrading",
   "memory_scan_upgrade_required",

@@ -4,6 +4,7 @@ import { openCodeGoLlmHeaders } from "./opencode-go.js";
 import { MEMORY_SUMMARY_MAX_TOKENS, type LlmConfig } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
 import { resolveMemoryAgentRegion } from "./agent-region.js";
+import { interactiveModelSignal } from "./request-scope.js";
 import { bearer, isCreditModelError, ModelHttpError, postJsonWithRetry, trimTrailingSlash } from "./http.js";
 import {
   HttpByokTokenUsageRecorder,
@@ -202,7 +203,8 @@ class HttpLlmClient implements LlmClient {
     options: LlmCompletionOptions
   ): Promise<T> {
     let lastError: unknown;
-    let malformedRetriesRemaining = Math.max(0, this.config.malformedRetries);
+    const malformedRetries = Math.max(0, this.config.malformedRetries);
+    let malformedRetriesRemaining = interactiveModelSignal() ? Math.min(1, malformedRetries) : malformedRetries;
     let lengthRetryUsed = false;
     let previousWasTruncated = false;
     let previousRetryWasCapped = false;

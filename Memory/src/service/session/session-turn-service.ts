@@ -1,3 +1,4 @@
+import { interactiveModelSignal } from "../../model/request-scope.js";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
 import { turnMigrationMemoryIds } from "../../storage/memory-relations.js";
@@ -1616,9 +1617,10 @@ export class SessionTurnService {
     });
     const [routeProposal, search] = await Promise.all([routeProposalPromise, searchPromise]);
     await this.writeTransaction(() => {
+      interactiveModelSignal()?.throwIfAborted();
       this.persistTurnStartRouteProposal(search.searchEventId, routeProposal);
       this.deps.repos.runtime.touchSession(session.id, nowIso());
-    });
+    }, interactiveModelSignal());
     const contextPacketId = turnContextPacketId(
       session.id,
       routeProposal.baseEpisodeId,

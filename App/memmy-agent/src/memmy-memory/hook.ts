@@ -316,7 +316,7 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
             sessionId,
             query: userText || "(conversation continued)",
             layers: this.options.retrievalLayers ?? undefined,
-          }), { signal });
+          }), { signal, timeoutMs: turn.deadline - performance.now() });
           signal.throwIfAborted();
           this.assertCurrentTurn(turn);
           turn.recallApplied = this.injectMemoryContext(messages, response?.injectedContext, memoryTurnContext);
