@@ -2074,3 +2074,27 @@ function createQueryRewriteLlm(
     }
   };
 }
+
+it("preserves the request tail and asks the joint ranker for one source per applicable claim", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const config = LEGACY_TEST_CONFIG;
+  const { db, service } = createTestService({
+    llm: createRankedRetrievalFilterLlm(calls, [2]),
+    embedder: createCapturingEmbedder([]),
+    config: { ...config, algorithm: { ...config.algorithm, retrieval: {
+      ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1
+    } } }
+  });
+  try {
+    const result = await service.rankProjectRecall({}, "Fix imports. " + "描述🙂 ".repeat(1800) + "Follow team conventions.",
+      ["[LOCAL L1 trace] old imports", "[PROJECT DECISIONS] use absolute imports"]);
+    expect(calls).toHaveLength(1);
+    const { messages } = calls[0]!;
+    expect(messages[0]!.content).toContain("one best source");
+    expect(messages[0]!.content).toContain("superseded rules");
+    expect(messages[1]!.content).toContain("QUERY: Fix imports.");
+    expect(messages[1]!.content).toContain("Follow team conventions.");
+    expect(messages[1]!.content).not.toContain("�");
+    expect(result.indices).toEqual([1]);
+  } finally { db.close(); }
+});
