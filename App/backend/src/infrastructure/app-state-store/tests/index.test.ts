@@ -124,6 +124,7 @@ describe("app state store migrations", () => {
     const secondMigrations = getAppliedMigrationNames(secondStore.db);
     const settings = secondStore.repositories.bootstrap.getAppSettings();
     const agentSources = secondStore.repositories.agentSources.listSources();
+    const pluginColumns = secondStore.db.prepare("PRAGMA table_info(installed_plugins)").all().map(row => row.name);
     secondStore.close();
 
     expect(onboarding).toMatchObject({
@@ -138,6 +139,7 @@ describe("app state store migrations", () => {
     expect(agentSources).toEqual([]);
     expect(firstMigrations).toEqual(expectedMigrations);
     expect(secondMigrations).toEqual(firstMigrations);
+    expect(pluginColumns).toEqual(expect.arrayContaining(["native_execution_allowed", "registry_origin", "desired_enabled"]));
   });
 
   it("preserves the authenticated account when upgrading the legacy 0007 database", () => {

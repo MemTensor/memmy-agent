@@ -5,7 +5,10 @@ import { WebSocketChannel } from "../../../src/integrations/channels/websocket.j
 
 vi.mock("../../../src/tools/computer-history/mac/computer-history-api.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../../src/tools/computer-history/mac/computer-history-api.js")>(),
-  getComputerHistoryDemoService: () => ({ restoreObservationOnLaunch: vi.fn(async () => undefined) }),
+  getComputerHistoryDemoService: () => ({
+    startHistoryMaintenance: vi.fn(),
+    restoreObservationOnLaunch: vi.fn(async () => undefined),
+  }),
 }));
 
 const local = { remoteAddress: "127.0.0.1" };

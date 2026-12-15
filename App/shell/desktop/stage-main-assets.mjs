@@ -9,6 +9,8 @@ export function stageMainAssets(root = import.meta.dirname) {
   copyFileSync(join(root, 'src', 'main', 'computer-use-surface.html'),
     join(main, 'computer-use-surface.html'));
   copyFileSync(join(root, 'build', 'MemmyWindowsRuntimeOwnership.ps1'), join(main, 'MemmyWindowsRuntimeOwnership.ps1'));
+  copyFileSync(join(root, 'src', 'main', 'external-browser-extension-manager-win.ps1'),
+    join(main, 'external-browser-extension-manager-win.ps1'));
   copyFileSync(join(root, 'build', 'icon.png'), join(main, 'browser-extension-drag-icon.png'));
   // The project CLI imports only Node built-ins, so its compiled file is the whole command.
   const cli = join(root, 'dist', 'cli');

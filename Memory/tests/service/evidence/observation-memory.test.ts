@@ -174,9 +174,22 @@ describe("History meaningful-memory processing", () => {
   });
 
   it("skips incidental activity without causing repeated source upload or recall", async () => {
-    const { service, db } = createTestService({ llm: model(() => ({ keep: false, reason: "Only incidental window switching was observed." })) });
+    const extract = vi.fn(() => ({ keep: false, reason: "Only incidental window switching was observed." }));
+    const { service, db } = createTestService({ llm: model(extract) });
     const row = service.syncExternalEvidence(evidence);
-    await runWorkerRounds(service, 2);
+    const rollup = { ...evidence, sourceRecordId: "window-6h-summary", parentSourceRecordIds: [evidence.sourceRecordId],
+      revision: "2026-10-09T12:00:00.000Z" };
+    service.syncExternalEvidence(rollup);
+    const request = { source: evidence.source, namespace, sourceRecordIds: [evidence.sourceRecordId, rollup.sourceRecordId], includeL1Summary: true };
+    const results = () => service.externalEvidenceStatus(request).evidence;
+    expect(results().map(item => item.skippedSummaryRevision)).toEqual([undefined, undefined]);
+    await service.runWorkerOnce(1, { targetMemoryIds: [row.id] });
+    expect(results().map(item => item.skippedSummaryRevision)).toEqual([evidence.revision, undefined]);
+    await runWorkerRounds(service, 3);
+    expect(results().map(item => item.skippedSummaryRevision)).toEqual([evidence.revision, rollup.revision]);
+    expect(results().every(item => item.l1Summary === undefined)).toBe(true);
+    expect(extract).toHaveBeenCalledTimes(2);
+    expect(service.externalEvidenceStatus({ ...request, includeL1Summary: false }).evidence[0]).not.toHaveProperty("skippedSummaryRevision");
     const repos = new Repositories(db.db), saved = repos.memories.get(row.id)!;
     expect(saved.status).toBe("archived");
     expect(saved.memoryValue).toBe("");
@@ -339,13 +352,65 @@ describe("History meaningful-memory processing", () => {
     expect(repos.memories.get(row.id)?.memoryValue).toContain("## Blockers and open questions");
   });
 
+  it.each(["processed", "skipped"])("reports a known empty parent set for a %s six-hour record", async terminal => {
+    const { service, db } = createTestService({ llm: model(input => terminal === "processed"
+      ? semantic(input) : { keep: false, reason: "Incidental activity." }) });
+    const rollup = { ...evidence, sourceRecordId: "2026-10-09T06-00-00-6h-summary" };
+    const { id } = service.syncExternalEvidence(rollup);
+    const request = { source: evidence.source, namespace, includeL1Summary: true, sourceRecordIds: [rollup.sourceRecordId] };
+    const status = () => service.externalEvidenceStatus(request).evidence[0]!;
+    expect(status()).not.toHaveProperty("parentRevisions");
+    await runWorkerRounds(service, 3);
+    expect(status()).toHaveProperty(terminal === "processed" ? "l1Summary" : "skippedSummaryRevision");
+    expect(status().parentRevisions).toEqual([]);
+
+    // Older stored observations can lack membership information entirely.
+    const repos = new Repositories(db.db);
+    const saved = repos.memories.getIncludingDeleted(id)!;
+    const origin = { ...saved.properties.internal_info.external_evidence as Record<string, unknown> };
+    delete origin.parentSourceRecordIds;
+    repos.memories.update({ ...saved, properties: { ...saved.properties, internal_info: {
+      ...saved.properties.internal_info, external_evidence: origin } } });
+    expect(status()).not.toHaveProperty("parentRevisions");
+  });
+
+  it("returns each window's processed L1 summary without scheduling more extraction", async () => {
+    const calls: boolean[] = [];
+    const { service } = createTestService({ llm: model((input) => {
+      calls.push(input.aggregate);
+      return { ...(semantic(input) as object), title: input.aggregate ? "Window title" : "Segment title", summary: input.aggregate ? "Six-hour approval review." : "Ten-minute approval review." };
+    }) });
+    const parent = service.syncExternalEvidence(evidence);
+    const rollup = { ...evidence, sourceRecordId: "window-6h-summary", content: "Six-hour window.",
+      parentSourceRecordIds: [evidence.sourceRecordId] };
+    const child = service.syncExternalEvidence(rollup);
+    const request = { source: evidence.source, namespace, sourceRecordIds: [rollup.sourceRecordId, evidence.sourceRecordId], includeL1Summary: true };
+    const status = () => service.externalEvidenceStatus(request).evidence;
+    expect(status().map((row) => row.l1Summary)).toEqual([undefined, undefined]);
+    await service.runWorkerOnce(10, { targetMemoryIds: [parent.id] });
+    expect(status().map((row) => row.l1Summary?.text)).toEqual([undefined, "Ten-minute approval review."]);
+    await runWorkerRounds(service, 3);
+    expect(status()).toMatchObject([
+      { id: child.id, parentRevisions: [[evidence.sourceRecordId, evidence.revision]], l1Summary: { revision: rollup.revision, title: "Window title", text: "Six-hour approval review." } },
+      { id: parent.id, l1Summary: { revision: evidence.revision, title: "Segment title", text: "Ten-minute approval review." } },
+    ]);
+    expect(status()[1]).not.toHaveProperty("parentRevisions");
+    for (const flag of [false, undefined, "false"]) {
+      expect(service.externalEvidenceStatus({ ...request, includeL1Summary: flag as boolean }).evidence[0]).not.toHaveProperty("l1Summary");
+    }
+    expect(service.externalEvidenceStatus({ ...request, namespace: { ...namespace, projectId: "another-project" } }).evidence[0]).not.toHaveProperty("l1Summary");
+    await runWorkerRounds(service, 2);
+    expect(calls).toEqual([false, true]);
+  });
+
   it("consolidates processed parents and invalidates derived memory when a parent changes", async () => {
     const inputs: Input[] = [];
     const { service, db } = createTestService({ llm: model((input) => { inputs.push(input); return semantic(input); }) });
     const first = service.syncExternalEvidence(evidence);
     await runWorkerRounds(service, 2);
-    const derived = service.syncExternalEvidence({ ...evidence, sourceRecordId: "2026-10-09T06-00-00-6h-summary",
-      content: "Six hours of activity in the task app.", parentSourceRecordIds: [evidence.sourceRecordId] });
+    const rollup = { ...evidence, sourceRecordId: "2026-10-09T06-00-00-6h-summary",
+      content: "Six hours of activity in the task app.", parentSourceRecordIds: [evidence.sourceRecordId] };
+    const derived = service.syncExternalEvidence(rollup);
     await runWorkerRounds(service, 2);
     const aggregate = inputs.find((input) => input.aggregate)!;
     expect(aggregate.sources[1]?.content).toContain("The recording hardware purchase is awaiting approval.");
@@ -354,10 +419,19 @@ describe("History meaningful-memory processing", () => {
     expect(observationMemoryState(repos.memories.get(derived.id)!)?.status).toBe("processed");
     service.syncExternalEvidence({ ...evidence, revision: "2026-10-09T10:20:00.000Z", content: `${evidence.content} New pending follow-up.` });
     expect(observationMemoryState(repos.memories.get(derived.id)!)?.status).toBe("pending");
+    const revision = "2026-10-09T10:20:01.000Z";
+    service.syncExternalEvidence({ ...rollup, revision });
+    const status = () => service.externalEvidenceStatus({ source: evidence.source, namespace, includeL1Summary: true,
+      sourceRecordIds: [rollup.sourceRecordId] }).evidence[0]?.l1Summary;
+    expect(status()).toBeUndefined();
     expect(repos.memories.hasVector(derived.id, "vec_summary")).toBe(false);
     await service.runWorkerOnce(10, { targetMemoryIds: [first.id] });
     await runWorkerRounds(service, 3);
     expect(observationMemoryState(repos.memories.get(derived.id)!)?.status).toBe("processed");
+    expect(status()?.revision).toBe(revision);
+    const [row] = service.externalEvidenceStatus({ source: evidence.source, namespace, includeL1Summary: true,
+      sourceRecordIds: [rollup.sourceRecordId] }).evidence;
+    expect(row?.parentRevisions).toEqual([[evidence.sourceRecordId, "2026-10-09T10:20:00.000Z"]]);
     service.deleteMemory(first.id, { namespace });
     expect(repos.memories.get(derived.id)).toBeUndefined();
   });
@@ -393,6 +467,44 @@ describe("History meaningful-memory processing", () => {
     expect(service.memoryProcessingStatus([row.id]).items[0]).toMatchObject({ state: "embedding_pending", activeJobId: newerJob.id });
     await service.runWorkerOnce(1);
     expect(service.memoryProcessingStatus([row.id]).items[0]?.state).toBe("ready");
+  });
+
+  it("rebuilds a CH rollup from surviving parents while keeping explicitly deleted rollups dead", () => {
+    const { service, db } = createTestService({ llm: model() });
+    const surviving = { ...evidence, sourceRecordId: "surviving-10min-summary" };
+    service.syncExternalEvidence(evidence);
+    service.syncExternalEvidence(surviving);
+    const aggregate = { ...evidence, sourceRecordId: "window-6h-summary", provenance: { summaryWindow: "6h" },
+      parentSourceRecordIds: [evidence.sourceRecordId, surviving.sourceRecordId] };
+    const previous = service.syncExternalEvidence(aggregate);
+    const revision = "2026-10-09T12:00:00.000Z";
+    service.syncExternalEvidence({ ...evidence, action: "delete", revision });
+    expect(service.syncExternalEvidence({ ...aggregate, revision }).status).toBe("deleted");
+    const next = { ...aggregate, sourceRecordId: "replacement-6h-summary", revision, parentSourceRecordIds: [surviving.sourceRecordId] };
+    const fresh = service.syncExternalEvidence(next);
+    expect(fresh.status).toBe("activated");
+    expect(fresh.id).not.toBe(previous.id);
+    expect(new Repositories(db.db).memories.get(previous.id)).toBeUndefined();
+    service.syncExternalEvidence({ ...next, action: "delete" });
+    expect(service.syncExternalEvidence(next).status).toBe("deleted");
+  });
+
+  it("accepts a surviving skipped parent, and seals an explicit delete during aggregate invalidation", async () => {
+    const { service } = createTestService({ llm: model(() => ({ keep: false, reason: "Only switched windows." })) });
+    const sibling = { ...evidence, sourceRecordId: "skipped-10min-summary" };
+    const saved = service.syncExternalEvidence(sibling);
+    await service.runWorkerOnce(1, { targetMemoryIds: [saved.id] });
+    service.syncExternalEvidence(evidence);
+    const roll = { ...evidence, sourceRecordId: "aggregate-6h-summary", provenance: { summaryWindow: "6h" },
+      parentSourceRecordIds: [evidence.sourceRecordId, sibling.sourceRecordId] };
+    const sealed = { ...roll, sourceRecordId: "explicit-6h-summary" };
+    service.syncExternalEvidence(roll);
+    service.syncExternalEvidence(sealed);
+    service.syncExternalEvidence({ ...evidence, action: "delete" });
+    service.syncExternalEvidence({ ...sealed, action: "delete" });
+    const next = { ...roll, sourceRecordId: "replacement-6h-summary", revision: "2026-10-09T12:00:00.000Z", parentSourceRecordIds: [sibling.sourceRecordId] };
+    expect(service.syncExternalEvidence(next).status).toBe("activated");
+    expect(service.syncExternalEvidence({ ...next, sourceRecordId: sealed.sourceRecordId }).status).toBe("deleted");
   });
 
   it("defers missing parents without consuming attempts and never revives a deleted parent", async () => {

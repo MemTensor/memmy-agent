@@ -7,8 +7,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
+import { messageCatalogs } from "../../i18n/messages.js";
 import type { AgentQueuedMessage } from "../../state/agent-chat-slice.js";
+import { buildSentMessageTokenCatalog } from "../agent-command-palette.js";
 import { AgentQueuedMessageList, queuedComposerEditDecision, reorderQueuedMessageIds } from "../agent-queued-message-list.js";
+import { CommandTokenCatalogContext } from "../command-token.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -90,8 +93,9 @@ describe("AgentQueuedMessageList", () => {
   });
 
   function render(items: AgentQueuedMessage[], onReorder?: (orderedIds: string[]) => void): void {
+    const sentCatalog = buildSentMessageTokenCatalog([], (key) => messageCatalogs["zh-CN"][key]);
     act(() => root.render(
-      <I18nProvider language="zh-CN"><AgentQueuedMessageList
+      <I18nProvider language="zh-CN"><CommandTokenCatalogContext.Provider value={sentCatalog}><AgentQueuedMessageList
         items={items}
         label="Queued questions"
         removeLabel="Remove"
@@ -109,9 +113,17 @@ describe("AgentQueuedMessageList", () => {
         onEdit={onEdit}
         onSteer={onSteer}
         onReorder={onReorder}
-      /></I18nProvider>
+      /></CommandTokenCatalogContext.Provider></I18nProvider>
     ));
   }
+
+  it("keeps a queued Teach Mode reference styled without a live plugin entry", () => {
+    render([queued("teach", "$teach-mode 录制我接下来的电脑操作", "queued", [], { kind: "gui", channel: "websocket" }, "chat_composer")]);
+    const row = container.querySelector(".agent-queue-item");
+    expect(row?.querySelector(".command-token")?.textContent).toBe("录制教学并生成技能");
+    expect(row?.querySelector("svg.lucide-disc")).not.toBeNull();
+    expect(row?.querySelector(".agent-queue-item__text")?.textContent).not.toContain("$teach-mode");
+  });
 
   it("renders no empty panel and one remove action per queued row", () => {
     render([]);

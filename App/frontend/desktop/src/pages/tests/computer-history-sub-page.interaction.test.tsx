@@ -664,6 +664,39 @@ describe("ComputerHistorySubPage", () => {
     expect(onOpenMemory).toHaveBeenCalledExactlyOnceWith("memory-observation-1");
   });
 
+  it("keeps the processing hint until skipped, then shows the available description", async () => {
+    vi.useFakeTimers();
+    const base = { ...snapshot().histories[0]!, description: "Saved activity details." };
+    const getComputerHistory = vi.fn().mockResolvedValueOnce(snapshot({ histories: [{ ...base, summaryStatus: "pending" }] }))
+      .mockResolvedValue(snapshot({ histories: [{ ...base, summaryStatus: "skipped" }] }));
+    await renderWith(snapshot(), { getComputerHistory });
+    expect(container.querySelector(".ch-entry__summary")?.textContent).toBe(base.description);
+    expect(container.querySelector(".ch-entry__summary[role=status]")?.textContent).toContain("原始活动已保存，摘要正在整理或更新");
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(container.querySelector(".ch-entry__summary")?.textContent).toBe(base.description);
+    expect(container.querySelector(".ch-entry__summary[role=status]")).toBeNull();
+  });
+
+  it("renders each L1 verbatim and folds the segment when its closed rollup first appears", async () => {
+    vi.useFakeTimers();
+    const base = snapshot().histories[0]!;
+    const segment = { ...base, title: "分段原题", description: "分段的 L1 正文。", memoryId: "segment-l1" };
+    const rollup = { ...base, id: "window", sourceType: "rollup" as const, summaryWindow: "6h" as const,
+      coveredHistoryIds: [segment.id], title: "Six-hour review", description: "A distinct consolidated decision.", memoryId: "window-l1" };
+    const getComputerHistory = vi.fn().mockResolvedValueOnce(snapshot({ histories: [segment] }))
+      .mockResolvedValue(snapshot({ histories: [rollup, segment] }));
+    const onOpenMemory = vi.fn();
+    await renderWith(snapshot(), { getComputerHistory }, { onOpenMemory });
+    for (const row of [segment, rollup]) {
+      expect(container.querySelector(".ch-entry h3")?.textContent).toBe(row.title);
+      expect(container.querySelector(".ch-entry__summary")?.textContent).toBe(row.description);
+      expect(container.querySelectorAll(".ch-entry h3")).toHaveLength(1);
+      act(() => container.querySelector<HTMLButtonElement>(`[aria-label="在记忆中查看${row.title}"]`)!.click());
+      expect(onOpenMemory).toHaveBeenLastCalledWith(row.memoryId);
+      await act(async () => vi.advanceTimersByTimeAsync(5000));
+    }
+  });
+
   it("lets a user exclude an installed application from History", async () => {
     const saved = { observation: {
       defaultApplicationBehavior: "observe" as const, defaultURLBehavior: "observe" as const,
