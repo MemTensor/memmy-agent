@@ -1309,9 +1309,10 @@ func historySamplingTick(expectedSession: UInt64? = nil) {
   emitEvent(kind: "sampling.changed", application: application, extra: [:])
 }
 
-public func startHistoryRecorder(output: @escaping (String) -> Void) throws {
+public func startHistoryRecorder(shared: Bool = false, output: @escaping (String) -> Void) throws {
   guard !historyRecording else { throw NSError(domain: "MemmyComputerHistory", code: 1,
     userInfo: [NSLocalizedDescriptionKey: "Computer History is already recording."]) }
+  setHistoryForegroundScope(history: !shared, teach: "")
   enrichmentQueue.setSpecific(key: enrichmentQueueKey, value: true)
   // Input events enrich History; AX notifications and sampling work without them.
   let tap = CGPreflightListenEventAccess() ? CGEvent.tapCreate(

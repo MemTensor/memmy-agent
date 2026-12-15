@@ -70,7 +70,7 @@ describe("content-free recorder health", () => {
       { type: "recorder.diagnostic", code: "Private data", timestamp: "2026-10-09T12:00:00Z" },
       { type: "recorder.diagnostic", code: "heartbeat", timestamp: "invalid" },
       { type: "recorder.diagnostic", code: "ax_snapshot_ready", timestamp: "2026-10-09T12:00:00Z" },
-      { type: "recorder.diagnostic", code: "privacy_unknown", timestamp: "2026-10-09T12:00:00Z", count: 1 },
+      { type: "recorder.diagnostic", code: "privacy_unknown", timestamp: "2026-10-09T12:00:00Z", count: -1 },
       { type: "recorder.diagnostic", code: "enrichment_backlog", timestamp: "2026-10-09T12:00:00Z", count: 0 }]) {
       assert.equal(nativeRecorderDiagnostic(value), null);
     }
@@ -97,11 +97,11 @@ describe("content-free recorder health", () => {
     assert.equal(vi.getTimerCount(), 0);
   });
 
-  test("retains content-free historical capture issues separately from human actions", async () => {
+  test.each(["observer_unavailable", "privacy_unknown"])("preserves %s separately from malformed data and human actions", async (code) => {
     const app = { name: "Synthetic Notes", bundleIdentifier: "com.example.Notes" };
     fixture.lines = [
       JSON.stringify({ type: "recorder.diagnostic", code: "heartbeat", timestamp: "2026-10-09T12:00:00Z", text: "Private diagnostic" }),
-      JSON.stringify({ type: "recorder.diagnostic", code: "observer_unavailable", timestamp: "2026-10-09T12:00:00Z", count: 2, url: "https://private.invalid" }),
+      JSON.stringify({ type: "recorder.diagnostic", code, timestamp: "2026-10-09T12:00:00Z", count: 2, url: "https://private.invalid" }),
       "Malformed Private helper data",
       JSON.stringify({ kind: "mouse.click", app, mouse: { target: { role: "AXButton", title: "Allowed control" } } }),
     ];
@@ -111,18 +111,15 @@ describe("content-free recorder health", () => {
     await run(["node", "synthetic", "--out", output, "--no-screenshots"]);
     const signals = logs.mock.calls.filter(([line]) => String(line).startsWith("[recorder-health] "))
       .map(([line]) => JSON.parse(String(line).slice("[recorder-health] ".length)));
-    assert.deepEqual(signals.find((signal) => signal.code === "observer_unavailable"), {
-      code: "observer_unavailable", timestamp: "2026-10-09T12:00:00.000Z", count: 2,
-    });
-    assert.ok(signals.some((signal) => signal.code === "helper_parse_error"));
+    const issue = { code, timestamp: "2026-10-09T12:00:00.000Z", count: 2 };
+    assert.deepEqual(signals.find((signal) => signal.code === code), issue);
+    assert.deepEqual(signals.filter((signal) => signal.code === "helper_parse_error").map((signal) => signal.count), [1]);
     assert.ok(signals.some((signal) => signal.code === "event_recorded"));
     assert.doesNotMatch(JSON.stringify(signals), /Private|private\.invalid|Synthetic Notes|Allowed control/u);
     const raw = fs.readFileSync(output, "utf8");
     const persistedEvents = raw.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
     assert.doesNotMatch(JSON.stringify(persistedEvents), /recorder\.diagnostic|private\.invalid|Private data|Private target|Malformed Private/u);
-    assert.deepEqual(persistedEvents.find((event) => event.code === "observer_unavailable"), {
-      recordType: "capture_health", code: "observer_unavailable", timestamp: "2026-10-09T12:00:00.000Z", count: 2,
-    });
+    assert.deepEqual(persistedEvents.find((event) => event.code === code), { recordType: "capture_health", ...issue });
     assert.ok(!persistedEvents.some((event) => event.code === "heartbeat" || event.code === "event_recorded"));
     assert.match(raw, /Allowed control/u);
   });

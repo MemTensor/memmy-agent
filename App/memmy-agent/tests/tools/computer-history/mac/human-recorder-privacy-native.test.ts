@@ -11,8 +11,8 @@ const source = fs.readFileSync(fileURLToPath(new URL(
 )), "utf8");
 const swiftModuleCache = fs.mkdtempSync(path.join(os.tmpdir(), "recorder-privacy-swift-cache-"));
 afterAll(() => fs.rmSync(swiftModuleCache, { recursive: true, force: true }));
-function production(from: string, until: string): string {
-  return source.slice(source.indexOf(from), source.indexOf(until, source.indexOf(from)));
+function production(from: string, until: string, swift = source): string {
+  return swift.slice(swift.indexOf(from), swift.indexOf(until, swift.indexOf(from)));
 }
 function runSwift(body: string): Record<string, any> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "recorder-privacy-native-"));
@@ -100,13 +100,73 @@ func AXUIElementCreateApplication(_ pid: pid_t) -> AXUIElement {
   app.fields["mainWindow"] = current
   return app
 }
-let browserBundleIds: Set<String> = ["com.google.Chrome", "com.apple.Safari"]
+let browserBundleIds: Set<String> = ["com.google.Chrome", "com.microsoft.edgemac", "com.apple.Safari"]
 var pageUrl: String? = "https://public.example/"
 func browserPage(window: AXUIElement) -> (url: String?, title: String?) { (pageUrl, nil) }
 func quickPageUrl(_ window: AXUIElement) -> String? { nil }
 func address() -> AXUIElement { AXUIElement("AXTextField", title: "地址和搜索栏") }
 func normalToolbar() -> AXUIElement { AXUIElement("AXToolbar", children: [address(), AXUIElement("AXButton", title: "您")]) }
 `;
+
+test.runIf(process.platform === "darwin")("packaged recorder requires matching native browser controls and a normal window", () => {
+  const packaged = fs.readFileSync(fileURLToPath(new URL(
+    "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift", import.meta.url,
+  )), "utf8");
+  const result = runSwift(`${axFixture}
+${production("let privateWindowTitleMarkers", "struct FocusSnapshot", packaged)}
+${production("func currentWindow(", "func refreshFocusedElement(", packaged)}
+// Chrome and Edge 159 expose the same respective control IDs in regular and private windows.
+func control(_ role: String, _ id: String, _ title: String = "", _ children: [AXUIElement] = []) -> AXUIElement {
+  let element = AXUIElement(role, title: title, children: children)
+  element.fields["AXDOMIdentifier"] = id
+  if role == "AXButton" { element.fields["AXPopupValue"] = "menu" }
+  return element
+}
+func toolbar(_ children: [AXUIElement]) -> AXUIElement { control("AXToolbar", "view_1000", "", children) }
+let chromeAddress = AXUIElement("AXGroup", children: [control("AXTextField", "view_1012", "地址和搜索栏")])
+let edgeAddress = AXUIElement("AXGroup", children: [control("AXTextField", "view_1017", "地址和搜索栏")])
+let work = control("AXButton", "view_1018", "Work")
+let profile = control("AXButton", "view_1009", "用户配置 1 个人资料，请登录")
+let chrome = toolbar([chromeAddress, work])
+let edge = toolbar([edgeAddress, profile])
+var captured: [String: Bool] = [:]
+func check(_ name: String, _ children: [AXUIElement], edge: Bool = false, title: String? = nil) {
+  current = AXUIElement("AXWindow", title: title ?? (edge ? "Demo - Microsoft Edge" : "Demo - Google Chrome"), children: children)
+  let payload = currentWindow(pid: 1, bundleId: edge ? "com.microsoft.edgemac" : "com.google.Chrome").payload
+  captured[name] = payload["browser"] as? Bool == true && payload["privateBrowsing"] == nil && payload["privateBrowsingUnknown"] == nil
+}
+check("default", [toolbar([chromeAddress, control("AXButton", "view_1018", "您")])])
+check("legacy", [normalToolbar()])
+check("named", [chrome])
+check("edge", [edge], edge: true)
+check("incognitoTitle", [chrome], title: "Demo - Google Chrome（无痕）")
+check("inPrivateTitle", [edge], edge: true, title: "Demo - Microsoft Edge (InPrivate)")
+check("incognitoButton", [toolbar([chromeAddress, control("AXButton", "view_1018", "无痕模式")])])
+check("inPrivateButton", [toolbar([edgeAddress, control("AXButton", "view_1009", "InPrivate 浏览")])], edge: true)
+check("guest", [chrome], title: "Demo - Google Chrome（访客）")
+check("guestWithStaleProfile", [normalToolbar()], title: "Demo - Google Chrome（访客）")
+check("guestButton", [toolbar([edgeAddress, control("AXButton", "view_1009", "来宾个人资料")])], edge: true)
+let suffix = " - Google Chrome"
+let prefix = String(repeating: "A", count: 240 - suffix.count) + suffix
+check("truncated", [chrome], title: prefix + "（无痕）")
+check("missing", [toolbar([chromeAddress])])
+check("wrongButton", [toolbar([chromeAddress, control("AXButton", "view_1001", "Work")])])
+check("wrongAddress", [toolbar([edgeAddress, work])])
+check("nested", [toolbar([chromeAddress, AXUIElement("AXGroup", children: [work])])])
+check("page", [AXUIElement("AXWebArea", children: [chrome])])
+check("separate", [toolbar([chromeAddress]), toolbar([work])])
+let unreadable = AXUIElement("AXGroup")
+unreadable.childrenError = .cannotComplete
+check("partial", [toolbar([chromeAddress, work, unreadable])])
+print(String(data: try JSONSerialization.data(withJSONObject: captured), encoding: .utf8)!)
+`);
+  assert.deepEqual(result, {
+    default: true, legacy: true, named: true, edge: true,
+    incognitoTitle: false, inPrivateTitle: false, incognitoButton: false, inPrivateButton: false,
+    guest: false, guestWithStaleProfile: false, guestButton: false, truncated: false, missing: false, wrongButton: false, wrongAddress: false,
+    nested: false, page: false, separate: false, partial: false,
+  });
+}, 65_000);
 
 test.runIf(process.platform === "darwin")("native browser windows report their own page without a private-window classification", () => {
   const result = runSwift(`${axFixture}

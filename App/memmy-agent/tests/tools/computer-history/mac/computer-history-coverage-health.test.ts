@@ -390,9 +390,9 @@ describe("capture health protocol", () => {
     expect(status()).toMatchObject({ status: "degraded", issues: [{ code: `${kind}_unavailable`, count: 5 }] });
   });
 
-  it("recovers transient capture gaps after healthy events and ignores codes the recorder never sends", async () => {
-    active(); health("observer_ready"); health("ax_snapshot_budget_exceeded", 4); health("privacy_unknown", 50);
-    expect(status()).toMatchObject({ status: "degraded", issues: [{ code: "ax_snapshot_budget_exceeded", count: 4 }] });
+  it.each(["ax_snapshot_budget_exceeded", "privacy_unknown"])("recovers from %s after healthy events and ignores unsupported codes", async (code) => {
+    active(); health("observer_ready"); health(code, 4); health("unsupported_code", 50);
+    expect(status()).toMatchObject({ status: "degraded", issues: [{ code, count: 4 }] });
     await vi.advanceTimersByTimeAsync(1_000); health("event_recorded"); health("heartbeat");
     await vi.advanceTimersByTimeAsync(30_000);
     expect(status()).toMatchObject({ status: "healthy", issues: [] });

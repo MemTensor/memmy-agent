@@ -29,7 +29,7 @@ test.runIf(process.platform === "darwin").each([
   "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift",
 ])("recorder lifecycle and sampling survive an absent event tap: %s", (relativePath) => {
   const recorder = fs.readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
-  const lifecycle = recorder.slice(recorder.indexOf("var historyRunLoopSource:"));
+  const lifecycle = recorder.slice(recorder.indexOf("var historyRunLoopSource:"), recorder.indexOf("public func checkpointHistoryRecorder("));
   const result = runNative(`
 typealias CFRunLoopSource = Int
 enum NativeOption { case cgSessionEventTap, headInsertEventTap, listenOnly, commonModes }
@@ -69,9 +69,19 @@ struct Scheduler { func cancelPending() {} }
 let enrichmentScheduler = Scheduler()
 let emitLock = NSLock(), diagnosticLock = NSLock(), samplingLock = NSLock(), axStateLock = NSLock()
 var historyEventSink: ((String) -> Void)?, historySessionId: UInt64 = 0
+var historyNativeSessionId = "", historyNativeSequence: UInt64 = 0
+var historyScope: Bool?, challenge: String?
+func setHistoryForegroundScope(history: Bool, teach: String) {
+  precondition(teach.isEmpty)
+  historyScope = history
+}
+func emit(_ payload: [String: Any]) {
+  precondition(payload["kind"] as? String == "foreground.challenge")
+  challenge = payload["nonce"] as? String
+}
 func recorderSession() -> UInt64 { historySessionId }
 var eventTap: Int?, dragOrigin: Int?, lastScrollSampleAt: Date?
-var diagnosticLastAt: [String: Date] = [:], diagnosticCounts: [String: Int] = [:]
+var diagnosticLastAt: [String: Date] = [:], diagnosticCounts: [String: Int] = [:], diagnosticPendingAt: [String: Date] = [:]
 var pendingDiagnostics: [String: Int] = [:], pendingDiagnosticOrder: [String] = []
 var registeredObserverNotifications: Set<String> = []
 var observerNotificationAttemptAt: [String: Date] = [:], observerNotificationFailures: [String: Int] = [:]
@@ -80,9 +90,10 @@ var focusedNotificationsAvailable = false, enrichmentStateSession: UInt64?
 func resetAXSamplingCache() {}
 ${lifecycle}
 var cases: [[String: Any]] = []
-for (allowed, available) in [(false, true), (true, false), (true, true)] {
+for (allowed, available, shared) in [(false, true, true), (true, false, false), (true, true, true)] {
   monitoring = allowed; tapAvailable = available
-  try startHistoryRecorder { _ in }
+  historyScope = nil; challenge = nil
+  try startHistoryRecorder(shared: shared) { _ in }
   let session = recorderSession(), timer = historySamplingTimer!
   var duplicateRejected = false
   do { try startHistoryRecorder { _ in } } catch { duplicateRejected = true }
@@ -97,7 +108,8 @@ for (allowed, available) in [(false, true), (true, false), (true, true)] {
   historySamplingTick(expectedSession: session)
   NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
   stopHistoryRecorder()
-  cases.append(["sampled": sampled, "switched": switched, "duplicateRejected": duplicateRejected, "inputStatusAccurate": inputStatusAccurate,
+  let scopeReady = historyScope == !shared && challenge == (shared ? historyNativeSessionId : nil)
+  cases.append(["scopeReady": scopeReady, "sampled": sampled, "switched": switched, "duplicateRejected": duplicateRejected, "inputStatusAccurate": inputStatusAccurate,
     "stopped": !historyRecording && !timer.isValid && historyEventSink == nil && historyWorkspaceObserver == nil
       && eventTap == nil && attached.isEmpty && samples.count == count])
 }
@@ -107,7 +119,7 @@ print(String(data: try JSONSerialization.data(withJSONObject: ["cases": cases, "
   assert.equal(result.tapAttempts, 2);
   assert.deepEqual(result.tapEnables, [true, false]);
   assert.deepEqual(result.cases, Array.from({ length: 3 }, () => ({
-    sampled: true, switched: true, duplicateRejected: true, stopped: true, inputStatusAccurate: true,
+    scopeReady: true, sampled: true, switched: true, duplicateRejected: true, stopped: true, inputStatusAccurate: true,
   })));
 }, 65_000);
 
