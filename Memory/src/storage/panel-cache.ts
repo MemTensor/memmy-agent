@@ -5,7 +5,7 @@ import { memoryDisplayedSourceSql } from "./panel-source-sql.js";
 import { RAW_SOURCE_SQL } from "./memory-relations.js";
 import type { MemoryStatsRow } from "../types.js";
 /** Rebuildable presentation data. Source tables and their authorization remain authoritative. */
-export const PANEL_CACHE_VERSION = 5;
+export const PANEL_CACHE_VERSION = 4;
 export type PanelCachePart = "memories" | "logs" | "metrics" | "visibility";
 const cacheConnections = new WeakMap<Database.Database, Database.Database>();
 export function bindPanelCache(source: Database.Database, cache: Database.Database): void { cacheConnections.set(source,cache); }

@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { chmodSync, existsSync, renameSync, statSync } from "node:fs";
 import { installPanelCache, resetPanelCache } from "./panel-cache.js";
 import { packagedNativeBindingPath } from "./db.js";
+import { memoryDisplayedSourceSql } from "./panel-source-sql.js";
 
 export function openPanelCache(source: Database.Database, path: string): Database.Database {
   if(!source.readonly)throw new Error("Persistent panel cache requires a readonly source connection");
@@ -40,6 +41,25 @@ export function openPanelCache(source: Database.Database, path: string): Databas
     // This attachment inherits the source connection's readonly open mode.
     // All cross-database joins are reads; only the separate cache handle writes.
     source.prepare("ATTACH DATABASE ? AS panel").run(cachePath);
+    refreshLegacyWorkMemorySources(source, cache);
     return cache;
   } catch (error) { cache.close(); throw error; }
+}
+
+// Existing v4 facts predate the owning-session fallback. Reuse the normal memory
+// projection queue only when the displayed source would actually change.
+function refreshLegacyWorkMemorySources(source: Database.Database, cache: Database.Database): void {
+  const stale = source.prepare(`SELECT m.id FROM (
+      SELECT id, source FROM panel.panel_memory_facts
+      WHERE memory_layer='L1' AND session_id IS NOT NULL AND source IN ('unknown','memmy')
+    ) f JOIN memories m ON m.id=f.id
+    WHERE m.deleted_at IS NULL AND NULLIF(trim(m.app_id),'') IS NULL
+      AND json_extract(m.properties_json,'$.internal_info.memory_kind')='work_memory'
+      AND f.source <> ${memoryDisplayedSourceSql("NULL", "m")}`).pluck().all();
+  if (!stale.length) return;
+  cache.transaction(() => {
+    cache.prepare("INSERT OR IGNORE INTO panel_memory_dirty SELECT value,0 FROM json_each(?)").run(JSON.stringify(stale));
+    // Both snapshots include the memory source distribution.
+    cache.exec("DELETE FROM panel_statistics WHERE section IN ('overview','full')");
+  })();
 }

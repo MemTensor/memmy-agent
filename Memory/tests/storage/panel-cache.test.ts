@@ -34,6 +34,41 @@ describe("persistent panel projections", () => {
       expect(db.db.prepare("SELECT count(*) FROM memories").pluck().get()).toBe(3);
     } finally { db.close(); }
   });
+  it("refreshes only stale Work Memory sources when reopening a v4 cache", () => {
+    const root = mkdtempSync(join(tmpdir(), "panel-work-memory-")), path = join(root, "memory.sqlite");
+    const db = new MemoryDb({ path });
+    let reader = openCacheFixture(path);
+    try {
+      new Repositories(db.db).runtime.createSession({ id: "session_1", userId: "owner", source: "cursor",
+        profileId: "default", status: "open", meta: {}, openedAt: now, updatedAt: now });
+      const work = { internal_info: { memory_kind: "work_memory" } };
+      addMemory(db, "legacy", work);
+      addMemory(db, "explicit", work);
+      addMemory(db, "other-user", work);
+      addMemory(db, "ordinary");
+      db.db.exec(`UPDATE memories SET session_id='session_1';
+        UPDATE memories SET info_json='{"source":"unknown"}' WHERE id='explicit';
+        UPDATE memories SET user_id='another' WHERE id='other-user'`);
+      log(db, "preserved");
+      reader.prepare(["memories", "logs", "metrics"]);
+      reader.cache.exec(`UPDATE panel_cache_meta SET version=4;
+        UPDATE panel_memory_facts SET source='unknown' WHERE id='legacy';
+        INSERT INTO panel_statistics VALUES('overview','cached','{}')`);
+      const cached = () => ["panel_memory_facts", "panel_log_facts", "panel_log_metrics", "panel_sync_state"]
+        .map(table => reader.cache.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+      const before = cached();
+      reader.close();
+      reader = openCacheFixture(path);
+      expect(cached()).toEqual(before);
+      expect(reader.cache.prepare("SELECT id FROM panel_memory_dirty").pluck().all()).toEqual(["legacy"]);
+      expect(reader.cache.prepare("SELECT count(*) FROM panel_statistics WHERE section='overview'").pluck().get()).toBe(0);
+      reader.prepare(["memories"]);
+      expect(reader.cache.prepare("SELECT id FROM panel_memory_facts WHERE source='cursor'").pluck().all()).toEqual(["legacy"]);
+      reader.close();
+      reader = openCacheFixture(path);
+      expect(reader.cache.prepare("SELECT count(*) FROM panel_memory_dirty").pluck().get()).toBe(0);
+    } finally { reader.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
   it("resumes committed batches after reopening and keeps source facts unchanged", () => {
     const root=mkdtempSync(join(tmpdir(),"panel-cache-resume-")),path=join(root,"memory.sqlite");
     const db=new MemoryDb({path});let reader=openCacheFixture(path);
