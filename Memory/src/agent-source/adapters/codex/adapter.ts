@@ -75,7 +75,7 @@ export function createCodexSourceAdapter(deps: CreateCodexSourceAdapterDeps = {}
 
         for await (const rawMessage of readSessionFile(
           session.sessionFilePath,
-          options,
+          { ...options, sourceRoot: sessionsRoot },
           readCodexRollout(session.sessionFilePath, options.signal),
           remainingMessageCapacity(options.maxMessages, emittedMessages)
         )) {

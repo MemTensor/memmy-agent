@@ -839,6 +839,36 @@ describe("standalone Agent source executor", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each([
+    ["pi", "PI_CODING_AGENT_DIR", "sessions"],
+    ["codex", "CODEX_HOME", "sessions"],
+    ["qwenwork", "QWENWORK_CONFIG_DIR", "projects"],
+    ["hermes", "HERMES_HOME", "sessions"]
+  ] as const)("stops reading when %s loses access to the session root", async (sourceId, variable, directory) => {
+    const root = tempRoot();
+    vi.stubEnv(variable, root);
+    const sessions = join(root, directory);
+    mkdirSync(sessions);
+    for (const id of [1, 2, 3]) writeFileSync(join(sessions, `rollout-${id}.jsonl`), "{}\n");
+    const failed = vi.fn();
+    const reads: number[] = [];
+    const input = createBuiltinSourceRegistry().require(sourceId).scan({
+      sessionFiles: { begin: vi.fn(), finish: vi.fn(), failed },
+      onProgress(progress) {
+        if (progress.phase !== "read") return;
+        reads.push(progress.current);
+        if (progress.current === 1) chmodSync(sessions, 0o000);
+      }
+    });
+    try {
+      await expect(input[Symbol.asyncIterator]().next()).rejects.toMatchObject({ code: "EACCES", path: sessions });
+      expect(reads).toEqual([0, 1]);
+      expect(failed).not.toHaveBeenCalled();
+    } finally {
+      chmodSync(sessions, 0o700);
+    }
+  });
+
   it.each(["detect", "reader", "prepare", "ingest"] as const)("isolates a source failure during %s while other sources publish their progress", async phase => {
     const fixture = createMemoryServiceFixture();
     const { root, service, db } = fixture.createTestService();

@@ -77,7 +77,7 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
 
         const remaining = remainingMessageCapacity(options.maxMessages, emittedMessages);
         const iterable = target.kind === "jsonl"
-          ? readSessionFile(target.session.sessionFilePath, options, streamJsonlMessages(target.session, options.signal), remaining)
+          ? readSessionFile(target.session.sessionFilePath, { ...options, sourceRoot: join(rootDirectory, "sessions") }, streamJsonlMessages(target.session, options.signal), remaining)
           : streamConversationWindow(streamStateDbMessages(target.stateDbPath), options.since, options.signal, remaining, options.fullHistory);
         for await (const message of iterable) {
           throwIfAborted(options.signal);

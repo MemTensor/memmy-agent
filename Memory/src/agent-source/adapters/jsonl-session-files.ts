@@ -18,6 +18,7 @@ export async function discoverJsonlSessionFiles(
 ): Promise<JsonlSessionFile[]> {
   const files: Array<{ path: string; mtimeMs: number }> = [];
   const directories = [options.root];
+  const fileOptions = { ...options, sourceRoot: options.root };
 
   for (let index = 0; index < directories.length; index += 1) {
     const directory = directories[index]!;
@@ -28,7 +29,7 @@ export async function discoverJsonlSessionFiles(
       if (entry.isDirectory()) {
         directories.push(path);
       } else if (entry.isFile() && entry.name.endsWith(".jsonl") && !/\.jsonl\.bak-/u.test(entry.name)) {
-        const file = await statSessionFile(path, options);
+        const file = await statSessionFile(path, fileOptions);
         if (file?.isFile()) files.push({ path, mtimeMs: file.mtimeMs });
       }
     }

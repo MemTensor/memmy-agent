@@ -64,7 +64,7 @@ export function createQwenworkSourceAdapter(deps: CreateQwenworkSourceAdapterDep
         });
         for await (const rawMessage of readSessionFile(
           session.sessionFilePath,
-          options,
+          { ...options, sourceRoot: projectsRoot },
           readQwenworkHistory(session.sessionFilePath, options.signal),
           remainingMessageCapacity(options.maxMessages, emittedMessages)
         )) {

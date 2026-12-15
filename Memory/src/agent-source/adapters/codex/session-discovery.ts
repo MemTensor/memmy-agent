@@ -24,12 +24,13 @@ export interface DiscoverCodexSessionsOptions extends Pick<ScanOptions, "signal"
 
 /** Handles discover codex sessions. */
 export async function discoverCodexSessions(options: DiscoverCodexSessionsOptions): Promise<CodexSessionFile[]> {
-  const files = await listRolloutFiles(options);
+  const fileOptions = { ...options, sourceRoot: options.root };
+  const files = await listRolloutFiles(fileOptions);
   const imports = await readCodexImportLedger(join(dirname(options.root), "external_agent_session_imports.json"));
   const sessions: CodexSessionFile[] = [];
 
   for (const filePath of files) {
-    const metadata = await inspectSessionFile(filePath, options, () => readSessionMetadata(filePath, options.signal));
+    const metadata = await inspectSessionFile(filePath, fileOptions, () => readSessionMetadata(filePath, options.signal));
     if (!metadata) continue;
     const { workspacePath, threadId } = metadata;
     const externalImport = imports.get(threadId);
@@ -75,7 +76,7 @@ function rolloutThreadId(filePath: string): string {
 
 /** Handles list rollout files. */
 async function listRolloutFiles(
-  options: DiscoverCodexSessionsOptions
+  options: DiscoverCodexSessionsOptions & { sourceRoot: string }
 ): Promise<string[]> {
   const { root, order, maxSessions } = options;
   const files: Array<{ path: string; mtimeMs: number }> = [];

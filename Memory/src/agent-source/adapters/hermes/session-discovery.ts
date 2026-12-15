@@ -22,11 +22,12 @@ export interface DiscoverHermesSessionsOptions extends Pick<ScanOptions, "signal
 
 /** Handles discover hermes sessions. */
 export async function discoverHermesSessions(options: DiscoverHermesSessionsOptions): Promise<HermesSessionFile[]> {
-  const files = await discoverJsonlSessionFiles({ ...options, root: join(options.root, "sessions") });
+  const sourceRoot = join(options.root, "sessions");
+  const files = await discoverJsonlSessionFiles({ ...options, root: sourceRoot });
   const sessions: HermesSessionFile[] = [];
 
   for (const { sessionFilePath } of files) {
-    const metadata = await inspectSessionFile(sessionFilePath, options, () => readFirstWorkspaceMetadata(sessionFilePath, options.signal));
+    const metadata = await inspectSessionFile(sessionFilePath, { ...options, sourceRoot }, () => readFirstWorkspaceMetadata(sessionFilePath, options.signal));
     if (!metadata) continue;
     sessions.push({
       sessionFilePath,

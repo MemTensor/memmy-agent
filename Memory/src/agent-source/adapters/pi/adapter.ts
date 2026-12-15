@@ -64,7 +64,7 @@ export function createPiSourceAdapter(deps: CreatePiSourceAdapterDeps = {}): Sou
         });
         for await (const rawMessage of readSessionFile(
           session.sessionFilePath,
-          options,
+          { ...options, sourceRoot: sessionsRoot },
           readPiHistory(session.sessionFilePath, options.signal),
           remainingMessageCapacity(options.maxMessages, emittedMessages)
         )) {
