@@ -35,6 +35,50 @@ describe("stored memory provenance", () => {
     });
   });
 
+  it("counts only distinct valid targets and keeps later paths that still fit", () => {
+    const read = (paths: string[]) => {
+      const raw: RawTurnRecord = {
+        id: "raw", sessionId: "session", turnId: "turn", userId: "owner",
+        status: "succeeded", usage: {}, sourceMemoryIds: [], createdAt: "2026-06-01T00:00:00.000Z",
+        toolCalls: [
+          ...paths.map(path => ({ name: "read_file", input: { path } })),
+          { name: "memmy_memory_get", input: { path: "/recalled" } }
+        ],
+        toolResults: []
+      };
+      return readTurnProvenance({ getRawTurn: () => raw }, raw);
+    };
+    const eight = Array.from({ length: 8 }, (_, index) => "/" + String(index).repeat(199));
+    const exact = read([...eight, eight[0]!, "relative.txt", "/invalid\npath", "/" + "x".repeat(2048)]);
+    expect(exact.toolTargetPaths).toEqual(eight);
+    expect(exact.toolTargetPathsOmitted).toBeFalsy();
+    const overflow = read(["/" + "x".repeat(1595), "/too-long", "/ok"]);
+    expect(overflow.toolTargetPaths).toEqual(["/" + "x".repeat(1595), "/ok"]);
+    expect(overflow.toolTargetPathsOmitted).toBe(true);
+  });
+
+  it.each(["redact", "delete"] as const)("removes omitted target notices and paths after %s", async mode => {
+    const { service } = createTestService();
+    const namespace = { source: "codex", profileId: "default", userId: "target-limit" };
+    const paths = Array.from({ length: 9 }, (_, i) => `/project-${i + 1}/annual.txt`);
+    const completed = await service.completeTurn("report", {
+      sessionId: service.openSession({ namespace }).sessionId, query: "Inspect the Orchid migration report",
+      answer: "The Orchid migration report contains completed checks.",
+      toolCalls: paths.map((path, i) => ({ id: String(i), name: "read_file", input: { path } })),
+      toolResults: paths.map((_, i) => ({ toolCallId: String(i), output: "checked" }))
+    });
+    const request = { sessionId: service.openSession({ namespace }).sessionId, query: "Orchid migration report", layers: ["L1" as const] };
+    const { injectedContext } = await service.search(request);
+    expect(injectedContext.markdown).toContain("/project-8/annual.txt");
+    expect(injectedContext.markdown).not.toContain("/project-9/annual.txt");
+    expect(injectedContext.markdown.match(/Additional historical targets omitted/g)).toHaveLength(1);
+    expect(injectedContext.sections.find(section => section.memoryIds.includes(completed.l1MemoryId))?.content)
+      .toContain("Additional historical targets omitted");
+    service.redactRawTurn(completed.rawTurnId, { namespace, mode });
+    const after = await service.search(request);
+    expect(JSON.stringify(after.injectedContext)).not.toMatch(/annual\.txt|Additional historical targets omitted/);
+  });
+
   it("presents the original workspace in detail and recall and removes paths after redaction", async () => {
     const { service } = createTestService();
     const namespace = { source: "codex", profileId: "default", userId: "provenance-reader" };
@@ -57,6 +101,7 @@ describe("stored memory provenance", () => {
     expect(recalled.injectedContext.markdown).toContain('[path2]: "/original/project-A/report.txt"');
     expect(recalled.injectedContext.markdown).toContain("Source workspace: [path1]");
     expect(recalled.injectedContext.markdown).toContain("Historical tool targets: [path2]");
+    expect(recalled.injectedContext.markdown).not.toContain("Additional historical targets omitted");
     expect(recalled.injectedContext.markdown).not.toContain("/current/project-B");
 
     service.redactRawTurn(completed.rawTurnId, { namespace });

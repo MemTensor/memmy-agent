@@ -1904,8 +1904,10 @@ export class RetrievalService {
     const sources = new Map<string, SourcePaths>();
     for (const memory of memories) {
       if (memory.status === "deleted" || memory.deletedAt || kindFromMemory(memory) !== "trace") continue;
-      const { sourceWorkspace, toolTargetPaths } = readMemoryProvenance(this.deps.repos.runtime, memory);
-      if (sourceWorkspace || toolTargetPaths.length) sources.set(memory.id, { sourceWorkspace, toolTargetPaths });
+      const { sourceWorkspace, toolTargetPaths, toolTargetPathsOmitted } = readMemoryProvenance(this.deps.repos.runtime, memory);
+      if (sourceWorkspace || toolTargetPaths.length || toolTargetPathsOmitted) {
+        sources.set(memory.id, { sourceWorkspace, toolTargetPaths, toolTargetPathsOmitted });
+      }
     }
     return sources;
   }

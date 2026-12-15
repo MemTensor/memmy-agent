@@ -18,6 +18,7 @@ export interface PairedToolResult {
 export interface SourcePaths {
   sourceWorkspace: string;
   toolTargetPaths: string[];
+  toolTargetPathsOmitted?: boolean;
 }
 
 export interface MemoryProvenance extends SourcePaths {
@@ -61,20 +62,25 @@ function sourceWorkspace(runtime: ProvenanceRuntime, sessionId: string | undefin
   return "";
 }
 
-function storedToolTargetPaths(raw: RawTurnRecord): string[] {
+function storedToolTargetPaths(raw: RawTurnRecord): Pick<SourcePaths, "toolTargetPaths" | "toolTargetPathsOmitted"> {
   const paths = new Set<string>();
   let remaining = 1600;
+  let omitted = false;
   for (const call of raw.toolCalls) {
     if (!isRecord(call) || typeof call.name !== "string" || isMemmyRecallToolName(call.name) || !isRecord(call.input)) continue;
     for (const key of ["path", "filePath", "file_path", "directory", "cwd"]) {
       const path = call.input[key];
-      if (!absoluteStoredPath(path) || paths.has(path) || path.length > remaining) continue;
+      if (!absoluteStoredPath(path) || paths.has(path)) continue;
+      if (paths.size === 8) return { toolTargetPaths: [...paths], toolTargetPathsOmitted: true };
+      if (path.length > remaining) {
+        omitted = true;
+        continue;
+      }
       paths.add(path);
       remaining -= path.length;
-      if (paths.size === 8) return [...paths];
     }
   }
-  return [...paths];
+  return { toolTargetPaths: [...paths], ...(omitted ? { toolTargetPathsOmitted: true } : {}) };
 }
 
 export function pairedToolResults(raw: Pick<RawTurnRecord, "toolCalls" | "toolResults" | "deletedAt" | "redactedAt">): PairedToolResult[] {
@@ -110,7 +116,7 @@ export function readTurnProvenance(runtime: ProvenanceRuntime, raw: RawTurnRecor
   if (raw.deletedAt || raw.redactedAt) return { sourceWorkspace: "", toolTargetPaths: [], toolResults: [] };
   return {
     sourceWorkspace: sourceWorkspace(runtime, raw.sessionId, raw.userId),
-    toolTargetPaths: storedToolTargetPaths(raw),
+    ...storedToolTargetPaths(raw),
     toolResults: pairedToolResults(raw)
   };
 }
@@ -158,6 +164,7 @@ export function renderTraceProvenance(source: SourcePaths, paths: Map<string, st
   if (source.toolTargetPaths.length) {
     lines.push(`Historical tool targets: ${source.toolTargetPaths.map(reference).join(", ")}`);
   }
+  if (source.toolTargetPathsOmitted) lines.push("Additional historical targets omitted.");
   return lines;
 }
 

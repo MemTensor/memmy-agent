@@ -8,7 +8,6 @@ import {
   captureTurnSteps,
   classifyIntent,
   steeredPromptLanguage,
-  classifyFeedbackText,
   classifyTurnFeedback,
   classifyTurnRelation,
   classifyTurnRelationWithLlm,
@@ -349,8 +348,7 @@ function rawTurnIsExcludedFromL1(rawTurn: RawTurnRecord): boolean {
       isToolCallPayload(call) && isMemmyRecallToolName(call.name)
     ));
   const recallWithoutNewObservation = kind === "memory_probe" && !pairedToolResults(rawTurn).length;
-  if ((recallWithoutNewObservation || hasOnlyRecalledMemoryEvidence) && !taskLinkedFeedback &&
-    classifyFeedbackText(userText).shape !== "correction") return true;
+  if ((recallWithoutNewObservation || hasOnlyRecalledMemoryEvidence) && !taskLinkedFeedback) return true;
   if (
     isPureUserMemoryStatement(userText) &&
     rawTurn.toolCalls.length === 0 &&

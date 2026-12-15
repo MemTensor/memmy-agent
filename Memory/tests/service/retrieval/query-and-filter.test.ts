@@ -512,7 +512,8 @@ describe("MemoryService / retrieval / query and filtering", () => {
       id, kind: "trace", memoryLayer: "L1", status: "activated", snippet: id, score: 1, tags: [], source: "search"
     }));
     const sourcePaths = new Map(rows.map(({ id }) => [id, {
-      sourceWorkspace: "/workspace", toolTargetPaths: [id === "third" ? "/b/report.txt" : "/a/report.txt"]
+      sourceWorkspace: "/workspace", toolTargetPaths: [id === "third" ? "/b/report.txt" : "/a/report.txt"],
+      toolTargetPathsOmitted: id === "third"
     }]));
     const render = (count: number, budget: number) =>
       buildInjectedContext(hits.slice(0, count), budget, rows, "search", undefined, undefined, { sourcePaths });
@@ -523,11 +524,48 @@ describe("MemoryService / retrieval / query and filtering", () => {
     expect(full).toContain('[path3]: "/b/report.txt"');
     expect(full.match(/Historical tool targets: \[path2\]/g)).toHaveLength(2);
     expect(full).toContain("Historical tool targets: [path3]");
+    expect(full.match(/Additional historical targets omitted/g)).toHaveLength(1);
     const pair = render(2, 1800);
     const bounded = render(3, pair.injectedContext.tokenEstimate!);
     expect(bounded.sourceMemoryIds).toEqual(["first", "second"]);
     expect(bounded.injectedContext).toEqual(pair.injectedContext);
     expect(bounded.injectedContext.markdown).not.toContain("/b/report.txt");
+    expect(bounded.injectedContext.markdown).not.toContain("Additional historical targets omitted");
+  });
+
+  it("budgets the time-filtered omission notice even when no target fits and no workspace exists", async () => {
+    const startAt = "2026-08-04T00:00:00.000Z";
+    const { db, service } = createTestService({
+      llm: createTimeFilterLlm([], { startAt, endAt: "2026-08-05T00:00:00.000Z" })
+    });
+    const repos = new Repositories(db.db);
+    const memory = timeFilteredTraceMemory({
+      id: "trace-overflow", at: startAt, agentId: "codex", value: 20, summary: "Orchid migration"
+    });
+    repos.runtime.createSession({
+      id: memory.sessionId!, userId: DEVICE_MEMORY_OWNER, source: "codex", profileId: "jiang",
+      status: "closed", meta: {}, openedAt: startAt, updatedAt: startAt
+    });
+    repos.runtime.insertRawTurn({
+      id: "raw-overflow", sessionId: memory.sessionId!, turnId: "turn", userId: DEVICE_MEMORY_OWNER,
+      toolCalls: [{ name: "read_file", input: { path: "/" + "x".repeat(1600) } }],
+      toolResults: ["checked"], sourceMemoryIds: [], usage: {}, status: "succeeded", createdAt: startAt
+    });
+    memory.properties.internal_info.source_raw_turn_id = "raw-overflow";
+    repos.memories.insert(memory);
+    const request = {
+      namespace: { source: "codex", profileId: "jiang", userId: "user-time-filter" },
+      timeZone: "Asia/Shanghai", query: "我今天做了什么，总结一下"
+    };
+    const full = await service.search(request);
+    expect(full.sourceMemoryIds).toEqual([memory.id]);
+    expect(full.injectedContext.markdown).toContain("Orchid migration\nAdditional historical targets omitted");
+    expect(full.injectedContext.markdown).not.toContain("Recorded source paths");
+    const budget = Math.ceil(full.injectedContext.markdown.length / 4);
+    expect((await service.search({ ...request, contextBudget: budget })).injectedContext).toEqual(full.injectedContext);
+    const dropped = await service.search({ ...request, contextBudget: budget - 1 });
+    expect(dropped.sourceMemoryIds).toEqual([]);
+    expect(JSON.stringify(dropped.injectedContext)).not.toContain("Additional historical targets omitted");
   });
 
   it.each([false, true])("keeps 20 time-filtered summaries with shared paths = %s", async (withPaths) => {
