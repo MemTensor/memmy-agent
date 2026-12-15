@@ -46,6 +46,7 @@ export class ChannelManager {
   readonly outbound = new OutboundDispatcher(this);
   private imSessionRouter?: ImSessionRouter;
   private readonly createImSession?: (key: string) => Promise<Session>;
+  private readonly imAccountId: () => string;
   config: any;
   bus: MessageBus;
   channels: Record<string, BaseChannel> = {};
@@ -78,6 +79,7 @@ export class ChannelManager {
     options: {
       sessionManager?: any;
       createImSession?: (key: string) => Promise<Session>;
+      imAccountId?: () => string;
       webuiRuntimeModelName?: (() => string | null) | null;
       webuiRuntimeToolNames?: (() => string[]) | null;
       webuiRuntimeReady?: (() => boolean) | null;
@@ -107,6 +109,7 @@ export class ChannelManager {
     }
     this.sessionManager = options.sessionManager ?? null;
     this.createImSession = options.createImSession;
+    this.imAccountId = options.imAccountId ?? (() => String(this.config.app?.userId || ""));
     this.webuiRuntimeModelName = options.webuiRuntimeModelName ?? null;
     this.webuiRuntimeToolNames = options.webuiRuntimeToolNames ?? null;
     this.webuiRuntimeReady = options.webuiRuntimeReady ?? null;
@@ -134,7 +137,7 @@ export class ChannelManager {
 
   private bindImSessionRouter(channel: BaseChannel): void {
     if (!this.sessionManager || !isGuiImChannel(channel.name)) return;
-    const router = this.imSessionRouter ??= new ImSessionRouter(this.sessionManager, undefined, this.createImSession);
+    const router = this.imSessionRouter ??= new ImSessionRouter(this.sessionManager, undefined, this.createImSession, this.imAccountId);
     channel.routeInbound = async message => {
       try {
         return await router.route(message, async confirmation => {

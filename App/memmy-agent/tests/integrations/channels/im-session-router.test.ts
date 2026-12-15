@@ -91,6 +91,41 @@ describe("IM session policy", () => {
     expect(messages[0]?.sessionKey).toBe(messages[1]?.sessionKey);
     expect(sessions.listSessions()).toHaveLength(1);
   });
+  it("isolates account switches and migrates legacy routes only for their saved owner", async () => {
+    const legacy = (await router.route(inbound("old", {}, "dingtalk"), reply))!;
+    const old = sessions.get(legacy.sessionKey)!;
+    old.metadata.modelSelection = { ownerAccountId: "account-a" };
+    old.addMessage("user", "old account history");
+    sessions.save(old);
+    let account = "account-b";
+    const getAccount = () => account;
+    router = new ImSessionRouter(sessions, () => clock, undefined, getAccount);
+    const current = (await router.route(inbound("new", {}, "dingtalk"), reply))!;
+    expect(current.sessionKey).not.toBe(legacy.sessionKey);
+    expect(sessions.get(current.sessionKey)?.messages).toEqual([]);
+    account = "account-a";
+    expect((await router.route(inbound("again", {}, "dingtalk"), reply))?.sessionKey).toBe(legacy.sessionKey);
+    account = "account-b";
+    router = new ImSessionRouter(new SessionManager(sessions.root), () => clock, undefined, getAccount);
+    expect((await router.route(inbound("again", {}, "dingtalk"), reply))?.sessionKey).toBe(current.sessionKey);
+    await router.route(inbound("/new", {}, "dingtalk"), reply);
+    expect((await router.route(inbound("reset", {}, "dingtalk"), reply))?.sessionKey).not.toBe(current.sessionKey);
+    account = "account-a";
+    expect((await router.route(inbound("again", {}, "dingtalk"), reply))?.sessionKey).toBe(legacy.sessionKey);
+    expect(sessions.get(legacy.sessionKey)?.messages.map(message => message.content)).toEqual(["old account history"]);
+  });
+  it("uses the current account from the production manager hook", async () => {
+    let account = "account-a";
+    const bus = new MessageBus();
+    const manager = new ChannelManager({}, bus, { sessionManager: sessions, imAccountId: () => account });
+    const channel = new BaseChannel("dingtalk", { allowFrom: ["*"] }, bus);
+    manager.register(channel);
+    await channel.handleMessage({ senderId: "user", chatId: "chat", content: "one" });
+    const first = bus.inbound.getNowait()!;
+    account = "account-b";
+    await channel.handleMessage({ senderId: "user", chatId: "chat", content: "two" });
+    expect(bus.inbound.getNowait()!.sessionKey).not.toBe(first.sessionKey);
+  });
   it("does not count empty input or internally scheduled work as user activity", async () => {
     const first = (await router.route(inbound(), reply))!;
     clock += IM_SESSION_IDLE_MS - 1;

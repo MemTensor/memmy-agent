@@ -26,7 +26,8 @@ export class ImSessionRouter {
   #loaded = false;
   readonly #file: string;
   constructor(private readonly sessions: SessionManager, private readonly now = Date.now,
-    private readonly createSession: (key: string) => Session | Promise<Session> = key => sessions.getOrCreate(key)) {
+    private readonly createSession: (key: string) => Session | Promise<Session> = key => sessions.getOrCreate(key),
+    private readonly accountId: () => string = () => "") {
     this.#file = path.join(sessions.root, "im-channels", "routes.local.bin");
   }
 
@@ -34,9 +35,11 @@ export class ImSessionRouter {
     const provider = message.channel === "weixin" ? "wechat" : message.channel;
     const chatId = message.chatId || message.senderId || "";
     const threadKey = message.metadata.message_thread_id ?? message.metadata.thread_id ?? message.sessionKeyOverride ?? "";
-    const key = `${provider}\u0000${chatId}\u0000${threadKey}`;
+    const legacyKey = `${provider}\u0000${chatId}\u0000${threadKey}`;
+    const accountId = this.accountId();
+    const key = accountId ? `${accountId}\u0000${legacyKey}` : legacyKey;
     const previous = this.#inFlight.get(key) ?? Promise.resolve(null);
-    const current = previous.catch(() => null).then(() => this.#handle(key, message, reply));
+    const current = previous.catch(() => null).then(() => this.#handle(key, legacyKey, accountId, message, reply));
     this.#inFlight.set(key, current);
     void current.finally(() => {
       if (this.#inFlight.get(key) === current) this.#inFlight.delete(key);
@@ -47,10 +50,18 @@ export class ImSessionRouter {
   #isLive(sessionId: string): boolean { return this.sessions.get(sessionId) !== null; }
   #now(): number { return this.now(); }
 
-  async #handle(key: string, message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>): Promise<InboundMessage | null> {
+  async #handle(key: string, legacyKey: string, accountId: string, message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>): Promise<InboundMessage | null> {
     if (message.internal) return message;
     if ((!message.content.trim() && !message.media.length) || !message.chatId) return null;
     this.#load();
+    // Older bindings were shared across accounts; migrate only a proven owner.
+    if (accountId && !this.#routes.has(key)) {
+      const legacy = this.#routes.get(legacyKey);
+      if (legacy && this.sessions.get(legacy.sessionId)?.metadata.modelSelection?.ownerAccountId === accountId) {
+        this.#routes.set(key, legacy);
+        this.#routes.delete(legacyKey);
+      }
+    }
     const resetSession = isNewSessionCommand(message.content) && !message.media.length;
     const now = this.#now();
     if (resetSession) {
