@@ -1152,6 +1152,7 @@ export class AgentLoop {
         return manager.maxConcurrentSubagents;
       },
       getRunningCount: () => manager.getRunningCount(),
+      getRunningCountBySession: (key: string) => manager.getRunningCountBySession(key),
       spawn: (input: Record<string, any>) => manager.spawn({
         ...input,
         provider: selection.snapshot.provider,

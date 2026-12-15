@@ -160,6 +160,7 @@ export class SubagentManager {
   private taskOrigins = new Map<string, Record<string, any>>();
   private taskComputerUseContexts = new Map<string, RequestContext>();
   private stoppedStatuses = new WeakSet<SubagentStatus>();
+  private startingTasks = new Set<string>();
 
   constructor(init: SubagentManagerInit = {}) {
     const defaults = new AgentDefaults();
@@ -274,17 +275,23 @@ export class SubagentManager {
     actualModelContext?: ActualModelContext | null;
     computerUseAuthorization?: SubagentComputerUseAuthorization | null;
     outputLocation?: OutputDelivery;
+    media?: readonly string[];
   }, label: string | null = null, originChannel = "cli", originChatId = "direct", sessionKey: string | null = null, originMessageId: string | null = null, temperature: number | null = null): Promise<string> {
     const args = typeof input === "string" ? { task: input, label, originChannel, originChatId, sessionKey, originMessageId, temperature } : input;
     const owner = billingScope.getStore()?.turn;
     const task = String(args.task ?? "");
+    const parentKey = args.sessionKey ?? sessionKey ?? `${args.originChannel ?? originChannel}:${args.originChatId ?? originChatId}`;
+    if (this.getRunningCountBySession(parentKey) >= this.maxConcurrentSubagents) {
+      return `Cannot spawn subagent: concurrency limit reached (${this.maxConcurrentSubagents}/${this.maxConcurrentSubagents} running). Wait for a running subagent to complete before spawning a new one.`;
+    }
     const taskId = randomUUID().slice(0, 8);
     const turnId = `subagent:${randomUUID()}`;
     const displayLabel = args.label ?? (task.length > 30 ? `${task.slice(0, 30)}...` : task);
     const origin = {
       channel: args.originChannel ?? originChannel,
       chatId: args.originChatId ?? originChatId,
-      sessionKey: args.sessionKey ?? sessionKey,
+      sessionKey: parentKey,
+      media: [...(args.media ?? [])],
       workspace: path.resolve(args.workspace ?? this.workspace),
       readonlySkillRoots: Object.freeze([...(args.readonlySkillRoots ?? [])]),
       provider: args.provider ?? this.provider,
@@ -311,6 +318,10 @@ export class SubagentManager {
     this.taskOrigins.set(taskId, origin);
     const computerUseContext = resolveSubagentComputerUseAuthorization(args.computerUseAuthorization);
     if (computerUseContext) this.taskComputerUseContexts.set(taskId, computerUseContext);
+    this.startingTasks.add(taskId);
+    const siblings = this.sessionTasks.get(parentKey) ?? new Set<string>();
+    siblings.add(taskId);
+    this.sessionTasks.set(parentKey, siblings);
     try {
       await this.emitSubagentStart(taskId, task, displayLabel, origin, status);
     } catch (error) {
@@ -318,6 +329,8 @@ export class SubagentManager {
       this.tasks.delete(taskId);
       this.taskOrigins.delete(taskId);
       this.taskComputerUseContexts.delete(taskId);
+      this.startingTasks.delete(taskId);
+      siblings.delete(taskId);
       throw error;
     }
 
@@ -360,6 +373,7 @@ export class SubagentManager {
     running.cancelled = () => cancelled || controller.signal.aborted;
     running.signal = controller.signal;
     this.runningTasks.set(taskId, running);
+    this.startingTasks.delete(taskId);
     // The parent may not confirm delivery while a child can still write its files.
     args.outputLocation?.track(() => !settled);
     if (origin.sessionKey) {
@@ -419,7 +433,7 @@ export class SubagentManager {
       for (const tool of this.computerUseTools?.() ?? []) tools.register(tool);
       const messages = [
         { role: "system", content: this.buildSubagentPrompt(workspace) },
-        { role: "user", content: task },
+        { role: "user", content: new ContextBuilder({ workspace }).buildUserContent(task, origin.media) },
       ];
       const provider = origin.provider ?? this.provider;
       const model = origin.model ?? this.model;
@@ -626,6 +640,6 @@ export class SubagentManager {
   getRunningCountBySession(sessionKey?: string | null): number {
     if (!sessionKey) return 0;
     const ids = this.sessionTasks.get(sessionKey) ?? new Set<string>();
-    return [...ids].filter((id) => this.runningTasks.has(id)).length;
+    return [...ids].filter((id) => this.runningTasks.has(id) || this.startingTasks.has(id)).length;
   }
 }

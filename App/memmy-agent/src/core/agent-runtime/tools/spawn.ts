@@ -76,7 +76,7 @@ export class SpawnTool extends Tool {
       : this.sessionKey;
     const originMessageId = requestContext?.messageId ?? this.originMessageId;
     const workspace = requestContext?.workspace ?? this.workspace;
-    const running = this.manager.getRunningCount?.() ?? 0;
+    const running = this.manager.getRunningCountBySession?.(sessionKey) ?? this.manager.getRunningCount?.() ?? 0;
     const limit = this.manager.maxConcurrentSubagents ?? this.manager.maxConcurrent;
     if (limit != null && running >= limit) {
       return (
@@ -94,6 +94,7 @@ export class SpawnTool extends Tool {
         originMessageId,
         temperature: params.temperature,
         workspace,
+        media: requestContext?.metadata?.turnAttachments ?? [],
         readonlySkillRoots: this.readonlySkillRoots,
         computerUseAuthorization: delegateSubagentComputerUse(requestContext),
         outputLocation: context?.outputLocation,

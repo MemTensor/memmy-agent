@@ -384,7 +384,7 @@ export class AgentDefaults extends Base {
   temperature = 0.7;
   fallbackModels: FallbackCandidate[] = [];
   maxToolIterations = 200;
-  maxConcurrentSubagents = 1;
+  maxConcurrentSubagents = 5;
   maxToolResultChars = 16_000;
   toolResultCompressionEnabled = false;
   providerRetryMode = "standard";
