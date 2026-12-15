@@ -44,15 +44,14 @@ export function ComputerHistoryPermissionGuide(props: {
       setStatus(next);
       const intent = readHistoryPermissionIntent();
       const restarted = sessionId && intent?.sessionId && intent.sessionId !== sessionId;
-      const ready = next.supported && next.accessibility && next.inputMonitoring;
+      const ready = next.supported && next.accessibility;
       if (ready && restarted && (!autoStartAttempted.current || retry)) {
         // A process change resumes the enable action; remounts and reloads do not.
         autoStartAttempted.current = true;
         setStarting(true);
         await onStart.current();
       } else if (sessionId && intent && (!intent.sessionId || !next.accessibility)) {
-        // A missing grant needs setup and a new restart in this process. Keep a
-        // completed restart's intent while input listening is still refreshing.
+        // A missing Accessibility grant needs setup and a new restart in this process.
         saveHistoryPermissionSetup(intent.action, sessionId);
       }
     } catch (cause) {
@@ -122,8 +121,7 @@ export function ComputerHistoryPermissionGuide(props: {
       const next = await props.client.checkComputerHistoryPermissions();
       if (!mounted.current) return;
       setStatus(next);
-      // Accessibility is the only grant in this flow. The existing native
-      // process may not report input listening until the app is restarted.
+      // Restart applies Accessibility changes to the native recorder.
       if (next.supported && next.accessibility) {
         await window.memmy?.restartForComputerHistoryPermissions?.();
       }
@@ -145,12 +143,9 @@ export function ComputerHistoryPermissionGuide(props: {
     closeContent={<X size={16} aria-hidden="true" />}
     closeDisabled={blocked}
     onClose={() => { if (!active.current && !guideActive.current) props.onCancel(); }}
-    footer={<>
-      <Button type="button" variant="ghost" size="sm" disabled={blocked} onClick={props.onCancel}>{t("dialog.cancel")}</Button>
-      {authorized && !starting ? <Button type="button" variant="primary" size="sm" disabled={blocked || !window.memmy?.restartForComputerHistoryPermissions} onClick={() => void restart()}>
-        {t("computerHistory.permissions.restart")}
-      </Button> : null}
-    </>}
+    footer={authorized && !starting ? <Button type="button" variant="primary" size="sm" disabled={blocked || !window.memmy?.restartForComputerHistoryPermissions} onClick={() => void restart()}>
+      {t("computerHistory.permissions.restart")}
+    </Button> : null}
   >
     <div className="confirm-dialog__message confirm-dialog__message--no-icon">
     <p className="ch__permission-description">{t("computerHistory.permissions.description")}</p>

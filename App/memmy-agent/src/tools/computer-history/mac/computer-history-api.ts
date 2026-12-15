@@ -2188,8 +2188,8 @@ export class ComputerHistoryDemoService {
     const permissions = await this.checkPermissions();
     if (!current()) return;
     if (!permissions.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
-    if (!permissions.accessibility || !permissions.inputMonitoring) {
-      this.finalizeSegment(previous);
+    if (!permissions.accessibility) {
+      void this.finalizeSegment(previous);
       this.completeObservationStop();
       return;
     }
@@ -2623,7 +2623,7 @@ export class ComputerHistoryDemoService {
     const status = await this.checkPermissions();
     if (version !== this.permissionStartVersion || this.shuttingDown) return this.snapshot();
     if (!status.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
-    if (!status.accessibility || !status.inputMonitoring) {
+    if (!status.accessibility) {
       this.observationError = null;
       if (this.observationState === "failed") {
         if (this.segment) this.finalizeSegment(this.segment);
