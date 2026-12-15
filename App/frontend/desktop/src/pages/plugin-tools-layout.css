@@ -18,18 +18,26 @@
 
 .tools-page-navigation {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 20px;
-  margin-bottom: 24px;
+  gap: 12px;
+  overflow-x: auto;
+  padding: 4px;
+  margin: -4px -4px 20px;
 }
 
 .tools-page-navigation .plugin-marketplace-tabs {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 2px;
   margin-bottom: 0;
 }
 
 .tools-page-navigation .plugin-marketplace-tabs [role="tab"] {
+  gap: 5px;
+  padding-inline: 7px;
+  white-space: nowrap;
   border-radius: 6px;
   color: color-mix(in srgb, var(--color-text-ink) 66%, transparent);
   font-weight: 500;
@@ -43,27 +51,41 @@
 
 .tools-page-navigation-actions {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1;
   align-items: center;
   justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: min-content;
 }
 
 .tools-page-navigation-actions .extension-catalog-search {
-  flex: 0 1 240px;
+  flex: 1 1 240px;
+  min-width: 100px;
+  max-width: 240px;
   margin-left: 0;
+}
+
+.tools-page-navigation-actions .extension-catalog-search input {
+  text-overflow: ellipsis;
 }
 
 .tools-page-navigation-actions .extension-catalog-category {
   position: relative;
+  flex: none;
   margin-left: 0;
 }
 
 .tools-page-navigation-actions .extension-catalog-category select {
   appearance: none;
+  width: 104px;
   padding-right: 31px;
+}
+
+.tools-page-status-filter {
+  flex: none;
+  padding-inline: 8px;
+  white-space: nowrap;
 }
 
 .tools-page-category-chevron {
