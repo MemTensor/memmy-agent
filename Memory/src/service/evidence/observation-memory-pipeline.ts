@@ -327,19 +327,31 @@ function continuousEvidenceSpans(fragment: string): string[] {
     .map((match) => match.index + match[0].length);
   paragraphEnds.push(fragment.length);
   // Group short answers before emitting excerpts, so they stay with the preceding question.
-  const blockEnds: number[] = [];
+  const blocks: Array<{ from: number; to: number }> = [];
   let from = 0;
   for (const paragraphEnd of paragraphEnds) {
     if (fragment.slice(from, paragraphEnd).trim().length < MIN_QUOTE_LENGTH) {
-      if (!blockEnds.length) continue;
-      blockEnds[blockEnds.length - 1] = paragraphEnd;
+      if (!blocks.length) continue;
+      blocks[blocks.length - 1]!.to = paragraphEnd;
     } else {
-      blockEnds.push(paragraphEnd);
+      blocks.push({ from, to: paragraphEnd });
     }
     from = paragraphEnd;
   }
-  let start = 0;
-  for (const paragraphEnd of blockEnds) {
+  // Keep outer whitespace on an adjacent excerpt when it would split the body.
+  for (const [index, block] of blocks.entries()) {
+    if (block.to - block.from <= MAX_QUOTE_LENGTH) continue;
+    const raw = fragment.slice(block.from, block.to);
+    const first = segments.containing(block.to - raw.trimStart().length)!;
+    const last = segments.containing(block.from + raw.trimEnd().length - 1)!;
+    block.from = first.index;
+    block.to = last.index + last.segment.length;
+    const previous = blocks[index - 1], next = blocks[index + 1];
+    if (previous && block.from - previous.from <= MAX_QUOTE_LENGTH) previous.to = block.from;
+    if (next && next.to - block.to <= MAX_QUOTE_LENGTH) next.from = block.to;
+  }
+  for (const { from: blockStart, to: paragraphEnd } of blocks) {
+    let start = blockStart;
     while (start < paragraphEnd) {
       const limit = Math.min(start + MAX_QUOTE_LENGTH, paragraphEnd);
       let end = segments.containing(limit)?.index ?? limit;

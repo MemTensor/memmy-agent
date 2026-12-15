@@ -218,6 +218,30 @@ function referenced(excerpt: Excerpt, text = faithfulClaim) {
 }
 
 describe("Observation evidence references", () => {
+  it.each([
+    [799, "", "\n\n## 引用列表\n- 采购记录"],
+    [800, "", "\n\n## 引用列表\n- 采购记录"],
+    [800, "采购记录\n\n    ", ""],
+    [800, "采购记录\r\n\r\n    ", "\r\n\r\n## 引用列表\n- 审批单"]
+  ] as const)("keeps a %i-character body together despite outer whitespace (%s, %s)", async (size, before, after) => {
+    const question = "A 线".padEnd(80 - "的补订申请是否已批准？".length, "甲") + "的补订申请是否已批准？";
+    const answer = question + "\n\n否。";
+    const body = answer.padStart(size, "x");
+    const { llm, calls } = model(input => {
+      const match = input.sources[0]!.excerpts.find(({ text }) => text.includes(answer));
+      return match ? referenced(match, "A 线未获批准。") : { keep: false, reason: "Missing answer" };
+    });
+    const { service, db } = createTestService({ llm });
+    const row = service.syncExternalEvidence({ ...evidence, content: before + body + after });
+    await service.runWorkerOnce(1);
+    expect(calls).toHaveLength(1);
+    const input = JSON.parse(calls[0]![1]!.content) as Input;
+    expect(input.sources[0]!.excerpts.map(({ text }) => text)).toEqual([before, body, after].filter(Boolean));
+    expect(observationMemoryState(new Repositories(db.db).memories.get(row.id)!)).toMatchObject({
+      status: "processed", items: [{ evidence_quote: body, source_memory_id: row.id }]
+    });
+  });
+
   it.each(["B 线的补订申请已经批准。", "## 引用列表\n- 采购记录"])(
     "keeps a short answer with its question before %s", async (next) => {
       const answer = "A 线的补订申请是否已批准？\n\n否。\n\n";
