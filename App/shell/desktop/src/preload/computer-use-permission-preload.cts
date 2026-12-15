@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron') as typeof import('ele
 const channel = 'memmy:computer-use-permission-panel';
 contextBridge.exposeInMainWorld('computerUsePermissions', {
   act: (action: string) => ipcRenderer.invoke(`${channel}:action`, action),
+  resize: (height: number) => ipcRenderer.send(`${channel}:resize`, height),
   // Closing is a terminal action. Keep it synchronous so the native panel can
   // dispose itself even while the renderer is losing focus to System Settings.
   close: () => ipcRenderer.sendSync(`${channel}:close`),
