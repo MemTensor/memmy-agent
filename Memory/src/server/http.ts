@@ -22,6 +22,7 @@ import {
   L3ScanSessionsFreezeRequestSchema,
   L3WorldModelBoundaryRequestSchema,
   L3WorldModelRequestEnvelopeSchema,
+  ProjectReplayChecksSchema,
   OpenSessionInputSchema
 } from "../contracts/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -100,6 +101,7 @@ export const API_ROUTES = [
   "POST /api/v1/turns/:turnId/complete",
   "POST /api/v1/source-turns/complete",
   "POST /api/v1/memory/search",
+  "POST /api/v1/project-memory/validate",
   "POST /api/v1/project-memory/item",
   "POST /api/v1/project-memory/task-id",
   "POST /api/v1/project-memory/compacted",
@@ -1053,6 +1055,24 @@ async function routeRequest(
     return { taskId: service.desktopTaskId(input.sessionId as string) };
   }
 
+  if (method === "POST" && path === "/api/v1/project-memory/validate") {
+    requireMemoryRead(principal);
+    if (!projects) throw new MemoryServiceError("forbidden", "Local session required");
+    const req = requestWithPrincipal<TurnStartRequest>(body, "project-memory.validate", principal);
+    requireStringField(req, "sessionId", "project-memory.validate");
+    const checks = ProjectReplayChecksSchema.safeParse(asObject(body, "project-memory.validate").checks);
+    if (!checks.success) throw new MemoryServiceError("invalid_argument", "Invalid recall checks");
+    const result = await projects.call("validate", {
+      ...projects.session(req, req.sessionId), turn_ids: checks.data.map(check => check.turnId)
+    }, true);
+    const scopes = new Set(Array.isArray(result.scopes) ? result.scopes : []);
+    const ids = [...new Set(checks.data.flatMap(check => check.local.map(([id]) => id)))];
+    const access = new Map(service.projectReplayAccess(ids, req));
+    return { valid: checks.data.filter(check => scopes.has(check.scope) &&
+      check.local.every(([id, key]) => access.get(id) === key)
+    ).map(check => check.scope) };
+  }
+
   if (method === "POST" && path === "/api/v1/project-memory/compacted") {
     requireMemoryWrite(principal);
     if (!projects) throw new MemoryServiceError("forbidden", "Local session required");
@@ -1530,7 +1550,7 @@ async function finishProjectRecall<T extends LocalRecallResult>(
   service: MemoryService,
   local: T,
   found: Record<string, unknown> | undefined,
-  request: RequestEnvelope & { query: string; sessionId?: string },
+  request: RequestEnvelope & { query: string; sessionId?: string; turnId?: string },
   limit: number,
   budget: number | undefined,
   refresh?: (available: boolean) => Promise<LocalRecallResult>
@@ -1558,7 +1578,13 @@ async function finishProjectRecall<T extends LocalRecallResult>(
     currentLocalIds: snapshot && (() => service.currentProjectRecallMemoryIds(snapshot, request))
   });
   await service.recordProjectRecallSelection(result.searchEventId, mixed.injectedContext.sections, mixed.hits);
-  return { ...result, ...mixed, status: [...result.status, ...rankingStatus] };
+  const selected = new Set(mixed.sourceMemoryIds);
+  const localAccess = service.projectReplayAccess([...selected], request);
+  const replay = request.adapterId === "memmy-agent" && request.turnId &&
+    typeof found.recall_scope === "string" && selected.size === localAccess.length
+    ? { turnId: request.turnId, scope: found.recall_scope, local: localAccess } : undefined;
+  return { ...result, ...mixed, ...(replay && mixed.projectMemory
+    ? { projectMemory: { ...mixed.projectMemory, replay } } : {}), status: [...result.status, ...rankingStatus] };
 }
 
 function publicStartTurnResponse(result: unknown): Record<string, unknown> {

@@ -331,3 +331,19 @@ it("reports unconfigured improvement rewards without fetching account info or re
   await expect(client.grantImprovementProgramTokens({ uuid: "uuid-1" })).rejects.toMatchObject({ code: "REWARD_NOT_CONFIGURED" });
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
+
+it("gives project Add enough time for the upstream call and keeps reads short", async () => {
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  const client = createHttpCloudClient({
+    baseUrl: "https://cloud.test",
+    fetchImpl: async () => Response.json({ code: 0, data: {} })
+  });
+  try {
+    await client.projectMemory!("member", "POST", "add", {});
+    await client.projectMemory!("member", "GET", "submissions/s?project_id=A");
+    await client.projectMemory!("member", "POST", "search", {});
+    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([20_000, 2_000, 2_000]);
+  } finally {
+    timeout.mockRestore();
+  }
+});

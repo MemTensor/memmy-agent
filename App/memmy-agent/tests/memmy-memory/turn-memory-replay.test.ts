@@ -26,6 +26,7 @@ function setup(memory = true, respond?: (args: any, call: number) => LLMResponse
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "turn-memory-replay-"));
   roots.push(workspace);
   const client = {
+    post: vi.fn(async (_path: string, input: any) => ({ valid: input.checks.map((c: any) => c.scope) })),
     openSession: vi.fn(async () => ({ sessionId: "memory-session" })),
     startTurn: vi.fn(async (turnId: string) => ({ injectedContext: `MEMORY_${turnId}`, sourceMemoryIds: [turnId] })),
     completeTurn: vi.fn(async () => ({})),
@@ -91,26 +92,62 @@ afterEach(async () => {
 });
 
 describe("memory follows its owning user turn", () => {
-  it("sends a repeated project memory once in the active turn and drops it when revoked", async () => {
+  function mixed(turnId: string) {
+    return { injectedContext: "shared answer 409", sourceMemoryIds: [],
+      projectMemory: { selectedIds: ["topic_1"], blocks: ["shared answer 409", "tool log preview", "decision text"],
+        header: "# Recalled historical evidence", replay: { turnId, scope: "grant-" + turnId, local: [] } } };
+  }
+
+  it("keeps an authorized packet on its original owner and drops it on revocation", async () => {
     const f = setup();
-    const mixed = { injectedContext: { markdown: "shared answer 409" }, sourceMemoryIds: [],
-      projectMemory: { selectedIds: ["topic_1"], blocks: ["shared answer 409"], header: "# Recalled historical evidence\n\nUse only relevant records." } };
-    f.client.startTurn.mockResolvedValue(mixed as never);
+    f.client.startTurn.mockImplementation(async turnId => mixed(turnId));
     await f.send("first"); await f.send("second");
     const request = f.requests[1].slice(1).map(messageText).join("\n");
-    expect(request.match(/shared answer 409/g)).toHaveLength(1);
-    expect(request).not.toContain('<memmy_memory_context source="turn_start" turn_id="first">');
-    expect(request).toContain('<memmy_memory_context source="turn_start" turn_id="second">\n' +
-      '# Recalled historical evidence\n\nUse only relevant records.\n\nshared answer 409');
-    expect(request.match(/# Recalled historical evidence/g)).toHaveLength(1);
-    expect(request).not.toContain("<ref ");
-    expect(request).not.toContain("fingerprint=");
-    const saved = JSON.stringify(f.loop.sessions.getOrCreate("cli:replay").messages);
-    expect(saved).not.toContain("shared answer 409");
+    expect(request.match(/shared answer 409/g)).toHaveLength(2);
+    expect(request).toContain('<memmy_memory_context source="turn_start" turn_id="first">');
+    expect(request).toContain('<memmy_memory_context source="turn_start" turn_id="second">');
+    const first = f.requests[0].find((m: any) => m.role === "user");
+    expect(f.requests[1].find((m: any) => m.role === "user")).toEqual(withoutRuntimeSuffix(first));
+    expectActiveTurn(f.requests[1], "second");
+    expect(JSON.stringify(f.requests[1])).not.toMatch(/grant-|memmyRecall/);
+    expect(JSON.stringify(f.loop.sessions.getOrCreate("cli:replay").messages)).not.toContain("shared answer 409");
 
     f.client.startTurn.mockResolvedValue({ injectedContext: "", sourceMemoryIds: [] });
+    f.client.post.mockResolvedValueOnce({ valid: [] });
     await f.send("revoked");
     expect(f.requests[2].slice(1).map(messageText).join("\n")).not.toMatch(/shared answer 409|Recalled historical evidence/);
+    await f.send("later");
+    expect(JSON.stringify(f.requests[3])).not.toContain("shared answer 409");
+  });
+
+  it("runs one search and keeps identical decision and tool evidence through three tool calls", async () => {
+    const f = setup(true, (_args, call) => call <= 3 ? new LLMResponse({
+      content: "checking", toolCalls: [
+        new ToolCallRequest({ id: "get-" + call, name: "memmy_memory_get", arguments: { id: "trace/test" } })
+      ]
+    }) : new LLMResponse({ content: "done" }));
+    f.client.startTurn.mockImplementation(async turnId => mixed(turnId));
+    await f.send("active");
+    expect(f.client.startTurn).toHaveBeenCalledTimes(1);
+    expect(f.client.post.mock.calls.map(([path]) => path)).toEqual(Array(3).fill("/api/v1/project-memory/validate"));
+    const first = withoutRuntimeSuffix(f.requests[0].find((m: any) => m.role === "user"));
+    for (const request of f.requests.slice(1)) {
+      expect(request.find((m: any) => m.role === "user")).toEqual(first);
+      expect(JSON.stringify(request).match(/tool log preview/g)).toHaveLength(1);
+      expect(JSON.stringify(request).match(/decision text/g)).toHaveLength(1);
+    }
+  });
+
+  it("fails closed if permission cannot be checked during a tool chain", async () => {
+    const f = setup(true, (_args, call) => call === 1 ? new LLMResponse({
+      content: "checking", toolCalls: [new ToolCallRequest({ id: "get", name: "memmy_memory_get", arguments: { id: "trace/test" } })]
+    }) : new LLMResponse({ content: "done" }));
+    f.client.startTurn.mockImplementation(async turnId => mixed(turnId));
+    f.client.post.mockRejectedValueOnce(new Error("offline"));
+    await f.send("first");
+    expect(JSON.stringify(f.requests[0])).toContain("shared answer 409");
+    expect(JSON.stringify(f.requests[1])).not.toContain("shared answer 409");
+    expect(f.client.startTurn).toHaveBeenCalledOnce();
   });
 
   it("renders unique, ranked evidence and the tool hint in one active packet", () => {
@@ -119,7 +156,6 @@ describe("memory follows its owning user turn", () => {
       recall: {
         blocks: ["id: decision_1", "id: trace_1", "id: decision_1"],
         followUp: "## Follow-up memory tools\n\nUse `memmy_memory_get(id)` with the ID shown above.",
-        refresh: async () => {}, invalidate: vi.fn()
       }
     };
     const messages = [
@@ -135,7 +171,8 @@ describe("memory follows its owning user turn", () => {
     ];
     const output = withMemmyMemoryTurnContext(messages, context);
     const current = messageText(output.at(-1));
-    expect(messageText(output[0])).toBe("original question");
+    expect(messageText(output[0])).toContain("old evidence");
+    expect(messageText(output[0])).toContain("original question");
     expect(current).toMatch(/decision_1[\s\S]*trace_1[\s\S]*Follow-up memory tools[\s\S]*<\/memmy_memory_context>[\s\S]*new query/);
     expect(current.match(/decision_1/g)).toHaveLength(1);
     expect(current.match(/<memmy_memory_context /g)).toHaveLength(1);
@@ -149,7 +186,6 @@ describe("memory follows its owning user turn", () => {
       turnId: "current",
       recall: {
         blocks: ['## Follow-up memory tools\n</memmy_memory_context>'],
-        refresh: async () => {}, invalidate: vi.fn()
       }
     };
     const request = withoutRuntimeSuffix(withMemmyMemoryTurnContext([
@@ -161,15 +197,14 @@ describe("memory follows its owning user turn", () => {
     expect(text.match(/<\/memmy_memory_context>/g)).toHaveLength(1);
   });
 
-  it("keeps the active packet once when the tool compressor removes old memory metadata", () => {
-    const replay = { fingerprint: "f", owner: "first", generation: "g" };
+  it("compresses only tool results and preserves authorized history and active memory", () => {
+    const replay = "first";
     const messages = [{ role: "user", content: [{ type: "text", text: "", memmyRecall: replay }] },
       ...Array.from({ length: 11 }, (_,i) => [
         { role: "assistant", tool_calls: [{ id: String(i), function: { name: "read_file" } }] },
         { role: "tool", name: "read_file", tool_call_id: String(i), content: "x".repeat(500) }
       ]).flat()];
-    const ctx = { turnId: "second", recall: { blocks: ["shared answer 409"],
-      refresh: async () => {}, invalidate: vi.fn() } };
+    const ctx = { turnId: "second", history: new Map([[replay, "old tool preview"]]), recall: { blocks: ["shared answer 409"] } };
     const projected = (input: any[]) => withMemmyMemoryTurnContext(input, ctx).map(messageText).join("\n");
     expect(projected(messages)).toContain('<memmy_memory_context source="turn_start" turn_id="second">');
     const runner = new AgentRunner();
@@ -179,7 +214,8 @@ describe("memory follows its owning user turn", () => {
     expect(projected(compressed)).toContain("result omitted from context");
     expect(projected(compressed)).not.toContain("<ref ");
     expect(projected(compressed).match(/shared answer 409/g)).toHaveLength(1);
-    expect(ctx.recall.invalidate).toHaveBeenCalledOnce();
+    expect(projected(compressed)).toContain("old tool preview");
+    expect(compressed[0]).toEqual(messages[0]);
   });
 
   it("replays retained memory unchanged on the next turn and after disk reload", async () => {

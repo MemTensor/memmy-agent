@@ -164,3 +164,173 @@ it("admits a strongly matching original statement when older structured results 
   expect(candidates?.filter(candidate => candidate.includes("SHA-512"))).toHaveLength(1);
   expect(result.projectMemory?.selectedIds).toContain("m_current");
 });
+
+it("weights current team rules before the cutoff without guaranteeing any decision slots", async () => {
+  const messages = [0.99, 0.98, 0.94].map((relativity, i) => ({
+    message_id: "m" + i, project_id: "A", conversation_id: "c", relativity,
+    content: (i === 0 ? "[输出] " : "") + "file.py line " + i
+  }));
+  const decisions = [
+    { id: "d0", project_id: "A", content: "团队约定使用 UTC", relativity: 0.55 },
+    { id: "d1", project_id: "A", content: "All new names must be camelCase", relativity: 0.51 },
+    { id: "d2", project_id: "A", content: "Merged a patch", relativity: 0.65,
+      history: [{ content: "Always require approval" }] }
+  ];
+  const cloud = { project_mem: { messages, decisions } };
+  const empty = { ...local, injectedContext: { sections: [], markdown: "" } };
+  const rank = async () => ({ indices: [0, 1], status: [] });
+  const top = async (query: string, useRanker = true) =>
+    (await mixProjectRecall(empty, cloud, query, { limit: 2, rank: useRanker ? rank : undefined })).projectMemory?.selectedIds;
+  expect(await top("Fix file.py using team conventions")).toEqual(["d0", "d1"]);
+  expect(await top("按团队规范修改 file.py")).toEqual(["d0", "d1"]);
+  expect(await top("show me file.py")).toEqual(["m1", "m2"]);
+  expect(await top("show me file.py test output")).toEqual(["m0", "m1"]);
+  expect(await top("按团队规范修改 file.py", false)).toEqual(["m0", "m1"]);
+  decisions[0]!.relativity = 0.01;
+  decisions[1]!.relativity = 0.02;
+  expect(await top("团队约定 file.py")).toEqual(["m1", "m2"]);
+});
+
+it("limits historical tool evidence, retains the exit status and preserves verbatim requests", async () => {
+  const content = "[输出] start " + "line abc🙂 ".repeat(500) + "[退出码] 7";
+  const messages = [{ message_id: "output", project_id: "a", conversation_id: "c", content }];
+  const cloud = { project_mem: { messages } };
+  const rank = vi.fn(async (_descriptions: string[]) => ({ indices: [0], status: [] }));
+  const short = await mixProjectRecall(local, cloud, "遵守项目规范", { limit: 1, rank });
+  const block = short.projectMemory!.blocks[0]!;
+  expect(block).toContain("id: output\n[输出] start");
+  expect(block).toContain("[退出码] 7");
+  expect(block).not.toContain("�");
+  expect(countSummaryTokens(block.slice("id: output\n".length))).toBeLessThanOrEqual(64);
+  expect(rank.mock.calls[0]![0][0]).toContain("[退出码] 7");
+  const full = await mixProjectRecall(local, cloud, "按项目规范检查原始日志", { limit: 1, rank });
+  expect(rank.mock.calls[1]![0][0]).toContain(content);
+  expect(full.projectMemory!.tokenEstimate).toBeLessThanOrEqual(3000);
+  expect(messages[0]!.content).toBe(content);
+});
+
+it("keeps conflicts and provenance but excludes superseded history only for current conventions", async () => {
+  const decision = { project_id: "p", id: "d", content: "Always use UTC", history: [{ content: "Local time" }],
+    conflicts: [{ content: "Use GMT+1" }], sources: [{ message_id: "source" }] };
+  const cloud = { project_mem: { decisions: [decision] } };
+  const rank = vi.fn(async (_d: string[]) => ({ indices: [0], status: [] }));
+  const now = await mixProjectRecall(local, cloud, "What are our project conventions?", { limit: 1, rank });
+  expect(rank.mock.calls[0]![0][0]).not.toContain("Local time");
+  expect(now.projectMemory!.blocks[0]).not.toContain("Local time");
+  expect(now.projectMemory!.blocks[0]).toContain("Use GMT+1");
+  expect(now.projectMemory!.blocks[0]).toContain("source");
+  const then = await mixProjectRecall(local, cloud, "Compare old conventions with current conventions", { limit: 1, rank });
+  expect(then.projectMemory!.blocks[0]).toContain("Local time");
+});
+
+it("keeps the first ranked copy of a repeated statement and fills the remaining space", async () => {
+  const cloud = { project_mem: { messages: ["local diagnosis", "another fact"].map((content, i) => ({
+    project_id: "p", conversation_id: "c", message_id: "m" + i, content
+  })) } };
+  const rank = async () => ({ indices: [2, 0, 1], status: [] });
+  const result = await mixProjectRecall(local, cloud, "team rules", { limit: 2, rank });
+  expect(result.projectMemory!.selectedIds).toEqual(["memory-trace_log", "m1"]);
+  expect(result.sourceMemoryIds).toEqual(["trace_log"]);
+});
+
+it("downweights tool echoes including exact filenames, but keeps requested diagnostic evidence", async () => {
+  const source = { project_id: "p", conversation_id: "c" };
+  const cloud = { project_mem: { messages: [
+    { ...source, message_id: "output", content: "[输出] app.ts " + "log ".repeat(250), relativity: 0.99 },
+    { ...source, message_id: "call", content: "[工具调用] app.ts", relativity: 0.97 },
+    { ...source, message_id: "tool", content: "app.ts", role: "tool", relativity: 0.95 },
+    { ...source, message_id: "rule", content: "Our package uses strict mode.", role: "user", relativity: 0.36 }
+  ] } };
+  const rank = async () => ({ indices: [0], status: [] });
+  for (const query of ["Update app.ts", "Update app.ts using team rules"]) {
+    const result = await mixProjectRecall(local, cloud, query, { limit: 1, rank });
+    expect(result.projectMemory?.selectedIds).toEqual(["rule"]);
+  }
+  for (const query of ["按团队规范排查 app.ts 的日志", "Show the terminal output for app.ts"]) {
+    const result = await mixProjectRecall(local, cloud, query, { limit: 1, rank });
+    expect(result.projectMemory?.selectedIds).toEqual(["output"]);
+    expect(result.projectMemory?.blocks[0]).toContain("log ".repeat(250));
+  }
+});
+
+it("recognizes native shell and file results without mistaking a filename or a user quote for a tool request", async () => {
+  const shell = "result ".repeat(180) + "\n\nExit code: 0\nElapsed: 1.2s";
+  const file = " 1| start\n 2| " + "source ".repeat(180) + "\n\nEnd of file";
+  const cloud = { project_mem: { messages: [shell, file, "[输出] quoted " + shell].map((content, i) => ({
+    message_id: "m" + i, conversation_id: "c", project_id: "p", content, role: i === 2 ? "user" : undefined
+  })) } };
+  const run = async (query: string) => (await mixProjectRecall(local, cloud, query, {
+    limit: 3, rank: async () => ({ indices: [0, 1, 2], status: [] })
+  })).projectMemory!.blocks.join("\n");
+  const short = await run("Follow team conventions in debug.py");
+  expect(short).toContain("[输出] quoted " + shell);
+  expect(short).not.toContain("id: m0\n" + shell);
+  expect(short).not.toContain(file);
+  expect(short).toContain("End of file");
+  const full = await run("Debug this failure in debug.py using team conventions");
+  expect(full).toContain("id: m0\n" + shell);
+  expect(full).toContain(file);
+});
+
+it("ranks independent practices in a message and retains one original ID for its surviving clauses", async () => {
+  const cloud = { project_mem: { messages: [
+    { project_id: "p", conversation_id: "c", message_id: "rules", role: "user", relativity: 0.6,
+      content: "Team conventions. Export all public names. Keep timestamps in UTC. Use tabs for indentation." },
+    { project_id: "p", conversation_id: "c", message_id: "update", role: "user", relativity: 0.6,
+      content: "We agreed to replace tabs with spaces going forward." },
+    { project_id: "p", conversation_id: "c", message_id: "echo", role: "tool", relativity: 1,
+      content: "Team conventions. Use tabs for indentation." }
+  ] } };
+  const rank = vi.fn(async (descriptions: string[]) => ({
+    indices: ["replace tabs", "timestamps", "Export all"].map(term => descriptions.findIndex(s => s.includes(term))),
+    status: ["llm_filter:llm_filtered"]
+  }));
+  const result = await mixProjectRecall(local, cloud, "Apply team conventions", { limit: 2, rank });
+  expect(rank).toHaveBeenCalledTimes(1);
+  expect(result.projectMemory?.selectedIds).toEqual(["update", "rules"]);
+  expect(result.projectMemory?.blocks[1]).toMatch(/id: rules[\s\S]*Export all public names\.[\s\S]*Keep timestamps in UTC\./u);
+  expect(result.injectedContext.markdown).not.toContain("Use tabs");
+  expect(result.injectedContext.tokenEstimate).toBe(countSummaryTokens(result.injectedContext.markdown));
+});
+
+it("keeps one-off exceptions, code, and historical evidence intact when ranking", async () => {
+  const messages = ["团队规范。统一用 UTC。本次例外。", "Team rules. Use fenced code.\n```\nA. B.\n```"];
+  const cloud = { project_mem: { messages: messages.map((content,i) => ({
+    project_id: "p", conversation_id: "c", message_id: "r"+i, content
+  })) } };
+  for (const query of ["当前团队规范", "show previous team conventions"]) {
+    const rank = vi.fn(async (_: string[]) => ({ indices: [0, 1], status: [] }));
+    await mixProjectRecall(local, cloud, query, { limit: 2, rank });
+    expect(rank.mock.calls[0]![0].filter(row => row.startsWith("[PROJECT"))).toHaveLength(2);
+  }
+});
+
+it("does not splice an excerpt across projects or split tool output and assistant statements", async () => {
+  const message = { conversation_id: "c", content: "Team rules. Use UTC. Record offsets.", relativity: 0.95 };
+  const cloud = { project_mem: { messages: [
+    ...["p", "q"].map(project_id => ({ ...message, project_id, message_id: "ambiguous", role: "user" })),
+    { ...message, project_id: "p", message_id: "tool", role: "tool", content: "Team rules. Use YAML. Keep spelling." },
+    { ...message, project_id: "p", message_id: "assistant", role: "assistant", content: "Team rules. Use JSON. Quote keys." }
+  ] } };
+  const rank = vi.fn(async (input: string[]) => ({ indices: input.map((_, i) => i), status: [] }));
+  const result = await mixProjectRecall(local, cloud, "Use team conventions", { limit: 4, rank });
+  const input = rank.mock.calls[0]![0];
+  expect(input).toHaveLength(3);
+  expect(input.join(" ")).not.toContain("UTC");
+  expect(result.projectMemory?.selectedIds).not.toContain("ambiguous");
+});
+
+it("retains the original message on ranking fallback and charges the budget per source", async () => {
+  const content = "团队要求如下。时间戳使用 UTC。保留原时区。";
+  const cloud = { project_mem: { messages: [{
+    project_id: "p", conversation_id: "c", message_id: "user", content, relativity: 0.9
+  }] } };
+  const rank = vi.fn(async (input: string[]) => ({
+    indices: input.map((_, i) => i), status: ["llm_filter:llm_failed_fallback_cap"]
+  }));
+  const run = (budget?: number) => mixProjectRecall(local, cloud, "按团队规范修改", { limit: 1, rank, budget });
+  const result = await run();
+  expect(rank.mock.calls[0]![0].filter(x => x.includes("[source"))).toHaveLength(3);
+  expect(result.projectMemory?.blocks).toEqual(["id: user\n" + content]);
+  expect((await run(1)).projectMemory?.blocks).toHaveLength(0);
+});

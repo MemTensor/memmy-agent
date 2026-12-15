@@ -9,6 +9,7 @@ import {
   CURRENT_USER_REQUEST_TAG,
   turnIdAttribute,
   extractCurrentUserRequestText,
+  renderMixedRecall,
   renderMemmyMemoryContext,
   renderMemmyMemoryUnavailableNotice,
   withMemmyMemoryPrompt,
@@ -66,9 +67,14 @@ Real user follow-up messages are marked <current_user_request kind="user_followu
 
 If <memmy_memory_status status="unavailable"> with the active turn_id appears, memory was not checked. Ignore status notices from other turns; an earlier unavailable notice does not describe the current service. Tell the user the long-term memory service is temporarily unavailable rather than implying a search found no results.`;
 
+type ProjectSnapshot = {
+  packet: string;
+  check: { turnId: string; scope: string; local: [string, string][] };
+};
+
 type SessionGeneration = {
   controller: AbortController;
-  replayGeneration: string;
+  projectSnapshots: Map<string, ProjectSnapshot>;
   pending?: Promise<string>;
   state?: MemmyMemorySessionState;
 };
@@ -208,7 +214,7 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
   private generation(sessionKey: string): SessionGeneration {
     let generation = this.generations.get(sessionKey);
     if (!generation) {
-      generation = { controller: new AbortController(), replayGeneration: randomUUID() };
+      generation = { controller: new AbortController(), projectSnapshots: new Map() };
       this.generations.set(sessionKey, generation);
       this.allGenerations.add(generation);
     }
@@ -321,36 +327,7 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
           const response = await this.client.startTurn(turnId, startRequest, { signal });
           signal.throwIfAborted();
           this.assertCurrentTurn(turn);
-          if (response.projectMemory?.blocks) {
-            let firstRequest = true;
-            let indexedGeneration = turn.generation.replayGeneration;
-            const recall = memoryTurnContext.recall = {
-              blocks: response.projectMemory.blocks as string[],
-              header: stringOrUndefined(response.projectMemory.header),
-              followUp: stringOrUndefined(response.projectMemory.followUp),
-              invalidate: () => { turn.generation.replayGeneration = randomUUID(); },
-              refresh: async () => {
-                if (firstRequest && indexedGeneration === turn.generation.replayGeneration) { firstRequest = false; return; }
-                firstRequest = false;
-                // Use the same local recall packet; the desktop independently rechecks project scope.
-                try {
-                  if (indexedGeneration !== turn.generation.replayGeneration) {
-                    await this.client.post("/api/v1/project-memory/compacted", {
-                      ...this.requestEnvelope(sessionKey, ctx), sessionId
-                    }, { signal: turn.controller.signal, timeoutMs: INTERACTIVE_MEMORY_TIMEOUT_MS });
-                    indexedGeneration = turn.generation.replayGeneration;
-                  }
-                  const fresh = await this.client.startTurn(turnId, startRequest, { signal: turn.controller.signal, timeoutMs: INTERACTIVE_MEMORY_TIMEOUT_MS });
-                  recall.blocks = fresh.projectMemory?.blocks ?? [];
-                  recall.header = stringOrUndefined(fresh.projectMemory?.header);
-                  recall.followUp = stringOrUndefined(fresh.projectMemory?.followUp);
-                  if (!fresh.projectMemory && fresh.injectedContext?.markdown) {
-                    recall.blocks = [fresh.injectedContext.markdown];
-                  }
-                } catch { recall.blocks = []; recall.header = undefined; recall.followUp = undefined; }
-              }
-            };
-          }
+          this.prepareProjectRecall(ctx, messages, turn, sessionKey, sessionId, memoryTurnContext, response.projectMemory);
           turn.recallApplied = this.injectMemoryContext(messages, response?.injectedContext, memoryTurnContext);
           turn.episodeId = stringOrUndefined(response?.episodeId);
           turn.sourceMemoryIds = turn.recallApplied ? arrayOfStrings(response?.sourceMemoryIds) : [];
@@ -391,7 +368,11 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
     } finally {
       turn.finished = true;
       if (this.isCurrentTurn(turn) && messages.at(-1)?.role === "user" && Array.isArray(messages.at(-1)!.content)) {
-        ctx.spec?.memoryContextCallback?.(turn.turnId, structuredClone(messages.at(-1)!.content));
+        const snapshot = structuredClone(messages.at(-1)!.content);
+        if (memoryTurnContext.snapshotKey) {
+          snapshot.unshift({ type: "text", text: "", memmyRecall: memoryTurnContext.snapshotKey });
+        }
+        ctx.spec?.memoryContextCallback?.(turn.turnId, snapshot);
       }
     }
   }
@@ -527,11 +508,15 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
     if (!sessionKey || this.disposed) return;
     const generation = this.generations.get(sessionKey);
     if (!generation) return;
-    generation.replayGeneration = randomUUID();
     this.writes.enqueue(generation, 0, async (signal) => {
       const state = generation.state;
       if (!state || state.protocol !== "v2") return;
       const envelope = this.l3Envelope(sessionKey, state);
+      if (generation.projectSnapshots.size) {
+        await this.client.post("/api/v1/project-memory/compacted", {
+          ...envelope, sessionId: state.memorySessionId
+        }, { signal, timeoutMs: INTERACTIVE_MEMORY_TIMEOUT_MS }).catch(() => {});
+      }
       const head = await this.client.l3WorldModelTraceHead(state.memorySessionId, envelope, { signal });
       signal.throwIfAborted();
       if (head.throughL1MemoryId) {
@@ -922,6 +907,72 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
 
   private sessionKeyFromContext(ctx?: AgentHookContext | null): string | null {
     return stringOrUndefined(ctx?.spec?.sessionKey) ?? stringOrUndefined(ctx?.sessionKey) ?? stringOrUndefined(ctx?.session?.key) ?? null;
+  }
+
+  private prepareProjectRecall(
+    ctx: AgentHookContext, messages: JsonRecord[], turn: InteractiveTurn, sessionKey: string,
+    sessionId: string, context: MemmyMemoryTurnContext, mixed?: JsonRecord,
+  ): void {
+    const snapshots = turn.generation.projectSnapshots;
+    const owners = new Set<string>();
+    for (const message of messages) {
+      if (message.role !== "user" || !Array.isArray(message.content)) continue;
+      for (const block of message.content) if (typeof block?.memmyRecall === "string") owners.add(block.memmyRecall);
+    }
+    // Only retain snapshots whose user messages survived normal history limits.
+    for (const key of snapshots.keys()) if (!owners.has(key)) snapshots.delete(key);
+    const history = new Map<string, string>();
+    for (const [key, snapshot] of snapshots) history.set(key, snapshot.packet);
+    context.history = history;
+
+    if (Array.isArray(mixed?.blocks)) {
+      context.recall = {
+        blocks: mixed.blocks,
+        header: stringOrUndefined(mixed.header),
+        followUp: stringOrUndefined(mixed.followUp),
+      };
+    }
+    const packet = renderMixedRecall(context);
+    const check = mixed?.replay?.turnId === turn.turnId ? mixed.replay as ProjectSnapshot["check"] : undefined;
+    if (!packet && !history.size) return;
+
+    // Only an opaque handle goes into the transcript. Never persist shared text.
+    const activeKey = randomUUID();
+    if (check && packet && messages.at(-1)?.role === "user") {
+      snapshots.set(activeKey, { packet, check });
+      context.snapshotKey = activeKey;
+    }
+    const retained = [...snapshots].filter(([key]) => key !== activeKey);
+    let first = true;
+    context.validateRecall = async () => {
+      const checks = retained.map(([, snapshot]) => snapshot.check);
+      if (!first && check) checks.push(check);
+      const valid = new Set<string>();
+      try {
+        for (let i = 0; i < checks.length; i += 128) {
+          const result = await this.client.post("/api/v1/project-memory/validate", {
+            ...this.requestEnvelope(sessionKey, ctx), sessionId, checks: checks.slice(i, i + 128),
+          }, { signal: turn.controller.signal, timeoutMs: INTERACTIVE_MEMORY_TIMEOUT_MS });
+          for (const scope of arrayOfStrings(result.valid) ?? []) valid.add(scope);
+        }
+      } catch {
+        valid.clear();
+      }
+      if (!this.isCurrentTurn(turn)) valid.clear();
+      for (const [key, snapshot] of retained) {
+        if (!valid.has(snapshot.check.scope)) {
+          history.delete(key);
+          snapshots.delete(key);
+        }
+      }
+      // The initial search already authorized the active packet. Later calls
+      // can drop it on failed validation, but never rerank or rewrite it.
+      if (!first && (!check || !valid.has(check.scope))) {
+        context.recall = undefined;
+        snapshots.delete(activeKey);
+      }
+      first = false;
+    };
   }
 
   private injectMemoryContext(messages: JsonRecord[], injectedContext: any, context: MemmyMemoryTurnContext): boolean {

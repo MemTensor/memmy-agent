@@ -128,7 +128,7 @@ export class LinkedProjectMemory {
             const batch = await reader.readMany({ sourceId: source, conversationIds: ids.slice(i, i + MAX_READ_MANY), projectMemory: true });
             for (const session of batch.sessions) {
               const turns = session.turns.flatMap(turn => turn.projectMemory ? [turn.projectMemory] : []);
-              if (await memory.addLinkedTurns(project, credential, { source, conversation_id: session.conversationId },
+              if (await memory.queueLinkedTurns(project, credential, { source, conversation_id: session.conversationId },
                 turns, session.group?.id ?? null)) {
                 checkpoints[sessionKey(session)] = session.updatedAt;
               }

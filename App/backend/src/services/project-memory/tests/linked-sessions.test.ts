@@ -1,9 +1,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import Fastify from "fastify";
 import { expect, it, vi } from "vitest";
-import { registerProjectMemoryRoutes } from "../../../adapters/inbound/local-api/routes/project-memory.js";
+import { projectMemoryTestApp } from "../../../tests/project-memory-app.js";
 import { readClaudeSessionFile } from "../../../adapters/outbound/agent-source/session-reference/claude-transcript.js";
 import { createAppStateStore } from "../../../infrastructure/app-state-store/index.js";
 import { LinkedProjectMemory } from "../linked-sessions.js";
@@ -64,12 +63,7 @@ it("queues only opted-in sessions through the project memory endpoint and resume
     return { memory, linked, reader };
   };
   const { memory, linked, reader } = setup();
-  const app = Fastify();
-  registerProjectMemoryRoutes(app, { services: { projectMemory: memory } as never,
-    async authenticateRuntimeToken(req, reply) {
-      if (req.headers["x-memmy-local-token"] !== "local") await reply.code(401).send();
-    }
-  }, linked);
+  const app = projectMemoryTestApp(memory, linked);
   let stopped = false;
   try {
     await app.ready();
