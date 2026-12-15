@@ -177,6 +177,7 @@ class HttpLlmClient implements LlmClient {
       const requestMessages = this.options.modelRole === "memory_summary"
         ? constrainSummaryMessages(messages, callOptions.maxTokens!, fields, options.inputTokenBudget)
         : messages;
+      options.onInputPrepared?.(requestMessages);
       const result = await this.completeOnce(requestMessages, callOptions);
       this.lastOkAt = new Date().toISOString();
       this.lastError = undefined;
