@@ -7,7 +7,9 @@ import { isRecord } from "../../utils/json.js";
 import { normalizeMemoryLanguage } from "../../config/index.js";
 import type { EnqueueWorkerJobInput, ScheduleEmbeddingAfterTextUpdateInput } from "../embedding/embedding-job-processor.js";
 import { SummaryModelUnconfiguredError } from "../embedding/embedding-job-processor.js";
-import { isObservationMemory, isObservationMemoryProcessed, observationJobPayload, observationMemoryState, OBSERVATION_MEMORY_SCHEMA_VERSION, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "../observation-memory-state.js";
+import { hasObservationInterruptionRecovery, isLegacyObservationAbort, isObservationMemory, isObservationMemoryProcessed,
+  LEGACY_OBSERVATION_ABORT_ERRORS, observationJobPayload, observationMemoryState, OBSERVATION_INTERRUPTION_RECOVERY_KEY,
+  OBSERVATION_MEMORY_SCHEMA_VERSION, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "../observation-memory-state.js";
 import { lookupExternalEvidence } from "../external-evidence-source.js";
 import { namespaceForMemory } from "../namespace/namespace-scope.js";
 import type { RuntimeNamespace } from "../../types.js";
@@ -67,6 +69,8 @@ Return 1-12 nonredundant items. Copy evidence_quote directly from source.content
 
 /** Uses the ordinary durable summary/embedding stages without fabricating a conversational turn. */
 export class ObservationMemoryPipeline {
+  private legacyInterruptionRecoveryChecked = false;
+
   constructor(private readonly deps: ObservationMemoryPipelineDeps) {}
 
   schedule(memory: MemoryRow, reason: string, at = this.deps.nowIso()): MemoryRow {
@@ -104,7 +108,7 @@ export class ObservationMemoryPipeline {
   }
 
   backfill(limit = 100, at = this.deps.nowIso()): number {
-    let enqueued = 0;
+    let enqueued = this.recoverLegacyInterruptedObservations(limit, at);
     this.deps.repos.transaction(() => {
       for (const memory of this.deps.repos.memories.listUnprocessedObservations(limit)) {
         this.schedule(memory, "startup.observation_backfill", at);
@@ -112,6 +116,46 @@ export class ObservationMemoryPipeline {
       }
     });
     return enqueued;
+  }
+
+  private recoverLegacyInterruptedObservations(limit: number, at: string): number {
+    if (this.legacyInterruptionRecoveryChecked || limit <= 0) return 0;
+    const batchLimit = Math.min(Math.floor(limit), 1000);
+    let exhausted = false;
+    const count = this.deps.repos.transaction(() => {
+      let recovered = 0;
+      const candidates = this.deps.repos.runtime.listLegacyInterruptedObservationJobs(LEGACY_OBSERVATION_ABORT_ERRORS, batchLimit);
+      exhausted = candidates.length < batchLimit;
+      for (const previous of candidates) {
+        const memory = previous.targetMemoryId ? this.deps.repos.memories.get(previous.targetMemoryId) : undefined;
+        if (!memory || memory.deletedAt || memory.status !== "activated" || !isObservationMemory(memory)
+          || hasObservationInterruptionRecovery(memory) || !isLegacyObservationAbort(previous.lastError)) continue;
+        const state = observationMemoryState(memory);
+        const processing = this.deps.repos.processing.get(memory.id);
+        if (state?.schema_version !== OBSERVATION_MEMORY_SCHEMA_VERSION || state.status !== "pending"
+          || previous.payload.contentHash !== memory.contentHash || previous.payload.observationGeneration !== state.generation
+          || processing?.state !== "failed" || processing.stage !== "summary" || processing.retryAction !== "retry"
+          || (processing.activeJobId && processing.activeJobId !== previous.id)) continue;
+        // Only the last, evidenced abort earns a credit. Earlier validation or
+        // provider failures remain consumed; the exhausted job stays immutable.
+        const remainingAttempts = Math.max(1, previous.maxAttempts - (previous.failureCount ?? previous.attempts) + 1);
+        const saved = this.deps.repos.memories.update({ ...memory, properties: { ...memory.properties,
+          internal_info: { ...memory.properties.internal_info, observation_memory: { ...state,
+            [OBSERVATION_INTERRUPTION_RECOVERY_KEY]: { generation: state.generation, previous_job_id: previous.id,
+              recovered_at: at, credited_attempts: 1, remaining_attempts: remainingAttempts } } } }, updatedAt: at });
+        const job = this.deps.enqueueJob({ jobType: "observation_extract", userId: saved.userId,
+          targetMemoryId: saved.id, dedupeKey: `observation_extract:interruption-recovery-v1:${saved.id}:${String(state.generation)}`,
+          payload: { source: "startup.observation_interruption_recovery", previousJobId: previous.id,
+            ...observationJobPayload(saved) }, maxAttempts: remainingAttempts, createdAt: at });
+        this.deps.repos.processing.save({ ...processing, state: "summary_pending", activeJobId: job.id,
+          attemptCount: 0, retryAction: "retry", errorCode: null, errorMessage: null, failedAt: null, updatedAt: at });
+        this.appendChange(saved, memory, "startup.observation_interruption_recovery", at);
+        recovered += 1;
+      }
+      return recovered;
+    }, "immediate");
+    this.legacyInterruptionRecoveryChecked = exhausted;
+    return count;
   }
 
   async extract(job: EvolutionJobRecord): Promise<void> {

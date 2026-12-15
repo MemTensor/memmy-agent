@@ -1,9 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  interactiveModelSignal, interactiveWorkBudget, RetrievalDeadlineError, withInteractiveModelRequest
+  interactiveModelSignal, interactiveWorkBudget, RetrievalDeadlineError, withDirectInference, withInteractiveModelRequest
 } from "../src/model/request-scope.js";
 
 describe("interactive retrieval scope", () => {
+  it("applies the retrieval deadline only to retrieval work", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+    try {
+      expect(withDirectInference(() => interactiveWorkBudget(30_000))).toEqual({
+        signal: undefined, deadlineAt: Date.now() + 30_000
+      });
+      await withInteractiveModelRequest(async () => {
+        expect(interactiveWorkBudget(30_000).deadlineAt).toBe(Date.now() + 1_500);
+      }, { timeoutMs: 1_500 });
+    } finally { vi.useRealTimers(); }
+  });
+
   it("only shortens the stage limit and charges earlier work to later phases", async () => {
     vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
     try {

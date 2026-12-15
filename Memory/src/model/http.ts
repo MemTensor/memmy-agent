@@ -1,9 +1,18 @@
-import { interactiveModelSignal } from "./request-scope.js";
+import { interactiveModelSignal, isBackgroundModelRequest } from "./request-scope.js";
+import { ModelExecutionInterruptedError, modelExecutionContinuity } from "./execution-continuity.js";
 import { creditCheckpoint } from "./credit-checkpoint.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
+import { assertCurrentJobLease } from "../storage/job-lease-context.js";
 import type { ActualModelContext } from "../contracts/index.js";
 
 const logger = createMemoryLogger("model-http");
+
+/** Only the per-attempt timer creates this error. Keep AbortError for existing HTTP retry and metrics. */
+export class ModelRequestTimeoutError extends DOMException {
+  constructor(readonly timeoutMs: number, readonly phase: "headers" | "body") {
+    super("This operation was aborted", "AbortError");
+  }
+}
 
 export type ModelErrorCategory =
   | "authentication_required"
@@ -60,24 +69,56 @@ export async function postJsonWithRetry<T>(
   const checkpoint = creditCheckpoint(input.operation, input.body);
   const completed = checkpoint?.read();
   if (completed !== undefined) return completed as T;
+  if (isBackgroundModelRequest()) await modelExecutionContinuity.waitForBackgroundAdmission();
+  const executionAbort = new AbortController();
+  const execution = modelExecutionContinuity.watch(error => executionAbort.abort(error));
+  const signal = requestSignal ? AbortSignal.any([requestSignal, executionAbort.signal]) : executionAbort.signal;
+  try {
+    return await postJsonAttempts<T>(input, signal, execution.interruption, checkpoint);
+  } catch (error) {
+    if (error instanceof ModelExecutionInterruptedError && input.actualModelContext) {
+      Object.assign(error, { actualModelContext: input.actualModelContext });
+    }
+    throw error;
+  } finally {
+    execution.dispose();
+  }
+}
+
+async function postJsonAttempts<T>(
+  input: Parameters<typeof postJsonWithRetry>[0],
+  signal: AbortSignal,
+  interruption: () => ModelExecutionInterruptedError | undefined,
+  checkpoint: ReturnType<typeof creditCheckpoint>
+): Promise<T> {
   let lastError: unknown;
-  const maxRetries = requestSignal ? Math.min(1, input.maxRetries) : input.maxRetries;
+  const maxRetries = interactiveModelSignal() ? Math.min(1, input.maxRetries) : input.maxRetries;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     interactiveModelSignal()?.throwIfAborted();
+    const interrupted = interruption();
+    if (interrupted) throw interrupted;
+    // Background admission or retry backoff can outlive the originating claim.
+    assertCurrentJobLease();
+    const controller = new AbortController();
+    const attemptSignal = AbortSignal.any([signal, controller.signal]);
+    let response: Response | undefined;
+    let receivedBody = false;
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), input.timeoutMs);
+      const timeout = setTimeout(() => {
+        controller.abort(interruption() ?? new ModelRequestTimeoutError(input.timeoutMs, response ? "body" : "headers"));
+      }, input.timeoutMs);
       try {
-        const response = await fetch(input.url, {
+        response = await fetch(input.url, {
           method: "POST",
           headers: {
             "content-type": "application/json",
             ...(input.headers ?? {})
           },
           body: JSON.stringify(input.body),
-          signal: requestSignal ? AbortSignal.any([controller.signal, requestSignal]) : controller.signal
+          signal: attemptSignal
         });
         const text = await response.text();
+        receivedBody = true;
         interactiveModelSignal()?.throwIfAborted();
         const failure = parseProviderFailure(text, input.businessEnvelope);
         if (!response.ok || failure.isBusinessError) {
@@ -94,17 +135,33 @@ export async function postJsonWithRetry<T>(
         }
         const result = parseJsonResponse<T>(input.provider, response, text);
         checkpoint?.save(result);
+        // A complete response can already be available when the process resumes.
+        interruption();
         return result;
       } finally {
         clearTimeout(timeout);
       }
     } catch (error) {
       interactiveModelSignal()?.throwIfAborted();
+      const pause = interruption();
+      if (!receivedBody && !(error instanceof ModelHttpError)) {
+        // A 401 already confirms rejection even if a local pause aborts the body read.
+        if (pause && response?.status === 401) {
+          error = new ModelHttpError(`${input.provider} HTTP 401`, input.provider, response.status,
+            undefined, response.statusText, input.actualModelContext);
+        } else {
+          // Fetch/body callbacks can run before the heartbeat or timeout callback on wake.
+          error = pause ?? (controller.signal.aborted ? controller.signal.reason : error);
+        }
+      }
+      if (error instanceof ModelExecutionInterruptedError && input.actualModelContext?.source !== "account") throw error;
       // Without a cloud call ID, transport failure cannot prove the paid request was not accepted.
       if (input.actualModelContext?.source === "account" &&
           (!(error instanceof ModelHttpError) || error.httpStatus >= 500)) {
-        error = new ModelHttpError("平台调用结果待核实，已停止自动重试", input.provider, 502,
+        const uncertain = new ModelHttpError("平台调用结果待核实，已停止自动重试", input.provider, 502,
           "CREDIT_CALL_UNCERTAIN", "平台调用结果待核实；请先核对消费明细，再手动重试未完成步骤。", input.actualModelContext);
+        if (error instanceof ModelExecutionInterruptedError) uncertain.cause = error;
+        error = uncertain;
       }
       lastError = error;
       if (!isCreditModelError(error) && input.actualModelContext?.source !== "account" && attempt < maxRetries && isRetryableModelRequestError(error)) {
@@ -119,7 +176,7 @@ export async function postJsonWithRetry<T>(
           delayMs,
           ...memoryErrorFields(error)
         });
-        await sleep(delayMs, requestSignal);
+        await sleep(delayMs, signal);
         continue;
       }
       logger.error("request.failed", {
@@ -149,18 +206,19 @@ export function bearer(apiKey?: string): Record<string, string> {
   return apiKey ? { authorization: `Bearer ${apiKey}` } : {};
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", abort);
+      signal.removeEventListener("abort", abort);
       resolve();
     }, ms);
-    const abort = () => {
+    function abort() {
       clearTimeout(timer);
-      reject(signal?.reason);
-    };
-    signal?.addEventListener("abort", abort, { once: true });
+      signal.removeEventListener("abort", abort);
+      reject(signal.reason);
+    }
+    signal.addEventListener("abort", abort, { once: true });
   });
 }
 

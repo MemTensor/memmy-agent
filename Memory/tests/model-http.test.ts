@@ -1,5 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { modelExecutionContinuity, ModelExecutionInterruptedError } from "../src/model/execution-continuity.js";
+import { interactiveModelSignal, withDirectInference, withInteractiveModelRequest } from "../src/model/request-scope.js";
 import { isCreditModelError, ModelHttpError, postJsonWithRetry } from "../src/model/http.js";
+import { JobLeaseLostError, withJobLeaseGuard } from "../src/storage/job-lease-context.js";
 import { classifyProcessingError } from "../src/service/worker/job-handlers.js";
 
 afterEach(() => {
@@ -423,5 +426,211 @@ describe("model HTTP responses", () => {
       "context_length_exceeded",
       "This model's maximum context length is 8192 tokens, however 12000 tokens were requested"
     ))).toEqual({ code: "model_input_too_long", retryAction: "none" });
+  });
+});
+
+const continuityRequest = {
+  provider: "openai_compatible", url: "https://api.example/v1/chat/completions",
+  body: {}, timeoutMs: 2_000, maxRetries: 2
+};
+
+function fetchUntilAbort(_input: Parameters<typeof fetch>[0], options?: RequestInit): Promise<never> {
+  const signal = options?.signal!;
+  return new Promise((_, reject) => {
+    signal.throwIfAborted();
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
+describe("model HTTP execution continuity", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(async () => {
+    // Finish pending recovery explicitly since idle time no longer counts.
+    const ready = modelExecutionContinuity.waitForBackgroundAdmission();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await ready;
+  });
+
+  it.each(["headers", "body"])("detects a pause while reading %s before classifying the expired timer", async (phase) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(phase === "headers" ? fetchUntilAbort : async (input, options) => ({
+      text: () => fetchUntilAbort(input, options)
+    } as unknown as Response));
+    vi.stubGlobal("fetch", fetch);
+    const request = postJsonWithRetry(continuityRequest);
+    const result = expect(request).rejects.toBeInstanceOf(ModelExecutionInterruptedError);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + 6_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("requires a fresh recovery window after the last request goes idle", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(fetchUntilAbort)
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetch);
+    const paused = expect(postJsonWithRetry(continuityRequest)).rejects.toBeInstanceOf(ModelExecutionInterruptedError);
+    await vi.advanceTimersByTimeAsync(0);
+    vi.setSystemTime(Date.now() + 6_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await paused;
+
+    await vi.advanceTimersByTimeAsync(31_000);
+    const next = postJsonWithRetry(continuityRequest);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(next).resolves.toEqual({ ok: true });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("interrupts retry backoff and restarts the recovery window after a short wake", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetch);
+    const failed = expect(postJsonWithRetry(continuityRequest)).rejects.toMatchObject({
+      code: "model_execution_interrupted", message: expect.stringContaining("local execution pause")
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + 15_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await failed;
+
+    const next = postJsonWithRetry(continuityRequest);
+    await vi.advanceTimersByTimeAsync(2_000);
+    vi.setSystemTime(Date.now() + 40_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(next).resolves.toEqual({ ok: true });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not send a model request if background recovery outlives its lease", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(fetchUntilAbort);
+    vi.stubGlobal("fetch", fetch);
+    const paused = expect(postJsonWithRetry(continuityRequest)).rejects.toBeInstanceOf(ModelExecutionInterruptedError);
+    await vi.advanceTimersByTimeAsync(0);
+    vi.setSystemTime(Date.now() + 10_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await paused;
+    const expiresAt = Date.now() + 10_000;
+    const result = expect(withJobLeaseGuard({ id: "recovery" }, () => Date.now() < expiresAt,
+      () => postJsonWithRetry(continuityRequest))).rejects.toBeInstanceOf(JobLeaseLostError);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps awake HTTP timeouts retryable with their original AbortError", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(fetchUntilAbort);
+    vi.stubGlobal("fetch", fetch);
+    const result = expect(postJsonWithRetry({ ...continuityRequest, maxRetries: 1 })).rejects.toMatchObject({
+      name: "AbortError", message: "This operation was aborted"
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["deadline", "caller cancellation"])("honors %s during background recovery", async (kind) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(fetchUntilAbort);
+    vi.stubGlobal("fetch", fetch);
+    const interrupted = expect(postJsonWithRetry(continuityRequest)).rejects.toBeInstanceOf(ModelExecutionInterruptedError);
+    await vi.advanceTimersByTimeAsync(0);
+    vi.setSystemTime(Date.now() + 6_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await interrupted;
+
+    const caller = new AbortController();
+    const reason = new DOMException(kind, kind === "deadline" ? "TimeoutError" : "AbortError");
+    const request = withInteractiveModelRequest(() => postJsonWithRetry(continuityRequest), { signal: caller.signal });
+    const result = expect(request).rejects.toBe(reason);
+    if (kind === "deadline") setTimeout(() => caller.abort(reason), 250);
+    else caller.abort(reason);
+    await vi.advanceTimersByTimeAsync(250);
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["retrieval", "direct inference"])("keeps the retry limit and capacity for %s during recovery", async (kind) => {
+    const work = modelExecutionContinuity.watch(() => {});
+    vi.setSystemTime(Date.now() + 6_000);
+    expect(work.interruption()).toBeInstanceOf(ModelExecutionInterruptedError);
+    work.dispose();
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("unavailable", { status: 503 }));
+    vi.stubGlobal("fetch", fetch);
+    const invoke = () => {
+      expect(Boolean(interactiveModelSignal())).toBe(kind === "retrieval");
+      return postJsonWithRetry(continuityRequest);
+    };
+    const request = kind === "retrieval" ? withInteractiveModelRequest(invoke) : withDirectInference(invoke);
+    const result = expect(request).rejects.toMatchObject({ httpStatus: 503 });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(kind === "retrieval" ? 2 : 3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cancels an interactive request during retry backoff without leaving timers", async () => {
+    const caller = new AbortController();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValueOnce(new TypeError("fetch failed"));
+    vi.stubGlobal("fetch", fetch);
+    const result = expect(withInteractiveModelRequest(() => postJsonWithRetry(continuityRequest), { signal: caller.signal }))
+      .rejects.toMatchObject({ name: "AbortError" });
+    await vi.advanceTimersByTimeAsync(0);
+    caller.abort();
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("preserves a completed authentication response even if it is delivered on wake", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+      vi.setSystemTime(Date.now() + 6_000);
+      return new Response("Unauthorized", { status: 401 });
+    });
+    vi.stubGlobal("fetch", fetch);
+    await expect(postJsonWithRetry(continuityRequest)).rejects.toMatchObject({ httpStatus: 401 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, 200, 401, 503])("preserves known account rejections on pause (received status: %s)", async (status) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, options) => {
+      if (status === undefined) return fetchUntilAbort(input, options);
+      const response = new Response(null, { status });
+      response.text = () => fetchUntilAbort(input, options);
+      return response;
+    });
+    vi.stubGlobal("fetch", fetch);
+    const actualModelContext = {
+      presetId: "summary-account", provider: "openai", endpointId: "memory", protocol: "openai-chat-completions",
+      model: "summary", source: "account", ownerAccountId: "test", capability: "memory_summary", capabilities: ["memory_summary"]
+    } as const;
+    const result = postJsonWithRetry({ ...continuityRequest, actualModelContext }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    vi.setSystemTime(Date.now() + 6_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const error = await result;
+    expect(error).toBeInstanceOf(ModelHttpError);
+    expect(error).toMatchObject({ actualModelContext });
+    if (status === 401) {
+      expect(error).toMatchObject({ httpStatus: 401 });
+      expect(isCreditModelError(error)).toBe(false);
+      expect(classifyProcessingError(error).retryAction).toBe("open_settings");
+    } else {
+      expect(error).toMatchObject({
+        httpStatus: 502, errorCode: "CREDIT_CALL_UNCERTAIN", cause: expect.any(ModelExecutionInterruptedError)
+      });
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
