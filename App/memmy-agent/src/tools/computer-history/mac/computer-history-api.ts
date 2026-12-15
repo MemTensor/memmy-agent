@@ -2030,8 +2030,7 @@ export class ComputerHistoryDemoService {
         // Use the same transition as the API: it closes the window once and
         // prepares narration without waiting for the model. A previous run's
         // stop marker cannot authorize this exit in a reused time bucket.
-        // The writer is gone even if a subscriber still holds its lease.
-        void this.stopObservation("recorder-exit").catch((error) => {
+        void this.stopObservation().catch((error) => {
           if (this.segment === segment) this.failObservation(error instanceof Error ? error.message : String(error));
         });
         return;
@@ -2831,10 +2830,10 @@ export class ComputerHistoryDemoService {
     if (!this.shuttingDown) this.saveRecordingIntent("stopped");
   }
 
-  async stopObservation(reason: "explicit" | "subscription-release" | "recorder-exit" = "explicit"): Promise<ComputerHistorySnapshot> {
+  async stopObservation(reason: "explicit" | "subscription-release" = "explicit"): Promise<ComputerHistorySnapshot> {
     const canceledStart = this.cancelPermissionStart();
     if (this.eventCaptureIntent && !this.shuttingDown) {
-      if (reason === "explicit" && (this.observationState === "running" || this.observationState === "stopped")) {
+      if (this.observationState === "running" || this.observationState === "stopped") {
         return this.setSharedHistoryIntent("stopped");
       }
       this.eventCaptureIntent = "stopped";
@@ -2855,7 +2854,7 @@ export class ComputerHistoryDemoService {
     }
     // Explicitly switching History off also switches its optional reader off.
     // App shutdown preserves preferences for the next launch.
-    if (reason !== "subscription-release" && !this.shuttingDown && (this.weChatConsent.read().enabled || this.weChatConnectionChild)) {
+    if (reason === "explicit" && !this.shuttingDown && (this.weChatConsent.read().enabled || this.weChatConnectionChild)) {
       this.disableWeChatChatAccess();
     }
     const segment = this.segment;

@@ -194,15 +194,16 @@ describe("recorder transition ordering", () => {
     expect(state.children).toHaveLength(1);
   });
 
-  it("finalizes the shared segment if the recorder itself stops on a hotkey", async () => {
-    service.startObservation();
+  it("keeps the shared segment until the last release after a hotkey stop", async () => {
+    const { segmentId } = service.startObservation().observation;
     const subscription = await service.acquireEventCapture();
     writeStop("stop_hotkey");
     state.children[0].exit();
     await vi.advanceTimersByTimeAsync(0);
-    expect(service.snapshot().observation).toMatchObject({ state: "stopped", error: null, segmentId: null });
+    expect(service.snapshot().observation).toMatchObject({ state: "stopped", error: null, segmentId });
     expect((await subscription.checkpoint()).running).toBe(false);
     await subscription.release();
+    expect(service.snapshot().observation.segmentId).toBeNull();
     expect(state.children).toHaveLength(1);
   });
 
