@@ -194,13 +194,12 @@ export async function consumeSdkStream(
     if (!finalArguments.startsWith(previous)) {
       throw new RuntimeError("Final function arguments differ from streamed arguments");
     }
-    const remaining = finalArguments.slice(previous.length);
-    if (remaining) await toolCb?.({ call_id: item.call_id, name: item.name, arguments_delta: remaining });
     item.arguments = finalArguments;
   };
   for await (const event of stream) {
     if (signal?.aborted) throw createProviderAbortError();
     const type = event.type;
+    if (terminal) throw new RuntimeError("Responses stream continued after its terminal event");
     if (type === "response.output_item.done" && event.item && Number.isInteger(event.output_index)) {
       rawItems.set(event.output_index, structuredClone(event.item));
     }
@@ -216,12 +215,10 @@ export async function consumeSdkStream(
       await callbacks.onThinkingDelta?.(event.delta ?? "");
     } else if (type === "response.output_item.added" && event.item?.type === "function_call") {
       const item = toolItemFor(event);
-      if (toolCb && !signal?.aborted) await toolCb({ call_id: event.item.call_id, name: event.item.name, arguments_delta: "" });
       await completeArguments(item, event.item.arguments);
     } else if (type === "response.function_call_arguments.delta") {
       const item = toolItemFor(event);
       item.arguments = `${item.arguments ?? ""}${event.delta ?? ""}`;
-      if (toolCb && !signal?.aborted) await toolCb({ call_id: item.call_id, name: item.name, arguments_delta: event.delta ?? "" });
     } else if (type === "response.function_call_arguments.done") {
       const item = toolItemFor(event);
       await completeArguments(item, event.arguments);
@@ -272,10 +269,20 @@ export async function consumeSdkStream(
       Object.assign(tracked, item);
     }
   }
-  const calls = [...toolItems.values()].map((item) => {
-    const args = parseToolArguments(item.arguments);
-    return new ToolCallRequest({ id: `${item.call_id ?? "call_0"}|${item.id ?? "fc_0"}`, name: item.name, arguments: args });
+  const calls = (finish === "stop" ? [...toolItems.values()] : []).map((item) => {
+    let args: Record<string, any>;
+    try {
+      args = JSON.parse(item.arguments);
+      if (!item.name || !item.call_id || !args || typeof args !== "object" || Array.isArray(args)) throw new Error("invalid call");
+    } catch {
+      throw new RuntimeError("Model returned invalid function arguments", { code: "MODEL_TOOL_CALL_INVALID" });
+    }
+    return new ToolCallRequest({ id: `${item.call_id}|${item.id ?? "fc_0"}`, name: item.name, arguments: args });
   });
+  for (const call of calls) {
+    if (signal?.aborted) throw createProviderAbortError();
+    await toolCb?.({ call_id: call.id.split("|")[0], name: call.name, arguments_delta: JSON.stringify(call.arguments) });
+  }
   return [text, calls, finish, usage, reasoning, output];
 }
 

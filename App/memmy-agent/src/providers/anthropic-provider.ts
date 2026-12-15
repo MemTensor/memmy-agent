@@ -523,13 +523,18 @@ async function consumeAnthropicStream(
   signal?: AbortSignal | null,
 ): Promise<LLMResponse | null> {
   let finalMessage: any = null;
+  let terminal = false;
   const content: any[] = [];
   const toolBlocks = new Map<number, { call_id: string; name: string; args: string }>();
 
   const handleEvent = async (data: any): Promise<void> => {
     if (signal?.aborted) throw createProviderAbortError();
     if (!data || typeof data !== "object") return;
-    if (data.type === "message_stop" && data.message) finalMessage = data.message;
+    if (data.type === "error") throw Object.assign(new Error(data.error?.message ?? "Model provider error"), { body: data });
+    if (data.type === "message_stop") {
+      terminal = true;
+      if (data.message) finalMessage = data.message;
+    }
     if (data.type === "message_delta" && data.delta?.stop_reason) {
       finalMessage = { ...(finalMessage ?? {}), stop_reason: data.delta.stop_reason, usage: data.usage };
     }
@@ -540,7 +545,7 @@ async function consumeAnthropicStream(
       if (block.type === "tool_use") {
         const state = { call_id: block.id ?? "", name: block.name ?? "", args: "" };
         toolBlocks.set(index, state);
-        if (!signal?.aborted) await maybeCall(onToolCallDelta, { index, call_id: state.call_id, name: state.name, arguments_delta: "" });
+
       }
     } else if (data.type === "content_block_delta") {
       const index = Number(data.index ?? 0);
@@ -559,7 +564,7 @@ async function consumeAnthropicStream(
         const state = toolBlocks.get(index) ?? { call_id: "", name: "", args: "" };
         state.args += delta.partial_json ?? "";
         toolBlocks.set(index, state);
-        if (!signal?.aborted) await maybeCall(onToolCallDelta, { index, call_id: state.call_id, name: state.name, arguments_delta: delta.partial_json ?? "" });
+
       }
     }
   };
@@ -569,15 +574,36 @@ async function consumeAnthropicStream(
     await handleEvent(event);
   }
 
+  if (!terminal) {
+    const result = new LLMResponse({ content: "模型响应中断，本轮未完成。已返回的内容和已执行的操作已保留，请确认进度后继续。",
+      finishReason: "error", errorKind: "invalid_response", errorCode: "MODEL_RESPONSE_INTERRUPTED", errorShouldRetry: false });
+    result.partialContent = content.filter(block => block?.type === "text").map(block => block.text).join("") || undefined;
+    return result;
+  }
+  const accepted = ["end_turn", "tool_use", "stop_sequence"].includes(finalMessage?.stop_reason);
   for (const [index, state] of toolBlocks.entries()) {
+    if (!accepted) { delete content[index]; continue; }
     const block = content[index] ?? { type: "tool_use" };
+    let input: Record<string, any>;
+    try {
+      input = state.args ? JSON.parse(state.args) : block.input;
+      if (!state.call_id || !state.name || !input || typeof input !== "object" || Array.isArray(input)) throw new Error("invalid call");
+    } catch {
+      return new LLMResponse({ content: "模型返回的工具调用不完整或参数无效，本轮未完成，未执行该批工具。",
+        finishReason: "error", errorKind: "invalid_response", errorCode: "MODEL_TOOL_CALL_INVALID", errorShouldRetry: false });
+    }
     content[index] = {
       ...block,
       type: "tool_use",
       id: block.id ?? state.call_id,
       name: block.name ?? state.name,
-      input: parseToolArguments(state.args),
+      input,
     };
   }
-  return AnthropicProvider.parseResponse({ ...(finalMessage ?? {}), content: content.filter(Boolean) });
+  const result = AnthropicProvider.parseResponse({ ...(finalMessage ?? {}), content: content.filter(Boolean) });
+  if (result.shouldExecuteTools) for (const [index, state] of toolBlocks) {
+    if (signal?.aborted) throw createProviderAbortError();
+    await maybeCall(onToolCallDelta, { index, call_id: state.call_id, name: state.name, arguments_delta: JSON.stringify(content[index].input) });
+  }
+  return result;
 }

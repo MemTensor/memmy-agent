@@ -803,6 +803,11 @@ export class OpenAICompatProvider extends LLMProvider {
         if (error instanceof Error && error.message === "stream_idle_timeout") {
           result.content = `Error calling LLM: stream stalled for more than ${Number(process.env.MEMMY_AGENT_STREAM_IDLE_TIMEOUT_S ?? "90")} seconds`;
           result.errorKind = "timeout";
+          result.errorCode = "MODEL_STREAM_IDLE_TIMEOUT";
+        } else if (streaming && attempt.accepted && !result.errorStatusCode && !result.errorCode
+          && (error as { body?: unknown })?.body == null) {
+          result.content = "模型响应中断，本轮未完成。已返回的内容和已执行的操作已保留，请确认进度后继续。";
+          result.errorCode = "MODEL_RESPONSE_INTERRUPTED";
         }
         if ((attempt.accepted || index === 1) && !this.creditRetries.has(args)) result.errorShouldRetry = false;
         result.partialContent = attempt.partialContent;
@@ -1023,7 +1028,7 @@ export class OpenAICompatProvider extends LLMProvider {
         functionProviderSpecific?: any;
       }
     >();
-    let finishReason = "stop";
+    let finishReason: string | null = null;
     let usage: Record<string, any> = {};
     let protocolState: Record<string, any> | null = null;
     let failure: LLMResponse | null = null;
@@ -1079,8 +1084,12 @@ export class OpenAICompatProvider extends LLMProvider {
         continue;
       }
       const choice = OpenAICompatProvider.maybeMapping(choices[0]) ?? {};
-      if (choice.finish_reason) finishReason = String(choice.finish_reason);
       const delta = OpenAICompatProvider.maybeMapping(choice.delta) ?? {};
+      if (finishReason && (delta.content || delta.reasoning_content || delta.reasoning || delta.tool_calls?.length || delta.function_call)) {
+        failure = new LLMResponse({ content: "模型结束标记之后仍返回内容，本轮未完成。", finishReason: "error",
+          errorKind: "invalid_response", errorCode: "MODEL_RESPONSE_INTERRUPTED", errorShouldRetry: false });
+      }
+      if (choice.finish_reason) finishReason = String(choice.finish_reason);
       protocolState = responsesState(delta.memmy_protocol_state) ?? protocolState;
       const text = OpenAICompatProvider.extractTextContent(delta.content);
       if (text) contentParts.push(text);
@@ -1101,14 +1110,35 @@ export class OpenAICompatProvider extends LLMProvider {
       failure.usage = usage; failure.creditSettlement = settlement;
       return failure;
     }
-    const toolCalls = [...toolBuffers.values()].map((buf) => {
+    const interrupted = (code: string, message: string): LLMResponse => {
+      const result = new LLMResponse({ content: message, finishReason: "error", usage,
+        reasoningContent: reasoningParts.join("") || null, errorKind: "invalid_response",
+        errorCode: code, errorShouldRetry: false });
+      result.partialContent = contentParts.join("") || undefined;
+      result.creditSettlement = settlement;
+      return result;
+    };
+    if (!finishReason) return interrupted("MODEL_RESPONSE_INTERRUPTED",
+      "模型响应中断，本轮未完成。已返回的内容和已执行的操作已保留，请确认进度后继续。");
+    const accepted = ["stop", "tool_calls", "function_call"].includes(finishReason);
+    const parsedArguments = new Map<object, Record<string, any>>();
+    if (accepted) for (const buf of toolBuffers.values()) {
+      try {
+        const args = JSON.parse(buf.arguments);
+        if (!buf.name.trim() || !args || typeof args !== "object" || Array.isArray(args)) throw new Error("invalid tool call");
+        parsedArguments.set(buf, args);
+      } catch {
+        return interrupted("MODEL_TOOL_CALL_INVALID", "模型返回的工具调用不完整或参数无效，本轮未完成，未执行该批工具。");
+      }
+    }
+    const toolCalls = (accepted ? [...toolBuffers.values()] : []).map((buf) => {
       let id = buf.id || shortToolId();
       if (seen.has(id)) id = shortToolId();
       seen.add(id);
       return new ToolCallRequest({
         id,
         name: buf.name,
-        arguments: parseToolArguments(buf.arguments),
+        arguments: parsedArguments.get(buf)!,
         extraContent: buf.extraContent ?? null,
         providerSpecificFields: buf.providerSpecific ?? null,
         functionProviderSpecificFields: buf.functionProviderSpecific ?? null,
@@ -1236,7 +1266,10 @@ export class OpenAICompatProvider extends LLMProvider {
         SitModelAttempt.current(args)?.event("http_headers");
         const [content, toolCalls, finishReason, usage, reasoningContent, items] =
           await consumeSdkStream(timedAsyncIterable(stream, idleTimeoutS), {
-            onContentDelta, onThinkingDelta, onToolCallDelta, signal: args.signal ?? null,
+            onContentDelta: async delta => {
+              attempt.partialContent = (attempt.partialContent ?? "") + delta;
+              await onContentDelta?.(delta);
+            }, onThinkingDelta, onToolCallDelta, signal: args.signal ?? null,
           });
         return new LLMResponse({ content: content || null, toolCalls, finishReason, usage, reasoningContent,
           protocolState: { version: 1, protocol: "responses", scope: this.responsesScope(args), items } });
@@ -1284,43 +1317,22 @@ export class OpenAICompatProvider extends LLMProvider {
             delta.reasoning_content ?? delta.reasoning,
           );
           if (reasoning && !args.signal?.aborted) await onThinkingDelta?.(reasoning);
-          if (onToolCallDelta) {
-            for (const [idx, toolDelta] of (delta.tool_calls ?? []).entries()) {
-              if (args.signal?.aborted) throw createProviderAbortError();
-              const fn = getValue(toolDelta, "function");
-              const index = getValue(toolDelta, "index");
-              await onToolCallDelta({
-                index: index ?? idx,
-                call_id: String(getValue(toolDelta, "id") ?? ""),
-                name: fn ? String(getValue(fn, "name") ?? "") : "",
-                arguments_delta: fn ? String(getValue(fn, "arguments") ?? "") : "",
-              });
-            }
-            const functionCall = delta.function_call;
-            if (functionCall) {
-              if (args.signal?.aborted) throw createProviderAbortError();
-              await onToolCallDelta({
-                index: 0,
-                call_id: "",
-                name: String(getValue(functionCall, "name") ?? ""),
-                arguments_delta: String(getValue(functionCall, "arguments") ?? ""),
-              });
-            }
-          }
         }
       } catch (error) {
         const saved = this.creditRetries.get(args);
-        if (specName(this.spec) === "memmy_account") {
-          const partial = OpenAICompatProvider.parseChunks(chunks, this.spec);
-          attempt.partialContent = partial.partialContent || partial.content || saved?.partial;
-          if (saved) saved.partial = attempt.partialContent;
-        }
+        const partial = OpenAICompatProvider.parseChunks(chunks, this.spec);
+        attempt.partialContent = partial.partialContent || (partial.finishReason === "error" ? undefined : partial.content) || saved?.partial;
+        if (saved) saved.partial = attempt.partialContent;
         throw error;
       }
       this.creditRetries.delete(args);
       const result = OpenAICompatProvider.parseChunks(chunks, this.spec);
       attempt.completed = chunks.some(chunk => chunk?.choices?.some((choice: any) =>
         ["stop", "tool_calls", "function_call"].includes(choice.finish_reason)));
+      if (result.shouldExecuteTools) for (const [index, call] of result.toolCalls.entries()) {
+        if (args.signal?.aborted) throw createProviderAbortError();
+        await onToolCallDelta?.({ index, call_id: call.id, name: call.name, arguments_delta: JSON.stringify(call.arguments) });
+      }
       return result;
     });
   }
