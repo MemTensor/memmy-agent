@@ -6,6 +6,7 @@ import { finishStartupSteps, runStartupSteps } from "./worker/startup-reconcilia
 import { AgentSkillLibrary, type AgentSkillReconcileRequest, type AgentSkillReconcileResult } from "./import/agent-skill-library.js";
 import { isImportedSkill } from "../storage/imported-skill.js";
 import { PanelMemoryBudget } from "./panel/memory-budget.js";
+import { startRecallIndexMaintenance } from "../storage/recall-index.js";
 import { retryFtsRepairs } from "../storage/fts-maintenance.js";
 import { DEVICE_MEMORY_OWNER } from "./namespace/memory-owner.js";
 import { statsStore } from "./panel/stats-store.js";
@@ -476,6 +477,7 @@ export class MemoryService {
   private skillMaintenance: Promise<void> = Promise.resolve();
   private readonly maintenanceWriteEnabled = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
   private beforeWorkerRun?: () => Promise<void>;
+  private activeRetrievals = 0;
   private closing = false;
   private stopping?: Promise<void>;
   private viewerEndpoint?: string;
@@ -996,6 +998,11 @@ export class MemoryService {
       withDuplicateFlag
     });
     this.startLegacyCaptureMigration();
+    startRecallIndexMaintenance(this.repos.db, this.budgetAbort.signal, () => {
+      const activity = this.concurrency.snapshot();
+      return this.activeRetrievals > 0 || activity.activeJobs > activity.backgroundActiveJobs ||
+        activity.embeddingRequests > 0;
+    });
     serviceLogger.info("initialized", memoryConfigLogFields(this.config));
     this.tokenUsageRecorder.start();
     this.workerMetrics.start();
@@ -1975,7 +1982,7 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    return withInteractiveModelRequest(async () => {
+    return this.withForegroundRetrieval(async () => {
       const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
       return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
     });
@@ -2139,10 +2146,19 @@ export class MemoryService {
     verbose: boolean;
     serverTime: string;
   }> {
-    return withInteractiveModelRequest(() =>
+    return this.withForegroundRetrieval(() =>
       this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId));
   }
 
+
+  private async withForegroundRetrieval<T>(run: () => Promise<T>): Promise<T> {
+    this.activeRetrievals++;
+    try {
+      return await withInteractiveModelRequest(run);
+    } finally {
+      this.activeRetrievals--;
+    }
+  }
 
   private isMemoryReadyForRetrieval(memory: MemoryRow): boolean {
     return this.retrieval.isMemoryReadyForRetrieval(memory);

@@ -19,7 +19,8 @@ import type {
   MemoryRow
 } from "../../types.js";
 import { isImportedSkill, normalizeSkillName } from "../../storage/imported-skill.js";
-import { createRecallSourceResolver, deduplicateCrossAccountMemoryCandidates } from "./cross-account-candidate-dedup.js";
+import { CandidateReads } from "./candidate-reads.js";
+import { type RecallSourceRow, deduplicateCrossAccountMemoryCandidates } from "./cross-account-candidate-dedup.js";
 
 export function dedupeStrings(values: readonly string[]): string[] {
   const out: string[] = [];
@@ -44,6 +45,13 @@ export interface RecallRouteDiagnostic {
   stopReason: "target_met" | "scope_exhausted" | "work_budget_limited" | "deadline" | "cancelled" | "error" | "no_progress";
 }
 
+interface CandidateScope {
+  userId: string;
+  layers: MemoryLayer[];
+  tags?: string[];
+  projectId?: string | null;
+}
+
 interface IndexedCandidatePoolDependencies {
   repos: Repositories;
   memoryHasImportPipeline(memory: MemoryRow): boolean;
@@ -52,12 +60,7 @@ interface IndexedCandidatePoolDependencies {
 export class IndexedCandidatePool {
   constructor(private readonly deps: IndexedCandidatePoolDependencies) {}
 
-  retrievalCandidateCount(input: {
-    userId: string;
-    layers: MemoryLayer[];
-    tags?: string[];
-    projectId?: string | null;
-  }): number {
+  private candidateFilter(input: CandidateScope): MemoryFilter {
     const baseFilter: MemoryFilter = {
       memoryLayer: input.layers,
       status: ["activated", "resolving"],
@@ -66,29 +69,24 @@ export class IndexedCandidatePool {
     const scopedFilter = input.layers.includes("L1") && input.projectId !== undefined
       ? { ...baseFilter, workMemoryUserId: input.userId, workMemoryProjectId: input.projectId }
       : baseFilter;
-    return this.deps.repos.memories.count(input.tags?.length ? { ...scopedFilter, tags: input.tags } : scopedFilter);
+    return input.tags?.length ? { ...scopedFilter, tags: input.tags } : scopedFilter;
   }
 
-  hasRetrievalVectorCandidates(input: {
-    userId: string;
-    layers: MemoryLayer[];
-    tags?: string[];
-    projectId?: string | null;
-  }): boolean {
-    if (input.layers.length === 0) return false;
-    const baseFilter: MemoryFilter = {
-      memoryLayer: input.layers,
-      status: ["activated", "resolving"],
-      ...(input.layers.includes("Skill") ? { eligibleImportedSkillsOnly: true } : {})
-    };
-    const scopedFilter = input.layers.includes("L1") && input.projectId !== undefined
-      ? { ...baseFilter, workMemoryUserId: input.userId, workMemoryProjectId: input.projectId }
-      : baseFilter;
-    return this.deps.repos.memories.hasVectorRows(input.tags?.length ? { ...scopedFilter, tags: input.tags } : scopedFilter);
+  retrievalCandidateCount(input: CandidateScope): number {
+    return this.deps.repos.memories.count(this.candidateFilter(input));
+  }
+
+  hasRetrievalCandidates(input: CandidateScope): boolean {
+    return input.layers.length > 0 && this.deps.repos.memories.exists(this.candidateFilter(input));
+  }
+
+  hasRetrievalVectorCandidates(input: CandidateScope): boolean {
+    return input.layers.length > 0 && this.deps.repos.memories.hasVectorRows(this.candidateFilter(input));
   }
 
   async indexedRetrievalCandidatePool(input: {
     userId: string;
+    reads?: CandidateReads;
     compiledQuery: CompiledRetrievalQuery;
     queryVector?: number[];
     layers: MemoryLayer[];
@@ -123,13 +121,18 @@ export class IndexedCandidatePool {
       if (Date.now() >= work.deadlineAt) return "deadline";
       return undefined;
     };
-    const keyCache = new Map<string, string>();
-    const resolveSourceKey = createRecallSourceResolver(this.deps.repos);
+    const reads = input.reads ?? new CandidateReads(this.deps.repos);
     const groupCache = new Map<string, string[]>();
     const recentGroups = new Set<string>();
-    const keyOf = (memory: MemoryRow) => {
-      if (!keyCache.has(memory.id)) keyCache.set(memory.id, resolveSourceKey(memory) ?? `id:${memory.id}`);
-      return keyCache.get(memory.id)!;
+    const keyOf = (memory: RecallSourceRow) => reads.sources(memory) ?? `id:${memory.id}`;
+    let groupRevision = reads.sources;
+    const load = (ids: string[]) => {
+      const rows = reads.read(ids);
+      if (reads.sources !== groupRevision) {
+        groupCache.clear();
+        groupRevision = reads.sources;
+      }
+      return rows;
     };
     const refill = async (filter: MemoryFilter, limit: number, channel: string,
       run: (filter: MemoryFilter, limit: number, onWindow: (ids: string[], more: boolean) => void) => MemorySearchIdHit[]) => {
@@ -162,7 +165,7 @@ export class IndexedCandidatePool {
         usage.rows += hits.length;
         diagnostic.rawHits += hits.length;
         const fresh = hits.filter(hit => !excluded.has(hit.id));
-        const memories = this.deps.repos.memories.getMany(dedupeStrings(fresh.map(hit => hit.id)));
+        const memories = load(dedupeStrings(fresh.map(hit => hit.id)));
         const memoriesById = new Map(memories.map(memory => [memory.id, memory]));
         const before = excluded.size;
         for (const hit of fresh) {
@@ -171,7 +174,7 @@ export class IndexedCandidatePool {
           if (!memory) continue;
           const key = keyOf(memory);
           if (key.startsWith("id:")) unknownIdentities.add(memory.id);
-          if (!this.isMemoryReadyForRetrieval(memory)) continue;
+          if (!this.isMemoryReadyForRetrieval(memory, reads)) continue;
           const trace = isRecord(memory.properties.internal_info.trace) ? memory.properties.internal_info.trace : undefined;
           const raw = trace?.raw_turn_id ?? memory.info.raw_turn_id;
           if (typeof raw === "string" && input.excludeTraceRawTurnIds?.has(raw)) recentGroups.add(key);
@@ -188,6 +191,7 @@ export class IndexedCandidatePool {
                 diagnostic.stopReason="work_budget_limited";
                 break;
               }
+              reads.sources.preload(members);
               const sameSource=members.filter(row => keyOf(row) === key);
               groupCache.set(key, sameSource.map(row => row.id));
               if (sameSource.some(row => {
@@ -263,7 +267,7 @@ export class IndexedCandidatePool {
               const tags = input.config.tagFilter === "off" ? [] : input.compiledQuery.tags;
               const search = (field: "vec_summary" | "vec_action", anyOfTags?: string[]) =>
                 refill(filter, vectorPool, field, (scoped, limit, onWindow) =>
-                  this.deps.repos.memories.searchVectorIds(queryVector, field, scoped, limit, { anyOfTags, onWindow }));
+                  this.deps.repos.memories.searchVectorIds(queryVector, field, scoped, limit, { anyOfTags, onWindow, windows: reads.windows, useIndex: reads.useIndex }));
               if (!tags.length) return [...await search("vec_summary"), ...await search("vec_action")];
               const tagged = [...await search("vec_summary", tags), ...await search("vec_action", tags)];
               return tagged.length || input.config.tagFilter === "on" ? tagged : search("vec_summary");
@@ -274,10 +278,10 @@ export class IndexedCandidatePool {
         }
 
         if (input.compiledQuery.ftsMatch) {
-          addRoute(() => refill(filter, keywordPool, "fts", (scoped, limit) => this.deps.repos.memories.searchFtsIds(input.compiledQuery.ftsMatch, scoped, limit, layer === "L1")));
+          addRoute(() => refill(filter, keywordPool, "fts", (scoped, limit) => this.deps.repos.memories.searchFtsIds(input.compiledQuery.ftsMatch, scoped, limit, layer === "L1", reads.useIndex)));
         }
         if (input.compiledQuery.patternTerms.length > 0) {
-          addRoute(() => refill(filter, keywordPool, "pattern", (scoped, limit) => this.deps.repos.memories.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill")));
+          addRoute(() => refill(filter, keywordPool, "pattern", (scoped, limit) => this.deps.repos.memories.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill", reads.useIndex)));
         }
         if (layer === "Skill" && importedBodyTerms.length > 0) {
           // Both imported routes share actual coverage, so a time-ranked legacy
@@ -291,7 +295,7 @@ export class IndexedCandidatePool {
           // Exact identifiers and error signatures have their own shortlist before
           // the channel hits are merged by memory ID.
           addRoute(() => refill(filter, Math.max(input.config.tier2TopK, 10), "structural", (scoped, limit) =>
-            this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit)));
+            this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit, reads.useIndex)));
         }
       }
       return routeTasks;
@@ -319,8 +323,8 @@ export class IndexedCandidatePool {
       }
       const newIds = dedupeStrings(flattenedHits.map((hit) => hit.id)).filter((id) => !seenIds.has(id));
       for (const id of newIds) seenIds.add(id);
-      return this.deps.repos.memories.getMany(newIds).filter((memory) =>
-        this.isMemoryReadyForRetrieval(memory) &&
+      return load(newIds).filter((memory) =>
+        this.isMemoryReadyForRetrieval(memory, reads) &&
         this.isSkillVisibleToAgent(memory, input.currentAgentId)
       );
     };
@@ -350,7 +354,7 @@ export class IndexedCandidatePool {
       memories: readyMemories,
       repos: this.deps.repos,
       preferredUserId: input.userId,
-      resolveSourceKey,
+      resolveSourceKey: reads.sources,
       channelScoresByMemory
     }), diagnostics};
   }
@@ -424,8 +428,8 @@ export class IndexedCandidatePool {
     return !currentAgentId || normalizeAgentId(sourceAgentId) !== normalizeAgentId(currentAgentId);
   }
 
-  isMemoryReadyForRetrieval(memory: MemoryRow): boolean {
-    const processing = this.deps.repos.processing.get(memory.id);
+  isMemoryReadyForRetrieval(memory: MemoryRow, reads?: CandidateReads): boolean {
+    const processing = reads ? reads.states.get(memory.id) : this.deps.repos.processing.get(memory.id);
     if (!processing || !this.deps.memoryHasImportPipeline(memory)) return isMemoryReadyForRetrieval(memory);
     if (processing.state === "ready" || processing.state === "ready_text_only") return true;
     if (

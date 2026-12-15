@@ -76,6 +76,7 @@ import { mergeRetrievalResults, normalizeQueryRewriteQueries } from "../retrieva
 import {
   normalizeRetrievalExtractKeywords
 } from "../turn/turn-normalization.js";
+import { CandidateReads } from "./candidate-reads.js";
 import { IndexedCandidatePool, type RecallRouteDiagnostic } from "./indexed-candidate-pool.js";
 import { deduplicateCrossAccountMemoryCandidates, sameRecallContent } from "./cross-account-candidate-dedup.js";
 import { filterL1TraceSpanRecallHits } from "./l1-trace-span-filter.js";
@@ -2013,19 +2014,14 @@ export class RetrievalService {
     // Capture uses these candidates to confirm or correct existing User Memory,
     // even when it must not be returned to an agent.
     const includeUserMemory = !onboardingFirstReportHit && semanticLayers.includes("L1");
-    const userMemoryCount = includeUserMemory
-      ? this.deps.repos.userMemories.countActive(context.userId)
-      : 0;
-    const candidateCount = onboardingFirstReportHit
-      ? 1
-      : semanticLayers.length === 0
-      ? 0
-      : this.candidatePool.retrievalCandidateCount({
-          userId: context.userId,
-          layers: semanticLayers,
-          tags: request.tags,
-          projectId: context.namespace.projectId?.trim() || null
-        }) + userMemoryCount;
+    const hasCandidates = !onboardingFirstReportHit && (
+      this.candidatePool.hasRetrievalCandidates({
+        userId: context.userId,
+        layers: semanticLayers,
+        tags: request.tags,
+        projectId: context.namespace.projectId?.trim() || null
+      }) || (includeUserMemory && this.deps.repos.userMemories.hasActive(context.userId))
+    );
     const retrievalQuery = focusResearchRetrievalQuery(request.query, tuning.domain).text;
     const identifierSource = request.injectedContextQuery ?? request.query;
     const queryExtractHistory = retrievalMode === "turn_start"
@@ -2035,7 +2031,7 @@ export class RetrievalService {
           maxChars: this.deps.config.algorithm.retrieval.queryExtractHistoryTextChars
         })
       : [];
-    const queryExtract = candidateCount > 0 && !onboardingFirstReportHit
+    const queryExtract = hasCandidates
       ? await this.extractRetrievalQuery(retrievalQuery, timeZone, queryExtractHistory)
       : null;
     const queryVectorText = queryExtract?.queryVecText?.trim() || retrievalQuery;
@@ -2586,6 +2582,7 @@ export class RetrievalService {
     const vectors = new Map<string, Promise<number[] | undefined>>();
     let budget: ReturnType<typeof interactiveWorkBudget> | undefined;
     const usage = {rows: 0, metadataRows: 0};
+    const reads = new CandidateReads(this.deps.repos);
     let expansion = 0;
     const runQuery = async (query: string, extra: number): Promise<SearchMemoryOutput> => {
       interactiveModelSignal()?.throwIfAborted();
@@ -2606,7 +2603,7 @@ export class RetrievalService {
         userId: input.userId, compiledQuery, queryVector, layers: input.layers,
         projectId: input.projectId, tags: input.tags, targetSkillId: input.targetSkillId,
         currentAgentId: input.currentAgentId, excludeTraceRawTurnIds: input.excludeTraceRawTurnIds,
-        budget: {...budget, usage}, config: tuning
+        budget: {...budget, usage}, config: tuning, reads
       });
       interactiveModelSignal()?.throwIfAborted();
       const memories = candidatePool.memories;
@@ -2625,7 +2622,7 @@ export class RetrievalService {
       const scores = new Map<string, SeededChannelScores>();
       for (const output of outputs) for (const hit of output.retrieval.hits) scores.set(hit.id, {fts: hit.score});
       const hitIds = new Set(outputs.flatMap(output => output.retrieval.hits.map(hit => hit.id)));
-      const dedup = deduplicateCrossAccountMemoryCandidates({memories: allMemories.filter(memory => hitIds.has(memory.id)), repos: this.deps.repos, channelScoresByMemory: scores});
+      const dedup = deduplicateCrossAccountMemoryCandidates({memories: allMemories.filter(memory => hitIds.has(memory.id)), repos: this.deps.repos, channelScoresByMemory: scores, resolveSourceKey: reads.sources});
       const memoryById = new Map(allMemories.map(memory => [memory.id, memory]));
       const hitById = new Map(outputs.flatMap(output => output.retrieval.hits).map(hit => [hit.id, hit]));
       const retrievals = outputs.map(output => {

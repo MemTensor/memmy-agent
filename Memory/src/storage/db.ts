@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { getLoadablePath as getSqliteVecLoadablePath } from "sqlite-vec";
+import { installRecallIndex } from "./recall-index.js";
 import { getSchemaVersion, migrate, SCHEMA_VERSION } from "./schema.js";
 import { SQLITE_VEC_VERSION } from "./sqlite-vec-store.js";
 import { protectJobLeaseWrites } from "./job-lease-context.js";
@@ -88,6 +89,7 @@ export class MemoryDb {
           migrate(this.db);
           stage("migration.completed", SCHEMA_VERSION);
         }
+        installRecallIndex(this.db);
       }
       protectJobLeaseWrites(this.db);
       stage("database.ready");

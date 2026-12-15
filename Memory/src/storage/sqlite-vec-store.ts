@@ -1,8 +1,14 @@
+import { syncRecallIndex } from "./recall-index.js";
 import type Database from "better-sqlite3";
 import type { MemoryVectorField, MemoryVectorValue } from "./memory-vector-state.js";
 
 export const SQLITE_VEC_VERSION = "0.1.9";
 export const VECTOR_SEARCH_WINDOW = 2_000;
+const DIRECT_COSINE_LIMIT = 600;
+// sqlite-vec 0.1.9 can accumulate scalar and KNN distances differently
+// for trailing lanes (e.g. 2- and 3-dimensional vectors). Keep unmeasured
+// dimensions on KNN; changing even a low bit can change a tie.
+const DIRECT_COSINE_DIMS = new Set([384, 512, 768, 1024, 1536, 2048, 3072]);
 
 interface VectorEntryRow {
   id: number;
@@ -221,6 +227,7 @@ export class SqliteVecStore {
     this.db
       .prepare(`INSERT INTO ${table} (rowid, embedding) VALUES (?, ?)`)
       .run(BigInt(entry.id), vectorToBuffer(value.vector));
+    syncRecallIndex(this.db, memoryId, true);
   }
 
   deleteMemory(memoryId: string): void {
@@ -231,6 +238,7 @@ export class SqliteVecStore {
       this.deleteVectorRow(row.id, row.embedding_dim);
     }
     this.db.prepare(`DELETE FROM memory_vector_entries WHERE memory_id = ?`).run(memoryId);
+    syncRecallIndex(this.db, memoryId, true);
   }
 
   delete(memoryId: string, vectorField: MemoryVectorField): void {
@@ -244,6 +252,7 @@ export class SqliteVecStore {
     if (!row) return;
     this.deleteVectorRow(row.id, row.embedding_dim);
     this.db.prepare(`DELETE FROM memory_vector_entries WHERE id = ?`).run(row.id);
+    syncRecallIndex(this.db, memoryId, true);
   }
 
   getMany(memoryIds: string[]): Map<string, MemoryVectorValue[]> {
@@ -263,9 +272,10 @@ export class SqliteVecStore {
       const ids = grouped.map((row) => row.id);
       const vectorRows = this.db
         .prepare(
-          `SELECT rowid, embedding
-           FROM ${table}
-           WHERE rowid IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`
+          // Drive vec0 by the finite ID list. An IN subquery can scan all chunks.
+          `SELECT v.rowid, v.embedding
+           FROM json_each(?) AS ids CROSS JOIN ${table} AS v
+           WHERE v.rowid = CAST(ids.value AS INTEGER)`
         )
         .all(JSON.stringify(ids)) as Array<{ rowid: number; embedding: Buffer }>;
       const byId = new Map(vectorRows.map((row) => [Number(row.rowid), bufferToVector(row.embedding)]));
@@ -293,6 +303,31 @@ export class SqliteVecStore {
     if (!this.tableExists(table)) return [];
     const ids = compatible.map((candidate) => candidate.id);
     const memoryIdByEntryId = new Map(compatible.map((candidate) => [candidate.id, candidate.memoryId]));
+    const k = Math.min(limit, compatible.length);
+    const encoded = vectorToBuffer(query);
+    const idList = JSON.stringify(ids);
+    if (ids.length <= DIRECT_COSINE_LIMIT && ids.length === memoryIdByEntryId.size &&
+        DIRECT_COSINE_DIMS.has(query.length) && this.hasLargeSharedTable(query.length)) {
+      // The scalar and vec0 paths share sqlite-vec's float32 cosine distance.
+      // Only vec0 defines the tie order, including at the K/K+1 boundary.
+      try {
+        const direct = this.db.prepare(
+          `SELECT v.rowid, vec_distance_cosine(v.embedding, ?) AS distance
+           FROM json_each(?) AS ids CROSS JOIN ${table} AS v
+           WHERE v.rowid = CAST(ids.value AS INTEGER)
+           ORDER BY distance`
+        ).all(encoded, idList) as Array<{rowid: number; distance: number | null}>;
+        if (direct.length === ids.length && direct.slice(0, k + 1).every((row, index) =>
+          Number.isFinite(row.distance) && (index === 0 || row.distance !== direct[index - 1]!.distance)
+        )) {
+          return direct.slice(0, k).map(row => ({
+            id: memoryIdByEntryId.get(row.rowid)!, score: 1 - row.distance!
+          }));
+        }
+      } catch {
+        // Older bindings may not expose the scalar function. Preserve KNN errors below.
+      }
+    }
     const rows = this.db
       .prepare(
         `SELECT rowid, distance
@@ -302,7 +337,7 @@ export class SqliteVecStore {
            AND rowid IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
          ORDER BY distance`
       )
-      .all(vectorToBuffer(query), Math.min(limit, compatible.length), JSON.stringify(ids)) as Array<{
+      .all(encoded, k, idList) as Array<{
         rowid: number;
         distance: number;
       }>;
@@ -310,6 +345,18 @@ export class SqliteVecStore {
       const id = memoryIdByEntryId.get(Number(row.rowid));
       return id ? [{ id, score: 1 - Number(row.distance) }] : [];
     });
+  }
+
+  private hasLargeSharedTable(dimension: number): boolean {
+    // Only a cost hint. On small databases scanning the vec0 chunks is
+    // cheaper than hundreds of individual seeks. Bound the index walk and
+    // never count the whole table or depend on vec0's internal schema.
+    try {
+      return Boolean(this.db.prepare(`SELECT 1 FROM recall_vectors_v1
+        WHERE vector_field='vec_summary' AND embedding_dim=? LIMIT 1 OFFSET 8191`).get(dimension));
+    } catch {
+      return false;
+    }
   }
 
   exportRows(): SerializedMemoryVector[] {

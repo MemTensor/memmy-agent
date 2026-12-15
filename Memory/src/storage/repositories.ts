@@ -19,6 +19,10 @@ import {
   type AgentSkillInstallation,
   type AgentSkillInstallations
 } from "./imported-skill.js";
+import {
+  bigramMatch, indexedRead, resetRecallIndex, searchableJsonSql, supportsSlimFilter, syncRecallIndex
+} from "./recall-index.js";
+import { RecallVectorWindows } from "./recall-vector-window.js";
 import { resetSourceGeneration } from "./source-changes.js";
 import { writeFts, repairFts, isBusy } from "./fts-maintenance.js";
 import { sharedProjectIds, sharedProjectIdentity } from "../service/namespace/shared-project.js";
@@ -518,6 +522,8 @@ export interface MemorySearchIdHit {
 export type MemorySearchChannel = EmbeddingRetryVectorField | "fts" | "pattern" | "structural";
 
 export interface MemoryVectorSearchOptions {
+  windows?: RecallVectorWindows;
+  useIndex?: boolean;
   identity?: EmbeddingIdentity;
   anyOfTags?: string[];
   /** Internal refill metadata, never changes authorization. */
@@ -1658,6 +1664,11 @@ export class MemoryRepository {
     return this.hydrateMany(rows.map(memoryFromSql));
   }
 
+  exists(filter: MemoryFilter = {}): boolean {
+    const built = this.memoryWhere(filter);
+    return Boolean(this.db.prepare(`SELECT 1 FROM memories WHERE ${built.where} LIMIT 1`).get(...built.params));
+  }
+
   count(filter: MemoryFilter = {}): number {
     const built = this.memoryWhere(filter);
     const row = this.db
@@ -1805,13 +1816,32 @@ export class MemoryRepository {
     return Number(row?.count ?? 0);
   }
 
-  recallSourceCandidates(turnId: string, filter: MemoryFilter, limit = 10_000, stepIndex?: number): MemoryRow[] {
+  recallSourceCandidates(turnId: string, filter: MemoryFilter, limit = 10_000, stepIndex?: number) {
     const built = this.memoryWhere(filter);
-    const rows = this.db.prepare(`SELECT memories.* FROM memories WHERE ${built.where}
+    // A valid step identifies the unit without retaining its body. For
+    // legacy rows without a step, the original body/hash is part of the key.
+    const step = "json_extract(properties_json,'$.internal_info.trace.step_index')";
+    const rows = this.db.prepare(`SELECT id, memory_layer, content_hash, info_json,
+      CASE WHEN json_type(properties_json,'$.internal_info.trace.step_index') IN ('integer','real') AND ${step} >= 0 AND ${step} = CAST(${step} AS INTEGER)
+        THEN '' ELSE memory_value END AS memory_value,
+      json_object('internal_info', json_object(
+        'memory_kind', properties_json -> '$.internal_info.memory_kind',
+        'trace', json_object(
+          'turn_id', properties_json -> '$.internal_info.trace.turn_id',
+          'raw_turn_id', properties_json -> '$.internal_info.trace.raw_turn_id',
+          'step_index', properties_json -> '$.internal_info.trace.step_index',
+          'unit_version', properties_json -> '$.internal_info.trace.unit_version',
+          'sub_step_total', properties_json -> '$.internal_info.trace.sub_step_total'))) AS properties_json
+      FROM memories WHERE ${built.where}
       AND COALESCE(json_extract(info_json,'$.turn_id'),json_extract(properties_json,'$.internal_info.trace.turn_id'))=?
-      ${stepIndex === undefined ? "" : "AND json_extract(properties_json,'$.internal_info.trace.step_index')=?"}
-      ORDER BY memories.id LIMIT ?`).all(...built.params, turnId, ...(stepIndex === undefined ? [] : [stepIndex]), limit) as MemorySqlRow[];
-    return rows.map(row => memoryFromSql(row));
+      ${stepIndex === undefined ? "" : `AND ${step}=?`}
+      ORDER BY memories.id LIMIT ?`).all(...built.params, turnId, ...(stepIndex === undefined ? [] : [stepIndex]), limit) as
+        Array<Pick<MemorySqlRow, "id" | "memory_layer" | "content_hash" | "memory_value" | "info_json" | "properties_json">>;
+    return rows.map(row => ({
+      id: row.id, memoryLayer: row.memory_layer, contentHash: row.content_hash, memoryValue: row.memory_value,
+      info: JSON.parse(row.info_json) as MemoryRow["info"],
+      properties: JSON.parse(row.properties_json) as MemoryRow["properties"]
+    }));
   }
 
   searchVectorIds(
@@ -1822,14 +1852,31 @@ export class MemoryRepository {
     options: MemoryVectorSearchOptions = {}
   ): MemorySearchIdHit[] {
     if (query.length === 0 || limit <= 0) return [];
-    const built = this.memoryWhere({
-      ...filter,
-      status: filter.status ?? ["activated", "resolving"]
-    });
+    const scoped: MemoryFilter = { ...filter, status: filter.status ?? ["activated", "resolving"] };
     const anyTag = buildAnyTagWhere(options.anyOfTags);
     const identity = options.identity ?? vectorEmbeddingIdentity(query);
     const candidateWindow = VECTOR_SEARCH_WINDOW;
-    const rows = this.db
+    const parameters = [vectorField, query.length, ...(identity ? [identity.provider, identity.model] : []), ...anyTag.params];
+    const indexed = options.useIndex !== false && supportsSlimFilter(scoped) ? indexedRead(this.db, () => {
+      const built = buildMemoryWhere({ ...scoped, excludedIds: undefined }, this.db, true);
+      return (options.windows ?? new RecallVectorWindows()).read(this.db, {
+        where: `${built.where} AND v.vector_field=? AND v.embedding_dim=?
+          ${identity ? "AND v.embedding_provider=? AND v.embedding_model=?" : ""}
+          ${anyTag.where ? `AND ${anyTag.where}` : ""}`,
+        params: [...built.params, ...parameters]
+      }, scoped.excludedIds);
+    }) : undefined;
+    const rows = indexed ?? this.originalVectorWindow(scoped, Boolean(identity), anyTag.where, parameters);
+    options.onWindow?.(rows.slice(0, candidateWindow).map(row => row.id), rows.length > candidateWindow);
+    const candidates: VectorSearchCandidate[] = rows.slice(0, candidateWindow).map(row => ({
+      id: row.vector_id, memoryId: row.id, embeddingDim: row.embedding_dim
+    }));
+    return this.vectors.search(query, candidates, limit).map(hit => ({ ...hit, channel: vectorField }));
+  }
+
+  private originalVectorWindow(filter: MemoryFilter, identity: boolean, tags: string, params: SqlValue[]) {
+    const built = this.memoryWhere(filter);
+    return this.db
       .prepare(
         `SELECT memories.id AS id,
                 memory_vector_entries.id AS vector_id,
@@ -1840,25 +1887,15 @@ export class MemoryRepository {
            AND memory_vector_entries.vector_field = ?
            AND memory_vector_entries.embedding_dim = ?
            ${identity ? "AND memory_vector_entries.embedding_provider = ? AND memory_vector_entries.embedding_model = ?" : ""}
-           ${anyTag.where ? `AND ${anyTag.where}` : ""}
+           ${tags ? `AND ${tags}` : ""}
          ORDER BY memory_vector_entries.updated_at DESC, memory_vector_entries.id DESC
          LIMIT ?`
       )
-      .all(...built.params, vectorField, query.length, ...(identity ? [identity.provider, identity.model] : []), ...anyTag.params, candidateWindow + 1) as Array<{
+      .all(...built.params, ...params, VECTOR_SEARCH_WINDOW + 1) as Array<{
         id: string;
         vector_id: number;
         embedding_dim: number;
       }>;
-    options.onWindow?.(rows.slice(0, candidateWindow).map(row => row.id), rows.length > candidateWindow);
-    const candidates: VectorSearchCandidate[] = rows.slice(0, candidateWindow).map((row) => ({
-      id: row.vector_id,
-      memoryId: row.id,
-      embeddingDim: row.embedding_dim
-    }));
-    return this.vectors.search(query, candidates, limit).map((hit) => ({
-      ...hit,
-      channel: vectorField
-    }));
   }
 
   hasVectorRows(filter: MemoryFilter = {}): boolean {
@@ -1888,33 +1925,68 @@ export class MemoryRepository {
     return Boolean(row);
   }
 
-  searchFtsIds(ftsMatch: string | null | undefined, filter: MemoryFilter = {}, limit = 20, strict = false): MemorySearchIdHit[] {
+  searchFtsIds(ftsMatch: string | null | undefined, filter: MemoryFilter = {}, limit = 20, strict = false, useIndex = true): MemorySearchIdHit[] {
     if (!ftsMatch || limit <= 0) return [];
-    const built = this.memoryWhere({
-      ...filter,
-      status: filter.status ?? ["activated", "resolving"]
-    });
+    const scoped: MemoryFilter = { ...filter, status: filter.status ?? ["activated", "resolving"] };
+    const smallLayer = scoped.memoryLayer === "Skill" || scoped.memoryLayer === "L2" || scoped.memoryLayer === "L3";
+    const search = (slim: boolean) => {
+      const built = buildMemoryWhere(scoped, this.db, slim && !smallLayer);
+      if (slim && smallLayer) {
+        // FTS5's id is UNINDEXED. Looking it up for every common L1 hit
+        // loads the text pages again for each small layer. The unary + keeps
+        // MATCH as the driver instead of re-running it for every rowid.
+        // Unmapped legacy rows still pass through the canonical ID check.
+        return this.db.prepare(
+          `WITH eligible AS MATERIALIZED (
+             SELECT memories.id, f.fts_rowid FROM memories
+             LEFT JOIN memories_fts_ids f ON f.memory_id=memories.id WHERE ${built.where}
+           )
+           SELECT memories_fts.id AS id FROM memories_fts
+           WHERE memories_fts MATCH ?
+             AND (+memories_fts.rowid IN (SELECT fts_rowid FROM eligible)
+               OR +memories_fts.rowid NOT IN (SELECT fts_rowid FROM memories_fts_ids))
+             AND memories_fts.id IN (SELECT id FROM eligible)
+           ORDER BY rank, memories_fts.id LIMIT ?`
+        ).all(...built.params, ftsMatch, limit) as Array<{id: string}>;
+      }
+      if (slim && Number.isSafeInteger(limit)) {
+        // ORDER BY rank alone lets FTS5 stream matches. Resolve equal ranks
+        // with SQLite's normal ID collation, including ties across LIMIT.
+        const probe = limit + 64;
+        const rows = this.db.prepare(
+          `WITH ranked AS MATERIALIZED (
+             SELECT memories.id AS id, rank AS raw_rank
+             FROM memories_fts CROSS JOIN recall_meta_v1 AS memories ON memories.id = memories_fts.id
+             WHERE ${built.where} AND memories_fts MATCH ?
+             ORDER BY rank LIMIT ?
+           )
+           SELECT id, raw_rank FROM ranked ORDER BY raw_rank, id`
+        ).all(...built.params, ftsMatch, probe) as Array<{id: string; raw_rank: number}>;
+        if (rows.length < probe || rows[limit - 1]!.raw_rank !== rows.at(-1)!.raw_rank) {
+          return rows.slice(0, limit);
+        }
+        // An unfinished tie could contain a smaller ID. Sort the entire set.
+      }
+      return this.db.prepare(
+        `SELECT memories.id AS id, rank AS raw_rank
+         FROM memories_fts
+         JOIN ${slim ? "recall_meta_v1" : "memories"} AS memories ON memories.id = memories_fts.id
+         WHERE ${built.where} AND memories_fts MATCH ?
+         ORDER BY rank, memories.id LIMIT ?`
+      ).all(...built.params, ftsMatch, limit) as Array<{id: string}>;
+    };
     try {
-      const rows = this.db
-        .prepare(
-          `SELECT memories.id AS id, rank AS raw_rank
-           FROM memories_fts
-           JOIN memories ON memories.id = memories_fts.id
-           WHERE ${built.where}
-             AND memories_fts MATCH ?
-           ORDER BY rank, memories.id
-           LIMIT ?`
-        )
-        .all(...built.params, ftsMatch, limit) as Array<{ id: string }>;
-      return rows.map((row, index) => ({ id: row.id, score: 1 / (index + 1), channel: "fts" }));
+      const indexed = useIndex && (smallLayer || supportsSlimFilter(scoped))
+        ? indexedRead(this.db, () => search(true)) : undefined;
+      return (indexed ?? search(false)).map((row, index) => ({ id: row.id, score: 1 / (index + 1), channel: "fts" }));
     } catch (error) {
       if (strict) throw error;
       return [];
     }
   }
 
-  searchPatternIds(terms: string[], filter: MemoryFilter = {}, limit = 20, excludeImportedSkills = false): MemorySearchIdHit[] {
-    return this.searchLikeIds(terms, filter, limit, true, "pattern", false, excludeImportedSkills);
+  searchPatternIds(terms: string[], filter: MemoryFilter = {}, limit = 20, excludeImportedSkills = false, useIndex = true): MemorySearchIdHit[] {
+    return this.searchLikeIds(terms, filter, limit, true, "pattern", false, excludeImportedSkills, useIndex);
   }
 
   searchImportedSkillBodyIds(terms: string[], filter: MemoryFilter = {}, limit = 20): MemorySearchIdHit[] {
@@ -1925,8 +1997,8 @@ export class MemoryRepository {
     return this.searchLikeIds(terms, { ...filter, memoryLayer: "Skill" }, limit, true, "pattern", true);
   }
 
-  searchStructuralIds(fragments: string[], filter: MemoryFilter = {}, limit = 20): MemorySearchIdHit[] {
-    return this.searchLikeIds(fragments, filter, limit, false, "structural");
+  searchStructuralIds(fragments: string[], filter: MemoryFilter = {}, limit = 20, useIndex = true): MemorySearchIdHit[] {
+    return this.searchLikeIds(fragments, filter, limit, false, "structural", false, false, useIndex);
   }
 
   archive(id: string, updatedAt = nowIso()): MemoryRow | undefined {
@@ -2019,6 +2091,7 @@ export class MemoryRepository {
   }
 
   reindexFts(memory: MemoryRow): void {
+    syncRecallIndex(this.db, memory.id);
     try {
       writeFts(this.db, "memories", memory.id, !memory.deletedAt && memory.status !== "deleted"
         && !isIdentityOnlyImportedSkill(memory) && !hasRestrictedImportedSkillContent(memory)
@@ -2046,7 +2119,8 @@ export class MemoryRepository {
     includeTags: boolean,
     channel: "pattern" | "structural",
     importedSkillOnly = false,
-    excludeImportedSkills = false
+    excludeImportedSkills = false,
+    useIndex = true
   ): MemorySearchIdHit[] {
     const normalized = terms
       .map((term) => term.trim().toLowerCase())
@@ -2065,6 +2139,26 @@ export class MemoryRepository {
       const pattern = `%${escapeLikePattern(term)}%`;
       return termColumns[index]!.map(() => pattern);
     });
+    if (useIndex && supportsSlimFilter(filter) && !importedSkillOnly && !excludeImportedSkills) {
+      const indexed = indexedRead(this.db, () => {
+        // Long identifiers and single characters still run unpruned LIKE.
+        // A covering recency index can stop after the first N valid rows.
+        const match = bigramMatch(normalized);
+        const ordered = !match || this.db.prepare(
+          "SELECT 1 FROM recall_grams_v1 WHERE recall_grams_v1 MATCH ? LIMIT 1 OFFSET 256"
+        ).get(match);
+        const rows = this.db.prepare(`SELECT memories.id
+          FROM (SELECT id AS matched, updated_at AS recency FROM recall_meta_v1
+            ${ordered ? "INDEXED BY recall_recent_v1" : ""}
+            ${match ? "WHERE docid IN (SELECT rowid FROM recall_grams_v1 WHERE recall_grams_v1 MATCH ?)" : ""}) AS shortlist
+          CROSS JOIN memories ON memories.id = shortlist.matched
+          WHERE ${built.where} AND (${clauses.join(" OR ")})
+          ORDER BY shortlist.recency DESC, shortlist.matched DESC LIMIT ?`)
+          .all(...(match ? [match] : []), ...built.params, ...params, limit) as Array<{id: string}>;
+        return rows.map((row, index) => ({id: row.id, score: 1 / (index + 1), channel}));
+      });
+      if (indexed) return indexed;
+    }
     // Only imported Skill routes use coverage; preserve legacy ranking elsewhere.
     const coverage = clauses.map(clause => `CASE WHEN ${clause} THEN 1.0 ELSE 0.0 END`).join(" + ");
     const imported = "memmy_is_imported_skill(memories.properties_json, memories.info_json, memories.tags_json, memories.memory_key)";
@@ -2273,6 +2367,11 @@ export class UserMemoryRepository {
       params.push(toJson(options.excludedExpressions.map(item => ({...item, memoryTypes: [...item.memoryTypes].sort()}))));
     }
     return {where: clauses.join(" AND "), params};
+  }
+
+  hasActive(userId: string): boolean {
+    const built = this.activeWhere(userId);
+    return Boolean(this.db.prepare(`SELECT 1 FROM user_memories WHERE ${built.where} LIMIT 1`).get(...built.params));
   }
 
   countActive(userId: string): number {
@@ -8667,6 +8766,7 @@ export class Repositories {
             cleared[table] = this.db.prepare(`DELETE FROM "${table}"`).run().changes;
           }
         }
+        if (existing.has("recall_index_state")) resetRecallIndex(this.db);
         // A full clear resets capture identities so explicitly rescanning the same
         // source history can import it again. Individual deletions keep tombstones.
         if (existing.has("sqlite_sequence")) {
@@ -9458,14 +9558,8 @@ function likeColumnsForTerm(term: string, includeTags: boolean): string[] {
     // Raw History is retained for provenance, not as another retrieval corpus
     // after the worker has distilled the useful memory from it.
     columns.push(
-      `lower(CASE WHEN json_extract(memories.properties_json, '$.internal_info.memory_kind') = 'observed_activity'
-        THEN json_object('title', json_extract(memories.properties_json, '$.internal_info.title'),
-          'summary', json_extract(memories.properties_json, '$.internal_info.summary'))
-        ELSE memories.properties_json END) LIKE ? ESCAPE '\\'`,
-      `lower(CASE WHEN json_extract(memories.properties_json, '$.internal_info.memory_kind') = 'observed_activity'
-        THEN json_object('title', json_extract(memories.info_json, '$.title'),
-          'summary', json_extract(memories.info_json, '$.summary'))
-        ELSE memories.info_json END) LIKE ? ESCAPE '\\'`
+      `lower(${searchableJsonSql("properties_json")}) LIKE ? ESCAPE '\\'`,
+      `lower(${searchableJsonSql("info_json")}) LIKE ? ESCAPE '\\'`
     );
   }
   if (includeTags) columns.push("lower(memories.tags_json) LIKE ? ESCAPE '\\'");
@@ -9576,7 +9670,7 @@ function filterIncludesSkillLayer(layer: MemoryFilter["memoryLayer"]): boolean {
   return Array.isArray(layer) ? layer.includes("Skill") : layer === "Skill";
 }
 
-function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where: string; params: SqlValue[] } {
+function buildMemoryWhere(filter: MemoryFilter, db: Database.Database, slim = false): { where: string; params: SqlValue[] } {
   const includesSkillLayer = filterIncludesSkillLayer(filter.memoryLayer);
   const clauses = [
     "deleted_at IS NULL",
@@ -9711,10 +9805,11 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where:
   function addWorkMemoryScopeClause(userId: string | undefined, projectId: string | null | undefined): void {
     if (projectId === undefined) return;
     void userId;
-    const normalizedProjectExpression = "NULLIF(TRIM(CAST(json_extract(info_json, '$.project_id') AS TEXT)), '')";
+    const normalizedProjectExpression = slim ? "memories.project_id" : "NULLIF(TRIM(CAST(json_extract(info_json, '$.project_id') AS TEXT)), '')";
+    const kind = slim ? "memories.kind" : "COALESCE(json_extract(properties_json, '$.internal_info.memory_kind'), 'trace')";
     const projects = sharedProjectIds(db, projectId);
     clauses.push(`(
-      COALESCE(json_extract(properties_json, '$.internal_info.memory_kind'), 'trace') != 'work_memory'
+      ${kind} != 'work_memory'
       OR (${projectId === null ? `${normalizedProjectExpression} IS NULL`
         : `${normalizedProjectExpression} IN (${projects.map(() => "?").join(",")})`})
     )`);
