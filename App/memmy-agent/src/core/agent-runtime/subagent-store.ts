@@ -20,6 +20,7 @@ export interface SubagentRecord {
   updatedAt: string;
   report: string | null;
   consumed: boolean;
+  resultTurnId?: string | null;
   billingTurnId?: string;
 }
 

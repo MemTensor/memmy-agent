@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { AgentSubagentBar } from "../agent-subagent-bar/agent-subagent-bar.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
+import type { AgentSubagentTask } from "../../api/memmy-agent-client.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 it("shows running children and only resumes the selected interrupted child after a click", () => {
@@ -14,12 +15,53 @@ it("shows running children and only resumes the selected interrupted child after
   const tasks = [{ ...base, taskId: "a", label: "Analyze", state: "running" as const },
     { ...base, taskId: "b", label: "Test", state: "interrupted" as const }];
   try {
-    act(() => root.render(<I18nProvider language="en-US"><AgentSubagentBar tasks={tasks} disabled={false} onResume={onResume} /></I18nProvider>));
+    act(() => root.render(<I18nProvider language="en-US"><AgentSubagentBar tasks={tasks} activeTurnId="turn" disabled={false} onResume={onResume} /></I18nProvider>));
     expect(container.textContent).toContain("Active subagents: 1");
     expect(container.textContent).toContain("Interrupted");
     expect(container.querySelector("details")?.open).toBe(true);
     expect(onResume).not.toHaveBeenCalled();
     act(() => container.querySelector<HTMLButtonElement>("button")!.click());
     expect(onResume).toHaveBeenCalledExactlyOnceWith(tasks[1]);
+  } finally { act(() => root.unmount()); }
+});
+
+it("keeps result handoff visible, hides after the result turn ends and does not revive old tasks", () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const task: AgentSubagentTask = { taskId: "child", parentTurnId: "spawn-turn", label: "Analyze",
+    state: "running", startedAt: "now", updatedAt: "now" };
+  const render = (tasks: AgentSubagentTask[], activeTurnId: string | null) => act(() => root.render(
+    <I18nProvider language="en-US"><AgentSubagentBar tasks={tasks} activeTurnId={activeTurnId} disabled={false} onResume={vi.fn()} /></I18nProvider>
+  ));
+  try {
+    render([task], "spawn-turn");
+    expect(container.textContent).toContain("Active subagents: 1");
+    const completed = { ...task, state: "complete" as const, pendingResult: true };
+    render([completed], null);
+    expect(container.textContent).toContain("Returning subagent results");
+    expect(container.textContent).not.toContain("Analyze");
+    render([completed], "result-turn");
+    expect(container.textContent).toContain("Main agent is summarizing results");
+    const consumed = { ...completed, pendingResult: false, resultTurnId: "result-turn" };
+    render([consumed], "result-turn");
+    expect(container.textContent).toContain("Main agent is summarizing results");
+    render([consumed], null);
+    expect(container.querySelector("details")).toBeNull();
+    render([consumed], "unrelated-next-turn");
+    expect(container.querySelector("details")).toBeNull();
+    render([consumed, { ...task, taskId: "other" }], "result-turn");
+    expect(container.querySelector("summary")?.textContent).toBe("Active subagents: 1");
+    expect(container.querySelectorAll("li")).toHaveLength(1);
+  } finally { act(() => root.unmount()); }
+});
+
+it.each(["complete", "failed", "cancelled"] as const)("hides retained %s records without pending results", state => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    act(() => root.render(<I18nProvider language="en-US"><AgentSubagentBar
+      tasks={[{ taskId: "old", parentTurnId: null, label: "Old", state, startedAt: "now", updatedAt: "now" }]}
+      activeTurnId="new-turn" disabled={false} onResume={vi.fn()} /></I18nProvider>));
+    expect(container.textContent).toBe("");
   } finally { act(() => root.unmount()); }
 });

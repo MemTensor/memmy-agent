@@ -4032,6 +4032,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
               <div className="agent-composer-flow">
                 <AgentSubagentBar
                   tasks={state.agent.currentChatId ? state.agent.subagentTasksByChatId[state.agent.currentChatId] ?? [] : []}
+                  activeTurnId={isCurrentAgentRunning ? currentActiveTurnId : null}
                   disabled={recommendationSendDisabled}
                   onResume={task => void sendMessage(t("home.subagents.resumePrompt", { id: task.taskId, label: task.label }))}
                 />

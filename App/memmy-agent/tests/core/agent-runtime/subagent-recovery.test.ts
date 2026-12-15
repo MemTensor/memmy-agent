@@ -50,18 +50,20 @@ it("recovers parent linkage and progress without starting work, and requires exp
 
 it("keeps a report pending across failures, omission and restart until a successful request contains the full report", async () => {
   const init = setup();
-  const manager = new SubagentManager(init);
+  const onStateChange = vi.fn();
+  const manager = new SubagentManager({ ...init, onStateChange });
   manager.runner.run = async () => new AgentRunResult({ finalContent: "child evidence", stopReason: "completed" });
   await manager.spawn({ task: "inspect", sessionKey: "parent" });
   await Promise.all(manager.runningTasks.values());
   const report = manager.pendingResults("parent")[0].report!;
+  onStateChange.mockClear();
   const runner = new AgentRunner();
   const response = vi.fn().mockResolvedValue(new LLMResponse({ content: "failed", finishReason: "error" }));
   const spec = () => new AgentRunSpec({
     messages: [{ role: "user", content: report }],
     provider: { chat: response } as any,
     maxIterations: 1,
-    onModelRequestSucceeded: messages => manager.acknowledgeResults("parent", messages),
+    onModelRequestSucceeded: messages => manager.acknowledgeResults("parent", messages, "result-turn"),
   });
   await runner.run(spec());
   expect(new SubagentManager(init).pendingResults("parent")).toHaveLength(1);
@@ -70,8 +72,14 @@ it("keeps a report pending across failures, omission and restart until a success
   omitted.messages = omitted.initialMessages = [{ role: "user", content: "unrelated" }];
   await runner.run(omitted);
   expect(manager.pendingResults("parent")).toHaveLength(1);
+  expect(onStateChange).not.toHaveBeenCalled();
   await runner.run(spec());
-  expect(new SubagentManager(init).pendingResults("parent")).toHaveLength(0);
+  const recovered = new SubagentManager(init);
+  expect(recovered.pendingResults("parent")).toHaveLength(0);
+  expect(recovered.listTasks("parent")[0].resultTurnId).toBe("result-turn");
+  expect(onStateChange).toHaveBeenCalledExactlyOnceWith("parent", expect.arrayContaining([
+    expect.objectContaining({ consumed: true, resultTurnId: "result-turn" }),
+  ]));
 });
 
 it("does not acknowledge a late model response after cancellation", async () => {
@@ -122,9 +130,12 @@ it("replays saved reports into the parent model request after restart, without r
   const message = recovered.bus.inbound.getNowait()!;
   expect(message.sessionKey).toBe(session.key);
   expect(recovered.subagents.getRunningCount()).toBe(0);
-  await recovered.runAgentLoop([{ role: "user", content: "summarize" }], { session: recovered.sessions.get(session.key) });
+  await recovered.runAgentLoop([{ role: "user", content: "summarize" }], { session: recovered.sessions.get(session.key), turnId: "result-turn" });
   expect(JSON.stringify(provider.chat.mock.calls)).toContain("durable evidence");
   expect(recovered.subagents.pendingResults(session.key)).toEqual([]);
+  expect(recovered.sessions.get(session.key)?.metadata.subagentTasks).toEqual([
+    expect.objectContaining({ state: "complete", pendingResult: false, resultTurnId: "result-turn" }),
+  ]);
   recovered.subagents.store.deleteByParent(session.key);
   expect(new AgentLoop(args).subagents.listTasks(session.key)).toEqual([]);
 });

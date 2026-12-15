@@ -64,6 +64,7 @@ const AgentSubagentTaskSchema = z.object({
   taskId: z.string(), parentTurnId: z.string().nullable(), label: z.string(),
   state: z.enum(["running", "complete", "failed", "cancelled", "interrupted"]),
   startedAt: z.string(), updatedAt: z.string(),
+  pendingResult: z.boolean().optional(), resultTurnId: z.string().nullable().optional(),
 });
 export type AgentSubagentTask = z.infer<typeof AgentSubagentTaskSchema>;
 export function parseSubagentTasks(value: unknown): AgentSubagentTask[] | null {

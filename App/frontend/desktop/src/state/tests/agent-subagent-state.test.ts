@@ -13,9 +13,9 @@ it("keeps child state scoped to each parent and replaces it with the reconnect s
   expect(state.subagentTasksByChatId.a).toEqual([task]);
   expect(state.subagentTasksByChatId.b).toEqual([]);
   state = agentReducer(state, { type: "agent/wsEvent", event: {
-    event: "subagent_state", chat_id: "a", subagent_tasks: [{ ...task, state: "interrupted" }],
+    event: "subagent_state", chat_id: "a", subagent_tasks: [{ ...task, state: "complete", pendingResult: false, resultTurnId: "result-turn" }],
   } });
-  expect(state.subagentTasksByChatId.a[0].state).toBe("interrupted");
+  expect(state.subagentTasksByChatId.a[0]).toMatchObject({ state: "complete", pendingResult: false, resultTurnId: "result-turn" });
   expect(agentReducer(state, { type: "agent/wsEvent", event: {
     event: "subagent_state", chat_id: "a", subagent_tasks: [{}] as any,
   } })).toBe(state);

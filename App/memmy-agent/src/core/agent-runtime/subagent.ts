@@ -343,7 +343,7 @@ export class SubagentManager {
     siblings.add(taskId);
     this.sessionTasks.set(parentKey, siblings);
     try {
-      if (previous) this.store.update(taskId, { state: "running", report: null, consumed: false });
+      if (previous) this.store.update(taskId, { state: "running", report: null, consumed: false, resultTurnId: null });
       else this.store.create({
         taskId, parentSessionKey: parentKey, parentTurnId: args.parentTurnId ?? null,
         task, label: displayLabel, state: "running", channel: origin.channel, chatId: origin.chatId,
@@ -633,15 +633,18 @@ export class SubagentManager {
     }
   }
 
-  acknowledgeResults(parentSessionKey: string, messages: Record<string, any>[]): void {
+  acknowledgeResults(parentSessionKey: string, messages: Record<string, any>[], resultTurnId: string | null = null): void {
     const texts = messages.filter(message => message.role === "user" || message.role === "assistant")
       .flatMap(message => typeof message.content === "string" ? [message.content]
         : Array.isArray(message.content) ? message.content.filter(block => block?.type === "text").map(block => block.text) : []);
+    let changed = false;
     for (const record of this.pendingResults(parentSessionKey)) {
       if (texts.some(text => typeof text === "string" && text.includes(record.report!))) {
-        this.store.update(record.taskId, { consumed: true });
+        this.store.update(record.taskId, { consumed: true, resultTurnId });
+        changed = true;
       }
     }
+    if (changed) this.publishState(parentSessionKey);
   }
 
   static formatPartialProgress(result: any): string {

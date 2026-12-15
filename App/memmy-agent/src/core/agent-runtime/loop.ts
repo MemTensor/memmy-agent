@@ -959,8 +959,9 @@ export class AgentLoop {
       onStateChange: (parentKey, records) => {
         const parent = this.sessions.get(parentKey);
         if (!parent) return;
-        const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt }) =>
-          ({ taskId, parentTurnId, label, state, startedAt, updatedAt }));
+        const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt, report, consumed, resultTurnId }) =>
+          ({ taskId, parentTurnId, label, state, startedAt, updatedAt,
+            pendingResult: report !== null && !consumed, resultTurnId: resultTurnId ?? null }));
         parent.metadata.subagentTasks = tasks;
         this.sessions.save(parent);
         const route = records.at(-1);
@@ -4016,7 +4017,7 @@ export class AgentLoop {
         concurrentTools: true,
         onModelRequestSucceeded: messages => {
           if (activeSessionKey) {
-            try { this.subagents.acknowledgeResults(activeSessionKey, messages); }
+            try { this.subagents.acknowledgeResults(activeSessionKey, messages, turnId); }
             catch (error) { console.warn("Subagent consumption receipt was not saved; retaining reports", error); }
           }
         },
