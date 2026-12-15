@@ -3686,7 +3686,22 @@ export class AgentLoop {
   }
 
   setRuntimeCheckpoint(session: Session, payload: Record<string, any>): void {
-    session.metadata[AgentLoop.RUNTIME_CHECKPOINT_KEY] = payload;
+    const previous = session.metadata[AgentLoop.RUNTIME_CHECKPOINT_KEY];
+    const completedMessages = new Session({
+      key: session.key,
+      messages: Array.isArray(previous?.completedMessages) ? [...previous.completedMessages] : [],
+    });
+    // A checkpoint replaces the current iteration, but must retain earlier completed
+    // iterations until saveTurn commits the whole run. Use the normal persistence
+    // projection so accumulated screenshots remain file references on disk.
+    if (previous && previous.iteration !== payload.iteration
+      && (previous.phase === "toolsCompleted" || previous.phase === "finalResponse")) {
+      this.saveTurn(completedMessages, [
+        ...(previous.assistantMessage ? [previous.assistantMessage] : []),
+        ...(previous.completedToolResults ?? []),
+      ], 0);
+    }
+    session.metadata[AgentLoop.RUNTIME_CHECKPOINT_KEY] = { ...payload, completedMessages: completedMessages.messages };
     this.sessions.save(session);
   }
 
@@ -3722,7 +3737,9 @@ export class AgentLoop {
   restoreRuntimeCheckpoint(session: Session): boolean {
     const checkpoint = session.metadata[AgentLoop.RUNTIME_CHECKPOINT_KEY];
     if (!checkpoint || typeof checkpoint !== "object" || Array.isArray(checkpoint)) return false;
-    const restoredMessages: Record<string, any>[] = [];
+    const restoredMessages: Record<string, any>[] = Array.isArray(checkpoint.completedMessages)
+      ? checkpoint.completedMessages.map((message: Record<string, any>) => ({ ...message }))
+      : [];
     const assistant = checkpoint.assistantMessage;
     if (assistant && typeof assistant === "object" && !Array.isArray(assistant)) {
       restoredMessages.push({
