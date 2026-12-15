@@ -33,6 +33,15 @@ export function interactiveModelSignal(): AbortSignal | undefined {
   return request?.signal;
 }
 
+/** Bound wall-clock work limits by the monotonic request deadline without starting a new timer. */
+export function interactiveWorkBudget(limitMs: number) {
+  const signal = interactiveModelSignal();
+  signal?.throwIfAborted();
+  const request = retrievalRequest();
+  const remaining = request ? request.deadlineAt - performance.now() : Infinity;
+  return { signal, deadlineAt: Date.now() + Math.min(limitMs, remaining) };
+}
+
 export function withoutInteractiveModelRequest<T>(run: () => T): T {
   return requests.run(undefined, run);
 }
@@ -79,9 +88,16 @@ async function runWithDeadline<T>(run: () => Promise<T>, timeoutMs: number, pare
   try {
     return await requests.run({ signal, deadlineAt, expire }, async () => {
       interactiveModelSignal()?.throwIfAborted();
-      const result = await run();
-      interactiveModelSignal()?.throwIfAborted();
-      return result;
+      try {
+        const result = await run();
+        interactiveModelSignal()?.throwIfAborted();
+        return result;
+      } catch (error) {
+        // Some abortable APIs replace the reason with a generic AbortError.
+        // Only recover it for actual cancellation, never for a failed operation.
+        if (error instanceof Error && error.name === "AbortError") signal.throwIfAborted();
+        throw error;
+      }
     });
   } finally {
     clearTimeout(timer);

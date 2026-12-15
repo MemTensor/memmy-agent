@@ -10,7 +10,7 @@ import {
   sixHourWindowStart,
   summariesInWindow,
 } from "../../../../src/tools/computer-history/mac/rollup.js";
-import { MAX_EVIDENCE_CHARS, writeSegmentNarrative } from "../../../../src/tools/computer-history/mac/summary-writer.js";
+import { MAX_EVIDENCE_CHARS } from "../../../../src/tools/computer-history/mac/summary-writer.js";
 
 function tenMinute(id: string, options: {
   title?: string;
@@ -188,7 +188,7 @@ describe("layered summaries", () => {
     )).toBeNull();
   });
 
-  it("covers only completed narrated captures and records their exact history ids", () => {
+  it("covers completed captures independently of narration and records their exact history ids", () => {
     const rollup = buildSixHourSummary([
       tenMinute("2026-09-08T00-10-00Z"),
       tenMinute("2026-09-08T00-20-00Z", { sourceType: "human_computer_history" }),
@@ -201,15 +201,16 @@ describe("layered summaries", () => {
     expect(rollup.coveredHistoryIds).toEqual([
       "2026-09-08T00-10-00Z-10min-summary",
       "2026-09-08T00-20-00Z-10min-summary",
+      "2026-09-08T00-30-00Z-10min-summary",
     ]);
     expect(rollup.markdown).toContain(`covered_history_ids: ${JSON.stringify(rollup.coveredHistoryIds)}`);
     expect(rollup.citedSummaries).toEqual(rollup.coveredHistoryIds.map((id) => `${id}.md`));
     expect(buildSixHourSummary([
-      tenMinute("2026-09-08T00-30-00Z", { summaryState: "pending" }),
+      tenMinute("2026-09-08T00-30-00Z", { status: "incomplete" }),
     ], new Date("2026-09-08T00:00:00Z"))).toBeNull();
   });
 
-  it("passes decisions, activity subsections, and current and legacy user context to the model", async () => {
+  it("passes decisions, activity subsections, and current and legacy user context into rollup Markdown", async () => {
     const current = tenMinute("2026-09-08T00-10-00Z", {
       title: "Deployment Review", description: "Release build 218 after smoke verification.",
       memory: "Release at 18:00.", nonObvious: "- Alex owns approval for release 218.",
@@ -218,18 +219,10 @@ describe("layered summaries", () => {
     const legacy = tenMinute("2026-09-08T00-20-00Z", { nonObvious: "- The release uses project Maple." });
     legacy.markdown = legacy.markdown.replace("context about the user", "context");
     const rollup = buildSixHourSummary([current, legacy], new Date("2026-09-08T00:00:00Z"))!;
-    let modelInput = "";
-    await writeSegmentNarrative(() => ({ model: "test", provider: { chatWithRetry: async (request: any) => {
-      modelInput = request.messages[1].content;
-      return { content: '{"title":"Release","description":"You verified the release.","body":"Verified."}' };
-    } } as any }), {
-      window: "6h", applications: [], evidence: rollup.markdown.replace(/^---\n[\s\S]*?\n---\n/u, ""),
-    });
-
     for (const fact of ["Release at 18:00", "Alex owns approval", "project Maple", "Build 217 failed startup", "Build 218 passed verification"]) {
-      expect(modelInput).toContain(fact);
+      expect(rollup.markdown).toContain(fact);
     }
-    expect(modelInput).not.toContain("segments/");
+    expect(rollup.markdown).not.toContain("segments/");
   });
 
   it("budgets all 36 summaries before narration so the final windows and conclusions survive", async () => {
@@ -247,15 +240,10 @@ describe("layered summaries", () => {
     const evidence = rollup.markdown.replace(/^---\n[\s\S]*?\n---\n/u, "").trim();
     expect(evidence.length).toBeLessThanOrEqual(MAX_EVIDENCE_CHARS);
     expect(rollup.coveredHistoryIds).toHaveLength(36);
-    let modelInput = "";
-    await writeSegmentNarrative(() => ({ model: "test", provider: { chatWithRetry: async (request: any) => {
-      modelInput = request.messages[1].content;
-      return { content: '{"title":"Review","description":"You reviewed the work."}' };
-    } } as any }), { window: "6h", applications: [], evidence });
     for (let index = 0; index < 36; index += 1) {
-      expect(modelInput).toContain(`Decision ${index}:`);
-      expect(modelInput).toContain(`MEMORY_END_${index}`);
-      expect(modelInput).toContain(`ACTIVITY_END_${index}`);
+      expect(evidence).toContain(`Decision ${index}:`);
+      expect(evidence).toContain(`MEMORY_END_${index}`);
+      expect(evidence).toContain(`ACTIVITY_END_${index}`);
     }
   });
 });

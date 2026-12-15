@@ -67,7 +67,7 @@ function summaryExcerpt(markdown: string, matchedTerms: string[]): { summary: st
 
 export class ComputerHistoryTool extends Tool {
   static scopes = new Set(["core"]);
-  private readonly service: Pick<ComputerHistoryDemoService, "searchHistories" | "snapshot">;
+  private readonly service: Pick<ComputerHistoryDemoService, "searchHistories" | "timelineSnapshot">;
 
   constructor(service = getComputerHistoryDemoService()) {
     super();
@@ -98,7 +98,7 @@ export class ComputerHistoryTool extends Tool {
       // A rollup has no stream of its own. Resolve its exact sources in one
       // snapshot, including pinned streams that outlive ordinary retention.
       const historiesById = new Map(hasCoveredEntries
-        ? this.service.snapshot().histories.map((history) => [history.id, history] as const)
+        ? (await this.service.timelineSnapshot()).histories.map((history) => [history.id, history] as const)
         : []);
       const evidence = matches.map(({ history, score, matchedTerms }) => {
         const coveredIds = history.sourceType === "rollup" ? history.coveredHistoryIds ?? [] : [];

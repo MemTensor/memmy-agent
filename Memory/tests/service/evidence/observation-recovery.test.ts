@@ -181,15 +181,39 @@ describe("historical execution interruption credit", () => {
     expect(repos.runtime.getJob(previous.id)).toEqual(previous);
   });
 
+  it.each(["This operation was aborted", "The operation was aborted."])(
+    "keeps an exhausted legacy abort failed across restarts and reload until manual retry: %s", async (message) => {
+      const { service, db } = createTestService({ llm: failingModel });
+      const row = service.syncExternalEvidence({ ...legacyEvidence, sourceRecordId: "legacy-abort" });
+      const repos = new Repositories(db.db);
+      const previous = exhaustLegacyJob(repos, row.id, message, "processing_failed");
+      const failed = repos.processing.get(row.id);
+      await service.stop();
+      const open = () => createTestMemoryService({ db, mode: "dev", config: DEFAULT_MEMMY_CONFIG,
+        configLoader: () => ({ config: DEFAULT_MEMMY_CONFIG }), llm: failingModel });
+      const restored = open();
+      restored.reconcileWorkerStartup();
+      expect(repos.processing.get(row.id)).toEqual(failed);
+      await restored.stop();
+      const reopened = open();
+      reopened.reconcileWorkerStartup();
+      reopened.reloadConfig();
+      expect(repos.processing.get(row.id)).toEqual(failed);
+      expect(repos.runtime.latestJobForTarget(row.id, "observation_extract")).toEqual(previous);
+      expect(observationMemoryState(repos.memories.get(row.id)!)?.execution_interruption_recovery_v1).toBeUndefined();
+      expect(reopened.retryMemoryProcessing(row.id, { namespace })).toMatchObject({ accepted: true,
+        job: { jobType: "observation_extract" } });
+    });
+
   it("requires matching sources, generations, processing state and explicit pause evidence", () => {
     const { service, db } = createTestService({ llm: failingModel });
     const repos = new Repositories(db.db);
     const cases = ["eligible", "changed-revision", "changed-generation", "other-source", "different-job",
-      "generic-abort", "real-timeout", "provider-message"] as const;
+      "changed-abort-source", "real-timeout", "provider-message"] as const;
     const rows = Object.fromEntries(cases.map(name => [name,
       service.syncExternalEvidence({ ...legacyEvidence, sourceRecordId: name })])) as Record<typeof cases[number], ReturnType<typeof service.syncExternalEvidence>>;
     const oldJobs = cases.map(name => {
-      if (name === "generic-abort") return exhaustLegacyJob(repos, rows[name].id, "This operation was aborted", "processing_failed");
+      if (name === "changed-abort-source") return exhaustLegacyJob(repos, rows[name].id, "This operation was aborted", "processing_failed");
       if (name === "real-timeout") return exhaustLegacyJob(repos, rows[name].id, "Model request timed out", "transient_provider_error");
       if (name === "provider-message") return exhaustLegacyJob(repos, rows[name].id, interruption.message, "transient_provider_error");
       return exhaustLegacyJob(repos, rows[name].id);
@@ -200,6 +224,7 @@ describe("historical execution interruption credit", () => {
         .run(`$.internal_info.${path}`, value, rows[name].id);
     };
     revise("changed-revision", "external_evidence.revision", "new-source-revision");
+    revise("changed-abort-source", "external_evidence.revision", "new-source-revision");
     revise("changed-generation", "observation_memory.generation", "new-generation");
     revise("other-source", "external_evidence.source", "another_source");
     repos.processing.update(rows["different-job"].id, { activeJobId: oldJobs[0]!.id });
@@ -209,7 +234,7 @@ describe("historical execution interruption credit", () => {
     for (const name of ["changed-revision", "changed-generation", "other-source", "different-job"] as const) {
       expect(repos.runtime.getPendingJob(rows[name].id, "observation_extract")).toBeUndefined();
     }
-    for (const name of ["generic-abort", "real-timeout", "provider-message"] as const) {
+    for (const name of ["changed-abort-source", "real-timeout", "provider-message"] as const) {
       expect(repos.runtime.getPendingJob(rows[name].id, "observation_extract")?.maxAttempts).toBe(3);
     }
     for (const name of cases.filter(name => name !== "eligible")) {

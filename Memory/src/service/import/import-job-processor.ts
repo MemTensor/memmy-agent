@@ -21,7 +21,8 @@ import { normalizeAgentIdKey } from "../../utils/agent-source-id.js";
 import { sanitizeMemmyProtocolText } from "../../utils/memmy-context-tags.js";
 import { clip, firstLine } from "../../utils/text.js";
 import { turnJudgeJobFlags } from "../evolution/turn-judge.js";
-import { hasObservationInterruptionRecovery, isLegacyObservationInterruption, isObservationMemory, observationJobPayload } from "../observation-memory-state.js";
+import { hasObservationInterruptionRecovery, isLegacyObservationInterruption, isObservationMemory, observationJobPayload,
+  observationMemoryState, OBSERVATION_MEMORY_SCHEMA_VERSION } from "../observation-memory-state.js";
 import { externalSkillJobPayload } from "../evidence/history-skill-policy.js";
 import { canRetryMemoryProcessing, isManualRecoveryCandidate, processingWithRetryAction } from "./processing-retry-policy.js";
 import { importedSkillInfoFields, importedSkillInternalFields, isImportedSkillObservation, skillInternalFields, type ImportedSkillMemoryAddOptions } from "./memory-import-pipeline.js";
@@ -141,7 +142,7 @@ export interface ImportJobProcessorDeps {
   runtime: {
     appendChange(change: Record<string, unknown>): number;
     getJob(id: string): EvolutionJobRecord | undefined;
-    latestJobForTarget(targetMemoryId: string, jobType: JobType): { payload: Record<string, unknown> } | undefined;
+    latestJobForTarget(targetMemoryId: string, jobType: JobType): EvolutionJobRecord | undefined;
   };
 }
 
@@ -502,8 +503,24 @@ export class ImportJobProcessor {
         if (!current || current.state !== "failed" || !current.stage || current.retryAction === "none") return undefined;
         // The interruption upgrade grants one attempt to a verified source
         // generation. Lifecycle retry must not silently grant a fresh budget.
-        if (current.stage === "summary" && isObservationMemory(memory) &&
-            (hasObservationInterruptionRecovery(memory) || isLegacyObservationInterruption(current.errorCode, current.errorMessage))) return undefined;
+        if (current.stage === "summary" && isObservationMemory(memory)) {
+          if (hasObservationInterruptionRecovery(memory) || isLegacyObservationInterruption(current.errorCode, current.errorMessage)) return undefined;
+          // Legacy aborts can also be timeouts. Preserve the exhausted job without granting a pause credit.
+          if (current.errorCode === "processing_failed" &&
+              (current.errorMessage === "This operation was aborted" || current.errorMessage === "The operation was aborted.")) {
+            const origin = memory.properties.internal_info.external_evidence;
+            const state = observationMemoryState(memory);
+            const latest = d.runtime.latestJobForTarget(memory.id, "observation_extract");
+            if (isRecord(origin) && origin.source === "computer_history" && latest
+                && state?.schema_version === OBSERVATION_MEMORY_SCHEMA_VERSION && state.status === "pending"
+                && typeof origin.revision === "string" && state.source_revision === origin.revision
+                && memory.contentHash && state.source_hash === memory.contentHash && latest.payload.contentHash === memory.contentHash
+                && typeof state.generation === "string" && latest.payload.observationGeneration === state.generation
+                && (latest.status === "failed" || latest.status === "dead_letter") && (latest.failureCount ?? 0) >= latest.maxAttempts
+                && (!current.activeJobId || current.activeJobId === latest.id) && current.attemptCount === latest.attempts
+                && latest.lastError === current.errorMessage) return undefined;
+          }
+        }
         const jobType = current.stage === "summary" ? summaryProcessingJobType(memory) : "embedding";
         const job = d.enqueueJob({ jobType, userId: memory.userId, sessionId: memory.sessionId, targetMemoryId: memory.id,
           payload: { source: "memory.processing.lifecycle_retry", previousErrorCode: current.errorCode ?? undefined, ...observationJobPayload(memory), ...externalSkillJobPayload(memory),

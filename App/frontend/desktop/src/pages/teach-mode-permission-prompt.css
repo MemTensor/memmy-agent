@@ -1,0 +1,76 @@
+/*
+ * Teach Mode permission dialog. The modal shell, permission rows and "去开启" pills
+ * come from the shared Computer History rules in styles.css; everything below is
+ * scoped to this dialog so the Computer History guide stays unchanged.
+ */
+.teach-permission-dialog { max-height: calc(100dvh - 32px); overflow-y: auto; }
+.teach-permission-dialog .confirm-dialog__body { min-height: 0; overflow-y: auto; }
+.teach-permission-dialog .modal-header,
+.teach-permission-dialog .confirm-dialog__footer { flex-shrink: 0; }
+
+.teach-permission-dialog .ch__permission-pending { color: color-mix(in srgb, var(--color-text-ink) 55%, transparent); }
+.teach-permission-dialog .ch__error { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0 0; }
+.teach-permission-dialog .ch__error > p { margin: 0; }
+
+/* Browser extension row: setup stays inside its permission row. */
+.teach-permission-dialog .ch__extension-item { min-width: 0; }
+.teach-permission-dialog .ch__extension-label-group { display: inline-flex; flex: 1; align-items: center; gap: 12px; min-width: 0; }
+.teach-permission-dialog .ch__extension-label-group > span { color: var(--color-text-ink); white-space: nowrap; }
+.teach-permission-dialog .ch__extension-row-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.teach-permission-dialog .ch__browser-manage { border: 0; background: transparent; padding: 2px 0; color: color-mix(in srgb, var(--color-text-ink) 55%, transparent); font: inherit; font-size: 12px; line-height: 1.4; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.teach-permission-dialog .ch__browser-manage:hover:not(:disabled) { color: var(--color-action-sky-hover); }
+.teach-permission-dialog .ch__browser-manage:disabled { opacity: .45; cursor: default; }
+.teach-permission-dialog .ch__browser-manage:focus-visible { outline: 2px solid var(--color-action-sky); outline-offset: 3px; }
+
+.teach-permission-dialog .ch__browser-install { margin: 8px 0 4px; padding: 14px; border: 1px solid var(--color-border-stone); border-radius: 12px; background: color-mix(in srgb, var(--color-canvas-oat) 55%, white); color: var(--color-text-ink); }
+.teach-permission-dialog .ch__browser-intro { margin: 0 0 12px; font-size: 12px; line-height: 1.6; color: color-mix(in srgb, var(--color-text-ink) 55%, transparent); }
+.teach-permission-dialog .ch__browser-options { display: grid; gap: 6px; }
+.teach-permission-dialog .ch__browser-option { display: flex; align-items: center; gap: 10px; width: 100%; padding: 11px 10px; border: 1px solid transparent; border-radius: 8px; background: var(--color-background-paper); color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.teach-permission-dialog .ch__browser-option.is-selected { border-color: var(--color-action-sky); }
+.teach-permission-dialog .ch__browser-option:hover:not(:disabled) { border-color: var(--color-action-sky); background: color-mix(in srgb, var(--color-action-sky) 4%, white); }
+.teach-permission-dialog .ch__browser-option:focus-visible { outline: 2px solid var(--color-action-sky); outline-offset: 2px; }
+.teach-permission-dialog .ch__browser-option:disabled { cursor: wait; opacity: .65; }
+.teach-permission-dialog .ch__browser-option > img { width: 28px; height: 28px; flex: none; }
+.teach-permission-dialog .ch__browser-copy { flex: 1; min-width: 0; }
+.teach-permission-dialog .ch__browser-option strong { display: block; font-size: 13px; font-weight: 550; line-height: 1.5; }
+.teach-permission-dialog .ch__browser-option small { display: block; font-size: 11px; line-height: 1.5; color: color-mix(in srgb, var(--color-text-ink) 48%, transparent); }
+.teach-permission-dialog .ch__browser-option small.is-enabled,
+.teach-permission-dialog .ch__browser-check { color: var(--color-action-sky); }
+.teach-permission-dialog .ch__browser-check { display: inline-flex; align-items: center; gap: 5px; flex: none; font-size: 12px; white-space: nowrap; }
+.teach-permission-dialog .ch__browser-action { flex: none; padding: 5px 8px; border-radius: 6px; color: var(--color-action-sky-hover); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.teach-permission-dialog .ch__browser-option:hover:not(:disabled) .ch__browser-action { background: color-mix(in srgb, var(--color-action-sky) 10%, white); }
+
+.teach-permission-dialog .ch__browser-steps { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--color-border-stone); }
+.teach-permission-dialog .ch__browser-instructions { display: grid; gap: 8px; margin: 0 0 12px; padding-left: 20px; list-style: decimal; font-size: 12px; line-height: 1.65; }
+.teach-permission-dialog .ch__browser-page-link { border: 0; border-radius: 0; padding: 0; background: transparent; color: var(--color-action-sky-hover); font: inherit; font-weight: 550; text-decoration: underline; text-decoration-color: currentColor; text-underline-offset: 2px; cursor: pointer; }
+.teach-permission-dialog .ch__browser-page-link:disabled { cursor: wait; opacity: .55; }
+.teach-permission-dialog .ch__browser-page-link:focus-visible { outline: 2px solid var(--color-action-sky); outline-offset: 3px; }
+
+.teach-permission-dialog .ch__memmy-drag { display: flex; align-items: center; gap: 12px; padding: 14px; border: 1px solid #f0c5aa; border-radius: 10px; background: #fff7f0; cursor: grab; user-select: none; }
+.teach-permission-dialog .ch__memmy-drag:active { cursor: grabbing; }
+.teach-permission-dialog .ch__memmy-drag[aria-disabled="true"] { opacity: .5; cursor: default; }
+.teach-permission-dialog .ch__memmy-drag > img { width: 42px; height: 42px; pointer-events: none; }
+.teach-permission-dialog .ch__memmy-drag > div { flex: 1; min-width: 0; }
+.teach-permission-dialog .ch__memmy-drag strong { display: block; font-size: 12px; font-weight: 550; }
+.teach-permission-dialog .ch__memmy-drag small { display: block; margin-top: 3px; font-size: 11px; color: color-mix(in srgb, var(--color-text-ink) 50%, transparent); }
+.teach-permission-dialog .ch__memmy-drag > span { color: #c6aa98; font-size: 20px; }
+
+.teach-permission-dialog .ch__browser-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; margin-top: 12px; }
+.teach-permission-dialog .ch__browser-tools > button { padding: 0; border: 0; background: transparent; color: var(--color-action-sky-hover); font: inherit; font-size: 12px; cursor: pointer; }
+.teach-permission-dialog .ch__browser-tools > button:disabled { opacity: .5; cursor: default; }
+.teach-permission-dialog .ch__browser-help { margin-top: 14px; font-size: 11px; color: color-mix(in srgb, var(--color-text-ink) 55%, transparent); }
+.teach-permission-dialog .ch__browser-help > summary { width: fit-content; cursor: pointer; }
+.teach-permission-dialog .ch__browser-help ol { display: grid; gap: 6px; margin: 10px 0 0; padding-left: 18px; list-style: decimal; }
+.teach-permission-dialog .ch__browser-help code { color: var(--color-text-ink); overflow-wrap: anywhere; }
+.teach-permission-dialog .ch__browser-instruction,
+.teach-permission-dialog .ch__browser-success { margin: 0; font-size: 12px; line-height: 1.7; }
+.teach-permission-dialog .ch__browser-success { display: flex; gap: 8px; color: var(--color-action-sky-hover); }
+.teach-permission-dialog .ch__browser-success svg { flex: none; margin-top: 3px; }
+
+/* The install demo keeps its own layout; its two actions stay quiet text links. */
+.teach-permission-dialog .ch__animation-guide { min-width: 0; }
+.teach-permission-dialog .ch__animation-guide section { min-width: 0; }
+.teach-permission-dialog .ch__animation-guide p { font-size: 13px; }
+.teach-permission-dialog .ch__animation-guide button { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 2px 0; border: 0; border-radius: 4px; background: transparent; color: color-mix(in srgb, var(--color-text-ink) 55%, transparent); font: inherit; font-size: 12px; cursor: pointer; }
+.teach-permission-dialog .ch__animation-guide button:hover:not(:disabled) { color: var(--color-action-sky-hover); }
+.teach-permission-dialog .ch__animation-guide button:disabled { opacity: .55; cursor: default; }

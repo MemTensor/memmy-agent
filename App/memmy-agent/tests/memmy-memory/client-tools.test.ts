@@ -220,6 +220,37 @@ describe("MemmyMemoryClient", () => {
 });
 
 describe("memmy memory tools", () => {
+  it("cancels only the active native search and never sends a pre-cancelled one", async () => {
+    const [entered, start] = deferred();
+    const [release, finish] = deferred();
+    const signals: AbortSignal[] = [];
+    const client = new MemmyMemoryClient({ baseUrl: "http://memory.test" }, async (_url, init) => {
+      const signal = init!.signal!;
+      signals.push(signal);
+      start();
+      await release;
+      signal.throwIfAborted();
+      return response({ hits: [] });
+    });
+    const registry = new ToolRegistry();
+    registerMemmyMemoryTools(registry, client, {
+      requestEnvelope: () => ({ source: "codex" }),
+      currentSessionId: () => "session", currentEpisodeId: () => null,
+      currentTurnId: () => "turn", currentUserText: () => "question",
+    });
+    const controller = new AbortController();
+    const invoke = () => registry.execute("memmy_memory_search", { query: "question" }, { abortSignal: controller.signal });
+    const search = invoke();
+    await entered;
+    const background = client.post("/api/v1/turns/background/complete", {});
+    controller.abort(new Error("turn stopped"));
+    finish();
+    await Promise.all([search, background, invoke()]);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]?.reason).toBe(controller.signal.reason);
+    expect(signals[1]?.aborted).toBe(false);
+  });
+
   it("declares explicit array item types for Moonshot-compatible tool schemas", () => {
     const search = MEMOS_MEMORY_TOOL_SPECS.find((spec) => spec.name === "memmy_memory_search");
     const parameters = search?.parameters as any;

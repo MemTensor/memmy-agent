@@ -15,12 +15,12 @@ describe('browser extension installation preparation', () => {
     const env = { PROGRAMFILES: 'C:\\Program Files', 'PROGRAMFILES(X86)': 'C:\\Program Files (x86)' };
     const chrome = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
     const edge = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-    expect(externalBrowserExtensionManagerCommand('chrome', 'win32', env, candidate => candidate === chrome)).toEqual({
-      executable: chrome, args: ['chrome://extensions'], waitForExit: false,
-    });
-    expect(externalBrowserExtensionManagerCommand('edge', 'win32', env, candidate => candidate === edge)).toEqual({
-      executable: edge, args: ['edge://extensions'], waitForExit: false,
-    });
+    for (const [browser, executable] of [['chrome', chrome], ['edge', edge]] as const) {
+      const command = externalBrowserExtensionManagerCommand(browser, 'win32', env, candidate => candidate === executable);
+      expect(command).toEqual({ executable: 'powershell.exe', waitForExit: true,
+        args: ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File',
+          expect.stringMatching(/external-browser-extension-manager-win\.ps1$/), browser, executable] });
+    }
   });
 
   it('falls back when the browser is not installed or the platform is unsupported', () => {

@@ -6072,8 +6072,10 @@ function finalizeRetrievalQuery(
   const semanticPatternTerms = keywordPatternTerms.length > 0
     ? keywordPatternTerms
     : extractMemoryPatternTerms(trimmed);
-  const literalKeys = new Set(identifiers.map(identifier => identifier.toLowerCase()));
-  const patternTerms = [...identifiers, ...semanticPatternTerms.filter(term => !literalKeys.has(term.toLowerCase()))];
+  // Without literal identifiers, keep Memmy's existing semantic pattern terms.
+  const patternTerms = identifiers.length
+    ? mergeRetrievalKeywords([...identifiers, ...semanticPatternTerms])
+    : semanticPatternTerms;
   const structuralFragments = distinct([...identifiers, ...extractErrorSignatures({
     toolCalls: [], rawReflection: null, agentText: trimmed
   })]);
@@ -6111,9 +6113,7 @@ function normalizeRetrievalExtract(
   identifiers: string[]
 ): { queryText: string; keywords: string[] } {
   const fallback = fallbackRetrievalExtract(raw);
-  if (!extract) {
-    return { queryText: fallback.queryVecText, keywords: mergeRetrievalKeywords([...identifiers, ...fallback.keywords]) };
-  }
+  if (!extract) return { queryText: fallback.queryVecText, keywords: fallback.keywords };
   const queryVecText = String(extract.queryVecText ?? "").trim();
   const keywords = mergeRetrievalKeywords([
     ...identifiers,
@@ -6126,23 +6126,18 @@ function normalizeRetrievalExtract(
   };
 }
 
-/** Keep literal identifiers available even when the semantic query omits them. */
+/** Preserve literal identifiers from the original user input across semantic rewriting. */
 function literalRetrievalIdentifiers(raw: string): string[] {
-  const quoted = [...raw.matchAll(/“([^”\n]{1,120})”|"([^"\n]{1,120})"|「([^」\n]{1,120})」|『([^』\n]{1,120})』|'([^'\n]{1,120})'/gu)]
-    .map(match => match.slice(1).find(part => part !== undefined) ?? "");
-  // Omit short answer counts at their source positions. The same number can
-  // also occur as a real identifier elsewhere in the original query.
-  const identifierText = raw
-    .replace(/((?:给出|列出|提供|推荐|生成|写出|说出|给我|举出|举)[ \t]*)[0-9]{1,2}(?=[ \t]*(?:条|个|项|点|种))/gu, "$1 ")
-    .replace(/(\b(?:give(?: me)?|list|provide(?: me)?|show(?: me)?|suggest|recommend|generate|write)[ \t]+)[0-9]{1,2}(?=[ \t]+(?:tips?|suggestions?|examples?|ideas?|recommendations?|options?|ways?|points?|bullets?|steps?)\b)/giu, "$1 ");
-  const tokens = identifierText.match(/[\p{L}\p{N}](?:[\p{L}\p{N}_.:\-]*[\p{L}\p{N}])?/gu) ?? [];
-  // An ASCII identifier can be adjacent to Chinese prose without whitespace.
-  const asciiTokens = identifierText.match(/[A-Za-z0-9](?:[A-Za-z0-9_.:\-]*[A-Za-z0-9])?/gu) ?? [];
-  return mergeRetrievalKeywords([
-    ...quoted,
-    ...tokens.filter(token => token.length <= 96),
-    ...asciiTokens.filter(token => token.length >= 3 && token.length <= 96)
-  ].filter(term => /\p{Nd}/u.test(term)));
+  const text = raw.trim();
+  const literals: string[] = [];
+  if (text.length <= 64 && /^[\p{L}\p{N}_.:\-]+$/u.test(text) && /\d/u.test(text)) literals.push(text);
+  for (const match of text.matchAll(/[“"「]([^”"」\n]{1,120})[”"」]/gu)) {
+    if (/\d/u.test(match[1]!)) literals.push(match[1]!);
+  }
+  for (const match of text.matchAll(/[A-Za-z0-9][A-Za-z0-9_.:\-]{2,95}/gu)) {
+    if (/\d/u.test(match[0])) literals.push(match[0]);
+  }
+  return literals;
 }
 
 export function fallbackRetrievalExtract(raw: string): RetrievalQueryExtract {

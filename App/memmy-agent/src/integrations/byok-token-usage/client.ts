@@ -5,11 +5,9 @@ import type {
   ByokTokenUsageRuntimeConfig,
   FetchLike,
 } from "./types.js";
-import { MemoryTokenBudgetDtoSchema, type MemoryTokenBudgetDto } from "@memmy/local-api-contracts";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const EVENT_PATH = "/api/app/byok-token-usage/events";
-const MEMORY_BUDGET_PATH = "/api/app/byok-token-usage/memory-budget";
 
 export class HttpByokTokenUsageClient implements ByokTokenUsageClient {
   private readonly baseUrl: string | null;
@@ -46,17 +44,6 @@ export class HttpByokTokenUsageClient implements ByokTokenUsageClient {
     if (!response.ok) {
       throw new Error(`BYOK token usage upload failed: ${response.status} ${response.statusText}`);
     }
-  }
-
-  async getMemoryBudget(): Promise<MemoryTokenBudgetDto> {
-    const runtime = this.resolveRuntimeConfig();
-    if (!runtime) throw new Error("BYOK memory budget runtime is unavailable");
-    const response = await this.fetchImpl(new URL(MEMORY_BUDGET_PATH, runtime.baseUrl), {
-      headers: { "x-memmy-local-token": runtime.localToken },
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    if (!response.ok) throw new Error(`BYOK memory budget read failed: ${response.status}`);
-    return MemoryTokenBudgetDtoSchema.parse(await response.json());
   }
 
   private resolveRuntimeConfig(): ByokTokenUsageRuntimeConfig | null {
