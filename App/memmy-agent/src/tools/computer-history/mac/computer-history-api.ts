@@ -721,7 +721,7 @@ export class ComputerHistoryDemoService {
     );
     this.memoryAdapter = new HistoryMemoryAdapter({
       historyDirectory: this.historyDirectory,
-      enabled: () => true,
+      enabled: () => this.observationSettings.read().memory.syncEnabled,
       listEvidence: onError => this.memoryEvidence(onError),
       chatConsentId: () => this.weChatConsent.read().consentId,
       onSummaries: (items, consentAtRequest, page) => this.applyL1Summaries(items, consentAtRequest, page),

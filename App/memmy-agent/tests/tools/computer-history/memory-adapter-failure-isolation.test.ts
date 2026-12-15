@@ -216,7 +216,7 @@ test.each(["opt-out", "remove"])("a persistent disk failure cannot block a remot
   expect(adapter.status().error).toBeNull();
 });
 
-test("a restart while opted out retracts a journaled upload that had no durable acknowledgement", async () => {
+test("a restart with sync paused keeps an unacknowledged upload until explicit deletion", async () => {
   const { root, entries } = fixture();
   const entry = entries[0]!;
   writeFileSync(path.join(root, "memory-sync-state.json"), JSON.stringify({
@@ -231,6 +231,11 @@ test("a restart while opted out retracts a journaled upload that had no durable 
       return { id: sourceRecordId };
     } });
   adapters.push(adapter);
+  await adapter.flushNow();
+  expect(calls).toEqual([]);
+  expect(JSON.parse(readFileSync(path.join(root, "memory-sync-state.json"), "utf8")).pendingUpserts)
+    .toEqual({ [entry.id]: revision });
+  adapter.remove(entry.id);
   await adapter.flushNow();
   expect(calls).toEqual([`original-user:delete:${entry.id}`]);
   expect(JSON.parse(readFileSync(path.join(root, "memory-sync-state.json"), "utf8")))
