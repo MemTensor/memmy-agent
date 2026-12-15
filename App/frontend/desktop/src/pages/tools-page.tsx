@@ -2,7 +2,7 @@ import "./plugin-tools-layout.css";
 import { usePluginUpdateAvailable, PluginUpdateDot } from "./plugin-update-indicator.js";
 /** Tools page module. */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { ChevronDown, Link2, MessageCircle, Puzzle, RefreshCw } from "lucide-react";
+import { ChevronDown, Link2, MessageCircle, Puzzle, RefreshCw, Wrench } from "lucide-react";
 import { SearchField } from "../components/search-field.js";
 import { useApiClients } from "../app/providers.js";
 import { PRODUCT_TOUR_TOOLS_CONTENT_ANCHOR } from "../app/product-tour-layout.js";
@@ -21,9 +21,17 @@ import { selectConnectionForIntegration, selectStatusPrioritizedIntegrations, se
 import { AppFrame } from "./app-frame.js";
 import { PluginMarketplace } from "./plugin-marketplace.js";
 import { ConnectionCatalogSection } from "./connection-catalog-section.js";
+import { PersonalToolsSection } from "./personal-tools-section.js";
 import "./plugin-marketplace.css";
 
-export type ToolsSection = "connections" | "channels" | "plugins";
+const TOOLS_SECTIONS = [
+  { id: "connections", Icon: Link2, label: "tools.connectionsTab" },
+  { id: "channels", Icon: MessageCircle, label: "tools.hubChannelsTab" },
+  { id: "plugins", Icon: Puzzle, label: "tools.hubPluginsTab" },
+  { id: "personal", Icon: Wrench, label: "tools.hubPersonalTab" }
+] as const;
+
+export type ToolsSection = typeof TOOLS_SECTIONS[number]["id"];
 export type ConnectionCatalogFilter = "all" | "connected";
 
 const CONNECTION_REFRESH_INTERVAL_MS = 5_000;
@@ -71,7 +79,7 @@ export function ToolsPage() {
   const [pluginRefreshRequestId, setPluginRefreshRequestId] = useState(0);
 
   useEffect(() => {
-    if (section === "plugins" || !clients || !shouldLoadConnectionsForPage(state.tools.status)) {
+    if ((section !== "connections" && section !== "channels") || !clients || !shouldLoadConnectionsForPage(state.tools.status)) {
       return;
     }
 
@@ -79,7 +87,7 @@ export function ToolsPage() {
   }, [clients, dispatch, section, state.tools.status]);
 
   useEffect(() => {
-    if (section === "plugins" || !clients || state.tools.status !== "ready") {
+    if ((section !== "connections" && section !== "channels") || !clients || state.tools.status !== "ready") {
       return undefined;
     }
 
@@ -127,7 +135,7 @@ export function ToolsPage() {
       tools={state.tools}
       client={clients?.integrations}
       channelsClient={clients?.channels}
-      search={section === "plugins" ? "" : searchBySection[section]}
+      search={section === "connections" || section === "channels" ? searchBySection[section] : ""}
       searchBySection={searchBySection}
       filterBySection={filterBySection}
       activeCategory={activeCategory}
@@ -137,7 +145,7 @@ export function ToolsPage() {
         if (state.tools.modal.kind !== "closed") dispatch(appActions.closeToolModal());
         setSection(next);
       }}
-      connectionFilter={section === "plugins" ? "all" : filterBySection[section]}
+      connectionFilter={section === "connections" || section === "channels" ? filterBySection[section] : "all"}
       onConnectionFilterChange={changeCatalogFilter}
       pluginFilter={pluginFilter}
       pluginInstalledCount={pluginInstalledCount}
@@ -240,22 +248,18 @@ export function ToolsPageView(props: ToolsPageViewProps) {
         </header>
         <div className="tools-page-navigation" data-window-drag-exclusion="tools-tabs">
         <div role="tablist" aria-label={t("tools.hubTitle")} className="plugin-marketplace-tabs">
-          {(["connections", "channels", "plugins"] as const).map((item) => (
+          {TOOLS_SECTIONS.map(({ id: item, Icon, label }) => (
             <button key={item} type="button" role="tab" id={`tools-tab-${item}`}
               aria-selected={section === item} aria-controls={`tools-panel-${item}`}
               onClick={() => props.onSectionChange?.(item)}
               className="plugin-marketplace-section-button">
-              {item === "connections"
-                ? <Link2 size={17} strokeWidth={1.8} aria-hidden="true" />
-                : item === "channels"
-                  ? <MessageCircle size={17} strokeWidth={1.8} aria-hidden="true" />
-                  : <Puzzle size={17} strokeWidth={1.8} aria-hidden="true" />}
-              {t(item === "plugins" ? "tools.hubPluginsTab" : item === "channels" ? "tools.hubChannelsTab" : "tools.connectionsTab")}
+              <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
+              {t(label)}
               {item === "plugins" && props.pluginUpdatesAvailable ? <PluginUpdateDot /> : null}
             </button>
           ))}
         </div>
-        <div className="tools-page-navigation-actions">
+        {section !== "personal" && <div className="tools-page-navigation-actions">
           <SearchField className="extension-catalog-search" label={section === "plugins" ? t("plugins.ui.searchTaskPlugins")
               : t(section === "channels" ? "connections.catalog.searchChatChannels" : "connections.catalog.searchAppTools")}
               value={section === "plugins" ? props.pluginSearch ?? "" : section === "channels" ? channelsSearch : toolsSearch}
@@ -287,7 +291,7 @@ export function ToolsPageView(props: ToolsPageViewProps) {
             onClick={() => section === "plugins" ? props.onPluginRefresh?.() : props.onConnectionsChanged()}>
             <RefreshCw size={15} className={section !== "plugins" && props.tools.status === "loading" ? "animate-spin" : ""} aria-hidden="true" />
           </button>
-        </div>
+        </div>}
         </div>
         {(["connections", "channels", "plugins"] as const).map((panel) => {
           if (panel !== section && !visitedSections.has(panel)) return null;
@@ -298,6 +302,11 @@ export function ToolsPageView(props: ToolsPageViewProps) {
             {panel === "plugins" ? props.marketplace : connectionPanels[panel]}
           </div>;
         })}
+        {section === "personal" && <div className="extension-catalog-content" role="tabpanel"
+          id="tools-panel-personal" aria-labelledby="tools-tab-personal"
+          data-tour-anchor={PRODUCT_TOUR_TOOLS_CONTENT_ANCHOR}>
+          <PersonalToolsSection />
+        </div>}
       </div>
 
       {props.tools.modal.kind !== "closed" &&
