@@ -218,6 +218,67 @@ function referenced(excerpt: Excerpt, text = faithfulClaim) {
 }
 
 describe("Observation evidence references", () => {
+  it.each(["B 线的补订申请已经批准。", "## 引用列表\n- 采购记录"])(
+    "keeps a short answer with its question before %s", async (next) => {
+      const answer = "A 线的补订申请是否已批准？\n\n否。\n\n";
+      const { llm, calls } = model((input) => referenced(input.sources[0]!.excerpts[0]!, "A 线未获批准。"));
+      const { service, db } = createTestService({ llm });
+      const row = service.syncExternalEvidence({ ...evidence, content: answer + next });
+      await service.runWorkerOnce(1);
+      expect(calls).toHaveLength(1);
+      const input = JSON.parse(calls[0]![1]!.content) as Input;
+      expect(input.sources[0]!.excerpts.map(({ text }) => text)).toEqual([answer, next]);
+      expect(observationMemoryState(new Repositories(db.db).memories.get(row.id)!)).toMatchObject({
+        status: "processed", items: [{ evidence_quote: answer, source_memory_id: row.id }]
+      });
+    }
+  );
+
+  it.each([["CRLF", "\r\n\r\n", "👩🏽‍💻"], ["Markdown", "  \n\n", "e\u0301"]])(
+    "keeps the final answer across the 800-character limit with %s whitespace", (_, separator, cluster) => {
+      const question = "A 线的补订申请是否已批准？";
+      // The 80-character tail would start in the middle of the grapheme at offset 720.
+      const prefix = ("x".repeat(720) + cluster).padEnd(796 - question.length, "x");
+      const content = prefix + question + separator + "否";
+      const prepared = prepareObservationExtractionInput({ language: "zh-CN", aggregate: false, observedAt: evidence.startedAt,
+        sources: [{ id: "history", title: "Approval", content, version: "revision" }] });
+      const input = JSON.parse(prepared.messages[1]!.content) as Input;
+      const excerpts = input.sources[0]!.excerpts.map(({ text }) => text);
+      expect(excerpts.join("")).toBe(content);
+      expect(excerpts.every((text) => text.length <= 800)).toBe(true);
+      expect(excerpts.at(-1)).toContain(cluster);
+      expect(excerpts.at(-1)).toContain(question + separator + "否");
+    }
+  );
+
+  it.each(["omitted", "empty", "reference", "legacy"])(
+    "honors keep:false with %s items on the first call and lets a rollup proceed", async (format) => {
+      const { llm, calls } = model((input, call) => {
+        const excerpt = input.sources[0]!.excerpts[0]!;
+        if (call > 1) return referenced(excerpt, parentClaim);
+        const skip = { keep: false, reason: "Only the home page was opened." };
+        if (format === "omitted") return skip;
+        const items = format === "reference" ? referenced(excerpt, parentClaim).items
+          : format === "legacy" ? grounded(input).items : [];
+        return { ...skip, items };
+      });
+      const { service, db } = createTestService({ llm });
+      const repos = new Repositories(db.db);
+      const parent = service.syncExternalEvidence(evidence);
+      await service.runWorkerOnce(1);
+      expect(calls).toHaveLength(1);
+      const state = observationMemoryState(repos.memories.get(parent.id)!);
+      expect(state).toMatchObject({ status: "skipped", skip_reason: "Only the home page was opened." });
+      expect(state?.items).toBeUndefined();
+
+      const rollup = service.syncExternalEvidence({ ...evidence, sourceRecordId: "2026-10-13T06-00-00-6h-summary",
+        parentSourceRecordIds: [evidence.sourceRecordId], content: parentClaim });
+      await service.runWorkerOnce(1);
+      expect(calls).toHaveLength(2);
+      expect(observationMemoryState(repos.memories.get(rollup.id)!)?.status).toBe("processed");
+    }
+  );
+
   it("binds the exact original excerpt and source in one model call and preserves old row fields", async () => {
     const { llm, calls } = model((input) => referenced(input.sources[0]!.excerpts[0]!));
     const { service, db } = createTestService({ llm });

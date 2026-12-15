@@ -326,11 +326,20 @@ function continuousEvidenceSpans(fragment: string): string[] {
   const paragraphEnds = [...fragment.matchAll(/\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*/gu)]
     .map((match) => match.index + match[0].length);
   paragraphEnds.push(fragment.length);
-  const endOfText = fragment.trimEnd().length;
-  let start = 0;
+  // Group short answers before emitting excerpts, so they stay with the preceding question.
+  const blockEnds: number[] = [];
+  let from = 0;
   for (const paragraphEnd of paragraphEnds) {
-    if (fragment.slice(start, paragraphEnd).trim().length < MIN_QUOTE_LENGTH
-      || (paragraphEnd < fragment.length && endOfText - paragraphEnd < MIN_QUOTE_LENGTH)) continue;
+    if (fragment.slice(from, paragraphEnd).trim().length < MIN_QUOTE_LENGTH) {
+      if (!blockEnds.length) continue;
+      blockEnds[blockEnds.length - 1] = paragraphEnd;
+    } else {
+      blockEnds.push(paragraphEnd);
+    }
+    from = paragraphEnd;
+  }
+  let start = 0;
+  for (const paragraphEnd of blockEnds) {
     while (start < paragraphEnd) {
       const limit = Math.min(start + MAX_QUOTE_LENGTH, paragraphEnd);
       let end = segments.containing(limit)?.index ?? limit;
@@ -343,7 +352,12 @@ function continuousEvidenceSpans(fragment: string): string[] {
           .at(-1);
         if (lastNatural !== undefined) end = segments.containing(lastNatural)?.index ?? lastNatural;
         if (end > start && fragment.slice(end, paragraphEnd).trim().length < MIN_QUOTE_LENGTH) {
-          end = segments.containing(end - MIN_QUOTE_LENGTH)?.index ?? end;
+          // Leave context for a final verdict. Moving back four characters can leave only line breaks.
+          let boundary = end;
+          while (boundary > start && fragment.slice(boundary, paragraphEnd).trim().length < 80) {
+            boundary = segments.containing(boundary - 1)!.index;
+          }
+          if (boundary > start) end = boundary;
         }
       }
       if (end <= start) {
@@ -392,7 +406,7 @@ function decodeCompleteTokens(tokens: Uint32Array): string {
 }
 
 function validateOutput(result: Record<string, unknown>, input: ExtractionInput, usesReferences: boolean): ExtractionOutput {
-  if (!isRecord(result) || result.keep === false && Array.isArray(result.items) && result.items.length > 0) {
+  if (!isRecord(result)) {
     throw new ObservationOutputValidationError("semantic_json", "observation extraction returned invalid semantic memory JSON");
   }
   if (result.keep === false) return { keep: false, reason: string(result.reason).slice(0, 300) || "该记录未包含可用于后续工作的具体上下文。" };
