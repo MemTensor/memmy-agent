@@ -2,7 +2,6 @@ import type { Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_MEMMY_CONFIG, MemoryDb, createMemoryHttpServer, type LlmClient } from "../../../src/index.js";
 import type { LlmMessage } from "../../../src/model/types.js";
-import { ModelExecutionInterruptedError } from "../../../src/model/execution-continuity.js";
 import { ObservationMemoryPipeline } from "../../../src/service/evidence/observation-memory-pipeline.js";
 import { closeMemoryHttpServer } from "../../../src/server/http.js";
 import { observationMemoryState } from "../../../src/service/observation-memory-state.js";
@@ -106,8 +105,6 @@ describe("History recovery across runtime lifecycle", () => {
   });
 });
 
-const interruption = new ModelExecutionInterruptedError(45_000);
-
 const legacyEvidence = {
   action: "upsert" as const, source: "computer_history", namespace, revision,
   title: "Production review", summary: "Retain locked orders.", content: "Locked orders must be retained.",
@@ -122,7 +119,7 @@ const failingModel: LlmClient = {
   async completeJson() { throw new Error("new provider failure"); }
 };
 
-function exhaustLegacyJob(repos: Repositories, memoryId: string, lastError = interruption.message, code = interruption.code) {
+function exhaustLegacyJob(repos: Repositories, memoryId: string, lastError = "This operation was aborted", code = "processing_failed") {
   const job = repos.runtime.getPendingJob(memoryId, "observation_extract")!;
   for (let attempt = 1; attempt <= job.maxAttempts; attempt++) {
     const [leased] = repos.runtime.leaseQueuedJobs(1, 60, [memoryId]);
@@ -140,11 +137,11 @@ function exhaustLegacyJob(repos: Repositories, memoryId: string, lastError = int
 }
 
 describe("historical execution interruption credit", () => {
-  it("rolls back interrupted enqueue, grants a single attempt and retains the exhausted original job", async () => {
+  it.each(["This operation was aborted", "The operation was aborted."])("credits only the last abort and retains the exhausted job: %s", async (message) => {
     const { service, db } = createTestService({ llm: failingModel });
     const row = service.syncExternalEvidence({ ...legacyEvidence, sourceRecordId: "interruption-credit" });
     const repos = new Repositories(db.db);
-    const previous = exhaustLegacyJob(repos, row.id);
+    const previous = exhaustLegacyJob(repos, row.id, message);
     const original = repos.memories.get(row.id)!;
     const originalProcessing = repos.processing.get(row.id);
     const broken = new ObservationMemoryPipeline({
@@ -167,7 +164,7 @@ describe("historical execution interruption credit", () => {
     expect(next).toMatchObject({ maxAttempts: 1, attempts: 0, payload: { previousJobId: previous.id } });
     expect(observationMemoryState(repos.memories.get(row.id)!)).toMatchObject({
       generation: observationMemoryState(original)?.generation,
-      execution_interruption_recovery_v1: { previous_job_id: previous.id, credited_attempts: 1 }
+      execution_interruption_recovery_v1: { previous_job_id: previous.id, credited_attempts: 1, remaining_attempts: 1 }
     });
     expect(await restored.runWorkerOnce(1, { targetMemoryIds: [row.id] })).toMatchObject({ failed: 1 });
     expect(repos.runtime.getJob(next.id)).toMatchObject({
@@ -179,43 +176,19 @@ describe("historical execution interruption credit", () => {
     reopened.reloadConfig();
     expect(repos.runtime.getPendingJob(row.id, "observation_extract")).toBeUndefined();
     expect(repos.runtime.getJob(previous.id)).toEqual(previous);
+    expect(reopened.retryMemoryProcessing(row.id, { namespace }).accepted).toBe(true);
   });
 
-  it.each(["This operation was aborted", "The operation was aborted."])(
-    "keeps an exhausted legacy abort failed across restarts and reload until manual retry: %s", async (message) => {
-      const { service, db } = createTestService({ llm: failingModel });
-      const row = service.syncExternalEvidence({ ...legacyEvidence, sourceRecordId: "legacy-abort" });
-      const repos = new Repositories(db.db);
-      const previous = exhaustLegacyJob(repos, row.id, message, "processing_failed");
-      const failed = repos.processing.get(row.id);
-      await service.stop();
-      const open = () => createTestMemoryService({ db, mode: "dev", config: DEFAULT_MEMMY_CONFIG,
-        configLoader: () => ({ config: DEFAULT_MEMMY_CONFIG }), llm: failingModel });
-      const restored = open();
-      restored.reconcileWorkerStartup();
-      expect(repos.processing.get(row.id)).toEqual(failed);
-      await restored.stop();
-      const reopened = open();
-      reopened.reconcileWorkerStartup();
-      reopened.reloadConfig();
-      expect(repos.processing.get(row.id)).toEqual(failed);
-      expect(repos.runtime.latestJobForTarget(row.id, "observation_extract")).toEqual(previous);
-      expect(observationMemoryState(repos.memories.get(row.id)!)?.execution_interruption_recovery_v1).toBeUndefined();
-      expect(reopened.retryMemoryProcessing(row.id, { namespace })).toMatchObject({ accepted: true,
-        job: { jobType: "observation_extract" } });
-    });
-
-  it("requires matching sources, generations, processing state and explicit pause evidence", () => {
+  it("only credits eligible History aborts for the matching content and generation", () => {
     const { service, db } = createTestService({ llm: failingModel });
     const repos = new Repositories(db.db);
-    const cases = ["eligible", "changed-revision", "changed-generation", "other-source", "different-job",
-      "changed-abort-source", "real-timeout", "provider-message"] as const;
+    const cases = ["eligible", "changed-content", "changed-generation", "other-source", "different-job",
+      "terminal", "real-timeout", "provider-message"] as const;
     const rows = Object.fromEntries(cases.map(name => [name,
       service.syncExternalEvidence({ ...legacyEvidence, sourceRecordId: name })])) as Record<typeof cases[number], ReturnType<typeof service.syncExternalEvidence>>;
     const oldJobs = cases.map(name => {
-      if (name === "changed-abort-source") return exhaustLegacyJob(repos, rows[name].id, "This operation was aborted", "processing_failed");
       if (name === "real-timeout") return exhaustLegacyJob(repos, rows[name].id, "Model request timed out", "transient_provider_error");
-      if (name === "provider-message") return exhaustLegacyJob(repos, rows[name].id, interruption.message, "transient_provider_error");
+      if (name === "provider-message") return exhaustLegacyJob(repos, rows[name].id, "Provider: This operation was aborted", "transient_provider_error");
       return exhaustLegacyJob(repos, rows[name].id);
     });
 
@@ -223,18 +196,18 @@ describe("historical execution interruption credit", () => {
       db.db.prepare("UPDATE memories SET properties_json = json_set(properties_json, ?, ?) WHERE id = ?")
         .run(`$.internal_info.${path}`, value, rows[name].id);
     };
-    revise("changed-revision", "external_evidence.revision", "new-source-revision");
-    revise("changed-abort-source", "external_evidence.revision", "new-source-revision");
+    db.db.prepare("UPDATE memories SET content_hash = 'new-content' WHERE id = ?").run(rows["changed-content"].id);
     revise("changed-generation", "observation_memory.generation", "new-generation");
     revise("other-source", "external_evidence.source", "another_source");
     repos.processing.update(rows["different-job"].id, { activeJobId: oldJobs[0]!.id });
+    repos.processing.update(rows.terminal.id, { retryAction: "none" });
 
     service.reconcileWorkerStartup();
     expect(repos.runtime.getPendingJob(rows.eligible.id, "observation_extract")?.maxAttempts).toBe(1);
-    for (const name of ["changed-revision", "changed-generation", "other-source", "different-job"] as const) {
+    for (const name of ["changed-content", "changed-generation", "different-job", "terminal"] as const) {
       expect(repos.runtime.getPendingJob(rows[name].id, "observation_extract")).toBeUndefined();
     }
-    for (const name of ["changed-abort-source", "real-timeout", "provider-message"] as const) {
+    for (const name of ["other-source", "real-timeout", "provider-message"] as const) {
       expect(repos.runtime.getPendingJob(rows[name].id, "observation_extract")?.maxAttempts).toBe(3);
     }
     for (const name of cases.filter(name => name !== "eligible")) {

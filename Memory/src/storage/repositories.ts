@@ -5009,18 +5009,16 @@ export class RuntimeRepository {
     return row ? jobFromSql(row) : undefined;
   }
 
-  /** Only the latest, exhausted summary job for the current History source can be credited. */
-  listLegacyInterruptedObservationJobs(errorCode: string, messagePrefix: string, minGapMs: number, limit: number): EvolutionJobRecord[] {
+  /** Narrow upgrade candidates: exhausted legacy aborts for the current, retryable observation source. */
+  listLegacyInterruptedObservationJobs(errorMessages: readonly string[], limit = 100): EvolutionJobRecord[] {
+    if (!errorMessages.length || limit <= 0) return [];
     const rows = this.db.prepare(`SELECT jobs.* FROM evolution_jobs AS jobs
       JOIN memory_processing_state AS processing ON processing.memory_id = jobs.target_memory_id
       JOIN memories AS memory ON memory.id = jobs.target_memory_id
-      WHERE jobs.job_type = 'observation_extract' AND jobs.status IN ('failed', 'dead_letter')
-        AND jobs.failure_count >= jobs.max_attempts AND jobs.attempts > 0
-        AND jobs.last_error GLOB (? || '[1-9]*ms)')
-        AND substr(jobs.last_error, length(?) + 1, length(jobs.last_error) - length(?) - 3) NOT GLOB '*[^0-9]*'
-        AND CAST(substr(jobs.last_error, length(?) + 1) AS INTEGER) >= ?
+      WHERE jobs.job_type = 'observation_extract'
+        AND jobs.status IN ('failed', 'dead_letter') AND jobs.failure_count >= jobs.max_attempts
+        AND jobs.attempts > 0 AND jobs.last_error IN (${errorMessages.map(() => "?").join(", ")})
         AND processing.state = 'failed' AND processing.stage = 'summary' AND processing.retry_action = 'retry'
-        AND processing.attempt_count = jobs.attempts AND processing.error_code = ? AND processing.error_message = jobs.last_error
         AND (processing.active_job_id IS NULL OR processing.active_job_id = jobs.id)
         AND memory.status = 'activated' AND memory.deleted_at IS NULL AND memory.memory_layer = 'L1'
         AND json_extract(memory.properties_json, '$.internal_info.memory_kind') = 'observed_activity'
@@ -5028,22 +5026,14 @@ export class RuntimeRepository {
         AND json_extract(memory.properties_json, '$.internal_info.observation_memory.schema_version') = 1
         AND json_extract(memory.properties_json, '$.internal_info.observation_memory.status') = 'pending'
         AND json_type(memory.properties_json, '$.internal_info.observation_memory.execution_interruption_recovery_v1') IS NULL
-        AND json_extract(memory.properties_json, '$.internal_info.observation_memory.source_revision')
-          = json_extract(memory.properties_json, '$.internal_info.external_evidence.revision')
-        AND json_extract(memory.properties_json, '$.internal_info.observation_memory.source_hash') = memory.content_hash
         AND json_extract(jobs.payload_json, '$.contentHash') = memory.content_hash
         AND json_type(jobs.payload_json, '$.observationGeneration') = 'text'
-        AND json_extract(jobs.payload_json, '$.observationGeneration')
-          = json_extract(memory.properties_json, '$.internal_info.observation_memory.generation')
-        AND jobs.rowid = (SELECT latest.rowid FROM evolution_jobs AS latest
-          WHERE latest.target_memory_id = jobs.target_memory_id AND latest.job_type = jobs.job_type
-          ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1)
+        AND json_extract(jobs.payload_json, '$.observationGeneration') = json_extract(memory.properties_json, '$.internal_info.observation_memory.generation')
         AND NOT EXISTS (SELECT 1 FROM evolution_jobs AS active
-          WHERE active.target_memory_id = jobs.target_memory_id AND active.job_type = jobs.job_type
+          WHERE active.target_memory_id = jobs.target_memory_id AND active.job_type = 'observation_extract'
             AND active.status IN ('queued', 'leased')
             AND json_extract(active.payload_json, '$.observationGeneration') = json_extract(jobs.payload_json, '$.observationGeneration'))
-      ORDER BY jobs.updated_at DESC, jobs.id DESC LIMIT ?`)
-      .all(messagePrefix, messagePrefix, messagePrefix, messagePrefix, minGapMs, errorCode, limit) as SqlJobRow[];
+      ORDER BY jobs.updated_at DESC, jobs.id DESC LIMIT ?`).all(...errorMessages, Math.min(Math.floor(limit), 1000)) as SqlJobRow[];
     return rows.map(jobFromSql);
   }
 
