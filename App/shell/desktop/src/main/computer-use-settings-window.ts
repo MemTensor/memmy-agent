@@ -60,7 +60,7 @@ export function watchSystemSettingsWindow(binary: string, onFrame: (frame: Windo
 }
 
 export function permissionPanelBounds(settings: WindowFrame, workArea: WindowFrame): WindowFrame {
-  const width = 545, height = 114;
+  const width = 545, height = 158;
   const x = Math.max(workArea.x + 6,
     Math.min(settings.x + settings.width - width - 6, workArea.x + workArea.width - width - 6));
   const y = Math.max(workArea.y + 6,

@@ -25,16 +25,14 @@ export function showComputerUsePermissionPanel(parent: BrowserWindow, initial: P
   act: (action: PermissionPanelAction) => void): PermissionPanel {
   if (current && !current.isDestroyed()) throw new Error('Permission panel already open');
   const area = screen.getDisplayMatching(parent.getBounds()).workArea;
-  // The reference screenshot is Retina pixels; BrowserWindow uses logical points.
-  const width = 545, height = 114;
+  const bounds = permissionPanelBounds(area, area);
   const window = new BrowserWindow({
     // This is an accessory for macOS System Settings, not a child of the
     // Memmy window.  Parenting it to Memmy makes AppKit hide/reorder the
     // guide when System Settings becomes active, which is exactly the case
     // the guide is meant to support.  Codex keeps this panel as an
     // independent floating window and follows the Settings window geometry.
-    type: 'panel', width, height,
-    x: Math.max(area.x + 6, area.x + area.width - width - 6), y: area.y + area.height - height - 7,
+    type: 'panel', ...bounds,
     frame: false, transparent: true, hasShadow: true, skipTaskbar: true,
     // Keep the accessory interactive even while System Settings owns the
     // active app. `showInactive()` must not turn the close control into a

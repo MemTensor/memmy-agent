@@ -143,7 +143,7 @@ describe('permission panel native file drag', () => {
   });
   it('uses the measured native guide dimensions and lower-right placement', () => {
     show();
-    expect(active().options).toMatchObject({ type: 'panel', width: 545, height: 114, x: 649, y: 779, acceptFirstMouse: true });
+    expect(active().options).toMatchObject({ type: 'panel', width: 545, height: 158, x: 649, y: 735, acceptFirstMouse: true });
     // The accessory must remain visible while macOS System Settings is the
     // active app.  A BrowserWindow parent would make AppKit treat it as a
     // Memmy child and hide it behind the Settings window.
@@ -164,11 +164,11 @@ describe('permission panel native file drag', () => {
       show();
       const onFrame = mocks.follow.mock.calls.at(-1)![1];
       onFrame({ x: 200, y: 100, width: 850, height: 650 });
-      expect(active().setBounds).toHaveBeenCalledExactlyOnceWith({ x: 499, y: 629, width: 545, height: 114 }, false);
+      expect(active().setBounds).toHaveBeenCalledExactlyOnceWith({ x: 499, y: 585, width: 545, height: 158 }, false);
       onFrame({ x: 200, y: 100, width: 850, height: 650 });
       expect(active().setBounds).toHaveBeenCalledTimes(1);
       onFrame({ x: 250, y: 130, width: 850, height: 650 });
-      expect(active().setBounds).toHaveBeenLastCalledWith({ x: 549, y: 659, width: 545, height: 114 }, false);
+      expect(active().setBounds).toHaveBeenLastCalledWith({ x: 549, y: 615, width: 545, height: 158 }, false);
       onFrame(null);
       expect(active().setBounds).toHaveBeenCalledTimes(2);
       panel.close();
