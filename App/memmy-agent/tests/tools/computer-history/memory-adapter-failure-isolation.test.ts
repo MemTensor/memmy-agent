@@ -266,3 +266,35 @@ test("a new upload waits until its source identity can be journaled", async () =
   expect(JSON.parse(readFileSync(path.join(root, "memory-sync-state.json"), "utf8")).pendingUpserts).toEqual({});
   expect(adapter.status().error).toBeNull();
 });
+
+test("one deferred Skill allows other uploads and groups, survives pause, and clears on deletion", async () => {
+  const { root, entries } = fixture();
+  const calls: string[] = [];
+  let enabled = false;
+  let visible = entries.slice(0, 1);
+  const adapter = new HistoryMemoryAdapter({ historyDirectory: root, enabled: () => enabled,
+    userId: () => "local-user", listEvidence: () => visible,
+    post: async ({ action, sourceRecordId }) => { calls.push(`${action}:${sourceRecordId}`); return { id: sourceRecordId }; },
+    listSkillGroups: () => visible.map(({ id }) => ({ id, revision, sourceRecordIds: [id], actions: [] })),
+    suggest: async ({ groupId }) => {
+      calls.push(`suggest:${groupId}`);
+      if (groupId === entries[0]!.id) throw new Error("local Memory Skill suggestion failed (409): evolution model is not configured");
+      return { status: "active", id: "skill-2" };
+    } });
+  adapters.push(adapter);
+  enabled = true;
+  await adapter.flushNow();
+  visible = entries;
+  await adapter.flushNow();
+  expect(calls).toEqual(entries.flatMap(({ id }) => [`upsert:${id}`, `suggest:${id}`]));
+  enabled = false;
+  await adapter.flushNow();
+  const state = () => JSON.parse(readFileSync(path.join(root, "memory-sync-state.json"), "utf8"));
+  expect(state().skillRetries[entries[0]!.id].attempts).toBe(1);
+  adapter.remove(entries[0]!.id);
+  await adapter.flushNow();
+  expect(calls.at(-1)).toBe(`delete:${entries[0]!.id}`);
+  expect(state().skillRetries).toEqual({});
+  expect(state().pendingSkillGroups).toEqual({});
+  expect(adapter.memoryIdFor(entries[1]!.id)).toBe(entries[1]!.id);
+});
