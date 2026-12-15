@@ -256,7 +256,7 @@ describe("side panel attachment downloads", () => {
   });
 });
 
-describe("draft project file previews", () => {
+describe("workspace file previews", () => {
   type PreviewTab = Parameters<typeof ThreadTabPreview>[0]["tab"];
 
   function artifactClientFor(resolveArtifact: AgentArtifactClient["resolveArtifact"]): AgentArtifactClient {
@@ -270,15 +270,91 @@ describe("draft project file previews", () => {
   async function renderPreview(tab: PreviewTab, context: ThreadPreviewContext) {
     const container = document.createElement("div"); document.body.append(container);
     const root = createRoot(container); cleanup = () => act(() => root.unmount());
-    const render = async (nextContext: ThreadPreviewContext) => {
+    const render = async (nextContext: ThreadPreviewContext, nextTab = tab) => {
       await act(async () => {
-        root.render(<I18nProvider language="zh-CN"><ThreadTabPreview tab={tab} context={nextContext} /></I18nProvider>);
+        root.render(<I18nProvider language="zh-CN"><ThreadTabPreview tab={nextTab} context={nextContext} /></I18nProvider>);
         await new Promise(resolve => setTimeout(resolve, 10));
       });
     };
     await render(context);
     return { container, render };
   }
+
+  it.each([
+    { root: "/work", file: "/work/技能/one/SKILL.md", relative: "技能/one/SKILL.md" },
+    { root: "C:\\work", file: "C:\\work\\技能\\one\\SKILL.md", relative: undefined },
+  ])("opens references from the previewed skill under $root", async ({ root, file, relative }) => {
+    const resolveArtifact = vi.fn<AgentArtifactClient["resolveArtifact"]>(async path => {
+      if (path.endsWith("SKILL.md")) {
+        return { ok: true, path: file, relative_path: relative, name: "SKILL.md", kind: "file", media_url: "/api/media/skill" };
+      }
+      const name = path.split("/").pop()!;
+      const image = name.endsWith(".png");
+      return { ok: true, path: path.startsWith("./") ? root + path.slice(1) : path, name, kind: image ? "image" : "file", media_url: "/api/media/" + name };
+    });
+    const onPreviewFile = vi.fn(() => true);
+    const text = [
+      "[source](references/source.json) [events](./references/events.jsonl) [gaps](references/teaching-gaps.json)",
+      "![figure](../images/a%20b.png?v=2) [next](next.md#details) [web](https://example.com/)",
+    ].join("\n");
+    const { container } = await renderPreview(
+      { id: "skill", type: "file", name: "SKILL.md", path: file },
+      {
+        artifactClient: artifactClientFor(resolveArtifact), agentClient: null, sessionScope: null, environment: null,
+        workspaceRoot: relative ? null : root, onPreviewFile, fetchFn: async () => new Response(text),
+      },
+    );
+    const links = container.querySelectorAll<HTMLButtonElement>(".agent-message-content__file-link");
+    expect(links).toHaveLength(4);
+    for (const [i, name] of ["source.json", "events.jsonl", "teaching-gaps.json"].entries()) {
+      await act(async () => links[i]!.click());
+      expect(onPreviewFile).toHaveBeenLastCalledWith(expect.objectContaining({ path: root + "/技能/one/references/" + name }));
+      expect(resolveArtifact).not.toHaveBeenCalledWith("references/" + name);
+    }
+    expect(resolveArtifact).toHaveBeenCalledWith("./技能/one/next.md");
+    expect(resolveArtifact).toHaveBeenCalledWith("./技能/images/a b.png");
+    expect(container.querySelector("img")?.getAttribute("src")).toBe("/api/media/a b.png");
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("https://example.com/");
+  });
+
+  it("does not fall back to workspace namesakes when the target is missing or outside the workspace", async () => {
+    const resolveArtifact = vi.fn<AgentArtifactClient["resolveArtifact"]>(async path => {
+      if (path === "./docs/missing.json") throw new Error("not found");
+      return { ok: true, path, name: "notes.md", kind: "file", media_url: "/api/media/notes" };
+    });
+    const context: ThreadPreviewContext = {
+      artifactClient: artifactClientFor(resolveArtifact), agentClient: null, sessionScope: null, environment: null,
+      workspaceRoot: "/work", fetchFn: async () => new Response("[missing](missing.json) [outside](../../outside.json)"),
+    };
+    const { container } = await renderPreview({ id: "notes", type: "file", name: "notes.md", path: "/work/docs/notes.md" }, context);
+    await act(async () => container.querySelector<HTMLButtonElement>(".agent-message-content__file-link")!.click());
+    expect(container.textContent).toContain("无法打开或下载该附件");
+    expect(resolveArtifact.mock.calls.flat()).toEqual(["/work/docs/notes.md", "./docs/missing.json"]);
+  });
+
+  it("uses the newly opened Markdown file as the base even when its content is identical", async () => {
+    const resolveArtifact = vi.fn<AgentArtifactClient["resolveArtifact"]>(async path => ({
+      ok: true, path, name: "guide.md", kind: "file", media_url: "/api/media/guide",
+    }));
+    const context: ThreadPreviewContext = {
+      artifactClient: artifactClientFor(resolveArtifact), agentClient: null, sessionScope: null, environment: null,
+      workspaceRoot: "/work", fetchFn: async () => new Response("[next](sub/guide.md)"),
+    };
+    const tab = { id: "guide", type: "file", name: "guide.md", path: "/work/guide.md" } as const;
+    const { render } = await renderPreview(tab, context);
+    expect(resolveArtifact).toHaveBeenCalledWith("./sub/guide.md");
+    await render(context, { ...tab, id: "nested", path: "/work/sub/guide.md" });
+    expect(resolveArtifact).toHaveBeenCalledWith("./sub/sub/guide.md");
+  });
+
+  it("leaves relative references inert for a URL-only preview", async () => {
+    const resolveArtifact = vi.fn();
+    const container = await mount(async () => new Response("[source](references/source.json) ![test](a.png)"), {
+      name: "SKILL.md", artifactClient: artifactClientFor(resolveArtifact),
+    });
+    expect(container.textContent).toContain("source");
+    expect(resolveArtifact).not.toHaveBeenCalled();
+  });
 
   it("previews a draft project file through a project-scoped client", async () => {
     const resolveArtifact = vi.fn(async (path: string) => ({

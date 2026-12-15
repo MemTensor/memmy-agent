@@ -39,7 +39,7 @@ type ThreadPreviewState =
   | { status: "ready"; kind: "paged-text"; text: string; start: number; end: number; total: number; url: string }
   | { status: "ready"; kind: "pdf" | "html"; objectUrl: string }
   | { status: "ready"; kind: "image" | "video"; url: string }
-  | { status: "ready"; kind: "markdown" | "code" | "text" | "csv"; text: string }
+  | { status: "ready"; kind: "markdown" | "code" | "text" | "csv"; text: string; workspacePath: string | null }
   | { status: "ready"; kind: "diff"; diff: string; fileText: string | null }
   | { status: "ready"; kind: "source"; text: string; lineKind: "addition" | "context"; notice: boolean };
 
@@ -101,7 +101,7 @@ export function ThreadTabPreview(props: { tab: Extract<ThreadPanelTab, { type: "
     // Change previews reload when Git status arrives. File edits keep their own draft.
     // The artifact client also changes scope: a draft task previews project files, and once its first
     // message creates a session the same open tab has to resolve again under the session.
-  }, [tab, attempt, environmentRevision, props.revision, context.artifactClient]);
+  }, [tab, attempt, environmentRevision, props.revision, context.artifactClient, context.workspaceRoot]);
 
   const filePath = result.path ?? (tab.type === "change" ? tab.absolutePath ?? tab.path : tab.path ?? null);
   const fileActions = Boolean(context.artifactClient && filePath);
@@ -360,7 +360,12 @@ function ThreadPreviewBody(props: {
     case "markdown":
       return (
         <div className="thread-preview__document">
-          <AgentMessageContent content={state.text} artifactClient={props.artifactClient} onPreviewFile={props.onPreviewFile} />
+          <AgentMessageContent
+            content={state.text}
+            markdownPath={state.workspacePath}
+            artifactClient={props.artifactClient}
+            onPreviewFile={props.onPreviewFile}
+          />
         </div>
       );
     case "csv":
@@ -547,9 +552,13 @@ async function loadFilePreview(
   const kind = threadPreviewKind(tab.name);
   let path = tab.path ?? null;
   let mediaUrl = tab.url ?? null;
+  let workspacePath: string | null = null;
   if (tab.path && context.artifactClient) {
     const resolved = await context.artifactClient.resolveArtifact(normalizeThreadPath(tab.path));
     path = resolved.path;
+    if (kind === "markdown") {
+      workspacePath = resolved.relative_path ?? (context.workspaceRoot ? relativeThreadPath(context.workspaceRoot, path) : null);
+    }
     mediaUrl = resolved.media_url ?? mediaUrl;
   }
   if ((kind === "document" || kind === "pdf") && mediaUrl) {
@@ -574,15 +583,15 @@ async function loadFilePreview(
 
   // Large raw text stays bounded in both network reads and rendering. Smaller
   // files retain the existing full-file preview/editor behavior.
-  if (["code", "text", "markdown", "csv"].includes(kind)) {
+  if (kind === "code" || kind === "text" || kind === "markdown" || kind === "csv") {
     const first = await readTextPage(mediaUrl, 0, context.fetchFn, signal);
     if (!(first instanceof Response)) {
       if (first.total > THREAD_TEXT_PREVIEW_MAX_BYTES) return { state: first, path };
-      if (first.end >= first.total) return { state: { status: "ready", kind: kind as "code" | "text" | "markdown" | "csv", text: first.text }, path };
+      if (first.end >= first.total) return { state: { status: "ready", kind, workspacePath, text: first.text }, path };
     } else {
       const blob = await readPreviewResponse(first, THREAD_TEXT_PREVIEW_MAX_BYTES, signal);
       if (!blob) return { state: { status: "too-large" }, path };
-      return { state: { status: "ready", kind: kind as "code" | "text" | "markdown" | "csv", text: await blob.text() }, path };
+      return { state: { status: "ready", kind, workspacePath, text: await blob.text() }, path };
     }
   }
   const limit = kind === "pdf" ? THREAD_PDF_PREVIEW_MAX_BYTES : THREAD_TEXT_PREVIEW_MAX_BYTES;
@@ -597,7 +606,7 @@ async function loadFilePreview(
     const objectUrl = URL.createObjectURL(new Blob([text], { type: "text/html;charset=utf-8" }));
     return { state: { status: "ready", kind: "html", objectUrl }, path, objectUrl };
   }
-  return { state: { status: "ready", kind, text }, path };
+  return { state: { status: "ready", kind, workspacePath, text }, path };
 }
 
 async function loadChangePreview(
