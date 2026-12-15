@@ -6,10 +6,13 @@ import { OpenAICompatProvider } from "../../src/providers/openai-compat-provider
 const text = { choices: [{ delta: { content: "partial answer" }, finish_reason: null }] };
 const call = (arguments_: string) => ({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "exec", arguments: arguments_ } }] } }] });
 const terminal = (reason = "stop") => ({ choices: [{ delta: {}, finish_reason: reason }] });
-function setup(frames: unknown[]) {
-  const fetch = vi.fn(async () => new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
-    headers: { "content-type": "text/event-stream" },
-  }));
+function setup(frames: unknown[], holdOpen = false) {
+  const fetch = vi.fn(async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(frames.map(frame => `data: ${frame === "[DONE]" ? frame : JSON.stringify(frame)}\n\n`).join("")));
+      if (!holdOpen) controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } }));
   const provider = new OpenAICompatProvider({ apiKey: "test", apiBase: "https://llm.example/v1", apiType: "chatCompletions" });
   provider.client = new OpenAI({ apiKey: "test", baseURL: "https://llm.example/v1", maxRetries: 0, fetch });
   return { provider, fetch };
@@ -91,6 +94,16 @@ describe("Chat stream completion boundary", () => {
     if (outcome === "incomplete") expect((await consumeSdkStream(stream(), { onToolCallDelta }))[1]).toEqual([]);
     else await expect(consumeSdkStream(stream(), { onToolCallDelta })).rejects.toThrow();
     expect(onToolCallDelta).not.toHaveBeenCalled();
+  });
+
+  it("accepts a raw [DONE] marker even when the provider omits finish_reason", async () => {
+    const { provider, fetch } = setup([text, call('{"command":"echo ok"}'), "[DONE]"], true);
+    const onToolCallDelta = vi.fn();
+    const result = await provider.chatStream({ messages: [], onToolCallDelta });
+    expect(result).toMatchObject({ finishReason: "stop", content: "partial answer" });
+    expect(result.shouldExecuteTools).toBe(true);
+    expect(onToolCallDelta).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it("keeps explicit provider errors authoritative", async () => {

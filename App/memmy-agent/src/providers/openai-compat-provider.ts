@@ -1,3 +1,4 @@
+import { iterSse } from "./openai-responses/parsing.js";
 import { buildBudgetedModelRequest, ModelRequestTooLargeError } from "./model-request-budget.js";
 import { SitModelAttempt } from "./sit-model-attempt.js";
 import { chatExceptions, protocolScope, protocolPreferenceKey, rejectsProtocol, responsesState } from "./protocol-preference.js";
@@ -1069,6 +1070,10 @@ export class OpenAICompatProvider extends LLMProvider {
         continue;
       }
       const chunkMap = OpenAICompatProvider.maybeMapping(chunk);
+      if (chunkMap?.type === "memmy.chat.done") {
+        finishReason ??= "stop";
+        continue;
+      }
       if (chunkMap?.type === "usage.started") continue;
       if (chunkMap?.type === "usage.settled") {
         settlement = OpenAICompatProvider.settlement(chunkMap);
@@ -1293,9 +1298,12 @@ export class OpenAICompatProvider extends LLMProvider {
       const options = this.requestOptions(args);
       requestTiming("model.http_start");
       SitModelAttempt.current(args)?.event("http_start");
-      const stream = options
-        ? await this.client.chat.completions.create(kwargs as any, options as any)
-        : await this.client.chat.completions.create(kwargs as any);
+      const pending = options
+        ? this.client.chat.completions.create(kwargs as any, options as any)
+        : this.client.chat.completions.create(kwargs as any);
+      // The SDK hides [DONE]; retain it so normal completion differs from socket EOF.
+      const stream = typeof pending.asResponse === "function"
+        ? iterSse(await pending.asResponse(), true) : await pending;
       attempt.accepted = true;
       requestTiming("model.http_headers");
       SitModelAttempt.current(args)?.event("http_headers");

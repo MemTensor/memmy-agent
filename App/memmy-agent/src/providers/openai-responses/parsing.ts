@@ -14,16 +14,21 @@ export function mapFinishReason(status?: string | null): string {
   return FINISH_REASON_MAP[status] ?? "stop";
 }
 
-export async function* iterSse(response: Response): AsyncGenerator<any> {
+export async function* iterSse(response: Response, preserveChatDone = false): AsyncGenerator<any> {
   const emit = async function* (eventText: string): AsyncGenerator<any> {
     const dataLines = eventText
       .split(/\r?\n/)
       .filter((line) => line.trimStart().startsWith("data:"))
       .map((line) => line.slice(line.indexOf("data:") + 5).trim());
     const payload = dataLines.join("\n");
-    if (!payload || payload === "[DONE]") return;
+    if (!payload) return;
+    if (payload === "[DONE]") {
+      if (preserveChatDone) yield { type: "memmy.chat.done" };
+      return;
+    }
     try {
-      yield JSON.parse(payload);
+      const value = JSON.parse(payload);
+      yield preserveChatDone && /^event:\s*error\s*$/mu.test(eventText) ? { error: value } : value;
     } catch (error) {
       if (dataLines.length <= 1) throw error;
       for (const linePayload of dataLines) {
@@ -48,7 +53,13 @@ export async function* iterSse(response: Response): AsyncGenerator<any> {
     const parts = buffer.split(/\r?\n\r?\n/);
     buffer = parts.pop() ?? "";
     for (const part of parts) {
-      for await (const event of emit(part)) yield event;
+      for await (const event of emit(part)) {
+        yield event;
+        if (preserveChatDone && event.type === "memmy.chat.done") {
+          await reader.cancel().catch(() => {});
+          return;
+        }
+      }
     }
   }
   buffer += decoder.decode();
