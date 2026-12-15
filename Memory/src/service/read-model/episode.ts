@@ -11,6 +11,7 @@
 import { importedSkillSourceDir, isImportedSkill } from "../../storage/imported-skill.js";
 import { episodeTitleDisplayState } from "../episode-title/episode-title-service.js";
 import { DEVICE_MEMORY_OWNER } from "../namespace/memory-owner.js";
+import { readMemoryProvenance, readStoredSourceTurn, readTurnProvenance } from "./memory-provenance.js";
 import type {
   DecisionRepairRecord,
   EpisodeRecord,
@@ -99,6 +100,7 @@ export interface EpisodeReadModelRepositories {
     get(memoryId: string): MemoryProcessingRecord | undefined;
   };
   runtime: {
+    getSession(id: string): SessionRecord | undefined;
     listUnassignedRawTurnsBySession(sessionId: string): RawTurnRecord[];
     l1MemoryIdsForRawTurn(rawTurnId: string): string[];
     getEpisode(id: string): EpisodeRecord | undefined;
@@ -480,12 +482,17 @@ export class EpisodeReadModel {
         return {};
       }
       const rawTurnId = this.deps.rawTurnIdFromMemory(memory);
-      const candidate = rawTurnId ? this.deps.repos.runtime.getRawTurn(rawTurnId) : undefined;
+      const candidate = rawTurnId ? readStoredSourceTurn(this.deps.repos.runtime, rawTurnId) : undefined;
       const rawTurn = candidate && !candidate.deletedAt && !candidate.redactedAt && this.rawVisible(candidate) && (local ? !memory.sessionId || candidate.sessionId===memory.sessionId : candidate.userId===memory.userId) ? candidate : undefined;
+      const { sourceWorkspace, toolTargetPaths } = rawTurnId
+        ? readTurnProvenance(this.deps.repos.runtime, rawTurn)
+        : readMemoryProvenance(this.deps.repos.runtime, memory);
       const episodeId = rawTurn?.episodeId ?? this.deps.episodeIdFromMemory(memory);
       const episodeCandidate = episodeId ? this.deps.repos.runtime.getEpisode(episodeId) : undefined;
       const episode = episodeCandidate && this.episodeVisible(episodeCandidate) && (local || episodeCandidate.userId === memory.userId) ? episodeCandidate : undefined;
       return {
+        sourceWorkspace,
+        toolTargetPaths,
         rawTurn: rawTurn ? this.deps.rawTurnSummary(rawTurn) : undefined,
         episode: episode ? episodeRef(episode) : undefined,
         policyLinks: this.effectivePolicyLinks(this.deps.repos.runtime.listTracePolicyLinks({

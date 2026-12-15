@@ -5,7 +5,9 @@ import {
   buildTurnJudgeMessages,
   parseTurnJudgment,
   turnJudgeNoiseKind,
+  turnJudgeSnapshotFromPayload,
   turnJudgeToolText,
+  TURN_JUDGE_PROMPT_VERSION,
   TURN_JUDGE_SYSTEM_PROMPT,
   TURN_JUDGE_TAIL,
   TurnJudgeOutputError,
@@ -76,6 +78,24 @@ describe("turn judge prompt", () => {
 });
 
 describe("buildTurnJudgeMessages", () => {
+  it("defaults old or malformed provenance to empty fields without discarding the summary", () => {
+    const built = buildTurnJudgeMessages(judgeInput({ toolCalls: [{ name: "read_file", input: "argument" }] }));
+    expect(built.messages.at(-1)!.content).not.toContain("SOURCE PROVENANCE");
+    const defaults = { sourcePaths: { sourceWorkspace: "", toolTargetPaths: [] }, toolResults: [] };
+    expect(built.visible).toMatchObject(defaults);
+    for (const fields of [{}, { sourcePaths: { sourceWorkspace: 23, toolTargetPaths: null }, toolResults: [null] }]) {
+      const stored = turnJudgeSnapshotFromPayload({
+        promptVersion: TURN_JUDGE_PROMPT_VERSION, messages: built.messages,
+        visible: { toolText: built.visible.toolText, ...fields }
+      })!;
+      expect(stored.visible).toMatchObject(defaults);
+      const answer = structuredClone(validAnswer);
+      answer.l1.evidence = [{ role: "tool", kind: "task_outcome", quote: "argument" }];
+      expect(parseTurnJudgment(answer, { ...parseContext, visible: stored.visible }).l1)
+        .toMatchObject({ summary: validAnswer.l1.summary, evidence: [] });
+    }
+  });
+
   it("renders TASK SO FAR, THIS TURN and the closing line in order", () => {
     const built = buildTurnJudgeMessages(judgeInput({
       taskSoFar: {
@@ -186,6 +206,24 @@ describe("turnJudgeToolText", () => {
     expect(text).toContain("tool calls omitted ...]");
     expect(text).toContain("END11");
     expect(text).toContain("[... input truncated ...]");
+  });
+
+  it("does not retain tool evidence from the middle removed by the input budget", () => {
+    const output = `visible head ${"x".repeat(900)} omitted quote ${"y".repeat(900)} visible tail`;
+    const built = buildTurnJudgeMessages(judgeInput({
+      toolCalls: [{ id: "read", name: "read_file", input: { path: "/repo/input-only" } }],
+      provenance: {
+        sourceWorkspace: "/repo", toolTargetPaths: ["/repo/input-only"],
+        toolResults: [{ callId: "read", callIndex: 0, output }]
+      }
+    }));
+    const answer = structuredClone(validAnswer);
+    answer.l1.evidence = ["visible head", "omitted quote", "visible tail", "/repo/input-only", "input truncated"]
+      .map(quote => ({ quote, role: "tool", kind: "verified_tool_result" }));
+    const parsed = parseTurnJudgment(answer, { ...parseContext, visible: built.visible });
+    expect(built.messages.at(-1)!.content).toContain("[... input truncated ...]");
+    expect(parsed.l1?.evidence.map(item => item.quote)).toEqual(["visible head", "visible tail"]);
+    expect(built.inputTokens).toBe(totalTokens(built.messages));
   });
 });
 

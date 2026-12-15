@@ -82,7 +82,7 @@ function withOldL3(config: ReturnType<typeof turnJudgeConfig>): ReturnType<typeo
   return { ...config, algorithm: { ...config.algorithm, l3FieldCognition: { ...config.algorithm.l3FieldCognition, enabled: false } } };
 }
 
-describe("turn.judge.v1 routing (switch on)", () => {
+describe("turn.judge.v2 routing (switch on)", () => {
   it("does not call a model at the start of a turn and reports the relation as pending", async () => {
     const { llm, judgeCalls, otherCalls } = createTurnJudgeLlm();
     const { service } = createTestService({ llm, config: turnJudgeConfig() });
@@ -117,12 +117,12 @@ describe("turn.judge.v1 routing (switch on)", () => {
       magnitude: 0,
       rationale: "第二轮：加回滚"
     });
-    expect(feedback!.raw_payload).toMatchObject({ source: "turn_judge", promptVersion: "turn.judge.v1", sourceRawTurnId: second.rawTurnId });
+    expect(feedback!.raw_payload).toMatchObject({ source: "turn_judge", promptVersion: "turn.judge.v2", sourceRawTurnId: second.rawTurnId });
     expect(jobsOf(db, "decision_repair")).toHaveLength(0);
     expect(service.getMemory(assignedEpisodeId(service, first)).refs).toMatchObject({ feedbackCounts: { positive: 0, negative: 0, neutral: 1 } });
     expect(service.serviceMetrics().feedback).toMatchObject({ recent: 1, positive: 0, negative: 0, neutral: 1 });
     const relation = rawTurnPayload(db, second.rawTurnId).turn_start.routeProposal.relationDecision;
-    expect(relation).toEqual({ relation: "follow_up", reason: "follow_up/neutral", signals: ["llm", "turn.judge.v1"] });
+    expect(relation).toEqual({ relation: "follow_up", reason: "follow_up/neutral", signals: ["llm", "turn.judge.v2"] });
   });
 
   it.each(["positive", "negative"])("closes new_task and freezes its %s feedback in L3 evidence", async (polarity) => {
@@ -418,7 +418,7 @@ describe("turn.judge.v1 routing (switch on)", () => {
     const third = (await service.completeTurn("t3", { sessionId: session.sessionId, query: "第三轮：再加日志", answer: "好。" }));
     await settle(service, 8);
 
-    expect(memoryProperties(db, second.l1MemoryId).internal_info.capture_decision).toMatchObject({ status: "failed", prompt_version: "turn.judge.v1" });
+    expect(memoryProperties(db, second.l1MemoryId).internal_info.capture_decision).toMatchObject({ status: "failed", prompt_version: "turn.judge.v2" });
     expect(rawTurnPayload(db, second.rawTurnId).turn_judge.status).toBe("failed");
     expect(memoryProperties(db, third.l1MemoryId).internal_info.capture_decision.status).toBe("pending");
     expect(rawTurnPayload(db, third.rawTurnId).episode_assignment.status).toBe("pending");
@@ -427,7 +427,7 @@ describe("turn.judge.v1 routing (switch on)", () => {
     const retried = service.retryMemoryProcessing(second.l1MemoryId);
     expect(retried.accepted).toBe(true);
     const rebuilt = jobsOf(db, "trace_summary").filter((job) => job.target_memory_id === second.l1MemoryId).at(-1)!;
-    expect(JSON.parse(rebuilt.payload_json)).toMatchObject({ turnJudge: true, promptVersion: "turn.judge.v1", decideCapture: true });
+    expect(JSON.parse(rebuilt.payload_json)).toMatchObject({ turnJudge: true, promptVersion: "turn.judge.v2", decideCapture: true });
     await settle(service);
 
     const secondCalls = judgeCalls.filter((call) => call.user.startsWith("第二轮"));
