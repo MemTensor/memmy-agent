@@ -7,6 +7,7 @@ export function computerUsePermissionHtml(nonce: string): string {
 html,body{width:100%;margin:0;background:transparent;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#353535}
 html{height:100%;overflow:auto}
 button{font:inherit;cursor:pointer}
+button:disabled{cursor:default}
 button:focus-visible,[draggable=true]:focus-visible{outline:2px solid #1685ee;outline-offset:2px}
 .panel{width:100%;padding:12px;display:grid;grid-template-columns:32px minmax(0,1fr) auto;align-items:center;gap:10px;background:#e5e5e5;border:1px solid #bdbdbd;border-radius:17px;box-shadow:inset 0 1px #fff9}
 .arrow{width:32px;height:40px;filter:drop-shadow(0 1px 1px #0005);pointer-events:none}
@@ -21,18 +22,19 @@ button:focus-visible,[draggable=true]:focus-visible{outline:2px solid #1685ee;ou
 .tile img{flex:none;width:30px;height:30px;object-fit:contain;pointer-events:none}
 .tile strong{min-width:0;overflow-wrap:anywhere;font-size:16px;line-height:1.5;font-weight:400;color:#343434}
 .aftercare{grid-column:2/-1;min-width:0;display:flex;align-items:center;gap:10px;color:#666;font-size:13px;line-height:1.5}
-.aftercare[hidden]{display:none}.message{flex:1;min-width:0;overflow-wrap:anywhere}
+.message{flex:1;min-width:0;overflow-wrap:anywhere}
 .link{min-height:32px;padding:5px 2px;border:0;background:transparent;color:#555;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
+.link:disabled{opacity:.5}
 .primary{min-height:32px;padding:5px 11px;border:0;border-radius:6px;background:#147ce9;color:#fff;white-space:nowrap;font-size:13px}
 .primary:hover{background:#086bd5}.primary:disabled{opacity:.5;cursor:default}
 @media(max-width:420px){.aftercare{grid-column:1/-1;flex-wrap:wrap}.message{flex-basis:100%}}
 </style></head><body><main class="panel" role="dialog" aria-label="Memmy 权限">
 <svg class="arrow" viewBox="0 0 64 80" aria-hidden="true"><path d="M32 4 5 37c-2 3 0 6 4 6h10v27c0 3 2 5 5 5h16c3 0 5-2 5-5V43h10c4 0 6-3 4-6L32 4Z" fill="#0785f5" stroke="#fff" stroke-width="4" stroke-linejoin="round"/></svg>
-<button id="settings" class="heading" title="打开系统设置">将 Memmy 拖入上方列表，允许辅助功能</button>
+<button id="settings" class="heading" title="打开系统设置" disabled>将 Memmy 拖入上方列表，允许辅助功能</button>
 <button id="close" class="close" title="关闭" aria-label="关闭">关闭</button>
 <button id="back" class="back" title="返回 Memmy" aria-label="返回 Memmy"><svg viewBox="0 0 21 28" aria-hidden="true"><path d="M15 4 6 14l9 10" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
 <div id="helper-drag" class="tile" draggable="false" tabindex="0" role="button" aria-disabled="true" aria-label="拖动 Memmy 到系统权限列表"><img id="helper-icon" alt="" draggable="false" hidden><strong>Memmy</strong></div>
-<div id="aftercare" class="aftercare" hidden><span id="message" class="message" role="status" aria-live="polite"></span><button id="reopen" class="link">打开系统设置</button><button id="copyPath" class="link" title="列表中找不到时，复制程序路径后用系统设置的加号添加">复制程序路径</button><button id="primary" class="primary">重新检测</button></div>
+<div id="aftercare" class="aftercare"><span id="message" class="message" role="status" aria-live="polite">开启权限后，点击“重新检测”。</span><button id="reopen" class="link" disabled>打开系统设置</button><button id="copyPath" class="link" title="列表中找不到时，复制程序路径后用系统设置的加号添加" disabled>复制程序路径</button><button id="primary" class="primary" disabled>重新检测</button></div>
 </main><script nonce="${nonce}">
 const bridge=window.computerUsePermissions, el=id=>document.getElementById(id);
 let state=null,ready=false;
@@ -48,11 +50,10 @@ function render(){if(!state)return;
   el('helper-drag').draggable=Boolean(state.canDragHelper&&!ready);
   el('helper-drag').setAttribute('aria-disabled',String(!state.canDragHelper||ready));
   if(state.helperIcon){el('helper-icon').src=state.helperIcon;el('helper-icon').hidden=false;}
-  el('aftercare').hidden=!(state.showActions||state.dragError||state.permissions.failure||ready);
   el('message').textContent=state.busy?'正在检测权限…':state.dragError||state.message||'开启权限后，点击“重新检测”。';
-  el('reopen').hidden=ready;
-  el('reopen').disabled=state.busy||state.permissions.failure==='helperPauseFailed';
+  el('reopen').disabled=state.busy||ready||state.permissions.failure==='helperPauseFailed';
   el('copyPath').title=state.helperApp||'';
+  el('copyPath').disabled=state.busy;
   el('primary').disabled=state.busy;
   el('primary').textContent=state.busy?'检测中…':ready?(state.canContinue?'继续任务':'完成'):'重新检测';
 }
