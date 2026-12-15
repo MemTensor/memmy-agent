@@ -42,6 +42,7 @@ final class AXUIElement {
   var fields: [String: Any]
   var pid: pid_t
   var childrenError: AXResult?
+  var idError: AXResult?
   var childrenDelay: TimeInterval = 0
   init(_ role: String, title: String? = nil, children: [AXUIElement] = [], pid: pid_t = 1) {
     self.pid = pid; fields = ["role": role, "children": children]
@@ -72,6 +73,7 @@ func accessibilityString(_ element: AXUIElement, _ attribute: String, maxCharact
 func selfClearSelectionMutation() { mutateSelection = nil }
 func accessibilityValueString(_ element: AXUIElement) -> String? { element.fields["value"] as? String }
 func AXUIElementCopyAttributeValue(_ element: AXUIElement, _ attribute: String, _ value: inout Any?) -> AXResult {
+  if attribute == "AXDOMIdentifier", let error = element.idError { return error }
   if attribute == kAXChildrenAttribute, element.childrenDelay > 0 { Thread.sleep(forTimeInterval: element.childrenDelay) }
   if attribute == kAXChildrenAttribute, let error = element.childrenError { return error }
   value = element.fields[attribute]
@@ -130,22 +132,49 @@ let profile = control("AXButton", "view_1009", "用户配置 1 个人资料，�
 let chrome = toolbar([chromeAddress, work])
 let edge = toolbar([edgeAddress, profile])
 var captured: [String: Bool] = [:]
-func check(_ name: String, _ children: [AXUIElement], edge: Bool = false, title: String? = nil) {
+func check(_ name: String, _ children: [AXUIElement], edge: Bool = false, title: String? = nil, isPrivate: Bool = false) {
   current = AXUIElement("AXWindow", title: title ?? (edge ? "Demo - Microsoft Edge" : "Demo - Google Chrome"), children: children)
   let payload = currentWindow(pid: 1, bundleId: edge ? "com.microsoft.edgemac" : "com.google.Chrome").payload
+  if isPrivate { precondition(payload["privateBrowsing"] as? Bool == true, name) }
   captured[name] = payload["browser"] as? Bool == true && payload["privateBrowsing"] == nil && payload["privateBrowsingUnknown"] == nil
 }
-check("default", [toolbar([chromeAddress, control("AXButton", "view_1018", "您")])])
+let you = control("AXButton", "view_1018", "您")
+let primary = toolbar([chromeAddress, you])
+check("default", [primary])
 check("legacy", [normalToolbar()])
+check("unexpectedSuffix", [primary], title: "Page - Google Chrome (Gast)")
+check("legacyUnexpectedSuffix", [normalToolbar()], title: "Page - Google Chrome (Gast)")
+check("wrongDefaultID", [toolbar([chromeAddress, control("AXButton", "view_1001", "You")])])
+check("wrongDefaultAddress", [toolbar([edgeAddress, you])])
+check("wrongToolbar", [control("AXToolbar", "view_999", "", [chromeAddress, you])])
+check("partialIDs", [AXUIElement("AXToolbar", children: [address(), you])])
+let oldProfile = AXUIElement("AXButton", title: "You")
+let oldControls = AXUIElement("AXToolbar", children: [address(), oldProfile])
+oldProfile.idError = .cannotComplete
+check("readError", [oldControls])
+oldProfile.idError = .noValue
+check("noValue", [oldControls])
+oldProfile.idError = nil
+oldControls.idError = .cannotComplete
+check("toolbarError", [oldControls])
+you.fields.removeValue(forKey: "AXPopupValue")
+check("noMenu", [primary])
+you.fields["AXPopupValue"] = "menu"
 check("named", [chrome])
 check("edge", [edge], edge: true)
+check("guestPage", [primary], title: "Calendar (Guest) - Google Chrome")
+check("guestPageCN", [edge], edge: true, title: "会议（访客） - Microsoft Edge")
+check("guestName", [toolbar([chromeAddress, control("AXButton", "view_1018", "Guest Relations")])])
+check("unrelatedButton", [toolbar([chromeAddress, work, control("AXButton", "view_1020", "Guest")])])
 check("incognitoTitle", [chrome], title: "Demo - Google Chrome（无痕）")
 check("inPrivateTitle", [edge], edge: true, title: "Demo - Microsoft Edge (InPrivate)")
 check("incognitoButton", [toolbar([chromeAddress, control("AXButton", "view_1018", "无痕模式")])])
 check("inPrivateButton", [toolbar([edgeAddress, control("AXButton", "view_1009", "InPrivate 浏览")])], edge: true)
-check("guest", [chrome], title: "Demo - Google Chrome（访客）")
-check("guestWithStaleProfile", [normalToolbar()], title: "Demo - Google Chrome（访客）")
-check("guestButton", [toolbar([edgeAddress, control("AXButton", "view_1009", "来宾个人资料")])], edge: true)
+check("guest", [chrome], title: "Demo - Google Chrome（访客）", isPrivate: true)
+check("edgeGuest", [edge], edge: true, title: "Demo - Microsoft Edge (来宾)", isPrivate: true)
+check("guestWithStaleProfile", [normalToolbar()], title: "Demo - Google Chrome (Guest)", isPrivate: true)
+check("guestButton", [toolbar([edgeAddress, control("AXButton", "view_1009", "来宾个人资料")])], edge: true, isPrivate: true)
+check("guestButtonCN", [toolbar([chromeAddress, control("AXButton", "view_1018", "访客")])], isPrivate: true)
 let suffix = " - Google Chrome"
 let prefix = String(repeating: "A", count: 240 - suffix.count) + suffix
 check("truncated", [chrome], title: prefix + "（无痕）")
@@ -162,8 +191,12 @@ print(String(data: try JSONSerialization.data(withJSONObject: captured), encodin
 `);
   assert.deepEqual(result, {
     default: true, legacy: true, named: true, edge: true,
+    unexpectedSuffix: false, legacyUnexpectedSuffix: false, wrongDefaultID: false, wrongDefaultAddress: false,
+    wrongToolbar: false, partialIDs: false, readError: false, noValue: false, toolbarError: false, noMenu: false,
+    guestPage: true, guestPageCN: true, guestName: true, unrelatedButton: true,
     incognitoTitle: false, inPrivateTitle: false, incognitoButton: false, inPrivateButton: false,
-    guest: false, guestWithStaleProfile: false, guestButton: false, truncated: false, missing: false, wrongButton: false, wrongAddress: false,
+    guest: false, edgeGuest: false, guestWithStaleProfile: false, guestButton: false, guestButtonCN: false,
+    truncated: false, missing: false, wrongButton: false, wrongAddress: false,
     nested: false, page: false, separate: false, partial: false,
   });
 }, 65_000);
