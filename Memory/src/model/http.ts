@@ -7,6 +7,13 @@ import type { ActualModelContext } from "../contracts/index.js";
 
 const logger = createMemoryLogger("model-http");
 
+/** Only the per-attempt timer creates this error. Keep AbortError for existing HTTP retry and metrics. */
+export class ModelRequestTimeoutError extends DOMException {
+  constructor(readonly timeoutMs: number, readonly phase: "headers" | "body") {
+    super("This operation was aborted", "AbortError");
+  }
+}
+
 export type ModelErrorCategory =
   | "authentication_required"
   | "permission_denied"
@@ -97,7 +104,9 @@ async function postJsonAttempts<T>(
     let response: Response | undefined;
     let receivedBody = false;
     try {
-      const timeout = setTimeout(() => controller.abort(interruption()), input.timeoutMs);
+      const timeout = setTimeout(() => {
+        controller.abort(interruption() ?? new ModelRequestTimeoutError(input.timeoutMs, response ? "body" : "headers"));
+      }, input.timeoutMs);
       try {
         response = await fetch(input.url, {
           method: "POST",
