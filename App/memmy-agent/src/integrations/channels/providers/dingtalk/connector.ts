@@ -20,7 +20,12 @@ class DingTalkConnector extends BaseConnector {
       try {
         const payload = typeof message?.data === "string" ? JSON.parse(message.data) : (message?.data ?? message);
         const data = payload?.data ?? payload;
-        const content = data.text?.content ?? data.extensions?.content?.recognition ?? data.content?.recognition ?? (typeof data.content === 'string' ? data.content : '');
+        // Desktop messages can arrive as ordered rich-text fragments, without text.content.
+        const richText = Array.isArray(data.content?.richText)
+          ? data.content.richText.map((part: unknown) =>
+            part && typeof part === "object" && "text" in part && typeof part.text === "string" ? part.text : "").join("")
+          : "";
+        const content = (data.text?.content ?? data.extensions?.content?.recognition ?? data.content?.recognition ?? (typeof data.content === 'string' ? data.content : '')) || richText;
         const sender = String(data.senderStaffId ?? data.senderId ?? '');
         const download = data.content?.downloadCode ? { code: String(data.content.downloadCode), name: String(data.content.fileName ?? 'attachment'), type: data.content.contentType as string | undefined } : undefined;
         const conversationId = String(data.conversationId ?? data.openConversationId ?? "");
@@ -30,7 +35,7 @@ class DingTalkConnector extends BaseConnector {
           const result = await jsonResponse(await this.fetchImpl('https://api.dingtalk.com/v1.0/robot/messageFiles/download', { method: 'POST', headers: { 'content-type': 'application/json', 'x-acs-dingtalk-access-token': token }, body: JSON.stringify({ downloadCode: download.code, robotCode: data.robotCode ?? this.config.clientId }) }), 'DingTalk attachment');
           return [await remoteInboundMedia({ url: String(result.downloadUrl ?? ''), name: download.name, type: download.type }, this.fetchImpl)];
         } : undefined);
-      } catch {}
+      } catch { /* Preserve MemMate's acknowledgement behavior for malformed callbacks. */ }
       void this.client?.socketCallBackResponse?.(message?.headers?.messageId, {});
     });
     this.stopped = false; await this.client.start?.(); await this.client.connect?.(); this.active = true;

@@ -4,7 +4,9 @@ vi.mock("node:dns/promises", () => ({ lookup: vi.fn() }));
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { OutboundMessage, MessageBus } from "../../../src/core/runtime-messages/index.js";
+import { InboundMessage, OutboundMessage, MessageBus } from "../../../src/core/runtime-messages/index.js";
+import { SessionManager } from "../../../src/core/session/manager.js";
+import { ImSessionRouter } from "../../../src/integrations/channels/runtime/session-router.js";
 import {
   DingtalkChannel,
   dingtalkPermissionHint,
@@ -59,6 +61,34 @@ const packet = (data: object) => ({
 });
 
 describe("DingTalk connector", () => {
+  it.each(["1", "2"])("routes rich text from conversation type %s into its own DingTalk session", async (conversationType) => {
+    const { client, inbound } = await fixture();
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "ding-rich-text-"));
+    roots.push(root);
+    const sessions = new SessionManager(root);
+    const router = new ImSessionRouter(sessions);
+    const chatId = conversationType === "2" ? "group:team" : "alice";
+    const reply = vi.fn(async () => undefined);
+    const wecom = await router.route(new InboundMessage({ channel: "wecom", chatId, content: "hi" }), reply);
+    const text = "测试 IM 子任务，测试标记为 zebra。\n请启动 zebra-A 和 zebra-B。";
+    await client.callback(packet({
+      senderStaffId: "alice", conversationType, conversationId: "team", msgId: "rich-1",
+      msgtype: "richText", text: { content: "" },
+      content: { richText: [
+        { type: "text", text: "测试 IM 子任务，测试标记为 zebra。\n" },
+        null, { type: "text", text: 123 },
+        { type: "text", text: "请启动 zebra-A 和 zebra-B。" },
+      ] },
+    }));
+    expect(inbound).toHaveBeenCalledOnce();
+    const message = inbound.mock.calls[0]![0];
+    expect(message).toMatchObject({ channel: "dingtalk", chatId, content: text });
+    const routed = await router.route(message, reply);
+    expect(routed?.sessionKey).toMatch(/^dingtalk:/);
+    expect(routed?.sessionKey).not.toBe(wecom?.sessionKey);
+    expect(sessions.get(routed!.sessionKey)?.metadata.imRoute).toEqual({ channel: "dingtalk", chatId });
+    expect(client.socketCallBackResponse).toHaveBeenCalledOnce();
+  });
   it("registers the robot callback and preserves direct/group identity and metadata", async () => {
     const { client, inbound } = await fixture();
     expect(client.config).toEqual({ clientId: "app", clientSecret: "secret", debug: false });
