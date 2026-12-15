@@ -118,9 +118,10 @@ describe("migration runner", () => {
       "v1.2.4/0001-remove-platform-memory-duplicates",
       "v1.2.4/0002-remove-reintroduced-platform-memory-duplicates",
       "v1.2.6/0001-preserve-independent-memory-connections",
+      "v1.2.9/0001-upgrade-subagent-concurrency",
     ]);
     expect(first.deferred).toEqual(["v1.0.7/0002-import-legacy-app-state-model-config"]);
-    expect(first.results).toEqual({ scanned: 11, changed: 4, ignored: 7 });
+    expect(first.results).toEqual({ scanned: 12, changed: 4, ignored: 8 });
     expect(second).toEqual({
       applied: [],
       skipped: [
@@ -136,6 +137,7 @@ describe("migration runner", () => {
         "v1.2.4/0001-remove-platform-memory-duplicates",
         "v1.2.4/0002-remove-reintroduced-platform-memory-duplicates",
         "v1.2.6/0001-preserve-independent-memory-connections",
+        "v1.2.9/0001-upgrade-subagent-concurrency",
       ],
       deferred: ["v1.0.7/0002-import-legacy-app-state-model-config"],
       results: { scanned: 0, changed: 0, ignored: 0 },
@@ -240,6 +242,12 @@ describe("migration runner", () => {
       {
         id: "v1.2.6/0001-preserve-independent-memory-connections",
         introducedIn: "1.2.6",
+        appliedAt: expect.stringMatching(/Z$/),
+        target: { type: "runtime-config", key: runtimeConfigTargetKey(configPath) },
+      },
+      {
+        id: "v1.2.9/0001-upgrade-subagent-concurrency",
+        introducedIn: "1.2.9",
         appliedAt: expect.stringMatching(/Z$/),
         target: { type: "runtime-config", key: runtimeConfigTargetKey(configPath) },
       },
