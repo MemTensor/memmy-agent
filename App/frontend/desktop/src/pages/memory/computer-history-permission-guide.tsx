@@ -143,12 +143,9 @@ export function ComputerHistoryPermissionGuide(props: {
     closeContent={<X size={16} aria-hidden="true" />}
     closeDisabled={blocked}
     onClose={() => { if (!active.current && !guideActive.current) props.onCancel(); }}
-    footer={<>
-      <Button type="button" variant="ghost" size="sm" disabled={blocked} onClick={props.onCancel}>{t("dialog.cancel")}</Button>
-      {authorized && !starting ? <Button type="button" variant="primary" size="sm" disabled={blocked || !window.memmy?.restartForComputerHistoryPermissions} onClick={() => void restart()}>
-        {t("computerHistory.permissions.restart")}
-      </Button> : null}
-    </>}
+    footer={authorized && !starting ? <Button type="button" variant="primary" size="sm" disabled={blocked || !window.memmy?.restartForComputerHistoryPermissions} onClick={() => void restart()}>
+      {t("computerHistory.permissions.restart")}
+    </Button> : null}
   >
     <div className="confirm-dialog__message confirm-dialog__message--no-icon">
     <p className="ch__permission-description">{t("computerHistory.permissions.description")}</p>

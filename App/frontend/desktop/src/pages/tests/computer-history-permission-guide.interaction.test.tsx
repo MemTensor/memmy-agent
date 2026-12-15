@@ -46,6 +46,8 @@ describe("Computer History permission dialog", () => {
     expect(dialog().getAttribute("aria-modal")).toBe("true");
     expect(container.querySelector('[role="dialog"]')).toBeNull(); // portal
     expect(dialog().querySelectorAll('.ch__permission-row')).toHaveLength(1);
+    expect(dialog().querySelector('.modal-footer')).toBeNull();
+    expect(dialog().textContent).not.toContain("取消");
     expect(dialog().textContent).toContain("辅助功能"); expect(dialog().textContent).not.toContain("输入监控");
     expect(dialog().textContent).not.toMatch(/检查并开始|重新检测|重启 Memmy|屏幕录制/);
     expect(client.openComputerHistoryPermission).not.toHaveBeenCalled();
@@ -56,6 +58,8 @@ describe("Computer History permission dialog", () => {
     await act(async () => window.dispatchEvent(new Event("focus")));
     expect(dialog().querySelectorAll('.ch__permission-granted')).toHaveLength(1);
     expect(dialog().textContent).toContain("退出并重启");
+    expect(dialog().querySelectorAll('.modal-footer button')).toHaveLength(1);
+    expect(dialog().textContent).not.toContain("取消");
     expect(dialog().querySelectorAll('.ch__permission-open')).toHaveLength(0);
     expect(client.openComputerHistoryPermission).toHaveBeenCalledExactlyOnceWith("accessibility", "request");
     expect(onStart).not.toHaveBeenCalled();
