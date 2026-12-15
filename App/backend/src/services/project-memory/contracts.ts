@@ -11,6 +11,7 @@ export const session = z.object({
   workspace_roots: z.array(folder).optional()
 });
 export const index = session.extend({ size: z.number().int().min(1).max(50).default(8) });
+export const validateRecall = session.extend({ turn_ids: z.array(id).min(1).max(128) }).strict();
 export const search = session.extend({
   turn_id: id, query: z.string().trim().min(1),
   limit: z.number().int().min(1).max(30).default(10),

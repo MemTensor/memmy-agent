@@ -2,7 +2,7 @@ import { MemoryServiceError } from "../utils/error.js";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
 import { readRuntimeConfig, resolveDefaultRuntimeConfigPath } from "../model/token-usage.js";
-import { countSummaryTokens } from "../model/llm.js";
+import { countSummaryTokens, truncateSummaryTextMiddle } from "../model/llm.js";
 import type { InjectedContext, MemoryAddRequest, RecallHit, SessionOpenRequest, TurnStartRequest, TurnCompleteRequest, SourceTurnIdentity, RequestEnvelope } from "../types.js";
 import { createMemoryLogger } from "../logging/logger.js";
 import { FOLLOW_UP_MEMORY_TOOLS, RECALLED_HISTORICAL_EVIDENCE, parallelMemoryLaneLimit, type ProjectRecallPreparation } from "../service/retrieval/retrieval-service.js";
@@ -12,6 +12,7 @@ import { projectMemoryGatewayUrl, type ProjectMemoryConfig } from "../config/ind
 import type { RawTurnRecord } from "../storage/repositories.js";
 import { stableHash } from "../utils/id.js";
 import { sanitizeMemmyProtocolText } from "../utils/memmy-context-tags.js";
+import { conventionWeight, isToolEvidence, needsOriginalEvidence, wantsCurrentConventions } from "../service/retrieval/project-evidence.js";
 
 type Row = Record<string, unknown>;
 const logger = createMemoryLogger("project-memory");
@@ -287,6 +288,8 @@ type Candidate = {
   parts: () => Iterable<string>;
   label: string;
   relevance?: number;
+  weight?: number;
+  tool?: boolean;
   projectId?: string;
   section?: Section;
   recentTopic?: boolean;
@@ -350,7 +353,7 @@ function* structuredRenderings(item: Row, key: string) {
   yield* evidenceRenderings({ content: heading.slice(key.length).trimStart() }, key);
 }
 
-function projectRecallCandidates(cloud: Row): Candidate[] {
+function projectRecallCandidates(cloud: Row, conventions = false, allowPreview = false): Candidate[] {
   const indices: ReturnType<typeof projectRows> = rows(cloud.projects).flatMap(p => rows(p.topics).map(t => ({
     group: "topics" as const,
     recentTopic: true,
@@ -373,11 +376,23 @@ function projectRecallCandidates(cloud: Row): Candidate[] {
     if (seen.has(id)) continue;
     seen.add(id);
     const header = `id: ${id}`;
+    const content = string(item.content);
+    const tool = allowPreview && message && isToolEvidence(content, item);
+    // Compact only recalled logs. The original remains available by ID for follow-up reads.
+    // For current decisions omit superseded history, but retain unresolved conflicts and sources.
+    let evidence = item;
+    if (tool) {
+      evidence = { ...item, content: truncateSummaryTextMiddle(sanitizeMemmyProtocolText(content), 64) };
+    } else if (conventions && group === "decisions" && content.trim()) {
+      evidence = { ...item, history: [] };
+    }
     const parts = () => message || group === "episodes"
-      ? evidenceRenderings(item, header)
-      : structuredRenderings(item, header);
+      ? evidenceRenderings(evidence, header)
+      : structuredRenderings(evidence, header);
     candidates.push({
-      key: id, rankingText: () => projectRankingText(item, group),
+      key: id, rankingText: () => projectRankingText(evidence, group),
+      weight: tool ? 0.25 : conventions ? conventionWeight(group, content) : 1,
+      tool,
       label: "PROJECT " + group.toUpperCase(), parts, recentTopic, projectId: project,
       relevance: typeof item.relativity === "number" && Number.isFinite(item.relativity) ? item.relativity : undefined
     });
@@ -399,7 +414,9 @@ type MixOptions = {
 };
 
 export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: string, options: MixOptions) {
-  const projects = projectRecallCandidates(cloud);
+  const allowPreview = !!options.rank && !needsOriginalEvidence(query);
+  const conventions = allowPreview && wantsCurrentConventions(query);
+  const projects = projectRecallCandidates(cloud, conventions, allowPreview);
   const degraded = cloud.degraded ?? [];
   if (!projects.length) return { ...local, degraded, rankingStatus: [] };
   const anchors = [...query.matchAll(/`([^`]+)`|\b(\d{3})\b|\b([A-Za-z_][\w]*[._/][\w./]+)\b/g)]
@@ -425,15 +442,23 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
   const describe = (items: Candidate[]) => items.flatMap(candidate => {
     const text = sanitizeMemmyProtocolText(candidate.rankingText());
     if (!text) return [];
-    return [{ candidate, text, exact: exact(text) || anchors.some(anchor =>
-      anchor.text === candidate.key || candidate.section?.memoryIds.includes(anchor.text)) }];
+    const matches = exact(text) || anchors.some(anchor =>
+      anchor.text === candidate.key || candidate.section?.memoryIds.includes(anchor.text));
+    // A filename echoed by a command should not outrank a rule about the file.
+    return [{ candidate, text, exact: matches && !candidate.tool }];
   });
   // Rank the grouped candidate lists together, then keep the model's index order.
   const priority = (a: { exact: boolean }, b: { exact: boolean }) => Number(b.exact) - Number(a.exact);
+  const score = ({ candidate, exact }: ReturnType<typeof describe>[number]) => {
+    const relevance = candidate.relevance ?? 0;
+    const weighted = relevance > 0 ? relevance * (candidate.weight ?? 1) : relevance;
+    return weighted + (conventions && exact ? 0.10 : 0);
+  };
   const projectBodies = new Set<string>();
   const projectShortlist = describe(projects).sort((a, b) =>
-    Number(!!a.candidate.recentTopic) - Number(!!b.candidate.recentTopic) || priority(a, b) ||
-    (b.candidate.relevance ?? 0) - (a.candidate.relevance ?? 0)
+    Number(!!a.candidate.recentTopic) - Number(!!b.candidate.recentTopic) ||
+    (conventions ? 0 : priority(a, b)) || score(b) - score(a) ||
+    Number(a.candidate.tool === true) - Number(b.candidate.tool === true)
   ).filter(({ candidate, text }) => {
     const body = JSON.stringify([candidate.projectId, text.replace(/\s+/g, " ").trim()]);
     if (projectBodies.has(body)) return false;
@@ -455,12 +480,21 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
     : { indices: candidates.map((_, i) => i), status: [] };
   const currentIds = options.currentLocalIds?.();
   const selected: Candidate[] = [], blocks: string[] = [];
-  for (const i of ranking.indices.slice(0, options.limit)) {
-    const candidate = candidates[i]!.candidate;
+  // Ranking text omits source IDs. For the same statement from a local trace and a single
+  // project, keep the highest-ranked renderable copy. Never collapse evidence across projects.
+  const dedupTraces = conventions && new Set(projectShortlist.map(x => x.candidate.projectId)).size === 1;
+  const statements = new Set<string>();
+  for (const i of ranking.indices) {
+    if (selected.length >= options.limit) break;
+    const { candidate, text } = candidates[i]!;
+    const statement = dedupTraces && (!candidate.section || candidate.section.kind === "trace")
+      ? text.trim() : undefined;
+    if (statement && statements.has(statement)) continue;
     if (currentIds && candidate.section?.memoryIds.some(id => !currentIds.has(id))) continue;
     for (const block of candidate.parts()) {
       const proposed = join([RECALLED_HISTORICAL_EVIDENCE, ...blocks, block, FOLLOW_UP_MEMORY_TOOLS]);
       if (countSummaryTokens(proposed) > Math.min(3000, options.budget ?? 3000)) continue;
+      if (statement) statements.add(statement);
       blocks.push(block);
       selected.push(candidate);
       break;

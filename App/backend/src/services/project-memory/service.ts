@@ -7,6 +7,9 @@ import { record, records, type HistoryImport, type LinkedMemoryTurn, type Manual
 
 type Data = Record<string, unknown>;
 type Account = { id: string; credential: string };
+type Due = { account: string; project: string; submission: string; linked_conversation: string | null };
+const DELIVERY_WORKERS = 8;
+const LEGACY_UNKNOWN_CHECKS = 3;
 type Submission = { session: Session & { turn_id: string }; body: Data; link?: { groupId: string | null } };
 type LinkedSessionAccess = (project: string, credential: string,
   identity: { sourceId: string; conversationId: string; groupId: string | null }) => Promise<"linked" | "paused" | "unlinked">;
@@ -62,6 +65,8 @@ export class ProjectMemoryService {
   readonly scope: ProjectMemoryScope;
   private readonly pending = new Map<string, Promise<Data>>();
   private linkedSessionAccess?: LinkedSessionAccess;
+  private readonly ready = new Map<string, Due>();
+  private readonly workers = new Set<Promise<void>>();
 
   constructor(private db: DatabaseSync, private current: () => Account | null, private cloud: Pick<CloudClient, "projectMemory">, private localOnly = () => false) {
     this.scope = new ProjectMemoryScope(db);
@@ -127,6 +132,32 @@ export class ProjectMemoryService {
     return { lists, degraded: results.flatMap(r => r.degraded) };
   }
 
+  private recallScope(a: Account, s: Session, turn: string, projects: string[]) {
+    return hash([a.id, s.source, s.conversation_id, turn, [...projects].sort()]);
+  }
+
+  async validateRecall(a: Account, s: Session & { turn_ids: string[] }) {
+    // Check the original binding IDs, including after the remote membership check.
+    // One minimal index read per batch covers all retained turns. No semantic search.
+    const turns = [...new Set(s.turn_ids)];
+    const projects = (turn: string) => this.scope.projects(a.id, s, turn);
+    const ids = [...new Set(turns.flatMap(projects))];
+    const read = () => this.readBatches(a, s, ids, "index", { size: 1 }, ["projects"]);
+    let result = await read();
+    if (result.degraded.length && result.degraded.every(item =>
+      record.safeParse(item).data?.code === "memory_layer_unavailable")) {
+      // Retry only transient errors, never a membership or account change.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      result = await read();
+    }
+    const visible = new Set(result.lists.projects!.map(row => String(row.project_id)));
+    return { scopes: turns.flatMap(turn => {
+      const current = projects(turn);
+      return current.length && current.every(id => visible.has(id))
+        ? [this.recallScope(a, s, turn, current)] : [];
+    }) };
+  }
+
   async search(a: Account, s: ProjectSearch) {
     this.scope.open(a.id, s, true);
     const ids = this.scope.projects(a.id, s, s.turn_id, true);
@@ -162,6 +193,7 @@ export class ProjectMemoryService {
     }
     return {
       project_mem: projectMemory,
+      ...(current.length ? { recall_scope: this.recallScope(a, s, s.turn_id, current) } : {}),
       ...(wantIndex ? { projects: indexedProjects } : {}), degraded: [...found.degraded, ...index.degraded]
     };
   }
@@ -227,7 +259,7 @@ export class ProjectMemoryService {
   }
 
   /** Persist the whole snapshot in chat order before the first request can reach MemOS. */
-  async addLinkedTurns(project: string, credential: string, session: Session, turns: readonly LinkedMemoryTurn[],
+  async queueLinkedTurns(project: string, credential: string, session: Session, turns: readonly LinkedMemoryTurn[],
     groupId: string | null): Promise<boolean> {
     const account = this.account();
     if (account.credential !== credential || this.localOnly()) return false;
@@ -260,37 +292,50 @@ export class ProjectMemoryService {
       this.db.exec("ROLLBACK");
       throw e;
     }
-    await this.flushLinked(account, project, conversation);
     return true;
   }
 
-  async retryPending() {
+  /** Scans and the retry timer share the same workers. Only put each conversation's head
+   * in the ready list. After delivery its next turn joins the back of the list. */
+  async retryPending(signal?: AbortSignal) {
     const a = this.current();
-    if (!a || this.localOnly()) return;
-    const due = this.db.prepare(`SELECT submission,project,linked_conversation FROM project_memory_submissions AS entry
+    if (!a || this.localOnly() || signal?.aborted) return;
+    const due = this.db.prepare(`SELECT account,submission,project,linked_conversation FROM project_memory_submissions AS entry
       WHERE account=? AND retry_at<=? AND request IS NOT NULL
       AND (linked_conversation IS NULL OR rowid=(SELECT MIN(head.rowid) FROM project_memory_submissions AS head
         WHERE head.account=entry.account AND head.project=entry.project AND head.linked_conversation=entry.linked_conversation
-        AND head.request IS NOT NULL)) ORDER BY retry_at LIMIT 20`).all(a.id, Date.now());
-    for (const row of due) {
-      if (this.current()?.id !== a.id || this.localOnly()) return;
-      const project = String(row.project);
-      if (typeof row.linked_conversation === "string") {
-        await this.flushLinked(a, project, row.linked_conversation, 20);
-      } else {
-        await this.sendSubmission(a, project, String(row.submission)).catch(() => {});
-      }
+        AND head.request IS NOT NULL)) ORDER BY retry_at,rowid`).all(a.id, Date.now()) as Due[];
+    for (const row of due) this.schedule(row);
+    const count = Math.min(DELIVERY_WORKERS - this.workers.size, this.ready.size);
+    for (let i = 0; i < count; i++) {
+      const worker = this.deliver(signal).finally(() => this.workers.delete(worker));
+      this.workers.add(worker);
     }
+    await Promise.all(this.workers);
   }
 
-  private async flushLinked(a: Account, project: string, conversation: string, limit = Infinity) {
-    for (let sent = 0; sent < limit; sent++) {
-      const head = this.db.prepare(`SELECT submission,retry_at FROM project_memory_submissions
-        WHERE account=? AND project=? AND linked_conversation=? AND request IS NOT NULL ORDER BY rowid LIMIT 1`)
-        .get(a.id, project, conversation);
-      if (!head || head.retry_at === null || Number(head.retry_at) > Date.now()) return;
-      const result = await this.sendSubmission(a, project, String(head.submission)).catch(() => null);
-      if (!result?.task_id) return;
+  private schedule(row: Due) {
+    const key = JSON.stringify([row.account, row.submission, row.project]);
+    if (!this.pending.has(key)) this.ready.set(key, row);
+  }
+
+  private async deliver(signal?: AbortSignal) {
+    while (this.ready.size && !signal?.aborted) {
+      const [key, row] = this.ready.entries().next().value!;
+      this.ready.delete(key);
+      const a = this.current();
+      if (!a || row.account !== a.id || this.localOnly()) continue;
+      const { project, submission, linked_conversation } = row;
+      await this.sendSubmission(a, project, submission).catch(e => {
+        console.warn("Project memory delivery failed", { project, submission, code: codeOf(e) });
+      });
+      if (!linked_conversation) continue;
+      const head = this.db.prepare(`SELECT account,submission,project,linked_conversation,retry_at
+        FROM project_memory_submissions WHERE account=? AND project=? AND linked_conversation=?
+        AND request IS NOT NULL ORDER BY rowid LIMIT 1`).get(a.id, project, linked_conversation);
+      if (head && head.submission !== submission && head.retry_at !== null && Number(head.retry_at) <= Date.now()) {
+        this.schedule(head as Due);
+      }
     }
   }
 
@@ -315,7 +360,8 @@ export class ProjectMemoryService {
     const stored = this.db.prepare("SELECT digest,result,request FROM project_memory_submissions WHERE account=? AND submission=? AND project=?").get(...key);
     const previous: Data | undefined = stored ? JSON.parse(String(stored.result)) : undefined;
     // An associated session can be rescanned while its original snapshot is still in flight.
-    if (link && (stored?.request || previous?.task_id)) return submission;
+    if (link && (stored?.request || previous?.task_id || previous?.requires_review
+      || (stored?.digest === digest && ["invalid_argument", "conflict"].includes(String(previous?.error))))) return submission;
     if (stored && stored.digest !== digest) throw error("conflict", "Submission ID already used with different messages");
     if (previous?.task_id) return submission;
     this.db.prepare(`INSERT INTO project_memory_submissions(account,submission,project,digest,result,request,retry_at,linked_conversation)
@@ -338,12 +384,24 @@ export class ProjectMemoryService {
     const unknown = { project_id: project, submission_id: submission, status: "acceptance_unknown" };
     const save = (result: Data) => {
       const row = { ...result, project_id: project, submission_id: submission };
-      const retry = result.status === "acceptance_unknown" || result.error === "rate_limited";
+      const retry = !result.requires_review && (result.status === "acceptance_unknown"
+        || result.error === "rate_limited" || (Boolean(link) && result.error === "unauthorized"));
       const delay = Math.min(300_000, 5_000 * 2 ** Math.min(6, Number(stored.attempts)));
-      const keepRequest = retry || Boolean(link && !result.task_id);
       this.db.prepare("UPDATE project_memory_submissions SET result=?, attempts=attempts+1, retry_at=CASE WHEN request IS NULL THEN NULL ELSE ? END, request=CASE WHEN ? THEN request ELSE NULL END WHERE account=? AND submission=? AND project=?")
-        .run(JSON.stringify(row), retry ? Date.now() + delay : null, Number(keepRequest), ...key);
+        .run(JSON.stringify(row), retry ? Date.now() + delay : null, Number(retry), ...key);
       return row;
+    };
+    // A confirmed ambiguous write must never be POSTed again. Keep its receipt and
+    // digest for review, but let later linked turns progress. Older gateways don't
+    // distinguish an active write, so allow several successful lookups first.
+    const unresolved = (receipt: Data, lookup: boolean) => {
+      if (!link || receipt.status !== "acceptance_unknown") return save(unknown);
+      const checks = !lookup || receipt.in_flight === true ? 0 : Number(previous.unknown_checks ?? 0) + 1;
+      if (receipt.in_flight === false || checks >= LEGACY_UNKNOWN_CHECKS) {
+        console.warn("Project memory submission needs review", { project, submission });
+        return save({ ...unknown, requires_review: true });
+      }
+      return save({ ...unknown, unknown_checks: checks });
     };
     const authorized = async () => {
       if (!link) {
@@ -363,12 +421,14 @@ export class ProjectMemoryService {
       return false;
     };
     const run = async () => {
+      let lookingUp = previous.status === "acceptance_unknown";
       try {
-        if (previous?.status === "acceptance_unknown") {
+        if (lookingUp) {
           if (!await authorized()) return unknown;
           const status = await this.request(a, "submissions/" + segment(submission) + "?project_id=" + segment(project));
           if (status.task_id) return save(status);
-          if (status.status !== "not_accepted") return save(unknown);
+          if (status.status !== "not_accepted") return unresolved(status, true);
+          lookingUp = false;
         }
         if (!await authorized()) return unknown;
         const marked = this.db.prepare("UPDATE project_memory_submissions SET result=?,retry_at=? WHERE account=? AND submission=? AND project=? AND request IS NOT NULL")
@@ -380,11 +440,12 @@ export class ProjectMemoryService {
           ? { ...message, id: hash(message.id).slice(0, 32) }
           : message);
         const result = await this.request(a, "add", { ...body, messages });
-        return result.task_id ? save(result) : save(unknown);
+        return result.task_id ? save(result) : unresolved(result, false);
       } catch (e) {
         const code = codeOf(e);
-        if (code === "conflict") { save({ status: "failed", error: code }); throw e; }
-        if (["invalid_argument", "unauthorized", "forbidden", "not_found", "rate_limited"].includes(code) && previous.status !== "acceptance_unknown") {
+        if (lookingUp) return save(previous);
+        if (code === "conflict" && !link) { save({ status: "failed", error: code }); throw e; }
+        if (["invalid_argument", "unauthorized", "forbidden", "not_found", "conflict", "rate_limited"].includes(code)) {
           return save({ status: "failed", error: code });
         }
         return save(unknown);

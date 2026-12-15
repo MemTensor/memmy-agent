@@ -2,9 +2,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import Fastify from "fastify";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { registerProjectMemoryRoutes } from "../../../adapters/inbound/local-api/routes/project-memory.js";
+import { projectMemoryTestApp } from "../../../tests/project-memory-app.js";
 import { readCollaborationWorkspaces } from "../collaboration-workspaces.js";
 import { ProjectMemoryService } from "../service.js";
 
@@ -16,7 +15,7 @@ const origin = { source: "codex", conversation_id: "s", cwd: "/work/repo/src" };
 const query = { ...origin, turn_id: "t", query: "409" };
 const add = { ...origin, turn_id: "t", submission_id: "submission", messages: [{ role: "user", content: "Fix 409" },
   { role: "assistant", content: "<memmy_memory_context>other project's note</memmy_memory_context>Fixed" }] };
-let account: string | null, db: DatabaseSync, app: ReturnType<typeof Fastify>, svc: ProjectMemoryService;
+let account: string | null, db: DatabaseSync, app: ReturnType<typeof projectMemoryTestApp>, svc: ProjectMemoryService;
 const gateway = vi.fn();
 const projectMemory = (topics: object[] = [], messages: object[] = []) => ({
   project_mem: { topics, decisions: [] as object[], experiences: [], timelines: [], episodes: [], messages }
@@ -32,10 +31,7 @@ beforeEach(() => {
     return {};
   });
   svc = new ProjectMemoryService(db, () => account ? { id: account, credential: "bearer-" + account } : null, { projectMemory: gateway });
-  app = Fastify();
-  registerProjectMemoryRoutes(app, { services: { projectMemory: svc } as never, authenticateRuntimeToken: async (req, res) => {
-    if (req.headers["x-memmy-local-token"] !== "local") await res.code(401).send({});
-  } });
+  app = projectMemoryTestApp(svc);
 });
 afterEach(async () => { await app.close(); db.close(); });
 const post = (path: string, body: object) => app.inject({ method: "POST", url: "/api/project-memory/" + path, headers: { "x-memmy-local-token": "local" }, payload: body });
@@ -211,7 +207,8 @@ it("pauses queued associated turns when access is disabled and drops them after 
   const turns = ["one", "two"].map(id => ({
     id, messages: [{ role: "user" as const, content: id }, { role: "assistant" as const, content: "Done" }]
   }));
-  await svc.addLinkedTurns("A", "bearer-alice", origin, turns, null);
+  await svc.queueLinkedTurns("A", "bearer-alice", origin, turns, null);
+  await svc.retryPending();
   const count = () => db.prepare("SELECT count(*) AS n FROM project_memory_submissions WHERE request IS NOT NULL").get()?.n;
   expect(count()).toBe(2);
   expect(gateway).toHaveBeenCalledOnce();
@@ -388,4 +385,188 @@ it("returns a conflict for an ID in two bound projects and respects a binding re
     return item("A");
   });
   expect((await post("read/workspace", { ...input, project_id: "A" })).statusCode).toBe(404);
+});
+
+function stageLinked(conversation: string, size = 2) {
+  svc.setLinkedSessionAccess(async () => "linked");
+  return svc.queueLinkedTurns("A", "bearer-alice", { source: "codex", conversation_id: conversation },
+    Array.from({ length: size }, (_, index) => ({
+      id: String(index),
+      messages: [{ role: "user" as const, content: String(index) }, { role: "assistant" as const, content: "Done" }]
+    })), null);
+}
+
+function dueNow() {
+  db.exec("UPDATE project_memory_submissions SET retry_at=0 WHERE retry_at IS NOT NULL");
+  return svc.retryPending();
+}
+
+function linkedResults() {
+  return db.prepare("SELECT result FROM project_memory_submissions ORDER BY rowid").all()
+    .map(row => JSON.parse(String(row.result)));
+}
+
+it("persists all turns before delivery and drains independent conversations while one is waiting", async () => {
+  await stageLinked("slow");
+  await stageLinked("fast");
+  expect(gateway).not.toHaveBeenCalled();
+  expect(linkedResults().map(row => row.status)).toEqual(Array(4).fill("queued"));
+  const held = Promise.withResolvers<void>();
+  const arrived = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  gateway.mockImplementation(async (_auth, _method, _path, body) => {
+    const name = body.conversation_id + ":" + body.messages[0].content;
+    calls.push(name);
+    if (name === "codex:slow:0") await held.promise;
+    if (name === "codex:fast:1") arrived.resolve();
+    return { task_id: name, status: "running" };
+  });
+  const first = svc.retryPending();
+  const second = svc.retryPending();
+  try {
+    await arrived.promise;
+    expect(calls).toEqual(["codex:slow:0", "codex:fast:0", "codex:fast:1"]);
+  } finally {
+    held.resolve();
+    await Promise.all([first, second]);
+  }
+  expect(calls).toEqual(["codex:slow:0", "codex:fast:0", "codex:fast:1", "codex:slow:1"]);
+});
+
+it("keeps active writes in order and isolates an unresolved receipt without resubmitting it", async () => {
+  await stageLinked("lost", 3);
+  gateway.mockRejectedValueOnce(new Error("timeout"))
+    .mockResolvedValueOnce({ status: "acceptance_unknown", in_flight: true })
+    .mockResolvedValueOnce({ status: "acceptance_unknown", in_flight: false });
+  await svc.retryPending();
+  await dueNow();
+  expect(linkedResults().map(row => row.status)).toEqual(["acceptance_unknown", "queued", "queued"]);
+  await dueNow();
+  expect(linkedResults()[0]).toMatchObject({ status: "acceptance_unknown", requires_review: true });
+  expect(linkedResults().slice(1).every(row => row.task_id)).toBe(true);
+  await stageLinked("lost", 3);
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["POST", "GET", "GET", "POST", "POST"]);
+});
+
+it("counts only explicit unknown receipts from old gateways and never resends an ambiguous turn", async () => {
+  await stageLinked("legacy");
+  gateway.mockRejectedValueOnce(new Error("timeout"))
+    .mockResolvedValueOnce({ status: "acceptance_unknown" })
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ status: "acceptance_unknown" })
+    .mockResolvedValueOnce({ status: "acceptance_unknown" });
+  await svc.retryPending();
+  for (let i = 0; i < 3; i++) await dueNow();
+  expect(linkedResults()[1].status).toBe("queued");
+  await dueNow();
+  expect(linkedResults()[0].requires_review).toBe(true);
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["POST", "GET", "GET", "GET", "GET", "POST"]);
+});
+
+it.each(["invalid_argument", "conflict"])("releases a rejected turn (%s) and skips it on rescan", async code => {
+  await stageLinked("failed");
+  gateway.mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+  await svc.retryPending();
+  expect(linkedResults()[0]).toMatchObject({ status: "failed", error: code });
+  expect(linkedResults()[1].task_id).toBeTruthy();
+  await stageLinked("failed");
+  await dueNow();
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+it("backs off a rate-limited turn and retries it in place even after not_accepted", async () => {
+  await stageLinked("limited");
+  gateway.mockRejectedValueOnce(new Error("lost response"))
+    .mockResolvedValueOnce({ status: "not_accepted" })
+    .mockRejectedValueOnce(Object.assign(new Error("later"), { code: "rate_limited" }));
+  await svc.retryPending();
+  await dueNow();
+  await svc.retryPending();
+  expect(linkedResults()[0].error).toBe("rate_limited");
+  expect(linkedResults()[1].status).toBe("queued");
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[1])).toEqual(["POST", "GET", "POST", "POST", "POST"]);
+  expect(gateway.mock.calls[3]![3]).toEqual(gateway.mock.calls[0]![3]);
+});
+
+it("migrates an old failed head without dropping any due or unknown requests", async () => {
+  await stageLinked("old");
+  await stageLinked("unknown");
+  db.exec(`UPDATE project_memory_submissions SET result='{"status":"failed","error":"conflict"}',retry_at=NULL WHERE rowid=1;
+    UPDATE project_memory_submissions SET result='{"status":"acceptance_unknown"}' WHERE rowid=3`);
+  db.exec(readFileSync(new URL("../../../infrastructure/app-state-store/migrations/0036-project-memory-release-failed-heads.sql", import.meta.url), "utf8"));
+  expect(db.prepare("SELECT rowid FROM project_memory_submissions WHERE request IS NOT NULL ORDER BY rowid").all()
+    .map(row => row.rowid)).toEqual([2, 3, 4]);
+  await svc.retryPending();
+  expect(linkedResults()[1].task_id).toBeTruthy();
+});
+
+it("keeps the linked payload for a renewed login and resumes in order", async () => {
+  await stageLinked("renew");
+  gateway.mockRejectedValueOnce(Object.assign(new Error("expired"), { code: "unauthorized" }));
+  await svc.retryPending();
+  expect(linkedResults().map(row => row.status)).toEqual(["failed", "queued"]);
+  await dueNow();
+  expect(gateway.mock.calls.map(call => call[3].messages[0].content)).toEqual(["0", "0", "1"]);
+  expect(linkedResults().every(row => row.task_id)).toBe(true);
+});
+
+it.each(["not_found", "forbidden"])("allows a new selection to recover an inaccessible project (%s)", async code => {
+  await stageLinked("relink");
+  gateway.mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+  await svc.retryPending();
+  expect(linkedResults().map(row => row.status)).toEqual(["failed", "running"]);
+  await stageLinked("relink");
+  await dueNow();
+  expect(linkedResults().every(row => row.task_id)).toBe(true);
+  expect(gateway).toHaveBeenCalledTimes(3);
+});
+
+it("bounds concurrent requests and leaves unsent turns durable on shutdown", async () => {
+  for (let i = 0; i < 24; i++) await stageLinked("session-" + i);
+  const stop = new AbortController();
+  const held = Promise.withResolvers<void>();
+  gateway.mockImplementation(async () => {
+    await held.promise;
+    return { status: "running", task_id: "accepted" };
+  });
+  const first = svc.retryPending(stop.signal);
+  const next = svc.retryPending(stop.signal);
+  try {
+    await vi.waitFor(() => expect(gateway).toHaveBeenCalledTimes(8));
+    stop.abort();
+  } finally {
+    held.resolve();
+    await Promise.all([first, next]);
+  }
+  expect(linkedResults().filter(row => row.status === "queued")).toHaveLength(40);
+  await svc.retryPending();
+  expect(gateway).toHaveBeenCalledTimes(48);
+});
+
+it("validates retained turns using one index read, their original bindings and current membership", async () => {
+  bind("A");
+  const first = (await post("search", query)).json();
+  const next = (await post("search", { ...query, turn_id: "next" })).json();
+  const validate = async () => (await post("validate", { ...origin, turn_ids: ["t", "next"] })).json().scopes;
+  gateway.mockClear();
+  expect(await validate()).toEqual([first.recall_scope, next.recall_scope]);
+  expect(gateway).toHaveBeenCalledExactlyOnceWith("bearer-alice", "POST", "index", { project_ids: ["A"], size: 1 });
+  gateway.mockResolvedValueOnce({ projects: [], degraded: [{ project_id: "A", code: "memory_layer_unavailable" }] });
+  expect(await validate()).toEqual([first.recall_scope, next.recall_scope]);
+  gateway.mockResolvedValueOnce({ projects: [], degraded: [{ project_id: "A", code: "forbidden" }] });
+  expect(await validate()).toEqual([]);
+  account = "bob";
+  bind("A");
+  await post("search", query);
+  expect(await validate()).not.toContain(first.recall_scope);
+  account = "alice";
+  gateway.mockImplementationOnce(async () => {
+    bind("A", []);
+    return { projects: [{ project_id: "A" }] };
+  });
+  expect(await validate()).toEqual([]);
+  bind("A");
+  expect(await validate()).toEqual([]);
 });

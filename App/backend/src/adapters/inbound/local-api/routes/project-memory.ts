@@ -8,7 +8,14 @@ import type { AgentRuntimeRouteDeps } from "./agent-runtime/index.js";
 export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRuntimeRouteDeps,
   linked?: LinkedProjectMemory) {
   const service = deps.services.projectMemory;
-  let retry: Promise<void> | undefined;
+  const stop = new AbortController();
+  const deliveries = new Set<Promise<void>>();
+  function deliver() {
+    if (stop.signal.aborted || !service) return;
+    const delivery = service.retryPending(stop.signal).catch(e => app.log.warn(e))
+      .finally(() => deliveries.delete(delivery));
+    deliveries.add(delivery);
+  }
   let timer: ReturnType<typeof setInterval>;
   let linkedSync: Promise<void> | undefined;
   let linkedTimer: ReturnType<typeof setInterval> | undefined;
@@ -20,13 +27,12 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
       while (syncRequested) {
         syncRequested = false;
         await linked.sync().catch(e => app.log.warn(e));
+        deliver();
       }
     })().finally(() => { linkedSync = undefined; });
   }
   app.addHook("onReady", async () => {
-    timer = setInterval(() => {
-      if (!retry && service) retry = service.retryPending().catch(e => app.log.warn(e)).finally(() => { retry = undefined; });
-    }, 10_000);
+    timer = setInterval(deliver, 10_000);
     timer.unref();
     if (linked) {
       await linked.restoreSelections().catch(e => app.log.warn(e));
@@ -36,10 +42,11 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
     }
   });
   app.addHook("onClose", async () => {
+    stop.abort();
     clearInterval(timer);
     clearInterval(linkedTimer);
     syncRequested = false;
-    await Promise.all([retry, linkedSync]);
+    await Promise.all([...deliveries, linkedSync]);
   });
   const auth = { preHandler: deps.authenticateRuntimeToken };
   const base = "/api/project-memory/";
@@ -69,6 +76,8 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
     const s = contract.index.parse(req.body);
     return service.index(service.account(), s, s.size);
   }));
+  app.post(base + "validate", auth, withErrorEnvelope(async req =>
+    service.validateRecall(service.account(), contract.validateRecall.parse(req.body))));
   app.post(base + "search", auth, withErrorEnvelope(async req =>
     service.search(service.account(), contract.search.parse(req.body))));
   app.post(base + "add", auth, withErrorEnvelope(async (req, reply) => {

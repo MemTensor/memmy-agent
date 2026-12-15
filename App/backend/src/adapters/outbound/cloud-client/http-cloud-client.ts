@@ -77,6 +77,8 @@ import type {
 } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+// The gateway allows 12s for the upstream Add alone. Interactive reads stay short.
+const PROJECT_MEMORY_ADD_TIMEOUT_MS = 20_000;
 // Code delivery can include an upstream SMS/email provider round trip.
 const CLOUD_VERIFICATION_TIMEOUT_MS = 10_000;
 const CLOUD_SOCIAL_LOGIN_TIMEOUT_MS = 20_000;
@@ -135,10 +137,11 @@ export function createHttpCloudClient(options: CreateHttpCloudClientOptions = {}
   return {
     projectMemory(credential, method, path, body) {
       const projectBase = normalizeBaseUrl(process.env.MEMMY_PROJECT_MEMORY_GATEWAY_URL?.trim() || baseUrl);
-      return requestCloudData(fetchImpl, projectBase, Math.min(timeoutMs, 2000), "/api/memmy/project-memory/" + path, {
+      const deadline = path === "add" ? PROJECT_MEMORY_ADD_TIMEOUT_MS : Math.min(timeoutMs, 2000);
+      return requestCloudData(fetchImpl, projectBase, deadline, "/api/memmy/project-memory/" + path, {
         method, body, bearerCredential: credential, lang: "zh",
         toError(status, envelope) {
-          const code = ({ 400: "invalid_argument", 401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict", 429: "rate_limited" } as Record<number, string>)[status] ?? "memory_layer_unavailable";
+          const code = ({ 400: "invalid_argument", 401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict", 413: "invalid_argument", 429: "rate_limited" } as Record<number, string>)[status] ?? "memory_layer_unavailable";
           return Object.assign(new Error(envelope.message || "Project memory gateway unavailable"), { code });
         }
       });
