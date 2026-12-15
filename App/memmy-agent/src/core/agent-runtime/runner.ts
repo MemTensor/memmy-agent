@@ -166,6 +166,7 @@ export class AgentRunSpec {
   reasoningEffort?: string | null;
   maxToolResultChars: number;
   toolResultCompressionEnabled: boolean;
+  onModelRequestSucceeded?: (messages: Record<string, any>[]) => void;
   memoryContextCallback?: (turnId: string, content: Record<string, any>[]) => void;
   memoryTurnContext: MemmyMemoryTurnContext | null = null;
   toolResultMaxCharsByName: ToolResultMaxCharsByName;
@@ -213,6 +214,7 @@ export class AgentRunSpec {
     reasoningEffort?: string | null;
     maxToolResultChars?: number;
     toolResultCompressionEnabled?: boolean;
+    onModelRequestSucceeded?: (messages: Record<string, any>[]) => void;
     memoryContextCallback?: (turnId: string, content: Record<string, any>[]) => void;
     toolResultMaxCharsByName?: ToolResultMaxCharsByName;
     failOnToolError?: boolean;
@@ -276,6 +278,7 @@ export class AgentRunSpec {
     this.streamProgressDeltas = init.streamProgressDeltas ?? true;
     this.retryWaitCallback = init.retryWaitCallback ?? null;
     this.checkpointCallback = init.checkpointCallback ?? null;
+    this.onModelRequestSucceeded = init.onModelRequestSucceeded;
     this.injectionCallback = init.injectionCallback ?? null;
     this.llmTimeoutS = init.llmTimeoutS ?? null;
     this.abortSignal = init.abortSignal ?? null;
@@ -867,7 +870,16 @@ export class AgentRunner {
       if (typeof provider.chatWithRetry === "function") return provider.chatWithRetry(request);
       return provider.chat(request);
     };
-    const response = await send(args);
+    const sendAndConfirm = async (request: Record<string, any>): Promise<LLMResponse> => {
+      const response = await send(request);
+      if (["stop", "tool_calls", "function_call", "length"].includes(response.finishReason)
+        && !response.errorKind && !response.errorCode && isCurrent()
+        && !spec.abortSignal?.aborted && !spec.boundary?.isAborted()) {
+        spec.onModelRequestSucceeded?.(request.messages);
+      }
+      return response;
+    };
+    const response = await sendAndConfirm(args);
     if (response.finishReason !== "error" || response.errorStatusCode !== 400
       || !isModelContextOverflow(`${response.errorCode ?? ""} ${response.content ?? ""}`)
       || response.toolCalls.length || context.streamedContent || context.streamedReasoning
@@ -875,7 +887,7 @@ export class AgentRunner {
     const compacted = compactMemmyModelRequest(Buffer.from(JSON.stringify({ messages: args.messages })));
     if (!compacted) return response;
     // Retry only the rejected request, never the tool loop or persisted history.
-    return send({ ...args, messages: JSON.parse(Buffer.from(compacted).toString("utf8")).messages });
+    return sendAndConfirm({ ...args, messages: JSON.parse(Buffer.from(compacted).toString("utf8")).messages });
   }
 
   private async requestModel(

@@ -2474,6 +2474,7 @@ describe("WebSocket channel", () => {
     expect(ws.send.mock.calls.map(([raw]) => JSON.parse(raw))).toEqual([
       { event: "attached", chat_id: "chat-1", model_preset: null, model_provider: null, model: null, model_selection: null },
       { event: "run_status_snapshot", chat_id: "chat-1", status: "idle" },
+      { event: "subagent_state", chat_id: "chat-1", subagent_tasks: [] },
     ]);
   });
 
@@ -2496,6 +2497,7 @@ describe("WebSocket channel", () => {
         started_at: 1780732800,
         turn_id: "turn-1",
       },
+      { event: "subagent_state", chat_id: "chat-1", subagent_tasks: [] },
     ]);
   });
 
@@ -2516,6 +2518,7 @@ describe("WebSocket channel", () => {
         status: "idle",
         turn_id: "turn-finishing",
       },
+      { event: "subagent_state", chat_id: "chat-1", subagent_tasks: [] },
     ]);
   });
 
@@ -2596,7 +2599,25 @@ describe("WebSocket channel", () => {
           updated_at: goalState.updatedAt,
         },
       },
+      { event: "subagent_state", chat_id: "chat-1", subagent_tasks: [] },
     ]);
+  });
+
+  it("hydrates saved child task state on attachment and broadcasts later updates", async () => {
+    const channel = new WebSocketChannel({}, new MessageBus(), { modelSelectionResolver: () => null });
+    const ws = connection();
+    const task = { taskId: "child-1", parentTurnId: "turn-1", label: "Inspect", state: "interrupted",
+      startedAt: "2026-12-15T08:00:00Z", updatedAt: "2026-12-15T08:00:00Z" };
+    channel.sessionManager = { readSessionFile: () => ({ metadata: { subagentTasks: [task] } }) };
+    await channel.dispatchEnvelope(ws, "client-1", { type: "attach", chat_id: "chat-1" });
+    expect(ws.send.mock.calls.map(([raw]) => JSON.parse(raw))).toContainEqual({
+      event: "subagent_state", chat_id: "chat-1", subagent_tasks: [task],
+    });
+    await channel.send(new OutboundMessage({ channel: "websocket", chatId: "chat-1", content: "",
+      metadata: { subagentStateSync: true, subagentTasks: [{ ...task, state: "running" }] } }));
+    expect(JSON.parse(ws.send.mock.calls.at(-1)![0])).toMatchObject({
+      event: "subagent_state", subagent_tasks: [{ state: "running" }],
+    });
   });
 
   it("continues subscription hydration when an earlier subscriber has disconnected", async () => {
@@ -2644,6 +2665,7 @@ describe("WebSocket channel", () => {
           updated_at: goalState.updatedAt,
         },
       },
+      { event: "subagent_state", chat_id: "chat-1", subagent_tasks: [] },
     ]);
     expect(channel.subscriptions.get("chat-1")?.has(stale)).toBe(false);
   });

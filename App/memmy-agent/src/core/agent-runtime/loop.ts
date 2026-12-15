@@ -955,6 +955,20 @@ export class AgentLoop {
       },
     );
     this.subagents = new SubagentManager({
+      stateDir: path.join(this.sessions.root, "subagents"),
+      onStateChange: (parentKey, records) => {
+        const parent = this.sessions.get(parentKey);
+        if (!parent) return;
+        const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt }) =>
+          ({ taskId, parentTurnId, label, state, startedAt, updatedAt }));
+        parent.metadata.subagentTasks = tasks;
+        this.sessions.save(parent);
+        const route = records.at(-1);
+        if (route?.channel === "websocket") void this.bus.publishOutbound(new OutboundMessage({
+          channel: route.channel, chatId: route.chatId, content: "",
+          metadata: { subagentStateSync: true, subagentTasks: tasks },
+        })).catch(error => console.warn("Unable to publish subagent state", error));
+      },
       provider: this.provider,
       workspace: this.workspace,
       bus: this.bus,
@@ -1151,6 +1165,7 @@ export class AgentLoop {
       get maxConcurrentSubagents() {
         return manager.maxConcurrentSubagents;
       },
+      listTasks: (key: string) => manager.listTasks(key),
       getRunningCount: () => manager.getRunningCount(),
       getRunningCountBySession: (key: string) => manager.getRunningCountBySession(key),
       spawn: (input: Record<string, any>) => manager.spawn({
@@ -2824,6 +2839,8 @@ export class AgentLoop {
   }
 
   private pendingUserMessage(msg: InboundMessage): Record<string, any> | null {
+    const taskId = msg.metadata?.subagentTaskId;
+    if (msg.senderId === "subagent" && taskId && this.subagents.store.get(taskId)?.consumed) return null;
     const content = msg.content;
     const media = msg.media ?? [];
     const hasText = typeof content === "string" && content.trim().length > 0;
@@ -3916,6 +3933,16 @@ export class AgentLoop {
     const taskPlanContinuation = createTaskPlanContinuation(() => activeSessionKey
       ? this.taskPlanRuntime.get(activeSessionKey) : null);
     const requestIndex = initialMessages.length - 1;
+    const stagedReports = new Set<string>();
+    const pendingReports = (limit: number) => {
+      if (!activeSessionKey) return [];
+      return this.subagents.pendingResults(activeSessionKey).filter(record => !stagedReports.has(record.taskId)).slice(0, limit)
+        .map(record => {
+          stagedReports.add(record.taskId);
+          return { role: "user", content: record.report!, internal_context: "runtime_notification" };
+        });
+    };
+    initialMessages = [...initialMessages, ...pendingReports(3)];
     const originalRequestContent = structuredClone(initialMessages[requestIndex]?.content);
     const turnMemory: { snapshot: MemmyMemoryReplaySnapshot | null } = { snapshot: null };
     const deliveryKey = session?.key ?? null;
@@ -3969,17 +3996,30 @@ export class AgentLoop {
         abortSignal,
         hook,
         concurrentTools: true,
-        injectionCallback: ({ limit = 3 } = {}) => this.drainPendingQueue(pendingQueue, limit, session?.key ?? sessionKey, msg => {
-          if (!msg.internal && msg.channel !== "system") outputLocation.addUserText(msg.content);
-          const scope = billingScope.getStore();
-          const next = inboundBillingTurn(msg, activeSessionKey ?? msg.sessionKey);
-          if (scope && next) scope.turn = next;
-          const request = computerUseRequestContext(msg, turnId);
-          // A real user steer replaces the blocked/approved message scope.
-          // Automatic subagent notices never confer a new user authorization.
-          if (request.metadata.computerUseInteractive === true) loopHook.updateRequestContext(
-            msg.channel, msg.chatId, request.messageId, request.metadata, activeSessionKey);
-        }),
+        onModelRequestSucceeded: messages => {
+          if (activeSessionKey) {
+            try { this.subagents.acknowledgeResults(activeSessionKey, messages); }
+            catch (error) { console.warn("Subagent consumption receipt was not saved; retaining reports", error); }
+          }
+        },
+        injectionCallback: async ({ limit = 3 } = {}) => {
+          const injected = await this.drainPendingQueue(pendingQueue, limit, session?.key ?? sessionKey, msg => {
+            if (!msg.internal && msg.channel !== "system") outputLocation.addUserText(msg.content);
+            const scope = billingScope.getStore();
+            const next = inboundBillingTurn(msg, activeSessionKey ?? msg.sessionKey);
+            if (scope && next) scope.turn = next;
+            const request = computerUseRequestContext(msg, turnId);
+            // A real user steer replaces the blocked/approved message scope.
+            // Automatic subagent notices never confer a new user authorization.
+            if (!msg.internal && msg.channel !== "system" && msg.senderId !== "subagent" && msg.role === "user") {
+              loopHook.updateRequestContext(msg.channel, msg.chatId, request.messageId, request.metadata, activeSessionKey);
+            }
+          });
+          for (const record of activeSessionKey ? this.subagents.pendingResults(activeSessionKey) : []) {
+            if (injected.some(message => typeof message.content === "string" && message.content.includes(record.report!))) stagedReports.add(record.taskId);
+          }
+          return [...injected, ...pendingReports(Math.max(0, limit - injected.length))];
+        },
         internalTurnContext,
         actualModelContext: modelSelection ? persistedModelSelection(modelSelection) : null,
         memoryContextCallback: (ownerTurnId, content) => {
@@ -5011,6 +5051,7 @@ export class AgentLoop {
     if (message.channel === "system") {
       let owner;
       if (message.senderId === "subagent" && message.metadata?.injectedEvent === "subagentResult") {
+        if (this.subagents.store.get(message.metadata.subagentTaskId)?.consumed) return null;
         owner = message.subagentBillingTurn ?? findSavedBillingTurn(
           this.sessions.get(sessionKey ?? this.effectiveSessionKey(message))?.messages, message.metadata.subagentBillingTurnId);
       }
@@ -5201,6 +5242,7 @@ export class AgentLoop {
       await this.goalRuntime.drainSessionDeletion(sessionKey);
       void this.memmyMemoryIntegration.closeSession?.(sessionKey, "deleted").catch(() => undefined);
       const result = await this.withSessionTurnBarrier(sessionKey, operation);
+      this.subagents.store.deleteByParent(sessionKey);
       this.scheduledGoalSessions.delete(sessionKey);
       this.lastUsageBySession.delete(sessionKey);
       return result;
@@ -5741,6 +5783,7 @@ export class AgentLoop {
     await this.recoverGoalWork();
     this.reportStartupStage("goals-recovered", startedAt);
     if (!this.running || this.runtimeToolsClosed) return;
+    await this.subagents.replayPendingResults(key => Boolean(this.sessions.get(key)));
     this.messageLoopReady = true;
     this.reportStartupStage("message-loop-ready", startedAt);
     while (this.running) {

@@ -1380,6 +1380,14 @@ export class WebSocketChannel extends BaseChannel {
     await this.sendGoalState(chatId, blob);
   }
 
+  async maybePushSubagentState(chatId: string): Promise<void> {
+    const sessionKey = this.canonicalSessionKeyForChatId(chatId);
+    if (!sessionKey) return;
+    const row = this.readSessionFile(sessionKey);
+    await this.broadcast(chatId, { event: "subagent_state", chat_id: chatId,
+      subagent_tasks: Array.isArray(row?.metadata?.subagentTasks) ? row.metadata.subagentTasks : [] });
+  }
+
   async maybePushTaskPlanState(chatId: string): Promise<void> {
     if (!this.sessionManager) return;
     const sessionKey = this.canonicalSessionKeyForChatId(chatId);
@@ -1461,6 +1469,7 @@ export class WebSocketChannel extends BaseChannel {
   async hydrateAfterSubscribe(chatId: string): Promise<void> {
     await this.maybePushActiveGoalState(chatId);
     await this.maybePushTaskPlanState(chatId);
+    await this.maybePushSubagentState(chatId);
     await this.maybePushTurnRunWallClock(chatId);
   }
 
@@ -5090,6 +5099,7 @@ export class WebSocketChannel extends BaseChannel {
       await this.sendWebuiQueueSnapshot(connection, chatId);
       await this.maybePushActiveGoalState(chatId);
     await this.maybePushTaskPlanState(chatId);
+    await this.maybePushSubagentState(chatId);
       return;
     }
     if (type === "status") {
@@ -5672,6 +5682,11 @@ export class WebSocketChannel extends BaseChannel {
           ? message.metadata.goalState
           : goalStateWsBlob(),
       );
+      return;
+    }
+    if (message.metadata?.subagentStateSync) {
+      await this.broadcast(message.chatId, { event: "subagent_state", chat_id: message.chatId,
+        subagent_tasks: message.metadata.subagentTasks });
       return;
     }
     if (message.metadata?.taskPlanStateSync) {
