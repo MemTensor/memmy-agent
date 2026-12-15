@@ -14,6 +14,7 @@ export const MEMORY_LAYER_PATHS = Object.freeze({
   memoryTokenBudget: "/api/v1/admin/memory-token-budget",
   exportBundle: "/api/v1/admin/export",
   clearAllData: "/api/v1/admin/data",
+  desktopTaskId: "/api/v1/project-memory/task-id",
   openSession: "/api/v1/sessions/open",
   closeSession: "/api/v1/sessions/:sessionId/close",
   startTurn: "/api/v1/turns/start",

@@ -101,6 +101,7 @@ export const API_ROUTES = [
   "POST /api/v1/source-turns/complete",
   "POST /api/v1/memory/search",
   "POST /api/v1/project-memory/item",
+  "POST /api/v1/project-memory/task-id",
   "POST /api/v1/project-memory/compacted",
   "POST /api/v1/models/embedding/infer",
   "GET /api/v1/memory/recalls/:queryId",
@@ -1042,6 +1043,14 @@ async function routeRequest(
       (result) => ({ hit_count: hitCountFromSearchResponse(result) }),
     );
     return publicSearchResponse(mixed);
+  }
+
+  if (method === "POST" && path === "/api/v1/project-memory/task-id") {
+    requireMemoryRead(principal);
+    if (!projects) throw new MemoryServiceError("forbidden", "Local session required");
+    const input = asObject(body, "project-memory.task-id");
+    requireStringField(input, "sessionId", "project-memory.task-id");
+    return { taskId: service.desktopTaskId(input.sessionId as string) };
   }
 
   if (method === "POST" && path === "/api/v1/project-memory/compacted") {

@@ -397,6 +397,16 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
         ? readCollaborationWorkspaces(collaborationProjectsDir, account.accountId)
         : new Map();
     });
+    services.projectMemory.setTaskAccess(async (project, credential, session) => {
+      if (getCollabAccount()?.credential !== credential) throw new Error("Collaboration account changed");
+      const id = session.source === "memmy"
+        ? session.conversation_id.replace(/^memmy:/u, "")
+        : await memoryClient.desktopTaskId?.(session.conversation_id.replace(/^memmy-agent:/u, ""));
+      // A non-desktop source has no task switch and continues to use the workspace binding.
+      if (!id) return true;
+      const state = await collab.getTaskSharing(project, id);
+      return state.shared || state.shareMode === "project_info";
+    });
     const linkedProjectMemory = new LinkedProjectMemory({
       db: appStateStore.db,
       memory: services.projectMemory,

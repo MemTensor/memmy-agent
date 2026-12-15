@@ -540,16 +540,18 @@ interface SyncedSession {
   claudeTranscriptRevision?: number;
 }
 
+export type TaskShareMode = "project_info" | "full_task";
+
 interface StoredLinks extends CollabLinks {
   projectId: string;
   accountId: string;
   /** The local Memmy project bound to this online project, once the person created it. */
   localProjectId: string | null;
-  /**
-   * Memmy tasks the person chose to share with the project, by conversation id. Sharing is per task and off by
-   * default: a task of the bound project reaches the cloud only when it is listed here, or was uploaded before
-   * this list existed (`synced`).
-   */
+  /** New three-state sharing choices, keyed by Memmy conversation id. Missing entries retain legacy behavior. */
+  taskModes: Record<string, TaskShareMode>;
+  /** Default for newly created tasks in this project; absent on old links means full_task. */
+  defaultTaskMode?: TaskShareMode;
+  /** Full transcripts only. Older desktop versions read this list to decide what to upload. */
   sharedSessions: string[];
   /** Memmy tasks deleted from the project, so the next sync does not upload them again. */
   removedSessions: string[];
@@ -755,19 +757,16 @@ export interface CollabService {
    * The Memmy sessions of the project's local folder, each saying whether the project includes it. Sharing a
    * project uploads only the included ones; the rest stay on this computer.
    */
-  listProjectTasks(projectId: string): Promise<{ tasks: ProjectTaskSession[] }>;
+  listProjectTasks(projectId: string): Promise<{ tasks: ProjectTaskSession[]; defaultTaskMode: TaskShareMode }>;
   /**
    * Saves which of those sessions the project includes and queues what is missing. Unchecked sessions are taken
    * out of the project, both from the cloud and from later uploads.
    */
-  saveProjectTasks(projectId: string, included: readonly string[]): Promise<CollabSyncResult>;
+  saveProjectTasks(projectId: string, included: readonly string[], shareMode?: TaskShareMode): Promise<CollabSyncResult>;
   /** Whether a Memmy task is shared in this project; the switch next to the input shows the current state from it. */
   getTaskSharing(projectId: string, conversationId: string): Promise<TaskSharing>;
-  /**
-   * Turn sharing for a Memmy task on or off. Turning it on queues an upload (a task that was just created and has
-   * no rounds yet waits for its first message); turning it off deletes the cloud copy and keeps the local task.
-   */
-  setTaskSharing(projectId: string, conversationId: string, shared: boolean): Promise<TaskSharing & { started: number }>;
+  /** The legacy boolean route is retained; optional shareMode is the new three-state extension. */
+  setTaskSharing(projectId: string, conversationId: string, shared: boolean, shareMode?: TaskShareMode): Promise<TaskSharing & { started: number }>;
   /**
    * Shares the Memmy task in progress with the collaboration project it belongs to, for `memmy-project session
    * share`. When sharing is not on for the project, or the task belongs to no project, only the message to show
@@ -897,8 +896,10 @@ export interface ProjectTaskSession {
   lastQuestion: string;
   updatedAt: string;
   turnCount: number;
-  /** Included in the project, so it is (or will be) on the board. */
+  /** Selected for project information or full task sharing. */
   included: boolean;
+  /** How the task participates; old callers only use `included` and `synced`. */
+  shareMode?: TaskShareMode;
   /** Already uploaded at least once. */
   synced: boolean;
   /**
@@ -908,9 +909,12 @@ export interface ProjectTaskSession {
   archived: boolean;
 }
 
-/** The share state of a Memmy task in that project; `synced` means the cloud already holds a copy of it. */
+/** The share state of a Memmy task in that project; `shared` stays for old clients. */
 export interface TaskSharing {
+  /** Legacy Boolean: true only when a complete task is shared. */
   shared: boolean;
+  /** Without a mode, the legacy shared flag determines participation. */
+  shareMode?: TaskShareMode;
   synced: boolean;
 }
 
@@ -941,10 +945,22 @@ export function linkedSessionKeys(links: CollabLinks, candidates: readonly LinkC
  * Whether a Memmy task is shared with this project: tasks you turned on manually and those uploaded before
  * this version both count. Deleted tasks are no longer shared even if they were uploaded before.
  */
-export function isTaskShared(stored: Pick<StoredLinks, "removedSessions" | "sharedSessions" | "synced">, conversationId: string): boolean {
-  if (stored.removedSessions.includes(conversationId)) return false;
-  return stored.sharedSessions.includes(conversationId)
-    || Boolean(stored.synced[sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId })]);
+export function taskShareMode(stored: Pick<StoredLinks, "removedSessions" | "sharedSessions" | "synced" | "taskModes">, conversationId: string): TaskShareMode | null {
+  if (stored.removedSessions.includes(conversationId)) return null;
+  const explicit = stored.taskModes?.[conversationId];
+  if (explicit === "project_info" || explicit === "full_task") return explicit;
+  // A legacy shared task was always visible in full, including when the mode file did not exist yet.
+  if (stored.sharedSessions.includes(conversationId)
+    || Boolean(stored.synced[sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId })])) return "full_task";
+  return null;
+}
+
+export function isTaskShared(stored: Pick<StoredLinks, "removedSessions" | "sharedSessions" | "synced" | "taskModes">, conversationId: string): boolean {
+  return taskShareMode(stored, conversationId) !== null;
+}
+
+function taskModeSharesFullTask(stored: Pick<StoredLinks, "removedSessions" | "sharedSessions" | "synced" | "taskModes">, conversationId: string): boolean {
+  return taskShareMode(stored, conversationId) === "full_task";
 }
 
 /**
@@ -1291,33 +1307,71 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
   /** The share state of one task in the project, read by the switch next to the input. */
   function taskSharingOf(stored: StoredLinks, conversationId: string): TaskSharing {
+    const mode = taskShareMode(stored, conversationId);
     return {
-      shared: isTaskShared(stored, conversationId),
+      // Keep the old field stable: only a complete task was `shared` in the old contract.
+      shared: mode === "full_task",
+      ...(mode && stored.taskModes[conversationId] ? { shareMode: mode } : {}),
       synced: Boolean(stored.synced[sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId })])
     };
   }
 
-  /**
-   * Turn sharing for a Memmy task on or off. Turning it on only changes the local list and queues an upload: the
-   * file does not exist yet for a task that was just created and has no rounds, so it is uploaded once the next
-   * message writes it. Turning it off also deletes the cloud copy.
-   */
+  // Keep the legacy upload list limited to full tasks. A board removal never deletes memory sources.
+  async function saveTaskChoices(stored: StoredLinks, choices: Map<string, TaskShareMode | null>): Promise<number> {
+    const listing = createListingReader(stored.projectId);
+    const full = new Set(stored.sharedSessions);
+    const excluded = new Set(stored.removedSessions);
+    function apply(id: string, mode: TaskShareMode | null) {
+      if (mode === "full_task") full.add(id);
+      else full.delete(id);
+      if (mode === null) excluded.add(id);
+      else excluded.delete(id);
+      if (mode === "project_info") stored.taskModes[id] = mode;
+      else delete stored.taskModes[id];
+    }
+    function updateLists() {
+      stored.sharedSessions = [...full];
+      stored.removedSessions = [...excluded];
+    }
+
+    let removed = 0;
+    const pending = new Map<string, TaskShareMode | null>();
+    for (const [id, mode] of choices) {
+      const key = sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId: id });
+      const synced = stored.synced[key];
+      if (mode === "full_task" || !synced) {
+        pending.set(id, mode);
+        continue;
+      }
+      if (requireAccount().accountId !== stored.accountId) throw new CollabError("unauthorized", "账号已切换");
+      await deleteCloudSession(stored.projectId, synced.cloudSessionId, listing);
+      delete stored.synced[key];
+      apply(id, mode);
+      // Persist each removal before the next network call. New shares wait until all deletes succeed.
+      updateLists();
+      await writeLinks(stored);
+      removed++;
+    }
+    for (const [id, mode] of pending) apply(id, mode);
+    updateLists();
+    return removed;
+  }
+
+  /** A new draft may not have a session file yet. Its first message uses this saved choice. */
   function applyTaskSharing(
     projectId: string,
     accountId: string,
     conversationId: string,
-    shared: boolean
+    shared: boolean,
+    requestedMode?: TaskShareMode
   ): Promise<TaskSharing & { started: number }> {
-    return exclusive(async () => {
+    const save = () => exclusive(async () => {
       const stored = await readLinks(projectId, accountId);
       const localProjectId = stored.localProjectId;
       if (!localProjectId) throw new CollabError("not_found", "这个项目里没有这条任务");
 
       const tasks = await listMemmyTaskSessions(localProjectId);
-      const key = sessionKey({ sourceId: MEMMY_SOURCE_ID, conversationId });
       if (!tasks.some((task) => task.conversationId === conversationId)) {
-        // The first message may write the session after the directory listing. Include it in this upload if it
-        // belongs to the project. If it has not been written yet, keep the choice for the next sync.
         const records = await readSessionRecords(join(agentSessionsDir, `websocket_${conversationId}.jsonl`));
         if (records && (records.projectId !== localProjectId || records.conversationId !== conversationId)) {
           throw new CollabError("not_found", "这个项目里没有这条任务");
@@ -1325,28 +1379,19 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         if (records) tasks.push(toMemmyTaskSession(records));
       }
 
-      if (shared) {
-        if (!stored.sharedSessions.includes(conversationId)) stored.sharedSessions.push(conversationId);
-        stored.removedSessions = stored.removedSessions.filter((id) => id !== conversationId);
-        const pending = sessionsToUpload(stored, tasks);
-        await writeLinks(stored);
-        if (!pending.length) return { ...taskSharingOf(stored, conversationId), started: 0 };
+      const before = taskShareMode(stored, conversationId);
+      const mode = shared ? requestedMode ?? before ?? stored.defaultTaskMode ?? "full_task" : null;
+      await saveTaskChoices(stored, new Map([[conversationId, mode]]));
+      await writeLinks(stored);
+      const pending = mode === "full_task" ? sessionsToUpload(stored, tasks) : [];
+      if (pending.length) {
         syncProgress.set(projectId, { running: true, total: pending.length, completed: 0, failed: 0 });
         enqueueUpload(projectId, () => runUpload(projectId, accountId));
-        return { ...taskSharingOf(stored, conversationId), started: pending.length };
       }
-
-      stored.sharedSessions = stored.sharedSessions.filter((id) => id !== conversationId);
-      const synced = stored.synced[key];
-      if (synced) {
-        await deleteCloudSession(projectId, synced.cloudSessionId, createListingReader(projectId));
-        delete stored.synced[key];
-        // Remember this cancellation, otherwise the next sync uploads it again as a shared task.
-        if (!stored.removedSessions.includes(conversationId)) stored.removedSessions.push(conversationId);
-      }
-      await writeLinks(stored);
-      return { ...taskSharingOf(stored, conversationId), started: 0 };
+      return { ...taskSharingOf(stored, conversationId), started: pending.length };
     });
+    // Let a pending upload finish recording its cloud ID before removing that board copy.
+    return !shared || requestedMode === "project_info" ? writeProjectSessions(projectId, save) : save();
   }
 
   /**
@@ -1357,7 +1402,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
   function sessionsToUpload(stored: StoredLinks, local: readonly LocalAgentSession[]): LocalAgentSession[] {
     const covered = linkedSessionKeys(stored, linkCandidates(stored, local));
     const inScope = local.filter((session) => session.sourceId === MEMMY_SOURCE_ID
-      ? isTaskShared(stored, session.conversationId)
+      ? taskModeSharesFullTask(stored, session.conversationId)
       : covered.has(sessionKey(session)));
     return inScope
       // Sessions that survive only compressed are included: the body is decompressed on demand before the upload (see
@@ -1430,7 +1475,11 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     if (!Object.keys(synced).length) return;
     await exclusive(async () => {
       const latest = await readLinks(projectId, accountId);
-      Object.assign(latest.synced, synced);
+      for (const [key, entry] of Object.entries(synced)) {
+        const { sourceId, conversationId } = parseSessionKey(key);
+        if (sourceId === MEMMY_SOURCE_ID && !taskModeSharesFullTask(latest, conversationId)) continue;
+        latest.synced[key] = entry;
+      }
       await writeLinks(latest);
     });
   }
@@ -1653,7 +1702,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       timeoutMs: UPLOAD_TIMEOUT_MS,
       body: { sessions: [{ source, sourceSessionId, title, lastActiveAt, turns }] }
     });
-    return text(record(list(data.sessions)[0]).id);
+    const id = text(record(list(data.sessions)[0]).id);
+    if (!id) throw new CollabError("not_found", "云端未共享该任务。");
+    return id;
   }
 
   /**
@@ -1728,8 +1779,10 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       for (const [key, synced] of entries) {
         const { sourceId, conversationId } = parseSessionKey(key);
         delete stored.synced[key];
-        if (sourceId === MEMMY_SOURCE_ID && !stored.removedSessions.includes(conversationId)) {
-          stored.removedSessions.push(conversationId);
+        if (sourceId === MEMMY_SOURCE_ID) {
+          stored.sharedSessions = stored.sharedSessions.filter(id => id !== conversationId);
+          delete stored.taskModes[conversationId];
+          if (!stored.removedSessions.includes(conversationId)) stored.removedSessions.push(conversationId);
         }
         const group = stored.groups.find((link) => link.sourceId === sourceId && link.groupId === synced.groupId);
         if (group && !group.excluded.includes(conversationId)) group.excluded.push(conversationId);
@@ -1747,7 +1800,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     // Links saved by another account on this computer are not this person's.
     return stored && stored.projectId === projectId && stored.accountId === accountId
       ? stored
-      : { projectId, accountId, localProjectId: null, sharedSessions: [], removedSessions: [], workingDirectory: null, directoryChosen: false, groups: [], sessions: [], synced: {} };
+      : { projectId, accountId, localProjectId: null, taskModes: {}, sharedSessions: [], removedSessions: [], workingDirectory: null, directoryChosen: false, groups: [], sessions: [], synced: {} };
   }
 
   async function readAllLinks(accountId: string): Promise<StoredLinks[]> {
@@ -1813,6 +1866,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     stored.groups = [];
     stored.sessions = [];
     stored.synced = {};
+    stored.taskModes = {};
+    delete stored.defaultTaskMode;
     stored.sharedSessions = [];
     stored.removedSessions = [];
     await exclusive(() => writeLinks(stored)).catch((error: unknown) => {
@@ -2599,13 +2654,14 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
 
     async getTaskSharing(projectId, conversationId) {
       const account = requireAccount();
-      const stored = await readLinks(projectId, account.accountId);
+      // A fast first turn may complete while its draft is still saving the sharing choice.
+      const stored = await exclusive(() => readLinks(projectId, account.accountId));
       return taskSharingOf(stored, conversationId);
     },
 
-    setTaskSharing(projectId, conversationId, shared) {
+    setTaskSharing(projectId, conversationId, shared, shareMode) {
       const account = requireAccount();
-      return applyTaskSharing(projectId, account.accountId, conversationId, shared);
+      return applyTaskSharing(projectId, account.accountId, conversationId, shared, shareMode);
     },
 
     async listProjectTasks(projectId) {
@@ -2616,6 +2672,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       // statistics still count every task in the project.
       const sidebar = await readSidebarTaskView();
       return {
+        defaultTaskMode: stored.defaultTaskMode ?? "full_task",
         tasks: [...tasks]
           .sort((left, right) => (right.updatedAt ?? "").localeCompare(left.updatedAt ?? ""))
           .map((task) => ({
@@ -2628,56 +2685,32 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
             // Only tasks you turned sharing on for (including those on by default at creation) or that were uploaded
             // before this version count; unrecorded ones do not.
             included: isTaskShared(stored, task.conversationId),
+            shareMode: taskShareMode(stored, task.conversationId) ?? undefined,
             synced: Boolean(stored.synced[sessionKey(task)]),
             archived: sidebar.archived.has(task.conversationId)
           }))
       };
     },
 
-    saveProjectTasks(projectId, included) {
+    saveProjectTasks(projectId, included, shareMode) {
       const account = requireAccount();
-      return exclusive(async () => {
+      return writeProjectSessions(projectId, () => exclusive(async () => {
         const stored = await readLinks(projectId, account.accountId);
         const tasks = await projectTaskSessions(stored);
-        // Archived tasks do not appear in the dialog and therefore are not in the selection: saving treats them as
-        // unchanged,
-        // deleting no cloud copy and leaving the share list alone — archiving is a local view and changing
-        // it must not remove a task on the other side.
         const sidebar = await readSidebarTaskView();
-        const isArchived = (conversationId: string) => sidebar.archived.has(conversationId);
-        const shown = tasks.filter((task) => !isArchived(task.conversationId));
         const keep = new Set(included);
-        const onDisk = new Set(tasks.map((task) => task.conversationId));
-        // Exclusions for sessions that are gone stay as they were; the ones here follow this selection.
-        const nextRemovedSessions = [
-          ...stored.removedSessions.filter((conversationId) => !onDisk.has(conversationId) || isArchived(conversationId)),
-          ...shown.filter((task) => !keep.has(task.conversationId)).map((task) => task.conversationId)
-        ];
-
-        let removed = 0;
-        const listing = createListingReader(projectId);
-        for (const task of shown) {
-          if (keep.has(task.conversationId)) continue;
-          const key = sessionKey(task);
-          const synced = stored.synced[key];
-          if (!synced) continue;
-          await deleteCloudSession(projectId, synced.cloudSessionId, listing);
-          delete stored.synced[key];
-          if (!stored.removedSessions.includes(task.conversationId)) stored.removedSessions.push(task.conversationId);
-          await writeLinks(stored);
-          removed += 1;
+        const choices = new Map<string, TaskShareMode | null>();
+        for (const { conversationId: id } of tasks) {
+          // Archived tasks are not displayed. Do not apply a new default or revoke them on save.
+          if (sidebar.archived.has(id)) continue;
+          const before = taskShareMode(stored, id);
+          const mode = keep.has(id) ? shareMode ?? before ?? stored.defaultTaskMode ?? "full_task" : null;
+          if (before !== mode) choices.set(id, mode);
         }
-
-        stored.removedSessions = nextRemovedSessions;
-        // The selection is the shared list itself: what is checked here is what the project holds.
-        // Archived tasks are not in the selection and stay on the list unchanged (what was shared stays shared).
-        stored.sharedSessions = tasks
-          .filter((task) => keep.has(task.conversationId)
-            || (isArchived(task.conversationId) && stored.sharedSessions.includes(task.conversationId)))
-          .map((task) => task.conversationId);
-        // Saved before any upload, so closing the board or the app never loses the choice.
-        const pending = sessionsToUpload(stored, tasks);
+        const removed = await saveTaskChoices(stored, choices);
+        if (shareMode) stored.defaultTaskMode = shareMode;
         await writeLinks(stored);
+        const pending = sessionsToUpload(stored, tasks);
         if (!pending.length) {
           syncProgress.delete(projectId);
           return { uploaded: 0, removed, failed: 0 };
@@ -2685,7 +2718,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         syncProgress.set(projectId, { running: true, total: pending.length, completed: 0, failed: 0 });
         enqueueUpload(projectId, () => runUpload(projectId, account.accountId));
         return { uploaded: 0, removed, failed: 0, started: pending.length };
-      });
+      }));
     },
 
     async deleteProject(projectId) {
@@ -3117,19 +3150,25 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const name = projects.find((project) => project.id === stored.projectId)?.name ?? "";
       const members = projects.find((project) => project.id === stored.projectId)?.memberCount ?? 0;
       const before = await readLinks(stored.projectId, account.accountId);
-      const wasShared = isTaskShared(before, input.conversationId);
-      if (wasShared === input.shared) {
+      const current = taskShareMode(before, input.conversationId);
+      if (input.shared && current === "project_info") {
+        return { text: `当前任务「${records.title}」已向项目「${name}」共享项目信息，成员可在项目概览中追溯来源。` };
+      }
+      if ((current !== null) === input.shared) {
         return {
           text: input.shared
             ? `当前任务「${records.title}」已经在协作项目「${name}」中共享。`
             : `当前任务「${records.title}」没有在协作项目「${name}」中共享。`
         };
       }
-      await applyTaskSharing(stored.projectId, account.accountId, input.conversationId, input.shared);
+      const result = await applyTaskSharing(stored.projectId, account.accountId, input.conversationId, input.shared);
+      if (result.shareMode === "project_info") {
+        return { text: `已向项目「${name}」共享当前任务「${records.title}」的项目信息，成员可在项目概览中追溯来源。` };
+      }
       return {
         text: input.shared
           ? `已把当前任务「${records.title}」共享给协作项目「${name}」，${members} 位成员可以查看与引用；之后的对话也会继续更新。`
-          : `已停止共享当前任务「${records.title}」：协作项目「${name}」的成员不再看到它，本机任务保留。`
+          : `已停止共享当前任务「${records.title}」：本机任务保留，项目中已同步的信息和来源仍可查看。`
       };
     }
   };
@@ -3581,10 +3620,16 @@ function parseStoredLinks(content: string): StoredLinks | null {
       };
     }
   }
+  const taskModes: StoredLinks["taskModes"] = Object.create(null);
+  for (const [conversationId, mode] of Object.entries(record(raw.taskModes))) {
+    if (mode === "project_info" || mode === "full_task") taskModes[conversationId] = mode;
+  }
   return {
     projectId,
     accountId,
     localProjectId: nullableText(raw.localProjectId),
+    ...(raw.defaultTaskMode === "project_info" || raw.defaultTaskMode === "full_task" ? { defaultTaskMode: raw.defaultTaskMode } : {}),
+    taskModes,
     sharedSessions: list(raw.sharedSessions).filter((id): id is string => typeof id === "string"),
     removedSessions: list(raw.removedSessions).filter((id): id is string => typeof id === "string"),
     workingDirectory: nullableText(raw.workingDirectory),

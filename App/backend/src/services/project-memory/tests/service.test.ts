@@ -41,6 +41,30 @@ afterEach(async () => { await app.close(); db.close(); });
 const post = (path: string, body: object) => app.inject({ method: "POST", url: "/api/project-memory/" + path, headers: { "x-memmy-local-token": "local" }, payload: body });
 const bind = (id: string, paths = ["/work/repo"], workspaces: string[] = []) => svc.scope.replace(account!, id, workspaces, paths);
 
+it("checks native task sharing before writes and again before retrying a queued turn", async () => {
+  bind("A");
+  const session = { ...origin, source: "memmy-agent", conversation_id: "session_1" };
+  let included = false;
+  const access = vi.fn(async () => included);
+  svc.setTaskAccess(access);
+  await post("search", { ...query, ...session });
+  gateway.mockClear();
+  expect((await post("add", { ...add, ...session })).json()).toEqual({ submissions: [] });
+  expect(gateway).not.toHaveBeenCalled();
+  included = true;
+  gateway.mockRejectedValueOnce(new Error("offline"));
+  await post("add", { ...add, ...session });
+  expect(gateway).toHaveBeenCalledWith("bearer-alice", "POST", "add", expect.objectContaining({
+    source: "memmy-agent", conversation_id: "memmy-agent:session_1"
+  }));
+  expect(gateway.mock.calls[0]![3]).not.toHaveProperty("memmy_task_id");
+  included = false;
+  db.exec("UPDATE project_memory_submissions SET retry_at=0");
+  await svc.retryPending();
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(db.prepare("SELECT request FROM project_memory_submissions").get()?.request).toBeNull();
+});
+
 it("reads source messages through the authenticated project gateway", async () => {
   const scope = { project_id: "A", conversation_id: "canonical-source-key" };
   const data = { message_detail_list: [{ role: "assistant", content: "Source message" }] };
@@ -52,7 +76,7 @@ it("reads source messages through the authenticated project gateway", async () =
   const result = await post("get/message", scope);
   expect(result.statusCode).toBe(200);
   expect(result.json()).toEqual(data);
-  expect(gateway).toHaveBeenCalledWith("bearer-alice", "POST", "get/message", { ...scope, message_limit_number: 50 });
+  expect(gateway).toHaveBeenCalledWith("bearer-alice", "POST", "get/message", { ...scope, message_limit_number: 200 });
 
   gateway.mockRejectedValueOnce(Object.assign(new Error("Forbidden"), { code: "forbidden" }));
   expect((await post("get/message", scope)).statusCode).toBe(403);

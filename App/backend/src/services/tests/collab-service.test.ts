@@ -1125,6 +1125,81 @@ describe("collab service", () => {
     expect((await svc.listProjectTasks("p-9")).tasks.every((task) => !task.included)).toBe(true);
   });
 
+  it("shares information without a board upload and removes only the full copy on downgrade", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-task-mode-"));
+    roots.push(root);
+    const agentSessionsDir = join(root, "sessions");
+    mkdirSync(agentSessionsDir);
+    const options = { agentSessionsDir, projectsDir: join(root, "projects") };
+    let fail = true;
+    const { fetcher, calls } = fakeFetch({
+      "PUT /api/collab/projects/p-9/sessions": () => ({ code: 0, data: { sessions: [{ id: "cloud-a" }] } }),
+      "DELETE /api/collab/projects/p-9/sessions/cloud-a": () => fail
+        ? { code: 503, message: "offline" } : { code: 0, data: null },
+      "GET /api/collab/projects": () => ({ code: 0, data: { projects: [{ id: "p-9", name: "Team", memberCount: 3 }] } })
+    });
+    let svc = service(fetcher, options);
+    await svc.bindLocalProject("p-9", "local-9");
+    calls.length = 0;
+    await svc.saveProjectTasks("p-9", [], "project_info");
+    svc = service(fetcher, options);
+    expect((await svc.listProjectTasks("p-9")).defaultTaskMode).toBe("project_info");
+    expect(await svc.setTaskSharing("p-9", "a", true)).toMatchObject({
+      shared: false, shareMode: "project_info", synced: false, started: 0
+    });
+    writeMemmyTask(agentSessionsDir, "a", "local-9", "示例", [
+      { role: "user", content: "原文", timestamp: "2026-10-22T05:00:00.000Z" }
+    ]);
+    expect(await svc.syncProjectTasks("p-9")).toMatchObject({ uploaded: 0 });
+    expect(calls).toEqual([]);
+    expect((await svc.shareCurrentTask({ conversationId: "a", shared: true })).text).toContain("追溯来源");
+    await svc.saveProjectTasks("p-9", ["a"], "full_task");
+    await waitForUploads(svc, "p-9");
+    expect(uploadedIds(calls)).toEqual(["a"]);
+    await expect(svc.saveProjectTasks("p-9", ["a"], "project_info")).rejects.toThrow("offline");
+    expect(await svc.getTaskSharing("p-9", "a")).toMatchObject({ shared: true, synced: true });
+    fail = false;
+    expect(await svc.saveProjectTasks("p-9", ["a"], "project_info")).toMatchObject({ removed: 1 });
+    expect(calls.at(-1)).toMatchObject({ method: "DELETE", url: expect.stringMatching(/sessions\/cloud-a$/) });
+    expect(await svc.getTaskSharing("p-9", "a")).toEqual({ shared: false, synced: false, shareMode: "project_info" });
+    const links = JSON.parse(readFileSync(join(root, "projects", "p-9", "links.json"), "utf8"));
+    expect(links.sharedSessions).toEqual([]);
+    expect(links.synced).toEqual({});
+    calls.length = 0;
+    await svc.saveProjectTasks("p-9", [], "project_info");
+    expect(await svc.getTaskSharing("p-9", "a")).toEqual({ shared: false, synced: false });
+    expect((await svc.setTaskSharing("p-9", "a", true)).shareMode).toBe("project_info");
+    expect(calls).toEqual([]);
+  });
+
+  it("waits for an in-flight upload before withdrawing its board copy", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memmy-in-flight-"));
+    roots.push(root);
+    const agentSessionsDir = join(root, "sessions");
+    mkdirSync(agentSessionsDir);
+    writeMemmyTask(agentSessionsDir, "a", "local-9", "示例", [
+      { role: "user", content: "原文", timestamp: "2026-10-22T05:00:00.000Z" }
+    ]);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const { fetcher, calls } = fakeFetch({
+      "PUT /api/collab/projects/p-9/sessions": async () => {
+        await pending;
+        return { code: 0, data: { sessions: [{ id: "cloud-a" }] } };
+      },
+      "DELETE /api/collab/projects/p-9/sessions/cloud-a": () => ({ code: 0, data: null })
+    });
+    const svc = service(fetcher, { projectsDir: join(root, "projects"), agentSessionsDir });
+    await svc.bindLocalProject("p-9", "local-9");
+    await svc.setTaskSharing("p-9", "a", true);
+    await vi.waitFor(() => expect(uploadedIds(calls)).toEqual(["a"]));
+    const change = svc.setTaskSharing("p-9", "a", true, "project_info");
+    release();
+    expect(await change).toMatchObject({ shared: false, shareMode: "project_info", synced: false });
+    expect(calls.at(-1)?.method).toBe("DELETE");
+    expect(await svc.syncProjectTasks("p-9")).toMatchObject({ uploaded: 0 });
+  });
+
   it("leaves archived tasks out of the sync picker and keeps their sharing untouched", async () => {
     const root = mkdtempSync(join(tmpdir(), "memmy-collab-home-"));
     roots.push(root);

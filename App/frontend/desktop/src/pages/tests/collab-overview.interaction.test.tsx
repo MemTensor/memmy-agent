@@ -174,6 +174,30 @@ describe("the project overview", () => {
     expect(document.activeElement).toBe(decisionButton);
   });
 
+  it.each([50, 200])("opens %i source messages without a shared board task", async (count) => {
+    const topic = makeTopic();
+    const source = { conversation_key: "info-only", source_shared: false, message_id: "m1" };
+    topic.sources = [source];
+    topic.decisions[0]!.sources = [source];
+    const messages = Array.from({ length: count }, (_, i) => ({
+      role: "user", message_id: `m${i}`, content: `来源消息 ${i}`
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/get/message")) {
+        expect(JSON.parse(String(init?.body))).toEqual({ project_id: project.id, conversation_id: "info-only" });
+        return Response.json({ message_detail_list: messages });
+      }
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    await click("查看来源");
+    const reader = document.body.querySelector("[data-collab-reader]")!;
+    expect(reader.textContent).toContain(`来源消息 ${count - 1}`);
+    expect(reader.textContent?.includes("来源会话最多可读 200 条消息")).toBe(count === 200);
+  });
+
   it("shows the whole conversation with the cited turn marked, leaving tool output out", async () => {
     const topic = makeTopic();
     topic.decisions[0]!.sources = [{ conversation_key: "scoped-source-key", message_id: "reply", quote: "仅作摘录" }];

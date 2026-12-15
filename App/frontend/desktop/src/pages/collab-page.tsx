@@ -3181,7 +3181,7 @@ function LocalProjectSessions(props: {
  * Which of the project's own Memmy sessions go to the cloud. A session that already belongs to the project starts
  * checked, so the dialog also works as a way to take one back out.
  */
-function ProjectTaskPickerDialog(props: {
+export function ProjectTaskPickerDialog(props: {
   open: boolean;
   collab: CollabClient | null;
   project: CollabProject;
@@ -3192,6 +3192,7 @@ function ProjectTaskPickerDialog(props: {
   const { t } = useTranslation();
   const [tasks, setTasks] = useState<CollabProjectTask[] | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [shareMode, setShareMode] = useState<"project_info" | "full_task">("full_task");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { collab, open, project } = props;
@@ -3200,14 +3201,16 @@ function ProjectTaskPickerDialog(props: {
     if (!open || !collab) return;
     let cancelled = false;
     setTasks(null);
+    setSelected(new Set());
     setError(null);
-    collab.listProjectTasks(project.id)
-      .then((listing) => {
+    collab.projectTaskSettings(project.id)
+      .then(({ tasks: listing, defaultTaskMode }) => {
         if (cancelled) return;
         // Archived tasks are already collapsed in the sidebar, so the same set is listed here, while the shared list and project stats still count all tasks.
         const visible = listing.filter((task) => !task.archived);
         setTasks(visible);
         setSelected(new Set(visible.filter((task) => task.included).map((task) => task.conversationId)));
+        setShareMode(defaultTaskMode);
       })
       .catch((cause: unknown) => {
         if (!cancelled) setError(messageOf(cause));
@@ -3234,7 +3237,7 @@ function ProjectTaskPickerDialog(props: {
     setBusy(true);
     setError(null);
     try {
-      props.onSaved(await collab.saveProjectTasks(project.id, [...selected]));
+      props.onSaved(await collab.saveProjectTasks(project.id, [...selected], shareMode));
     } catch (cause) {
       setError(messageOf(cause) || t("collab.pick.failed"));
       props.onFailed(messageOf(cause) || t("collab.pick.failed"));
@@ -3247,20 +3250,22 @@ function ProjectTaskPickerDialog(props: {
     <Modal
       open={props.open}
       title={t("collab.tasks.title")}
-      subtitle={t("collab.tasks.subtitle")}
       onClose={props.onClose}
       closeLabel={t("common.close")}
       closeContent={<X size={16} aria-hidden="true" />}
-      className={styles.pickModal}
+      className={`${styles.pickModal} ${styles.taskPicker}`}
       backdropClassName={styles.backdrop}
+      bodyClassName={styles.pickBodyWrap}
+      footerClassName={styles.pickFooter}
       footer={(
         <>
           <span className={styles.tasksCount}>{t("collab.tasks.selected", { count: String(selected.size) })}</span>
           <span className={styles.footerButtons}>
-            <Button variant="ghost" onClick={props.onClose}>{t("collab.cancel")}</Button>
+            <Button variant="ghost" className={styles.pickFooterButton} onClick={props.onClose}>{t("collab.cancel")}</Button>
             <Button
               variant="primary"
-              disabled={busy || tasks === null || count === 0}
+              className={styles.pickFooterButton}
+              disabled={busy || tasks === null}
               onClick={() => void confirm()}
             >
               {t("collab.tasks.confirm")}
@@ -3271,46 +3276,68 @@ function ProjectTaskPickerDialog(props: {
     >
       {tasks === null ? (
         <p className={styles.loading}>{error ?? t("collab.loading")}</p>
-      ) : tasks.length === 0 ? (
-        <p className={styles.tasksEmpty}>{t("collab.tasks.empty")}</p>
       ) : (
-        // One bordered card holds the select-all row and the sessions, so every box sits on the same left edge.
-        <div className={styles.tasksCard}>
-          <label className={styles.tasksAll}>
-            <input
-              type="checkbox"
-              checked={allSelected}
-              onChange={() => setSelected(allSelected ? new Set() : new Set(tasks.map((task) => task.conversationId)))}
-            />
-            <span>{t("collab.tasks.selectAll")}</span>
-          </label>
-          <ul className={styles.tasksList}>
-            {tasks.map((task) => {
-              const summary = readableSummary(task.lastQuestion);
-              return (
-              <li
-                key={task.conversationId}
-                className={`${styles.row} ${styles.rowOpenable}`}
-                onClick={() => toggle(task.conversationId)}
-              >
+        <>
+          <fieldset className={styles.shareModeField} disabled={busy}>
+            <legend>
+              {t("collab.tasks.shareModeTitle")}
+              <InfoHint placement="inline" label={t("collab.tasks.shareModeHelpLabel")} text={t("collab.tasks.shareModeHint")} />
+            </legend>
+            <div className={styles.shareModeOptions}>
+              <label className={`${styles.shareModeOption} ${shareMode === "project_info" ? styles.shareModeOptionSelected : ""}`}>
+                <input type="radio" name="collab-task-share-mode" checked={shareMode === "project_info"} onChange={() => setShareMode("project_info")} />
+                <span><b>{t("collab.tasks.projectInfo")}</b><small>{t("collab.tasks.projectInfoHint")}</small></span>
+              </label>
+              <label className={`${styles.shareModeOption} ${shareMode === "full_task" ? styles.shareModeOptionSelected : ""}`}>
+                <input type="radio" name="collab-task-share-mode" checked={shareMode === "full_task"} onChange={() => setShareMode("full_task")} />
+                <span><b>{t("collab.tasks.fullTask")}</b><small>{t("collab.tasks.fullTaskHint")}</small></span>
+              </label>
+            </div>
+          </fieldset>
+          {tasks.length === 0 ? (
+            <p className={styles.tasksEmpty}>{t("collab.tasks.empty")}</p>
+          ) : (
+            <div className={styles.tasksCard}>
+              <label className={styles.tasksAll}>
                 <input
                   type="checkbox"
-                  className={styles.tasksCheck}
-                  checked={selected.has(task.conversationId)}
-                  onChange={() => toggle(task.conversationId)}
-                  onClick={(event) => event.stopPropagation()}
-                  aria-label={task.title}
+                  disabled={busy}
+                  checked={allSelected}
+                  onChange={() => setSelected(allSelected ? new Set() : new Set(tasks.map((task) => task.conversationId)))}
                 />
-                <div className={styles.rowText}>
-                  <span className={styles.rowTitle}>{task.title}</span>
-                  {summary ? <span className={styles.rowSummary}>{summary}</span> : null}
-                </div>
-                <span className={styles.meta}>{formatSessionTime(task.updatedAt)}</span>
-              </li>
-              );
-            })}
-          </ul>
-        </div>
+                <span>{t("collab.tasks.selectAll")}</span>
+              </label>
+              <ul className={styles.tasksList}>
+                {tasks.map((task) => {
+                  const summary = readableSummary(task.lastQuestion);
+                  return (
+                    <li
+                      key={task.conversationId}
+                      className={`${styles.row} ${styles.rowOpenable}`}
+                      onClick={() => !busy && toggle(task.conversationId)}
+                    >
+                      <input
+                        type="checkbox"
+                        className={styles.tasksCheck}
+                        disabled={busy}
+                        checked={selected.has(task.conversationId)}
+                        onChange={() => toggle(task.conversationId)}
+                        onClick={(event) => event.stopPropagation()}
+                        aria-label={task.title}
+                      />
+                      <div className={styles.rowText}>
+                        <span className={styles.rowTitle}>{task.title}</span>
+                        {summary ? <span className={styles.rowSummary}>{summary}</span> : null}
+                      </div>
+                      <span className={styles.meta}>{formatSessionTime(task.updatedAt)}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+          {error && <p role="alert">{error}</p>}
+        </>
       )}
     </Modal>
   );
@@ -3581,7 +3608,7 @@ export function ProjectBoardSettingsDialog(props: {
         // Count only tasks that are not archived: archived ones are already collapsed in the sidebar and the dialog does not list them,
         // and this ratio has to match the batch shown in the dialog, otherwise it would say "1 / 21" while listing 3.
         const visible = tasks.filter((task) => !task.archived);
-        setTaskStats({ synced: visible.filter((task) => task.synced).length, total: visible.length });
+        setTaskStats({ synced: visible.filter((task) => task.included).length, total: visible.length });
       })
       .catch(() => {
         if (!cancelled) setTaskStats(null);

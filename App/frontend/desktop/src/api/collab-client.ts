@@ -283,15 +283,20 @@ const ProjectTaskSchema = z.object({
   updatedAt: z.string(),
   turnCount: z.number(),
   included: z.boolean(),
+  shareMode: z.enum(["project_info", "full_task"]).optional(),
   synced: z.boolean(),
   // An old backend does not return this field, so a missing value counts as not archived and the dialog lists all
   // tasks as before.
   archived: z.boolean().default(false)
 });
-const ProjectTasksResponseSchema = z.object({ tasks: z.array(ProjectTaskSchema) });
+const ProjectTasksResponseSchema = z.object({
+  tasks: z.array(ProjectTaskSchema),
+  defaultTaskMode: z.enum(["project_info", "full_task"]).default("full_task")
+});
 /** Sharing state of one Memmy task; `started` is the number of tasks queued for upload this time. */
 const TaskSharingSchema = z.object({
   shared: z.boolean(),
+  shareMode: z.enum(["project_info", "full_task"]).optional(),
   synced: z.boolean(),
   started: z.number().nullish().transform((value) => value ?? 0)
 });
@@ -869,12 +874,13 @@ export interface CollabClient {
   /** The Memmy sessions of the project's local folder, each saying whether the project includes it. */
   listProjectTasks(projectId: string): Promise<CollabProjectTask[]>;
   /** Keeps only the listed sessions in the project and queues what is missing. */
-  saveProjectTasks(projectId: string, included: readonly string[]): Promise<CollabSyncResult>;
+  saveProjectTasks(projectId: string, included: readonly string[], shareMode?: "project_info" | "full_task"): Promise<CollabSyncResult>;
   /** Whether one Memmy task is shared in this project, which the switch beside the input box shows. */
   taskSharing(projectId: string, conversationId: string): Promise<CollabTaskSharing>;
+  projectTaskSettings(projectId: string): Promise<z.infer<typeof ProjectTasksResponseSchema>>;
   /** Toggles sharing: turning it on queues an upload, and turning it off deletes the cloud copy while the local
   * task stays. */
-  setTaskSharing(projectId: string, conversationId: string, shared: boolean): Promise<CollabTaskSharing>;
+  setTaskSharing(projectId: string, conversationId: string, shared: boolean, shareMode?: "project_info" | "full_task"): Promise<CollabTaskSharing>;
   getSyncProgress(projectId: string): Promise<CollabSyncProgress>;
   removeSession(projectId: string, sessionId: string): Promise<void>;
   removeSessions(projectId: string, sessionIds: readonly string[]): Promise<z.infer<typeof SessionDeletionSchema>>;
@@ -991,6 +997,11 @@ function toAgentAccessView(result: { granted: boolean; askedInProject: boolean; 
 
 /** Online projects through the desktop's local API, which signs cloud requests with the person's account. */
 export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
+  const projectTaskSettings = (projectId: string) => requestJson({
+    config,
+    path: `/api/collab/projects/${encodeURIComponent(projectId)}/tasks`,
+    schema: ProjectTasksResponseSchema
+  });
   return {
     async listProjects() {
       const result = await requestJson({ config, path: "/api/collab/projects", schema: ProjectsResponseSchema });
@@ -1238,20 +1249,18 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       });
     },
 
+    projectTaskSettings,
+
     async listProjectTasks(projectId) {
-      return (await requestJson({
-        config,
-        path: `/api/collab/projects/${encodeURIComponent(projectId)}/tasks`,
-        schema: ProjectTasksResponseSchema
-      })).tasks;
+      return (await projectTaskSettings(projectId)).tasks;
     },
 
-    async saveProjectTasks(projectId, included) {
+    async saveProjectTasks(projectId, included, shareMode) {
       return requestJson({
         config,
         path: `/api/collab/projects/${encodeURIComponent(projectId)}/tasks`,
         schema: SyncResponseSchema,
-        body: { included },
+        body: { included, ...(shareMode ? { shareMode } : {}) },
         init: { method: "PUT" }
       });
     },
@@ -1264,12 +1273,12 @@ export function createHttpCollabClient(config: RuntimeConfig): CollabClient {
       });
     },
 
-    async setTaskSharing(projectId, conversationId, shared) {
+    async setTaskSharing(projectId, conversationId, shared, shareMode) {
       return requestJson({
         config,
         path: `/api/collab/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(conversationId)}/sharing`,
         schema: TaskSharingSchema,
-        body: { shared },
+        body: { shared, ...(shareMode ? { shareMode } : {}) },
         init: { method: "PUT" }
       });
     },
