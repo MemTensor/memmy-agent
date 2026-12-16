@@ -359,6 +359,10 @@ function formatToolCallTrace(call: any): string | null {
   return `${name}()`;
 }
 
+export function hasTranscriptProgress(text: string, toolEvents: unknown, agentUi: unknown): boolean {
+  return !!text.trim() || (Array.isArray(toolEvents) && toolEvents.length > 0) || agentUi != null;
+}
+
 export function toolTraceLinesFromEvents(events: any): string[] {
   if (!Array.isArray(events)) return [];
   const lines: string[] = [];
@@ -1437,15 +1441,17 @@ export function replayTranscriptToUiMessages(lines: Dict[], options: ReplayTrans
         continue;
       }
       if (kind === "tool_hint" || kind === "progress") {
-        detachOpenAnswerBeforeActivity();
         const structuredEvents = normalizeToolEvents(rec.tool_events);
-        const structured = toolTraceLinesFromEvents(rec.tool_events);
-        const text = rec.text;
-        if (!structuredEvents.length && typeof text === "string" && isLikelyNarrativeProgressText(text)) {
+        const text = typeof rec.text === "string" ? rec.text : "";
+        // Older mirrors recorded empty settlement callbacks between stream_end and the final answer.
+        if (!hasTranscriptProgress(text, structuredEvents, rec.agent_ui)) continue;
+        detachOpenAnswerBeforeActivity();
+        if (!structuredEvents.length && isLikelyNarrativeProgressText(text)) {
           absorbComplete({ content: text }, rec, idx);
           continue;
         }
-        const traceLines = structured.length ? structured : (typeof text === "string" && text ? [text] : []);
+        const structured = toolTraceLinesFromEvents(structuredEvents);
+        const traceLines = structured.length ? structured : (text ? [text] : []);
         if (!traceLines.length) continue;
         const relatedFileEditIndex = structuredEvents.length ? findFileEditTraceIndexForToolEvents(structuredEvents) : null;
         const relatedFileEdit = relatedFileEditIndex !== null ? messages[relatedFileEditIndex] : null;
