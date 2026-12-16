@@ -140,11 +140,27 @@ const MemoryCaptureDiagnosticsSchema = z.object({
   }).optional()
 });
 
+export const ProjectRecallReferenceSchema = z.object({
+  id: NonEmptyStringSchema,
+  projectId: NonEmptyStringSchema,
+  kind: z.enum(["topics", "decisions", "experiences", "timelines", "episodes", "messages"])
+});
+
+export const ProjectRecallScopeSchema = z.object({
+  source: NonEmptyStringSchema, sessionId: NonEmptyStringSchema, turnId: NonEmptyStringSchema,
+  query: z.string().optional()
+});
+
 export const RecallEvidenceOutputSchema = z.object({
   recallEventId: NonEmptyStringSchema,
   queryId: NonEmptyStringSchema,
   query: z.string(),
-  hits: z.array(RecallHitSchema),
+  hits: z.array(RecallHitSchema.extend({ injectedContent: z.string().optional() })),
+  projectMemories: z.array(ProjectRecallReferenceSchema.extend({
+    position: z.number().int().nonnegative().optional(),
+    injectedContent: z.string().optional()
+  })).optional(),
+  projectRecallScope: ProjectRecallScopeSchema.optional(),
   diagnostics: z.object({
     candidateMemoryIds: z.array(NonEmptyStringSchema),
     injectedMemoryIds: z.array(NonEmptyStringSchema),
@@ -986,7 +1002,9 @@ export const PanelLogsInputSchema=MemoryApiLogsInputSchema.extend({skillId:z.str
 export type PanelLogsInput=z.infer<typeof PanelLogsInputSchema>;
 export const PanelLogsOutputSchema=MemoryApiLogsOutputSchema.extend({nextCursor:z.string().optional()});
 export type PanelLogsOutput=z.infer<typeof PanelLogsOutputSchema>;
-export const PanelLogDetailOutputSchema=z.object({log:MemoryApiLogSchema,serverTime:IsoTimeSchema});
+export const PanelLogDetailOutputSchema=z.object({
+  log:MemoryApiLogSchema,projectRecallScope:ProjectRecallScopeSchema.optional(),serverTime:IsoTimeSchema
+});
 export type PanelLogDetailOutput=z.infer<typeof PanelLogDetailOutputSchema>;
 
 

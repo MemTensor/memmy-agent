@@ -10,8 +10,14 @@ export const projectPanelLogSql = (column: string) => `CASE WHEN json_valid(${co
  'name',substr(json_extract(${column},'$.name'),1,180),'title',substr(json_extract(${column},'$.title'),1,180),
  'summary',substr(json_extract(${column},'$.summary'),1,180),'reason',substr(json_extract(${column},'$.reason'),1,180),
  'content',substr(json_extract(${column},'$.content'),1,180),'query',substr(json_extract(${column},'$.query'),1,180),
- 'stats',json_object('ranked',max(coalesce(json_extract(${column},'$.stats.ranked'),0),${CANDIDATE_COUNT(column)}),
-   'finalReturned',coalesce(json_extract(${column},'$.stats.llmFilter.kept'),json_extract(${column},'$.stats.finalReturned'),json_array_length(${column},'$.filtered'),0)),
+ 'stats',CASE WHEN json_type(${column},'$.jointRanking.kept')='array' THEN json_object(
+   'ranked',json_array_length(${column},'$.jointRanking.kept') + json_array_length(${column},'$.jointRanking.llmFiltered'),
+   'finalReturned',json_array_length(${column},'$.jointRanking.kept'))
+ WHEN json_array_length(${column},'$.injectedProjectMemories')>0 OR json_array_length(${column},'$.projectRecall')>0
+   THEN json_object('incompleteRanking',1)
+ ELSE json_object(
+   'ranked',max(coalesce(json_extract(${column},'$.stats.ranked'),0),${CANDIDATE_COUNT(column)}),
+   'finalReturned',coalesce(json_extract(${column},'$.stats.llmFilter.kept'),json_extract(${column},'$.stats.finalReturned'),json_array_length(${column},'$.filtered'),0)) END,
  'details',json(CASE WHEN json_array_length(${column},'$.details')>0 THEN json_array(json_object(
    'role',json_extract(${column},'$.details[0].role'),'traceId',json_extract(${column},'$.details[0].traceId'),
    'spanId',json_extract(${column},'$.details[0].spanId'),'summary',substr(json_extract(${column},'$.details[0].summary'),1,180),

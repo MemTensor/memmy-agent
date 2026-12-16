@@ -227,7 +227,7 @@ export function normalizeOpenMemToolCalls(values: unknown): OpenMemToolCall[] {
     .filter((value): value is OpenMemToolCall => Boolean(value));
 }
 
-function normalizeOpenMemToolCall(value: unknown, index: number): OpenMemToolCall | null {
+export function normalizeOpenMemToolCall(value: unknown, index: number): OpenMemToolCall | null {
   if (!isRecord(value)) return null;
 
   const fn = isRecord(value.function) ? value.function : {};

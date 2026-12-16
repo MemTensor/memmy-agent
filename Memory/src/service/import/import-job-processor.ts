@@ -319,7 +319,8 @@ export class ImportJobProcessor {
       }
       if (!importTrace && d.config.algorithm.capture.embedAfterCapture) {
         d.enqueueJob({ jobType: "embedding", userId: inserted.userId, sessionId: inserted.sessionId, targetMemoryId: inserted.id,
-          payload: { source: "memory.add", changeSeq }, createdAt: at });
+          payload: { source: "memory.add", changeSeq,
+            ...(!readOnlySkill && !request.deferProcessing ? { foregroundTurn: true } : {}) }, createdAt: at });
       }
       return { upsert, changeSeq, duplicateMemory: undefined };
     });

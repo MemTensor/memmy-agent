@@ -46,6 +46,8 @@ export const DEFAULT_MEMOS_MEMORY_TIMEOUT_MS = 60_000;
  * 30 seconds. A best-effort enrichment must never outlast the path it decorates.
  */
 export const INTERACTIVE_MEMORY_TIMEOUT_MS = 8_000;
+// Turn-start also waits for up to 10 seconds of local retrieval and the joint reranker.
+export const INTERACTIVE_RECALL_TIMEOUT_MS = 15_000;
 
 export class MemmyMemoryClient {
   baseUrl: string;

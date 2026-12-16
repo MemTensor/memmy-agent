@@ -64,6 +64,7 @@ function linkedMessages(turn: LinkedMemoryTurn, start: string | undefined): Proj
 export class ProjectMemoryService {
   readonly scope: ProjectMemoryScope;
   private readonly pending = new Map<string, Promise<Data>>();
+  private readonly recallLookups = new Map<string, Promise<Data[]>>();
   private linkedSessionAccess?: LinkedSessionAccess;
   private readonly ready = new Map<string, Due>();
   private readonly workers = new Set<Promise<void>>();
@@ -522,7 +523,10 @@ export class ProjectMemoryService {
     const kind = ref && ref.kind !== "item" ? String(ref.kind) : undefined;
     if (s.source_read && kind !== "window" && kind !== "message") throw error("not_found", "Source unavailable in this turn");
     if (!s.source_read) {
-      const item = await this.item(a, project, s.memory_id, origin, kind);
+      const item = await this.item(a, project, s.memory_id, origin, kind).catch(cause => {
+        if (codeOf(cause) !== "not_found" || kind !== "message" || !origin || !s.recall_query || !allowed().includes(project)) throw cause;
+        return this.recallMessage(a, s, project, origin, s.recall_query);
+      });
       if (allowed().includes(project)) return item;
       throw error("not_found", "Item outside this turn's projects");
     }
@@ -545,6 +549,25 @@ export class ProjectMemoryService {
       throw error("not_found", "Project source mismatch");
     }
     return { project_id: project, memory_id: s.memory_id, kind: "source", content };
+  }
+
+  private async recallMessage(a: Account, s: TurnRead, project: string, origin: string, query: string) {
+    // Some MemOS search hits use IDs that the original-message store cannot
+    // resolve. Reuse the original search, but return only the recorded match.
+    const key = hash([a.id, a.credential, s.source, s.conversation_id, s.turn_id, project, query]);
+    let lookup = this.recallLookups.get(key);
+    if (!lookup) {
+      lookup = this.request(a, "search", {
+        project_ids: [project], conversation_id: conversationId(s), query, limit: 30
+      }).then(data => rows(record.parse(data.project_mem).messages))
+        .finally(() => this.recallLookups.delete(key));
+      this.recallLookups.set(key, lookup);
+    }
+    const matches = (await lookup).filter(row => row.project_id === project && row.message_id === s.memory_id &&
+      (row.conversation_key ?? row.conversation_id) === origin && typeof row.content === "string" && row.content.trim());
+    if (matches.length !== 1) throw error("not_found", "Project recall message unavailable");
+    const match = matches[0]!;
+    return { project_id: project, memory_id: s.memory_id, kind: "message", content: match.content, chat_time: match.chat_time };
   }
 
   async item(a: Account, project: string, id: string, origin?: string, kind?: string) {

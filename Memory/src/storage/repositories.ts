@@ -23,6 +23,7 @@ import { resetSourceGeneration } from "./source-changes.js";
 import { writeFts, repairFts, isBusy } from "./fts-maintenance.js";
 import { sharedProjectIds, sharedProjectIdentity } from "../service/namespace/shared-project.js";
 import { DEVICE_MEMORY_OWNER } from "../service/namespace/memory-owner.js";
+import { FOREGROUND_TURN_PRIORITY } from "../service/worker/job-policy-registry.js";
 import {
   hasL3FieldDeletion, isL3FieldDeletionBoundaryKey, l3FieldOverrideIdentity,
   preserveExistingL3FieldDeletions, protectedL3FieldOverrideKeys, recordL3FieldDeletion
@@ -60,6 +61,7 @@ import type {
 } from "../service/project-environment/types.js";
 import type {
   FeedbackRequest,
+  JointRecallRanking,
   JobRef,
   JobStatus,
   JobType,
@@ -375,6 +377,11 @@ export interface ApiLogRecord {
   durationMs: number;
   success: boolean;
   calledAt: string;
+}
+
+export interface TurnSearchLogKey {
+  sessionId: string;
+  turnId: string;
 }
 
 export interface EvolutionJobRecord extends SchedulingMetadata {
@@ -4330,7 +4337,9 @@ export class RuntimeRepository {
       .prepare(
         `SELECT * FROM recall_events
          WHERE query_id = ?
-         ORDER BY created_at DESC, rowid DESC
+         ORDER BY (json_extract(request_json, '$.retrievalMode') IS 'turn_start') DESC,
+                  json_extract(request_json, '$.recallEvidence.selectedAt') DESC,
+                  created_at DESC, rowid DESC
          LIMIT 1`
       )
       .get(queryId) as SqlRecallEventRow | undefined;
@@ -4345,7 +4354,7 @@ export class RuntimeRepository {
          WHERE session_id = ?
            AND turn_id = ?
            AND json_extract(request_json, '$.retrievalMode') = 'turn_start'
-         ORDER BY created_at DESC
+         ORDER BY json_extract(request_json, '$.recallEvidence.selectedAt') DESC, created_at DESC, rowid DESC
          LIMIT 1`
       )
       .get(sessionId, turnId) as SqlRecallEventRow | undefined;
@@ -6757,6 +6766,49 @@ export class RuntimeRepository {
       ...input,
       id: Number(result.lastInsertRowid)
     };
+  }
+
+  upsertTurnSearchLog(input: Omit<ApiLogRecord, "id">, turn: TurnSearchLogKey): void {
+    this.db.transaction(() => {
+      const id = this.findTurnSearchLog(turn);
+      if (id === undefined) {
+        this.insertApiLog(input);
+        return;
+      }
+      // A late local search adds candidate diagnostics without overwriting the
+      // response's event ID, injection counts, or end-to-end timing.
+      this.db.prepare(`UPDATE api_logs
+        SET input_json = json_patch(?, input_json), output_json = json_patch(?, output_json)
+        WHERE id = ?`).run(input.inputJson, input.outputJson, id);
+    }).immediate();
+  }
+
+  private findTurnSearchLog({ sessionId, turnId }: TurnSearchLogKey): number | undefined {
+    return this.db.prepare(`SELECT id FROM api_logs
+      WHERE tool_name = 'memory_search' AND json_extract(input_json, '$.retrievalMode') = 'turn_start'
+        AND json_extract(input_json, '$.sessionId') = ? AND json_extract(input_json, '$.turnId') = ?
+      ORDER BY called_at DESC, id DESC LIMIT 1`).pluck().get(sessionId, turnId) as number | undefined;
+  }
+
+  updateRecallSearchLog(
+    eventId: string,
+    createdAt: string,
+    projectMemories: readonly unknown[],
+    localCount: number,
+    turn?: TurnSearchLogKey,
+    selection?: { durationMs: number; calledAt: string; jointRanking?: JointRecallRanking }
+  ): boolean {
+    const id = (turn && this.findTurnSearchLog(turn)) ?? this.db.prepare(`SELECT id FROM api_logs
+      WHERE tool_name = 'memory_search' AND called_at >= ? AND json_extract(input_json, '$.searchEventId') = ?
+      ORDER BY called_at DESC, id DESC LIMIT 1`).pluck().get(createdAt, eventId);
+    if (id === undefined) return false;
+    return this.db.prepare(`UPDATE api_logs
+      SET input_json = json_set(input_json, '$.searchEventId', ?),
+        output_json = json_patch(json_set(output_json, '$.injectedProjectMemories', json(?), '$.stats.injectedCount', ?), ?),
+        duration_ms = coalesce(?, duration_ms), called_at = coalesce(?, called_at)
+      WHERE id = ?`).run(eventId, toJson(projectMemories), localCount,
+      selection ? toJson({ jointRanking: selection.jointRanking ?? null, projectRecall: null }) : "{}",
+      selection?.durationMs ?? null, selection?.calledAt ?? null, id).changes > 0;
   }
 
   listApiLogs(input: {
@@ -10998,6 +11050,7 @@ function evolutionJobPrioritySql(): string {
   // shares the trace tier so recency, not a backfill of old Agent turns, decides
   // when a fresh History window becomes memory.
   return `CASE
+             WHEN base_priority = ${FOREGROUND_TURN_PRIORITY} THEN ${FOREGROUND_TURN_PRIORITY}
              WHEN job_type IN ('trace_summary', 'import_summary', 'observation_extract', 'embedding')
                AND ${onboardingFirstReportTarget} THEN -100
              WHEN json_extract(payload_json, '$.source') = 'memory.processing.manual_retry' THEN 0

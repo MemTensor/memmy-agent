@@ -1,18 +1,19 @@
 import { MemoryServiceError } from "../utils/error.js";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
+import { z } from "zod";
 import { readRuntimeConfig, resolveDefaultRuntimeConfigPath } from "../model/token-usage.js";
 import { countSummaryTokens, truncateSummaryTextMiddle } from "../model/llm.js";
-import type { InjectedContext, MemoryAddRequest, RecallHit, SessionOpenRequest, TurnStartRequest, TurnCompleteRequest, SourceTurnIdentity, RequestEnvelope } from "../types.js";
+import type { InjectedContext, JointRecallCandidate, JointRecallRanking, MemoryAddRequest, ProjectRecallReference, RecallHit, SessionOpenRequest, TurnStartRequest, TurnCompleteRequest, SourceTurnIdentity, RequestEnvelope } from "../types.js";
 import { createMemoryLogger } from "../logging/logger.js";
 import { FOLLOW_UP_MEMORY_TOOLS, RECALLED_HISTORICAL_EVIDENCE, parallelMemoryLaneLimit, type ProjectRecallPreparation } from "../service/retrieval/retrieval-service.js";
 
-import { normalizeOpenMemToolCalls, toolCallIdFromResult } from "../client/openmem-cloud-client.js";
+import { normalizeOpenMemToolCall, toolCallIdFromResult } from "../client/openmem-cloud-client.js";
 import { projectMemoryGatewayUrl, type ProjectMemoryConfig } from "../config/index.js";
 import type { RawTurnRecord } from "../storage/repositories.js";
 import { stableHash } from "../utils/id.js";
 import { sanitizeMemmyProtocolText } from "../utils/memmy-context-tags.js";
-import { isToolEvidence, needsOriginalEvidence } from "../service/retrieval/project-evidence.js";
+import { PROJECT_RANK_WINDOW_MS, isToolEvidence, needsOriginalEvidence } from "../service/retrieval/project-evidence.js";
 
 type Row = Record<string, unknown>;
 const logger = createMemoryLogger("project-memory");
@@ -81,7 +82,7 @@ export class DesktopProjectMemory {
       ...this.session(request, request.sessionId), turn_id: turnId, submission_id: native?.turnId ?? turnId,
       messages: [
         { role: "user", content: request.query, chat_time: native?.startedAt },
-        ...projectToolMessages(request.toolCalls, request.toolResults),
+        ...projectToolMessages(request.toolCalls, request.toolResults, native),
         { role: "assistant", content: request.answer, chat_time: native?.completedAt }
       ].filter(m => m.role === "tool" || "tool_calls" in m || m.content?.trim())
     });
@@ -199,7 +200,7 @@ export class EvaluationProjectMemoryWriter {
 }
 
 // When the gateway has usable evidence, a slow local retriever must not consume the host's whole recall budget.
-export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row> | undefined, localReady?: Promise<void>) {
+export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row> | undefined) {
   if (!cloud) return { local: await local, found: undefined };
 
   const settled = local.then(value => ({ value }), error => ({ error }));
@@ -208,63 +209,64 @@ export async function awaitLocalRecall<T>(local: Promise<T>, cloud: Promise<Row>
     hasEvidence: hasProjectRecall(found)
   }));
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const startedAt = Date.now();
   // Both searches are in flight. Measure the local deadline from the start of their joint wait.
   const deadline = new Promise<{ error: Error }>(resolve => {
-    timer = setTimeout(() => resolve({ error: new Error("local_timeout") }), 1500);
+    timer = setTimeout(() => resolve({ error: new Error("local_timeout") }), 10_000);
   });
-  const readyInTime = localReady && Promise.race([localReady.then(() => true), deadline.then(() => false)]);
-  let finishTimer: ReturnType<typeof setTimeout> | undefined;
+  const localWithinDeadline = Promise.race([settled, deadline]);
   try {
     const [{ found, hasEvidence }, result] = await Promise.all([
       project,
-      project.then(async ({ hasEvidence }) => {
-        if (!hasEvidence) return settled;
-        // Local retrieval may have finished and paused for the gateway's candidates.
-        const ready = readyInTime && await Promise.race([settled, readyInTime]);
-        if (ready && typeof ready !== "boolean") return ready;
-        if (ready) {
-          const finish = new Promise<{ error: Error }>(resolve => {
-            const remaining = Math.max(500, 1500 - (Date.now() - startedAt));
-            finishTimer = setTimeout(() => resolve({ error: new Error("local_timeout") }), remaining);
-          });
-          return Promise.race([settled, finish]);
-        }
-        return Promise.race([settled, deadline]);
-      })
+      project.then(({ hasEvidence }) => hasEvidence ? localWithinDeadline : settled)
     ]);
     if ("value" in result) return { local: result.value, found };
     if (!hasEvidence || (result.error instanceof MemoryServiceError && result.error.status < 500)) throw result.error;
     return { local: undefined, found: { ...found, degraded: [...(Array.isArray(found.degraded) ? found.degraded : []), "local_unavailable"] } };
   } finally {
     clearTimeout(timer);
-    clearTimeout(finishTimer);
   }
 }
 
-export function prepareProjectRecall(cloud: Promise<Row>) {
-  let localReady!: () => void;
-  const ready = new Promise<void>(resolve => { localReady = resolve; });
-  const preparation: ProjectRecallPreparation = {
-    available: cloud.then(hasProjectRecall, () => false),
-    localReady
-  };
-  return { preparation, ready };
+export function prepareProjectRecall(cloud: Promise<Row>): ProjectRecallPreparation {
+  return { available: cloud.then(hasProjectRecall, () => false) };
 }
 
-function projectToolMessages(inputs: unknown, outputs: unknown) {
-  const calls = normalizeOpenMemToolCalls(inputs);
+const toolTimestamp = z.iso.datetime({ offset: true });
+
+function projectToolTimes(turn: SourceTurnIdentity, call: Row, result?: Row) {
+  const start = Date.parse(turn.startedAt);
+  const end = Date.parse(turn.completedAt);
+  function inTurn(value: unknown) {
+    if (typeof value !== "string" || !toolTimestamp.safeParse(value).success) return;
+    const time = Date.parse(value);
+    if (start <= time && time <= end) return value;
+  }
+  const started = inTurn(call.startedAt ?? call.started_at);
+  const ended = inTurn(result?.endedAt ?? result?.ended_at) ?? inTurn(call.endedAt ?? call.ended_at);
+  // MemOS sorts by chat_time and preserves input order for ties. Never let a
+  // missing timestamp move a result ahead of its call or past the final answer.
+  return {
+    started: started ?? ended ?? turn.completedAt,
+    ended: ended && (!started || Date.parse(ended) >= Date.parse(started)) ? ended : turn.completedAt
+  };
+}
+
+function projectToolMessages(inputs: unknown, outputs: unknown, native?: SourceTurnIdentity) {
+  const calls: unknown[] = Array.isArray(inputs) ? inputs : [];
   const results: unknown[] = Array.isArray(outputs) ? outputs : [];
   const byId = new Map(results.map(result => [toolCallIdFromResult(result), result]));
-  return calls.flatMap((call, i) => {
-    const inline = rows(inputs)[i];
+  return calls.flatMap((input, i) => {
+    const call = normalizeOpenMemToolCall(input, i);
+    if (!call) return [];
+    const inline = input as Row;
     const positional = results[i];
     const result = byId.get(call.id) ?? (toolCallIdFromResult(positional) ? undefined : positional);
     const obj = result && typeof result === "object" ? result as Row : undefined;
-    const output = obj?.output ?? obj?.content ?? obj?.error ?? result ?? inline?.output ?? inline?.error ?? "";
+    const output = obj?.output ?? obj?.content ?? obj?.error ?? result ?? inline.output ?? inline.error ?? "";
+    const times = native && projectToolTimes(native, inline, obj);
     return [
-      { role: "assistant", tool_calls: [call], content: "" },
-      { role: "tool", tool_call_id: call.id, content: typeof output === "string" ? output : JSON.stringify(output) }
+      { role: "assistant", tool_calls: [call], content: "", chat_time: times?.started },
+      { role: "tool", tool_call_id: call.id, content: typeof output === "string" ? output : JSON.stringify(output), chat_time: times?.ended }
     ];
   });
 }
@@ -290,6 +292,7 @@ type Candidate = {
   weight?: number;
   tool?: boolean;
   projectId?: string;
+  projectReference?: ProjectRecallReference;
   section?: Section;
   recentTopic?: boolean;
 };
@@ -395,7 +398,7 @@ function projectRecallCandidates(cloud: Row, allowPreview = false): Candidate[] 
     candidates.push({
       key: id, rankingText: () => projectRankingText(evidence, group),
       weight: tool ? 0.25 : allowPreview && message ? 0.85 : 1,
-      tool,
+      tool, projectReference: { id, projectId: project, kind: group },
       label: "PROJECT " + group.toUpperCase(), parts, recentTopic, projectId: project,
       relevance: typeof item.relativity === "number" && Number.isFinite(item.relativity) ? item.relativity : undefined
     });
@@ -430,7 +433,16 @@ async function rankEvidence(
     const scope = scopes.size > 1 && projectId ? ` [project ${scopes.get(projectId)}]` : "";
     return `[${label}]${scope} ${text}`;
   });
-  const result = await rank(descriptions);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // The model's request timeout starts after admission. Bound the queue wait too.
+  const deadline = new Promise<undefined>(resolve => {
+    timer = setTimeout(() => resolve(undefined), PROJECT_RANK_WINDOW_MS);
+  });
+  const ranking = Promise.resolve().then(() => rank(descriptions));
+  const result = await Promise.race([ranking, deadline]).finally(() => clearTimeout(timer));
+  if (!result) {
+    return { indices: candidates.map((_, i) => i), status: ["llm_filter:joint_timeout_fallback"] };
+  }
   return {
     indices: [...new Set(result.indices.filter(i => Number.isInteger(i) && i >= 0 && i < candidates.length))],
     status: result.status
@@ -498,6 +510,23 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
     return true;
   });
   const ranking = await rankEvidence(candidates, options.rank);
+  // Reference the local diagnostic rows and the authorized project items in
+  // the same order as the joint ranker, before the injection budget is applied.
+  const hitById = new Map(local.hits.flatMap(hit => (hit.memberMemoryIds ?? [hit.id]).map(id => [id, hit] as const)));
+  const references = candidates.map(({ candidate }): JointRecallCandidate => {
+    if (candidate.projectReference) return { project: candidate.projectReference, score: candidate.relevance };
+    const localIds = candidate.section!.memoryIds.map(id => hitById.get(id)?.id ?? id);
+    return { localIds: [...new Set(localIds)] };
+  });
+  const kept = new Set(ranking.indices);
+  const llmApplied = ranking.status.some(status =>
+    status === "llm_filter:llm_kept_all" || status === "llm_filter:llm_filtered" || status === "llm_filter:llm_dropped_all");
+  const jointRanking: JointRecallRanking = {
+    kept: ranking.indices.map(index => references[index]!),
+    llmFiltered: llmApplied ? references.filter((_, index) => !kept.has(index)) : [],
+    llmApplied,
+    projectRecalled: projects.length
+  };
   const currentIds = options.currentLocalIds?.();
   const selected: Candidate[] = [], blocks: string[] = [];
   // Ranking text omits source IDs. For the same statement from a local trace and a single
@@ -520,9 +549,9 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
       break;
     }
   }
-  const retained = selected.flatMap(x => x.section ? [x.section] : []);
+  const retained = selected.flatMap((candidate, index) => candidate.section
+    ? [{ ...candidate.section, content: blocks[index]! }] : []);
   const localIds = [...new Set(retained.flatMap(s => s.memoryIds))];
-  const hitById = new Map(local.hits.flatMap(hit => (hit.memberMemoryIds ?? [hit.id]).map(id => [id, hit] as const)));
   const hits = [...new Set(localIds.flatMap(id => hitById.get(id) ?? []))];
   const header = blocks.length ? RECALLED_HISTORICAL_EVIDENCE : undefined;
   const followUp = blocks.length ? FOLLOW_UP_MEMORY_TOOLS : undefined;
@@ -530,7 +559,9 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
   const tokenEstimate = countSummaryTokens(markdown);
   return {
     hits, injectedContext: { markdown, sections: retained, tokenEstimate },
-    sourceMemoryIds: localIds, degraded, rankingStatus: ranking.status,
+    sourceMemoryIds: localIds, degraded, rankingStatus: ranking.status, jointRanking,
+    projectInjections: selected.flatMap((candidate, position) => candidate.projectReference
+      ? [{ reference: candidate.projectReference, position, content: blocks[position]! }] : []),
     projectMemory: { selectedIds: selected.map(c => c.key), blocks, header, followUp, tokenEstimate }
   };
 }

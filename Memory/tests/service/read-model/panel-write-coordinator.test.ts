@@ -18,6 +18,16 @@ describe("panel cache and capture write admission",()=>{
     await expect(writes.run(async()=>{attempts++;throw Object.assign(new Error("busy"),{code:"SQLITE_BUSY"});})).rejects.toThrow("busy");
     expect(attempts).toBe(4);
   });
+  it("admits a current turn ahead of a queued maintenance write", async () => {
+    const writes = new PanelWriteCoordinator();
+    const release = await writes.acquire();
+    const events: string[] = [];
+    const background = writes.run(async () => { events.push("maintenance"); });
+    const currentTurn = writes.run(async () => { events.push("capture"); }, undefined, true);
+    release();
+    await Promise.all([background, currentTurn]);
+    expect(events).toEqual(["capture", "maintenance"]);
+  });
   it("cancels queued captures and closes admission without running them",async()=>{
     const writes=new PanelWriteCoordinator(),release=await writes.acquire(),controller=new AbortController();let ran=false;
     const pending=writes.run(async()=>{ran=true;},controller.signal).catch(e=>e);

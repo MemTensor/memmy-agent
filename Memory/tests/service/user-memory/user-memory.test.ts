@@ -1338,6 +1338,7 @@ describe("User Memory", () => {
       }
     });
     expect(evidence.hits).toHaveLength(1);
+    expect(evidence.hits[0]?.injectedContent).toBe(sameTurnSections.map(section => section.content).join("\n\n"));
     expect(evidence.hits[0]?.members?.map((member) => member.id)).toEqual(
       expect.arrayContaining([userMemoryId, l1MemoryId])
     );
@@ -1348,6 +1349,9 @@ describe("User Memory", () => {
       namespace: { source: "codex", userId: "same-turn-user", profileId: "default" }
     });
     expect(evidenceAfterUserMemoryDelete.hits[0]?.members?.map((member) => member.id)).toEqual([l1MemoryId]);
+    expect(evidenceAfterUserMemoryDelete.hits[0]?.injectedContent).toBe(
+      sameTurnSections.find(section => section.memoryLayer === "L1")?.content
+    );
 
     service.deleteMemory(l1MemoryId, {
       namespace: { source: "codex", userId: "same-turn-user", profileId: "default" }

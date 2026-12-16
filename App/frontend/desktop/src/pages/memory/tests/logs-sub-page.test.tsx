@@ -641,6 +641,51 @@ describe("LogsSubPage", () => {
     expect(html).not.toContain("· 保留 1/0");
   });
 
+  it("includes known legacy project references once and marks incomplete ranking history", () => {
+    const candidates = [
+      { refId: "trace_kept", content: "已注入的本地记忆" },
+      { refId: "trace_other", content: "初筛候选" }
+    ];
+    const html = renderToString(
+      <I18nProvider language="zh-CN">
+        <MemorySearchDetail
+          input={{ query: "查备份规则" }}
+          output={{
+            candidates, filtered: candidates, injectedLocalIds: ["trace_kept"],
+            injectedProjectMemories: [{ id: "decision_backup", projectId: "project-1", kind: "decisions" }]
+          }}
+        />
+      </I18nProvider>
+    );
+    expect(html).not.toContain("注入 1 条项目记忆");
+    expect(html).toContain("旧日志缺少完整的联合筛选记录");
+    expect(html).toContain("已注入的本地记忆");
+    expect(html).not.toContain("初筛候选");
+    expect(html).toContain("筛选结果未记录");
+    expect(html).toContain(">decision<");
+    expect(html).toContain("decision_backup");
+  });
+
+  it("merges old project rankings with local rows without classifying unranked rows as LLM drops", () => {
+    const message = { id: "12345", kind: "messages", projectId: "p" };
+    const html = renderToString(
+      <I18nProvider language="zh-CN">
+        <MemorySearchDetail input={{}} output={{
+          injectedProjectMemories: [message],
+          projectRecall: [
+            { ...message, ranking: "kept" },
+            { ...message, id: "unranked", ranking: "not_ranked" },
+            { ...message, id: "filtered", ranking: "llm_filtered" }
+          ]
+        }} />
+      </I18nProvider>
+    );
+    expect(html.match(/>message</g)).toHaveLength(2);
+    expect(html.match(/12345/g)).toHaveLength(1);
+    expect(html).not.toContain("unranked");
+    expect(html).toContain("filtered");
+  });
+
   it("renders tool tags with distinct colors and no leading status dot", () => {
     const html = renderToString(
       <I18nProvider language="zh-CN">

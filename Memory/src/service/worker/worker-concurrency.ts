@@ -33,6 +33,7 @@ export interface WorkerRequirements {
   embedding?: boolean;
   /** Persisted scheduling lane; only interactive may use the reserved slot. */
   queueLane?: string;
+  foreground?: boolean;
 }
 export interface WorkerPermit {
   release(): void;
@@ -166,6 +167,7 @@ export class WorkerConcurrencyController {
   readonly limits: WorkerConcurrencyLimits;
   private activeJobs = 0;
   private backgroundActiveJobs = 0;
+  private foregroundActiveJobs = 0;
   private readonly resources = new Map<ResourceClass, number>();
   private readonly providers = new Map<string, Map<ReservationGroup, number>>();
   private readonly scopes = new Set<string>();
@@ -173,6 +175,7 @@ export class WorkerConcurrencyController {
   private readonly states = new WeakMap<WorkerPermit, PermitState>();
   private readonly context = new AsyncLocalStorage<PermitState | undefined>();
   private readonly waiters = new Set<() => void>();
+  private readonly foregroundWaiters = new Set<() => void>();
   private readonly listeners = new Set<(resources: readonly string[]) => void>();
   private readonly groups = new Set<ReservationGroup>();
   private readonly observers = new Set<WorkerObserver>();
@@ -183,7 +186,13 @@ export class WorkerConcurrencyController {
   constructor(options: WorkerConcurrencyOptions = {}, env: Readonly<Record<string, string | undefined>> = process.env) {
     this.limits = resolveWorkerConcurrencyOptions(options, env);
   }
-  availableJobs(): number { return Math.max(0, this.limits.maxActiveJobs - this.activeJobs); }
+  availableJobs(foreground = false): number {
+    // Older interactive work can also occupy the reserved slot. One live turn
+    // can still enter when none is running and every ordinary slot is full.
+    const extra = foreground && this.foregroundActiveJobs === 0 &&
+      this.activeJobs === this.limits.maxActiveJobs ? 1 : 0;
+    return Math.max(0, this.limits.maxActiveJobs + extra - this.activeJobs);
+  }
   observe(observer: WorkerObserver): () => void {
     this.observers.add(observer);
     this.observeConcurrency();
@@ -256,20 +265,22 @@ export class WorkerConcurrencyController {
       || !parent.group.embedding || !input.embedding || JSON.stringify(parent.group.providers) !== JSON.stringify(providers))) return reject("share_invalid");
     if (input.resourceClass === "embedding" && input.embedding &&
       logicalJobs + (parent?.group.logicalJobs ?? 0) > this.limits.embeddingBatchSize) return reject("batch");
-    if (logicalJobs > this.availableJobs()) return reject("global", workerCapacityKey("global"));
+    if (logicalJobs > this.availableJobs(input.foreground)) return reject("global", workerCapacityKey("global"));
     // Charge every logical member independently, including shared embedding batches.
     // Missing/unknown lanes do not gain interactive privilege; foreground calls charge zero.
     const backgroundJobs = input.queueLane === "interactive" ? 0 : logicalJobs;
+    const foregroundJobs = input.foreground ? logicalJobs : 0;
     if (this.backgroundActiveJobs + backgroundJobs > this.limits.maxBackgroundJobs) return reject("background", workerCapacityKey("background"));
-    if ((this.resources.get(input.resourceClass) ?? 0) + logicalJobs > this.limits.resourceLimits[input.resourceClass]) return reject("resource", workerCapacityKey("resource", input.resourceClass));
+    const extra = input.foreground && (providers.length > 0 || requirements.embedding) ? 1 : 0;
+    if ((this.resources.get(input.resourceClass) ?? 0) + logicalJobs > this.limits.resourceLimits[input.resourceClass] + extra) return reject("resource", workerCapacityKey("resource", input.resourceClass));
     const heldScope = scopeKeys.find(key => this.scopes.has(key));
     if (heldScope) return reject("scope", workerCapacityKey("scope", heldScope));
     if (!parent) {
-      if (requirements.embedding && this.embeddingRequests >= this.limits.embeddingRequestConcurrency) return reject("embedding_request", workerCapacityKey("embedding_request"));
+      if (requirements.embedding && this.embeddingRequests >= this.limits.embeddingRequestConcurrency + extra) return reject("embedding_request", workerCapacityKey("embedding_request"));
       for (const provider of providers) {
         const active = this.providers.get(provider.key);
         const cap = Math.min(provider.limit, ...active?.values() ?? []);
-        if ((active?.size ?? 0) >= cap) return reject("provider", workerCapacityKey("provider", provider.key));
+        if ((active?.size ?? 0) >= cap + extra) return reject("provider", workerCapacityKey("provider", provider.key));
       }
     }
     const group: ReservationGroup = parent?.group ?? { providers, embedding: requirements.embedding === true,
@@ -286,6 +297,7 @@ export class WorkerConcurrencyController {
     group.logicalJobs += logicalJobs;
     this.activeJobs += logicalJobs;
     this.backgroundActiveJobs += backgroundJobs;
+    this.foregroundActiveJobs += foregroundJobs;
     this.resources.set(input.resourceClass, (this.resources.get(input.resourceClass) ?? 0) + logicalJobs);
     for (const key of scopeKeys) this.scopes.add(key);
     const state: PermitState = { requirements, logicalJobs, released: false, group };
@@ -297,6 +309,7 @@ export class WorkerConcurrencyController {
         group.logicalJobs -= logicalJobs;
         this.activeJobs -= logicalJobs;
         this.backgroundActiveJobs -= backgroundJobs;
+        this.foregroundActiveJobs -= foregroundJobs;
         const count = (this.resources.get(input.resourceClass) ?? 0) - logicalJobs;
         if (count) this.resources.set(input.resourceClass, count); else this.resources.delete(input.resourceClass);
         for (const key of scopeKeys) this.scopes.delete(key);
@@ -337,6 +350,9 @@ export class WorkerConcurrencyController {
   }
 
   private notifyReleased(resources: readonly string[] = []): void {
+    // Reserve newly freed capacity for foreground requests before notifying ordinary
+    // requests or workers that may immediately compete for that same slot.
+    for (const admit of this.foregroundWaiters) admit();
     this.observeConcurrency();
     for (const wake of this.waiters) wake();
     this.waiters.clear();
@@ -346,8 +362,41 @@ export class WorkerConcurrencyController {
     if (this.closing && this.activeJobs === 0 && this.groups.size === 0) this.resolveClosed?.();
   }
 
+  private waitForForegroundPermit(requirements: WorkerRequirements, signal?: AbortSignal): Promise<WorkerPermit> {
+    return new Promise((resolve, reject) => {
+      const detach = () => {
+        const pending = this.foregroundWaiters.delete(admit);
+        signal?.removeEventListener("abort", abort);
+        return pending;
+      };
+      const abort = () => {
+        detach();
+        reject(signal?.reason);
+      };
+      const admit = () => {
+        if (this.closing) {
+          detach();
+          reject(new Error("Model request admission is closed"));
+          return;
+        }
+        const permit = this.acquire(requirements, 0);
+        if (permit) {
+          if (detach()) resolve(permit);
+          else permit.release();
+        }
+      };
+      this.foregroundWaiters.add(admit);
+      signal?.addEventListener("abort", abort, { once: true });
+      admit();
+    });
+  }
+
   /** Reserve once per task; serialize internal calls using the shared group, never acquire our own slot twice. */
-  async runRequest<T>(descriptor: WorkerProviderDescriptor, operation: () => Promise<T>, embedding = false): Promise<T> {
+  async runRequest<T>(
+    descriptor: WorkerProviderDescriptor, operation: () => Promise<T>, embedding = false,
+    { foreground, signal }: { foreground?: boolean; signal?: AbortSignal } = {}
+  ): Promise<T> {
+    signal?.throwIfAborted();
     const state = this.context.getStore();
     if (state) {
       const owned = new Set(state.group.providers.map(provider => provider.key));
@@ -358,6 +407,7 @@ export class WorkerConcurrencyController {
       if (embedding) keys.push("embedding-request");
       const previous = [...new Set(keys.map(key => state.group.serial.get(key)).filter(Boolean))];
       const request = Promise.all(previous.map(promise => promise!.catch(() => {}))).then(async () => {
+        signal?.throwIfAborted();
         if (state.released) throw new Error("Worker permit released before model request started");
         state.group.activeRequests++;
         try { return await operation(); }
@@ -374,14 +424,35 @@ export class WorkerConcurrencyController {
       finally { for (const key of keys) if (state.group.serial.get(key) === settled) state.group.serial.delete(key); }
     }
     // Foreground operations share provider/request caps but consume no background job slots.
-    const requirements: WorkerRequirements = { resourceClass: embedding ? "embedding" : "summary", providers: descriptor.providers, scopeKeys: [], embedding };
+    const requirements: WorkerRequirements = {
+      resourceClass: embedding ? "embedding" : "summary", providers: descriptor.providers, scopeKeys: [], embedding, foreground
+    };
+    if (foreground) {
+      const permit = await this.waitForForegroundPermit(requirements, signal);
+      try {
+        signal?.throwIfAborted();
+        return await permit.run(operation);
+      } finally { permit.release(); }
+    }
     for (;;) {
+      signal?.throwIfAborted();
       if (this.closing) throw new Error("Model request admission is closed");
       const permit = this.acquire(requirements, 0);
       if (permit) {
         try { return await permit.run(operation); } finally { permit.release(); }
       }
-      await new Promise<void>(resolve => this.waiters.add(resolve));
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener("abort", abort);
+          resolve();
+        };
+        const abort = () => {
+          this.waiters.delete(wake);
+          reject(signal?.reason);
+        };
+        this.waiters.add(wake);
+        signal?.addEventListener("abort", abort, { once: true });
+      });
     }
   }
 }
