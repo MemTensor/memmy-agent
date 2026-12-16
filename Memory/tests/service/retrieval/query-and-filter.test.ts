@@ -2103,7 +2103,7 @@ it("preserves the request tail and asks the joint ranker for one source per appl
   } finally { db.close(); }
 });
 
-it("uses a single ranking protocol for plain, convention and historical queries", async () => {
+it("uses one search call for practice replacement indices and ignores malformed or historical pairs", async () => {
   const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
   const config = LEGACY_TEST_CONFIG;
   const { db, service } = createTestService({
@@ -2115,14 +2115,13 @@ it("uses a single ranking protocol for plain, convention and historical queries"
   });
   try {
     const candidates = ["[PROJECT MESSAGES] Use UTC", "[PROJECT MESSAGES] Use local time"];
-    for (const query of ["Update the clock", "Follow team conventions", "List previous team conventions"]) {
-      const ranked = await service.rankProjectRecall({}, query, candidates);
-      expect(ranked.indices).toEqual([1, 0]);
-      expect(ranked).not.toHaveProperty("replacements");
-    }
-    expect(calls).toHaveLength(3);
-    expect(new Set(calls.map(c => c.messages[0]!.content)).size).toBe(1);
-    expect(calls[0]!.messages[0]!.content).not.toContain("replacements");
+    const ranked = await service.rankProjectRecall({}, "Follow team conventions", candidates);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages[0]!.content).toContain("replacements");
+    expect(ranked.replacements).toEqual([[0, 1]]);
+    const history = await service.rankProjectRecall({}, "List previous team conventions", candidates);
+    expect(calls[1]!.messages[0]!.content).not.toContain("replacements");
+    expect(history.replacements).toBeUndefined();
   } finally { db.close(); }
 });
 
