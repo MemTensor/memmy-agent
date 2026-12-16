@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { MemoryServiceError } from "../src/utils/error.js";
@@ -100,14 +100,14 @@ it.each(["detect", "stage", "stage conflict", "prepare", "ingest"])("isolates a 
   } finally { await executor.dispose(); }
 });
 
-it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["growing", "partial"])(
-  "does not retry a failed Claude summary during automatic backfill of a %s session", async scenario => {
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["growing", "partial", "recovery", "embedding"])(
+  "advances Claude scans past a denied file without retrying failed work (%s)", async scenario => {
     const projectsRoot = memory.createTestRoot();
     const project = join(projectsRoot, "project");
     mkdirSync(project);
     const turn = (sessionId: string, day: number) => {
       const file = join(project, sessionId + ".jsonl");
-      const timestamp = new Date(Date.UTC(2026, 8, day)).toISOString();
+      const timestamp = new Date(day > 3 ? Date.now() + day * 1000 : Date.UTC(2026, 8, day)).toISOString();
       const rows = [
         { type: "user", uuid: `user-${day}`, origin: { kind: "human" }, message: { content: `Review task ${day}` } },
         { type: "assistant", uuid: `answer-${day}`, message: { stop_reason: "end_turn", content: [{ type: "text", text: `Reviewed task ${day}` }] } }
@@ -129,7 +129,12 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["growi
     turn("A", 1);
     const denied = turn("B", 2);
     turn("C", 3);
-    const { executor, service, db, statePath } = setup([createClaudeCodeSourceAdapter({ projectsRoot })]);
+    const adapter = createClaudeCodeSourceAdapter({ projectsRoot });
+    const scan = vi.spyOn(adapter, "scan");
+    const { executor, service, db, statePath } = setup([adapter]);
+    if (scenario === "recovery") {
+      writeFileSync(statePath, JSON.stringify({ version: 2, sources: { claude_code: { recoveryPending: true } } }));
+    }
     const complete = vi.spyOn(service, "completeSourceTurn");
     const run = async (mode?: "full") => {
       complete.mockClear();
@@ -147,29 +152,32 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["growi
       expect(checkpoints.getCheckpoint("claude_code", "C")).not.toBeNull();
       expect(checkpoints.getCheckpoint("claude_code", "B")).toBeNull();
 
-      const target = scenario === "partial" ? "A" : "C";
-      const captured = await complete.mock.results[first.indexOf(target)]!.value;
+      const saved = JSON.parse(readFileSync(statePath, "utf8")).sources.claude_code;
+      expect(saved.lastScannedAt).toBeTruthy();
+      expect(saved.recoveryPending).toBe(false);
+      expect(saved.latestSeenAt).toBe("2026-09-03T00:00:00.000Z");
+      const stage = scenario === "embedding" ? "embedding" : "summary";
+      const captured = await complete.mock.results[first.indexOf("A")]!.value;
       const id = captured.result!.l1MemoryId;
       db.db.prepare("UPDATE evolution_jobs SET status='dead_letter' WHERE target_memory_id=?").run(id);
-      db.db.prepare("UPDATE memory_processing_state SET state='failed', active_job_id=NULL, retry_action='none', error_code='invalid_model_request' WHERE memory_id=?").run(id);
+      db.db.prepare("UPDATE memory_processing_state SET state='failed', stage=?, active_job_id=NULL, retry_action='none', error_code='invalid_model_request' WHERE memory_id=?").run(stage, id);
       const processing = db.db.prepare("SELECT state, manual_retry_count FROM memory_processing_state WHERE memory_id=?");
-      if (scenario === "growing") {
-        expect(await run()).toEqual([]);
-        turn("C", 4);
+      const growing = scenario === "growing" || scenario === "embedding";
+      for (const day of [4, 5]) {
+        if (growing) turn("A", day);
+        const replay = await run();
+        expect(scan.mock.lastCall?.[0]).toMatchObject({ fullHistory: false, since: expect.any(String) });
+        expect(replay).not.toContain("C");
+        expect(processing.get(id)).toEqual({ state: "failed", manual_retry_count: 0 });
       }
-      const replay = await run();
-      expect(replay).toContain(target);
-      if (scenario === "growing") {
-        expect(replay).not.toContain("A");
-        expect(db.db.prepare("SELECT COUNT(*) AS n FROM source_turn_captures WHERE conversation_id='C'").get()).toEqual({ n: 2 });
-      }
-      expect(processing.get(id)).toEqual({ state: "failed", manual_retry_count: 0 });
+      expect(db.db.prepare("SELECT COUNT(*) AS n FROM source_turn_captures WHERE conversation_id='A'").get()).toEqual({ n: growing ? 3 : 1 });
       chmodSync(denied, 0o600);
-      expect.soft(await run()).toEqual(["B"]);
-      expect(db.db.prepare("SELECT COUNT(*) AS n FROM source_turn_captures WHERE conversation_id='B'").get()).toEqual({ n: 1 });
+      expect(await run()).not.toContain("B");
+      expect(checkpoints.getCheckpoint("claude_code", "B")).toBeNull();
       expect(processing.get(id)).toEqual({ state: "failed", manual_retry_count: 0 });
-      expect(await run("full")).toContain("A");
-      expect(processing.get(id)).toEqual({ state: "summary_pending", manual_retry_count: 1 });
+      expect(await run("full")).toContain("B");
+      expect(db.db.prepare("SELECT COUNT(*) AS n FROM source_turn_captures WHERE conversation_id='B'").get()).toEqual({ n: 1 });
+      expect(processing.get(id)).toEqual({ state: stage + "_pending", manual_retry_count: 1 });
     } finally {
       chmodSync(denied, 0o600);
       checkpoints.close();

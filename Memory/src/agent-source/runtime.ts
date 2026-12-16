@@ -546,10 +546,10 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
         const sourceErrors = store.errorDetails(sourceId);
         // Skill import errors are reported with the source, but a skill that keeps
         // failing must not hold back the conversation watermark.
-        // A newer file must not move the incremental boundary past a skipped file.
-        const hasUncommittedSkips = stage.skippedFile || result.hasUncommittedSkips;
+        // Only skips that need an automatic retry hold back the source watermark.
+        const hasUncommittedSkips = stage.fileRetry === "automatic" || result.hasUncommittedSkips;
         const canPublishCheckpoints = store.conversationErrorCount(sourceId) === 0 && !result.hasUncommittedSkips;
-        const conversationScanSucceeded = canPublishCheckpoints && !stage.skippedFile;
+        const conversationScanSucceeded = canPublishCheckpoints && stage.fileRetry !== "automatic";
         failureCount += sourceErrorCount;
         for (const detail of sourceErrors.map((item) => `${item.conversationId}: ${item.reason}`)) {
           if (failures.length >= 1000) break;
@@ -1479,7 +1479,7 @@ interface StandaloneSourceStage {
   mode: "initial_subset" | "incremental" | "full";
   staged: number;
   scanErrorCount: number;
-  skippedFile: boolean;
+  fileRetry: "automatic" | "manual" | null;
   resumingInitialScan: boolean;
   errors: string[];
 }
@@ -1547,10 +1547,16 @@ async function stageStandaloneSource(
     staged = start.staged;
     emittedOrdinal = start.ordinal;
   };
-  let skippedFile = false;
+  let fileRetry: StandaloneSourceStage["fileRetry"] = null;
   const sessionStaging = {
     unavailable(error: NodeJS.ErrnoException) {
-      skippedFile = true;
+      // The reader already verified root access. A denied file can wait for a
+      // manual full scan, but never override a missing file or directory failure.
+      if ((error.code === "EACCES" || error.code === "EPERM") && error.syscall !== "scandir") {
+        fileRetry ??= "manual";
+      } else {
+        fileRetry = "automatic";
+      }
       logger.warn("source.read_skipped", { sourceId, file: basename(error.path!), errorCode: error.code });
     },
     begin() {
@@ -1623,7 +1629,7 @@ async function stageStandaloneSource(
   });
   const resumingInitialScan = mode === "initial_subset" && !stored.lastScannedAt &&
     stored.messageCount > 0 && store.requestedMode() === null;
-  return { adapter, stored, sourceId, mode, staged, scanErrorCount, skippedFile, resumingInitialScan, errors };
+  return { adapter, stored, sourceId, mode, staged, scanErrorCount, fileRetry, resumingInitialScan, errors };
 }
 
 /** Ingests a source's staged turns; the Sessions it touched go to L3 even when the pass stops early. */
@@ -1710,7 +1716,7 @@ async function ingestStagedTurns(
     hasUncommittedSkips = true;
   };
   const commitConversation = () => {
-    if (!activeConversationId || activeConversationFailed || (stage.skippedFile && !wholeConversationAttempted)) return;
+    if (!activeConversationId || activeConversationFailed || (stage.fileRetry && !wholeConversationAttempted)) return;
     if (wholeConversationAttempted) store.resolveItem(sourceId, activeConversationId, "legacy");
     const meta = store.getConversationMeta(sourceId, activeConversationId);
     if (!meta) return;

@@ -9,7 +9,7 @@ import { createSourceRegistry } from "../../../../src/agent-source/adapters/sour
 import { createAgentSourceExecutor } from "../../../../src/agent-source/runtime.js";
 import { createMemoryServiceFixture } from "../../../fixtures/memory-service-fixture.js";
 
-it.each(["stat denied", "read denied", "lost mid-read"])("isolates one Antigravity transcript (%s) and retries it automatically", async failure => {
+it.each(["stat denied", "read denied", "lost mid-read"])("isolates one Antigravity transcript (%s) and preserves the correct retry mode", async failure => {
   const fixture = createMemoryServiceFixture();
   const { root, db, service } = fixture.createTestService();
   const write = (id: string, turns: number, start: number, name = "transcript_full.jsonl") => {
@@ -53,8 +53,8 @@ it.each(["stat denied", "read denied", "lost mid-read"])("isolates one Antigravi
         return createStream(path, { fs: {
           open: fs.open, close: fs.close,
           read(fd, buffer, offset, length, position, callback) {
-            if (failure === "lost mid-read" && reads++ === 0) return fs.read(fd, buffer, offset, length, position, callback);
-            callback(Object.assign(new Error(failure), { code: failure === "read denied" ? "EACCES" : "ENOENT" }), 0, buffer);
+            if (reads++ === 0) return fs.read(fd, buffer, offset, length, position, callback);
+            callback(Object.assign(new Error(failure), { code: failure === "read denied" ? "EPERM" : "ENOENT" }), 0, buffer);
           }
         } });
       });
@@ -70,7 +70,14 @@ it.each(["stat denied", "read denied", "lost mid-read"])("isolates one Antigravi
     }
     vi.restoreAllMocks();
     syncBuiltinESMExports();
-    expect(await run()).toEqual([{ id: "a", n: 1 }, { id: "b", n: 4 }, { id: "c", n: 1 }]);
+    const restored = await run();
+    const all = [{ id: "a", n: 1 }, { id: "b", n: 4 }, { id: "c", n: 1 }];
+    if (failure === "lost mid-read") {
+      expect(restored).toEqual(all);
+    } else {
+      expect(restored).toEqual([{ id: "a", n: 1 }, { id: "c", n: 1 }]);
+      expect(await run("full")).toEqual(all);
+    }
   } finally {
     vi.restoreAllMocks();
     syncBuiltinESMExports();
