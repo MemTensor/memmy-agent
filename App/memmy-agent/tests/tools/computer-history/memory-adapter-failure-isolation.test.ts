@@ -216,6 +216,70 @@ test.each(["opt-out", "remove"])("a persistent disk failure cannot block a remot
   expect(adapter.status().error).toBeNull();
 });
 
+test.each(["before", "after"])("a Memory deletion %s pausing only clears the deleted shortcut", async (order) => {
+  const { root, entries } = fixture();
+  const first = entries[0]!.id, second = entries[1]!.id;
+  let enabled = true, deleted = false;
+  const post = vi.fn(async ({ sourceRecordId }: { sourceRecordId: string }) => ({ id: `memory-${sourceRecordId}` }));
+  const listEvidence = vi.fn(() => entries);
+  const make = () => new HistoryMemoryAdapter({ historyDirectory: root, enabled: () => enabled,
+    userId: () => "local-user", listEvidence, post,
+    status: async ({ sourceRecordIds, includeL1Summary, skillIds }) => {
+      if (!enabled && (includeL1Summary !== false || skillIds.length)) throw new Error("expected a deletion check only");
+      return { skills: [], evidence: sourceRecordIds.map(id => ({ sourceRecordId: id, id: `memory-${id}`,
+        status: deleted && id === first ? "deleted" : "activated" })) };
+    } });
+  const adapter = make();
+  adapters.push(adapter);
+  await adapter.flushNow();
+  expect(adapter.memoryIdFor(first)).toBe(`memory-${first}`);
+  post.mockClear();
+  listEvidence.mockClear();
+  if (order === "before") deleted = true;
+  enabled = false;
+  if (order === "after") {
+    await adapter.flushNow();
+    expect(adapter.memoryIdFor(first)).toBe(`memory-${first}`);
+    deleted = true;
+  }
+  await adapter.flushNow();
+  expect(adapter.memoryIdFor(first)).toBeUndefined();
+  expect(adapter.memoryIdFor(second)).toBe(`memory-${second}`);
+  await adapter.close();
+
+  const restarted = make();
+  adapters.push(restarted);
+  expect(restarted.memoryIdFor(first)).toBeUndefined();
+  await restarted.flushNow();
+  expect(listEvidence).not.toHaveBeenCalled();
+  enabled = true;
+  await restarted.flushNow();
+  expect(restarted.memoryIdFor(first)).toBeUndefined();
+  expect(restarted.memoryIdFor(second)).toBe(`memory-${second}`);
+  expect(post).not.toHaveBeenCalled();
+});
+
+test("a paused status failure or missing evidence preserves the existing link", async () => {
+  const { root, entries } = fixture();
+  const id = entries[0]!.id;
+  writeFileSync(path.join(root, "memory-sync-state.json"), JSON.stringify({
+    synced: { [id]: revision }, memoryIds: { [id]: "existing" }, deleted: {},
+  }));
+  let offline = true;
+  const adapter = new HistoryMemoryAdapter({ historyDirectory: root, enabled: () => false,
+    userId: () => "local-user", listEvidence: () => [],
+    status: async () => {
+      if (offline) throw new Error("offline");
+      return { skills: [], evidence: [{ sourceRecordId: id, status: "missing" }] };
+    } });
+  adapters.push(adapter);
+  await adapter.flushNow();
+  expect(adapter.memoryIdFor(id)).toBe("existing");
+  offline = false;
+  await adapter.flushNow();
+  expect(adapter.memoryIdFor(id)).toBe("existing");
+});
+
 test("a restart with sync paused keeps an unacknowledged upload until explicit deletion", async () => {
   const { root, entries } = fixture();
   const entry = entries[0]!;

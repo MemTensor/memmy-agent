@@ -306,6 +306,10 @@ export class HistoryMemoryAdapter {
 
   /** A deleted History must not be re-uploaded after a retry or restart. */
   remove(id: string): void {
+    this.markDeleted(id, false);
+  }
+
+  private markDeleted(id: string, confirmedByMemory: boolean): void {
     if (!id.endsWith("-10min-summary") && !id.endsWith("-6h-summary")) return;
     if (!this.input.enabled() && !this.state.synced[id] && !this.state.pendingUpserts[id]) return;
     delete this.state.skipped[id];
@@ -322,6 +326,13 @@ export class HistoryMemoryAdapter {
     }
     for (const [groupId, group] of Object.entries(this.state.pendingSkillGroups)) {
       if (group.sourceRecordIds.includes(id)) delete this.state.pendingSkillGroups[groupId];
+    }
+    if (confirmedByMemory) {
+      // A paused status check already confirmed the deletion. Do not send it back.
+      this.state.deleteAck[id] = this.state.deleted[id];
+      delete this.state.synced[id];
+      this.writeState();
+      return;
     }
     delete this.state.deleteAck[id];
     try { this.writeState(); } finally { this.schedule(); }
@@ -429,17 +440,19 @@ export class HistoryMemoryAdapter {
       if (skillErrors.size) this.lastSkillError = [...skillErrors].join("; ");
       return;
     }
-    if (this.input.enabled()) {
+    const syncEnabled = this.input.enabled();
+    if (syncEnabled || Object.keys(this.state.memoryIds).length) {
       // Memory's own UI can delete observations or Skills. Check a bounded
       // rotating slice so the History shortcuts cannot remain stale forever.
       if (this.input.status || !this.input.post) {
         try {
-          const ids = Object.keys(this.state.synced).filter((id) => !this.state.deleted[id]).reverse();
+          const ids = Object.keys(this.state.synced)
+            .filter((id) => !this.state.deleted[id] && (syncEnabled || this.state.memoryIds[id])).reverse();
           const start = ids.length ? this.statusCursor % ids.length : 0;
           let sourceRecordIds = ids.length <= 200 ? ids : [
             ...ids.slice(start, start + 200), ...ids.slice(0, Math.max(0, start + 200 - ids.length))
           ];
-          if (ids.length > 200 && this.needsGroupedStatus) {
+          if (syncEnabled && ids.length > 200 && this.needsGroupedStatus) {
             // Older services report revisions only on each parent's own row. Keep families in
             // one response and advance by primary rows consumed, including at wrap-around.
             const parents = new Map(this.input.listEvidence(error => errors.add(errorMessage(error)))
@@ -457,18 +470,23 @@ export class HistoryMemoryAdapter {
           } else {
             this.statusCursor = start + sourceRecordIds.length;
           }
-          const skillIds = [...new Set(Object.values(this.state.skillGroups)
-            .flatMap((group) => group.skillId ? [group.skillId] : []))].slice(0, 200);
+          const skillIds = syncEnabled ? [...new Set(Object.values(this.state.skillGroups)
+            .flatMap((group) => group.skillId ? [group.skillId] : []))].slice(0, 200) : [];
           if (sourceRecordIds.length || skillIds.length) {
-            const consentAtRequest = this.input.chatConsentId?.() ?? null;
+            const consentAtRequest = syncEnabled ? this.input.chatConsentId?.() ?? null : null;
             const result = await (this.input.status ?? fetchStatus)({
-              source: "computer_history", includeL1Summary: true, sourceRecordIds, skillIds, namespace });
+              source: "computer_history", includeL1Summary: syncEnabled, sourceRecordIds, skillIds, namespace });
+            const deletionsOnly = !syncEnabled || !this.input.enabled();
             const evidenceById = new Map(result.evidence.map((item) => [item.sourceRecordId, item]));
             const pageRevisions = new Map<string, string>();
             const ready = new Map<string, LinkedL1Summary>();
             for (const id of sourceRecordIds) {
               const item = evidenceById.get(id);
               if (!this.state.synced[id] || this.state.deleted[id]) continue;
+              if (deletionsOnly) {
+                if (item?.status === "deleted" && this.state.memoryIds[id]) this.markDeleted(id, true);
+                continue;
+              }
               if (!item || !["activated", "deleted", "missing"].includes(item.status)) {
                 throw new Error("local Memory evidence status omitted a source");
               }
@@ -524,7 +542,7 @@ export class HistoryMemoryAdapter {
             }
             const skillsById = new Map(result.skills.map((item) => [item.id, item]));
             for (const [groupId, group] of Object.entries(this.state.skillGroups)) {
-              if (!group.skillId || !skillIds.includes(group.skillId)) continue;
+              if (deletionsOnly || !group.skillId || !skillIds.includes(group.skillId)) continue;
               const item = skillsById.get(group.skillId);
               if (!item || !["activated", "resolving", "archived", "deleted", "missing"].includes(item.status)) {
                 throw new Error("local Memory evidence status omitted a Skill");
@@ -543,6 +561,8 @@ export class HistoryMemoryAdapter {
           errors.add(errorMessage(error));
         }
       }
+    }
+    if (syncEnabled && this.input.enabled()) {
       const evidence = this.input.listEvidence(error => errors.add(errorMessage(error)));
       const revisions = new Map(evidence.map(item => [item.id, item.revision]));
       for (const item of evidence) {
