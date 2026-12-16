@@ -1,9 +1,11 @@
 import { assignedEpisodeId } from "../../fixtures/memory-service-fixture.js";
 import { LEGACY_TEST_CONFIG } from "../../fixtures/memory-service-fixture.js";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryDb, type LlmClient, type LlmCompletionOptions, type LlmMessage, type MemoryRow, type RecallHit } from "../../../src/index.js";
 import { Repositories, type RawTurnRecord } from "../../../src/storage/repositories.js";
+import { providerDescriptor, WorkerConcurrencyController } from "../../../src/service/worker/worker-concurrency.js";
+import { FOREGROUND_TURN_PRIORITY } from "../../../src/service/worker/job-policy-registry.js";
 import {
   policyIsEligibleForDownstream,
   policyMetaFromMemory
@@ -2121,4 +2123,114 @@ it("uses one search call for practice replacement indices and ignores malformed 
     expect(calls[1]!.messages[0]!.content).not.toContain("replacements");
     expect(history.replacements).toBeUndefined();
   } finally { db.close(); }
+});
+
+it("reranks while the provider is busy and drops expired work once the extra slot is busy too", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const llm = createRankedRetrievalFilterLlm(calls, [2]);
+  const concurrency = new WorkerConcurrencyController({ localModelConcurrency: 2 }, {});
+  const config = LEGACY_TEST_CONFIG;
+  const { service } = createTestService({
+    llm, concurrency, config: { ...config, algorithm: { ...config.algorithm, retrieval: {
+      ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1
+    } } }
+  });
+  const background = providerDescriptor({ ...llm.config, model: "background-evolution" }, concurrency.limits);
+  const requirements = { resourceClass: "evolution_llm" as const, providers: background.providers, scopeKeys: [] };
+  const backgroundPermits = [concurrency.tryAcquire(requirements)!, concurrency.tryAcquire(requirements)!];
+  const rank = (query: string) => service.rankProjectRecall({ sessionId: "test-rank" }, query,
+    ["[PROJECT DECISIONS] Prefer relative imports", "[PROJECT DECISIONS] Use absolute imports"]);
+  let releaseRerank!: () => void;
+  const rerankGate = new Promise<void>(resolve => { releaseRerank = resolve; });
+  const summary = providerDescriptor(llm.config, concurrency.limits);
+  let activeRerank: Promise<void> | undefined;
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  try {
+    const ready = rank("What is the project import standard?");
+    expect(await Promise.race([ready, new Promise(resolve => setImmediate(() => resolve("still queued")))]))
+      .toMatchObject({ indices: [1] });
+    activeRerank = concurrency.runRequest(summary, () => rerankGate, false, { foreground: true });
+    expect(concurrency.snapshot().providers[summary.providers[0]!.key]).toBe(3);
+    const deadline = new AbortController();
+    timeout.mockReturnValueOnce(deadline.signal);
+    const query = "Which imports should we use?";
+    const ranking = rank(query);
+    expect(timeout).toHaveBeenCalledWith(3_000);
+    expect(calls).toHaveLength(1);
+    deadline.abort(new DOMException("Project ranking expired", "TimeoutError"));
+    expect(await Promise.race([ranking, new Promise(resolve => setImmediate(() => resolve("still queued")))]))
+      .toEqual({ indices: [0, 1], status: ["llm_filter:joint_timeout_fallback"] });
+    releaseRerank();
+    await activeRerank;
+    expect((await rank(query)).indices).toEqual([1]);
+    expect(calls).toHaveLength(2);
+  } finally {
+    for (const permit of backgroundPermits) permit.release();
+    releaseRerank();
+    await activeRerank;
+    timeout.mockRestore();
+  }
+});
+
+it("indexes and recalls a live turn while background model and embedding slots are occupied", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const roles: Array<"query" | "document" | undefined> = [];
+  const llm = createRankedRetrievalFilterLlm(calls, [1]);
+  const embedder = createCapturingEmbedder([], roles);
+  const endpoint = "https://foreground.test/v1";
+  llm.config.endpoint = endpoint;
+  Object.assign(embedder.config, { provider: "openai_compatible", mode: "custom", endpoint });
+  const config = LEGACY_TEST_CONFIG;
+  const concurrency = new WorkerConcurrencyController({ cloudModelConcurrency: 2, embeddingRequestConcurrency: 1 }, {});
+  const { service, db } = createTestService({
+    llm, skillLlm: llm, embedder, concurrency,
+    config: { ...config, algorithm: { ...config.algorithm,
+      capture: { ...config.algorithm.capture, embedAfterCapture: true },
+      retrieval: { ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1 }
+    } }
+  });
+  const runtime = new Repositories(db.db).runtime;
+  const background = providerDescriptor({ ...llm.config, model: "background-evolution" }, concurrency.limits);
+  const embedding = providerDescriptor(embedder.config, concurrency.limits);
+  expect(background.providers[0]).toEqual(embedding.providers[0]);
+  const summarize = concurrency.tryAcquire({
+    providers: background.providers, queueLane: "evolution", scopeKeys: [], resourceClass: "evolution_llm"
+  })!;
+  const reembed = concurrency.tryAcquire({
+    providers: embedding.providers, queueLane: "maintenance", scopeKeys: [], resourceClass: "embedding", embedding: true
+  })!;
+  const drainController = new AbortController();
+  let drain: ReturnType<typeof service.runWorkerOnce> | undefined;
+  try {
+    const namespace = { source: "codex", profileId: "foreground-test", userId: "foreground-user" };
+    const { sessionId } = service.openSession({ namespace });
+    const stale = runtime.enqueueJob({ id: "old-embedding", jobType: "embedding", userId: "background",
+      payload: { reason: "startup.retrieval_document_v2" }, status: "queued", attempts: 0, maxAttempts: 3,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    const added = await service.completeTurn("live-foreground-turn", {
+      sessionId, query: "Remember that pytest fixture setup failed",
+      answer: "Captured the pytest fixture failure context."
+    });
+    const memoryId = added.l1MemoryId!;
+    drain = service.runWorkerOnce(30, {}, { continuous: true, signal: drainController.signal });
+    await vi.waitFor(() => {
+      const jobs = runtime.listJobs(undefined, 50).filter(job => job.targetMemoryId === memoryId);
+      expect(jobs).toEqual(expect.arrayContaining([
+        expect.objectContaining({ jobType: "trace_summary", status: "succeeded", basePriority: FOREGROUND_TURN_PRIORITY }),
+        expect.objectContaining({ jobType: "embedding", status: "succeeded", basePriority: FOREGROUND_TURN_PRIORITY })
+      ]));
+    }, { timeout: 2_000, interval: 10 });
+    expect(runtime.getJob(stale.id)?.status).toBe("queued");
+    expect(roles).toContain("document");
+    const recall = await service.search({ namespace, query: "pytest fixture" });
+    expect(recall.hits).toEqual(expect.arrayContaining([expect.objectContaining({ id: memoryId })]));
+    expect(recall.status).toContain("llm_filter:llm_kept_all");
+    expect(roles).toContain("query");
+    expect(concurrency.snapshot().backgroundActiveJobs).toBe(2);
+  } finally {
+    drainController.abort();
+    summarize.release();
+    reembed.release();
+    await drain;
+  }
 });

@@ -2,6 +2,7 @@ import type { JobType } from "../../types.js";
 import { resolveWorkerLeaseOptions, type ResolvedWorkerLeaseOptions } from "./worker-lease-options.js";
 
 export const JOB_POLICY_VERSION = 5;
+export const FOREGROUND_TURN_PRIORITY = -200;
 export const QUEUE_LANES = ["interactive", "repair_retry", "import", "evolution", "maintenance"] as const;
 export type QueueLane = typeof QUEUE_LANES[number];
 export const RESOURCE_CLASSES = ["summary", "embedding", "evolution_llm", "database", "scan"] as const;
@@ -105,6 +106,9 @@ const STARTUP_REPAIR_SOURCES = new Set([
   "startup.retrieval_document_v2", "startup.observation_backfill"
 ]);
 const SUMMARY_JOB_TYPES = new Set(["trace_summary", "import_summary", "observation_extract"]);
+const FOREGROUND_TURN_JOB_TYPES = new Set([
+  "episode_assignment", "episode_finalize", "trace_summary", "embedding", "user_memory_embedding"
+]);
 
 export class UnknownJobPolicyError extends Error {
   constructor(readonly jobType: string) {
@@ -156,6 +160,9 @@ export class JobPolicyRegistry {
           input.target?.captureOrigin === "agent_source_scan" || isImportedPolicyTarget(input.target)))) {
       queueLane = "import";
       basePriority = 2;
+    } else if (FOREGROUND_TURN_JOB_TYPES.has(input.jobType) && input.payload?.foregroundTurn === true) {
+      queueLane = "interactive";
+      basePriority = FOREGROUND_TURN_PRIORITY;
     } else if (input.jobType === "embedding") {
       if (isImportedPolicyTarget(input.target)) {
         queueLane = "import";

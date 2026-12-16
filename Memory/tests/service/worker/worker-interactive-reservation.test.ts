@@ -47,6 +47,42 @@ describe("interactive global slot reservation", () => {
     expect(c.snapshot().backgroundActiveJobs).toBe(0); p.release();
   });
 
+  it("gives a live turn one slot beside the only background worker in a one-slot setup", () => {
+    const c = new WorkerConcurrencyController({ maxActiveJobs: 1, resourceLimits: { summary: 1 } }, {});
+    const providers = [{ key: "shared", limit: 1 }];
+    const background = c.tryAcquire(requirements("import", { providers }))!;
+    expect(c.availableJobs()).toBe(0);
+    expect(c.availableJobs(true)).toBe(1);
+    const live = requirements("interactive", { providers, foreground: true });
+    const current = c.tryAcquire(live)!;
+    try {
+      expect(current).toBeDefined();
+      expect(c.snapshot()).toMatchObject({ activeJobs: 2, backgroundActiveJobs: 1, providers: { shared: 2 } });
+      expect(c.tryAcquire(live)).toBeUndefined();
+    } finally {
+      current?.release();
+      background.release();
+    }
+  });
+
+  it("keeps a live turn runnable when older interactive work already took the reserved slot", () => {
+    const c = new WorkerConcurrencyController({}, {});
+    const background = c.tryAcquire(requirements("evolution"), 3)!;
+    const earlier = c.tryAcquire(requirements("interactive"))!;
+    const latest = c.tryAcquire(requirements("interactive", {
+      foreground: true, providers: [{ key: "live-model", limit: 1 }]
+    }))!;
+    try {
+      expect(latest).toBeDefined();
+      expect(c.snapshot().activeJobs).toBe(5);
+      expect(c.availableJobs(true)).toBe(0);
+    } finally {
+      latest?.release();
+      earlier.release();
+      background.release();
+    }
+  });
+
   it.each([1, 2, 4, 8])("retains background progress at global limit %s", limit => {
     const c = new WorkerConcurrencyController({ maxActiveJobs: limit, resourceLimits: { summary: limit } }, {});
     const backgroundLimit = Math.max(1, limit - 1);

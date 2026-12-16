@@ -1,6 +1,6 @@
 import type { Repositories } from "../../storage/repositories.js";
 import type { FairClaimedWork } from "./fair-worker-queue.js";
-import { jobPolicyRegistry, UnknownJobPolicyError } from "./job-policy-registry.js";
+import { FOREGROUND_TURN_PRIORITY, jobPolicyRegistry, UnknownJobPolicyError } from "./job-policy-registry.js";
 import type { PreparedWorkerExecution, WorkerRequirements } from "./worker-concurrency.js";
 
 function text(value: unknown): string | undefined { return typeof value === "string" && value ? value : undefined; }
@@ -53,6 +53,7 @@ export function workerWorkRequirements(
     scopeKeys.push(JSON.stringify(["user_project", sharedProject]));
   }
   return { queueLane: work.queue === "main" ? work.job.queueLane ?? undefined : work.retry.queueLane ?? undefined,
+    foreground: job?.basePriority === FOREGROUND_TURN_PRIORITY,
     resourceClass: policy.resourceClass, providers: execution?.providers ?? [], scopeKeys,
     embedding: execution?.embedding === true || policy.concurrency.providerRoles.includes("embedding") };
 }
@@ -62,5 +63,5 @@ export function workerEmbeddingGroupKey(work: FairClaimedWork, repos: Pick<Repos
   if (work.queue === "embedding_retry") return `retry:${work.retry.embedRole}`;
   if (work.job.jobType !== "embedding") return undefined;
   const memory = work.job.targetMemoryId ? repos.memories.get(work.job.targetMemoryId) : undefined;
-  return `main:${memory?.memoryLayer === "L1" ? "document" : "query"}`;
+  return `main:${memory?.memoryLayer === "L1" ? "document" : "query"}:${work.job.basePriority === FOREGROUND_TURN_PRIORITY}`;
 }

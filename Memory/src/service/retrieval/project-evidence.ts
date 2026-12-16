@@ -1,5 +1,7 @@
 import { truncateSummaryTextMiddle } from "../../model/llm.js";
 
+export const PROJECT_RANK_WINDOW_MS = 3_000;
+
 // A request for the original evidence should still be able to find an old log or a superseded rule.
 const conventionRequest = /\b(?:conventions?|team rules?|style guides?|(?:project|coding|team) standards?|coding guidelines?)\b|(?:团队|项目|编码|代码|命名|仓库)(?:的)?(?:规范|约定|规则|风格)/iu;
 const historicalRequest = /\b(?:history|evolution|superseded|formerly)\b|\b(?:historical|history of|previous|old|earlier|original|past) (?:team |project |coding )?(?:rules?|conventions?|standards?|polic(?:y|ies)|style)|\b(?:verbatim|raw (?:output|logs?)|as of)\b|(?:旧版?|历史|此前|之前|原来|过去)的?(?:团队|项目|编码)?(?:约定|规范|规则)|原文|旧规则|旧规范|历史版本|原始(?:日志|输出)|变更记录|演变/iu;

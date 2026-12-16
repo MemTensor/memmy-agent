@@ -312,6 +312,32 @@ it("resolves raw project IDs using only the active turn's authorized projects", 
   expect(gateway.mock.lastCall?.[2]).toBe("items/decision_1?project_id=A");
 });
 
+it("recovers search-only message details by exact project, ID and conversation", async () => {
+  bind("A");
+  const message = {
+    project_id: "A", message_id: "search-id", conversation_key: "source-1", content: "Recalled message text"
+  };
+  gateway.mockResolvedValueOnce(projectMemory([], [message]));
+  await post("search", query);
+  const lookup = { ...query, project_id: "A", memory_id: message.message_id, recall_query: query.query };
+  gateway.mockRejectedValueOnce(Object.assign(new Error("missing"), { code: "not_found" }));
+  gateway.mockResolvedValueOnce(projectMemory([], [{ ...message, conversation_key: "other", content: "Wrong source" }, message]));
+  const response = await post("read", lookup);
+  expect(response.statusCode).toBe(200);
+  expect(response.json()).toMatchObject({ project_id: "A", memory_id: "search-id", kind: "message", content: message.content });
+  expect(gateway.mock.lastCall?.slice(1)).toEqual(["POST", "search", {
+    project_ids: ["A"], conversation_id: "codex:s", query: "409", limit: 30
+  }]);
+
+  gateway.mockRejectedValueOnce(Object.assign(new Error("missing"), { code: "not_found" }));
+  gateway.mockResolvedValueOnce(projectMemory([], [{ ...message, conversation_key: "other" }]));
+  expect((await post("read", lookup)).statusCode).toBe(404);
+  bind("A", []);
+  gateway.mockClear();
+  expect((await post("read", lookup)).statusCode).toBe(404);
+  expect(gateway).not.toHaveBeenCalled();
+});
+
 it("interleaves project ranks across batches of at most twenty bindings", async () => {
   for (let i = 0; i < 21; i++) bind("p" + String(i).padStart(2, "0"));
   gateway.mockImplementation(async (_a, _m, _path, body) => projectMemory(

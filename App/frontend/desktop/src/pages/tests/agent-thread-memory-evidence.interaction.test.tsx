@@ -21,14 +21,23 @@ describe("AgentThreadMessages memory evidence interaction", () => {
   });
 
   it("keeps a separate memory evidence control for every completed turn", async () => {
+    const memory = { id: "decision_backup", projectId: "project-1", kind: "decisions" as const };
+    const scope = { source: "memmy-agent", sessionId: "session-1", turnId: "turn-1" };
+    const injectedContent = "id: decision_backup\n备份规则\n第二行\n第三行\n第四行\n每周验证备份的校验和…";
+    const readProjectRecallItem = vi.fn();
+    let allowed = true;
     const recallEvidence = vi.fn(async (turnId: string) => ({
       recallEventId: `recall-${turnId}`,
       queryId: turnId,
       query: turnId,
       createdAt: "2026-08-21T00:00:00.000Z",
       serverTime: "2026-08-21T00:00:00.000Z",
-      hits: []
+      hits: [],
+      ...(turnId === "turn-1" ? {
+        projectMemories: [allowed ? { ...memory, position: 0, injectedContent } : memory], projectRecallScope: scope
+      } : {})
     }));
+    const client = { recallEvidence, readProjectRecallItem, deleteMemory: vi.fn() };
 
     await act(async () => {
       root.render(
@@ -36,7 +45,7 @@ describe("AgentThreadMessages memory evidence interaction", () => {
           <AgentThreadMessages
             chatScopeKey="chat-memory-history"
             isSending
-            memoryRuntimeClient={{ recallEvidence, deleteMemory: vi.fn() }}
+            memoryRuntimeClient={client}
             messages={[
               { id: "query-1", role: "user", content: "第一轮" },
               { id: "answer-1", role: "assistant", turnId: "turn-1", content: "第一轮完成" },
@@ -52,9 +61,23 @@ describe("AgentThreadMessages memory evidence interaction", () => {
     const buttons = [...container.querySelectorAll<HTMLButtonElement>("button.agent-memory-evidence-toggle")];
     expect(buttons).toHaveLength(2);
     await act(async () => buttons[0]?.click());
+    expect(container.textContent).not.toContain("注入 1 条项目记忆");
+    expect(container.textContent).toContain("decision_backup");
+    expect(container.textContent).toContain("decision");
+    expect(container.querySelector(".agent-memory-evidence-content")?.textContent)
+      .toBe("备份规则\n第二行\n第三行\n第四行\n每周验证备份的校验和…");
+    expect(readProjectRecallItem).not.toHaveBeenCalled();
+    expect(container.textContent).not.toContain("本轮没有注入长期记忆");
     await act(async () => buttons[1]?.click());
+    expect(container.textContent).toContain("本轮没有注入长期记忆");
     expect(recallEvidence).toHaveBeenNthCalledWith(1, "turn-1");
     expect(recallEvidence).toHaveBeenNthCalledWith(2, "turn-2");
+    await act(async () => buttons[0]?.click());
+    allowed = false;
+    await act(async () => buttons[0]?.click());
+    expect(container.textContent).not.toContain("每周验证备份");
+    expect(container.textContent).toContain("本轮注入的项目记忆片段已不可用");
+    expect(readProjectRecallItem).not.toHaveBeenCalled();
   });
 
   it("[BC-27 chat] deletes same-turn L1 and User Memory members together", async () => {
@@ -171,6 +194,7 @@ describe("AgentThreadMessages memory evidence interaction", () => {
     await act(async () => showButton?.click());
 
     expect(container.textContent).toContain("trace-1");
+    expect(container.querySelectorAll(".agent-memory-evidence-content")).toHaveLength(2);
     expect(container.textContent).toContain("L1 记忆");
     expect(container.textContent).toContain("用户记忆");
     expect(container.textContent).toContain("召回分 0.90");

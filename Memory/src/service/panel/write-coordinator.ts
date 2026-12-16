@@ -3,11 +3,11 @@
 export class PanelWriteCoordinator {
   private held = false;
   private closed = false;
-  private waiters: Array<{ resolve: (release: () => void) => void; reject: (error: Error) => void; signal?: AbortSignal; abort: () => void }> = [];
-  acquire(signal?: AbortSignal): Promise<() => void> {
+  private waiters: Array<{ resolve: (release: () => void) => void; reject: (error: Error) => void; signal?: AbortSignal; abort: () => void; foreground: boolean }> = [];
+  acquire(signal?: AbortSignal, foreground = false): Promise<() => void> {
     if (this.closed || signal?.aborted) return Promise.reject(new DOMException("Write admission cancelled", "AbortError"));
     return new Promise((resolve, reject) => {
-      const waiter = { resolve, reject, signal, abort: () => {
+      const waiter = { resolve, reject, signal, foreground, abort: () => {
         this.waiters = this.waiters.filter(item => item !== waiter);
         reject(new DOMException("Write admission cancelled", "AbortError"));
       }};
@@ -18,16 +18,17 @@ export class PanelWriteCoordinator {
   }
   private drain() {
     if (this.held || this.closed) return;
-    const waiter = this.waiters.shift();
+    const nextForeground = this.waiters.findIndex(waiter => waiter.foreground);
+    const [waiter] = this.waiters.splice(Math.max(0, nextForeground), 1);
     if (!waiter) return;
     waiter.signal?.removeEventListener("abort", waiter.abort);
     this.held = true;
     let released = false;
     waiter.resolve(() => { if (released) return; released = true; this.held = false; this.drain(); });
   }
-  async run<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  async run<T>(operation: () => Promise<T>, signal?: AbortSignal, foreground = false): Promise<T> {
     for (let attempt = 0; ; attempt++) {
-      const release = await this.acquire(signal);
+      const release = await this.acquire(signal, foreground);
       try { signal?.throwIfAborted(); return await operation(); }
       catch (error) {
         if (attempt >= 3 || !isSqliteBusy(error)) throw error;

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AgentHookContext } from "../../src/core/agent-runtime/hook.js";
 import { AgentRunner, AgentRunSpec } from "../../src/core/agent-runtime/runner.js";
 import { LLMResponse } from "../../src/providers/base.js";
-import { INTERACTIVE_MEMORY_TIMEOUT_MS } from "../../src/memmy-memory/client.js";
+import { INTERACTIVE_MEMORY_TIMEOUT_MS, INTERACTIVE_RECALL_TIMEOUT_MS } from "../../src/memmy-memory/client.js";
 import { MemmyMemoryHook } from "../../src/memmy-memory/hook.js";
 import { waitForMemory } from "../../src/memmy-memory/lifecycle.js";
 
@@ -40,7 +40,7 @@ describe("interactive memory deadline", () => {
   it("stays well inside the window the desktop client allows a send", () => {
     // The client abandons a message after 30s. A best-effort enrichment that
     // could outlast that turns a slow memory service into a failed send.
-    expect(INTERACTIVE_MEMORY_TIMEOUT_MS).toBeLessThan(30_000);
+    expect(INTERACTIVE_MEMORY_TIMEOUT_MS + INTERACTIVE_RECALL_TIMEOUT_MS).toBeLessThan(30_000);
   });
 
   it("gives up on a hanging memory service instead of holding the reply", async () => {
@@ -87,7 +87,7 @@ describe("interactive memory deadline", () => {
         messages,
       }));
 
-      await vi.advanceTimersByTimeAsync(INTERACTIVE_MEMORY_TIMEOUT_MS + 1);
+      await vi.advanceTimersByTimeAsync(INTERACTIVE_RECALL_TIMEOUT_MS + 1);
       await expect(run).resolves.toBeUndefined();
       expect(messages[0].content).toEqual(expect.arrayContaining([
         expect.objectContaining({ text: expect.stringContaining('<memmy_memory_status status="unavailable" turn_id="') }),
@@ -162,7 +162,7 @@ describe("interactive memory deadline", () => {
       let completed = false;
       const run = hook.beforeRun(ctx).then(() => { completed = true; });
 
-      await vi.advanceTimersByTimeAsync(INTERACTIVE_MEMORY_TIMEOUT_MS - 1);
+      await vi.advanceTimersByTimeAsync(INTERACTIVE_RECALL_TIMEOUT_MS - 1);
       expect(completed).toBe(false);
       expect(client.startTurn).toHaveBeenCalledOnce();
       await vi.advanceTimersByTimeAsync(2);

@@ -7,6 +7,25 @@ const runtimeConfig = {
 };
 
 describe("memory runtime client", () => {
+  it("reads the original project item with its recorded turn scope", async () => {
+    const fetchMock = vi.fn(async (_url: URL | RequestInfo, _init?: RequestInit) => new Response(JSON.stringify({
+      project_id: "p", memory_id: "topic_1", kind: "topic",
+      content: { topic_name: "导航规范", topic_summary: "列表使用统一标题。", update_time: "2026-12-16T09:00:00Z" }
+    })));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createHttpMemoryRuntimeClient(runtimeConfig);
+    const scope = { source: "memmy-agent", sessionId: "session-1", turnId: "turn-1" };
+    const ref = { id: "topic_1", projectId: "p", kind: "topics" as const };
+    await expect(client.readProjectRecallItem!(scope, ref)).resolves.toEqual({
+      title: "导航规范", content: "列表使用统一标题。", updatedAt: "2026-12-16T09:00:00Z"
+    });
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe(runtimeConfig.baseUrl + "/api/project-memory/read");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      source: "memmy-agent", conversation_id: "session-1", turn_id: "turn-1", project_id: "p", memory_id: "topic_1"
+    });
+  });
+
   it.each(["deleteMemory", "approveObservedSkill", "updateObservedSkill", "deletePanelTask"] as const)(
     "%s isolates both statistics reads from an unfinished pre-mutation request", async (mutation) => {
       const before = "2026-10-28T00:00:00Z", after = "2026-10-28T00:00:01Z";

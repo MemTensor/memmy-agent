@@ -1,6 +1,6 @@
 import { isCreditModelError } from "../../model/http.js";
 import { importedSkillDescription, importedSkillSourceDir, isImportedSkill } from "../../storage/imported-skill.js";
-import { projectRankingQuery, wantsCurrentConventions, needsOriginalEvidence, practiceReplacements, type PracticeReplacement } from "./project-evidence.js";
+import { PROJECT_RANK_WINDOW_MS, projectRankingQuery, wantsCurrentConventions, needsOriginalEvidence, practiceReplacements, type PracticeReplacement } from "./project-evidence.js";
 import { budgetInjection } from "./injection-budget.js";
 import { skillInjectionDescription } from "./skill-injection-description.js";
 import { setImmediate as yieldToIO } from "node:timers/promises";
@@ -101,7 +101,6 @@ export type InternalMemorySearchRequest = MemorySearchRequest & {
 
 export interface ProjectRecallPreparation {
   available: Promise<boolean>;
-  localReady?: () => void;
 }
 
 export type ProjectRecallSnapshot = Array<[id: string, revision: string]>;
@@ -1990,7 +1989,6 @@ export class RetrievalService {
     const timeZone = resolveTimeZone(request.timeZone);
     if (!this.deps.memorySearchEnabled()) {
       const result = await this.searchNoRead(request, startedAt);
-      prepareProjectRecall?.localReady?.();
       return await prepareProjectRecall?.available ? { ...result, projectRecallSnapshot: [] } : result;
     }
     const context = this.deps.resolveContext(request);
@@ -2117,7 +2115,6 @@ export class RetrievalService {
           excludeSourceTurnIds: recentRawTurnIds
         })
       : { hits: [] as RecallHit[], memories: [] as UserMemoryRecord[], diagnostics: [] as RecallRouteDiagnostic[] };
-    prepareProjectRecall?.localReady?.();
     const projectPrepared = await prepareProjectRecall?.available;
     const prepare = (output: SearchMemoryOutput) => {
       const memories = this.currentImportedMemories(output.memories, context.namespace.source)
@@ -2396,9 +2393,13 @@ export class RetrievalService {
         );
       };
       const sourceAgent = request.source?.trim() || context.namespace.source;
+      const turnSearch = projectPrepared && retrievalMode === "turn_start" && request.sessionId && request.turnId
+        ? { sessionId: request.sessionId, turnId: request.turnId } : undefined;
       recordApiLog(this.deps.repos.runtime, "memory_search", {
+        searchEventId: recallEventId,
         query: request.query,
         sessionId: request.sessionId,
+        turnId: request.turnId,
         episodeId: episode?.id,
         layers,
         retrievalMode,
@@ -2414,7 +2415,8 @@ export class RetrievalService {
           mergedUniqueBeforeFilter: merged.hits.length,
           mmrDropped: filteredHits.hits.length - beforeRevalidation,
           contextBudgetDropped: contextPacket.droppedDueToBudget.length,
-          injectedCount: hits.filter(hit => (hit.memberMemoryIds ?? [hit.id]).some(id => sourceMemoryIds.includes(id))).length,
+          injectedCount: projectPrepared ? 0 :
+            hits.filter(hit => (hit.memberMemoryIds ?? [hit.id]).some(id => sourceMemoryIds.includes(id))).length,
           concurrentChangeDropped,
           ranked: merged.hits.length,
           droppedByThreshold: retrieval.debug.droppedByThreshold,
@@ -2428,7 +2430,7 @@ export class RetrievalService {
           finalReturned: hits.length
         },
         status: filteredHits.status
-      }, Date.now() - startedAt, true, response.serverTime, sourceAgent);
+      }, Date.now() - startedAt, true, response.serverTime, sourceAgent, turnSearch);
     }
     return response;
   }
@@ -2684,15 +2686,19 @@ export class RetrievalService {
     currentAgentId?: string
   ): Promise<{ hits: RecallHit[]; status: string[] }> {
     const byId = new Map(memories.map(memory => [memory.id, memory]));
-    return this.filterRecallCandidates(query, hits, (hit, bodyChars) =>
-      describeRetrievalFilterCandidate(hit, bodyChars, byId.get(hit.id)), false,
-      candidates => this.currentImportedHits(candidates, currentAgentId));
+    return this.filterRecallCandidates(
+      query, hits, (hit, bodyChars) => describeRetrievalFilterCandidate(hit, bodyChars, byId.get(hit.id)),
+      { refresh: candidates => this.currentImportedHits(candidates, currentAgentId) }
+    );
   }
 
   async rankProjectRecall(query: string, descriptions: string[]) {
     const candidates = descriptions.map((description, index) => ({ description, index }));
+    // Identical ranks can be shared by overlapping requests. Bound admission on
+    // the shared work itself so a caller's fallback cannot cancel another rank.
+    const projectRankAdmission = AbortSignal.timeout(PROJECT_RANK_WINDOW_MS);
     const result = await this.filterRecallCandidates({ original: query, resolved: query }, candidates,
-      ({ description }, bodyChars) => clip(description, bodyChars), true);
+      ({ description }, bodyChars) => clip(description, bodyChars), { projectRankAdmission });
     return { indices: result.hits.map(({ index }) => index), status: result.status,
       ...(result.replacements?.length ? { replacements: result.replacements } : {}) };
   }
@@ -2701,9 +2707,9 @@ export class RetrievalService {
     query: { original: string; resolved: string },
     hits: T[],
     describe: (candidate: T, bodyChars: number) => string,
-    joint = false,
-    refresh?: (candidates: T[]) => T[]
+    { projectRankAdmission, refresh }: { projectRankAdmission?: AbortSignal; refresh?: (candidates: T[]) => T[] } = {}
   ): Promise<{ hits: T[]; status: string[]; replacements?: PracticeReplacement[] }> {
+    const joint = projectRankAdmission !== undefined;
     if (refresh) hits = refresh(hits);
     const config = this.deps.config.algorithm.retrieval;
     const maxKeep = joint ? hits.length : config.llmFilterMaxKeep;
@@ -2774,7 +2780,8 @@ export class RetrievalService {
           operation: `retrieval.${RETRIEVAL_FILTER_PROMPT.id}.v${RETRIEVAL_FILTER_PROMPT.version}`,
           thinkingMode: "disabled",
           temperature: 0,
-          timeoutMs: joint ? 3_000 : RETRIEVAL_FILTER_TIMEOUT_MS,
+          timeoutMs: joint ? PROJECT_RANK_WINDOW_MS : RETRIEVAL_FILTER_TIMEOUT_MS,
+          admissionSignal: projectRankAdmission ?? AbortSignal.timeout(RETRIEVAL_FILTER_TIMEOUT_MS),
           maxRetries: 0,
           maxTokens: isSummaryLlm
             ? MEMORY_SUMMARY_MAX_TOKENS
@@ -2859,6 +2866,9 @@ export class RetrievalService {
       };
     } catch (error) {
       if (isCreditModelError(error)) throw error;
+      if (projectRankAdmission?.aborted && error === projectRankAdmission.reason) {
+        return { hits: fallback(), status: ["llm_filter:joint_timeout_fallback"] };
+      }
       pipelineLogger.warn("fallback.used", {
         operation: `${RETRIEVAL_FILTER_PROMPT.id}.v${RETRIEVAL_FILTER_PROMPT.version}`,
         pipeline: "retrieval.filter",
@@ -2895,6 +2905,7 @@ export class RetrievalService {
           thinkingMode: "disabled",
           temperature: 0,
           timeoutMs: QUERY_REWRITE_TIMEOUT_MS,
+          admissionSignal: AbortSignal.timeout(QUERY_REWRITE_TIMEOUT_MS),
           maxRetries: QUERY_REWRITE_MAX_RETRIES,
           maxTokens: 360,
           jsonMode: true
@@ -2949,6 +2960,7 @@ export class RetrievalService {
           thinkingMode: "disabled",
           temperature: 0,
           timeoutMs: RETRIEVAL_QUERY_EXTRACT_TIMEOUT_MS,
+          admissionSignal: AbortSignal.timeout(RETRIEVAL_QUERY_EXTRACT_TIMEOUT_MS),
           maxRetries: 0,
           maxTokens: 320,
           jsonMode: true
@@ -3091,7 +3103,8 @@ export class RetrievalService {
 
   async queryVector(query: string): Promise<number[] | undefined> {
     try {
-      return await this.deps.withTimeout(this.deps.embedder.embedOne(query, "query"), QUERY_VECTOR_TIMEOUT_MS);
+      const admissionSignal = AbortSignal.timeout(QUERY_VECTOR_TIMEOUT_MS);
+      return await this.deps.withTimeout(this.deps.embedder.embedOne(query, "query", { admissionSignal }), QUERY_VECTOR_TIMEOUT_MS);
     } catch (error) {
       if (isCreditModelError(error)) throw error;
       pipelineLogger.warn("fallback.used", {

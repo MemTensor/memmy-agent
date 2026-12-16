@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { DEFAULT_MEMOS_MEMORY_TIMEOUT_MS, INTERACTIVE_MEMORY_TIMEOUT_MS, MemmyMemoryHttpError } from "./client.js";
+import { DEFAULT_MEMOS_MEMORY_TIMEOUT_MS, INTERACTIVE_MEMORY_TIMEOUT_MS, INTERACTIVE_RECALL_TIMEOUT_MS, MemmyMemoryHttpError } from "./client.js";
 import { MemoryWriteQueue, waitForMemory } from "./lifecycle.js";
 import { getOrCreateInstallationId } from "../analytics/cloud-analytics.js";
 import { AgentHook, AgentHookContext, type AgentToolRegistrationContext, type SystemPromptBuildContext } from "../core/agent-runtime/hook.js";
@@ -290,19 +290,18 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
       : "";
     if (isGoalContinuation && !internalObjective) return;
     const turn = this.interactiveTurn(ctx, sessionKey);
-    // The loop may await DAG compaction after beforeBuildSystemPrompt.
-    // Start the recall budget here so that preparation cannot exhaust it.
+    // DAG compaction may have consumed the earlier prompt budget.
     turn.deadline = performance.now() + INTERACTIVE_MEMORY_TIMEOUT_MS;
     turn.userText = isGoalContinuation ? internalObjective : lastUserText(messages);
     turn.messageStartIndex = messages.length;
     const memoryTurnContext: MemmyMemoryTurnContext = { turnId: turn.turnId };
     if (ctx.spec) ctx.spec.memoryTurnContext = memoryTurnContext;
     try {
+      const sessionId = await this.withTurnDeadline(turn, "recall_session", () =>
+        this.ensureSession(ctx, sessionKey, turn.generation));
+      turn.sessionId = sessionId;
+      turn.deadline = performance.now() + INTERACTIVE_RECALL_TIMEOUT_MS;
       await this.withTurnDeadline(turn, "recall", async (signal) => {
-        const sessionId = await this.ensureSession(ctx, sessionKey, turn.generation);
-        signal.throwIfAborted();
-        this.assertCurrentTurn(turn);
-        turn.sessionId = sessionId;
         const turnId = turn.turnId;
         const userText = turn.userText;
 
@@ -324,7 +323,7 @@ export class MemmyMemoryHook extends AgentHook implements MemmyMemoryToolRuntime
             query: userText || "(conversation continued)",
             layers: this.options.retrievalLayers ?? undefined,
           });
-          const response = await this.client.startTurn(turnId, startRequest, { signal });
+          const response = await this.client.startTurn(turnId, startRequest, { signal, timeoutMs: INTERACTIVE_RECALL_TIMEOUT_MS });
           signal.throwIfAborted();
           this.assertCurrentTurn(turn);
           this.prepareProjectRecall(ctx, messages, turn, sessionKey, sessionId, memoryTurnContext, response.projectMemory);

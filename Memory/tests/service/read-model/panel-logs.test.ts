@@ -5,6 +5,29 @@ import { PanelLogReader } from "../../../src/storage/panel-log-read.js";
 const { cleanup, createTestService } = createMemoryServiceFixture();
 afterEach(cleanup);
 describe("panel logs", () => {
+  it("counts joint ranking decisions once and flags partial historical searches", () => {
+    const { db } = createTestService();
+    const repos = new Repositories(db.db);
+    const reader = new PanelLogReader(db.db);
+    const project = { id: "topic_1", projectId: "p", kind: "topics" };
+    const search = {
+      toolName: "memory_search" as const, sourceAgent: "memmy-agent", inputJson: "{}",
+      success: true, durationMs: 1, calledAt: "2026-10-27T00:00:00Z"
+    };
+    const output = { stats: { ranked: 12, llmFilter: { kept: 12 } }, injectedProjectMemories: [project] };
+    repos.runtime.insertApiLog({ ...search, outputJson: JSON.stringify(output) });
+    const jointRanking = {
+      kept: [{ project }, { localIds: ["trace_1"] }],
+      llmFiltered: [{ localIds: ["trace_2"] }],
+      llmApplied: true, projectRecalled: 5
+    };
+    repos.runtime.insertApiLog({ ...search, outputJson: JSON.stringify({ ...output, jointRanking }) });
+    const logs = reader.list({ tools: ["memory_search"] }).logs;
+    expect(logs.map(log => JSON.parse(log.outputJson).stats)).toEqual([
+      { ranked: 3, finalReturned: 2 }, { incompleteRanking: 1 }
+    ]);
+  });
+
   it("filters a skill before pagination beyond the global window, including qualified old IDs", () => {
     const { db, service } = createTestService();
     const repos = new Repositories(db.db);

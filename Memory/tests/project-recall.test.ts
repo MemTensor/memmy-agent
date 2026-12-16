@@ -25,6 +25,11 @@ it("uses exact anchors for fallback, deduplicates within a project, and shares t
   expect(countSummaryTokens(mixed.injectedContext.markdown)).toBe(mixed.projectMemory?.tokenEstimate);
   expect(countSummaryTokens(mixed.injectedContext.markdown)).toBeLessThanOrEqual(budget);
   expect(mixed.sourceMemoryIds).toEqual(["trace_log"]);
+  expect(mixed.projectInjections?.map(item => item.reference)).toEqual([
+    { id: "topic_share", projectId: "A", kind: "topics" },
+    { id: "decision_check", projectId: "A", kind: "decisions" },
+    { id: "topic_other", projectId: "A", kind: "topics" }
+  ]);
   const empty = await mixProjectRecall(local, cloud, "HTTP 409", { limit: 5, budget: headerTokens });
   expect(empty.injectedContext.markdown).toBe("");
   expect((await mixProjectRecall(local, {}, "409", { limit: 5 })).injectedContext).toBe(local.injectedContext);
@@ -39,6 +44,10 @@ it("returns project evidence on a failed local retrieval and enforces the messag
   expect(mixed.projectMemory?.selectedIds.length).toBeLessThanOrEqual(5);
   expect(mixed.injectedContext.markdown).toContain("rollback");
   expect(mixed.injectedContext.markdown).toContain("故障");
+  const injected = mixed.projectInjections![0]!;
+  expect(injected.content).toBe(mixed.projectMemory!.blocks[injected.position]);
+  expect(injected.content).toMatch(/…$/u);
+  expect(injected.content.length).toBeLessThan(items[0]!.content.length);
   expect(countSummaryTokens(mixed.injectedContext.markdown)).toBeLessThanOrEqual(budget);
 });
 
@@ -95,10 +104,44 @@ it("ranks the text evidence and keeps IDs and provenance available for injection
     "[LOCAL L2 policy] Trigger:\nVerify backup integrity\n\nGuidance:\nCompare checksums"
   ]);
   expect(mixed.projectMemory?.selectedIds).toEqual(["memory-policy_restore", "decision_retention", "message_output"]);
+  expect(mixed.jointRanking).toMatchObject({
+    kept: [
+      { localIds: ["policy_restore"] },
+      { project: { id: "decision_retention" } },
+      { project: { id: "message_output" } }
+    ],
+    llmFiltered: [
+      { project: { id: "topic_backups" } },
+      { project: { id: "experience_restore" } },
+      { project: { id: "timeline_restored" } },
+      { localIds: ["skill_restore"] }
+    ],
+    llmApplied: true,
+    projectRecalled: 6
+  });
+  expect(JSON.stringify(mixed.jointRanking)).not.toContain("Retain backups");
   expect(mixed.projectMemory?.blocks[0]).toContain("id: policy_restore");
   expect(mixed.projectMemory?.blocks[1]).toContain('"user_ids":["user_internal"]');
   expect(mixed.projectMemory?.blocks[2]).toContain("id: message_output");
   expect(mixed.projectMemory?.followUp).toContain("memmy_memory_get(id)");
+});
+
+it("distinguishes LLM drops from candidates outside the shortlist and the injection budget", async () => {
+  const cloud = { project_mem: { topics: [
+    { id: "kept", project_id: "p", content: "Team practices", relativity: 0.9 },
+    { id: "dropped", project_id: "p", content: "Unrelated practice", relativity: 0.7 },
+    { id: "not_ranked", project_id: "p", content: "Background detail", relativity: 0.5 }
+  ] } };
+  const empty = { hits: [], sourceMemoryIds: [], injectedContext: { sections: [], markdown: "" } };
+  const result = await mixProjectRecall(empty, cloud, "What is the practice?", {
+    limit: 2, budget: 1, rank: async () => ({ indices: [0], status: ["llm_filter:llm_filtered"] })
+  });
+  expect(result.jointRanking).toMatchObject({
+    kept: [{ project: { id: "kept" } }],
+    llmFiltered: [{ project: { id: "dropped" } }],
+    llmApplied: true, projectRecalled: 3
+  });
+  expect(result.projectInjections).toEqual([]);
 });
 
 it("starts the local recall deadline while project retrieval is still in flight", async () => {
@@ -110,7 +153,9 @@ it("starts the local recall deadline while project retrieval is still in flight"
     });
     const result = vi.fn();
     const joined = awaitLocalRecall(stalledLocal, cloud).then(result);
-    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(result).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
     expect(result).toHaveBeenCalledWith({
       local: undefined,
       found: { project_mem: { topics: [{ project_id: "a", id: "item" }] }, degraded: ["local_unavailable"] }
@@ -126,20 +171,55 @@ it("returns local recall when the project request fails", async () => {
   await expect(joined).resolves.toEqual({ local, found: { degraded: ["desktop_unavailable"] } });
 });
 
-it("keeps a local packet that reached the ranking stage before a slow gateway returned", async () => {
+it("keeps local recall that finishes after the old window and before 10 seconds", async () => {
   vi.useFakeTimers();
   try {
     const result = { project_mem: { topics: [{ project_id: "a", id: "item" }] } };
     const cloud = new Promise<Record<string, unknown>>(resolve => { setTimeout(() => resolve(result), 2000); });
-    const { preparation, ready } = prepareProjectRecall(cloud);
+    const preparation = prepareProjectRecall(cloud);
     const localPacket = (async () => {
-      preparation.localReady?.();
       await preparation.available;
+      await new Promise(resolve => setTimeout(resolve, 6500));
       return local;
     })();
-    const both = awaitLocalRecall(localPacket, cloud, ready);
-    await vi.advanceTimersByTimeAsync(2000);
+    const both = awaitLocalRecall(localPacket, cloud);
+    await vi.advanceTimersByTimeAsync(8500);
     await expect(both).resolves.toEqual({ local, found: result });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("returns project evidence within the Agent deadline when local retrieval and model admission are slow", async () => {
+  vi.useFakeTimers();
+  try {
+    const cloud = Promise.resolve({
+      project_mem: { decisions: [{ project_id: "p", id: "rule", content: "Retain the original decision." }] }
+    });
+    const slowLocal = new Promise<typeof local>(resolve => setTimeout(() => resolve(local), 11_900));
+    const rank = vi.fn(() => new Promise<{ indices: number[]; status: string[] }>(resolve => {
+      setTimeout(() => resolve({ indices: [], status: [] }), 18_600);
+    }));
+    const response = vi.fn();
+    const recalled = awaitLocalRecall(slowLocal, cloud)
+      .then(({ local: ready, found }) => mixProjectRecall(
+        ready ?? { hits: [], sourceMemoryIds: [], injectedContext: { sections: [], markdown: "" } },
+        found!, "What did the project decide?", { limit: 2, rank }))
+      .then(response);
+    await vi.advanceTimersByTimeAsync(12_999);
+    expect(rank).toHaveBeenCalledOnce();
+    expect(response).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(response).toHaveBeenCalledWith(expect.objectContaining({
+      rankingStatus: ["llm_filter:joint_timeout_fallback"],
+      jointRanking: expect.objectContaining({ llmApplied: false, llmFiltered: [] }),
+      projectMemory: expect.objectContaining({ selectedIds: ["rule"] }),
+      projectInjections: [{ reference: { id: "rule", kind: "decisions", projectId: "p" },
+        position: 0, content: "id: rule\nRetain the original decision." }]
+    }));
+    await vi.advanceTimersByTimeAsync(15_600);
+    expect(response).toHaveBeenCalledOnce();
+    await recalled;
   } finally {
     vi.useRealTimers();
   }
