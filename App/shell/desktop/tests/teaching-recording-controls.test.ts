@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ windows: [] as any[], handles: new Map<string, (...args: any[]) => unknown>(), main: null as any,
+  loadBar: vi.fn(() => Promise.resolve()),
   cursor: { x: 200, y: 200 },
   displays: [{ id: 1, bounds: { x: 0, y: 0, width: 1200, height: 950 }, workArea: { x: 0, y: 0, width: 1200, height: 900 } }] as Array<{ id: number;
     bounds: { x: number; y: number; width: number; height: number }; workArea: { x: number; y: number; width: number; height: number } }>,
@@ -31,7 +32,7 @@ vi.mock('electron', async () => {
     restore = vi.fn(() => { this.minimized = false; this.visible = true; });
     isVisible() { return this.visible; }
     showInactive() { this.visible = true; }
-    loadURL() { return Promise.resolve(); }
+    loadURL() { return this.options.title === recordingControlsTitle ? mocks.loadBar() : Promise.resolve(); }
     destroy() { this.destroyed = true; this.emit('closed'); }
   }
   const ipcMain = Object.assign(new EventEmitter(), { removeHandler: (name: string) => mocks.handles.delete(name), handle: (name: string, handler: (...args: any[]) => unknown) => mocks.handles.set(name, handler) });
@@ -451,6 +452,7 @@ describe('Teach Mode uninstall during recording', () => {
 
   it('silently dismisses the bar, frame and discard confirmation only after the owner disappears', async () => {
     const panel = mocks.windows.at(-1);
+    panel.emit('ready-to-show');
     ipcMain.emit(`${channel}:confirm`, from(panel), true);
     list.mockResolvedValueOnce(Response.json([installed('teach-mode')]))
       .mockResolvedValueOnce(Response.json([installed('another-plugin')]));
@@ -465,6 +467,8 @@ describe('Teach Mode uninstall during recording', () => {
     await vi.advanceTimersByTimeAsync(3_000);
     expect(mocks.windows.every(w => w.destroyed)).toBe(true);
     expect(list).toHaveBeenCalledTimes(2);
+    // Reporting a hidden bar would resurrect the in-window fallback while its plugin list is stale.
+    expect(mocks.main.webContents.send).toHaveBeenLastCalledWith(`${channel}:visible`, true);
     expect(mocks.main.webContents.send).not.toHaveBeenCalledWith(`${channel}:finished`, expect.anything());
   });
 
@@ -479,6 +483,65 @@ describe('Teach Mode uninstall during recording', () => {
     expect(mocks.windows).toHaveLength(count);
     expect(mocks.windows.every(w => w.destroyed)).toBe(true);
     expect(mocks.main.webContents.send).not.toHaveBeenCalledWith(`${channel}:finished`, expect.anything());
+  });
+
+  it.each(['stop', 'cancel'])('honours a pending removal lookup when %s goes offline', async action => {
+    let respond!: (response: Response) => void;
+    list.mockImplementationOnce(() => new Promise<Response>(resolve => { respond = resolve; }));
+    update(null);
+    await vi.advanceTimersByTimeAsync(0);
+    const count = mocks.windows.length;
+    const offline = vi.fn().mockRejectedValue(new Error('offline'));
+    vi.stubGlobal('fetch', offline);
+    ipcMain.emit(`${channel}:action`, from(mocks.windows.at(-1)), { id: session.id, action });
+    respond(Response.json([]));
+    await vi.advanceTimersByTimeAsync(0);
+    const calls = offline.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(offline).toHaveBeenCalledTimes(calls);
+    expect(mocks.windows).toHaveLength(count);
+    expect(mocks.windows.every(w => w.destroyed)).toBe(true);
+    expect(mocks.main.webContents.send).not.toHaveBeenCalledWith(`${channel}:finished`, expect.anything());
+  });
+
+  it('keeps discard retry available when a pending removal check times out', async () => {
+    let timeout!: () => void;
+    list.mockImplementationOnce(() => new Promise<Response>((_, reject) => {
+      timeout = () => reject(new Error('timeout'));
+    }));
+    update(null);
+    await vi.advanceTimersByTimeAsync(0);
+    request.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'));
+    ipcMain.emit(`${channel}:action`, from(mocks.windows.at(-1)), { id: session.id, action: 'cancel' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.windows.every(w => w.destroyed)).toBe(true);
+    timeout();
+    await vi.advanceTimersByTimeAsync(0);
+    const retry = mocks.windows.at(-1);
+    expect(retry.destroyed).toBe(false);
+    mocks.handles.get(`${channel}:ready`)!(from(retry));
+    expect(retry.webContents.send).toHaveBeenCalledWith(`${channel}:feedback`, { busy: false, error: expect.any(String) });
+    request.mockResolvedValueOnce(Response.json({ event: { type: 'result', output: { state: 'cancelled' } } }));
+    ipcMain.emit(`${channel}:action`, from(retry), { id: session.id, action: 'cancel' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.windows.every(w => w.destroyed)).toBe(true);
+    expect(mocks.main.webContents.send).not.toHaveBeenCalledWith(`${channel}:finished`, expect.anything());
+  });
+
+  it('ignores a failed load from a retry window replaced by a new recording', async () => {
+    let rejectLoad!: (error: Error) => void;
+    mocks.loadBar.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectLoad = reject; }));
+    list.mockImplementation(async () => Response.json([installed('teach-mode')]));
+    ipcMain.emit(`${channel}:action`, from(mocks.windows.at(-1)), { id: session.id, action: 'cancel' });
+    await vi.advanceTimersByTimeAsync(0);
+    const retry = mocks.windows.at(-1);
+    expect(retry.destroyed).toBe(false);
+    update({ ...session, id: '6f2b8a0e-61f4-4c55-9a43-0f1a3e2b7c11' });
+    expect(retry.destroyed).toBe(true);
+    rejectLoad(new Error('old window destroyed'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.windows.filter(w => !w.destroyed).map(w => w.options.title))
+      .toEqual([recordingFrameTitle, recordingControlsTitle]);
   });
 
   it('checks for removal before reopening after an interrupted discard', async () => {
