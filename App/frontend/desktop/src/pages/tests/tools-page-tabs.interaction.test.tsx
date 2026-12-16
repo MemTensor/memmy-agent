@@ -84,7 +84,7 @@ it("places one status filter beside the renamed main tabs", async () => {
     </I18nProvider>
   ));
   await renderSection("connections");
-  expect(Array.from(container.querySelectorAll('[role="tab"]')).map((tab) => tab.textContent)).toEqual(["应用工具", "IM 助理", "插件", "个人工具"]);
+  expect(Array.from(container.querySelectorAll('[role="tab"]')).map((tab) => tab.textContent)).toEqual(["应用工具", "IM 助理", "插件"]);
   expect(container.querySelectorAll(".extension-catalog-toolbar")).toHaveLength(0);
   expect(container.querySelector(".tools-page-navigation .tools-page-status-filter")).not.toBeNull();
   expect(container.querySelector(".tools-page-navigation .extension-catalog-search")).not.toBeNull();
@@ -99,34 +99,4 @@ it("places one status filter beside the renamed main tabs", async () => {
   expect(container.querySelector<HTMLButtonElement>(".tools-page-status-filter")?.textContent).toBe("已安装 (2)");
   await act(async () => container.querySelector<HTMLButtonElement>(".tools-page-status-filter")!.click());
   expect(changePluginFilter).toHaveBeenCalledWith("installed");
-});
-
-it("opens the personal tool form without offering a working submission", async () => {
-  await show("personal");
-  expect(container.querySelector(".tools-page-navigation-actions")).toBeNull();
-  expect(container.querySelector("#tools-panel-personal")?.textContent).toContain("暂无可用工具");
-  expect(container.querySelectorAll('[data-tour-anchor="product-tour-tools-content"]')).toHaveLength(1);
-  expect(loadMarketplace).not.toHaveBeenCalled();
-
-  const addButton = container.querySelector<HTMLButtonElement>(".personal-tools-add")!;
-  await act(async () => addButton.click());
-  const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
-  expect(dialog).not.toBeNull();
-  const submit = dialog.querySelector<HTMLButtonElement>(".button-primary")!;
-  expect(submit.disabled).toBe(true);
-  expect(submit.textContent).toBe("添加并启用");
-  expect(dialog.querySelector('input[value="GET"]')).not.toBeNull();
-
-  await act(async () => dialog.querySelector<HTMLInputElement>('input[value="mcp"]')!.click());
-  expect(dialog.querySelector('input[value="GET"]')).toBeNull();
-  expect(dialog.querySelector<HTMLInputElement>('input[type="url"]')?.placeholder).toBe("https://mcp.example.com/mcp");
-  await act(async () => dialog.querySelector<HTMLInputElement>('input[value="password"]')!.click());
-  expect(dialog.querySelector('input[type="password"]')).not.toBeNull();
-  expect(submit.disabled).toBe(true);
-
-  await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-  expect(container.querySelector('[role="dialog"]')).toBeNull();
-  expect(document.activeElement).toBe(addButton);
-  await show("connections");
-  expect(container.querySelector(".tools-page-navigation-actions")).not.toBeNull();
 });

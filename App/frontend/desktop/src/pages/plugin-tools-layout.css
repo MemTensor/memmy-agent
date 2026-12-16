@@ -17,9 +17,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  overflow-x: auto;
-  padding: 4px;
-  margin: -4px -4px 20px;
+  margin-bottom: 24px;
 }
 
 .tools-page-content { container: tools-page / inline-size; }
@@ -27,17 +25,14 @@
 .tools-page-navigation .plugin-marketplace-tabs {
   flex: none;
   flex-wrap: nowrap;
-  gap: 2px;
   margin-bottom: 0;
 }
 
 .tools-page-navigation .plugin-marketplace-tabs [role="tab"] {
-  gap: 5px;
-  padding-inline: 7px;
-  white-space: nowrap;
   border-radius: 6px;
   color: color-mix(in srgb, var(--color-text-ink) 66%, transparent);
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .tools-page-navigation .plugin-marketplace-tabs [aria-selected="true"] {
@@ -48,23 +43,18 @@
 
 .tools-page-navigation-actions {
   display: flex;
-  flex: 1;
+  flex: 1 1 0;
   align-items: center;
   justify-content: flex-end;
   flex-wrap: nowrap;
-  gap: 6px;
-  min-width: min-content;
+  gap: 8px;
+  min-width: 0;
 }
 
 .tools-page-navigation-actions .extension-catalog-search {
-  flex: 1 1 240px;
-  min-width: 100px;
-  max-width: 240px;
+  flex: 1 1 0;
+  min-width: 0;
   margin-left: 0;
-}
-
-.tools-page-navigation-actions .extension-catalog-search input {
-  text-overflow: ellipsis;
 }
 
 .tools-page-navigation-actions .extension-catalog-category {
@@ -76,14 +66,7 @@
 
 .tools-page-navigation-actions .extension-catalog-category select {
   appearance: none;
-  width: 104px;
   padding-right: 31px;
-}
-
-.tools-page-status-filter {
-  flex: none;
-  padding-inline: 8px;
-  white-space: nowrap;
 }
 
 .tools-page-category-chevron {
@@ -101,14 +84,14 @@
 
 .tools-page-navigation-actions .tools-page-status-filter { flex: none; white-space: nowrap; }
 
-/* Keep the section tabs compact at the desktop window minimum. */
+/* Keep all three sections on one row at the desktop window minimum. */
 @container tools-page (max-width: 760px) {
   .tools-page-navigation { gap: 8px; }
   .tools-page-navigation .plugin-marketplace-tabs { gap: 2px; }
   .tools-page-navigation .plugin-marketplace-tabs [role="tab"] { gap: 4px; padding-inline: 7px; }
   .tools-page-navigation-actions { gap: 6px; }
   .tools-page-navigation-actions .extension-catalog-category select { max-width: 110px; }
-  .tools-page-navigation-actions .tools-page-status-filter { padding-inline: 8px; }
+  .tools-page-navigation-actions .tools-page-status-filter { padding-inline: 10px; }
 }
 
 .tools-page-status-filter:disabled {
