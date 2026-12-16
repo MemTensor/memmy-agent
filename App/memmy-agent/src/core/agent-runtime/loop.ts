@@ -122,7 +122,7 @@ import { TaskPlanRuntime } from "./task-plan-runtime.js";
 import { createTaskPlanContinuation } from "./task-plan-continuation.js";
 import { createArtifactDeliveryContinuation } from "./artifact-delivery-continuation.js";
 import { FileStateStore } from "./tools/file-state.js";
-import { connectMissingServers, handleRuntimeControl, reloadLock, runtimeLines as mcpRuntimeLines, sessionExtra as mcpSessionExtra } from "./tools/mcp.js";
+import { connectMissingServers, handleRuntimeControl, reloadLock, reloadServers, runtimeLines as mcpRuntimeLines, sessionExtra as mcpSessionExtra } from "./tools/mcp.js";
 import { PersonalToolLoader } from "./personal-tools.js";
 import { BrowserSessionManager, type BrowserScope } from "./tools/browser.js";
 import { ContextBuilder } from "./context.js";
@@ -838,10 +838,11 @@ export class AgentLoop {
   private activePresetValue: string | null = null;
   defaultSelectionSignature: any[] | null = null;
   mcpServers: Record<string, any>;
-  private readonly personalTools = new PersonalToolLoader(() => this.tools);
+  private readonly personalTools = new PersonalToolLoader(() => this.tools, this);
   mcpStacks: Record<string, any>;
   mcpConnected: boolean;
   mcpConnecting: boolean;
+  pendingMcpReload = false;
   private browserRegistryInitialized = false;
   private runtimeToolsInitialization: Promise<void> | null = null;
   private runtimeToolsClosed = false;
@@ -5881,6 +5882,13 @@ export class AgentLoop {
     this.messageLoopReady = true;
     this.reportStartupStage("message-loop-ready", startedAt);
     while (this.running) {
+      const canReloadMcp = this.activeTasks.size === 0 && this.pendingQueues.size === 0 && this.turnSlots.size === 0;
+      if (canReloadMcp && this.pendingMcpReload) {
+        this.pendingMcpReload = false;
+        const result = await reloadServers(this, this.tools).catch(() => null);
+        if (!result?.ok) console.warn("Deferred MCP reload did not complete successfully");
+        continue;
+      }
       const inbound = this.bus.inbound.getNowait();
       if (!inbound) {
         this.autoCompact.checkExpired(
@@ -5893,7 +5901,6 @@ export class AgentLoop {
       const buffered = this.applyImAttachmentBuffer(this.normalizeSharedInboundMessage(inbound));
       if (!buffered) continue;
       const msg = buffered;
-      const canReloadMcp = this.activeTasks.size === 0 && this.pendingQueues.size === 0 && this.turnSlots.size === 0;
       if (await handleRuntimeControl(this, msg, this.tools, canReloadMcp)) continue;
       const raw = msg.content.trim();
       const effectiveKey = this.effectiveSessionKey(msg);

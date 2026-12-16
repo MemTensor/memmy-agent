@@ -9,6 +9,7 @@ import YAML from "yaml";
 import { afterEach, expect, it, vi } from "vitest";
 import { createPersonalToolsClient } from "../../../frontend/desktop/src/api/personal-tools-client.js";
 import { PersonalToolLoader } from "../../../memmy-agent/src/core/agent-runtime/personal-tools.js";
+import type { McpState } from "../../../memmy-agent/src/core/agent-runtime/tools/mcp.js";
 import { ToolRegistry } from "../../../memmy-agent/src/core/agent-runtime/tools/registry.js";
 import { ToolDiscovery } from "../../../memmy-agent/src/core/agent-runtime/tool-discovery.js";
 import { createLocalBackend, type LocalBackend } from "../index.js";
@@ -112,7 +113,8 @@ it("persists tools through the desktop client and runs them through the live Age
   expect(YAML.parse(config).tools.mcpServers.memmy_personal).toBeUndefined();
   expect((await fetch(backend!.runtimeConfig.baseUrl + "/mcp/personal")).status).toBe(404);
   const registry = new ToolRegistry();
-  loader = new PersonalToolLoader(() => registry);
+  const state: McpState = { mcpServers: {}, mcpStacks: {} };
+  loader = new PersonalToolLoader(() => registry, state);
   onTestFinished(() => loader!.close());
   await loader.update(backend!.getPersonalToolConfigs());
   const search = (query: string) => {
@@ -174,12 +176,24 @@ it("persists tools through the desktop client and runs them through the live Age
   expect(double).toMatch(/^mcp_personal_[a-f0-9]+_double$/);
   expect(registry.get(double)?.parameters).toMatchObject({ properties: { n: { type: "number" } } });
   expect(await registry.execute(double, { n: 21 })).toContain("42");
+  const serverName = double.slice(4, -"_double".length);
+  const original = state.mcpStacks![serverName]!;
+  expect(original.refreshTools).toBeTypeOf("function");
+  await client.save({ ...input, name: "新计算服务", url: base + "/mcp", type: "mcp", auth: "bearer" }, mcp.id);
+  expect(state.mcpStacks![serverName]).toBe(original);
+  expect(search("新计算服务")).toBe(double);
+  await original.refreshTools!(registry);
+  expect(registry.get(double)?.description).toContain("新计算服务");
+  expect(connections).toBe(1);
+  const staleMcp = registry.get(double)!;
   const other = await client.save({ ...input, url: base + "/mcp", type: "mcp", auth: "bearer", credentials: { secret } });
   expect(new Set(registry.toolNames).size).toBe(2);
   await client.remove(other.id);
   expect(connections).toBe(2);
   await client.save({ ...input, url: base + "/sse", type: "mcp", credentials: { secret } }, mcp.id);
   expect(registry.has(double)).toBe(false);
+  expect(await staleMcp.execute({ n: 5 })).toContain("个人工具不可用");
+  expect(state.mcpStacks![serverName]).toBeUndefined();
   const greet = search("greet");
   expect(await registry.execute(greet, { name: "Memmy" })).toContain("hello Memmy");
   const offline = await client.save({ ...input, url: base + "/missing", type: "mcp", auth: "none" });
@@ -187,6 +201,9 @@ it("persists tools through the desktop client and runs them through the live Age
   await client.remove(offline.id);
   expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
   await client.remove(mcp.id);
+  expect(state.mcpStacks).toEqual({});
+  expect(state.mcpServers).toEqual({});
+  expect(state.mcpConnected).toBe(false);
   expect(await client.list()).toEqual([]);
 }, 30_000);
 

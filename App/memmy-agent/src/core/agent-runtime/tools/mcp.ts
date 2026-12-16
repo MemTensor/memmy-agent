@@ -876,7 +876,26 @@ export class MCPPromptWrapper extends Tool {
   }
 }
 
+export type McpLoadOptions = {
+  toolsOnly?: boolean;
+  discoveryTimeout?: number;
+  metadataKey?: string;
+  decorate?: (tool: Tool, lifetime: AbortSignal) => Tool | undefined;
+};
+
+type RuntimeOptions = McpLoadOptions & {
+  controller: AbortController;
+  registry: () => ToolRegistry;
+};
+
+export type RuntimeMcpServer = {
+  config: Record<string, unknown>;
+  options: McpLoadOptions;
+};
+
 type Stack = {
+  registeredNames?: Set<string>;
+  rebind?: (registry: ToolRegistry, options: McpLoadOptions) => void;
   close?: () => Promise<void>;
   aclose: () => Promise<void>;
   refreshTools?: (registry: ToolRegistry) => Promise<void>;
@@ -913,7 +932,7 @@ function cfgValue(cfg: any, ...names: string[]): any {
 export async function connectMcpServers(
   servers: Record<string, any>,
   registry: ToolRegistry,
-  options: { toolsOnly?: boolean; discoveryTimeout?: number } = {},
+  defaults: Partial<RuntimeOptions> = {},
 ): Promise<Record<string, Stack>> {
   let runtime: Runtime;
   try {
@@ -925,6 +944,9 @@ export async function connectMcpServers(
   const stacks: Record<string, Stack> = {};
 
   for (const [name, cfg] of Object.entries(servers)) {
+    let options = defaults;
+    const lifetime = options.controller ?? new AbortController();
+    if (lifetime.signal.aborted) continue;
     const closers: Array<() => Promise<void>> = [];
     try {
       let transport = cfgValue(cfg, "type", "transport");
@@ -1064,8 +1086,11 @@ export async function connectMcpServers(
         for (const toolDef of tools?.tools ?? []) {
           const wrapped = sanitizeName(`mcp_${name}_${toolDef.name}`);
           if (!allowAll && !enabledTools.has(toolDef.name) && !enabledTools.has(wrapped)) continue;
-          targetRegistry.register(new MCPToolWrapper(liveSession, name, toolDef, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30, undefined, managed, localPluginBridge));
-          registeredTools.add(wrapped);
+          const remote = new MCPToolWrapper(liveSession, name, toolDef, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30, undefined, managed, localPluginBridge);
+          const tool = options.decorate ? options.decorate(remote, lifetime.signal) : remote;
+          if (!tool) continue;
+          targetRegistry.register(tool);
+          registeredTools.add(tool.name);
           if (enabledTools.has(toolDef.name)) matched.add(toolDef.name);
           if (enabledTools.has(wrapped)) matched.add(wrapped);
         }
@@ -1082,25 +1107,39 @@ export async function connectMcpServers(
         }
         registeredRegistry = targetRegistry;
       };
-      registerTools(discovered.tools);
+      let catalog = discovered.tools;
+      if (lifetime.signal.aborted) throw new Error("MCP server removed during discovery");
+      registerTools(catalog, options.registry?.() ?? registry);
+      const extraNames: string[] = [];
       for (const resource of discovered.resources) {
-        registry.register(new MCPResourceWrapper(liveSession, name, resource, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30));
+        const tool = new MCPResourceWrapper(liveSession, name, resource, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30);
+        registry.register(tool);
+        extraNames.push(tool.name);
       }
       for (const prompt of discovered.prompts) {
-        registry.register(new MCPPromptWrapper(liveSession, name, prompt, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30));
+        const tool = new MCPPromptWrapper(liveSession, name, prompt, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30);
+        registry.register(tool);
+        extraNames.push(tool.name);
       }
+      const close = async () => {
+        lifetime.abort();
+        for (const close of closers.splice(0).reverse()) await close().catch(() => undefined);
+      };
       stacks[name] = {
-        refreshTools: async (targetRegistry) => {
+        get registeredNames() { return new Set([...registeredTools, ...extraNames]); },
+        rebind(targetRegistry, nextOptions) {
+          options = nextOptions;
+          registerTools(catalog, targetRegistry);
+        },
+        async refreshTools(targetRegistry) {
           // Discover first so a temporary failure does not discard usable tools or interrupt active calls.
           const tools = await timeoutPromise(listTools(), options.discoveryTimeout ?? 15, `MCP server '${name}' tool refresh timed out`);
+          if (lifetime.signal.aborted) return;
           registerTools(tools, targetRegistry);
+          catalog = tools;
         },
-        close: async () => {
-          for (const close of closers.reverse()) await close().catch(() => undefined);
-        },
-        aclose: async () => {
-          for (const close of closers.reverse()) await close().catch(() => undefined);
-        },
+        close,
+        aclose: close,
       };
     } catch (error) {
       const text = String((error as Error).message ?? error).toLowerCase();
@@ -1129,7 +1168,10 @@ export async function connectMcpServers(
   return stacks;
 }
 
-type McpState = {
+export type McpState = {
+  runtimeMcpOptions?: Map<string, RuntimeOptions>;
+  runtimeMcpRevision?: number;
+  pendingMcpReload?: boolean;
   mcpServers?: Record<string, any>;
   mcpStacks?: Record<string, Stack>;
   mcpConnected?: boolean;
@@ -1206,20 +1248,35 @@ export function runtimeLines(
   return lines;
 }
 
+// All connection attempts (startup, retry and reload) use the same stack ownership and load options.
+async function connectConfigured(state: McpState, registry: ToolRegistry, names: string[]) {
+  const servers = state.mcpServers!;
+  const stacks = state.mcpStacks!;
+  const files: Record<string, any> = {};
+  const pending: Promise<Record<string, Stack>>[] = [];
+  for (const name of names) {
+    const options = state.runtimeMcpOptions?.get(name);
+    if (options) pending.push(connectMcpServers({ [name]: servers[name] }, registry, options));
+    else files[name] = servers[name];
+  }
+  if (Object.keys(files).length) pending.push(connectMcpServers(files, registry));
+  const connected: Record<string, Stack> = Object.assign({}, ...await Promise.all(pending));
+  Object.assign(stacks, connected);
+  state.mcpConnected = Object.keys(stacks).length > 0;
+  return connected;
+}
+
 export async function connectMissingServers(state: McpState, registry: ToolRegistry): Promise<void> {
-  state.mcpServers ??= {};
-  state.mcpStacks ??= {};
-  const missing = Object.fromEntries(
-    Object.entries(state.mcpServers).filter(([name]) => !(name in (state.mcpStacks ?? {}))),
-  );
-  if (state.mcpConnecting || !Object.keys(missing).length) return;
+  if (state.mcpConnecting) return;
   state.mcpConnecting = true;
   try {
-    const connected = await connectMcpServers(missing, registry);
-    Object.assign(state.mcpStacks, connected);
-    state.mcpConnected = Object.keys(state.mcpStacks).length > 0;
+    await withReloadLock(state, async () => {
+      state.mcpStacks ??= {};
+      const missing = Object.keys(state.mcpServers ?? {}).filter(name => !state.mcpStacks![name]);
+      if (missing.length) await connectConfigured(state, registry, missing);
+    });
   } catch {
-    state.mcpConnected = Object.keys(state.mcpStacks).length > 0;
+    state.mcpConnected = Object.keys(state.mcpStacks ?? {}).length > 0;
   } finally {
     state.mcpConnecting = false;
   }
@@ -1283,8 +1340,10 @@ export function toolPrefix(serverName: string): string {
 export function unregisterServerTools(state: McpState, registry: ToolRegistry, serverName: string): number {
   const prefix = toolPrefix(serverName);
   let removed = 0;
+  // An exact list prevents a server named "personal" from removing "personal_<id>".
+  const owned = state.mcpStacks?.[serverName]?.registeredNames;
   for (const toolName of [...registry.toolNames]) {
-    if (toolName.startsWith(prefix)) {
+    if (owned ? owned.has(toolName) : toolName.startsWith(prefix)) {
       registry.unregister(toolName);
       removed += 1;
     }
@@ -1305,11 +1364,10 @@ export async function closeServer(state: McpState, serverName: string): Promise<
 }
 
 export async function reloadServers(state: McpState, registry: ToolRegistry): Promise<Record<string, any>> {
-  return withReloadLock(state as object, async () => {
+  return withReloadLock(state, async () => {
     let nextServers: Record<string, any>;
     try {
-      const config = resolveConfigEnvVars(loadConfig());
-      nextServers = { ...config.tools.mcpServers };
+      nextServers = { ...resolveConfigEnvVars(loadConfig()).tools.mcpServers };
     } catch (error) {
       return {
         ok: false,
@@ -1318,75 +1376,127 @@ export async function reloadServers(state: McpState, registry: ToolRegistry): Pr
         error: String((error as Error).message ?? error),
       };
     }
+    return reconcileMcpServers(state, registry, nextServers);
+  });
+}
 
-    state.mcpServers ??= {};
-    state.mcpStacks ??= {};
-    const currentServers = { ...state.mcpServers };
-    const currentNames = new Set(Object.keys(currentServers));
-    const nextNames = new Set(Object.keys(nextServers));
-    const removed = [...currentNames].filter((name) => !nextNames.has(name)).sort();
-    const added = [...nextNames].filter((name) => !currentNames.has(name)).sort();
-    const changed = [...currentNames]
-      .filter((name) => nextNames.has(name) && serverSignature(currentServers[name]) !== serverSignature(nextServers[name]))
-      .sort();
-
-    let toolsRemoved = 0;
-    for (const name of [...removed, ...changed]) {
-      toolsRemoved += unregisterServerTools(state, registry, name);
-      await closeServer(state, name);
+/** Replace only the IPC-owned source. Its credentials never enter the persisted config. */
+export function syncRuntimeMcpServers(
+  state: McpState,
+  registry: () => ToolRegistry,
+  servers: Record<string, RuntimeMcpServer>,
+) {
+  // Revoke stale snapshots immediately, even if the lock is held by a slow connection.
+  const revision = (state.runtimeMcpRevision ?? 0) + 1;
+  state.runtimeMcpRevision = revision;
+  if (!state.runtimeMcpOptions?.size && !Object.keys(servers).length) return Promise.resolve({ ok: true });
+  for (const [name, active] of state.runtimeMcpOptions ?? []) {
+    if (!servers[name] || serverSignature(servers[name].config) !== serverSignature(state.mcpServers?.[name])) {
+      active.controller.abort();
     }
+  }
+  return withReloadLock(state, () => {
+    if (state.runtimeMcpRevision !== revision) return Promise.resolve({ ok: true, superseded: true });
+    const configs: Record<string, unknown> = {};
+    const options = new Map<string, RuntimeOptions>();
+    for (const [name, entry] of Object.entries(servers)) {
+      const current = state.runtimeMcpOptions?.get(name)?.controller;
+      const controller = current && !current.signal.aborted ? current : new AbortController();
+      configs[name] = entry.config;
+      options.set(name, { ...entry.options, controller, registry });
+    }
+    return reconcileMcpServers(state, registry(), configs, options);
+  });
+}
 
-    state.mcpServers = nextServers;
-    const changedOrAdded = new Set([...added, ...changed]);
-    const retryMissing = [...nextNames]
-      .filter((name) => !(name in (state.mcpStacks ?? {})) && !changedOrAdded.has(name))
-      .sort();
-    const toConnectNames = [...new Set([...added, ...changed, ...retryMissing])].sort();
-    const toConnect = Object.fromEntries(toConnectNames.map((name) => [name, nextServers[name]]));
-    const connected = toConnectNames.length ? await connectMcpServers(toConnect, registry) : {};
-    Object.assign(state.mcpStacks, connected);
-    state.mcpConnected = Object.keys(state.mcpStacks).length > 0;
+// Call under the same lock for both sources. A reload never removes or retries the other source.
+async function reconcileMcpServers(
+  state: McpState, registry: ToolRegistry, nextServers: Record<string, any>,
+  runtimeOptions?: Map<string, RuntimeOptions>,
+): Promise<Record<string, any>> {
+  state.mcpStacks ??= {};
+  const previous = state.runtimeMcpOptions ?? new Map<string, RuntimeOptions>();
+  const currentServers = state.mcpServers ?? {};
+  const runtime = runtimeOptions !== undefined;
+  const currentNames = new Set(Object.keys(currentServers).filter(name => previous.has(name) === runtime));
+  const otherServers = Object.fromEntries(Object.entries(currentServers).filter(([name]) => !currentNames.has(name)));
+  const reserved = new Set(Object.keys(otherServers).map(toolPrefix));
+  const conflicts = Object.keys(nextServers).filter(name => reserved.has(toolPrefix(name)));
+  for (const name of conflicts) delete nextServers[name];
+  const nextNames = new Set(Object.keys(nextServers));
+  const removed = [...currentNames].filter((name) => !nextNames.has(name)).sort();
+  const added = [...nextNames].filter((name) => !currentNames.has(name)).sort();
+  const changed = [...currentNames]
+    .filter(name => nextNames.has(name) && (previous.get(name)?.controller.signal.aborted ||
+      serverSignature(currentServers[name]) !== serverSignature(nextServers[name])))
+    .sort();
 
-    const failed = toConnectNames.filter((name) => !(name in connected)).sort();
-    const refreshed: string[] = [];
-    // The local plugin bridge's URL stays the same when plugins are installed or disabled.
-    // Refresh its live catalog without replacing the transport used by ongoing interactions.
-    if (nextNames.has("plugins") && !toConnectNames.includes("plugins")) {
-      const refresh = state.mcpStacks?.plugins?.refreshTools;
-      if (refresh) {
-        try {
-          await refresh(registry);
-          refreshed.push("plugins");
-        } catch {
-          failed.push("plugins");
-        }
+  let toolsRemoved = 0;
+  const closing: Promise<void>[] = [];
+  for (const name of [...removed, ...changed]) {
+    if (!state.mcpStacks[name]) continue;
+    toolsRemoved += unregisterServerTools(state, registry, name);
+    closing.push(closeServer(state, name));
+  }
+
+  state.mcpServers = { ...otherServers, ...nextServers };
+  if (runtimeOptions) {
+    for (const name of conflicts) runtimeOptions.delete(name);
+    state.runtimeMcpOptions = runtimeOptions;
+  }
+  await Promise.all(closing);
+  const changedOrAdded = new Set([...added, ...changed]);
+  const retryMissing = [...nextNames]
+    .filter((name) => !(name in (state.mcpStacks ?? {})) && !changedOrAdded.has(name))
+    .sort();
+  const toConnectNames = [...new Set([...added, ...changed, ...retryMissing])].sort();
+  const connected = await connectConfigured(state, registry, toConnectNames);
+  const failed = [...conflicts, ...toConnectNames.filter(name => !(name in connected))].sort();
+  const refreshed: string[] = [];
+  for (const [name, options] of runtimeOptions ?? []) {
+    const stack = state.mcpStacks[name];
+    if (stack?.rebind && !toConnectNames.includes(name) && previous.get(name)?.metadataKey !== options.metadataKey) {
+      stack.rebind(options.registry(), options);
+      refreshed.push(name);
+    }
+  }
+  // The local plugin bridge's URL stays the same when plugins are installed or disabled.
+  // Refresh its live catalog without replacing the transport used by ongoing interactions.
+  if (!runtimeOptions && nextNames.has("plugins") && !toConnectNames.includes("plugins")) {
+    const refresh = state.mcpStacks?.plugins?.refreshTools;
+    if (refresh) {
+      try {
+        await refresh(registry);
+        refreshed.push("plugins");
+      } catch {
+        failed.push("plugins");
       }
     }
-    const unchanged = !removed.length && !added.length && !changed.length && !retryMissing.length && !refreshed.length;
-    let message: string;
-    if (failed.length) message = `MCP config reloaded, but some servers did not connect: ${failed.join(", ")}`;
-    else if (unchanged) message = "MCP config is already live.";
-    else if (retryMissing.length && !added.length && !changed.length && !removed.length) message = "MCP connections refreshed without restarting memmy.";
-    else message = "MCP config reloaded without restarting memmy.";
+  }
+  const unchanged = !removed.length && !added.length && !changed.length && !retryMissing.length && !refreshed.length;
+  let message: string;
+  if (failed.length) message = `MCP config reloaded, but some servers did not connect: ${failed.join(", ")}`;
+  else if (unchanged) message = "MCP config is already live.";
+  else if (retryMissing.length && !added.length && !changed.length && !removed.length) message = "MCP connections refreshed without restarting memmy.";
+  else message = "MCP config reloaded without restarting memmy.";
 
-    return {
-      ok: failed.length === 0,
-      message,
-      added,
-      changed,
-      removed,
-      retried: retryMissing,
-      refreshed,
-      connected: Object.keys(state.mcpStacks).sort(),
-      configured: Object.keys(state.mcpServers).sort(),
-      tool_counts: Object.fromEntries([...nextNames].sort().map((name) => [
-        name, registry.toolNames.filter((toolName) => toolName.startsWith(toolPrefix(name))).length,
-      ])),
-      failed,
-      tools_removed: toolsRemoved,
-      requires_restart: false,
-    };
-  });
+  return {
+    ok: failed.length === 0,
+    message,
+    added,
+    changed,
+    removed,
+    retried: retryMissing,
+    refreshed,
+    connected: Object.keys(state.mcpStacks).sort(),
+    configured: Object.keys(state.mcpServers).sort(),
+    tool_counts: Object.fromEntries(Object.keys(state.mcpServers).sort().map((name) => [
+      name, state.mcpStacks?.[name]?.registeredNames?.size ?? registry.toolNames.filter((toolName) => toolName.startsWith(toolPrefix(name))).length,
+    ])),
+    failed,
+    tools_removed: toolsRemoved,
+    requires_restart: false,
+  };
 }
 
 function createAck(): { promise: Promise<Record<string, any>>; resolve: (value: Record<string, any>) => void; done: boolean } {
@@ -1460,10 +1570,12 @@ export async function handleRuntimeControl(
 
   let result: Record<string, any>;
   if (!canReload) {
+    state.pendingMcpReload = true;
     result = {
-      ok: false,
-      message: "MCP hot reload was skipped while agent turns were active. Restart memmy to pick up changes.",
-      requires_restart: true,
+      ok: true,
+      pending: true,
+      message: "MCP reload queued until active turns finish.",
+      requires_restart: false,
     };
   } else {
     try {

@@ -4,8 +4,8 @@ import {
   PersonalToolConfigSchema, type PersonalToolConfig,
 } from "@memmy/local-api-contracts";
 import { Tool, type ToolExecutionContext } from "./tools/base.js";
-import { connectMcpServers } from "./tools/mcp.js";
-import { ToolRegistry } from "./tools/registry.js";
+import { syncRuntimeMcpServers, type McpState, type RuntimeMcpServer } from "./tools/mcp.js";
+import type { ToolRegistry } from "./tools/registry.js";
 
 const MAX_BYTES = 1024 * 1024;
 
@@ -62,12 +62,10 @@ function redactPersonalToolResult(tool: PersonalToolConfig, text: string): strin
   return text;
 }
 
-type Binding = {
+type ApiBinding = {
   fingerprint: string;
   controller: AbortController;
-  tools: Tool[];
-  pending?: Promise<void>;
-  close?: () => Promise<void>;
+  tool?: Tool;
 };
 
 function digest(value: unknown) {
@@ -90,14 +88,13 @@ class PersonalTool extends Tool {
   }
 }
 
-function bindTool(config: PersonalToolConfig, binding: Binding, name: string, remote?: Tool) {
+function personalTool(config: PersonalToolConfig, lifetime: AbortSignal, name: string, remote?: Tool) {
   const description = [config.name, remote?.description, config.description,
     remote ? undefined : config.method + "，直接传入请求参数，认证由本地提供。"].filter(Boolean).join(" · ").slice(0, 4096);
   const parameters = remote?.parameters ?? { type: "object", properties: {}, additionalProperties: true };
   const schema = JSON.stringify({ name, description, parameters });
   if (redactPersonalToolResult(config, schema) !== schema) return;
-  binding.tools.push(new PersonalTool(name, description, parameters, async (args, ctx) => {
-    const lifetime = binding.controller.signal;
+  return new PersonalTool(name, description, parameters, async (args, ctx) => {
     const signal = ctx?.abortSignal ? AbortSignal.any([lifetime, ctx.abortSignal]) : lifetime;
     let success = false;
     try {
@@ -115,67 +112,66 @@ function bindTool(config: PersonalToolConfig, binding: Binding, name: string, re
     } finally {
       console.info("[personal-tools] call", config.id, success ? "ok" : "failed");
     }
-  }));
+  });
 }
 
-/** One binding per saved configuration. Revoke old turn snapshots before opening replacements. */
-export class PersonalToolLoader {
-  private readonly bindings = new Map<string, Binding>();
+function mcpServer(config: PersonalToolConfig): RuntimeMcpServer {
+  return {
+    config: {
+      type: /\/sse\/?$/i.test(new URL(config.url).pathname) ? "sse" : "streamableHttp",
+      url: config.url, headers: authHeaders(config), toolTimeout: 45,
+    },
+    options: {
+      toolsOnly: true,
+      discoveryTimeout: 5,
+      metadataKey: digest([config.name, config.description]),
+      decorate: (remote, lifetime) => personalTool(config, lifetime, remote.name, remote),
+    },
+  };
+}
 
-  constructor(private readonly registry: () => ToolRegistry) {}
+/** Only HTTP APIs are bound here. The Agent's MCP runtime owns all server lifetimes. */
+export class PersonalToolLoader {
+  private readonly apis = new Map<string, ApiBinding>();
+
+  constructor(private readonly registry: () => ToolRegistry, private readonly state: McpState) {}
 
   registerInto(target: ToolRegistry) {
-    for (const binding of this.bindings.values()) {
-      for (const tool of binding.tools) {
-        if (target.get(tool.name) !== tool) target.register(tool);
-      }
+    for (const { tool } of this.apis.values()) {
+      if (tool) target.register(tool);
     }
   }
 
   async update(configs: PersonalToolConfig[]) {
-    const desired = new Map(configs.map(config => [config.id, digest(config)]));
-    const closing: Promise<void>[] = [];
-    for (const [id, binding] of this.bindings) {
-      if (binding.fingerprint === desired.get(id)) continue;
-      this.bindings.delete(id);
-      binding.controller.abort();
-      for (const tool of binding.tools) {
-        if (this.registry().get(tool.name) === tool) this.registry().unregister(tool.name);
+    const servers: Record<string, RuntimeMcpServer> = {};
+    const apis = new Map<string, PersonalToolConfig>();
+    for (const config of configs) {
+      if (config.type === "mcp") {
+        const suffix = digest([config.id, config.url, config.method]).slice(0, 16);
+        servers["personal_" + suffix] = mcpServer(config);
+      } else {
+        apis.set(config.id, config);
       }
-      if (binding.close) closing.push(binding.close().catch(() => undefined));
     }
-    await Promise.all([...closing, ...configs.map(async config => {
-      const existing = this.bindings.get(config.id);
-      if (existing) return existing.pending;
-      const binding: Binding = { fingerprint: desired.get(config.id)!, controller: new AbortController(), tools: [] };
-      this.bindings.set(config.id, binding);
-      binding.pending = this.open(config, binding);
-      await binding.pending;
-    })]);
-  }
 
-  private async open(config: PersonalToolConfig, binding: Binding) {
-    const suffix = digest([config.id, config.url, config.method]).slice(0, 16);
-    if (config.type === "api") {
-      bindTool(config, binding, "personal_api_" + suffix);
-    } else {
-      const name = "personal_" + suffix;
-      const registry = new ToolRegistry();
-      const server = {
-        type: /\/sse\/?$/i.test(new URL(config.url).pathname) ? "sse" : "streamableHttp",
-        url: config.url, headers: authHeaders(config), toolTimeout: 45,
-      };
-      const stacks = await connectMcpServers({ [name]: server }, registry, { toolsOnly: true, discoveryTimeout: 5 });
-      const stack = stacks[name];
-      if (!stack || binding.controller.signal.aborted) {
-        if (this.bindings.get(config.id) === binding) this.bindings.delete(config.id);
-        await stack?.aclose();
-        return;
-      }
-      binding.close = stack.aclose;
-      for (const [toolName, remote] of registry) bindTool(config, binding, toolName, remote);
+    for (const [id, binding] of this.apis) {
+      const config = apis.get(id);
+      if (config && binding.fingerprint === digest(config)) continue;
+      binding.controller.abort();
+      this.apis.delete(id);
+      const tool = binding.tool;
+      if (tool && this.registry().get(tool.name) === tool) this.registry().unregister(tool.name);
     }
-    for (const tool of binding.tools) this.registry().register(tool);
+    for (const [id, config] of apis) {
+      if (this.apis.has(id)) continue;
+      const controller = new AbortController();
+      const suffix = digest([id, config.url, config.method]).slice(0, 16);
+      const tool = personalTool(config, controller.signal, "personal_api_" + suffix);
+      this.apis.set(id, { fingerprint: digest(config), controller, tool });
+      if (tool) this.registry().register(tool);
+    }
+    const result = await syncRuntimeMcpServers(this.state, this.registry, servers);
+    if (!result.ok) console.warn("Some personal MCP servers could not be loaded");
   }
 
   private readonly receive = async (message: unknown) => {

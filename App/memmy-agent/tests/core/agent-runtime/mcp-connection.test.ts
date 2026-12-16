@@ -709,11 +709,15 @@ describe("MCP connection helpers", () => {
     await directStarted;
     result = await requestMcpReload(loop.bus, { timeout: 2 });
 
-    expect(result).toMatchObject({ ok: false, requires_restart: true });
+    expect(result).toMatchObject({ ok: true, pending: true, requires_restart: false });
     expect(loop.tools.has("mcp_browserbase_navigate")).toBe(false);
     releaseDirect();
     await direct;
     directProcess.mockRestore();
+    await vi.waitFor(() => expect(loop.tools.has("mcp_browserbase_navigate")).toBe(true));
+    saveConfig(new Config({ tools: { mcpServers: {} } }));
+    await requestMcpReload(loop.bus, { timeout: 2 });
+    saveConfig(new Config({ tools: { mcpServers: { browserbase: { command: "browserbase-mcp" } } } }));
 
     let releaseReload = () => {};
     let markReloadStarted = () => {};
@@ -755,7 +759,7 @@ describe("MCP connection helpers", () => {
     await initializationStarted;
     const reloadDuringInitialization = await requestMcpReload(loop.bus, { timeout: 2 });
 
-    expect(reloadDuringInitialization).toMatchObject({ ok: false, requires_restart: true });
+    expect(reloadDuringInitialization).toMatchObject({ ok: true, pending: true, requires_restart: false });
     releaseInitialization();
     await directDuringInitialization;
     loop.stop();
