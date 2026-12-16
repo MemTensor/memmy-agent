@@ -1,6 +1,7 @@
 /** HTTPS-backed trusted plugin registry. */
 import { PluginManifestSchema } from "@memmy/local-api-contracts";
 import { z } from "zod";
+import { MEMMY_VERSION } from "../../../project-version.js";
 import type { PluginRegistry } from "./index.js";
 
 const MAX_REGISTRY_RESPONSE_BYTES = 1024 * 1024;
@@ -27,11 +28,16 @@ export function createHttpPluginRegistry(options: CreateHttpPluginRegistryOption
   const baseUrl = new URL(options.baseUrl);
   assertAllowedProtocol(baseUrl);
   const fetchFn = options.fetchFn ?? fetch.bind(globalThis);
+  const requestHeaders = () => ({
+    accept: "application/json",
+    ...options.authHeaders?.(),
+    "x-memmy-host-version": MEMMY_VERSION
+  });
 
   return {
     async list(signal) {
       const response = await fetchFn(new URL("/api/v1/plugins", baseUrl), {
-        headers: { accept: "application/json", ...options.authHeaders?.() },
+        headers: requestHeaders(),
         redirect: "error", signal: registryRequestSignal(signal)
       });
       if (!response.ok) throw new Error(`Plugin catalog request failed with ${response.status}`);
@@ -41,7 +47,7 @@ export function createHttpPluginRegistry(options: CreateHttpPluginRegistryOption
       const url = new URL(`/api/v1/plugins/${encodeURIComponent(pluginId)}`, baseUrl);
       if (version) url.searchParams.set("version", version);
       const response = await fetchFn(url, {
-        headers: { accept: "application/json", ...options.authHeaders?.() },
+        headers: requestHeaders(),
         redirect: "error",
         signal: registryRequestSignal(signal)
       });
