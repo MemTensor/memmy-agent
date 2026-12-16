@@ -90,6 +90,49 @@ it.each(["observer_ready", "observer_notifications_unavailable"])("replays %s af
   }
 });
 
+it.each(["subscribe", "close"])("retains the observer until the first pending Teach writer can %s", async action => {
+  const native = spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { stdio: "pipe" });
+  const launch = vi.fn(async () => native);
+  const observer = new NativeObserver(launch);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "teach-attach-race-"));
+  const script = path.join(root, "writer.cjs");
+  fs.writeFileSync(script, `
+    process.on("message", message => {
+      if (message.type === "event") process.stdout.write(message.data + "\\n");
+    });
+    process.stdin.once("data", () => process.send("observe"));
+  `);
+  const history = startEventWriter(script, [], { observer });
+  const teach = startEventWriter(script, [], { observer, recipient: {
+    kind: "teach", directory: root, session: "test", since: Date.now(), until: () => Infinity,
+  } });
+  const stopped = once(native, "close");
+  try {
+    history.stdin.write("subscribe");
+    await once(history, "message");
+    await vi.waitFor(() => expect(launch).toHaveBeenCalledOnce());
+    const detached = once(history, "close");
+    history.kill();
+    await detached;
+    expect(native.stdin.writableEnded).toBe(false);
+    if (action === "subscribe") {
+      teach.stdin.write("subscribe");
+      await once(teach, "message");
+      const received = once(teach.stdout, "data");
+      native.stdin.write('{"kind":"checkpoint","id":"after-stop"}\n');
+      expect(String((await received)[0])).toContain("after-stop");
+      expect(launch).toHaveBeenCalledOnce();
+    }
+    teach.kill();
+    await stopped;
+  } finally {
+    history.kill();
+    teach.kill();
+    native.kill();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("routes foreground WeChat before writer IPC and binds Teach to its live session", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "teach-wechat-routing-"));
   const home = vi.spyOn(os, "homedir").mockReturnValue(root);
