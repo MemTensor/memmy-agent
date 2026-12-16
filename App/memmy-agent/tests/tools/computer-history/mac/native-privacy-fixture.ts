@@ -2,13 +2,14 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+
+export const recorderSource = fs.readFileSync(new URL(
+  "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift", import.meta.url,
+), "utf8");
 
 /** Runs production Swift functions against synthetic AX/CG values, never an event tap. */
 export function nativePrivacyFixture(directory: string): Record<string, any> {
-  const source = fs.readFileSync(fileURLToPath(new URL(
-    "../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url,
-  )), "utf8");
+  const source = recorderSource;
   const sourcePolicy = source.slice(source.indexOf("let separatelyAuthorizedSourceBundleIds:"), source.indexOf("func emit("));
   const classifier = source.slice(source.indexOf("let keyNames:"), source.indexOf("func characters("));
   const weChatConsent = source.slice(source.indexOf("private let foregroundScopeLock"), source.indexOf("func timestamp()"));

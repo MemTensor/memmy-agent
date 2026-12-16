@@ -54,6 +54,12 @@ for (const source of ["src/templates", "src/skills", "src/tools"]) {
   });
 }
 
+// Standalone Agent builds must carry the same recorder as Memmy Computer Use.app.
+fs.copyFileSync(
+  new URL("../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift", import.meta.url),
+  "dist/tools/computer-history/mac/human-recorder.swift",
+);
+
 // Both current and pre-migration renderers can survive an incremental build.
 for (const renderer of ["office-rendering", "docx-rendering"]) {
   fs.rmSync(path.join("dist", "extra-dependencies", renderer), {
