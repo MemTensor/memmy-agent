@@ -11,6 +11,7 @@ import { selectConnectionForIntegration, type ToolsState } from "../state/tools-
 export interface ConnectionCatalogSectionProps {
   kind: "tools" | "channels";
   showHeader?: boolean;
+  emptyMessage?: string;
   showFilter?: boolean;
   showToolbar?: boolean;
   /** The parent owns filtering and ordering; this view renders the supplied results. */
@@ -38,6 +39,7 @@ export function ConnectionCatalogSection(props: ConnectionCatalogSectionProps) {
   const searchLabel = channels ? t("connections.catalog.searchChatChannels") : t("connections.catalog.searchAppTools");
   const loading = props.loading ?? props.tools.status === "loading";
   const error = props.error === undefined ? props.tools.loadError : props.error;
+  const timedOut = error && /timeout|timed out/i.test(error);
 
   return (
     <section className="memory-panel plugin-marketplace-section" aria-label={title}>
@@ -83,16 +85,21 @@ export function ConnectionCatalogSection(props: ConnectionCatalogSectionProps) {
         </button> : null}
       </div> : null}
 
-      {error ? <p role="alert" className="mb-4 rounded-card border border-status-error/20 bg-status-error/5 p-3 text-sm text-status-error">{error}</p> : null}
+      {timedOut ? (
+        <div role="alert" className="tools-status-timeout">
+          <span>{t("connections.catalog.statusTimeout")}</span>
+          <button type="button" onClick={props.onRefresh}>{t("tools.connect.retry")}</button>
+        </div>
+      ) : error ? <p role="alert" className="mb-4 rounded-card border border-status-error/20 bg-status-error/5 p-3 text-sm text-status-error">{error}</p> : null}
       {loading ? <p role="status" className="mb-4 text-sm text-text-ink/55">{channels ? imT("loading") : t("connections.catalog.loadingConnectionStatus")}</p> : null}
-      {!loading && props.items.length === 0 ? (
+      {!loading && props.items.length === 0 && !(error && props.emptyMessage) ? (
         <div className="memory-state-box extension-catalog-empty-state">
           <span className="extension-catalog-empty-state__icon">
             {channels ? <MessageCircle size={20} aria-hidden="true" /> : <Link2 size={20} aria-hidden="true" />}
           </span>
-          <p>{channels && !props.search ? imT("empty") : props.filter === "connected" && !props.search
+          <p>{props.emptyMessage ?? (channels && !props.search ? imT("empty") : props.filter === "connected" && !props.search
             ? t("connections.catalog.noConnectedItemsYet")
-            : t("connections.catalog.noMatchingResults")}</p>
+            : t("connections.catalog.noMatchingResults"))}</p>
         </div>
       ) : null}
 
@@ -102,27 +109,32 @@ export function ConnectionCatalogSection(props: ConnectionCatalogSectionProps) {
           const item = copy ? { ...original, ...copy } : original;
           const state = deriveIntegrationState(selectConnectionForIntegration(props.tools, item));
           const manage = state === "connected" || state === "pending";
+          const wholeCard = !item.isChannel && state === "connected";
           const imCopy = IM_CHANNEL_CARD_TEXT[state];
           const action = item.isChannel ? imT(imCopy.action) : manage ? t("settings.computerUse.extensionManage") : state === "expired" || state === "error" ? t("computerHistory.wechat.reconnectButton") : t("tools.connect.btn");
           const kind = item.surface === "channel" ? t("connections.catalog.chatChannel") : t("connections.catalog.appTool");
           const actionLabel = t("connections.catalog.label", { action: action, name: item.name, kind: kind });
           const statusLabel = item.isChannel ? imT(imCopy.label) : connectionStatusLabel(state, t);
           return (
-            <article key={item.identity} className="plugin-marketplace-row" data-surface={item.surface} aria-label={`${item.name} · ${kind}`}>
+            <article key={item.identity} className="plugin-marketplace-row" data-surface={item.surface} data-whole-card={wholeCard || undefined} aria-label={`${item.name} · ${kind}`}>
               <button type="button" className="plugin-marketplace-summary" disabled={loading}
-                title={item.isChannel ? item.description : undefined} aria-label={item.isChannel ? `${item.name}, ${statusLabel}. ${imT(imCopy.description)}.` : t("connections.catalog.view", { name: item.name, kind: kind })} onClick={() => props.onOpenIntegration(item)}>
+                title={item.isChannel ? item.description : undefined}
+                aria-label={wholeCard ? actionLabel : item.isChannel
+                  ? `${item.name}, ${statusLabel}. ${imT(imCopy.description)}.`
+                  : t("connections.catalog.view", { name: item.name, kind: kind })}
+                onClick={() => props.onOpenIntegration(item)}>
                 <IntegrationLogoBadge slug={item.slug} name={item.name} surface={item.surface} sizeClassName="plugin-marketplace-icon" />
                 <span className="plugin-marketplace-text">
                   <span className="plugin-marketplace-name" title={item.name}>{item.name}</span>
                   {statusLabel ? <span role="status" className={`extension-catalog-connection-status extension-catalog-connection-status--${state}`}>{statusLabel}</span> : null}
                 </span>
               </button>
-              <div className="plugin-marketplace-row-actions">
+              {!wholeCard && <div className="plugin-marketplace-row-actions">
                 <button type="button" className="plugin-marketplace-icon-button" aria-label={actionLabel} title={actionLabel}
                   disabled={loading} onClick={() => props.onOpenIntegration(item)}>
                   {manage ? <MoreHorizontal size={18} aria-hidden="true" /> : <Plus size={18} aria-hidden="true" />}
                 </button>
-              </div>
+              </div>}
             </article>
           );
         })}

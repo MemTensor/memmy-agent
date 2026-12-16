@@ -436,7 +436,7 @@ export function PluginMarketplaceSection(props: PluginMarketplaceSectionProps) {
         <div className="plugin-marketplace-empty-state" role="status">
           <span className="extension-catalog-empty-state__icon"><Puzzle size={20} aria-hidden="true" /></span>
           {normalizedQuery ? t("plugins.ui.noTaskPluginsMatchYourSearch")
-            : filter === "installed" ? t("plugins.ui.noPluginsInstalledExploreTheAllTab") : t("plugins.ui.noPluginsAvailable")}
+            : filter === "installed" ? t(props.showToolbar === false ? "settings.plugins.empty" : "plugins.ui.noPluginsInstalledExploreTheAllTab") : t("plugins.ui.noPluginsAvailable")}
         </div>
       ) : null}
       <div className="plugin-marketplace-grid">
