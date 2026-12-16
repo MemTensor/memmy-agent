@@ -32,7 +32,7 @@ export function isToolEvidence(content: string, item: Record<string, unknown>): 
 // The gateway can omit the original role. Explicit team language is a ranking
 // signal, never proof of authority. Keep exceptions together with their scope.
 const teamPractice = /团队(?:规范|要求|决定|约定)|统一(?:使用|改为|要求)|一致同意|从今以后|评审要求|\b(?:team(?:'s)? (?:rules?|conventions?|standards?|now)|reviewers?|maintainers|review (?:requires?|bounced|rejected)|(?:message|word|update) from the|we (?:all|agreed|decided)|(?:was|is) (?:agreed|decided|settled)|everyone|going forward|from now on|(?:rule|policy|convention) (?:changed|from|about))\b/iu;
-const limitedScope = /(?:这次|本次|临时|例外|仅限|除非|我个人)|\b(?:except|unless|only if|this time|for now|for this (?:one|patch|branch|change)|on my (?:machine|branch)|my own)\b/iu;
+const limitedScope = /(?:这次|本次|临时|例外|仅限|除非|我个人)|\b(?:except|unless|only if|this time|for now|(?:for|on) this (?:one|patch|branch|change|pr)|on my (?:machine|branch)|my own)\b/iu;
 
 export function isTeamPractice(content: string): boolean {
   return teamPractice.test(content) && !limitedScope.test(content);
@@ -43,7 +43,29 @@ export function isTeamPractice(content: string): boolean {
 export function practiceSentences(text: string): string[] {
   if (text.length > 2400 || /\x60\x60\x60|~~~|\n\s*(?:[-*]|\d+[.)])\s/u.test(text)) return [text];
   const parts = text.split(/(?<=[.!?])\s+(?=[A-Z\u4e00-\u9fff])|(?<=[。！？])\s*/u).filter(Boolean);
-  return parts.length >= 3 && parts.length <= 10 ? parts : [text];
+  return parts.length >= 2 && parts.length <= 10 ? parts : [text];
+}
+
+// Keep a dated source's chronology visible on every clause. Never infer a
+// policy change from ingestion time, retrieval order or an opaque ID.
+export function practiceDate(timestamp: string, content: string): string | undefined {
+  const value = timestamp.trim() || /^\s*\[(\d{4}-\d{2}-\d{2})\]/u.exec(content)?.[1];
+  if (!value || !/^\d{4}-\d{2}-\d{2}(?:T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))?$/u.test(value)) return;
+  if (!Number.isFinite(Date.parse(value))) return;
+  return value;
+}
+
+export type PracticeReplacement = [older: number, current: number];
+
+// Model indices are one-based. Don't coerce generated text or fractions
+// into indices that could suppress a different piece of evidence.
+export function practiceReplacements(raw: unknown, size: number): PracticeReplacement[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((pair): PracticeReplacement[] => {
+    if (!Array.isArray(pair) || pair.length !== 2 || pair[0] === pair[1] ||
+      !pair.every(n => Number.isInteger(n) && n > 0 && n <= size)) return [];
+    return [[pair[0] - 1, pair[1] - 1]];
+  });
 }
 
 // These are relative preferences before the project candidate limit. No type is guaranteed a slot.

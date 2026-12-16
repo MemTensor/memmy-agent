@@ -1968,7 +1968,8 @@ function createRankedRetrievalFilterLlm(
     messages: Array<{ role: string; content: string }>;
     options: { operation: string };
   }>,
-  ranked: number[]
+  ranked: number[],
+  replacements?: unknown
 ): LlmClient {
   return {
     config: {
@@ -2000,6 +2001,7 @@ function createRankedRetrievalFilterLlm(
       calls.push({ messages, options });
       return {
         ranked,
+        replacements,
         sufficient: ranked.length > 0
       } as unknown as T;
     },
@@ -2096,5 +2098,27 @@ it("preserves the request tail and asks the joint ranker for one source per appl
     expect(messages[1]!.content).toContain("Follow team conventions.");
     expect(messages[1]!.content).not.toContain("�");
     expect(result.indices).toEqual([1]);
+  } finally { db.close(); }
+});
+
+it("uses one search call for practice replacement indices and ignores malformed or historical pairs", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const config = LEGACY_TEST_CONFIG;
+  const { db, service } = createTestService({
+    llm: createRankedRetrievalFilterLlm(calls, [2, 1], [[1, 2], ["1", 2], [0, 1], [1, 1], [1, 2.5], [1, 3], [2], null]),
+    embedder: createCapturingEmbedder([]),
+    config: { ...config, algorithm: { ...config.algorithm, retrieval: {
+      ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1
+    } } }
+  });
+  try {
+    const candidates = ["[PROJECT MESSAGES] Use UTC", "[PROJECT MESSAGES] Use local time"];
+    const ranked = await service.rankProjectRecall({}, "Follow team conventions", candidates);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages[0]!.content).toContain("replacements");
+    expect(ranked.replacements).toEqual([[0, 1]]);
+    const history = await service.rankProjectRecall({}, "List previous team conventions", candidates);
+    expect(calls[1]!.messages[0]!.content).not.toContain("replacements");
+    expect(history.replacements).toBeUndefined();
   } finally { db.close(); }
 });

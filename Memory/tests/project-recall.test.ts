@@ -334,3 +334,59 @@ it("retains the original message on ranking fallback and charges the budget per 
   expect(result.projectMemory?.blocks).toEqual(["id: user\n" + content]);
   expect((await run(1)).projectMemory?.blocks).toHaveLength(0);
 });
+
+it("resolves only the superseded clause in the same project, keeping the other requirements", async () => {
+  const rule = (project_id: string, message_id: string, chat_time: string, content: string) =>
+    ({ project_id, conversation_id: "c", message_id, role: "user", chat_time, content, relativity: 0.9 });
+  const cloud = { project_mem: { messages: [
+    rule("private-alpha", "before", "2026-01-01T00:00:00Z", "Team rules require tabs. Keep all dates in UTC."),
+    rule("private-alpha", "after", "2026-02-01T00:00:00Z", "We agreed to replace tabs with spaces."),
+    rule("private-beta", "other", "2026-01-01T00:00:00Z", "Team rules require tabs.")
+  ] } };
+  const rank = vi.fn(async (input: string[]) => {
+    const i = input.findIndex(s => s.includes("replace tabs"));
+    const old = input.flatMap((s, n) => s.includes("require tabs") ? [n] : []);
+    return { indices: input.map((_, n) => n), status: ["llm_filter:llm_filtered"],
+      replacements: old.map(n => [n, i] as [number, number]) };
+  });
+  const result = await mixProjectRecall(local, cloud, "Follow current team conventions", { limit: 5, rank });
+  const descriptions = rank.mock.calls[0]![0];
+  expect(descriptions.join(" ")).not.toContain("private-alpha");
+  expect(descriptions.find(s => s.includes("dates in UTC"))).toContain("2026-01-01");
+  const blocks = result.projectMemory!.blocks;
+  expect(blocks.find(x => x.startsWith("id: before"))).toMatch(/… Keep all dates in UTC/);
+  expect(blocks.find(x => x.startsWith("id: other"))).toContain("require tabs");
+  expect(blocks.find(x => x.startsWith("id: after"))).toContain("replace tabs");
+  expect(result.projectMemory!.tokenEstimate).toBe(countSummaryTokens(result.injectedContext.markdown));
+});
+
+it("ignores reversed dates, ambiguous replacements, rejected winners and requests for history", async () => {
+  const messages = ["Team rules require tabs.", "Team rules require spaces."].map((body, i) => ({
+    project_id: "p", conversation_id: "c", message_id: "u"+i, role: "user",
+    content: "[2026-01-0" + (i+1) + "] " + body, relativity: 0.8
+  }));
+  const run = async (indices: number[], replacements: [number, number][], query="Follow team conventions") =>
+    (await mixProjectRecall(local, { project_mem: { messages } }, query,
+      { limit: 2, rank: async () => ({ indices, replacements, status: ["llm_filter:llm_filtered"] }) })).projectMemory!.selectedIds;
+  expect(await run([0,1], [[1,0],[0,9]])).toEqual(["u0","u1"]);
+  expect(await run([0,1], [[0,1],[1,0]])).toEqual(["u0","u1"]);
+  expect(await run([0], [[0,1]])).toEqual(["u0"]);
+  expect(await run([0,1], [[0,1]], "Show previous team conventions")).toEqual(["u0","u1"]);
+  expect(await run([0,1], [[0,1]])).toEqual(["u1"]);
+});
+
+it("keeps rule evidence compact without exposing unranked summary tails or changing historical reads", async () => {
+  const decision = { project_id: "p", id: "d", content: "All new APIs must use UTC.",
+    sources: [{ message_id: "origin", quote: "unused verbose quote ".repeat(300) }] };
+  const episode = { project_id: "p", id: "e", content: "src/date.ts " + "old logs ".repeat(150) +
+    "unreviewed middle " + "irrelevant examples ".repeat(140) + "end marker" };
+  const run = (query: string) => mixProjectRecall(local, { project_mem: { decisions: [decision], episodes: [episode] } },
+    query, { limit: 2, rank: async () => ({ indices: [0,1], status: ["llm_filter:llm_filtered"] }) });
+  const result = await run("Follow team conventions");
+  expect(result.projectMemory!.selectedIds).toEqual(["d","e"]);
+  expect(result.injectedContext.markdown).toMatch(/id: d\nAll new APIs must use UTC/);
+  expect(result.injectedContext.markdown).not.toMatch(/verbose quote|unreviewed middle/);
+  expect(result.injectedContext.markdown).toContain("src/date.ts");
+  expect(result.injectedContext.markdown).toContain("end marker");
+  expect((await run("Show original team conventions")).injectedContext.markdown).toContain("verbose quote");
+});
