@@ -136,6 +136,7 @@ import {
 import { AgentHook, AgentHookContext, CompositeAgentHook } from "./hook.js";
 import { loadExternalAgentHooks } from "./external-hook-loader.js";
 import { SubagentManager } from "./subagent.js";
+import type { SubagentRecord } from "./subagent-store.js";
 import { sessionToolDiscovery } from "./tool-discovery.js";
 import { AutoCompact } from "./autocompact.js";
 import { configuredModelPresets, defaultSelectionSignature, makePresetSnapshotLoader, normalizePresetName } from "./model-presets.js";
@@ -156,7 +157,7 @@ import {
   ProjectStore,
   WebuiProjectError,
 } from "../../entrypoints/frontend-bridge/projects.js";
-import { isProjectableCanonicalSessionKey, toGuiChatId } from "../../entrypoints/frontend-bridge/gui-session-projection.js";
+import { resolveGuiChatId } from "../../entrypoints/frontend-bridge/gui-session-projection.js";
 import { isGuiImChannel } from "../../integrations/channels/runtime/channel-names.js";
 
 export const UNIFIED_SESSION_KEY = "unified:default";
@@ -960,23 +961,7 @@ export class AgentLoop {
     );
     this.subagents = new SubagentManager({
       stateDir: path.join(this.sessions.root, "subagents"),
-      onStateChange: (parentKey, records) => {
-        const parent = this.sessions.get(parentKey);
-        if (!parent) return;
-        const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt, report, consumed, resultTurnId }) =>
-          ({ taskId, parentTurnId, label, state, startedAt, updatedAt,
-            pendingResult: report !== null && !consumed, resultTurnId: resultTurnId ?? null }));
-        this.sessions.saveSubagentSnapshot(parent, tasks);
-        const route = records.at(-1);
-        // IM recipient IDs can be shared by several desktop sessions.
-        const chatId = isGuiImChannel(parentKey.split(":", 1)[0]) && isProjectableCanonicalSessionKey(parentKey)
-          ? toGuiChatId(parentKey)
-          : route?.channel === "websocket" ? route.chatId : null;
-        if (chatId) void this.bus.publishOutbound(new OutboundMessage({
-          channel: "websocket", chatId, content: "",
-          metadata: { subagentStateSync: true, subagentTasks: tasks },
-        })).catch(error => console.warn("Unable to publish subagent state", error));
-      },
+      onStateChange: (parentKey, records) => this.publishSubagentState(parentKey, records),
       provider: this.provider,
       workspace: this.workspace,
       bus: this.bus,
@@ -1163,6 +1148,24 @@ export class AgentLoop {
     this.personalTools.registerInto(registry);
     this.registerHookTools(toolCtx, phase, registry);
     return registry;
+  }
+
+  private publishSubagentState(parentKey: string, records: readonly SubagentRecord[]): void {
+    const parent = this.sessions.get(parentKey);
+    if (!parent) return;
+    const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt, report, consumed, resultTurnId }) => ({
+      taskId, parentTurnId, label, state, startedAt, updatedAt,
+      pendingResult: report !== null && !consumed,
+      resultTurnId: resultTurnId ?? null,
+    }));
+    this.sessions.saveSubagentSnapshot(parent, tasks);
+
+    const chatId = resolveGuiChatId(parent);
+    if (!chatId) return;
+    void this.bus.publishOutbound(new OutboundMessage({
+      channel: "websocket", chatId, content: "",
+      metadata: { subagentStateSync: true, subagentTasks: tasks },
+    })).catch(error => console.warn("Unable to publish subagent state", error));
   }
 
   private createTurnSubagentManager(selection: ResolvedModelSelection): Record<string, any> {
