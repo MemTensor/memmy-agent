@@ -253,14 +253,37 @@ export function prepareObservationExtractionInput(input: {
   const fixedTokens = systemTokens + count(serialize(metadata));
   if (fixedTokens > MODEL_INPUT_TOKEN_LIMIT) throw new Error("observation source identities exceed summary input token budget");
   let evidenceBudget = Math.max(0, MODEL_INPUT_TOKEN_LIMIT - fixedTokens);
+  let sourceCosts = bodyTokens.map(tokens => tokens.length);
+  let rollupParents: Array<ReturnType<typeof referencedEvidenceFragments> | undefined> | undefined;
   while (true) {
-    const shares = fairTokenShares(bodyTokens.map((tokens) => tokens.length), evidenceBudget);
+    const shares = fairTokenShares(sourceCosts, evidenceBudget);
     const prepared = metadata.map((source, index) => {
       const original = input.sources[index]!;
       const tokens = bodyTokens[index]!;
-      const fragments = tokens.length <= shares[index]!
+      const parent = rollupParents?.[index];
+      const share = shares[index]!;
+      if (parent && sourceCosts[index]! > share) {
+        const refs = new Map<string, string>();
+        let modelContent = "", remaining = share;
+        for (const [ref, text] of parent.refs) {
+          // renderBody repeats the title before the actual facts.
+          if (text === `# ${original.title}`) continue;
+          const excerpt = (modelContent ? "\n\n" : "") + `[evidence_ref:${ref}]\n${text}`;
+          const cost = count(JSON.stringify(excerpt));
+          if (cost > remaining) continue;
+          remaining -= cost;
+          refs.set(ref, text);
+          modelContent += excerpt;
+        }
+        if (refs.size) {
+          const fragments = [...refs.values()];
+          return { ...source, content: fragments.join("\n\n"), evidenceFragments: fragments,
+            modelContent, evidenceRefs: refs, truncated: true };
+        }
+      }
+      const fragments = tokens.length <= share
         ? [original.content]
-        : retainedTokenFragments(tokens, shares[index]!);
+        : retainedTokenFragments(tokens, share);
       const excerpts = referencedEvidenceFragments(original, fragments, index);
       return { ...source, content: fragments.join("\n\n"), evidenceFragments: fragments,
         modelContent: excerpts.content, evidenceRefs: excerpts.refs,
@@ -270,6 +293,16 @@ export function prepareObservationExtractionInput(input: {
     const totalTokens = systemTokens + count(content);
     if (totalTokens <= MODEL_INPUT_TOKEN_LIMIT) return { sources: prepared,
       messages: [{ role: "system", content: PROMPT }, { role: "user", content }] };
+    // A rollup reuses rendered L1s. Share the cost of their labeled paragraphs
+    // before charging the entire excess to the raw text of every source.
+    if (input.aggregate && !rollupParents) {
+      rollupParents = input.sources.map((s, i) => i > 0 && s.content.includes("\n\n")
+        ? referencedEvidenceFragments(s, [s.content], i) : undefined);
+      if (rollupParents.some(Boolean)) {
+        sourceCosts = rollupParents.map((parent, i) => parent ? count(JSON.stringify(parent.content)) : bodyTokens[i]!.length);
+        continue;
+      }
+    }
     // JSON escaping and token boundaries can change the final count. Rebuild
     // complete source strings, never trim the serialized JSON itself.
     evidenceBudget = Math.max(0, evidenceBudget - Math.max(32, totalTokens - MODEL_INPUT_TOKEN_LIMIT));

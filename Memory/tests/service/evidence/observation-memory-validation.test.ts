@@ -210,6 +210,33 @@ describe("observation validation correction", () => {
 describe("observation evidence references", () => {
   const firstRef = (content: string) => content.match(/^\[evidence_ref:([^\]\n]+)\]$/mu)![1]!;
 
+  it.each([12, 36])("keeps labeled facts from %i ten-minute records within the six-hour input budget", (count) => {
+    const fact = "## 工作上下文\n- 采购单需要复核。";
+    const content = ["# 采购复核", fact, "## 已明确的决定\n- 优先核对单价。", "## 约束\n- 金额不得超预算。",
+      "## 待办与下一步\n- 核查发票信息。", "## 阻碍与未决问题\n- 付款待审批。"].join("\n\n");
+    const sources = Array.from({ length: count + 1 }, (_, i) => ({
+      id: `observation_${i}_0123456789abcdef`, title: i ? "采购复核" : "六小时汇总", summary: "",
+      content: i ? content : "本窗口由十分钟明细汇总而来。", revision: evidence.revision, contentHash: `hash-${i}`
+    }));
+    const prepared = prepareObservationExtractionInput({ language: "zh-CN", observedAt: evidence.startedAt, aggregate: true, sources });
+    const encoder = get_encoding("cl100k_base");
+    try {
+      expect(prepared.messages.reduce((n, m) => n + encoder.encode(m.content, [], []).length, 0)).toBeLessThanOrEqual(5_000);
+    } finally { encoder.free(); }
+    const input = JSON.parse(prepared.messages[1]!.content) as Input;
+    expect(input.sources.map(s => s.id)).toEqual(sources.map(s => s.id));
+    for (const [index, source] of input.sources.entries()) {
+      const retained = prepared.sources[index]!;
+      const refs = [...retained.evidenceRefs!];
+      expect(source.content).toBe(refs.map(([ref, text]) => `[evidence_ref:${ref}]\n${text}`).join("\n\n"));
+      if (!index) continue;
+      const quotes = refs.map(([, text]) => text);
+      expect(quotes).toContain(fact);
+      for (const quote of quotes) expect(content).toContain(quote);
+      expect(retained.evidenceFragments).toEqual(count === 36 ? quotes : [content]);
+    }
+  });
+
   it("binds exact Markdown and source ID alongside a legacy quotation", async () => {
     const original = "- **Observed quantity**: 200 units.";
     const item = { category: "context", text: "The request was for 200 units." };
