@@ -41,6 +41,7 @@ vi.mock("node:child_process", async () => {
   } };
 });
 import { recordingStep, run } from "../../../../src/tools/computer-history/mac/record-human-history.js";
+import { runDemonstration } from "../../../../src/tools/plugin-host/record-demonstration.js";
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 let directory: string;
@@ -125,6 +126,30 @@ describe("content-free recorder health", () => {
     });
     assert.ok(!persistedEvents.some((event) => event.code === "heartbeat" || event.code === "event_recorded"));
     assert.match(raw, /Allowed control/u);
+  });
+
+  test.each([true, false])("uses the AX attempt time for delayed macOS snapshot health only in Teach (teach=%s)", async teach => {
+    const stop = Date.parse("2026-10-09T12:00:10.000Z");
+    const written = new Date(stop + 300).toISOString();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(stop + 300);
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const times = [stop - 400, stop - 100].map(ms => new Date(ms).toISOString());
+    fixture.lines = times.map((time, i) => JSON.stringify({
+      kind: "sampling.changed", app: { bundleIdentifier: "com.example.Notes" },
+      occurredAtMs: Date.parse(time), timestamp: teach ? written : time,
+      ax: { mode: "fullTree", windowKey: "fixture", text: "AXButton||Save|||", readFailures: 0,
+        truncated: i === 0, truncationReasons: i === 0 ? ["child_limit"] : [] },
+    }));
+    const output = path.join(directory, "events.jsonl");
+    const args = ["node", "synthetic", "--out", output, "--no-screenshots"];
+    if (teach) await runDemonstration([...args, "--consented-at", new Date(stop - 1000).toISOString()]);
+    else await run(args);
+    const rows = fs.readFileSync(output, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(rows.filter(row => row.recordType === "capture_ax_attempt").map(row => row.timestamp), times);
+    assert.deepEqual(rows.filter(row => row.recordType === "capture_health").map(row => [row.code, row.timestamp]), [
+      ["ax_snapshot_failed", teach ? times[0] : written], ["ax_snapshot_ready", teach ? times[1] : written],
+    ]);
   });
 
   test("only persisted complete Windows trees recover snapshot failure; actions and partial trees do not", async () => {

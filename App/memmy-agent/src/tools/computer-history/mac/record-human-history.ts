@@ -613,10 +613,10 @@ export async function run(
     console.log(line);
   });
   let snapshotHealthy: boolean | undefined;
-  const reportSnapshotHealth = (healthy: boolean) => {
+  const reportSnapshotHealth = (healthy: boolean, timestamp?: string) => {
     if (snapshotHealthy === healthy) return;
     snapshotHealthy = healthy;
-    health.report(healthy ? "ax_snapshot_ready" : "ax_snapshot_failed");
+    health.report(healthy ? "ax_snapshot_ready" : "ax_snapshot_failed", { timestamp });
   };
   let lastPageContextUrl: string | null = null;
   let axBaseline: AxBaseline | null = null;
@@ -722,11 +722,14 @@ export async function run(
     const commitObservation = () => {
       if (preparedAx) axBaseline = preparedAx.baseline;
       if (!outcome) return;
-      const at = timestamp && Number.isFinite(Date.parse(timestamp)) ? new Date(timestamp) : new Date();
-      writer.append({ recordType: "capture_ax_attempt", timestamp: at.toISOString(), outcome } satisfies AxAttemptRecord);
+      const at = (timestamp && Number.isFinite(Date.parse(timestamp)) ? new Date(timestamp) : new Date()).toISOString();
+      writer.append({ recordType: "capture_ax_attempt", timestamp: at, outcome } satisfies AxAttemptRecord);
       if (outcome === "dropped") axBaseline = null;
-      if (outcome === "partial" || outcome === "dropped") reportSnapshotHealth(false);
-      if (outcome === "full" || outcome === "unchanged") reportSnapshotHealth(true);
+      // Teach clips at Stop, so delayed AX signals must follow the consent-checked attempt time.
+      const healthAt = requireConsentTime && (helperEvent?.kind !== "mouse.drag" || helperEvent.completedAtMs !== undefined)
+        ? at : undefined;
+      if (outcome === "partial" || outcome === "dropped") reportSnapshotHealth(false, healthAt);
+      if (outcome === "full" || outcome === "unchanged") reportSnapshotHealth(true, healthAt);
     };
     if (!preparedAx?.snapshot && eventType === "accessibility_snapshot") {
       commitObservation();

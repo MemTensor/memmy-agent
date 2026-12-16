@@ -26,10 +26,11 @@ interface HistoryEvent {
   application?: { name?: string; bundleId?: string };
   details?: Record<string, unknown>;
   /** The focused window's accessibility tree: a full snapshot, or a diff from the last. */
-  ax?: { mode?: string; text?: string; windowKey?: string; truncated?: boolean; readFailures?: number };
+  ax?: { mode?: string; text?: string; windowKey?: string; truncated?: boolean; readFailures?: number; truncationReasons?: string[] };
 }
 
 const MAX_CAPTURE_EVIDENCE_CHARS = 2_000;
+const AX_TRUNCATION_REASONS = ["time_budget", "node_limit", "child_limit"];
 
 function captureEvidence(events: HistoryEvent[], signals: RecorderHealthSignal[], gaps: CaptureGapRecord[],
   retain: boolean, quality: ReturnType<typeof summarizeCaptureQuality>, attempts: AxAttemptRecord[]): string {
@@ -38,6 +39,9 @@ function captureEvidence(events: HistoryEvent[], signals: RecorderHealthSignal[]
   const diffs = snapshots.filter((event) => event.ax!.mode === "diffFromPrevious").length;
   const textBearing = snapshots.filter((event) => event.ax!.text!.split("\n")
     .some((line) => screenLineText(line.replace(/^[+-] /u, ""))));
+  const reportedReasons = snapshots.flatMap(({ ax }) => Array.isArray(ax?.truncationReasons) ? [ax.truncationReasons] : []);
+  const truncationReasons = AX_TRUNCATION_REASONS.map((reason) =>
+    `${reason}=${reportedReasons.filter((reasons) => reasons.includes(reason)).length}`);
   const summaries = new Map<string, { count: number; first: string; last: string }>();
   for (const signal of signals) {
     const previous = summaries.get(signal.code);
@@ -56,6 +60,7 @@ function captureEvidence(events: HistoryEvent[], signals: RecorderHealthSignal[]
   const introduction = [
     "Capture evidence (supplied records only; not complete activity coverage):",
     `AX records: ${snapshots.length}; text-bearing: ${textBearing.length}; empty/unreadable: ${snapshots.length - textBearing.length}; partial: ${quality.ax_partial_records}; quality unreported: ${quality.ax_quality_unknown_records}.`,
+    ...(reportedReasons.length ? [`Truncation reasons in supplied AX records (not dropped attempts): ${truncationReasons.join("; ")}.`] : []),
     `Full trees: ${full}; diffs: ${diffs}; diffs without a supplied continuous baseline: ${quality.ax_unbased_diff_records}.`,
     `Coverage: ${quality.coverage_quality}; diagnostics: ${quality.capture_diagnostic_count}; known gaps: ${quality.capture_gap_count}; incomplete boundaries: ${quality.capture_incomplete_boundaries}. Counts do not measure lost activity.`,
     ...(quality.ax_attempt_coverage ? [`AX attempts: ${JSON.stringify(quality.ax_attempt_coverage)}`] : []),
@@ -423,9 +428,13 @@ export function compactEventEvidence(
     // labeled as screen content; its database events remain canonical messages.
     if (typeof event.ax?.text === "string") {
       if (retain && (event.ax.truncated !== undefined || event.ax.readFailures !== undefined)) {
+        const reasons = event.ax.truncationReasons;
         arc.retainedDetails.push(`    AX quality at ${event.timestamp ?? "unknown time"}: ${JSON.stringify({
           truncated: typeof event.ax.truncated === "boolean" ? event.ax.truncated : null,
           readFailures: Number.isSafeInteger(event.ax.readFailures) && Number(event.ax.readFailures) >= 0 ? event.ax.readFailures : null,
+          ...(Array.isArray(reasons) ? {
+            truncationReasons: AX_TRUNCATION_REASONS.filter((reason) => reasons.includes(reason)),
+          } : {}),
         })}`);
       }
       // What came into view: all of a full snapshot, the added lines of a diff.

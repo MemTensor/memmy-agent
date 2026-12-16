@@ -393,6 +393,31 @@ describe("capture health protocol", () => {
     expect(gaps.within(during, during)).toEqual([]);
   });
 
+  it("keeps session totals separate from current issues across pause, resume and stop", async () => {
+    const code = "ax_snapshot_failed";
+    active(); health("observer_ready"); health(code, 4);
+    await vi.advanceTimersByTimeAsync(1000);
+    health("ax_snapshot_ready");
+    await service.pauseObservation();
+    expect(status()).toMatchObject({ status: "inactive", issues: [], diagnosticTotals: [{ code, count: 4 }] });
+    service.resumeObservation(); health("observer_ready");
+    expect(status()).toMatchObject({ status: "healthy", issues: [], diagnosticTotals: [{ code, count: 4 }] });
+    health(code, 2);
+    expect(status()).toMatchObject({ status: "degraded", issues: [{ code, count: 2 }], diagnosticTotals: [{ code, count: 6 }] });
+    await service.stopObservation();
+    expect(status()).toMatchObject({ status: "inactive", issues: [], diagnosticTotals: [{ code, count: 6 }] });
+    service.startObservation();
+    expect(status().diagnosticTotals).toEqual([]);
+  });
+
+  it.each(["paused", "stopped"])("clears diagnostic totals when today's history is cleared while %s", async (state) => {
+    active(); health("ax_snapshot_failed", 4);
+    if (state === "paused") await service.pauseObservation();
+    else await service.stopObservation();
+    await service.clearHistories("today");
+    expect(status().diagnosticTotals).toEqual([]);
+  });
+
   it("reports missing macOS heartbeat and recovers without requiring user events", async () => {
     active(); await vi.advanceTimersByTimeAsync(60_001);
     expect(status()).toMatchObject({ status: "degraded", issues: [{ code: "heartbeat_missing", count: 1 }] });

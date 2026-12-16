@@ -648,6 +648,7 @@ export class ComputerHistoryDemoService {
   private captureHealthGeneration = 0;
   private readonly captureHealthDrainingChildren = new Set<ChildProcessWithoutNullStreams>();
   private readonly captureIssues = new Map<string, { count: number; lastAt: number; active: boolean }>();
+  private readonly captureDiagnosticTotals = new Map<string, number>();
   private readonly observationSettings: ObservationSettingsStore;
   private readonly memoryAdapter: HistoryMemoryAdapter;
   private readonly skillGroupCache = new Map<string, { revision: string; group: HistorySkillGroup | null }>();
@@ -2102,13 +2103,16 @@ export class ComputerHistoryDemoService {
       }
     } else if (CAPTURE_ISSUE_CODES.has(code)) {
       if (count !== undefined && (!Number.isSafeInteger(count) || (count as number) < 1)) return;
+      const increment = typeof count === "number" ? count : 1;
+      this.captureDiagnosticTotals.set(code, Math.min(Number.MAX_SAFE_INTEGER,
+        (this.captureDiagnosticTotals.get(code) ?? 0) + increment));
       this.captureCoverageGaps.add(code, at);
       const previous = this.captureIssues.get(code);
       const readyAt = code === "input_monitoring_unavailable" ? this.captureInputReadyAt
         : code === "ax_snapshot_failed" ? this.captureSnapshotReadyAt
         : code === "observer_unavailable" || code === "observer_notifications_unavailable" ? this.captureObserverReadyAt : 0;
       this.captureIssues.set(code, {
-        count: Math.min(Number.MAX_SAFE_INTEGER, (previous?.count ?? 0) + (typeof count === "number" ? count : 1)),
+        count: Math.min(Number.MAX_SAFE_INTEGER, (previous?.count ?? 0) + increment),
         lastAt: Math.max(previous?.lastAt ?? 0, at),
         active: at <= readyAt ? (previous?.active ?? false)
           : previous && at <= previous.lastAt ? previous.active : true,
@@ -2147,7 +2151,7 @@ export class ComputerHistoryDemoService {
       : "healthy";
     return { status, lastEventAt: this.captureLastEventAt, lastHeartbeatAt: this.captureLastHeartbeatAt,
       issues: status === "inactive" ? [] : issues,
-      diagnosticTotals: Array.from(this.captureIssues, ([code, issue]) => ({ code, count: issue.count })),
+      diagnosticTotals: Array.from(this.captureDiagnosticTotals, ([code, count]) => ({ code, count })),
       limitations: [windows ? "foreground_events_and_accessibility_only" : "foreground_accessibility_only",
         "screenshots_and_audio_not_recorded"] };
   }
@@ -2576,6 +2580,8 @@ export class ComputerHistoryDemoService {
     }
     this.cancelRecorderReconnect();
     this.recorderReconnectAttempts = 0;
+    // Resuming starts a fresh recorder but continues the same capture session.
+    if (this.observationState !== "paused") this.captureDiagnosticTotals.clear();
     this.resetCaptureHealth();
     this.ensureObservationSettings();
     this.assertObservesSomething();
@@ -3350,6 +3356,7 @@ export class ComputerHistoryDemoService {
         this.memoryAdapter.recordClear(this.segmentId(now) + "-10min-summary", instantId(sixHourWindowStart(now)) + "-6h-summary");
         for (const id of ids) this.removeStoredHistory(id);
         for (const id of ids) this.removeRollupsContaining(id);
+        this.captureDiagnosticTotals.clear();
         if (previous) {
           this.segment = null;
           this.resetCaptureHealth();

@@ -15,6 +15,24 @@ const snapshot = (text: string, extra: Record<string, unknown> = {}) => event({
 });
 
 describe("capture evidence for narration and durable retention", () => {
+  it("counts each known truncation reason once per saved snapshot and retains it with that snapshot", () => {
+    const text = "AXStaticText||SAME_TEXT|||";
+    const lines = [
+      snapshot(text, { truncated: true, readFailures: 0, truncationReasons: ["time_budget", "time_budget", "PRIVATE_TEXT"] }),
+      snapshot(text, { truncated: true, readFailures: 0, truncationReasons: ["child_limit", "node_limit"] }),
+      snapshot(text, { truncated: false, readFailures: 0, truncationReasons: [] }),
+      JSON.stringify({ recordType: "capture_ax_attempt", timestamp: at, outcome: "dropped", truncationReasons: ["node_limit"] }),
+    ];
+    const retained = compactEventEvidence(lines, { purpose: "retention" });
+    for (const evidence of [compactEventEvidence(lines), retained]) {
+      expect(evidence).toContain("time_budget=1; node_limit=1; child_limit=1.");
+      expect(evidence).not.toContain("PRIVATE_TEXT");
+    }
+    expect(retained).toContain('"truncationReasons":["time_budget"]');
+    expect(retained).toContain('"truncationReasons":["node_limit","child_limit"]');
+    expect(retained).toContain('"truncationReasons":[]');
+  });
+
   it("preserves timestamped health signals without inserting an unknown application or leaking diagnostic extras", () => {
     const lines = [
       snapshot("AXStaticText||FIRST_VIEW|||"),
@@ -46,6 +64,7 @@ describe("capture evidence for narration and durable retention", () => {
     for (const purpose of ["model", "retention"] as const) {
       const evidence = compactEventEvidence(lines, { purpose });
       expect(evidence).toContain("AX records: 3; text-bearing: 2; empty/unreadable: 1; partial: 1; quality unreported: 1.");
+      expect(evidence).not.toContain("Truncation reasons");
       expect(evidence).toContain("PARTIAL_TEXT");
       expect(evidence).toContain("LEGACY_TEXT");
     }
