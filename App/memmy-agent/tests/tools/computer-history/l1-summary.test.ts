@@ -31,11 +31,15 @@ it("reuses each current L1 through finalization, repeated sync, reopening and re
   const skipped = new Map<string, string>();
   const posts: string[] = [];
   let offline = false;
+  let staleParent = false;
   vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
   vi.stubEnv("MEMMY_MEMORY_URL", "http://127.0.0.1:1");
   vi.stubGlobal("fetch", async (url: URL, request: RequestInit) => {
     const body = JSON.parse(String(request.body));
     if (url.pathname.endsWith("/sync")) {
+      if (body.sourceRecordId === segmentId && !revisions.has(segmentId)) expect(body.provenance).toMatchObject({
+        coverage_quality: "unknown", ax_quality_unknown_records: 1,
+      });
       posts.push(body.sourceRecordId);
       revisions.set(body.sourceRecordId, body.revision);
       return Response.json({ id: "memory-" + body.sourceRecordId });
@@ -44,6 +48,7 @@ it("reuses each current L1 through finalization, repeated sync, reopening and re
     expect(url.pathname).toBe("/api/v1/evidence/status");
     return Response.json({ evidence: body.sourceRecordIds.map((key: string) => ({
       sourceRecordId: key, id: "memory-" + key, status: "activated",
+      ...(staleParent && key === rollupId ? { parentRevisions: [[segmentId, "2000-01-01T00:00:00.000Z"]] } : {}),
       l1Summary: ready.get(key), skippedSummaryRevision: skipped.get(key),
     })).reverse(), skills: [] });
   });
@@ -88,6 +93,10 @@ it("reuses each current L1 through finalization, repeated sync, reopening and re
     expect(await visible(rollupId)).toBeUndefined();
     const rollupL1 = { title: "Six-hour review", text: "A distinct consolidated decision.", revision: revisions.get(rollupId)! };
     ready.set(rollupId, rollupL1);
+    staleParent = true;
+    await sync();
+    expect(await visible(rollupId)).toBeUndefined();
+    staleParent = false;
     await sync();
     expect(await visible(rollupId)).toMatchObject({ title: rollupL1.title, description: rollupL1.text,
       memoryId: "memory-" + rollupId, coveredHistoryIds: [segmentId], summaryStatus: "ready" });

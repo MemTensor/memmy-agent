@@ -642,3 +642,102 @@ test("writes only this Teach session's authorized foreground WeChat content with
   expect(output).not.toMatch(/CHAT_WINDOW_[12]/);
   expect(fs.existsSync(path.join(directory, "computer-history/wechat/consent.json"))).toBe(false);
 });
+
+test("counts authorized AX attempts once across native and writer deduplication, drops and recovery", async () => {
+  const complete = { ...full, truncated: false, readFailures: 0, sampledNodeCount: 3, truncationReasons: [] };
+  const partial = { ...complete, truncated: true, truncationReasons: ["time_budget"] };
+  const sample = { kind: "sampling.changed", app, axSnapshotAttempted: true };
+  helper.events = [
+    { ...sample, id: "a", ax: partial },
+    { ...sample, axSnapshotOutcome: "unchanged_partial", axSnapshotBaselineId: "a" },
+    { ...sample, id: "b", ax: { ...partial, truncationReasons: ["node_limit"] } },
+    { ...sample, id: "c", ax: complete },
+    { ...sample, id: "d", ax: { ...complete, sampledNodeCount: 4 } },
+    { ...sample, axSnapshotOutcome: "unchanged_complete", axSnapshotBaselineId: "d" },
+    { ...sample, axSnapshotOutcome: "unchanged_complete", axSnapshotBaselineId: "other-writer" },
+    { ...sample, id: "e", ax: { ...complete, text: "", readFailures: 1 } },
+    { ...sample, axSnapshotOutcome: "unchanged_empty", axSnapshotBaselineId: "e" },
+    { ...sample, kind: "mouse.click" },
+    { kind: "sampling.changed", app }, // Throttled before the native traversal.
+    { ...sample, id: "f", ax: complete, kind: "keyboard.text_input", keyboard: { text: "x" } },
+  ];
+  const rows = await record();
+  const attempts = rows.filter(row => row.recordType === "capture_ax_attempt");
+  expect(attempts.map(row => row.outcome)).toEqual(["partial", "partial", "partial", "full", "unchanged",
+    "unchanged", "unknown", "dropped", "dropped", "dropped", "full"]);
+  expect(rows.filter(row => row.ax).map(row => row.ax)).toEqual([
+    partial, { ...partial, truncationReasons: ["node_limit"] }, complete, { ...complete, text: "", readFailures: 1 }, complete,
+  ]);
+  expect(rows.filter(row => row.code === "ax_snapshot_ready").reduce((sum, row) => sum + (row.count ?? 1), 0)).toBe(2);
+  expect(JSON.stringify(attempts)).not.toContain("fixture-window");
+});
+
+test.runIf(platform.value === "darwin")("carries a Swift sample through authorized recording, Memory sync and L1 writeback", async () => {
+  const { ComputerHistoryDemoService } = await import("../../../../src/tools/computer-history/mac/computer-history-api.js");
+  const { sourceMarkdown } = await import("../../../../src/tools/computer-history/mac/l1-markdown.js");
+  const { instantId } = await import("../../../../src/tools/computer-history/mac/rollup.js");
+  const start = new Date(Math.floor(Date.now() / 600_000) * 600_000 - 3_600_000);
+  const id = instantId(start);
+  const sample = nativePrivacyFixture(directory).restored;
+  const at = start.toISOString();
+  helper.events = [
+    { kind: "sampling.changed", app, id: "first", timestamp: at, axSnapshotAttempted: true, ax: { ...sample, readFailures: 1 } },
+    { kind: "sampling.changed", app, id: "second", timestamp: at, axSnapshotAttempted: true, ax: sample },
+  ];
+  await record();
+  const recordingDirectory = path.join(directory, "recordings");
+  const stream = path.join(recordingDirectory, "segments", id);
+  const historyDirectory = path.join(directory, "histories");
+  const historyId = id + "-10min-summary";
+  const segment = { id, directory: stream, eventsFile: path.join(stream, "events.jsonl"),
+    metadataFile: path.join(stream, "metadata.json"), historyFile: path.join(historyDirectory, historyId + ".md"),
+    startedAt: at, child: null, output: "", stoppedByUser: false };
+  fs.mkdirSync(stream, { recursive: true });
+  fs.renameSync(path.join(directory, "events.jsonl"), segment.eventsFile);
+  const raw = fs.readFileSync(segment.eventsFile, "utf8");
+  const posts: any[] = [];
+  let summary: { revision: string; title: string; text: string } | undefined;
+  vi.stubEnv("MEMMY_MEMORY_URL", "http://127.0.0.1:1");
+  vi.stubGlobal("fetch", async (url: URL, request: RequestInit) => {
+    const body = JSON.parse(String(request.body));
+    if (url.pathname.endsWith("/sync")) {
+      posts.push(body);
+      return Response.json({ id: "memory-" + body.sourceRecordId, revision: body.revision, status: "activated" });
+    }
+    return Response.json({ evidence: body.sourceRecordIds.map((key: string) => ({
+      sourceRecordId: key, id: "memory-" + key, status: "activated", l1Summary: key === historyId ? summary : undefined,
+    })), skills: [] });
+  });
+  const service = new ComputerHistoryDemoService({ historyDirectory, recordingDirectory,
+    workflowDirectory: path.join(directory, "workflows"), observationSettingsFile: path.join(directory, "settings.json"),
+    weChatConsentFile: path.join(directory, "consent.json") });
+  const recorder = service as unknown as { finalizeSegment(value: typeof segment): void;
+    memoryAdapter: { flushNow(): Promise<void> } };
+  try {
+    recorder.finalizeSegment(segment);
+    await recorder.memoryAdapter.flushNow();
+    const post = posts.find(row => row.sourceRecordId === historyId);
+    expect(post.provenance).toMatchObject({ coverage_quality: "limited", capture_complete_scope: "segment_finalized",
+      coverage_scope: "supplied_records_only", ax_snapshot_records: 2, ax_partial_records: 1,
+      ax_attempt_coverage: { attempted: 2, partial: 1, full: 1 }, capture_diagnostic_count: 1, capture_gap_count: 0 });
+    expect(post.content).toContain("Public document");
+    expect(post.content).toContain("AX records: 2");
+    const original = fs.readFileSync(segment.historyFile, "utf8");
+    summary = { revision: post.revision, title: "Reviewed notes", text: "Memory L1 replacement" };
+    fs.writeFileSync(segment.eventsFile, raw.replace("Public document", "Edited document"));
+    await recorder.memoryAdapter.flushNow();
+    expect(fs.readFileSync(segment.historyFile, "utf8")).toBe(original);
+    fs.writeFileSync(segment.eventsFile, raw);
+    await recorder.memoryAdapter.flushNow();
+    const written = fs.readFileSync(segment.historyFile, "utf8");
+    expect(written).toContain('title: "Reviewed notes"');
+    expect(written).toContain("Memory L1 replacement");
+    expect(written).toContain("coverage_quality: limited");
+    expect(written).toContain("Public document");
+    expect(sourceMarkdown(written)).toBe(original);
+    expect(posts.filter(row => row.sourceRecordId === historyId)).toHaveLength(1);
+  } finally {
+    await service.shutdown();
+    vi.unstubAllGlobals();
+  }
+}, 65_000);

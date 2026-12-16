@@ -2,6 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
+import { compactEventEvidence } from "../../../src/tools/computer-history/mac/summary-writer.js";
+import { summarizeCaptureQuality } from "../../../src/tools/computer-history/mac/capture-quality.js";
 import { HistoryMemoryAdapter, type HistoryEvidence } from "../../../src/tools/computer-history/memory-adapter.js";
 
 const roots: string[] = [];
@@ -48,6 +50,38 @@ test("passive History only reaches Memory after opt-in, and deletion survives re
     synced: {}, deleted: { [entry.id]: expect.any(String) }, deleteAck: { [entry.id]: expect.any(String) },
   });
   await resumed.close();
+});
+
+test.each([1, 142])("preserves all %i applications and the original capture evidence", async count => {
+  const historyDirectory = mkdtempSync(path.join(tmpdir(), "history-quality-"));
+  roots.push(historyDirectory);
+  const timestamp = "2026-12-10T10:00:01.000Z";
+  const applications = Array.from({ length: count }, (_, index) => "com.example.product." + String(index).padStart(3, "0"));
+  const records = [
+    { recordType: "capture_health", timestamp, code: "observer_unavailable", count: 7, secret: "UNTRUSTED" },
+    { recordType: "capture_health", timestamp, code: "observer_ready" },
+  ];
+  const entry: HistoryEvidence = {
+    id: "segment", title: "Recorded segment", content: compactEventEvidence(records.map(row => JSON.stringify(row))),
+    startedAt: timestamp, endedAt: timestamp, revision: timestamp, applications, captureQuality: summarizeCaptureQuality(records),
+  };
+  const sent: unknown[] = [];
+  const adapter = new HistoryMemoryAdapter({ historyDirectory, enabled: () => true, userId: () => "user",
+    listEvidence: () => [entry], post: async payload => {
+      sent.push(payload.provenance);
+      expect(payload.content).toBe(entry.content);
+      expect(payload.content).toContain("Coverage: limited; diagnostics: 7");
+      return { id: "memory" };
+    } });
+  try {
+    await adapter.flushNow();
+    expect(sent).toMatchObject([{ applications }]);
+    expect(applications).toHaveLength(count);
+    if (count === 1) expect(sent[0]).toMatchObject({ coverage_quality: "limited", capture_diagnostic_count: 7,
+      ax_snapshot_records: 0, capture_gap_count: 0, capture_diagnostic_points: [{ code: "observer_unavailable", count: 7 }] });
+    expect(JSON.stringify(sent[0]).length).toBeLessThanOrEqual(4000);
+    expect(JSON.stringify(sent[0])).not.toContain("UNTRUSTED");
+  } finally { await adapter.close(); }
 });
 
 test("a pre-upgrade sync state recovers the Memory ID without duplicating evidence", async () => {
