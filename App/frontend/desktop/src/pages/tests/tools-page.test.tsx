@@ -251,7 +251,6 @@ function renderView(
             connectionFilter={options.connectionFilter}
             marketplace={<div>Plugin catalog fixture</div>}
             onSearchChange={() => undefined}
-            onCategoryChange={() => undefined}
             onOpenIntegration={() => undefined}
             onModalClose={() => undefined}
             onConnectionsChanged={() => undefined}
