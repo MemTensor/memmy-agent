@@ -7,7 +7,7 @@ icon: Brain
 import searchScreen from "../../assets/memory-search-full-en.jpg";
 import filterScreen from "../../assets/memory-filter-full-en.jpg";
 import detailScreen from "../../assets/memory-detail-full-en.jpg";
-import deleteScreen from "../../assets/memory-delete-full-en.jpg";
+import deleteScreen from "../../assets/memory-delete-confirm-annotated-en.png";
 import dataScreen from "../../assets/memory-data-full-en.jpg";
 import overviewScreen from "../../assets/memory-overview-full-en.jpg";
 
@@ -26,7 +26,7 @@ Open **Memory → Overview** to see the counts, daily activity, and sources.
 
 <ProductScreenshot src={overviewScreen} alt="Full Memmy window showing memory counts, daily activity, and source distribution" caption="Counts are split by memory type. Below that are new items from the past year, and the share of each source." />
 
-On **Memory → Analytics**, “skill uses in the last 7 days” is the total number of recalls and invocations of skills that are currently enabled. The same skill counts once in one recall; another recall or an invocation counts again. It is not a count of distinct skills. Editing a skill does not increase the number.
+On **Memory → Analytics**, “skill uses in the last 7 days” counts recalls and invocations of skills that are currently enabled. The same skill counts once in one recall; another recall or invocation counts again.
 
 ## Recover background inside a task
 
@@ -34,12 +34,12 @@ Create a task and give a topic, a time, or another clue you remember. If the wro
 
 ## Search and check the source
 
-1. In the workbench sidebar, open **Memory**, then **Memories**.
+1. Open **Memory → Memories** on the left.
 2. Type a keyword at the top and press Enter. **All agents**, to the right of the search box, switches the source.
 3. Open a result to see its source, time, and summary. A record that still has the original turn also shows **Turn steps**, so you can compare the question and reply.
 
 <ProductScreenSteps steps={[
-  { label: "Search", src: searchScreen, alt: "Full Memmy window showing two memories after searching for a customer", caption: "Type a word that identifies the topic. The interview and draft records in the picture are fictional." },
+  { label: "Search", src: searchScreen, alt: "Full Memmy window showing two memories after searching for a customer", caption: "Type a word that identifies the topic. " },
   { label: "Filter by source", src: filterScreen, alt: "Full Memmy window with the All agents menu beside memory search", caption: "If you know which AI the chat was in, narrow the source. Choose All agents again to see every source." },
   { label: "Open the record", src: detailScreen, alt: "Full Memmy window showing a memory’s source, time, summary, and original question and reply", caption: "Check the source and time first, then the summary and turn steps, before you continue that work." }
 ]} />
@@ -48,9 +48,9 @@ Memory can come from Memmy tasks, other AI chats you allowed Memmy to sync, and 
 
 ## Delete one memory
 
-Open an item in the memory list, then choose **Delete** at the bottom of the details. The button changes to **Confirm delete**. It is removed only after you choose that again. Choose **Cancel** to keep it.
+Open an item in the memory list, then choose **Delete** at the bottom of the details. The bottom of the panel shows **Confirm delete**, **Cancel**, and a reminder. The memory is removed only after you choose **Confirm delete**. Choose **Cancel** to keep it.
 
-<ProductScreenshot src={deleteScreen} alt="Full Memmy window showing Delete at the bottom of one user memory" caption="This applies only to the item that is open. Check the title and content before you confirm." />
+<ProductScreenshot src={deleteScreen} alt="Full Memmy window with Confirm delete highlighted at the bottom of memory details" caption="Confirm deletion at the bottom of the details." />
 
 <details>
 <summary>Stop later syncs, or export and clear local memory</summary>

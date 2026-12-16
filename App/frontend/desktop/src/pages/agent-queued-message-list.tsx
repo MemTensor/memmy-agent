@@ -7,6 +7,7 @@ import { OverflowTooltipText } from "../components/overflow-tooltip-text.js";
 import { Tooltip } from "../components/tooltip.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import type { ResolvedLanguage } from "../i18n/messages.js";
+import { CommandTokenText } from "./command-token.js";
 import {
   AgentQueueChannelIcon,
   agentChannelDisplay,
@@ -185,7 +186,9 @@ export function AgentQueuedMessageList(props: AgentQueuedMessageListProps) {
                 </Tooltip>
               ) : null}
               {item.media.length ? <QueueMediaPreview item={item} label={props.attachmentOnlyLabel(item.media.length)} /> : null}
-              <OverflowTooltipText className="agent-queue-item__text" text={text} />
+              <OverflowTooltipText className="agent-queue-item__text" text={text}>
+                <CommandTokenText text={text} />
+              </OverflowTooltipText>
               <div className="agent-queue-item__actions">
                 {showSteer ? (
                   <Tooltip content={props.steerLabel}>

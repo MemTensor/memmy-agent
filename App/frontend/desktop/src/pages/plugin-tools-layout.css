@@ -11,11 +11,6 @@
   margin-top: 8px;
 }
 
-.tools-page-heading {
-  margin-top: 12px;
-  margin-bottom: 20px;
-}
-
 .tools-page-navigation {
   display: flex;
   flex-wrap: nowrap;
@@ -26,6 +21,8 @@
   padding: 4px;
   margin: -4px -4px 20px;
 }
+
+.tools-page-content { container: tools-page / inline-size; }
 
 .tools-page-navigation .plugin-marketplace-tabs {
   flex: none;
@@ -73,6 +70,7 @@
 .tools-page-navigation-actions .extension-catalog-category {
   position: relative;
   flex: none;
+  min-width: 0;
   margin-left: 0;
 }
 
@@ -99,6 +97,18 @@
 .tools-page-navigation-actions .memory-log-filter--active {
   background: color-mix(in srgb, var(--color-action-sky) 8%, var(--color-background-paper));
   color: color-mix(in srgb, var(--color-action-sky-hover) 52%, var(--color-text-ink));
+}
+
+.tools-page-navigation-actions .tools-page-status-filter { flex: none; white-space: nowrap; }
+
+/* Keep the section tabs compact at the desktop window minimum. */
+@container tools-page (max-width: 760px) {
+  .tools-page-navigation { gap: 8px; }
+  .tools-page-navigation .plugin-marketplace-tabs { gap: 2px; }
+  .tools-page-navigation .plugin-marketplace-tabs [role="tab"] { gap: 4px; padding-inline: 7px; }
+  .tools-page-navigation-actions { gap: 6px; }
+  .tools-page-navigation-actions .extension-catalog-category select { max-width: 110px; }
+  .tools-page-navigation-actions .tools-page-status-filter { padding-inline: 8px; }
 }
 
 .tools-page-status-filter:disabled {

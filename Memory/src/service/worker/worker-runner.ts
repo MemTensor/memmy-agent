@@ -1,3 +1,4 @@
+import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
 import { creditCheckpoint, withCreditCheckpoints } from "../../model/credit-checkpoint.js";
 import { finishStartupSteps, type StartupSteps } from "./startup-reconciliation.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
@@ -1183,6 +1184,7 @@ export class WorkerRunner {
   }
 
   finishFailedEmbeddingItem(item: PreparedEmbeddingJob, error: unknown): WorkerJobRunResult {
+    if (error instanceof ModelExecutionInterruptedError) return this.failLeasedWorkerJob(item.job, error);
     return this.deps.repos.transaction(() => {
       if (error instanceof JobLeaseLostError || !this.deps.repos.runtime.isJobLeaseHeld(item.job, this.deps.nowIso())) {
         return this.lostLeaseResult(item.job);
@@ -1220,6 +1222,9 @@ export class WorkerRunner {
   failLeasedWorkerJob(job: EvolutionJobRecord, error: unknown): WorkerJobRunResult {
     if (error instanceof JobLeaseLostError || !this.deps.repos.runtime.isJobLeaseHeld(job, this.deps.nowIso())) {
       return this.lostLeaseResult(job);
+    }
+    if (error instanceof ModelExecutionInterruptedError) {
+      return this.deferInterruptedWorkerJob(job, error);
     }
     if (error instanceof ObservationDependenciesPendingError) {
       const at = this.deps.nowIso();
@@ -1267,6 +1272,9 @@ export class WorkerRunner {
       || error instanceof UnknownJobPolicyError
       || isTerminalL3WorldModelError(error)
       || /unsupported job type/i.test(errorMessage);
+    // A sent account request may have been charged, so surface the existing
+    // manual-reconciliation failure without spending a model failure attempt.
+    const interruptedAccountCall = isInterruptedAccountCall(error);
     const failureNo = (job.failureCount ?? 0) + 1;
     const availableAt = configurationBlocked || forceDeadLetter ? null
       : new Date(this.nowMs() + workerFailureBackoffMs(failureNo)).toISOString();
@@ -1276,7 +1284,7 @@ export class WorkerRunner {
       this.deps.nowIso(),
       forceDeadLetter,
       job,
-      { availableAt, blockedReason: configurationBlocked ? "configuration" : null, countFailure: !configurationBlocked }
+      { availableAt, blockedReason: configurationBlocked ? "configuration" : null, countFailure: !configurationBlocked && !interruptedAccountCall }
     );
     if (!failedJob) return this.lostLeaseResult(job);
     const failOp = failedJob.status === "dead_letter" ? "dead_letter" : "failed";
@@ -1305,6 +1313,30 @@ export class WorkerRunner {
         status: resumed?.status ?? (failedJob.status === "dead_letter" ? "dead_letter" : "failed")
       }
     };
+  }
+
+  private deferInterruptedWorkerJob(job: EvolutionJobRecord, error: ModelExecutionInterruptedError): WorkerJobRunResult {
+    const queued = this.deps.repos.transaction(() => {
+      const at = this.deps.nowIso();
+      const runAfter = new Date(Date.parse(at) + MODEL_BACKGROUND_RECOVERY_MS).toISOString();
+      const deferred = this.deps.repos.runtime.deferProcessingJob(job.id, runAfter, at, job);
+      if (!deferred) return undefined;
+      const memory = job.targetMemoryId ? this.deps.repos.memories.get(job.targetMemoryId) : undefined;
+      const stage = processingStageForJob(job.jobType);
+      if (stage && memory && this.deps.repos.processing.get(memory.id)?.activeJobId === job.id &&
+          processingJobMatchesMemory(job, memory)) {
+        this.deps.repos.processing.update(memory.id, {
+          state: stage === "summary" ? "summary_pending" : "embedding_pending",
+          attemptCount: deferred.attempts, updatedAt: at
+        }, stage === "summary" ? ["summarizing", "summary_pending"] : ["embedding", "embedding_pending"]);
+      }
+      this.deps.appendJobChange(deferred, "queued", job);
+      return deferred;
+    });
+    if (!queued) return this.lostLeaseResult(job);
+    workerLogger.info("job.execution_interrupted", { ...workerJobLogFields(queued), ...memoryErrorFields(error) });
+    this.observeWork({ queue: "main", job }, "finished", "released");
+    return { succeeded: 0, failed: 0, ref: jobToRef(queued) };
   }
 
   /** Temporary trouble waits and retries; a configuration problem waits for a fix without using an attempt. */
@@ -1499,10 +1531,13 @@ export class WorkerRunner {
       if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
       this.observeWork({ queue: "embedding_retry", retry }, "started");
       this.captureExecutionConfiguration(claim);
-      const vector = await withCreditCheckpoints(
-        key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
-        (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
-        () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole));
+      const vector = await withJobLeaseGuard(retry, () => this.isEmbeddingRetryLeaseHeld(retry, claim), () =>
+        withCreditCheckpoints(
+          key => this.deps.repos.runtime.getEmbeddingRetryModelSteps(retry.id)?.[key],
+          (key, value) => this.deps.repos.runtime.saveEmbeddingRetryModelStep(retry.id, claim, key, value, this.nowMs()),
+          () => this.embedWithCreditCheckpoint(retry.sourceText || "(empty)", retry.embedRole)
+        )
+      );
       return this.applyEmbeddingRetryVector(retry, claim, vector);
     } catch (error) {
       return this.failClaimedEmbeddingRetry(retry, claim, attemptNo, error);
@@ -1633,6 +1668,20 @@ export class WorkerRunner {
       }
       const settled: EmbeddingRetryResult[] = [];
       if (this.settleImportedSkillRetry(retry, claim, settled)) return settled[0]!;
+      if (error instanceof ModelExecutionInterruptedError) {
+        const now = this.nowMs();
+        const deferred = this.deps.repos.runtime.markEmbeddingRetryRetryClaimed(retry.id, {
+          ...claim, now, nextAttemptAt: now + MODEL_BACKGROUND_RECOVERY_MS
+        });
+        if (deferred) {
+          this.deps.appendEmbeddingRetryChange(deferred, "retry", retry);
+          workerLogger.info("embedding_retry.execution_interrupted", {
+            ...embeddingRetryLogFields(deferred), ...memoryErrorFields(error)
+          });
+        }
+        this.observeWork({ queue: "embedding_retry", retry }, "finished", deferred ? "released" : "fenced");
+        return { succeeded: 0, failed: 0, item: deferred ? embeddingRetryToRunItem(deferred) : null };
+      }
       const message = sanitizeProcessingError(error);
       const classification = classifyProcessingError(error);
       if (classification.code === "PAUSED_CREDIT" || classification.code === "CREDIT_BALANCE_RESERVED") {
@@ -1655,7 +1704,7 @@ export class WorkerRunner {
         : terminal
         ? this.deps.repos.runtime.markEmbeddingRetryFailedClaimed(retry.id, {
           ...claim,
-          attempts: attemptNo,
+          attempts: isInterruptedAccountCall(error) ? retry.attempts : attemptNo,
           error: message,
           now: this.nowMs()
         })
@@ -2005,6 +2054,11 @@ function embeddingRetryLogFields(retry: EmbeddingRetryRecord): Record<string, un
     maxAttempts: retry.maxAttempts,
     nextAttemptAt: retry.nextAttemptAt
   };
+}
+
+function isInterruptedAccountCall(error: unknown): boolean {
+  return error instanceof ModelHttpError && error.errorCode === "CREDIT_CALL_UNCERTAIN"
+    && error.cause instanceof ModelExecutionInterruptedError;
 }
 
 // A rejected input can poison a whole provider request. Probe each original

@@ -1,5 +1,6 @@
 import { accountHasCredits } from "../model/credit-checkpoint.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
+import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
 import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
 import { PolicyEvidenceMaintenance, type PolicyEvidenceRecovery } from "./evolution/policy-evidence-maintenance.js";
 import { finishStartupSteps, runStartupSteps } from "./worker/startup-reconciliation.js";
@@ -72,6 +73,7 @@ import {
   MemoryModelTaskRouter,
   type MemoryModelTaskContext
 } from "../model/task-routing.js";
+import { withInteractiveModelRequest } from "../model/request-scope.js";
 import {
   jobTypeConsumesMemoryBudget,
   jobTypeBudgetRoles,
@@ -118,6 +120,7 @@ import type {
   MemoryAddRequest,
   ExternalEvidenceSyncRequest,
   ExternalEvidenceStatusRequest,
+  ExternalEvidenceStatusEntry,
   ExternalEvidenceSkillSuggestionRequest,
   MemoryDetailItem,
   MemoryExportRequest,
@@ -612,6 +615,7 @@ export class MemoryService {
     const evolutionOwner = this;
     this.evolutionJobs = new EvolutionJobProcessor({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
       get config() { return evolutionOwner.config; },
       get llm() { return evolutionOwner.llm; },
       get skillLlm() { return evolutionOwner.skillLlm; },
@@ -717,6 +721,7 @@ export class MemoryService {
     const embeddingJobOwner = this;
     this.embeddingJobs = new EmbeddingJobProcessor({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
       get embedder() { return embeddingJobOwner.embedder; },
       get llm() { return embeddingJobOwner.llm; },
       get capture() { return embeddingJobOwner.config.algorithm.capture; },
@@ -915,6 +920,8 @@ export class MemoryService {
     const retrievalOwner = this;
     this.retrieval = new RetrievalService({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
+      nonlocalReadAccess: namespace => this.nonlocalReadAccess(namespace),
       writeTransaction: this.writeCaptureTransaction.bind(this),
       get config() { return retrievalOwner.config; },
       get llm() { return retrievalOwner.llm; },
@@ -1075,7 +1082,7 @@ export class MemoryService {
   private observeModelTokens(event: MemoryModelUsageEvent): void {
     try {
       const descriptor = providerDescriptor({ provider: event.provider, endpoint: event.endpoint, model: event.model,
-        actualModelContext: event.actualModelContext }, this.concurrency.limits);
+        actualModelContext: event.actualModelContext }, this.concurrency.limits, event.kind === "embedding" ? "embedding" : "llm");
       observeWorker(this.workerMetrics, { type: "tokens", kind: event.kind === "memory_summary" ? "summary"
         : event.kind === "memory_evolution" ? "evolution" : "embedding",
         providerKey: descriptor.providers[0]!.key, modelKey: descriptor.providers.at(-1)!.key,
@@ -1268,7 +1275,8 @@ export class MemoryService {
     const roleKey = roles.join("/");
     let providers = cached.providers.get(roleKey);
     if (!providers) {
-      providers = roles.flatMap(role => providerDescriptor(context[role].config, this.concurrency.limits).providers);
+      providers = roles.flatMap(role =>
+        providerDescriptor(context[role].config, this.concurrency.limits, role === "embedding" ? "embedding" : "llm").providers);
       cached.providers.set(roleKey, providers);
     }
     return {
@@ -1972,8 +1980,10 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
-    return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
+    return withInteractiveModelRequest(async () => {
+      const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
+      return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
+    });
   }
 
   /** Keep a session write and its idempotency response between maintenance transactions. */
@@ -2134,7 +2144,8 @@ export class MemoryService {
     verbose: boolean;
     serverTime: string;
   }> {
-    return this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId);
+    return withInteractiveModelRequest(() =>
+      this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId));
   }
 
 
@@ -2229,9 +2240,9 @@ export class MemoryService {
     return this.importJobs.addMemory(this.withTimeZone(request));
   }
 
-  /** Let an optional producer discover deletions made in Memory's own UI. */
+  /** Reconcile a producer's links and optionally return its processed L1 summaries. */
   externalEvidenceStatus(request: ExternalEvidenceStatusRequest): {
-    evidence: Array<{ sourceRecordId: string; id?: string; status: "activated" | "deleted" | "missing" }>;
+    evidence: ExternalEvidenceStatusEntry[];
     skills: Array<{ id: string; status: "activated" | "resolving" | "archived" | "deleted" | "missing" }>;
   } {
     const invalid = (message: string): never => { throw new MemoryServiceError("invalid_argument", message); };
@@ -2247,14 +2258,46 @@ export class MemoryService {
       invalid("evidence.skillIds must contain at most 200 Skill IDs");
     }
     const namespace = normalizeNamespace(request.namespace);
-    const evidence = [...new Set(request.sourceRecordIds)].map((sourceRecordId) => {
+    const evidence = this.repos.transaction(() => [...new Set(request.sourceRecordIds)].map((sourceRecordId) => {
       const memory = lookupExternalEvidence(this.repos.memories, namespace, request.source, sourceRecordId).memory;
       if (!memory || kindFromMemory(memory) !== "observed_activity") {
         return { sourceRecordId, status: "missing" as const };
       }
-      return { sourceRecordId, id: memory.id,
-        status: memory.status === "deleted" || memory.deletedAt ? "deleted" as const : "activated" as const };
-    });
+      if (memory.status === "deleted" || memory.deletedAt) {
+        return { sourceRecordId, id: memory.id, status: "deleted" as const };
+      }
+      if (request.includeL1Summary !== true) return { sourceRecordId, id: memory.id, status: "activated" as const };
+      const state = observationMemoryState(memory);
+      const revision = state?.source_revision;
+      const active = { sourceRecordId, id: memory.id, status: "activated" as const,
+        ...(typeof revision === "string" ? { sourceRevision: revision } : {}) };
+      if (typeof revision !== "string" || (state?.status !== "skipped" && !isObservationMemoryProcessed(memory))) return active;
+      // Content updates invalidate dependent observations in the same transaction. Read the
+      // terminal result and its ordered parent versions together, even across status pages.
+      const origin = memory.properties.internal_info.external_evidence;
+      const parentIds = isRecord(origin) ? origin.parentSourceRecordIds : undefined;
+      const parentRevisions: Array<[string, string]> = [];
+      if (Array.isArray(parentIds)) {
+        if (parentIds.length > 50) return active;
+        for (const id of parentIds) {
+          if (typeof id !== "string") return active;
+          const parent = lookupExternalEvidence(this.repos.memories, namespace, request.source, id).memory;
+          const parentState = parent && observationMemoryState(parent);
+          if (!parent || parent.deletedAt || parent.status === "deleted" || typeof parentState?.source_revision !== "string"
+            || (parentState.status !== "skipped" && !isObservationMemoryProcessed(parent))) return active;
+          parentRevisions.push([id, parentState.source_revision]);
+        }
+      }
+      // An explicit empty rollup membership rules out parents returned elsewhere on this status page.
+      const knownEmptyRollup = Array.isArray(parentIds) && parentIds.length === 0
+        && sourceRecordId.endsWith("-6h-summary") && externalEvidenceSourceMatchesMemory(memory, "computer_history");
+      const dependencies = parentRevisions.length || knownEmptyRollup ? { parentRevisions } : {};
+      if (state?.status === "skipped") return { ...active, ...dependencies, skippedSummaryRevision: revision };
+      const { title, summary } = memory.info;
+      const l1Summary = typeof title === "string" && typeof summary === "string" && summary.trim()
+        ? { revision, title, text: summary } : undefined;
+      return { ...active, ...dependencies, ...(l1Summary ? { l1Summary } : {}) };
+    }));
     const skills = [...new Set(request.skillIds ?? [])].map((id) => {
       const memory = this.repos.memories.getIncludingDeleted(id);
       const origin = memory?.properties.internal_info.external_evidence_candidate;
@@ -3595,6 +3638,7 @@ export class MemoryService {
     const rawTurnNamespace = session ? namespaceForSession(session) : namespaceForRawTurn(rawTurn);
     const at = nowIso();
     const mode = request.mode ?? "redact";
+    const turnJudge = rawTurn.messagePayload?.turn_judge;
     const redacted: RawTurnRecord = {
       ...rawTurn,
       userText: undefined,
@@ -3604,6 +3648,7 @@ export class MemoryService {
       toolResults: [],
       messagePayload: {
         ...(rawTurn.messagePayload ?? {}),
+        ...(isRecord(turnJudge) ? { turn_judge: { ...turnJudge, input: prunedTurnJudgeInput(turnJudge.input) } } : {}),
         governance: {
           redacted: true,
           mode,

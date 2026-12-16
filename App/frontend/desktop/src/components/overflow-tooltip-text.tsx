@@ -1,5 +1,5 @@
 /** Overflow-aware tooltip text module. */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Tooltip } from "./tooltip.js";
 
 /**
@@ -11,7 +11,7 @@ import { Tooltip } from "./tooltip.js";
  * @param props.text The full text to render and reveal on overflow.
  * @returns The text span, wrapped in a tooltip when truncated.
  */
-export function OverflowTooltipText(props: { className: string; text: string }) {
+export function OverflowTooltipText(props: { className: string; text: string; children?: ReactNode }) {
   const textRef = useRef<HTMLSpanElement | null>(null);
   const [isOverflowing, setIsOverflowing] = useState(false);
 
@@ -44,7 +44,7 @@ export function OverflowTooltipText(props: { className: string; text: string }) 
       tabIndex={isOverflowing ? 0 : undefined}
       aria-label={isOverflowing ? props.text : undefined}
     >
-      {props.text}
+      {props.children ?? props.text}
     </span>
   );
 

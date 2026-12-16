@@ -4,20 +4,20 @@ description: Connect documents, a calendar, or another service so Memmy can use 
 icon: Puzzle
 ---
 
-In the workbench sidebar, open **Connections & Tools** and choose **App tools** at the top. This is where you connect documents, a calendar, or a collaboration service. What Memmy can use depends on the account and the access you authorize.
+Open **Connections & Tools** in the sidebar and choose **App tools** at the top. Connect documents, a calendar, or a collaboration service to use authorized content in a task.
 
-import entryScreen from "../../assets/tools-entry-full-en.jpg";
-import searchScreen from "../../assets/tools-search-full-en.jpg";
-import permissionsScreen from "../../assets/tools-permissions-full-en.jpg";
-import waitingScreen from "../../assets/tools-waiting-full.jpg";
-import manageScreen from "../../assets/tools-manage-full-en.jpg";
+import entryScreen from "../../assets/tools-entry-v127-full-en.png";
+import searchScreen from "../../assets/tools-search-v127-full-en.png";
+import permissionsScreen from "../../assets/tools-permissions-v127-full-en.png";
+import waitingScreen from "../../assets/tools-waiting-v127-full-en.png";
+import manageScreen from "../../assets/tools-manage-v127-full-en.png";
 
 <details>
 <summary>How are app tools, chat channels, and plugins different?</summary>
 
 - **App tools**: let Memmy use an external service inside a task, such as reading pages in a connected Notion workspace.
 - **Chat channels**: send Memmy a task from a messaging app such as Feishu or WeChat.
-- **Plugins**: the tab is **Task plugins**. Memmy provides and maintains them, and installing one adds a complete capability to the current task. The cards show what is available and what each plugin does.
+- **Plugins**: the tab is **Plugins**. Memmy provides and maintains them, and installing one adds a complete capability to the current task. The cards show what is available and what each plugin does.
 
 These entries are at the top of **Connections & Tools**. Pick the one for what you are doing now.
 
@@ -33,14 +33,16 @@ The steps below use Notion. You can type another service name in the search box 
 4. Back in Memmy, close the window after you see **Connected**. **+** in the list becomes **…**, which manages the connection.
 
 <ProductScreenSteps steps={[
-  { label: "Open Connections & Tools", src: entryScreen, alt: "Full Memmy window showing the App tools catalog in Connections & Tools", caption: "In the workbench sidebar, open Connections & Tools and stay on App tools. The catalog in the picture is a sample." },
-  { label: "Search app tools", src: searchScreen, alt: "Full Memmy window searching Notion in App tools, with a plus button", caption: "Choose App tools at the top, then search for the name. The picture uses a sample account." },
+  { label: "Open Connections & Tools", src: entryScreen, alt: "Full Memmy window showing the App tools catalog in Connections & Tools", caption: "In the left sidebar, open Connections & Tools and stay on App tools." },
+  { label: "Search app tools", src: searchScreen, alt: "Full Memmy window searching Notion in App tools, with a plus button", caption: "Choose App tools at the top, then search for the name." },
   { label: "Read the connection notes", src: permissionsScreen, alt: "Full Memmy window showing Notion connection notes and the connect button", caption: "After you choose connect, check the account and the access scope on the browser authorization page." }
 ]} />
 
+<ProductScreenshot src={manageScreen} alt="Full Memmy window showing Notion as Connected after authorization" caption="After browser authorization, return to Memmy and check for Connected." />
+
 ## Use it in a task
 
-Create a task on the workbench. Tell Memmy which connected service you want to explore and what you want to learn first. For example:
+Create a task in **Chats and tasks**. Tell Memmy which connected service you want to explore and what you want to learn first. For example:
 
 <PromptExample composer={true} prompt="What is in my connected Notion workspace? List the main pages you can access and briefly say what each is for. Read only; do not create or change any pages." />
 
@@ -50,13 +52,6 @@ Check that the result comes from the workspace you meant. To find something spec
 
 In **App tools**, choose **Connected**, then **…** on the right of the service. The window shows the connection status. When you no longer need it, choose **Disconnect**. The card returns to **+**, and the service leaves the **Connected** list.
 
-<details>
-<summary>See the manage window</summary>
-
-<ProductScreenshot src={manageScreen} alt="Full Memmy window managing Notion, with Connected, Disconnect, and Close" caption="Disconnect stops Memmy from using this connection. The picture is an isolated sample and does not include a real account." />
-
-</details>
-
 ## If the connection fails
 
 <details>
@@ -64,7 +59,7 @@ In **App tools**, choose **Connected**, then **…** on the right of the service
 
 In Memmy’s waiting window, choose **Reopen browser**, finish sign-in and confirmation on the authorization page, then return to Memmy. If the list has not updated, choose the refresh icon at the top right.
 
-<ProductScreenshot src={waitingScreen} alt="Full Memmy window waiting for Notion authorization, with Reopen browser" caption="Authorization happens in the browser. A waiting state does not mean the connection succeeded." />
+<ProductScreenshot src={waitingScreen} alt="Full Memmy window waiting for Notion authorization, with Reopen browser" caption="Choose Reopen browser to finish authorization." />
 
 If it says the connection timed out or the service is temporarily unavailable, close the notice and connect again from the service card later.
 

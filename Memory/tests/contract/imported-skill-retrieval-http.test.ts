@@ -180,7 +180,7 @@ describe("HTTP imported Skill body retrieval", () => {
     const added = await h.add({ name: "late-command", description: "Release safely.", body: "Execute npm:deploy:verify." });
     h.removeVectors();
     expect(await h.search("Please inspect this deployment carefully and consider the following many unrelated setup instructions before running npm:deploy:verify")).toEqual([added.id]);
-    expect(compileRetrievalQuery("deploymentcanaryround7").patternTerms).toEqual([]);
+    expect(compileRetrievalQuery("deploymentcanaryround").patternTerms).toEqual([]);
   });
 
   it.each(["plain", "missing", "blank"] as const)("uses body retrieval fallback for %s description and a name summary", async kind => {

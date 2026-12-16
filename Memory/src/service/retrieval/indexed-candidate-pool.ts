@@ -1,4 +1,5 @@
 import { setImmediate as yieldToIO } from "node:timers/promises";
+import { interactiveModelSignal } from "../../model/request-scope.js";
 import { isRecord } from "../../utils/json.js";
 import type {
   CompiledRetrievalQuery,
@@ -114,6 +115,14 @@ export class IndexedCandidatePool {
     const usage = input.budget?.usage ?? {rows: 0, metadataRows: 0};
     const work = {deadlineAt: input.budget?.deadlineAt ?? Date.now() + 5_000,
       maxRows: input.budget?.maxRows ?? 10_000, maxMetadataRows: input.budget?.maxMetadataRows ?? 50_000};
+    // An expired request must stop even before its timer runs. A standalone pool
+    // cancellation still returns verified partial results and diagnostics.
+    const stopReason = () => {
+      interactiveModelSignal()?.throwIfAborted();
+      if (input.budget?.signal?.aborted) return "cancelled";
+      if (Date.now() >= work.deadlineAt) return "deadline";
+      return undefined;
+    };
     const keyCache = new Map<string, string>();
     const resolveSourceKey = createRecallSourceResolver(this.deps.repos);
     const groupCache = new Map<string, string[]>();
@@ -137,8 +146,8 @@ export class IndexedCandidatePool {
       const batchSize = Math.max(1, Math.min(256, limit));
       for (let round=0; round<128; round++) {
         if (accepted.size >= limit) {diagnostic.stopReason="target_met"; break;}
-        if (input.budget?.signal?.aborted) {diagnostic.stopReason="cancelled"; break;}
-        if (Date.now() >= work.deadlineAt) {diagnostic.stopReason="deadline"; break;}
+        const stop = stopReason();
+        if (stop) { diagnostic.stopReason = stop; break; }
         if (usage.rows >= work.maxRows || usage.metadataRows >= work.maxMetadataRows) {diagnostic.stopReason="work_budget_limited"; break;}
         let window: string[] | undefined;
         let windowMore = false;
@@ -148,6 +157,7 @@ export class IndexedCandidatePool {
           hits = run({...filter, excludedIds: [...excluded]}, size,
             (ids, more) => {window=ids; windowMore=more;});
         } catch {diagnostic.stopReason="error"; break;}
+        interactiveModelSignal()?.throwIfAborted();
         diagnostic.rounds++;
         usage.rows += hits.length;
         diagnostic.rawHits += hits.length;
@@ -232,10 +242,11 @@ export class IndexedCandidatePool {
     const importedBodyTerms = importedSkillBodyPatternTerms(input.compiledQuery);
     const collectRoutes = (layers: readonly MemoryLayer[], extraPool: number): Array<Promise<MemorySearchIdHit[]>> => {
       const routeTasks: Array<Promise<MemorySearchIdHit[]>> = [];
-      const addRoute = (run: () => MemorySearchIdHit[] | Promise<MemorySearchIdHit[]>): void => {
-        routeTasks.push(Promise.resolve().then(run));
-      };
       for (const layer of layers) {
+        const addRoute = (run: () => MemorySearchIdHit[] | Promise<MemorySearchIdHit[]>): void => {
+          // L1 records the precise stop reason in refill, including on its first page.
+          routeTasks.push(Promise.resolve().then(() => layer !== "L1" && stopReason() ? [] : run()));
+        };
         const filter: MemoryFilter = layer === "Skill" ? skillFilter : {
           ...commonFilter,
           memoryLayer: layer,
@@ -277,6 +288,8 @@ export class IndexedCandidatePool {
           addRoute(() => this.deps.repos.memories.searchImportedSkillBodyIds(importedBodyTerms, filter, keywordPool));
         }
         if (layer === "L1" && input.compiledQuery.structuralFragments.length > 0) {
+          // Exact identifiers and error signatures have their own shortlist before
+          // the channel hits are merged by memory ID.
           addRoute(() => refill(filter, Math.max(input.config.tier2TopK, 10), "structural", (scoped, limit) =>
             this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit)));
         }
@@ -285,7 +298,7 @@ export class IndexedCandidatePool {
     };
 
     const routeTasks = collectRoutes(input.layers, 0);
-    if (input.targetSkillId && input.layers.includes("Skill")) {
+    if (input.targetSkillId && input.layers.includes("Skill") && !stopReason()) {
       const target = this.deps.repos.memories.list(skillFilter, 1)[0];
       if (target) routeTasks.push(Promise.resolve([{ id: target.id, score: 1, channel: "vec" }]));
     }
@@ -297,6 +310,7 @@ export class IndexedCandidatePool {
     const seenIds = new Set<string>();
     const loadHits = async (tasks: Array<Promise<MemorySearchIdHit[]>>): Promise<MemoryRow[]> => {
       const flattenedHits = (await Promise.all(tasks)).flat();
+      interactiveModelSignal()?.throwIfAborted();
       for (const hit of flattenedHits) {
         if (!hit.channel) continue;
         const scores = channelScoresByMemory.get(hit.id) ?? {};
@@ -319,7 +333,7 @@ export class IndexedCandidatePool {
     // a round drops nothing or the queries return no new records.
     let removed = grouped.removed;
     let lastRemoved = grouped.removed;
-    while (lastRemoved > 0 && input.layers.includes("Skill")) {
+    while (lastRemoved > 0 && input.layers.includes("Skill") && !stopReason()) {
       const seenBefore = seenIds.size;
       const refill = this.groupImportedSkillsByName(
         await loadHits(collectRoutes(["Skill"], removed)),

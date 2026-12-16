@@ -81,11 +81,24 @@ describe("MemmyMemoryClient", () => {
       init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
     }));
     const client = new MemmyMemoryClient({ baseUrl: "http://memory.test" }, transport as any);
-    const result = client.startTurn("turn", { sessionId: "session", query: "hello" }, { signal: abort.signal });
+    const result = client.startTurn("turn", { sessionId: "session", query: "hello" }, { signal: abort.signal, timeoutMs: 2_500.8 });
     const rejection = expect(result).rejects.toThrow("cancel this turn");
     abort.abort(new Error("cancel this turn"));
     await rejection;
     expect(transport.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(transport.mock.calls[0][1].headers["x-memmy-retrieval-budget-ms"]).toBe("2500");
+  });
+
+  it("caps explicit search at 8 seconds and skips a canceled search before transport", async () => {
+    const transport = vi.fn(async (_url: string, _init: RequestInit) => response({}));
+    const client = new MemmyMemoryClient({ baseUrl: "http://memory.test" }, transport as any);
+    await client.search({ query: "AB-20261030-419" }, { timeoutMs: 30_000 });
+    expect(transport.mock.calls[0]![1].headers).toMatchObject({ "x-memmy-retrieval-budget-ms": "8000" });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(client.search({ query: "AB-20261030-419" }, { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    await expect(client.search({ query: "AB-20261030-419" }, { timeoutMs: 0 })).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(transport).toHaveBeenCalledOnce();
   });
 
   it("throws structured HTTP errors", async () => {
@@ -207,6 +220,37 @@ describe("MemmyMemoryClient", () => {
 });
 
 describe("memmy memory tools", () => {
+  it("cancels only the active native search and never sends a pre-cancelled one", async () => {
+    const [entered, start] = deferred();
+    const [release, finish] = deferred();
+    const signals: AbortSignal[] = [];
+    const client = new MemmyMemoryClient({ baseUrl: "http://memory.test" }, async (_url, init) => {
+      const signal = init!.signal!;
+      signals.push(signal);
+      start();
+      await release;
+      signal.throwIfAborted();
+      return response({ hits: [] });
+    });
+    const registry = new ToolRegistry();
+    registerMemmyMemoryTools(registry, client, {
+      requestEnvelope: () => ({ source: "codex" }),
+      currentSessionId: () => "session", currentEpisodeId: () => null,
+      currentTurnId: () => "turn", currentUserText: () => "question",
+    });
+    const controller = new AbortController();
+    const invoke = () => registry.execute("memmy_memory_search", { query: "question" }, { abortSignal: controller.signal });
+    const search = invoke();
+    await entered;
+    const background = client.post("/api/v1/turns/background/complete", {});
+    controller.abort(new Error("turn stopped"));
+    finish();
+    await Promise.all([search, background, invoke()]);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]?.reason).toBe(controller.signal.reason);
+    expect(signals[1]?.aborted).toBe(false);
+  });
+
   it("declares explicit array item types for Moonshot-compatible tool schemas", () => {
     const search = MEMOS_MEMORY_TOOL_SPECS.find((spec) => spec.name === "memmy_memory_search");
     const parameters = search?.parameters as any;

@@ -29,7 +29,7 @@ test.runIf(process.platform === "darwin").each([
   "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift",
 ])("recorder lifecycle and sampling survive an absent event tap: %s", (relativePath) => {
   const recorder = fs.readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
-  const lifecycle = recorder.slice(recorder.indexOf("var historyRunLoopSource:"));
+  const lifecycle = recorder.slice(recorder.indexOf("var historyRunLoopSource:"), recorder.indexOf("public func checkpointHistoryRecorder("));
   const result = runNative(`
 typealias CFRunLoopSource = Int
 enum NativeOption { case cgSessionEventTap, headInsertEventTap, listenOnly, commonModes }
@@ -69,9 +69,14 @@ struct Scheduler { func cancelPending() {} }
 let enrichmentScheduler = Scheduler()
 let emitLock = NSLock(), diagnosticLock = NSLock(), samplingLock = NSLock(), axStateLock = NSLock()
 var historyEventSink: ((String) -> Void)?, historySessionId: UInt64 = 0
+var historyNativeSessionId = "", historyNativeSequence: UInt64 = 0
+var historyScope = true, emitted: [[String: Any]] = []
+func setHistoryForegroundScope(history: Bool, teach: String) { historyScope = history }
+func emit(_ payload: [String: Any]) { emitted.append(payload) }
 func recorderSession() -> UInt64 { historySessionId }
 var eventTap: Int?, dragOrigin: Int?, lastScrollSampleAt: Date?
 var diagnosticLastAt: [String: Date] = [:], diagnosticCounts: [String: Int] = [:]
+var diagnosticPendingAt: [String: Date] = [:]
 var pendingDiagnostics: [String: Int] = [:], pendingDiagnosticOrder: [String] = []
 var registeredObserverNotifications: Set<String> = []
 var observerNotificationAttemptAt: [String: Date] = [:], observerNotificationFailures: [String: Int] = [:]
@@ -101,9 +106,16 @@ for (allowed, available) in [(false, true), (true, false), (true, true)] {
     "stopped": !historyRecording && !timer.isValid && historyEventSink == nil && historyWorkspaceObserver == nil
       && eventTap == nil && attached.isEmpty && samples.count == count])
 }
+monitoring = false
+try startHistoryRecorder(shared: true) { _ in }
+let sharedScoped = !historyScope && emitted.last?["kind"] as? String == "foreground.challenge"
+  && emitted.last?["nonce"] as? String == historyNativeSessionId
+stopHistoryRecorder()
+enrichmentQueue.sync {}
 print(String(data: try JSONSerialization.data(withJSONObject: ["cases": cases, "tapAttempts": tapAttempts,
-  "tapEnables": tapEnables]), encoding: .utf8)!)
+  "tapEnables": tapEnables, "sharedScoped": sharedScoped]), encoding: .utf8)!)
 `);
+  assert.equal(result.sharedScoped, true);
   assert.equal(result.tapAttempts, 2);
   assert.deepEqual(result.tapEnables, [true, false]);
   assert.deepEqual(result.cases, Array.from({ length: 3 }, () => ({
@@ -267,6 +279,8 @@ func copyAXAttribute(_ app: AXUIElement, _ attribute: String, _ value: inout Any
 }
 func axElement(_ value: Any?) -> AXUIElement? { value as? AXUIElement }
 func CFEqual(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool { lhs === rhs }
+func applicationPayload() -> [String: Any] { ["pid": pid_t(1)] }
+func excludesUnconsentedWeChat(_ application: [String: Any]) -> Bool { false }
 ${production("func refreshFocusedElement(", "// Selected text is")}
 refreshFocusedElement(pid: 1)
 let stable = focusedElementGeneration == 5 && focusedElementCache === first
@@ -313,6 +327,7 @@ func emit(_ value: [String: Any], expectedSession: UInt64? = nil) {
   if expectedSession == nil || expectedSession == historySessionId { diagnostics.append(value) }
 }
 func timestamp() -> String { "2026-10-09T12:00:00Z" }
+${production("func timestampAt(", "// Diagnostics never carry")}
 ${production("// Diagnostics never carry", "func modifierNames(")}
 ${production("func accessibilityString(", "func hasSemanticLabel(")}
 ${production("let AX_TREE_MAX_NODES =", "let axObserverCallback:")}
@@ -401,7 +416,7 @@ func emitRecorderDiagnostic(code: String, count: Int? = nil, minimumInterval: Ti
 func applicationPayload() -> [String: Any] { ["pid": pid_t(1)] }
 func isSeparatelyAuthorizedSource(_ application: [String: Any]) -> Bool { excluded }
 func observeApplication(pid: pid_t, refreshFocus: Bool = true) { observed.append(pid) }
-func emitEvent(kind: String, application: [String: Any]? = nil, extra: [String: Any]) { samples.append(["kind": kind]) }
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, extra: [String: Any]) { samples.append(["kind": kind]) }
 ${production("let samplingLock =", "let callback:")}
 ${production("var historyRecording =", "public func startHistoryRecorder(")}
 currentSession = 2; historySamplingTick(expectedSession: 1)

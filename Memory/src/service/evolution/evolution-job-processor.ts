@@ -43,6 +43,7 @@ type PolicyMeta = NonNullable<ReturnType<typeof policyMetaFromMemory>>;
 
 export interface EvolutionJobProcessorDeps {
   repos: Repositories;
+  localMemory?: boolean;
   config: MemmyConfig;
   llm: LlmClient;
   skillLlm: LlmClient;
@@ -132,6 +133,7 @@ export class EvolutionJobProcessor {
     });
     this.span = new SpanPipeline({
       repos: deps.repos,
+      localMemory: deps.localMemory,
       get config() { return owner.deps.config; },
       get llm() { return owner.deps.llm; },
       get skillLlm() { return owner.deps.skillLlm; },

@@ -1780,6 +1780,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
           </div>
           <div id="model-panel-manage" role="tabpanel" aria-labelledby="model-tab-manage" hidden={modelTab !== "manage"}>
           <ModelWorkspaceSection
+            visible={activeTab === "model" && modelTab === "manage"}
             mode={workspaceMode}
             seedConfig={state.modelConfig}
             configClient={configClient}

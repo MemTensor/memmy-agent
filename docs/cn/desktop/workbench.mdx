@@ -4,8 +4,7 @@ description: 交代目标，补充材料，继续已有任务。
 icon: LayoutDashboard
 ---
 
-import attachmentScreen from "../../assets/workbench-attachments-full.png";
-import modelScreen from "../../assets/workbench-model-full.png";
+import modelScreen from "../../assets/workbench-model-v127-annotated.png";
 
 点击左侧「新任务」，写下希望得到的结果。已有任务可以从左侧列表打开，继续补充要求。
 
@@ -13,14 +12,11 @@ import modelScreen from "../../assets/workbench-model-full.png";
 
 说清楚要做什么。例如：
 
-<PromptExample composer={true} prompt="帮我规划一场 30 分钟的团队会议，讨论新的客户反馈流程。" />
+<PromptExample composer={true} prompt="帮我规划一场 30 分钟的团队培训，整理目标、流程和讲师准备事项。" />
 
-点击输入框右侧的「+」。选中的文件会出现在输入框上方。核对文件名后，写明要怎么处理这份资料，再发送。要持续处理一个文件夹，在左侧「项目」里点击「添加项目」。
+点击输入框右侧的「+」。选中的文件会出现在输入框上方。核对文件名后，写明要怎么处理这份资料，再发送。要持续处理一个文件夹，在左侧「项目」旁新建项目；新任务的输入框下方可选已有项目。详见[协作项目](/docs/desktop/projects)。
 
-<ProductScreenSteps steps={[
-  { label: "添加资料", src: attachmentScreen, alt: "输入框上方已添加客户反馈.md，请求是整理这份反馈", caption: "客户反馈.md 已经出现在输入框上方。输入的是整理这份反馈，确认文件名后再发送。" },
-  { label: "选择模型", src: modelScreen, alt: "会话模型菜单已打开", caption: "输入框右侧显示当前会话模型。点击模型名称可切换，也可以从菜单进入「管理自定义模型」。" }
-]} />
+<ProductScreenshot src={modelScreen} alt="Memmy 完整窗口：已添加培训记录文件并打开会话模型菜单" caption="附件在输入框上方；点击模型名称可切换会话模型。" />
 
 ## 使用语音或换模型
 
@@ -40,7 +36,7 @@ import modelScreen from "../../assets/workbench-model-full.png";
 
 ## 查看任务清单
 
-进行中的任务可能显示「任务清单」，以及「已完成数/总数」。状态包括「执行中」「等待继续」「已完成」和「受阻」。回合停住时，原先执行中的清单会显示「等待继续」。点击标题可以展开各项。清单是计划，不表示这些步骤都已经做完。
+进行中的任务可能显示「任务清单」，以及「已完成数/总数」。状态包括「执行中」「等待继续」「已完成」和「受阻」。回合停住时，原先执行中的清单会显示「等待继续」。点击标题展开各项，查看实际进度。
 
 ## 相关说明
 

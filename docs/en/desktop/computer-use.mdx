@@ -8,10 +8,10 @@ When a task has to be done in a desktop app, Memmy can look at the current windo
 
 import taskScreen from "../../assets/computer-task-full-en.jpg";
 import excelTaskScreen from "../../assets/computer-excel-task-full-en.jpg";
-import settingsScreen from "../../assets/computer-settings-full-en.jpg";
-import excelPermissionScreen from "../../assets/computer-excel-permission-full-en.jpg";
-import excelConnectedScreen from "../../assets/computer-excel-connected-full-en.jpg";
-import revokeScreen from "../../assets/computer-revoke-full-en.jpg";
+import settingsScreen from "../../assets/computer-settings-v12801-full-en.png";
+import excelPermissionScreen from "../../assets/computer-excel-permission-v12801-full-en.png";
+import excelConnectedScreen from "../../assets/computer-excel-connected-v12801-full-en.png";
+import revokeScreen from "../../assets/computer-revoke-v12801-full-en.png";
 
 ## Set app permission
 
@@ -29,9 +29,9 @@ The first time Memmy needs an app, it may show **App control approval**, with th
 
 System permissions are handled separately when they appear. macOS may ask you to turn on Accessibility. If a restart is required, grant access and reopen Memmy before you continue.
 
-Open **Settings → Computer use** from the lower left of the workbench to see connection status and **Always allowed apps**. **Always allow any app** at the top skips the per-app question. It also covers the built-in browser and connected Chrome and Edge. Leave it off if you want to answer the prompt in each task.
+Open **Settings → Computer use** from the lower left of **Chats and tasks** to see connection status and **Always allowed apps**. **Always allow any app** at the top skips the per-app question. It also covers the built-in browser and connected Chrome and Edge. Leave it off if you want to answer the prompt in each task.
 
-<ProductScreenshot src={settingsScreen} alt="Full Memmy window showing Computer use, the any-app option, browsers, Excel, and always-allowed apps" caption="The picture only shows sample permission records. It does not read or change real app permissions on your computer." />
+<ProductScreenshot src={settingsScreen} alt="Full Memmy window showing Computer use, the any-app option, browsers, Excel, and always-allowed apps" caption="Review the browser, Excel, and desktop app permissions here." />
 
 ## Connect a browser or Excel
 
@@ -44,7 +44,7 @@ Open **Settings → Computer use** from the lower left of the workbench to see c
 
 <ProductScreenSteps steps={[
   { label: "System permission needed", src: excelPermissionScreen, alt: "Full Memmy window saying Excel needs a system permission, with Retry connection", caption: "When the permission prompt appears, choose Retry connection, then answer the system dialog." },
-  { label: "Confirm it is connected", src: excelConnectedScreen, alt: "Full Memmy window with Excel turned on and Connected", caption: "After the switch is on, also read the connection status. The picture is an isolated sample." }
+  { label: "Confirm it is connected", src: excelConnectedScreen, alt: "Full Memmy window with Excel turned on and Connected", caption: "After the switch is on, also read the connection status." }
 ]} />
 
 If you previously denied the macOS Automation permission, open Automation in System Settings as the page directs, change it, and try again. If it asks you to open a workbook, open the file in Excel first.
@@ -57,11 +57,11 @@ Use the same training notes for two small tasks. One only looks, and does not ch
 
 ### Look at the open text editor
 
-Download these <a href="/docs-examples/training-notes-en.md" download>fictional training notes</a>, open them in a text editor, and send:
+Download these <a href="/docs-examples/training-notes-en.md" download>sample training notes</a>, open them in a text editor, and send:
 
 <PromptExample composer={true} prompt="Use Computer Use to look at the text editor I already opened, and list what is still undecided in training-notes-en.md." />
 
-<ProductScreenshot src={taskScreen} alt="Memmy looking at an open text editor and listing what is still undecided in the training notes" caption="The window and file are samples. The chat on the left is the task above; the text editor on the right is already open." />
+<ProductScreenshot src={taskScreen} alt="Memmy looking at an open text editor and listing what is still undecided in the training notes" caption="The chat on the left is the task above; the text editor on the right is already open." />
 
 ### Write into the open Excel workbook
 
@@ -69,13 +69,13 @@ Use the same training notes. Confirm Microsoft Excel shows **Connected**, and op
 
 <PromptExample composer={true} prompt="Use Computer Use to write the to-dos from training-notes-en.md into the open workbook training-plan.xlsx, sheet “Training plan”, cells A1:D6. Fill the owner and deadline when they are decided, and leave the rest as to be confirmed." />
 
-<ProductScreenshot src={excelTaskScreen} alt="Memmy writing the training to-dos into the open Excel sheet Training plan" caption="The workbook is a sample. The chat on the left is the task above; the Training plan sheet on the right already has A1:D6 filled in." />
+<ProductScreenshot src={excelTaskScreen} alt="Memmy writing the training to-dos into the open Excel sheet Training plan" caption="The chat on the left is the task above; the Training plan sheet on the right already has A1:D6 filled in." />
 
 ## While it runs, and after it finishes
 
 Keep the target app open and the computer unlocked. If the task asks for more information or a confirmation, answer that first. To change the request, say so in the original task. To stop the current run, choose **Stop**.
 
-When it finishes, go back to the original app and check that the result matches the request. If a file was created, open that file. The read-only text-editor example should only return a list, and the original file should stay unchanged. The Excel example should change only A1:D6 on the Training plan sheet, and anything still undecided should stay to be confirmed.
+When it finishes, go back to the original app and check that the result matches the request. Open any file it created. The text-editor task should return a list while leaving the source file unchanged. The Excel task should update A1:D6 on the Training plan sheet and leave undecided items marked for confirmation.
 
 ## Remove ongoing permission for one app
 

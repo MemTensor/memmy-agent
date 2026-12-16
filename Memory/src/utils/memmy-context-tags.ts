@@ -35,7 +35,8 @@ export function unwrapCurrentUserRequestBlocks(value: string): string {
 }
 
 export function isMemmyRecallToolName(name: unknown): boolean {
-  return name === "memmy_memory_search" || name === "memmy_memory_get";
+  return typeof name === "string" &&
+    /^(?:(?:mcp_memmy(?:_memory)?_)|(?:mcp__memmy(?:[-_]memory)?__)|(?:mcp\.memmy(?:[-_]memory)?\.))?memmy_memory_(?:search|get)(?::\s.*)?$/u.test(name);
 }
 
 export function memmyRecallToolPlaceholder(name: unknown): string {
