@@ -422,6 +422,110 @@ describe('independent Teach Mode panel', () => {
   });
 });
 
+describe('Teach Mode uninstall during recording', () => {
+  const config = { baseUrl: 'http://127.0.0.1:19000', localToken: 'test' };
+  const unavailable = (code = 'plugin_unavailable') => Response.json({ error: { code, message: 'Unavailable' } }, { status: 409 });
+  const installed = (id: string) => ({
+    id, version: '1.0.0', state: 'disabled', config: {}, approvedPermissions: [], lastError: null,
+    createdAt: session.startedAt, updatedAt: session.startedAt,
+    manifest: { apiVersion: 'memmy/v1', id, name: id, version: '1.0.0', runtime: { adapter: 'mcp' }, permissions: [],
+      capabilities: [{ id: 'recording', name: 'Record', description: 'Record', inputSchema: {}, outputSchema: {}, execution: 'request' }] },
+  });
+  const update = (value: unknown) => mocks.handles.get(`${channel}:update`)!({
+    sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame,
+  }, value);
+  const from = (panel: typeof mocks.main) => ({ sender: panel.webContents, senderFrame: panel.webContents.mainFrame });
+  const list = vi.fn<() => Promise<Response>>();
+  const request = vi.fn(async (url: URL) => {
+    if (url.pathname === '/api/v1/plugins') return list();
+    return unavailable();
+  });
+  beforeEach(() => {
+    vi.useFakeTimers();
+    list.mockReset().mockImplementation(async () => Response.json([]));
+    vi.stubGlobal('fetch', request.mockClear());
+    registerTeachingRecordingControls(() => mocks.main, () => config, 'win32');
+    update(session);
+  });
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it('silently dismisses the bar, frame and discard confirmation only after the owner disappears', async () => {
+    const panel = mocks.windows.at(-1);
+    ipcMain.emit(`${channel}:confirm`, from(panel), true);
+    list.mockResolvedValueOnce(Response.json([installed('teach-mode')]))
+      .mockResolvedValueOnce(Response.json([installed('another-plugin')]));
+    update(null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(panel.destroyed).toBe(false);
+    expect(request).toHaveBeenCalledWith(new URL('/api/v1/plugins', config.baseUrl),
+      expect.objectContaining({ cache: 'no-store', headers: { 'x-memmy-local-token': config.localToken } }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(mocks.windows.every(w => w.destroyed)).toBe(true);
+    update(session); // A stale renderer update must not restore the old recording.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(mocks.windows.every(w => w.destroyed)).toBe(true);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(mocks.main.webContents.send).not.toHaveBeenCalledWith(`${channel}:finished`, expect.anything());
+  });
+
+  it.each(['stop', 'cancel'])('keeps the panel closed when %s races an uninstall', async action => {
+    const count = mocks.windows.length;
+    ipcMain.emit(`${channel}:action`, from(mocks.windows.at(-1)), { id: session.id, action });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(list).toHaveBeenCalled();
+    const calls = request.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(request).toHaveBeenCalledTimes(calls);
+    expect(mocks.windows).toHaveLength(count);
+    expect(mocks.windows.every(w => w.destroyed)).toBe(true);
+    expect(mocks.main.webContents.send).not.toHaveBeenCalledWith(`${channel}:finished`, expect.anything());
+  });
+
+  it('checks for removal before reopening after an interrupted discard', async () => {
+    request.mockRejectedValueOnce(new Error('offline'));
+    ipcMain.emit(`${channel}:action`, from(mocks.windows.at(-1)), { id: session.id, action: 'cancel' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(list).toHaveBeenCalledOnce();
+    expect(mocks.windows.every(w => w.destroyed)).toBe(true);
+  });
+
+  it('ignores a late stop failure after status confirmed removal', async () => {
+    let rejectStop!: (error: Error) => void;
+    request.mockResolvedValueOnce(unavailable())
+      .mockImplementationOnce(() => new Promise<Response>((_, reject) => { rejectStop = reject; }));
+    ipcMain.emit(`${channel}:action`, from(mocks.windows.at(-1)), { id: session.id, action: 'stop' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(list).toHaveBeenCalledOnce();
+    rejectStop(new Error('offline'));
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(mocks.windows.every(w => w.destroyed)).toBe(true);
+  });
+
+  it('keeps controls through conflicts, list outages and invalid list responses', async () => {
+    const panel = mocks.windows.at(-1);
+    request.mockResolvedValueOnce(unavailable('conflict'));
+    list.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(Response.json([{}]))
+      .mockResolvedValueOnce(Response.json([], { status: 503 }));
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(panel.destroyed).toBe(false);
+  });
+
+  it('does not close a new session when an earlier lookup returns late', async () => {
+    let respond!: (response: Response) => void;
+    list.mockImplementationOnce(() => new Promise<Response>(resolve => { respond = resolve; }));
+    update(null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(list).toHaveBeenCalledOnce();
+    update({ ...session, id: '6f2b8a0e-61f4-4c55-9a43-0f1a3e2b7c11' });
+    const next = mocks.windows.at(-1);
+    respond(Response.json([]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(next.destroyed).toBe(false);
+  });
+});
+
 describe('recording bar display following', () => {
   const fromMain = () => ({ sender: mocks.main.webContents, senderFrame: mocks.main.webContents.mainFrame });
   const secondDisplay = { id: 2, bounds: { x: 1200, y: 0, width: 1600, height: 950 }, workArea: { x: 1200, y: 0, width: 1600, height: 900 } };
