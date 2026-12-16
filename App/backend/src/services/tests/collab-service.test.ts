@@ -1827,6 +1827,38 @@ describe("collab service", () => {
     expect(await svc.projectsForAgentSession("codex", "c1")).toEqual([]);
   });
 
+  it("does not use a previously synced Codex project after a thread becomes ungrouped", async () => {
+    const local = [localSession("codex", "c1", "website", "2026-10-22T04:00:00.000Z")];
+    const { fetcher, calls } = addFetch(local);
+    const svc = service(fetcher);
+    await svc.saveLinks("p-1", { groups: [{ sourceId: "codex", groupId: "website", excluded: [] }], sessions: [] });
+    await waitForUploads(svc, "p-1");
+    expect(uploadedIds(calls)).toEqual(["c1"]);
+    local[0]!.group = null;
+    expect(await svc.projectsForAgentSession("codex", "c1")).toEqual([]);
+  });
+
+  it("checks Codex membership again when the transcript is read, preserving individual links", async () => {
+    const local = ["moved", "picked", "stayed"].map(id => localSession("codex", id, "web", "2026-10-22T04:00:00.000Z"));
+    const { fetcher, calls } = fakeFetch({
+      "POST /api/v1/agent-sessions/available": () => ({ sessions: local, refreshing: false }),
+      "POST /api/v1/agent-sessions/read-many": () => ({
+        sessions: local.map(session => ({
+          ...session, group: session.conversationId === "stayed" ? session.group : { id: "memory" },
+          turns: [{ question: "问", reply: "答", steps: [], startedAt: "" }]
+        })), missing: []
+      }),
+      "PUT /api/collab/projects/p-1/sessions": () => ({ code: 0, data: { sessions: [{ id: "ok" }] } })
+    });
+    const svc = service(fetcher);
+    await svc.saveLinks("p-1", {
+      groups: [{ sourceId: "codex", groupId: "web", excluded: [] }],
+      sessions: [{ sourceId: "codex", conversationId: "picked" }]
+    });
+    await waitForUploads(svc, "p-1");
+    expect(uploadedIds(calls).sort()).toEqual(["picked", "stayed"]);
+  });
+
   it("adds the current task alone, and keeps tasks already linked", async () => {
     const local = [
       localSession("claude_code", "a1", "/repo", "2026-10-22T05:00:00.000Z"),

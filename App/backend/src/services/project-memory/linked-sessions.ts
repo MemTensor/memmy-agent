@@ -40,8 +40,19 @@ export class LinkedProjectMemory {
       if (activeCredential !== credential) return "paused";
       const saved = this.readSelection(account, project);
       // Requests staged by older versions already have consent. Every send still checks the current association.
-      if (!selected(links, identity) || (saved && !selected(saved, identity))) return "unlinked";
-      return access.granted && !access.disabledAgents.includes(identity.sourceId) ? "linked" : "paused";
+      const allowed = (groupId: string | null) => {
+        const candidate = { ...identity, groupId };
+        return selected(links, candidate) && (!saved || selected(saved, candidate));
+      };
+      if (!allowed(identity.groupId)) return "unlinked";
+      if (!access.granted || access.disabledAgents.includes(identity.sourceId)) return "paused";
+      // A queued turn may outlive its Codex assignment. Individual picks follow the thread when it moves.
+      if (identity.sourceId === "codex" && identity.groupId && options.reader.codexAssignment && !allowed(null)) {
+        const current = options.reader.codexAssignment(identity.conversationId);
+        if (current === "unavailable") return "paused";
+        if (current !== "legacy" && !allowed(current.groupId)) return "unlinked";
+      }
+      return "linked";
     });
   }
 

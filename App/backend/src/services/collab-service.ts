@@ -1445,7 +1445,8 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         next += 1;
         const session = pending[index]!;
         try {
-          const cloudSessionId = await uploadSession(stored.projectId, session, await preload(session));
+          const cloudSessionId = await uploadSession(stored, session, await preload(session));
+          if (cloudSessionId === null) continue;
           synced[sessionKey(session)] = {
             cloudSessionId,
             updatedAt: session.updatedAt,
@@ -1534,7 +1535,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const remaining = sessionsToUpload(latest, candidates).filter((session) => !attempted.has(sessionKey(session)));
       reportProgress(projectId, {
         running: remaining.length > 0,
-        total: pending.length,
+        total: result.uploaded + result.failed,
         completed: result.uploaded + result.failed,
         failed: result.failed
       });
@@ -1605,10 +1606,11 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
    * size limit.
    */
   async function uploadSession(
-    projectId: string,
+    stored: StoredLinks,
     session: { sourceId: string; conversationId: string },
     preloaded: PreloadedSession = null
-  ): Promise<string> {
+  ): Promise<string | null> {
+    const { projectId } = stored;
     if (session.sourceId === MEMMY_SOURCE_ID) {
       // Memmy's own tasks are not an external agent source; their turns live in this agent's session files.
       const task = await readMemmyTask(session.conversationId);
@@ -1622,6 +1624,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
     }
     const local = preloaded
       ?? record(await readLocal((reader) => reader.read({ sourceId: session.sourceId, conversationId: session.conversationId })));
+    // An assignment can change between listing and reading the transcript.
+    if (session.sourceId === "codex" && local.group !== undefined
+      && !sessionInProject(stored, { ...session, groupId: toGroup(local.group)?.id ?? null })) return null;
     const turns = list(local.turns).slice(-MAX_UPLOAD_TURNS).map(toUploadTurn);
     return putCloudSession(projectId, session.sourceId, session.conversationId, text(local.title), isoOrNull(local.updatedAt), turns);
   }
@@ -2161,7 +2166,7 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
         updatedAt: full.updatedAt,
         turnCount: full.turns.length
       };
-      if (!options.needGroup || session.group) return session;
+      if (!options.needGroup || session.group || (sourceId === "codex" && full.group === null)) return session;
     } catch (error) {
       if (!(error instanceof CollabError && error.code === "not_found")) throw error;
     }
@@ -2555,7 +2560,9 @@ export function createCollabService(options: CollabServiceOptions): CollabServic
       const needsGroup = records.some(({ links }) => links.groups.some((group) => group.sourceId === sourceId));
       const session = needsGroup ? await sessionByIdentity(sourceId, conversationId, { needGroup: true }) : null;
       return records.filter(({ links }) => {
-        const groupId = session?.group?.id ?? links.synced[key]?.groupId ?? null;
+        // A Codex thread moved out of a project must not inherit its last uploaded group.
+        const groupId = sourceId === "codex" ? session?.group?.id ?? null
+          : session?.group?.id ?? links.synced[key]?.groupId ?? null;
         return sessionInProject(links, { sourceId, conversationId, groupId });
       }).map(({ project }) => project);
     },
