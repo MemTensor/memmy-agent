@@ -1,3 +1,4 @@
+import { disposeOfficeRuntime } from "../../integrations/office/runtime.js";
 import { Command } from "commander";
 import { mutateRuntimeConfig, mutateRuntimeConfigSync } from "@memmy/migrations";
 import fs from "node:fs";
@@ -35,7 +36,7 @@ import {
 } from "../openai-like-api/server.js";
 import { ChannelManager } from "../../integrations/channels/manager.js";
 import { discoverAll, discoverChannelNames } from "../../integrations/channels/registry.js";
-import { WebSocketChannel } from "../../integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../integrations/channels/providers/websocket/channel.js";
 import { createByokTokenUsageRecorder } from "../../integrations/byok-token-usage/index.js";
 import {
   loadConfig,
@@ -1182,6 +1183,8 @@ export async function gateway({
   };
   const manager = new ChannelManager(loaded, bus, {
     sessionManager: loop.sessions,
+    createImSession: key => loop.getOrCreateSession(key),
+    imAccountId: () => String(loadConfig(config).app.userId || "local-user"),
     workspacePath,
     webuiRuntimeModelName: () => {
       try {
@@ -1612,6 +1615,7 @@ export async function gateway({
       await Promise.allSettled([
         inboundTask,
         manager.stopAll(),
+        disposeOfficeRuntime(),
         Promise.resolve(
           typeof sessionStore.flushAll === "function"
             ? sessionStore.flushAll({

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
-import { QQChannel, QQConfig } from "../../../src/integrations/channels/qq.js";
+import { QQChannel, QQConfig } from "../../../src/integrations/channels/providers/qq/channel.js";
 
 class FakeApi {
   c2cCalls: Record<string, any>[] = [];

@@ -6,6 +6,13 @@ import type {
 } from "@memmy/local-api-contracts";
 
 export interface MemmyAgentAdminClient {
+  wecomLogin?(action: "start" | "poll" | "cancel" | "disconnect", pollToken?: string, input?: import("@memmy/local-api-contracts").ConnectChannelInput): Promise<import("@memmy/local-api-contracts").ConnectChannelResponse>;
+  dingtalkLogin?(action: "start" | "poll" | "cancel", pollToken?: string): Promise<{
+    status: ChannelStatus; qrCodeDataUrl?: string; pollToken?: string; expiresAt?: string;
+    credentials?: { clientId: string; clientSecret: string };
+  }>;
+  dingtalkOffice?(action: "state" | "start" | "cancel" | "disable", options?: import("@memmy/local-api-contracts").OfficeIntegrationStartOptions): Promise<import("@memmy/local-api-contracts").OfficeIntegrationState>;
+  wecomOffice?(action: "state" | "start" | "cancel" | "disable", options?: import("@memmy/local-api-contracts").OfficeIntegrationStartOptions): Promise<import("@memmy/local-api-contracts").OfficeIntegrationState>;
   /** True for the entire Agent turn, including model thinking and interaction waits. */
   hasActiveTasks?(signal?: AbortSignal): Promise<boolean>;
   /** Atomically reserves idle runtime task admission until the returned release is called. */

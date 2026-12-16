@@ -6,6 +6,7 @@ import "./agent-queued-message-list.css";
 import { OverflowTooltipText } from "../components/overflow-tooltip-text.js";
 import { Tooltip } from "../components/tooltip.js";
 import { useTranslation } from "../i18n/use-translation.js";
+import type { ResolvedLanguage } from "../i18n/messages.js";
 import { CommandTokenText } from "./command-token.js";
 import {
   AgentQueueChannelIcon,
@@ -68,11 +69,12 @@ export function queuedComposerEditDecision(input: {
 
 function queueSourceLabel(
   item: AgentQueuedMessage,
-  labels: AgentQueuedMessageListProps["sourceLabels"]
+  labels: AgentQueuedMessageListProps["sourceLabels"],
+  language: ResolvedLanguage
 ): string {
   if (item.source.kind === "gui") return labels.gui;
   if (item.source.kind === "tui") return labels.tui;
-  const display = agentChannelDisplay(item.source.channel);
+  const display = agentChannelDisplay(item.source.channel, language);
   return display ? labels.im(display.name) : labels.unknownIm;
 }
 
@@ -100,7 +102,7 @@ function queuedMessageLabel(
 }
 
 export function AgentQueuedMessageList(props: AgentQueuedMessageListProps) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const listRef = useRef<HTMLOListElement | null>(null);
   const previousCountRef = useRef(props.items.length);
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -142,7 +144,7 @@ export function AgentQueuedMessageList(props: AgentQueuedMessageListProps) {
             && !item.content.trimStart().startsWith("/");
           const showEdit = canEditQueuedMessage(item);
           const showSource = item.source.kind !== "gui";
-          const sourceLabel = queueSourceLabel(item, props.sourceLabels);
+          const sourceLabel = queueSourceLabel(item, props.sourceLabels, language);
           return (
             <li className={`agent-queue-item${draggedId === item.clientRequestId ? " agent-queue-item--dragging" : ""}${dropTarget?.id === item.clientRequestId ? ` agent-queue-item--drop-${dropTarget.after ? "after" : "before"}` : ""}`}
               key={item.clientRequestId}

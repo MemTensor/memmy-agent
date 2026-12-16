@@ -11,6 +11,25 @@ describe("toolsActions", () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    ["pendingQr", null], ["starting", "pending"], ["restarting", "pending"],
+    ["connected", "connected"], ["expired", "expired"], ["error", "error"], ["disabled", null],
+  ] as const)("maps the WeCom card state for %s", async (status, expected) => {
+    const dispatch = vi.fn<(action: ToolsAction) => void>();
+    await toolsActions.refreshChannelConnections(createChannelsClient([{
+      id: "wecom", provider: "wecom", runtimeChannel: "wecom", status, running: status === "connected", displayName: "WeCom",
+    }]), dispatch);
+    expect(dispatch).toHaveBeenCalledWith({ type: "tools/connectionsUpdated", surface: "channel",
+      connections: expected ? [{ id: "wecom", toolkit: "wecom", status: expected, surface: "channel", lastError: null }] : [],
+    });
+  });
+
+  it("refreshes local channel records independently of cloud integrations", async () => {
+    const dispatch = vi.fn<(action: ToolsAction) => void>();
+    await toolsActions.refreshChannelConnections(createChannelsClient([]), dispatch);
+    expect(dispatch).toHaveBeenCalledWith({ type: "tools/connectionsUpdated", surface: "channel", connections: [] });
+  });
+
   it("加载连接遇到 composio_not_configured 时静默忽略集成错误并保留渠道状态", async () => {
     const dispatch = vi.fn<(action: ToolsAction) => void>();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);

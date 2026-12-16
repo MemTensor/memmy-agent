@@ -34,6 +34,44 @@ afterEach(() => {
 });
 
 describe("subagent tools", () => {
+  it("reserves five slots per parent before asynchronous startup", async () => {
+    const manager = new SubagentManager({ workspace: tempRoot() });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    manager.runSubagent = async () => gate;
+    const starts = await Promise.all(Array.from({ length: 6 }, (_, index) =>
+      manager.spawn({ task: `task ${index}`, sessionKey: "parent-a" })));
+    expect(starts.filter(text => text.includes("started"))).toHaveLength(5);
+    expect(starts[5]).toContain("concurrency limit reached");
+    expect(await manager.spawn({ task: "other parent", sessionKey: "parent-b" })).toContain("started");
+    release();
+    await Promise.all(manager.runningTasks.values());
+  });
+
+  it("copies current-turn attachments into the child model request", async () => {
+    const workspace = tempRoot();
+    const image = path.join(workspace, "photo.png");
+    const file = path.join(workspace, "notes.txt");
+    fs.writeFileSync(image, Buffer.from("89504e470d0a1a0a", "hex"));
+    fs.writeFileSync(file, "notes");
+    const manager = new SubagentManager({ workspace });
+    manager.announceResult = async () => undefined;
+    const requests: any[] = [];
+    manager.runner.run = async spec => { requests.push(spec); return result() as any; };
+    const tool = new SpawnTool({ manager });
+    tool.setContext({ sessionKey: "parent", metadata: { turnAttachments: [image, file] } });
+    await tool.execute({ task: "inspect" });
+    await Promise.all(manager.runningTasks.values());
+    expect(requests[0].messages[1].content).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "image_url" }),
+      expect.objectContaining({ type: "text", text: expect.stringContaining(file) }),
+    ]));
+    tool.setContext({ sessionKey: "parent", metadata: {} });
+    await tool.execute({ task: "next turn" });
+    await Promise.all(manager.runningTasks.values());
+    expect(requests[1].messages[1].content).toBe("next turn");
+  });
+
   it("forwards allowed env keys to the subagent exec tool", async () => {
     const manager = new SubagentManager({
       provider: provider() as any,

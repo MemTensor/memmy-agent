@@ -175,7 +175,7 @@ describe("Computer History capture subscriptions", () => {
     const acquiring = f.service.acquireEventCapture();
     await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
     const stopped = f.service.stopObservation();
-    probe.grant({ ...granted, inputMonitoring: false });
+    probe.grant({ ...granted, accessibility: false });
     await expect(acquiring).rejects.toThrow("capture_permission_required");
     expect((await stopped).observation.state).toBe("stopped");
     expect(f.service.eventCaptureActive).toBe(false);

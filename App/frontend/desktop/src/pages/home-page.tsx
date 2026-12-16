@@ -1,3 +1,5 @@
+import { AgentInterruptedTaskBar } from "./agent-interrupted-task-bar.js";
+import { AgentSubagentBar } from "./agent-subagent-bar/agent-subagent-bar.js";
 import { ComposerHighlightedTextarea, composerDisplayOffsetFromDraft, type ComposerLeadingToken } from "./composer-highlighted-textarea.js";
 import { CommandTokenCatalogContext } from "./command-token.js";
 import { HomeCheckinCard } from "./credits-in-app.js";
@@ -1556,7 +1558,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
   const activeConversationTitle = state.agent.currentSessionKey
     ? activeTask?.title.trim() || t("home.title")
     : t("home.title");
-  const activeImTitleDisplay = imChannelTitleDisplay(activeConversationTitle);
+  const activeImTitleDisplay = imChannelTitleDisplay(activeConversationTitle, language);
   const activeConversationTitleDisplay = formatConversationTitleForDisplay(activeImTitleDisplay?.title ?? activeConversationTitle);
   const sessionArtifactClient = useMemo(() => {
     const client = clients?.memmyAgent;
@@ -4172,6 +4174,12 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
           <div ref={composerOverlayRef} className="agent-conversation-composer">
             <div className="agent-conversation-content agent-conversation-content--composer agent-conversation-column">
               <div className="agent-composer-flow">
+                <AgentSubagentBar
+                  tasks={state.agent.currentChatId ? state.agent.subagentTasksByChatId[state.agent.currentChatId] ?? [] : []}
+                  activeTurnId={isCurrentAgentRunning ? currentActiveTurnId : null}
+                  disabled={recommendationSendDisabled}
+                  onResume={task => void sendMessage(t("home.subagents.resumePrompt", { id: task.taskId, label: task.label }))}
+                />
                 {mentionOpen && (
                   <div className="absolute left-0 bottom-full mb-3 z-40" style={{ width: "min(448px, 100%)" }}>
                     <CollabSessionMentionMenu
@@ -4260,6 +4268,9 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 ) : null}
                 <AgentOperationErrorSlot message={agentError} />
                 <div className="agent-composer-stack">
+                  {state.agent.currentChatId && state.agent.interruptedByChatId[state.agent.currentChatId] && !isCurrentAgentRunning ? (
+                    <AgentInterruptedTaskBar disabled={recommendationSendDisabled} onResume={() => void sendMessage(t("home.agent.resumeInterruptedPrompt"))} />
+                  ) : null}
                   <div ref={setQuestionDockTarget} className="agent-question-dock">
                     {pendingNativeCard ? <AgentQuestionCard key={pendingNativeCard.requestId} card={pendingNativeCard}
                       onSubmit={(response) => answerQuestion(pendingNativeCard, response)} /> : null}

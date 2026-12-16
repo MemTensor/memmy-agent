@@ -3660,13 +3660,13 @@ export function TaskRow(props: {
   onUnarchive: () => void;
   onDeleteArchived: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const [isTaskRowHovered, setIsTaskRowHovered] = useState(false);
   const archived = props.task.archived;
   const renaming = Boolean(props.renaming);
   const depth = props.depth ?? 0;
   const hasTaskStatus = props.task.runStartedAt != null || props.task.completedUnseen;
-  const imTitleDisplay = imChannelTitleDisplay(props.task.title);
+  const imTitleDisplay = imChannelTitleDisplay(props.task.title, language);
   const projectIssueLabel = props.task.projectId == null || props.task.groupProjectId != null
     ? null
     : props.projectRegistryState === "corrupt"

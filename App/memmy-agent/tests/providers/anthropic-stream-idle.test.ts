@@ -60,6 +60,7 @@ describe("Anthropic stream idle fallback guard", () => {
       { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "think" } },
       { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Hi" } },
       { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 3, output_tokens: 2 } },
+      { type: "message_stop" },
     ]);
     const out: string[] = [];
 
@@ -81,6 +82,7 @@ describe("Anthropic stream idle fallback guard", () => {
       { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "b" } },
       { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "X" } },
       { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 3, output_tokens: 2 } },
+      { type: "message_stop" },
     ]);
     const thinkingParts: string[] = [];
     const textParts: string[] = [];
@@ -105,7 +107,9 @@ describe("Anthropic stream idle fallback guard", () => {
       { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "write_file" } },
       { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"path":"notes.md","content":"' } },
       { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "line\\n" } },
+      { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '"}' } },
       { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { input_tokens: 3, output_tokens: 2 } },
+      { type: "message_stop" },
     ]);
     const deltas: Record<string, any>[] = [];
 
@@ -117,11 +121,22 @@ describe("Anthropic stream idle fallback guard", () => {
     });
 
     expect(deltas).toEqual([
-      { index: 1, call_id: "toolu_1", name: "write_file", arguments_delta: "" },
-      { index: 1, call_id: "toolu_1", name: "write_file", arguments_delta: '{"path":"notes.md","content":"' },
-      { index: 1, call_id: "toolu_1", name: "write_file", arguments_delta: "line\\n" },
+      { index: 1, call_id: "toolu_1", name: "write_file", arguments_delta: JSON.stringify({ path: "notes.md", content: "line\n" }) },
     ]);
     expect(result.toolCalls[0]).toMatchObject({ id: "toolu_1", name: "write_file" });
+  });
+
+  it("rejects EOF before message_stop without releasing tool calls", async () => {
+    const provider = new AnthropicProvider({ apiKey: "sk-test" });
+    stubAnthropicStream(provider, [
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } },
+      { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "write_file" } },
+      { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"path":' } },
+    ]);
+    const onToolCallDelta = vi.fn();
+    const result = await provider.chatStream({ messages: [], onToolCallDelta });
+    expect(result).toMatchObject({ errorCode: "MODEL_RESPONSE_INTERRUPTED", partialContent: "partial", toolCalls: [] });
+    expect(onToolCallDelta).not.toHaveBeenCalled();
   });
 
   it("finalizes stream responses even when no callbacks are supplied", async () => {
@@ -129,6 +144,7 @@ describe("Anthropic stream idle fallback guard", () => {
     stubAnthropicStream(provider, [
       { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
       { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 3, output_tokens: 2 } },
+      { type: "message_stop" },
     ]);
 
     const result = await provider.chatStream({

@@ -15,7 +15,7 @@ import type {
   Repositories,
   SessionRecord
 } from "../../storage/repositories.js";
-import { ModelHttpError } from "../../model/http.js";
+import { ModelHttpError, ModelRequestTimeoutError } from "../../model/http.js";
 import type { JobType,MemoryRow,RuntimeNamespace } from "../../types.js";
 import { newId,stableHash } from "../../utils/id.js";
 import { isRecord } from "../../utils/json.js";
@@ -613,6 +613,9 @@ export function processingJobMatchesMemory(job: EvolutionJobRecord, memory: Memo
 }
 
 export function sanitizeProcessingError(error: unknown): string {
+  if (error instanceof ModelRequestTimeoutError) {
+    return `Model request timed out after ${error.timeoutMs}ms while waiting for ${error.phase}`;
+  }
   const detail = error instanceof ModelHttpError
     ? error.detail
     : error instanceof Error ? error.message : String(error);
@@ -627,6 +630,9 @@ export function classifyProcessingError(error: unknown): {
   code: string;
   retryAction: "retry" | "open_settings" | "none";
 } {
+  if (error instanceof ModelRequestTimeoutError) {
+    return { code: "transient_provider_error", retryAction: "retry" };
+  }
   if (error instanceof EmbeddingInputLimitError) {
     return { code: "model_input_too_long", retryAction: "none" };
   }

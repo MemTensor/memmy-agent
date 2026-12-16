@@ -283,7 +283,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
         recordingSeen.current = true;
         saveHistoryPermissionSetup(null);
         setPermissionSetup(null);
-      } else if ((readHistoryPermissionSetup() || recordingSeen.current) && permission?.supported && (!permission.accessibility || !permission.inputMonitoring)) {
+      } else if ((readHistoryPermissionSetup() || recordingSeen.current) && permission?.supported && !permission.accessibility) {
         saveHistoryPermissionSetup("start");
         setPermissionSetup("start");
       }
@@ -391,7 +391,7 @@ export function ComputerHistorySubPage(props: ComputerHistorySubPageProps) {
         recordingSeen.current = true;
         saveHistoryPermissionSetup(null);
         setPermissionSetup(null);
-      } else if ((readHistoryPermissionSetup() || recordingSeen.current) && permission?.supported && (!permission.accessibility || !permission.inputMonitoring)) {
+      } else if ((readHistoryPermissionSetup() || recordingSeen.current) && permission?.supported && !permission.accessibility) {
         saveHistoryPermissionSetup("start");
         setPermissionSetup("start");
       }

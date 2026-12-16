@@ -123,3 +123,13 @@ export const CAPTURE_ISSUE_CODES = new Set([
   "ax_snapshot_failed",
   "enrichment_backlog", "helper_parse_error", "event_processing_error", "input_monitoring_unavailable",
 ]);
+
+/** Accept only content-free health fields; extra provider text is never retained. */
+export function captureHealthSignal(event: Record<string, unknown>): RecorderHealthSignal | null {
+  if (typeof event.code !== "string" || !codes.has(event.code)
+    || typeof event.timestamp !== "string" || !/^\d{4}-\d{2}-\d{2}T/u.test(event.timestamp)
+    || !Number.isFinite(Date.parse(event.timestamp))
+    || (event.count !== undefined && (!Number.isSafeInteger(event.count) || Number(event.count) <= 0))) return null;
+  return { code: event.code as RecorderHealthSignal["code"], timestamp: new Date(event.timestamp).toISOString(),
+    ...(event.count !== undefined ? { count: Number(event.count) } : {}) };
+}

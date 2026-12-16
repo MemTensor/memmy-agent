@@ -18,7 +18,7 @@ export function computerUseRequestContext(message: InboundMessage, turnId?: stri
     && message.metadata.computerUseInteractive !== false) {
     // A one-time app approval must not carry over to the next automatic turn.
     const messageId = `goal:${goal.goalId}:${turnId}`;
-    return { messageId, metadata: { ...message.metadata,
+    return { messageId, metadata: { ...message.metadata, turnAttachments: [...message.media],
       turn_source: route.source,
       turnId, turn_id: turnId, message_id: messageId,
       computerUseInteractive: true, computerUseInteractiveReason: 'interactive-user-message',
@@ -43,7 +43,7 @@ export function computerUseRequestContext(message: InboundMessage, turnId?: stri
   else if (message.channel === 'websocket' && !guiSource) reason = 'gui-source-unverified';
   else if (message.metadata?.computerUseInteractive === false) reason = 'background-context';
   else if (!messageId) reason = 'user-message-id-missing';
-  return { messageId, metadata: { ...message.metadata,
+  return { messageId, metadata: { ...message.metadata, turnAttachments: [...message.media],
     ...(source ? { turn_source: source } : {}), ...(turnId ? { turnId, turn_id: turnId } : {}),
     ...(messageId ? { message_id: messageId } : {}),
     computerUseInteractive: reason === 'interactive-user-message',

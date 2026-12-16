@@ -6,6 +6,7 @@ import { AgentLoop } from "../../../src/core/agent-runtime/loop.js";
 import { InboundMessage, MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { Config } from "../../../src/config/schema.js";
 import { GOAL_STATE_KEY, readGoalState } from "../../../src/core/session/goal-state.js";
+import { WEBUI_LANGUAGE_METADATA_KEY } from "../../../src/core/session/webui-turns.js";
 
 const roots: string[] = [];
 
@@ -63,6 +64,30 @@ afterEach(() => {
 });
 
 describe("AgentLoop concurrent chat turns", () => {
+  it.each(["dingtalk", "wecom"])("replies when an existing %s session model is unavailable", async channel => {
+    const loop = makeLoop();
+    const session = loop.sessions.getOrCreate(`${channel}:existing`);
+    session.metadata[WEBUI_LANGUAGE_METADATA_KEY] = "zh-CN";
+    session.addMessage("user", "old history");
+    loop.sessions.save(session);
+    vi.spyOn(loop, "resolveTurnModelSelection").mockReturnValue(null);
+    const run = vi.spyOn(loop.runner, "run");
+    await expect(loop.dispatchMessage(new InboundMessage({
+      channel, chatId: "original-chat", senderId: "user", content: "hello",
+      sessionKeyOverride: session.key,
+      metadata: { sessionWebhook: "https://oapi.dingtalk.com/robot/send", reqId: "reply-context" },
+    }))).resolves.toBeUndefined();
+    const reply = loop.bus.outbound.getNowait();
+    expect(reply).toMatchObject({
+      channel, chatId: "original-chat",
+      metadata: { sessionWebhook: "https://oapi.dingtalk.com/robot/send", reqId: "reply-context" },
+    });
+    expect(reply?.content).toContain("模型已不可用");
+    expect(reply?.content).toContain("/new");
+    expect(loop.bus.outboundSize).toBe(0);
+    expect(run).not.toHaveBeenCalled();
+    expect(session.messages.map(message => message.content)).toEqual(["old history"]);
+  });
   it("releases the slot after an image error so the next queued turn can run", async () => {
     const loop = makeLoop();
     loop.initializeRuntimeTools = vi.fn(async () => undefined);

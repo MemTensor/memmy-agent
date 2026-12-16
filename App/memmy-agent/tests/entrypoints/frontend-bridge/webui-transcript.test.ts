@@ -14,7 +14,7 @@ import {
   toolTraceLinesFromEvents,
   webuiTranscriptPath,
 } from "../../../src/entrypoints/frontend-bridge/transcript.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 const WINDOWS_COMMAND_ERROR = "'node' 不是内部或外部命令，也不是可运行的程序\r\n或批处理文件。";
 

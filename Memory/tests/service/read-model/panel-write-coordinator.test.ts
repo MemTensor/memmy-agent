@@ -1,6 +1,34 @@
-import {describe,it,expect} from "vitest";
+import {describe,it,expect,vi} from "vitest";
 import {PanelWriteCoordinator} from "../../../src/service/panel/write-coordinator.js";
 describe("panel cache and capture write admission",()=>{
+  it("preserves the caller's reason before admission, in the queue and during busy backoff", async () => {
+    const writes = new PanelWriteCoordinator();
+    const reason = new DOMException("caller deadline", "TimeoutError");
+    const controller = new AbortController();
+    const release = await writes.acquire();
+    const operation = vi.fn(async () => 1);
+    const queued = writes.run(operation, controller.signal);
+    controller.abort(reason);
+    await expect(queued).rejects.toBe(reason);
+    release();
+    await expect(writes.run(operation, controller.signal)).rejects.toBe(reason);
+    expect(operation).not.toHaveBeenCalled();
+
+    vi.useFakeTimers();
+    try {
+      const retry = new AbortController();
+      const busy = vi.fn(async () => { throw Object.assign(new Error("busy"), { code: "SQLITE_BUSY" }); });
+      const pending = writes.run(busy, retry.signal);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(1);
+      retry.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+      await vi.runAllTimersAsync();
+      expect(busy).toHaveBeenCalledOnce();
+      await expect(writes.run(operation)).resolves.toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("waits outside capture and gives queued captures a turn between worker batches",async()=>{
     const writes=new PanelWriteCoordinator();
     const release=await writes.acquire();

@@ -26,7 +26,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 describe("Computer History permission preflight", () => {
-  it.each([[false, false], [true, false], [false, true]])("blocks recording before file writes with Accessibility=%s Input Monitoring=%s", async (accessibility, inputMonitoring) => {
+  it.each([[false, false], [false, true]])("blocks recording before file writes with Accessibility=%s Input Monitoring=%s", async (accessibility, inputMonitoring) => {
     const status = { supported: true, accessibility, inputMonitoring };
     const { instance, root } = service(async () => status);
     const start = vi.spyOn(instance, "startObservation");
@@ -36,8 +36,8 @@ describe("Computer History permission preflight", () => {
     expect(start).not.toHaveBeenCalled();
     expect(fs.readdirSync(root, { recursive: true })).toEqual(before);
   });
-  it("checks fresh grants for each start and resume instead of caching them", async () => {
-    const read = vi.fn().mockResolvedValue(granted);
+  it.each([true, false])("checks Accessibility on start and resume with Input Monitoring=%s", async (inputMonitoring) => {
+    const read = vi.fn().mockResolvedValue({ ...granted, inputMonitoring });
     const { instance } = service(read);
     const start = vi.spyOn(instance, "startObservation").mockImplementation(() => instance.snapshot());
     const resume = vi.spyOn(instance, "resumeObservation").mockImplementation(() => instance.snapshot());
@@ -85,7 +85,7 @@ describe("Computer History permission preflight", () => {
 
   it("uses the fresh denial when permissions were withheld after a startup timeout", async () => {
     vi.useFakeTimers();
-    const denied = { ...granted, inputMonitoring: false };
+    const denied = { ...granted, accessibility: false };
     const read = vi.fn().mockRejectedValueOnce(new Error(startupTimeout)).mockResolvedValue(denied);
     const { instance } = service(read);
     const start = vi.spyOn(instance, "startObservation");

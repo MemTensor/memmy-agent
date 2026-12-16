@@ -1,11 +1,13 @@
+import { axAttemptRecord, type AxAttemptRecord } from "./ax-attempt-coverage.js";
+import { summarizeCaptureQuality } from "./capture-quality.js";
 import { recordingCheckpointRecord, recordingGapRecord } from "../core/recorder-checkpoint.js";
 import { redactSensitive } from "./summarize-history.js";
-import { captureGapRecord, RECORDER_HEALTH_CODES, type CaptureGapRecord, type RecorderHealthSignal } from "./recorder-health.js";
+import { captureGapRecord, captureHealthSignal, type CaptureGapRecord, type RecorderHealthSignal } from "./recorder-health.js";
 import { previousControlsAtPoint as projectPreviousControls } from "../win/native-event-adapter.js";
 
 export const MAX_EVIDENCE_CHARS = 12_000;
 // Refresh raw-backed archives when their durable evidence projection changes.
-export const RETENTION_EVIDENCE_VERSION = 2;
+export const RETENTION_EVIDENCE_VERSION = 3;
 
 // Compacting the event stream into activity arcs.
 //
@@ -24,41 +26,22 @@ interface HistoryEvent {
   application?: { name?: string; bundleId?: string };
   details?: Record<string, unknown>;
   /** The focused window's accessibility tree: a full snapshot, or a diff from the last. */
-  ax?: { mode?: string; text?: string; windowKey?: string; truncated?: boolean; readFailures?: number };
+  ax?: { mode?: string; text?: string; windowKey?: string; truncated?: boolean; readFailures?: number; truncationReasons?: string[] };
 }
 
-const captureHealthCodes = new Set<string>(RECORDER_HEALTH_CODES);
 const MAX_CAPTURE_EVIDENCE_CHARS = 2_000;
+const AX_TRUNCATION_REASONS = ["time_budget", "node_limit", "child_limit"];
 
-/** Accept only content-free health fields; extra provider text is never retained. */
-function captureHealthSignal(event: Record<string, unknown>): RecorderHealthSignal | null {
-  if (typeof event.code !== "string" || !captureHealthCodes.has(event.code)
-    || typeof event.timestamp !== "string" || !/^\d{4}-\d{2}-\d{2}T/u.test(event.timestamp)
-    || !Number.isFinite(Date.parse(event.timestamp))
-    || (event.count !== undefined && (!Number.isSafeInteger(event.count) || Number(event.count) <= 0))) return null;
-  return { code: event.code as RecorderHealthSignal["code"], timestamp: new Date(event.timestamp).toISOString(),
-    ...(event.count !== undefined ? { count: Number(event.count) } : {}) };
-}
-
-function captureEvidence(events: HistoryEvent[], signals: RecorderHealthSignal[], gaps: CaptureGapRecord[], retain: boolean): string {
+function captureEvidence(events: HistoryEvent[], signals: RecorderHealthSignal[], gaps: CaptureGapRecord[],
+  retain: boolean, quality: ReturnType<typeof summarizeCaptureQuality>, attempts: AxAttemptRecord[]): string {
   const snapshots = events.filter((event) => event.ax && typeof event.ax.text === "string");
   const full = snapshots.filter((event) => event.ax!.mode === "fullTree").length;
   const diffs = snapshots.filter((event) => event.ax!.mode === "diffFromPrevious").length;
-  const baselines = new Set<string>();
-  let unbasedDiffs = 0;
-  for (const event of events) {
-    if (event.eventType === "recording_started" || event.eventType === "recording_stopped") baselines.clear();
-    if (typeof event.ax?.text !== "string") continue;
-    const key = typeof event.ax.windowKey === "string" && event.ax.windowKey
-      ? `${event.application?.bundleId ?? event.application?.name ?? ""}\0${event.ax.windowKey}` : "";
-    if (event.ax.mode === "fullTree" && key) baselines.add(key);
-    if (event.ax.mode === "diffFromPrevious" && (!key || !baselines.has(key))) unbasedDiffs++;
-  }
   const textBearing = snapshots.filter((event) => event.ax!.text!.split("\n")
     .some((line) => screenLineText(line.replace(/^[+-] /u, ""))));
-  const partial = snapshots.filter((event) => event.ax!.truncated === true || Number(event.ax!.readFailures) > 0);
-  const unknownQuality = snapshots.filter((event) => typeof event.ax!.truncated !== "boolean"
-    || !Number.isSafeInteger(event.ax!.readFailures) || Number(event.ax!.readFailures) < 0);
+  const reportedReasons = snapshots.flatMap(({ ax }) => Array.isArray(ax?.truncationReasons) ? [ax.truncationReasons] : []);
+  const truncationReasons = AX_TRUNCATION_REASONS.map((reason) =>
+    `${reason}=${reportedReasons.filter((reasons) => reasons.includes(reason)).length}`);
   const summaries = new Map<string, { count: number; first: string; last: string }>();
   for (const signal of signals) {
     const previous = summaries.get(signal.code);
@@ -76,8 +59,11 @@ function captureEvidence(events: HistoryEvent[], signals: RecorderHealthSignal[]
   }
   const introduction = [
     "Capture evidence (supplied records only; not complete activity coverage):",
-    `AX records: ${snapshots.length}; text-bearing: ${textBearing.length}; empty/unreadable: ${snapshots.length - textBearing.length}; partial: ${partial.length}; quality unreported: ${unknownQuality.length}.`,
-    `Full trees: ${full}; diffs: ${diffs}; diffs without a supplied continuous baseline: ${unbasedDiffs}.`,
+    `AX records: ${snapshots.length}; text-bearing: ${textBearing.length}; empty/unreadable: ${snapshots.length - textBearing.length}; partial: ${quality.ax_partial_records}; quality unreported: ${quality.ax_quality_unknown_records}.`,
+    ...(reportedReasons.length ? [`Truncation reasons in supplied AX records (not dropped attempts): ${truncationReasons.join("; ")}.`] : []),
+    `Full trees: ${full}; diffs: ${diffs}; diffs without a supplied continuous baseline: ${quality.ax_unbased_diff_records}.`,
+    `Coverage: ${quality.coverage_quality}; diagnostics: ${quality.capture_diagnostic_count}; known gaps: ${quality.capture_gap_count}; incomplete boundaries: ${quality.capture_incomplete_boundaries}. Counts do not measure lost activity.`,
+    ...(quality.ax_attempt_coverage ? [`AX attempts: ${JSON.stringify(quality.ax_attempt_coverage)}`] : []),
     `AX signals: last failure ${summaries.get("ax_snapshot_failed")?.last ?? "not recorded"}; last persisted-ready ${summaries.get("ax_snapshot_ready")?.last ?? "not recorded"}. Signal times do not establish earlier gap boundaries.`,
     ...(gaps.length ? [`Input context gaps: ${gaps.length} record(s); input observed, target/actor/outcome unconfirmed.`] : []),
     ...(!snapshots.length ? ["No window accessibility text records were supplied; other sources may still contain content."] : []),
@@ -86,7 +72,8 @@ function captureEvidence(events: HistoryEvent[], signals: RecorderHealthSignal[]
     : [...summaries].map(([code, entry]) => `capture_health ${code}: count=${entry.count}; first=${entry.first}; last=${entry.last}`);
   const gapLines = retain ? gaps.map((gap) => `capture_gap ${JSON.stringify(gap)}`)
     : [...gapGroups].map(([key, entry]) => `capture_gap ${key}: count=${entry.count}; first=${entry.first}; last=${entry.last}`);
-  if (retain) return [introduction, ...signalLines, ...gapLines].join("\n");
+  if (retain) return [introduction, ...signalLines, ...gapLines,
+    ...attempts.map(attempt => `capture_ax_attempt ${JSON.stringify(attempt)}`)].join("\n");
   // Always retain the quality counts and latest failure/recovery times. A flood
   // of distinct gap reasons must not sample those facts out of the prefix.
   const shares = shareBudget([joinedLength(signalLines, "\n"), joinedLength(gapLines, "\n")],
@@ -354,6 +341,9 @@ export function compactEventEvidence(
   const retain = options.purpose === "retention";
   const retainedTypes = new Set(["recording_started", "recording_stopped", "application_changed", "accessibility_snapshot",
     "mouse_click", "mouse_drag", "selection_changed", "scroll", "text_input", "key_press", "page_context", "wechat_message", "browser_action"]);
+  const records: Record<string, unknown>[] = [];
+  const attempts: AxAttemptRecord[] = [];
+  let malformed = 0;
   const events: HistoryEvent[] = [];
   const healthSignals: RecorderHealthSignal[] = [];
   const captureGaps: CaptureGapRecord[] = [];
@@ -362,6 +352,11 @@ export function compactEventEvidence(
     try {
       const event = JSON.parse(line);
       if (!event || typeof event !== "object" || Array.isArray(event)) throw new Error("invalid event");
+      records.push(event);
+      if (event.recordType === "capture_ax_attempt") {
+        if (retain) attempts.push(axAttemptRecord.parse(event));
+        continue;
+      }
       if (event.recordType === "human_event" && ["recording_checkpoint", "recording_gap"].includes(event.eventType)) {
         if (retain) (event.eventType === "recording_checkpoint" ? recordingCheckpointRecord : recordingGapRecord).parse(event);
         continue;
@@ -387,11 +382,14 @@ export function compactEventEvidence(
       events.push(event as HistoryEvent);
     } catch {
       if (retain) throw new Error("Computer History raw evidence contains an incomplete or invalid record");
+      malformed++;
       // A truncated final line is expected while a segment is still open.
     }
   }
-  if (!events.length && !healthSignals.length && !captureGaps.length) return "";
-  const coverage = captureEvidence(events, healthSignals, captureGaps, retain);
+  const quality = summarizeCaptureQuality(records, malformed);
+  if (!events.length && !healthSignals.length && !captureGaps.length && !quality.ax_attempt_coverage
+    && !quality.capture_incomplete_boundaries && !quality.capture_gap_count) return "";
+  const coverage = captureEvidence(events, healthSignals, captureGaps, retain, quality, attempts);
 
   interface Arc {
     app: string;
@@ -430,9 +428,13 @@ export function compactEventEvidence(
     // labeled as screen content; its database events remain canonical messages.
     if (typeof event.ax?.text === "string") {
       if (retain && (event.ax.truncated !== undefined || event.ax.readFailures !== undefined)) {
+        const reasons = event.ax.truncationReasons;
         arc.retainedDetails.push(`    AX quality at ${event.timestamp ?? "unknown time"}: ${JSON.stringify({
           truncated: typeof event.ax.truncated === "boolean" ? event.ax.truncated : null,
           readFailures: Number.isSafeInteger(event.ax.readFailures) && Number(event.ax.readFailures) >= 0 ? event.ax.readFailures : null,
+          ...(Array.isArray(reasons) ? {
+            truncationReasons: AX_TRUNCATION_REASONS.filter((reason) => reasons.includes(reason)),
+          } : {}),
         })}`);
       }
       // What came into view: all of a full snapshot, the added lines of a diff.
