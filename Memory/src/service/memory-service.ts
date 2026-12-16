@@ -312,6 +312,8 @@ interface DecisionRepairSummary {
   attachedPolicyIds?: string[];
 }
 
+type ScanRecoveryOptions = { retryFailedSummaries?: boolean };
+
 type InternalMemorySearchRequest = MemorySearchRequest & {
   episodeId?: string;
   turnId?: string;
@@ -2017,7 +2019,7 @@ export class MemoryService {
     return result;
   }
 
-  async completeSourceTurn(request: SourceTurnCompleteRequest,
+  async completeSourceTurn(request: SourceTurnCompleteRequest & ScanRecoveryOptions,
     signalOrScheduled?: AbortSignal | (() => void), onEvolutionScheduled?: () => void): Promise<SourceTurnCompleteResponse> {
     const signal = typeof signalOrScheduled === "function" ? undefined : signalOrScheduled;
     const notifyEvolution = typeof signalOrScheduled === "function" ? signalOrScheduled : onEvolutionScheduled;
@@ -3977,7 +3979,7 @@ export class MemoryService {
     return retried.length ? { ...result, accepted: true, job: result.job ?? jobToRef(retried[0]!.after) } : result;
   }
 
-  retryFailedMemoryProcessingOnScan(memoryId: string, request: RequestEnvelope = {}): boolean {
+  retryFailedMemoryProcessingOnScan(memoryId: string, request: RequestEnvelope & ScanRecoveryOptions = {}): boolean {
     let accepted: boolean;
     try {
       accepted = this.repos.transaction(() => {
@@ -3985,6 +3987,7 @@ export class MemoryService {
         const memory = this.repos.memories.get(memoryId);
         const processing = this.repos.processing.get(memoryId);
         if (!memory || !processing || !canRetryMemoryProcessing(memory, processing)) return false;
+        if (processing.stage === "summary" && request.retryFailedSummaries === false) return false;
         const scopedRequest = { ...request, namespace: request.namespace ?? {
           source: request.source ?? memory.agentId ?? "memmy", profileId: "default", userId: this.config.userId
         } };

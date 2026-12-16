@@ -2,6 +2,7 @@
 import { existsSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { discoverSessionFile, isUnavailableSessionFile } from "../session-file-io.js";
 import { readJsonlObjects } from "../jsonl-lines.js";
 
 /** Contract for hermes session file. */
@@ -20,11 +21,13 @@ export interface DiscoverHermesSessionsOptions {
 
 /** Handles discover hermes sessions. */
 export async function discoverHermesSessions(options: DiscoverHermesSessionsOptions): Promise<HermesSessionFile[]> {
-  const files = await listJsonlFiles(join(options.root, "sessions"), options.order ?? "path_asc", options.maxSessions);
+  const sessionsRoot = join(options.root, "sessions");
+  const files = await listJsonlFiles(sessionsRoot, options.order ?? "path_asc", options.maxSessions);
   const sessions: HermesSessionFile[] = [];
 
   for (const filePath of files) {
-    const metadata = await readFirstWorkspaceMetadata(filePath);
+    const metadata = await discoverSessionFile(filePath, () => readFirstWorkspaceMetadata(filePath), sessionsRoot);
+    if (metadata === undefined) continue;
     sessions.push({
       sessionFilePath: filePath,
       workspacePath: metadata.workspacePath,
@@ -35,7 +38,7 @@ export async function discoverHermesSessions(options: DiscoverHermesSessionsOpti
   return sessions;
 }
 
-async function listJsonlFiles(root: string, order: "path_asc" | "recent_first", maxSessions: number | undefined): Promise<string[]> {
+async function listJsonlFiles(root: string, order: "path_asc" | "recent_first", maxSessions: number | undefined, sessionsRoot = root): Promise<string[]> {
   let entries;
   try {
     entries = await readdir(root, { withFileTypes: true });
@@ -51,16 +54,16 @@ async function listJsonlFiles(root: string, order: "path_asc" | "recent_first", 
   for (const entry of entries) {
     const path = join(root, entry.name);
     if (entry.isDirectory()) {
-      for (const childPath of await listJsonlFiles(path, order, maxSessions)) {
-        const fileStat = await stat(childPath);
-        files.push({ path: childPath, mtimeMs: fileStat.mtimeMs });
+      for (const childPath of await listJsonlFiles(path, order, maxSessions, sessionsRoot)) {
+        const fileStat = await discoverSessionFile(childPath, () => stat(childPath), sessionsRoot);
+        if (fileStat) files.push({ path: childPath, mtimeMs: fileStat.mtimeMs });
       }
       continue;
     }
 
     if (entry.isFile() && entry.name.endsWith(".jsonl") && !/\.jsonl\.bak-/u.test(entry.name)) {
-      const fileStat = await stat(path);
-      files.push({ path, mtimeMs: fileStat.mtimeMs });
+      const fileStat = await discoverSessionFile(path, () => stat(path), sessionsRoot);
+      if (fileStat) files.push({ path, mtimeMs: fileStat.mtimeMs });
     }
   }
 
@@ -81,7 +84,8 @@ async function readFirstWorkspaceMetadata(filePath: string): Promise<{ workspace
         return { workspacePath, gitRoot };
       }
     }
-  } catch {
+  } catch (error) {
+    if (isUnavailableSessionFile(error, filePath)) throw error;
     return { workspacePath: null, gitRoot: null };
   }
 

@@ -2,6 +2,7 @@
 import { access } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveHermesHomeDirectory } from "../../agent-paths.js";
+import { readSessionFile } from "../session-file-io.js";
 import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
@@ -79,13 +80,15 @@ export function createHermesSourceAdapter(deps: CreateHermesSourceAdapterDeps = 
             ? streamJsonlMessages(target.session, options.signal)
             : streamStateDbMessages(target.stateDbPath);
 
-        for await (const message of streamConversationWindow(
+        const window = streamConversationWindow(
           iterable,
           options.since,
           options.signal,
           remainingMessageCapacity(options.maxMessages, emittedMessages),
           options.fullHistory
-        )) {
+        );
+        const messages = target.kind === "jsonl" ? readSessionFile(target.session.sessionFilePath, window, join(rootDirectory, "sessions")) : window;
+        for await (const message of messages) {
           throwIfAborted(options.signal);
           options.onProgress?.({
             sourceId: descriptor.sourceId,
