@@ -3,12 +3,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { test } from "vitest";
+import { recorderSource as source } from "./native-privacy-fixture.js";
 
-const source = fs.readFileSync(fileURLToPath(new URL(
-  "../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url,
-)), "utf8");
 function production(start: string, end: string): string {
   const from = source.indexOf(start), to = source.indexOf(end, from + start.length);
   assert.ok(from >= 0 && to > from, `${start} → ${end}`);
@@ -24,12 +21,8 @@ function runNative(script: string): any {
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
-test.runIf(process.platform === "darwin").each([
-  "../../../../src/tools/computer-history/mac/human-recorder.swift",
-  "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift",
-])("recorder lifecycle and sampling survive an absent event tap: %s", (relativePath) => {
-  const recorder = fs.readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
-  const lifecycle = recorder.slice(recorder.indexOf("var historyRunLoopSource:"), recorder.indexOf("public func checkpointHistoryRecorder("));
+test.runIf(process.platform === "darwin")("recorder lifecycle and sampling survive an absent event tap", () => {
+  const lifecycle = production("var historyRunLoopSource:", "public func checkpointHistoryRecorder(");
   const result = runNative(`
 typealias CFRunLoopSource = Int
 enum NativeOption { case cgSessionEventTap, headInsertEventTap, listenOnly, commonModes }
@@ -240,7 +233,7 @@ func emitRecorderDiagnostic(code: String, count: Int? = nil, minimumInterval: Ti
 func withAXReadBudget<T>(_ seconds: TimeInterval, _ work: () -> T) -> T { work() }
 var dragOrigin: String? = "old drag", lastTreeKey: String? = "old window", lastTreeAt: Date? = Date()
 func resetAXSamplingCache() { lastTreeKey = nil; lastTreeAt = nil }
-${production("let enrichmentScheduler =", "struct FocusSnapshot {")}
+${production("let enrichmentScheduler =", "// MARK: - Browser privacy evidence")}
 enrichmentQueue.async { entered.signal(); release.wait() }; entered.wait()
 enqueueEnrichment { values.append(1000) }
 currentSession = 2

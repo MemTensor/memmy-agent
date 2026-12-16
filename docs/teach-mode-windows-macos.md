@@ -84,10 +84,9 @@ Mac 沿用同一对话、事件会话、技能生成及生命周期链路，最�
 
 | Mac 文件 | 接入内容 |
 | --- | --- |
-| [human-recorder.swift](../App/memmy-agent/src/tools/computer-history/mac/human-recorder.swift) | 会话标识和顺序号、毫秒时间、不可丢弃的 enrichment barrier、有界 stdin 控制；采样合并不能跨过 barrier |
+| [HistoryRecorder.swift](../App/native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift) | 独立 Agent 和桌面应用共用浏览器隐私检查、会话标识、顺序号、毫秒时间和有界 stdin 控制。采样合并不能跨过 enrichment barrier，也不能丢弃 barrier |
 | [main.swift](../App/memmy-agent/src/tools/computer-history/mac/main.swift) | 源码入口接收 checkpoint，stdin 结束时停止采集 |
 | [MacOSAppAgentProxy.swift](../App/native-computer-use/apps/OpenComputerUse/Sources/OpenComputerUse/MacOSAppAgentProxy.swift) | 正式 app-agent 双向转发；事件读取和控制写入使用不同描述符，避免 stdio 互相等待；断连清理 |
-| [打包的 HistoryRecorder.swift](../App/native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift) | 同步源码实现，正式应用包含相同功能 |
 | [record-human-history.ts](../App/memmy-agent/src/tools/computer-history/mac/record-human-history.ts) | 打开控制管道；标记到达时立即排入归一化队列，刷完输入后固定位置 |
 | [persisted-checkpoint.ts](../App/memmy-agent/src/tools/computer-history/mac/persisted-checkpoint.ts) | 写入无用户内容的控制记录并 fsync，返回确切字节位置，后续事件不能扩大该位置 |
 | [recorder-checkpoints.ts](../App/memmy-agent/src/tools/computer-history/mac/recorder-checkpoints.ts) | 请求校验、去重、超时、落盘后回执和失败处理 |

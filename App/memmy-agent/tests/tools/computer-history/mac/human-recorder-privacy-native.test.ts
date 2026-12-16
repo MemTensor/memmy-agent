@@ -3,16 +3,13 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterAll, test } from "vitest";
+import { recorderSource as source } from "./native-privacy-fixture.js";
 
-const source = fs.readFileSync(fileURLToPath(new URL(
-  "../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url,
-)), "utf8");
 const swiftModuleCache = fs.mkdtempSync(path.join(os.tmpdir(), "recorder-privacy-swift-cache-"));
 afterAll(() => fs.rmSync(swiftModuleCache, { recursive: true, force: true }));
-function production(from: string, until: string, swift = source): string {
-  return swift.slice(swift.indexOf(from), swift.indexOf(until, swift.indexOf(from)));
+function production(from: string, until: string): string {
+  return source.slice(source.indexOf(from), source.indexOf(until, source.indexOf(from)));
 }
 function runSwift(body: string): Record<string, any> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "recorder-privacy-native-"));
@@ -110,13 +107,13 @@ func address() -> AXUIElement { AXUIElement("AXTextField", title: "地址和搜�
 func normalToolbar() -> AXUIElement { AXUIElement("AXToolbar", children: [address(), AXUIElement("AXButton", title: "您")]) }
 `;
 
-test.runIf(process.platform === "darwin")("packaged recorder requires matching native browser controls and a normal window", () => {
-  const packaged = fs.readFileSync(fileURLToPath(new URL(
-    "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift", import.meta.url,
-  )), "utf8");
-  const result = runSwift(`${axFixture}
-${production("let privateWindowTitleMarkers", "struct FocusSnapshot", packaged)}
-${production("func currentWindow(", "func refreshFocusedElement(", packaged)}
+const browserFixture = `${axFixture}
+${production("let privateWindowTitleMarkers", "struct FocusSnapshot")}
+${production("func currentWindow(", "func refreshFocusedElement(")}
+`;
+
+test.runIf(process.platform === "darwin")("shared recorder requires matching native browser controls and a normal window", () => {
+  const result = runSwift(`${browserFixture}
 // Chrome and Edge 159 expose the same respective control IDs in regular and private windows.
 func control(_ role: String, _ id: String, _ title: String = "", _ children: [AXUIElement] = []) -> AXUIElement {
   let element = AXUIElement(role, title: title, children: children)
@@ -214,9 +211,8 @@ print(String(data: try JSONSerialization.data(withJSONObject: captured), encodin
   });
 }, 65_000);
 
-test.runIf(process.platform === "darwin")("native browser windows report their own page without a private-window classification", () => {
-  const result = runSwift(`${axFixture}
-${production("func currentWindow(", "func refreshFocusedElement(")}
+test.runIf(process.platform === "darwin")("private and unfocused browser windows cannot authorize capture", () => {
+  const result = runSwift(`${browserFixture}
 var outcomes: [String: Any] = [:]
 current = AXUIElement("AXWindow", title: "Page (Incognito)", children: [AXUIElement("AXToolbar", children: [address(), AXUIElement("AXButton", title: "无痕模式")])])
 outcomes["privateLooking"] = currentWindow(pid: 1, bundleId: "com.google.Chrome").payload
@@ -228,17 +224,14 @@ focusedWindowAvailable = true
 outcomes["nativeApp"] = currentWindow(pid: 1, bundleId: "com.example.Editor").payload
 print(String(data: try JSONSerialization.data(withJSONObject: outcomes), encoding: .utf8)!)
 `);
-  const page = { browser: true, title: "Page (Incognito)", url: "https://public.example/" };
-  assert.deepEqual(result.privateLooking, page);
-  // A browser without a focused window falls back to its main window like any other app.
-  assert.deepEqual(result.focusedUnavailable, page);
-  assert.equal(result.focusedUnavailableHasWindow, true);
+  assert.equal(result.privateLooking.privateBrowsing, true);
+  assert.deepEqual(result.focusedUnavailable, { browser: true, privateBrowsingUnknown: true });
+  assert.equal(result.focusedUnavailableHasWindow, false);
   assert.deepEqual(result.nativeApp, { title: "Page (Incognito)" });
 }, 65_000);
 
 test.runIf(process.platform === "darwin")("queued browser keyboard input never borrows another same-app window's field", () => {
-  const result = runSwift(`${axFixture}
-${production("func currentWindow(", "func refreshFocusedElement(")}
+  const result = runSwift(`${browserFixture}
 ${production("func nodePayload(", "let interactiveFocusRoles:")}
 ${production("let keyNames:", "func characters(")}
 let axStateLock = NSLock()
@@ -286,7 +279,7 @@ func axSnapshot(window: AXUIElement, windowKey: String, deduplicate: Bool = fals
 ${production("func emitEvent(", "func currentWindow(")}
 ${production("func resolveTarget(", "func modifierList(")}
 ${production("let callback:", "// MARK: - Entry point")}
-let firstWindow = AXUIElement("AXWindow", title: "First page", children: [normalToolbar()])
+let firstWindow = AXUIElement("AXWindow", title: "First page - Google Chrome", children: [normalToolbar()])
 let otherWindow = AXUIElement("AXWindow", title: "Other page")
 let firstField = AXUIElement("AXTextField", title: "Search")
 firstField.fields["window"] = firstWindow; firstField.fields["tracked"] = true
@@ -316,23 +309,19 @@ _ = callback(0, .keyDown, CGEvent("ordinary editor input"), nil); enrichmentQueu
 outcomes["ordinaryEditorUnknownFocus"] = emitted
 print(String(data: try JSONSerialization.data(withJSONObject: outcomes), encoding: .utf8)!)
 `);
-  assert.equal(result.staleFocusInput.length, 1);
-  assert.deepEqual(result.staleFocusInput[0].keyboard.target, { role: "AXUnknown" });
+  assert.deepEqual(result.staleFocusInput, []);
   assert.equal(result.staleFieldReads, 0);
   assert.equal(result.normalKeyboard.length, 1);
   assert.equal(result.normalKeyboard[0].keyboard.text, "query");
   assert.equal(result.normalKeyboard[0].keyboard.target.title, "Search");
-  // Without a known focused element, browser input is kept like any other app's.
-  assert.equal(result.unknownBrowserFocus.length, 1);
-  assert.deepEqual(result.unknownBrowserFocus[0].keyboard.target, { role: "AXUnknown" });
+  assert.deepEqual(result.unknownBrowserFocus, []);
   assert.deepEqual(result.switchDuringTargetRead, []);
   assert.equal(result.ordinaryEditorUnknownFocus.length, 1);
   assert.deepEqual(result.ordinaryEditorUnknownFocus[0].keyboard.target, { role: "AXUnknown" });
 }, 65_000);
 
 test.runIf(process.platform === "darwin")("native hits and selections verify actual app/window ownership before reading labels or text", () => {
-  const result = runSwift(`${axFixture}
-${production("func currentWindow(", "func refreshFocusedElement(")}
+  const result = runSwift(`${browserFixture}
 ${production("func nodePayload(", "let interactiveFocusRoles:")}
 struct CGPoint { var x: Double; var y: Double }
 var hit: AXUIElement?
@@ -400,6 +389,8 @@ selectedReads = 0
 emitSelectionChanged(field); enrichmentQueue.sync {}
 outcomes["secureSelectionRead"] = selectedReads
 secure = false; frontBundle = "com.google.Chrome"; field.fields["selectedText"] = "Browser selection"
+window.fields["title"] = "Public document - Google Chrome"
+window.fields["children"] = [normalToolbar()]
 selectedReads = 0; emitted.removeAll()
 emitSelectionChanged(field); enrichmentQueue.sync {}
 outcomes["browserSelectionRead"] = selectedReads
@@ -460,6 +451,11 @@ func scenario(_ name: String, first: Context, latest: Context, switchApp: Bool =
   outcomes[name] = ["emitted": emitted.count, "snapshotReads": snapshotReads, "baselineCleared": lastTreeKey == nil && lastTreeAt == nil]
 }
 scenario("normal", first: (normal, a), latest: (normal, a))
+for flag in ["privateBrowsing", "privateBrowsingUnknown"] {
+  let blocked: [String: Any] = ["browser": true, "url": "https://public.example/", flag: true]
+  scenario(flag, first: (blocked, a), latest: (normal, a))
+  scenario(flag + "DuringRead", first: (normal, a), latest: (blocked, a))
+}
 scenario("samePidOtherWindow", first: (normal, a), latest: (normal, b))
 scenario("navigation", first: (normal, a), latest: (["browser": true, "url": "https://other.example/"], a))
 scenario("appSwitchDuringRead", first: (normal, a), latest: (normal, a), switchApp: true)
@@ -467,6 +463,10 @@ print(String(data: try JSONSerialization.data(withJSONObject: outcomes), encodin
 `);
   assert.equal(result.normal.emitted, 1);
   assert.equal(result.normal.snapshotReads, 1);
+  for (const flag of ["privateBrowsing", "privateBrowsingUnknown"]) {
+    assert.deepEqual(result[flag], { emitted: 0, snapshotReads: 0, baselineCleared: true });
+    assert.deepEqual(result[flag + "DuringRead"], { emitted: 0, snapshotReads: 1, baselineCleared: true });
+  }
   for (const name of ["samePidOtherWindow", "navigation", "appSwitchDuringRead"]) {
     assert.equal(result[name].emitted, 0, name);
     assert.equal(result[name].baselineCleared, true, name);

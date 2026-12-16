@@ -3,10 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { test } from "vitest";
+import { recorderSource as source } from "./native-privacy-fixture.js";
 
-const source = fs.readFileSync(fileURLToPath(new URL("../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url)), "utf8");
 function production(start: string, end?: string) {
   const from = source.indexOf(start), to = end ? source.indexOf(end, from + start.length) : source.length;
   assert.ok(from >= 0 && to > from); return source.slice(from, to);
