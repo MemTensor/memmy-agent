@@ -100,8 +100,8 @@ it.each(["detect", "stage", "stage conflict", "prepare", "ingest"])("isolates a 
   } finally { await executor.dispose(); }
 });
 
-it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-  "keeps completed Claude sessions out of automatic retries after a skipped file", async () => {
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["growing", "partial"])(
+  "does not retry a failed Claude summary during automatic backfill of a %s session", async scenario => {
     const projectsRoot = memory.createTestRoot();
     const project = join(projectsRoot, "project");
     mkdirSync(project);
@@ -115,6 +115,17 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       appendFileSync(file, rows.map(row => JSON.stringify({ sessionId, timestamp, ...row })).join("\n") + "\n");
       return file;
     };
+    if (scenario === "partial") {
+      // A small initial window leaves the older turn of A outside the selected subset.
+      const open = scanStore.openMemoryAgentSourceScanStore;
+      vi.spyOn(scanStore, "openMemoryAgentSourceScanStore").mockImplementation(async (...args) => {
+        const store = await open(...args);
+        const select = store.selectInitialTurns;
+        store.selectInitialTurns = (ids, _limit, absentLimit) => select(ids, 2, absentLimit);
+        return store;
+      });
+      turn("A", 0);
+    }
     turn("A", 1);
     const denied = turn("B", 2);
     turn("C", 3);
@@ -130,18 +141,35 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     const checkpoints = openSourceCheckpoints(`${statePath}.checkpoints.sqlite`);
     try {
       chmodSync(denied, 0);
-      expect((await run()).sort()).toEqual(["A", "C"]);
-      expect.soft(checkpoints.getCheckpoint("claude_code", "A")).not.toBeNull();
-      expect.soft(checkpoints.getCheckpoint("claude_code", "C")).not.toBeNull();
+      const first = await run();
+      expect([...first].sort()).toEqual(["A", "C"]);
+      expect(checkpoints.getCheckpoint("claude_code", "A") === null).toBe(scenario === "partial");
+      expect(checkpoints.getCheckpoint("claude_code", "C")).not.toBeNull();
       expect(checkpoints.getCheckpoint("claude_code", "B")).toBeNull();
-      expect.soft(await run()).toEqual([]);
-      turn("C", 4);
-      expect.soft(await run()).not.toContain("A");
-      expect(db.db.prepare("SELECT COUNT(*) AS n FROM source_turn_captures WHERE conversation_id='C'").get()).toEqual({ n: 2 });
+
+      const target = scenario === "partial" ? "A" : "C";
+      const captured = await complete.mock.results[first.indexOf(target)]!.value;
+      const id = captured.result!.l1MemoryId;
+      db.db.prepare("UPDATE evolution_jobs SET status='dead_letter' WHERE target_memory_id=?").run(id);
+      db.db.prepare("UPDATE memory_processing_state SET state='failed', active_job_id=NULL, retry_action='none', error_code='invalid_model_request' WHERE memory_id=?").run(id);
+      const processing = db.db.prepare("SELECT state, manual_retry_count FROM memory_processing_state WHERE memory_id=?");
+      if (scenario === "growing") {
+        expect(await run()).toEqual([]);
+        turn("C", 4);
+      }
+      const replay = await run();
+      expect(replay).toContain(target);
+      if (scenario === "growing") {
+        expect(replay).not.toContain("A");
+        expect(db.db.prepare("SELECT COUNT(*) AS n FROM source_turn_captures WHERE conversation_id='C'").get()).toEqual({ n: 2 });
+      }
+      expect(processing.get(id)).toEqual({ state: "failed", manual_retry_count: 0 });
       chmodSync(denied, 0o600);
       expect.soft(await run()).toEqual(["B"]);
       expect(db.db.prepare("SELECT COUNT(*) AS n FROM source_turn_captures WHERE conversation_id='B'").get()).toEqual({ n: 1 });
+      expect(processing.get(id)).toEqual({ state: "failed", manual_retry_count: 0 });
       expect(await run("full")).toContain("A");
+      expect(processing.get(id)).toEqual({ state: "summary_pending", manual_retry_count: 1 });
     } finally {
       chmodSync(denied, 0o600);
       checkpoints.close();

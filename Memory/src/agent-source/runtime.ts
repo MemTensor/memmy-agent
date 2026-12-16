@@ -1480,6 +1480,7 @@ interface StandaloneSourceStage {
   staged: number;
   scanErrorCount: number;
   skippedFile: boolean;
+  resumingInitialScan: boolean;
   errors: string[];
 }
 
@@ -1620,7 +1621,9 @@ async function stageStandaloneSource(
     updatedAt: new Date().toISOString(),
     ...(stored.latestSeenAt ? { watermarkedSince: stored.latestSeenAt } : {})
   });
-  return { adapter, stored, sourceId, mode, staged, scanErrorCount, skippedFile, errors };
+  const resumingInitialScan = mode === "initial_subset" && !stored.lastScannedAt &&
+    stored.messageCount > 0 && store.requestedMode() === null;
+  return { adapter, stored, sourceId, mode, staged, scanErrorCount, skippedFile, resumingInitialScan, errors };
 }
 
 /** Ingests a source's staged turns; the Sessions it touched go to L3 even when the pass stops early. */
@@ -1673,6 +1676,8 @@ async function ingestStagedTurns(
 ): Promise<{ written: number; skipped: number; messageCount: number; errors: string[]; errorCount: number; latestSeenAt: string | null; retryFrom: string | null; hasUncommittedSkips: boolean }> {
   const { sourceId } = stage;
   const resolvedScanMode = persistentScanMode(store.getSourceState(sourceId)?.mode ?? scanMode);
+  // Missing turns still need history access. Replayed turns must not restart failed summaries.
+  const recovery = stage.resumingInitialScan ? { retryFailedSummaries: false } : {};
   // Memmy retains errors across attempts. A failed full scan can include turns
   // outside this automatic retry's incremental boundary or initial subset.
   const hasPriorErrors = store.requestedMode() === null && store.conversationErrorCount(sourceId) > 0;
@@ -1800,7 +1805,8 @@ async function ingestStagedTurns(
         const result = await service.completeSourceTurn({
           ...buildSourceTurnRequest(sourceTurn, "agent_source_scan"),
           ...(legacyImportTurnId ? { legacyImportTurnId } : {}),
-          ...(scanMode === "initial_subset" || scanMode === "full" ? { captureLegacyHistory: true } : {})
+          ...(scanMode === "initial_subset" || scanMode === "full" ? { captureLegacyHistory: true } : {}),
+          ...recovery
         }, () => { recoveredEvolutionScheduled = true; });
         // Recovery can enqueue committed work even when this turn remains pending.
         if (result.status === "stored" || recoveredEvolutionScheduled || result.result?.scheduledEvolution === true) scheduleWorker?.();
@@ -1878,7 +1884,7 @@ async function ingestStagedTurns(
       // Recovery belongs to an explicit history scan, not ordinary duplicate
       // imports or incremental synchronization with unchanged configuration.
       if (added.duplicate && (scanMode === "initial_subset" || scanMode === "full")) {
-        service.retryFailedMemoryProcessingOnScan(added.id, { source: sourceId, namespace: { source: sourceId, profileId: "default" } });
+        service.retryFailedMemoryProcessingOnScan(added.id, { source: sourceId, namespace: { source: sourceId, profileId: "default" }, ...recovery });
       }
       if (!added.duplicate) {
         memoryAddAnalytics?.trackAddStarted(addAnalyticsBase);
@@ -1928,10 +1934,8 @@ async function prepareStandaloneSource(
   checkpoint: () => Promise<void>,
   onProgress: (progress: ScanProgress) => void
 ): Promise<string> {
-  const { sourceId, mode, stored: { latestSeenAt, lastScannedAt, messageCount } } = stage;
-  // A skipped file keeps the first scan open. Replaying completed sessions would retry failed summaries.
-  const useCheckpoints = mode === "incremental" ||
-    (mode === "initial_subset" && !lastScannedAt && messageCount > 0 && store.requestedMode() === null);
+  const { sourceId, mode, stored: { latestSeenAt } } = stage;
+  const useCheckpoints = mode === "incremental" || stage.resumingInitialScan;
   let cursor: Parameters<ScanStore["messages"]>[1];
   let prepared = 0;
   const total = store.count(sourceId);
