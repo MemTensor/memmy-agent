@@ -44,6 +44,8 @@ import { createAgentSourceAutoInjectService, type AgentSourceAutoInjectService }
 import { createBuiltinAgentSourceRegistry } from "./builtin-agent-source-registry.js";
 import { createBuiltinSkillTargetRegistry } from "./builtin-skill-target-registry.js";
 import { createAppConfigService, type AppConfigService } from "./app-config-service.js";
+import { createPersonalToolsRepository } from "../infrastructure/app-state-store/repositories/personal-tools-repo.js";
+import { createPersonalToolService, type PersonalToolService } from "./personal-tool-execution.js";
 import { createAccountService, type AccountService } from "./account-service.js";
 import { createCreditsService, type CreditsService } from "./credits-service.js";
 import { createAsrService, type AsrService } from "./asr-service.js";
@@ -105,6 +107,7 @@ export interface BackendServices {
   account: AccountService;
   /** Integrations. */
   integrations: IntegrationService;
+  personalTools: PersonalToolService;
   /** Channels. */
   channels: ChannelService;
   localData: LocalDataService;
@@ -450,6 +453,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
         }
       }
     }),
+    personalTools: createPersonalToolService(createPersonalToolsRepository(options.appStateStore)),
     integrations: createIntegrationService({
       cloudClient: options.cloudClient,
       composioMachineTokenRepository: options.appStateStore.repositories.composioMachineToken,

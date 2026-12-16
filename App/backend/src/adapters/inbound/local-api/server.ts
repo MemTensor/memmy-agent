@@ -23,6 +23,7 @@ import { registerAsrRoutes } from "./routes/asr.js";
 import { registerByokTokenUsageRoutes } from "./routes/byok-token-usage.js";
 import { registerChannelRoutes } from "./routes/channels.js";
 import { registerComposioMcpRoutes } from "./routes/composio-mcp.js";
+import { registerPersonalToolRoutes } from "./routes/personal-tools.js";
 import { registerIntegrationRoutes } from "./routes/integrations.js";
 import { registerLocalDataRoutes } from "./routes/local-data.js";
 import { registerOnboardingInsightRoutes } from "./routes/onboarding-insight.js";
@@ -164,6 +165,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     tokenQuota: options.services.tokenQuota,
     authenticateRuntimeToken
   });
+  registerPersonalToolRoutes(app, options.services.personalTools, authenticateRuntimeToken, options.composioMcpToken);
   registerIntegrationRoutes(app, {
     integrations: options.services.integrations,
     authenticateRuntimeToken

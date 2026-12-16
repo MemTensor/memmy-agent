@@ -21,7 +21,8 @@ import { PluginMarketplace } from "./plugin-marketplace.js";
 import { ConnectionCatalogSection } from "./connection-catalog-section.js";
 import "./plugin-marketplace.css";
 import { Button } from "../components/button.js";
-import { MyTools, usePersonalTools, type ToolDraft } from "./personal-tools-section.js";
+import { MyTools, usePersonalTools } from "./personal-tools-section.js";
+import type { PersonalToolsClient } from "../api/personal-tools-client.js";
 
 export type ToolsSection = "connections" | "channels" | "plugins";
 export type ConnectionCatalogFilter = "all" | "connected";
@@ -52,7 +53,7 @@ const CONNECTION_REFRESH_INTERVAL_MS = 5_000;
 
 /** Contract for tools page view props. */
 export interface ToolsPageViewProps {
-  initialDrafts?: ToolDraft[];
+  personalTools?: PersonalToolsClient;
   tools: ToolsState;
   client?: IntegrationsClient;
   channelsClient?: ChannelsClient;
@@ -76,7 +77,7 @@ export interface ToolsPageViewProps {
 }
 
 /** Handles tools page. */
-export function ToolsPage({ initialDrafts }: { initialDrafts?: ToolDraft[] } = {}) {
+export function ToolsPage() {
   const { state, dispatch } = useAppState();
   const { clients } = useApiClients();
   const [searchBySection, setSearchBySection] = useState({ connections: "", channels: "" });
@@ -138,7 +139,8 @@ export function ToolsPage({ initialDrafts }: { initialDrafts?: ToolDraft[] } = {
   const inLibrary = section === "connections" && filterBySection.connections === "connected";
   return (
     <ToolsPageView
-      initialDrafts={initialDrafts}
+      key={JSON.stringify([state.bootstrap?.app.userMode, state.account.userId])}
+      personalTools={clients?.personalTools}
       tools={state.tools}
       client={clients?.integrations}
       channelsClient={clients?.channels}
@@ -203,9 +205,10 @@ export function ToolsPageView(props: ToolsPageViewProps) {
   const channelsSearch = props.searchBySection?.channels ?? search;
   const toolsFilter = props.filterBySection?.connections ?? connectionFilter;
   const channelsFilter = props.filterBySection?.channels ?? connectionFilter;
-  const { tools: drafts, open: openEditor, addButton, modal: personalModal } = usePersonalTools(() => {
+  const inLibrary = section === "connections" && toolsFilter === "connected";
+  const { tools: personalTools, open: openEditor, addButton, modal: personalModal, loadError } = usePersonalTools(props.personalTools, inLibrary, () => {
     if (toolsSearch) props.onSearchChange("", "connections");
-  }, props.initialDrafts);
+  });
   const scrollRef = useRef<HTMLDivElement>(null);
   const catalogScrollTop = useRef(0);
   // Reuse the catalog React nodes as well as their DOM when only the active tab changes.
@@ -225,21 +228,21 @@ export function ToolsPageView(props: ToolsPageViewProps) {
         emptyMessage={panel === "connections" && panelFilter === "connected" && !panelSearch.trim()
           ? t("tools.personal.officialEmpty") : undefined}
         kind={panel === "channels" ? "channels" : "tools"}
-        items={filtered} tools={props.tools} loading={props.tools.status === "loading"} error={props.tools.loadError}
+        items={filtered} tools={props.tools} loading={props.tools.status === "loading"}
+        error={panel === "connections" && panelFilter === "connected" && loadError ? loadError : props.tools.loadError}
         search={panelSearch} onSearchChange={(value) => props.onSearchChange(value, panel)}
         filter={panelFilter} onFilterChange={(value) => props.onConnectionFilterChange?.(value, panel)}
         connectedCount={catalog.filter(isConnected).length}
         onOpenIntegration={props.onOpenIntegration} onRefresh={props.onConnectionsChanged}
       />;
       if (panel === "channels" || panelFilter !== "connected") return [panel, results];
-      return [panel, <MyTools tools={drafts} search={panelSearch} hasOfficialMatches={filtered.length > 0}
+      return [panel, <MyTools tools={personalTools} search={panelSearch} hasOfficialMatches={filtered.length > 0}
         onOpen={openEditor}>{results}</MyTools>];
     }));
-  }, [allIntegrations, drafts, openEditor, props.tools, toolsSearch, channelsSearch, toolsFilter, channelsFilter,
+  }, [allIntegrations, personalTools, openEditor, loadError, props.tools, toolsSearch, channelsSearch, toolsFilter, channelsFilter,
     props.onSearchChange, props.onConnectionFilterChange, props.onOpenIntegration, props.onConnectionsChanged, t]);
   const modalIntegration = getModalIntegration(props.tools, allIntegrations);
   const modalConnection = modalIntegration ? selectConnectionForIntegration(props.tools, modalIntegration) : undefined;
-  const inLibrary = section === "connections" && toolsFilter === "connected";
   const libraryTitle = t("tools.personal.title");
   const parentTitle = t("tools.connectionsTab");
   const filterActive = section === "plugins" ? props.pluginFilter === "installed" : channelsFilter === "connected";

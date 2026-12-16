@@ -514,18 +514,24 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
         headers: { "x-memmy-mcp-token": composioMcpToken },
         toolTimeout: 60
       })) return false;
-      return writeMcpBridgeServer("plugins", {
+      if (!await writeMcpBridgeServer("plugins", {
         type: "streamableHttp",
         url: `http://127.0.0.1:${(address as AddressInfo).port}/mcp/plugins`,
         headers: { "x-memmy-mcp-token": composioMcpToken },
         // User interactions may outlive the command runtime's own timeout.
         toolTimeout: 7 * 24 * 60 * 60
+      })) return false;
+      return writeMcpBridgeServer("memmy_personal", {
+        type: "streamableHttp",
+        url: `http://127.0.0.1:${(address as AddressInfo).port}/mcp/personal`,
+        headers: { "x-memmy-mcp-token": composioMcpToken },
+        toolTimeout: 60
       });
     };
     const requestMcpReload = () => {
       const client = options.memmyAgentAdminClient;
       if (!client || options.skipAgentMcpReload || mcpBridgeClosed) return;
-      // Both bridge entries must be current, while Agent connectivity must not
+      // All bridge entries must be current, while Agent connectivity must not
       // delay the first window or shutdown.
       void Promise.resolve()
         .then(() => mcpBridgeClosed ? undefined : client.reloadMcpConfig())

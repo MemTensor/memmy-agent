@@ -95,7 +95,7 @@ function captureMcpBridgeRetry() {
   };
 }
 
-function prepareMcpBridgeLock(serverName: "composio" | "plugins", failures = 1) {
+function prepareMcpBridgeLock(serverName: "composio" | "plugins" | "memmy_personal", failures = 1) {
   tempDir = mkdtempSync(join(tmpdir(), "memmy-backend-mcp-bridge-lock-"));
   const memmyConfigPath = join(tempDir, "config.yaml");
   const legacyCustom = { type: "stdio", command: "legacy-tool", args: ["--existing"] };
@@ -483,7 +483,7 @@ describe("local api", () => {
     expect(AppBootstrapResponseSchema.safeParse(await response.json()).success).toBe(true);
   });
 
-  it.each(["composio", "plugins"] as const)("retries both current bridge entries after a %s failure before reloading Agent", async (serverName) => {
+  it.each(["composio", "plugins", "memmy_personal"] as const)("retries all current bridge entries after a %s failure before reloading Agent", async (serverName) => {
     const fixture = prepareMcpBridgeLock(serverName);
     backend = await createLocalBackend(fixture.options);
     expect(fixture.reload).not.toHaveBeenCalled();
@@ -499,8 +499,10 @@ describe("local api", () => {
     expect(servers.composio.headers["x-memmy-mcp-token"]).toMatch(/^mmt_/);
     expect(servers.composio.headers["x-memmy-mcp-token"]).not.toBe("old-token");
     expect(servers.plugins.headers).toEqual(servers.composio.headers);
+    expect(servers.memmy_personal.url).toBe(`${backend.runtimeConfig.baseUrl}/mcp/personal`);
+    expect(servers.memmy_personal.headers).toEqual(servers.composio.headers);
     expect(fixture.reloadSnapshots).toEqual([config]);
-    expect(mcpBridgeWrites.events.slice(-3)).toEqual(["written:composio", "written:plugins", "reload"]);
+    expect(mcpBridgeWrites.events.slice(-4)).toEqual(["written:composio", "written:plugins", "written:memmy_personal", "reload"]);
     expect(fixture.timers.scheduled).toHaveLength(1);
   });
 
@@ -525,7 +527,7 @@ describe("local api", () => {
     backend = await createLocalBackend({ ...fixture.options, skipAgentMcpReload: true });
     fixture.timers.scheduled[0]!.run();
 
-    await vi.waitFor(() => expect(mcpBridgeWrites.events.slice(-2)).toEqual(["written:composio", "written:plugins"]));
+    await vi.waitFor(() => expect(mcpBridgeWrites.events.slice(-3)).toEqual(["written:composio", "written:plugins", "written:memmy_personal"]));
     const config = YAML.parse(readFileSync(fixture.memmyConfigPath, "utf8"));
     expect(config.tools.mcpServers.plugins.url).toBe(`${backend.runtimeConfig.baseUrl}/mcp/plugins`);
     expect(fixture.reload).not.toHaveBeenCalled();
