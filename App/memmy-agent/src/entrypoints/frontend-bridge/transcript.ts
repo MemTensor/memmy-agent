@@ -27,6 +27,8 @@ export interface ReplayTranscriptOptions {
   augmentAssistantText?: AugmentAssistantText | null;
   sessionMessages?: Dict[] | null;
   surface?: "gui" | "tui";
+  /** undefined: offline replay; null: idle; otherwise the live runtime turn. */
+  runningTurn?: { turnId: string | null } | null;
 }
 
 export interface BuildWebuiThreadResponseOptions extends ReplayTranscriptOptions {}
@@ -1602,9 +1604,22 @@ export function replayTranscriptToUiMessages(lines: Dict[], options: ReplayTrans
       out = { ...out, content: augmentAssistantText(out.content) };
     }
     const belongsToOpenIdentifiedTurn = typeof out.turnId === "string"
-      && !closedReplayTurnIds.has(out.turnId);
+      && !closedReplayTurnIds.has(out.turnId)
+      && (options.runningTurn === undefined || (options.runningTurn !== null
+        && (!options.runningTurn.turnId || options.runningTurn.turnId === out.turnId)));
     if (out.kind !== "context_compaction" && !belongsToOpenIdentifiedTurn) delete out.isStreaming;
     if (!belongsToOpenIdentifiedTurn) delete out.reasoningStreaming;
+    if (options.runningTurn !== undefined && !belongsToOpenIdentifiedTurn) {
+      if (Array.isArray(out.toolEvents)) out.toolEvents = out.toolEvents.map((event: Dict) =>
+        event.phase === "end" || event.phase === "error" ? event
+          : { ...event, phase: "error", error: "Execution interrupted; outcome unknown." });
+      if (Array.isArray(out.fileEdits)) out.fileEdits = out.fileEdits.map((edit: Dict) =>
+        edit.status === "done" || edit.status === "error" ? edit
+          : { ...edit, phase: "error", status: "error", error: "Execution interrupted; outcome unknown." });
+    }
+    if (options.runningTurn !== undefined && !belongsToOpenIdentifiedTurn && out.compactionStatus === "running") {
+      out = { ...out, isStreaming: false, compactionStatus: "error", content: "会话压缩已中断" };
+    }
     const card = isDict(out.agent_ui) && isDict(out.agent_ui.questionCard) ? out.agent_ui.questionCard : null;
     if (card && !out.questionResponse && (
       (typeof out.turnId === "string" && closedReplayTurnIds.has(out.turnId))
@@ -1776,6 +1791,10 @@ export function buildWebuiThreadResponse(sessionKey: string, messagesOrOptions: 
     schemaVersion: WEBUI_TRANSCRIPT_SCHEMA_VERSION,
     sessionKey,
     ...turnState,
+    ...(options.runningTurn !== undefined
+      ? { last_turn_interrupted: turnState.last_turn_closed === false && options.runningTurn === null
+        && lines.some((line) => line.event === "user") }
+      : {}),
     ...lastTranscriptGoalOutcome(lines, lastTurnId),
     messages: surface === "gui"
       ? orderQueueSteerUsersBeforeFinalAnswers(messages, options.sessionMessages)

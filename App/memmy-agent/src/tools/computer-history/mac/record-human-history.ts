@@ -481,22 +481,17 @@ export async function checkPermissions(
 ): Promise<RecorderPermissions> {
   let permissions = await readPermissions(binary, "--permissions");
   const missingRequiredPermission = () => (
-    !permissions.inputMonitoring
-      || (screenshots && !permissions.screenRecording)
+    (screenshots && !permissions.screenRecording)
       || (accessibility && !permissions.accessibility)
   );
   if (missingRequiredPermission()) {
     const requests: string[] = [];
-    // Accessibility also grants event listening. Request it once rather than
-    // asking for a redundant Input Monitoring grant alongside it.
-    if (!accessibility && !permissions.inputMonitoring) requests.push("--request-input-monitoring");
     if (screenshots && !permissions.screenRecording) requests.push("--request-screen-recording");
     if (accessibility && !permissions.accessibility) requests.push("--request-accessibility");
     if (requests.length) permissions = await readPermissions(binary, "--permissions", requests);
   }
   if (missingRequiredPermission()) {
     const missing: string[] = [];
-    if (!permissions.inputMonitoring) missing.push("Input Monitoring");
     if (screenshots && !permissions.screenRecording) missing.push("Screen Recording");
     if (accessibility && !permissions.accessibility) missing.push("Accessibility");
     throw new Error(

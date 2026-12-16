@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { ComputerHistoryDemoService, type ComputerHistorySnapshot } from "../../../src/tools/computer-history/mac/computer-history-api.js";
 
 const history = vi.hoisted(() => ({ snapshot: vi.fn(), timelineSnapshot: vi.fn((prepared) => prepared), startHistoryMaintenance: vi.fn(), observationStatus: vi.fn(), setSummaryModelSource: vi.fn(), clearHistories: vi.fn(), pinSegment: vi.fn(), checkPermissions: vi.fn(), openPermission: vi.fn(), setWeChatChatAccess: vi.fn(), connectWeChat: vi.fn(), prepareWeChatReader: vi.fn(), startObservationWithPermissions: vi.fn(), restoreObservationOnLaunch: vi.fn(), applicationIcon: vi.fn(), listApplications: vi.fn(), getObservationSettings: vi.fn(), updateObservationSettings: vi.fn(), deleteHistory: vi.fn(), importMarkdown: vi.fn(), pauseObservation: vi.fn(), stopObservation: vi.fn(), createWorkflow: vi.fn() }));

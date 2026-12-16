@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { ComputerHistoryDemoService } from "../../../src/tools/computer-history/mac/computer-history-api.js";
 import { instantId, sixHourWindowStart } from "../../../src/tools/computer-history/mac/rollup.js";
 import type { HistoryMemoryAdapter } from "../../../src/tools/computer-history/memory-adapter.js";

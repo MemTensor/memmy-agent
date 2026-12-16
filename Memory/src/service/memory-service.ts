@@ -1,5 +1,6 @@
 import { accountHasCredits } from "../model/credit-checkpoint.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
+import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
 import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
 import { PolicyEvidenceMaintenance, type PolicyEvidenceRecovery } from "./evolution/policy-evidence-maintenance.js";
 import { finishStartupSteps, runStartupSteps } from "./worker/startup-reconciliation.js";
@@ -616,6 +617,7 @@ export class MemoryService {
     const evolutionOwner = this;
     this.evolutionJobs = new EvolutionJobProcessor({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
       get config() { return evolutionOwner.config; },
       get llm() { return evolutionOwner.llm; },
       get skillLlm() { return evolutionOwner.skillLlm; },
@@ -721,6 +723,7 @@ export class MemoryService {
     const embeddingJobOwner = this;
     this.embeddingJobs = new EmbeddingJobProcessor({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
       get embedder() { return embeddingJobOwner.embedder; },
       get llm() { return embeddingJobOwner.llm; },
       get capture() { return embeddingJobOwner.config.algorithm.capture; },
@@ -919,6 +922,8 @@ export class MemoryService {
     const retrievalOwner = this;
     this.retrieval = new RetrievalService({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
+      nonlocalReadAccess: namespace => this.nonlocalReadAccess(namespace),
       writeTransaction: this.writeCaptureTransaction.bind(this),
       get config() { return retrievalOwner.config; },
       get llm() { return retrievalOwner.llm; },
@@ -3649,6 +3654,7 @@ export class MemoryService {
     const rawTurnNamespace = session ? namespaceForSession(session) : namespaceForRawTurn(rawTurn);
     const at = nowIso();
     const mode = request.mode ?? "redact";
+    const turnJudge = rawTurn.messagePayload?.turn_judge;
     const redacted: RawTurnRecord = {
       ...rawTurn,
       userText: undefined,
@@ -3658,6 +3664,7 @@ export class MemoryService {
       toolResults: [],
       messagePayload: {
         ...(rawTurn.messagePayload ?? {}),
+        ...(isRecord(turnJudge) ? { turn_judge: { ...turnJudge, input: prunedTurnJudgeInput(turnJudge.input) } } : {}),
         governance: {
           redacted: true,
           mode,

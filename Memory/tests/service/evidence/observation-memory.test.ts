@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ModelExecutionInterruptedError } from "../../../src/model/execution-continuity.js";
 import { get_encoding } from "tiktoken";
 import { DEFAULT_MEMMY_CONFIG, type LlmClient, type MemoryDb } from "../../../src/index.js";
 import type { LlmMessage, LlmCompletionOptions } from "../../../src/model/types.js";
@@ -55,6 +56,35 @@ function skillSuggestion(secondId: string) {
 }
 
 describe("History meaningful-memory processing", () => {
+  it("refunds a paused summary lease and keeps the prior model failure", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let calls = 0;
+    const { service, db } = createTestService({ llm: model(input => {
+      if (++calls === 1) throw new Error("provider temporarily unavailable");
+      if (calls <= 3) throw new ModelExecutionInterruptedError(15_000);
+      return semantic(input);
+    }) });
+    const row = service.syncExternalEvidence(evidence);
+    const repos = new Repositories(db.db);
+    const id = repos.runtime.getPendingJob(row.id, "observation_extract")!.id;
+    const request = { targetMemoryIds: [row.id] };
+    expect(await service.runWorkerOnce(1, request)).toMatchObject({ failed: 1 });
+    const interruptedAfter = repos.runtime.getJob(id)!;
+    vi.setSystemTime(Date.parse(interruptedAfter.availableAt!));
+    for (let pause = 0; pause < 2; pause++) {
+      expect(await service.runWorkerOnce(1, request)).toMatchObject({ failed: 0, succeeded: 0 });
+      const deferred = repos.runtime.getJob(id)!;
+      expect(deferred).toMatchObject({ status: "queued", attempts: 1, failureCount: 1, lastError: interruptedAfter.lastError });
+      expect(repos.processing.get(row.id)).toMatchObject({
+        state: "summary_pending", attemptCount: 1, errorMessage: interruptedAfter.lastError
+      });
+      expect((await service.runWorkerOnce(1, request)).leased).toBe(0);
+      vi.setSystemTime(Date.parse(deferred.availableAt!));
+    }
+    expect(await service.runWorkerOnce(1, request)).toMatchObject({ failed: 0, succeeded: 1 });
+    expect(repos.runtime.getJob(id)).toMatchObject({ status: "succeeded", attempts: 2, failureCount: 1 });
+  });
+
   it.each([
     ["ja-JP", "録音機器の購入承認", "録音機器の購入承認は、観察時点ではまだ確認されていません。"],
     ["fr-FR", "Approbation du matériel audio", "L’approbation de cet achat n’était pas confirmée au moment observé."],

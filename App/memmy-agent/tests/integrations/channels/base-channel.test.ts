@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { InboundMessage, MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
-import { BaseChannel } from "../../../src/integrations/channels/base.js";
+import { BaseChannel } from "../../../src/integrations/channels/runtime/base-channel.js";
 import { approveCode, clearStore, generateCode, PAIRING_CODE_META_KEY } from "../../../src/integrations/channel-auth/index.js";
 
 class DummyChannel extends BaseChannel {

@@ -1,4 +1,5 @@
 import {
+  OfficeIntegrationStateSchema, type OfficeIntegrationState, type OfficeIntegrationStartOptions,
   ChannelConnectionsResponseSchema,
   ChannelDefinitionsResponseSchema,
   ConnectChannelResponseSchema,
@@ -17,10 +18,13 @@ import {
 import { requestJson } from "./http.js";
 
 export interface ChannelsClient {
+  wecomOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
+  dingtalkOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
   listDefinitions(): Promise<ChannelDefinitionsResponse>;
   listConnections(): Promise<ChannelConnectionsResponse>;
   connect(provider: ChannelProvider, input?: ConnectChannelInput): Promise<ConnectChannelResponse>;
   pollConnect(provider: ChannelProvider, pollToken: string): Promise<PollChannelConnectResponse>;
+  cancelPendingConnect?(provider: ChannelProvider): Promise<void>;
   disconnect(provider: ChannelProvider): Promise<void>;
   reportConnectionEvent(input: ReportIntegrationConnectionEventInput): Promise<void>;
 }
@@ -42,7 +46,16 @@ export const channelEndpointPaths = {
  * @returns A client that calls the local channels API.
  */
 export function createHttpChannelsClient(config: RuntimeConfig): ChannelsClient {
+  let qrCancellation: Promise<void> | undefined;
   return {
+    async wecomOffice(action, options) {
+      return requestJson({ config, path: `/api/v1/channels/wecom/office/${action}`, schema: OfficeIntegrationStateSchema,
+        init: { method: "POST" }, body: options ?? {} });
+    },
+    async dingtalkOffice(action, options) {
+      return requestJson({ config, path: `/api/v1/channels/dingtalk/office/${action}`, schema: OfficeIntegrationStateSchema,
+        init: { method: "POST" }, body: options ?? {} });
+    },
     async listDefinitions() {
       return requestJson({
         config,
@@ -58,6 +71,7 @@ export function createHttpChannelsClient(config: RuntimeConfig): ChannelsClient 
       });
     },
     async connect(provider, input) {
+      if (provider === "wecom") await qrCancellation;
       return requestJson({
         config,
         path: channelEndpointPaths.connect(provider),
@@ -72,6 +86,14 @@ export function createHttpChannelsClient(config: RuntimeConfig): ChannelsClient 
         path: channelEndpointPaths.pollConnect(provider, pollToken),
         schema: PollChannelConnectResponseSchema
       });
+    },
+    async cancelPendingConnect(provider) {
+      const cancellation = (qrCancellation ?? Promise.resolve()).then(async () => {
+        await requestJson({ config, path: `/api/v1/channels/${encodeURIComponent(provider)}/cancel`, schema: OkResponseSchema, init: { method: "POST" } });
+      });
+      qrCancellation = cancellation;
+      try { await cancellation; }
+      finally { if (qrCancellation === cancellation) qrCancellation = undefined; }
     },
     async disconnect(provider) {
       await requestJson({

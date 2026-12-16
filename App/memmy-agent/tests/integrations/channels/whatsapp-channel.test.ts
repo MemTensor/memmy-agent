@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { WhatsappChannel, WhatsappConfig, loadOrCreateBridgeToken } from "../../../src/integrations/channels/whatsapp.js";
+import { WhatsappChannel, WhatsappConfig, loadOrCreateBridgeToken } from "../../../src/integrations/channels/providers/whatsapp/channel.js";
 
 const wsRuntimeMock = vi.hoisted(() => {
   const api: any = { instances: [] as any[] };

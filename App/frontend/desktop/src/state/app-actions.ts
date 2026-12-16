@@ -1,4 +1,5 @@
 /** App actions module. */
+import { channelCardStatus } from "../integrations/channel-card-status.js";
 import type {
   AgentSourceView,
   AgentSourceScanUnavailable,
@@ -652,6 +653,11 @@ export const toolsActions = {
   },
 
   /** App actions module. */
+  async refreshChannelConnections(channelsClient: ChannelsClient, dispatch: (action: ToolsAction) => void): Promise<void> {
+    const connections = await listChannelConnections(channelsClient);
+    dispatch({ type: "tools/connectionsUpdated", surface: "channel", connections });
+  },
+
   async refreshConnections(client: IntegrationsClient, channelsClient: ChannelsClient, dispatch: (action: ToolsAction) => void): Promise<void> {
     try {
       const connections = await loadToolConnectionRecords(client, channelsClient);
@@ -697,7 +703,10 @@ async function listChannelConnections(client: ChannelsClient): Promise<Integrati
   try {
     const response = await client.listConnections();
     return response.connections.flatMap((connection) => {
-      const status = mapChannelStatus(connection.status);
+      const wecomStatus = connection.provider === "wecom" ? channelCardStatus({ enabled: true }, connection) : null;
+      const status = wecomStatus
+        ? wecomStatus === "connecting" ? "pending" : wecomStatus === "disconnected" || wecomStatus === "unsupported" ? null : wecomStatus
+        : mapChannelStatus(connection.status);
 
       return status
         ? [

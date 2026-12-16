@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { markdownToSignal, partitionStyles } from "../../../src/integrations/channels/signal.js";
+import { markdownToSignal, partitionStyles } from "../../../src/integrations/channels/providers/signal/channel.js";
 import { splitMessage } from "../../../src/utils/helpers.js";
 
 function stylesFor(plain: string, textStyles: string[]): Record<string, string[]> {

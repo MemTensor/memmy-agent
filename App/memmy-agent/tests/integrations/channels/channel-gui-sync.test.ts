@@ -11,7 +11,7 @@ import { SessionManager } from "../../../src/core/session/manager.js";
 import { GuiSessionProjection, toGuiChatId } from "../../../src/entrypoints/frontend-bridge/gui-session-projection.js";
 import { GuiTranscriptMirror } from "../../../src/entrypoints/frontend-bridge/gui-transcript-sync.js";
 import { readTranscriptLines, replayTranscriptToUiMessages } from "../../../src/entrypoints/frontend-bridge/transcript.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { LLMResponse } from "../../../src/providers/base.js";
 
 const originalDataDir = process.env.MEMMY_AGENT_DATA_DIR;

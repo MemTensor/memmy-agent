@@ -1134,7 +1134,7 @@ describe("OpenAI-compatible request kwargs", () => {
       },
     });
 
-    expect(toolDeltas.map((delta) => delta.arguments_delta)).toEqual(['{"path":"notes.md","content":"', 'line\\n"}']);
+    expect(toolDeltas.map((delta) => delta.arguments_delta)).toEqual([JSON.stringify({ path: "notes.md", content: "line\n" })]);
     expect(result.toolCalls[0]).toMatchObject({ name: "write_file", arguments: { path: "notes.md", content: "line\n" } });
   });
 
@@ -1243,7 +1243,7 @@ describe("OpenAI-compatible request kwargs", () => {
 
     expect(thinking).toEqual(["step1"]);
     expect(content).toEqual(["answer"]);
-    expect(toolDeltas.map((delta) => delta.arguments_delta)).toEqual(['{"path":"notes.md","content":"', 'line\\n"}']);
+    expect(toolDeltas.map((delta) => delta.arguments_delta)).toEqual([JSON.stringify({ path: "notes.md", content: "line\n" })]);
     expect(result.reasoningContent).toBe("step1");
     expect(result.toolCalls[0].arguments).toEqual({ path: "notes.md", content: "line\n" });
   });

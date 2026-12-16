@@ -16219,9 +16219,13 @@ body.memmy-platform-windows :is(
 
 /* Share the recording confirmation's shell, type scale and footer. */
 .ch__permission-dialog:focus { outline: none; }
+.ch__permission-dialog .modal-header { align-items: center; }
+.ch__permission-dialog .modal-header .button-ghost { margin-block: 0; transform: none; }
 .ch__permission-dialog .confirm-dialog__footer { padding-top: 12px; }
+.ch__permission-dialog .confirm-dialog__body:last-child { padding-bottom: 20px; }
 .ch__permission-description { margin: 0; }
 .ch__permission-list { display: grid; gap: 4px; margin: 16px 0 8px; }
+.ch__permission-list:last-child { margin-bottom: 0; }
 .ch__permission-row { display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 4px 0; }
 .ch__permission-row > span:first-child { flex: 1; color: var(--color-text-ink); }
 .ch__permission-granted { display: inline-flex; align-items: center; gap: 6px; color: var(--color-action-sky); }

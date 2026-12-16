@@ -4,7 +4,8 @@ import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PermissionPanel, PermissionPanelAction, PermissionPanelState } from './computer-use-onboarding.js';
 import { computerUsePermissionHtml } from './computer-use-permission-view.js';
-import { permissionPanelBounds, trustedComputerUseWindowWatcher, watchSystemSettingsWindow } from './computer-use-settings-window.js';
+import { permissionPanelBounds, permissionPanelInitialSize, trustedComputerUseWindowWatcher, watchSystemSettingsWindow,
+  type WindowFrame } from './computer-use-settings-window.js';
 
 const CHANNEL = 'memmy:computer-use-permission-panel';
 
@@ -25,16 +26,13 @@ export function showComputerUsePermissionPanel(parent: BrowserWindow, initial: P
   act: (action: PermissionPanelAction) => void): PermissionPanel {
   if (current && !current.isDestroyed()) throw new Error('Permission panel already open');
   const area = screen.getDisplayMatching(parent.getBounds()).workArea;
-  // The reference screenshot is Retina pixels; BrowserWindow uses logical points.
-  const width = 545, height = 114;
   const window = new BrowserWindow({
     // This is an accessory for macOS System Settings, not a child of the
     // Memmy window.  Parenting it to Memmy makes AppKit hide/reorder the
     // guide when System Settings becomes active, which is exactly the case
     // the guide is meant to support.  Codex keeps this panel as an
     // independent floating window and follows the Settings window geometry.
-    type: 'panel', width, height,
-    x: Math.max(area.x + 6, area.x + area.width - width - 6), y: area.y + area.height - height - 7,
+    type: 'panel', ...permissionPanelBounds(area, area),
     frame: false, transparent: true, hasShadow: true, skipTaskbar: true,
     // Keep the accessory interactive even while System Settings owns the
     // active app. `showInactive()` must not turn the close control into a
@@ -47,14 +45,33 @@ export function showComputerUsePermissionPanel(parent: BrowserWindow, initial: P
   });
   current = window;
   let disposed = false;
+  let settingsFrame: WindowFrame | null = null;
+  let contentHeight = permissionPanelInitialSize.height;
+  const layout = () => {
+    if (disposed || window.isDestroyed()) return;
+    const currentBounds = window.getBounds();
+    const workArea = screen.getDisplayMatching(settingsFrame ?? currentBounds).workArea;
+    const next = permissionPanelBounds(settingsFrame ?? workArea, workArea, contentHeight);
+    if (next.x !== currentBounds.x || next.y !== currentBounds.y
+      || next.width !== currentBounds.width || next.height !== currentBounds.height) window.setBounds(next, false);
+  };
+  const resize = (event: IpcMainEvent, height: unknown) => {
+    if (disposed || window.isDestroyed() || event.sender !== window.webContents
+      || event.senderFrame !== window.webContents.mainFrame
+      || typeof height !== 'number' || !Number.isFinite(height) || height <= 0 || height > 100_000) return;
+    // CSS pixels already account for Retina. Only page zoom changes their DIP size.
+    contentHeight = Math.ceil(height * window.webContents.getZoomFactor());
+    layout();
+  };
+  ipcMain.on(`${CHANNEL}:resize`, resize);
+  screen.on('display-metrics-changed', layout);
+  screen.on('display-removed', layout);
   const watcherBinary = trustedComputerUseWindowWatcher(initial.helperApp, app.isPackaged,
     process.resourcesPath, process.env.MEMMY_DEV_COMPUTER_USE_BINARY);
   const stopFollowing = watcherBinary ? watchSystemSettingsWindow(watcherBinary, frame => {
     if (disposed || !frame || window.isDestroyed()) return;
-    const next = permissionPanelBounds(frame, screen.getDisplayMatching(frame).workArea);
-    const currentBounds = window.getBounds();
-    if (next.x !== currentBounds.x || next.y !== currentBounds.y
-      || next.width !== currentBounds.width || next.height !== currentBounds.height) window.setBounds(next, false);
+    settingsFrame = frame;
+    layout();
   }) : () => undefined;
   window.setMenu(null);
   window.setAlwaysOnTop(true, 'floating');
@@ -131,6 +148,9 @@ export function showComputerUsePermissionPanel(parent: BrowserWindow, initial: P
     if (disposed) return;
     disposed = true; ipcMain.removeHandler(`${CHANNEL}:action`);
     stopFollowing();
+    ipcMain.removeListener(`${CHANNEL}:resize`, resize);
+    screen.removeListener('display-metrics-changed', layout);
+    screen.removeListener('display-removed', layout);
     ipcMain.removeListener(`${CHANNEL}:close`, closePanel);
     ipcMain.removeListener(`${CHANNEL}:drag-helper`, dragHelper);
     parent.removeListener('focus', parentFocused);

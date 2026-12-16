@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { BaseChannel } from "../../../src/integrations/channels/base.js";
+import { BaseChannel } from "../../../src/integrations/channels/runtime/base-channel.js";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
 import {
   channelMetadata,
@@ -17,7 +17,7 @@ import {
   loadChannelClass,
   registerChannel,
 } from "../../../src/integrations/channels/registry.js";
-import { TelegramChannel } from "../../../src/integrations/channels/telegram.js";
+import { TelegramChannel } from "../../../src/integrations/channels/providers/telegram/channel.js";
 import { ChannelsConfig, ProviderConfig } from "../../../src/config/schema.js";
 import { GroqTranscriptionProvider, OpenAITranscriptionProvider } from "../../../src/providers/transcription.js";
 import {

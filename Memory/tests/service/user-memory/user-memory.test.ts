@@ -382,6 +382,49 @@ describe("User Memory", () => {
     db.close();
   });
 
+  it("does not promote an assistant assertion or tool input into verified tool evidence", async () => {
+    const { db, service } = createTestService({ llm: captureDecisionLlm([], {
+      create_l1: true, l1_title: "Historical file lookup", l1_summary: "Assistant claimed the original was missing; the tool checked a different directory.",
+      l1_evidence: [
+        { quote: "original file deleted", source_role: "assistant", kind: "verified_tool_result" },
+        { quote: "original file deleted", source_role: "tool", kind: "verified_tool_result" },
+        { quote: "No matches in different directory", source_role: "tool", kind: "verified_tool_result" }
+      ], create_user_memory: false, user_memory_types: [], reason: "separate sources"
+    }) });
+    const session = open(service, "source-role-user");
+    const completed = await service.completeTurn("source-role-turn", {
+      sessionId: session.sessionId, query: "Find the earlier acceptance record", answer: "original file deleted",
+      toolCalls: [{ id: "find", name: "find_files", input: { query: "original file deleted", path: "/different" } }],
+      toolResults: [{ toolCallId: "find", output: "No matches in different directory" }]
+    });
+    await service.runWorkerOnce(20, { priorityCohortOnly: true });
+    const row = db.db.prepare("SELECT properties_json FROM memories WHERE id = ?").get(completed.l1MemoryIds[0]) as { properties_json: string };
+    const internal = JSON.parse(row.properties_json).internal_info;
+    expect(internal.capture_decision.l1_evidence).toEqual([{ quote: "No matches in different directory", source_role: "tool", kind: "verified_tool_result" }]);
+    expect(internal.evidence_status_scope).toBe("tool_observation_only");
+    expect(internal.assistant_evidence_status).toBe("unverified");
+    db.close();
+  });
+
+  it.each(["assistant", "tool"])("checks policy learning against the quoted %s outcome", async role => {
+    const quote = "Original acceptance file exists";
+    const { db, service } = createTestService({ llm: captureDecisionLlm([], {
+      create_l1: true, l1_title: "File observation", l1_summary: quote, policy_eligible: true,
+      l1_evidence: [{ quote, source_role: role, kind: "task_outcome" }],
+      create_user_memory: false, user_memory_types: [], reason: "specific support"
+    }) });
+    const session = open(service, "claim-support");
+    const completed = await service.completeTurn("claim-support", {
+      sessionId: session.sessionId, query: "Verify the original acceptance file", answer: quote,
+      toolCalls: [{ id: "read", name: "read_file", input: { path: "/different/acceptance.txt" } }],
+      toolResults: [{ toolCallId: "read", output: role === "tool" ? quote : "Unrelated observation" }]
+    });
+    await service.runWorkerOnce(20, { priorityCohortOnly: true });
+    const row = db.db.prepare("SELECT properties_json FROM memories WHERE id = ?").get(completed.l1MemoryId) as { properties_json: string };
+    expect(JSON.parse(row.properties_json).internal_info.policy_eligible).toBe(role === "tool");
+    db.close();
+  });
+
   it("retries a forced capture when title or summary is empty instead of filling the first user line", async () => {
     const { db, service } = createTestService({
       llm: captureDecisionLlm([], {
@@ -692,6 +735,32 @@ describe("User Memory", () => {
     expect(completed.userMemoryIds).toEqual([]);
     expect(completed.l1MemoryIds).toEqual([]);
     expect(rowCount(db, "raw_turns")).toBe(1);
+    db.close();
+  });
+
+  it.each([
+    "memmy_memory_get", "mcp_memmy_memory_memmy_memory_search",
+    "mcp__memmy__memmy_memory_get", "mcp.memmy-memory.memmy_memory_get: id: trace-old"
+  ])("excludes pure recall without source IDs and keeps new feedback for %s", async name => {
+    const { db, service } = createTestService();
+    const session = open(service, "recall-only");
+    const request = {
+      sessionId: session.sessionId, answer: "The original file no longer exists.",
+      toolCalls: [{ id: "recall", name, input: { id: "trace-old" } }],
+      toolResults: [{ toolCallId: "recall", output: "The original file no longer exists." }]
+    };
+    const recalled = await service.completeTurn("recall-turn", {
+      ...request, query: "Find the old acceptance record and repeat its risk and next step."
+    });
+    expect(recalled.l1MemoryIds).toEqual([]);
+    const raw = db.db.prepare("SELECT tool_results_json FROM raw_turns WHERE id = ?").get(recalled.rawTurnId) as { tool_results_json: string };
+    expect(raw.tool_results_json).not.toContain("no longer exists");
+    const feedback = await service.completeTurn("feedback", {
+      ...request, query: "刚才的方案应该改成先检查原路径。"
+    });
+    expect(feedback.l1MemoryIds).toHaveLength(1);
+    expect(db.db.prepare("SELECT json_extract(properties_json, '$.internal_info.evidence_status') AS status FROM memories WHERE id = ?")
+      .get(feedback.l1MemoryId)).toEqual({ status: null });
     db.close();
   });
 

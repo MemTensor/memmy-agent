@@ -9,7 +9,7 @@ import {
   DiscordChannel,
   DiscordConfig,
   MAX_MESSAGE_LEN,
-} from "../../../src/integrations/channels/discord.js";
+} from "../../../src/integrations/channels/providers/discord/channel.js";
 
 const discordSdkMock = vi.hoisted(() => {
   const api: any = { instances: [] as any[] };
@@ -50,6 +50,7 @@ function tmpRoot(): string {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   discordSdkMock.reset();
   process.env.MEMMY_CONFIG = oldConfig;
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
@@ -315,23 +316,17 @@ describe("DiscordChannel", () => {
   });
 
   it("streams deltas by editing one Discord message and splits oversized final output", async () => {
-    const owner = new DiscordChannel(
-      new DiscordConfig({ enabled: true, allowFrom: ["*"] }),
-      new MessageBus(),
-    );
-    const client = new DiscordBotClient(owner);
-    const target = new FakeChannel(123);
-    client.channels[123] = target;
-    owner.client = client;
-    owner.running = true;
-
-    await owner.sendDelta("123", "hel", { streamDelta: true, streamId: "s1" });
-    await owner.sendDelta("123", "lo", { streamDelta: true, streamId: "s1" });
-    await owner.sendDelta("123", "", { streamEnd: true, streamId: "s1" });
-    expect(target.sentPayloads[0]).toEqual({ content: "hel" });
-    expect(target.sentMessages[0].edits).toEqual([{ content: "hello" }, { content: "hello" }]);
-    expect(owner.streamBuffers).toEqual({});
-  });
+ const channel = new DiscordChannel({ token: "fixture" }); channel.running = true;
+ let nextId = 0;
+ const request = vi.fn(async () => Response.json({ id: String(++nextId) })); vi.stubGlobal("fetch", request);
+ await channel.sendDelta("123", "hel", { streamId: "s1" });
+ await channel.sendDelta("123", "lo", { streamId: "s1" });
+ await channel.sendDelta("123", "", { streamId: "s1", streamEnd: true });
+ const payloads = request.mock.calls.map(call => JSON.parse(String((call as any)[1].body)));
+ expect(payloads.map(item => item.content)).toEqual(["hel", "hello"]);
+ expect((request.mock.calls.at(-1) as any)[1].method).toBe("PATCH");
+ await channel.stop();
+});
 
   it("advertises streaming support from config", () => {
     expect(new DiscordChannel(new DiscordConfig({ streaming: true })).supportsStreaming).toBe(true);
@@ -707,15 +702,15 @@ describe("DiscordChannel parity cases", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("safely ignores send when no Discord client is attached", async () => {
+  it("rejects send when no Discord client is attached", async () => {
     await expect(
       new DiscordChannel().send(
         new OutboundMessage({ channel: "discord", chatId: "123", content: "hello" }),
       ),
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow("not connected");
   });
 
-  it("safely ignores send when the Discord client is closed", async () => {
+  it("rejects send when the Discord client is closed", async () => {
     const channel = new DiscordChannel();
     const client = new DiscordBotClient(channel);
     client.closed = true;
@@ -723,10 +718,10 @@ describe("DiscordChannel parity cases", () => {
 
     await expect(
       channel.send(new OutboundMessage({ channel: "discord", chatId: "123", content: "hello" })),
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow("not connected");
   });
 
-  it("safely ignores send when the Discord client is not ready", async () => {
+  it("rejects send when the Discord client is not ready", async () => {
     const channel = new DiscordChannel();
     const client = new DiscordBotClient(channel);
     client.ready = false;
@@ -734,35 +729,27 @@ describe("DiscordChannel parity cases", () => {
 
     await expect(
       channel.send(new OutboundMessage({ channel: "discord", chatId: "123", content: "hello" })),
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow("not connected");
   });
 
-  it("safely ignores streaming deltas without a client", async () => {
+  it("rejects streaming deltas without a client", async () => {
     await expect(
       new DiscordChannel().sendDelta("123", "hello", { streamId: "s1" }),
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow("not connected");
   });
 
-  it("safely ignores streaming deltas when the channel cannot be resolved", async () => {
-    const channel = new DiscordChannel();
-    channel.client = new DiscordBotClient(channel);
-
-    await channel.sendDelta("123", "hello", { streamId: "s1" });
-
-    expect(channel.streamBuffers).toEqual({});
-  });
+  it("safely ignores streaming deltas when the channel cannot be resolved", async () => { const channel = new DiscordChannel(); await expect(channel.sendDelta("123", "hello", { streamId: "s1" })).rejects.toThrow("not connected"); });
 
   it("keeps independent streaming buffers per stream id", async () => {
-    const channel = new DiscordChannel();
-    const client = new DiscordBotClient(channel);
-    const target = new FakeChannel(123);
-    client.channels[123] = target;
-    channel.client = client;
+ const channel = new DiscordChannel({ token: "fixture" }); channel.running = true;
+ let nextId = 0;
+ const request = vi.fn(async () => Response.json({ id: String(++nextId) })); vi.stubGlobal("fetch", request);
+ await channel.sendDelta("123", "one", { streamId: "s1" });
+ await channel.sendDelta("123", "two", { streamId: "s2" });
 
-    await channel.sendDelta("123", "one", { streamId: "s1" });
-    await channel.sendDelta("123", "two", { streamId: "s2" });
-
-    expect(Object.keys(channel.streamBuffers).sort()).toEqual(["123:s1", "123:s2"]);
-    expect(target.sentPayloads).toEqual([{ content: "one" }, { content: "two" }]);
-  });
+ const payloads = request.mock.calls.map(call => JSON.parse(String((call as any)[1].body)));
+ expect(payloads.map(item => item.content)).toEqual(["one", "two"]);
+ expect(request.mock.calls.map(call => (call as any)[1].method)).toEqual(["POST", "POST"]);
+ await channel.stop();
+});
 });

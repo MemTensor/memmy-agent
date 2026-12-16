@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
-import { FeishuChannel, FeishuConfig } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel, FeishuConfig } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 const larkSdkMock = vi.hoisted(() => {
   const api: any = {
@@ -140,6 +140,7 @@ function makeFeishuChannel(replyToMessage = false, groupPolicy = "mention", topi
     new MessageBus(),
   );
   channel.client = makeClient();
+  channel.running = true;
   channel.loop = null;
   return channel;
 }
@@ -332,7 +333,8 @@ describe("Feishu send media types", () => {
       new OutboundMessage({ channel: "feishu", chatId: "oc_test", media: [filePath] }),
     );
 
-    return channel.client.im.v1.message.create.mock.calls[0][0];
+    const request = channel.client.im.v1.message.create.mock.calls[0][0];
+    return { ...request.params, ...request.data };
   }
 
   it("uses audio msg_type for opus files", async () => {
@@ -438,23 +440,23 @@ describe("Feishu send reply routing", () => {
     expect(channel.client.im.v1.message.reply).not.toHaveBeenCalled();
   });
 
-  it("falls back to create when reply fails", async () => {
+  it("propagates reply rejection without creating a duplicate message", async () => {
     const channel = makeFeishuChannel(true);
     channel.client.im.v1.message.reply.mockReturnValue(
       response({ success: false, code: 400, msg: "error" }),
     );
 
-    await channel.send(
+    await expect(channel.send(
       new OutboundMessage({
         channel: "feishu",
         chatId: "oc_abc",
         content: "hello",
         metadata: { message_id: "om_001" },
       }),
-    );
+    )).rejects.toThrow("Feishu send failed");
 
     expect(channel.client.im.v1.message.reply).toHaveBeenCalledOnce();
-    expect(channel.client.im.v1.message.create).toHaveBeenCalledOnce();
+    expect(channel.client.im.v1.message.create).not.toHaveBeenCalled();
   });
 
   it("uses reply for all chunks when sending into an existing topic", async () => {
@@ -653,7 +655,7 @@ describe("Feishu session keys", () => {
 });
 
 describe("Feishu reply_in_thread", () => {
-  it("sets reply_in_thread when replyToMessage is enabled for group chat", async () => {
+  it("does not open a topic when no thread key was supplied", async () => {
     const channel = makeFeishuChannel(true);
 
     await channel.send(
@@ -666,7 +668,7 @@ describe("Feishu reply_in_thread", () => {
     );
 
     const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).toBe(true);
+    expect(request.data.reply_in_thread).toBeUndefined();
   });
 
   it("sends without reply_in_thread when reply is disabled", async () => {
@@ -679,7 +681,7 @@ describe("Feishu reply_in_thread", () => {
     expect(channel.client.im.v1.message.create).toHaveBeenCalledOnce();
   });
 
-  it("does not force reply_in_thread for existing topics when replyToMessage is disabled", async () => {
+  it("preserves an existing thread even when quoting is disabled", async () => {
     const channel = makeFeishuChannel(false);
 
     await channel.send(
@@ -692,26 +694,26 @@ describe("Feishu reply_in_thread", () => {
     );
 
     const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).not.toBe(true);
+    expect(request.data.reply_in_thread).toBe(true);
   });
 
-  it("keeps fallback to create when reply_in_thread reply fails", async () => {
+  it("propagates reply rejection without creating a duplicate message in a thread", async () => {
     const channel = makeFeishuChannel(true);
     channel.client.im.v1.message.reply.mockReturnValue(
       response({ success: false, code: 99991400, msg: "rate limited" }),
     );
 
-    await channel.send(
+    await expect(channel.send(
       new OutboundMessage({
         channel: "feishu",
         chatId: "oc_abc",
         content: "hello",
         metadata: { message_id: "om_001" },
       }),
-    );
+    )).rejects.toThrow("Feishu send failed");
 
     expect(channel.client.im.v1.message.reply).toHaveBeenCalled();
-    expect(channel.client.im.v1.message.create).toHaveBeenCalled();
+    expect(channel.client.im.v1.message.create).not.toHaveBeenCalled();
   });
 
   it("does not set reply_in_thread for p2p chat", async () => {
@@ -727,10 +729,10 @@ describe("Feishu reply_in_thread", () => {
     );
 
     const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).not.toBe(true);
+    expect(request.data.reply_in_thread).not.toBe(true);
   });
 
-  it("sets reply_in_thread for group chat", async () => {
+  it("keeps plain group replies outside a thread", async () => {
     const channel = makeFeishuChannel(true);
 
     await channel.send(
@@ -743,7 +745,7 @@ describe("Feishu reply_in_thread", () => {
     );
 
     const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.request_body.reply_in_thread).toBe(true);
+    expect(request.data.reply_in_thread).toBeUndefined();
   });
 
   it("targets inbound message_id when replying inside a topic", async () => {
@@ -759,8 +761,8 @@ describe("Feishu reply_in_thread", () => {
     );
 
     const request = channel.client.im.v1.message.reply.mock.calls[0][0];
-    expect(request.message_id).toBe("om_child456");
-    expect(request.request_body.reply_in_thread).toBe(true);
+    expect(request.path.message_id).toBe("om_child456");
+    expect(request.data.reply_in_thread).toBeUndefined();
   });
 });
 
