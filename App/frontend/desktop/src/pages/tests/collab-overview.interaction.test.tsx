@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createProjectMemoryReader, type MemoryTopic } from "../../api/project-memory-reader.js";
+import { boardCache, pruneBoardCaches } from "../../app/collab-board-cache.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { CollabOverview } from "../collab-overview.js";
 import { activityDay, activityDays, clearOverviewCache, loadOverview, overviewActivity } from "../collab-overview-data.js";
@@ -60,6 +61,7 @@ describe("the project overview", () => {
   let host: HTMLDivElement;
   beforeEach(() => {
     clearOverviewCache();
+    pruneBoardCaches(() => true);
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -70,15 +72,104 @@ describe("the project overview", () => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
   });
-  async function render(selectedProject = project) {
+  async function render(selectedProject = project, account = "") {
     await act(async () => root.render(<I18nProvider language="zh-CN"><CollabOverview
-      config={config} project={selectedProject} members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
+      config={config} cache={boardCache(account, selectedProject.id)} project={selectedProject} members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
   }
   async function click(label: string) {
     const button = [...host.querySelectorAll("button")].find((candidate) => candidate.textContent?.includes(label));
     expect(button).toBeDefined();
     await act(async () => { button!.click(); });
   }
+
+  it("renders stale content synchronously, rechecks the list and replaces only changed details", async () => {
+    const first = makeTopic();
+    const second = { ...first, id: "second", topic_name: "第二个事项" };
+    const updated = { ...second, topic_name: "变更后", update_time: timestamp(new Date(), 15) };
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ topics: [first, second], total: 2 }))
+      .mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(second));
+    await render();
+    await act(async () => root.render(null));
+    const later = Date.now() + 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    let resolve!: (response: Response) => void;
+    fetcher.mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
+      .mockResolvedValueOnce(Response.json(updated));
+    await render();
+    expect(host.textContent).toContain(second.topic_name);
+    expect(host.textContent).not.toContain("加载中");
+    await act(async () => resolve(Response.json({ topics: [first, updated], total: 2 })));
+    expect(host.textContent).toContain(updated.topic_name);
+    expect(host.textContent).not.toContain(second.topic_name);
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    await act(async () => root.render(null));
+    fetcher.mockResolvedValueOnce(Response.json({ topics: [], total: 0 }));
+    await render();
+    expect(host.textContent).toBe(emptyOverview);
+  });
+
+  it("joins a request that continued across a tab switch and bypasses partial results on retry", async () => {
+    const topic = makeTopic();
+    let resolve!: (response: Response) => void;
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
+      .mockResolvedValueOnce(Response.json(topic));
+    await render();
+    await act(async () => root.render(null));
+    await render();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await act(async () => resolve(Response.json({ topics: [topic], total: 1 })));
+    expect(host.textContent).toContain("部分事项未能读取");
+    await click("重试");
+    expect(host.textContent).toContain(topic.topic_name);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it("restores the visible summary after a restart without persisting sources or full details", async () => {
+    const topic = { ...makeTopic(), topic_description: "private-description",
+      sources: [{ quote: "private-quote", content: "private-turn" }] };
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
+      .mockResolvedValueOnce(Response.json(topic)).mockRejectedValue(new Error("offline"));
+    await render(project, "one");
+    await act(async () => root.render(null));
+    clearOverviewCache();
+    const cache = boardCache("one", project.id);
+    expect(JSON.stringify(cache.read("overview", (raw) => raw))).not.toContain("private-");
+    await render(project, "one");
+    expect(host.textContent).toContain(topic.topic_name);
+    expect(host.textContent).toContain("上线验证完成");
+    expect(host.querySelector("[data-cell]")).toBeTruthy();
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await act(async () => root.render(null));
+    await render(project, "two");
+    expect(host.textContent).not.toContain(topic.topic_name);
+  });
+
+  it("keeps a complete board during partial refresh and never restores a revoked project", async () => {
+    const topic = makeTopic();
+    const changed = { ...topic, update_time: timestamp(new Date(), 16) };
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
+      .mockResolvedValueOnce(Response.json(topic))
+      .mockResolvedValueOnce(Response.json({ topics: [changed], total: 1 }))
+      .mockRejectedValueOnce(new Error("offline"));
+    await render(project, "member");
+    await act(async () => root.render(null));
+    await render(project, "member");
+    expect(host.textContent).toContain(topic.topic_name);
+    expect(host.textContent).toContain("部分事项未能读取");
+    let resolve!: (value: Response) => void;
+    fetcher.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    await click("重试");
+    await act(async () => root.render(null));
+    pruneBoardCaches((id) => id === project.id);
+    await act(async () => resolve(Response.json({ topics: [], total: 0 })));
+    expect(boardCache("member", project.id).read("overview", (raw) => raw)).toBeUndefined();
+  });
 
   it("loads the overview, paginates topics, and reads messages for titled sources", async () => {
     const first = makeTopic();

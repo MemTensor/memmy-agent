@@ -2,11 +2,13 @@ import type { RuntimeConfig } from "@memmy/local-api-contracts";
 import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Repeat2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createProjectMemoryReader, MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemorySource, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
+import { boardCache, lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
+import { removeCollabProject } from "../app/collab-projects-store.js";
 import { Button } from "../components/button.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { memberColor } from "./collab-member-color.js";
 import { CollabSourceConversation, CollabSourceReader, firstQuestion, isToolOutput, type SourceReference } from "./collab-source-conversation.js";
-import { activityDay, activityDays, loadOverview, newestFirst, overviewActivity, readOverviewCache, type ActivityKind } from "./collab-overview-data.js";
+import { activityDay, activityDays, newestFirst, overviewActivity, readOverviewCache, readPreview, refreshOverview, type ActivityKind, type OverviewResult } from "./collab-overview-data.js";
 import styles from "./collab-overview.module.css";
 import boardStyles from "./collab-page.module.css";
 
@@ -74,7 +76,8 @@ function LoadState({ failed, retry, partial = false }: { failed?: boolean; retry
   </div>;
 }
 
-export function CollabOverview({ config, project, members }: {
+export function CollabOverview({ config, project, members, cache = boardCache("", project.id) }: {
+  cache?: BoardCache;
   config: RuntimeConfig;
   project: { id: string; createdAt: string | null };
   members: readonly Member[];
@@ -84,12 +87,30 @@ export function CollabOverview({ config, project, members }: {
   const reader = useMemo(() => createProjectMemoryReader(config, project.id), [config, project.id]);
   const [now] = useState(() => new Date());
   const { createdDay, windowDays, days: defaultDays } = useMemo(() => activityDays(now, project.createdAt), [now, project.createdAt]);
-  const read = useMemo(() => (signal: AbortSignal) => {
-    const cached = readOverviewCache(project.id);
-    return cached ? Promise.resolve(cached) : loadOverview(reader, project.id, windowDays[0]!, signal);
-  }, [reader, project.id, windowDays]);
-  const result = useRead(read);
-  const activity = useMemo(() => overviewActivity(result.data?.topics ?? [], windowDays), [result.data, windowDays]);
+  const [attempt, retry] = useState(0);
+  const [state, setState] = useState<{ cache: BoardCache; data?: OverviewResult; failed?: boolean; partial?: boolean }>();
+  const current = state?.cache === cache ? state : undefined;
+  const loaded = current?.data ?? readOverviewCache(cache);
+  const preview = useMemo(() => loaded ? undefined : readPreview(cache, windowDays), [cache, windowDays, loaded]);
+  const result = { data: loaded ?? preview, failed: current?.failed, retry: () => retry((n) => n + 1) };
+  useEffect(() => {
+    let active = true;
+    void refreshOverview(cache, reader, project.id, windowDays).then((data) => {
+      if (!active || cache.controller.signal.aborted) return;
+      // A failed page must not replace the last complete board with a shorter list.
+      if (data.partial && (readOverviewCache(cache) || readPreview(cache, windowDays))) {
+        setState({ cache, partial: true });
+      } else {
+        setState({ cache, data });
+      }
+    }, (error) => {
+      if (cache.controller.signal.aborted) return;
+      if (lostProjectAccess(error)) removeCollabProject(project.id);
+      else if (active) setState((before) => ({ cache, data: before?.cache === cache ? before.data : undefined, failed: true }));
+    });
+    return () => { active = false; };
+  }, [cache, reader, project.id, windowDays, attempt]);
+  const activity = useMemo(() => preview?.activity ?? overviewActivity(loaded?.topics ?? [], windowDays), [loaded, preview, windowDays]);
   // Imported activity can predate the project; keep its original day without expanding an otherwise short calendar.
   const { firstActiveDay } = activity;
   const days = firstActiveDay && firstActiveDay < defaultDays[0]!
@@ -125,10 +146,10 @@ export function CollabOverview({ config, project, members }: {
   </div>;
   if (view.kind === "detail") return <div className={styles.overview}>{back(view.from)}
     <TopicDetail key={view.id} id={view.id} reader={reader} roster={roster}
-      initialTopic={readOverviewCache(project.id)?.topics.find((topic) => topic.id === view.id)} />
+      initialTopic={loaded?.topics.find((topic) => topic.id === view.id)} />
   </div>;
 
-  if (result.data && !result.data.unbound && !result.data.partial && result.data.total === 0) {
+  if (result.data && !result.data.unbound && !result.data.partial && !current?.partial && result.data.total === 0) {
     return <div className={`${boardStyles.guide} ${boardStyles.guideBare}`}>
       <p className={boardStyles.guideEmptyLine}>{t("collab.overview.empty")}</p>
     </div>;
@@ -148,7 +169,7 @@ export function CollabOverview({ config, project, members }: {
         </button> : null}
       </div>
       {!result.data ? <LoadState failed={result.failed} retry={result.retry} /> : null}
-      {result.data?.partial ? <LoadState failed partial retry={result.retry} /> : null}
+      {result.data?.partial || current?.partial ? <LoadState failed partial retry={result.retry} /> : null}
       {result.data?.unbound ? <div className={styles.empty}>
         <strong>{t("collab.overview.unboundTitle")}</strong>{t("collab.overview.unbound")}
       </div> : null}

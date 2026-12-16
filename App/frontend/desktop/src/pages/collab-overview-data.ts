@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
 import { MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryTopic, type ProjectMemoryReader } from "../api/project-memory-reader.js";
 
 const DAY_MS = 86_400_000;
@@ -19,23 +21,49 @@ export function activityDays(now: Date, createdAt: string | null) {
 
 // Browsers cap same-origin HTTP/1.1 connections at six, so this is as wide as the detail reads can go.
 const DETAIL_CONCURRENCY = 6;
-const CACHE_TTL_MS = 30_000;
-
 export interface OverviewResult { topics: MemoryTopic[]; total: number; partial: boolean; unbound: boolean }
 
-const cache = new Map<string, { at: number; data: OverviewResult }>();
-
-/** A recent result for this project, so reopening the overview does not repeat a dozen cloud round trips. */
-export function readOverviewCache(projectId: string) {
-  const hit = cache.get(projectId);
-  return hit && Date.now() - hit.at < CACHE_TTL_MS ? hit.data : undefined;
+interface OverviewCache {
+  data?: OverviewResult;
+  pending?: Promise<OverviewResult>;
+  firstDay?: string;
 }
+let overviews = new WeakMap<BoardCache, OverviewCache>();
 
 export function clearOverviewCache() {
-  cache.clear();
+  overviews = new WeakMap();
 }
 
-export async function loadOverview(reader: ProjectMemoryReader, projectId: string, firstDay: string, signal: AbortSignal) {
+export function readOverviewCache(cache: BoardCache) {
+  return overviews.get(cache)?.data;
+}
+
+// A tab can leave and rejoin a read. Only losing the project cancels it.
+export function refreshOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: string, days: string[]) {
+  let entry = overviews.get(cache);
+  if (!entry) {
+    entry = {};
+    overviews.set(cache, entry);
+  }
+  if (entry.pending) return entry.pending;
+  const { signal } = cache.controller;
+  const previous = entry.data;
+  entry.pending = loadOverview(reader, projectId, days[0]!, signal, previous).then((next) => {
+    signal.throwIfAborted();
+    if (!next.partial) {
+      entry.data = next;
+      if (next.unbound) cache.write("overview");
+      else if (cache.persistent && (next !== previous || days[0] !== entry.firstDay)) savePreview(cache, next, days);
+      entry.firstDay = days[0];
+    }
+    return next;
+  }).finally(() => { entry.pending = undefined; });
+  return entry.pending;
+}
+
+export async function loadOverview(reader: ProjectMemoryReader, projectId: string, firstDay: string, signal: AbortSignal,
+  previous?: OverviewResult) {
+  const known = new Map(previous?.topics.map((topic) => [topic.id, topic]));
   const topics: MemoryTopic[] = [];
   const seen = new Set<string>();
   let total = 0;
@@ -47,7 +75,7 @@ export async function loadOverview(reader: ProjectMemoryReader, projectId: strin
     try {
       result = await reader.list(page, signal);
     } catch (error) {
-      if (page === 1 || signal.aborted) throw error;
+      if (page === 1 || signal.aborted || lostProjectAccess(error)) throw error;
       partial = true;
       break;
     }
@@ -66,21 +94,32 @@ export async function loadOverview(reader: ProjectMemoryReader, projectId: strin
       seen.add(topic.id);
       return true;
     });
-    for (let start = 0; start < pending.length; start += DETAIL_CONCURRENCY) {
+    // Always re-list, including subsequent pages, so deletions and moves across pages are reflected.
+    const changed = pending.filter((topic) => {
+      const saved = known.get(topic.id);
+      return !saved || !Number.isFinite(time(topic.update_time)) || saved.update_time !== topic.update_time;
+    });
+    const fetched = new Map<string, MemoryTopic>();
+    for (let start = 0; start < changed.length; start += DETAIL_CONCURRENCY) {
       signal.throwIfAborted();
-      const details = await Promise.allSettled(pending.slice(start, start + DETAIL_CONCURRENCY).map((topic) => reader.detail(topic.id, signal)));
+      const details = await Promise.allSettled(changed.slice(start, start + DETAIL_CONCURRENCY).map((topic) => reader.detail(topic.id, signal)));
       signal.throwIfAborted();
       for (const detail of details) {
-        if (detail.status === "fulfilled") topics.push(detail.value);
+        if (detail.status === "fulfilled") fetched.set(detail.value.id, detail.value);
+        else if (lostProjectAccess(detail.reason, false)) throw detail.reason;
         else partial = true;
       }
+    }
+    for (const topic of pending) {
+      const value = fetched.get(topic.id) ?? known.get(topic.id);
+      if (value) topics.push(value);
     }
     if (!result.topics.length || recent.length < result.topics.length || total <= page * MEMORY_TOPIC_PAGE_SIZE) break;
   }
   if (unbound) return { topics: [], total: 0, partial: false, unbound: true };
-  const result = { topics, total, partial, unbound: false };
-  cache.set(projectId, { at: Date.now(), data: result });
-  return result;
+  if (previous && !partial && !previous.unbound && previous.total === total && previous.topics.length === topics.length
+    && topics.every((topic, i) => topic === previous.topics[i])) return previous;
+  return { topics, total, partial, unbound: false };
 }
 
 const rank = { rewrite: 0, decision: 1, progress: 2, experience: 3 };
@@ -102,7 +141,19 @@ export interface ActivityFeedRow {
   more: number;
 }
 
+// Rendering the same board and persisting its summary share one computation per calendar window.
+const activityByTopics = new WeakMap<MemoryTopic[], { window: string; value: ReturnType<typeof computeActivity> }>();
+
 export function overviewActivity(topics: MemoryTopic[], days: string[]) {
+  const window = days.join();
+  const cached = activityByTopics.get(topics);
+  if (cached && cached.window === window) return cached.value;
+  const value = computeActivity(topics, days);
+  activityByTopics.set(topics, { window, value });
+  return value;
+}
+
+function computeActivity(topics: MemoryTopic[], days: string[]) {
   const daySet = new Set(days);
   const week = new Set(days.slice(-7));
   const lanes: ActivityLane[] = [];
@@ -161,6 +212,47 @@ export function overviewActivity(topics: MemoryTopic[], days: string[]) {
     lanes: lanes.sort((a, b) => b.weekCount - a.weekCount || b.totalCount - a.totalCount
       || (time(b.topic.update_time) || 0) - (time(a.topic.update_time) || 0)).slice(0, 6),
     feed: feed.sort((a, b) => newestFirst(a.activity.entry, b.activity.entry)).slice(0, 5),
-    level: (n: number) => n ? (quartiles.findIndex((q) => n <= q) + 1 || 4) : 0
+    quartiles,
+    level: activityLevel(quartiles)
   };
+}
+
+function activityLevel(quartiles: number[]) {
+  return (n: number) => n ? (quartiles.findIndex((q) => n <= q) + 1 || 4) : 0;
+}
+
+// Persist only the visible board. In particular, topic details, quotes and source messages
+// stay out of storage and a restored preview can never satisfy a detail request.
+const label = z.object({ id: z.string(), topic_name: z.string() });
+const line = z.object({ content: z.string(), time: z.string(), user_ids: z.array(z.string()), reason: z.string() });
+const item = z.object({
+  kind: z.enum(["progress", "rewrite", "decision", "experience"]),
+  entry: line, previous: line.optional()
+});
+const preview = z.object({
+  total: z.number(), quartiles: z.array(z.number()), firstActiveDay: z.string().optional(),
+  lanes: z.array(z.object({
+    topic: label, latest: z.object({ content: z.string() }).optional(), people: z.array(z.string()),
+    days: z.array(z.tuple([z.string(), z.object({ count: z.number(), userCount: z.number(), top: z.array(item) })]))
+  })),
+  feed: z.array(z.object({ day: z.string(), topic: label, activity: item, more: z.number() }))
+});
+
+function savePreview(cache: BoardCache, data: OverviewResult, days: string[]) {
+  const activity = overviewActivity(data.topics, days);
+  const snapshot = preview.safeParse({ ...activity, total: data.total,
+    lanes: activity.lanes.map((lane) => ({ ...lane, days: [...lane.days] })) });
+  cache.write("overview", snapshot.data);
+}
+
+export function readPreview(cache: BoardCache, days: string[]) {
+  return cache.read("overview", (raw) => {
+    const saved = preview.parse(raw);
+    const lanes = saved.lanes.map((lane) => ({ ...lane, days: new Map(lane.days.filter(([day]) => days.includes(day))) }))
+      .filter((lane) => lane.days.size);
+    const feed = saved.feed.filter((row) => days.includes(row.day));
+    const firstActiveDay = saved.firstActiveDay && days.includes(saved.firstActiveDay) ? saved.firstActiveDay : undefined;
+    return { total: saved.total, partial: false, unbound: false,
+      activity: { lanes, feed, firstActiveDay, level: activityLevel(saved.quartiles) } };
+  });
 }

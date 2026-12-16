@@ -2,6 +2,8 @@ import { ArrowUpRight, BookOpen, ChevronDown, ChevronRight, ChevronsDownUp, Chev
 import { memo, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
+  cachedMembersSchema,
+  cachedTaskPageSchema,
   createHttpCollabClient,
   DEFAULT_SESSIONS_PER_MEMBER,
   type AddedAgent,
@@ -21,6 +23,7 @@ import {
   type LocalAgentSession,
   type LocalSessionGroup
 } from "../api/collab-client.js";
+import { boardCache, lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
 import { syncLinkedProjectMemory } from "../api/project-memory-links.js";
 import {
   addCollabProject,
@@ -488,6 +491,7 @@ function sessionSignature(session: CollabProjectSession): string {
     session.source,
     String(session.turnCount),
     session.lastActiveAt ?? "",
+    session.conversationId ?? "",
     session.link,
     session.shareText
   ].join("\u0000");
@@ -519,6 +523,25 @@ function sameSessionPage(current: CollabSessionPage | null, next: CollabSessionP
     if (!left || !right || sessionSignature(left) !== sessionSignature(right)) return false;
   }
   return true;
+}
+
+function cachedPage(cache: BoardCache | undefined, project: CollabProject | null): CollabSessionPage | null {
+  if (!cache || !project) return null;
+  if (cache.page) return cache.page;
+  const saved = cache.read("tasks", (raw) => cachedTaskPageSchema.parse(raw));
+  if (!saved || saved.sessions.some((row) => row.projectId !== project.id)) return null;
+  return { ...saved, project };
+}
+
+function savePage(cache: BoardCache, page: CollabSessionPage) {
+  if (cache.controller.signal.aborted || sameSessionPage(cache.page ?? null, page)) return;
+  cache.page = page;
+  if (!cache.persistent) return;
+  // Keep task cards only, never project instructions, search results, or conversation turns.
+  const { project: _project, sessions, ...counts } = page;
+  cache.write("tasks", { ...counts, sessions: sessions.map((row) => ({
+    ...row, lastQuestion: readableSummary(row.lastQuestion).slice(0, 240)
+  })) });
 }
 
 /** Upload progress works the same way: when the four numbers are unchanged the progress bar need not be redrawn. */
@@ -579,7 +602,9 @@ export function CollabPage() {
   const projects = appState?.state.agent.projects ?? NO_PROJECTS;
   const tasks = appState?.state.agent.tasks ?? NO_TASKS;
   /** API Key mode has no cloud account: the board shows only local projects and tasks, does not read the shared list, and shows no members or sharing entry. */
-  const collabEnabled = collabEnabledFor(appState?.state.bootstrap?.app.userMode);
+  const collabEnabled = collabEnabledFor(appState?.state.bootstrap?.app.userMode)
+    && (!appState?.state.account || !!appState.state.account.userId);
+  const account = appState?.state.account?.userId ?? "";
   // The dispatch reference is stable, so passing it down as a prop does not drop the memo.
   const dispatch = appState?.dispatch ?? null;
   // The latest agent state is read through a ref: putting it in the dependencies would replace the callback every time and make the board redraw with every streaming output in the background.
@@ -631,6 +656,8 @@ export function CollabPage() {
   }, [dispatch]);
   return (
     <CollabBoard
+      key={account}
+      account={account}
       dispatch={dispatch}
       projects={projects}
       tasks={tasks}
@@ -646,6 +673,7 @@ export function CollabPage() {
  * the sessions come from the cloud and the list also carries members and references.
  */
 const CollabBoard = memo(function CollabBoard(props: {
+  account: string;
   dispatch: AppStateContextValue["dispatch"] | null;
   projects: MemmyAgentProject[];
   tasks: AgentTaskView[];
@@ -664,6 +692,18 @@ const CollabBoard = memo(function CollabBoard(props: {
   /** Guide: the demo is pinned on this project right now, so the project name, the reader panel and project settings all give way to it. */
   const demoGuide = useSyncExternalStore(subscribeDemoGuide, getDemoGuideState, getDemoGuideState);
   const demoInvitePending = useSyncExternalStore(subscribeDemoGuideInvite, demoGuideInvitePending, demoGuideInvitePending);
+  // The board belongs to a project on this computer. Sharing only adds a cloud record to it.
+  const project = projects.find((candidate) => candidate.id === snapshot.selectedId)
+    ?? projects[0]
+    ?? null;
+  useEffect(() => {
+    // A reload, or a project opened from a link, has no selection yet: the first project keeps the board usable.
+    if (project && snapshot.selectedId !== project.id) selectCollabProject(project.id);
+  }, [project, snapshot.selectedId]);
+  // In local mode the shared list is not loaded: even if the record of a previous sign-in is still in memory, it is ignored here.
+  const shared = collabEnabled ? sharedProjectFor(snapshot.projects, project?.id) : null;
+  const sharedId = shared?.id ?? null;
+  const cache = sharedId ? boardCache(props.account, sharedId) : undefined;
   const [page, setPage] = useState<CollabSessionPage | null>(null);
   /**
    * How many tasks each member can share within one project, sent down by the cloud with the list (`collab.limits.sessions-per-member`, 100 by default).
@@ -761,6 +801,9 @@ const CollabBoard = memo(function CollabBoard(props: {
   const [removedSessionIds, setRemovedSessionIds] = useState<ReadonlySet<string>>(new Set());
   /** Responses requested before a deletion settled may still contain rows and counts from before the deletion. */
   const sessionListRevision = useRef(0);
+  // A poll or a post-upload refresh can finish before the initial list.
+  const listSequence = useRef(0);
+  const lastApplied = useRef(0);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   /** Upload progress of a queued association; the list grows while it runs. */
   const [progress, setProgress] = useState<CollabSyncProgress | null>(null);
@@ -809,13 +852,23 @@ const CollabBoard = memo(function CollabBoard(props: {
    * Write back one page of the list. Polling, manual refresh and re-reading after an upload all go through here: when the content matches what is on screen the original object is kept,
    * so React bails out of rendering midway and the shared store is not touched either (otherwise the sidebar would redraw as well).
    */
-  const applyPage = useCallback((next: CollabSessionPage) => {
+  const applyPage = useCallback((next: CollabSessionPage, sequence: number) => {
+    if (!cache || cache.controller.signal.aborted || next.project.id !== sharedId) return;
+    if (sequence <= lastApplied.current) return;
+    lastApplied.current = sequence;
+    if (!query) savePage(cache, next);
     setPage((current) => (sameSessionPage(current, next) ? current : next));
     // A bounded poll can reread the first window after more members have already been loaded.
     const membersLoaded = next.membersLoaded;
     if (typeof membersLoaded === "number") setLoadedMembers((current) => Math.max(current, membersLoaded));
     replaceCollabProject(next.project);
-  }, []);
+  }, [cache, sharedId, query]);
+
+  const checkAccess = useCallback((cause: unknown) => {
+    if (cache && !cache.controller.signal.aborted && sharedId && lostProjectAccess(cause)) {
+      removeCollabProject(sharedId);
+    }
+  }, [cache, sharedId]);
 
   useEffect(() => {
     if (collab && collabEnabled) void loadCollabProjects(collab);
@@ -836,17 +889,6 @@ const CollabBoard = memo(function CollabBoard(props: {
     return () => clearTimeout(timer);
   }, [notice]);
 
-  // The board belongs to a project on this computer. Sharing only adds a cloud record to it.
-  const project = projects.find((candidate) => candidate.id === snapshot.selectedId)
-    ?? projects[0]
-    ?? null;
-  useEffect(() => {
-    // A reload, or a project opened from a link, has no selection yet: the first project keeps the board usable.
-    if (project && snapshot.selectedId !== project.id) selectCollabProject(project.id);
-  }, [project, snapshot.selectedId]);
-  // In local mode the shared list is not loaded: even if the record of a previous sign-in is still in memory, it is ignored here.
-  const shared = collabEnabled ? sharedProjectFor(snapshot.projects, project?.id) : null;
-  const sharedId = shared?.id ?? null;
   const sessionDeletion = sharedId ? sessionDeletions.get(sharedId) : undefined;
   const sessionViewRef = useRef({ sharedId, query });
   sessionViewRef.current = { sharedId, query };
@@ -1074,6 +1116,17 @@ const CollabBoard = memo(function CollabBoard(props: {
     setKnowledge(await collab.removeKnowledge(sharedId, baseId));
   }
 
+  // Restore before paint on project changes and when leaving search. A refresh never clears a visible page.
+  useLayoutEffect(() => {
+    if (query) {
+      setPage((current) => current?.project.id === sharedId ? current : null);
+      return;
+    }
+    const restored = cachedPage(cache, shared);
+    if (restored && cache) cache.page = restored;
+    setPage(restored);
+  }, [cache, sharedId, query]);
+
   // Read the first member window: fifty members with five rows each. Paging is by member, so opening the board never
   // pulls every task of the project; more members and more rows are asked for on demand.
   useEffect(() => {
@@ -1082,8 +1135,6 @@ const CollabBoard = memo(function CollabBoard(props: {
       return;
     }
     let cancelled = false;
-    const first = !query;
-    if (first) setPage(null);
     const load = async () => {
       try {
         // The list is read first: waiting for an upload that may be queued behind other work is what made the
@@ -1096,20 +1147,24 @@ const CollabBoard = memo(function CollabBoard(props: {
             .catch(() => undefined);
         }
         const revision = sessionListRevision.current;
+        const sequence = ++listSequence.current;
         const result = await collab.listSessions(sharedId, {
           ...(query ? { query } : { members: MEMBER_WINDOW_ROWS, perMember: MEMBER_GROUP_ROWS })
         });
         if (cancelled || revision !== sessionListRevision.current) return;
-        applyPage(result);
+        applyPage(result, sequence);
       } catch (cause) {
-        if (!cancelled) showToast(messageOf(cause));
+        if (!cancelled) {
+          checkAccess(cause);
+          showToast(messageOf(cause));
+        }
       }
     };
     void load();
     return () => {
       cancelled = true;
     };
-  }, [applyPage, collab, sharedId, query, showToast]);
+  }, [applyPage, collab, sharedId, query, showToast, checkAccess]);
 
   /**
    * Called once the background upload of this project's own tasks finishes, so a task finished moments ago shows
@@ -1122,17 +1177,24 @@ const CollabBoard = memo(function CollabBoard(props: {
     const view = sessionViewRef.current;
     if (!collab || projectId !== view.sharedId) return;
     const revision = sessionListRevision.current;
+    const sequence = ++listSequence.current;
     try {
       const result = await collab.listSessions(projectId, {
         ...(view.query ? { query: view.query } : { members: polledMembers(loadedMembersRef.current), perMember: MEMBER_GROUP_ROWS })
       });
       if (projectId === sessionViewRef.current.sharedId && view.query === sessionViewRef.current.query
-        && revision === sessionListRevision.current) applyPage(result);
-    } catch {
-      // A failed refresh keeps the last list; the next poll retries.
+        && revision === sessionListRevision.current) applyPage(result, sequence);
+    } catch (cause) {
+      checkAccess(cause);
     }
-  }, [applyPage, collab]);
+  }, [applyPage, collab, checkAccess]);
   refreshAfterUploadRef.current = () => { if (sharedId) void refreshSessions(sharedId); };
+
+  const previousOverview = useRef<string | null>(null);
+  useEffect(() => {
+    if (sharedId && previousOverview.current === sharedId && !showingOverview) void refreshSessions(sharedId);
+    previousOverview.current = showingOverview ? sharedId : null;
+  }, [sharedId, showingOverview, refreshSessions]);
 
   // The local progress counter can advance while a cloud list request is still loading.
   useEffect(() => {
@@ -1148,15 +1210,16 @@ const CollabBoard = memo(function CollabBoard(props: {
     const readList = async () => {
       const request = ++listRequest;
       const revision = sessionListRevision.current;
+      const sequence = ++listSequence.current;
       listLoading = true;
       lastListRead = Date.now();
       try {
         const result = await collab.listSessions(sharedId, {
           ...(query ? { query } : { members: polledMembers(loadedMembersRef.current), perMember: MEMBER_GROUP_ROWS })
         });
-        if (!cancelled && request === listRequest && revision === sessionListRevision.current) applyPage(result);
-      } catch {
-        // Keep the list on screen until the next read succeeds.
+        if (!cancelled && request === listRequest && revision === sessionListRevision.current) applyPage(result, sequence);
+      } catch (cause) {
+        if (!cancelled) checkAccess(cause);
       } finally {
         if (request === listRequest) listLoading = false;
       }
@@ -1201,22 +1264,22 @@ const CollabBoard = memo(function CollabBoard(props: {
       document.removeEventListener("visibilitychange", refreshNow);
       if (timer) clearTimeout(timer);
     };
-  }, [applyPage, collab, sharedId, query, pollKey]);
+  }, [applyPage, collab, sharedId, query, pollKey, checkAccess]);
 
   // Start counting badges from scratch when the project changes, without carrying the pending count and members of the previous project over.
-  useEffect(() => {
+  useLayoutEffect(() => {
     setPendingRequests(0);
-    setBoardMembers([]);
+    setBoardMembers(cache?.members ?? cache?.read("members", (raw) => cachedMembersSchema.parse(raw)) ?? []);
     // Another project starts from the first window again: the extra members, per-section rows and expansion state
     // all belong to the board that was open before.
     setExtraMembers(EMPTY_EXTRA_MEMBERS);
-    setLoadedMembers(0);
+    setLoadedMembers(cache?.page?.membersLoaded ?? 0);
     setLoadingMembers(false);
     setSectionRows(NO_SESSIONS);
     setLoadingSections(new Set());
     setRevealedRows(new Map());
     setCollapsedGroups(new Set());
-  }, [sharedId]);
+  }, [cache]);
 
   // A project created before project memory existed has no memory space. Opening its board asks the cloud to build
   // one in the background; nothing on the board waits for it, and a failure stays silent until the next entry.
@@ -1244,12 +1307,16 @@ const CollabBoard = memo(function CollabBoard(props: {
         if (cancelled) return;
         setPendingRequests(view.canManage ? view.requests.length : 0);
         // Member list and badge read back in the same request: the board uses them to keep a row for people without tasks.
+        if (cache && (!cache.members || !sameMembers(cache.members, view.members))) {
+          cache.members = view.members;
+          cache.write("members", view.members.map(({ userId, name, mine, acceptAssist }) => ({ userId, name, mine, acceptAssist })));
+        }
         setBoardMembers((current) => (sameMembers(current, view.members) ? current : view.members));
         // Owners and admins still poll the join-request badge. Ordinary members only need ongoing roster reads
         // on older backends: current backends include receivers in every project view, including session polls.
         if (!view.canManage && view.project?.assistReceivers !== undefined) return;
-      } catch {
-        // The cloud is temporarily unavailable: try again on the next round and keep the previous badge result.
+      } catch (cause) {
+        if (!cancelled) checkAccess(cause);
       }
       if (!cancelled) timer = setTimeout(() => void tick(), MEMBER_REQUESTS_POLL_MS);
     };
@@ -1259,7 +1326,7 @@ const CollabBoard = memo(function CollabBoard(props: {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [collab, sharedId, membersOpen]);
+  }, [collab, sharedId, membersOpen, cache, checkAccess]);
 
   /** Read the assists of the project once; when the content is unchanged nothing is written and the board does not redraw with the poll. */
   const refreshAssists = useCallback(async () => {
@@ -1932,7 +1999,7 @@ const CollabBoard = memo(function CollabBoard(props: {
         setRemovedSessionIds((current) => new Set([...current, ...removed]));
         setSectionRows(remaining);
         setExtraMembers((current) => ({ ...current, sessions: remaining(current.sessions) }));
-        setPage((current) => {
+        const withoutRemoved = (current: CollabSessionPage | null) => {
           if (!current || current.project.id !== sharedId) return current;
           const sessions = remaining(current.sessions);
           const count = memberId ? current.memberCounts?.[memberId] : undefined;
@@ -1940,7 +2007,12 @@ const CollabBoard = memo(function CollabBoard(props: {
             ? { ...current.memberCounts, [memberId]: Math.max(0, Math.min(count, memberTotal - removed.size)) }
             : current.memberCounts;
           return { ...current, sessions, total: sessions.length, memberCounts };
-        });
+        };
+        setPage(withoutRemoved);
+        if (cache) {
+          const cleaned = withoutRemoved(cachedPage(cache, shared));
+          if (cleaned) savePage(cache, cleaned);
+        }
       }
       if (sessionViewRef.current.sharedId === sharedId) {
         if (single) showToast(result.failed[0]?.message ?? t("collab.session.deleted"));
@@ -2196,7 +2268,7 @@ const CollabBoard = memo(function CollabBoard(props: {
                 </div> : null}
                 {hasOverview && shared && runtimeConfig ? <div className={styles.overviewPanel} role="tabpanel" id={`${boardTabsId}-overview-panel`}
                   aria-labelledby={`${boardTabsId}-overview`} hidden={!showingOverview}>
-                  {showingOverview ? <CollabOverview key={shared.id} config={runtimeConfig} project={shared} members={boardMembers} /> : null}
+                  {showingOverview ? <CollabOverview key={shared.id} cache={cache} config={runtimeConfig} project={shared} members={boardMembers} /> : null}
                 </div> : null}
 
                 {shared ? (

@@ -318,6 +318,11 @@ const MemberSchema = z.object({
   /** True on the demo member's row, which the member list marks as official without trusting any userId or nickname. */
   demo: z.boolean().nullish().transform((value) => value ?? false)
 });
+// Restore only the first list window. Project metadata always comes from the current membership.
+export const cachedTaskPageSchema = ProjectSessionsResponseSchema.omit({ project: true, limits: true })
+  .extend({ total: z.number(), sessionsPerMember: z.number() });
+export const cachedMembersSchema = z.array(MemberSchema.pick({ userId: true, name: true, mine: true, acceptAssist: true }));
+
 const JoinRequestSchema = z.object({
   userId: z.string(),
   name: z.string(),
