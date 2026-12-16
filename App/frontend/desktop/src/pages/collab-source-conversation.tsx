@@ -173,7 +173,7 @@ export function CollabSourceConversation({ messages, reference, fallback, ...rea
     if (selected >= 0) selectedRef.current?.scrollIntoView?.({ block: "center", behavior: "instant" });
   }, [selected]);
 
-  const limit = messages && messages.length >= 50 ? <span>{t("collab.overview.sourceLimit")}</span> : null;
+  const limit = messages && messages.length >= 200 ? <span>{t("collab.overview.sourceLimit")}</span> : null;
   return <CollabSourceReader {...reader} footer={limit || undefined}>
     {!messages?.length ? fallback : <>
       {reference && selected < 0 ? <p className={styles.sourceNote} role="status">{t("collab.overview.sourceReferenceMissing")}</p> : null}

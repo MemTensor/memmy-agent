@@ -1314,6 +1314,12 @@ export class MemoryService {
     return { ...turn, source: this.requireSession(turn.sessionId).source };
   }
 
+  desktopTaskId(sessionId: string): string | null {
+    const session = this.repos.runtime.getSession(sessionId);
+    const key = session?.hostSessionKey;
+    return session?.source === "memmy-agent" && key?.startsWith("websocket:") ? key.slice("websocket:".length) : null;
+  }
+
   storedSessionForProjectMemory(sessionId?: string): Pick<SessionRecord, "source" | "workspacePath"> | undefined {
     const session = sessionId ? this.repos.runtime.getSession(sessionId) : undefined;
     return session && { source: session.source, workspacePath: session.workspacePath };

@@ -67,6 +67,11 @@ export class ProjectMemoryService {
   private linkedSessionAccess?: LinkedSessionAccess;
   private readonly ready = new Map<string, Due>();
   private readonly workers = new Set<Promise<void>>();
+  private taskAccess?: (project: string, credential: string, session: Session) => Promise<boolean>;
+
+  setTaskAccess(check: NonNullable<ProjectMemoryService["taskAccess"]>) {
+    this.taskAccess = check;
+  }
 
   constructor(private db: DatabaseSync, private current: () => Account | null, private cloud: Pick<CloudClient, "projectMemory">, private localOnly = () => false) {
     this.scope = new ProjectMemoryScope(db);
@@ -234,13 +239,23 @@ export class ProjectMemoryService {
       .get(new Date().toISOString(), ...key)!;
     const messages = projectMessages(s, s.messages, { started: String(times.started), completed: String(times.completed) });
     if (!messages.length) return { submissions: [] };
-    const submissions = await Promise.all(ids.map(project_id => this.submit(a, s, project_id, {
-      project_ids: [project_id], submission_id: hash([s.source, s.conversation_id, s.submission_id, project_id]),
-      source: s.source, conversation_id: conversationId(s), messages, domains: s.domains
-    })));
+    const submissions = await Promise.all(ids.map(async project_id => {
+      if (!await this.canSubmitTask(a, project_id, s)) return null;
+      return this.submit(a, s, project_id, {
+        project_ids: [project_id], submission_id: hash([s.source, s.conversation_id, s.submission_id, project_id]),
+        source: s.source, conversation_id: conversationId(s), messages, domains: s.domains
+      });
+    }));
     if (this.current()?.id !== a.id) throw error("unauthorized", "Account changed");
     const visible = this.scope.projects(a.id, s, s.turn_id);
-    return { submissions: submissions.filter(row => visible.includes(String(row.project_id))) };
+    return { submissions: submissions.filter((row): row is Data => row !== null && visible.includes(String(row.project_id))) };
+  }
+
+  private canSubmitTask(account: Account, project: string, session: Session) {
+    if (this.taskAccess && (session.source === "memmy-agent" || session.source === "memmy")) {
+      return this.taskAccess(project, account.credential, session);
+    }
+    return true;
   }
 
   async addManual(a: Account, input: ManualProjectAdd) {
@@ -349,7 +364,7 @@ export class ProjectMemoryService {
     const submission = this.queueSubmission(a, project, {
       session: { source: session.source, conversation_id: session.conversation_id, turn_id: session.turn_id }, body
     });
-    return this.sendSubmission(a, project, submission);
+    return this.sendSubmission(a, project, submission, true);
   }
 
   private queueSubmission(a: Account, project: string, request: Submission): string {
@@ -372,7 +387,7 @@ export class ProjectMemoryService {
     return submission;
   }
 
-  private sendSubmission(a: Account, project: string, submission: string): Promise<Data> {
+  private sendSubmission(a: Account, project: string, submission: string, taskChecked = false): Promise<Data> {
     const key = [a.id, submission, project];
     const pendingKey = JSON.stringify(key);
     const pending = this.pending.get(pendingKey);
@@ -405,7 +420,12 @@ export class ProjectMemoryService {
     };
     const authorized = async () => {
       if (!link) {
-        if (this.scope.projects(a.id, session, session.turn_id).includes(project)) return true;
+        // Queued submissions may predate a mode change (or the introduction of sharing modes).
+        if ((taskChecked || await this.canSubmitTask(a, project, session))
+          && this.scope.projects(a.id, session, session.turn_id).includes(project)) {
+          taskChecked = false;
+          return true;
+        }
         this.db.prepare("UPDATE project_memory_submissions SET request=NULL,retry_at=NULL WHERE account=? AND submission=? AND project=?").run(...key);
         return false;
       }
@@ -465,7 +485,7 @@ export class ProjectMemoryService {
   }
 
   async conversation(a: Account, input: { project_id: string; conversation_id: string }) {
-    return this.request(a, "get/message", { ...input, message_limit_number: 50 });
+    return this.request(a, "get/message", { ...input, message_limit_number: 200 });
   }
 
   async detail(a: Account, type: "topics" | "status", id: string, project?: string) {
