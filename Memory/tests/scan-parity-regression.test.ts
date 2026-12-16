@@ -281,6 +281,32 @@ it.each(["stage", "prepare", "ingest", "failed", "missing"])("retains unavailabl
   expect(db.db.prepare("SELECT COUNT(*) AS count FROM memories WHERE deleted_at IS NULL").get()).toEqual({ count: 1 });
 });
 
+it("keeps initial scope when one source failed but the automatic job was interrupted during import", async () => {
+  const root = fixture.createTestRoot();
+  const service = stub();
+  const source = adapter(turn("recent", 10));
+  const first = create(root, service, [source]);
+  expect((await run(first, "fixture", "full")).error).toBeNull();
+  await first.dispose();
+
+  // Conversation progress was saved before skill sync failed. Another source was still importing.
+  const now = new Date().toISOString();
+  const store = await openMemoryAgentSourceScanStore(join(root, "scans", "interrupted.sqlite"), {
+    jobId: "interrupted", sourceId: "all", mode: "initial_subset", phase: "ingest", createdAt: now, updatedAt: now
+  });
+  store.saveRequestedMode(null);
+  store.saveSourceState({ sourceId: "fixture", mode: "initial_subset", phase: "failed",
+    messageCount: 2, resultCount: 1, errorCount: 1, updatedAt: now });
+  store.close();
+
+  const reader = vi.spyOn(source, "scan");
+  const resumed = create(root, service, [source]);
+  expect((await resumed.startScan({ sourceId: "all" })).jobId).toBe("interrupted");
+  await vi.waitFor(() => expect(resumed.scanStatus().running).toBe(false));
+  expect(resumed.scanStatus().error).toBeNull();
+  expect(reader.mock.calls[0]![0]).toMatchObject({ order: "recent_first", fullHistory: true });
+});
+
 it("does not restore a failed full scan when an automatic retry stops during detection", async () => {
   const root = fixture.createTestRoot();
   const source = adapter(Array.from({ length: 1001 }, (_, i) => turn(String(i).padStart(4, "0"), i)).flat());

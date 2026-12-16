@@ -14,10 +14,10 @@ export function withSessionFileStaging<T>(staging: SessionFileStaging, run: () =
   return sessionFileStaging.run(staging, run);
 }
 
-export function isUnavailableSessionFile(error: unknown, filename: string): error is NodeJS.ErrnoException {
+export function isUnavailableSessionFile(error: unknown, filename: string, skipPermissionErrors = sessionFileStaging.getStore() !== undefined): error is NodeJS.ErrnoException {
   if (!(error instanceof Error)) return false;
   const { code, path } = error as NodeJS.ErrnoException;
-  return path === filename && (code === "ENOENT" || code === "EACCES" || code === "EPERM");
+  return path === filename && (code === "ENOENT" || (skipPermissionErrors && (code === "EACCES" || code === "EPERM")));
 }
 
 async function unavailable(error: NodeJS.ErrnoException, sourceRoot: string) {
@@ -26,17 +26,17 @@ async function unavailable(error: NodeJS.ErrnoException, sourceRoot: string) {
   sessionFileStaging.getStore()?.unavailable(error);
 }
 
-export async function discoverSessionFile<T>(filename: string, inspect: () => Promise<T>, sourceRoot: string): Promise<T | undefined> {
+export async function discoverSessionFile<T>(filename: string, inspect: () => Promise<T>, sourceRoot: string, skipPermissionErrors?: boolean): Promise<T | undefined> {
   try {
     return await inspect();
   } catch (error) {
-    if (!isUnavailableSessionFile(error, filename)) throw error;
+    if (!isUnavailableSessionFile(error, filename, skipPermissionErrors)) throw error;
     await unavailable(error, sourceRoot);
     return undefined;
   }
 }
 
-export async function* readSessionFile<T>(filename: string, read: AsyncIterable<T>, sourceRoot: string): AsyncIterable<T> {
+export async function* readSessionFile<T>(filename: string, read: AsyncIterable<T>, sourceRoot: string, skipPermissionErrors?: boolean): AsyncIterable<T> {
   const staging = sessionFileStaging.getStore();
   let completed = false;
   let emitted = false;
@@ -48,7 +48,7 @@ export async function* readSessionFile<T>(filename: string, read: AsyncIterable<
     }
     completed = true;
   } catch (error) {
-    if (!isUnavailableSessionFile(error, filename) || (!staging && emitted)) throw error;
+    if (!isUnavailableSessionFile(error, filename, skipPermissionErrors) || (!staging && emitted)) throw error;
     await unavailable(error, sourceRoot);
   } finally {
     staging?.finish(completed);

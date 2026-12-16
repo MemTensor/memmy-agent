@@ -2,9 +2,9 @@ import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { discoverSessionFile } from "./session-file-io.js";
 
-export async function readDirectoryIfExists(path: string, root = path): Promise<Dirent[]> {
+export async function readDirectoryIfExists(path: string, root = path, skipPermissionErrors?: boolean): Promise<Dirent[]> {
   if (path !== root) {
-    return await discoverSessionFile(path, () => readdir(path, { withFileTypes: true }), root) ?? [];
+    return await discoverSessionFile(path, () => readdir(path, { withFileTypes: true }), root, skipPermissionErrors) ?? [];
   }
   try {
     return await readdir(path, { withFileTypes: true });

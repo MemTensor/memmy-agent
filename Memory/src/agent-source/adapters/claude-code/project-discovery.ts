@@ -33,14 +33,14 @@ export async function discoverClaudeCodeSessions(
     }
 
     const projectPath = join(options.root, projectEntry.name);
-    const files = await readDirectoryIfExists(projectPath, options.root);
+    const files = await readDirectoryIfExists(projectPath, options.root, true);
     for (const file of files) {
       if (!file.isFile() || !file.name.endsWith(".jsonl") || /\.jsonl\.bak-/u.test(file.name)) {
         continue;
       }
 
       const sessionFilePath = join(projectPath, file.name);
-      const fileStat = await discoverSessionFile(sessionFilePath, () => stat(sessionFilePath), options.root);
+      const fileStat = await discoverSessionFile(sessionFilePath, () => stat(sessionFilePath), options.root, true);
       if (fileStat) sessionFiles.push({ projectName: projectEntry.name, sessionFilePath, mtimeMs: fileStat.mtimeMs });
     }
   }
@@ -53,7 +53,7 @@ export async function discoverClaudeCodeSessions(
 
   const sessions: ClaudeCodeSessionFile[] = [];
   for (const file of orderedFiles) {
-    const cwd = await discoverSessionFile(file.sessionFilePath, () => readFirstCwd(file.sessionFilePath), options.root);
+    const cwd = await discoverSessionFile(file.sessionFilePath, () => readFirstCwd(file.sessionFilePath), options.root, true);
     if (cwd === undefined) continue;
     const workspacePath = cwd ?? decodeClaudeProjectSlug(file.projectName);
     sessions.push({
@@ -75,7 +75,7 @@ async function readFirstCwd(filePath: string): Promise<string | null> {
       }
     }
   } catch (error) {
-    if (isUnavailableSessionFile(error, filePath)) throw error;
+    if (isUnavailableSessionFile(error, filePath, true)) throw error;
     return null;
   }
 

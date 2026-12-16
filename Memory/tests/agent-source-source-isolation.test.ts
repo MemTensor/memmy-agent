@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { MemoryServiceError } from "../src/utils/error.js";
 import { createSourceRegistry } from "../src/agent-source/adapters/source-registry.js";
 import type { ScanOptions, SourceAdapter } from "../src/agent-source/adapters/types.js";
 import { createAgentSourceExecutor } from "../src/agent-source/runtime.js";
@@ -26,7 +27,7 @@ function setup(sources: SourceAdapter[]) {
   return { executor, statePath, db };
 }
 
-it.each(["detect", "stage", "prepare", "ingest"])("isolates a %s failure and retries from each source's saved progress", async phase => {
+it.each(["detect", "stage", "stage conflict", "prepare", "ingest"])("isolates a %s failure and retries from each source's saved progress", async phase => {
   const scans = new Map<string, ScanOptions>();
   const failure = new Error(`failed during ${phase}`);
   let fail = false;
@@ -44,6 +45,7 @@ it.each(["detect", "stage", "prepare", "ingest"])("isolates a %s failure and ret
   const sources = ["broken", "healthy"].map(sourceId => source(sourceId, async function* (options) {
     scans.set(sourceId, options);
     if (fail && sourceId === "broken" && phase === "stage") throw failure;
+    if (fail && sourceId === "broken" && phase === "stage conflict") throw new MemoryServiceError("conflict", failure.message);
     const conversationId = `${sourceId}-${day}`;
     for (const role of ["user", "assistant"] as const) {
       yield { sourceId, conversationId, role, messageId: `${conversationId}-${role}`, content: `${role} ${conversationId}`,

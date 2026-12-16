@@ -475,8 +475,6 @@ export function createAgentSourceExecutor(options: CreateAgentSourceExecutorOpti
       if (!request.mode && !reusedFailedJob) {
         for (const adapter of available) {
           const existing = store.getSourceState(adapter.descriptor.sourceId);
-          // An automatic retry can stop during detection, before replacing the failed source's mode.
-          if (requestedMode === null && existing?.phase === "failed") continue;
           if (existing && existing.phase !== "done" && (existing.mode === "initial_subset" || existing.mode === "incremental" || existing.mode === "full")) {
             preservedModes.set(adapter.descriptor.sourceId, existing.mode);
           }
@@ -1605,7 +1603,7 @@ async function stageStandaloneSource(
     store.resolveItem(sourceId, "scan", "reader");
     if (!store.getConversationMeta(sourceId, "scan")) store.resolveItem(sourceId, "scan", "legacy");
   } catch (error) {
-    if (signal.aborted || (error instanceof MemoryServiceError && error.code === "conflict")) throw error;
+    if (signal.aborted) throw error;
     scanErrorCount += 1;
     const reason = error instanceof Error ? error.message : "Agent source scan failed";
     if (errors.length < 1000) errors.push(`${sourceId}: ${reason}`);

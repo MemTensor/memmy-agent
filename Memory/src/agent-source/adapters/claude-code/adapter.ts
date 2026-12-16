@@ -79,7 +79,7 @@ export function createClaudeCodeSourceAdapter(deps: CreateClaudeCodeSourceAdapte
           options.signal,
           remainingMessageCapacity(options.maxMessages, emittedMessages),
           options.fullHistory
-        ), projectsRoot)) {
+        ), projectsRoot, true)) {
           throwIfAborted(options.signal);
           options.onProgress?.({ sourceId: descriptor.sourceId, phase: "redact", current: emittedMessages, total: emittedMessages + 1 });
           emittedMessages += 1;
