@@ -2,6 +2,7 @@
 import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { discoverSessionFile, isUnavailableSessionFile } from "../session-file-io.js";
 import { readJsonlObjects } from "../jsonl-lines.js";
 import { readDirectoryIfExists } from "../read-directory.js";
 
@@ -27,7 +28,9 @@ export async function discoverCodexSessions(options: DiscoverCodexSessionsOption
   const sessions: CodexSessionFile[] = [];
 
   for (const filePath of files) {
-    const { workspacePath, threadId } = await readSessionMetadata(filePath);
+    const metadata = await discoverSessionFile(filePath, () => readSessionMetadata(filePath), options.root);
+    if (metadata === undefined) continue;
+    const { workspacePath, threadId } = metadata;
     const externalImport = imports.get(threadId);
     sessions.push({
       sessionFilePath: filePath,
@@ -80,7 +83,7 @@ async function listRolloutFiles(
 
   for (let directoryIndex = 0; directoryIndex < directories.length; directoryIndex += 1) {
     const currentDirectory = directories[directoryIndex]!;
-    const entries = await readDirectoryIfExists(currentDirectory);
+    const entries = await readDirectoryIfExists(currentDirectory, root);
 
     for (const entry of entries) {
       const path = join(currentDirectory, entry.name);
@@ -90,8 +93,8 @@ async function listRolloutFiles(
       }
 
       if (entry.isFile() && entry.name.startsWith("rollout-") && (entry.name.indexOf(".jsonl") === entry.name.length - 6) && !/\.jsonl\.bak-/u.test(entry.name)) {
-        const fileStat = await stat(path);
-        files.push({ path, mtimeMs: fileStat.mtimeMs });
+        const fileStat = await discoverSessionFile(path, () => stat(path), root);
+        if (fileStat) files.push({ path, mtimeMs: fileStat.mtimeMs });
       }
     }
   }
@@ -121,7 +124,8 @@ async function readSessionMetadata(filePath: string): Promise<{ workspacePath: s
       }
       if (foundSessionMetadata && workspacePath !== null) break;
     }
-  } catch {
+  } catch (error) {
+    if (isUnavailableSessionFile(error, filePath)) throw error;
     // Keep filename fallback and any metadata recovered before a corrupt line.
   }
   return { workspacePath, threadId };

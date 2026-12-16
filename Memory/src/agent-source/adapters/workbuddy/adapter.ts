@@ -4,6 +4,7 @@ import {
   resolveWorkbuddyHomeDirectory,
   resolveWorkbuddyProjectsDirectory
 } from "../../agent-paths.js";
+import { readSessionFile } from "../session-file-io.js";
 import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
@@ -73,13 +74,13 @@ export function createWorkbuddySourceAdapter(deps: CreateWorkbuddySourceAdapterD
           message: session.sessionFilePath
         });
 
-        for await (const rawMessage of streamConversationWindow(
+        for await (const rawMessage of readSessionFile(session.sessionFilePath, streamConversationWindow(
           readWorkbuddyHistory(session.sessionFilePath, options.signal),
           options.since,
           options.signal,
           remainingMessageCapacity(options.maxMessages, emittedMessages),
           options.fullHistory
-        )) {
+        ), projectsRoot)) {
           throwIfAborted(options.signal);
           options.onProgress?.({
             sourceId: descriptor.sourceId,

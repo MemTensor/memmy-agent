@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { readJsonlObjects } from "../jsonl-lines.js";
+import { discoverSessionFile, isUnavailableSessionFile } from "../session-file-io.js";
 import { readDirectoryIfExists } from "../read-directory.js";
 
 /** Contract for claude code session file. */
@@ -32,15 +33,15 @@ export async function discoverClaudeCodeSessions(
     }
 
     const projectPath = join(options.root, projectEntry.name);
-    const files = await readDirectoryIfExists(projectPath);
+    const files = await readDirectoryIfExists(projectPath, options.root);
     for (const file of files) {
       if (!file.isFile() || !file.name.endsWith(".jsonl") || /\.jsonl\.bak-/u.test(file.name)) {
         continue;
       }
 
       const sessionFilePath = join(projectPath, file.name);
-      const fileStat = await stat(sessionFilePath);
-      sessionFiles.push({ projectName: projectEntry.name, sessionFilePath, mtimeMs: fileStat.mtimeMs });
+      const fileStat = await discoverSessionFile(sessionFilePath, () => stat(sessionFilePath), options.root);
+      if (fileStat) sessionFiles.push({ projectName: projectEntry.name, sessionFilePath, mtimeMs: fileStat.mtimeMs });
     }
   }
 
@@ -52,7 +53,9 @@ export async function discoverClaudeCodeSessions(
 
   const sessions: ClaudeCodeSessionFile[] = [];
   for (const file of orderedFiles) {
-    const workspacePath = (await readFirstCwd(file.sessionFilePath)) ?? decodeClaudeProjectSlug(file.projectName);
+    const cwd = await discoverSessionFile(file.sessionFilePath, () => readFirstCwd(file.sessionFilePath), options.root);
+    if (cwd === undefined) continue;
+    const workspacePath = cwd ?? decodeClaudeProjectSlug(file.projectName);
     sessions.push({
       sessionFilePath: file.sessionFilePath,
       workspacePath,
@@ -71,7 +74,8 @@ async function readFirstCwd(filePath: string): Promise<string | null> {
         return record.cwd;
       }
     }
-  } catch {
+  } catch (error) {
+    if (isUnavailableSessionFile(error, filePath)) throw error;
     return null;
   }
 
