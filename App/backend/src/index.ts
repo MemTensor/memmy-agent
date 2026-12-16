@@ -1,5 +1,5 @@
 /** Src module. */
-import { RuntimeConfigSchema, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
+import { RuntimeConfigSchema, type PersonalToolConfig, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import YAML from "yaml";
@@ -83,6 +83,7 @@ const COLLAB_SYNC_INTERVAL_MS = 60_000;
 export interface CreateLocalBackendOptions {
   /** Agent gateway readiness for plugin Host lifecycle recovery. */
   agentGatewayReady?: Promise<void>;
+  personalToolsChanged?: () => Promise<void>;
   databasePath: string;
   localToken?: string;
   bootstrapScenario?: BootstrapScenario;
@@ -113,6 +114,7 @@ export interface CreateLocalBackendOptions {
 
 export interface LocalBackend {
   runtimeConfig: RuntimeConfig;
+  getPersonalToolConfigs(): PersonalToolConfig[];
   /** Reads get app settings. */
   getAppSettings(): AppSettingsDto;
   /** Handles record launch mode. */
@@ -227,6 +229,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       accountChannel: options.accountChannel,
       memmyAgentAdminClient: options.memmyAgentAdminClient,
       agentGatewayReady: options.agentGatewayReady,
+      personalToolsChanged: options.personalToolsChanged,
       memmyAgentAdminBootstrapSecret: await readAgentGatewayBootstrapSecret(memmyConfigPath),
       pluginRegistry: configuredPluginRegistry(process.env, bundledCatalog?.registry, (): Record<string, string> => {
         const cloudUuid = appStateStore.repositories.accountSession.getCloudUuid();
@@ -483,6 +486,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       composioMcpToken,
       timeZone: configuredTimeZone,
       heartbeatIntervalMs: options.heartbeatIntervalMs,
+      personalToolsChanged: options.personalToolsChanged,
       pluginCapabilitiesChanged: () => reloadAgentMcp(options.memmyAgentAdminClient)
     });
     await server.listen({ host: "127.0.0.1", port: 0 });
@@ -514,24 +518,18 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
         headers: { "x-memmy-mcp-token": composioMcpToken },
         toolTimeout: 60
       })) return false;
-      if (!await writeMcpBridgeServer("plugins", {
+      return writeMcpBridgeServer("plugins", {
         type: "streamableHttp",
         url: `http://127.0.0.1:${(address as AddressInfo).port}/mcp/plugins`,
         headers: { "x-memmy-mcp-token": composioMcpToken },
         // User interactions may outlive the command runtime's own timeout.
         toolTimeout: 7 * 24 * 60 * 60
-      })) return false;
-      return writeMcpBridgeServer("memmy_personal", {
-        type: "streamableHttp",
-        url: `http://127.0.0.1:${(address as AddressInfo).port}/mcp/personal`,
-        headers: { "x-memmy-mcp-token": composioMcpToken },
-        toolTimeout: 60
       });
     };
     const requestMcpReload = () => {
       const client = options.memmyAgentAdminClient;
       if (!client || options.skipAgentMcpReload || mcpBridgeClosed) return;
-      // All bridge entries must be current, while Agent connectivity must not
+      // Both bridge entries must be current, while Agent connectivity must not
       // delay the first window or shutdown.
       void Promise.resolve()
         .then(() => mcpBridgeClosed ? undefined : client.reloadMcpConfig())
@@ -584,6 +582,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     pluginLifecycle?.startUpdates();
     return {
       runtimeConfig,
+      getPersonalToolConfigs: services.personalTools.forAgent,
       getAppSettings() {
         return appStateStore.repositories.bootstrap.getAppSettings();
       },

@@ -5,10 +5,6 @@ const SEARCH_NAME = "tool_search";
 const RESIDENT_TOOLS = new Set(["read_file", "exec", "write_stdin", "message"]);
 export const TOOL_DEFINITION_TOKEN_BUDGET = 16_384;
 const MAX_SOURCE_CHARS = 4_096;
-export const PERSONAL_LIST = "mcp_memmy_personal_list_tools";
-const PERSONAL_CALL = "mcp_memmy_personal_call_tool";
-export type PersonalSearchEntry = { name: string; description: string };
-type SearchMatch = { name: string; matchedPersonalTool?: string };
 
 export function definitionName(definition: Definition): string {
   return String((definition.function ?? definition).name ?? "");
@@ -107,32 +103,23 @@ export class ToolDiscovery {
     return selected;
   }
 
-  private matchingNames(query: string, personalTools: PersonalSearchEntry[]): SearchMatch[] {
-    if (this.catalog.has(query)) return [{ name: query }];
+  private matchingNames(query: string): string[] {
+    if (this.catalog.has(query)) return [query];
     const foldedQuery = query.toLowerCase();
     for (const name of this.catalog.keys()) {
-      if (name.toLowerCase() === foldedQuery) return [{ name }];
+      if (name.toLowerCase() === foldedQuery) return [name];
     }
     const terms = [...new Set(tokens(query))];
-    function searchDocument(name: string, text: string, matchedPersonalTool?: string) {
-      const words = tokens(text);
-      const frequencies = new Map<string, number>();
-      for (const word of words) frequencies.set(word, (frequencies.get(word) ?? 0) + 1);
-      return { name, frequencies, length: words.length, matchedPersonalTool };
-    }
     const documents = [...this.catalog].map(([name, definition]) => {
       const tool = definition.function ?? definition;
-      return searchDocument(name, [name, tool.description, ...Object.keys(tool.parameters?.properties ?? {})].join(" "));
+      const words = tokens([name, tool.description, ...Object.keys(tool.parameters?.properties ?? {})].join(" "));
+      const frequencies = new Map<string, number>();
+      for (const word of words) frequencies.set(word, (frequencies.get(word) ?? 0) + 1);
+      return { name, frequencies, length: words.length };
     });
-    // Rank each saved tool separately. Only activate bridge schemas allowed in this run.
-    if (this.catalog.has(PERSONAL_LIST)) {
-      for (const entry of personalTools) {
-        documents.push(searchDocument(PERSONAL_LIST, entry.name + " " + entry.description, entry.name));
-      }
-    }
     const averageLength = documents.reduce((sum, document) => sum + document.length, 0) / (documents.length || 1) || 1;
     const documentCounts = new Map(terms.map(term => [term, documents.filter(document => document.frequencies.has(term)).length]));
-    const ranked = documents.map(document => {
+    return documents.map(document => {
       let score = 0;
       for (const term of terms) {
         const frequency = document.frequencies.get(term) ?? 0;
@@ -140,20 +127,13 @@ export class ToolDiscovery {
         const idf = Math.log(1 + (documents.length - count + 0.5) / (count + 0.5));
         score += idf * frequency * 2.2 / (frequency + 1.2 * (0.25 + 0.75 * document.length / averageLength));
       }
-      return { name: document.name, score, matchedPersonalTool: document.matchedPersonalTool };
+      return { name: document.name, score };
     }).filter(document => document.score > 0)
-      .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-    const matches = new Map<string, SearchMatch>();
-    for (const { name, matchedPersonalTool } of ranked) {
-      if (!matches.has(name)) matches.set(name, { name, matchedPersonalTool });
-      if (matchedPersonalTool && this.catalog.has(PERSONAL_CALL) && !matches.has(PERSONAL_CALL)) {
-        matches.set(PERSONAL_CALL, { name: PERSONAL_CALL, matchedPersonalTool });
-      }
-    }
-    return [...matches.values()];
+      .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
+      .map(document => document.name);
   }
 
-  search(args: unknown, personalTools: PersonalSearchEntry[] = []): string {
+  search(args: unknown): string {
     if (!args || typeof args !== "object" || Array.isArray(args)) return "Error: tool_search expects an object with query and optional limit.";
     const { query, limit = 8, ...extra } = args as Record<string, unknown>;
     if (typeof query !== "string" || !query.trim() || query.length > 1_000
@@ -162,9 +142,9 @@ export class ToolDiscovery {
     }
     const selected = this.definitions([...this.catalog.values()], this.budget);
     const names = new Set(selected.map(definitionName));
-    const results: Array<SearchMatch & { description: string }> = [];
+    const results: Array<{ name: string; description: string }> = [];
     let omittedForBudget = 0;
-    for (const { name, matchedPersonalTool } of this.matchingNames(query.trim(), personalTools)) {
+    for (const name of this.matchingNames(query.trim())) {
       if (results.length >= limit) break;
       const definition = this.catalog.get(name)!;
       if (!names.has(name)) {
@@ -177,7 +157,7 @@ export class ToolDiscovery {
         this.active.add(name);
       }
       const tool = definition.function ?? definition;
-      results.push({ name, matchedPersonalTool, description: String(tool.description ?? "").slice(0, 240) });
+      results.push({ name, description: String(tool.description ?? "").slice(0, 240) });
     }
     return JSON.stringify({ tools: results, omittedForBudget,
       hint: omittedForBudget ? "Some definitions exceed the active tool budget. Narrow the query; if the budget is full, compact the conversation before trying again." : "Read the activated schemas in the next model request before calling these tools." });

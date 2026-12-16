@@ -580,6 +580,7 @@ async function boot(): Promise<void> {
       // Publish the service handles before waiting so quit can cancel gateway startup.
       // The first window is created only after the gateway can accept tasks.
       deferAgentGatewayStartup: true,
+      readPersonalTools: () => localBackend?.getPersonalToolConfigs() ?? [],
       deferBrowserPreparation: process.platform === "win32",
       onMemoryStartup: (state) => {
         if (state.status === "failed" && state.code === "credential_rejected") {
@@ -1571,6 +1572,7 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
     memoryBaseUrl: memoryControl.baseUrl,
     memoryReady: services?.memory.ready,
     agentGatewayReady: services?.agentGatewayReady,
+    personalToolsChanged: () => services?.syncPersonalTools() ?? Promise.resolve(),
     skipAgentMcpReload: Boolean(services),
     runtimeConfigPath: process.env.MEMMY_HOME ? join(process.env.MEMMY_HOME, "runtime.json") : undefined
   });

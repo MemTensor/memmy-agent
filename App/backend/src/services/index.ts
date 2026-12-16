@@ -44,8 +44,7 @@ import { createAgentSourceAutoInjectService, type AgentSourceAutoInjectService }
 import { createBuiltinAgentSourceRegistry } from "./builtin-agent-source-registry.js";
 import { createBuiltinSkillTargetRegistry } from "./builtin-skill-target-registry.js";
 import { createAppConfigService, type AppConfigService } from "./app-config-service.js";
-import { createPersonalToolsRepository } from "../infrastructure/app-state-store/repositories/personal-tools-repo.js";
-import { createPersonalToolService, type PersonalToolService } from "./personal-tool-execution.js";
+import { createPersonalToolsRepository, type PersonalToolsRepository } from "../infrastructure/app-state-store/repositories/personal-tools-repo.js";
 import { createAccountService, type AccountService } from "./account-service.js";
 import { createCreditsService, type CreditsService } from "./credits-service.js";
 import { createAsrService, type AsrService } from "./asr-service.js";
@@ -107,7 +106,7 @@ export interface BackendServices {
   account: AccountService;
   /** Integrations. */
   integrations: IntegrationService;
-  personalTools: PersonalToolService;
+  personalTools: PersonalToolsRepository;
   /** Channels. */
   channels: ChannelService;
   localData: LocalDataService;
@@ -160,6 +159,7 @@ export interface CreateBackendServicesOptions {
   pluginPlatform?: NodeJS.Platform;
   trustedNativeRegistryOrigins?: readonly string[];
   agentGatewayReady?: Promise<void>;
+  personalToolsChanged?: () => Promise<void>;
   /** Optional Host-service dispatcher, primarily for embedding and tests. */
   pluginHostServices?: PluginHostServiceInvoker;
   /** Exact hosts local command plugins may request. Defaults to MEMMY_COMMAND_PLUGIN_NETWORK_ALLOWLIST. */
@@ -348,6 +348,11 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
     .map((plugin) => [plugin.id, plugin.version, plugin.manifest.capabilities])
     .sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
   let publishedPluginTools = pluginToolSignature();
+  const activeOwner = () => {
+    const session = accountSessionRepository.get();
+    return session.authenticated ? session.profile.userId : null;
+  };
+  let toolOwner = activeOwner();
   const sourceRegistry =
     options.sourceRegistry ??
     createBuiltinAgentSourceRegistry();
@@ -431,6 +436,11 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
       memoryClient: options.memoryClient,
       accountChannel: options.accountChannel,
       onAccountGrantsRefreshed: async () => {
+        const owner = activeOwner();
+        if (owner !== toolOwner) {
+          toolOwner = owner;
+          await options.personalToolsChanged?.();
+        }
         pluginSkillContent.clear();
         const failures = await reconcileEntitledPlugins({
           plugins,
@@ -453,7 +463,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
         }
       }
     }),
-    personalTools: createPersonalToolService(createPersonalToolsRepository(options.appStateStore)),
+    personalTools: createPersonalToolsRepository(options.appStateStore),
     integrations: createIntegrationService({
       cloudClient: options.cloudClient,
       composioMachineTokenRepository: options.appStateStore.repositories.composioMachineToken,

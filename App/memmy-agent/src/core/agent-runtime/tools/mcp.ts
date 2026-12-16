@@ -99,8 +99,8 @@ class SdkClientSession {
     return this.client.ping({ timeout: 3000 });
   }
 
-  async listTools(): Promise<any> {
-    return this.client.listTools({}, { timeout: 15_000 });
+  async listTools(cursor?: string): Promise<any> {
+    return this.client.listTools(cursor ? { cursor } : {}, { timeout: 15_000 });
   }
 
   async callTool(
@@ -514,7 +514,6 @@ function ocuPermissionMessage(status: PermissionPreflight): string {
 
 export class MCPToolWrapper extends Tool {
   static pluginDiscoverable = false;
-  personalSearchEntries?: () => Promise<{ name: string; description: string }[]>;
   private session: any;
   private readonly serverName: string;
   private readonly requestContext = new RequestContextStore();
@@ -914,6 +913,7 @@ function cfgValue(cfg: any, ...names: string[]): any {
 export async function connectMcpServers(
   servers: Record<string, any>,
   registry: ToolRegistry,
+  options: { toolsOnly?: boolean; discoveryTimeout?: number } = {},
 ): Promise<Record<string, Stack>> {
   let runtime: Runtime;
   try {
@@ -996,7 +996,7 @@ export async function connectMcpServers(
           [read, write] = await enterMaybe(runtime.stdioClient(params), closers);
         }
       } else if (transport === "sse" || transport === "streamableHttp") {
-        if (!url || !(await probeHttpUrl(url))) continue;
+        if (!url || !(await probeHttpUrl(url, options.discoveryTimeout ? 1 : 3))) continue;
         if (transport === "sse") {
           [read, write] = await enterMaybe(runtime.sseClient(url, { headers: cfgValue(cfg, "headers") ?? null }), closers);
         } else {
@@ -1009,11 +1009,30 @@ export async function connectMcpServers(
 
       const session = managed ?? new runtime.ClientSession(read, write);
       const liveSession = typeof session.enter === "function" ? await enterMaybe(session, closers) : session;
+      const listTools = async () => {
+        const first = await liveSession.listTools?.();
+        if (!options.toolsOnly) return first;
+        const tools = [...(first?.tools ?? [])];
+        let bytes = Buffer.byteLength(JSON.stringify(tools));
+        const seen = new Set<string>();
+        let cursor = first?.nextCursor;
+        while (cursor && bytes <= 1024 * 1024) {
+          if (seen.has(cursor)) throw new Error("Repeated MCP cursor");
+          seen.add(cursor);
+          const page = await liveSession.listTools(cursor);
+          bytes += Buffer.byteLength(JSON.stringify(page.tools));
+          tools.push(...page.tools);
+          cursor = page.nextCursor;
+        }
+        if (bytes > 1024 * 1024) throw new Error("MCP catalog too large");
+        return { tools };
+      };
       const discovered = await timeoutPromise((async () => {
         await liveSession.initialize?.();
-        const tools = await liveSession.listTools?.();
+        const tools = await listTools();
         let resources: any[] = [];
         let prompts: any[] = [];
+        if (options.toolsOnly) return { tools, resources, prompts };
         try {
           resources = (await liveSession.listResources?.())?.resources ?? [];
         } catch {
@@ -1025,16 +1044,13 @@ export async function connectMcpServers(
           // Prompt discovery is optional for MCP servers that do not implement it.
         }
         return { tools, resources, prompts };
-      })(), 15, `MCP server '${name}' discovery timed out`);
+      })(), options.discoveryTimeout ?? 15, `MCP server '${name}' discovery timed out`);
       const enabledTools = new Set(cfgValue(cfg, "enabled_tools", "enabledTools") ?? ["*"]);
       const allowAll = enabledTools.has("*");
       const registeredTools = new Set<string>();
       let registeredRegistry = registry;
       const localPluginBridge = name === "plugins" && transport === "streamableHttp"
         && /^http:\/\/127\.0\.0\.1:\d+\/mcp\/plugins$/.test(url ?? "")
-        && Boolean(cfgValue(cfg, "headers")?.["x-memmy-mcp-token"]);
-      const localPersonalBridge = name === "memmy_personal" && transport === "streamableHttp"
-        && /^http:\/\/127\.0\.0\.1:\d+\/mcp\/personal$/.test(url ?? "")
         && Boolean(cfgValue(cfg, "headers")?.["x-memmy-mcp-token"]);
       const registerTools = (tools: any, targetRegistry = registeredRegistry) => {
         for (const toolName of registeredTools) {
@@ -1048,17 +1064,7 @@ export async function connectMcpServers(
         for (const toolDef of tools?.tools ?? []) {
           const wrapped = sanitizeName(`mcp_${name}_${toolDef.name}`);
           if (!allowAll && !enabledTools.has(toolDef.name) && !enabledTools.has(wrapped)) continue;
-          const wrapper = new MCPToolWrapper(liveSession, name, toolDef, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30, undefined, managed, localPluginBridge);
-          if (localPersonalBridge && toolDef.name === "list_tools") {
-            wrapper.personalSearchEntries = async () => {
-              const result = await timeoutPromise<{ _meta?: { personalTools?: unknown } }>(
-                liveSession.listTools(), 2, "Personal tool catalog timed out");
-              const entries = result?._meta?.personalTools;
-              return Array.isArray(entries) ? entries.filter(item =>
-                typeof item?.name === "string" && typeof item.description === "string") : [];
-            };
-          }
-          targetRegistry.register(wrapper);
+          targetRegistry.register(new MCPToolWrapper(liveSession, name, toolDef, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30, undefined, managed, localPluginBridge));
           registeredTools.add(wrapped);
           if (enabledTools.has(toolDef.name)) matched.add(toolDef.name);
           if (enabledTools.has(wrapped)) matched.add(wrapped);
@@ -1086,7 +1092,7 @@ export async function connectMcpServers(
       stacks[name] = {
         refreshTools: async (targetRegistry) => {
           // Discover first so a temporary failure does not discard usable tools or interrupt active calls.
-          const tools = await timeoutPromise(liveSession.listTools?.(), 15, `MCP server '${name}' tool refresh timed out`);
+          const tools = await timeoutPromise(listTools(), options.discoveryTimeout ?? 15, `MCP server '${name}' tool refresh timed out`);
           registerTools(tools, targetRegistry);
         },
         close: async () => {
@@ -1098,6 +1104,12 @@ export async function connectMcpServers(
       };
     } catch (error) {
       const text = String((error as Error).message ?? error).toLowerCase();
+      if (options.toolsOnly) {
+        // Remote errors can include private URLs or credentials.
+        console.warn(`MCP server '${name}' tool discovery failed`);
+        await closeFailedMcpConnection(name, closers);
+        continue;
+      }
       const protocolPollution = ["parse error", "invalid json", "unexpected token", "jsonrpc", "content-length"]
         .some((marker) => text.includes(marker));
       if (protocolPollution) {

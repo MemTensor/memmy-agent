@@ -66,6 +66,7 @@ export interface CreateLocalApiServerOptions {
   heartbeatIntervalMs?: number;
   allowedOrigins?: readonly string[];
   pluginCapabilitiesChanged?: () => Promise<void>;
+  personalToolsChanged?: () => Promise<void>;
 }
 
 interface EventsQuerystring {
@@ -153,6 +154,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
   });
   registerAppConfigRoutes(app, {
     appConfig: options.services.appConfig,
+    refreshAgentTools: options.personalToolsChanged,
     authenticateRuntimeToken
   });
   registerAccountRoutes(app, {
@@ -165,7 +167,7 @@ export function createLocalApiServer(options: CreateLocalApiServerOptions): Fast
     tokenQuota: options.services.tokenQuota,
     authenticateRuntimeToken
   });
-  registerPersonalToolRoutes(app, options.services.personalTools, authenticateRuntimeToken, options.composioMcpToken);
+  registerPersonalToolRoutes(app, options.services.personalTools, authenticateRuntimeToken, options.personalToolsChanged);
   registerIntegrationRoutes(app, {
     integrations: options.services.integrations,
     authenticateRuntimeToken

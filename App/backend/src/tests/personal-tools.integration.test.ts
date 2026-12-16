@@ -8,7 +8,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import YAML from "yaml";
 import { afterEach, expect, it, vi } from "vitest";
 import { createPersonalToolsClient } from "../../../frontend/desktop/src/api/personal-tools-client.js";
-import { connectMcpServers, type MCPToolWrapper } from "../../../memmy-agent/src/core/agent-runtime/tools/mcp.js";
+import { PersonalToolLoader } from "../../../memmy-agent/src/core/agent-runtime/personal-tools.js";
 import { ToolRegistry } from "../../../memmy-agent/src/core/agent-runtime/tools/registry.js";
 import { ToolDiscovery } from "../../../memmy-agent/src/core/agent-runtime/tool-discovery.js";
 import { createLocalBackend, type LocalBackend } from "../index.js";
@@ -44,10 +44,12 @@ it("persists tools through the desktop client and runs them through the live Age
     if (url.hostname !== "127.0.0.1") throw new Error("Unexpected external request");
     return realFetch(input, init);
   });
+  let loader: PersonalToolLoader | undefined;
   const start = async () => {
     backend = await createLocalBackend({
       databasePath, memmyConfigPath, runtimeConfigPath: join(dir, "runtime.json"),
-      memoryClient: createMockMemoryClient(), cloudClient: createMockCloudClient(), skipAgentMcpReload: true
+      memoryClient: createMockMemoryClient(), cloudClient: createMockCloudClient(), skipAgentMcpReload: true,
+      personalToolsChanged: async () => { await loader?.update(backend.getPersonalToolConfigs()); }
     });
     return createPersonalToolsClient(backend.runtimeConfig);
   };
@@ -60,10 +62,15 @@ it("persists tools through the desktop client and runs them through the live Age
       key: request.headers["x-api-key"], auth: request.headers.authorization });
     return { answer: "order-42", echo: request.headers["x-api-key"] };
   });
+  let connections = 0;
   upstream.post("/mcp", async (request, reply) => {
     if (request.headers.authorization !== "Bearer " + secret) return reply.code(401).send();
     const { id, method, params } = request.body as { id: number; method: string; params: Record<string, unknown> };
+    if (method === "initialize") connections++;
     if (method === "notifications/initialized") return reply.code(202).send();
+    if (method === "tools/list" && !params?.cursor) {
+      return { jsonrpc: "2.0", id, result: { tools: [], nextCursor: "next" } };
+    }
     const result = method === "initialize"
       ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
       : method === "tools/list"
@@ -102,57 +109,82 @@ it("persists tools through the desktop client and runs them through the live Age
   expect((await fetch(backend!.runtimeConfig.baseUrl + "/api/v1/personal-tools")).status).toBe(401);
   const config = readFileSync(memmyConfigPath, "utf8");
   expect(config).not.toContain(secret);
-  const bridge = YAML.parse(config).tools.mcpServers.memmy_personal;
-  expect((await fetch(bridge.url)).status).toBe(401);
+  expect(YAML.parse(config).tools.mcpServers.memmy_personal).toBeUndefined();
+  expect((await fetch(backend!.runtimeConfig.baseUrl + "/mcp/personal")).status).toBe(404);
   const registry = new ToolRegistry();
-  const stacks = await connectMcpServers({ memmy_personal: bridge }, registry);
-  onTestFinished(() => stacks.memmy_personal?.aclose());
-  const list = (args = {}) => registry.execute("mcp_memmy_personal_list_tools", args);
-  const call = (id: string, args: object, tool?: string) =>
-    registry.execute("mcp_memmy_personal_call_tool", { id, arguments: args, ...(tool && { tool }) });
-  expect(registry.toolNames).toContain("mcp_memmy_personal_list_tools");
-  const discovery = new ToolDiscovery();
-  discovery.definitions(registry.getDefinitions());
-  const catalog = registry.get("mcp_memmy_personal_list_tools") as MCPToolWrapper;
-  const entries = await catalog.personalSearchEntries!();
-  expect(entries).toEqual([{ name: input.name, description: input.description }]);
-  expect(discovery.search({ query: "订单" }, entries)).toContain("mcp_memmy_personal_call_tool");
+  loader = new PersonalToolLoader(() => registry);
+  onTestFinished(() => loader!.close());
+  await loader.update(backend!.getPersonalToolConfigs());
+  const search = (query: string) => {
+    const discovery = new ToolDiscovery();
+    discovery.definitions(registry.getDefinitions());
+    return JSON.parse(discovery.search({ query, limit: 1 })).tools[0]?.name as string;
+  };
+  const initial = search("订单");
+  expect(registry.toolNames).toEqual([initial]);
+  expect(initial).toMatch(/^personal_api_[a-f0-9]+$/);
+  expect(JSON.stringify(registry.getDefinitions())).not.toContain(url);
   expect(requests).toHaveLength(0);
-  expect(discovery.search({ query: "我的工具" })).toContain("mcp_memmy_personal_list_tools");
-  expect(discovery.search({ query: "自定义 API" })).toContain("mcp_memmy_personal_call_tool");
-  expect(await list()).toContain("查询订单");
-  expect(await list()).not.toContain(url);
-  const result = await call(saved.id, { q: "测试" });
+  const setMode = async (userMode: string) => {
+    const response = await fetch(backend!.runtimeConfig.baseUrl + "/api/app/settings", {
+      method: "PATCH",
+      headers: { "x-memmy-local-token": backend!.runtimeConfig.localToken, "content-type": "application/json" },
+      body: JSON.stringify({ userMode })
+    });
+    expect(response.status).toBe(200);
+  };
+  await setMode("account");
+  expect(registry.toolNames).toEqual([]);
+  await setMode("byok");
+  expect(registry.toolNames).toEqual([initial]);
+  const call = (args: Record<string, unknown>) => registry.execute(search("订单"), args);
+  const result = await call({ q: "测试" });
   expect(result).toContain("order-42");
   expect(result).not.toContain(secret);
   expect(requests[0]).toMatchObject({ method: "GET", key: secret, query: { fixed: "1", q: "测试" } });
   await client.save({ ...input, url, method: "POST", name: "新名称" }, saved.id);
-  expect(await catalog.personalSearchEntries!()).toEqual([{ name: "新名称", description: input.description }]);
-  expect(await list()).toContain("新名称");
-  await call(saved.id, { a: 1 });
+  expect(registry.has(initial)).toBe(false);
+  expect(registry.get(search("新名称"))?.description).toContain("新名称");
+  await call({ a: 1 });
   expect(requests[1]).toMatchObject({ method: "POST", key: secret, body: { a: 1 } });
   await expect(client.save({ ...input, url: base + "/other" }, saved.id)).rejects.toMatchObject({ status: 400 });
   await client.save({ ...input, url, method: "PUT", auth: "password", credentials: { username: "user", secret } }, saved.id);
-  await call(saved.id, { a: 2 });
+  await call({ a: 2 });
   expect(requests[2]).toMatchObject({ method: "PUT", auth: "Basic " + Buffer.from("user:" + secret).toString("base64"), body: { a: 2 } });
   await client.save({ ...input, url, method: "DELETE", auth: "none" }, saved.id);
-  await call(saved.id, { number: 3 });
+  await call({ number: 3 });
   expect(requests[3]).toMatchObject({ method: "DELETE", query: { number: "3" }, key: undefined, auth: undefined });
   await client.save({ ...input, url: base + "/redirect", credentials: { secret } }, saved.id);
-  expect(await call(saved.id, {})).toContain("个人工具不可用");
+  expect(await call({})).toContain("个人工具不可用");
   await client.save({ ...input, url: base + "/denied", credentials: { secret } }, saved.id);
-  expect(await call(saved.id, {})).toBe("HTTP 403");
+  expect(await call({})).toBe("HTTP 403");
+  const snapshot = new ToolRegistry();
+  loader.registerInto(snapshot);
+  await client.save({ ...input, url: base + "/denied", credentials: { secret: "changed-key" } }, saved.id);
+  expect(await snapshot.execute(search("订单"), {})).toContain("个人工具不可用");
+  expect(await call({})).toBe("HTTP 403");
+  const stale = registry.get(search("订单"))!;
   await client.remove(saved.id);
-  expect(await catalog.personalSearchEntries!()).toEqual([]);
-  expect(await call(saved.id, {})).toContain("个人工具不可用");
+  expect(registry.toolNames).toEqual([]);
+  expect(await stale.execute({})).toContain("个人工具不可用");
   expect(requests).toHaveLength(4);
 
   const mcp = await client.save({ ...input, url: base + "/mcp", type: "mcp", auth: "bearer", credentials: { secret } });
-  expect(await list({ id: mcp.id })).toContain("Double a number");
-  expect(await call(mcp.id, { n: 21 }, "double")).toContain("42");
+  const double = search("Double a number");
+  expect(double).toMatch(/^mcp_personal_[a-f0-9]+_double$/);
+  expect(registry.get(double)?.parameters).toMatchObject({ properties: { n: { type: "number" } } });
+  expect(await registry.execute(double, { n: 21 })).toContain("42");
+  const other = await client.save({ ...input, url: base + "/mcp", type: "mcp", auth: "bearer", credentials: { secret } });
+  expect(new Set(registry.toolNames).size).toBe(2);
+  await client.remove(other.id);
+  expect(connections).toBe(2);
   await client.save({ ...input, url: base + "/sse", type: "mcp", credentials: { secret } }, mcp.id);
-  expect(await list({ id: mcp.id })).toContain("greet");
-  expect(await call(mcp.id, { name: "Memmy" }, "greet")).toContain("hello Memmy");
+  expect(registry.has(double)).toBe(false);
+  const greet = search("greet");
+  expect(await registry.execute(greet, { name: "Memmy" })).toContain("hello Memmy");
+  const offline = await client.save({ ...input, url: base + "/missing", type: "mcp", auth: "none" });
+  expect(registry.toolNames).toEqual([greet]);
+  await client.remove(offline.id);
   expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
   await client.remove(mcp.id);
   expect(await client.list()).toEqual([]);
@@ -172,12 +204,15 @@ it("isolates accounts, BYOK and signed-out access", () => {
     const saved = repo.save({ ...input, url: "https://example.com", credentials: { secret } });
     activate("bob");
     expect(repo.list()).toEqual([]);
+    expect(repo.forAgent()).toEqual([]);
     expect(() => repo.get(saved.id)).toThrow();
     expect(() => repo.remove(saved.id)).toThrow();
     activate(null);
     expect(() => repo.list()).toThrow();
+    expect(repo.forAgent()).toEqual([]);
     activate("alice");
     expect(repo.list()).toEqual([saved]);
+    expect(repo.forAgent()).toEqual([{ ...saved, credentials: { secret } }]);
     store.repositories.bootstrap.updateAppSettings({ userMode: "byok" });
     expect(repo.list()).toEqual([]);
   } finally {

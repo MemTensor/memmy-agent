@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { PersonalToolInputSchema, PersonalToolSchema, type PersonalToolInput } from "@memmy/local-api-contracts";
+import { PersonalToolConfigSchema, PersonalToolSchema, type PersonalToolInput } from "@memmy/local-api-contracts";
 import type { AppStateStore } from "../index.js";
 import { ensureLocalByokAccount, getActiveAccountUuid } from "../account-context.js";
 
-const storedTool = PersonalToolInputSchema.extend({ id: PersonalToolSchema.shape.id });
 const prefix = "personal-tool:";
 const missing = () => Object.assign(new Error("Tool not found"), { code: "not_found" });
 
-/** Resolve the owner on every operation, including Agent calls after account switches. */
+/** Resolve the owner on every read, including snapshots for the managed Agent. */
 export function createPersonalToolsRepository({ db, repositories, secretStore }: AppStateStore) {
   function owner() {
     if (repositories.bootstrap.getAppSettings().userMode === "byok") return ensureLocalByokAccount(db);
@@ -19,7 +18,7 @@ export function createPersonalToolsRepository({ db, repositories, secretStore }:
   function read(ref: string) {
     const value = secretStore.get(ref);
     if (!value) throw new Error("Cannot read saved tool");
-    return storedTool.parse(JSON.parse(value));
+    return PersonalToolConfigSchema.parse(JSON.parse(value));
   }
 
   function get(id: string) {
@@ -28,11 +27,21 @@ export function createPersonalToolsRepository({ db, repositories, secretStore }:
     return read(ref);
   }
 
+  function configs() {
+    return db.prepare("SELECT ref FROM secret_store WHERE uuid = ? AND ref GLOB ? ORDER BY rowid DESC")
+      .all(owner(), prefix + "*").map(row => read(String(row.ref)));
+  }
+
   return {
     get,
-    list() {
-      return db.prepare("SELECT ref FROM secret_store WHERE uuid = ? AND ref GLOB ? ORDER BY rowid DESC")
-        .all(owner(), prefix + "*").map(row => PersonalToolSchema.parse(read(String(row.ref))));
+    list: () => configs().map(tool => PersonalToolSchema.parse(tool)),
+    forAgent() {
+      try {
+        return configs();
+      } catch (error) {
+        if ((error as { code?: string }).code !== "unauthorized") throw error;
+        return [];
+      }
     },
     save(input: PersonalToolInput, id?: string) {
       const previous = id ? get(id) : null;
@@ -42,7 +51,7 @@ export function createPersonalToolsRepository({ db, repositories, secretStore }:
       if (input.auth !== "none" && (!credentials || (input.auth === "password" && !credentials.username))) {
         throw Object.assign(new Error("Credentials required"), { code: "invalid_argument" });
       }
-      const tool = storedTool.parse({ ...input, credentials, id: id ?? randomUUID() });
+      const tool = PersonalToolConfigSchema.parse({ ...input, credentials, id: id ?? randomUUID() });
       secretStore.set(prefix + tool.id, JSON.stringify(tool), { uuid: owner() });
       console.info("[personal-tools]", id ? "update" : "create", tool.id, tool.type);
       return PersonalToolSchema.parse(tool);

@@ -123,6 +123,7 @@ import { createTaskPlanContinuation } from "./task-plan-continuation.js";
 import { createArtifactDeliveryContinuation } from "./artifact-delivery-continuation.js";
 import { FileStateStore } from "./tools/file-state.js";
 import { connectMissingServers, handleRuntimeControl, reloadLock, runtimeLines as mcpRuntimeLines, sessionExtra as mcpSessionExtra } from "./tools/mcp.js";
+import { PersonalToolLoader } from "./personal-tools.js";
 import { BrowserSessionManager, type BrowserScope } from "./tools/browser.js";
 import { ContextBuilder } from "./context.js";
 import { BUILTIN_SKILLS_DIR } from "./skills.js";
@@ -836,6 +837,7 @@ export class AgentLoop {
   private activePresetValue: string | null = null;
   defaultSelectionSignature: any[] | null = null;
   mcpServers: Record<string, any>;
+  private readonly personalTools = new PersonalToolLoader(() => this.tools);
   mcpStacks: Record<string, any>;
   mcpConnected: boolean;
   mcpConnecting: boolean;
@@ -1158,6 +1160,7 @@ export class AgentLoop {
     );
     const registry = new ToolLoader({ workspace: this.workspace, ctx: toolCtx }).loadRegistry(toolCtx);
     if (includeConnectedMcp) this.copyConnectedMcpTools(registry);
+    this.personalTools.registerInto(registry);
     this.registerHookTools(toolCtx, phase, registry);
     return registry;
   }
@@ -1285,7 +1288,7 @@ export class AgentLoop {
       reportStage("external-hooks-ready");
       await initializeDesktopScreenCapture();
       reportStage("screen-capture-ready");
-      await this.connectMcp();
+      await Promise.all([this.connectMcp(), this.personalTools.start()]);
       reportStage("mcp-settled");
       await this.browserSessionManager.initialize();
       reportStage("browser-tools-ready");
@@ -1360,6 +1363,7 @@ export class AgentLoop {
   }
 
   async closeMcp(): Promise<void> {
+    await this.personalTools.close();
     const stacks = this.mcpStacks;
     if (!stacks || typeof stacks !== "object") return;
     for (const stack of Object.values(stacks) as any[]) {

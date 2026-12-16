@@ -28,3 +28,10 @@ export const PersonalToolInputSchema = PersonalToolSchema.omit({ id: true }).ext
 
 export type PersonalTool = z.infer<typeof PersonalToolSchema>;
 export type PersonalToolInput = z.infer<typeof PersonalToolInputSchema>;
+
+// Only exchanged over the owned Agent child process's IPC channel. Never renderer JSON.
+export const PersonalToolConfigSchema = PersonalToolInputSchema.extend({ id: PersonalToolSchema.shape.id });
+export type PersonalToolConfig = z.infer<typeof PersonalToolConfigSchema>;
+export const PERSONAL_TOOLS_READY = "memmy:personal-tools:ready";
+export const PERSONAL_TOOLS_SYNC = "memmy:personal-tools:sync";
+export const PERSONAL_TOOLS_APPLIED = "memmy:personal-tools:applied";

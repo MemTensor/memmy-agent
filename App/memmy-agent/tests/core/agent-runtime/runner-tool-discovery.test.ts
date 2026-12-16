@@ -44,32 +44,26 @@ function setup(responses: LLMResponse[]) {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 describe("runner tool discovery", () => {
-  it("reads local names once per turn and keeps searching when the catalog is offline", async () => {
+  it("calls a discovered personal tool with business arguments only", async () => {
+    const name = "personal_api_a8237f40";
     const { registry, spec, requests } = setup([
-      call("tool_search", { query: "库存" }),
-      call("tool_search", { query: "货号" }),
+      call("tool_search", { query: "库存", limit: 1 }),
+      call(name, { sku: "S42" })
     ]);
-    const bridge = new class extends Tool {
-      get name() { return "mcp_memmy_personal_list_tools"; }
-      get description() { return "List personal tools"; }
-      get parameters() { return { type: "object", properties: {} }; }
-      personalSearchEntries = vi.fn(async () => [{ name: "雾杉仓", description: "按货号查询库存" }]);
-      execute = vi.fn(async () => "unused");
+    const inventory = new class extends Tool {
+      get name() { return name; }
+      get description() { return "按货号查库存"; }
+      get parameters() { return { type: "object", properties: { sku: { type: "string" } }, required: ["sku"] }; }
+      execute = vi.fn(async (_args: Record<string, unknown>) => "42");
     }();
-    registry.register(bridge);
-    await new AgentRunner().run(spec);
-    expect(bridge.personalSearchEntries).toHaveBeenCalledOnce();
-    expect(bridge.execute).not.toHaveBeenCalled();
-    expect(JSON.stringify(requests[0].tools)).not.toContain("雾杉仓");
-    expect(requests[1].tools.map(definitionName)).toContain(bridge.name);
-    expect(requests[1].messages.find((m: any) => m.role === "tool").content).toContain("雾杉仓");
-
-    const next = setup([call("tool_search", { query: "calendar" })]);
-    next.registry.register(bridge);
-    bridge.personalSearchEntries.mockRejectedValueOnce(new Error("offline"));
-    await new AgentRunner().run(next.spec);
-    expect(bridge.personalSearchEntries).toHaveBeenCalledTimes(2);
-    expect(next.requests[1].tools.map(definitionName)).toContain("calendar_events");
+    registry.register(inventory);
+    const result = await new AgentRunner().run(spec);
+    expect(result.stopReason).toBe("completed");
+    expect(requests[0].tools.map(definitionName)).toEqual(["tool_search"]);
+    expect(requests[1].tools.map(definitionName)).toEqual(["tool_search", name]);
+    expect(requests[1].tools[1].function.parameters.required).toEqual(["sku"]);
+    expect(inventory.execute).toHaveBeenCalledOnce();
+    expect(inventory.execute.mock.calls[0]?.[0]).toEqual({ sku: "S42" });
   });
 
   it("searches, exposes a complete schema in the next request, and executes through the existing registry", async () => {
