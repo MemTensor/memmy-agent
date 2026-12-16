@@ -18,7 +18,7 @@ import {
 import type { ActualModelContext } from "@memmy/local-api-contracts";
 import { CONTEXT_SAFETY_BUFFER_TOKENS } from "../../token-budget.js";
 import { MessageTool } from "./tools/message.js";
-import { ToolDiscovery, TOOL_DEFINITION_TOKEN_BUDGET } from "./tool-discovery.js";
+import { PERSONAL_LIST, type PersonalSearchEntry, ToolDiscovery, TOOL_DEFINITION_TOKEN_BUDGET } from "./tool-discovery.js";
 import { ToolRegistry } from "./tools/registry.js";
 import type { FileMutationOutcome, ToolExecutionContext } from "./tools/base.js";
 import { withToolExecutionRequestContext } from "./tools/context.js";
@@ -158,6 +158,7 @@ export class AgentRunSpec {
   messages: Record<string, any>[];
   initialMessages: Record<string, any>[];
   toolDiscovery: ToolDiscovery;
+  personalSearchEntries?: Promise<PersonalSearchEntry[]>;
   tools?: ToolRegistry | any;
   provider?: LLMProvider;
   model?: string | null;
@@ -1219,7 +1220,12 @@ export class AgentRunner {
     if (call.name === "tool_search") {
       // Discovery reads the allowed catalog; business calls still go through Host authorization.
       this.toolDefinitions(spec);
-      const result = spec.toolDiscovery.search(call.arguments);
+      // Only read metadata from the local bridge, once per turn. Discovery never runs a business tool.
+      if (!managedExecutionRequired() && !spec.personalSearchEntries) {
+        const bridge = spec.tools?.get?.(PERSONAL_LIST);
+        spec.personalSearchEntries = bridge?.personalSearchEntries?.().catch(() => []);
+      }
+      const result = spec.toolDiscovery.search(call.arguments, await spec.personalSearchEntries);
       const failed = result.startsWith("Error:");
       return { call, result, event: { name: call.name, status: failed ? "error" : "ok" },
         error: failed && spec.failOnToolError ? new Error(result) : null };

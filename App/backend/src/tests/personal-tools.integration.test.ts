@@ -8,7 +8,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import YAML from "yaml";
 import { afterEach, expect, it, vi } from "vitest";
 import { createPersonalToolsClient } from "../../../frontend/desktop/src/api/personal-tools-client.js";
-import { connectMcpServers } from "../../../memmy-agent/src/core/agent-runtime/tools/mcp.js";
+import { connectMcpServers, type MCPToolWrapper } from "../../../memmy-agent/src/core/agent-runtime/tools/mcp.js";
 import { ToolRegistry } from "../../../memmy-agent/src/core/agent-runtime/tools/registry.js";
 import { ToolDiscovery } from "../../../memmy-agent/src/core/agent-runtime/tool-discovery.js";
 import { createLocalBackend, type LocalBackend } from "../index.js";
@@ -113,6 +113,11 @@ it("persists tools through the desktop client and runs them through the live Age
   expect(registry.toolNames).toContain("mcp_memmy_personal_list_tools");
   const discovery = new ToolDiscovery();
   discovery.definitions(registry.getDefinitions());
+  const catalog = registry.get("mcp_memmy_personal_list_tools") as MCPToolWrapper;
+  const entries = await catalog.personalSearchEntries!();
+  expect(entries).toEqual([{ name: input.name, description: input.description }]);
+  expect(discovery.search({ query: "订单" }, entries)).toContain("mcp_memmy_personal_call_tool");
+  expect(requests).toHaveLength(0);
   expect(discovery.search({ query: "我的工具" })).toContain("mcp_memmy_personal_list_tools");
   expect(discovery.search({ query: "自定义 API" })).toContain("mcp_memmy_personal_call_tool");
   expect(await list()).toContain("查询订单");
@@ -122,6 +127,7 @@ it("persists tools through the desktop client and runs them through the live Age
   expect(result).not.toContain(secret);
   expect(requests[0]).toMatchObject({ method: "GET", key: secret, query: { fixed: "1", q: "测试" } });
   await client.save({ ...input, url, method: "POST", name: "新名称" }, saved.id);
+  expect(await catalog.personalSearchEntries!()).toEqual([{ name: "新名称", description: input.description }]);
   expect(await list()).toContain("新名称");
   await call(saved.id, { a: 1 });
   expect(requests[1]).toMatchObject({ method: "POST", key: secret, body: { a: 1 } });
@@ -137,6 +143,7 @@ it("persists tools through the desktop client and runs them through the live Age
   await client.save({ ...input, url: base + "/denied", credentials: { secret } }, saved.id);
   expect(await call(saved.id, {})).toBe("HTTP 403");
   await client.remove(saved.id);
+  expect(await catalog.personalSearchEntries!()).toEqual([]);
   expect(await call(saved.id, {})).toContain("个人工具不可用");
   expect(requests).toHaveLength(4);
 

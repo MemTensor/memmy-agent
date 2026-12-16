@@ -44,6 +44,34 @@ function setup(responses: LLMResponse[]) {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 describe("runner tool discovery", () => {
+  it("reads local names once per turn and keeps searching when the catalog is offline", async () => {
+    const { registry, spec, requests } = setup([
+      call("tool_search", { query: "库存" }),
+      call("tool_search", { query: "货号" }),
+    ]);
+    const bridge = new class extends Tool {
+      get name() { return "mcp_memmy_personal_list_tools"; }
+      get description() { return "List personal tools"; }
+      get parameters() { return { type: "object", properties: {} }; }
+      personalSearchEntries = vi.fn(async () => [{ name: "雾杉仓", description: "按货号查询库存" }]);
+      execute = vi.fn(async () => "unused");
+    }();
+    registry.register(bridge);
+    await new AgentRunner().run(spec);
+    expect(bridge.personalSearchEntries).toHaveBeenCalledOnce();
+    expect(bridge.execute).not.toHaveBeenCalled();
+    expect(JSON.stringify(requests[0].tools)).not.toContain("雾杉仓");
+    expect(requests[1].tools.map(definitionName)).toContain(bridge.name);
+    expect(requests[1].messages.find((m: any) => m.role === "tool").content).toContain("雾杉仓");
+
+    const next = setup([call("tool_search", { query: "calendar" })]);
+    next.registry.register(bridge);
+    bridge.personalSearchEntries.mockRejectedValueOnce(new Error("offline"));
+    await new AgentRunner().run(next.spec);
+    expect(bridge.personalSearchEntries).toHaveBeenCalledTimes(2);
+    expect(next.requests[1].tools.map(definitionName)).toContain("calendar_events");
+  });
+
   it("searches, exposes a complete schema in the next request, and executes through the existing registry", async () => {
     const { calendar, requests, spec } = setup([
       call("tool_search", { query: "日历会议", limit: 1 }),

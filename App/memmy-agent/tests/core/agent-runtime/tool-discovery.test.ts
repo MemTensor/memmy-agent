@@ -10,6 +10,25 @@ const catalog = [definition("read_file"), definition("calendar_events", "查询�
   definition("weather_forecast", "天气预报 Weather forecast")];
 
 describe("tool discovery", () => {
+  it("ranks personal tools by business terms without exposing unrelated entries or unavailable schemas", () => {
+    const state = new ToolDiscovery();
+    const list = "mcp_memmy_personal_list_tools";
+    const invoke = "mcp_memmy_personal_call_tool";
+    const entries = [
+      { name: "雾杉仓", description: "库存和货号查询" },
+      { name: "实验室", description: "检测样本" }
+    ];
+    state.definitions([...catalog, definition(list), definition(invoke)]);
+    const matches = JSON.parse(state.search({ query: "雾杉仓 货号 库存" }, entries)).tools;
+    expect(matches).toMatchObject([{ name: list, matchedPersonalTool: "雾杉仓" }, { name: invoke, matchedPersonalTool: "雾杉仓" }]);
+    expect(state.search({ query: "样本" }, entries)).toContain("实验室");
+    expect(state.search({ query: "样本" })).not.toContain("实验室");
+    state.definitions([definition(list)]);
+    expect(state.search({ query: "样本" }, entries)).not.toContain(invoke);
+    state.definitions(catalog);
+    expect(state.search({ query: "样本" }, entries)).not.toContain("实验室");
+  });
+
   it("keeps 500 schemas out of the initial request and activates only matches without duplicating schemas in results", () => {
     const all = [definition("read_file"), ...Array.from({ length: 500 }, (_, i) => definition(`mcp_inventory_item_${i}`, `Inventory ${i}`, { internal_marker: { type: "string" } }))];
     const state = new ToolDiscovery();

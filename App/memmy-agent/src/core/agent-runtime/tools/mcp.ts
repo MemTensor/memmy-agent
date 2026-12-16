@@ -514,6 +514,7 @@ function ocuPermissionMessage(status: PermissionPreflight): string {
 
 export class MCPToolWrapper extends Tool {
   static pluginDiscoverable = false;
+  personalSearchEntries?: () => Promise<{ name: string; description: string }[]>;
   private session: any;
   private readonly serverName: string;
   private readonly requestContext = new RequestContextStore();
@@ -1032,6 +1033,9 @@ export async function connectMcpServers(
       const localPluginBridge = name === "plugins" && transport === "streamableHttp"
         && /^http:\/\/127\.0\.0\.1:\d+\/mcp\/plugins$/.test(url ?? "")
         && Boolean(cfgValue(cfg, "headers")?.["x-memmy-mcp-token"]);
+      const localPersonalBridge = name === "memmy_personal" && transport === "streamableHttp"
+        && /^http:\/\/127\.0\.0\.1:\d+\/mcp\/personal$/.test(url ?? "")
+        && Boolean(cfgValue(cfg, "headers")?.["x-memmy-mcp-token"]);
       const registerTools = (tools: any, targetRegistry = registeredRegistry) => {
         for (const toolName of registeredTools) {
           registeredRegistry.unregister(toolName);
@@ -1044,7 +1048,17 @@ export async function connectMcpServers(
         for (const toolDef of tools?.tools ?? []) {
           const wrapped = sanitizeName(`mcp_${name}_${toolDef.name}`);
           if (!allowAll && !enabledTools.has(toolDef.name) && !enabledTools.has(wrapped)) continue;
-          targetRegistry.register(new MCPToolWrapper(liveSession, name, toolDef, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30, undefined, managed, localPluginBridge));
+          const wrapper = new MCPToolWrapper(liveSession, name, toolDef, cfgValue(cfg, "tool_timeout", "toolTimeout") ?? 30, undefined, managed, localPluginBridge);
+          if (localPersonalBridge && toolDef.name === "list_tools") {
+            wrapper.personalSearchEntries = async () => {
+              const result = await timeoutPromise<{ _meta?: { personalTools?: unknown } }>(
+                liveSession.listTools(), 2, "Personal tool catalog timed out");
+              const entries = result?._meta?.personalTools;
+              return Array.isArray(entries) ? entries.filter(item =>
+                typeof item?.name === "string" && typeof item.description === "string") : [];
+            };
+          }
+          targetRegistry.register(wrapper);
           registeredTools.add(wrapped);
           if (enabledTools.has(toolDef.name)) matched.add(toolDef.name);
           if (enabledTools.has(wrapped)) matched.add(wrapped);

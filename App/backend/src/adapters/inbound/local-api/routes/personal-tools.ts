@@ -33,10 +33,20 @@ export function registerPersonalToolRoutes(app: FastifyInstance, service: Person
   registerStatelessMcpRoutes(app, "/mcp/personal", mcpToken, () => buildPersonalServer(service));
 }
 
-// Stable definitions let a running Agent see edits immediately, without restarting MCP or caching credentials.
+// Keep search data separate from the model's tool schemas and never include URLs or credentials.
+function searchMetadata(service: PersonalToolService) {
+  try {
+    return service.list().map(({ name, description }) => ({ name, description }));
+  } catch {
+    // The bridge must still register before login.
+    return [];
+  }
+}
+
 function buildPersonalServer(service: PersonalToolService) {
   const server = new Server({ name: "memmy-personal", version: "1.0.0" }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    _meta: { personalTools: searchMetadata(service) },
     tools: [
       {
         name: "list_tools",
