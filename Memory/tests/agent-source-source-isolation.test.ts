@@ -1,7 +1,8 @@
-import { readFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { MemoryServiceError } from "../src/utils/error.js";
+import { createClaudeCodeSourceAdapter } from "../src/agent-source/adapters/claude-code/index.js";
 import { createSourceRegistry } from "../src/agent-source/adapters/source-registry.js";
 import type { ScanOptions, SourceAdapter } from "../src/agent-source/adapters/types.js";
 import { createAgentSourceExecutor } from "../src/agent-source/runtime.js";
@@ -24,7 +25,7 @@ function setup(sources: SourceAdapter[]) {
     service, statePath, configPath: join(root, "config.yaml"),
     sourceRegistry: createSourceRegistry(sources), resolveAgentSkillRoot: () => null
   });
-  return { executor, statePath, db };
+  return { executor, statePath, db, service };
 }
 
 it.each(["detect", "stage", "stage conflict", "prepare", "ingest"])("isolates a %s failure and retries from each source's saved progress", async phase => {
@@ -98,6 +99,56 @@ it.each(["detect", "stage", "stage conflict", "prepare", "ingest"])("isolates a 
     expect(db.db.prepare("SELECT COUNT(*) AS count FROM memories").get()).toEqual({ count: 4 });
   } finally { await executor.dispose(); }
 });
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "keeps completed Claude sessions out of automatic retries after a skipped file", async () => {
+    const projectsRoot = memory.createTestRoot();
+    const project = join(projectsRoot, "project");
+    mkdirSync(project);
+    const turn = (sessionId: string, day: number) => {
+      const file = join(project, sessionId + ".jsonl");
+      const timestamp = new Date(Date.UTC(2026, 8, day)).toISOString();
+      const rows = [
+        { type: "user", uuid: `user-${day}`, origin: { kind: "human" }, message: { content: `Review task ${day}` } },
+        { type: "assistant", uuid: `answer-${day}`, message: { stop_reason: "end_turn", content: [{ type: "text", text: `Reviewed task ${day}` }] } }
+      ];
+      appendFileSync(file, rows.map(row => JSON.stringify({ sessionId, timestamp, ...row })).join("\n") + "\n");
+      return file;
+    };
+    turn("A", 1);
+    const denied = turn("B", 2);
+    turn("C", 3);
+    const { executor, service, db, statePath } = setup([createClaudeCodeSourceAdapter({ projectsRoot })]);
+    const complete = vi.spyOn(service, "completeSourceTurn");
+    const run = async (mode?: "full") => {
+      complete.mockClear();
+      await executor.startScan({ sourceId: "all", mode });
+      await vi.waitFor(() => expect(executor.scanStatus().running).toBe(false), { timeout: 10000 });
+      expect(executor.scanStatus().error).toBeNull();
+      return complete.mock.calls.map(([request]) => request.sourceTurn.conversationId);
+    };
+    const checkpoints = openSourceCheckpoints(`${statePath}.checkpoints.sqlite`);
+    try {
+      chmodSync(denied, 0);
+      expect((await run()).sort()).toEqual(["A", "C"]);
+      expect.soft(checkpoints.getCheckpoint("claude_code", "A")).not.toBeNull();
+      expect.soft(checkpoints.getCheckpoint("claude_code", "C")).not.toBeNull();
+      expect(checkpoints.getCheckpoint("claude_code", "B")).toBeNull();
+      expect.soft(await run()).toEqual([]);
+      turn("C", 4);
+      expect.soft(await run()).not.toContain("A");
+      expect(db.db.prepare("SELECT COUNT(*) AS n FROM source_turn_captures WHERE conversation_id='C'").get()).toEqual({ n: 2 });
+      chmodSync(denied, 0o600);
+      expect.soft(await run()).toEqual(["B"]);
+      expect(db.db.prepare("SELECT COUNT(*) AS n FROM source_turn_captures WHERE conversation_id='B'").get()).toEqual({ n: 1 });
+      expect(await run("full")).toContain("A");
+    } finally {
+      chmodSync(denied, 0o600);
+      checkpoints.close();
+      await executor.dispose();
+    }
+  }
+);
 
 it("stops later sources when the user cancels during staging", async () => {
   let reading = false;
