@@ -155,6 +155,7 @@ import {
   ProjectStore,
   WebuiProjectError,
 } from "../../entrypoints/frontend-bridge/projects.js";
+import { isProjectableCanonicalSessionKey, toGuiChatId } from "../../entrypoints/frontend-bridge/gui-session-projection.js";
 import { isGuiImChannel } from "../../integrations/channels/runtime/channel-names.js";
 
 export const UNIFIED_SESSION_KEY = "unified:default";
@@ -963,11 +964,14 @@ export class AgentLoop {
         const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt, report, consumed, resultTurnId }) =>
           ({ taskId, parentTurnId, label, state, startedAt, updatedAt,
             pendingResult: report !== null && !consumed, resultTurnId: resultTurnId ?? null }));
-        parent.metadata.subagentTasks = tasks;
-        this.sessions.save(parent);
+        this.sessions.saveSubagentSnapshot(parent, tasks);
         const route = records.at(-1);
-        if (route?.channel === "websocket") void this.bus.publishOutbound(new OutboundMessage({
-          channel: route.channel, chatId: route.chatId, content: "",
+        // IM recipient IDs can be shared by several desktop sessions.
+        const chatId = isGuiImChannel(parentKey.split(":", 1)[0]) && isProjectableCanonicalSessionKey(parentKey)
+          ? toGuiChatId(parentKey)
+          : route?.channel === "websocket" ? route.chatId : null;
+        if (chatId) void this.bus.publishOutbound(new OutboundMessage({
+          channel: "websocket", chatId, content: "",
           metadata: { subagentStateSync: true, subagentTasks: tasks },
         })).catch(error => console.warn("Unable to publish subagent state", error));
       },
