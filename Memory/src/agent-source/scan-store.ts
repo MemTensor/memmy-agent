@@ -112,7 +112,7 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
     beginAttempt(id, startedAt) {
       // Invalidate old modes before detection can be interrupted on an automatic retry.
       if (store.getMeta()?.phase === "failed" && store.requestedMode() === null) {
-        db.prepare("UPDATE scan_source_state SET mode='auto' WHERE phase<>'done'").run();
+        db.prepare("UPDATE scan_source_state SET mode='auto'").run();
       }
       attemptId = id;
       db.prepare("UPDATE scan_meta SET attempt_id=?, attempt_started_at=?, phase='stage', updated_at=?, completion=NULL, error=NULL").run(id, startedAt ?? new Date().toISOString(), new Date().toISOString());

@@ -307,6 +307,36 @@ it("keeps initial scope when one source failed but the automatic job was interru
   expect(reader.mock.calls[0]![0]).toMatchObject({ order: "recent_first", fullHistory: true });
 });
 
+it("uses saved progress if a completed source fails detection before a retry is interrupted", async () => {
+  const root = fixture.createTestRoot();
+  const service = stub();
+  const known = adapter(turn("known"));
+  const other = adapter([], "other");
+  other.detect = vi.fn().mockRejectedValueOnce(new Error("other unavailable"));
+  const first = create(root, service, [known, other]);
+  const failed = await run(first, "all", "full");
+  expect(failed.error).toContain("other unavailable");
+  const since = state(root).sources.fixture.latestSeenAt;
+  expect(since).toBeTruthy();
+
+  vi.spyOn(known, "detect").mockRejectedValueOnce(new Error("permission denied"));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  other.detect = vi.fn(async () => { await gate; return true; });
+  await first.startScan({ sourceId: "all" });
+  await vi.waitFor(() => expect(other.detect).toHaveBeenCalledOnce());
+  const stopping = first.dispose();
+  release();
+  await stopping;
+
+  const reader = vi.spyOn(known, "scan");
+  const resumed = create(root, service, [known, other]);
+  expect((await resumed.startScan({ sourceId: "all" })).jobId).toBe(failed.jobId);
+  await vi.waitFor(() => expect(resumed.scanStatus().running).toBe(false));
+  expect(resumed.scanStatus().error).toBeNull();
+  expect(reader.mock.calls[0]![0]).toMatchObject({ fullHistory: false, since });
+});
+
 it("does not restore a failed full scan when an automatic retry stops during detection", async () => {
   const root = fixture.createTestRoot();
   const source = adapter(Array.from({ length: 1001 }, (_, i) => turn(String(i).padStart(4, "0"), i)).flat());
