@@ -192,8 +192,19 @@ describe("Computer History native event stream reconnect", () => {
     expect(service.snapshot().observation.state).toBe(action === "pause" ? "paused" : "stopped");
   });
 
-  it.each(["accessibility", "inputMonitoring"] as const)("stops and closes existing evidence when %s was revoked", async (permission) => {
-    permissionReader.mockResolvedValue({ ...granted, [permission]: false });
+  it("reconnects and keeps recording when Input Monitoring is disabled", async () => {
+    permissionReader.mockResolvedValue({ ...granted, inputMonitoring: false });
+    const id = service.startObservation().observation.segmentId!;
+    appendActivity("Optional input fixture");
+    disconnect();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(state.children).toHaveLength(2);
+    expect(service.snapshot().observation).toMatchObject({ state: "running", error: null, segmentId: id });
+    expect(intent()).toEqual({ state: "running" });
+  });
+
+  it("stops and closes existing evidence when Accessibility was revoked", async () => {
+    permissionReader.mockResolvedValue({ ...granted, accessibility: false });
     const id = service.startObservation().observation.segmentId!;
     appendActivity("Permission revoked fixture");
     disconnect();

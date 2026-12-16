@@ -59,8 +59,13 @@ export function watchSystemSettingsWindow(binary: string, onFrame: (frame: Windo
   };
 }
 
-export function permissionPanelBounds(settings: WindowFrame, workArea: WindowFrame): WindowFrame {
-  const width = 545, height = 114;
+// Preferred logical width; content determines height, and the display caps both.
+export const permissionPanelInitialSize = { width: 560, height: 200 };
+
+export function permissionPanelBounds(settings: WindowFrame, workArea: WindowFrame,
+  contentHeight = permissionPanelInitialSize.height): WindowFrame {
+  const width = Math.max(1, Math.min(permissionPanelInitialSize.width, settings.width - 12, workArea.width - 12));
+  const height = Math.max(1, Math.min(Math.ceil(contentHeight), workArea.height - 12));
   const x = Math.max(workArea.x + 6,
     Math.min(settings.x + settings.width - width - 6, workArea.x + workArea.width - width - 6));
   const y = Math.max(workArea.y + 6,

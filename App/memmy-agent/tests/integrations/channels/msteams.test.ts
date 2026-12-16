@@ -13,7 +13,7 @@ import {
   MSTeamsChannel,
   MSTeamsConfig,
   setMsteamsAvailableForTest,
-} from "../../../src/integrations/channels/msteams.js";
+} from "../../../src/integrations/channels/providers/msteams/channel.js";
 
 const botbuilderMock = vi.hoisted(() => {
   const api: any = {};

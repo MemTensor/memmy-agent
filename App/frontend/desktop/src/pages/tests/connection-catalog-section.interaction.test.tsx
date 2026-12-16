@@ -56,7 +56,7 @@ describe("ConnectionCatalogSection", () => {
     expect(heading.querySelector("h2")?.textContent).toBe("应用工具");
     await render({ kind: "channels", items: [discordChannel] });
     expect(container.querySelector(".extension-catalog-heading img")?.getAttribute("alt")).toBe("Memmy");
-    expect(container.querySelector(".extension-catalog-heading h2")?.textContent).toBe("聊天渠道");
+    expect(container.querySelector(".extension-catalog-heading h2")?.textContent).toBe("IM 助理");
   });
 
   it("reports search changes and preserves the parent-provided item order", async () => {
@@ -73,6 +73,28 @@ describe("ConnectionCatalogSection", () => {
     await render({ search: "git", items: [github] });
     expect(container.querySelectorAll("article")).toHaveLength(1);
     expect(input.value).toBe("git");
+  });
+
+  it("switches IM names, descriptions and state actions with the client language", async () => {
+    const feishu = getIntegrationMeta("feishu", "channel")!;
+    for (const [status, zhLabel, enLabel, zhAction, enAction] of [
+      ["pending", "开通中", "Enabling", "查看进度", "View progress"],
+      ["expired", "配置已失效", "Configuration expired", "重新开通", "Enable again"],
+      ["error", "开通失败", "Failed", "重试", "Retry"],
+    ]) {
+      await render({ kind: "channels", items: [feishu], tools: { ...initialToolsState, status: "ready", connections: [
+        { id: "feishu-channel", toolkit: "feishu", surface: "channel", status: status! }
+      ] } }, "zh-CN");
+      expect(container.querySelector(".plugin-marketplace-name")?.textContent).toBe("飞书");
+      expect(container.querySelector(".plugin-marketplace-summary")?.getAttribute("title")).toBe("扫码连接飞书机器人");
+      expect(container.querySelector("article [role=status]")?.textContent).toBe(zhLabel);
+      expect(button(`${zhAction}飞书聊天渠道`)).toBeDefined();
+      await render({}, "en-US");
+      expect(container.querySelector(".plugin-marketplace-name")?.textContent).toBe("Feishu");
+      expect(container.querySelector("article [role=status]")?.textContent).toBe(enLabel);
+      await click(`${enAction} Feishu chat channel`);
+      expect(props.onOpenIntegration).toHaveBeenLastCalledWith(feishu);
+    }
   });
 
   it("reports all and connected filter changes without inventing connection state", async () => {
@@ -131,10 +153,10 @@ describe("ConnectionCatalogSection", () => {
     expect(container.querySelector("article .plugin-marketplace-name")?.textContent).toBe("Discord");
     expect(container.querySelector("article .plugin-marketplace-description")).toBeNull();
     expect(container.textContent).not.toContain("从 Discord 向 Memmy 发送任务");
-    expect(container.querySelector("article .plugin-marketplace-text [role=status]")?.textContent).toBe("已连接");
+    expect(container.querySelector("article .plugin-marketplace-text [role=status]")?.textContent).toBe("已开通");
     expect(button("管理Discord聊天渠道").querySelector(".lucide-ellipsis")).not.toBeNull();
     await click("管理Discord聊天渠道");
-    expect(props.onOpenIntegration).toHaveBeenNthCalledWith(2, discordChannel);
+    expect(props.onOpenIntegration).toHaveBeenNthCalledWith(2, getIntegrationMeta("discord", "channel", "zh-CN"));
   });
 
   it.each([
@@ -166,12 +188,12 @@ describe("ConnectionCatalogSection", () => {
 
   it.each([
     { kind: "tools" as const, item: github, heading: "App tools", noun: "app tool", searchLabel: "Search app tools" },
-    { kind: "channels" as const, item: discordChannel, heading: "Chat channels", noun: "chat channel", searchLabel: "Search chat channels" }
+    { kind: "channels" as const, item: discordChannel, heading: "IM Assistant", noun: "chat channel", searchLabel: "Search chat channels" }
   ])("shows English names and connection actions without repeated descriptions for $kind", async ({ kind, item, heading, noun, searchLabel }) => {
     await render({ kind, items: [item] }, "en-US");
     expect(container.querySelector("h2")?.textContent).toBe(heading);
     expect(container.querySelector("article .plugin-marketplace-name")?.textContent).toBe(item.name);
-    expect(container.querySelector("article")?.textContent).toBe(item.name);
+    expect(container.querySelector("article")?.textContent).toBe(kind === "channels" ? `${item.name}Not enabled` : item.name);
     expect(container.querySelector(".plugin-marketplace-description")).toBeNull();
     await click(`Connect ${item.name} ${noun}`);
     expect(props.onOpenIntegration).toHaveBeenCalledExactlyOnceWith(item);
@@ -181,7 +203,7 @@ describe("ConnectionCatalogSection", () => {
     await render({ tools: { ...initialToolsState, status: "ready", connections: [
       { id: "connected", toolkit: item.slug, surface: item.surface, status: "connected" }
     ] } }, "en-US");
-    expect(container.querySelector("article .plugin-marketplace-text [role=status]")?.textContent).toBe("Connected");
+    expect(container.querySelector("article .plugin-marketplace-text [role=status]")?.textContent).toBe(kind === "channels" ? "Enabled" : "Connected");
     await click(`Manage ${item.name} ${noun}`);
     expect(props.onOpenIntegration).toHaveBeenLastCalledWith(item);
   });

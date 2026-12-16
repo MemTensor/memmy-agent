@@ -12,7 +12,7 @@ import {
   guessSendFileType,
   isImageName,
   sanitizeFilename,
-} from "../../../src/integrations/channels/qq.js";
+} from "../../../src/integrations/channels/providers/qq/channel.js";
 
 const roots: string[] = [];
 

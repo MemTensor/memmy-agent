@@ -19,7 +19,7 @@ import {
   WeixinConfig,
   decryptAesEcb,
   encryptAesEcb,
-} from "../../../src/integrations/channels/weixin.js";
+} from "../../../src/integrations/channels/providers/weixin/channel.js";
 
 const oldConfig = process.env.MEMMY_CONFIG;
 const roots: string[] = [];
@@ -33,6 +33,7 @@ function tmpRoot(): string {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   process.env.MEMMY_CONFIG = oldConfig;
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
@@ -48,6 +49,15 @@ function makeChannel(
     new WeixinConfig({ enabled: true, allowFrom, stateDir: path.join(root, "state"), ...config }),
     bus,
   );
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+    if (String(url).startsWith(channel.config.baseUrl)) {
+      const endpoint = String(url).slice(channel.config.baseUrl.length + 1);
+      return Response.json(await channel.apiPost(endpoint, JSON.parse(String(init.body))));
+    }
+    if (!channel.client?.post) throw Error("Unexpected test upload");
+    const response = await channel.client.post(url, { content: Buffer.from(init.body as Uint8Array), headers: init.headers });
+    return new Response(response.content, { status: response.status, headers: response.headers });
+  }));
   return { channel, bus, root };
 }
 
@@ -1065,7 +1075,7 @@ describe("Weixin media transfer", () => {
 
     await channel.sendMediaFile("wx-user", voicePath, "ctx-voice");
 
-    expect(post).toHaveBeenCalledWith("https://upload-full.example.test/path", expect.objectContaining({ headers: { "Content-Type": "application/octet-stream" } }));
+    expect(post).toHaveBeenCalledWith("https://upload-full.example.test/path", expect.objectContaining({ headers: { "content-type": "application/octet-stream" } }));
     const uploadBody = (channel.apiPost as any).mock.calls[0][1];
     expect(uploadBody.media_type).toBe(UPLOAD_MEDIA_VOICE);
     const sendBody = (channel.apiPost as any).mock.calls[1][1];
@@ -1089,7 +1099,7 @@ describe("Weixin media transfer", () => {
     expect(post.mock.calls[0][0]).toContain("&filekey=");
   });
 
-  it("falls back to text when outbound media is missing", async () => {
+  it("rejects without fallback when outbound media is missing", async () => {
     const { channel, root } = makeChannel();
     const missing = path.join(root, "missing.jpg");
     channel.client = {};
@@ -1097,9 +1107,9 @@ describe("Weixin media transfer", () => {
     freshContext(channel);
     (channel as any).sendText = vi.fn().mockResolvedValue(undefined);
 
-    await channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", content: "", media: [missing] }));
+    await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", content: "", media: [missing] }))).rejects.toThrow();
 
-    expect(channel.sendText).toHaveBeenCalledWith("wx-user", "[Failed to send: missing.jpg]", "ctx-1");
+    expect(channel.sendText).not.toHaveBeenCalled();
   });
 
   it("propagates network-like media send errors without text fallback", async () => {
@@ -1160,7 +1170,7 @@ describe("Weixin media transfer", () => {
     expect(channel.sendText).not.toHaveBeenCalled();
   });
 
-  it("falls back to text for 4xx media send errors", async () => {
+  it("rejects without fallback for 4xx media send errors", async () => {
     const { channel } = makeChannel();
     channel.client = {};
     channel.authToken = "token";
@@ -1170,12 +1180,12 @@ describe("Weixin media transfer", () => {
     (channel as any).sendMediaFile = vi.fn().mockRejectedValue(err);
     (channel as any).sendText = vi.fn().mockResolvedValue(undefined);
 
-    await channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/photo.jpg"] }));
+    await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/photo.jpg"] }))).rejects.toThrow();
 
-    expect(channel.sendText).toHaveBeenCalledWith("wx-user", "[Failed to send: photo.jpg]", "ctx-1");
+    expect(channel.sendText).not.toHaveBeenCalled();
   });
 
-  it("falls back to text for file-not-found media send errors", async () => {
+  it("rejects without fallback for file-not-found media send errors", async () => {
     const { channel } = makeChannel();
     channel.client = {};
     channel.authToken = "token";
@@ -1183,12 +1193,12 @@ describe("Weixin media transfer", () => {
     (channel as any).sendMediaFile = vi.fn().mockRejectedValue(new Error("Media file not found: /tmp/missing.jpg"));
     (channel as any).sendText = vi.fn().mockResolvedValue(undefined);
 
-    await channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/missing.jpg"] }));
+    await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/missing.jpg"] }))).rejects.toThrow();
 
-    expect(channel.sendText).toHaveBeenCalledWith("wx-user", "[Failed to send: missing.jpg]", "ctx-1");
+    expect(channel.sendText).not.toHaveBeenCalled();
   });
 
-  it("falls back to text for value-style media send errors", async () => {
+  it("rejects without fallback for value-style media send errors", async () => {
     const { channel } = makeChannel();
     channel.client = {};
     channel.authToken = "token";
@@ -1196,12 +1206,12 @@ describe("Weixin media transfer", () => {
     (channel as any).sendMediaFile = vi.fn().mockRejectedValue(new Error("Unsupported media format"));
     (channel as any).sendText = vi.fn().mockResolvedValue(undefined);
 
-    await channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/file.xyz"] }));
+    await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", media: ["/tmp/file.xyz"] }))).rejects.toThrow();
 
-    expect(channel.sendText).toHaveBeenCalledWith("wx-user", "[Failed to send: file.xyz]", "ctx-1");
+    expect(channel.sendText).not.toHaveBeenCalled();
   });
 
-  it("does not make a second API call after network-like media send errors", async () => {
+  it("sends text once before media and propagates media failure without replay", async () => {
     const { channel } = makeChannel();
     channel.client = {};
     channel.authToken = "token";
@@ -1214,7 +1224,7 @@ describe("Weixin media transfer", () => {
     await expect(channel.send(new OutboundMessage({ channel: "weixin", chatId: "wx-user", content: "hello", media: ["/tmp/img.png"] }))).rejects.toThrow("connection refused");
 
     expect(channel.sendMediaFile).toHaveBeenCalledTimes(1);
-    expect(channel.sendText).not.toHaveBeenCalled();
+    expect(channel.sendText).toHaveBeenCalledExactlyOnceWith("wx-user", "hello", "ctx-1");
   });
 
   it("raises on send text API errors and succeeds on zero errcode", async () => {
@@ -1223,8 +1233,11 @@ describe("Weixin media transfer", () => {
     channel.authToken = "token";
     (channel as any).apiPost = vi.fn().mockResolvedValueOnce({ ret: 1, errcode: 0, errmsg: "bad" }).mockResolvedValueOnce({ ret: 0, errcode: 0 });
 
-    await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/send text error/);
+    await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/WeChat send failed/);
     await expect(channel.sendText("wx-user", "ok", "ctx")).resolves.toBeUndefined();
+    expect(channel.apiPost).toHaveBeenLastCalledWith("ilink/bot/sendmessage", expect.objectContaining({
+      msg: expect.objectContaining({ client_id: expect.stringMatching(/^memmy-[a-f0-9]{12}$/) }),
+    }));
   });
 
   it("raises when send text returns nonzero ret even with zero errcode", async () => {
@@ -1233,6 +1246,6 @@ describe("Weixin media transfer", () => {
     channel.authToken = "token";
     (channel as any).apiPost = vi.fn().mockResolvedValue({ ret: 2, errcode: 0, errmsg: "ret failed" });
 
-    await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/ret=2/);
+    await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/ret failed/);
   });
 });

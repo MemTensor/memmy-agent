@@ -16,7 +16,7 @@ import { AgentLoop } from "../../../src/core/agent-runtime/loop.js";
 import { SessionManager } from "../../../src/core/session/manager.js";
 import { InboundMessage, OutboundMessage } from "../../../src/core/runtime-messages/events.js";
 import { CronJob, CronJobState, CronPayload, CronSchedule } from "../../../src/cron/types.js";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import {
   defaultWebuiSidebarState,
   readWebuiSidebarState,

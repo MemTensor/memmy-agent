@@ -342,7 +342,7 @@ describe("HomePage", () => {
 
     expect(source).toContain('className="agent-conversation-panel flex flex-col h-full"');
     expect(source).toContain("const activeConversationTitle = state.agent.currentSessionKey");
-    expect(source).toContain("const activeImTitleDisplay = imChannelTitleDisplay(activeConversationTitle);");
+    expect(source).toContain("const activeImTitleDisplay = imChannelTitleDisplay(activeConversationTitle, language);");
     expect(source).toContain("formatConversationTitleForDisplay(activeImTitleDisplay?.title ?? activeConversationTitle)");
     expect(source).toContain("topBar={hasConversationShell ? (");
     expect(source).toContain("<AgentThreadToolbar");

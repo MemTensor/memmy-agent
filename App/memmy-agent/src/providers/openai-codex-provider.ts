@@ -1,3 +1,4 @@
+import { buildBudgetedModelRequest, ModelRequestTooLargeError } from "./model-request-budget.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -158,23 +159,26 @@ export class OpenAICodexProvider extends LLMProvider {
     try {
       if (args.signal?.aborted) throw createProviderAbortError();
       const model = args.model ?? this.defaultModel;
-      const [instructions, input] = convertMessages(args.messages);
       const token = await this.resolveToken();
-      const body: Record<string, any> = {
-        model: stripModelPrefix(model),
-        store: false,
-        stream: true,
-        instructions,
-        input,
-        text: { verbosity: "medium" },
-        include: ["reasoning.encrypted_content"],
-        prompt_cache_key: promptCacheKey(args.messages.slice(0, 2)),
-        tool_choice: args.toolChoice ?? "auto",
-        parallel_tool_calls: true,
-      };
-      const reasoningEffort = args.reasoningEffort;
-      if (reasoningEffort && reasoningEffort.toLowerCase() !== "none") body.reasoning = { effort: reasoningEffort };
-      if (args.tools?.length) body.tools = convertTools(args.tools);
+      const body = buildBudgetedModelRequest(args, request => {
+        const [instructions, input] = convertMessages(request.messages);
+        const body: Record<string, any> = {
+          model: stripModelPrefix(model),
+          store: false,
+          stream: true,
+          instructions,
+          input,
+          text: { verbosity: "medium" },
+          include: ["reasoning.encrypted_content"],
+          prompt_cache_key: promptCacheKey(args.messages.slice(0, 2)),
+          tool_choice: args.toolChoice ?? "auto",
+          parallel_tool_calls: true,
+        };
+        const reasoningEffort = args.reasoningEffort;
+        if (reasoningEffort && reasoningEffort.toLowerCase() !== "none") body.reasoning = { effort: reasoningEffort };
+        if (args.tools?.length) body.tools = convertTools(args.tools);
+        return body;
+      });
 
       const [content, toolCalls, finishReason, usage, reasoningContent] = await requestCodex(
         this.codexUrl,
@@ -189,6 +193,7 @@ export class OpenAICodexProvider extends LLMProvider {
       return new LLMResponse({ content, toolCalls, finishReason, usage, reasoningContent });
     } catch (error) {
       if (isProviderAbortError(error)) throw error;
+      if (error instanceof ModelRequestTooLargeError) return error.response();
       const response = codexErrorResponse(error);
       const excType = codexErrorTypeName(error);
       logger.warning(

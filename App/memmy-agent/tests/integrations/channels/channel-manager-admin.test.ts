@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
-import { BaseChannel } from "../../../src/integrations/channels/base.js";
+import { BaseChannel } from "../../../src/integrations/channels/runtime/base-channel.js";
 import { ChannelManager } from "../../../src/integrations/channels/manager.js";
 import { registerChannel } from "../../../src/integrations/channels/registry.js";
 

@@ -26,7 +26,7 @@ function makeSession({
 
 function makeAutoCompact({
   ttl = 15,
-  sessions = { listSessions: vi.fn(() => []), getOrCreate: vi.fn((key: string) => makeSession({ key })) },
+  sessions = { listSessions: vi.fn(() => []), get: vi.fn(() => undefined), getOrCreate: vi.fn((key: string) => makeSession({ key })) },
   consolidator = { compactIdleSession: vi.fn(async () => "Summary.") },
 }: {
   ttl?: number;
@@ -239,7 +239,7 @@ describe("AutoCompact memmy unit parity", () => {
 
   it("calls compactIdleSession", async () => {
     const consolidator = { compactIdleSession: vi.fn(async () => "Summary.") };
-    const sessions = { getOrCreate: vi.fn((key: string) => makeSession({ key })) };
+    const sessions = { get: vi.fn(() => undefined), getOrCreate: vi.fn((key: string) => makeSession({ key })) };
     await makeAutoCompact({ sessions, consolidator }).archiveExpiredSession("cli:test");
     expect(consolidator.compactIdleSession).toHaveBeenCalledWith("cli:test", AutoCompact.RECENT_SUFFIX_MESSAGES);
   });
@@ -248,7 +248,7 @@ describe("AutoCompact memmy unit parity", () => {
     const session = makeSession({
       metadata: { lastSummary: { text: "Hello.", lastActive: "2026-05-13T10:00:00.000Z" } },
     });
-    const sessions = { getOrCreate: vi.fn(() => session) };
+    const sessions = { get: vi.fn(() => session), getOrCreate: vi.fn(() => session) };
     const ac = makeAutoCompact({ sessions, consolidator: { compactIdleSession: vi.fn(async () => "Hello.") } });
     await ac.archiveExpiredSession("cli:test");
     expect(ac.summaries.get("cli:test")?.[0]).toBe("Hello.");

@@ -1282,15 +1282,16 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
 
 var historyRunLoopSource: CFRunLoopSource?
 var historyWorkspaceObserver: NSObjectProtocol?
+var historyRecording = false
 var historySamplingTimer: Timer?
 var inputMonitoringWasReady: Bool?
 
 func historySamplingTick(expectedSession: UInt64? = nil) {
   if let expectedSession {
-    guard eventTap != nil, recorderSession() == expectedSession else { return }
+    guard historyRecording, recorderSession() == expectedSession else { return }
   }
   emitRecorderDiagnostic(code: "heartbeat")
-  let inputMonitoring = CGPreflightListenEventAccess()
+  let inputMonitoring = eventTap != nil && CGPreflightListenEventAccess()
   if inputMonitoring {
     if inputMonitoringWasReady != true { emitRecorderDiagnostic(code: "input_monitoring_ready", minimumInterval: 0) }
   } else {
@@ -1309,25 +1310,20 @@ func historySamplingTick(expectedSession: UInt64? = nil) {
 }
 
 public func startHistoryRecorder(shared: Bool = false, output: @escaping (String) -> Void) throws {
-  guard eventTap == nil else { throw NSError(domain: "MemmyComputerHistory", code: 1,
+  guard !historyRecording else { throw NSError(domain: "MemmyComputerHistory", code: 1,
     userInfo: [NSLocalizedDescriptionKey: "Computer History is already recording."]) }
   setHistoryForegroundScope(history: !shared, teach: "")
-  guard CGPreflightListenEventAccess() else {
-    throw NSError(domain: "MemmyComputerHistory", code: 2,
-      userInfo: [NSLocalizedDescriptionKey: "Input Monitoring permission is required for Memmy Computer Use."])
-  }
   enrichmentQueue.setSpecific(key: enrichmentQueueKey, value: true)
-  guard let tap = CGEvent.tapCreate(
+  // Input events enrich History; AX notifications and sampling work without them.
+  let tap = CGPreflightListenEventAccess() ? CGEvent.tapCreate(
     tap: .cgSessionEventTap,
     place: .headInsertEventTap,
     options: .listenOnly,
     eventsOfInterest: CGEventMask(eventMask),
     callback: callback,
     userInfo: nil
-  ) else {
-    throw NSError(domain: "MemmyComputerHistory", code: 2,
-      userInfo: [NSLocalizedDescriptionKey: "Unable to create the event tap. Grant Input Monitoring to Memmy Computer Use and restart it."])
-  }
+  ) : nil
+  historyRecording = true
   emitLock.lock()
   historySessionId &+= 1
   historyNativeSessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -1354,10 +1350,12 @@ public func startHistoryRecorder(shared: Bool = false, output: @escaping (String
     if !isSeparatelyAuthorizedSource(payload), let pid = payload["pid"] as? pid_t { observeApplication(pid: pid) }
     emitEvent(kind: "window.changed", application: payload, extra: [:])
   }
-  let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-  historyRunLoopSource = source
-  CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-  CGEvent.tapEnable(tap: tap, enable: true)
+  if let tap {
+    let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+    historyRunLoopSource = source
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    CGEvent.tapEnable(tap: tap, enable: true)
+  }
   if !isSeparatelyAuthorizedSource(applicationPayload()), let pid = applicationPayload()["pid"] as? pid_t {
     observeApplication(pid: pid)
   }
@@ -1370,11 +1368,12 @@ public func startHistoryRecorder(shared: Bool = false, output: @escaping (String
 }
 
 public func stopHistoryRecorder() {
-  guard let tap = eventTap else { return }
+  guard historyRecording else { return }
+  historyRecording = false
   historySamplingTimer?.invalidate(); historySamplingTimer = nil
   inputMonitoringWasReady = nil
   enrichmentScheduler.cancelPending()
-  CGEvent.tapEnable(tap: tap, enable: false)
+  if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: false) }
   if let source = historyRunLoopSource {
     CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
     historyRunLoopSource = nil

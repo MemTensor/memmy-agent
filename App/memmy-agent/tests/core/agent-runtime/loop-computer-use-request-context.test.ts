@@ -9,7 +9,7 @@ import { MCPToolWrapper } from '../../../src/core/agent-runtime/tools/mcp.js';
 import { InboundMessage, MessageBus } from '../../../src/core/runtime-messages/index.js';
 import { SessionManager } from '../../../src/core/session/manager.js';
 import { GOAL_TURN_INBOX_KEY } from '../../../src/core/session/goal-state.js';
-import { WebSocketChannel } from '../../../src/integrations/channels/websocket.js';
+import { WebSocketChannel } from '../../../src/integrations/channels/providers/websocket/channel.js';
 import { LLMResponse, ToolCallRequest } from '../../../src/providers/base.js';
 import { ManagedOcuSession, OCU_TOOLS } from '../../../src/tools/computer-use/managed-ocu-session.js';
 import { NativeAppApprovalGate, NativeAppApprovalStore } from '../../../src/tools/computer-use/native-app-approvals.js';

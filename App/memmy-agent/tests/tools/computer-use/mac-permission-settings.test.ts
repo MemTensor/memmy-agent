@@ -75,9 +75,9 @@ describe("recorder requests only required missing permissions", () => {
     await checkPermissions("recorder", { screenshots: false }, read);
     expect(read).toHaveBeenLastCalledWith("recorder", "--permissions", ["--request-accessibility"]);
   });
-  it("keeps listening blocked without requesting a redundant grant when Accessibility is already on", async () => {
+  it("continues without requesting Input Monitoring when Accessibility is already on", async () => {
     const read = vi.fn().mockResolvedValue({ ...granted, inputMonitoring: false });
-    await expect(checkPermissions("recorder", { screenshots: false }, read)).rejects.toThrow("missing macOS permission: Input Monitoring.");
+    await expect(checkPermissions("recorder", { screenshots: false }, read)).resolves.toMatchObject({ inputMonitoring: false });
     expect(read).toHaveBeenCalledExactlyOnceWith("recorder", "--permissions");
   });
   it("requests Accessibility alone when both Accessibility and listening are unavailable", async () => {
@@ -85,11 +85,10 @@ describe("recorder requests only required missing permissions", () => {
     await expect(checkPermissions("recorder", { screenshots: false }, read)).resolves.toEqual(granted);
     expect(read).toHaveBeenLastCalledWith("recorder", "--permissions", ["--request-accessibility"]);
   });
-  it("requests Input Monitoring for a listener that explicitly does not need Accessibility", async () => {
-    const read = vi.fn().mockResolvedValueOnce({ ...granted, accessibility: false, inputMonitoring: false })
-      .mockResolvedValue({ ...granted, accessibility: false });
-    await expect(checkPermissions("recorder", { screenshots: false, accessibility: false }, read)).resolves.toMatchObject({ inputMonitoring: true });
-    expect(read).toHaveBeenLastCalledWith("recorder", "--permissions", ["--request-input-monitoring"]);
+  it("does not request optional Input Monitoring when Accessibility is not required", async () => {
+    const read = vi.fn().mockResolvedValue({ ...granted, accessibility: false, inputMonitoring: false });
+    await expect(checkPermissions("recorder", { screenshots: false, accessibility: false }, read)).resolves.toMatchObject({ inputMonitoring: false });
+    expect(read).toHaveBeenCalledExactlyOnceWith("recorder", "--permissions");
   });
   it("requests Screen Recording only for screenshot capture", async () => {
     const read = vi.fn().mockResolvedValueOnce(granted).mockResolvedValue({ ...granted, screenRecording: true });
