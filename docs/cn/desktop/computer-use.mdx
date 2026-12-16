@@ -8,10 +8,10 @@ icon: MousePointer2
 
 import taskScreen from "../../assets/computer-task-full.jpg";
 import excelTaskScreen from "../../assets/computer-excel-task-full.jpg";
-import settingsScreen from "../../assets/computer-settings-full.jpg";
-import excelPermissionScreen from "../../assets/computer-excel-permission-full.jpg";
-import excelConnectedScreen from "../../assets/computer-excel-connected-full.jpg";
-import revokeScreen from "../../assets/computer-revoke-full.jpg";
+import settingsScreen from "../../assets/computer-settings-v12801-full.png";
+import excelPermissionScreen from "../../assets/computer-excel-permission-v12801-full.png";
+import excelConnectedScreen from "../../assets/computer-excel-connected-v12801-full.png";
+import revokeScreen from "../../assets/computer-revoke-v12801-full.png";
 
 ## 设置应用权限
 
@@ -29,9 +29,9 @@ import revokeScreen from "../../assets/computer-revoke-full.jpg";
 
 系统权限单独按提示处理。例如 macOS 可能要求开启辅助功能；需要重启时，完成授权后重启 Memmy 再继续。
 
-在工作台左下角打开「设置 → 电脑操控」，可以查看连接状态和「始终允许的应用」。顶部的「始终允许任意应用」用于省去逐应用询问，范围也包含内置浏览器和已连接的 Chrome、Edge。保持关闭时，按任务中的访问提示选择即可。
+在左下角打开「设置 → 电脑操控」，可以查看连接状态和「始终允许的应用」。顶部的「始终允许任意应用」用于省去逐应用询问，范围也包含内置浏览器和已连接的 Chrome、Edge。保持关闭时，按任务中的访问提示选择即可。
 
-<ProductScreenshot src={settingsScreen} alt="Memmy 完整窗口：电脑操控设置中的任意应用选项、浏览器、Excel 和始终允许的应用列表" caption="图中只展示示例授权记录，没有读取或改变电脑上的真实应用权限。" />
+<ProductScreenshot src={settingsScreen} alt="Memmy 完整窗口：电脑操控设置中的任意应用选项、浏览器、Excel 和始终允许的应用列表" caption="在这里查看浏览器、Excel 和桌面应用的权限设置。" />
 
 ## 连接浏览器或 Excel
 
@@ -44,7 +44,7 @@ import revokeScreen from "../../assets/computer-revoke-full.jpg";
 
 <ProductScreenSteps steps={[
   { label: "需要系统授权", src: excelPermissionScreen, alt: "Memmy 完整窗口：Excel 提示需要系统授权并提供重试连接按钮", caption: "看到权限提示时点击「重试连接」，再处理系统弹出的授权。" },
-  { label: "确认已连接", src: excelConnectedScreen, alt: "Memmy 完整窗口：Excel 选项开启且显示已连接", caption: "开关开启后，还要查看连接状态。图中为隔离的示例状态。" }
+  { label: "确认已连接", src: excelConnectedScreen, alt: "Memmy 完整窗口：Excel 选项开启且显示已连接", caption: "开关开启后，还要查看连接状态。" }
 ]} />
 
 如果先前拒绝了 macOS 自动化权限，按界面提示打开系统自动化设置，调整后返回重试；提示需要打开工作簿时，先在 Excel 中打开文件。
@@ -57,11 +57,11 @@ import revokeScreen from "../../assets/computer-revoke-full.jpg";
 
 ### 查看已打开的文本编辑器
 
-可以下载这份 <a href="/docs-examples/training-notes.md" download>虚构培训筹备记录</a>，用文本编辑器打开，再向 Memmy 发送：
+可以下载这份 <a href="/docs-examples/training-notes.md" download>培训筹备记录示例</a>，用文本编辑器打开，再向 Memmy 发送：
 
 <PromptExample composer={true} prompt="用电脑操控查看已打开的文本编辑器，列出 training-notes.md 里还没确定的安排。" />
 
-<ProductScreenshot src={taskScreen} alt="Memmy 查看已打开的文本编辑器，并列出培训记录里还没确定的安排" caption="图中窗口和文件为示例。左边是上面那条任务，右边是已打开的文本编辑器。" />
+<ProductScreenshot src={taskScreen} alt="Memmy 查看已打开的文本编辑器，并列出培训记录里还没确定的安排" caption="左边是上面那条任务，右边是已打开的文本编辑器。" />
 
 ### 写入已打开的 Excel
 
@@ -69,13 +69,13 @@ import revokeScreen from "../../assets/computer-revoke-full.jpg";
 
 <PromptExample composer={true} prompt="用电脑操控，在已打开的 Excel 工作簿「培训安排.xlsx」里，把 training-notes.md 的待办写到工作表「培训安排」的 A1:D6。已经确定的填上负责人和时间，还没确定的保留为待确认。" />
 
-<ProductScreenshot src={excelTaskScreen} alt="Memmy 把培训待办写入已打开的 Excel 工作表「培训安排」" caption="图中工作簿为示例。左边是上面那条任务，右边是已写入 A1:D6 的工作表「培训安排」。" />
+<ProductScreenshot src={excelTaskScreen} alt="Memmy 把培训待办写入已打开的 Excel 工作表「培训安排」" caption="左边是上面那条任务，右边是已写入 A1:D6 的工作表「培训安排」。" />
 
 ## 执行时与完成后
 
 保持目标应用打开、电脑处于可交互状态。任务需要补充信息或确认时，先处理提示；要改变要求，在原任务中说明。要中止当前执行，点击「停止」。
 
-完成后回到原应用，检查目标内容是否符合要求；生成了文件时，打开实际文件核对。文本编辑器里的只读示例应只返回清单，原文件保持原样。写入 Excel 的示例只应改工作表「培训安排」的 A1:D6，未确定的内容保持为待确认。
+完成后回到原应用，检查目标内容是否符合要求；生成了文件时，打开文件核对。查看文本编辑器的任务应返回清单，原文件保持原样；写入 Excel 的任务应更新「培训安排」工作表的 A1:D6，未确定的内容保留为待确认。
 
 ## 撤销某个应用的持续授权
 

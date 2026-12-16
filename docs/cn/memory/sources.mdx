@@ -4,6 +4,8 @@ description: 导入已有对话，让受支持的 AI 工具在新任务中使用
 icon: ScanSearch
 ---
 
+import runningScreen from "../../assets/agent-sources-running-annotated.png";
+import pausedScreen from "../../assets/agent-sources-paused-full.png";
 import scanScreen from "../../assets/agent-sources-scan-full.jpg";
 import connectedScreen from "../../assets/agent-sources-connected-full.jpg";
 import preferencesScreen from "../../assets/agent-sources-preferences-full.jpg";
@@ -19,6 +21,13 @@ import manualScreen from "../../assets/agent-sources-manual-full.jpg";
 
 首次扫描会整理一部分近期历史，之后只同步新增对话。扫描对话与安装记忆接入组件是两个独立按钮。
 
+扫描进行中时，点击「暂停」可暂时挂起，之后点击「继续」恢复扫描；点击「停止」会结束本次扫描。若扫描失败或服务暂不可用，请按界面提示处理并重试。
+
+<ProductScreenSteps steps={[
+  { label: "扫描进行中", src: runningScreen, alt: "跨Agent接入扫描进行到 6/12，标出暂停按钮", caption: "点击「暂停」可稍后继续。" },
+  { label: "扫描已暂停", src: pausedScreen, alt: "跨Agent接入扫描暂停在 6/12，显示继续和停止按钮", caption: "暂停后保留本次进度，之后可以继续或停止。" }
+]} />
+
 <details>
 <summary>没找到工具，或需要更早的历史</summary>
 
@@ -26,7 +35,7 @@ import manualScreen from "../../assets/agent-sources-manual-full.jpg";
 
 在列表下方展开「高级」，点击「添加其他 Agent」。选择或输入框架名称，历史会话路径可以留空；确认后，Memmy 会新建任务，协助查找历史目录并完成接入。
 
-<ProductScreenshot src={manualScreen} alt="Memmy 完整窗口：添加其他 Agent 的名称与可选历史路径" caption="名称是必填项；知道历史会话保存位置时可补充路径。图中使用内置名称选项。" />
+<ProductScreenshot src={manualScreen} alt="Memmy 完整窗口：添加其他 Agent 的名称与可选历史路径" caption="填写名称；知道历史会话保存位置时可补充路径。" />
 
 需要补充更早的历史时，在「高级」中选择「扫描全部历史」。处理时间和模型消耗可能更多。
 
@@ -37,7 +46,7 @@ import manualScreen from "../../assets/agent-sources-manual-full.jpg";
 在目标工具那一行，点击「安装 Hook」「安装插件」或「安装 Skill」。安装后，状态会变为「已安装 Hook」「已安装插件」或「已写入 Skill」，操作按钮也会变为「移除」。
 
 <ProductScreenSteps steps={[
-  { label: "扫描与安装入口", src: scanScreen, alt: "Memmy 完整窗口：首次扫描和安装记忆接入组件", caption: "每个 Agent 右侧有两个入口：扫描按钮导入对话，安装按钮让该 AI 接入记忆。界面中的来源与数量为示例。" },
+  { label: "扫描与安装入口", src: scanScreen, alt: "Memmy 完整窗口：首次扫描和安装记忆接入组件", caption: "每个 Agent 右侧有两个入口：扫描按钮导入对话，安装按钮让该 AI 接入记忆。" },
   { label: "接入完成后", src: connectedScreen, alt: "Memmy 完整窗口：已安装 Hook 的 Agent 来源", caption: "安装成功后核对来源状态。已有历史的 Agent 显示「同步新增」，可继续导入后续对话。" }
 ]} />
 

@@ -16,16 +16,16 @@ import sharedScreen from "../../assets/knowledge-shared-full-en.jpg";
 
 ## Create a base and add files
 
-1. In the workbench sidebar, open **Knowledge**, then choose **+** beside the knowledge base list (**New knowledge base**).
+1. On the left, open **Knowledge**, then choose **+** beside the knowledge base list (**New knowledge base**).
 2. Enter a name, such as “Customer support handbook”, and choose **Create**.
 3. Open the new base, choose **Upload files → Local files**, and select the material. To add a whole folder at once, choose **Folder**. You can also drag files into the file area.
 
 You can download this <a href="/docs-examples/support-handbook-en.md" download>sample customer support handbook</a> to practice.
 
 <ProductScreenSteps steps={[
-  { label: "Create a base", src: createScreen, alt: "Full Memmy window showing the new knowledge base name form", caption: "Enter a name, then choose Create. The bases, account, and people in the picture are samples." },
+  { label: "Create a base", src: createScreen, alt: "Full Memmy window showing the new knowledge base name form", caption: "Enter a name, then choose Create." },
   { label: "Choose how to upload", src: uploadScreen, alt: "Full Memmy window showing Local files and Folder in the upload menu", caption: "Upload files opens a menu. Then choose files or a folder." },
-  { label: "Watch the status", src: processingScreen, alt: "Full Memmy window showing a file still processing after upload", caption: "Upload is not the last step. Wait until the list says Available." }
+  { label: "Watch the status", src: processingScreen, alt: "Full Memmy window showing a file being processed", caption: "Wait until the list says Available." }
 ]} />
 
 PDF, Word, TXT, Markdown, JSON, and XML are supported, up to 100 MB each. After upload, read the file status:
@@ -48,7 +48,7 @@ Turn on **Recall** at the top right of the knowledge base so related chats can s
 
 ## Finish a task from the material
 
-Return to the workbench. Say which material to use and what result you want. For example:
+Return to **Chats and tasks**. Say which material to use and what result you want. For example:
 
 <PromptExample composer={true} prompt="Using the “Customer support handbook” knowledge base, turn the steps for an incomplete customer question into a checklist. For each step, say what information still needs to be collected, and cite the material. The material does not set a response deadline or an owner. Mark those as to be confirmed." />
 
@@ -81,7 +81,7 @@ Open **…** (**More**) at the top of the knowledge base and choose **Delete kno
 A shared base is marked **Shared** and says **View and recall only**. To stop sharing, choose **Remove** in **Sharing**, then confirm **Unshare**.
 
 <ProductScreenSteps steps={[
-  { label: "Sharing", src: shareScreen, alt: "Full Memmy window showing the Sharing form and member account field", caption: "Choose Sharing in a knowledge base you own. This picture does not enter or submit a real account." },
+  { label: "Sharing", src: shareScreen, alt: "Full Memmy window showing the Sharing form and member account field", caption: "Choose Sharing in a knowledge base you own, then add the recipient." },
   { label: "What they see", src: sharedScreen, alt: "Full Memmy window showing a shared knowledge base with view, search, and Recall only", caption: "A shared base shows who shared it, and that it is view and recall only." }
 ]} />
 

@@ -4,12 +4,12 @@ description: Connect a chat channel and send Memmy a task from the app you alrea
 icon: MessagesSquare
 ---
 
-In the workbench sidebar, open **Connections & Tools** and choose **Chat channels** at the top. After a channel is connected, you can send Memmy a task from that messaging app.
+On the left, open **Connections & Tools** and choose **IM assistants** at the top. After a channel is connected, you can send Memmy a task from that messaging app.
 
-import listScreen from "../../assets/channels-list-full-en.jpg";
-import feishuScanScreen from "../../assets/channels-feishu-scan-full.jpg";
-import feishuManualScreen from "../../assets/channels-feishu-manual-full-en.jpg";
-import dingtalkScreen from "../../assets/channels-dingtalk-full-en.jpg";
+import listScreen from "../../assets/channels-list-v127-full-en.png";
+import feishuScanScreen from "../../assets/channels-feishu-scan-v127-full-en.png";
+import feishuManualScreen from "../../assets/channels-feishu-manual-v127-full-en.png";
+import dingtalkScreen from "../../assets/channels-dingtalk-v127-full-en.png";
 
 ## Connect a channel
 
@@ -37,7 +37,7 @@ Choose the channel name or **+** on the right, then follow the window. WeChat, F
 3. Return to Memmy. If needed, choose **I've scanned** and wait until the status is **Connected**.
 4. In Feishu, open the chat with that bot, send a task, and confirm a reply comes back.
 
-<ProductScreenshot src={feishuScanScreen} alt="Full Memmy window with Scan to create and connect for Feishu, and the manual credential entry" caption="Choose Scan to create and connect, then scan with the Feishu app. If you already have an app, switch to the manual connection. The picture is a placeholder of the Chinese interface." />
+<ProductScreenshot src={feishuScanScreen} alt="Full Memmy window with Scan to create and connect for Feishu, and the manual credential entry" caption="Choose Scan to create and connect, then scan with the Feishu app. If you already have an app, switch to the manual connection." />
 
 <details>
 <summary>Enter Feishu, DingTalk, or bot credentials yourself</summary>
@@ -49,8 +49,8 @@ Choose the channel name or **+** on the right, then follow the window. WeChat, F
 Each channel window includes a guide for getting the credentials. After it connects, return to the list, confirm **Connected**, and send a task to that bot.
 
 <ProductScreenSteps steps={[
-  { label: "Feishu credentials", src: feishuManualScreen, alt: "Full Memmy window showing Feishu App ID, App Secret, and the permission notes", caption: "Feishu needs an App ID and App Secret. Granting permissions without publishing a version can still leave the app short of permission." },
-  { label: "DingTalk credentials", src: dingtalkScreen, alt: "Full Memmy window showing the DingTalk Client ID and Client Secret form", caption: "DingTalk needs a Client ID and Client Secret. Both credential fields in the pictures are empty." }
+  { label: "Feishu credentials", src: feishuManualScreen, alt: "Full Memmy window showing Feishu App ID, App Secret, and the permission notes", caption: "Enter the App ID and App Secret, grant the listed permissions, and publish the app version." },
+  { label: "DingTalk credentials", src: dingtalkScreen, alt: "Full Memmy window showing the DingTalk Client ID and Client Secret form", caption: "DingTalk needs a Client ID and Client Secret. Enter the credentials for the app you created." }
 ]} />
 
 </details>
@@ -68,7 +68,7 @@ Keep the computer running Memmy online. In the connected messaging app, send Mem
 
 ## Manage the connection
 
-In **Chat channels**, choose **Connected**, then **…** on the right of a channel to see its status. To stop using it, choose **Disconnect** in the window. That does not delete tasks or memory already on the workbench.
+In **IM assistants**, choose **Connected**, then **…** on the right of a channel to see its status. To stop using it, choose **Disconnect** in the window. Existing tasks and memory remain in Memmy.
 
 <details>
 <summary>Feishu says connected, but some features do not work</summary>
