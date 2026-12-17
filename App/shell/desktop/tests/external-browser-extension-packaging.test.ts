@@ -620,6 +620,7 @@ describe("external browser Page.close", () => {
         if (method === "Page.close") await close();
       } });
       await vm.runInContext("discoverOpenTabs()", test.context);
+      const originalClaim = vm.runInContext("claims.get(7)", test.context);
       const result = test.command("cdpWrite", { ...args, timeoutMs: 100 });
       await vi.advanceTimersByTimeAsync(90);
       test.removeTab(8);
@@ -627,17 +628,63 @@ describe("external browser Page.close", () => {
       if (missing === "reply") test.removeTab(7);
       await vi.advanceTimersByTimeAsync(9);
       expect(test.sent.filter(item => item.type === "response")).toHaveLength(0);
+      expect(originalClaim.cdpWriteDepth).toBe(1);
       await vi.advanceTimersByTimeAsync(1);
       expect(await result).toMatchObject({ ok: true, result: {
         status: "unconfirmed", tabId: 7, reason: "timeout",
         commandAcknowledged: missing === "event", tabRemoved: missing === "reply",
       } });
       expect(vm.runInContext("pendingTabCloses.size", test.context)).toBe(0);
+      expect(originalClaim.cdpWriteDepth).toBe(missing === "event" ? 0 : 1);
       acknowledge();
       test.removeTab(7);
       await vi.advanceTimersByTimeAsync(1);
+      expect(originalClaim.cdpWriteDepth).toBe(0);
       expect(test.sent.filter(item => item.type === "response")).toHaveLength(1);
       expect(close).toHaveBeenCalledOnce();
+    } finally { vi.clearAllTimers(); vi.useRealTimers(); }
+  });
+
+  it.each([
+    ["timeout", "resolve"], ["timeout", "reject"],
+    ["cancel", "resolve"], ["cancel", "reject"],
+  ])("guards the tab after %s until the debugger settles (%s)", async (stop, outcome) => {
+    vi.useFakeTimers();
+    try {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const close = vi.fn(async () => {
+        await gate;
+        if (outcome === "reject") throw new Error("late close refusal");
+      });
+      const test = discoveryHarness({ boot: true, command: async method => {
+        if (method === "Page.close") await close();
+      } });
+      const lease = { leaseId: "a".repeat(32), approvedOrigin: args.approvedOrigin, input: true };
+      const fill = () => test.command("fillCredential", { origin: args.approvedOrigin, username: "fixture", password: "test-only" });
+      await vi.advanceTimersByTimeAsync(0);
+      const result = test.command("cdpWrite", args);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(close).toHaveBeenCalledOnce();
+      if (stop === "cancel") {
+        vm.runInContext('socket.listeners.get("message")({ data: JSON.stringify({ type: "cancel", id: "command-1" }) })', test.context);
+        expect(await result).toMatchObject({ ok: false, error: "CDP operation cancelled" });
+      } else {
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(await result).toMatchObject({ ok: true, result: { status: "unconfirmed", commandAcknowledged: false } });
+      }
+      expect(vm.runInContext("pendingTabCloses.size", test.context)).toBe(0);
+      expect(await test.command("playwrightStart", lease)).toMatchObject({ ok: false, error: expect.stringContaining("raw CDP") });
+      expect(await fill()).toMatchObject({ ok: false, error: expect.stringContaining("raw CDP") });
+
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vm.runInContext("claims.get(7).cdpWriteDepth", test.context)).toBe(0);
+      expect(await test.command("playwrightStart", lease)).toMatchObject({ ok: true });
+      await test.command("playwrightEnd", { leaseId: lease.leaseId });
+      expect(await fill()).toMatchObject({ ok: true });
+      expect(close).toHaveBeenCalledOnce();
+      expect(test.sent.filter(item => item.type === "response" && item.id === "command-1")).toHaveLength(1);
     } finally { vi.clearAllTimers(); vi.useRealTimers(); }
   });
 
@@ -690,8 +737,10 @@ describe("external browser Page.close", () => {
       const result = test.command("cdpWrite", { ...args, timeoutMs: 10 });
       await vi.advanceTimersByTimeAsync(10);
       expect(await result).toMatchObject({ ok: false, error: "Page.close timed out before dispatch" });
+      expect(vm.runInContext("claims.get(7).cdpWriteDepth", test.context)).toBe(0);
       await vi.advanceTimersByTimeAsync(50);
       expect(close).not.toHaveBeenCalled();
+      expect(vm.runInContext("claims.get(7).cdpWriteDepth", test.context)).toBe(0);
       expect(vm.runInContext("pendingTabCloses.size", test.context)).toBe(0);
     } finally { vi.clearAllTimers(); vi.useRealTimers(); }
   });
@@ -721,7 +770,7 @@ describe("external browser page discovery", () => {
     try {
       const test = discoveryHarness({ browser, boot: true });
       await vi.advanceTimersByTimeAsync(0);
-      expect(test.sent).toContainEqual({ type: "hello", browser, extensionVersion: "1.2.7", capabilities: ["openTab", "playwright", "browserHistory", "browserHistoryCheckpoint"] });
+      expect(test.sent).toContainEqual({ type: "hello", browser, extensionVersion: "1.2.8", capabilities: ["openTab", "playwright", "browserHistory", "browserHistoryCheckpoint"] });
       expect(test.attaches).toEqual([]);
       expect(test.sent).toContainEqual(expect.objectContaining({ type: "claim", browser, tabId: 7 }));
       expect((await test.message({ action: "status" })).controllableTabCount).toBe(1);
@@ -1076,7 +1125,7 @@ describe("Chrome and Edge extension packaging", () => {
   it("uses a deterministic browser ID and limits extension privileges", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(extension, "manifest.json"), "utf8"));
     expect(manifest.manifest_version).toBe(3);
-    expect(manifest.version).toBe("1.2.7");
+    expect(manifest.version).toBe("1.2.8");
     const id = [...createHash("sha256").update(Buffer.from(manifest.key, "base64"))
       .digest().subarray(0, 16)].flatMap(value => [value >> 4, value & 15])
       .map(value => String.fromCharCode(97 + value)).join("");

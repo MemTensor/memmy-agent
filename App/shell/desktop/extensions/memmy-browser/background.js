@@ -8,7 +8,7 @@ const BRIDGE_PORTS = [47321, 47322, 47323];
 // Memmy updates replace these files in place, but Chrome keeps running the worker script it
 // registered at install, even across browser restarts, until the extension reloads.
 // Must equal "version" in manifest.json.
-const EXTENSION_VERSION = "1.2.7";
+const EXTENSION_VERSION = "1.2.8";
 // Chrome stops an idle MV3 worker about 30 seconds after Memmy goes away, which ends
 // the setTimeout retries. The alarm wakes the worker so it reconnects once Memmy is back.
 const RECONNECT_ALARM = "memmy-reconnect";
@@ -1681,8 +1681,9 @@ function cdpTargetUrls(method, params) {
 
 // Page.close may acknowledge before or after onRemoved. Neither signal alone
 // proves completion, and normal removal also tears down the debugger and claim.
-async function closeCdpTab(tabId, commandId, connection, params, timeoutMs, prepare) {
+async function closeCdpTab(tabId, commandId, connection, params, timeoutMs, prepare, releaseWrite) {
   let timer;
+  let closeCommand;
   let commandAcknowledged = false;
   let tabRemoved = false;
   let finished = false;
@@ -1712,7 +1713,8 @@ async function closeCdpTab(tabId, commandId, connection, params, timeoutMs, prep
           throw new Error('Page.close not sent: external browser disconnected');
         }
         pendingTabCloses.set(commandId, pending);
-        await command(tabId, 'Page.close', params);
+        closeCommand = command(tabId, 'Page.close', params);
+        await closeCommand;
         commandAcknowledged = true;
         confirm();
       }).catch(reject);
@@ -1721,6 +1723,10 @@ async function closeCdpTab(tabId, commandId, connection, params, timeoutMs, prep
     finished = true;
     clearTimeout(timer);
     pendingTabCloses.delete(commandId);
+    // Timeout and cancellation end the wait, but a dispatched debugger command
+    // still owns the tab's write guard until it settles. Never delay the reply.
+    if (closeCommand) void closeCommand.then(releaseWrite, releaseWrite);
+    else releaseWrite();
   }
 }
 
@@ -1779,8 +1785,8 @@ async function cdpRead(tabId, name, args, commandId, connection) {
       return child;
     };
     if (name === 'cdpWrite' && method === 'Page.close' && !target) {
-      try { return await closeCdpTab(tabId, commandId, connection, params, timeoutMs ?? 3000, prepare); }
-      finally { claim.cdpWriteDepth--; }
+      return closeCdpTab(tabId, commandId, connection, params, timeoutMs ?? 3000, prepare,
+        () => { claim.cdpWriteDepth--; });
     }
     const ongoing = (async () => {
     const child = await prepare();
