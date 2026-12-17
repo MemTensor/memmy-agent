@@ -1259,3 +1259,15 @@
 .schedule-run-artifact .agent-attachment-card__file-tile.agent-attachment-card__file-tile--file {
   color: #8b95a1;
 }
+
+.schedule-run-detail .error-notice-detail__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  margin: 12px 0 0 var(--error-notice-indent, 0px);
+}
+.schedule-run-detail .error-notice-detail__copy-status {
+  font-size: 12px;
+  color: color-mix(in srgb, var(--color-text-ink) 68%, transparent);
+}

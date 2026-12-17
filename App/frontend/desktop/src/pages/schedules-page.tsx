@@ -36,6 +36,9 @@ import {
   Trash2,
   X
 } from "lucide-react";
+import { normalizeAgentError } from "../api/schedule-error.js";
+import { errorDiagnostics, redactErrorDiagnostics } from "../lib/error-diagnostics.js";
+import { ScheduleErrorDetail } from "./schedule-error-detail.js";
 import { Button } from "../components/button.js";
 import { LoadingPlaceholder } from "../components/loading-placeholder.js";
 import { OperationToast } from "../components/operation-toast.js";
@@ -1151,10 +1154,12 @@ function TemplateDialog(props: { open: boolean; onClose: () => void; onPick: (te
 }
 
 export function ScheduleRunErrorNotice(props: { code: string | null; message: string; fallbackLabel: string }) {
+  const { t } = useScheduleTranslation();
+  const error = normalizeAgentError(props.message, props.code ?? undefined);
   return <div className="schedule-run-detail__error">
     <span>{props.fallbackLabel}</span>
-    <strong className="schedule-run-detail__error-text">{props.message}</strong>
-    {props.code ? <code>{props.code}</code> : null}
+    <strong className="schedule-run-detail__error-text">{props.message.trim().startsWith("{") ? t("supportHint") : redactErrorDiagnostics(error.message)}</strong>
+    <ScheduleErrorDetail diagnostic={errorDiagnostics(error)} />
   </div>;
 }
 
@@ -1190,7 +1195,7 @@ export function RunDetail(props: { run: EnterpriseScheduleRun | null; timeZone?:
         <div className="schedule-run-delivery__status">
           <span>{t("imDelivery")}</span><strong>{scheduleDeliveryStatusLabel(run.deliveryStatus, t)}</strong>
         </div>
-        {run.deliveryError ? <strong className="schedule-run-detail__error-text">{run.deliveryError}</strong> : null}
+        {run.deliveryError ? <ScheduleErrorDetail diagnostic={errorDiagnostics({ message: run.deliveryError })} /> : null}
       </div> : null}
       {run.errorMessage ? <ScheduleRunErrorNotice code={run.errorCode} message={run.errorMessage} fallbackLabel={t(run.status === "failed" ? "runFailed" : "runReason")} /> : null}
       {run.summary ? <section className="schedule-run-summary"><h3>{t("runSummary")}</h3><p>{run.summary}</p></section> : null}
