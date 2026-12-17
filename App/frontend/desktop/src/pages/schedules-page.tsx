@@ -121,7 +121,7 @@ export function SchedulesPage() {
   const { t, language } = useScheduleTranslation();
   const { state, dispatch } = useAppState();
   const { clients } = useOptionalApiClients();
-  const [restoredForm] = useState(() => readScheduleFormReturn());
+  const [restoredForm] = useState(() => readScheduleFormReturn(undefined, state.account.userId));
   const [tab, setTab] = useState<MainTab>("jobs");
   const [view, setView] = useState<PageView>(restoredForm ? "form" : "list");
   const [query, setQuery] = useState("");
@@ -156,7 +156,7 @@ export function SchedulesPage() {
   const scheduleClientGeneration = useRef(0);
   const hasLoadedSnapshot = scheduleClient !== null && loadedClient === scheduleClient;
   const projects = state.agent.projects;
-  const editingVersion = useRef<number | null>(null);
+  const editingVersion = useRef<number | null>(restoredForm?.editingVersion ?? null);
 
   const showSnapshot = useCallback((snapshot: ScheduledTaskSnapshot) => {
     if (snapshot.revision != null && snapshot.revision < scheduleRevision.current) return;
@@ -322,6 +322,7 @@ export function SchedulesPage() {
   function openCreate(template?: EnterpriseScheduleTemplate) {
     saveIntent.current = null;
     setEditingId(null);
+    editingVersion.current = null;
     setDraft(template
       ? scheduleDraftFromTemplate(template, defaultsFor(), t)
       : emptyEnterpriseScheduleDraft(defaultsFor()));
@@ -342,8 +343,12 @@ export function SchedulesPage() {
     setView("form");
   }
 
+  function rememberDraft() {
+    rememberScheduleFormReturn({ owner: state.account.userId, editingId, editingVersion: editingVersion.current, draft });
+  }
+
   function openScheduleHome() {
-    rememberScheduleFormReturn({ editingId, draft });
+    rememberDraft();
     const createDraft = shouldCreateNewAgentDraft(state.agent);
     const requestId = state.agent.newChatRequestId + (createDraft ? 1 : 0);
     clearFocusedAgentTarget(window.sessionStorage, window.location, window.history);
@@ -354,7 +359,7 @@ export function SchedulesPage() {
   }
 
   function openImConnections() {
-    rememberScheduleFormReturn({ editingId, draft });
+    rememberDraft();
     window.history.replaceState(window.history.state, "", "#tools-channels");
     dispatch(appActions.navigate("/tools"));
   }
@@ -509,6 +514,7 @@ export function SchedulesPage() {
           onUpload={uploadAttachments}
           onRemoveAttachment={(reference) => patchDraft({ attachments: draft.attachments.filter((item) => item.reference !== reference) })}
           onCancel={closeForm}
+          onOpenModelSettings={rememberDraft}
           onConnectIm={openImConnections}
           onGoHome={openScheduleHome}
           onSave={() => void saveDraft()}
@@ -610,6 +616,7 @@ interface ScheduleFormProps {
   onRemoveAttachment: (reference: string) => void;
   onCancel: () => void;
   onConnectIm: () => void;
+  onOpenModelSettings?: () => void;
   onGoHome?: () => void;
   onSave: () => void;
   onRun: () => void;
@@ -744,7 +751,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
                     </div>
                     <div className="composer-actions">
                       <AgentModelSelector mode={mode} scopeKey="schedule" forcedPresetId={selectedPresetId} disabled={props.busy}
-                        onOpenModelSettings={() => rememberScheduleFormReturn({ editingId: props.editingJob?.id ?? null, draft: props.draft })}
+                        onOpenModelSettings={props.onOpenModelSettings}
                         onDefaultModelSelected={(presetId) => {
                           const preset = candidates.find(item => item.id === presetId);
                           const manual = preset && presetId !== defaultPresetId;

@@ -5,6 +5,8 @@ import type { EnterpriseScheduleDraft } from "./enterprise-schedule-model.js";
 export const SCHEDULE_FORM_RETURN_KEY = "memmy.scheduleFormReturn";
 
 export interface ScheduleFormReturn {
+  owner?: string | null;
+  editingVersion?: number | null;
   editingId: string | null;
   draft: EnterpriseScheduleDraft;
 }
@@ -16,6 +18,8 @@ export function rememberScheduleFormReturn(snapshot: ScheduleFormReturn, storage
   if (!target) return;
   try {
     target.setItem(SCHEDULE_FORM_RETURN_KEY, JSON.stringify({
+      owner: snapshot.owner,
+      editingVersion: snapshot.editingVersion,
       editingId: snapshot.editingId,
       draft: snapshot.draft
     }));
@@ -24,7 +28,7 @@ export function rememberScheduleFormReturn(snapshot: ScheduleFormReturn, storage
   }
 }
 
-export function readScheduleFormReturn(storage?: FormStorage): ScheduleFormReturn | null {
+export function readScheduleFormReturn(storage?: FormStorage, owner: string | null = null): ScheduleFormReturn | null {
   const target = resolveStorage(storage);
   if (!target) return null;
   let raw: string | null;
@@ -35,7 +39,7 @@ export function readScheduleFormReturn(storage?: FormStorage): ScheduleFormRetur
   }
   if (!raw) return null;
   const snapshot = parseScheduleFormReturn(raw);
-  if (snapshot) return snapshot;
+  if (snapshot && (snapshot.owner ?? null) === owner) return snapshot;
   clearScheduleFormReturn(target);
   return null;
 }
@@ -58,11 +62,14 @@ function resolveStorage(storage?: FormStorage): FormStorage | null {
 
 function parseScheduleFormReturn(raw: string): ScheduleFormReturn | null {
   try {
-    const value = JSON.parse(raw) as { editingId?: unknown; draft?: unknown };
+    const value = JSON.parse(raw) as { owner?: unknown; editingVersion?: unknown; editingId?: unknown; draft?: unknown };
     const draft = draftFromUnknown(value.draft);
     if (!draft) return null;
     if (value.editingId !== null && (typeof value.editingId !== "string" || value.editingId.length === 0)) return null;
-    return { editingId: value.editingId, draft };
+    const { owner, editingVersion } = value;
+    if (owner !== undefined && !nullableString(owner)) return null;
+    if (editingVersion != null && !integerIn(editingVersion, 1, Number.MAX_SAFE_INTEGER)) return null;
+    return { owner, editingVersion, editingId: value.editingId, draft };
   } catch {
     return null;
   }
