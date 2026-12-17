@@ -306,4 +306,26 @@ describe("scheduled task management", () => {
     await channel.sendRunStatus(chatId, "idle", { turnId });
     expect(await tool.execute({ action: "list" })).toContain("current session and turn");
   });
+
+  it("stages audio, video and arbitrary files privately, passing raster images separately", async () => {
+    const form = new FormData();
+    form.append("files", new Blob(["audio"], { type: "audio/mpeg" }), "clip.mp3");
+    form.append("files", new Blob(["movie"], { type: "video/mp4" }), "clip.mp4");
+    form.append("files", new Blob(["report"], { type: "application/octet-stream" }), "data.bin");
+    form.append("files", new Blob([Buffer.from("89504e470d0a1a0a", "hex")], { type: "image/png" }), "photo.png");
+    const req = new Request("http://localhost/", { method: "POST", body: form });
+    const response = await channel.dispatchHttp({}, {
+      path: endpoint + "/attachments", method: "POST", body: Buffer.from(await req.arrayBuffer()),
+      headers: { authorization: `Bearer ${token}`, "content-type": req.headers.get("content-type") },
+    });
+    expect(response?.status, String(response?.body)).toBe(200);
+    const { attachments } = JSON.parse(String(response?.body));
+    const [job] = await request(save(null, { attachments }));
+    await request({ action: "run", target: target(job) });
+    const msg = await complete();
+    expect(msg.media).toEqual([attachments[3].reference]);
+    for (const file of attachments.slice(0, 3)) expect(msg.content).toContain(`- ${file.name} ${file.reference}`);
+    expect(msg.content).not.toContain("photo.png");
+    await request(save(null, { attachments: [{ ...attachments[0], reference: cron.storePath }] }), 422);
+  });
 });

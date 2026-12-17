@@ -1152,7 +1152,7 @@ export class WebSocketChannel extends BaseChannel {
     }
     const model = this.scheduleModel(request);
     const { text, media } = schedulePrompt(request);
-    if (this.resolveEnvelopeMediaPaths(request.attachments.map(file => file.reference))[1]) throw new Error("Attachment unavailable.");
+    if (!this.validScheduleMedia(request.attachments.map(file => file.reference))) throw new Error("Attachment unavailable.");
     const binding = this.assistRunBinding(request.projectId);
     const chatId = crypto.randomUUID(), sessionKey = `websocket:${chatId}`, turnId = crypto.randomUUID();
     const session = new Session({ key: sessionKey });
@@ -3060,7 +3060,24 @@ export class WebSocketChannel extends BaseChannel {
     return httpJsonResponse({ ok: true, path: resolved.path });
   }
 
-  async handleWebuiMediaUpload(request: HttpRequestLike): Promise<HttpLikeResponse> {
+  private scheduleUploadRoot(): string {
+    const owner = this.sessionDeletionServices?.scheduleOwner?.() ?? "local-user";
+    return path.join(getDataDir(), "schedule-attachments", crypto.createHash("sha256").update(owner).digest("hex"));
+  }
+
+  private validScheduleMedia(paths: string[]): boolean {
+    const root = this.scheduleUploadRoot();
+    return paths.every(file => {
+      try {
+        const resolved = fs.realpathSync(file);
+        if (path.dirname(resolved) !== realpathIfExists(root)) return this.resolveEnvelopeMediaPaths([file])[1] === null;
+        const stat = fs.statSync(resolved);
+        return stat.isFile() && stat.size <= 50 * 1024 * 1024;
+      } catch { return false; }
+    });
+  }
+
+  async handleWebuiMediaUpload(request: HttpRequestLike, scheduled = false): Promise<HttpLikeResponse> {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
     if ((request.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "method not allowed");
     const contentType = getHeader(request.headers, "content-type").toLowerCase();
@@ -3090,7 +3107,7 @@ export class WebSocketChannel extends BaseChannel {
     // private media cache.
     const targets = form.getAll("targets").map((value) => typeof value === "string" ? value : "");
 
-    const mediaDir = path.join(getMediaDir("websocket"), "webui");
+    const mediaDir = scheduled ? this.scheduleUploadRoot() : path.join(getMediaDir("websocket"), "webui");
     fs.mkdirSync(mediaDir, { recursive: true });
     const saved: Array<Record<string, any>> = [];
     const savedPaths: string[] = [];
@@ -3106,8 +3123,23 @@ export class WebSocketChannel extends BaseChannel {
         }
         const file = entry as any;
         const declaredMime = String(file.type ?? "").toLowerCase();
+        if (scheduled && file.size > (/^(audio|video)\//u.test(declaredMime) ? 50 : 10) * 1024 * 1024) {
+          return failUpload(httpError(413, "Schedule attachment is too large."));
+        }
         const bytes = Buffer.from(await file.arrayBuffer());
         const originalName = typeof file.name === "string" && file.name.trim() ? file.name : "attachment";
+        if (scheduled) {
+          if (IMAGE_MIME_ALLOWED.has(declaredMime) && sniffImageMime(bytes.subarray(0, 16)) !== declaredMime) {
+            return failUpload(httpError(415, "Invalid image"));
+          }
+          // Private schedule files are referenced by the engine, never served as signed web content.
+          const name = safeFilename(originalName);
+          const target = path.join(mediaDir, `${crypto.randomUUID()}-${name}`);
+          fs.writeFileSync(target, bytes, { flag: "wx", mode: 0o600 });
+          savedPaths.push(target);
+          saved.push({ reference: fs.realpathSync(target), name, mime: declaredMime || "application/octet-stream", bytes: bytes.length });
+          continue;
+        }
         const classification = classifyWebuiUploadAttachment(originalName, declaredMime, bytes);
         if (!classification) {
           const extension = path.extname(originalName).toLowerCase();
@@ -3946,7 +3978,7 @@ export class WebSocketChannel extends BaseChannel {
       if (!cron || !this.sessionManager) return httpError(503, "scheduler unavailable");
       try {
         return await handleScheduledTasks(request, cron, await this.startSchedules(),
-          paths => this.resolveEnvelopeMediaPaths(paths)[1] === null);
+          paths => this.validScheduleMedia(paths));
       } catch {
         return httpJsonResponse({ code: "scheduler_unavailable" }, { status: 503 });
       }
@@ -4010,6 +4042,7 @@ export class WebSocketChannel extends BaseChannel {
     if (got === "/api/webui/recordings/resolve") return this.handleWebuiRecordingResolve(request);
     if (got === "/api/webui/artifacts/reveal") return this.handleArtifactReveal(request);
     if (got === "/api/webui/artifacts/open") return this.handleArtifactOpen(request);
+    if (got === "/api/webui/scheduled-tasks/attachments") return this.handleWebuiMediaUpload(request, true);
     if (got === "/api/webui/media/upload") return this.handleWebuiMediaUpload(request);
     if (got === "/api/webui/recordings/delete") return this.handleWebuiRecordingDelete(request);
     if (got === "/api/settings/update") return this.handleSettingsUpdate(request);
@@ -4107,7 +4140,7 @@ export class WebSocketChannel extends BaseChannel {
       let request = requestFromIncoming(req);
       try {
         if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS") {
-          const bodyLimit = normalizeHttpPath(request.path) === "/api/webui/media/upload"
+          const bodyLimit = ["/api/webui/media/upload", "/api/webui/scheduled-tasks/attachments"].includes(normalizeHttpPath(request.path))
             ? MAX_WEBUI_UPLOAD_BODY_BYTES
             : MAX_HTTP_JSON_BODY_BYTES;
           request = { ...request, body: await readIncomingBody(req, bodyLimit) };
