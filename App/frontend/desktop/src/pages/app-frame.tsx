@@ -1,4 +1,4 @@
-import { BookOpen, LayoutPanelLeft } from "lucide-react";
+import { BookOpen, CalendarClock, LayoutPanelLeft } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -169,8 +169,8 @@ export interface AppFrameProps {
 interface NavItem {
   path?: AppRoutePath;
   icon: ReactNode;
-  action?: "search" | "record";
-  labelKey?: string;
+  action?: "search" | "record" | "cron";
+  labelKey?: MessageKey;
 }
 
 interface TaskGroups {
@@ -278,8 +278,11 @@ interface SidebarUpdateActionView {
   progress: number | null;
 }
 
+const CRON_PREFIX = "/cron ";
+
 const navItems: NavItem[] = [
   { path: "/main", icon: <MessageSquarePlus size={16} /> },
+  { action: "cron", icon: <CalendarClock size={16} />, labelKey: "home.skillMenu.cronTitle" },
   { path: "/tools", icon: <Link2 size={16} /> },
   { path: "/knowledge", icon: <BookOpen size={16} /> },
   { action: "record", icon: <Mic size={16} />, labelKey: "recording.page.title" }
@@ -934,6 +937,11 @@ export function AppFrame(props: AppFrameProps) {
     [projectTree, showingArchived]
   );
   const highlightedSessionKey = state.navigation.currentPath === "/main" ? state.agent.currentSessionKey : null;
+  const blankDraft = state.agent.composerDraftsByScope[agentChatScopeKey(null, state.agent.newChatRequestId)] ?? "";
+  const activeDraftKey = (!state.agent.currentSessionKey && !props.recordingActive)
+    ? (blankDraft.startsWith(CRON_PREFIX) ? "cron" : "/main")
+    : null;
+  const activeNavKey = state.navigation.currentPath === "/main" ? activeDraftKey : state.navigation.currentPath;
   // Sharing is a property of a project, not a second kind of project: one set decides the row's cloud badge.
   const sharedLocalProjectIds = useMemo(() => new Set(
     (collabSnapshot.projects ?? [])
@@ -1127,11 +1135,21 @@ export function AppFrame(props: AppFrameProps) {
       dispatch(agentActions.draftTargetUpdated(draftScopeKey, target ?? { kind: "standalone" }));
     }
     dispatch(appActions.navigate("/main"));
+    return draftScopeKey;
+  }
+
+  function openSidebarDraft(mode: "regular" | "cron") {
+    const scopeKey = openNewAgent({ kind: "standalone" });
+    const draft = state.agent.composerDraftsByScope[scopeKey] ?? "";
+    const scheduled = mode === "cron";
+    if (scheduled === draft.startsWith(CRON_PREFIX)) return;
+    const nextDraft = scheduled ? CRON_PREFIX + draft : draft.slice(CRON_PREFIX.length);
+    dispatch(agentActions.composerDraftUpdated(scopeKey, nextDraft));
   }
 
   function openSidebarRoute(path: AppRoutePath) {
     if (path === "/main") {
-      openNewAgent({ kind: "standalone" });
+      openSidebarDraft("regular");
     } else {
       dispatch(appActions.navigate(path));
     }
@@ -1942,10 +1960,7 @@ export function AppFrame(props: AppFrameProps) {
         <nav className="space-y-0.5">
           {navItems.map((item) => {
             const key = item.path ?? item.action ?? "unknown";
-            const active = item.action === "record" ? props.recordingActive === true : item.path
-              ? state.navigation.currentPath === item.path && (item.path !== "/main"
-                || (!state.agent.currentSessionKey && !props.recordingActive))
-              : false;
+            const active = item.action === "record" ? props.recordingActive === true : key === activeNavKey;
 
             const label = item.path
               ? t(routeTable[item.path].navKey as Parameters<typeof t>[0])
@@ -1955,6 +1970,8 @@ export function AppFrame(props: AppFrameProps) {
               handleFirstSidebarInteraction();
               if (item.action === "search") {
                 setSearchPaletteOpen(true);
+              } else if (item.action === "cron") {
+                openSidebarDraft("cron");
               } else if (item.action === "record") {
                 dispatch(appActions.requestRecordingOpen());
               } else if (item.path) {

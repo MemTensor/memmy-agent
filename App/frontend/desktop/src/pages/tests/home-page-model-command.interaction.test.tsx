@@ -79,7 +79,8 @@ describe("HomePage slash menu actions", () => {
           { command: "/new", title: "New chat", description: "Start a new chat", icon: "square-pen", argHint: "" },
           { command: "/model", title: "Model", description: "Show or switch model", icon: "brain", argHint: "[list|preset]" },
           { command: "/status", title: "Status", description: "Show status", icon: "activity", argHint: "" },
-          { command: "/weather", title: "Weather", description: "Get current weather.", icon: "wand", argHint: "", kind: "skill", skillName: "weather" }
+          { command: "/cron", title: "Cron", description: "Schedule tasks.", icon: "wand", argHint: "", kind: "skill", skillName: "cron", source: "builtin" },
+          { command: "/weather", title: "Weather", description: "Get current weather.", icon: "wand", argHint: "", kind: "skill", skillName: "weather", source: "builtin" }
         ]),
         readWorkspaceEnvironment: vi.fn().mockResolvedValue(null)
       }
@@ -156,13 +157,37 @@ describe("HomePage slash menu actions", () => {
     expect(app.state.agent.blankDraftActive).toBe(true);
   });
 
+  it("opens the scheduled task skill below New task without sending or losing draft text", async () => {
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>(".app-frame-nav-button")];
+    const [newTask, scheduled] = buttons;
+    expect(buttons.slice(0, 2).map(button => button.textContent)).toEqual(["新任务", "定时任务"]);
+    expect(scheduled!.querySelector(".lucide-calendar-clock")).not.toBeNull();
+    expect(newTask!.classList.contains("app-frame-nav-button--active")).toBe(false);
+    setDraft("当前会话草稿");
+    await act(async () => scheduled!.click());
+    expect(app.state.agent.currentChatId).toBeNull();
+    expect(app.state.agent.composerDraftsByScope[CHAT_ID]).toBe("当前会话草稿");
+    expect(document.querySelector(".agent-composer-shell .composer-command-token")?.textContent).toBe("定时任务");
+    expect(scheduled!.classList.contains("app-frame-nav-button--active")).toBe(true);
+
+    setDraft("定时任务 每天早上八点提醒我");
+    await act(async () => scheduled!.click());
+    expect(composer().value).toBe("定时任务 每天早上八点提醒我");
+    await act(async () => newTask!.click());
+    expect(composer().value).toBe("每天早上八点提醒我");
+    expect(newTask!.classList.contains("app-frame-nav-button--active")).toBe(true);
+    await act(async () => scheduled!.click());
+    expect(composer().value).toBe("定时任务 每天早上八点提醒我");
+    expect(runtime.connection.submitMessage).not.toHaveBeenCalled();
+  });
+
   it("lists one flat menu for a bare slash", () => {
     setDraft("/");
 
     expect(document.querySelector('[role="listbox"] [role="group"]')).toBeNull();
     // An open conversation has no project picker, so the project entry is left out here.
     expect([...document.querySelectorAll('[role="option"]')].map((option) => option.getAttribute("data-command")))
-      .toEqual(["/new", "/model", "/status", "/weather", "/tools"]);
+      .toEqual(["/new", "/model", "/status", "/cron", "/weather", "/tools"]);
     expect(document.querySelector('[role="listbox"]')?.textContent).toContain("天气");
 
     setDraft("/sta");
