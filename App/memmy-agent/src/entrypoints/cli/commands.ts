@@ -1253,10 +1253,28 @@ export async function gateway({
       ),
     );
     webuiChannel.setProjectStore(projectStore);
+    // The scheduler checks identity on clock ticks and before each dispatch.
+    // Reparse YAML only when the configuration file has actually changed.
+    const accountPath = getConfigPath();
+    let cachedOwner: { stamp: string; userId: string } | undefined;
+    const scheduleOwner = () => {
+      try {
+        const file = fs.statSync(accountPath, { throwIfNoEntry: false });
+        const stamp = file ? [file.ino, file.ctimeMs, file.mtimeMs, file.size].join("/") : "missing";
+        if (cachedOwner?.stamp !== stamp) {
+          const userId = String(loadConfig(accountPath).app.userId || "local-user");
+          cachedOwner = { stamp, userId };
+        }
+        return cachedOwner.userId;
+      } catch {
+        // Do not execute under the previous identity while a config edit is incomplete.
+        return "";
+      }
+    };
     webuiChannel.setSessionDeletionServices({
       activeScheduleTurn: (key, turnId) => loop.turnSlots.get(key)?.some(slot =>
         slot.turnId === turnId && slot.state === "running" && !slot.stopReason) ?? false,
-      scheduleOwner: () => String(loadConfig(config).app.userId || "local-user"),
+      scheduleOwner,
       pushSchedule: (channel, text) => manager.pushScheduleResult(channel, text),
       cronService: cron,
       sessionDagQueue: loop.sessionDagQueue,

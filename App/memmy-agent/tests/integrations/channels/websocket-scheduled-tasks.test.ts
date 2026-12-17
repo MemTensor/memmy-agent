@@ -245,6 +245,21 @@ describe("scheduled task management", () => {
     expect(bus.inboundSize).toBe(0);
   });
 
+  it("defers a deadline while account configuration is unreadable and wakes on recovery", async () => {
+    vi.useFakeTimers();
+    let owner = "a";
+    channel.sessionDeletionServices!.scheduleOwner = () => owner;
+    await request(save(null));
+    owner = "";
+    await vi.advanceTimersByTimeAsync(61000);
+    expect(bus.inboundSize).toBe(0);
+    owner = "a";
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(bus.inboundSize).toBe(1);
+    await complete();
+    expect((await snapshot()).runs).toHaveLength(1);
+  });
+
   it("waits for readiness, does not count a failed admission and isolates accounts", async () => {
     vi.useFakeTimers();
     let owner = "a";

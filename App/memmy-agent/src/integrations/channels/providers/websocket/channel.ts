@@ -1028,6 +1028,7 @@ export class WebSocketChannel extends BaseChannel {
     const cron = services.cronService;
     const account = services.scheduleOwner ?? (() => "local-user");
     const owner = account();
+    if (!owner) throw new ScheduleCatalogError("engine_unavailable", "The schedule account is unavailable.");
     const current = () => this.scheduleOwner === owner && account() === owner && cron.running;
     if (!this.schedules) {
       this.schedules = new LocalScheduleController(cron.root, {
@@ -1091,8 +1092,9 @@ export class WebSocketChannel extends BaseChannel {
       // account changes and the first ready transition after tool startup.
       let last = Date.now(), ready = this.isRuntimeReady();
       this.scheduleClock = setInterval(() => {
-        const now = Date.now(), next = this.isRuntimeReady();
-        const changed = this.scheduleOwner !== account();
+        const identity = account();
+        const now = Date.now(), next = Boolean(identity) && this.isRuntimeReady();
+        const changed = Boolean(identity) && this.scheduleOwner !== identity;
         if (changed || (next && (!ready || now - last > 2500 || now < last))) {
           void (changed ? this.startSchedules() : this.schedules?.wake())?.catch(() => console.warn("Schedule wake failed"));
         }
