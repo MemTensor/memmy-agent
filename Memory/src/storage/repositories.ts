@@ -1,3 +1,4 @@
+import { creditFailure } from "../model/credit-failure.js";
 import {
   agentSkillInstallationsKey,
   agentSkillConnectionKey,
@@ -665,6 +666,15 @@ interface SqlApiLogRow {
 }
 
 export class MemoryRepository {
+  observationDependents(userId: string, parentId: string): MemoryRow[] {
+    const rows = this.db.prepare(`SELECT * FROM memories WHERE user_id=? AND memory_layer='L1' AND deleted_at IS NULL
+      AND status IN ('activated', 'archived', 'resolving')
+      AND json_array_length(properties_json, '$.internal_info.external_evidence.parentSourceRecordIds')>0
+      AND EXISTS (SELECT 1 FROM json_each(properties_json, '$.internal_info.external_evidence.parentSourceRecordIds')
+        WHERE value = ?)`).all(userId, parentId) as MemorySqlRow[];
+    return rows.map(row => this.hydrate(memoryFromSql(row)));
+  }
+
   constructor(
     private readonly db: Database.Database,
     private readonly vectors: SqliteVecStore
@@ -2577,6 +2587,35 @@ export class MemoryProcessingRepository {
       .filter((record): record is MemoryProcessingRecord => Boolean(record));
   }
 
+  /** Do not rewrite healthy bindings at startup. Return control even when a
+   * whole page was healthy so HTTP can run between indexed scans. */
+  *startupRepairIds(limit: number): Generator<string | undefined> {
+    const query = this.db.prepare(`SELECT p.memory_id, (p.state='summary_pending' AND p.stage='summary' AND EXISTS (
+        SELECT 1 FROM evolution_jobs j JOIN memories m ON m.id=p.memory_id
+        WHERE j.id=p.active_job_id AND j.target_memory_id=p.memory_id
+          AND j.status IN ('queued','failed','leased') AND j.job_type IN ('trace_summary','import_summary','observation_extract')
+          AND json_extract(j.payload_json,'$.contentHash')=m.content_hash
+          AND (j.job_type!='observation_extract' OR json_extract(j.payload_json,'$.observationGeneration')
+            =json_extract(m.properties_json,'$.internal_info.observation_memory.generation'))
+      )) AS healthy
+      FROM memory_processing_state p INDEXED BY idx_active_processing_repair
+      WHERE p.state IN ('summary_pending','summarizing','embedding_pending','embedding') AND p.memory_id>?
+      ORDER BY p.memory_id LIMIT 32`);
+    let cursor = "";
+    while (limit > 0) {
+      const page = query.all(cursor) as { memory_id: string; healthy: number | null }[];
+      if (!page.length) return;
+      for (const row of page) {
+        if (row.healthy) continue;
+        yield row.memory_id;
+        if (--limit <= 0) return;
+      }
+      if (page.length < 32) return;
+      cursor = page[page.length - 1]!.memory_id;
+      yield;
+    }
+  }
+
   listByStates(states: readonly MemoryProcessingState[], limit = 10000): MemoryProcessingRecord[] {
     if (states.length === 0) return [];
     const placeholders = states.map(() => "?").join(", ");
@@ -3639,8 +3678,8 @@ export class RuntimeRepository {
   /** An L1 of a new-L3 batch whose summary is still being written (the batch waits for it), if any. */
   unsummarizedL3BatchL1(batchId: string): string | undefined {
     return this.db.prepare(
-      `SELECT batch_l1.value FROM l3_unit_batches AS unit_batch, json_each(unit_batch.l1_memory_ids_json) AS batch_l1
-       JOIN memory_processing_state AS l1_state ON l1_state.memory_id = batch_l1.value
+      `SELECT batch_l1.value FROM l3_unit_batches AS unit_batch CROSS JOIN json_each(unit_batch.l1_memory_ids_json) AS batch_l1
+       CROSS JOIN memory_processing_state AS l1_state ON l1_state.memory_id = batch_l1.value
        JOIN memories AS batch_memory ON batch_memory.id = l1_state.memory_id
        WHERE unit_batch.id = ? AND l1_state.state IN ('summary_pending', 'summarizing')
          AND batch_memory.deleted_at IS NULL AND batch_memory.status != 'deleted'
@@ -3650,6 +3689,7 @@ export class RuntimeRepository {
 
   hasUnassignedTurns(sessionId: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM raw_turns WHERE session_id = ? AND deleted_at IS NULL AND redacted_at IS NULL
+      AND json_extract(message_payload_json, '$.episode_assignment.status') IS NOT 'failed'
       AND (episode_id IS NULL OR json_extract(message_payload_json, '$.episode_assignment.status') IN ('pending', 'selected', 'applying')) LIMIT 1`).get(sessionId));
   }
 
@@ -3657,6 +3697,7 @@ export class RuntimeRepository {
     const raw = rawTurnId ? this.getRawTurn(rawTurnId) : undefined;
     if (!raw || raw.deletedAt || raw.redactedAt) return false;
     const assignment = raw.messagePayload?.episode_assignment;
+    if (isRecord(assignment) && assignment.status === "failed") return false;
     return !raw.episodeId || (isRecord(assignment) && ["pending", "selected", "applying"].includes(String(assignment.status)));
   }
 
@@ -4884,7 +4925,8 @@ export class RuntimeRepository {
     const mainParams = [nowIso(), ...jobTypeParams, ...(targets ?? []), ...(futureIso ? [futureIso] : [])];
     const queuedJob = cachedStatement(this.db, `SELECT ${MAIN_DEADLINE} AS run_after
         FROM evolution_jobs INDEXED BY worker_main_deadline
-        WHERE ${MAIN_TIMED} AND ${scopedJobReadySql()} ${jobTypeFilter} ${excludeFilter} ${targetFilter}
+        WHERE ${MAIN_TIMED} AND (blocked_reason IS NULL OR blocked_reason NOT IN ('dependency','dependency_failed'))
+          AND ${scopedJobReadySql()} ${jobTypeFilter} ${excludeFilter} ${targetFilter}
           ${futureIso ? `AND ${MAIN_DEADLINE} > ?` : ""}
         ORDER BY ${MAIN_DEADLINE} ASC LIMIT 1`)
       .get(...mainParams) as { run_after: string } | undefined;
@@ -5279,14 +5321,34 @@ export class RuntimeRepository {
     if (result.changes !== 1) throw new Error("Model step lost its job lease");
   }
 
+  // Dependency waits carry no deadline. A source update or startup reconciliation
+  // is responsible for making the current generation eligible again.
+  setObservationDependency(id: string, reason: "dependency" | "dependency_failed" | null, at: string): void {
+    this.db.prepare(`UPDATE evolution_jobs SET blocked_reason=?, updated_at=?
+      WHERE id=? AND job_type='observation_extract' AND status IN ('queued','failed')
+        AND (blocked_reason IS NULL OR blocked_reason IN ('dependency','dependency_failed'))
+        AND blocked_reason IS NOT ?`).run(reason, at, id, reason);
+  }
+
+  supersedeObservation(id: string, at: string): void {
+    this.db.prepare(`UPDATE evolution_jobs SET status='dead_letter', blocked_reason='superseded', updated_at=?
+      WHERE id=? AND job_type='observation_extract' AND status IN ('queued','failed')`).run(at, id);
+  }
+
+  supersedeObservations(memoryId: string, keepId: string, at: string): void {
+    this.db.prepare(`UPDATE evolution_jobs SET status='dead_letter', blocked_reason='superseded', updated_at=?
+      WHERE target_memory_id=? AND job_type='observation_extract' AND status IN ('queued','failed') AND id IS NOT ?`)
+      .run(at, memoryId, keepId);
+  }
+
   /** Release a claim and refund its attempt without changing prior failure history. */
-  deferProcessingJob(id: string, runAfter: string, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
+  deferProcessingJob(id: string, runAfter: string | null, at = nowIso(), claim?: EvolutionJobRecord): EvolutionJobRecord | undefined {
     const where = this.jobClaimWhere(claim, at);
     const result = this.db.prepare(`UPDATE evolution_jobs SET status = 'queued', leased_until = NULL,
-      lease_owner = NULL, lease_token = NULL, available_at = ?, blocked_reason = NULL,
+      lease_owner = NULL, lease_token = NULL, available_at = ?, blocked_reason = ?,
       attempts = MAX(0, attempts - 1), updated_at = ?,
-      payload_json = json_set(payload_json, '$.runAfter', ?)
-      WHERE id = ? AND ${where.sql}`).run(runAfter, at, runAfter, id, ...where.params);
+      payload_json = CASE WHEN ? IS NULL THEN json_remove(payload_json, '$.runAfter') ELSE json_set(payload_json, '$.runAfter', ?) END
+      WHERE id = ? AND ${where.sql}`).run(runAfter, runAfter === null ? "dependency" : null, at, runAfter, runAfter, id, ...where.params);
     return result.changes > 0 ? this.getJob(id) : undefined;
   }
 
@@ -5307,16 +5369,29 @@ export class RuntimeRepository {
     })();
   }
 
+  setConfirmationBlocked(rawId: string, generation: string, blocked: boolean, at: string): void {
+    this.db.prepare(`UPDATE evolution_jobs SET blocked_reason=?, updated_at=?
+      WHERE job_type='episode_finalize' AND dedupe_key=? AND status='queued'
+        AND blocked_reason IS ?`).run(blocked ? "dependency_failed" : null, at,
+        `episode_finalize:${rawId}:${generation}`, blocked ? null : "dependency_failed");
+  }
+
   requeueFailedEpisodeAssignments(at = nowIso(), rawTurnId?: string): Array<{ before: EvolutionJobRecord; after: EvolutionJobRecord }> {
     return this.db.transaction(() => {
       const rows = this.db.prepare(`SELECT * FROM evolution_jobs j WHERE job_type IN ('episode_assignment','episode_finalize')
-        AND status IN ('failed','dead_letter') ${rawTurnId ? "AND json_extract(payload_json, '$.rawTurnId') = ?" : ""}
+        AND status IN ('failed','dead_letter')
+        AND COALESCE(blocked_reason,'') NOT IN ('credit_uncertain','configuration')
+        ${rawTurnId ? "AND json_extract(payload_json, '$.rawTurnId') = ?" : "AND status='dead_letter'"}
         AND EXISTS (SELECT 1 FROM raw_turns r WHERE r.id=json_extract(j.payload_json,'$.rawTurnId')
           AND r.deleted_at IS NULL AND r.redacted_at IS NULL
           AND json_extract(r.message_payload_json,'$.episode_assignment.status') <> 'assigned'
           AND json_extract(r.message_payload_json,'$.episode_assignment.generation') = json_extract(j.payload_json,'$.generation'))`)
         .all(...(rawTurnId ? [rawTurnId] : [])) as SqlJobRow[];
-      return rows.map(row => {
+      return rows.filter(row => !creditFailure(row.blocked_reason, row.last_error)).map(row => {
+        const rawId = jobFromSql(row).payload.rawTurnId;
+        this.db.prepare(`UPDATE raw_turns SET message_payload_json=json_set(message_payload_json,'$.episode_assignment.status',
+          CASE WHEN json_extract(message_payload_json,'$.episode_assignment.selection') IS NULL THEN 'pending' ELSE 'selected' END)
+          WHERE id=? AND json_extract(message_payload_json,'$.episode_assignment.status')='failed'`).run(rawId);
         this.db.prepare("UPDATE evolution_jobs SET status='queued',attempts=0,failure_count=0,leased_until=NULL,lease_owner=NULL,lease_token=NULL,available_at=NULL,blocked_reason=NULL,last_error=NULL,updated_at=?,payload_json=json_remove(payload_json,'$.runAfter') WHERE id=?").run(at,row.id);
         return { before: jobFromSql(row), after: this.getJob(row.id)! };
       });
@@ -5341,7 +5416,7 @@ export class RuntimeRepository {
            FROM evolution_jobs
            WHERE status = 'failed'
              AND failure_count < max_attempts
-             AND (blocked_reason IS NULL OR blocked_reason != 'configuration')
+             AND (blocked_reason IS NULL OR blocked_reason NOT IN ('configuration','dependency','dependency_failed'))
              AND (available_at IS NULL OR available_at <= ?)
              ${targetFilter}
            ORDER BY ${evolutionJobOrderSql()}
