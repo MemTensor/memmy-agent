@@ -138,17 +138,26 @@ export class ChannelManager {
   private bindImSessionRouter(channel: BaseChannel): void {
     if (!this.sessionManager || !isGuiImChannel(channel.name)) return;
     const router = this.imSessionRouter ??= new ImSessionRouter(this.sessionManager, undefined, this.createImSession, this.imAccountId);
-    channel.routeInbound = async message => {
+    channel.routeInbound = async (message, direct) => {
       try {
         return await router.route(message, async confirmation => {
           try { await channel.send(confirmation); }
           catch (error) { channel.lastError = error instanceof Error ? error.message : String(error); }
-        });
+        }, direct);
       } catch (error) {
         channel.lastError = error instanceof Error ? error.message : String(error);
         throw error;
       }
     };
+  }
+
+  async pushScheduleResult(provider: string, content: string): Promise<"delivered" | "channel_unavailable"> {
+    const channel = this.getChannel(provider === "wechat" ? "weixin" : provider);
+    if (!channel?.isRunning) return "channel_unavailable";
+    const chatId = this.imSessionRouter?.scheduleRecipient(provider);
+    if (!chatId) throw new Error("No unique private chat found. Send the bot a direct message first.");
+    await channel.send(new OutboundMessage({ channel: channel.name, chatId, content }));
+    return "delivered";
   }
 
   getChannel(name: string): BaseChannel | null {

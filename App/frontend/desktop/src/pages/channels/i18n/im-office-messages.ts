@@ -1,5 +1,5 @@
-import { formatMessage, type MessageValues } from "./messages.js";
-import { useTranslation } from "./use-translation.js";
+import { formatMessage, type MessageValues } from "../../../i18n/messages.js";
+import { useTranslation } from "../../../i18n/use-translation.js";
 
 const zh = {
   title: "办公能力",

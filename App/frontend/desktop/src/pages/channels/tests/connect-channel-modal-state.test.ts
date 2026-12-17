@@ -4,7 +4,7 @@ import {
   deriveChannelConnectResponseAfterConnectionRefresh,
   deriveChannelPhaseAfterConnectionRefresh,
   deriveInitialChannelPhase
-} from "../connect-channel-modal-state.js";
+} from "../components/connect-channel-modal-state.js";
 
 describe("connect-channel-modal-state", () => {
   it("连接列表刷新为等待态时保留已有 WeChat 二维码响应", () => {

@@ -1,8 +1,8 @@
 import { useState } from "react";
 import type { OfficeIntegrationState, OfficeProvider, OfficeIntegrationStartOptions } from "@memmy/local-api-contracts";
-import { Checkbox } from "./checkbox.js";
+import { Checkbox } from "../../../components/checkbox.js";
 import { useImOfficeTranslation, type ImOfficeMessageKey } from "../i18n/im-office-messages.js";
-import { openExternalUrl } from "../utils/open-url.js";
+import { openExternalUrl } from "../../../utils/open-url.js";
 import "./im-office-panel.css";
 
 const STATUS_KEYS: Record<OfficeIntegrationState["status"], ImOfficeMessageKey> = {

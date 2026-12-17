@@ -75,7 +75,7 @@ import type { AsrLiveLine } from "../lib/asr-live-transcription.js";
 import { mergeVoiceInputLines } from "../lib/asr-stream-transcription.js";
 import { formatConversationTitleForDisplay } from "../lib/format-conversation-title.js";
 import { pluginStarterPrompt } from "../lib/plugin-starter-prompt.js";
-import { ImChannelTitleIcon, imChannelTitleDisplay } from "../integrations/integration-meta.js";
+import { ImChannelTitleIcon, imChannelTitleDisplay } from "./channels/components/channel-display.js";
 import { useTaskBus, type TaskBusAgentMessage } from "../lib/task-bus.js";
 import type { AppAction } from "../state/app-actions.js";
 import { agentActions, appActions, createAgentOperationError } from "../state/app-actions.js";

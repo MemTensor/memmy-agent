@@ -1,6 +1,6 @@
 import type { RuntimeConfig } from "@memmy/local-api-contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { channelEndpointPaths, createHttpChannelsClient } from "../channels-client.js";
+import { channelEndpointPaths, createHttpChannelsClient } from "../api/channels-client.js";
 
 const config: RuntimeConfig = {
   baseUrl: "http://127.0.0.1:18100",

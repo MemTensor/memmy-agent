@@ -11,7 +11,7 @@ import { CommandTokenText } from "./command-token.js";
 import {
   AgentQueueChannelIcon,
   agentChannelDisplay,
-} from "../integrations/integration-meta.js";
+} from "./channels/components/channel-display.js";
 import type { AgentQueuedMessage } from "../state/agent-chat-slice.js";
 
 export interface AgentQueuedMessageListProps {

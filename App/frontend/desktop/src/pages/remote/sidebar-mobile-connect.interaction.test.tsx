@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
-import { SidebarMobileConnect } from "../sidebar-mobile-connect.js";
+import { SidebarMobileConnect } from "./sidebar-mobile-connect.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -26,13 +26,34 @@ describe("sidebar mobile connection", () => {
     vi.resetAllMocks();
   });
 
-  async function render() {
+  async function render(language: "zh-CN" | "en-US" = "zh-CN") {
     await act(async () => {
-      root.render(<I18nProvider language="zh-CN"><SidebarMobileConnect /></I18nProvider>);
+      root.render(<I18nProvider language={language}><SidebarMobileConnect /></I18nProvider>);
     });
   }
 
-  it("reads on open, toggles through the desktop bridge and dismisses on Escape or outside click", async () => {
+  it("renders the English labels through the shared language provider", async () => {
+    await render("en-US");
+    const button = document.querySelector<HTMLButtonElement>('button[aria-label="Connect mobile"]')!;
+    await act(async () => button.click());
+    expect(toggle().getAttribute("aria-label")).toBe("Allow remote access while locked");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Keep receiving IM tasks while locked");
+  });
+
+  it("loads the saved position before opening and keeps it across reopens", async () => {
+    getLockScreenRemote.mockResolvedValueOnce(true);
+    await render();
+    expect(getLockScreenRemote).toHaveBeenCalledOnce();
+    act(() => trigger().click());
+    expect(toggle().checked).toBe(true);
+    act(() => trigger().click());
+    act(() => trigger().click());
+    expect(toggle().checked).toBe(true);
+    expect(getLockScreenRemote).toHaveBeenCalledOnce();
+    expect(setLockScreenRemote).not.toHaveBeenCalled();
+  });
+
+  it("keeps manual changes across Escape and outside click", async () => {
     await render();
     await act(async () => trigger().click());
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("允许锁屏远程锁屏后继续接收 IM 任务");
@@ -43,14 +64,17 @@ describe("sidebar mobile connection", () => {
     act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
     expect(toggle()).toBeNull();
     expect(document.activeElement).toBe(trigger());
-    getLockScreenRemote.mockResolvedValueOnce(true);
-    await act(async () => trigger().click());
+    act(() => trigger().click());
     expect(toggle().checked).toBe(true);
+    expect(getLockScreenRemote).toHaveBeenCalledOnce();
     await act(async () => toggle().click());
     expect(setLockScreenRemote).toHaveBeenLastCalledWith(false);
     expect(toggle().checked).toBe(false);
     act(() => document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
     expect(toggle()).toBeNull();
+    act(() => trigger().click());
+    expect(toggle().checked).toBe(false);
+    expect(getLockScreenRemote).toHaveBeenCalledOnce();
   });
 
   it("hides the control outside the desktop bridge", async () => {
@@ -65,12 +89,15 @@ describe("sidebar mobile connection", () => {
     await render();
     await act(async () => trigger().click());
     expect(toggle().disabled).toBe(true);
+    expect(document.querySelector(".settings-switch-thumb")).toBeNull();
     await act(async () => resolvePreference(true));
     expect(toggle().checked).toBe(true);
+    expect(document.querySelector(".settings-switch-thumb")).not.toBeNull();
     let rejectSave!: () => void;
     setLockScreenRemote.mockImplementationOnce(() => new Promise((_, reject) => { rejectSave = reject; }));
     await act(async () => toggle().click());
     expect(toggle().disabled).toBe(true);
+    expect(toggle().checked).toBe(false);
     await act(async () => rejectSave());
     expect(toggle().disabled).toBe(false);
     expect(toggle().checked).toBe(true);
@@ -78,7 +105,8 @@ describe("sidebar mobile connection", () => {
   });
 
   it("allows retrying a failed read by reopening", async () => {
-    getLockScreenRemote.mockRejectedValueOnce(new Error("Unavailable"));
+    getLockScreenRemote.mockRejectedValueOnce(new Error("Preload failed"))
+      .mockRejectedValueOnce(new Error("Unavailable"));
     await render();
     await act(async () => trigger().click());
     expect(toggle().disabled).toBe(true);
@@ -87,5 +115,6 @@ describe("sidebar mobile connection", () => {
     await act(async () => trigger().click());
     expect(toggle().disabled).toBe(false);
     expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(getLockScreenRemote).toHaveBeenCalledTimes(3);
   });
 });

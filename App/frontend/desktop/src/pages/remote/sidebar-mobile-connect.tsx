@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { MonitorSmartphone } from "lucide-react";
-import { Tooltip } from "../components/tooltip.js";
-import { useTranslation } from "../i18n/use-translation.js";
+import { Tooltip } from "../../components/tooltip.js";
+import { useTranslation } from "../../i18n/use-translation.js";
+import "./sidebar-mobile-connect.css";
 
 export function SidebarMobileConnect() {
   const { t } = useTranslation();
@@ -17,8 +18,7 @@ export function SidebarMobileConnect() {
   const toggleId = useId();
 
   useEffect(() => {
-    if (!open || !bridge || saving) return;
-    if (enabled !== null) return;
+    if (!bridge?.getLockScreenRemote || enabled !== null || failed) return;
     let active = true;
     void bridge.getLockScreenRemote().then((value) => {
       if (active) setEnabled(value);
@@ -28,7 +28,7 @@ export function SidebarMobileConnect() {
     return () => {
       active = false;
     };
-  }, [bridge, open, saving, enabled]);
+  }, [bridge, enabled, failed]);
 
   useEffect(() => {
     if (!open) return;
@@ -53,12 +53,15 @@ export function SidebarMobileConnect() {
   if (!bridge?.getLockScreenRemote || !bridge.setLockScreenRemote) return null;
 
   async function update(next: boolean) {
-    if (!bridge || saving) return;
+    if (!bridge || enabled === null || saving) return;
+    const previous = enabled;
+    setEnabled(next);
     setSaving(true);
     setFailed(false);
     try {
       setEnabled(await bridge.setLockScreenRemote(next));
     } catch {
+      setEnabled(previous);
       setFailed(true);
     } finally {
       setSaving(false);
@@ -76,10 +79,7 @@ export function SidebarMobileConnect() {
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
         onClick={() => {
-          if (!open && !saving) {
-            setEnabled(null);
-            setFailed(false);
-          }
+          if (!open) setFailed(false);
           setOpen(!open);
         }}
       >
@@ -102,9 +102,11 @@ export function SidebarMobileConnect() {
           checked={enabled === true}
           onChange={(event) => void update(event.target.checked)}
         />
-        <span className="settings-switch-track" aria-hidden="true">
-          <span className="settings-switch-thumb" />
-        </span>
+        {enabled !== null && (
+          <span className="settings-switch-track" aria-hidden="true">
+            <span className="settings-switch-thumb" />
+          </span>
+        )}
       </label>
       {failed ? <div role="alert" className="app-frame-mobile-connect__hint">{t("settings.remote.preferenceError")}</div> : null}
     </div> : null}

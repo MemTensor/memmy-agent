@@ -2,12 +2,12 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ConnectChannelModal } from "../connect-channel-modal.js";
-import { I18nProvider } from "../../i18n/i18n-provider.js";
-import type { ChannelsClient } from "../../api/channels-client.js";
+import { ConnectChannelModal } from "../components/connect-channel-modal.js";
+import { I18nProvider } from "../../../i18n/i18n-provider.js";
+import type { ChannelsClient } from "../api/channels-client.js";
 import type { OfficeIntegrationState } from "@memmy/local-api-contracts";
-import type { IntegrationMeta } from "../../integrations/integration-meta.js";
-import type { IntegrationConnection } from "../../integrations/connection-state.js";
+import type { IntegrationMeta } from "../../../integrations/integration-meta.js";
+import type { IntegrationConnection } from "../../../integrations/connection-state.js";
 
 const channel: IntegrationMeta = {
   slug: "wecom", name: "WeCom", description: "WeCom", category: "Chat", permissionLabel: "Messages",

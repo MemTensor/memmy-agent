@@ -1,6 +1,6 @@
 /** Connect channel modal state module. */
 import type { ConnectChannelResponse } from "@memmy/local-api-contracts";
-import { deriveIntegrationState, type IntegrationConnection } from "../integrations/connection-state.js";
+import { deriveIntegrationState, type IntegrationConnection } from "../../../integrations/connection-state.js";
 
 export type ConnectChannelPhase = "idle" | "starting" | "pendingQr" | "connected" | "disconnecting" | "error" | "unsupported";
 

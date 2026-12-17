@@ -2,10 +2,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ConnectChannelModal } from "../connect-channel-modal.js";
-import { I18nProvider } from "../../i18n/i18n-provider.js";
-import type { ChannelsClient } from "../../api/channels-client.js";
-import type { IntegrationMeta } from "../../integrations/integration-meta.js";
+import { ConnectChannelModal } from "../components/connect-channel-modal.js";
+import { I18nProvider } from "../../../i18n/i18n-provider.js";
+import type { ChannelsClient } from "../api/channels-client.js";
+import type { IntegrationMeta } from "../../../integrations/integration-meta.js";
 
 const channel: IntegrationMeta = { slug: "dingtalk", name: "DingTalk", description: "DingTalk", category: "Chat", permissionLabel: "Messages", authKind: "qrCode", surface: "channel", identity: "channel:dingtalk", isChannel: true };
 let root: Root;

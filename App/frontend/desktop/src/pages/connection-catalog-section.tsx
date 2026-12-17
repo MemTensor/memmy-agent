@@ -4,8 +4,8 @@ import { Memmy } from "../components/mascot/memmy.js";
 import { deriveIntegrationState, type IntegrationConnectionState } from "../integrations/connection-state.js";
 import { CATEGORY_TABS, IntegrationLogoBadge, type IntegrationCategoryTab, type IntegrationMeta } from "../integrations/integration-meta.js";
 import { useTranslation } from "../i18n/use-translation.js";
-import { useImConnectionsTranslation } from "../i18n/im-connections-messages.js";
-import { IM_CHANNEL_CARD_TEXT } from "../integrations/channel-card-status.js";
+import { useImConnectionsTranslation } from "./channels/i18n/im-connections-messages.js";
+import { IM_CHANNEL_CARD_TEXT } from "./channels/channel-card-status.js";
 import { selectConnectionForIntegration, type ToolsState } from "../state/tools-slice.js";
 
 export interface ConnectionCatalogSectionProps {

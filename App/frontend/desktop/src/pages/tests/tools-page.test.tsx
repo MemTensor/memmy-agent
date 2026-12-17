@@ -1,7 +1,7 @@
 /** Tools page tests. */
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { ChannelsClient } from "../../api/channels-client.js";
+import type { ChannelsClient } from "../channels/api/channels-client.js";
 import type { IntegrationsClient } from "../../api/integrations-client.js";
 import { AppProviders } from "../../app/providers.js";
 import type { IntegrationConnection } from "../../integrations/connection-state.js";

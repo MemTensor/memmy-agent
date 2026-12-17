@@ -6,6 +6,8 @@ export const KNOWLEDGE_DRAG_EXCLUSION_SELECTOR =
   '[data-window-drag-exclusion^="knowledge-"]';
 export const THREAD_DRAG_EXCLUSION_SELECTOR =
   '[data-window-drag-exclusion^="thread-"]';
+export const SCHEDULE_DRAG_EXCLUSION_SELECTOR =
+  '.schedule-page :is(button, input, textarea, select, a, [role="button"], [role="switch"]), .schedule-page [tabindex]:not([tabindex="-1"]), .schedule-page .schedule-search';
 export const TOOLS_DRAG_EXCLUSION_SELECTOR =
   '[data-window-drag-exclusion="tools-tabs"]';
 /**
@@ -55,6 +57,7 @@ function sameRects(
 export function resolveWindowDragExclusionSelector(path: string): string | undefined {
   if (path === "/knowledge") return KNOWLEDGE_DRAG_EXCLUSION_SELECTOR;
   if (path === "/main") return THREAD_DRAG_EXCLUSION_SELECTOR;
+  if (path === "/scheduled-tasks") return SCHEDULE_DRAG_EXCLUSION_SELECTOR;
   if (path === "/tools") return TOOLS_DRAG_EXCLUSION_SELECTOR;
   if (path === "/collab") return COLLAB_DRAG_EXCLUSION_SELECTOR;
   return undefined;
@@ -105,12 +108,28 @@ export function WindowDragRegion(props: WindowDragRegionProps) {
       observeTargets(targets);
       const next = targets.flatMap((target) => {
         const rect = target.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0
+        // Scrolled controls can be clipped by several page viewports. Root-level
+        // no-drag regions must not extend into the separate Windows titlebar.
+        let left = rect.left;
+        let top = rect.top;
+        let right = rect.left + rect.width;
+        let bottom = rect.top + rect.height;
+        const viewportSelector = ".schedule-page, [data-window-drag-viewport]";
+        let viewport = target.closest(viewportSelector);
+        while (viewport) {
+          const bounds = viewport.getBoundingClientRect();
+          left = Math.max(left, bounds.left);
+          top = Math.max(top, bounds.top);
+          right = Math.min(right, bounds.left + bounds.width);
+          bottom = Math.min(bottom, bounds.top + bounds.height);
+          viewport = viewport.parentElement?.closest(viewportSelector) ?? null;
+        }
+        return right > left && bottom > top
           ? [{
-              left: rect.left,
-              top: rect.top,
-              width: rect.width,
-              height: rect.height
+              left,
+              top,
+              width: right - left,
+              height: bottom - top
             }]
           : [];
       });
@@ -132,6 +151,9 @@ export function WindowDragRegion(props: WindowDragRegionProps) {
       subtree: true
     });
     window.addEventListener("resize", scheduleSync);
+    if (props.dynamicExclusionSelector === SCHEDULE_DRAG_EXCLUSION_SELECTOR) {
+      window.addEventListener("scroll", scheduleSync, true);
+    }
     sync();
 
     return () => {
@@ -139,6 +161,7 @@ export function WindowDragRegion(props: WindowDragRegionProps) {
       mutationObserver?.disconnect();
       resizeObserver?.disconnect();
       window.removeEventListener("resize", scheduleSync);
+      window.removeEventListener("scroll", scheduleSync, true);
     };
   }, [props.dynamicExclusionSelector]);
 

@@ -1,4 +1,4 @@
-import { BookOpen, LayoutPanelLeft } from "lucide-react";
+import { BookOpen, CalendarClock, LayoutPanelLeft } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -92,7 +92,7 @@ import { WindowsTitlebar } from "../components/windows-titlebar.js";
 import { openExternalUrl } from "../utils/open-url.js";
 import { isWindowsDesktopPlatform } from "../utils/window-fullscreen.js";
 import { isComposingKeyboardEvent } from "../utils/keyboard.js";
-import { ImChannelTitleIcon, imChannelTitleDisplay } from "../integrations/integration-meta.js";
+import { ImChannelTitleIcon, imChannelTitleDisplay } from "./channels/components/channel-display.js";
 import { CollabCreateProjectDialog } from "./collab-create-project-dialog.js";
 import { CollabJoinProjectDialog } from "./collab-join-project-dialog.js";
 import { CollabAssistHost } from "./collab-assist-host.js";
@@ -101,7 +101,7 @@ import { CollabDemoGuideHost } from "../components/collab-demo-guide/collab-demo
 import { ImprovementProgramModal } from "./improvement-program-modal.js";
 import { writeMemorySubPage } from "./memory-sub-page-storage.js";
 import { SearchPalette } from "../components/search-palette.js";
-import { SidebarMobileConnect } from "./sidebar-mobile-connect.js";
+import { SidebarMobileConnect } from "./remote/sidebar-mobile-connect.js";
 import { SidebarResizeHandle, useCodexResizableSidebar } from "./sidebar-resize.js";
 import {
   Archive,
@@ -154,6 +154,7 @@ export interface AppFrameProps {
   recordingViewed?: boolean;
   /** Called before the sidebar switches to a new task. */
   onNewTask?: () => void;
+  onActiveRouteClick?: () => void;
   /**
    * Whether this shell is the one currently displayed. The home shell stays mounted after visiting browser or
    * recording, so two shells exist on the board at once: the hidden one renders no app-level dialogs,
@@ -170,7 +171,7 @@ interface NavItem {
   path?: AppRoutePath;
   icon: ReactNode;
   action?: "search" | "record";
-  labelKey?: string;
+  labelKey?: MessageKey;
 }
 
 interface TaskGroups {
@@ -280,6 +281,7 @@ interface SidebarUpdateActionView {
 
 const navItems: NavItem[] = [
   { path: "/main", icon: <MessageSquarePlus size={16} /> },
+  { path: "/scheduled-tasks", icon: <CalendarClock size={16} /> },
   { path: "/tools", icon: <Link2 size={16} /> },
   { path: "/knowledge", icon: <BookOpen size={16} /> },
   { action: "record", icon: <Mic size={16} />, labelKey: "recording.page.title" }
@@ -1130,6 +1132,10 @@ export function AppFrame(props: AppFrameProps) {
   }
 
   function openSidebarRoute(path: AppRoutePath) {
+    if (path === state.navigation.currentPath && props.onActiveRouteClick) {
+      props.onActiveRouteClick();
+      return;
+    }
     if (path === "/main") {
       openNewAgent({ kind: "standalone" });
     } else {

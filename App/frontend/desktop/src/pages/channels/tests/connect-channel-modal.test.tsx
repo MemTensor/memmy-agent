@@ -1,15 +1,15 @@
 /** Connect channel modal tests. */
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { ChannelsClient } from "../../api/channels-client.js";
-import type { IntegrationConnection } from "../../integrations/connection-state.js";
-import type { IntegrationMeta } from "../../integrations/integration-meta.js";
-import { I18nProvider } from "../../i18n/i18n-provider.js";
+import type { ChannelsClient } from "../api/channels-client.js";
+import type { IntegrationConnection } from "../../../integrations/connection-state.js";
+import type { IntegrationMeta } from "../../../integrations/integration-meta.js";
+import { I18nProvider } from "../../../i18n/i18n-provider.js";
 import {
   ConnectChannelModal,
   reportChannelConnectCancelled,
   shouldRefreshAfterChannelConnectStatus
-} from "../connect-channel-modal.js";
+} from "../components/connect-channel-modal.js";
 
 const baseChannel: IntegrationMeta = {
   slug: "wechat",

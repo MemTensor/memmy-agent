@@ -225,7 +225,6 @@ export class CronTool extends Tool {
     }
 
     let schedule: CronSchedule;
-    let deleteAfterRun = false;
     if (everySeconds) {
       schedule = new CronSchedule({ kind: "every", everyMs: everySeconds * 1000 });
     } else if (cronExpr) {
@@ -245,7 +244,6 @@ export class CronTool extends Tool {
       }
       if (atMs == null) return `Error: invalid ISO datetime format '${at}'. Expected format: YYYY-MM-DDTHH:MM:SS`;
       schedule = new CronSchedule({ kind: "at", atMs });
-      deleteAfterRun = true;
     } else {
       return "Error: either every_seconds, cron_expr, or at is required";
     }
@@ -257,7 +255,7 @@ export class CronTool extends Tool {
       deliver,
       channel,
       to: chatId,
-      deleteAfterRun,
+      deleteAfterRun: false,
       channelMeta: metadata,
       sessionKey: sessionKey || null,
     });

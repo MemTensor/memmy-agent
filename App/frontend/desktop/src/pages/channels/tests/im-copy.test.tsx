@@ -1,12 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { ConnectChannelModal } from "../../components/connect-channel-modal.js";
-import { ImOfficePanel } from "../../components/im-office-panel.js";
-import { I18nProvider } from "../i18n-provider.js";
-import { enUSImConnectionsMessages, zhCNImConnectionsMessages, localizedImChannelName } from "../im-connections-messages.js";
-import { formatMessage, messageCatalogs, type MessageKey, type ResolvedLanguage } from "../messages.js";
-import { agentChannelDisplay, getIntegrationMeta, imChannelTitleDisplay } from "../../integrations/integration-meta.js";
-import type { ChannelsClient } from "../../api/channels-client.js";
+import { ConnectChannelModal } from "../components/connect-channel-modal.js";
+import { ImOfficePanel } from "../components/im-office-panel.js";
+import { I18nProvider } from "../../../i18n/i18n-provider.js";
+import { enUSImConnectionsMessages, zhCNImConnectionsMessages, localizedImChannelName } from "../i18n/im-connections-messages.js";
+import { formatMessage, messageCatalogs, type MessageKey, type ResolvedLanguage } from "../../../i18n/messages.js";
+import { getIntegrationMeta } from "../../../integrations/integration-meta.js";
+import { agentChannelDisplay, imChannelTitleDisplay } from "../components/channel-display.js";
+import type { ChannelsClient } from "../api/channels-client.js";
 
 const providers = ["wechat", "feishu", "dingtalk", "wecom", "telegram", "discord", "imessage"] as const;
 const languages: ResolvedLanguage[] = ["zh-CN", "en-US"];

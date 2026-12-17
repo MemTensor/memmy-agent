@@ -3,8 +3,8 @@ import { deriveIntegrationState, type IntegrationConnectionState, type Integrati
 import { IntegrationLogoBadge, type IntegrationMeta } from "../integrations/integration-meta.js";
 import type { MessageKey } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
-import { useImConnectionsTranslation } from "../i18n/im-connections-messages.js";
-import { IM_CHANNEL_CARD_TEXT } from "../integrations/channel-card-status.js";
+import { useImConnectionsTranslation } from "../pages/channels/i18n/im-connections-messages.js";
+import { IM_CHANNEL_CARD_TEXT } from "../pages/channels/channel-card-status.js";
 
 export interface IntegrationCardProps {
   meta: IntegrationMeta;

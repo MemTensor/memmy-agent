@@ -7,7 +7,7 @@ import {
   createHttpByokTokenUsageClient,
   type ByokTokenUsageClient
 } from "./byok-token-usage-client.js";
-import { createHttpChannelsClient, type ChannelsClient } from "./channels-client.js";
+import { createHttpChannelsClient, type ChannelsClient } from "../pages/channels/api/channels-client.js";
 import { createHttpConfigClient, type ConfigClient } from "./config-client.js";
 import {
   createHttpIntegrationsClient,
