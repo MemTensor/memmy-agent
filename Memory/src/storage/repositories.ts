@@ -32,7 +32,7 @@ import {
   readProjectEnvironmentScanBoundary, recordProjectEnvironmentScanRequest,
   revokeProjectEnvironmentScans
 } from "./project-environment-scan-boundary.js";
-import { memoryDisplayedSourceSql } from "./panel-source-sql.js";
+import { memoryDisplayedSourceSql, panelMemorySourceSql } from "./panel-source-sql.js";
 import { ensurePanelCache, panelVisibleMemorySql, visibleFactSql } from "./panel-cache.js";
 import { MAIN_DEADLINE, MAIN_TIMED, MAIN_LEASED, RETRY_DEADLINE, RETRY_LEASED } from "./queue-deadline-schema.js";
 import { L2_EXTRACTION_OPERATION_PREFIXES, L2_EXTRACTION_SNAPSHOT_PREFIXES } from "./l2-extraction-keys.js";
@@ -1481,7 +1481,8 @@ export class MemoryRepository {
                 memory_layer,
                 created_at,
                 updated_at,
-                ${memoryDisplayedSourceSql("CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END")} AS info_source,
+                ${memoryDisplayedSourceSql("NULL", "memories")} AS displayed_source,
+                CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END AS info_source,
                 CASE WHEN json_type(properties_json, '$.internal_info.source')='text'
                   THEN json_extract(properties_json, '$.internal_info.source') END AS internal_source
          FROM memories
@@ -1498,6 +1499,7 @@ export class MemoryRepository {
         memory_layer: MemoryLayer;
         created_at: string;
         updated_at: string;
+        displayed_source: string | null;
         info_source: unknown;
         internal_source: unknown;
       }>;
@@ -1511,7 +1513,8 @@ export class MemoryRepository {
       memoryLayer: row.memory_layer,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-      infoSource: row.info_source,
+      displayedSource: row.displayed_source ?? undefined,
+      infoSource: row.displayed_source ?? row.info_source,
       internalSource: row.internal_source
     };
   }
@@ -9689,9 +9692,7 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database): { where:
   function addAgentIdClause(value: string | undefined, excludedValues: string[] | undefined): void {
     // The namespace owner remains Memmy; the panel filters by the producer it
     // displays, including History records written by the old HTTP envelope.
-    const displayedSource = memoryDisplayedSourceSql(filter.panelSource
-      ? "panel_source(CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END, CASE WHEN json_type(properties_json, '$.internal_info.source')='text' THEN json_extract(properties_json, '$.internal_info.source') END, session_id, conversation_id, agent_id, app_id)"
-      : "agent_id");
+    const displayedSource = filter.panelSource ? panelMemorySourceSql("memories") : memoryDisplayedSourceSql("agent_id");
     if (value?.trim()) {
       const match = agentIdMatchClause(displayedSource, value);
       clauses.push(match.sql);
