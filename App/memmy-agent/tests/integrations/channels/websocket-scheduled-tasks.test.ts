@@ -3,13 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScheduledTaskListSchema, type EnterpriseScheduleJob, type EnterpriseScheduleDefinition } from "@memmy/local-api-contracts";
-import { MessageBus } from "../../../src/core/runtime-messages/index.js";
+import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { readWebuiSessionBinding, SessionManager } from "../../../src/core/session/manager.js";
 import { CronService } from "../../../src/cron/service.js";
 import { CronJob, CronSchedule } from "../../../src/cron/types.js";
 import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 describe("scheduled task management", () => {
+  let bus: MessageBus;
   let root: string;
   let cron: CronService;
   let channel: WebSocketChannel;
@@ -35,7 +36,8 @@ describe("scheduled task management", () => {
     sessions = new SessionManager(path.join(root, "sessions"));
     cron = new CronService(path.join(root, "cron"));
     await cron.start();
-    channel = new WebSocketChannel({}, new MessageBus(), {
+    bus = new MessageBus();
+    channel = new WebSocketChannel({}, bus, {
       sessionManager: sessions, standaloneTaskRoot: path.join(root, "tasks"), workspacePath: root,
     });
     channel.setSessionDeletionServices({ cronService: cron, sessionDagQueue: null });
@@ -62,17 +64,25 @@ describe("scheduled task management", () => {
     return (await snapshot(input, status)).jobs;
   }
 
-  it("persists the full lifecycle and binds a real delivery session without running the prompt on creation", async () => {
+  async function complete(content = "done") {
+    const msg = await bus.consumeInbound();
+    const turnId = msg.metadata.turn_id;
+    const chatId = msg.chatId;
+    await channel.send(new OutboundMessage({ channel: "websocket", chatId, content: "",
+      metadata: { webuiMessageAccepted: true, clientRequestId: msg.metadata.client_request_id } }));
+    await channel.sendRunStatus(chatId, "running", { startedAt: Date.now(), turnId });
+    await channel.send(new OutboundMessage({ channel: "websocket", chatId, content, metadata: { turnId } }));
+    await channel.sendTurnEnd(chatId, { turnId });
+    return msg;
+  }
+
+  it("persists the full lifecycle without creating a chat before execution", async () => {
     expect((await channel.dispatchHttp({}, { path: endpoint }))?.status).toBe(401);
     const create = save(null);
     const [job] = await request(create);
     expect(await request(create)).toEqual([job]);
-    const saved = cron.getJob(job.id)!;
-    expect(saved.payload.sessionKey).toBe(`websocket:${saved.payload.to}`);
-    expect(saved.payload.deliver).toBe(true);
-    const session = sessions.get(saved.payload.sessionKey!)!;
-    expect(fs.existsSync(readWebuiSessionBinding(session).cwd)).toBe(true);
-    expect(session.messages).toHaveLength(0);
+    expect(fs.existsSync(path.join(root, "tasks"))).toBe(false);
+    expect(cron.getJob(job.id)).toBeNull();
     const [edited] = await request(save(job, { name: "Edited", prompt: "New" }));
     expect(edited.nextRunAt).toBe(job.nextRunAt);
     const [paused] = await request(batch("pause", edited));
@@ -81,7 +91,9 @@ describe("scheduled task management", () => {
     expect(changed.status).toBe("paused");
     const [resumed] = await request(batch("resume", changed));
     expect(Date.parse(resumed.nextRunAt!)).toBeGreaterThan(Date.now());
-    expect(new CronService(cron.storePath).getJob(job.id)?.payload.sessionKey).toBe(session.key);
+    cron.stop();
+    await cron.start();
+    expect(await request()).toEqual([resumed]);
     expect(await request(batch("delete", resumed))).toEqual([]);
     expect(await request()).toEqual([]);
   });
@@ -91,18 +103,23 @@ describe("scheduled task management", () => {
     cron.onJob = vi.fn(async () => "done");
     const at = (delay: number) => ({ kind: "at" as const, at: new Date(Date.now() + delay).toISOString() });
     const [job] = await request(save(null, { rule: at(2000) }));
-    const sessionKey = cron.getJob(job.id)!.payload.sessionKey!;
+
     await request(save(job, { name: "Later", rule: at(5000) }));
     await vi.advanceTimersByTimeAsync(3000);
     expect(cron.onJob).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(3000);
+    const msg = await complete();
+    expect(msg.content).toContain("本次为自动执行第 1 次");
+    expect(fs.existsSync(readWebuiSessionBinding(sessions.get(msg.sessionKey)!).cwd)).toBe(true);
+    await snapshot();
+    cron.stop();
     await cron.start();
     await vi.advanceTimersByTimeAsync(60000);
-    expect(cron.onJob).toHaveBeenCalledTimes(1);
+    expect(cron.onJob).not.toHaveBeenCalled();
     const { jobs, runs } = await snapshot();
     expect(jobs[0]).toMatchObject({ name: "Later", status: "ended", nextRunAt: null });
     expect(runs).toMatchObject([{ trigger: "scheduled", status: "completed", summary: "done", ordinal: 1 }]);
-    expect(sessions.get(sessionKey)).not.toBeNull();
+    expect(sessions.get(msg.sessionKey)).not.toBeNull();
   });
 
   it("does not consume the automatic limit on manual runs", async () => {
@@ -110,11 +127,13 @@ describe("scheduled task management", () => {
     cron.onJob = async () => "result";
     const [job] = await request(save(null, { maxRuns: 1 }));
     await request({ action: "run", target: target(job) });
+    expect((await complete()).content).toBe("Summarize");
     await vi.advanceTimersByTimeAsync(1000);
     const trial = await snapshot();
     expect(trial.jobs[0]).toMatchObject({ nextRunAt: job.nextRunAt, scheduledRunCount: 0 });
     expect(trial.runs[0]).toMatchObject({ trigger: "manual", status: "completed" });
     await vi.advanceTimersByTimeAsync(120000);
+    await complete();
     const result = await snapshot();
     expect(result.jobs[0]).toMatchObject({ endReason: "limit", status: "ended", scheduledRunCount: 1 });
     expect(result.runs).toHaveLength(2);
@@ -123,14 +142,17 @@ describe("scheduled task management", () => {
   it("rejects a stale batch atomically and cancels a running job only when ended", async () => {
     const [first] = await request(save(null));
     const second = (await request(save(null, { name: "second" }))).find(job => job.id !== first.id)!;
-    await request(batch("pause", first, { ...second, version: 1 }), 409);
+    await request(batch("pause", first, { ...second, version: 99 }), 409);
     expect((await request()).every(job => job.status === "active")).toBe(true);
-    cron.onJob = (_, signal) => new Promise<void>(resolve => signal!.addEventListener("abort", () => resolve()));
+    channel.stopCurrentTurn = vi.fn(async () => 0);
     await request({ action: "run", target: target(first) });
     const paused = await request(batch("pause", first, second));
-    expect(cron.activeRun(first.id)).toBeDefined();
-    await request(batch("end", ...paused));
-    expect((await snapshot()).runs[0].status).toBe("cancelled");
+    expect(paused.find(item => item.id === first.id)?.runningCount).toBe(1);
+    const result = await snapshot(batch("end", ...paused));
+    expect(result).toMatchObject({ cancellationFailures: [{ scheduleId: first.id }] });
+    expect(result.runs[0].status).toBe("running");
+    await complete();
+    expect((await snapshot()).runs[0].status).toBe("completed");
   });
 
   it("still lists legacy invalid expressions so they can be corrected without hiding other tasks", async () => {
@@ -139,7 +161,7 @@ describe("scheduled task management", () => {
     expect(jobs).toHaveLength(2);
     const broken = jobs.find(job => job.name === "legacy")!;
     const fixed = await request(save(broken, { name: "repaired" }));
-    expect(fixed.find(job => job.id === broken.id)?.nextRunAt).not.toBeNull();
+    expect(fixed.find(job => job.name === "repaired")?.nextRunAt).toBeTruthy();
   });
 
   it("lists protected jobs but rejects modifications and invalid schedules, keeping legacy routes", async () => {
@@ -148,7 +170,7 @@ describe("scheduled task management", () => {
     expect(system.system).toBe(true);
     await request(batch("pause", system), 403);
     await request(batch("delete", system), 403);
-    await request(save(null, { rule: { kind: "at", at: new Date(1).toISOString() } }), 422);
+    expect((await request(save(null, { rule: { kind: "at", at: new Date(1).toISOString() } })))[0].endReason).toBe("schedule");
     await request(save(null, { rule: { kind: "cron", expression: "70 25 * * *" } }), 400);
     await request(save(null, { timeZone: "Unknown/Zone" }), 400);
     expect(fs.existsSync(path.join(root, "tasks"))).toBe(false);
@@ -156,6 +178,106 @@ describe("scheduled task management", () => {
       schedule: new CronSchedule({ kind: "every", everyMs: 60000 }) });
     const legacy = (await request()).find(entry => entry.id === job.id)!;
     await request(save(legacy, { prompt: "edited" }));
-    expect(cron.getJob(job.id)?.payload).toMatchObject({ channel: "telegram", to: "room", message: "edited" });
+    expect(cron.getJob(job.id)).toBeNull();
+    expect((await request()).find(row => row.id === job.id)).toMatchObject({ prompt: "edited", delivery: { enabled: false }, source: { channel: "telegram" } });
+  });
+
+  it("keeps all trials and their independent real turns, deduplicating retries", async () => {
+    const create = save(null);
+    const [job] = await request(create);
+    await request({ ...create, definition: { ...create.definition, prompt: "changed" } }, 409);
+    for (let i = 0; i < 25; i++) {
+      const input = { action: "run", target: target(job), idempotencyKey: crypto.randomUUID() };
+      await request(input);
+      await request(input);
+      expect(bus.inboundSize).toBe(1);
+      await complete("summary " + i);
+    }
+    const { runs } = await snapshot();
+    expect(runs).toHaveLength(25);
+    expect(new Set(runs.map(row => row.sessionKey)).size).toBe(25);
+    expect(new Set(runs.map(row => row.engineRunId)).size).toBe(25);
+    expect(runs[0].summary).toBe("summary 24");
+    sessions.deleteSession(runs[0].sessionKey!);
+    await cron.removeWebuiJobsForSessionKeys([runs[0].sessionKey!]);
+    expect((await snapshot()).runs).toHaveLength(25);
+    const pause = batch("pause", job);
+    expect(await request(pause)).toEqual(await request(pause));
+  });
+
+  it("admits simultaneous deadlines, and reaching the limit wins over a concurrent pause", async () => {
+    vi.useFakeTimers();
+    await request(save(null, { maxRuns: 1 }));
+    await request(save(null, { name: "second", maxRuns: 1 }));
+    await vi.advanceTimersByTimeAsync(61000);
+    expect(bus.inboundSize).toBe(2);
+    const both = await request();
+    expect(both.map(row => row.name)).toEqual(["second", "Morning"]);
+    expect(both.every(row => row.runningCount === 1 && !row.nextRunAt)).toBe(true);
+    await request(batch("pause", ...both));
+    await complete();
+    await complete();
+    expect((await request()).every(row => row.endReason === "limit")).toBe(true);
+  });
+
+  it("waits for readiness, does not count a failed admission and isolates accounts", async () => {
+    vi.useFakeTimers();
+    let owner = "a";
+    let ready = false;
+    channel.sessionDeletionServices!.scheduleOwner = () => owner;
+    Object.assign(channel, { runtimeReady: () => ready });
+    await request(save(null, { maxRuns: 1 }));
+    await vi.advanceTimersByTimeAsync(65000);
+    expect((await snapshot()).runs).toHaveLength(0);
+    vi.spyOn(channel, "handleMessage").mockRejectedValueOnce(new Error("admission"));
+    ready = true;
+    await vi.advanceTimersByTimeAsync(1100);
+    const state = await snapshot();
+    expect(state.runs[0]).toMatchObject({ status: "failed", startedAt: null });
+    expect(state.jobs[0]).toMatchObject({ scheduledRunCount: 0, status: "active" });
+    owner = "b";
+    expect(await request()).toHaveLength(0);
+    owner = "a";
+    expect(await request()).toHaveLength(1);
+  });
+
+  it("ends expired windows on resume, allows extending an automatic limit and preserves manual end", async () => {
+    vi.useFakeTimers();
+    const [once] = await request(save(null, { rule: { kind: "at", at: new Date(Date.now() + 1000).toISOString() } }));
+    const [paused] = await request(batch("pause", once));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect((await request(batch("resume", paused)))[0].endReason).toBe("schedule");
+    await request(save(null));
+    await vi.advanceTimersByTimeAsync(61000);
+    await complete();
+    const [active] = await request();
+    const [limited] = await request(save(active, { maxRuns: 1 }));
+    expect(limited.endReason).toBe("limit");
+    const [extended] = await request(save(limited, { maxRuns: 2 }));
+    expect(extended.status).toBe("active");
+    const [ended] = await request(batch("end", extended));
+    await request(save(ended), 422);
+  });
+
+  it("delivers only after completion and never follows a disabled legacy IM route", async () => {
+    const push = vi.fn(async () => "delivered" as const);
+    channel.sessionDeletionServices!.pushSchedule = push;
+    channel.channelAdmin = { status: async () => ({ connections: [{ status: "connected", provider: "telegram", displayName: "Bot" }] }) } as any;
+    cron.addJob({ name: "IM", message: "task", channel: "telegram", to: "private", deliver: true,
+      schedule: new CronSchedule({ kind: "every", everyMs: 60000 }) });
+    const [legacy] = await request();
+    expect(legacy.delivery.enabled).toBe(true);
+    await request({ action: "run", target: target(legacy) });
+    expect((await snapshot()).runs[0].deliveryStatus).toBe("pending");
+    expect(push).not.toHaveBeenCalled();
+    await complete();
+    await snapshot();
+    expect((await snapshot()).runs[0].deliveryStatus).toBe("delivered");
+    expect(push).toHaveBeenCalledWith("telegram", "Scheduled task “IM” completed\n\ndone");
+    const [off] = await request(save(legacy));
+    await request({ action: "run", target: target(off) });
+    await complete();
+    expect((await snapshot()).runs[0].deliveryStatus).toBe("not_requested");
+    expect(push).toHaveBeenCalledTimes(1);
   });
 });
