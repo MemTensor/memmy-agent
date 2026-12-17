@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScheduledTaskListSchema, type EnterpriseScheduleJob, type EnterpriseScheduleDefinition } from "@memmy/local-api-contracts";
+import { AgentLoop } from "../../../src/core/agent-runtime/loop.js";
+import { AgentRunResult } from "../../../src/core/agent-runtime/runner.js";
+import { Config } from "../../../src/config/schema.js";
 import { CronTool } from "../../../src/core/agent-runtime/tools/cron.js";
 import { RequestContext } from "../../../src/core/agent-runtime/tools/context.js";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
@@ -328,4 +331,49 @@ describe("scheduled task management", () => {
     expect(msg.content).not.toContain("photo.png");
     await request(save(null, { attachments: [{ ...attachments[0], reference: cron.storePath }] }), 422);
   });
+
+  it("round-trips an isolated session through AgentLoop admission and the real outbound channel", async () => {
+    const loop = new AgentLoop({
+      bus, sessionManager: sessions, workspace: root, cronService: cron, model: "test-model",
+      config: new Config({ memmyMemory: { enabled: false } }),
+      provider: { generation: { maxTokens: 256 }, getDefaultModel: () => "test-model" },
+    });
+    loop.initializeRuntimeTools = vi.fn(async () => undefined);
+    channel.modelSelectionResolver = input => loop.resolveTurnModelSelection(input);
+    const log: string[] = [];
+    loop.runner.run = vi.fn(async spec => {
+      const job = (await snapshot()).runs[0];
+      expect(spec.turnId).toBe(job.engineRunId);
+      const chatId = job.sessionKey!.slice("websocket:".length);
+      await bus.publishOutbound(new OutboundMessage({ channel: "websocket", chatId, content: "",
+        metadata: { turnId: spec.turnId, agentProgress: true, toolEvents: [
+          { phase: "end", name: "write_file", call_id: "a", arguments: { path: "report.md" }, result: "File written." },
+          { phase: "error", name: "write_file", call_id: "b", arguments: { path: "bad.md" }, result: "File written." },
+        ] } }));
+      return new AgentRunResult({ finalContent: "loop result", stopReason: "completed",
+        messages: [...spec.initialMessages, { role: "assistant", content: "loop result" }] });
+    });
+    const running = loop.run();
+    try {
+      const [job] = await request(save(null));
+      await request({ action: "run", target: target(job) });
+      const deadline = Date.now() + 3500;
+      while (Date.now() < deadline) {
+        while (bus.outboundSize) {
+          const event = await bus.consumeOutbound();
+          log.push(Object.keys(event.metadata).join(",") + " " + event.content.slice(0, 80));
+          await channel.send(event);
+        }
+        const [run] = (await snapshot()).runs;
+        if (run.status !== "running") break;
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      const [run] = (await snapshot()).runs;
+      expect(run, log.join("\n")).toMatchObject({ status: "completed", summary: "loop result", artifacts: [{ name: "report.md" }] });
+      expect(sessions.get(run.sessionKey!)?.messages.some(item => item.content === "loop result")).toBe(true);
+    } finally {
+      loop.stop();
+      await running;
+    }
+  }, 10000);
 });
