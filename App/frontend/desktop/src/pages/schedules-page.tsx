@@ -57,9 +57,9 @@ import { appActions, agentActions, createAgentOperationError } from "../state/ap
 import { useAppState } from "../state/app-state.js";
 import { createModelWorkspace, getTaskModelCandidates } from "../state/model-workspace.js";
 import {
-  agentAttachmentAccept,
+  agentAttachmentAccept, agentAttachmentMaxBytes,
   classifyAgentAttachmentFile,
-} from "../lib/agent-attachment.js";
+} from "../lib/schedule-attachment.js";
 import { AppFrame, shouldCreateNewAgentDraft } from "./app-frame.js";
 import { clearFocusedAgentTarget } from "../app/routes.js";
 import { agentChatScopeKey } from "../state/agent-composer-state.js";
@@ -416,7 +416,7 @@ export function SchedulesPage() {
     event.target.value = "";
     if (!clients || files.length === 0) return;
     if (draft.attachments.length + files.length > 10) {
-      setError(t("attachmentsTooMany", { count: draft.attachments.length + files.length }));
+      setError(t("attachmentsTooMany", { count: 10 }));
       return;
     }
     const classified = files.map((file) => ({ file, classification: classifyAgentAttachmentFile(file) }));
@@ -424,30 +424,19 @@ export function SchedulesPage() {
       setError(t("attachmentUnsupported"));
       return;
     }
-    if (classified.some((item) => item.file.size > (item.classification?.kind === "audio" ? 50 : 10) * 1024 * 1024)) {
+    if (classified.some((item) => item.file.size > agentAttachmentMaxBytes(item.classification!))) {
       setError(t("attachmentTooLarge"));
       return;
     }
     setUploading(true);
     setError(null);
     try {
-      const uploaded = await clients.memmyAgent.uploadAgentMedia(classified.map(({ file, classification }) => ({
-        blob: file,
-        name: file.name,
-        kind: classification!.kind,
-        mime: classification!.mime
+      const uploaded = await clients.memmyAgent.uploadScheduleAttachments(classified.map(({ file, classification }) => ({
+        file, mime: classification!.mime
       })));
-      setDraft((current) => ({
+      setDraft(current => ({
         ...current,
-        attachments: [
-          ...current.attachments,
-          ...uploaded.filter((attachment) => !current.attachments.some((item) => item.reference === (attachment.path || attachment.url))).map((attachment) => ({
-            reference: attachment.path || attachment.url,
-            name: attachment.name,
-            mime: attachment.mime,
-            bytes: attachment.bytes
-          }))
-        ]
+        attachments: [...current.attachments, ...uploaded.filter(file => !current.attachments.some(item => item.reference === file.reference))]
       }));
     } catch {
       setError(t("attachmentUploadFailed"));

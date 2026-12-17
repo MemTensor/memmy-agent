@@ -7,7 +7,7 @@ import { isAgentCreditsError, requestCreditsExhaustedPrompt } from "../app/credi
  * bearer tokens and a WebSocket protocol owned by memmy-agent.
  */
 import { z } from "zod";
-import { ScheduledTaskListSchema, type ScheduledTaskSnapshot, type ScheduledTaskMutation } from "@memmy/local-api-contracts";
+import { EnterpriseScheduleAttachmentSchema, type EnterpriseScheduleAttachment, ScheduledTaskListSchema, type ScheduledTaskSnapshot, type ScheduledTaskMutation } from "@memmy/local-api-contracts";
 import {
   ApplicationIconSchema,
   ComputerHistorySnapshotSchema,
@@ -993,6 +993,7 @@ export interface MemmyAgentClient {
   resolveRecording(path: string): Promise<string>;
   revealArtifact(path: string, scope: ArtifactScope): Promise<void>;
   openArtifact(path: string, scope: ArtifactScope): Promise<void>;
+  uploadScheduleAttachments(attachments: { file: File; mime: string }[]): Promise<EnterpriseScheduleAttachment[]>;
   uploadAgentMedia(attachments: UploadAgentMediaInput[]): Promise<UploadedAgentMedia[]>;
   deleteRecordingFiles(paths: string[]): Promise<void>;
   uploadAgentImages(images: UploadAgentImageInput[]): Promise<UploadedAgentImage[]>;
@@ -1769,8 +1770,23 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
       }
       return form;
     };
+    const response = await this.uploadForm("/api/webui/media/upload", buildBody);
+    const parsed = UploadedAgentMediaResponseSchema.parse(await response.json());
+    return normalizeGatewayMediaUrls(parsed.attachments ?? parsed.images ?? [], this.baseUrl);
+  }
+
+  async uploadScheduleAttachments(attachments: { file: File; mime: string }[]): Promise<EnterpriseScheduleAttachment[]> {
+    const response = await this.uploadForm("/api/webui/scheduled-tasks/attachments", () => {
+      const form = new FormData();
+      for (const { file, mime } of attachments) form.append("files", file.slice(0, file.size, mime), file.name);
+      return form;
+    });
+    return z.object({ attachments: z.array(EnterpriseScheduleAttachmentSchema) }).parse(await response.json()).attachments;
+  }
+
+  private async uploadForm(path: string, buildBody: () => FormData): Promise<Response> {
     const send = async (boot: MemmyAgentBootstrap): Promise<Response> => this.fetchFn(
-      new URL("/api/webui/media/upload", this.baseUrl),
+      new URL(path, this.baseUrl),
       {
         method: "POST",
         headers: { Authorization: `Bearer ${boot.token}` },
@@ -1791,8 +1807,7 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
       throw new MemmyAgentRequestError(await errorMessage(response), response.status);
     }
 
-    const parsed = UploadedAgentMediaResponseSchema.parse(await response.json());
-    return normalizeGatewayMediaUrls(parsed.attachments ?? parsed.images ?? [], this.baseUrl);
+    return response;
   }
 
   async deleteRecordingFiles(paths: string[]): Promise<void> {
