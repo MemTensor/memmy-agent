@@ -16,6 +16,7 @@ const allowedSourceFiles = new Set([
   "pages/literature-review-source-card.tsx",
   "lib/nickname.ts",
   "pages/memory/skill-demo-data.ts",
+  "i18n/schedule-messages.ts",
   // Provider aliases are identifiers used for logo matching, not visible UI copy.
   "components/model-provider-logo.tsx",
   // App names people type to find an app in search, not visible UI copy.

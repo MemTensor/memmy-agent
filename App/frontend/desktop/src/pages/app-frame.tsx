@@ -154,6 +154,7 @@ export interface AppFrameProps {
   recordingViewed?: boolean;
   /** Called before the sidebar switches to a new task. */
   onNewTask?: () => void;
+  onActiveRouteClick?: () => void;
   /**
    * Whether this shell is the one currently displayed. The home shell stays mounted after visiting browser or
    * recording, so two shells exist on the board at once: the hidden one renders no app-level dialogs,
@@ -1131,6 +1132,10 @@ export function AppFrame(props: AppFrameProps) {
   }
 
   function openSidebarRoute(path: AppRoutePath) {
+    if (path === state.navigation.currentPath && props.onActiveRouteClick) {
+      props.onActiveRouteClick();
+      return;
+    }
     if (path === "/main") {
       openNewAgent({ kind: "standalone" });
     } else {
