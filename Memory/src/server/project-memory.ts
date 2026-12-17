@@ -13,7 +13,7 @@ import { projectMemoryGatewayUrl, type ProjectMemoryConfig } from "../config/ind
 import type { RawTurnRecord } from "../storage/repositories.js";
 import { stableHash } from "../utils/id.js";
 import { sanitizeMemmyProtocolText } from "../utils/memmy-context-tags.js";
-import { MESSAGE_PREVIEW_CHARS, PROJECT_RANK_WINDOW_MS, isToolEvidence, messageEvidence, needsOriginalEvidence, type EvidenceReplacement } from "../service/retrieval/project-evidence.js";
+import { MESSAGE_PREVIEW_CHARS, PROJECT_RANK_WINDOW_MS, evidenceDate, isToolEvidence, messageEvidence, needsOriginalEvidence } from "../service/retrieval/project-evidence.js";
 
 type Row = Record<string, unknown>;
 const logger = createMemoryLogger("project-memory");
@@ -292,6 +292,9 @@ type Candidate = {
   weight?: number;
   tool?: boolean;
   messageTime?: string;
+  activeDecision?: boolean;
+  archived?: boolean;
+  originKeys?: string[];
   projectId?: string;
   projectReference?: ProjectRecallReference;
   section?: Section;
@@ -316,7 +319,8 @@ function projectRankingText(item: Row, group: (typeof PROJECT_GROUPS)[number]): 
       return [`${label}${date ? ` (${date})` : ""}: ${statement}${reason ? ` Reason: ${reason}` : ""}`];
     })
   );
-  return [...new Set([...(time && text.length ? [time] : []), ...text, ...versions])].join("\n");
+  const needsDate = time && text.length && !content.startsWith(`[${time} |`);
+  return [...new Set([...(needsDate ? [time] : []), ...text, ...versions])].join("\n");
 }
 
 function localRankingText(section: Section): string {
@@ -356,6 +360,28 @@ function* structuredRenderings(item: Row, key: string) {
   yield* evidenceRenderings({ content: heading.slice(key.length).trimStart() }, key);
 }
 
+// A shared source suggests overlap, not equivalence. Scope message IDs by
+// conversation and topic IDs by project. Never parse IDs out of free text.
+function projectOrigins(item: Row, group: (typeof PROJECT_GROUPS)[number]): string[] {
+  const keys: string[] = [];
+  const topic = (id: unknown) => {
+    if (string(id)) keys.push(JSON.stringify([item.project_id, "topic", id]));
+  };
+  const message = (source: Row) => {
+    const field = string(source.conversation_key) ? "conversation_key" : "conversation_id";
+    const conversation = string(source[field]);
+    const id = string(source.message_id);
+    if (conversation && id) keys.push(JSON.stringify([item.project_id, field, conversation, id]));
+  };
+  if (group === "messages") message(item);
+  if (group === "topics") topic(item.id ?? item.topic_id);
+  if (group === "decisions" || group === "episodes") {
+    if (Array.isArray(item.topic_ids)) item.topic_ids.forEach(topic);
+    if (group === "decisions") rows(item.sources).forEach(message);
+  }
+  return keys;
+}
+
 function projectRecallCandidates(cloud: Row, allowPreview = false): Candidate[] {
   const indices: ReturnType<typeof projectRows> = rows(cloud.projects).flatMap(p => rows(p.topics).map(t => ({
     group: "topics" as const,
@@ -386,12 +412,29 @@ function projectRecallCandidates(cloud: Row, allowPreview = false): Candidate[] 
     let evidence = item;
     if (tool) {
       evidence = { ...item, content: truncateSummaryTextMiddle(sanitizeMemmyProtocolText(content), 64) };
+    } else if (allowPreview && group === "topics" && content.trim() && !rows(item.conflicts).length) {
+      // Topic source mappings contain gateway IDs, not the ranked statement.
+      evidence = { ...item, sources: [] };
     } else if (allowPreview && content.trim() && !rows(item.conflicts).length &&
       (group === "decisions" || group === "experiences" || group === "timelines")) {
       evidence = { ...item, history: [], sources: [] };
-    } else if (allowPreview && group === "episodes") {
-      // Do not inject hundreds of unseen lines from a selected episode.
+    } else if (allowPreview && (group === "episodes" || (message && content.length > MESSAGE_PREVIEW_CHARS))) {
+      // Use a common preview for ranking and rendering. Fragments cannot
+      // independently replace another record.
       evidence = { ...item, content: truncateSummaryTextMiddle(sanitizeMemmyProtocolText(content), 120) };
+    }
+    // Only the source timestamp establishes when a decision was made.
+    // Never infer status from a date or a label found in the user's text.
+    const resolved = allowPreview && group === "decisions" && item.truncated !== true &&
+      !rows(item.conflicts).length && !!content.trim();
+    const decisionTime = resolved && (item.status === 0 || item.status === "active")
+      ? evidenceDate(string(item.chat_time)) : undefined;
+    if (decisionTime) {
+      const stamp = `[${decisionTime} | ${string(item.speaker)} | `;
+      const prefix = stamp + "active] ";
+      if (content.startsWith(prefix)) {
+        evidence = { ...evidence, content: stamp + "active project decision] " + content.slice(prefix.length) };
+      }
     }
     const parts = () => message || group === "episodes"
       ? evidenceRenderings(evidence, header)
@@ -404,8 +447,11 @@ function projectRecallCandidates(cloud: Row, allowPreview = false): Candidate[] 
       key: id, rankingText: () => projectRankingText(evidence, group),
       weight: tool ? 0.25 : allowPreview && (partial || (message && item.role === "assistant")) ? 0.85 : 1,
       // Missing role is common on the project gateway. Never split known tools or assistant output.
-      messageTime: allowPreview && message && !tool && (!item.role || item.role === "user")
+      messageTime: allowPreview && message && !partial && !tool && (!item.role || item.role === "user")
         ? string(item.chat_time) : undefined,
+      activeDecision: !!decisionTime,
+      originKeys: allowPreview ? projectOrigins(item, group) : undefined,
+      archived: resolved && (item.status === 1 || item.status === "archived"),
       tool, projectReference: { id, projectId: project, kind: group },
       label: "PROJECT " + group.toUpperCase(), parts, recentTopic, projectId: project,
       relevance: typeof item.relativity === "number" && Number.isFinite(item.relativity) ? item.relativity : undefined
@@ -453,6 +499,14 @@ function termJaccard(a: Set<string>, b: Set<string>) {
 function shortlistProjectEvidence(rows: DescribedEvidence[], limit: number) {
   if (rows.length <= limit) return rows;
   const counts = new Map<string, number>();
+  const maxDiscount = 0.25;
+  const represented = new Map<string, number>();
+  for (const { candidate } of rows) {
+    if (!candidate.activeDecision || !candidate.relevance || candidate.relevance <= 0) continue;
+    for (const key of candidate.originKeys ?? []) {
+      represented.set(key, Math.max(represented.get(key) ?? 0, candidate.relevance));
+    }
+  }
   const pool = rows.map(row => {
     const { candidate } = row;
     const kind = candidate.projectReference!.kind;
@@ -462,13 +516,22 @@ function shortlistProjectEvidence(rows: DescribedEvidence[], limit: number) {
     counts.set(key, rank);
     const relevance = weightedRelevance(row);
     // Cap the influence of matching a filename. Explicit IDs retain priority.
-    const score = relevance * (0.65 + 0.35 / Math.sqrt(rank)) + (row.exact ? 0.1 : 0);
-    return { row, score, similarity: 0, terms: evidenceTerms(row.text) };
+    // The server supplies an explicit lifecycle for resolved decisions.
+    // Trust their own relevance instead of discounting by position among summaries.
+    const rankWeight = candidate.activeDecision ? 1 : 0.65 + 0.35 / Math.sqrt(rank);
+    const score = relevance * rankWeight + (row.exact ? 0.1 : 0);
+    // Borrow the existing diversity penalty, once. Independent decisions
+    // sharing a topic or a message must still compete on their own merits.
+    // A weak decision cannot displace a stronger original even after the
+    // full discount, so it should not depress that original's score either.
+    const covered = !row.direct && kind !== "decisions" && relevance > 0 &&
+      candidate.originKeys?.some(key => (represented.get(key) ?? 0) >= relevance * (1 - maxDiscount));
+    return { row, score, similarity: covered ? 1 : 0, terms: evidenceTerms(row.text) };
   });
   const selected: DescribedEvidence[] = [];
   // A soft redundancy penalty keeps distinct evidence competitive. Never
   // suppress a record because a different project says something similar.
-  const utility = (item: typeof pool[number]) => item.score - Math.max(0, item.score) * 0.25 * item.similarity;
+  const utility = (item: typeof pool[number]) => item.score - Math.max(0, item.score) * maxDiscount * item.similarity;
   while (selected.length < limit && pool.length) {
     let best = 0;
     for (let i = 1; i < pool.length; i++) {
@@ -492,7 +555,7 @@ type MixOptions = {
   limit: number;
   budget?: number;
   rank?: (descriptions: string[]) => Promise<{
-    indices: number[]; status: string[]; replacements?: EvidenceReplacement[];
+    indices: number[]; status: string[];
   }>;
   currentLocalIds?: () => ReadonlySet<string>;
 };
@@ -523,7 +586,7 @@ async function rankEvidence(
     const scope = scopes.size > 1 && projectId ? ` [project ${scopes.get(projectId)}]` : "";
     const date = statedAt && !text.startsWith(`[${statedAt}]`) ? ` [${statedAt}]` : "";
     const group = sentences.length === 1 ? "" : ` [source ${source + 1}, part ${position + 1}/${sentences.length}]`;
-    return { source, position, projectId, statedAt, description: `[${label}]${scope}${group}${date} ${text}` };
+    return { source, position, description: `[${label}]${scope}${group}${date} ${text}` };
   }));
   let timer: ReturnType<typeof setTimeout> | undefined;
   // The model's request timeout starts after admission. Bound the queue wait too.
@@ -535,21 +598,10 @@ async function rankEvidence(
   if (!result) {
     return { indices: candidates.map((_, i) => i), status: ["llm_filter:joint_timeout_fallback"], excerpts };
   }
-  // A replacement is scoped to a single dated clause. An unselected or itself
-  // superseded winner cannot remove anything. Leave ambiguous evidence intact.
-  const pairs = result.replacements ?? [];
-  const obsolete = new Set(pairs.map(([older]) => older));
-  const skip = new Set<number>();
-  for (const [older, current] of pairs) {
-    const from = rows[older], to = rows[current];
-    if (!from || !to || obsolete.has(current) || !result.indices.includes(current)) continue;
-    if (!from.projectId || from.projectId !== to.projectId || !from.statedAt || !to.statedAt) continue;
-    if (Date.parse(from.statedAt) < Date.parse(to.statedAt)) skip.add(older);
-  }
   const kept = new Map<number, Set<number>>();
   for (const index of result.indices) {
     const row = rows[index];
-    if (!row || skip.has(index)) continue;
+    if (!row) continue;
     if (!kept.has(row.source)) kept.set(row.source, new Set());
     kept.get(row.source)!.add(row.position);
   }
@@ -604,7 +656,10 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
     Number(!!a.candidate.recentTopic) - Number(!!b.candidate.recentTopic) ||
     (allowPreview ? Number(b.direct) - Number(a.direct) : priority(a, b)) || weightedRelevance(b) - weightedRelevance(a) ||
     Number(a.candidate.tool === true) - Number(b.candidate.tool === true)
-  ).filter(({ candidate, text }) => {
+  ).filter(({ candidate, text, direct }) => {
+    // Only the explicit API lifecycle can suppress an archived decision.
+    // Preserve source lookups and requests for history or diagnostics.
+    if (candidate.archived && !direct) return false;
     const body = JSON.stringify([candidate.projectId, text.replace(/\s+/g, " ").trim()]);
     if (projectBodies.has(body)) return false;
     projectBodies.add(body);

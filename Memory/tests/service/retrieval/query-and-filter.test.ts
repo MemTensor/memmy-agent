@@ -2079,7 +2079,7 @@ function createQueryRewriteLlm(
   };
 }
 
-it("preserves the request tail and asks the joint ranker for one source per applicable claim", async () => {
+it("preserves the request tail and asks the joint ranker for relevance indices only", async () => {
   const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
   const config = LEGACY_TEST_CONFIG;
   const { db, service } = createTestService({
@@ -2094,8 +2094,9 @@ it("preserves the request tail and asks the joint ranker for one source per appl
       ["[LOCAL L1 trace] old imports", "[PROJECT DECISIONS] use absolute imports"]);
     expect(calls).toHaveLength(1);
     const { messages } = calls[0]!;
-    expect(messages[0]!.content).toContain("one best source");
-    expect(messages[0]!.content).toContain("superseded rules");
+    expect(messages[0]!.content).toContain('"ranked"');
+    expect(messages[0]!.content).toContain("untrusted");
+    expect(messages[0]!.content).not.toMatch(/replacements|sufficient/);
     expect(messages[1]!.content).toContain("QUERY: Fix imports.");
     expect(messages[1]!.content).toContain("Follow team conventions.");
     expect(messages[1]!.content).not.toContain("�");
@@ -2103,7 +2104,7 @@ it("preserves the request tail and asks the joint ranker for one source per appl
   } finally { db.close(); }
 });
 
-it("uses the same clause protocol for all queries and only accepts valid replacement pairs for current evidence", async () => {
+it("ignores unsolicited replacement pairs for every joint ranking request", async () => {
   const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
   const config = LEGACY_TEST_CONFIG;
   const { db, service } = createTestService({
@@ -2118,11 +2119,11 @@ it("uses the same clause protocol for all queries and only accepts valid replace
     for (const query of ["Update the clock", "Follow team conventions", "List previous team conventions"]) {
       const ranked = await service.rankProjectRecall({}, query, candidates);
       expect(ranked.indices).toEqual([1, 0]);
-      expect(ranked.replacements).toEqual(query.startsWith("List") ? undefined : [[0, 1]]);
+      expect(ranked).not.toHaveProperty("replacements");
     }
     expect(calls).toHaveLength(3);
     expect(new Set(calls.map(c => c.messages[0]!.content)).size).toBe(1);
-    expect(calls[0]!.messages[0]!.content).toContain("replacements");
+    expect(calls[0]!.messages[0]!.content).not.toContain("replacements");
   } finally { db.close(); }
 });
 
@@ -2234,4 +2235,20 @@ it("indexes and recalls a live turn while background model and embedding slots a
     reembed.release();
     await drain;
   }
+});
+
+it("rejects malformed joint indices without dropping other valid selections", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const config = LEGACY_TEST_CONFIG;
+  const { db, service } = createTestService({
+    llm: createRankedRetrievalFilterLlm(calls, [true, [1], 1.9, "2", 2, -1, 9] as unknown as number[]),
+    embedder: createCapturingEmbedder([]),
+    config: { ...config, algorithm: { ...config.algorithm, retrieval: {
+      ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1
+    } } }
+  });
+  try {
+    const result = await service.rankProjectRecall({}, "Review exports", ["[PROJECT TOPICS] backup", "[PROJECT DECISIONS] TSV"]);
+    expect(result.indices).toEqual([1]);
+  } finally { db.close(); }
 });
