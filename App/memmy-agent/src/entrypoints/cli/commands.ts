@@ -1254,6 +1254,8 @@ export async function gateway({
     );
     webuiChannel.setProjectStore(projectStore);
     webuiChannel.setSessionDeletionServices({
+      activeScheduleTurn: (key, turnId) => loop.turnSlots.get(key)?.some(slot =>
+        slot.turnId === turnId && slot.state === "running" && !slot.stopReason) ?? false,
       scheduleOwner: () => String(loadConfig(config).app.userId || "local-user"),
       pushSchedule: (channel, text) => manager.pushScheduleResult(channel, text),
       cronService: cron,

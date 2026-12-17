@@ -276,6 +276,7 @@ type WebSocketChannelOptions = {
 };
 type SessionDeletionServices = {
   scheduleOwner?: () => string;
+  activeScheduleTurn?: ScheduleAccess["activeTurn"];
   pushSchedule?: (channel: string, text: string) => Promise<"delivered" | "channel_unavailable">;
   cronService: CronService;
   sessionDagQueue: SessionDagQueueManager | null;
@@ -1117,7 +1118,20 @@ export class WebSocketChannel extends BaseChannel {
       });
     }
     await this.bindingSchedules;
-    return { owner, current, controller };
+    return {
+      owner, current, controller,
+      activeTurn: services.activeScheduleTurn ?? ((key, turnId) => Boolean(turnId && this.activeTurnIdByChatId.get(key.slice("websocket:".length)) === turnId)),
+      session: key => {
+        const session = this.sessionManager?.get(key);
+        if (!session) throw new Error("This session is no longer available.");
+        const selection = this.resolveMessageModel(undefined, session);
+        const manual = Boolean(selection && selection.preset !== this.resolveMessageModel(null, null)?.preset);
+        return {
+          projectId: session.metadata[WEBUI_PROJECT_ID_METADATA_KEY] ?? null, modelMode: manual ? "manual" : "auto",
+          modelPresetId: manual ? selection!.preset : null, model: manual ? selection!.model : null,
+        };
+      },
+    };
   }
 
   private scheduleModel(binding: { engineId: string; instanceId: string; modelMode?: string; modelPresetId?: string | null; model?: string | null }) {

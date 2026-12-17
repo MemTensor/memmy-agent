@@ -77,6 +77,8 @@ export interface ScheduleAccess {
   controller: LocalScheduleController;
   owner: string;
   current(): boolean;
+  activeTurn(sessionKey: string, turnId: string): boolean;
+  session(sessionKey: string): { projectId: string | null; modelMode: "auto" | "manual"; modelPresetId: string | null; model: string | null };
 }
 
 export async function handleScheduledTasks(
