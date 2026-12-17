@@ -281,7 +281,8 @@ export class IndexedCandidatePool {
           addRoute(() => refill(filter, keywordPool, "fts", (scoped, limit) => this.deps.repos.memories.searchFtsIds(input.compiledQuery.ftsMatch, scoped, limit, layer === "L1", reads.useIndex)));
         }
         if (input.compiledQuery.patternTerms.length > 0) {
-          addRoute(() => refill(filter, keywordPool, "pattern", (scoped, limit) => this.deps.repos.memories.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill", reads.useIndex)));
+          addRoute(() => refill(filter, keywordPool, "pattern", (scoped, limit) =>
+            this.deps.repos.memories.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill", reads.useIndex, reads.grams)));
         }
         if (layer === "Skill" && importedBodyTerms.length > 0) {
           // Both imported routes share actual coverage, so a time-ranked legacy
@@ -295,7 +296,7 @@ export class IndexedCandidatePool {
           // Exact identifiers and error signatures have their own shortlist before
           // the channel hits are merged by memory ID.
           addRoute(() => refill(filter, Math.max(input.config.tier2TopK, 10), "structural", (scoped, limit) =>
-            this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit, reads.useIndex)));
+            this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit, reads.useIndex, reads.grams)));
         }
       }
       return routeTasks;

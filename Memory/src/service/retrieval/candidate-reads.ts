@@ -1,6 +1,7 @@
 import type { MemoryProcessingRecord, MemoryRow } from "../../types.js";
 import type { Repositories } from "../../storage/repositories.js";
-import { recallIndexReady, recallRevision } from "../../storage/recall-index.js";
+import { readableGrams, recallMetadataReady, recallRevision } from "../../storage/recall-index.js";
+import type { GramTable } from "../../storage/recall-grams.js";
 import { RecallVectorWindows } from "../../storage/recall-vector-window.js";
 import { createRecallSourceResolver } from "./cross-account-candidate-dedup.js";
 
@@ -8,6 +9,7 @@ import { createRecallSourceResolver } from "./cross-account-candidate-dedup.js";
 export class CandidateReads {
   readonly windows = new RecallVectorWindows();
   readonly useIndex: boolean;
+  readonly grams: GramTable | null;
   private revision?: string;
   private readonly rows = new Map<string, MemoryRow>();
   readonly states = new Map<string, MemoryProcessingRecord>();
@@ -18,9 +20,11 @@ export class CandidateReads {
     // Pin the old path if a new generation is still building. A switch in the
     // middle of a request must not affect its rewrite/refill rounds.
     try {
-      this.useIndex = recallIndexReady(repos.db);
+      this.useIndex = recallMetadataReady(repos.db);
+      this.grams = this.useIndex ? readableGrams(repos.db) : null;
     } catch {
       this.useIndex = false;
+      this.grams = null;
     }
   }
 

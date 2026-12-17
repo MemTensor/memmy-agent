@@ -20,8 +20,10 @@ import {
   type AgentSkillInstallations
 } from "./imported-skill.js";
 import {
-  bigramMatch, indexedRead, resetRecallIndex, searchableJsonSql, supportsSlimFilter, syncRecallIndex
+  bigramMatch, indexedGramRead, indexedRead, resetRecallIndex, searchableJsonSql, supportsSlimFilter, syncRecallIndex
 } from "./recall-index.js";
+import type { GramTable } from "./recall-grams.js";
+import { recallBodyVisibleSql, registerRecallValues } from "./recall-values.js";
 import { RecallVectorWindows } from "./recall-vector-window.js";
 import { resetSourceGeneration } from "./source-changes.js";
 import { writeFts, repairFts, isBusy } from "./fts-maintenance.js";
@@ -116,7 +118,7 @@ import { isL3FieldSnapshotMemory } from "../service/l3-field/snapshot-memory.js"
 import { DISPLAY_MEMORY_COLUMNS, DISPLAY_USER_MEMORY_COLUMNS, PANEL_MEMORY_COLUMNS } from "./panel-projection.js";
 
 type SqlValue = string | number | Buffer | null;
-const importedSkillFunctions = new WeakSet<Database.Database>();
+const memorySearchFunctions = new WeakSet<Database.Database>();
 const BUNDLE_TABLES = [
   "memories",
   "memory_capture_claims",
@@ -675,7 +677,8 @@ export class MemoryRepository {
     private readonly db: Database.Database,
     private readonly vectors: SqliteVecStore
   ) {
-    if (!importedSkillFunctions.has(db)) {
+    if (!memorySearchFunctions.has(db)) {
+      registerRecallValues(db);
       db.function("memmy_imported_skill_agent_id", { deterministic: true }, value => normalizeAgentIdKey(String(value ?? "")));
       db.function("memmy_is_imported_skill", { deterministic: true }, (properties, info, tags, memoryKey) => {
         const parsed = parseJson(String(properties ?? "{}"), {}) as MemoryRow["properties"];
@@ -698,7 +701,7 @@ export class MemoryRepository {
           memoryKey: typeof memoryKey === "string" ? memoryKey : undefined
         }));
       });
-      importedSkillFunctions.add(db);
+      memorySearchFunctions.add(db);
     }
   }
 
@@ -1985,8 +1988,9 @@ export class MemoryRepository {
     }
   }
 
-  searchPatternIds(terms: string[], filter: MemoryFilter = {}, limit = 20, excludeImportedSkills = false, useIndex = true): MemorySearchIdHit[] {
-    return this.searchLikeIds(terms, filter, limit, true, "pattern", false, excludeImportedSkills, useIndex);
+  searchPatternIds(terms: string[], filter: MemoryFilter = {}, limit = 20, excludeImportedSkills = false,
+    useIndex = true, grams?: GramTable | null): MemorySearchIdHit[] {
+    return this.searchLikeIds(terms, filter, limit, true, "pattern", false, excludeImportedSkills, useIndex, grams);
   }
 
   searchImportedSkillBodyIds(terms: string[], filter: MemoryFilter = {}, limit = 20): MemorySearchIdHit[] {
@@ -1997,8 +2001,9 @@ export class MemoryRepository {
     return this.searchLikeIds(terms, { ...filter, memoryLayer: "Skill" }, limit, true, "pattern", true);
   }
 
-  searchStructuralIds(fragments: string[], filter: MemoryFilter = {}, limit = 20, useIndex = true): MemorySearchIdHit[] {
-    return this.searchLikeIds(fragments, filter, limit, false, "structural", false, false, useIndex);
+  searchStructuralIds(fragments: string[], filter: MemoryFilter = {}, limit = 20, useIndex = true,
+    grams?: GramTable | null): MemorySearchIdHit[] {
+    return this.searchLikeIds(fragments, filter, limit, false, "structural", false, false, useIndex, grams);
   }
 
   archive(id: string, updatedAt = nowIso()): MemoryRow | undefined {
@@ -2120,45 +2125,54 @@ export class MemoryRepository {
     channel: "pattern" | "structural",
     importedSkillOnly = false,
     excludeImportedSkills = false,
-    useIndex = true
+    useIndex = true,
+    grams?: GramTable | null
   ): MemorySearchIdHit[] {
     const normalized = terms
       .map((term) => term.trim().toLowerCase())
       .filter(Boolean)
       .slice(0, 16);
     if (normalized.length === 0 || limit <= 0) return [];
-    const built = this.memoryWhere({
-      ...filter,
-      status: filter.status ?? ["activated", "resolving"]
-    });
-    const termColumns = normalized.map((term) => importedSkillOnly && !includeTags
-      ? ["lower(memories.memory_value) LIKE ? ESCAPE '\\'"]
-      : likeColumnsForTerm(term, includeTags));
-    const clauses = termColumns.map((columns) => `(${columns.join(" OR ")})`);
-    const params = normalized.flatMap((term, index) => {
-      const pattern = `%${escapeLikePattern(term)}%`;
-      return termColumns[index]!.map(() => pattern);
-    });
+    const scoped = {...filter, status: filter.status ?? ["activated", "resolving"]};
+    const l1 = l1LikePredicate(normalized, includeTags);
     if (useIndex && supportsSlimFilter(filter) && !importedSkillOnly && !excludeImportedSkills) {
-      const indexed = indexedRead(this.db, () => {
-        // Long identifiers and single characters still run unpruned LIKE.
-        // A covering recency index can stop after the first N valid rows.
-        const match = bigramMatch(normalized);
+      const indexed = indexedGramRead(this.db, grams, table => {
+        const match = table ? bigramMatch(normalized, table) : undefined;
+        // Sparse postings use docid lookups. For dense or unsupported terms
+        // walk the recency index until LIMIT *verified* hits have been found.
         const ordered = !match || this.db.prepare(
-          "SELECT 1 FROM recall_grams_v1 WHERE recall_grams_v1 MATCH ? LIMIT 1 OFFSET 256"
+          `SELECT 1 FROM ${table} WHERE ${table} MATCH ? LIMIT 1 OFFSET 256`
         ).get(match);
+        const slim = buildMemoryWhere(scoped, this.db, true);
+        const prefilter = match ? `docid IN (SELECT rowid FROM ${table} WHERE ${table} MATCH ?) AND ` : "";
         const rows = this.db.prepare(`SELECT memories.id
-          FROM (SELECT id AS matched, updated_at AS recency FROM recall_meta_v1
+          FROM (SELECT id AS matched, updated_at AS recency, kind FROM recall_meta_v1 AS memories
             ${ordered ? "INDEXED BY recall_recent_v1" : ""}
-            ${match ? "WHERE docid IN (SELECT rowid FROM recall_grams_v1 WHERE recall_grams_v1 MATCH ?)" : ""}) AS shortlist
+            WHERE ${prefilter}${slim.where}) AS shortlist
           CROSS JOIN memories ON memories.id = shortlist.matched
-          WHERE ${built.where} AND (${clauses.join(" OR ")})
+          WHERE ${l1.sql(true)}
           ORDER BY shortlist.recency DESC, shortlist.matched DESC LIMIT ?`)
-          .all(...(match ? [match] : []), ...built.params, ...params, limit) as Array<{id: string}>;
+          .all(...(match ? [match] : []), ...slim.params, ...l1.params, limit) as Array<{id: string}>;
         return rows.map((row, index) => ({id: row.id, score: 1 / (index + 1), channel}));
       });
       if (indexed) return indexed;
     }
+    const built = this.memoryWhere(scoped);
+    const termColumns = normalized.map((term) => importedSkillOnly && !includeTags
+      ? ["lower(memories.memory_value) LIKE ? ESCAPE '\\'"]
+      : likeColumnsForTerm(term, includeTags));
+    const clauses = termColumns.map((columns) => `(${columns.join(" OR ")})`);
+    const legacyParams = normalized.flatMap((term, index) => {
+      const pattern = `%${escapeLikePattern(term)}%`;
+      return termColumns[index]!.map(() => pattern);
+    });
+    // A mixed-layer request still has to enforce L1 visibility for each row.
+    const layers = filter.memoryLayer;
+    const mixed = !layers || (Array.isArray(layers) && (!layers.length || layers.includes("L1")));
+    const legacy = clauses.join(" OR ");
+    const predicate = layers === "L1" ? l1.sql()
+      : mixed ? `CASE WHEN memories.memory_layer='L1' THEN (${l1.sql()}) ELSE (${legacy}) END` : legacy;
+    const params = layers === "L1" ? l1.params : mixed ? [...l1.params, ...legacyParams] : legacyParams;
     // Only imported Skill routes use coverage; preserve legacy ranking elsewhere.
     const coverage = clauses.map(clause => `CASE WHEN ${clause} THEN 1.0 ELSE 0.0 END`).join(" + ");
     const imported = "memmy_is_imported_skill(memories.properties_json, memories.info_json, memories.tags_json, memories.memory_key)";
@@ -2169,7 +2183,7 @@ export class MemoryRepository {
          WHERE ${built.where}
            ${importedSkillOnly ? `AND ${imported} = 1` : ""}
            ${excludeImportedSkills ? `AND (memories.memory_layer != 'Skill' OR ${imported} = 0)` : ""}
-           AND (${clauses.join(" OR ")})
+           AND (${predicate})
          ORDER BY ${importedSkillOnly ? "coverage DESC," : ""} memories.updated_at DESC, memories.id DESC
          LIMIT ?`
       )
@@ -9571,12 +9585,35 @@ function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (match) => `\\${match}`);
 }
 
+const textLikeColumns: [string, string, string] = [
+  "lower(memories.id) LIKE ? ESCAPE '\\'",
+  "lower(COALESCE(memories.memory_key, '')) LIKE ? ESCAPE '\\'",
+  "lower(memories.memory_value) LIKE ? ESCAPE '\\'"
+];
+
+function l1LikePredicate(terms: string[], includeTags: boolean) {
+  const patterns = terms.map(term => `%${escapeLikePattern(term)}%`);
+  const [id, key, body] = textLikeColumns;
+  const params = [...patterns, ...patterns, ...patterns];
+  const any = (column: string) => patterns.map(() => column).join(" OR ");
+  const fields: string[] = [];
+  for (const [index, term] of terms.entries()) {
+    const short = isShortAsciiTerm(term);
+    if (short && !includeTags) continue;
+    fields.push(`(${short ? "field.is_tag AND " : ""}lower(field.text_value) LIKE ? ESCAPE '\\')`);
+    params.push(patterns[index]!);
+  }
+  // A NULL virtual-table parameter would suppress every value, including
+  // info and properties. Pass an empty array when only the tags are omitted.
+  const json = fields.length ? ` OR EXISTS (SELECT 1 FROM memmy_recall_values(memories.info_json,
+    memories.properties_json, ${includeTags ? "memories.tags_json" : "'[]'"}) AS field WHERE ${fields.join(" OR ")})` : "";
+  const sql = (slim = false) => `${any(id)} OR ${any(key)} OR
+    ((${any(body)}) AND ${recallBodyVisibleSql(slim)})${json}`;
+  return {sql, params};
+}
+
 function likeColumnsForTerm(term: string, includeTags: boolean): string[] {
-  const columns = [
-    "lower(memories.id) LIKE ? ESCAPE '\\'",
-    "lower(COALESCE(memories.memory_key, '')) LIKE ? ESCAPE '\\'",
-    "lower(memories.memory_value) LIKE ? ESCAPE '\\'"
-  ];
+  const columns = [...textLikeColumns];
   // Short ASCII terms ("ts", "id", ...) are substrings of JSON keys present in
   // every row's metadata blobs, so matching them there ranks unrelated recent
   // memories above real hits. Longer terms and CJK bigrams cannot collide with
