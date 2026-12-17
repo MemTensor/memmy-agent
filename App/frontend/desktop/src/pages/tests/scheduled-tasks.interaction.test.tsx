@@ -217,3 +217,77 @@ it("also leaves a new schedule without creating it and opens a fresh draft next 
   expect(document.querySelector(".schedule-form-title")?.textContent).toBe("添加定时任务");
   expect([...document.querySelectorAll(".schedule-form-actions button")].some((button) => button.textContent === "立即执行")).toBe(false);
 });
+
+it.each([false, true])("briefly floats successful schedule saves without inserting a banner (editing: %s)", async (editing) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await configureModel();
+    mutate.mockResolvedValueOnce(snapshot(task));
+    if (editing) {
+      act(() => document.querySelector<HTMLButtonElement>(".schedule-job-row__main")!.click());
+    } else {
+      clickText("添加定时任务");
+      const name = document.querySelector<HTMLInputElement>(".schedule-input")!;
+      const prompt = document.querySelector<HTMLTextAreaElement>(".schedule-prompt-input")!;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "汇总");
+        name.dispatchEvent(new Event("input", { bubbles: true }));
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(prompt, "Summarize sales");
+        prompt.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    clickText("保存", ".schedule-form-actions button");
+    await act(async () => { await Promise.resolve(); });
+    expect(mutate).toHaveBeenCalledOnce();
+    expect(document.querySelector(".operation-toast")?.textContent).toContain(editing ? "已更新定时任务。" : "已创建定时任务。");
+    expect(document.querySelector(".schedule-alert")).toBeNull();
+    expect(document.querySelector(".schedule-job-row")).not.toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1800); });
+    expect(document.querySelector(".operation-toast")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shows a delete confirmation on scheduled tasks and clears it on run history", async () => {
+  mutate.mockResolvedValueOnce(snapshot());
+  clickText("批量管理");
+  act(() => document.querySelector<HTMLInputElement>("input[aria-label='选择 汇总']")!.click());
+  clickText("删除", ".schedule-batch-bar button");
+  const confirmButton = [...document.querySelectorAll<HTMLButtonElement>(".confirm-dialog__footer button")].find((item) => item.textContent === "删除");
+  expect(confirmButton).toBeDefined();
+  await act(async () => confirmButton!.click());
+
+  expect(document.querySelector(".operation-toast")?.textContent).toContain("已删除 1 项。");
+  expect(document.querySelector(".operation-toast")?.parentElement?.className).toBe("operation-feedback-shell");
+  expect(document.querySelector(".schedule-page .operation-toast")).toBeNull();
+  expect(document.querySelector(".schedule-alert")).toBeNull();
+
+  clickText("运行记录", ".schedule-tab");
+  expect(document.querySelector(".operation-toast")).toBeNull();
+  expect(document.querySelector(".schedule-alert")).toBeNull();
+  expect(document.body.textContent).not.toContain("已删除 1 项。");
+
+  clickText("定时任务", ".schedule-tab");
+  expect(document.querySelector(".operation-toast")).toBeNull();
+  expect(document.querySelector(".schedule-alert")).toBeNull();
+});
+
+it("automatically removes successful feedback while keeping the task list visible", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    list.mockResolvedValueOnce(snapshot({ ...task, status: "active" }));
+    await act(async () => { window.dispatchEvent(new Event("memmy:schedules-changed")); });
+    mutate.mockResolvedValueOnce(snapshot(task));
+    clickText("批量管理");
+    act(() => document.querySelector<HTMLInputElement>("input[aria-label='选择 汇总']")!.click());
+    clickText("暂停", ".schedule-batch-bar button");
+    await act(async () => { await Promise.resolve(); });
+    expect(document.querySelector(".operation-toast")?.textContent).toContain("已暂停 1 项。");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1800); });
+    expect(document.querySelector(".operation-toast")).toBeNull();
+    expect(document.querySelector(".schedule-page")).not.toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
