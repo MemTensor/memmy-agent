@@ -24,8 +24,7 @@
 .schedule-form-actions,
 .schedule-batch-bar,
 .schedule-freq-row,
-.schedule-push-row,
-.schedule-composer-toolbar {
+.schedule-push-row {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -613,37 +612,6 @@
   font-family: inherit;
   font-size: 14px;
   line-height: 1.6;
-}
-.schedule-composer-toolbar {
-  flex-wrap: wrap;
-}
-.select-control.schedule-agent-picker {
-  width: max-content;
-  max-width: min(12rem, 100%);
-}
-.schedule-agent-picker .select-control__button {
-  min-height: 28px;
-  height: 28px;
-  padding: 0 24px 0 6px;
-  border: 0;
-  background: transparent;
-  color: color-mix(in srgb, var(--color-text-ink) 62%, transparent);
-  font-size: 13px;
-}
-.schedule-agent-picker .select-control__button:hover {
-  background: color-mix(in srgb, var(--color-canvas-oat) 65%, transparent);
-}
-.schedule-agent-picker .select-control__menu {
-  min-width: 220px;
-}
-.schedule-agent-picker .select-control__icon {
-  right: 6px;
-  width: 13px;
-  height: 13px;
-}
-.schedule-agent-picker .select-control__button:focus-visible {
-  outline: 2px solid var(--color-action-sky);
-  outline-offset: 1px;
 }
 .schedule-attachments {
   display: flex;

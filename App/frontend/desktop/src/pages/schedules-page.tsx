@@ -26,7 +26,6 @@ import {
   CircleHelp,
   FileText,
   Filter,
-  GraduationCap,
   LayoutGrid,
   ListFilter,
   Loader2,
@@ -741,14 +740,6 @@ export function ScheduleForm(props: ScheduleFormProps) {
                     </div>
                   </div>
                   <input ref={props.fileInputRef} hidden type="file" multiple accept={agentAttachmentAccept()} onChange={props.onUpload} />
-                </div>
-                <div className="home-composer-toolbar schedule-composer-toolbar">
-                  <Select className="schedule-agent-picker" ariaLabel={t("executionEngine")} value="memmy" disabled
-                    options={[{ value: "memmy", label: "Memmy" }]} onValueChange={() => undefined} />
-                  <Select className="schedule-agent-picker" ariaLabel={t("agentInstance")} value="memmy" disabled
-                    options={[{ value: "memmy", label: "Memmy", icon: <GraduationCap size={13} /> }]} onValueChange={() => undefined} />
-                  <Select className="schedule-agent-picker" ariaLabel={t("permissionRequest")} value="default" disabled
-                    options={[{ value: "default", label: t("defaultPermission") }]} onValueChange={() => undefined} />
                 </div>
               </div>
               {modelUnavailable ? <small className="schedule-field__error">{t("validationModel")}</small> : null}
