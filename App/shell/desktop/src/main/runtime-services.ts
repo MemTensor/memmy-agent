@@ -7,6 +7,7 @@ import { bindComputerUseOnboardingIpc, type ComputerUseOnboarding } from './comp
 import { mutateRuntimeConfig } from "@memmy/migrations";
 import type { EmbeddedExecutorEventSink } from './embedded-browser-driver.js';
 import { resolveMemoryConnection, sameHttpOrigin } from "@memmy/local-api-contracts";
+import { PERSONAL_TOOLS_READY, PERSONAL_TOOLS_SYNC, PERSONAL_TOOLS_APPLIED, type PersonalToolConfig } from "@memmy/local-api-contracts";
 import { BROWSER_PROFILE_CLEAR_REQUEST, BROWSER_ACCESS_RESULT, BROWSER_DOWNLOAD_RESULT, BROWSER_CAPABILITY_RESULT, EMBEDDED_BROWSER_EVENT, EMBEDDED_BROWSER_RESULT, NATIVE_APP_ACCESS_RESULT,
   isBrowserAccessRequest, isBrowserDownloadRequest, isBrowserCapabilityRequest, isBrowserProfileClearResult, isComputerUseSurfaceAction, isComputerUseSurfaceMessage, isNativeAppAccessRequest, type AgentGatewayStartupIssue,
   type BrowserCapabilityRequest,
@@ -71,6 +72,7 @@ export interface ManagedRuntimeServices {
   isAgentGatewayExternal(): boolean;
   /** Starts browser preparation once, independently of the first window. */
   startBrowserPreparation(): PackagedBrowserPreparation | null;
+  syncPersonalTools(): Promise<void>;
   restartMemory(): Promise<void>;
   sendComputerUseSurfaceAction(action: ComputerUseSurfaceAction): boolean;
   clearBrowserData(): Promise<void>;
@@ -87,6 +89,7 @@ export interface StartPackagedRuntimeServicesOptions {
 }
 
 export interface StartManagedRuntimeServicesOptions extends StartPackagedRuntimeServicesOptions {
+  readPersonalTools?: () => PersonalToolConfig[];
   onMemoryStartup?: (state: DesktopMemoryStartupState) => void;
   /** Privacy-safe progress for startup diagnostics; never contains runtime paths or config values. */
   onStartupStage?: (stage: "migration-start" | "migration-ready" | "config-ready" | "data-ready" | "skills-ready" | "gateway-start" | "gateway-recovery" | "gateway-settled", elapsedMs: number) => void;
@@ -351,6 +354,7 @@ export async function startManagedRuntimeServices(
       agentGateway,
       agentGatewayReady: gatewaySupervisor.ready,
       startAgentGateway,
+      syncPersonalTools: () => gatewaySupervisor.syncPersonalTools(),
       isAgentGatewayExternal: () => gatewaySupervisor.ownership === "external",
       startBrowserPreparation,
       async restartMemory() {
@@ -1753,6 +1757,40 @@ export class AgentGatewaySupervisor {
     this.resolveReadyWaiters();
   }
 
+  /** Keep credentials on the owned child IPC channel, never in renderer or gateway HTTP responses. */
+  async syncPersonalTools(): Promise<void> {
+    const child = this.ownedChild;
+    if (this.stopping || !child?.process.connected) return;
+    const requestId = randomUUID();
+    let tools: PersonalToolConfig[] = [];
+    try {
+      tools = this.options.readPersonalTools?.() ?? [];
+    } catch {
+      console.warn("Personal tool config unavailable, clearing Agent tools");
+    }
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        child.process.off("message", receive);
+        child.process.off("exit", finish);
+        resolve();
+      };
+      const receive = (message: unknown) => {
+        if (message && typeof message === "object" && "type" in message && message.type === PERSONAL_TOOLS_APPLIED
+          && "requestId" in message && message.requestId === requestId) finish();
+      };
+      const timer = setTimeout(() => {
+        console.warn("Personal tool update was not acknowledged by the Agent");
+        finish();
+      }, 8_000);
+      child.process.on("message", receive);
+      child.process.once("exit", finish);
+      try {
+        child.process.send({ type: PERSONAL_TOOLS_SYNC, requestId, tools }, error => { if (error) finish(); });
+      } catch { finish(); }
+    });
+  }
+
   sendSurfaceAction(action: ComputerUseSurfaceAction): boolean {
     if (this.stopping || !isComputerUseSurfaceAction(action)) return false;
     const child = this.ownedChild;
@@ -1952,6 +1990,10 @@ export class AgentGatewaySupervisor {
         || this.ownedChild !== child
         || this.childGeneration !== generation
         || this.pendingRestartNotice?.childGeneration === generation) {
+        return;
+      }
+      if (message && typeof message === "object" && "type" in message && message.type === PERSONAL_TOOLS_READY) {
+        void this.syncPersonalTools();
         return;
       }
       if (isComputerUseSurfaceMessage(message)) {

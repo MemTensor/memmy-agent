@@ -29,6 +29,7 @@ import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
 import remarkGfm from "remark-gfm";
 import { useTranslation } from "../../i18n/use-translation.js";
+import { resolveRelativePath } from "./relative-path.js";
 import { resolveFileType } from "../../lib/file-type.js";
 import {
   docxLineHeightCss,
@@ -544,13 +545,13 @@ function MarkdownPreview(props: {
   }, [props.initialMode, props.resource.id]);
   const components = useMemo<Components>(() => ({
     a: ({ href, children }) => {
-      const relative = resolveRelativePath(props.resource.path, href);
+      const relative = resolveRelativePath(props.resource.path, markdownTarget(href));
       return relative && props.resource.openRelativePath ? (
         <button type="button" className="file-preview__markdown-link" onClick={() => props.resource.openRelativePath?.(relative)}>{children}</button>
       ) : <span>{children}</span>;
     },
     img: ({ src, alt }) => {
-      const relative = resolveRelativePath(props.resource.path, src);
+      const relative = resolveRelativePath(props.resource.path, markdownTarget(src));
       return relative && props.resource.loadRelativePath
         ? <RelativeImage path={relative} alt={alt ?? ""} load={props.resource.loadRelativePath} />
         : <span>{alt ?? ""}</span>;
@@ -904,20 +905,8 @@ function useObjectUrl(blob: Blob): string | null {
   return url;
 }
 
-function resolveRelativePath(currentPath: string | undefined, rawHref: string | undefined): string | null {
-  const href = String(rawHref ?? "").split(/[?#]/, 1)[0] ?? "";
-  if (!href || href.startsWith("/") || href.startsWith("\\") || /^[a-z][a-z\d+.-]*:/i.test(href)) return null;
-  const base = (currentPath ?? "").replace(/\\/g, "/").split("/").slice(0, -1);
-  for (const part of href.replace(/\\/g, "/").split("/")) {
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      if (!base.length) return null;
-      base.pop();
-    } else {
-      base.push(part);
-    }
-  }
-  return base.join("/") || null;
+function markdownTarget(value: string | undefined): string {
+  return (value ?? "").split(/[?#]/, 1)[0] ?? "";
 }
 
 function previewLimit(kind: ReturnType<typeof resolveFileType>["kind"]): number {

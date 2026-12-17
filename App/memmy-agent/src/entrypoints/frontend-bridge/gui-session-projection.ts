@@ -93,6 +93,16 @@ export function toGuiChatId(sessionKey: string): string {
   return `${EXTERNAL_GUI_CHAT_ID_PREFIX}${encodeExternalSessionKey(sessionKey)}`;
 }
 
+export function resolveGuiChatId(session: Session): string | null {
+  if (session.metadata?.webui !== true) return null;
+  try {
+    return toGuiChatId(session.key);
+  } catch (error) {
+    if (error instanceof GuiSessionProjectionError) return null;
+    throw error;
+  }
+}
+
 export function fromGuiChatId(guiChatId: string): string {
   const match = EXTERNAL_GUI_CHAT_ID_RE.exec(guiChatId);
   if (!match) throw new GuiSessionProjectionError("chat_id_invalid", 400);
@@ -190,14 +200,13 @@ export class GuiSessionProjection {
   }
 
   projectSession(session: Session): Record<string, any> | null {
-    if (session.metadata?.webui !== true) return null;
+    const guiChatId = resolveGuiChatId(session);
+    if (!guiChatId) return null;
     const source = sourceForCanonicalSessionKey(session.key);
     if (!source) return null;
     let binding: WebuiSessionBinding;
-    let guiChatId: string;
     try {
       binding = readWebuiSessionBinding(session);
-      guiChatId = toGuiChatId(session.key);
     } catch {
       return null;
     }

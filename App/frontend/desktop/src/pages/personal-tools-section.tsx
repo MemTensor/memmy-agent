@@ -1,6 +1,8 @@
-import { useCallback, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Braces, Cable, Network, X } from "lucide-react";
+import { validPersonalToolEndpoint, type PersonalTool, type PersonalToolInput } from "@memmy/local-api-contracts";
+import type { PersonalToolsClient } from "../api/personal-tools-client.js";
 import { Button } from "../components/button.js";
 import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { Modal } from "../components/modal.js";
@@ -8,28 +10,29 @@ import { Select } from "../components/Select.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import "./personal-tools-section.css";
 
-type ToolType = "api" | "mcp";
+type Editor = { mode: "add" } | { mode: "edit"; tool: PersonalTool };
 
-// Page-local preview only. Credentials never enter the draft or any storage.
-export interface ToolDraft {
-  id: string;
-  type: ToolType;
-  name: string;
-  url: string;
-  method: string;
-  auth: string;
-  description: string;
-}
-
-type Editor = { mode: "add" } | { mode: "edit"; tool: ToolDraft };
-
-export function usePersonalTools(onSaved: () => void, initialDrafts: ToolDraft[] = []) {
-  const [tools, setTools] = useState(initialDrafts);
+export function usePersonalTools(client: PersonalToolsClient | undefined, active: boolean, onSaved: () => void) {
+  const { t } = useTranslation();
+  const [tools, setTools] = useState<PersonalTool[]>([]);
+  const [loadError, setLoadError] = useState("");
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    if (!active || !client) return;
+    let cancelled = false;
+    setLoadError("");
+    void client.list().then(items => {
+      if (!cancelled) setTools(items);
+    }).catch(() => {
+      if (!cancelled) setLoadError(t("tools.personal.loadFailed"));
+    });
+    return () => { cancelled = true; };
+  }, [active, client, revision, t]);
   const [editor, setEditor] = useState<Editor | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const addButton = useRef<HTMLButtonElement | null>(null);
 
-  const open = useCallback((button: HTMLButtonElement, tool?: ToolDraft) => {
+  const open = useCallback((button: HTMLButtonElement, tool?: PersonalTool) => {
     trigger.current = button;
     setEditor(tool ? { mode: "edit", tool } : { mode: "add" });
   }, []);
@@ -42,7 +45,10 @@ export function usePersonalTools(onSaved: () => void, initialDrafts: ToolDraft[]
     });
   }
 
-  function save(tool: ToolDraft) {
+  async function save(input: PersonalToolInput) {
+    if (!client) throw new Error("Unavailable");
+    const tool = await client.save(input, editor?.mode === "edit" ? editor.tool.id : undefined);
+    setRevision(current => current + 1);
     setTools(current => editor?.mode === "add" ? [tool, ...current] :
       current.map(item => item.id === tool.id ? tool : item));
     onSaved();
@@ -51,21 +57,24 @@ export function usePersonalTools(onSaved: () => void, initialDrafts: ToolDraft[]
 
   const modal = editor && createPortal(
     <PersonalToolEditor tool={editor.mode === "edit" ? editor.tool : undefined} onClose={close}
-      onSave={save} onRemove={tool => {
+      onSave={save} onRemove={async tool => {
+        if (!client) throw new Error("Unavailable");
+        await client.remove(tool.id);
+        setRevision(current => current + 1);
         setTools(current => current.filter(item => item.id !== tool.id));
         close();
       }} />,
     document.body
   );
 
-  return { tools, open, addButton, modal };
+  return { tools, open, addButton, modal, loadError };
 }
 
 interface MyToolsProps {
-  tools: ToolDraft[];
+  tools: PersonalTool[];
   search: string;
   hasOfficialMatches: boolean;
-  onOpen: (button: HTMLButtonElement, tool: ToolDraft) => void;
+  onOpen: (button: HTMLButtonElement, tool: PersonalTool) => void;
   children: ReactNode;
 }
 
@@ -110,63 +119,84 @@ export function MyTools({ tools, search, hasOfficialMatches, onOpen, children }:
   </div>;
 }
 
-function validEndpoint(value: string) {
-  try {
-    if (!/^https?:\/\//i.test(value)) return false;
-    const endpoint = new URL(value);
-    return !endpoint.username && !endpoint.password;
-  } catch {
-    return false;
-  }
-}
-
 interface EditorProps {
-  tool?: ToolDraft;
+  tool?: PersonalTool;
   onClose(): void;
-  onSave(tool: ToolDraft): void;
-  onRemove(tool: ToolDraft): void;
+  onSave(tool: PersonalToolInput): Promise<void>;
+  onRemove(tool: PersonalTool): Promise<void>;
 }
 
 function PersonalToolEditor({ tool, onClose, onSave, onRemove }: EditorProps) {
   const { t } = useTranslation();
   const id = useId();
-  const [type, setType] = useState<ToolType>(tool?.type ?? "api");
+  const [type, setType] = useState<PersonalTool["type"]>(tool?.type ?? "api");
   const [name, setName] = useState(tool?.name ?? "");
   const [urls, setUrls] = useState({ api: "", mcp: "", ...(tool && { [tool.type]: tool.url }) });
-  const [method, setMethod] = useState(tool?.method ?? "GET");
-  const [auth, setAuth] = useState(tool?.auth ?? "none");
+  const [method, setMethod] = useState<string>(tool?.method ?? "GET");
+  const [auth, setAuth] = useState<string>(tool?.auth ?? "none");
   const [description, setDescription] = useState(tool?.description ?? "");
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [urlTouched, setUrlTouched] = useState(false);
   const api = type === "api";
   const url = urls[type].trim();
-  const valid = validEndpoint(url);
+  const valid = validPersonalToolEndpoint(url);
   const showError = urlTouched && !!url && !valid;
-  const canSave = !!name.trim() && valid;
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const username = useRef<HTMLInputElement>(null);
+  const secret = useRef<HTMLInputElement>(null);
+  const canSave = !!name.trim() && valid && !pending;
+
+  async function submit(action: () => Promise<void>) {
+    if (pending) return;
+    setError("");
+    setPending(true);
+    try {
+      await action();
+    } catch {
+      setError(t("tools.personal.writeFailed"));
+      setPending(false);
+    }
+  }
 
   if (confirmRemove && tool) {
     return <ConfirmDialog open className="personal-tool-confirm" title={t("tools.personal.removeTitle")}
       message={t("tools.personal.removeMessage", { name: tool.name })}
       closeLabel={t("common.close")} cancelLabel={t("tools.personal.cancel")}
       confirmLabel={t("common.remove")} confirmVariant="danger"
-      onCancel={() => setConfirmRemove(false)} onConfirm={() => onRemove(tool)} />;
+      error={error} confirmDisabled={pending}
+      onCancel={() => { if (!pending) { setConfirmRemove(false); setError(""); } }}
+      onConfirm={() => void submit(() => onRemove(tool))} />;
   }
 
-  return <Modal open title={t(tool ? "tools.personal.edit" : "tools.personal.add")} onClose={onClose}
+  return <Modal open title={t(tool ? "tools.personal.edit" : "tools.personal.add")}
+    onClose={() => { if (!pending) onClose(); }} closeDisabled={pending}
     closeLabel={t("common.close")} closeContent={<X size={18} aria-hidden="true" />}
     className="personal-tool-modal" backdropClassName="personal-tool-backdrop"
     subtitle={t("tools.personal.subtitle")}
     footer={<>
       {tool && <Button type="button" className="personal-tool-remove" variant="ghost"
-        onClick={() => setConfirmRemove(true)}>{t("common.remove")}</Button>}
-      <Button type="button" onClick={onClose}>{t("tools.personal.cancel")}</Button>
+        disabled={pending} onClick={() => { setConfirmRemove(true); setError(""); }}>{t("common.remove")}</Button>}
+      <Button type="button" disabled={pending} onClick={onClose}>{t("tools.personal.cancel")}</Button>
       <Button type="submit" form={id} variant="primary" disabled={!canSave}>
         {t(tool ? "common.save" : "tools.personal.add")}
       </Button>
     </>}>
     <form className="personal-tool-form" id={id} autoComplete="off" noValidate onSubmit={event => {
       event.preventDefault();
-      if (canSave) onSave({ id: tool?.id ?? crypto.randomUUID(), type, name: name.trim(), url, method, auth, description: description.trim() });
+      if (!canSave) return;
+      const password = secret.current?.value;
+      const user = username.current?.value.trim();
+      const reuse = tool && tool.auth === auth && tool.url === url && tool.type === type && !user && !password;
+      if (auth !== "none" && !reuse && (!password || (auth === "password" && !user))) {
+        setError(t("tools.personal.credentialsRequired"));
+        return;
+      }
+      void submit(() => onSave({
+        type, name: name.trim(), url, description: description.trim(),
+        method: method as PersonalTool["method"], auth: auth as PersonalTool["auth"],
+        credentials: password ? { secret: password, username: user } : undefined
+      }));
     }}>
       <fieldset className="personal-tool-types">
         <legend className="sr-only">{t("tools.personal.type")}</legend>
@@ -195,7 +225,7 @@ function PersonalToolEditor({ tool, onClose, onSave, onRemove }: EditorProps) {
             aria-describedby={showError ? `${id}-error` : undefined}
             onChange={event => setUrls({ ...urls, [type]: event.target.value })} />
         </div>
-        {showError && <span id={`${id}-error`} role="alert">{t("tools.personal.urlError")}</span>}
+        {(showError || error) && <span id={`${id}-error`} role="alert">{showError ? t("tools.personal.urlError") : error}</span>}
       </div>
       <Select label={t("tools.personal.auth")} value={auth} onValueChange={setAuth} placement="top"
         className="select-control--subtle personal-tool-auth" options={[
@@ -206,11 +236,11 @@ function PersonalToolEditor({ tool, onClose, onSave, onRemove }: EditorProps) {
         ]} />
       {auth !== "none" && <div key={type + auth} className="personal-tool-credentials">
         {auth === "password" && <label className="personal-tool-field">
-          {t("tools.personal.username")}<input autoComplete="off" />
+          {t("tools.personal.username")}<input ref={username} autoComplete="off" />
         </label>}
         <label className="personal-tool-field">
           {auth === "key" ? "API Key" : auth === "bearer" ? "Bearer Token" : t("tools.personal.password")}
-          <input type="password" autoComplete="new-password" />
+          <input ref={secret} type="password" autoComplete="new-password" />
         </label>
       </div>}
       <label className="personal-tool-field">

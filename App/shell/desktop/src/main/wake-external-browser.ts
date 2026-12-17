@@ -8,7 +8,8 @@ export function wakeExternalBrowserCommand(browser: ExternalBrowserName, platfor
   if (!installed) return null;
   // Opening the application revives a dormant browser profile. No page URL,
   // profile flag, extension reload, or developer-mode change is requested.
-  return { ...installed, args: platform === 'darwin' ? installed.args.slice(0, 2) : [] };
+  if (installed.browserPath) return { executable: installed.browserPath, args: [], waitForExit: false };
+  return { ...installed, args: installed.args.slice(0, 2) };
 }
 
 /** User-requested recovery of an installed extension whose browser has no live handshake. */
