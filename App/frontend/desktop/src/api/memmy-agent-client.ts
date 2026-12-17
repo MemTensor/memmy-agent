@@ -2667,6 +2667,10 @@ class MemmyAgentWebSocketSession implements MemmyAgentWebSocketConnection {
       connection_generation: generation
     };
 
+    if (normalized.event === "schedules_changed") {
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("memmy:schedules-changed"));
+      return;
+    }
     if (normalized.event === "ready") {
       if (this.readyGeneration !== generation) {
         this.clearReadyHandshakeTimer();

@@ -22,11 +22,12 @@ const snapshot = (...jobs: EnterpriseScheduleJob[]) => ({
   jobs, runs: [], capabilities: { imBound: false, imChannel: null, imRecipientLabel: null, imTargets: [] },
 });
 const mutate = vi.fn();
+const list = vi.fn();
 let root: Root;
 
 beforeEach(async () => {
   const clients = { memmyAgent: {
-    listScheduledTasks: async () => snapshot(task, { ...task, id: "2", system: true, name: "dream" }),
+    listScheduledTasks: list.mockResolvedValue(snapshot(task, { ...task, id: "2", system: true, name: "dream" })),
     mutateScheduledTask: mutate,
   } } as unknown as AppClients;
   root = createRoot(document.body.appendChild(document.createElement("div")));
@@ -84,4 +85,13 @@ it("creates a job from a translated template and exposes the run filters", async
   await click("运行记录");
   await click("筛选运行记录");
   expect(document.querySelector(".schedule-run-filter__button")?.getAttribute("aria-expanded")).toBe("true");
+});
+
+it("refreshes on schedule events and ignores a stale revision", async () => {
+  list.mockResolvedValueOnce({ ...snapshot({ ...task, name: "已更新" }), revision: 10 })
+    .mockResolvedValueOnce({ ...snapshot(), revision: 9 });
+  for (let i = 0; i < 2; i++) {
+    await act(async () => { window.dispatchEvent(new Event("memmy:schedules-changed")); });
+    expect(document.querySelector(".schedule-job-row__main")?.textContent).toContain("已更新");
+  }
 });

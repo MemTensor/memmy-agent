@@ -125,6 +125,7 @@ export function SchedulesPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const loadGeneration = useRef(0);
+  const scheduleRevision = useRef(0);
   const saveIntent = useRef<{ fingerprint: string; key: string } | null>(null);
   const previousScheduleClient = useRef(scheduleClient);
   const scheduleClientGeneration = useRef(0);
@@ -133,6 +134,8 @@ export function SchedulesPage() {
   const editingVersion = useRef<number | null>(null);
 
   const showSnapshot = useCallback((snapshot: ScheduledTaskSnapshot) => {
+    if (snapshot.revision != null && snapshot.revision < scheduleRevision.current) return;
+    scheduleRevision.current = snapshot.revision ?? 0;
     setJobs(snapshot.jobs);
     setCapabilities(snapshot.capabilities);
     setRuns(snapshot.runs);
@@ -170,6 +173,7 @@ export function SchedulesPage() {
     scheduleClientGeneration.current += 1;
     setBusy(false);
     loadGeneration.current += 1;
+    scheduleRevision.current = 0;
     setLoadedClient(null);
     setJobs([]);
     setRuns([]);
@@ -187,27 +191,19 @@ export function SchedulesPage() {
       setEditingId(null);
       setDraft(emptyEnterpriseScheduleDraft());
     }
-  }, [scheduleClient]);
+  }, [scheduleClient, state.account.userId]);
 
   useEffect(() => {
-    void load();
-    return () => { loadGeneration.current++; };
-  }, [load]);
-
-  const running = jobs.some(job => job.runningCount > 0);
-  useEffect(() => {
-    if (!scheduleClient || busy) return;
-    const refresh = () => {
-      if (document.hidden || loading) return;
-      const generation = ++loadGeneration.current;
-      void scheduleClient.listScheduledTasks().then(snapshot => {
-        if (generation === loadGeneration.current) showSnapshot(snapshot);
-      }).catch(() => { /* Keep the previous snapshot on transient background errors. */ });
-    };
-    const timer = window.setInterval(refresh, running ? 2000 : 30000);
+    const refresh = () => { void load(); };
+    refresh();
+    window.addEventListener("memmy:schedules-changed", refresh);
     window.addEventListener("focus", refresh);
-    return () => { window.clearInterval(timer); window.removeEventListener("focus", refresh); };
-  }, [scheduleClient, showSnapshot, busy, running, loading]);
+    return () => {
+      loadGeneration.current++;
+      window.removeEventListener("memmy:schedules-changed", refresh);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [load, state.account.userId]);
 
   const editingJob = editingId ? jobs.find((job) => job.id === editingId) ?? null : null;
   const editingRuns = editingId ? runs.filter((run) => run.scheduleId === editingId) : [];

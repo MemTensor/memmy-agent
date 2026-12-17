@@ -2605,7 +2605,11 @@ export class WebSocketChannel extends BaseChannel {
   private async dispatchChannelAdmin(request: HttpRequestLike, route: ChannelRoute): Promise<HttpLikeResponse> {
     if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
     if (!this.channelAdmin) return httpError(503, "channel admin unavailable");
-    return route(this.channelAdmin, request);
+    const response = await route(this.channelAdmin, request);
+    if (request.method && request.method !== "GET" && response.status < 400) {
+      for (const connection of this.guiNotificationConnections()) void this.safeSendTo(connection, { event: "schedules_changed" });
+    }
+    return response;
   }
 
   isWebsocketChannelSessionKey(key: string): boolean {
