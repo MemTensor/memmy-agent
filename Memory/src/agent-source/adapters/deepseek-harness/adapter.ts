@@ -1,6 +1,7 @@
-import { access } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { access, stat } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
 import { resolveDeepseekHarnessHomeDirectory, resolveDeepseekHarnessSessionsDirectory, resolveDeepseekHarnessSessionDirectories } from "../../agent-paths.js";
+import { discoverSessionFile } from "../session-file-io.js";
 import { collectConversationWindow } from "../conversation-window.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
@@ -34,6 +35,7 @@ export function createDeepseekHarnessSourceAdapter(
   });
 
   const readHistory = createDeepseekHistoryReader();
+  const sessionRoot = (file: string) => sessionsRoots.find(root => file.startsWith(root + sep)) ?? sessionsRoot;
 
   return {
     descriptor,
@@ -56,6 +58,7 @@ export function createDeepseekHarnessSourceAdapter(
         // before the next poll. The bounded reader cache avoids re-decoding
         // unchanged files while full scans still recover all unique history.
         includeBackups: true,
+        statCandidate: file => discoverSessionFile(file, () => stat(file), sessionRoot(file)),
         signal: options.signal,
         order: options.order === "recent_first" ? "recent_first" : "path_asc",
       });
@@ -79,11 +82,8 @@ export function createDeepseekHarnessSourceAdapter(
         for (const file of files) {
           options.onProgress?.({ sourceId: SOURCE_ID, phase: "read", current: sessionIndex,
             total: targets.length, message: file });
-          try { snapshots.push(await readHistory(file, options.signal)); }
-          catch (error) {
-            if (isNodeError(error) && error.code === "ENOENT") continue;
-            throw error;
-          }
+          const snapshot = await discoverSessionFile(file, () => readHistory(file, options.signal), sessionRoot(file));
+          if (snapshot) snapshots.push(snapshot);
         }
         const merged = mergeDeepseekHistorySnapshots(snapshots);
         const input = (async function* () { yield* merged; })();

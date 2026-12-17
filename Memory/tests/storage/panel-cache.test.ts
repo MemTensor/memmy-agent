@@ -1,3 +1,4 @@
+import { openPanelCache } from "../../src/storage/panel-cache-db.js";
 import {openCacheFixture} from "../fixtures/panel-cache-fixture.js";
 import {SCHEMA_VERSION} from "../../src/storage/schema.js";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -34,6 +35,107 @@ describe("persistent panel projections", () => {
       expect(db.db.prepare("SELECT count(*) FROM memories").pluck().get()).toBe(3);
     } finally { db.close(); }
   });
+  it.each([
+    ["unknown", "cursor"],
+    ["memmy", "memory-agent"]
+  ])("repairs only stale v4 Work Memory sources (%s to %s) once across restarts", (previous, agent) => {
+    const root = mkdtempSync(join(tmpdir(), "panel-work-memory-")), path = join(root, "memory.sqlite");
+    const db = new MemoryDb({ path });
+    let reader = openCacheFixture(path);
+    try {
+      new Repositories(db.db).runtime.createSession({ id: "session_1", userId: "owner", source: agent,
+        profileId: "default", status: "open", meta: {}, openedAt: now, updatedAt: now });
+      const work = { internal_info: { memory_kind: "work_memory" } };
+      addMemory(db, "legacy", work);
+      addMemory(db, "explicit", work);
+      addMemory(db, "other-user", work);
+      addMemory(db, "ordinary");
+      db.db.exec(`UPDATE memories SET session_id='session_1';
+        UPDATE memories SET info_json='{"source":"unknown"}' WHERE id='explicit';
+        UPDATE memories SET user_id='another' WHERE id='other-user'`);
+      log(db, "preserved");
+      reader.prepare(["memories", "logs", "metrics"]);
+      // Older v4 caches have no migration marker and may already contain an incorrect label.
+      reader.cache.prepare("UPDATE panel_memory_facts SET source=? WHERE id='legacy'").run(previous);
+      reader.cache.exec(`DROP TABLE IF EXISTS panel_cache_migrations;
+        INSERT INTO panel_statistics VALUES('overview','cached','{}'),('full','cached','{}'),('unrelated','cached','{}')`);
+      const cached = () => ["panel_memory_facts", "panel_log_facts", "panel_log_metrics", "panel_sync_state"]
+        .map(table => reader.cache.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+      const before = cached();
+      reader.close();
+      reader = openCacheFixture(path);
+      expect(cached()).toEqual(before);
+      expect(reader.cache.prepare("SELECT id FROM panel_memory_dirty").pluck().all()).toEqual(["legacy"]);
+      expect(reader.cache.prepare("SELECT section FROM panel_statistics").pluck().all()).toEqual(["unrelated"]);
+      // A restart after migration but before the worker runs must preserve the queued repair.
+      reader.close();
+      reader = openCacheFixture(path);
+      expect(reader.cache.prepare("SELECT id FROM panel_memory_dirty").pluck().all()).toEqual(["legacy"]);
+      reader.prepare(["memories"]);
+      expect(reader.cache.prepare("SELECT id FROM panel_memory_facts WHERE source=?").pluck().all(agent)).toEqual(["legacy"]);
+      reader.cache.exec("INSERT INTO panel_statistics VALUES('overview','new','{}'),('full','new','{}')");
+      reader.close();
+      const source = new MemoryDb({ path, readonly: true });
+      try {
+        const prepare = vi.spyOn(source.db, "prepare");
+        const cache = openPanelCache(source.db, path);
+        try {
+          expect(prepare.mock.calls.some(([sql]) => sql.includes("panel_memory_facts"))).toBe(false);
+          expect(cache.prepare("SELECT count(*) FROM panel_memory_dirty").pluck().get()).toBe(0);
+          expect(cache.prepare("SELECT count(*) FROM panel_statistics").pluck().get()).toBe(3);
+          expect(cache.prepare("SELECT version FROM panel_cache_meta").pluck().get()).toBe(4);
+        } finally { cache.close(); }
+      } finally { source.close(); }
+    } finally { if (reader.source.db.open) reader.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps both snapshots when an old v4 cache has no source changes", () => {
+    const root = mkdtempSync(join(tmpdir(), "panel-work-clean-")), path = join(root, "memory.sqlite");
+    const db = new MemoryDb({ path });
+    let reader = openCacheFixture(path);
+    try {
+      addMemory(db, "unresolved", { internal_info: { memory_kind: "work_memory" } });
+      db.db.exec("UPDATE memories SET session_id='missing'");
+      reader.prepare(["memories"]);
+      reader.cache.exec(`DROP TABLE panel_cache_migrations;
+        INSERT INTO panel_statistics VALUES('overview','keep','{}'),('full','keep','{}')`);
+      reader.close();
+      reader = openCacheFixture(path);
+      expect(reader.cache.prepare("SELECT count(*) FROM panel_memory_dirty").pluck().get()).toBe(0);
+      expect(reader.cache.prepare("SELECT count(*) FROM panel_statistics").pluck().get()).toBe(2);
+      expect(reader.cache.prepare("SELECT name FROM panel_cache_migrations").pluck().get()).toBe("work_memory_sources");
+    } finally { reader.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("retries a failed source migration without losing snapshots or dirty revisions", () => {
+    const root = mkdtempSync(join(tmpdir(), "panel-work-retry-")), path = join(root, "memory.sqlite");
+    const db = new MemoryDb({ path });
+    let reader = openCacheFixture(path);
+    try {
+      new Repositories(db.db).runtime.createSession({ id: "own", userId: "owner", source: "worker-agent",
+        profileId: "default", status: "open", meta: {}, openedAt: now, updatedAt: now });
+      addMemory(db, "legacy", { internal_info: { memory_kind: "work_memory" } });
+      db.db.exec("UPDATE memories SET session_id='own'");
+      reader.prepare(["memories"]);
+      reader.cache.exec(`DROP TABLE panel_cache_migrations;
+        UPDATE panel_memory_facts SET source='unknown';
+        INSERT INTO panel_memory_dirty VALUES('legacy',42);
+        INSERT INTO panel_statistics VALUES('overview','cached','{}');
+        CREATE TRIGGER fail_clear BEFORE DELETE ON panel_statistics BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+      const source = new MemoryDb({ path, readonly: true });
+      try { expect(() => openPanelCache(source.db, path)).toThrow("interrupted"); }
+      finally { source.close(); }
+      expect(reader.cache.prepare("SELECT count(*) FROM panel_statistics").pluck().get()).toBe(1);
+      reader.cache.exec("DROP TRIGGER fail_clear");
+      reader.close();
+      reader = openCacheFixture(path);
+      expect(reader.cache.prepare("SELECT count(*) FROM panel_statistics").pluck().get()).toBe(0);
+      expect(reader.cache.prepare("SELECT revision FROM panel_memory_dirty WHERE id='legacy'").pluck().get()).toBe(42);
+      reader.prepare(["memories"]);
+      expect(reader.cache.prepare("SELECT source FROM panel_memory_facts").pluck().get()).toBe("worker-agent");
+    } finally { reader.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("resumes committed batches after reopening and keeps source facts unchanged", () => {
     const root=mkdtempSync(join(tmpdir(),"panel-cache-resume-")),path=join(root,"memory.sqlite");
     const db=new MemoryDb({path});let reader=openCacheFixture(path);

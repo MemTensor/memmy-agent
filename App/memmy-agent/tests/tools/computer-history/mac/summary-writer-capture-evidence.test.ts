@@ -1,3 +1,4 @@
+import { captureQualityFrontmatter, captureQualityFromMarkdown, summarizeCaptureQuality } from "../../../../src/tools/computer-history/mac/capture-quality.js";
 import { describe, expect, it } from "vitest";
 import { compactEventEvidence, MAX_EVIDENCE_CHARS } from "../../../../src/tools/computer-history/mac/summary-writer.js";
 
@@ -14,6 +15,24 @@ const snapshot = (text: string, extra: Record<string, unknown> = {}) => event({
 });
 
 describe("capture evidence for narration and durable retention", () => {
+  it("counts each known truncation reason once per saved snapshot and retains it with that snapshot", () => {
+    const text = "AXStaticText||SAME_TEXT|||";
+    const lines = [
+      snapshot(text, { truncated: true, readFailures: 0, truncationReasons: ["time_budget", "time_budget", "PRIVATE_TEXT"] }),
+      snapshot(text, { truncated: true, readFailures: 0, truncationReasons: ["child_limit", "node_limit"] }),
+      snapshot(text, { truncated: false, readFailures: 0, truncationReasons: [] }),
+      JSON.stringify({ recordType: "capture_ax_attempt", timestamp: at, outcome: "dropped", truncationReasons: ["node_limit"] }),
+    ];
+    const retained = compactEventEvidence(lines, { purpose: "retention" });
+    for (const evidence of [compactEventEvidence(lines), retained]) {
+      expect(evidence).toContain("time_budget=1; node_limit=1; child_limit=1.");
+      expect(evidence).not.toContain("PRIVATE_TEXT");
+    }
+    expect(retained).toContain('"truncationReasons":["time_budget"]');
+    expect(retained).toContain('"truncationReasons":["node_limit","child_limit"]');
+    expect(retained).toContain('"truncationReasons":[]');
+  });
+
   it("preserves timestamped health signals without inserting an unknown application or leaking diagnostic extras", () => {
     const lines = [
       snapshot("AXStaticText||FIRST_VIEW|||"),
@@ -45,6 +64,7 @@ describe("capture evidence for narration and durable retention", () => {
     for (const purpose of ["model", "retention"] as const) {
       const evidence = compactEventEvidence(lines, { purpose });
       expect(evidence).toContain("AX records: 3; text-bearing: 2; empty/unreadable: 1; partial: 1; quality unreported: 1.");
+      expect(evidence).not.toContain("Truncation reasons");
       expect(evidence).toContain("PARTIAL_TEXT");
       expect(evidence).toContain("LEGACY_TEXT");
     }
@@ -154,5 +174,40 @@ describe("capture evidence for narration and durable retention", () => {
     expect(() => compactEventEvidence([snapshot("AXStaticText||VALID|||"), invalid], { purpose: "retention" }))
       .toThrow(/incomplete or invalid record/u);
     expect(compactEventEvidence([invalid])).toBe("");
+  });
+});
+
+describe("supplied-record coverage", () => {
+  const parse = (lines: string[]) => summarizeCaptureQuality(lines.map(line => JSON.parse(line)));
+  const complete = { readFailures: 0, truncated: false };
+  const tree = snapshot("AXStaticText||Visible|||", complete);
+  const diff = snapshot("+ AXStaticText||Change|||", { ...complete, mode: "diffFromPrevious" });
+
+  it("keeps unknown legacy quality distinct from a sample with no known limit", () => {
+    expect(parse([tree, diff])).toMatchObject({ coverage_quality: "no_known_limit", ax_unbased_diff_records: 0 });
+    expect(parse([snapshot("OLD")])).toMatchObject({ coverage_quality: "unknown", ax_quality_unknown_records: 1 });
+    expect(captureQualityFromMarkdown("---\ncapture_complete: true\n---\ncoverage_quality: no_known_limit"))
+      .toEqual({ coverage_quality: "unknown" });
+    expect(captureQualityFromMarkdown("---\ncoverage_quality: no_known_limit\n---\n")).toEqual({ coverage_quality: "unknown" });
+  });
+
+  it("separates actual gaps, partial and empty records, attempts and recovered diagnostic counts", () => {
+    const gap = JSON.stringify({ recordType: "capture_gap", actionKind: "mouse.click", reason: "focus_changed", timestamp: at, count: 2 });
+    const attempt = JSON.stringify({ recordType: "capture_ax_attempt", timestamp: at, outcome: "partial", extra: "SECRET" });
+    const lines = [tree, diff, gap, diff, tree, JSON.stringify({ recordType: "human_history_metadata" }), diff,
+      snapshot("", { ...complete, readFailures: 1 }), attempt, diff, health("ax_snapshot_failed", at, { count: 9 }),
+      health("ax_snapshot_ready"), tree];
+    const result = parse(lines);
+    expect(result).toMatchObject({ coverage_quality: "limited", ax_snapshot_records: 8, ax_empty_records: 1,
+      ax_partial_records: 1, ax_unbased_diff_records: 3, capture_gap_count: 2, capture_diagnostic_count: 9,
+      ax_attempt_coverage: { quality: "limited", attempted: 1, partial: 1 } });
+    expect(captureQualityFromMarkdown("---\n" + captureQualityFrontmatter(result) + "---\n")).toEqual(result);
+    for (const purpose of ["model", "retention"] as const) {
+      const evidence = compactEventEvidence(lines, { purpose });
+      expect(evidence).toContain("diffs without a supplied continuous baseline: 3");
+      expect(evidence).toContain("diagnostics: 9; known gaps: 2");
+      expect(evidence).not.toContain("SECRET");
+    }
+    expect(() => compactEventEvidence([attempt.replace("partial", "other")], { purpose: "retention" })).toThrow();
   });
 });

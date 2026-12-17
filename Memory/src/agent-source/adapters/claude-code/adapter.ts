@@ -2,6 +2,7 @@
 import { access } from "node:fs/promises";
 import { resolveClaudeCodeProjectsDirectory } from "../../agent-paths.js";
 import { streamConversationWindow, remainingMessageCapacity } from "../conversation-window.js";
+import { readSessionFile } from "../session-file-io.js";
 import { readJsonlSessionTitle } from "../jsonl-session-title.js";
 import { redactSecrets } from "../secret-redactor.js";
 import type { ConversationMessage, ScanOptions, SourceAdapter, SourceDescriptor } from "../types.js";
@@ -72,13 +73,13 @@ export function createClaudeCodeSourceAdapter(deps: CreateClaudeCodeSourceAdapte
         // Claude Code keeps the conversation's own title next to its turns; reading it once per file
         // gives every message of the file the name the person sees in Claude Code.
         const sessionTitle = await readJsonlSessionTitle(session.sessionFilePath);
-        for await (const rawMessage of streamConversationWindow(
+        for await (const rawMessage of readSessionFile(session.sessionFilePath, streamConversationWindow(
           readClaudeCodeTranscript(session.sessionFilePath, options.signal),
           options.since,
           options.signal,
           remainingMessageCapacity(options.maxMessages, emittedMessages),
           options.fullHistory
-        )) {
+        ), projectsRoot, true)) {
           throwIfAborted(options.signal);
           options.onProgress?.({ sourceId: descriptor.sourceId, phase: "redact", current: emittedMessages, total: emittedMessages + 1 });
           emittedMessages += 1;

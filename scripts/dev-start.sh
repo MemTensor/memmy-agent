@@ -724,7 +724,7 @@ run_main() {
   if [[ "$(uname -s)" == "Darwin" ]]; then
     local computer_use_app="$ROOT_DIR/App/native-computer-use/dist/Memmy Computer Use.app"
     bash "$ROOT_DIR/scripts/internal/mac/build-memmy-computer-use.sh" "$computer_use_app" "$(uname -m)" -
-    MEMMY_DEV_COMPUTER_USE_BINARY="$(node "$ROOT_DIR/scripts/internal/mac/install-dev-computer-use.mjs" "$computer_use_app")"
+    MEMMY_DEV_COMPUTER_USE_BINARY="$(node "$ROOT_DIR/scripts/internal/mac/install-dev-computer-use.mjs" --stop-dev-agents "$computer_use_app")"
     export MEMMY_DEV_COMPUTER_USE_BINARY
   fi
   cd "$MEMMY_AGENT_DIR"

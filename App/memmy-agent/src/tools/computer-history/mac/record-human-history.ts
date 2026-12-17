@@ -1,4 +1,5 @@
 import { subscribeNativeObserver, type ObserverInput } from "../../desktop-capture/native-observer-input.js";
+import { macAxAttempt, type AxAttemptRecord } from "./ax-attempt-coverage.js";
 import { recorderCheckpoints } from "./recorder-checkpoints.js";
 import { persistMacCheckpoint } from "./persisted-checkpoint.js";
 import { createRecorderWriter } from "../core/recorder-writer.js";
@@ -314,12 +315,14 @@ export function scrubAxSnapshot(ax: unknown): unknown {
 interface AxBaseline {
   windowKey: string;
   lines: string[];
+  helperEventId?: string;
   observedAt?: string;
   truncated?: boolean;
   readFailures?: number;
+  truncationReasons?: string[];
 }
 
-function prepareAuthorizedAxSnapshot(ax: unknown, previous: AxBaseline | null): {
+function prepareAuthorizedAxSnapshot(ax: unknown, previous: AxBaseline | null, helperEventId?: string): {
   snapshot: Record<string, unknown> | null;
   baseline: AxBaseline | null;
 } {
@@ -327,22 +330,25 @@ function prepareAuthorizedAxSnapshot(ax: unknown, previous: AxBaseline | null): 
   // Action envelopes may carry only focus/window identity. They contain no
   // replacement tree and must not erase an already-authorized baseline.
   if (current && !("mode" in current) && !("text" in current)) return { snapshot: null, baseline: previous };
-  // Only complete native observations can establish permission to store text.
+  // Only full native observations can establish permission to store text.
   // Legacy/unknown diffs may contain removed text from an excluded interval.
   if (current?.mode !== "fullTree" || typeof current.text !== "string") {
     return { snapshot: null, baseline: null };
   }
   const lines = current.text.split("\n");
   const baseline = typeof current.windowKey === "string"
-    ? { windowKey: current.windowKey, lines,
+    ? { windowKey: current.windowKey, lines, helperEventId,
       ...(typeof current.observedAt === "string" && Number.isFinite(Date.parse(current.observedAt))
         ? { observedAt: new Date(current.observedAt).toISOString() } : {}),
       ...(typeof current.truncated === "boolean" ? { truncated: current.truncated } : {}),
-      ...(typeof current.readFailures === "number" ? { readFailures: current.readFailures } : {}) } : null;
+      ...(typeof current.readFailures === "number" ? { readFailures: current.readFailures } : {}),
+      ...(Array.isArray(current.truncationReasons) ? { truncationReasons:
+        [...new Set(current.truncationReasons.filter((reason): reason is string => typeof reason === "string"))].sort() } : {}) } : null;
   if (!baseline || previous?.windowKey !== baseline.windowKey) return { snapshot: current, baseline };
   // A complete read can have the same text as an earlier partial one. Keep
   // that change in coverage instead of deduplicating its recovery evidence.
-  if (previous.truncated !== baseline.truncated || previous.readFailures !== baseline.readFailures) {
+  if (previous.truncated !== baseline.truncated || previous.readFailures !== baseline.readFailures
+    || JSON.stringify(previous.truncationReasons) !== JSON.stringify(baseline.truncationReasons)) {
     return { snapshot: current, baseline };
   }
   if (previous.lines.length === lines.length && previous.lines.every((line, index) => line === lines[index])) {
@@ -602,10 +608,10 @@ export async function run(
     console.log(line);
   });
   let snapshotHealthy: boolean | undefined;
-  const reportSnapshotHealth = (healthy: boolean) => {
+  const reportSnapshotHealth = (healthy: boolean, timestamp?: string) => {
     if (snapshotHealthy === healthy) return;
     snapshotHealthy = healthy;
-    health.report(healthy ? "ax_snapshot_ready" : "ax_snapshot_failed");
+    health.report(healthy ? "ax_snapshot_ready" : "ax_snapshot_failed", { timestamp });
   };
   let lastPageContextUrl: string | null = null;
   let axBaseline: AxBaseline | null = null;
@@ -657,6 +663,7 @@ export async function run(
       application = {},
       details = {},
       ax = null,
+      helperEvent,
       subjects,
       previousControlsEpoch,
     }: {
@@ -665,6 +672,7 @@ export async function run(
       application?: Application;
       details?: Record<string, unknown>;
       ax?: unknown;
+      helperEvent?: HelperEvent;
       subjects?: ObservationSubject[];
       previousControlsEpoch?: number;
     },
@@ -672,7 +680,8 @@ export async function run(
   ) => {
     const permitted = () => !subjects || subjects.every(canObserve);
     if (!permitted()) return;
-    const sequence = writer.nextSequence();
+    // A native dedup marker has no human event and consumes no recording sequence.
+    const sequence = !ax && eventType === "accessibility_snapshot" ? undefined : writer.nextSequence();
     let screenshotPath = null;
     if (args.screenshots && screenshot) {
       screenshotPath = path.join(screenshotDir, `${String(sequence).padStart(4, "0")}-${eventType}.jpg`);
@@ -696,15 +705,29 @@ export async function run(
     }
     // There are no awaits between computing this delta and committing its
     // baseline. Thus it can only refer to permitted snapshots already on disk.
-    const preparedAx = ax ? prepareAuthorizedAxSnapshot(ax, axBaseline) : null;
+    const helperEventId = typeof helperEvent?.id === "string" ? helperEvent.id : undefined;
+    const preparedAx = ax ? prepareAuthorizedAxSnapshot(ax, axBaseline, helperEventId) : null;
+    const outcome = !windows && helperEvent ? macAxAttempt(helperEvent, !!preparedAx?.snapshot, axBaseline?.helperEventId) : null;
     const tree = ax && typeof ax === "object" ? ax as Record<string, unknown> : null;
     const attemptedTree = windows && tree && ("mode" in tree || "text" in tree);
     const completeTree = attemptedTree && tree.mode === "fullTree"
       && typeof tree.text === "string" && tree.text.trim().length > 0
       && tree.truncated === false && tree.readFailures === 0;
     if (attemptedTree && !completeTree) reportSnapshotHealth(false);
-    if (ax && !preparedAx?.snapshot && eventType === "accessibility_snapshot") {
-      axBaseline = preparedAx?.baseline ?? null;
+    const commitObservation = () => {
+      if (preparedAx) axBaseline = preparedAx.baseline;
+      if (!outcome) return;
+      const at = (timestamp && Number.isFinite(Date.parse(timestamp)) ? new Date(timestamp) : new Date()).toISOString();
+      writer.append({ recordType: "capture_ax_attempt", timestamp: at, outcome } satisfies AxAttemptRecord);
+      if (outcome === "dropped") axBaseline = null;
+      // Teach clips at Stop, so delayed AX signals must follow the consent-checked attempt time.
+      const healthAt = requireConsentTime && (helperEvent?.kind !== "mouse.drag" || helperEvent.completedAtMs !== undefined)
+        ? at : undefined;
+      if (outcome === "partial" || outcome === "dropped") reportSnapshotHealth(false, healthAt);
+      if (outcome === "full" || outcome === "unchanged") reportSnapshotHealth(true, healthAt);
+    };
+    if (!preparedAx?.snapshot && eventType === "accessibility_snapshot") {
+      commitObservation();
       if (completeTree && axBaseline) reportSnapshotHealth(true);
       return;
     }
@@ -721,7 +744,7 @@ export async function run(
       ...(screenshotPath ? { screenshot: screenshotPath } : {}),
     });
     if (eventType !== "recording_stopped") health.report("event_recorded");
-    if (preparedAx) axBaseline = preparedAx.baseline;
+    commitObservation();
     if (completeTree && preparedAx?.snapshot) reportSnapshotHealth(true);
   };
 
@@ -775,19 +798,19 @@ export async function run(
         application,
         subjects,
         details: { goal: args.title ?? `Human-operated ${windows ? "Windows 11" : "macOS"} workflow` },
-        ax: event.ax,
+        ax: event.ax, helperEvent: event,
       }, true);
       return;
     }
     // Authorize every full native snapshot before constructing any persisted
     // delta, independently of input burst merging or normalized action types.
-    if (event.ax) {
+    if (event.ax || (!windows && event.axSnapshotAttempted === true)) {
       await appendEvent({
         eventType: "accessibility_snapshot",
         timestamp: event.timestamp,
         application,
         subjects,
-        ax: event.ax,
+        ax: event.ax, helperEvent: event,
       });
     }
 

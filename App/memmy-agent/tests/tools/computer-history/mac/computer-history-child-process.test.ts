@@ -1,4 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +22,62 @@ async function waitUntil(predicate: () => boolean): Promise<void> {
 }
 
 describe("Computer History real child lifecycle", () => {
+  it("keeps recording enabled when inherited stderr reports a disconnect after exit", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-history-child-drain-"));
+    const recorderScript = path.join(directory, "synthetic-recorder.cjs");
+    const release = path.join(directory, "release-stderr");
+    // The descendant keeps stderr open after the recorder exits. The test
+    // releases its diagnostic only after seeing exit and reading the snapshot.
+    fs.writeFileSync(recorderScript, `
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const release = ${JSON.stringify(release)};
+if (process.argv.includes("--emit-late-error")) {
+  const timer = setInterval(() => {
+    if (!fs.existsSync(release)) return;
+    clearInterval(timer);
+    process.stderr.write("Memmy Computer History stream disconnected unexpectedly.\\n");
+  }, 5);
+  setTimeout(() => clearInterval(timer), 2500).unref();
+} else if (fs.existsSync(release)) {
+  setInterval(() => {}, 100);
+} else {
+  const writer = spawn(process.execPath, [__filename, "--emit-late-error"],
+    { stdio: ["ignore", "ignore", "inherit"] });
+  writer.once("spawn", () => process.exit(1));
+}
+`);
+    const service = new ComputerHistoryDemoService({
+      recorderScript,
+      historyDirectory: path.join(directory, "histories"),
+      recordingDirectory: path.join(directory, "recordings"),
+      workflowDirectory: path.join(directory, "workflows"),
+      observationSettingsFile: path.join(directory, "settings.json"),
+      permissionReader: async () => ({ supported: true, accessibility: true, inputMonitoring: true }),
+    });
+    const internals = service as unknown as RecorderInternals;
+
+    try {
+      service.startObservation();
+      internals.clearRotationTimer();
+      const child = internals.segment?.child;
+      if (!child) throw new Error("Synthetic recorder child was not created");
+      const closed = once(child, "close");
+      await once(child, "exit");
+      const afterExit = service.snapshot().observation;
+      fs.writeFileSync(release, "");
+      await closed;
+      expect(afterExit).toMatchObject({
+        state: "running", error: null, captureHealth: { status: "reconnecting" },
+      });
+      await waitUntil(() => Boolean(internals.segment?.child && internals.segment.child !== child));
+      expect(service.snapshot().observation).toMatchObject({ state: "running", error: null });
+    } finally {
+      await service.shutdown();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("rejects Start during Stop, drains the child, and can restart then shut down", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "memmy-history-child-process-"));
     const recorderScript = path.join(directory, "synthetic-recorder.cjs");

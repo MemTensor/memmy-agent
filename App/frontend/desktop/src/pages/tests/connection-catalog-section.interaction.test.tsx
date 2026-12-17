@@ -139,6 +139,20 @@ describe("ConnectionCatalogSection", () => {
     expect(props.onOpenIntegration).toHaveBeenLastCalledWith(github);
   });
 
+  it("uses one full-card manage action for connected apps in the catalog and My tools", async () => {
+    for (const filter of ["all", "connected"] as const) {
+      await render({ items: [github], filter, tools: { ...initialToolsState, status: "ready", connections: [
+        { id: "github-connected", toolkit: "github", status: "ACTIVE", surface: "integration" }
+      ] } });
+      expect(container.querySelectorAll("article button")).toHaveLength(1);
+      expect(container.querySelector("article .plugin-marketplace-row-actions")).toBeNull();
+      expect(button("管理GitHub应用工具").closest("article")?.dataset.wholeCard).toBe("true");
+      await click("管理GitHub应用工具");
+      expect(props.onOpenIntegration).toHaveBeenLastCalledWith(github);
+    }
+    expect(props.onOpenIntegration).toHaveBeenCalledTimes(2);
+  });
+
   it("separates a connected Discord chat channel from the unconnected Discord app tool", async () => {
     const tools = { ...initialToolsState, status: "ready" as const, connections: [
       { id: "discord-channel", toolkit: "discord", surface: "channel" as const, status: "connected" }
