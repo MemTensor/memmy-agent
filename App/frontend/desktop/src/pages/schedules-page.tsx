@@ -52,7 +52,7 @@ import { MemmyAgentRequestError } from "../api/memmy-agent-client.js";
 import { useOptionalApiClients } from "../app/providers.js";
 import { appActions, agentActions, createAgentOperationError } from "../state/app-actions.js";
 import { useAppState } from "../state/app-state.js";
-import { createModelWorkspace, getTaskModelCandidates, resolveModelSelection } from "../state/model-workspace.js";
+import { createModelWorkspace, getTaskModelCandidates } from "../state/model-workspace.js";
 import {
   agentAttachmentAccept,
   classifyAgentAttachmentFile,
@@ -357,7 +357,9 @@ export function SchedulesPage() {
     } catch (error) {
       if (generation === scheduleClientGeneration.current) {
         const code = error instanceof MemmyAgentRequestError ? error.code : null;
-        setError(code === "task_changed" ? t("jobsChanged") : code === "invalid_schedule"
+        setError(code === "model_selection_unavailable" || code === "engine_unavailable" ? t("validationModel")
+          : ["task_changed", "version_conflict", "not_found", "running", "idempotency_conflict"].includes(code ?? "") ? t("jobsChanged")
+          : code === "invalid_schedule" || code === "invalid"
           ? t("invalidSchedule") : code === "invalid_media" ? t("attachmentUnsupported") : fallback);
       }
       return null;
@@ -660,9 +662,10 @@ export function ScheduleForm(props: ScheduleFormProps) {
   const mode = state.bootstrap?.app.userMode === "byok" ? "byok" : "account";
   const workspace = createModelWorkspace(state.modelConfig);
   const candidates = getTaskModelCandidates(workspace, mode);
-  const defaultPresetId = resolveModelSelection(workspace, mode, null).candidateId;
+  const defaultPresetId = workspace.catalog.modelAssignments[mode].agent.default;
   const selectedPresetId = props.draft.modelPresetId ?? defaultPresetId;
-  const modelUnavailable = Boolean(props.draft.modelPresetId && !candidates.some(item => item.id === selectedPresetId));
+  const selected = candidates.find(item => item.id === selectedPresetId);
+  const modelUnavailable = !selected?.available || Boolean(props.draft.modelPresetId && selected.model !== props.draft.model);
   const pushChannelId = useId();
   const pushAllowed = Boolean(props.capabilities?.imBound);
   const pushTarget = resolveScheduleImTarget(props.capabilities, props.draft.pushChannel);
@@ -728,6 +731,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
                     </div>
                     <div className="composer-actions">
                       <AgentModelSelector mode={mode} scopeKey="schedule" forcedPresetId={selectedPresetId} disabled={props.busy}
+                        onOpenModelSettings={() => rememberScheduleFormReturn({ editingId: props.editingJob?.id ?? null, draft: props.draft })}
                         onDefaultModelSelected={(presetId) => {
                           const preset = candidates.find(item => item.id === presetId);
                           const manual = preset && presetId !== defaultPresetId;

@@ -5,6 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { EnterpriseScheduleJob } from "@memmy/local-api-contracts";
 import type { AppClients } from "../../api/client-types.js";
 import { ApiClientsContext, AppProviders } from "../../app/providers.js";
+import { useAppState, type AppStateContextValue } from "../../state/app-state.js";
+import { appActions } from "../../state/app-actions.js";
+import { assignCatalogPreset, createModelWorkspace, upsertByokPreset } from "../../state/model-workspace.js";
+import { mockBootstrap } from "./fixtures/bootstrap.js";
 import { SchedulesPage } from "../schedules-page.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -24,6 +28,22 @@ const snapshot = (...jobs: EnterpriseScheduleJob[]) => ({
 const mutate = vi.fn();
 const list = vi.fn();
 let root: Root;
+let app: AppStateContextValue;
+function Observe() {
+  app = useAppState();
+  return null;
+}
+async function configureModel() {
+  const preset = upsertByokPreset(createModelWorkspace(), {
+    presetId: "test-chat", provider: "openai", endpoint: "https://model.example.test/v1",
+    protocol: "openai-chat-completions", model: "test-model", capabilities: ["agent"],
+  });
+  const workspace = assignCatalogPreset(preset.workspace, "byok", "agent", preset.presetId);
+  await act(async () => {
+    app.dispatch(appActions.bootstrapLoaded({ ...mockBootstrap, app: { ...mockBootstrap.app, userMode: "byok" } }, "/scheduled-tasks"));
+    app.dispatch(appActions.modelConfigUpdated({ catalog: workspace.catalog }));
+  });
+}
 
 beforeEach(async () => {
   const clients = { memmyAgent: {
@@ -33,7 +53,7 @@ beforeEach(async () => {
   root = createRoot(document.body.appendChild(document.createElement("div")));
   await act(async () => root.render(<AppProviders>
     <ApiClientsContext.Provider value={{ clients, setClients: () => undefined }}>
-      <SchedulesPage />
+      <Observe /><SchedulesPage />
     </ApiClientsContext.Provider>
   </AppProviders>));
 });
@@ -74,6 +94,7 @@ it("keeps protected jobs read-only, resumes and pauses, then confirms deletion i
 });
 
 it("creates a job from a translated template and exposes the run filters", async () => {
+  await configureModel();
   await click("从模板添加");
   expect(document.querySelector(".schedule-template-modal")?.closest(".app-frame-main")).toBeNull();
   await act(async () => document.querySelector<HTMLButtonElement>(".schedule-template-card")!.click());
@@ -94,4 +115,18 @@ it("refreshes on schedule events and ignores a stale revision", async () => {
     await act(async () => { window.dispatchEvent(new Event("memmy:schedules-changed")); });
     expect(document.querySelector(".schedule-job-row__main")?.textContent).toContain("已更新");
   }
+});
+
+it("requires an available default model and keeps the three enterprise controls hidden", async () => {
+  await act(async () => document.querySelector<HTMLButtonElement>(".schedule-job-row__main")!.click());
+  await act(async () => {
+    app.dispatch(appActions.bootstrapLoaded({ ...mockBootstrap, app: { ...mockBootstrap.app, userMode: "byok" } }, "/scheduled-tasks"));
+    app.dispatch(appActions.modelConfigUpdated({ catalog: createModelWorkspace().catalog }));
+  });
+  const saveButton = () => [...document.querySelectorAll<HTMLButtonElement>(".schedule-form-actions button")].find(button => button.textContent === "保存")!;
+  expect(saveButton().disabled).toBe(true);
+  expect(document.querySelector(".schedule-field__error")?.textContent).toContain("模型");
+  expect(document.querySelector(".schedule-agent-picker")).toBeNull();
+  await configureModel();
+  expect(saveButton().disabled).toBe(false);
 });
