@@ -472,7 +472,7 @@ describe("History meaningful-memory processing", () => {
     }))();
     const first = service["workerRunner"]["deps"].recoverDependencies!(new Date().toISOString());
     expect(first.next().done).toBe(false);
-    first.return();
+    first.return(undefined);
     expect(repos.runtime.creditPausedJobs()).toHaveLength(32);
     expect(db.db.inTransaction).toBe(false);
     service.reconcileWorkerStartup();

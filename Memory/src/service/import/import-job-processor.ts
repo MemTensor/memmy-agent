@@ -143,7 +143,7 @@ export interface ImportJobProcessorDeps {
   runtime: {
     appendChange(change: Record<string, unknown>): number;
     getJob(id: string): EvolutionJobRecord | undefined;
-    latestJobForTarget(targetMemoryId: string, jobType: JobType): { payload: Record<string, unknown> } | undefined;
+    latestJobForTarget(targetMemoryId: string, jobType: JobType): EvolutionJobRecord | undefined;
   };
 }
 
