@@ -92,6 +92,7 @@ function setup(options: {
   const terminateSync = vi.fn(() => events.push("terminate"));
   const stopComputerUseAgentsOnExitSync = vi.fn();
   const unregisterTeachingRecordingControls = vi.fn();
+  const disposeLockScreenRemote = vi.fn();
   const stopComputerUseAgentForPermissionRestart = vi.fn().mockResolvedValue(undefined);
   const installPreparedRequiredUpdateOnQuit = vi.fn().mockResolvedValue(undefined);
   let quitContext = options.quitContext === undefined ? systemQuit : options.quitContext;
@@ -151,7 +152,7 @@ function setup(options: {
     pipScreenPermissionGuide: null, computerUseSurfaceWindows: null, areIpcHandlersRegistered: true,
     ipcMain: { removeHandler: vi.fn(), removeListener: vi.fn(), removeAllListeners: vi.fn() },
     clearPetWindowCloseActivateSuppression: vi.fn(), closePetWindow: vi.fn(),
-    unregisterTeachingRecordingControls,
+    unregisterTeachingRecordingControls, lockScreenRemote: { dispose: disposeLockScreenRemote },
     installPreparedRequiredUpdateOnQuit, destroyMenuBarTray: vi.fn(),
     embeddedBrowserDriver: { dispose: vi.fn() }, stopPackagedRendererServer: vi.fn().mockResolvedValue(undefined),
     sendAppExitEventBeforeQuit: vi.fn().mockResolvedValue(undefined),
@@ -173,7 +174,7 @@ function setup(options: {
     app, logs, events, quitTrace, readCurrentQuitContext, readSystemSessionEnding, readSystemSessionEndingState,
     loadMenuBarAppearanceNative, policy,
     cleanupBeforeQuit, closeServices, terminateSync, requestQuit, completeCleanup, failCleanup,
-    unregisterTeachingRecordingControls,
+    unregisterTeachingRecordingControls, disposeLockScreenRemote,
     stopComputerUseAgentsOnExitSync, stopComputerUseAgentForPermissionRestart,
     installPreparedRequiredUpdateOnQuit,
     hasRuntimeServices: () => runInContext("runtimeServices !== null", context) as boolean,
@@ -204,6 +205,7 @@ describe("native app-agent shutdown during desktop quit", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(test.events).toEqual(["native-async", "services-close"]);
     expect(test.unregisterTeachingRecordingControls).toHaveBeenCalledOnce();
+    expect(test.disposeLockScreenRemote).toHaveBeenCalledOnce();
     expect(test.hasRuntimeServices()).toBe(false);
     if (completion === "resolved") test.completeCleanup();
     else test.failCleanup(new Error("service close failed"));

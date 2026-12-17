@@ -1,5 +1,5 @@
 /** Src module. */
-import { RuntimeConfigSchema, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
+import { RuntimeConfigSchema, type PersonalToolConfig, type AccountChannel, type AppSettingsDto, type LastLaunchMode, type RuntimeConfig } from "@memmy/local-api-contracts";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import YAML from "yaml";
@@ -84,6 +84,7 @@ const COLLAB_SYNC_INTERVAL_MS = 60_000;
 export interface CreateLocalBackendOptions {
   /** Agent gateway readiness for plugin Host lifecycle recovery. */
   agentGatewayReady?: Promise<void>;
+  personalToolsChanged?: () => Promise<void>;
   databasePath: string;
   localToken?: string;
   bootstrapScenario?: BootstrapScenario;
@@ -115,6 +116,7 @@ export interface CreateLocalBackendOptions {
 
 export interface LocalBackend {
   runtimeConfig: RuntimeConfig;
+  getPersonalToolConfigs(): PersonalToolConfig[];
   /** Reads get app settings. */
   getAppSettings(): AppSettingsDto;
   /** Handles record launch mode. */
@@ -229,6 +231,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       accountChannel: options.accountChannel,
       memmyAgentAdminClient: options.memmyAgentAdminClient,
       agentGatewayReady: options.agentGatewayReady,
+      personalToolsChanged: options.personalToolsChanged,
       memmyAgentAdminBootstrapSecret: await readAgentGatewayBootstrapSecret(memmyConfigPath),
       pluginRegistry: configuredPluginRegistry(process.env, bundledCatalog?.registry, (): Record<string, string> => {
         const cloudUuid = appStateStore.repositories.accountSession.getCloudUuid();
@@ -485,6 +488,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       composioMcpToken,
       timeZone: configuredTimeZone,
       heartbeatIntervalMs: options.heartbeatIntervalMs,
+      personalToolsChanged: options.personalToolsChanged,
       pluginCapabilitiesChanged: () => reloadAgentMcp(options.memmyAgentAdminClient)
     });
     await server.listen({ host: "127.0.0.1", port: 0 });
@@ -580,6 +584,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
     pluginLifecycle?.startUpdates();
     return {
       runtimeConfig,
+      getPersonalToolConfigs: services.personalTools.forAgent,
       getAppSettings() {
         return appStateStore.repositories.bootstrap.getAppSettings();
       },

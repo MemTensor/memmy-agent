@@ -32,6 +32,8 @@ import { launchExternalBrowserExtensionManager, type ExternalBrowserInstallPrepa
 import { installedExternalBrowsers, probeExternalBrowserInstallation } from './installed-external-browsers.js';
 import { runningExternalBrowsers } from './running-external-browsers.js';
 import { wakeExternalBrowser } from './wake-external-browser.js';
+import { LockScreenRemoteController } from "./lock-screen-remote.js";
+import { createAcPowerSource, createSystemSleepBlock } from "./system-sleep-block.js";
 import { retireLockedMacConsent } from './retire-locked-mac-consent.js';
 import { hasFullDiskAccess } from './full-disk-access.js';
 import { isMacPermissionSystemQuit, isMacSystemSessionQuit, MacPermissionRestartIntent,
@@ -61,7 +63,7 @@ import type {
   DesktopUpdateMode,
   MicrophoneAccessStatus
 } from "@memmy/desktop-interface";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, type Event as ElectronEvent, type FileFilter, type IpcMainEvent, type MenuItemConstructorOptions, type Rectangle, type WebContents } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, screen, session, shell, systemPreferences, Tray, type Event as ElectronEvent, type FileFilter, type IpcMainEvent, type MenuItemConstructorOptions, type Rectangle, type WebContents } from "electron";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
@@ -349,6 +351,7 @@ let isQuitCleanupComplete = false;
 let stopMemoryServiceForCurrentQuit = false;
 let quitCleanupForceExitTimer: ReturnType<typeof setTimeout> | null = null;
 let areIpcHandlersRegistered = false;
+let lockScreenRemote: LockScreenRemoteController | undefined;
 let isBootReady = false;
 let bootStage = "pending";
 let bootStartedAt = 0;
@@ -580,6 +583,7 @@ async function boot(): Promise<void> {
       // Publish the service handles before waiting so quit can cancel gateway startup.
       // The first window is created only after the gateway can accept tasks.
       deferAgentGatewayStartup: true,
+      readPersonalTools: () => localBackend?.getPersonalToolConfigs() ?? [],
       deferBrowserPreparation: process.platform === "win32",
       onMemoryStartup: (state) => {
         if (state.status === "failed" && state.code === "credential_rejected") {
@@ -1579,6 +1583,7 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
       void writePackagedStartupLog(`boot:memory-read:${JSON.stringify(event)}`);
     },
     agentGatewayReady: services?.agentGatewayReady,
+    personalToolsChanged: () => services?.syncPersonalTools() ?? Promise.resolve(),
     skipAgentMcpReload: Boolean(services),
     runtimeConfigPath: process.env.MEMMY_HOME ? join(process.env.MEMMY_HOME, "runtime.json") : undefined
   });
@@ -2040,6 +2045,28 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("memmy:set-log-level", (_event, level: LogLevel) => {
     applyAndPersistLogLevel(level);
+  });
+
+  const remote = new LockScreenRemoteController(
+    app.getPath("userData"),
+    powerSaveBlocker,
+    createSystemSleepBlock(process.platform, {
+      power: createAcPowerSource(powerMonitor),
+      report: (error) => console.warn("[lock-screen-remote] Could not block system sleep", error),
+      onBattery: () => console.info("[lock-screen-remote] Windows system sleep request suspended on battery"),
+      onReady: () => console.info("[lock-screen-remote] Windows system sleep request active")
+    })
+  );
+  lockScreenRemote = remote;
+  try { remote.apply(); }
+  catch (error) { console.warn("[lock-screen-remote] Could not restore power preference", error); }
+  ipcMain.handle("memmy:lock-screen-remote:get", () => remote.apply());
+  ipcMain.handle("memmy:lock-screen-remote:set", (event, enabled: unknown) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents
+      || event.senderFrame !== event.sender.mainFrame || typeof enabled !== "boolean") {
+      throw new Error("Invalid lock-screen remote request");
+    }
+    return remote.set(enabled);
   });
 
   ipcMain.handle("memmy:get-launch-at-login", () => (
@@ -6665,6 +6692,10 @@ async function cleanupBeforeQuit(): Promise<void> {
   ipcMain.removeHandler("memmy:restart-memory-service");
   ipcMain.removeHandler("memmy:open-logs-directory");
   ipcMain.removeHandler("memmy:export-diagnostics-report");
+  ipcMain.removeHandler("memmy:lock-screen-remote:get");
+  ipcMain.removeHandler("memmy:lock-screen-remote:set");
+  lockScreenRemote?.dispose();
+  lockScreenRemote = undefined;
   ipcMain.removeHandler("memmy:get-launch-at-login");
   ipcMain.removeHandler("memmy:set-launch-at-login");
   ipcMain.removeHandler("memmy:get-microphone-access-status");

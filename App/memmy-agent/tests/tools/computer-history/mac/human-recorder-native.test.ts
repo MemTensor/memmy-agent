@@ -3,13 +3,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { test } from "vitest";
+import { recorderSource as source } from "./native-privacy-fixture.js";
 
 test.runIf(process.platform === "darwin")("native capture classifies text safely and rereads same-window browser URLs", () => {
-  const source = fs.readFileSync(fileURLToPath(new URL(
-    "../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url,
-  )), "utf8");
   // Compile only the production classifier. Never execute the recorder's
   // entrypoint, request permissions, or install a desktop event tap in tests.
   const classifier = source.slice(source.indexOf("let keyNames:"), source.indexOf("func characters("));
@@ -74,9 +71,6 @@ print(String(data: data, encoding: .utf8)!)
 }, 65_000);
 
 test.runIf(process.platform === "darwin")("native mouse targets use hit tests and queued drags retain their ordered endpoints", () => {
-  const source = fs.readFileSync(fileURLToPath(new URL(
-    "../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url,
-  )), "utf8");
   const sourcePolicy = source.slice(source.indexOf("let separatelyAuthorizedSourceBundleIds:"), source.indexOf("func emit("));
   const classifier = source.slice(source.indexOf("let keyNames:"), source.indexOf("func characters("));
   const resolveTarget = source.slice(source.indexOf("func resolveTarget("), source.indexOf("func modifierList("));

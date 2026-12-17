@@ -600,10 +600,7 @@ export class ProviderConfig extends Base {
   }
 
   get apiType(): ProviderApiType {
-    const protocol = this.chatEndpoint()?.protocol;
-    if (protocol === "openai-responses") return "responses";
-    if (protocol === "openai-chat-completions") return "chatCompletions";
-    return "auto";
+    return this.chatEndpoint()?.apiType ?? "auto";
   }
 
   private chatEndpoint(): ModelEndpointConfig | null {
@@ -651,6 +648,12 @@ export class ModelEndpointConfig extends Base {
     this.extraBody = pick(init, ["extraBody"], null);
     this.region = pick(init, ["region"], null);
     this.profile = pick(init, ["profile"], null);
+  }
+
+  get apiType(): ProviderApiType {
+    if (this.protocol === "openai-chat-completions") return "chatCompletions";
+    if (this.protocol === "openai-responses") return "responses";
+    return "auto";
   }
 
   override toObject(): Dict {

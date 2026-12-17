@@ -87,6 +87,7 @@
     "turndown": "^7.2.4",
     "typescript": "^5.9.3",
     "which": "^5.0.0",
+    "wink-porter2-stemmer": "2.0.1",
     "ws": "^8.21.0",
     "yaml": "^2.8.2",
     "zod": "^4.1.13",

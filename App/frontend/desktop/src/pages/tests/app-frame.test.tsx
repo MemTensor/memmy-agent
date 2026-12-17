@@ -583,7 +583,7 @@ describe("AppFrame", () => {
     expect(source).toContain('(!state.agent.currentSessionKey && !props.recordingActive)');
   });
 
-  it("makes the whole sidebar account footer open settings", () => {
+  it("keeps account and settings as separate sidebar actions without an update", () => {
     const html = renderToString(
       <AppProviders>
         <AppFrame title="测试页面">
@@ -594,7 +594,9 @@ describe("AppFrame", () => {
     const source = readFileSync(resolve(__dirname, "..", "app-frame.tsx"), "utf8");
 
     expect(source).toContain("function openSettingsFromSidebar()");
-    expect(html).toContain('class="app-frame-sidebar-footer app-frame-sidebar-footer--button"');
+    expect(html).toContain('class="app-frame-sidebar-footer--button app-frame-sidebar-footer-account"');
+    expect(html).toContain("app-frame-profile-settings-button");
+    expect(source).toContain("<SidebarMobileConnect />");
     expect(html).toContain('aria-label="设置"');
     expect(html).toContain('data-icon="user"');
     expect(html).toContain('data-icon="settings-2"');
@@ -679,7 +681,7 @@ describe("AppFrame", () => {
     const styles = readFileSync(resolve(__dirname, "..", "..", "styles.css"), "utf8");
     const profileTextRule = styles.match(/\.app-frame-profile-text\s*\{[^}]*\}/)?.[0] ?? "";
 
-    expect(source).toContain('className="flex w-full items-center gap-2.5 px-2 py-1.5"');
+    expect(source).toContain('className="flex w-full min-w-0 items-center gap-2.5 px-2 py-1.5"');
     expect(profileTextRule).toContain("flex: 1 1 auto;");
     expect(profileTextRule).not.toContain("flex: 0 1 146px;");
   });

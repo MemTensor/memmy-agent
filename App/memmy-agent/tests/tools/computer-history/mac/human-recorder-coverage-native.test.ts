@@ -3,19 +3,13 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { test } from "vitest";
+import { recorderSource as source } from "./native-privacy-fixture.js";
 
-const source = fs.readFileSync(fileURLToPath(new URL(
-  "../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url,
-)), "utf8");
-const packaged = fs.readFileSync(fileURLToPath(new URL(
-  "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift", import.meta.url,
-)), "utf8");
-function production(start: string, end: string, text = source): string {
-  const from = text.indexOf(start), to = text.indexOf(end, from + start.length);
+function production(start: string, end: string): string {
+  const from = source.indexOf(start), to = source.indexOf(end, from + start.length);
   assert.ok(from >= 0 && to > from, `${start} → ${end}`);
-  return text.slice(from, to);
+  return source.slice(from, to);
 }
 function runNative(script: string): any {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "history-coverage-native-"));
@@ -27,12 +21,8 @@ function runNative(script: string): any {
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
-test.runIf(process.platform === "darwin").each([
-  "../../../../src/tools/computer-history/mac/human-recorder.swift",
-  "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift",
-])("recorder lifecycle and sampling survive an absent event tap: %s", (relativePath) => {
-  const recorder = fs.readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
-  const lifecycle = recorder.slice(recorder.indexOf("var historyRunLoopSource:"), recorder.indexOf("public func checkpointHistoryRecorder("));
+test.runIf(process.platform === "darwin")("recorder lifecycle and sampling survive an absent event tap", () => {
+  const lifecycle = production("var historyRunLoopSource:", "public func checkpointHistoryRecorder(");
   const result = runNative(`
 typealias CFRunLoopSource = Int
 enum NativeOption { case cgSessionEventTap, headInsertEventTap, listenOnly, commonModes }
@@ -73,13 +63,18 @@ let enrichmentScheduler = Scheduler()
 let emitLock = NSLock(), diagnosticLock = NSLock(), samplingLock = NSLock(), axStateLock = NSLock()
 var historyEventSink: ((String) -> Void)?, historySessionId: UInt64 = 0
 var historyNativeSessionId = "", historyNativeSequence: UInt64 = 0
-var historyScope = true, emitted: [[String: Any]] = []
-func setHistoryForegroundScope(history: Bool, teach: String) { historyScope = history }
-func emit(_ payload: [String: Any]) { emitted.append(payload) }
+var historyScope: Bool?, challenge: String?
+func setHistoryForegroundScope(history: Bool, teach: String) {
+  precondition(teach.isEmpty)
+  historyScope = history
+}
+func emit(_ payload: [String: Any]) {
+  precondition(payload["kind"] as? String == "foreground.challenge")
+  challenge = payload["nonce"] as? String
+}
 func recorderSession() -> UInt64 { historySessionId }
 var eventTap: Int?, dragOrigin: Int?, lastScrollSampleAt: Date?
-var diagnosticLastAt: [String: Date] = [:], diagnosticCounts: [String: Int] = [:]
-var diagnosticPendingAt: [String: Date] = [:]
+var diagnosticLastAt: [String: Date] = [:], diagnosticCounts: [String: Int] = [:], diagnosticPendingAt: [String: Date] = [:]
 var pendingDiagnostics: [String: Int] = [:], pendingDiagnosticOrder: [String] = []
 var registeredObserverNotifications: Set<String> = []
 var observerNotificationAttemptAt: [String: Date] = [:], observerNotificationFailures: [String: Int] = [:]
@@ -88,9 +83,13 @@ var focusedNotificationsAvailable = false, enrichmentStateSession: UInt64?
 func resetAXSamplingCache() {}
 ${lifecycle}
 var cases: [[String: Any]] = []
-for (allowed, available) in [(false, true), (true, false), (true, true)] {
+for (allowed, available, shared) in [
+  (false, true, false), (true, false, false), (true, true, false),
+  (false, true, true), (true, false, true), (true, true, true)
+] {
   monitoring = allowed; tapAvailable = available
-  try startHistoryRecorder { _ in }
+  historyScope = nil; challenge = nil
+  try startHistoryRecorder(shared: shared) { _ in }
   let session = recorderSession(), timer = historySamplingTimer!
   var duplicateRejected = false
   do { try startHistoryRecorder { _ in } } catch { duplicateRejected = true }
@@ -105,24 +104,18 @@ for (allowed, available) in [(false, true), (true, false), (true, true)] {
   historySamplingTick(expectedSession: session)
   NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
   stopHistoryRecorder()
-  cases.append(["sampled": sampled, "switched": switched, "duplicateRejected": duplicateRejected, "inputStatusAccurate": inputStatusAccurate,
+  let scopeReady = historyScope == !shared && challenge == (shared ? historyNativeSessionId : nil)
+  cases.append(["scopeReady": scopeReady, "sampled": sampled, "switched": switched, "duplicateRejected": duplicateRejected, "inputStatusAccurate": inputStatusAccurate,
     "stopped": !historyRecording && !timer.isValid && historyEventSink == nil && historyWorkspaceObserver == nil
       && eventTap == nil && attached.isEmpty && samples.count == count])
 }
-monitoring = false
-try startHistoryRecorder(shared: true) { _ in }
-let sharedScoped = !historyScope && emitted.last?["kind"] as? String == "foreground.challenge"
-  && emitted.last?["nonce"] as? String == historyNativeSessionId
-stopHistoryRecorder()
-enrichmentQueue.sync {}
 print(String(data: try JSONSerialization.data(withJSONObject: ["cases": cases, "tapAttempts": tapAttempts,
-  "tapEnables": tapEnables, "sharedScoped": sharedScoped]), encoding: .utf8)!)
+  "tapEnables": tapEnables]), encoding: .utf8)!)
 `);
-  assert.equal(result.sharedScoped, true);
-  assert.equal(result.tapAttempts, 2);
-  assert.deepEqual(result.tapEnables, [true, false]);
-  assert.deepEqual(result.cases, Array.from({ length: 3 }, () => ({
-    sampled: true, switched: true, duplicateRejected: true, stopped: true, inputStatusAccurate: true,
+  assert.equal(result.tapAttempts, 4);
+  assert.deepEqual(result.tapEnables, [true, false, true, false]);
+  assert.deepEqual(result.cases, Array.from({ length: 6 }, () => ({
+    scopeReady: true, sampled: true, switched: true, duplicateRejected: true, stopped: true, inputStatusAccurate: true,
   })));
 }, 65_000);
 
@@ -243,7 +236,7 @@ func emitRecorderDiagnostic(code: String, count: Int? = nil, minimumInterval: Ti
 func withAXReadBudget<T>(_ seconds: TimeInterval, _ work: () -> T) -> T { work() }
 var dragOrigin: String? = "old drag", lastTreeKey: String? = "old window", lastTreeAt: Date? = Date()
 func resetAXSamplingCache() { lastTreeKey = nil; lastTreeAt = nil }
-${production("let enrichmentScheduler =", "struct FocusSnapshot {")}
+${production("let enrichmentScheduler =", "// MARK: - Browser privacy evidence")}
 enrichmentQueue.async { entered.signal(); release.wait() }; entered.wait()
 enqueueEnrichment { values.append(1000) }
 currentSession = 2
@@ -332,10 +325,10 @@ func emit(_ value: [String: Any], expectedSession: UInt64? = nil) {
   if expectedSession == nil || expectedSession == historySessionId { diagnostics.append(value) }
 }
 func timestamp() -> String { "2026-10-09T12:00:00Z" }
-${production("func timestampAt(", "// Diagnostics never carry", packaged)}
-${production("// Diagnostics never carry", "func modifierNames(", packaged)}
-${production("func accessibilityString(", "func hasSemanticLabel(", packaged)}
-${production("let AX_TREE_MAX_NODES =", "let axObserverCallback:", packaged)}
+${production("func timestampAt(", "// Diagnostics never carry")}
+${production("// Diagnostics never carry", "func modifierNames(")}
+${production("func accessibilityString(", "func hasSemanticLabel(")}
+${production("let AX_TREE_MAX_NODES =", "let axObserverCallback:")}
 let slow = AXUIElement("SYNTHETIC_SECRET", delay: 0.04, children: (0..<20).map { _ in AXUIElement("child", delay: 0.04) })
 let started = Date(); _ = axTreeLines(window: slow)
 let elapsed = Date().timeIntervalSince(started), slowQueries = queries

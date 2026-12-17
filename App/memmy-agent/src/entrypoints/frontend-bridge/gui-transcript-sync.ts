@@ -11,6 +11,7 @@ import {
 } from "../../core/session/manager.js";
 import {
   appendTranscriptObject,
+  hasTranscriptProgress,
   readTranscriptChunk,
   webuiTranscriptPath,
 } from "./transcript.js";
@@ -195,7 +196,7 @@ export class GuiTranscriptMirror {
         ...(cancellationTerminal ? { cancellation_terminal: true } : {}),
       });
     }
-    if (!content && fileEditEvents.length && !options.toolEvents) return;
+    if (!hasTranscriptProgress(content, options.toolEvents, options.agentUi)) return;
     this.appendTurn(turn, {
       event: "message",
       chat_id: turn.chatId,

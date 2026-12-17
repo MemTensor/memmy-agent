@@ -105,6 +105,8 @@ interface MemmyPreloadApi {
   exportDiagnosticsReport(): Promise<DiagnosticsReportExportResult>;
   getLogLevel(): Promise<"error" | "warn" | "info" | "debug">;
   setLogLevel(level: "error" | "warn" | "info" | "debug"): Promise<void>;
+  getLockScreenRemote(): Promise<boolean>;
+  setLockScreenRemote(enabled: boolean): Promise<boolean>;
   getLaunchAtLogin(): Promise<boolean>;
   setLaunchAtLogin(enabled: boolean): Promise<boolean>;
   getMicrophoneAccessStatus(): Promise<MicrophoneAccessStatus>;
@@ -438,6 +440,14 @@ const memmyPreloadApi: MemmyPreloadApi = {
 
   async setLogLevel(level: "error" | "warn" | "info" | "debug"): Promise<void> {
     return ipcRenderer.invoke("memmy:set-log-level", level);
+  },
+
+  async getLockScreenRemote(): Promise<boolean> {
+    return ipcRenderer.invoke("memmy:lock-screen-remote:get");
+  },
+
+  async setLockScreenRemote(enabled: boolean): Promise<boolean> {
+    return ipcRenderer.invoke("memmy:lock-screen-remote:set", enabled);
   },
 
   async getLaunchAtLogin(): Promise<boolean> {

@@ -16,8 +16,8 @@
     "build:runtime": "npm --prefix ../../.. run memory:build && npm --prefix ../../memmy-agent run build",
     "prepare:plugin-migration-state": "node ../../../scripts/internal/shared/prepare-plugin-migration-state.mjs dist/bundled-plugins",
     "dev": "npm run build:runtime && npm run build:main && npm run prepare:plugin-migration-state && electron dist/main/main.js",
-    "dist:mac": "bash ../../../scripts/internal/mac/build-dmg.sh",
-    "dist:mac:unsigned": "MEMMY_SKIP_CODESIGN=1 bash ../../../scripts/internal/mac/build-dmg.sh",
+    "dist:mac": "bash ../../../scripts/internal/mac/build-dmg.sh --arm64",
+    "dist:mac:unsigned": "MEMMY_SKIP_CODESIGN=1 bash ../../../scripts/internal/mac/build-dmg.sh --arm64",
     "test": "vitest run --reporter=dot --silent=true tests",
     "typecheck": "npm run build -w @memmy/desktop-interface && npm run build -w @memmy/backend && tsc -p tsconfig.json --noEmit"
   },
@@ -28,6 +28,7 @@
     "@memmy/migrations": "0.0.0",
     "dotenv": "^16.6.1",
     "electron-log": "^5.4.4",
+    "koffi": "3.3.1",
     "yaml": "^2.9.0"
   },
   "devDependencies": {

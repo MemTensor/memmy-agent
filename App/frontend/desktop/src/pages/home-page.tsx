@@ -4138,6 +4138,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
                 chatScopeKey={chatScopeKey}
                 historyVersion={currentHistoryVersion}
                 messages={state.agent.messages}
+                subagentTasks={state.agent.currentChatId ? state.agent.subagentTasksByChatId[state.agent.currentChatId] : undefined}
                 afterMessageId={firstEncounterRelayAnchorMessageId}
                 afterMessageContent={firstEncounterRelayContent}
                 inserts={assistFlow.inserts}
