@@ -47,6 +47,7 @@ function discoveryHarness(options: { browser?: "chrome" | "edge"; boot?: boolean
   let message: (value: any, sender: any, respond: (result: any) => void) => unknown = () => undefined;
   let debuggerEvent: (source: { tabId: number; sessionId?: string }, method: string, data: Record<string, unknown>) => void = () => undefined;
   let tabCreated: (tab: Record<string, unknown>) => void = () => undefined;
+  let tabRemoved: (id: number) => void = () => undefined;
   const chrome: any = {
     runtime: { id: "extension-id", onMessage: { addListener(listener: typeof message) { message = listener; } } },
     storage: { session: { get: async () => saved, set: async (value: Record<string, unknown>) => Object.assign(saved, value) } },
@@ -60,7 +61,8 @@ function discoveryHarness(options: { browser?: "chrome" | "edge"; boot?: boolean
         return tab;
       },
       onCreated: { addListener(listener: typeof tabCreated) { tabCreated = listener; } },
-      onRemoved: { addListener() {} }, onUpdated: { addListener() {} }, onActivated: { addListener() {} } },
+      onRemoved: { addListener(listener: typeof tabRemoved) { tabRemoved = listener; } },
+      onUpdated: { addListener() {} }, onActivated: { addListener() {} } },
     windows: { get: async () => ({ focused: false }) },
     action: { setBadgeText: async () => undefined },
     debugger: { attach: async ({ tabId }: { tabId: number }) => { attaches.push(tabId); await options.attach?.(tabId); },
@@ -102,6 +104,7 @@ function discoveryHarness(options: { browser?: "chrome" | "edge"; boot?: boolean
     debuggerEvent: (tabId: number, method: string, data: Record<string, unknown>, sessionId?: string) =>
       debuggerEvent({ tabId, ...(sessionId ? { sessionId } : {}) }, method, data),
     createTab: (tab: Record<string, unknown>) => tabCreated(tab),
+    removeTab: (id: number) => { tabs.delete(id); tabRemoved(id); },
     message: (value: any) => new Promise<any>(resolve => message(value, { id: "extension-id" }, resolve)),
     command: async (name: string, args: Record<string, unknown> = {}) => {
       const id = `command-${++commandCount}`;
@@ -573,13 +576,152 @@ describe("external browser connection recovery", () => {
   });
 });
 
+describe("external browser Page.close", () => {
+  const args = { method: "Page.close", approvedOrigin: "https://www.baidu.com" };
+
+  it.each(["event", "reply"])("confirms one close when the %s arrives first", async first => {
+    vi.useFakeTimers();
+    try {
+      let acknowledge!: () => void;
+      const reply = new Promise<void>(resolve => { acknowledge = resolve; });
+      const close = vi.fn(() => reply);
+      const test = discoveryHarness({ command: async method => {
+        if (method === "Page.close") await close();
+      } });
+      await vm.runInContext("discoverOpenTabs()", test.context);
+      const result = test.command("cdpWrite", args);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(close).toHaveBeenCalledOnce();
+      if (first === "reply") acknowledge();
+      else { test.detach(7, "target_closed"); test.removeTab(7); }
+      await vi.advanceTimersByTimeAsync(2_900);
+      expect(test.sent.filter(item => item.type === "response")).toHaveLength(0);
+      if (first === "event") acknowledge();
+      else test.removeTab(7);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await result).toMatchObject({ ok: true, result: {
+        status: "closed", tabId: 7, commandAcknowledged: true, tabRemoved: true,
+      } });
+      test.removeTab(7);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(test.sent.filter(item => item.type === "response")).toHaveLength(1);
+      expect(close).toHaveBeenCalledOnce();
+      expect(vm.runInContext("pendingTabCloses.size", test.context)).toBe(0);
+    } finally { vi.clearAllTimers(); vi.useRealTimers(); }
+  });
+
+  it.each(["event", "reply", "both"])("reports missing %s at a single deadline and ignores late evidence", async missing => {
+    vi.useFakeTimers();
+    try {
+      let acknowledge!: () => void;
+      const reply = new Promise<void>(resolve => { acknowledge = resolve; });
+      const close = vi.fn(() => reply);
+      const test = discoveryHarness({ command: async method => {
+        if (method === "Page.close") await close();
+      } });
+      await vm.runInContext("discoverOpenTabs()", test.context);
+      const result = test.command("cdpWrite", { ...args, timeoutMs: 100 });
+      await vi.advanceTimersByTimeAsync(90);
+      test.removeTab(8);
+      if (missing === "event") acknowledge();
+      if (missing === "reply") test.removeTab(7);
+      await vi.advanceTimersByTimeAsync(9);
+      expect(test.sent.filter(item => item.type === "response")).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toMatchObject({ ok: true, result: {
+        status: "unconfirmed", tabId: 7, reason: "timeout",
+        commandAcknowledged: missing === "event", tabRemoved: missing === "reply",
+      } });
+      expect(vm.runInContext("pendingTabCloses.size", test.context)).toBe(0);
+      acknowledge();
+      test.removeTab(7);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(test.sent.filter(item => item.type === "response")).toHaveLength(1);
+      expect(close).toHaveBeenCalledOnce();
+    } finally { vi.clearAllTimers(); vi.useRealTimers(); }
+  });
+
+  it("preserves a command rejection even if the target disappeared", async () => {
+    const test = discoveryHarness({ command: async method => {
+      if (method === "Page.close") {
+        test.removeTab(7);
+        throw Error("close refused");
+      }
+    } });
+    await vm.runInContext("discoverOpenTabs()", test.context);
+    expect(await test.command("cdpWrite", args)).toMatchObject({ ok: false, error: "close refused" });
+    expect(vm.runInContext("pendingTabCloses.size", test.context)).toBe(0);
+  });
+
+  it.each(["cancel", "user detach", "disconnect"])("clears a pending close on %s without waiting for removal", async reason => {
+    vi.useFakeTimers();
+    try {
+      const test = discoveryHarness({ boot: true });
+      await vi.advanceTimersByTimeAsync(0);
+      const result = test.command("cdpWrite", args);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vm.runInContext("pendingTabCloses.size", test.context)).toBe(1);
+      if (reason === "cancel") {
+        vm.runInContext(`socket.listeners.get("message")({ data: JSON.stringify({ type: "cancel", id: "command-1" }) })`, test.context);
+      } else if (reason === "disconnect") {
+        vm.runInContext("socket.close()", test.context);
+      } else test.detach(7, "canceled_by_user");
+      await vi.advanceTimersByTimeAsync(0);
+      if (reason === "disconnect") expect(await result).toBeUndefined();
+      else expect(await result).toMatchObject({ ok: false, error: reason === "cancel"
+        ? "CDP operation cancelled" : vm.runInContext("USER_CANCELLED_REASON", test.context) });
+      expect(vm.runInContext("pendingTabCloses.size", test.context)).toBe(0);
+      test.removeTab(7);
+      expect(test.sent.filter(item => item.type === "response" && item.ok)).toHaveLength(0);
+    } finally { vi.clearAllTimers(); vi.useRealTimers(); }
+  });
+
+  it("never sends a close if the final tab lookup completes after the deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const close = vi.fn();
+      const test = discoveryHarness({ command: async method => {
+        if (method === "Page.close") close();
+      } });
+      await vm.runInContext("discoverOpenTabs()", test.context);
+      const get = test.context.chrome.tabs.get;
+      test.context.chrome.tabs.get = vi.fn(get).mockImplementationOnce(get).mockImplementationOnce(
+        async (id: number) => { await new Promise(resolve => setTimeout(resolve, 50)); return get(id); });
+      const result = test.command("cdpWrite", { ...args, timeoutMs: 10 });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await result).toMatchObject({ ok: false, error: "Page.close timed out before dispatch" });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(close).not.toHaveBeenCalled();
+      expect(vm.runInContext("pendingTabCloses.size", test.context)).toBe(0);
+    } finally { vi.clearAllTimers(); vi.useRealTimers(); }
+  });
+
+  it.each(["missing", "cancelled", "input", "changed"])("does not dispatch to a %s tab", async reason => {
+    const close = vi.fn();
+    const test = discoveryHarness({ command: async method => {
+      if (method === "Page.close") close();
+    } });
+    await vm.runInContext("discoverOpenTabs()", test.context);
+    if (reason === "missing") test.tabs.delete(7);
+    if (reason === "cancelled") vm.runInContext("cancelledCommands.add('command-1')", test.context);
+    if (reason === "input") vm.runInContext("claims.get(7).lastUserInputAt = Date.now()", test.context);
+    if (reason === "changed") test.tabs.get(7)!.url = "https://other.test/";
+    const result = await test.command("cdpWrite", args);
+    expect(result).toMatchObject({ ok: false, error: {
+      missing: "Tab closed", cancelled: "CDP operation cancelled",
+      input: "USER_ACTIVE_ON_TARGET_TAB", changed: "CDP site changed",
+    }[reason] });
+    expect(close).not.toHaveBeenCalled();
+  });
+});
+
 describe("external browser page discovery", () => {
   it.each(["chrome", "edge"] as const)("publishes existing pages after the %s startup handshake without attaching the debugger", async browser => {
     vi.useFakeTimers();
     try {
       const test = discoveryHarness({ browser, boot: true });
       await vi.advanceTimersByTimeAsync(0);
-      expect(test.sent).toContainEqual({ type: "hello", browser, extensionVersion: "1.2.6", capabilities: ["openTab", "playwright", "browserHistory", "browserHistoryCheckpoint"] });
+      expect(test.sent).toContainEqual({ type: "hello", browser, extensionVersion: "1.2.7", capabilities: ["openTab", "playwright", "browserHistory", "browserHistoryCheckpoint"] });
       expect(test.attaches).toEqual([]);
       expect(test.sent).toContainEqual(expect.objectContaining({ type: "claim", browser, tabId: 7 }));
       expect((await test.message({ action: "status" })).controllableTabCount).toBe(1);
@@ -934,7 +1076,7 @@ describe("Chrome and Edge extension packaging", () => {
   it("uses a deterministic browser ID and limits extension privileges", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(extension, "manifest.json"), "utf8"));
     expect(manifest.manifest_version).toBe(3);
-    expect(manifest.version).toBe("1.2.6");
+    expect(manifest.version).toBe("1.2.7");
     const id = [...createHash("sha256").update(Buffer.from(manifest.key, "base64"))
       .digest().subarray(0, 16)].flatMap(value => [value >> 4, value & 15])
       .map(value => String.fromCharCode(97 + value)).join("");

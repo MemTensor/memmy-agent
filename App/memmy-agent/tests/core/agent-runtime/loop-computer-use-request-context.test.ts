@@ -5,6 +5,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Config } from '../../../src/config/schema.js';
 import { AgentLoop } from '../../../src/core/agent-runtime/loop.js';
+import { AgentRunResult } from '../../../src/core/agent-runtime/runner.js';
+import { BrowserCdpWriteTool } from '../../../src/core/agent-runtime/tools/browser.js';
 import { MCPToolWrapper } from '../../../src/core/agent-runtime/tools/mcp.js';
 import { InboundMessage, MessageBus } from '../../../src/core/runtime-messages/index.js';
 import { SessionManager } from '../../../src/core/session/manager.js';
@@ -94,6 +96,69 @@ afterEach(async () => {
 });
 
 describe('real WebSocket user → asynchronous progress hook → managed Computer Use', () => {
+  it.each(['waiting', 'ended', 'stopped'] as const)('keeps browser close authority only for a waiting parent (parent=%s)', async state => {
+    const { loop, bus, responses, inbound } = fixture('win32');
+    const user = await inbound(requestID, { content: 'Close the selected Edge tab after the child reports.' });
+    const manager = loop.browserSessionManager;
+    vi.spyOn(manager, 'supportsCdpTabs').mockReturnValue(true);
+    const send = vi.spyOn(manager, 'callCdp').mockResolvedValue('{"status":"closed"}');
+    const tool = new BrowserCdpWriteTool(manager);
+    loop.tools.register(tool);
+    const execute = vi.spyOn(BrowserCdpWriteTool.prototype, 'execute');
+    const close = new LLMResponse({ content: null, toolCalls: [new ToolCallRequest({
+      id: 'close', name: tool.name, arguments: { targetBrowser: 'edge', method: 'Page.close' },
+    })] });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    loop.subagents.runner.run = vi.fn(async () => {
+      await gate;
+      return new AgentRunResult({ finalContent: 'child report delivered', stopReason: 'completed' });
+    });
+    responses.push(new LLMResponse({ content: null, toolCalls: [new ToolCallRequest({
+      id: 'spawn', name: 'spawn', arguments: { task: 'report' },
+    })] }));
+    loop.subagentPendingWaitMs = state === 'ended' ? 1 : 2_000;
+    if (state === 'ended') {
+      // Finish the user turn first, then handle the same child's report as a system turn.
+      await loop.dispatchMessage(user);
+      release();
+      await Promise.all(loop.subagents.runningTasks.values());
+      expect(bus.inboundSize).toBe(1);
+      const notice = await bus.consumeInbound();
+      expect(notice.metadata.originMessageId).toBe(requestID);
+      responses.push(close);
+      await loop.dispatchMessage(notice);
+      expect(execute).toHaveBeenCalledOnce();
+      await expect(execute.mock.results[0].value).rejects.toThrow('current interactive desktop chat');
+      expect(send).not.toHaveBeenCalled();
+      return;
+    }
+    responses.push(close);
+    const waiting = vi.spyOn(loop as any, 'waitForPendingMessage');
+    const running = loop.run();
+    try {
+      await bus.publishInbound(user);
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalled(), { timeout: 5_000 });
+      const stopping = state === 'stopped' ? loop.cancelActiveTasks(user.sessionKey) : null;
+      release();
+      if (stopping) {
+        expect(await stopping).toBeGreaterThan(0);
+        await vi.waitFor(() => expect(loop.isSessionBusy(user.sessionKey)).toBe(false));
+        expect(send).not.toHaveBeenCalled();
+        return;
+      }
+      await vi.waitFor(() => expect(!loop.isSessionBusy(user.sessionKey)).toBe(true), { timeout: 5_000 });
+      expect(await waiting.mock.results[0].value).toMatchObject({ senderId: 'subagent',
+        metadata: { injectedEvent: 'subagentResult', originMessageId: requestID } });
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionKey: user.sessionKey }),
+        'cdpWrite', { targetBrowser: 'edge', method: 'Page.close' }, expect.any(AbortSignal));
+    } finally {
+      release();
+      loop.stop();
+      await running;
+    }
+  });
+
   it('retains accepted /goal authorization through scheduled continuations and still asks for app access', async () => {
     const f = fixture();
     const continuation = await f.startGoal();
