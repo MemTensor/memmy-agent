@@ -332,7 +332,7 @@ describe("scheduled task management", () => {
     await request(save(null, { attachments: [{ ...attachments[0], reference: cron.storePath }] }), 422);
   });
 
-  it("round-trips an isolated session through AgentLoop admission and the real outbound channel", async () => {
+  function scheduleLoop() {
     const loop = new AgentLoop({
       bus, sessionManager: sessions, workspace: root, cronService: cron, model: "test-model",
       config: new Config({ memmyMemory: { enabled: false } }),
@@ -340,6 +340,42 @@ describe("scheduled task management", () => {
     });
     loop.initializeRuntimeTools = vi.fn(async () => undefined);
     channel.modelSelectionResolver = input => loop.resolveTurnModelSelection(input);
+    channel.stopCurrentTurn = (key, turnId) => loop.stopCurrentTurn(key, turnId);
+    return loop;
+  }
+
+  it("stops only the admitted AgentLoop turn and records cancellation after end", async () => {
+    const loop = scheduleLoop();
+    let signal: AbortSignal | undefined;
+    loop.runner.run = vi.fn(async spec => {
+      signal = spec.abortSignal;
+      await new Promise<void>(resolve => signal!.addEventListener("abort", () => resolve(), { once: true }));
+      return new AgentRunResult({ messages: spec.initialMessages, stopReason: "cancelled" });
+    });
+    const running = loop.run();
+    try {
+      const [job] = await request(save(null));
+      const started = await snapshot({ action: "run", target: target(job) });
+      await vi.waitFor(() => expect(signal).toBeDefined());
+      const [paused] = await request(batch("pause", started.jobs[0]));
+      expect(signal?.aborted).toBe(false);
+      const result = await snapshot(batch("end", paused));
+      expect(result.cancellationFailures ?? []).toEqual([]);
+      expect(signal?.aborted).toBe(true);
+      await vi.waitFor(async () => {
+        while (bus.outboundSize) await channel.send(await bus.consumeOutbound());
+        const { jobs, runs } = await snapshot();
+        expect(runs[0]).toMatchObject({ status: "cancelled", engineRunId: started.runs[0].engineRunId });
+        expect(jobs[0]).toMatchObject({ status: "ended", runningCount: 0 });
+      });
+    } finally {
+      loop.stop();
+      await running;
+    }
+  }, 10000);
+
+  it("round-trips an isolated session through AgentLoop admission and the real outbound channel", async () => {
+    const loop = scheduleLoop();
     const log: string[] = [];
     loop.runner.run = vi.fn(async spec => {
       const job = (await snapshot()).runs[0];

@@ -1044,7 +1044,9 @@ export class WebSocketChannel extends BaseChannel {
             if (!this.stopCurrentTurn || !await this.stopCurrentTurn(handle.sessionKey, handle.turnId)) {
               throw new Error("The engine session for this execution was not found. Check its state in the conversation.");
             }
-            return null;
+            // stopCurrentTurn waits for the exact dispatch to settle. Its trailing
+            // idle event alone cannot distinguish cancellation from completion.
+            return { sessionId: handle.sessionId, turnId: handle.turnId, phase: "cancel", summary: null };
           },
         },
         recover: (key, turnId) => {
@@ -1173,6 +1175,7 @@ export class WebSocketChannel extends BaseChannel {
     try {
       await this.handleMessage({
         senderId: "cron", chatId, sessionKey, content: text, media, isDm: false, turnAdmission: "queue",
+        turnSource: { kind: "gui", channel: "websocket" },
         metadata: {
           webui: true, automatedCreditUsage: true, callSource: "cron", scheduleRunId: request.runId,
           client_request_id: turnId, turn_id: turnId, message_id: turnId,
