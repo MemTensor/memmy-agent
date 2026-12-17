@@ -14,6 +14,13 @@ export function isNewSessionCommand(text: string): boolean {
   return /^\/new(?:@\S+)?$/iu.test(text.trim());
 }
 
+const recipientSchema = z.object({
+  chatId: z.string().min(1),
+  threadKey: z.string().optional(),
+  metadata: z.record(z.string(), z.unknown()),
+});
+type Recipient = z.infer<typeof recipientSchema>;
+
 const bindingSchema = z.object({
   sessionId: z.string().min(1),
   lastInboundAt: z.number().finite().optional(),
@@ -22,6 +29,7 @@ const bindingSchema = z.object({
 type Binding = z.infer<typeof bindingSchema>;
 
 export class ImSessionRouter {
+  readonly #recipients = new Map<string, Recipient>();
   readonly #routes = new Map<string, Binding>();
   readonly #inFlight = new Map<string, Promise<InboundMessage | null>>();
   #loaded = false;
@@ -32,19 +40,19 @@ export class ImSessionRouter {
     this.#file = path.join(sessions.root, "im-channels", "routes.local.bin");
   }
 
-  // Never infer the recipient from a group or choose between multiple private chats.
   scheduleRecipient(provider: string): string | null {
+    return this.scheduleRoute(provider)?.chatId ?? null;
+  }
+
+  // Kept independently of the active session, including after /new or idle expiry.
+  scheduleRoute(provider: string): Recipient | null {
     this.#load();
     const account = this.accountId();
     if (!account) return null;
     const prefix = `${account}\u0000${provider}\u0000`;
-    const recipients = new Set<string>();
-    for (const [key, binding] of this.#routes) {
-      if (binding.direct && key.startsWith(prefix) && this.#isLive(binding.sessionId)) {
-        recipients.add(key.slice(prefix.length).split("\u0000")[0]);
-      }
-    }
-    return recipients.size === 1 ? [...recipients][0] : null;
+    const recipients = [...this.#recipients].filter(([key]) => key.startsWith(prefix));
+    // An ambiguous private recipient must never be guessed from a group message.
+    return recipients.length === 1 ? recipients[0][1] : null;
   }
 
   route(message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>, direct?: boolean): Promise<InboundMessage | null> {
@@ -78,6 +86,14 @@ export class ImSessionRouter {
         this.#routes.delete(legacyKey);
       }
     }
+    if (direct && accountId) {
+      const [provider, chatId, threadKey] = legacyKey.split("\u0000");
+      const metadata = Object.fromEntries(["botId", "robotCode", "sessionWebhook", "conversationType", "chatType", "threadKey"]
+        .filter(field => message.metadata[field] != null).map(field => [field, message.metadata[field]]));
+      this.#recipients.set(`${accountId}\u0000${provider}\u0000${chatId}`, {
+        chatId, threadKey: String(message.metadata.threadKey ?? threadKey ?? "") || undefined, metadata,
+      });
+    }
     const resetSession = isNewSessionCommand(message.content) && !message.media.length;
     const now = this.#now();
     if (resetSession) {
@@ -105,15 +121,29 @@ export class ImSessionRouter {
     if (this.#loaded) return;
     if (existsSync(this.#file)) {
       const value = createLocalCredentialEncryption(this.sessions.root).decryptString(readFileSync(this.#file));
-      const routes = z.record(z.string(), bindingSchema).parse(JSON.parse(value));
-      for (const [key, binding] of Object.entries(routes)) this.#routes.set(key, binding);
+      const data = JSON.parse(value);
+      const routes = z.record(z.string(), bindingSchema).parse(data.version === 2 ? data.routes : data);
+      if (data.version === 2) {
+        const recipients = z.record(z.string(), recipientSchema).parse(data.recipients);
+        for (const [key, recipient] of Object.entries(recipients)) this.#recipients.set(key, recipient);
+      }
+      for (const [key, binding] of Object.entries(routes)) {
+        this.#routes.set(key, binding);
+        if (data.version === 2 || !binding.direct || !this.#isLive(binding.sessionId)) continue;
+        const [owner, provider, chatId, threadKey] = key.split("\u0000");
+        if (owner && provider && chatId && threadKey !== undefined) {
+          this.#recipients.set([owner, provider, chatId].join("\u0000"), { chatId, threadKey: threadKey || undefined, metadata: {} });
+        }
+      }
     }
     this.#loaded = true;
   }
 
   #save(): void {
     mkdirSync(path.dirname(this.#file), { recursive: true, mode: 0o700 });
-    const encrypted = createLocalCredentialEncryption(this.sessions.root).encryptString(JSON.stringify(Object.fromEntries(this.#routes)));
+    const encrypted = createLocalCredentialEncryption(this.sessions.root).encryptString(JSON.stringify({
+      version: 2, routes: Object.fromEntries(this.#routes), recipients: Object.fromEntries(this.#recipients),
+    }));
     const temporary = `${this.#file}.${randomUUID()}.tmp`;
     try {
       writeFileSync(temporary, encrypted, { mode: 0o600 });

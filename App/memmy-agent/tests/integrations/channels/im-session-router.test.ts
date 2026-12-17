@@ -47,6 +47,13 @@ describe("IM session policy", () => {
     expect(scoped.scheduleRecipient("telegram")).toBeNull();
   });
 
+  it("persists the owner's private thread separately from the current session across /new", async () => {
+    const create = () => new ImSessionRouter(sessions, () => clock, undefined, () => "account");
+    const scoped = create();
+    await scoped.route(inbound("/new", { message_thread_id: 42, botId: "bot", message_id: "temporary" }), reply, true);
+    expect(create().scheduleRoute("telegram")).toEqual({ chatId: "chat", threadKey: "42", metadata: { botId: "bot" } });
+  });
+
   // Same boundaries as main im-agent-router.test.ts: the clock measures inbound gaps, not model completion.
   it("continues within 60 minutes and starts a new Session after a 60-minute gap", async () => {
     const first = (await router.route(inbound("one"), reply))!;
@@ -171,7 +178,7 @@ describe("IM session policy", () => {
     const first = (await router.route(inbound(), reply))!;
     const file = path.join(sessions.root, "im-channels", "routes.local.bin");
     const encryption = createLocalCredentialEncryption(sessions.root);
-    const saved = JSON.parse(encryption.decryptString(readFileSync(file)));
+    const saved = JSON.parse(encryption.decryptString(readFileSync(file))).routes;
     for (const binding of Object.values(saved) as any[]) delete binding.lastInboundAt;
     writeFileSync(file, encryption.encryptString(JSON.stringify(saved)));
     clock += 2 * IM_SESSION_IDLE_MS;
