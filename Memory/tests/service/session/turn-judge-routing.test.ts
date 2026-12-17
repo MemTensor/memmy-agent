@@ -463,6 +463,76 @@ describe("turn.judge.v2 routing (switch on)", () => {
     expect(confirmation.blocked_reason).toBe("dependency_failed");
   });
 
+  it.each([
+    ["pending", "积分不足"], ["failed", "积分不足"],
+    ["pending", "积分暂被其他调用占用"], ["failed", "积分暂被其他调用占用"]
+  ])("recovers a %s legacy selection after %s without repeating the judgment", async (status, reason) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { llm, judgeCalls } = createTurnJudgeLlm();
+    const model = vi.spyOn(llm, "completeJson");
+    const selections = () => model.mock.calls.filter(([, options]) => options.operation === "episode.select.v1");
+    const { service, db } = createTestService({ llm, config: turnJudgeConfig() });
+    const session = openSession(service, "historical-selection");
+    const turn = await service.completeTurn("a", { sessionId: session.sessionId, query: "修复旧版任务", answer: "收到" });
+    const selection = jobsOf(db, "episode_assignment")[0]!;
+    db.db.prepare("UPDATE evolution_jobs SET status='dead_letter',last_error=? WHERE id=?").run("40000 " + reason, selection.id);
+    await settle(service);
+    expect(judgeCalls).toHaveLength(1);
+    if (status === "failed") {
+      db.db.prepare(`UPDATE raw_turns SET message_payload_json=json_set(message_payload_json,
+        '$.episode_assignment.status','failed','$.episode_assignment.failedJobId',?) WHERE id=?`).run(selection.id, turn.rawTurnId);
+      db.db.prepare("UPDATE evolution_jobs SET blocked_reason='dependency_failed' WHERE job_type='episode_finalize'").run();
+    }
+    let ready = false;
+    service["workerRunner"]["deps"].canResumeCredits = async () => ready;
+    service.reconcileWorkerStartup();
+    vi.setSystemTime(Date.now() + 15_000);
+    service.reconcileWorkerStartup();
+    const { source, profileId, userId } = session;
+    expect(service.retryMemoryProcessing(turn.l1MemoryId, { namespace: { source, profileId, userId } }).accepted).toBe(false);
+    await settle(service);
+    expect(selections()).toHaveLength(0);
+    expect(jobsOf(db, "episode_finalize")[0]?.lease_count).toBe(0);
+    ready = true;
+    vi.setSystemTime(Date.now() + 31_000);
+    await settle(service, 8);
+    service.reconcileWorkerStartup();
+    await settle(service);
+    expect(selections()).toHaveLength(1);
+    expect(judgeCalls).toHaveLength(1);
+    expect(rawTurnPayload(db, turn.rawTurnId).episode_assignment.status).toBe("assigned");
+    expect(episodeOf(db, turn.rawTurnId)).toBeTruthy();
+    expect(jobsOf(db, "episode_finalize")).toMatchObject([{ status: "succeeded", lease_count: 1 }]);
+    expect(service["repos"].runtime.getJob(selection.id)).toMatchObject({ status: "dead_letter", lastError: "40000 " + reason });
+  });
+
+  it.each(["wrong failure", "newer failure", "wrong owner", "stale turn", "already selected", "superseded", "deleted", "redacted"])(
+    "skips a historical credit failure when the selection no longer matches (%s)", async reason => {
+      const { llm } = createTurnJudgeLlm();
+      const { service, db } = createTestService({ llm, config: turnJudgeConfig() });
+      const session = openSession(service, "stale-selection");
+      const turn = await service.completeTurn("a", { sessionId: session.sessionId, query: "旧的判断", answer: "收到" });
+      const [selection] = jobsOf(db, "episode_assignment");
+      db.db.prepare("UPDATE evolution_jobs SET status='dead_letter', last_error='积分不足' WHERE id=?").run(selection!.id);
+      const stale = service["repos"].runtime.getJob(selection!.id)!;
+      if (reason === "newer failure") {
+        service["repos"].runtime.enqueueJob({ ...stale, id: "newer", lastError: "平台调用结果待核实" });
+      }
+      if (reason === "wrong owner") db.db.prepare("UPDATE evolution_jobs SET user_id='another' WHERE id=?").run(stale.id);
+      if (reason === "stale turn") db.db.prepare("UPDATE raw_turns SET created_at='2020-01-01' WHERE id=?").run(turn.rawTurnId);
+      if (reason === "deleted") db.db.prepare("UPDATE raw_turns SET deleted_at=? WHERE id=?").run(stale.createdAt, turn.rawTurnId);
+      if (reason === "redacted") db.db.prepare("UPDATE raw_turns SET redacted_at=? WHERE id=?").run(stale.createdAt, turn.rawTurnId);
+      if (reason === "superseded") db.db.prepare(`UPDATE raw_turns SET message_payload_json=json_set(message_payload_json,
+        '$.episode_assignment.generation','new') WHERE id=?`).run(turn.rawTurnId);
+      if (reason === "already selected") db.db.prepare(`UPDATE raw_turns SET message_payload_json=json_set(message_payload_json,
+        '$.episode_assignment.selection',json('{}')) WHERE id=?`).run(turn.rawTurnId);
+      if (reason === "wrong failure") db.db.prepare(`UPDATE raw_turns SET message_payload_json=json_set(message_payload_json,
+        '$.episode_assignment.status','failed','$.episode_assignment.failedJobId','another') WHERE id=?`).run(turn.rawTurnId);
+      service.reconcileWorkerStartup();
+      service.reconcileWorkerStartup();
+      expect(jobsOf(db, "episode_assignment").every(job => job.status === "dead_letter")).toBe(true);
+    });
+
   it("pauses legacy insufficient-credit extraction and resumes it before later turns", async () => {
     const { llm, judgeCalls } = createTurnJudgeLlm();
     const { service, db } = createTestService({ llm, config: turnJudgeConfig() });

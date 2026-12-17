@@ -3,6 +3,7 @@ import type { EvolutionJobRecord, Repositories } from "../../storage/repositorie
 import { isRecord } from "../../utils/json.js";
 import type { EnqueueWorkerJobInput } from "../embedding/embedding-job-processor.js";
 import { rawTurnIdFromMemory } from "../evolution/trace-meta-with-source.js";
+import { memoryNeedsImportSummary, summaryProcessingJobType } from "../import/import-job-processor.js";
 import { isComputerHistoryObservation, observationMemoryState } from "../observation-memory-state.js";
 import { processingJobMatchesMemory } from "./job-handlers.js";
 
@@ -29,7 +30,7 @@ export class DependencyRecovery {
         AND id > ? ORDER BY id LIMIT ?`, id => {
       const confirmation = repos.runtime.getJob(id);
       if (!confirmation) return;
-      if (confirmation.status === "dead_letter") return this.settle(confirmation, at);
+      if (confirmation.status === "dead_letter") return this.settle(confirmation, at, true);
       const rawId = confirmation.payload.rawTurnId;
       if (typeof rawId !== "string") return;
       const turn = repos.runtime.getRawTurn(rawId);
@@ -64,18 +65,36 @@ export class DependencyRecovery {
     }
   }
 
-  settle(job: EvolutionJobRecord, at: string): void {
+  settle(job: EvolutionJobRecord, at: string, recoverLegacyCredit = false): void {
     if (job.status !== "dead_letter" && job.status !== "succeeded") return;
     const { repos } = this.deps;
     const rawId = job.payload.rawTurnId;
     if (typeof rawId !== "string") return;
     const turn = repos.runtime.getRawTurn(rawId);
     const state = turn?.messagePayload?.episode_assignment;
-    if (!turn || turn.deletedAt || turn.redactedAt || !isRecord(state) || !state.generation
+    if (!turn || turn.deletedAt || turn.redactedAt || turn.userId !== job.userId || !isRecord(state) || !state.generation
         || job.sessionId !== turn.sessionId || (job.payload.turnAt && job.payload.turnAt !== turn.createdAt)) return;
     if (job.jobType === "episode_assignment" || job.jobType === "episode_finalize") {
-      if (job.status !== "dead_letter" || state.generation !== job.payload.generation ||
-          state.status === "assigned" || state.status === "failed" || (job.jobType === "episode_assignment" && state.selection)) return;
+      if (job.status !== "dead_letter" || state.generation !== job.payload.generation || state.status === "assigned") return;
+      if (job.jobType === "episode_assignment") {
+        if (state.selection) return;
+        const code = recoverLegacyCredit && creditFailure(job.blockedReason, job.lastError);
+        if (!job.blockedReason && (code === "PAUSED_CREDIT" || code === "CREDIT_BALANCE_RESERVED")) {
+          // Older releases left the turn pending. An intervening startup may
+          // already have failed it and blocked its confirmation.
+          if ((state.status !== "pending" && state.status !== "failed") || (state.failedJobId && state.failedJobId !== job.id)) return;
+          const key = `episode_assignment:${rawId}:${state.generation}`;
+          if ((job.dedupeKey && job.dedupeKey !== key) || repos.runtime.getActiveJobByDedupeKey(key)) return;
+          if (repos.runtime.hasLaterAssignment(job)) return;
+          this.enqueueCreditRetry(job, code, at, key);
+          if (state.status === "failed" && !state.failedJobId) {
+            repos.runtime.updateRawTurn({ ...turn, messagePayload: { ...turn.messagePayload,
+              episode_assignment: { ...state, failedJobId: job.id } } });
+          }
+          return;
+        }
+      }
+      if (state.status === "failed") return;
       if (job.jobType === "episode_assignment") repos.runtime.setConfirmationBlocked(rawId, String(state.generation), true, at);
       repos.runtime.updateRawTurn({ ...turn, messagePayload: { ...turn.messagePayload,
         episode_assignment: { ...state, status: "failed", failedJobId: job.id } } });
@@ -123,12 +142,15 @@ export class DependencyRecovery {
     const processing = repos.processing.get(id);
     if (processing?.state !== "failed" || processing.errorCode !== "invalid_model_request" || processing.stage !== "summary") return;
     const memory = repos.memories.getWithoutVectors(id);
-    if (!memory || (memory.status !== "resolving" && memory.status !== "activated") || !memory.memoryValue.trim()) return;
-    const observation = isComputerHistoryObservation(memory);
-    const type = observation ? "observation_extract" : "trace_summary";
+    if (!memory || memory.deletedAt || (memory.status !== "resolving" && memory.status !== "activated") || !memory.memoryValue.trim()) return;
+    const type = summaryProcessingJobType(memory);
     const old = repos.runtime.latestJobForTarget(id, type);
-    if (!old || old.status !== "dead_letter" || !old.payload.contentHash || !processingJobMatchesMemory(old, memory)
-      || repos.runtime.getPendingJob(id, type) || (processing.activeJobId && processing.activeJobId !== old.id)) return;
+    if (!old || old.userId !== memory.userId || old.status !== "dead_letter"
+      || typeof old.payload.contentHash !== "string" || !old.payload.contentHash || !processingJobMatchesMemory(old, memory)
+      || (processing.activeJobId && processing.activeJobId !== old.id)) return;
+    // A failed job with a future retry is still live, even if created before the dead letter.
+    if (repos.db.prepare(`SELECT 1 FROM evolution_jobs WHERE target_memory_id=? AND job_type=?
+      AND status IN ('queued','leased','failed') LIMIT 1`).get(id, type)) return;
     const code = creditFailure(old.lastError, processing.errorMessage);
     if (old.blockedReason === "credit_uncertain" || code === "CREDIT_CALL_UNCERTAIN") {
       // Scan recovery also consults this field. Keep both original error texts.
@@ -136,8 +158,10 @@ export class DependencyRecovery {
       return;
     }
     if (!code || old.blockedReason) return;
-    if (observation) {
-      if (memory.status !== "activated" || !old.payload.observationGeneration || observationMemoryState(memory)?.status !== "pending") return;
+    if (type === "import_summary") {
+      if (!memoryNeedsImportSummary(memory)) return;
+    } else if (type === "observation_extract") {
+      if (!isComputerHistoryObservation(memory) || memory.status !== "activated" || !old.payload.observationGeneration || observationMemoryState(memory)?.status !== "pending") return;
     } else {
       const rawId = rawTurnIdFromMemory(memory);
       const raw = rawId && repos.runtime.getRawTurn(rawId);
@@ -147,16 +171,22 @@ export class DependencyRecovery {
       const state = raw.messagePayload?.episode_assignment;
       if (old.payload.assignmentGeneration && (!isRecord(state) || state.generation !== old.payload.assignmentGeneration)) return;
     }
+    const job = this.enqueueCreditRetry(old, code, at);
     const paused = code === "PAUSED_CREDIT";
-    const runAfter = paused ? "9999-12-31T00:00:00.000Z" : new Date(Date.parse(at) + 30_000).toISOString();
-    // Create one successor, preserving the dead letter and its error verbatim.
-    const job = this.deps.enqueueJob({ jobType: type, userId: old.userId, sessionId: old.sessionId, episodeId: old.episodeId,
-      targetMemoryId: id, createdAt: at, maxAttempts: old.maxAttempts,
-      payload: { ...old.payload, previousJobId: old.id, runAfter, ...(paused ? { creditState: code } : {}) } });
-    repos.db.prepare(`UPDATE evolution_jobs SET available_at=?, blocked_reason=?, last_error=? WHERE id=? AND status='queued'`)
-      .run(runAfter, paused ? "credits" : null, code, job.id);
     repos.processing.save({ ...processing, state: "summary_pending", activeJobId: job.id, retryAction: "retry",
       errorCode: paused ? code : null, errorMessage: paused ? processing.errorMessage : null,
       attemptCount: 0, failedAt: null, updatedAt: at });
+  }
+
+  /** Preserve the original failure and let the normal worker resume the successor. */
+  private enqueueCreditRetry(old: EvolutionJobRecord, code: "PAUSED_CREDIT" | "CREDIT_BALANCE_RESERVED", at: string, dedupeKey?: string) {
+    const paused = code === "PAUSED_CREDIT";
+    const runAfter = paused ? "9999-12-31T00:00:00.000Z" : new Date(Date.parse(at) + 30_000).toISOString();
+    const job = this.deps.enqueueJob({ jobType: old.jobType, userId: old.userId, sessionId: old.sessionId, episodeId: old.episodeId,
+      targetMemoryId: old.targetMemoryId, dedupeKey, createdAt: at, maxAttempts: old.maxAttempts,
+      payload: { ...old.payload, previousJobId: old.id, runAfter, ...(paused ? { creditState: code } : {}) } });
+    this.deps.repos.db.prepare(`UPDATE evolution_jobs SET available_at=?, blocked_reason=?, last_error=? WHERE id=? AND status='queued'`)
+      .run(runAfter, paused ? "credits" : null, code, job.id);
+    return job;
   }
 }

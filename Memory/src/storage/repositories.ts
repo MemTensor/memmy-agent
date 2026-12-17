@@ -5379,6 +5379,16 @@ export class RuntimeRepository {
     })();
   }
 
+  /** A replacement can itself have terminated without ever saving a selection.
+   * Restrict the indexed search to jobs inserted after this one, including ties in created_at. */
+  hasLaterAssignment(job: EvolutionJobRecord): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM evolution_jobs
+      WHERE target_memory_id IS NULL AND job_type='episode_assignment'
+        AND rowid > (SELECT rowid FROM evolution_jobs WHERE id=?) AND session_id=?
+        AND json_extract(payload_json,'$.rawTurnId')=? AND json_extract(payload_json,'$.generation')=?
+      LIMIT 1`).get(job.id, job.sessionId, job.payload.rawTurnId, job.payload.generation));
+  }
+
   setConfirmationBlocked(rawId: string, generation: string, blocked: boolean, at: string): void {
     this.db.prepare(`UPDATE evolution_jobs SET blocked_reason=?, updated_at=?
       WHERE job_type='episode_finalize' AND dedupe_key=? AND status='queued'
