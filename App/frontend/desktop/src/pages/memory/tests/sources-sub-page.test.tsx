@@ -193,8 +193,8 @@ describe("SourcesSubPage", () => {
     const source = readFileSync(resolve(__dirname, "..", "..", "memory-sources-page.tsx"), "utf8");
 
     expect(source).toContain("dispatch(appActions.agentSourcesRefreshed([");
-    expect(source).toContain(".listSources()");
-    expect(source).toContain("if (active) dispatch(appActions.agentSourcesRefreshed(sources));");
+    expect(source).toContain(".listSources({ signal: controller.signal, requireMemory: true })");
+    expect(source).toContain("if (!controller.signal.aborted) dispatch(appActions.agentSourcesRefreshed(sources));");
   });
 
   it("未知 Agent 首次接入任务始终使用英文 Prompt", () => {

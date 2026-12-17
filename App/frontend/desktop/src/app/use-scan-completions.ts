@@ -33,12 +33,18 @@ export function useScanCompletions(client: Pick<AgentSourceClient, "listSources"
       handled.current.add(key);
       trackAgentSourceScanOutcome({ ...completion, succeeded: completion.succeeded ?? true });
       clearMemoryPanelCache();
+      const generation = state.scanStateSyncGeneration;
       const stillCurrent = () => {
         const stamp = latest.current.state.scanStamp;
-        return mounted.current && (!stamp?.jobId || agentSourceScanExecutionKey({ ...stamp, jobId: stamp.jobId }) === key);
+        return mounted.current && latest.current.state.scanStateSyncGeneration === generation && (!stamp?.jobId || agentSourceScanExecutionKey({ ...stamp, jobId: stamp.jobId }) === key);
       };
       if (completion.succeeded === false) dispatch(appActions.agentSourcesFailed(latest.current.translate("memory.scanFailed")));
-      void client.listSources().then((sources) => {
+      if (state.sourcesStatus === "pending" || state.sourcesStatus === "stale") {
+        // The outstanding list may predate this completion. Replace it with a fresh read.
+        dispatch(appActions.agentSourcesRefreshRequested());
+        continue;
+      }
+      void client.listSources({ requireMemory: true }).then((sources) => {
         if (!stillCurrent()) return;
         dispatch(appActions.agentSourcesRefreshed(sources));
         if (completion.succeeded === false && stillCurrent()) {
@@ -46,7 +52,9 @@ export function useScanCompletions(client: Pick<AgentSourceClient, "listSources"
           dispatch(appActions.agentSourcesFailed(error ?? latest.current.translate("memory.scanFailed")));
         }
       }).catch((error) => {
-        if (stillCurrent()) dispatch(appActions.agentSourcesFailed(formatAgentSourceScanRequestError(error, undefined, latest.current.translate)));
+        if (!stillCurrent()) return;
+        dispatch(appActions.agentSourcesRefreshRequested());
+        dispatch(appActions.agentSourcesFailed(formatAgentSourceScanRequestError(error, undefined, latest.current.translate)));
       });
     }
   }, [client, state.recentScanCompletions, dispatch]);

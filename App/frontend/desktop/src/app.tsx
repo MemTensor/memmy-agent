@@ -8,6 +8,7 @@ import { rememberPublishedMemoryBudget } from "./components/memory-token-budget-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { setAnalyticsUserId, setAnalyticsUserMode } from "./analytics/analytics-context.js";
 import { trackCloudAnalyticsEvent } from "./analytics/cloud-analytics.js";
+import { useAgentSourceSync } from "./app/use-agent-source-sync.js";
 import { useScanCompletions } from "./app/use-scan-completions.js";
 import { useAnalytics } from "./analytics/use-analytics.js";
 import { buildInvitationToastEvent } from "./app/invitation-analytics.js";
@@ -78,8 +79,6 @@ export function App() {
 /** Runs runtime app. */
 function RuntimeApp() {
   const { state, dispatch } = useAppState();
-  const scanStateRef = useRef(state.agentSources);
-  scanStateRef.current = state.agentSources;
   const { clients, setClients } = useApiClients();
   const { receive: receivePluginEvent, reconcilePendingCalls } = usePluginUi();
   useComputerHistoryTrayIndicator(clients?.memmyAgent ?? null);
@@ -92,14 +91,10 @@ function RuntimeApp() {
   const { t } = useTranslation();
   const translationRef = useRef(t);
   const agentStateRef = useRef(state.agent);
-  const isScanningRef = useRef(false);
-  const scanUnavailableRef = useRef(false);
   const rendererReadyReportedRef = useRef(false);
   const [bootKey, setBootKey] = useState(0);
   translationRef.current = t;
   agentStateRef.current = state.agent;
-  isScanningRef.current = state.agentSources.isScanning;
-  scanUnavailableRef.current = Boolean(state.agentSources.scanUnavailable);
   const taskStateCoordinator = useMemo(() => (
     clients?.memmyAgent
       ? createAgentTaskStateCoordinator(
@@ -112,6 +107,7 @@ function RuntimeApp() {
 
   const retry = useCallback(() => setBootKey((value) => value + 1), []);
 
+  const reconcileScan = useAgentSourceSync(clients?.agentSources ?? null);
   useScanCompletions(clients?.agentSources ?? null, state.agentSources, dispatch, t);
 
   useEffect(() => {
@@ -182,23 +178,9 @@ function RuntimeApp() {
     let isActive = true;
     function handleScanCompletion(
       completion: NonNullable<AgentSourceScanStatusResponse["completion"]>,
-      _client: ReturnType<typeof createAppClients>["agentSources"],
       scanResults?: ScanResult[]
     ) {
       if (isActive) dispatch(appActions.agentSourceScanCompleted({ ...completion, results: scanResults }));
-    }
-
-    async function reconcileAgentSourceScanStatus(agentSourceClient: ReturnType<typeof createAppClients>["agentSources"]) {
-      const requestGeneration = scanStateRef.current.scanRequestGeneration ?? 0;
-      try {
-        const status = await agentSourceClient.getScanStatus();
-        if (!isActive) return;
-        dispatch(appActions.agentSourceScanAvailability(status.unavailable ?? null));
-        if (status.unavailable) return;
-        dispatch(appActions.agentSourceScanStatusReceived(status, requestGeneration));
-      } catch {
-        // The next scanning heartbeat or reconnect will reconcile again.
-      }
     }
 
     /** Handles boot. */
@@ -225,11 +207,9 @@ function RuntimeApp() {
         const launchModeOverride = readLaunchModeOverride(typeof window === "undefined" ? undefined : window.location.search);
         const petIntent = readPetIntentOverride(typeof window === "undefined" ? undefined : window.location.search);
         const launchRouteOverride = readLaunchRouteOverride(typeof window === "undefined" ? undefined : window.location.search);
-        const [sources, accountSession, modelConfig, scanStatus] = await Promise.all([
-          clients.agentSources.listSources(),
+        const [accountSession, modelConfig] = await Promise.all([
           readAccountSession(clients.account),
-          clients.config.getModelConfig(),
-          clients.agentSources.getScanStatus()
+          clients.config.getModelConfig()
         ]);
         const effectiveBootstrap = reconcileInitialOnboarding({ bootstrap, accountSession });
         // The guidance completion mark is machine-level and lives only in localStorage, while the account's
@@ -293,15 +273,6 @@ function RuntimeApp() {
             usage_pct: Math.round((u.usedTokens / u.totalTokens) * 100)
           });
         }
-        dispatch(appActions.agentSourcesLoaded(sources));
-        dispatch(appActions.agentSourceScanAvailability(scanStatus.unavailable ?? null));
-        if (scanStatus.progress) {
-          dispatch(appActions.agentSourceScanProgressReceived(scanStatus.progress));
-        } else if (scanStatus.completion) {
-          handleScanCompletion(scanStatus.completion, clients.agentSources);
-        } else {
-          dispatch(appActions.agentSourceScanStatusReceived(scanStatus));
-        }
         if (accountSession.authenticated) {
           dispatch(appActions.accountUpdated({
             userId: accountSession.profile.userId,
@@ -323,13 +294,11 @@ function RuntimeApp() {
         events = createEventsConnection(runtimeConfig);
         events.addEventListener("app.connected", () => {
           dispatch(appActions.eventStatusChanged("connected"));
-          void reconcileAgentSourceScanStatus(clients.agentSources);
+          reconcileScan("connected");
         });
         events.addEventListener("app.heartbeat", () => {
           dispatch(appActions.eventStatusChanged("heartbeat"));
-          if (isScanningRef.current || scanUnavailableRef.current || scanStateRef.current.scanProgress || scanStateRef.current.scanControl) {
-            void reconcileAgentSourceScanStatus(clients.agentSources);
-          }
+          reconcileScan("heartbeat");
         });
         events.addEventListener("agent_source.scan_progress", (event) => {
           const parsed = parseSseEvent(event);
@@ -344,7 +313,7 @@ function RuntimeApp() {
           }
           const { results: scanResults, ...completion } = parsed.payload;
           const succeeded = completion.succeeded ?? scanResults.every((result) => (result.errorCount ?? result.errors.length) === 0 && result.errors.length === 0);
-          handleScanCompletion({ ...completion, succeeded, completedAt: parsed.timestamp }, clients.agentSources, scanResults);
+          handleScanCompletion({ ...completion, succeeded, completedAt: parsed.timestamp }, scanResults);
         });
         events.addEventListener("plugin.capability_event", (event) => {
           const parsed = parseSseEvent(event);
@@ -370,7 +339,7 @@ function RuntimeApp() {
       isActive = false;
       events?.close();
     };
-  }, [bootKey, dispatch, receivePluginEvent, reconcilePendingCalls, setClients]);
+  }, [bootKey, dispatch, receivePluginEvent, reconcilePendingCalls, reconcileScan, setClients]);
 
   return (
     <UpdateCoordinatorProvider>

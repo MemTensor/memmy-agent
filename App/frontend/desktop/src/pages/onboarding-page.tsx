@@ -95,6 +95,8 @@ export function OnboardingPage() {
   const guidanceCompleted = readGuidanceCompleted(typeof window === "undefined" ? undefined : window.localStorage);
   const firstEncounterReportPending = (onboarding?.firstEncounterReportStatus ?? "pending") === "pending";
   const effectiveGuidanceCompleted = guidanceCompleted && !firstEncounterReportPending;
+  const firstScanReady = state.agentSources.sourcesStatus === "ready" && Boolean(state.agentSources.scanStamp)
+    && !state.agentSources.scanUnavailable && !state.agentSources.scanStateSyncRequired;
   const shouldResumeFirstScan = Boolean(
     onboarding &&
     firstEncounterReportPending &&
@@ -156,7 +158,7 @@ export function OnboardingPage() {
   }, [activeFirstScanStep, clients, dispatch, firstReportPayload, onboarding?.scanPermission, track]);
 
   useEffect(() => {
-    if (!shouldResumeFirstScan || firstScanStep || !clients || hasResumedFirstScan.current) {
+    if (!firstScanReady || !shouldResumeFirstScan || firstScanStep || !clients || hasResumedFirstScan.current) {
       return;
     }
 
@@ -164,7 +166,7 @@ export function OnboardingPage() {
     void resumeFirstScan().catch((error) => {
       console.warn("resume first agent source scan failed", error);
     });
-  }, [clients, firstScanStep, shouldResumeFirstScan]);
+  }, [clients, firstScanReady, firstScanStep, shouldResumeFirstScan]);
 
   useEffect(() => {
     if (!shouldAdvancePastFirstReport || !clients) {
@@ -241,7 +243,7 @@ export function OnboardingPage() {
         } as const
       : { completed: false, currentStep: "scan_permission_required", scanPermission: permission } as const;
 
-    if (permissionSavingRef.current || !clients) return;
+    if (permissionSavingRef.current || !clients || (permission !== "none" && !firstScanReady)) return;
     permissionSavingRef.current = true;
     setPermissionSaving(true);
     setPermissionError(null);
@@ -413,7 +415,7 @@ export function OnboardingPage() {
   }
 
   async function startFirstScanWithAnimation() {
-    if (!clients || state.agentSources.memoryDataClearing || state.agentSources.scanStateSyncRequired) {
+    if (!clients || !firstScanReady || state.agentSources.memoryDataClearing) {
       return;
     }
 
@@ -423,12 +425,12 @@ export function OnboardingPage() {
   }
 
   async function startFirstScanInBackground() {
-    if (!clients || state.agentSources.memoryDataClearing || state.agentSources.scanStateSyncRequired) {
+    if (!clients || !firstScanReady || state.agentSources.memoryDataClearing) {
       return;
     }
 
     startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
-    if (hasStartedAgentSourceScan.current) {
+    if (hasStartedAgentSourceScan.current || state.agentSources.isScanning || state.agentSources.scanControl) {
       return;
     }
     hasStartedAgentSourceScan.current = true;
@@ -452,7 +454,7 @@ export function OnboardingPage() {
   }
 
   function completeFirstScan(agents: DiscoveredAgent[]) {
-    if (pluginConflictOpen || firstScanStep === "plugin_conflict" || firstScanStep === "checking_plugins") {
+    if (!firstScanReady || pluginConflictOpen || firstScanStep === "plugin_conflict" || firstScanStep === "checking_plugins") {
       return;
     }
 
@@ -878,7 +880,7 @@ export function OnboardingPage() {
               </button>
               <button
                 type="button"
-                disabled={permissionSaving}
+                disabled={permissionSaving || !firstScanReady}
                 onClick={() => void choosePermission("scan_only")}
                 className="flex-1 py-3 text-sm text-text-ink/70 bg-background-paper border border-border-stone rounded-btn hover:bg-canvas-oat/40 transition-colors cursor-pointer"
               >
@@ -886,7 +888,7 @@ export function OnboardingPage() {
               </button>
               <button
                 type="button"
-                disabled={permissionSaving}
+                disabled={permissionSaving || !firstScanReady}
                 onClick={() => void choosePermission("scan_and_write_skill")}
                 className="flex-1 py-3 text-sm text-white bg-action-sky rounded-btn hover:bg-action-sky-hover transition-colors font-semibold cursor-pointer shadow-md"
               >

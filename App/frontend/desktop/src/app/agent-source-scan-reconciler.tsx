@@ -41,7 +41,7 @@ export function AgentSourceScanReconciler() {
         dispatch(appActions.agentSourceScanAvailability(status.unavailable ?? null));
         if (status.unavailable) return;
         const sources = scanStateSyncReason === "clear"
-          ? await raceWithAbort(clients.agentSources.listSources())
+          ? await raceWithAbort(clients.agentSources.listSources({ signal: controller.signal, requireMemory: true }))
           : undefined;
         if (!active || controller.signal.aborted) return;
         dispatch(appActions.agentSourceScanStateSynchronized(scanStateSyncGeneration, status, sources));

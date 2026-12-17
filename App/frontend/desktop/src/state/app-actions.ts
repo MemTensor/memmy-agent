@@ -111,7 +111,9 @@ export type AppAction =
   | { type: "tokenUsage/updated"; tokenUsage: TokenUsageDto }
   | { type: "onboarding/updated"; onboarding: Partial<OnboardingStateDto> }
   | { type: "agentSources/loading" }
-  | { type: "agentSources/loaded"; sources: AgentSourceView[] }
+  | { type: "agentSources/refreshRequested" }
+  | { type: "agentSources/loaded"; sources: AgentSourceView[]; request?: { generation: number; revision: number } }
+  | { type: "agentSources/backgroundScanStatus"; status: AgentSourceScanStatusResponse; generation: number; requestGeneration: number }
   | { type: "agentSources/refreshed"; sources: AgentSourceView[] }
   | { type: "agentSources/error"; message: string }
   | { type: "agentSources/scanAvailability"; unavailable: AgentSourceScanUnavailable | null }
@@ -221,9 +223,16 @@ export const appActions = {
     return { type: "agentSources/loading" };
   },
 
-  /** Handles agent sources loaded. */
-  agentSourcesLoaded(sources: AgentSourceView[]): AppAction {
-    return { type: "agentSources/loaded", sources };
+  agentSourcesRefreshRequested(): AppAction {
+    return { type: "agentSources/refreshRequested" };
+  },
+
+  agentSourcesLoaded(sources: AgentSourceView[], request?: { generation: number; revision: number }): AppAction {
+    return { type: "agentSources/loaded", sources, request };
+  },
+
+  backgroundScanStatus(status: AgentSourceScanStatusResponse, generation: number, requestGeneration: number): AppAction {
+    return { type: "agentSources/backgroundScanStatus", status, generation, requestGeneration };
   },
 
   agentSourcesRefreshed(sources: AgentSourceView[]): AppAction {
