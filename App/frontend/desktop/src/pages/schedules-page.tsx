@@ -94,6 +94,28 @@ type BatchAction = "pause" | "resume" | "end" | "delete";
 
 export const SCHEDULE_LIST_PAGE_SIZE = 10;
 
+function errorMessage(error: unknown, fallback: string): string {
+  if (error instanceof MemmyAgentRequestError && error.code) return fallback;
+  return error instanceof Error && error.message ? redactErrorDiagnostics(error.message) : fallback;
+}
+
+function mutationErrorMessage(error: unknown, fallback: string, t: ScheduleTranslate): string {
+  if (!(error instanceof MemmyAgentRequestError)) return errorMessage(error, fallback);
+  switch (error.code) {
+    case "model_selection_unavailable":
+    case "engine_unavailable": return t("validationModel");
+    case "version_conflict": return t("versionConflict");
+    case "running": return t("taskRunning");
+    case "task_changed":
+    case "not_found":
+    case "idempotency_conflict": return t("jobsChanged");
+    case "invalid_schedule":
+    case "invalid": return t("invalidSchedule");
+    case "invalid_media": return t("attachmentUnsupported");
+    default: return errorMessage(error, fallback);
+  }
+}
+
 // The page submits user intent; every persisted schedule state comes back from the service.
 export function SchedulesPage() {
   const { t, language } = useScheduleTranslation();
@@ -157,8 +179,8 @@ export function SchedulesPage() {
     try {
       const snapshot = await scheduleClient.listScheduledTasks();
       if (generation === loadGeneration.current) showSnapshot(snapshot);
-    } catch {
-      if (generation === loadGeneration.current) setError(t("loadFailed"));
+    } catch (error) {
+      if (generation === loadGeneration.current) setError(errorMessage(error, t("loadFailed")));
     } finally {
       if (generation === loadGeneration.current) setLoading(false);
     }
@@ -359,11 +381,7 @@ export function SchedulesPage() {
       return result;
     } catch (error) {
       if (generation === scheduleClientGeneration.current) {
-        const code = error instanceof MemmyAgentRequestError ? error.code : null;
-        setError(code === "model_selection_unavailable" || code === "engine_unavailable" ? t("validationModel")
-          : ["task_changed", "version_conflict", "not_found", "running", "idempotency_conflict"].includes(code ?? "") ? t("jobsChanged")
-          : code === "invalid_schedule" || code === "invalid"
-          ? t("invalidSchedule") : code === "invalid_media" ? t("attachmentUnsupported") : fallback);
+        setError(mutationErrorMessage(error, fallback, t));
       }
       return null;
     } finally {
@@ -438,8 +456,8 @@ export function SchedulesPage() {
         ...current,
         attachments: [...current.attachments, ...uploaded.filter(file => !current.attachments.some(item => item.reference === file.reference))]
       }));
-    } catch {
-      setError(t("attachmentUploadFailed"));
+    } catch (error) {
+      setError(errorMessage(error, t("attachmentUploadFailed")));
     } finally {
       setUploading(false);
     }

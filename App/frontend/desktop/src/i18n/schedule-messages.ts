@@ -51,6 +51,8 @@ export const zhCNScheduleMessages = {
   saveRejected: "定时任务没有保存，请刷新后重试。",
   runAccepted: "已开始执行，当前状态：{status}。",
   runRejected: "这次执行没有开始。",
+  versionConflict: "任务版本已变化，请刷新后重试。",
+  taskRunning: "任务正在执行，请结束后再操作。",
   jobsChanged: "部分任务已变化，请刷新后重试。",
   batchConfirmed: "已{action} {count} 项。",
   batchConfirmedRetained:
@@ -356,6 +358,8 @@ export const enUSScheduleMessages: Record<ScheduleMessageKey, string> = {
   saveRejected: "The scheduled task was not saved. Refresh and try again.",
   runAccepted: "The run has started. Current status: {status}.",
   runRejected: "The run did not start.",
+  versionConflict: "The task has changed. Refresh and try again.",
+  taskRunning: "The task is running. Wait for it to finish and try again.",
   jobsChanged: "Some tasks changed. Refresh and try again.",
   batchConfirmed: "{action} applied to {count} tasks.",
   batchConfirmedRetained:
