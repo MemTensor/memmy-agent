@@ -62,7 +62,7 @@ describe("scheduled task management", () => {
       headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(input),
     });
     expect(response?.status, String(response?.body)).toBe(status);
-    return status === 200 ? ScheduledTaskListSchema.parse(JSON.parse(String(response?.body))) : { jobs: [], runs: [] };
+    return status === 200 ? ScheduledTaskListSchema.parse(JSON.parse(String(response?.body))) : { jobs: [], runs: [], cancellationFailures: undefined };
   }
 
   async function request(input?: unknown, status = 200) {
