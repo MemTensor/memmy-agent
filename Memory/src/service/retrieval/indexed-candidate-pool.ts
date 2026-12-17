@@ -57,6 +57,28 @@ interface IndexedCandidatePoolDependencies {
   memoryHasImportPipeline(memory: MemoryRow): boolean;
 }
 
+// A provider can finish after cancellation or after a synchronous route has
+// consumed the budget. A late vector never enters the scorer or a refill.
+async function waitForVector(
+  pending: Promise<number[] | undefined>, deadlineAt: number, signal?: AbortSignal
+): Promise<number[] | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  let stop!: () => void;
+  const stopped = new Promise<undefined>(resolve => {
+    stop = () => resolve(undefined);
+    if (signal?.aborted || Date.now() >= deadlineAt) return stop();
+    timer = setTimeout(stop, Math.ceil(deadlineAt - Date.now()));
+    signal?.addEventListener("abort", stop, {once: true});
+  });
+  try {
+    const vector = await Promise.race([pending, stopped]);
+    return !signal?.aborted && Date.now() < deadlineAt && vector?.length ? vector : undefined;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
 export class IndexedCandidatePool {
   constructor(private readonly deps: IndexedCandidatePoolDependencies) {}
 
@@ -89,6 +111,7 @@ export class IndexedCandidatePool {
     reads?: CandidateReads;
     compiledQuery: CompiledRetrievalQuery;
     queryVector?: number[];
+    pendingVector?: Promise<number[] | undefined>;
     layers: MemoryLayer[];
     tags?: string[];
     projectId?: string | null;
@@ -108,6 +131,7 @@ export class IndexedCandidatePool {
     memories: MemoryRow[];
     channelScoresByMemory: ReadonlyMap<string, SeededChannelScores>;
     diagnostics: RecallRouteDiagnostic[];
+    queryVector?: number[];
   }> {
     const diagnostics: RecallRouteDiagnostic[] = [];
     const usage = input.budget?.usage ?? {rows: 0, metadataRows: 0};
@@ -137,7 +161,10 @@ export class IndexedCandidatePool {
     const refill = async (filter: MemoryFilter, limit: number, channel: string,
       run: (filter: MemoryFilter, limit: number, onWindow: (ids: string[], more: boolean) => void) => MemorySearchIdHit[]) => {
       if (filter.memoryLayer !== "L1") {
-        try { return run(filter, limit, () => {}); }
+        try {
+          const hits = run(filter, limit, () => {});
+          return stopReason() ? [] : hits;
+        }
         catch { diagnostics.push({channel,rounds:1,rawHits:0,duplicateHits:0,unknownIdentityCount:0,metadataRows:0,uniqueCandidates:0,stopReason:"error"});return []; }
       }
       const routeStarted=Date.now();
@@ -160,7 +187,8 @@ export class IndexedCandidatePool {
           hits = run({...filter, excludedIds: [...excluded]}, size,
             (ids, more) => {window=ids; windowMore=more;});
         } catch {diagnostic.stopReason="error"; break;}
-        interactiveModelSignal()?.throwIfAborted();
+        const late = stopReason();
+        if (late) { diagnostic.stopReason = late; break; }
         diagnostic.rounds++;
         usage.rows += hits.length;
         diagnostic.rawHits += hits.length;
@@ -231,7 +259,10 @@ export class IndexedCandidatePool {
       diagnostic.durationMs=Date.now()-routeStarted;
       return [...accepted.values()].slice(0,limit);
     };
-    const queryVector = input.queryVector && input.queryVector.length > 0 ? input.queryVector : undefined;
+    let queryVector = input.queryVector?.length ? input.queryVector : undefined;
+    const ready = input.pendingVector && input.layers.length
+      ? waitForVector(input.pendingVector, work.deadlineAt, input.budget?.signal)
+      : undefined;
     const commonFilter: MemoryFilter = {
       status: ["activated", "resolving"],
       ...(input.tags?.length ? { tags: input.tags } : {})
@@ -261,42 +292,69 @@ export class IndexedCandidatePool {
         const vectorPool = this.retrievalVectorPoolSize(layer, input.config) + extraPool;
         const keywordPool = this.retrievalKeywordPoolSize(layer, input.config) + extraPool;
 
-        if (queryVector) {
-          if (layer === "L1") {
-            addRoute(async () => {
-              const tags = input.config.tagFilter === "off" ? [] : input.compiledQuery.tags;
-              const search = (field: "vec_summary" | "vec_action", anyOfTags?: string[]) =>
-                refill(filter, vectorPool, field, (scoped, limit, onWindow) =>
-                  this.deps.repos.memories.searchVectorIds(queryVector, field, scoped, limit, { anyOfTags, onWindow, windows: reads.windows, useIndex: reads.useIndex }));
-              if (!tags.length) return [...await search("vec_summary"), ...await search("vec_action")];
-              const tagged = [...await search("vec_summary", tags), ...await search("vec_action", tags)];
-              return tagged.length || input.config.tagFilter === "on" ? tagged : search("vec_summary");
-            });
-          } else {
-            addRoute(() => this.deps.repos.memories.searchVectorIds(queryVector, "vec", filter, vectorPool));
-          }
+        // Reserve the vector slot in the original order. Text routes can run
+        // immediately, while this slot waits for the shared network request.
+        if (queryVector || ready) {
+          const runVector = async () => {
+            const vector = ready ? await ready : queryVector;
+            const stop = stopReason();
+            if (stop && layer === "L1") {
+              for (const channel of ["vec_summary", "vec_action"]) {
+                diagnostics.push({channel, rounds:0, rawHits:0, duplicateHits:0, unknownIdentityCount:0,
+                  metadataRows:0, uniqueCandidates:0, stopReason:stop});
+              }
+            }
+            if (!vector || stop) return [];
+            queryVector = vector;
+            if (layer !== "L1") {
+              const hits = this.deps.repos.memories.searchVectorIds(vector, "vec", filter, vectorPool,
+                layer === "Skill" ? {skills: reads.skills} : {});
+              return stopReason() ? [] : hits;
+            }
+            const tags = input.config.tagFilter === "off" ? [] : input.compiledQuery.tags;
+            const search = (field: "vec_summary" | "vec_action", anyOfTags?: string[]) =>
+              refill(filter, vectorPool, field, (scoped, limit, onWindow) =>
+                this.deps.repos.memories.searchVectorIds(vector, field, scoped, limit, {
+                  anyOfTags, onWindow, windows: reads.windows, useIndex: reads.useIndex, useRouting: reads.useRouting
+                }));
+            if (!tags.length) return [...await search("vec_summary"), ...await search("vec_action")];
+            const tagged = [...await search("vec_summary", tags), ...await search("vec_action", tags)];
+            return tagged.length || input.config.tagFilter === "on" ? tagged : search("vec_summary");
+          };
+          // Always attach to the pending promise, even when a request is
+          // cancelled before the first microtask can run.
+          routeTasks.push(Promise.resolve().then(runVector));
         }
 
+        const keyword = (channel: string, terms: unknown, run: (scope: MemoryFilter, take: number) => MemorySearchIdHit[]) => {
+          if (layer !== "Skill") return addRoute(() => refill(filter, keywordPool, channel, run));
+          const key = JSON.stringify([filter, channel, terms]);
+          addRoute(() => refill(filter, keywordPool, channel, () =>
+            reads.skillRoute(key, keywordPool, take => run(filter, take))));
+        };
         if (input.compiledQuery.ftsMatch) {
-          addRoute(() => refill(filter, keywordPool, "fts", (scoped, limit) => this.deps.repos.memories.searchFtsIds(input.compiledQuery.ftsMatch, scoped, limit, layer === "L1", reads.useIndex)));
+          keyword("fts", input.compiledQuery.ftsMatch, (scoped, limit) =>
+            this.deps.repos.memories.searchFtsIds(input.compiledQuery.ftsMatch, scoped, limit, layer === "L1", reads.useIndex));
         }
         if (input.compiledQuery.patternTerms.length > 0) {
-          addRoute(() => refill(filter, keywordPool, "pattern", (scoped, limit) =>
-            this.deps.repos.memories.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill", reads.useIndex, reads.grams)));
+          keyword("pattern", input.compiledQuery.patternTerms, (scoped, limit) =>
+            this.deps.repos.memories.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill", reads.useIndex, reads.grams, reads.values));
         }
         if (layer === "Skill" && importedBodyTerms.length > 0) {
           // Both imported routes share actual coverage, so a time-ranked legacy
           // pattern hit cannot overwrite the body route's relevance evidence.
           if (input.compiledQuery.patternTerms.length > 0) {
-            addRoute(() => this.deps.repos.memories.searchImportedSkillPatternIds(importedBodyTerms, filter, keywordPool));
+            keyword("importedPattern", importedBodyTerms, (scoped, take) =>
+              this.deps.repos.memories.searchImportedSkillPatternIds(importedBodyTerms, scoped, take));
           }
-          addRoute(() => this.deps.repos.memories.searchImportedSkillBodyIds(importedBodyTerms, filter, keywordPool));
+          keyword("importedBody", importedBodyTerms, (scoped, take) =>
+            this.deps.repos.memories.searchImportedSkillBodyIds(importedBodyTerms, scoped, take));
         }
         if (layer === "L1" && input.compiledQuery.structuralFragments.length > 0) {
           // Exact identifiers and error signatures have their own shortlist before
           // the channel hits are merged by memory ID.
           addRoute(() => refill(filter, Math.max(input.config.tier2TopK, 10), "structural", (scoped, limit) =>
-            this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit, reads.useIndex, reads.grams)));
+            this.deps.repos.memories.searchStructuralIds(input.compiledQuery.structuralFragments, scoped, limit, reads.useIndex, reads.grams, reads.values)));
         }
       }
       return routeTasks;
@@ -305,7 +363,7 @@ export class IndexedCandidatePool {
     const routeTasks = collectRoutes(input.layers, 0);
     if (input.targetSkillId && input.layers.includes("Skill") && !stopReason()) {
       const target = this.deps.repos.memories.list(skillFilter, 1)[0];
-      if (target) routeTasks.push(Promise.resolve([{ id: target.id, score: 1, channel: "vec" }]));
+      if (target && !stopReason()) routeTasks.push(Promise.resolve([{ id: target.id, score: 1, channel: "vec" }]));
     }
     if (routeTasks.length === 0) {
       return { memories: [], channelScoresByMemory: new Map(), diagnostics };
@@ -357,7 +415,7 @@ export class IndexedCandidatePool {
       preferredUserId: input.userId,
       resolveSourceKey: reads.sources,
       channelScoresByMemory
-    }), diagnostics};
+    }), diagnostics, queryVector};
   }
 
   /**

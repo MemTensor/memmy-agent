@@ -402,6 +402,102 @@ describe("recall source groups and quota refill", () => {
     expect(repos.db.prepare("SELECT rowid,* FROM user_memories ORDER BY id").all()).toEqual(before);
   });
 
+  it("runs text routes during embedding and retains original score slots regardless of completion order", async () => {
+    const {repos, pool} = fixture();
+    repos.memories.insert(memory("match"));
+    const events: string[] = [];
+    const pattern = repos.memories.searchPatternIds.bind(repos.memories);
+    vi.spyOn(repos.memories, "searchPatternIds").mockImplementation((...args) => {
+      events.push("text");
+      return pattern(...args);
+    });
+    vi.spyOn(repos.memories, "searchVectorIds").mockImplementation((_vector, field) => {
+      events.push(field);
+      return [{id:"match", channel:field, score:0.6}];
+    });
+    let resolve!: (vector: number[]) => void;
+    const pendingVector = new Promise<number[]>(done => { resolve = done; });
+    const pending = pool.indexedRetrievalCandidatePool({...input(), pendingVector});
+    await Promise.resolve();
+    expect(events).toEqual(["text"]);
+    resolve([1,0]);
+    const overlapped = await pending;
+    expect(events).toEqual(["text","vec_summary","vec_action"]);
+    const reference = await pool.indexedRetrievalCandidatePool({...input(), queryVector:[1,0]});
+    expect(overlapped.memories).toEqual(reference.memories);
+    expect(overlapped.channelScoresByMemory).toEqual(reference.channelScoresByMemory);
+    expect(overlapped.queryVector).toEqual([1,0]);
+  });
+
+  it.each(["deadline", "cancel", "failed"] as const)("keeps completed text results and ignores a %s vector", async mode => {
+    const {repos, pool} = fixture();
+    repos.memories.insert(memory("match"));
+    const vectors = vi.spyOn(repos.memories, "searchVectorIds");
+    const controller = new AbortController();
+    vi.useFakeTimers();
+    try {
+      let resolve!: (vector: number[] | undefined) => void;
+      const pendingVector = new Promise<number[] | undefined>(done => {resolve = done;});
+      const pending = pool.indexedRetrievalCandidatePool({...input(), pendingVector,
+        budget:{deadlineAt:Date.now()+50, signal:controller.signal}});
+      await Promise.resolve();
+      if (mode === "deadline") await vi.advanceTimersByTimeAsync(51);
+      if (mode === "cancel") controller.abort();
+      if (mode === "failed") resolve(undefined);
+      const result = await pending;
+      resolve([1,0]);
+      expect(result.queryVector).toBeUndefined();
+      expect(result.memories.map(m=>m.id)).toEqual(["match"]);
+      expect(vectors).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shares the embedding input and deadline across rewrites and never resets either on refill", async () => {
+    const {repos} = fixture();
+    repos.memories.insert(memory("match"));
+    const engine = new RetrievalService({
+      repos, config: LEGACY_TEST_CONFIG, queryRewriteEnabled: () => true, memoryHasImportPipeline: () => false
+    } as never) as unknown as {
+      planQueryRewrite(query:string):Promise<string[]>;
+      queryVector(text:string):Promise<number[]>;
+      retrieveSearchMemories(input:unknown):Promise<{refill:(n:number)=>Promise<unknown>}>;
+      candidatePool:IndexedCandidatePool;
+    };
+    vi.spyOn(engine,"planQueryRewrite").mockResolvedValue(["specialterm","python"]);
+    const embed = vi.spyOn(engine,"queryVector").mockResolvedValue([1,0]);
+    const calls = vi.spyOn(engine.candidatePool,"indexedRetrievalCandidatePool");
+    const clock = vi.spyOn(Date,"now").mockReturnValue(1000);
+    try {
+      const result = await engine.retrieveSearchMemories({userId:"owner-a", layers:["L1"], limit:5,
+        query:"specialterm", queryVectorText:"python", queryExtract:null, identifierSource:"specialterm", mode:"search"});
+      clock.mockReturnValue(2000);
+      await result.refill(1);
+      expect(embed).toHaveBeenCalledTimes(1);
+      expect(calls).toHaveBeenCalledTimes(4);
+      expect(calls.mock.calls.map(([request])=>request.budget?.deadlineAt)).toEqual([6000,6000,6000,6000]);
+      clock.mockReturnValue(6000);
+      await result.refill(1);
+      expect(calls).toHaveBeenCalledTimes(4);
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each(["auto","on","off"] as const)("preserves explicit tags across %s vector routing", async tagFilter => {
+    const {repos,pool}=fixture();
+    repos.memories.insert(memory("allowed"));
+    repos.memories.insert(memory("other", "other", {tags:["other"]}));
+    const request=input(20,"vector");
+    request.compiledQuery.tags=["missing"];
+    const search=vi.spyOn(repos.memories,"searchVectorIds");
+    const result=await pool.indexedRetrievalCandidatePool({...request, tags:["python"], config:{...request.config,tagFilter}});
+    expect(result.memories.map(row=>row.id)).toEqual(tagFilter==="on" ? [] : ["allowed"]);
+    expect(search.mock.calls.map(call=>call[1])).toEqual(tagFilter==="auto" ?
+      ["vec_summary","vec_action","vec_summary"] : ["vec_summary","vec_action"]);
+    expect(search.mock.calls.every(call=>call[2]?.tags?.[0]==="python")).toBe(true);
+  });
+
   it("does not broaden auto-tag vector fallback when one tagged field has results", async () => {
     const {repos,pool}=fixture();
     repos.memories.insert(memory("tagged"));

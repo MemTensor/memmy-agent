@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { insertActiveSkillMemoryForTest } from "../../fixtures/evolution-fixture.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSkillReconcileSkill } from "../../../src/service/import/agent-skill-library.js";
 import { IndexedCandidatePool } from "../../../src/service/retrieval/indexed-candidate-pool.js";
 import { compileRetrievalQuery } from "../../../src/algorithm/plugin-algorithms.js";
@@ -72,6 +72,33 @@ async function recallSkillIds(service: Service, currentAgentId: string, query: s
 }
 
 describe("imported skill grouping in recall", () => {
+  it("prefetches only once, merges participating scores and ignores unused reserves", async () => {
+    const {service,db} = createTestService();
+    const [old,extra,hidden] = importSkills(service,"codex",[
+      skill("debug", "sqlite debugging", "2026-01-01T00:00:00Z"),
+      skill("logs", "sqlite logs", "2026-01-01T00:00:00Z"),
+      skill("backup", "sqlite backup", "2026-01-01T00:00:00Z")
+    ]);
+    const [latest] = importSkills(service,"hermes",[skill("debug", "sqlite debugging new", "2026-02-01T00:00:00Z")]);
+    await runWorkerRounds(service,2,50);
+    const repos = new Repositories(db.db);
+    const pool = new IndexedCandidatePool({repos, memoryHasImportPipeline:()=>false});
+    const compiledQuery = {...compileRetrievalQuery("sqlite"), ftsMatch:'"sqlite"', patternTerms:[]};
+    const inventory = vi.spyOn(repos,"listInstalledSkillNamesForAgent");
+    const fts = vi.spyOn(repos.memories,"searchFtsIds").mockImplementation((_match,_filter,limit) =>
+      [old!,latest!,extra!,hidden!].slice(0,limit).map((id,i)=>({id,channel:"fts",score:1/(i+1)})));
+    vi.spyOn(repos.memories,"searchImportedSkillBodyIds").mockReturnValue([]);
+    const result = await pool.indexedRetrievalCandidatePool({userId, compiledQuery, layers:["Skill"], currentAgentId:"cursor",
+      config:{tier1TopK:2,tier2TopK:2,tier3TopK:2,candidatePoolFactor:1,keywordTopK:2,tagFilter:"off"}});
+    expect(fts).toHaveBeenCalledTimes(1);
+    expect(fts.mock.calls[0]?.[2]).toBe(14);
+    expect(result.memories.map(row=>row.id)).toEqual([latest,extra]);
+    expect(result.channelScoresByMemory.get(latest!)?.fts).toBe(1);
+    expect(result.channelScoresByMemory.get(extra!)?.fts).toBeCloseTo(1/3);
+    expect(result.channelScoresByMemory.has(hidden!)).toBe(false);
+    expect(inventory).toHaveBeenCalledTimes(2);
+  });
+
   it("recalls one copy of a same-named skill: the most recently modified one", async () => {
     const { service } = createTestService();
     const [older] = importSkills(service, "codex", [skill("Systematic Debugging", "Find the root cause of a failing sqlite migration before fixing it.", "2026-01-01T00:00:00.000Z")]);

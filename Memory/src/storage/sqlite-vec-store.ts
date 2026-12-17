@@ -25,6 +25,8 @@ export interface VectorSearchCandidate {
   embeddingDim: number;
 }
 
+export type DirectDistances = Map<string, Array<{rowid: number; distance: number | null}>>;
+
 export interface VectorSearchHit {
   id: string;
   score: number;
@@ -295,7 +297,7 @@ export class SqliteVecStore {
     return result;
   }
 
-  search(query: number[], candidates: VectorSearchCandidate[], limit: number): VectorSearchHit[] {
+  search(query: number[], candidates: VectorSearchCandidate[], limit: number, distances?: DirectDistances): VectorSearchHit[] {
     if (query.length === 0 || candidates.length === 0 || limit <= 0) return [];
     const compatible = candidates.filter((candidate) => candidate.embeddingDim === query.length);
     if (compatible.length === 0) return [];
@@ -311,12 +313,16 @@ export class SqliteVecStore {
       // The scalar and vec0 paths share sqlite-vec's float32 cosine distance.
       // Only vec0 defines the tie order, including at the K/K+1 boundary.
       try {
-        const direct = this.db.prepare(
+        // The caller owns this cache for one candidate page and DB revision.
+        // Re-check the actual K/K+1 boundary even on a cache hit.
+        const key = distances ? encoded.toString("base64") : "";
+        const direct = distances?.get(key) ?? this.db.prepare(
           `SELECT v.rowid, vec_distance_cosine(v.embedding, ?) AS distance
            FROM json_each(?) AS ids CROSS JOIN ${table} AS v
            WHERE v.rowid = CAST(ids.value AS INTEGER)
            ORDER BY distance`
         ).all(encoded, idList) as Array<{rowid: number; distance: number | null}>;
+        if (direct.length === ids.length) distances?.set(key, direct);
         if (direct.length === ids.length && direct.slice(0, k + 1).every((row, index) =>
           Number.isFinite(row.distance) && (index === 0 || row.distance !== direct[index - 1]!.distance)
         )) {

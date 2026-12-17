@@ -1,14 +1,20 @@
 import type { MemoryProcessingRecord, MemoryRow } from "../../types.js";
-import type { Repositories } from "../../storage/repositories.js";
-import { readableGrams, recallMetadataReady, recallRevision } from "../../storage/recall-index.js";
+import type { MemorySearchIdHit, Repositories } from "../../storage/repositories.js";
+import { readableGrams, recallMetadataReady, recallRevision, routingReady } from "../../storage/recall-index.js";
 import type { GramTable } from "../../storage/recall-grams.js";
-import { RecallVectorWindows } from "../../storage/recall-vector-window.js";
+import { RecallValueCache } from "../../storage/recall-values.js";
+import { RecallVectorWindows, SkillVectorWindows } from "../../storage/recall-vector-window.js";
 import { createRecallSourceResolver } from "./cross-account-candidate-dedup.js";
 
 /** A search owns these reads. Never use them for post-model revalidation. */
 export class CandidateReads {
+  readonly values = new RecallValueCache();
+  readonly skills = new SkillVectorWindows();
+  private readonly skillRoutes = new Map<string, {hits: MemorySearchIdHit[]; fetched: number}>();
+  private skillRevision?: string;
   readonly windows = new RecallVectorWindows();
   readonly useIndex: boolean;
+  readonly useRouting: boolean;
   readonly grams: GramTable | null;
   private revision?: string;
   private readonly rows = new Map<string, MemoryRow>();
@@ -21,11 +27,29 @@ export class CandidateReads {
     // middle of a request must not affect its rewrite/refill rounds.
     try {
       this.useIndex = recallMetadataReady(repos.db);
+      this.useRouting = this.useIndex && routingReady(repos.db);
       this.grams = this.useIndex ? readableGrams(repos.db) : null;
     } catch {
       this.useIndex = false;
+      this.useRouting = false;
       this.grams = null;
     }
+  }
+
+  /** Keep reserves private: only the logical prefix can influence grouping or scores. */
+  skillRoute(key: string, limit: number, fetch: (take: number) => MemorySearchIdHit[]): MemorySearchIdHit[] {
+    const revision = recallRevision(this.repos.db);
+    if (this.skillRevision !== revision) {
+      this.skillRoutes.clear();
+      this.skillRevision = revision;
+    }
+    let page = this.skillRoutes.get(key);
+    if (!page || (page.hits.length === page.fetched && page.fetched < limit)) {
+      const fetched = page ? limit : limit + 12;
+      page = {hits: fetch(fetched), fetched};
+      this.skillRoutes.set(key, page);
+    }
+    return page.hits.slice(0, limit);
   }
 
   read(ids: string[]): MemoryRow[] {

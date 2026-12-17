@@ -2,17 +2,23 @@ import type Database from "better-sqlite3";
 import type { MemoryFilter } from "../types.js";
 import { encodeGrams, type GramSource, type GramTable } from "./recall-grams.js";
 import { recallBodyVisibleSql } from "./recall-values.js";
+import { dropRouting, publishRouting, routingObjects, routingSchema, verifyRouting } from "./recall-routing.js";
 import { cachedStatement } from "./cached-statement.js";
 import { createMemoryLogger } from "../logging/logger.js";
 
 export { bigramMatch } from "./recall-grams.js";
 
 const logger = createMemoryLogger("recall-index");
-// Target 1 owns the shared metadata and vector mappings. Target 2 can
-// upgrade or repair postings without invalidating either of those tables.
+// Targets 3 and 4 share a scan and cutover, but can be repaired independently.
+// Never change the positional v1 mappings or publish partial v3 indexes.
 const VERSION = 1;
-const GRAMS = 2;
+const GRAMS = 3;
+const ROUTING = 4;
 const BATCH_SIZE = 32;
+const gramObjects = ["recall_grams_v3", "recall_grams_pending_v3", "recall_stats_v3",
+  "recall_v3_insert", "recall_v3_update", "recall_v3_delete"];
+const legacyObjects = ["recall_grams_v2", "recall_grams_pending_v2",
+  "recall_v2_insert", "recall_v2_update", "recall_v2_delete"];
 const initialized = new WeakSet<Database.Database>();
 const pendingInstalls = new WeakSet<Database.Database>();
 const lastWrite = new WeakMap<Database.Database, number>();
@@ -47,18 +53,20 @@ const schema = `
 // its own postings and consumes recall_pending_v1 will leave this marker.
 // Use docids so that deletes and a later reuse of a rowid are both replayable.
 const gramSchema = `
-  CREATE VIRTUAL TABLE IF NOT EXISTS recall_grams_v2 USING fts5(
+  CREATE TABLE IF NOT EXISTS recall_stats_v3(id INTEGER PRIMARY KEY, l1_count INTEGER NOT NULL);
+  INSERT OR IGNORE INTO recall_stats_v3 VALUES (1,0);
+  CREATE VIRTUAL TABLE IF NOT EXISTS recall_grams_v3 USING fts5(
     terms, content='', contentless_delete=1, detail=none, tokenize='ascii'
   );
-  CREATE TABLE IF NOT EXISTS recall_grams_pending_v2 (docid INTEGER PRIMARY KEY);
-  CREATE TRIGGER IF NOT EXISTS recall_v2_insert AFTER INSERT ON recall_meta_v1 BEGIN
-    INSERT OR IGNORE INTO recall_grams_pending_v2 VALUES (NEW.docid);
+  CREATE TABLE IF NOT EXISTS recall_grams_pending_v3 (docid INTEGER PRIMARY KEY);
+  CREATE TRIGGER IF NOT EXISTS recall_v3_insert AFTER INSERT ON recall_meta_v1 BEGIN
+    INSERT OR IGNORE INTO recall_grams_pending_v3 VALUES (NEW.docid);
   END;
-  CREATE TRIGGER IF NOT EXISTS recall_v2_update AFTER UPDATE ON recall_meta_v1 BEGIN
-    INSERT OR IGNORE INTO recall_grams_pending_v2 VALUES (OLD.docid), (NEW.docid);
+  CREATE TRIGGER IF NOT EXISTS recall_v3_update AFTER UPDATE ON recall_meta_v1 BEGIN
+    INSERT OR IGNORE INTO recall_grams_pending_v3 VALUES (OLD.docid), (NEW.docid);
   END;
-  CREATE TRIGGER IF NOT EXISTS recall_v2_delete AFTER DELETE ON recall_meta_v1 BEGIN
-    INSERT OR IGNORE INTO recall_grams_pending_v2 VALUES (OLD.docid);
+  CREATE TRIGGER IF NOT EXISTS recall_v3_delete AFTER DELETE ON recall_meta_v1 BEGIN
+    INSERT OR IGNORE INTO recall_grams_pending_v3 VALUES (OLD.docid);
   END;
 `;
 
@@ -99,30 +107,54 @@ function withoutLockWait<T>(db: Database.Database, work: () => T): T {
   }
 }
 
+function recallObjects(db: Database.Database) {
+  return new Set(db.prepare(`SELECT name FROM sqlite_master
+    WHERE type IN ('table','trigger','index') AND name GLOB 'recall_*'`).pluck().all());
+}
+
+// Do not interpret a missing trigger as proof of an empty delta queue. Recheck
+// the catalog only after DDL, including DDL on another connection.
+const structures = new WeakMap<Database.Database, {
+  version: number; grams: boolean; routing: boolean; legacy: boolean; stats: boolean;
+}>();
+
+function structure(db: Database.Database) {
+  const version = db.pragma("schema_version", {simple: true}) as number;
+  const previous = structures.get(db);
+  if (previous?.version === version) return previous;
+  const objects = recallObjects(db);
+  const state = {version, stats: objects.has("recall_stats_v3"), grams: gramObjects.every(t => objects.has(t)),
+    routing: routingObjects.every(t => objects.has(t)), legacy: legacyObjects.every(t => objects.has(t))};
+  structures.set(db, state);
+  return state;
+}
+
 export function installRecallIndex(db: Database.Database): void {
   if (db.readonly) return;
   try {
     const install = db.transaction(() => {
-      const tables = new Set(db.prepare(`SELECT name FROM sqlite_master
-        WHERE type IN ('table','trigger') AND name GLOB 'recall_*'`).pluck().all());
+      const tables = recallObjects(db);
       db.exec(schema + changeTriggers() + gramSchema);
-      const base = db.prepare("SELECT 1 FROM recall_index_state WHERE target=?").get(VERSION);
-      const grams = db.prepare("SELECT 1 FROM recall_index_state WHERE target=?").get(GRAMS);
+      const state = db.prepare("SELECT 1 FROM recall_index_state WHERE target=?");
+      const base = state.get(VERSION);
+      const grams = state.get(GRAMS);
+      const routing = state.get(ROUTING);
       const baseTables = ["recall_meta_v1", "recall_vectors_v1", "recall_pending_v1"];
       const complete = baseTables.every(t => tables.has(t)) &&
         [...tables].filter(t => String(t).startsWith("recall_v1_")).length === 6;
-      if (!base && !baseTables.some(t => tables.has(t)) && !grams) {
-        // New installation: build metadata and v2 together in one pass.
+      const newRouting = !routing && !routingObjects.some(t => tables.has(t));
+      const routingComplete = routingObjects.every(t => tables.has(t));
+      // CREATE INDEX on a surviving, populated table could stall startup.
+      if (newRouting || routingComplete) db.exec(routingSchema);
+      if (!base && !baseTables.some(t => tables.has(t)) && !grams && newRouting) {
         initializeState(db);
-      } else if (!base || !complete) {
-        // Missing state is not proof the surviving projections are empty.
-        // Never clear large tables on the startup path.
-        markRepair(db, VERSION);
-      } else if (!grams && !tables.has("recall_grams_v2")) {
-        db.prepare("INSERT INTO recall_index_state(target) VALUES (?)").run(GRAMS);
-      } else if (!grams || !["recall_grams_v2", "recall_grams_pending_v2", "recall_v2_insert",
-        "recall_v2_update", "recall_v2_delete"].every(t => tables.has(t))) {
-        markRepair(db, GRAMS);
+      } else {
+        if (!base || !complete) markRepair(db, VERSION);
+        const scan = db.prepare("INSERT INTO recall_index_state(target) VALUES (?)");
+        if (!grams && !tables.has("recall_grams_v3")) scan.run(GRAMS);
+        else if (!grams || !gramObjects.every(t => tables.has(t))) markRepair(db, GRAMS);
+        if (newRouting) scan.run(ROUTING);
+        else if (!routing || !routingComplete) markRepair(db, ROUTING);
       }
     });
     withoutLockWait(db, install);
@@ -131,7 +163,7 @@ export function installRecallIndex(db: Database.Database): void {
   } catch (error) {
     initialized.delete(db);
     const code = errorCode(error);
-    if (isLockConflict(code)) {
+    if (isLockConflict(code) || code === "SQLITE_FULL" || code.startsWith("SQLITE_IOERR")) {
       if (pendingInstalls.has(db)) return;
       pendingInstalls.add(db);
     } else {
@@ -145,22 +177,49 @@ function initializeState(db: Database.Database): void {
   const empty = !db.prepare("SELECT 1 FROM memories LIMIT 1").get();
   const init = db.prepare("INSERT OR REPLACE INTO recall_index_state(target,readable,phase,cursor) VALUES (?,?,?,NULL)");
   init.run(VERSION, empty ? VERSION : 0, empty ? "ready" : "scan");
-  // An initial metadata scan publishes v2 in the same transaction as each
-  // mapping. A separate v2 scan is needed only on upgrade or repair.
-  init.run(GRAMS, empty ? GRAMS : 0, "ready");
+  // A full metadata scan publishes all three projections per row.
+  for (const target of [GRAMS, ROUTING]) init.run(target, empty ? target : 0, "ready");
 }
 
-function hasLegacyGrams(db: Database.Database): boolean {
-  return Boolean(cachedStatement(db, "SELECT 1 FROM sqlite_master WHERE name='recall_grams_v1' AND type='table'").get());
+function hasTable(db: Database.Database, name: string): boolean {
+  return Boolean(cachedStatement(db, "SELECT 1 FROM sqlite_master WHERE name=? AND type='table'").get(name));
+}
+
+function legacyGrams(db: Database.Database, pinned?: GramTable): GramTable | null {
+  if (pinned !== "recall_grams_v1" && structure(db).legacy &&
+    cachedStatement(db, `SELECT 1 FROM recall_index_state WHERE target=2 AND readable=2 AND phase='ready'
+      AND NOT EXISTS(SELECT 1 FROM recall_grams_pending_v2)`).get()) return "recall_grams_v2";
+  return hasTable(db, "recall_grams_v1") ? "recall_grams_v1" : null;
+}
+
+function retireLegacyGrams(db: Database.Database): void {
+  if (!hasTable(db, "recall_grams_v1") && !hasTable(db, "recall_grams_v2")) return;
+  db.transaction(() => {
+    if (!recallIndexReady(db)) return;
+    db.exec(`DROP TRIGGER IF EXISTS recall_v2_insert;
+      DROP TRIGGER IF EXISTS recall_v2_update;
+      DROP TRIGGER IF EXISTS recall_v2_delete;
+      DROP TABLE IF EXISTS recall_grams_v1;
+      DROP TABLE IF EXISTS recall_grams_v2;
+      DROP TABLE IF EXISTS recall_grams_pending_v2;
+      DELETE FROM recall_index_state WHERE target=2;`);
+  }).immediate();
 }
 
 export function resetRecallIndex(db: Database.Database): void {
-  if (hasLegacyGrams(db)) db.exec("DELETE FROM recall_grams_v1");
-  db.exec(`DELETE FROM recall_grams_v2;
+  for (const table of ["recall_grams_v1", "recall_grams_v2"]) {
+    if (hasTable(db, table)) db.exec(`DELETE FROM ${table}`);
+  }
+  db.exec(`DELETE FROM recall_grams_v3;
+    UPDATE recall_stats_v3 SET l1_count=0;
     DELETE FROM recall_vectors_v1;
     DELETE FROM recall_meta_v1;
     DELETE FROM recall_pending_v1;
-    DELETE FROM recall_grams_pending_v2;`);
+    DELETE FROM recall_grams_pending_v3;
+    DELETE FROM recall_tags_v3;
+    DELETE FROM recall_cover_v3;
+    DELETE FROM recall_route_pending_v3;`);
+  if (hasTable(db, "recall_grams_pending_v2")) db.exec("DELETE FROM recall_grams_pending_v2");
   initializeState(db);
 }
 
@@ -208,10 +267,15 @@ function syncVectors(db: Database.Database, id: string): void {
 }
 
 function replaceGrams(db: Database.Database, table: GramTable, docid: number, terms?: string): void {
-  cachedStatement(db, `DELETE FROM ${table} WHERE rowid=?`).run(docid);
+  const deleted = cachedStatement(db, `DELETE FROM ${table} WHERE rowid=?`).run(docid).changes;
   if (terms !== undefined) cachedStatement(db, `INSERT INTO ${table}(rowid,terms) VALUES(?,?)`).run(docid, terms);
   if (table === "recall_grams_v2") {
     cachedStatement(db, "DELETE FROM recall_grams_pending_v2 WHERE docid=?").run(docid);
+  }
+  if (table === "recall_grams_v3") {
+    const delta = Number(terms !== undefined) - deleted;
+    if (delta) cachedStatement(db, "UPDATE recall_stats_v3 SET l1_count=l1_count+? WHERE id=1").run(delta);
+    cachedStatement(db, "DELETE FROM recall_grams_pending_v3 WHERE docid=?").run(docid);
   }
 }
 
@@ -228,10 +292,16 @@ function publish(db: Database.Database, id: string, row?: SourceRow, terms?: str
     docid = Number(result.lastInsertRowid);
   }
   if (docid !== undefined) {
-    if (hasLegacyGrams(db)) replaceGrams(db, "recall_grams_v1", docid, terms);
-    replaceGrams(db, "recall_grams_v2", docid, terms);
+    // v3 is a superset of the old searchable atoms. Keep legacy postings
+    // current until the asynchronous retirement tick.
+    if (hasTable(db, "recall_grams_v1")) replaceGrams(db, "recall_grams_v1", docid, terms);
+    if (structure(db).legacy) {
+      replaceGrams(db, "recall_grams_v2", docid, terms);
+    }
+    replaceGrams(db, "recall_grams_v3", docid, terms);
   }
   syncVectors(db, id);
+  publishRouting(db, id);
   cachedStatement(db, "DELETE FROM recall_pending_v1 WHERE id=?").run(id);
 }
 
@@ -260,11 +330,15 @@ export function syncRecallIndex(db: Database.Database, id: string, vectorsOnly =
         const row = source(db, id);
         publish(db, id, row, row && encodeGrams(row));
       } else {
+        // A previous client may have left a pending metadata edit.
+        const dirtyRoute = cachedStatement(db, "SELECT 1 FROM recall_route_pending_v3 WHERE id=?").get(id);
         syncVectors(db, id);
+        publishRouting(db, id, !dirtyRoute);
         cachedStatement(db, "DELETE FROM recall_pending_v1 WHERE id=?").run(id);
       }
     })();
   } catch (error) {
+    repairOnError(db, error);
     logger.warn("recall_index.write_deferred", { code: errorCode(error) });
   }
 }
@@ -287,20 +361,26 @@ export function recallMetadataReady(db: Database.Database): boolean {
 }
 
 function gramsReady(db: Database.Database): boolean {
-  return Boolean(cachedStatement(db, `SELECT 1 FROM recall_index_state WHERE target=? AND readable=target
-    AND phase='ready' AND NOT EXISTS (SELECT 1 FROM recall_grams_pending_v2)`).get(GRAMS));
+  return structure(db).grams && Boolean(cachedStatement(db, `SELECT 1 FROM recall_index_state WHERE target=? AND readable=target
+    AND phase='ready' AND NOT EXISTS (SELECT 1 FROM recall_grams_pending_v3)`).get(GRAMS));
+}
+
+export function routingReady(db: Database.Database): boolean {
+  const catalog = structure(db);
+  return catalog.routing && catalog.stats && Boolean(cachedStatement(db, `SELECT 1 FROM recall_index_state WHERE target=? AND readable=target
+    AND phase='ready' AND NOT EXISTS (SELECT 1 FROM recall_route_pending_v3)
+    AND EXISTS(SELECT 1 FROM recall_stats_v3 WHERE id=1)`).get(ROUTING));
 }
 
 export function recallIndexReady(db: Database.Database): boolean {
-  return recallMetadataReady(db) && gramsReady(db);
+  return recallMetadataReady(db) && gramsReady(db) && routingReady(db);
 }
 
-// Pin an upper bound for the whole search (including rewrites and refills).
-// Re-check inside the actual read transaction in case a writer dirtied it.
+// Never upgrade a request's pinned generation in a later refill.
 export function readableGrams(db: Database.Database, pinned?: GramTable | null): GramTable | null {
   if (pinned === null) return null;
-  if (pinned !== "recall_grams_v1" && gramsReady(db)) return "recall_grams_v2";
-  return hasLegacyGrams(db) ? "recall_grams_v1" : null;
+  if ((!pinned || pinned === "recall_grams_v3") && gramsReady(db)) return "recall_grams_v3";
+  return legacyGrams(db, pinned);
 }
 
 const slimFields = new Set<keyof MemoryFilter>([
@@ -322,19 +402,18 @@ export function indexedRead<T>(db: Database.Database, read: () => T, gramQuery =
   }
 }
 
-// A v2 fault may be discovered only when MATCH runs. Retry this request
-// with the previous generation (or unpruned LIKE) in a fresh snapshot.
+// A corrupt MATCH may be the first indication of damage. Retry the current
+// request with an older complete generation, then fall back to canonical LIKE.
 export function indexedGramRead<T>(
   db: Database.Database, pinned: GramTable | null | undefined, read: (table: GramTable | null) => T
 ): T | undefined {
-  let triedV2 = false;
+  let attempted: GramTable | null = null;
   const result = indexedRead(db, () => {
-    const table = readableGrams(db, pinned);
-    triedV2 = table === "recall_grams_v2";
-    return read(table);
+    attempted = readableGrams(db, pinned);
+    return read(attempted);
   }, true);
-  if (result !== undefined || !triedV2) return result;
-  return indexedRead(db, () => read(readableGrams(db, "recall_grams_v1")), true);
+  if (result !== undefined || !attempted) return result;
+  return indexedRead(db, () => read(legacyGrams(db, attempted === "recall_grams_v3" ? undefined : "recall_grams_v1")), true);
 }
 
 function markRepair(db: Database.Database, target: number): void {
@@ -344,10 +423,11 @@ function markRepair(db: Database.Database, target: number): void {
 function repairOnError(db: Database.Database, error: unknown, gramQuery = false): void {
   const code = errorCode(error);
   const message = error instanceof Error ? error.message : "";
-  if (!code.startsWith("SQLITE_CORRUPT") && !/no such table: .*recall_/.test(message)) return;
-  const postings = /recall_grams_/.test(message) || (gramQuery && code.startsWith("SQLITE_CORRUPT"));
+  if (!code.startsWith("SQLITE_CORRUPT") && !/no such (?:table|index): .*recall_/.test(message)) return;
+  const routing = /recall_(?:tags|cover|route)_/.test(message);
+  const postings = /recall_(?:grams|stats)_/.test(message) || (gramQuery && code.startsWith("SQLITE_CORRUPT"));
   try {
-    withoutLockWait(db, () => markRepair(db, postings ? GRAMS : VERSION));
+    withoutLockWait(db, () => markRepair(db, routing ? ROUTING : postings ? GRAMS : VERSION));
   } catch {
     initialized.delete(db);
     pendingInstalls.add(db);
@@ -364,17 +444,20 @@ interface Prepared extends BatchKey {
   terms?: string;
 }
 
-function readBatch(db: Database.Database, state: BuildState, gramsOnly: boolean): Prepared[] {
+function readBatch(db: Database.Database, state: BuildState & {target: number}): Prepared[] {
+  const gramsOnly = state.target === GRAMS;
   // Walk the stable text primary key, independent of VACUUM and rowid reuse.
   // A deleted mapping still needs its old posting removed from the new table.
   const keys = state.phase === "scan"
-    ? db.prepare(`SELECT ${gramsOnly ? "id, docid FROM recall_meta_v1" : "id FROM memories"}
+    ? db.prepare(`SELECT ${state.target !== VERSION ? "id, docid FROM recall_meta_v1" : "id FROM memories"}
         ${state.cursor === null ? "" : "WHERE id > ?"} ORDER BY id LIMIT ?`)
       .all(...(state.cursor === null ? [] : [state.cursor]), BATCH_SIZE)
     : db.prepare(gramsOnly
-      ? `SELECT d.id, p.docid FROM recall_grams_pending_v2 p LEFT JOIN recall_meta_v1 d ON d.docid=p.docid
+      ? `SELECT d.id, p.docid FROM recall_grams_pending_v3 p LEFT JOIN recall_meta_v1 d ON d.docid=p.docid
           ORDER BY p.docid LIMIT ?`
+      : state.target === ROUTING ? "SELECT id FROM recall_route_pending_v3 ORDER BY id LIMIT ?"
       : "SELECT id FROM recall_pending_v1 ORDER BY id LIMIT ?").all(BATCH_SIZE);
+  if (state.target === ROUTING) return keys as Prepared[];
   const batch: Prepared[] = [];
   let bytes = 0;
   const start = performance.now();
@@ -385,7 +468,8 @@ function readBatch(db: Database.Database, state: BuildState, gramsOnly: boolean)
           WHERE id=? AND memory_layer='L1' AND deleted_at IS NULL`).get(key.id) as GramSource | undefined
       : row;
     batch.push({...key, row, terms: fields && encodeGrams(fields)});
-    if (fields) bytes += fields.memory_value.length + fields.searchable_info.length + fields.searchable_properties.length;
+    if (fields) bytes += Buffer.byteLength(fields.memory_value) + Buffer.byteLength(fields.searchable_info)
+      + Buffer.byteLength(fields.searchable_properties) + Buffer.byteLength(fields.tags_json);
     if (bytes >= 256 * 1024 || performance.now() - start >= 8) break;
   }
   return batch;
@@ -393,13 +477,16 @@ function readBatch(db: Database.Database, state: BuildState, gramsOnly: boolean)
 
 // Check mappings in bounded pages. The pending triggers fence any subsequent
 // changes, including a mutation that did not bump the memory's version.
-function verifyBatch(db: Database.Database, batch: Prepared[], gramsOnly: boolean): void {
+function verifyBatch(db: Database.Database, batch: Prepared[], target: number, includeRouting: boolean): void {
+  if (includeRouting) verifyRouting(db, JSON.stringify(batch.map(entry => entry.id)));
+  if (target === ROUTING) return;
+  const gramsOnly = target === GRAMS;
   const ids = JSON.stringify(batch.map(entry => entry.id));
   const mismatch = cachedStatement(db, `SELECT 1 FROM json_each(?) b
     LEFT JOIN memories m ON m.id=b.value AND m.memory_layer='L1' AND m.deleted_at IS NULL
     LEFT JOIN recall_meta_v1 d ON d.id=b.value
     WHERE m.id IS NOT d.id OR m.version IS NOT d.version
-      OR (d.id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM recall_grams_v2 WHERE rowid=d.docid))
+      OR (d.id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM recall_grams_v3 WHERE rowid=d.docid))
       ${gramsOnly ? "" : `OR (SELECT count(*) FROM recall_vectors_v1 v WHERE v.memory_id=b.value) !=
         (SELECT count(*) FROM memory_vector_entries e WHERE e.memory_id=m.id)`}
     LIMIT 1`).get(ids);
@@ -407,8 +494,8 @@ function verifyBatch(db: Database.Database, batch: Prepared[], gramsOnly: boolea
   const sample = batch.find(item => item.terms);
   if (sample?.terms) {
     const term = sample.terms.split(" ", 1)[0];
-    if (!cachedStatement(db, `SELECT 1 FROM recall_grams_v2
-      WHERE rowid=(SELECT docid FROM recall_meta_v1 WHERE id=?) AND recall_grams_v2 MATCH ?`)
+    if (!cachedStatement(db, `SELECT 1 FROM recall_grams_v3
+      WHERE rowid=(SELECT docid FROM recall_meta_v1 WHERE id=?) AND recall_grams_v3 MATCH ?`)
       .get(sample.id, `"${term}"`)) throw new Error("Missing recall index posting");
   }
 }
@@ -420,45 +507,74 @@ export function buildRecallIndexBatch(db: Database.Database): boolean {
   const states = db.prepare("SELECT target,phase,cursor FROM recall_index_state").all() as (BuildState & {target: number})[];
   const base = states.find(s => s.target === VERSION);
   const grams = states.find(s => s.target === GRAMS);
-  if (!base || !grams || base.phase === "repair" || grams.phase === "repair") {
+  const routing = states.find(s => s.target === ROUTING);
+  const catalog = structure(db);
+  const repairGrams = !catalog.grams || !grams || grams.phase === "repair" ||
+    !cachedStatement(db, "SELECT 1 FROM recall_stats_v3 WHERE id=1").get();
+  const repairRouting = !catalog.routing || !routing || routing.phase === "repair";
+  if (!base || base.phase === "repair" || repairGrams || repairRouting) {
     db.transaction(() => {
       if (recallRevision(db) !== revision) return;
       const rebuildBase = !base || base.phase === "repair";
       if (rebuildBase) db.exec(schema + changeTriggers());
-      db.exec("DROP TABLE IF EXISTS recall_grams_v2");
-      db.exec(gramSchema);
-      if (rebuildBase) {
-        resetRecallIndex(db);
-      } else {
-        db.exec("DELETE FROM recall_grams_pending_v2");
+      if (repairGrams || rebuildBase) {
+        db.exec("DROP TABLE IF EXISTS recall_grams_v3");
+        db.exec(gramSchema);
+        db.exec("DELETE FROM recall_grams_pending_v3; UPDATE recall_stats_v3 SET l1_count=0;");
         db.prepare("INSERT OR REPLACE INTO recall_index_state(target) VALUES (?)").run(GRAMS);
       }
+      if (repairRouting || rebuildBase) {
+        db.exec(dropRouting + routingSchema);
+        db.prepare("INSERT OR REPLACE INTO recall_index_state(target) VALUES (?)").run(ROUTING);
+      }
+      if (rebuildBase) resetRecallIndex(db);
     }).immediate();
     return false;
   }
-  const gramsOnly = recallMetadataReady(db);
-  if (gramsOnly && gramsReady(db)) return true;
-  const state = gramsOnly ? grams : base;
-  const batch = readBatch(db, state, gramsOnly);
+  const metaReady = recallMetadataReady(db);
+  if (metaReady && gramsReady(db) && routingReady(db)) return true;
+  // Drain base writes first. A scan over the existing mapping can build both
+  // projections from the same page without rewriting a single v1 row.
+  let state = base;
+  if (metaReady) {
+    if (grams.phase === "scan") state = grams;
+    else if (routing.phase === "scan") state = routing;
+    else state = cachedStatement(db, "SELECT 1 FROM recall_grams_pending_v3").get() ? grams : routing;
+  }
+  const joint = state.target === GRAMS && grams.phase === "scan" &&
+    routing.phase === "scan" && grams.cursor === routing.cursor;
+  const batch = readBatch(db, state);
   return db.transaction(() => {
-    // Another writer, including another process building the same generation,
-    // won the race. Re-read that writer's checkpoint on the next tick.
+    // A concurrent source write (even without a version bump) or checkpoint
+    // invalidates the whole page. Nothing from the stale snapshot is published.
     if (recallRevision(db) !== revision) return false;
     for (const entry of batch) {
-      if (gramsOnly) replaceGrams(db, "recall_grams_v2", entry.docid!, entry.terms);
-      else publish(db, entry.id!, entry.row, entry.terms);
+      if (state.target === VERSION) publish(db, entry.id!, entry.row, entry.terms);
+      if (state.target === GRAMS) replaceGrams(db, "recall_grams_v3", entry.docid!, entry.terms);
+      if (joint || state.target === ROUTING) publishRouting(db, entry.id!);
     }
+    const targets = joint ? [GRAMS, ROUTING] : [state.target];
     if (batch.length) {
-      verifyBatch(db, batch, gramsOnly);
+      verifyBatch(db, batch, state.target, joint || state.target !== GRAMS);
       if (state.phase === "scan") {
-        db.prepare("UPDATE recall_index_state SET cursor=? WHERE target=?").run(batch.at(-1)!.id, state.target);
+        for (const target of targets) {
+          db.prepare("UPDATE recall_index_state SET cursor=? WHERE target=?").run(batch.at(-1)!.id, target);
+        }
       }
       return false;
     }
-    const pending = gramsOnly ? "recall_grams_pending_v2" : "recall_pending_v1";
-    db.prepare(`UPDATE recall_index_state SET phase='ready',
-      readable=CASE WHEN EXISTS (SELECT 1 FROM ${pending}) THEN 0 ELSE target END
-      WHERE target=?`).run(state.target);
+    for (const target of targets) {
+      db.prepare("UPDATE recall_index_state SET phase='ready' WHERE target=?").run(target);
+    }
+    // The base remains independently readable during upgrades. New targets
+    // become visible together only after both deltas have been replayed.
+    db.exec(`UPDATE recall_index_state SET readable=target WHERE target=1 AND phase='ready'
+        AND NOT EXISTS(SELECT 1 FROM recall_pending_v1);
+      UPDATE recall_index_state SET readable=target WHERE target IN (3,4)
+        AND NOT EXISTS(SELECT 1 FROM recall_index_state WHERE target IN (1,3,4) AND phase!='ready')
+        AND NOT EXISTS(SELECT 1 FROM recall_pending_v1)
+        AND NOT EXISTS(SELECT 1 FROM recall_grams_pending_v3)
+        AND NOT EXISTS(SELECT 1 FROM recall_route_pending_v3);`);
     return recallIndexReady(db);
   }).immediate();
 }
@@ -490,7 +606,10 @@ export function startRecallIndexMaintenance(db: Database.Database, signal: Abort
     }
     const start = performance.now();
     try {
-      const finished = withoutLockWait(db, () => buildRecallIndexBatch(db));
+      const finished = withoutLockWait(db, () => {
+        if (recallIndexReady(db)) retireLegacyGrams(db);
+        return buildRecallIndexBatch(db);
+      });
       failures = 0;
       schedule(finished ? 5_000 : Math.max(20, (performance.now() - start) * 12));
     } catch (error) {

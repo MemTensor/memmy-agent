@@ -1947,23 +1947,33 @@ export class RetrievalService {
     return this.candidatePool.isMemoryReadyForRetrieval(memory);
   }
 
+  // Share only the installed-name set, never a candidate's eligibility.
+  // Construct a fresh check after every await (including model fallbacks).
+  private importedCheck(currentAgentId?: string) {
+    let installed: ReadonlySet<string> | undefined;
+    return (row: MemoryRow) => {
+      if (currentAgentId) installed ??= this.deps.repos.listInstalledSkillNamesForAgent(currentAgentId);
+      return this.deps.repos.isImportedSkillEligibleForRecall(row, currentAgentId, installed);
+    };
+  }
+
   /** Re-read imported rows after awaited work. Other memory classes retain their snapshot semantics. */
-  private currentImportedMemories(memories: MemoryRow[], currentAgentId?: string): MemoryRow[] {
+  private currentImportedMemories(memories: MemoryRow[], check: (row: MemoryRow) => boolean): MemoryRow[] {
     return memories.flatMap(memory => {
       if (!isImportedSkill(memory)) return [memory];
       const current = this.deps.repos.memories.get(memory.id);
       return current && current.memoryValue === memory.memoryValue
-        && this.deps.repos.isImportedSkillEligibleForRecall(current, currentAgentId)
+        && check(current)
         && this.isMemoryReadyForRetrieval(current) ? [current] : [];
     });
   }
 
-  private currentImportedHits(hits: RecallHit[], currentAgentId?: string): RecallHit[] {
+  private currentImportedHits(hits: RecallHit[], check: (row: MemoryRow) => boolean): RecallHit[] {
     return hits.filter(hit => {
       if (hit.memoryLayer !== "Skill") return true;
       const memory = this.deps.repos.memories.getIncludingDeleted(hit.id);
       if (!memory || !isImportedSkill(memory)) return true;
-      return this.deps.repos.isImportedSkillEligibleForRecall(memory, currentAgentId)
+      return check(memory)
         && this.isMemoryReadyForRetrieval(memory);
     });
   }
@@ -1975,13 +1985,14 @@ export class RetrievalService {
     if (!isRecord(response) || !Array.isArray(response.hits)) return response;
     const originalHits = response.hits as RecallHit[];
     const currentAgentId = this.deps.resolveContext(request).namespace.source;
-    const hits = this.currentImportedHits(originalHits, currentAgentId);
+    const check = this.importedCheck(currentAgentId);
+    const hits = this.currentImportedHits(originalHits, check);
     if (hits.length === originalHits.length) return response;
     const candidateIds = Array.isArray(response.candidateMemoryIds) ? response.candidateMemoryIds as string[]
       : typeof response.searchEventId === "string"
         ? this.deps.repos.runtime.getRecallEvent(response.searchEventId)?.candidateMemoryIds ?? [] : [];
     const ids = uniq([...candidateIds, ...hits.flatMap(hit => hit.memberMemoryIds ?? [hit.id])]);
-    const memories = this.currentImportedMemories(this.deps.repos.memories.getMany(ids), currentAgentId);
+    const memories = this.currentImportedMemories(this.deps.repos.memories.getMany(ids), check);
     const selectedMemories = contextMemoriesForRecallHits(hits, memories);
     const contextPacket = buildInjectedContext(hits, request.contextBudget ?? 1800,
       selectedMemories, retrievalMode, request.contextHints, request.query,
@@ -2140,7 +2151,7 @@ export class RetrievalService {
           currentAgentId: context.namespace.source
         });
     const prepare = (output: SearchMemoryOutput) => {
-      const memories = this.currentImportedMemories(output.memories, context.namespace.source).filter(memory => !memoryUsesStalePolicy(memory, stalePolicyIds));
+      const memories = this.currentImportedMemories(output.memories, this.importedCheck(context.namespace.source)).filter(memory => !memoryUsesStalePolicy(memory, stalePolicyIds));
       const allowedMemoryIds = new Set(memories.map(memory => memory.id));
       const allowedEpisodeIds = new Set(memories.flatMap(memory => {
         const episodeId = traceMetaFromMemory(memory)?.episodeId;
@@ -2168,8 +2179,9 @@ export class RetrievalService {
         })
       : { hits: [] as RecallHit[], memories: [] as UserMemoryRecord[], diagnostics: [] as RecallRouteDiagnostic[] };
     const merge = () => {
-      memories = this.currentImportedMemories(memories, context.namespace.source);
-      const currentRetrievalHits = this.currentImportedHits(retrieval.hits, context.namespace.source);
+      const check = this.importedCheck(context.namespace.source);
+      memories = this.currentImportedMemories(memories, check);
+      const currentRetrievalHits = this.currentImportedHits(retrieval.hits, check);
       const agentHits = onboardingFirstReportHit || timeFilter
         ? currentRetrievalHits : filterL1TraceSpanRecallHits(currentRetrievalHits, memories);
       const users = userMemoryRecallEnabled ? userMemoryOutput.hits : [];
@@ -2212,9 +2224,10 @@ export class RetrievalService {
           original: request.injectedContextQuery?.trim() || request.query,
           resolved: queryVectorText
         }, merged.hits, context.namespace.source);
-    memories = this.currentImportedMemories(memories, context.namespace.source);
-    merged.hits = this.currentImportedHits(merged.hits, context.namespace.source);
-    filteredHits.hits = this.currentImportedHits(filteredHits.hits, context.namespace.source);
+    const afterFilter = this.importedCheck(context.namespace.source);
+    memories = this.currentImportedMemories(memories, afterFilter);
+    merged.hits = this.currentImportedHits(merged.hits, afterFilter);
+    filteredHits.hits = this.currentImportedHits(filteredHits.hits, afterFilter);
     // Only set when the filter step actually ran; the two shortcuts above never
     // reach it. Pair it with the recorded status to tell a filter that returned
     // early on too few candidates from one that ranked them.
@@ -2652,7 +2665,7 @@ export class RetrievalService {
     const queries = this.deps.queryRewriteEnabled() ? await this.planQueryRewrite(input.query) : [input.query];
     const planned = queries.length ? queries : [input.query];
     const vectors = new Map<string, Promise<number[] | undefined>>();
-    let budget: ReturnType<typeof interactiveWorkBudget> | undefined;
+    const budget = interactiveWorkBudget(CANDIDATE_TIMEOUT_MS);
     const usage = {rows: 0, metadataRows: 0};
     const reads = new CandidateReads(this.deps.repos);
     let expansion = 0;
@@ -2665,14 +2678,17 @@ export class RetrievalService {
       const compiledQuery = compileRetrievalQuery(query, queryExtract, {
         domain: config.domain, identifierSource: input.identifierSource
       });
+      if (Date.now() >= budget.deadlineAt) return {retrieval: emptyRetrievalResult(), memories: []};
       const hasVectorCandidates = this.candidatePool.hasRetrievalVectorCandidates({
         userId: input.userId, layers: input.layers, tags: input.tags, projectId: input.projectId
       });
-      if (hasVectorCandidates && !vectors.has(queryVectorText)) vectors.set(queryVectorText, this.queryVector(queryVectorText));
-      const queryVector = hasVectorCandidates ? await vectors.get(queryVectorText) : undefined;
-      budget ??= interactiveWorkBudget(CANDIDATE_TIMEOUT_MS);
+      const remaining = budget.deadlineAt - Date.now();
+      if (hasVectorCandidates && remaining > 0 && !vectors.has(queryVectorText)) {
+        vectors.set(queryVectorText, this.queryVector(queryVectorText, remaining));
+      }
       const candidatePool = await this.candidatePool.indexedRetrievalCandidatePool({
-        userId: input.userId, compiledQuery, queryVector, layers: input.layers,
+        userId: input.userId, compiledQuery, pendingVector: hasVectorCandidates ? vectors.get(queryVectorText) : undefined,
+        layers: input.layers,
         projectId: input.projectId, tags: input.tags, targetSkillId: input.targetSkillId,
         currentAgentId: input.currentAgentId, excludeTraceRawTurnIds: input.excludeTraceRawTurnIds,
         budget: {...budget, usage}, config: tuning, reads
@@ -2681,7 +2697,7 @@ export class RetrievalService {
       const memories = candidatePool.memories;
       return {memories, diagnostics: candidatePool.diagnostics,
         retrieval: memories.length ? retrievePluginMemories({
-          query, compiledQuery, queryVector, queryExtract, memories, layers: input.layers,
+          query, compiledQuery, queryVector: candidatePool.queryVector, queryExtract, memories, layers: input.layers,
           limit: input.limit + extra, mode: input.mode,
           excludeTraceRawTurnIds: input.excludeTraceRawTurnIds, targetSkillId: input.targetSkillId,
           channelScoresByMemory: candidatePool.channelScoresByMemory, config: tuning
@@ -2713,9 +2729,9 @@ export class RetrievalService {
         retrieval: outputs.length === 1 ? retrievals[0]! : mergeRetrievalResults(retrievals, input.limit + expansion, QUERY_REWRITE_RRF_CONSTANT, QUERY_REWRITE_PER_QUERY_MIN_KEEP),
         memories: uniqMemories([...dedup.memories, ...allMemories.filter(memory => !dedup.memoryIdByMemoryId.has(memory.id))]),
         diagnostics: outputs.flatMap(output => output.diagnostics ?? []),
-        refill: Date.now() < (budget?.deadlineAt ?? Infinity) && expansion < 200 ? async missing => {
+        refill: Date.now() < budget.deadlineAt && expansion < 200 ? async missing => {
           interactiveModelSignal()?.throwIfAborted();
-          if (budget && Date.now() >= budget.deadlineAt) return { ...output, refill: undefined };
+          if (Date.now() >= budget.deadlineAt) return { ...output, refill: undefined };
           expansion += Math.max(1, missing);
           return run();
         } : undefined
@@ -2733,7 +2749,8 @@ export class RetrievalService {
     hits: RecallHit[];
     status: string[];
   }> {
-    hits = this.currentImportedHits(hits, currentAgentId);
+    const beforeFilter = this.importedCheck(currentAgentId);
+    hits = this.currentImportedHits(hits, beforeFilter);
     const config = this.deps.config.algorithm.retrieval;
     const usesSummaryLlm = this.deps.llm.isConfigured();
     const filterLlm = usesSummaryLlm
@@ -2768,7 +2785,6 @@ export class RetrievalService {
         ? `QUERY: ${original}\n\nRESOLVED QUERY: ${resolved}`
         : `QUERY: ${original}`;
       const completeFilter = (llm: LlmClient, isSummaryLlm: boolean): Promise<{ selected?: unknown; ranked?: unknown; sufficient?: unknown }> => {
-        hits = this.currentImportedHits(hits, currentAgentId);
         if (hits.length === 0) return Promise.resolve({ selected: [] });
         const candidates = hits.map((hit, index) =>
           `${index + 1}. ${describeRetrievalFilterCandidate(hit, bodyChars)}`
@@ -2821,6 +2837,7 @@ export class RetrievalService {
           fallbackModel: evolutionFallback.config.model,
           ...memoryErrorFields(primaryError)
         });
+        hits = this.currentImportedHits(hits, this.importedCheck(currentAgentId));
         result = await completeFilter(evolutionFallback, false);
       }
       const selectedRaw = Array.isArray(result.selected)
@@ -3107,12 +3124,13 @@ export class RetrievalService {
     };
   }
 
-  async queryVector(query: string): Promise<number[] | undefined> {
+  async queryVector(query: string, remainingMs = QUERY_VECTOR_TIMEOUT_MS): Promise<number[] | undefined> {
+    const timeoutMs = Math.min(remainingMs, QUERY_VECTOR_TIMEOUT_MS);
     try {
       const embed = () => this.deps.embedder.embedOne(query, "query");
       return await (interactiveModelSignal()
-        ? withInteractiveModelTimeout(embed, QUERY_VECTOR_TIMEOUT_MS)
-        : this.deps.withTimeout(embed(), QUERY_VECTOR_TIMEOUT_MS));
+        ? withInteractiveModelTimeout(embed, timeoutMs)
+        : this.deps.withTimeout(embed(), timeoutMs));
     } catch (error) {
       interactiveModelSignal()?.throwIfAborted();
       if (isCreditModelError(error)) throw error;

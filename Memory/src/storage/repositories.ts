@@ -20,11 +20,12 @@ import {
   type AgentSkillInstallations
 } from "./imported-skill.js";
 import {
-  bigramMatch, indexedGramRead, indexedRead, resetRecallIndex, searchableJsonSql, supportsSlimFilter, syncRecallIndex
+  bigramMatch, indexedGramRead, indexedRead, resetRecallIndex, routingReady, searchableJsonSql, supportsSlimFilter, syncRecallIndex
 } from "./recall-index.js";
 import type { GramTable } from "./recall-grams.js";
-import { recallBodyVisibleSql, registerRecallValues } from "./recall-values.js";
-import { RecallVectorWindows } from "./recall-vector-window.js";
+import { RecallValueCache, recallBodyVisibleSql, registerRecallValues, withRecallValueScan } from "./recall-values.js";
+import { tagConditions } from "./recall-routing.js";
+import { RecallVectorWindows, type SkillVectorWindows } from "./recall-vector-window.js";
 import { resetSourceGeneration } from "./source-changes.js";
 import { writeFts, repairFts, isBusy } from "./fts-maintenance.js";
 import { sharedProjectIds, sharedProjectIdentity } from "../service/namespace/shared-project.js";
@@ -525,6 +526,8 @@ export type MemorySearchChannel = EmbeddingRetryVectorField | "fts" | "pattern" 
 
 export interface MemoryVectorSearchOptions {
   windows?: RecallVectorWindows;
+  skills?: SkillVectorWindows;
+  useRouting?: boolean;
   useIndex?: boolean;
   identity?: EmbeddingIdentity;
   anyOfTags?: string[];
@@ -1859,15 +1862,30 @@ export class MemoryRepository {
     const anyTag = buildAnyTagWhere(options.anyOfTags);
     const identity = options.identity ?? vectorEmbeddingIdentity(query);
     const candidateWindow = VECTOR_SEARCH_WINDOW;
-    const parameters = [vectorField, query.length, ...(identity ? [identity.provider, identity.model] : []), ...anyTag.params];
+    const vectorParams = [vectorField, query.length, ...(identity ? [identity.provider, identity.model] : [])];
+    const parameters = [...vectorParams, ...anyTag.params];
+    if (scoped.memoryLayer === "Skill" && options.skills) {
+      const skills = options.skills;
+      return this.db.transaction(() => {
+        const key = JSON.stringify([scoped, vectorParams, options.anyOfTags]);
+        const page = skills.read(this.db, key, () =>
+          this.originalVectorWindow(scoped, Boolean(identity), anyTag.where, parameters));
+        const window = page.rows.slice(0, candidateWindow);
+        options.onWindow?.(window.map(row => row.id), page.rows.length > candidateWindow);
+        const candidates = window.map(row => ({id: row.vector_id, memoryId: row.id, embeddingDim: row.embedding_dim}));
+        return this.vectors.search(query, candidates, limit, page.distances).map(hit => ({...hit, channel: vectorField}));
+      })();
+    }
     const indexed = options.useIndex !== false && supportsSlimFilter(scoped) ? indexedRead(this.db, () => {
-      const built = buildMemoryWhere({ ...scoped, excludedIds: undefined }, this.db, true);
+      const routed = options.useRouting !== false && routingReady(this.db);
+      const built = buildMemoryWhere({ ...scoped, excludedIds: undefined, tags: routed ? undefined : scoped.tags },
+        this.db, routed ? "cover" : true);
       return (options.windows ?? new RecallVectorWindows()).read(this.db, {
         where: `${built.where} AND v.vector_field=? AND v.embedding_dim=?
           ${identity ? "AND v.embedding_provider=? AND v.embedding_model=?" : ""}
-          ${anyTag.where ? `AND ${anyTag.where}` : ""}`,
-        params: [...built.params, ...parameters]
-      }, scoped.excludedIds);
+          ${!routed && anyTag.where ? `AND ${anyTag.where}` : ""}`,
+        params: [...built.params, ...(routed ? vectorParams : parameters)]
+      }, scoped.excludedIds, routed ? tagConditions(scoped.tags, options.anyOfTags) : undefined);
     }) : undefined;
     const rows = indexed ?? this.originalVectorWindow(scoped, Boolean(identity), anyTag.where, parameters);
     options.onWindow?.(rows.slice(0, candidateWindow).map(row => row.id), rows.length > candidateWindow);
@@ -1989,8 +2007,8 @@ export class MemoryRepository {
   }
 
   searchPatternIds(terms: string[], filter: MemoryFilter = {}, limit = 20, excludeImportedSkills = false,
-    useIndex = true, grams?: GramTable | null): MemorySearchIdHit[] {
-    return this.searchLikeIds(terms, filter, limit, true, "pattern", false, excludeImportedSkills, useIndex, grams);
+    useIndex = true, grams?: GramTable | null, values?: RecallValueCache): MemorySearchIdHit[] {
+    return this.searchLikeIds(terms, filter, limit, true, "pattern", false, excludeImportedSkills, useIndex, grams, values);
   }
 
   searchImportedSkillBodyIds(terms: string[], filter: MemoryFilter = {}, limit = 20): MemorySearchIdHit[] {
@@ -2002,8 +2020,8 @@ export class MemoryRepository {
   }
 
   searchStructuralIds(fragments: string[], filter: MemoryFilter = {}, limit = 20, useIndex = true,
-    grams?: GramTable | null): MemorySearchIdHit[] {
-    return this.searchLikeIds(fragments, filter, limit, false, "structural", false, false, useIndex, grams);
+    grams?: GramTable | null, values?: RecallValueCache): MemorySearchIdHit[] {
+    return this.searchLikeIds(fragments, filter, limit, false, "structural", false, false, useIndex, grams, values);
   }
 
   archive(id: string, updatedAt = nowIso()): MemoryRow | undefined {
@@ -2126,7 +2144,8 @@ export class MemoryRepository {
     importedSkillOnly = false,
     excludeImportedSkills = false,
     useIndex = true,
-    grams?: GramTable | null
+    grams?: GramTable | null,
+    values?: RecallValueCache
   ): MemorySearchIdHit[] {
     const normalized = terms
       .map((term) => term.trim().toLowerCase())
@@ -2135,8 +2154,10 @@ export class MemoryRepository {
     if (normalized.length === 0 || limit <= 0) return [];
     const scoped = {...filter, status: filter.status ?? ["activated", "resolving"]};
     const l1 = l1LikePredicate(normalized, includeTags);
+    const scan = <T>(run: () => T) => withRecallValueScan(this.db, normalized,
+      normalized.filter(term => !isShortAsciiTerm(term)), includeTags, values ?? new RecallValueCache(), run);
     if (useIndex && supportsSlimFilter(filter) && !importedSkillOnly && !excludeImportedSkills) {
-      const indexed = indexedGramRead(this.db, grams, table => {
+      const indexed = scan(() => indexedGramRead(this.db, grams, table => {
         const match = table ? bigramMatch(normalized, table) : undefined;
         // Sparse postings use docid lookups. For dense or unsupported terms
         // walk the recency index until LIMIT *verified* hits have been found.
@@ -2154,7 +2175,7 @@ export class MemoryRepository {
           ORDER BY shortlist.recency DESC, shortlist.matched DESC LIMIT ?`)
           .all(...(match ? [match] : []), ...slim.params, ...l1.params, limit) as Array<{id: string}>;
         return rows.map((row, index) => ({id: row.id, score: 1 / (index + 1), channel}));
-      });
+      }));
       if (indexed) return indexed;
     }
     const built = this.memoryWhere(scoped);
@@ -2176,7 +2197,7 @@ export class MemoryRepository {
     // Only imported Skill routes use coverage; preserve legacy ranking elsewhere.
     const coverage = clauses.map(clause => `CASE WHEN ${clause} THEN 1.0 ELSE 0.0 END`).join(" + ");
     const imported = "memmy_is_imported_skill(memories.properties_json, memories.info_json, memories.tags_json, memories.memory_key)";
-    const rows = this.db
+    const read = () => this.db
       .prepare(
         `SELECT memories.id AS id ${importedSkillOnly ? `, (${coverage}) / ${normalized.length} AS coverage` : ""}
          FROM memories
@@ -2188,6 +2209,7 @@ export class MemoryRepository {
          LIMIT ?`
       )
       .all(...(importedSkillOnly ? params : []), ...built.params, ...params, limit) as Array<{ id: string; coverage?: number }>;
+    const rows = layers === "L1" || mixed ? scan(read) : read();
     return rows.map((row, index) => ({ id: row.id, score: row.coverage ?? 1 / (index + 1), channel }));
   }
 }
@@ -4710,8 +4732,10 @@ export class RuntimeRepository {
       WHERE m.memory_layer = 'Skill'
         AND memmy_is_imported_skill(m.properties_json, m.info_json, m.tags_json, m.memory_key) = 1
         AND j.type = 'text'`).all(toJson(response)) as MemorySqlRow[];
+    const installed = rows.length && currentAgentId
+      ? installedSkillNames(new MemoryRepository(this.db, new SqliteVecStore(this.db)), currentAgentId) : undefined;
     const revoked = rows.map(memoryFromSql).filter(memory => isImportedSkill(memory)
-      && !importedSkillEligibleForRecall(this.db, memory, currentAgentId));
+      && !importedSkillEligibleForRecall(this.db, memory, currentAgentId, installed));
     if (revoked.length === 0) return response;
     return key.startsWith("memory.add:") ? redactSkillBody(response) : undefined;
   }
@@ -8730,8 +8754,8 @@ export class Repositories {
   }
 
   /** Call with a freshly loaded row at async and response-cache boundaries. */
-  isImportedSkillEligibleForRecall(memory: MemoryRow, currentAgentId?: string): boolean {
-    return importedSkillEligibleForRecall(this.db, memory, currentAgentId);
+  isImportedSkillEligibleForRecall(memory: MemoryRow, currentAgentId?: string, installed?: ReadonlySet<string>): boolean {
+    return importedSkillEligibleForRecall(this.db, memory, currentAgentId, installed);
   }
 
   /** Projects cold imported skills without mutating SQLite, redacting restricted bodies. */
@@ -8758,8 +8782,7 @@ export class Repositories {
 
   /** Scanned installation identity survives deleting its imported memory. */
   listInstalledSkillNamesForAgent(sourceAgentId: string): Set<string> {
-    const inventory = this.memories.resolvedSkillInstallationsForAgent(sourceAgentId);
-    return new Set([...inventory.skills, ...inventory.registrations].map(entry => entry.normalizedName));
+    return installedSkillNames(this.memories, sourceAgentId);
   }
 
   transaction<T>(fn: () => T, mode: "deferred" | "immediate" = "deferred"): T {
@@ -9603,10 +9626,8 @@ function l1LikePredicate(terms: string[], includeTags: boolean) {
     fields.push(`(${short ? "field.is_tag AND " : ""}lower(field.text_value) LIKE ? ESCAPE '\\')`);
     params.push(patterns[index]!);
   }
-  // A NULL virtual-table parameter would suppress every value, including
-  // info and properties. Pass an empty array when only the tags are omitted.
-  const json = fields.length ? ` OR EXISTS (SELECT 1 FROM memmy_recall_values(memories.info_json,
-    memories.properties_json, ${includeTags ? "memories.tags_json" : "'[]'"}) AS field WHERE ${fields.join(" OR ")})` : "";
+  const json = fields.length ? ` OR EXISTS (SELECT 1 FROM memmy_recall_values(memories.id, memories.info_json,
+    memories.properties_json, memories.tags_json) AS field WHERE ${fields.join(" OR ")})` : "";
   const sql = (slim = false) => `${any(id)} OR ${any(key)} OR
     ((${any(body)}) AND ${recallBodyVisibleSql(slim)})${json}`;
   return {sql, params};
@@ -9734,7 +9755,7 @@ function filterIncludesSkillLayer(layer: MemoryFilter["memoryLayer"]): boolean {
   return Array.isArray(layer) ? layer.includes("Skill") : layer === "Skill";
 }
 
-function buildMemoryWhere(filter: MemoryFilter, db: Database.Database, slim = false): { where: string; params: SqlValue[] } {
+function buildMemoryWhere(filter: MemoryFilter, db: Database.Database, slim: boolean | "cover" = false): { where: string; params: SqlValue[] } {
   const includesSkillLayer = filterIncludesSkillLayer(filter.memoryLayer);
   const clauses = [
     "deleted_at IS NULL",
@@ -9752,7 +9773,7 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database, slim = fa
   addRangeClause("created_at", "<", filter.createdAtLt);
   addArrayClause("memory_layer", filter.memoryLayer);
   addArrayClause("status", filter.status);
-  addArrayClause("memories.id", filter.ids);
+  addArrayClause(slim === "cover" ? "v.memory_id" : "memories.id", filter.ids);
   addMemoryKindClause(filter.memoryKind);
   addMemoryKindClause(filter.excludedMemoryKinds, true);
   addWorkMemoryScopeClause(filter.workMemoryUserId, filter.workMemoryProjectId);
@@ -9869,8 +9890,9 @@ function buildMemoryWhere(filter: MemoryFilter, db: Database.Database, slim = fa
   function addWorkMemoryScopeClause(userId: string | undefined, projectId: string | null | undefined): void {
     if (projectId === undefined) return;
     void userId;
-    const normalizedProjectExpression = slim ? "memories.project_id" : "NULLIF(TRIM(CAST(json_extract(info_json, '$.project_id') AS TEXT)), '')";
-    const kind = slim ? "memories.kind" : "COALESCE(json_extract(properties_json, '$.internal_info.memory_kind'), 'trace')";
+    const alias = slim === "cover" ? "v" : "memories";
+    const normalizedProjectExpression = slim ? `${alias}.project_id` : "NULLIF(TRIM(CAST(json_extract(info_json, '$.project_id') AS TEXT)), '')";
+    const kind = slim ? `${alias}.kind` : "COALESCE(json_extract(properties_json, '$.internal_info.memory_kind'), 'trace')";
     const projects = sharedProjectIds(db, projectId);
     clauses.push(`(
       ${kind} != 'work_memory'
@@ -11281,15 +11303,20 @@ function importedSkillSourceEligible(db: Database.Database, memory: ImportedSkil
   return true;
 }
 
-function importedSkillEligibleForRecall(db: Database.Database, memory: MemoryRow, currentAgentId?: string): boolean {
+function installedSkillNames(memories: MemoryRepository, agentId: string): Set<string> {
+  const inventory = memories.resolvedSkillInstallationsForAgent(agentId);
+  return new Set([...inventory.skills, ...inventory.registrations].map(entry => entry.normalizedName));
+}
+
+function importedSkillEligibleForRecall(db: Database.Database, memory: MemoryRow, currentAgentId?: string, installed?: ReadonlySet<string>): boolean {
   if (!isImportedSkill(memory)) return true;
   const internal = memory.properties.internal_info;
   const sourceAgentId = typeof internal.source_agent_id === "string" ? internal.source_agent_id.trim() : "";
   if (!importedSkillSourceEligible(db, memory)) return false;
   if (!currentAgentId) return true;
   if (normalizeAgentIdKey(sourceAgentId) === normalizeAgentIdKey(currentAgentId)) return false;
-  const installations = new MemoryRepository(db, new SqliteVecStore(db)).resolvedSkillInstallationsForAgent(currentAgentId);
-  return ![...installations.skills, ...installations.registrations].some(entry => entry.normalizedName === importedSkillName(memory));
+  const names = installed ?? installedSkillNames(new MemoryRepository(db, new SqliteVecStore(db)), currentAgentId);
+  return !names.has(importedSkillName(memory));
 }
 
 const SKILL_BODY_KEYS = new Set([

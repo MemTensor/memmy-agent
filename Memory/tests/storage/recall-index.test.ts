@@ -12,7 +12,8 @@ import {
   resetRecallIndex, startRecallIndexMaintenance
 } from "../../src/storage/recall-index.js";
 import { RecallVectorWindows } from "../../src/storage/recall-vector-window.js";
-import { recallValues } from "../../src/storage/recall-values.js";
+import { chooseVectorRoute, dropRouting, l1TagRoutingThreshold, tagConditions } from "../../src/storage/recall-routing.js";
+import { RecallValueCache, recallValues } from "../../src/storage/recall-values.js";
 import { Repositories } from "../../src/storage/repositories.js";
 import { migrate } from "../../src/storage/schema.js";
 import { vectorToBuffer } from "../../src/storage/sqlite-vec-store.js";
@@ -54,7 +55,7 @@ function memory(id: string, body = "记忆检索 release", patch: Partial<Memory
 }
 
 function drain(db: MemoryDb["db"]) {
-  for (let i = 0; i < 100; ++i) {
+  for (let i = 0; i < 500; ++i) {
     if (buildRecallIndexBatch(db)) return;
   }
   throw new Error("Recall indexing did not converge");
@@ -91,7 +92,7 @@ describe("L1 text projections", () => {
   it("intersects all runs of an identifier and unions independent terms on both routes", () => {
     const {m, db} = open();
     const number = "AB-20261030-419";
-    expect(bigramMatch([number, "订单"])).toBe(
+    expect(bigramMatch([number, "订单"], "recall_grams_v2")).toBe(
       '("ab" AND "20" AND "02" AND "26" AND "61" AND "10" AND "03" AND "30" AND "41" AND "19") OR ("订单")'
     );
     const compiled = compileRetrievalQuery("请查订单 AB-20261030-419 的订单金额、发票抬头、付款日期、退款状态和银行流水");
@@ -104,7 +105,7 @@ describe("L1 text projections", () => {
     m.insert(memory("e", "plain", {info: {order: ["AB-20261030-", "419"]}}));
     m.insert(memory("f", "AB/20261030/419"));
     const sql = vi.spyOn(db, "prepare");
-    const usesGrams = () => sql.mock.calls.some(([s]) => s.includes("recall_grams_v2 MATCH"));
+    const usesGrams = () => sql.mock.calls.some(([s]) => s.includes("recall_grams_v3 MATCH"));
     expect(m.searchPatternIds(compiled.patternTerms, l1).map(hit => hit.id)).toEqual(["b", "a"]);
     expect(usesGrams()).toBe(true);
     sql.mockClear();
@@ -114,12 +115,61 @@ describe("L1 text projections", () => {
       {id: "c", channel: "structural", score: 1}, {id: "a", channel: "structural", score: 0.5}
     ]);
     expect(m.searchStructuralIds(["419"], l1).map(hit => hit.id)).toEqual(["f", "e", "d", "a"]);
-    for (const extra of ["单", "A-1", "x".repeat(129)]) {
+    for (const extra of ["单", "A", "x".repeat(129)]) {
       sql.mockClear();
       const hits = m.searchPatternIds([number, extra], l1);
       expect(usesGrams()).toBe(false);
       expect(hits).toEqual(m.searchPatternIds([number, extra], l1, 20, false, false));
     }
+  });
+
+  it("encodes overlapping separator triples and boundary pairs without joining scalar values", () => {
+    const {m, db} = open();
+    const terms = ["1.3.1", "P-1", "A:2", "3/4", "C++", "第3章", "#5", "a b", "a_b", "A%Z", "💾2"];
+    expect(bigramMatch(["1.3.1"])).toBe('("x31z2e" AND "x2ez33" AND "t12e3" AND "x33z2e" AND "x2ez31" AND "t32e1")');
+    expect(bigramMatch(["1.3.1"], "recall_grams_v2")).toBeUndefined();
+    expect(bigramMatch(["1.3.1", "1"])).toBeUndefined();
+    expect(bigramMatch(["a\0b"])).toBeUndefined();
+    expect(bigramMatch(Array.from({length: 10}, (_, i) => Array.from({length: 60},
+      (_, j) => i + String.fromCharCode(0x5000 + j)).join("")))).toBeUndefined();
+    m.insert(memory("a", "v1.3.1-beta AP-123 A:2 3/4 C++ 第3章 #5 a b a_b A%Z 💾2"));
+    m.insert(memory("b", "x", {memoryKey: "P-", info: {refs: ["1", "1.3", "3.1"]}}));
+    m.insert(memory("c", "a%b aZb"));
+    for (const term of terms) {
+      expect(bigramMatch([term]), term).toBeDefined();
+      const structural = m.searchStructuralIds([term], l1);
+      expect(structural, term).toEqual(m.searchStructuralIds([term], l1, 20, false));
+      expect(structural.map(h => h.id), term).toEqual(["a"]);
+      expect(m.searchPatternIds([term], l1)).toEqual(m.searchPatternIds([term], l1, 20, false, false));
+    }
+    expect(db.prepare("SELECT rowid FROM recall_grams_v3 WHERE recall_grams_v3 MATCH ?")
+      .pluck().all(bigramMatch(["P-1"]))).toEqual([1]);
+  });
+
+  it("rejects impossible raw JSON, decodes escapes and number changes and reuses only identical inputs", () => {
+    const {m, db} = open();
+    for (const id of ["a", "b", "c", "d"]) m.insert(memory(id, "plain"));
+    const set = db.prepare("UPDATE memories SET info_json=? WHERE id=?");
+    set.run('{"code":"P\\u002d1","path":"b\\/23"}', "a");
+    set.run('{"code":["P-1x","1.3","3.1"],"number":0.0000001}', "b");
+    set.run('{"code":"1.3.1","turn_id":"Z-888"}', "c");
+    set.run('{"turn_id":"1.3.1"}', "d");
+    drain(db);
+    const values = new RecallValueCache();
+    const read = () => m.searchStructuralIds(["1.3.1"], l1, 10, true, undefined, values).map(h => h.id);
+    expect(read()).toEqual(["c"]);
+    expect(values.rejected).toBe(1);
+    expect(values.parsed).toBe(1);
+    expect(m.searchPatternIds(["1.3.1"], l1, 10, false, true, undefined, values).map(h => h.id)).toEqual(["c"]);
+    expect(values.parsed).toBe(1);
+    for (const indexed of [true, false]) {
+      for (const [term, ids] of [["P-1", ["b", "a"]], ["b/23", ["a"]], ["1e-7", ["b"]], ["Z-888", []]] as const) {
+        expect(m.searchStructuralIds([term], l1, 10, indexed).map(h => h.id), term).toEqual(ids);
+      }
+    }
+    set.run('{"turn_id":"1.3.1"}', "c");
+    expect(read()).toEqual([]);
+    expect(values.parsed).toBeGreaterThan(1);
   });
 
   it("keeps literal punctuation, long numeric values and short ASCII scope intact", () => {
@@ -173,9 +223,9 @@ describe("L1 text projections", () => {
       expect(m.searchPatternIds(["正文"], {...l1, tags: ["trace"]})).toHaveLength(1);
     };
     check();
-    expect(db.prepare("SELECT rowid FROM recall_grams_v2 WHERE recall_grams_v2 MATCH ?")
+    expect(db.prepare("SELECT rowid FROM recall_grams_v3 WHERE recall_grams_v3 MATCH ?")
       .all("隐输 OR 隐编 OR 隐签 OR 字段 OR 隐推 OR 隐反 OR 隐评 OR 隐历 OR 隐思")).toEqual([]);
-    db.exec("DROP TABLE recall_grams_v2");
+    db.exec("DROP TABLE recall_grams_v3");
     check();
     drain(db);
     check();
@@ -196,7 +246,7 @@ describe("L1 text projections", () => {
       expect(m.searchStructuralIds(["OK-774"], l1, 20, enabled)).toHaveLength(1);
       expect(m.searchStructuralIds(["OK-775"], l1, 20, enabled)).toHaveLength(1);
     }
-    expect(db.prepare("SELECT rowid FROM recall_grams_v2 WHERE recall_grams_v2 MATCH ?")
+    expect(db.prepare("SELECT rowid FROM recall_grams_v3 WHERE recall_grams_v3 MATCH ?")
       .all("隐标 OR 隐历 OR 隐副 OR 隐嵌 OR 隐正")).toEqual([]);
   });
 
@@ -218,7 +268,7 @@ describe("L1 text projections", () => {
         external_evidence: {source: "computer_history", source_content: "屏幕原始内容-702"}}}
     });
     m.insert(observed);
-    const raw = () => db.prepare("SELECT rowid FROM recall_grams_v2 WHERE recall_grams_v2 MATCH '屏幕'").all();
+    const raw = () => db.prepare("SELECT rowid FROM recall_grams_v3 WHERE recall_grams_v3 MATCH '屏幕'").all();
     expect(raw()).toEqual([]);
     for (const enabled of [true, false]) {
       expect(m.searchPatternIds(["屏幕"], l1, 20, false, enabled)).toEqual([]);
@@ -255,10 +305,10 @@ describe("L1 text projections", () => {
     }
     const statements = vi.spyOn(db, "prepare");
     search(["记忆"]);
-    expect(statements.mock.calls.some(([sql]) => sql.includes("recall_grams_v2 MATCH"))).toBe(true);
+    expect(statements.mock.calls.some(([sql]) => sql.includes("recall_grams_v3 MATCH"))).toBe(true);
     statements.mockClear();
     search(["记忆", "只"]);
-    expect(statements.mock.calls.some(([sql]) => sql.includes("recall_grams_v2 MATCH"))).toBe(false);
+    expect(statements.mock.calls.some(([sql]) => sql.includes("recall_grams_v3 MATCH"))).toBe(false);
   });
 
   it("keeps dense postings in canonical order after exclusions and verifies long mixed identifiers", () => {
@@ -307,7 +357,7 @@ describe("L1 text projections", () => {
     expect(m.searchPatternIds(["摘要"], l1)).toHaveLength(1);
     expect(m.searchPatternIds(["标题"], l1)).toHaveLength(1);
     expect(m.searchPatternIds(["绝密", "隐私", "qx"], l1)).toEqual([]);
-    expect(db.prepare("SELECT rowid FROM recall_grams_v2 WHERE recall_grams_v2 MATCH ?").all("绝密 OR 隐私 OR qx")).toEqual([]);
+    expect(db.prepare("SELECT rowid FROM recall_grams_v3 WHERE recall_grams_v3 MATCH ?").all("绝密 OR 隐私 OR qx")).toEqual([]);
   });
 
   it("keeps text-only and dual-vector FTS rows once, with exact project, tags, exclusion and date semantics", () => {
@@ -348,12 +398,14 @@ describe("live index upgrade", () => {
     }
     repos.vectors.upsert("m00", {vectorField: "vec_summary", vector: [1, 0]}, at);
     // Reproduce v1's postings: CJK includes raw JSON, ASCII omits JSON.
-    db.exec(`DROP TRIGGER recall_v2_insert;
-      DROP TRIGGER recall_v2_update;
-      DROP TRIGGER recall_v2_delete;
-      DROP TABLE recall_grams_pending_v2;
-      DROP TABLE recall_grams_v2;
-      DELETE FROM recall_index_state WHERE target=2;
+    db.exec(`DROP TRIGGER recall_v3_insert;
+      DROP TRIGGER recall_v3_update;
+      DROP TRIGGER recall_v3_delete;
+      DROP TABLE recall_grams_pending_v3;
+      DROP TABLE recall_grams_v3;
+      DROP TABLE recall_stats_v3;
+      ${dropRouting}
+      DELETE FROM recall_index_state WHERE target IN (3,4);
       CREATE VIRTUAL TABLE recall_grams_v1 USING fts5(
         terms, content='', contentless_delete=1, detail=none, tokenize='ascii'
       );
@@ -367,18 +419,64 @@ describe("live index upgrade", () => {
     db.close();
   }
 
+  it("upgrades v2 postings and both routing tables together, then retires the previous generation off the read path", () => {
+    const path = temporaryDatabase();
+    const first = open(path);
+    for (let i=0; i<50; i++) first.m.insert(memory("m"+i, "AB-123 1.3.1", {tags: ["RELEASE"]}));
+    first.repos.vectors.upsert("m0", {vectorField: "vec_summary", vector: [1, 0]}, at);
+    first.db.exec(`DROP TRIGGER recall_v3_insert; DROP TRIGGER recall_v3_update; DROP TRIGGER recall_v3_delete;
+      DROP TABLE recall_grams_pending_v3; DROP TABLE recall_grams_v3; DROP TABLE recall_stats_v3;
+      ${dropRouting}
+      DELETE FROM recall_index_state WHERE target IN (3,4);
+      CREATE VIRTUAL TABLE recall_grams_v2 USING fts5(terms,content='',contentless_delete=1,detail=none,tokenize='ascii');
+      INSERT INTO recall_grams_v2(rowid,terms) SELECT docid,'ab 12 23' FROM recall_meta_v1;
+      CREATE TABLE recall_grams_pending_v2(docid INTEGER PRIMARY KEY);
+      CREATE TRIGGER recall_v2_insert AFTER INSERT ON recall_meta_v1 BEGIN
+        INSERT OR IGNORE INTO recall_grams_pending_v2 VALUES (NEW.docid); END;
+      CREATE TRIGGER recall_v2_delete AFTER DELETE ON recall_meta_v1 BEGIN
+        INSERT OR IGNORE INTO recall_grams_pending_v2 VALUES (OLD.docid); END;
+      CREATE TRIGGER recall_v2_update AFTER UPDATE ON recall_meta_v1 BEGIN
+        INSERT OR IGNORE INTO recall_grams_pending_v2 VALUES (NEW.docid); END;
+      INSERT INTO recall_index_state(target,readable,phase) VALUES(2,2,'ready');`);
+    first.db.close();
+    const {db, m, repos} = open(path);
+    const pinned = new CandidateReads(repos);
+    expect(pinned.grams).toBe("recall_grams_v2");
+    expect(pinned.useRouting).toBe(false);
+    expect(buildRecallIndexBatch(db)).toBe(false);
+    expect(db.prepare("SELECT DISTINCT cursor FROM recall_index_state WHERE target IN (3,4)").all()).toHaveLength(1);
+    expect(m.searchPatternIds(["1.3.1"], l1, 100)).toHaveLength(50);
+    expect(m.searchStructuralIds(["AB-123"], l1, 100)).toHaveLength(50);
+    m.updateMaintenance({...m.get("m0")!, tags:["new"], memoryValue:"1.4.0"});
+    m.softDelete("m1");
+    expect(m.searchPatternIds(["AB-123"], l1, 100)).toHaveLength(48);
+    drain(db);
+    expect(new CandidateReads(repos).useRouting).toBe(true);
+    expect(db.prepare("SELECT l1_count FROM recall_stats_v3").pluck().get()).toBe(49);
+    expect(m.searchVectorIds([1,0],"vec_summary",{...l1,tags:["new"]})).toHaveLength(1);
+    expect(m.searchStructuralIds(["1.3.1"], l1, 100)).toHaveLength(48);
+    expect(new CandidateReads(repos).grams).toBe("recall_grams_v3");
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    startRecallIndexMaintenance(db, controller.signal, () => false);
+    vi.advanceTimersByTime(1500);
+    controller.abort();
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name='recall_grams_v2'").get()).toBeUndefined();
+    expect(m.searchStructuralIds(["AB-123"], l1, 100, true, pinned.grams)).toHaveLength(48);
+  });
+
   it("upgrades only postings, pins the old route across cutover and resumes after concurrent edits", () => {
     const path = temporaryDatabase();
     legacyDatabase(path);
     const first = open(path);
     const {db, m} = first;
-    const cursor = "SELECT cursor FROM recall_index_state WHERE target=2";
+    const cursor = "SELECT cursor FROM recall_index_state WHERE target=3";
     const pinned = new CandidateReads(first.repos);
     expect(pinned.useIndex).toBe(true);
     expect(pinned.grams).toBe("recall_grams_v1");
     expect(recallIndexReady(db)).toBe(false);
     expect(db.prepare(cursor).pluck().get()).toBeNull();
-    expect(db.prepare("SELECT count(*) FROM recall_grams_v2").pluck().get()).toBe(0);
+    expect(db.prepare("SELECT count(*) FROM recall_grams_v3").pluck().get()).toBe(0);
     expect(buildRecallIndexBatch(db)).toBe(false);
     const progress = db.prepare(cursor).pluck().get();
     expect(progress).toMatch(/^m[0-3]\d$/);
@@ -401,14 +499,14 @@ describe("live index upgrade", () => {
       UPDATE memories SET info_json='{"id":"RAW-375"}' WHERE id='m04';
       DELETE FROM memories WHERE id='m05'`);
     drain(next.db);
-    expect(new CandidateReads(next.repos).grams).toBe("recall_grams_v2");
+    expect(new CandidateReads(next.repos).grams).toBe("recall_grams_v3");
     expect(pinned.grams).toBe("recall_grams_v1");
     expect(next.m.searchStructuralIds(["FOO-3001", "FOO-3002", "FOO-3003", "FOO-3004", "FOO-3005"], l1)).toEqual([]);
     expect(next.m.searchStructuralIds(["新增-739", "changed-219", "RAW-375"], l1).map(x => x.id))
       .toEqual(["m04", "m01", "earlier"]);
     expect(next.m.searchStructuralIds(["FOO-3000"], l1, 1, true, pinned.grams)).toHaveLength(1);
     expect(next.db.prepare("SELECT count(*) FROM recall_vectors_v1").pluck().get()).toBe(1);
-    expect(next.db.prepare("SELECT count(*) FROM recall_grams_v2").pluck().get()).toBe(68);
+    expect(next.db.prepare("SELECT count(*) FROM recall_grams_v3").pluck().get()).toBe(68);
     expect(next.db.prepare("SELECT count(*) FROM recall_grams_v1").pluck().get()).toBe(68);
     installRecallIndex(next.db);
     expect(buildRecallIndexBatch(next.db)).toBe(true);
@@ -420,7 +518,7 @@ describe("live index upgrade", () => {
     const {db, m} = open(path);
     expect(buildRecallIndexBatch(db)).toBe(false);
     // An old process updates metadata and clears its own dirty marker, but
-    // does not know about v2. No version bump is required for this replay.
+    // does not know about v3. No version bump is required for this replay.
     const legacy = new Database(path);
     cleanup.push(() => legacy.close());
     legacy.exec(`BEGIN IMMEDIATE;
@@ -432,12 +530,12 @@ describe("live index upgrade", () => {
       DELETE FROM recall_pending_v1;
       COMMIT`);
     expect(recallMetadataReady(db)).toBe(true);
-    expect(db.prepare("SELECT count(*) FROM recall_grams_pending_v2").pluck().get()).toBe(4);
+    expect(db.prepare("SELECT count(*) FROM recall_grams_pending_v3").pluck().get()).toBe(4);
     drain(db);
     expect(m.searchStructuralIds(["legacy-207"], l1).map(hit => hit.id)).toEqual(["m01"]);
     expect(m.searchStructuralIds(["FOO-3004"], l1).map(hit => hit.id)).toEqual(["m04"]);
-    expect(db.prepare("SELECT count(*) FROM recall_grams_v2").pluck().get()).toBe(68);
-    expect(db.prepare("SELECT 1 FROM recall_grams_pending_v2").get()).toBeUndefined();
+    expect(db.prepare("SELECT count(*) FROM recall_grams_v3").pluck().get()).toBe(68);
+    expect(db.prepare("SELECT 1 FROM recall_grams_pending_v3").get()).toBeUndefined();
   });
 
   it("delays a locked v1 upgrade and recovers in the same process after foreground work ends", () => {
@@ -460,7 +558,7 @@ describe("live index upgrade", () => {
     busy = true;
     writer.exec(`UPDATE memories SET info_json='{"value":"new-775"}' WHERE id='m01'; COMMIT`);
     vi.advanceTimersByTime(1000);
-    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name='recall_grams_v2'").get()).toBeUndefined();
+    expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name='recall_grams_v3'").get()).toBeUndefined();
     busy = false;
     vi.advanceTimersByTime(2000);
     expect(recallIndexReady(db)).toBe(true);
@@ -469,18 +567,18 @@ describe("live index upgrade", () => {
     expect(db.pragma("busy_timeout", {simple: true})).toBe(5000);
   });
 
-  it("rolls back failed pages and repairs a damaged v2 without resetting metadata, vectors or v1", () => {
+  it("rolls back failed pages and repairs a damaged v3 without resetting metadata, vectors or v1", () => {
     const path = temporaryDatabase();
     legacyDatabase(path);
     const {db, m} = open(path);
     db.exec(`CREATE TRIGGER fail_checkpoint BEFORE UPDATE OF cursor ON recall_index_state
-      WHEN NEW.target=2 BEGIN SELECT RAISE(ABORT, 'checkpoint failed'); END`);
+      WHEN NEW.target=3 BEGIN SELECT RAISE(ABORT, 'checkpoint failed'); END`);
     expect(() => buildRecallIndexBatch(db)).toThrow("checkpoint failed");
-    expect(db.prepare("SELECT count(*) FROM recall_grams_v2").pluck().get()).toBe(0);
-    expect(db.prepare("SELECT cursor FROM recall_index_state WHERE target=2").pluck().get()).toBeNull();
+    expect(db.prepare("SELECT count(*) FROM recall_grams_v3").pluck().get()).toBe(0);
+    expect(db.prepare("SELECT cursor FROM recall_index_state WHERE target=3").pluck().get()).toBeNull();
     db.exec("DROP TRIGGER fail_checkpoint");
     drain(db);
-    db.exec("DROP TABLE recall_grams_v2");
+    db.exec("DROP TABLE recall_grams_v3");
     const spy = vi.spyOn(db, "prepare");
     expect(m.searchPatternIds(["旧版"], l1, 100)).toHaveLength(70);
     expect(spy.mock.calls.some(([sql]) => sql.includes("recall_grams_v1 MATCH"))).toBe(true);
@@ -491,13 +589,13 @@ describe("live index upgrade", () => {
     expect(m.searchPatternIds(["隐项目"], l1)).toEqual([]);
     drain(db);
     expect(m.searchStructuralIds(["FOO-3000"], l1)).toHaveLength(1);
-    db.exec("DELETE FROM recall_index_state WHERE target=2");
+    db.exec("DELETE FROM recall_index_state WHERE target=3");
     installRecallIndex(db);
     expect(recallMetadataReady(db)).toBe(true);
-    expect(db.prepare("SELECT count(*) FROM recall_grams_v2").pluck().get()).toBe(70);
+    expect(db.prepare("SELECT count(*) FROM recall_grams_v3").pluck().get()).toBe(70);
     drain(db);
     expect(db.prepare("SELECT count(*) FROM recall_grams_v1").pluck().get()).toBe(70);
-    expect(db.prepare("SELECT count(*) FROM recall_grams_v2").pluck().get()).toBe(70);
+    expect(db.prepare("SELECT count(*) FROM recall_grams_v3").pluck().get()).toBe(70);
   });
 
   function lockedFirstInstall(withMemory = false) {
@@ -538,7 +636,7 @@ describe("live index upgrade", () => {
     vi.advanceTimersByTime(2000);
     expect(recallIndexReady(db)).toBe(true);
     expect(db.pragma("busy_timeout", {simple: true})).toBe(137);
-    expect(db.prepare("SELECT rowid FROM recall_grams_v2 WHERE recall_grams_v2 MATCH '并发'").all()).toHaveLength(1);
+    expect(db.prepare("SELECT rowid FROM recall_grams_v3 WHERE recall_grams_v3 MATCH '并发'").all()).toHaveLength(1);
     expect(search("并发")).toEqual(["a"]);
     expect(search("检索")).toEqual([]);
   });
@@ -609,7 +707,7 @@ describe("live index upgrade", () => {
     installRecallIndex(next.db);
     expect(buildRecallIndexBatch(next.db)).toBe(true);
     next.repos.clearAllMemoryData();
-    expect(next.db.prepare("SELECT count(*) FROM recall_grams_v2").pluck().get()).toBe(0);
+    expect(next.db.prepare("SELECT count(*) FROM recall_grams_v3").pluck().get()).toBe(0);
     expect(recallIndexReady(next.db)).toBe(true);
   });
 
@@ -635,6 +733,29 @@ describe("live index upgrade", () => {
     expect(m.searchPatternIds(["并发"], l1)).toHaveLength(1);
   });
 
+  it("keeps checkpoints and canonical reads intact on SQLITE_FULL, then resumes when space returns", () => {
+    const {db,m} = open(temporaryDatabase());
+    for (let i=0; i<70; i++) m.insert(memory("m"+i,"version 1.3.1"));
+    resetRecallIndex(db);
+    expect(buildRecallIndexBatch(db)).toBe(false);
+    const cursor = () => db.prepare("SELECT cursor FROM recall_index_state WHERE target=1").pluck().get();
+    const before = cursor();
+    db.exec(`CREATE TABLE pressure(payload BLOB);
+      CREATE TRIGGER full_checkpoint BEFORE UPDATE OF cursor ON recall_index_state WHEN NEW.target=1
+      BEGIN INSERT INTO pressure VALUES(zeroblob(4194304)); END;`);
+    const pages = Number(db.pragma("page_count", {simple:true}));
+    db.pragma(`max_page_count=${pages+16}`);
+    expect(() => buildRecallIndexBatch(db)).toThrow(/database or disk is full/);
+    expect(cursor()).toBe(before);
+    expect(recallIndexReady(db)).toBe(false);
+    expect(m.searchPatternIds(["1.3.1"],l1,100)).toHaveLength(70);
+    db.pragma(`max_page_count=${pages+4096}`);
+    db.exec("DROP TRIGGER full_checkpoint");
+    drain(db);
+    expect(m.searchPatternIds(["1.3.1"],l1,100)).toHaveLength(70);
+    expect(db.prepare("SELECT l1_count FROM recall_stats_v3").pluck().get()).toBe(70);
+  });
+
   it("rolls back the derived write only and serves canonical reads until recovery", () => {
     const {m, db} = open();
     db.exec(`CREATE TRIGGER fail_posting BEFORE INSERT ON recall_meta_v1 BEGIN SELECT RAISE(ABORT,'failed'); END`);
@@ -646,7 +767,7 @@ describe("live index upgrade", () => {
     db.exec("DROP TRIGGER fail_posting");
     drain(db);
     expect(recallIndexReady(db)).toBe(true);
-    db.exec("DROP TABLE recall_grams_v2");
+    db.exec("DROP TABLE recall_grams_v3");
     expect(m.searchPatternIds(["记忆"], l1)).toHaveLength(1);
     expect(recallIndexReady(db)).toBe(false);
     drain(db);
@@ -676,6 +797,87 @@ describe("live index upgrade", () => {
 });
 
 describe("vector reads and request lifetime", () => {
+  it.each([[0,2000],[3366,2000],[10000,3000],[25000,5000],[50000,7000],[75000,8500],
+    [100000,10000],[109223,10500],[200000,14000]])("rounds the routing threshold for %i rows", (n, threshold) => {
+    expect(l1TagRoutingThreshold(n)).toBe(threshold);
+  });
+
+  it("probes distinct tags before filtering, preserves both sides of the cutoff and uses a memory ID seek", () => {
+    const {db, m, repos} = open();
+    const insert = db.prepare(`INSERT INTO memories(id, timeline, user_id, memory_value, memory_layer,
+      created_at,updated_at,tags_json,info_json,properties_json) VALUES(?,'now','local','body','L1','0','0',?,?,?)`);
+    const vector = db.prepare(`INSERT INTO memory_vector_entries(memory_id,vector_field,embedding_dim,updated_at)
+      VALUES(?,'vec_summary',2,?)`);
+    db.transaction(() => {
+      for (let i=0; i<2010; i++) {
+        const id = String(i).padStart(4,"0");
+        insert.run(id, JSON.stringify(["all", ...(i<1999 ? ["t-1"] : []), ...(i<2000 ? ["T"] : [])]),
+          JSON.stringify({tags:["ALL", ...(i<2001 ? ["t+1"] : [])]}),
+          JSON.stringify({tags:["ALL", i<5 ? "early" : "late"]}));
+        vector.run(id, String(Math.floor(i/3)).padStart(4,"0"));
+      }
+    })();
+    drain(db);
+    const route = (all: string[], any?: string[]) => chooseVectorRoute(db, tagConditions(all, any));
+    expect(route(["none"])).toEqual({path: "ids", ids: []});
+    expect(route(["t-1"]).path).toBe("ids");
+    expect(route([], [" t ", "T", "early"]).path).toBe("ids");
+    expect(route(["T+1"]).path).toBe("recent");
+    expect(route(["ALL", "early"], ["missing", "t"])).toEqual({
+      path: "ids", ids: ["0000","0001","0002","0003","0004"]
+    });
+    vi.spyOn(repos.vectors, "search").mockReturnValue([]);
+    const spy = vi.spyOn(db,"prepare");
+    const window = (tags: string[], anyOfTags: string[], useIndex: boolean) => {
+      let result: {ids:string[];more:boolean} | undefined;
+      m.searchVectorIds([1,0], "vec_summary", {...l1, tags, excludedIds:["0001"]}, 10, {
+        useIndex, anyOfTags, onWindow: (ids,more) => {result={ids,more};}
+      });
+      return result!;
+    };
+    for (const tags of [[], ["t-1"], ["t"], ["t+1"], ["all"], ["absent"], ["early","all"], ["late"]]) {
+      for (const any of [[], ["t", "early"], ["all", "t+1"]]) {
+        expect(window(tags,any,true)).toEqual(window(tags,any,false));
+      }
+    }
+    expect(window(["all"],[],true).ids[0]).toBe("2009");
+    expect(window(["all"],[],true).more).toBe(true);
+    const sql = spy.mock.calls.map(([s]) => s).find(s => s.includes("INDEXED BY recall_cover_memory_v3"))!;
+    expect(sql).toContain("CROSS JOIN");
+    const plan = db.prepare("EXPLAIN QUERY PLAN " + sql).all(...Array(sql.split("?").length-1).fill(null));
+    expect(JSON.stringify(plan)).toMatch(/SEARCH v USING .*recall_cover_memory_v3 .*memory_id=/);
+  });
+
+  it("repairs missing tags and covering rows without disabling a valid fragment index", () => {
+    const {db, m, repos} = open();
+    m.insert(memory("a", "P-1", {tags: ["ABC"]}));
+    repos.vectors.upsert("a", {vectorField: "vec_summary", vector: [1,0]}, at);
+    const read = () => m.searchVectorIds([1,0], "vec_summary", {...l1,tags:["abc"]}).map(hit=>hit.id);
+    expect(read()).toEqual(["a"]);
+    db.exec("DELETE FROM recall_tags_v3");
+    expect(new CandidateReads(repos).useRouting).toBe(false);
+    expect(read()).toEqual(["a"]);
+    drain(db);
+    expect(read()).toEqual(["a"]);
+    db.exec("DROP TRIGGER recall_route_recall_tags_v3_DELETE; DELETE FROM recall_tags_v3");
+    expect(new CandidateReads(repos).useRouting).toBe(false);
+    expect(read()).toEqual(["a"]);
+    drain(db);
+    expect(read()).toEqual(["a"]);
+    db.exec("DROP TABLE recall_cover_v3");
+    expect(read()).toEqual(["a"]);
+    expect(new CandidateReads(repos).grams).toBe("recall_grams_v3");
+    expect(new CandidateReads(repos).useRouting).toBe(false);
+    drain(db);
+    expect(read()).toEqual(["a"]);
+    db.exec("UPDATE memories SET memory_layer='L2' WHERE id='a'");
+    drain(db);
+    expect(read()).toEqual([]);
+    expect(db.prepare("SELECT 1 FROM recall_tags_v3").get()).toBeUndefined();
+    expect(db.prepare("SELECT 1 FROM recall_cover_v3").get()).toBeUndefined();
+    expect(db.prepare("SELECT l1_count FROM recall_stats_v3").pluck().get()).toBe(0);
+  });
+
   it("applies compatibility before windowing and invalidates cached pages on vector-only writes", () => {
     const {repos, m, db} = open();
     const windows = new RecallVectorWindows();
@@ -689,7 +891,7 @@ describe("vector reads and request lifetime", () => {
     put("c", [1, 1], "wrong");
     put("d", [1, 0, 0]);
     const spy = vi.spyOn(db, "prepare");
-    const queries = () => spy.mock.calls.filter(([sql]) => sql.includes("FROM recall_vectors_v1 v CROSS JOIN"));
+    const queries = () => spy.mock.calls.filter(([sql]) => sql.includes("recall_cover_v3 v") && sql.includes("AS vector_updated_at"));
     expect(read().map(h => h.id)).toEqual(["a", "b"]);
     expect(m.searchVectorIds([0, 1], "vec_summary", l1, 10, {windows, identity}).map(h => h.id)).toEqual(["b", "a"]);
     expect(queries()).toHaveLength(1);
@@ -768,6 +970,52 @@ describe("vector reads and request lifetime", () => {
     db.function("vec_distance_cosine", (_left, _right) => { throw new Error("scalar unavailable"); });
     expect(repos.vectors.search(query, candidates.slice(0, 2), 1)[0]?.id).toBe("a");
     expect(knnCalls()).toHaveLength(3);
+  });
+
+  it("reuses Skill windows across vectors, caches full distances per query and refreshes after an edit", () => {
+    const {db, repos, m} = open();
+    const reads = new CandidateReads(repos);
+    const vector = (i: number) => [1,i,...Array<number>(382).fill(0)];
+    for (const [i, id] of ["a","b","c"].entries()) {
+      m.insert(memory(id, id, {memoryLayer:"Skill", properties:{internal_info:{memory_layer:"Skill"}}}));
+      repos.vectors.upsert(id,{vectorField:"vec",vector:vector(i)},at);
+    }
+    db.exec(`WITH RECURSIVE seq(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM seq WHERE i < 8291)
+      INSERT INTO recall_vectors_v1(id,memory_id,embedding_dim,vector_field,updated_at)
+      SELECT i,'aux'||i,384,'vec_summary','' FROM seq`);
+    const spy = vi.spyOn(db,"prepare");
+    const read = (i: number, k: number) => m.searchVectorIds(vector(i), "vec", {memoryLayer:"Skill"}, k, {skills:reads.skills});
+    const count = (text: string) => spy.mock.calls.filter(([sql])=>sql.includes(text)).length;
+    expect(read(0,1).map(row=>row.id)).toEqual(["a"]);
+    expect(read(0,3).map(row=>row.id)).toEqual(["a","b","c"]);
+    expect(count("vec_distance_cosine")).toBe(1);
+    expect(read(1,1).map(row=>row.id)).toEqual(["b"]);
+    expect(count("vec_distance_cosine")).toBe(2);
+    expect(count("memory_vector_entries.id AS vector_id")).toBe(1);
+    repos.vectors.upsert("c",{vectorField:"vec",vector:vector(1)},at);
+    expect(read(0,1).map(row=>row.id)).toEqual(["a"]);
+    expect(count("vec_distance_cosine")).toBe(3);
+    expect(read(0,2)).toHaveLength(2);
+    expect(count("vec_distance_cosine")).toBe(3);
+    expect(count("embedding MATCH")).toBe(1);
+    expect(count("memory_vector_entries.id AS vector_id")).toBe(2);
+  });
+
+  it("keeps twelve reserves private and invalidates exhausted keyword pages on changes", () => {
+    const {repos, m} = open();
+    const reads = new CandidateReads(repos);
+    const fetch = vi.fn((take: number) => Array.from({length: Math.min(26, take)}, (_, i) => ({id:String(i), score:1/(i+1)})));
+    expect(reads.skillRoute("fts",12,fetch)).toHaveLength(12);
+    expect(fetch).toHaveBeenCalledWith(24);
+    expect(reads.skillRoute("fts",15,fetch).at(-1)?.id).toBe("14");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(reads.skillRoute("fts",25,fetch)).toHaveLength(25);
+    expect(reads.skillRoute("fts",27,fetch)).toHaveLength(26);
+    expect(reads.skillRoute("fts",28,fetch)).toHaveLength(26);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    m.insert(memory("change"));
+    reads.skillRoute("fts",12,fetch);
+    expect(fetch).toHaveBeenCalledTimes(4);
   });
 
   it("reuses rows and processing only for the same request and database revision", () => {
