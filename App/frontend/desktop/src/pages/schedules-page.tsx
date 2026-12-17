@@ -701,7 +701,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
           </div>
         </header>
         <div className={`schedule-form-body${props.editingJob ? " schedule-form-body--split" : ""}`}>
-          <main className="schedule-form-main">
+          <fieldset className="schedule-form-main" disabled={props.editingJob?.system}>
             {props.editingJob ? <ScheduleSavedSummary job={props.editingJob} runs={props.runs} /> : null}
             <div className="schedule-banner" role="note">{t(props.editingJob?.system ? "protectedTask" : "policyBanner")}</div>
             {props.editingJob?.status === "paused" || props.editingJob?.status === "ended" ? (
@@ -796,7 +796,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
               ) : null}
             </div>
             {props.editingJob ? <p className="schedule-created">{t("createdMeta", { date: formatDateTime(props.editingJob.createdAt, language), source: props.editingJob.source.kind === "im" ? t("sourceIm", { channel: localizedImChannelName(language, props.editingJob.source.channel ?? "", "IM") }) : t("sourceDesktop") })}</p> : null}
-          </main>
+          </fieldset>
           {props.editingJob ? <aside className="schedule-history"><h2>{t("history", { count: props.runs.length })}</h2><p className="schedule-field__hint">{props.editingJob.timeZone}</p>{props.runs.length ? <ul>{props.runs.map((run) => <li key={run.id}><button type="button" onClick={() => props.onOpenRun(run)}><span>{formatDateTime(run.triggeredAt, language, props.editingJob!.timeZone)}<small className="schedule-history__meta">{run.trigger === "scheduled" ? run.ordinal ? t("automaticOrdinal", { count: run.ordinal }) : t("scheduledTrigger") : t("manualRunNote")}</small></span><strong className={`schedule-run-status schedule-run-status--${run.status}`}>{scheduleRunStatusLabel(run.status, t)}</strong></button></li>)}</ul> : <p className="schedule-empty-copy">{t("noHistory")}</p>}</aside> : null}
         </div>
       </div>

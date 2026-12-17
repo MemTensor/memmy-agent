@@ -77,6 +77,10 @@ it("keeps protected jobs read-only, resumes and pauses, then confirms deletion i
   const rows = document.querySelectorAll(".schedule-job-row");
   expect(rows[1].textContent).toContain("只读");
   expect(rows[1].querySelector(".schedule-job-actions")).toBeNull();
+  await act(async () => rows[1].querySelector<HTMLButtonElement>(".schedule-job-row__main")!.click());
+  expect(document.querySelector<HTMLFieldSetElement>("fieldset.schedule-form-main")?.disabled).toBe(true);
+  expect(document.querySelector(".schedule-history")?.closest("fieldset")).toBeNull();
+  await click("取消");
   mutate.mockResolvedValueOnce(snapshot({ ...task, status: "active" }))
     .mockResolvedValueOnce(snapshot(task)).mockResolvedValueOnce(snapshot());
   await click("恢复");
