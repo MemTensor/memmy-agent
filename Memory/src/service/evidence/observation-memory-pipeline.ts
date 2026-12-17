@@ -80,8 +80,21 @@ export class ObservationMemoryPipeline {
     const raw = string(origin.source_content) || memory.memoryValue;
     const title = string(origin.source_title) || string(memory.info.title);
     const summary = string(origin.source_summary) || string(memory.info.summary);
-    const generation = stableHash([memory.id, origin.revision, raw, reason, at]);
     const oldState = observationMemoryState(memory);
+    const { processing, runtime } = this.deps.repos;
+    const previous = processing.get(memory.id);
+    if (reason === "evidence.parent_updated" && oldState?.status === "pending") {
+      const current = previous?.activeJobId ? runtime.getJob(previous.activeJobId) : undefined;
+      // A waiting job has not consumed any parent output. Re-read the parents
+      // when it runs instead of replacing it on each notification.
+      if (current && current.status !== "leased" && this.matches(current, memory)
+          && (current.status === "queued" || current.status === "failed")) {
+        this.reconcile(current, at);
+        return memory;
+      }
+      if (previous?.state === "failed" && previous.stage === "summary") return memory;
+    }
+    const generation = stableHash([memory.id, origin.revision, raw, reason, at, oldState?.generation]);
     const next: MemoryRow = {
       ...memory, status: "activated", memoryValue: raw, contentHash: stableHash(raw), updatedAt: at,
       info: { ...memory.info, title, summary },
@@ -95,14 +108,15 @@ export class ObservationMemoryPipeline {
     const saved = this.deps.repos.memories.update(next);
     this.deps.repos.memories.deleteVector(saved.id, "vec_summary");
     this.deps.repos.memories.deleteVector(saved.id, "vec_action");
-    const processing = this.deps.repos.processing.get(saved.id);
     const job = this.deps.enqueueJob({ jobType: "observation_extract", userId: saved.userId,
       targetMemoryId: saved.id, payload: { source: reason, ...observationJobPayload(saved) },
       maxAttempts: 3, createdAt: at });
     this.deps.repos.processing.save({ memoryId: saved.id, state: "summary_pending", stage: "summary",
-      activeJobId: job.id, attemptCount: 0, manualRetryCount: processing?.manualRetryCount ?? 0,
+      activeJobId: job.id, attemptCount: 0, manualRetryCount: previous?.manualRetryCount ?? 0,
       retryAction: "retry", errorCode: null, errorMessage: null, failedAt: null, updatedAt: at,
       ...(!this.deps.llm.isConfigured() ? OBSERVATION_SUMMARY_MODEL_UNCONFIGURED : {}) });
+    runtime.supersedeObservations(saved.id, job.id, at);
+    this.reconcile(job, at);
     // The marker prevents an old vector or a raw FTS hit being mistaken for processed memory.
     if (oldState) this.appendChange(saved, memory, reason, at);
     return saved;
@@ -159,24 +173,58 @@ export class ObservationMemoryPipeline {
     return count;
   }
 
+  reconcile(job: EvolutionJobRecord, at: string): void {
+    if (job.jobType !== "observation_extract" || (job.status !== "queued" && job.status !== "failed")) return;
+    const { memories, processing, runtime } = this.deps.repos;
+    const memory = job.targetMemoryId ? memories.getWithoutVectors(job.targetMemoryId) : undefined;
+    if (!memory || !this.matches(job, memory)) {
+      // An orphan with a matching generation may still be bound by startup's
+      // processing repair. Only discard a demonstrably superseded delivery.
+      if (memory && observationMemoryState(memory)?.status === "pending" && !processing.get(memory.id)?.activeJobId
+          && job.payload.observationGeneration === observationMemoryState(memory)?.generation && job.payload.contentHash === memory.contentHash) return;
+      runtime.supersedeObservation(job.id, at);
+      return;
+    }
+    if (job.blockedReason === "credits" || job.blockedReason === "configuration") return;
+    const { reason } = this.parents(memory);
+    if ((job.blockedReason ?? null) !== reason) runtime.setObservationDependency(job.id, reason, at);
+  }
+
+  private parents(memory: MemoryRow) {
+    const origin = externalEvidence(memory);
+    const ids = Array.isArray(origin.parentSourceRecordIds) ? origin.parentSourceRecordIds : [];
+    const namespace = isRecord(origin.namespace) ? origin.namespace as unknown as RuntimeNamespace : namespaceForMemory(memory);
+    let reason: "dependency" | "dependency_failed" | null = null;
+    const parents: MemoryRow[] = [];
+    for (const id of ids) {
+      const parent = typeof id === "string"
+        ? lookupExternalEvidence(this.deps.repos.memories, namespace, string(origin.source), id).memory : undefined;
+      if (!parent || !isObservationMemory(parent)) {
+        reason ??= "dependency";
+      } else if (parent.status === "deleted" || parent.deletedAt) {
+        reason = "dependency_failed";
+      } else if (isObservationMemoryProcessed(parent) || observationMemoryState(parent)?.status === "skipped") {
+        parents.push(parent);
+      } else {
+        const upstream = this.deps.repos.processing.get(parent.id);
+        if (upstream?.state === "failed" && upstream.stage === "summary") reason = "dependency_failed";
+        else reason ??= "dependency";
+      }
+    }
+    return { reason, parents };
+  }
+
   async extract(job: EvolutionJobRecord): Promise<void> {
     const memory = job.targetMemoryId ? this.deps.repos.memories.get(job.targetMemoryId) : undefined;
     if (!memory || !this.matches(job, memory)) return;
     if (!this.deps.llm.isConfigured()) throw new SummaryModelUnconfiguredError();
     const origin = externalEvidence(memory);
     const sources: Source[] = [this.source(memory, true)];
-    const parentRecordIds = Array.isArray(origin.parentSourceRecordIds)
-      ? origin.parentSourceRecordIds.filter((id): id is string => typeof id === "string") : [];
-    const parentIds: string[] = [];
-    for (const recordId of parentRecordIds) {
-      const namespace = isRecord(origin.namespace) ? origin.namespace as unknown as RuntimeNamespace : namespaceForMemory(memory);
-      const parent = lookupExternalEvidence(this.deps.repos.memories, namespace, string(origin.source), recordId).memory;
-      if (!parent || !isObservationMemory(parent)) throw new ObservationDependenciesPendingError();
-      if (parent.status === "deleted" || parent.deletedAt) return;
-      parentIds.push(parent.id);
-      if (observationMemoryState(parent)?.status === "skipped") continue;
-      if (!isObservationMemoryProcessed(parent)) throw new ObservationDependenciesPendingError();
-      sources.push(this.source(parent, false));
+    const { reason, parents } = this.parents(memory);
+    if (reason) throw new ObservationDependenciesPendingError();
+    const parentIds = parents.map(parent => parent.id);
+    for (const parent of parents) {
+      if (observationMemoryState(parent)?.status !== "skipped") sources.push(this.source(parent, false));
     }
     const language = normalizeMemoryLanguage(this.deps.language);
     const input = prepareObservationExtractionInput({ language: language ?? "same language as the useful source content",
@@ -204,11 +252,12 @@ export class ObservationMemoryPipeline {
     this.deps.repos.transaction(() => {
       const current = this.deps.repos.memories.get(memory.id);
       if (!current || !this.matches(job, current)) return;
-      if (sources.slice(1).some((source) => {
-        const parent = this.deps.repos.memories.get(source.id);
+      if (parents.some((source) => {
+        const parent = this.deps.repos.memories.getWithoutVectors(source.id);
         return !parent || parent.contentHash !== source.contentHash
-          || externalEvidence(parent).revision !== source.revision
-          || observationMemoryState(parent)?.generation !== source.generation;
+          || externalEvidence(parent).revision !== externalEvidence(source).revision
+          || observationMemoryState(parent)?.status !== observationMemoryState(source)?.status
+          || observationMemoryState(parent)?.generation !== observationMemoryState(source)?.generation;
       })) throw new ObservationDependenciesPendingError();
       const state = observationMemoryState(current)!;
       const body = output.keep ? renderBody(output.title, output.items, language) : "";
