@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { OfficeIntegrationState, OfficeProvider, OfficeIntegrationStartOptions } from "@memmy/local-api-contracts";
-import type { ImOfficeClient } from "./im-office-client.js";
-import { imConnectionErrorMessage } from "./im-connection-errors.js";
+import type { ImOfficeClient } from "./api/im-office-client.js";
+import { imConnectionErrorMessage } from "./api/im-connection-errors.js";
 
 const isOfficeProvider = (value: string | null): value is "dingtalk" | "wecom" => value === "dingtalk" || value === "wecom";
 const PROVIDERS: OfficeProvider[] = ["dingtalk", "wecom"];

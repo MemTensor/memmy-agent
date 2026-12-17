@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { MonitorSmartphone } from "lucide-react";
-import { Tooltip } from "../components/tooltip.js";
-import { useTranslation } from "../i18n/use-translation.js";
+import { Tooltip } from "../../components/tooltip.js";
+import { useTranslation } from "../../i18n/use-translation.js";
+import "./sidebar-mobile-connect.css";
 
 export function SidebarMobileConnect() {
   const { t } = useTranslation();

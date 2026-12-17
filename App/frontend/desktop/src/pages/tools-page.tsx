@@ -5,9 +5,9 @@ import { ArrowLeft, Link2, MessageCircle, Plus, Puzzle, Wrench } from "lucide-re
 import { SearchField } from "../components/search-field.js";
 import { useApiClients } from "../app/providers.js";
 import { PRODUCT_TOUR_TOOLS_CONTENT_ANCHOR } from "../app/product-tour-layout.js";
-import type { ChannelsClient } from "../api/channels-client.js";
+import { createUnavailableChannelsClient, type ChannelsClient } from "./channels/api/channels-client.js";
 import type { IntegrationsClient } from "../api/integrations-client.js";
-import { ConnectChannelModal } from "../components/connect-channel-modal.js";
+import { ConnectChannelModal } from "./channels/components/connect-channel-modal.js";
 import { ConnectIntegrationModal } from "../components/connect-integration-modal.js";
 import { getAllIntegrationMeta, type IntegrationMeta } from "../integrations/integration-meta.js";
 import { deriveIntegrationState } from "../integrations/connection-state.js";
@@ -394,27 +394,6 @@ function createUnavailableIntegrationsClient(message: string): IntegrationsClien
     authorize: async () => unavailable(),
     listConnections: async () => unavailable(),
     deleteConnection: async () => unavailable(),
-    reportConnectionEvent: async () => unavailable()
-  };
-}
-
-/**
- * Creates a placeholder channels client for use before the client is initialized.
- *
- * @param message The initialization error text.
- * @returns A ChannelsClient that only throws an initialization error.
- */
-function createUnavailableChannelsClient(message: string): ChannelsClient {
-  const unavailable = () => {
-    throw Object.assign(new Error(message), { code: "internal" as const });
-  };
-
-  return {
-    listDefinitions: async () => unavailable(),
-    listConnections: async () => unavailable(),
-    connect: async () => unavailable(),
-    pollConnect: async () => unavailable(),
-    disconnect: async () => unavailable(),
     reportConnectionEvent: async () => unavailable()
   };
 }

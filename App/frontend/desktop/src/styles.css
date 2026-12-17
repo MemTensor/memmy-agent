@@ -2505,11 +2505,6 @@ body.memmy-thread-panel-fullscreen .sidebar-restore-button {
   white-space: nowrap;
 }
 
-.agent-conversation-title > .im-channel-title-icon {
-  --im-channel-title-icon-size: var(--codex-leading-base);
-  margin-left: 6px;
-}
-
 .agent-environment-toggle,
 .agent-environment-panel__actions button {
   display: inline-flex;
@@ -8652,47 +8647,6 @@ input[type="checkbox"].check-sky:checked::after {
   color: #92400e;
 }
 
-.channel-permission-note {
-  padding: 12px 16px;
-  font-size: 13px;
-  line-height: 1.6;
-  color: #92400e;
-}
-
-.channel-permission-note__intro,
-.channel-permission-note__item,
-.channel-permission-note__footer {
-  margin: 0;
-  font-size: inherit;
-  line-height: inherit;
-  color: inherit;
-  word-break: keep-all;
-}
-
-.channel-permission-note__list {
-  display: flex;
-  flex-direction: column;
-  gap: 0.35em;
-  margin: 0.6em 0 0;
-  padding-left: 1.25rem;
-  list-style: disc;
-}
-
-.channel-permission-note__item::marker {
-  color: #d97706;
-}
-
-.channel-permission-note__scope {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-  font-size: inherit;
-  line-height: inherit;
-  word-break: break-all;
-}
-
-.channel-permission-note__footer {
-  margin-top: 0.6em;
-}
-
 .text-sage-700 {
   color: #15803d;
 }
@@ -10847,70 +10801,6 @@ body.memmy-platform-windows:not(.memmy-window-fullscreen) .memmy-notification-st
   max-height: 40px;
   object-fit: contain;
   padding: 4px;
-}
-
-.im-channel-title-icon {
-  --im-channel-title-icon-size: 18px;
-  display: inline-flex;
-  width: var(--im-channel-title-icon-size);
-  height: var(--im-channel-title-icon-size);
-  flex: 0 0 var(--im-channel-title-icon-size);
-  align-items: center;
-  justify-content: center;
-}
-
-.im-channel-title-icon :is(.integration-logo-slot, .channel-integration-icon) {
-  width: 100%;
-  height: 100%;
-}
-
-.im-channel-title-icon :is(.integration-logo-badge, .channel-integration-icon-badge, .generic-integration-icon-badge) {
-  width: 100%;
-  height: 100%;
-  border-radius: 5px;
-  box-shadow: none;
-  outline: none;
-}
-
-.im-channel-title-icon .integration-logo-image {
-  padding: 0;
-}
-
-.im-channel-title-icon .channel-integration-icon-badge svg {
-  width: 100%;
-  height: 100%;
-}
-
-.im-channel-title-icon {
-  --im-channel-title-icon-size: 18px;
-  display: inline-flex;
-  width: var(--im-channel-title-icon-size);
-  height: var(--im-channel-title-icon-size);
-  flex: 0 0 var(--im-channel-title-icon-size);
-  align-items: center;
-  justify-content: center;
-}
-
-.im-channel-title-icon :is(.integration-logo-slot, .channel-integration-icon) {
-  width: 100%;
-  height: 100%;
-}
-
-.im-channel-title-icon :is(.integration-logo-badge, .channel-integration-icon-badge, .generic-integration-icon-badge) {
-  width: 100%;
-  height: 100%;
-  border-radius: 5px;
-  box-shadow: none;
-  outline: none;
-}
-
-.im-channel-title-icon .integration-logo-image {
-  padding: 0;
-}
-
-.im-channel-title-icon .channel-integration-icon-badge svg {
-  width: 100%;
-  height: 100%;
 }
 
 .generic-integration-icon-badge svg {
@@ -13633,80 +13523,6 @@ body.memmy-platform-windows :is(
   display: none;
 }
 
-.app-frame-mobile-connect {
-  display: flex;
-  flex: 0 0 auto;
-}
-.app-frame-mobile-connect__menu {
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: calc(100% + 8px);
-  z-index: 40;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--color-border-stone) 48%, transparent);
-  border-radius: var(--radius-card);
-  background: var(--color-background-paper);
-  box-shadow: var(--shadow-popover);
-}
-.app-frame-mobile-connect__row {
-  display: flex;
-  align-items: center;
-  cursor: pointer;
-  justify-content: space-between;
-  gap: 10px;
-  min-width: 0;
-}
-.app-frame-mobile-connect__label {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  flex-direction: column;
-  gap: 2px;
-}
-.app-frame-mobile-connect__title {
-  color: color-mix(in srgb, var(--color-text-ink) 72%, transparent);
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 16px;
-}
-.app-frame-mobile-connect__hint {
-  color: color-mix(in srgb, var(--color-text-ink) 55%, transparent);
-  font-size: 11px;
-  line-height: 15px;
-}
-
-.app-frame-mobile-connect__row .settings-switch-track {
-  width: 36px;
-  height: 20px;
-  background: color-mix(in srgb, var(--color-text-ink) 18%, transparent);
-  border-color: transparent;
-}
-
-.app-frame-mobile-connect__row .settings-switch-thumb {
-  width: 16px;
-  height: 16px;
-  top: 1px;
-  left: 1px;
-}
-
-.app-frame-mobile-connect__row .settings-switch-input:checked + .settings-switch-track .settings-switch-thumb {
-  transform: translateX(16px);
-}
-
-.app-frame-mobile-connect__row .settings-switch-input:focus-visible + .settings-switch-track {
-  outline: 2px solid var(--color-action-sky);
-  outline-offset: 2px;
-}
-
-.app-frame-mobile-connect__row .settings-switch-input:disabled + .settings-switch-track {
-  opacity: 0.55;
-}
-
-.app-frame-sidebar-footer-anchor:has(.app-frame-mobile-connect__menu) .app-frame-sidebar-footer-popover {
-  visibility: hidden;
-}
-
 .app-frame-sidebar-update-button {
   display: inline-flex;
   flex: 0 0 auto;
@@ -14663,49 +14479,6 @@ body.memmy-platform-windows :is(
 
 .settings-select-control:focus {
   outline: none;
-}
-
-.settings-switch-input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  opacity: 0;
-}
-
-.settings-switch-track {
-  position: relative;
-  width: 42px;
-  height: 24px;
-  flex: 0 0 auto;
-  border: 1px solid color-mix(in srgb, var(--color-border-stone) 68%, transparent);
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--color-canvas-oat) 62%, white);
-  transition:
-    background var(--duration-fast),
-    border-color var(--duration-fast);
-}
-
-.settings-switch-thumb {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--color-background-paper);
-  box-shadow: 0 1px 4px rgba(17, 29, 28, 0.18);
-  transition: transform var(--duration-fast);
-}
-
-.settings-switch-input:checked + .settings-switch-track {
-  border-color: color-mix(in srgb, var(--color-action-sky) 62%, transparent);
-  background: var(--color-action-sky);
-}
-
-.settings-switch-input:checked + .settings-switch-track .settings-switch-thumb {
-  transform: translateX(18px);
 }
 
 .memory-daily-activity-cell {

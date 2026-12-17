@@ -1,5 +1,5 @@
 /** App actions module. */
-import { channelCardStatus } from "../integrations/channel-card-status.js";
+import { listChannelConnections } from "../pages/channels/channel-card-status.js";
 import type {
   AgentSourceView,
   AgentSourceScanUnavailable,
@@ -13,7 +13,7 @@ import type {
 } from "@memmy/local-api-contracts";
 import type { AppRoutePath, PreferredMode } from "../app/routes.js";
 import type { InvitationToastKind } from "../app/invitation-result.js";
-import type { ChannelsClient } from "../api/channels-client.js";
+import type { ChannelsClient } from "../pages/channels/api/channels-client.js";
 import type { ModelProviderConfig } from "../api/config-client.js";
 import { isIntegrationSetupDiagnosticError, logHiddenIntegrationSetupDiagnosticError } from "../api/integration-errors.js";
 import type { IntegrationsClient } from "../api/integrations-client.js";
@@ -695,52 +695,6 @@ async function listIntegrationConnections(client: IntegrationsClient): Promise<I
     }
 
     throw error;
-  }
-}
-
-/** Handles list channel connections. */
-async function listChannelConnections(client: ChannelsClient): Promise<IntegrationConnection[]> {
-  try {
-    const response = await client.listConnections();
-    return response.connections.flatMap((connection) => {
-      const wecomStatus = connection.provider === "wecom" ? channelCardStatus({ enabled: true }, connection) : null;
-      const status = wecomStatus
-        ? wecomStatus === "connecting" ? "pending" : wecomStatus === "disconnected" || wecomStatus === "unsupported" ? null : wecomStatus
-        : mapChannelStatus(connection.status);
-
-      return status
-        ? [
-            {
-              id: connection.id,
-              toolkit: connection.provider,
-              status,
-              surface: "channel",
-              lastError: connection.lastError ?? null
-            }
-          ]
-        : [];
-    });
-  } catch (error) {
-    console.warn("[tools] channel connection state unavailable:", error);
-    return [];
-  }
-}
-
-/** Maps map channel status. */
-function mapChannelStatus(status: string): string | null {
-  switch (status) {
-    case "connected":
-      return "connected";
-    case "pendingQr":
-    case "starting":
-    case "restarting":
-      return "pending";
-    case "expired":
-      return "expired";
-    case "error":
-      return "error";
-    default:
-      return null;
   }
 }
 

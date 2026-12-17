@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
-import { SidebarMobileConnect } from "../sidebar-mobile-connect.js";
+import { SidebarMobileConnect } from "./sidebar-mobile-connect.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -26,11 +26,19 @@ describe("sidebar mobile connection", () => {
     vi.resetAllMocks();
   });
 
-  async function render() {
+  async function render(language: "zh-CN" | "en-US" = "zh-CN") {
     await act(async () => {
-      root.render(<I18nProvider language="zh-CN"><SidebarMobileConnect /></I18nProvider>);
+      root.render(<I18nProvider language={language}><SidebarMobileConnect /></I18nProvider>);
     });
   }
+
+  it("renders the English labels through the shared language provider", async () => {
+    await render("en-US");
+    const button = document.querySelector<HTMLButtonElement>('button[aria-label="Connect mobile"]')!;
+    await act(async () => button.click());
+    expect(toggle().getAttribute("aria-label")).toBe("Allow remote access while locked");
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Keep receiving IM tasks while locked");
+  });
 
   it("loads the saved position before opening and keeps it across reopens", async () => {
     getLockScreenRemote.mockResolvedValueOnce(true);

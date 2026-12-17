@@ -1,6 +1,6 @@
 /** Tools actions tests. */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ChannelsClient } from "../../api/channels-client.js";
+import type { ChannelsClient } from "../../pages/channels/api/channels-client.js";
 import { ApiRequestError } from "../../api/http.js";
 import type { IntegrationsClient } from "../../api/integrations-client.js";
 import type { ToolsAction } from "../tools-slice.js";

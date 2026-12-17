@@ -15,7 +15,7 @@ import {
   type ReportIntegrationConnectionEventInput,
   type RuntimeConfig
 } from "@memmy/local-api-contracts";
-import { requestJson } from "./http.js";
+import { requestJson } from "../../../api/http.js";
 
 export interface ChannelsClient {
   wecomOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
@@ -113,5 +113,26 @@ export function createHttpChannelsClient(config: RuntimeConfig): ChannelsClient 
         body
       });
     }
+  };
+}
+
+/**
+ * Creates a placeholder channels client for use before the client is initialized.
+ *
+ * @param message The initialization error text.
+ * @returns A ChannelsClient that only throws an initialization error.
+ */
+export function createUnavailableChannelsClient(message: string): ChannelsClient {
+  const unavailable = () => {
+    throw Object.assign(new Error(message), { code: "internal" as const });
+  };
+
+  return {
+    listDefinitions: async () => unavailable(),
+    listConnections: async () => unavailable(),
+    connect: async () => unavailable(),
+    pollConnect: async () => unavailable(),
+    disconnect: async () => unavailable(),
+    reportConnectionEvent: async () => unavailable()
   };
 }
