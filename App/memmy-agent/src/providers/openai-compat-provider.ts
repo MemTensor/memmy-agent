@@ -769,26 +769,22 @@ export class OpenAICompatProvider extends LLMProvider {
     const imageInputError = this.imageInputUnsupportedResponse(args);
     if (imageInputError) return imageInputError;
     await this.ensureClient();
-    const scope = this.responsesScope(args);
-    const pinned = args.messages.some(message => message.role === "assistant" && responsesState(message.memmy_protocol_state, scope));
-    if (pinned && this.apiType === "chatCompletions" && specName(this.spec) !== "memmy_account") {
-      return new LLMResponse({ content: "This conversation requires Responses to preserve its reasoning and tool state.",
-        finishReason: "error", errorShouldRetry: false });
-    }
     const automatic = this.apiType === "auto" && !this.isLocal
       && !["memmy_account", "github_copilot"].includes(specName(this.spec));
-    const key = protocolPreferenceKey(scope, { ...flattenChatExtraBody(this.buildKwargs(args)), stream: streaming });
+    const scope = this.apiType === "auto" ? this.responsesScope(args) : null;
+    const pinned = scope !== null && args.messages.some(message => message.role === "assistant" && responsesState(message.memmy_protocol_state, scope));
+    const key = automatic && scope ? protocolPreferenceKey(scope, { ...flattenChatExtraBody(this.buildKwargs(args)), stream: streaming }) : null;
     const chatOnlyParameters = CHAT_ONLY_PARAMETERS.some(key => this.extraBody[key] != null)
       || (this.extraBody.n != null && this.extraBody.n !== 1);
     let useResponses = pinned || (this.shouldUseResponsesApi(args.model, args.reasoningEffort)
       && !(automatic && chatOnlyParameters)
-      && !(automatic && chatExceptions.has(key)));
+      && !(key && chatExceptions.has(key)));
     for (let index = 0; index < 2; index++) {
       const attempt: ProtocolAttempt = { accepted: false, completed: false };
       try {
         if (args.signal?.aborted) throw createProviderAbortError();
         const result = await operation(useResponses, attempt);
-        if (!useResponses && index === 1 && attempt.completed && result.finishReason !== "error" && !args.signal?.aborted) {
+        if (key && !useResponses && index === 1 && attempt.completed && result.finishReason !== "error" && !args.signal?.aborted) {
           chatExceptions.remember(key);
         }
         if (result.finishReason === "error" && (attempt.accepted || index === 1)) result.errorShouldRetry = false;
@@ -796,7 +792,7 @@ export class OpenAICompatProvider extends LLMProvider {
       } catch (error) {
         SitModelAttempt.current(args)?.error(error);
         if (isProviderAbortError(error)) throw error;
-        if (automatic && !chatOnlyParameters && !pinned && !attempt.accepted && index === 0 && !args.signal?.aborted && rejectsProtocol(error, useResponses)) {
+        if (key && !chatOnlyParameters && !pinned && !attempt.accepted && index === 0 && !args.signal?.aborted && rejectsProtocol(error, useResponses)) {
           if (!useResponses) chatExceptions.forget(key);
           useResponses = !useResponses;
           continue;

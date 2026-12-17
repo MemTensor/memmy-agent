@@ -88,6 +88,22 @@ export function createHttpModelConfigTester(options: CreateHttpModelConfigTester
 function chatProbe(input: ResolvedModelConfigTestInput): ConnectionProbe | null {
   if (input.capability && input.capability !== "chat") return null;
   const messages = [{ role: "user", content: "Reply briefly with OK." }];
+  if (input.protocol === "openai-responses") {
+    return {
+      url: resourceUrl(input.apiBase, "responses"),
+      headers: probeHeaders({ "Content-Type": "application/json",
+        ...(input.apiKey ? { Authorization: `Bearer ${input.apiKey}` } : {}) }, input.extraHeaders),
+      body: { model: input.modelId, input: messages, max_output_tokens: 64, stream: false, store: false },
+      isValidBody(body) {
+        const value = record(body);
+        if (!Array.isArray(value.output)) return false;
+        if (value.status === "incomplete") return record(value.incomplete_details).reason === "max_output_tokens";
+        return value.status === "completed" && records(value.output).some(item =>
+          item.type === "message" && records(item.content).some(part =>
+            part.type === "output_text" || part.type === "refusal"));
+      }
+    };
+  }
   if (input.protocol === "openai-chat-completions") {
     // Modern OpenAI reasoning models use max_completion_tokens. Other compatible
     // providers still accept max_tokens; do not retry paid inference automatically.

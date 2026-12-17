@@ -1,0 +1,60 @@
+---
+title: Teach Mode
+description: Teach Memmy to handle the tasks you repeat every day.
+icon: MonitorPlay
+---
+
+import { TeachModeVideo } from "../../components/teach-mode/TeachModeVideo";
+import { TeachModeControls, TeachModePermissions } from "../../components/teach-mode/TeachModeGuide";
+import entry from "../../assets/teach-mode-entry-en.jpg";
+import chat from "../../assets/teach-mode-chat-en.png";
+import detail from "../../assets/teach-mode-detail-en.jpg";
+
+**How much of your day do you spend repeating yesterday’s work?** You open the same pages, switch between apps, search, copy and paste, then put everything together in the usual format.<br />
+You’d like to hand it off to AI, but first you have to spell out the steps. “Where should it look? What should it keep? What if something unexpected comes up?” By the time you’ve typed all that, you could have done it yourself.<br />
+**So show it how you do it.** With **Memmy**’s new **Teach Mode**, you do the task once on your computer as usual. Memmy turns your workflow into a reusable skill. The next time a similar task comes up, Memmy can take it from there. 🙌
+
+<TeachModeVideo />
+
+## Start recording
+
+In chat, send “Record my workflow and turn it into a skill.” Follow the permission prompts.
+
+<ProductScreenshot src={entry} alt="Memmy confirms that recording has started after a request in chat" />
+
+<details>
+<summary>Which permissions do I need?</summary>
+
+On macOS, enable **Accessibility** and **Input Monitoring** when prompted. If a restart is required, reopen Memmy, return to the original chat and send “Continue.”
+
+For Chrome or Edge, enable the Memmy browser extension. Choosing **Skip** lets you record desktop actions, but you may miss some details on web pages.
+
+<TeachModePermissions />
+
+</details>
+
+## Finish or discard a recording
+
+Once you see a **red border around the screen and a running timer at the bottom**, switch to the app you want to demonstrate. Work as usual and keep passwords, verification codes and other sensitive information out of the recording.
+
+<TeachModeControls src={chat} alt="A red border around WhatsApp with the recording bar at the bottom center of the screen" />
+
+- **Finish recording** by clicking the red stop button beside the timer. The border and bar disappear. Memmy saves the recording and starts creating the skill. Recording ends automatically after 30 minutes.
+- **Discard a recording** by clicking the trash icon, then choosing **Discard recording**. This permanently deletes the recording. Memmy won’t create a skill from it.
+- **Clicked the trash icon by mistake?** Choose **Keep recording** to continue your demonstration.
+
+If the bar covers part of your work, drag the three lines on the right to move it out of the way.
+
+## Reuse the skill
+
+Return to the original chat to see the skill name and an example request. Open the attached `SKILL.md` to read the full steps.
+
+<ProductScreenshot src={detail} alt="The original chat shows the saved skill, an example request and the SKILL.md attachment" />
+
+Next time, start a new chat, name the skill and tell Memmy what you want it to do.
+
+![Use Address Check to draft a reply to my latest WhatsApp message.](../../assets/teach-mode-reuse-en.jpg)
+
+## Related guides
+
+[Chats and tasks](/docs/en/desktop/workbench) · [Skills](/docs/en/memory/learned-skills) · [Computer use](/docs/en/desktop/computer-use)
