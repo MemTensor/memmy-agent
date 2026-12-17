@@ -129,6 +129,8 @@ function isLockHeldError(err: unknown): boolean {
 }
 
 export class CronService {
+  scheduleAccess?: () => Promise<import("../entrypoints/frontend-bridge/scheduled-tasks.js").ScheduleAccess>;
+  disposeSchedules?: () => void;
   static readonly maxRunHistory = 20;
 
   storePath: string;
@@ -305,19 +307,21 @@ export class CronService {
     }
   }
 
-  async start(): Promise<void> {
+  async start(beforeArm?: () => Promise<unknown>): Promise<void> {
     this.running = true;
     const loaded = this.loadStore();
     if (loaded === null) {
       this.running = false;
       throw new RuntimeError(`cron store at ${this.storePath} is corrupt and was preserved; refusing to start`);
     }
+    if (beforeArm) await beforeArm();
     this.recomputeNextRuns();
     this.saveStore();
     this.armTimer();
   }
 
   stop(): void {
+    this.disposeSchedules?.();
     this.running = false;
     if (this.timerTask) clearTimeout(this.timerTask);
     this.timerTask = null;

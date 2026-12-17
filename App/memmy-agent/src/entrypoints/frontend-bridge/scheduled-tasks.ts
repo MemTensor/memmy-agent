@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
 import {
-  ScheduledTaskMutationSchema, type EnterpriseScheduleDefinition, type EnterpriseScheduleJob,
-  type EnterpriseScheduleRun, type EnterpriseScheduleImTarget,
+  ScheduledTaskMutationSchema, type EnterpriseScheduleJob,
+  type EnterpriseScheduleRun, ScheduleCatalogError, EnterpriseScheduleJobSchema, type ScheduleCatalogState,
 } from "@memmy/local-api-contracts";
-import { Session, type SessionManager, WEBUI_PROJECT_ID_METADATA_KEY, WEBUI_WORKSPACE_CWD_METADATA_KEY } from "../../core/session/manager.js";
-import { WEBUI_LANGUAGE_METADATA_KEY } from "../../core/session/webui-turns.js";
-import { nativeScheduleRule, nextJobTime, type CronService } from "../../cron/service.js";
-import { CronJob, CronSchedule } from "../../cron/types.js";
+import { nativeScheduleRule, type CronService } from "../../cron/service.js";
+import type { CronJob } from "../../cron/types.js";
+import type { LocalScheduleController } from "../../cron/local-schedules.js";
 import { httpJsonResponse, requestBodyText, type HttpLikeResponse } from "./http.js";
 
 function failure(status: number, code: string): HttpLikeResponse {
@@ -15,33 +14,18 @@ function failure(status: number, code: string): HttpLikeResponse {
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-function nativeSchedule(definition: EnterpriseScheduleDefinition, next: number): CronSchedule {
-  const { rule, timeZone: tz } = definition;
-  switch (rule.kind) {
-    case "at": case "once": return new CronSchedule({ kind: "at", atMs: next });
-    case "every": return new CronSchedule({ kind: "every", everyMs: rule.everySeconds * 1000 });
-    case "interval": return new CronSchedule({ kind: "every", everyMs: rule.everyHours * 3600000 });
-    case "cron": return new CronSchedule({ kind: "cron", expr: rule.expression, tz });
-    default: {
-      const [hours, minutes] = rule.time.split(":");
-      const day = rule.kind === "monthly" ? rule.day : "*";
-      const weekdays = rule.kind === "weekly" ? rule.weekdays.join(",") : "*";
-      return new CronSchedule({ kind: "cron", expr: `${minutes} ${hours} ${day} * ${weekdays}`, tz });
-    }
-  }
-}
-
 function describeJob(job: CronJob, running: boolean): EnterpriseScheduleJob {
   const channel = job.payload.channel;
   const im = Boolean(channel && channel !== "cli" && channel !== "websocket");
   const definition = job.desktop?.definition;
   const endReason = job.state.endReason;
+  const deliver = im && job.payload.deliver;
   return {
     instanceId: "memmy", engineId: "memmy", projectId: null, attachments: [],
     modelMode: "auto", modelPresetId: null, model: null,
     activeFrom: null, activeUntil: null, timeZone: job.schedule.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     rule: definition?.rule ?? nativeScheduleRule(job.schedule),
-    delivery: { enabled: false, channel: null, recipientLabel: null },
+    delivery: { enabled: deliver, channel: deliver ? channel : null, recipientLabel: null },
     ...definition,
     id: job.id, name: job.name || job.id, prompt: job.payload.message || job.payload.prompt || job.name || job.id,
     version: job.updatedAtMs, system: job.system || job.payload.kind === "systemEvent",
@@ -55,137 +39,108 @@ function describeJob(job: CronJob, running: boolean): EnterpriseScheduleJob {
   };
 }
 
-function snapshot(cron: CronService, imTargets: EnterpriseScheduleImTarget[], runId?: string): HttpLikeResponse {
+function legacyRuns(job: CronJob): EnterpriseScheduleRun[] {
   const runs: EnterpriseScheduleRun[] = [];
-  const jobs = cron.list().map(job => {
-    const running = cron.activeRun(job.id);
-    if (running) runs.push(running.detail);
-    for (const [index, record] of job.state.runHistory.entries()) {
-      const startedAt = iso(record.runAtMs);
-      runs.push(record.detail ?? {
-        id: `${job.id}-${record.runAtMs}-${index}`, scheduleId: job.id, scheduleName: job.name || job.id,
-        status: record.status === "error" ? "failed" : record.status === "ok" ? "completed" : "skipped",
-        trigger: "scheduled", triggeredAt: startedAt, startedAt, finishedAt: iso(record.runAtMs + record.durationMs),
-        errorCode: null, errorMessage: record.error || (record.status === "error" ? "Execution failed" : null),
-        summary: null, deliveryStatus: "not_requested", artifacts: [], engineRunId: null,
-        sessionKey: job.payload.sessionKey?.startsWith("websocket:") ? job.payload.sessionKey : null,
-      });
-    }
-    return describeJob(job, Boolean(running));
-  });
-  runs.sort((left, right) => right.triggeredAt.localeCompare(left.triggeredAt));
-  const only = imTargets.length === 1 ? imTargets[0] : null;
-  return httpJsonResponse({ jobs, runs, runId, capabilities: {
-    imTargets, imBound: imTargets.length > 0, imChannel: only?.channel ?? null, imRecipientLabel: only?.recipientLabel ?? null,
-  } });
+  for (const [index, record] of job.state.runHistory.entries()) {
+    const startedAt = iso(record.runAtMs);
+    runs.push(record.detail ?? {
+      id: `${job.id}-${record.runAtMs}-${index}`, scheduleId: job.id, scheduleName: job.name || job.id,
+      status: record.status === "error" ? "failed" : record.status === "ok" ? "completed" : "skipped",
+      trigger: "scheduled", triggeredAt: startedAt, startedAt, finishedAt: iso(record.runAtMs + record.durationMs),
+      errorCode: null, errorMessage: record.error || (record.status === "error" ? "Execution failed" : null),
+      summary: null, deliveryStatus: "not_requested", artifacts: [], engineRunId: null,
+      sessionKey: job.payload.sessionKey?.startsWith("websocket:") ? job.payload.sessionKey : null,
+    });
+  }
+  return runs;
 }
 
-export function handleScheduledTasks(
-  request: { method?: string; body?: Buffer | string },
-  cron: CronService,
-  sessions: SessionManager,
-  binding: (projectId: string | null) => { projectId: string | null; cwd: string },
-  validateMedia: (paths: string[]) => boolean,
-  imTargets: EnterpriseScheduleImTarget[],
-): HttpLikeResponse {
+// Persist the complete book before dropping a legacy timer. Replaying after a
+// crash must neither duplicate history nor advance the next trigger.
+export function migrateSchedules(cron: CronService, state: ScheduleCatalogState): string[] {
+  const moved: string[] = [];
+  for (const job of cron.list().sort((a, b) => b.createdAtMs - a.createdAtMs)) {
+    if (job.system || job.payload.kind === "systemEvent" || cron.activeRun(job.id)) continue;
+    const parsed = EnterpriseScheduleJobSchema.safeParse(describeJob(job, false));
+    if (!parsed.success) continue;
+    moved.push(job.id);
+    if (state.jobs.some(item => item.id === job.id)) continue;
+    state.jobs.push({ ...parsed.data, anchorAt: parsed.data.anchorAt ?? parsed.data.createdAt });
+    state.runs.push(...legacyRuns(job));
+    state.revision++;
+  }
+  if (moved.length) state.runs.sort((a, b) => b.triggeredAt.localeCompare(a.triggeredAt));
+  return moved;
+}
+
+export interface ScheduleAccess {
+  controller: LocalScheduleController;
+  owner: string;
+  current(): boolean;
+}
+
+export async function handleScheduledTasks(
+  request: { method?: string; body?: Buffer | string; path?: string },
+  cron: CronService, access: ScheduleAccess, validateMedia: (paths: string[]) => boolean,
+): Promise<HttpLikeResponse> {
+  const { controller, owner, current } = access;
   const method = (request.method ?? "GET").toUpperCase();
-  if (!cron.running) return failure(503, "scheduler_unavailable");
-  if (method === "GET") return snapshot(cron, imTargets);
-  if (method !== "POST") return failure(405, "method_not_allowed");
-  let body: unknown;
-  try { body = JSON.parse(requestBodyText(request)); }
-  catch { return failure(400, "invalid_input"); }
-  const result = ScheduledTaskMutationSchema.safeParse(body);
-  if (!result.success) return failure(400, "invalid_input");
-  const input = result.data;
-  const store = cron.loadStore();
-  if (!store) return failure(503, "scheduler_unavailable");
-  const now = Date.now();
-  if (input.action === "save" && store.jobs.some(job => job.desktop?.intent === input.idempotencyKey)) {
-    return snapshot(cron, imTargets);
-  }
-  const targets = input.action === "batch" ? input.input.jobs : input.target ? [input.target] : [];
-  const selected: CronJob[] = [];
-  for (const target of targets) {
-    const job = store.jobs.find(item => item.id === target.id);
-    if (!job || job.updatedAtMs !== target.expectedVersion) return failure(409, "task_changed");
-    if (job.system || job.payload.kind === "systemEvent") return failure(403, "protected_task");
-    selected.push(job);
-  }
-  if (input.action === "run") {
-    const job = selected[0];
-    if (job.state.endReason || cron.activeRun(job.id)) return failure(409, "task_changed");
-    void cron.runJob(job.id, { force: true, trial: true }).catch(() => console.warn("Scheduled trial could not be saved"));
-    return snapshot(cron, imTargets, cron.activeRun(job.id)?.detail.id);
-  }
-  if (input.action === "batch") {
-    const action = input.input.action;
-    const nextTimes = new Map<string, number>();
-    for (const job of selected) {
-      if (action === "delete" ? cron.activeRun(job.id) : job.state.endReason) return failure(409, "task_changed");
-      if (action === "resume") {
-        const next = nextJobTime(job, now);
-        if (job.enabled || next == null || next <= now) return failure(422, "invalid_schedule");
-        nextTimes.set(job.id, next);
+  if (!cron.running || !current()) return failure(503, "scheduler_unavailable");
+  const params = new URL(request.path ?? "/", "http://localhost").searchParams;
+  let runId: string | undefined;
+  let cancellationFailures: { scheduleId: string; message: string }[] | undefined;
+  if (method !== "GET" && method !== "POST") return failure(405, "method_not_allowed");
+  try {
+    if (cron.list().some(job => !job.system && job.payload.kind !== "systemEvent")) {
+      const moved = await controller.importLegacy(owner, state => migrateSchedules(cron, state));
+      for (const id of moved) cron.removeJob(id);
+    }
+    if (method === "POST") {
+      let body: unknown;
+      try { body = JSON.parse(requestBodyText(request)); }
+      catch { return failure(400, "invalid_input"); }
+      const result = ScheduledTaskMutationSchema.safeParse(body);
+      if (!result.success) return failure(400, "invalid_input");
+      const input = result.data;
+      const targets = input.action === "batch" ? input.input.jobs : input.target ? [input.target] : [];
+      if (targets.some(target => {
+        const job = cron.getJob(target.id);
+        return job?.system || job?.payload.kind === "systemEvent";
+      })) return failure(403, "protected_task");
+      if (input.action === "run") {
+        const result = await controller.runNow(owner, input.target.id, {
+          expectedVersion: input.target.expectedVersion, idempotencyKey: input.idempotencyKey ?? randomUUID(),
+        }, current);
+        runId = result.run.id;
+      } else if (input.action === "batch") {
+        cancellationFailures = (await controller.batch(owner, input.input, current)).cancellationFailures;
+      } else {
+        const { definition, target, idempotencyKey } = input;
+        if (!validateMedia(definition.attachments.map(file => file.reference))) return failure(422, "invalid_media");
+        const broken = target && cron.getJob(target.id);
+        if (broken && target) {
+          if (broken.updatedAtMs !== target.expectedVersion || cron.activeRun(target.id)) return failure(409, "task_changed");
+          // A malformed CLI rule cannot enter the catalog until it is repaired.
+          await controller.createJob(owner, { ...definition, idempotencyKey }, current);
+          cron.removeJob(broken.id);
+        } else if (target) await controller.updateJob(owner, target.id, { ...definition, expectedVersion: target.expectedVersion, idempotencyKey }, current);
+        else await controller.createJob(owner, { ...definition, idempotencyKey }, current);
       }
     }
-    if (action === "delete") store.jobs = store.jobs.filter(job => !selected.includes(job));
-    else for (const job of selected) {
-      job.enabled = action === "resume";
-      job.state.nextRunAtMs = nextTimes.get(job.id) ?? null;
-      if (action === "end") job.state.endReason = "manual";
-      job.updatedAtMs = Math.max(now, job.updatedAtMs + 1);
+    const page = Math.max(1, Math.floor(Number(params.get("page")) || 1));
+    const { jobs, capabilities, revision, runs, hasNext } = await controller.snapshot(owner, page);
+    if (!current()) return failure(409, "account_changed");
+    if (page === 1) for (const job of cron.list()) {
+      const active = cron.activeRun(job.id);
+      jobs.push(describeJob(job, Boolean(active)));
+      if (active) runs.push(active.detail);
+      runs.push(...legacyRuns(job));
     }
-    cron.saveStore();
-    if (action === "end") for (const job of selected) cron.activeRun(job.id)?.controller.abort();
-  } else {
-    const { definition } = input;
-    const previous = selected[0];
-    if (previous?.state.endReason === "manual" || (previous && cron.activeRun(previous.id))) return failure(409, "task_changed");
-    if (definition.delivery.enabled && !imTargets.some(target => target.channel === definition.delivery.channel)) {
-      return failure(422, "delivery_unavailable");
+    return httpJsonResponse({ jobs, runs, revision, hasNext, capabilities, cancellationFailures, runId });
+  } catch (error) {
+    if (error instanceof ScheduleCatalogError) {
+      return failure(["invalid", "engine_unavailable", "model_selection_unavailable"].includes(error.code) ? 422 : 409, error.code);
     }
-    if (!validateMedia(definition.attachments.map(file => file.reference))) return failure(422, "invalid_media");
-    const old = previous && describeJob(previous, false);
-    const unchanged = old && JSON.stringify(old.rule) === JSON.stringify(definition.rule)
-      && old.timeZone === definition.timeZone && old.activeFrom === definition.activeFrom && old.activeUntil === definition.activeUntil;
-    const job = previous ? CronJob.fromObject(previous.toObject()) : new CronJob({ id: randomUUID().slice(0, 8) });
-    job.desktop = { definition, anchorMs: unchanged ? previous.desktop?.anchorMs ?? previous.createdAtMs : now, intent: input.idempotencyKey };
-    job.name = definition.name;
-    job.payload.message = job.payload.prompt = definition.prompt;
-    job.updatedAtMs = previous ? Math.max(now, previous.updatedAtMs + 1) : now;
-    job.deleteAfterRun = false;
-    job.enabled = old?.status !== "paused";
-    const limit = definition.maxRuns;
-    const next = unchanged && previous.enabled ? previous.state.nextRunAtMs : nextJobTime(job, now);
-    if (next == null || (!unchanged && next <= now) || (limit != null && job.state.scheduledRunCount >= limit)) {
-      return failure(422, "invalid_schedule");
-    }
-    job.schedule = nativeSchedule(definition, next);
-    job.state.nextRunAtMs = job.enabled ? next : null;
-    job.state.endReason = undefined;
-    const newSession = !previous || definition.projectId !== old?.projectId;
-    if (newSession) {
-      if (previous && previous.payload.channel !== "websocket") return failure(422, "project_unavailable");
-      const chatId = randomUUID();
-      const destination = binding(definition.projectId);
-      const session = new Session({ key: `websocket:${chatId}` });
-      session.metadata = {
-        webui: true, title: input.definition.name, titleUserEdited: true, [WEBUI_LANGUAGE_METADATA_KEY]: input.language,
-        [WEBUI_PROJECT_ID_METADATA_KEY]: destination.projectId, [WEBUI_WORKSPACE_CWD_METADATA_KEY]: destination.cwd,
-      };
-      sessions.save(session, { fsync: true });
-      Object.assign(job.payload, { channel: "websocket", to: chatId, chatId, sessionKey: session.key, deliver: true,
-        channelMeta: { [WEBUI_LANGUAGE_METADATA_KEY]: input.language } });
-    }
-    if (previous) store.jobs[store.jobs.indexOf(previous)] = job;
-    else store.jobs.push(job);
-    try { cron.saveStore(); }
-    catch (error) {
-      if (newSession && job.payload.sessionKey) sessions.deleteSession(job.payload.sessionKey);
-      throw error;
-    }
+    throw error;
   }
-  cron.armTimer();
-  return snapshot(cron, imTargets);
 }

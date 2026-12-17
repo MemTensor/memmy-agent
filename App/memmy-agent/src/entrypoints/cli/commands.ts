@@ -1254,6 +1254,8 @@ export async function gateway({
     );
     webuiChannel.setProjectStore(projectStore);
     webuiChannel.setSessionDeletionServices({
+      scheduleOwner: () => String(loadConfig(config).app.userId || "local-user"),
+      pushSchedule: (channel, text) => manager.pushScheduleResult(channel, text),
       cronService: cron,
       sessionDagQueue: loop.sessionDagQueue,
     });
@@ -1599,7 +1601,7 @@ export async function gateway({
     },
   });
 
-  await cron.start();
+  await cron.start(webuiChannel instanceof WebSocketChannel ? () => webuiChannel.startSchedules() : undefined);
   void manager.startAll();
   transcriptMonitor?.start();
   await heartbeat.start();

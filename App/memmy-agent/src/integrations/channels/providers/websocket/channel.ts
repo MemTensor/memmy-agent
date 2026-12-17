@@ -144,7 +144,10 @@ import {
 import type { ChannelAdminApi } from "../../../../entrypoints/frontend-bridge/channels-api.js";
 import { channelAdminAction, matchChannelRoute, type ChannelRoute } from "../../../../entrypoints/frontend-bridge/channel-routes.js";
 import { httpError, httpJsonResponse, httpResponse, requestBodyText, type HttpLikeResponse } from "../../../../entrypoints/frontend-bridge/http.js";
-import { handleScheduledTasks } from "../../../../entrypoints/frontend-bridge/scheduled-tasks.js";
+import { ScheduleTurn, schedulePrompt } from "./schedule-turn.js";
+import { ScheduleCatalogError, type ScheduleExecutionRequest } from "@memmy/local-api-contracts";
+import { LocalScheduleController, scheduleDeliveryText } from "../../../../cron/local-schedules.js";
+import { handleScheduledTasks, migrateSchedules, type ScheduleAccess } from "../../../../entrypoints/frontend-bridge/scheduled-tasks.js";
 export { httpError, httpJsonResponse, httpResponse } from "../../../../entrypoints/frontend-bridge/http.js";
 import {
   ComputerHistoryApiError,
@@ -272,6 +275,8 @@ type WebSocketChannelOptions = {
   ) => StopExpectedTurnResult | Promise<StopExpectedTurnResult>;
 };
 type SessionDeletionServices = {
+  scheduleOwner?: () => string;
+  pushSchedule?: (channel: string, text: string) => Promise<"delivered" | "channel_unavailable">;
   cronService: CronService;
   sessionDagQueue: SessionDagQueueManager | null;
 };
@@ -1010,6 +1015,166 @@ export class WebSocketChannel extends BaseChannel {
   setSessionDeletionServices(services: SessionDeletionServices): void {
     this.sessionDeletionServices = services;
     this.schedulePendingProjectDeletionContinuation();
+  }
+
+  private schedules: LocalScheduleController | null = null;
+  private scheduleOwner: string | null = null;
+  private bindingSchedules: Promise<void> = Promise.resolve();
+  private scheduleClock?: NodeJS.Timeout;
+
+  async startSchedules(): Promise<ScheduleAccess> {
+    const services = this.sessionDeletionServices!;
+    const cron = services.cronService;
+    const account = services.scheduleOwner ?? (() => "local-user");
+    const owner = account();
+    const current = () => this.scheduleOwner === owner && account() === owner && cron.running;
+    if (!this.schedules) {
+      this.schedules = new LocalScheduleController(cron.root, {
+        isReady: identity => identity === account() && cron.running && this.isRuntimeReady(),
+        refresh: async () => {
+          const status = await this.channelAdmin?.status().catch(() => null);
+          return (status?.connections ?? []).flatMap(({ status, provider, displayName }) =>
+            status === "connected" && provider && displayName ? [{ channel: String(provider), recipientLabel: String(displayName) }] : []);
+        },
+        validate: binding => { this.scheduleModel(binding); },
+        executor: {
+          start: request => this.startScheduleTurn(request, account()),
+          cancel: async handle => {
+            if (!this.stopCurrentTurn || !await this.stopCurrentTurn(handle.sessionKey, handle.turnId)) {
+              throw new Error("The engine session for this execution was not found. Check its state in the conversation.");
+            }
+            return null;
+          },
+        },
+        recover: (key, turnId) => {
+          const session = this.sessionManager?.get(key);
+          const turn = new ScheduleTurn(key.slice("websocket:".length), turnId, session?.metadata[WEBUI_WORKSPACE_CWD_METADATA_KEY]);
+          turn.consume({ event: "message_accepted", client_request_id: turnId });
+          for (const event of readTranscriptLines(key)) turn.consume(event);
+          return turn.finished ? turn.observation() : null;
+        },
+        notify: () => {
+          for (const connection of this.guiNotificationConnections()) void this.safeSendTo(connection, { event: "schedules_changed" });
+        },
+        deliver: async request => {
+          if (this.scheduleOwner !== account() || await services.pushSchedule?.(request.channel, scheduleDeliveryText(request)) !== "delivered") {
+            throw new Error("The IM push service is unavailable.");
+          }
+        },
+        onCompleted: async (identity, completion) => {
+          if (identity !== account()) return false;
+          const chatId = completion.sessionId;
+          if (!this.sessionManager?.get(completion.sessionKey)) return false;
+          if (!completion.replayed) {
+            await this.sendCronNotification({
+              event: "message", chat_id: chatId, turn_id: completion.turnId,
+              text: completion.summary || completion.scheduleName, content: completion.summary || completion.scheduleName,
+              metadata: { proactiveDelivery: "cron", scheduleOwner: identity, deliveryId: completion.runId, cronJobId: completion.scheduleId,
+                cronJobName: completion.scheduleName, deliveredAtMs: completion.finishedAtMs, replayed: false },
+            });
+          }
+          this.queueGlobalSessionUpdated(chatId, "thread");
+          return true;
+        },
+      });
+      cron.scheduleAccess = () => this.startSchedules();
+      cron.disposeSchedules = () => {
+        clearInterval(this.scheduleClock);
+        this.schedules?.dispose();
+        this.schedules = null;
+        this.scheduleOwner = null;
+      };
+      // The gateway runs outside Electron. Recheck the wall clock on resume,
+      // account changes and the first ready transition after tool startup.
+      let last = Date.now(), ready = this.isRuntimeReady();
+      this.scheduleClock = setInterval(() => {
+        const now = Date.now(), next = this.isRuntimeReady();
+        const changed = this.scheduleOwner !== account();
+        if (changed || (next && (!ready || now - last > 2500 || now < last))) {
+          void (changed ? this.startSchedules() : this.schedules?.wake())?.catch(() => console.warn("Schedule wake failed"));
+        }
+        last = now;
+        ready = next;
+      }, 1000);
+      this.scheduleClock.unref?.();
+    }
+    const controller = this.schedules;
+    if (this.scheduleOwner !== owner) {
+      this.scheduleOwner = owner;
+      this.bindingSchedules = this.bindingSchedules.catch(() => {}).then(async () => {
+        if (!current()) return;
+        let moved: string[] = [];
+        await controller.bind(owner, state => {
+          moved = migrateSchedules(cron, state);
+          return state;
+        });
+        if (moved.length) {
+          const store = cron.loadStore()!;
+          store.jobs = store.jobs.filter(job => !moved.includes(job.id));
+          cron.saveStore();
+          cron.armTimer();
+        }
+      });
+    }
+    await this.bindingSchedules;
+    return { owner, current, controller };
+  }
+
+  private scheduleModel(binding: { engineId: string; instanceId: string; modelMode?: string; modelPresetId?: string | null; model?: string | null }) {
+    if (binding.engineId !== "memmy" || binding.instanceId !== "memmy") {
+      throw new ScheduleCatalogError("engine_unavailable", "The scheduled task's engine or Agent is no longer available.");
+    }
+    const manual = binding.modelMode === "manual";
+    const model = this.resolveMessageModel(manual ? binding.modelPresetId : null, null);
+    if (!model || (manual && (model.preset !== binding.modelPresetId || model.model !== binding.model))) {
+      throw new ScheduleCatalogError("model_selection_unavailable", "The scheduled task's model is unavailable or its configuration has changed. Select the model again.");
+    }
+    return model;
+  }
+
+  private async startScheduleTurn(request: ScheduleExecutionRequest, owner: string) {
+    if (!this.sessionManager || !this.isRuntimeReady() || this.scheduleOwner !== owner) {
+      throw new ScheduleCatalogError("engine_unavailable", "The engine is not ready.");
+    }
+    const model = this.scheduleModel(request);
+    const { text, media } = schedulePrompt(request);
+    if (this.resolveEnvelopeMediaPaths(request.attachments.map(file => file.reference))[1]) throw new Error("Attachment unavailable.");
+    const binding = this.assistRunBinding(request.projectId);
+    const chatId = crypto.randomUUID(), sessionKey = `websocket:${chatId}`, turnId = crypto.randomUUID();
+    const session = new Session({ key: sessionKey });
+    session.metadata = {
+      webui: true, scheduleRunId: request.runId, scheduleId: request.scheduleId,
+      [WEBUI_PROJECT_ID_METADATA_KEY]: binding.projectId, [WEBUI_WORKSPACE_CWD_METADATA_KEY]: binding.cwd,
+    };
+    this.sessionManager.save(session, { fsync: true });
+    const turn = new ScheduleTurn(chatId, turnId, binding.cwd);
+    const controller = this.schedules!;
+    const connection = this.assistRunConnection(turn);
+    this.attachConnection(connection, chatId);
+    const unsubscribe = turn.onChange(() => {
+      if (!turn.finished) return;
+      unsubscribe();
+      void controller.observe(owner, turn.observation()).catch(() => console.warn("Scheduled result could not be recorded"));
+    });
+    try {
+      await this.handleMessage({
+        senderId: "cron", chatId, sessionKey, content: text, media, isDm: false, turnAdmission: "queue",
+        metadata: {
+          webui: true, automatedCreditUsage: true, callSource: "cron", scheduleRunId: request.runId,
+          client_request_id: turnId, turn_id: turnId, message_id: turnId,
+          model_preset: model.preset, model_provider: model.provider, model: model.model, model_selection: modelSelectionWire(model),
+          webui_request_digest: this.webuiMessageDigest({ chatId, content: text, mediaPaths: media, language: null, target: null,
+            modelPreset: model.preset, queueSurface: null, turnAdmission: "queue", expectedTurnId: null }),
+        },
+      });
+    } catch (error) {
+      unsubscribe();
+      this.safeCleanupConnection(connection);
+      this.sessionManager.deleteSession(sessionKey);
+      throw error;
+    }
+    this.queueGlobalSessionUpdated(chatId, "metadata");
+    return { sessionId: chatId, sessionKey, turnId };
   }
 
   static override defaultConfig(): Record<string, any> {
@@ -1943,6 +2108,7 @@ export class WebSocketChannel extends BaseChannel {
    */
   private assistRunConnection(recorder: AssistRunRecorder): any {
     const connection = {
+      internalRecorder: true,
       remoteAddress: null,
       send: (raw: string) => {
         try {
@@ -3761,13 +3927,8 @@ export class WebSocketChannel extends BaseChannel {
       const cron = this.sessionDeletionServices?.cronService;
       if (!cron || !this.sessionManager) return httpError(503, "scheduler unavailable");
       try {
-        const status = await this.channelAdmin?.status().catch(() => null);
-        const targets = (status?.connections ?? []).flatMap(({ status, provider, displayName }) =>
-          status === "connected" && provider && displayName ? [{ channel: String(provider), recipientLabel: String(displayName) }] : []);
-        return handleScheduledTasks(request, cron, this.sessionManager,
-          projectId => this.assistRunBinding(projectId),
-          paths => this.resolveEnvelopeMediaPaths(paths)[1] === null,
-          targets);
+        return await handleScheduledTasks(request, cron, await this.startSchedules(),
+          paths => this.resolveEnvelopeMediaPaths(paths)[1] === null);
       } catch {
         return httpJsonResponse({ code: "scheduler_unavailable" }, { status: 503 });
       }
@@ -6113,7 +6274,7 @@ export class WebSocketChannel extends BaseChannel {
     // A scheduled result belongs to its chat, but must also reach GUI windows
     // that have only subscribed to another chat since connecting or restarting.
     return [...this.connectionChats.keys()].filter(
-      (connection) => (this.connectionSurface.get(connection) ?? "gui") === "gui",
+      (connection) => !connection.internalRecorder && (this.connectionSurface.get(connection) ?? "gui") === "gui",
     );
   }
 
@@ -6141,6 +6302,8 @@ export class WebSocketChannel extends BaseChannel {
     try {
       for (const record of this.cronNotificationOutbox().list()) {
         const { deliveryId, ...payload } = record;
+        const owner = (payload.metadata as { scheduleOwner?: string } | undefined)?.scheduleOwner;
+        if (owner && owner !== (this.sessionDeletionServices?.scheduleOwner?.() ?? "local-user")) continue;
         const sessionKey = this.canonicalSessionKeyForChatId(record.chat_id) ?? `websocket:${record.chat_id}`;
         const text = String(payload.text ?? payload.content ?? "");
         payload.text = this.rewriteLocalMarkdownImages(text, sessionKey);
