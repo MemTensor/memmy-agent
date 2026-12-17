@@ -101,6 +101,7 @@ import { CollabDemoGuideHost } from "../components/collab-demo-guide/collab-demo
 import { ImprovementProgramModal } from "./improvement-program-modal.js";
 import { writeMemorySubPage } from "./memory-sub-page-storage.js";
 import { SearchPalette } from "../components/search-palette.js";
+import { SidebarMobileConnect } from "./sidebar-mobile-connect.js";
 import { SidebarResizeHandle, useCodexResizableSidebar } from "./sidebar-resize.js";
 import {
   Archive,
@@ -2319,117 +2320,73 @@ export function AppFrame(props: AppFrameProps) {
             {props.sidebarFooterPopover && !accountMenu ? (
               <div className="app-frame-sidebar-footer-popover">{props.sidebarFooterPopover}</div>
             ) : null}
-            {sidebarUpdateAction ? (
-          <div className="app-frame-sidebar-footer app-frame-sidebar-footer--compound">
-            <button
-              type="button"
-              data-account-menu-trigger={creditAccountMenu ? "true" : undefined}
-              onClick={(event) => {
-                if (creditAccountMenu) {
-                  toggleCreditAccountMenu(event.currentTarget);
-                  return;
-                }
-                openSettingsFromSidebar();
-              }}
-              title={creditAccountMenu ? accountSummary.name : t("settings.title")}
-              aria-label={creditAccountMenu ? accountSummary.name : t("settings.title")}
-              aria-expanded={creditAccountMenu ? accountMenu != null : undefined}
-              aria-haspopup={creditAccountMenu ? "menu" : undefined}
-              className="app-frame-sidebar-footer--button app-frame-sidebar-footer-account"
-            >
-              <span className="flex w-full min-w-0 items-center gap-2.5 px-2 py-1.5">
-                <span className="app-frame-profile-avatar rounded-full bg-action-sky/15 flex items-center justify-center shrink-0" aria-hidden="true">
-                  <User size={13} className="text-action-sky" />
+            <div className="app-frame-sidebar-footer app-frame-sidebar-footer--compound">
+              <button
+                type="button"
+                data-account-menu-trigger={creditAccountMenu ? "true" : undefined}
+                onClick={(event) => {
+                  if (creditAccountMenu) {
+                    toggleCreditAccountMenu(event.currentTarget);
+                    return;
+                  }
+                  openSettingsFromSidebar();
+                }}
+                title={creditAccountMenu ? accountSummary.name : t("settings.title")}
+                aria-label={creditAccountMenu ? accountSummary.name : t("settings.title")}
+                aria-expanded={creditAccountMenu ? accountMenu != null : undefined}
+                aria-haspopup={creditAccountMenu ? "menu" : undefined}
+                className="app-frame-sidebar-footer--button app-frame-sidebar-footer-account"
+              >
+                <span className="flex w-full min-w-0 items-center gap-2.5 px-2 py-1.5">
+                  <span className="app-frame-profile-avatar rounded-full bg-action-sky/15 flex items-center justify-center shrink-0" aria-hidden="true">
+                    <User size={13} className="text-action-sky" />
+                  </span>
+                  <span className="app-frame-profile-text flex-1 min-w-0">
+                    <SidebarProfileTextLine
+                      className="app-frame-profile-name text-text-ink/70 truncate"
+                      fullText={accountSummary.name}
+                      line={accountNameLine}
+                    />
+                    <SidebarProfileTextLine
+                      className="app-frame-profile-meta text-text-ink/45 truncate"
+                      fullText={profileMeta}
+                      line={accountMetaLine}
+                    />
+                  </span>
                 </span>
-                <span className="app-frame-profile-text flex-1 min-w-0">
-                  <SidebarProfileTextLine
-                    className="app-frame-profile-name text-text-ink/70 truncate"
-                    fullText={accountSummary.name}
-                    line={accountNameLine}
-                  />
-                  <SidebarProfileTextLine
-                    className="app-frame-profile-meta text-text-ink/45 truncate"
-                    fullText={profileMeta}
-                    line={accountMetaLine}
-                  />
-                </span>
-              </span>
-            </button>
-            <button
-              type="button"
-              className={`app-frame-sidebar-update-button app-frame-sidebar-update-button--${sidebarUpdateAction.kind}`}
-              aria-label={sidebarUpdateAction.ariaLabel}
-              title={sidebarUpdateAction.title}
-              disabled={sidebarUpdateAction.disabled}
-              aria-live="polite"
-              onClick={(event) => {
-                event.stopPropagation();
-                void update?.requestInlineAction();
-              }}
-            >
-              {renderSidebarUpdateActionIcon(sidebarUpdateAction)}
-              <span className="app-frame-sidebar-update-button__label">{sidebarUpdateAction.label}</span>
-            </button>
-            <button
-              type="button"
-              onClick={openSettingsFromSidebar}
-              title={t("settings.title")}
-              aria-label={t("settings.title")}
-              className={`app-frame-profile-settings app-frame-profile-settings-button shrink-0 inline-flex items-center justify-center transition-colors ${
-                state.navigation.currentPath === "/settings"
-                  ? "app-frame-profile-settings--active text-action-sky"
-                  : "text-text-ink/45"
-              }`}
-            >
-              <Settings2 size={14} />
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            data-account-menu-trigger={creditAccountMenu ? "true" : undefined}
-            onClick={(event) => {
-              if (creditAccountMenu) {
-                toggleCreditAccountMenu(event.currentTarget);
-                return;
-              }
-              openSettingsFromSidebar();
-            }}
-            title={creditAccountMenu ? accountSummary.name : t("settings.title")}
-            aria-label={creditAccountMenu ? accountSummary.name : t("settings.title")}
-            aria-expanded={creditAccountMenu ? accountMenu != null : undefined}
-            aria-haspopup={creditAccountMenu ? "menu" : undefined}
-            className="app-frame-sidebar-footer app-frame-sidebar-footer--button"
-          >
-            <span className="flex w-full items-center gap-2.5 px-2 py-1.5">
-              <span className="app-frame-profile-avatar rounded-full bg-action-sky/15 flex items-center justify-center shrink-0" aria-hidden="true">
-                <User size={13} className="text-action-sky" />
-              </span>
-              <span className="app-frame-profile-text flex-1 min-w-0">
-                <SidebarProfileTextLine
-                  className="app-frame-profile-name text-text-ink/70 truncate"
-                  fullText={accountSummary.name}
-                  line={accountNameLine}
-                />
-                <SidebarProfileTextLine
-                  className="app-frame-profile-meta text-text-ink/45 truncate"
-                  fullText={profileMeta}
-                  line={accountMetaLine}
-                />
-              </span>
-              <span
-                className={`app-frame-profile-settings shrink-0 inline-flex items-center justify-center transition-colors ${
+              </button>
+              {sidebarUpdateAction ? (
+                <button
+                  type="button"
+                  className={`app-frame-sidebar-update-button app-frame-sidebar-update-button--${sidebarUpdateAction.kind}`}
+                  aria-label={sidebarUpdateAction.ariaLabel}
+                  title={sidebarUpdateAction.title}
+                  disabled={sidebarUpdateAction.disabled}
+                  aria-live="polite"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void update?.requestInlineAction();
+                  }}
+                >
+                  {renderSidebarUpdateActionIcon(sidebarUpdateAction)}
+                  <span className="app-frame-sidebar-update-button__label">{sidebarUpdateAction.label}</span>
+                </button>
+              ) : null}
+              <SidebarMobileConnect />
+              <button
+                type="button"
+                onClick={openSettingsFromSidebar}
+                title={t("settings.title")}
+                aria-label={t("settings.title")}
+                className={`app-frame-profile-settings app-frame-profile-settings-button shrink-0 inline-flex items-center justify-center transition-colors ${
                   state.navigation.currentPath === "/settings"
                     ? "app-frame-profile-settings--active text-action-sky"
                     : "text-text-ink/45"
                 }`}
-                aria-hidden="true"
               >
                 <Settings2 size={14} />
-              </span>
-            </span>
-          </button>
-            )}
+              </button>
+            </div>
           </div>
         )}
       </aside>
