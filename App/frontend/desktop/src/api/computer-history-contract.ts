@@ -15,11 +15,13 @@ export const ComputerHistoryWeChatReaderPreparationSchema = z.object({
 }).strict();
 export type ComputerHistoryWeChatReaderPreparation = z.infer<typeof ComputerHistoryWeChatReaderPreparationSchema>;
 
+const CaptureIssueSchema = z.object({ code: z.string(), count: z.number().int().nonnegative() }).strict();
 export const ComputerHistoryCaptureHealthSchema = z.object({
   status: z.enum(["starting", "healthy", "degraded", "reconnecting", "inactive"]),
   lastEventAt: z.string().nullable(),
   lastHeartbeatAt: z.string().nullable(),
-  issues: z.array(z.object({ code: z.string(), count: z.number().int().nonnegative() }).strict()),
+  issues: z.array(CaptureIssueSchema),
+  diagnosticTotals: z.array(CaptureIssueSchema).optional(),
   limitations: z.array(z.string()),
 }).strict();
 export type ComputerHistoryCaptureHealth = z.infer<typeof ComputerHistoryCaptureHealthSchema>;

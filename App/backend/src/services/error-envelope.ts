@@ -17,6 +17,7 @@ export const HTTP_STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = Objec
   rate_limited: 429,
   internal: 500,
   memory_layer_unavailable: 503,
+  memory_retrieval_deadline_exceeded: 504,
   memory_starting: 503,
   memory_upgrading: 503,
   memory_scan_upgrade_required: 503,

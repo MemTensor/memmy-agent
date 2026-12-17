@@ -17,10 +17,10 @@ import {
 import { CHANNELS, MANAGED_INTEGRATION_TOOLKITS } from "../toolkit-catalog.js";
 
 describe("integrationMeta", () => {
-  it("包含 managed-auth 全表和 6 个渠道", () => {
+  it("包含 managed-auth 全表和 7 个渠道", () => {
     expect(MANAGED_INTEGRATION_TOOLKITS).toHaveLength(117);
-    expect(CHANNELS).toHaveLength(6);
-    expect(getAllIntegrationMeta()).toHaveLength(123);
+    expect(CHANNELS).toHaveLength(7);
+    expect(getAllIntegrationMeta()).toHaveLength(124);
     expect(getIntegrationMeta("github")?.name).toBe("GitHub");
     expect(getIntegrationMeta("strava")).toBeUndefined();
     expect(getIntegrationMeta("wechat")?.authKind).toBe("qrCode");
@@ -69,6 +69,7 @@ describe("integrationMeta", () => {
     const cases = [
       renderToString(<IntegrationLogoBadge slug="feishu" name="飞书" surface="channel" />),
       renderToString(<IntegrationLogoBadge slug="dingtalk" name="钉钉" surface="channel" />),
+      renderToString(<IntegrationLogoBadge slug="wecom" name="企业微信" surface="channel" />),
       renderToString(<IntegrationLogoBadge slug="wechat" name="微信" surface="channel" />)
     ];
 
@@ -80,21 +81,23 @@ describe("integrationMeta", () => {
     }
   });
 
-  it("只拆分桌面端支持的 6 个 IM 渠道标题后缀", () => {
+  it("只拆分桌面端支持的 7 个 IM 渠道标题后缀", () => {
     expect([
       "安排发布 · Telegram",
       "安排发布 · 微信",
       "安排发布 · Discord",
       "安排发布 · iMessage",
       "安排发布 · 飞书",
-      "安排发布 · DingTalk"
+      "安排发布 · DingTalk",
+      "安排发布 · 企业微信"
     ].map((title) => imChannelTitleDisplay(title)?.slug)).toEqual([
       "telegram",
       "wechat",
       "discord",
       "imessage",
       "feishu",
-      "dingtalk"
+      "dingtalk",
+      "wecom"
     ]);
     expect(imChannelTitleDisplay("安排发布 · Slack")).toBeNull();
     expect(imChannelTitleDisplay("普通 GUI 任务")).toBeNull();

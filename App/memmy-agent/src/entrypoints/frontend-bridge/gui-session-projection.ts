@@ -1,3 +1,5 @@
+import { GUI_IM_CHANNELS, isGuiImChannel, type GuiImChannel } from "../../integrations/channels/runtime/channel-names.js";
+export { GUI_IM_CHANNELS, isGuiImChannel } from "../../integrations/channels/runtime/channel-names.js";
 import { Buffer } from "node:buffer";
 import {
   readWebuiSessionBinding,
@@ -13,29 +15,6 @@ const WEBSOCKET_SESSION_PREFIX = "websocket:";
 const CLI_SESSION_PREFIX = "cli:";
 const MAX_CANONICAL_SESSION_KEY_BYTES = 160;
 const MAX_DISPLAY_TITLE_LENGTH = 52;
-
-export const GUI_IM_CHANNELS = {
-  dingtalk: "DingTalk",
-  discord: "Discord",
-  feishu: "飞书",
-  imessage: "iMessage",
-  matrix: "Matrix",
-  mochat: "Mochat",
-  msteams: "Microsoft Teams",
-  qq: "QQ",
-  signal: "Signal",
-  slack: "Slack",
-  telegram: "Telegram",
-  wecom: "企业微信",
-  weixin: "微信",
-  whatsapp: "WhatsApp",
-} as const;
-
-type GuiImChannel = keyof typeof GUI_IM_CHANNELS;
-
-export function isGuiImChannel(value: string): value is GuiImChannel {
-  return Object.prototype.hasOwnProperty.call(GUI_IM_CHANNELS, value);
-}
 
 export type GuiSessionSource =
   | { kind: "gui"; channel: null; displayName: null }

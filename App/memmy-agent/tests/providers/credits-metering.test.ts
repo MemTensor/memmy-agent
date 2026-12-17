@@ -111,8 +111,8 @@ describe("credits transport", () => {
   it("replays the same call after a transport failure without duplicating visible deltas", async () => {
     const create = vi.fn().mockImplementationOnce(async () => (async function* () { yield started; yield delta; throw new Error("socket reset"); })())
       .mockImplementationOnce(async () => (async function* () { yield started; throw new Error("socket reset again"); })())
-      .mockImplementationOnce(async () => (async function* () { yield started; yield delta; yield settled; })())
-      .mockImplementation(async () => (async function* () { yield started; yield delta; yield settled; })());
+      .mockImplementationOnce(async () => (async function* () { yield started; yield delta; yield { choices: [{ delta: {}, finish_reason: "stop" }] }; yield settled; })())
+      .mockImplementation(async () => (async function* () { yield started; yield delta; yield { choices: [{ delta: {}, finish_reason: "stop" }] }; yield settled; })());
     const provider = new OpenAICompatProvider({ spec, apiBase: "http://127.0.0.1/v1", apiKey: "fake" });
     (provider as any).client = { chat: { completions: { create } } };
     const onContentDelta = vi.fn();

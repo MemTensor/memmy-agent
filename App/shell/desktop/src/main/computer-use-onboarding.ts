@@ -8,7 +8,7 @@ export type PermissionPanelAction = MemmySystemPermission | 'recheck' | 'continu
 export type MemmyPermissionStatus = ComputerUsePermissions & { inputMonitoring?: ComputerUsePermissions['accessibility'] };
 export type PermissionPanelState = {
   permissions: MemmyPermissionStatus; requiredPermission: MemmySystemPermission;
-  helperApp: string; busy: boolean; canContinue: boolean; showActions: boolean; message: string;
+  helperApp: string; busy: boolean; canContinue: boolean; message: string;
 };
 export type PermissionPanel = { update(state: PermissionPanelState): void; close(): void };
 export type GuideControls = {
@@ -69,7 +69,7 @@ export function createComputerUseOnboarding(deps: {
           let permissionGuideFinished: ((approved: boolean) => void) | undefined;
           const state: PermissionPanelState = {
             helperApp, requiredPermission,
-            busy: false, canContinue: controls.canContinue, showActions: false, message: '',
+            busy: false, canContinue: controls.canContinue, message: '',
             permissions: {
               accessibility: requiredPermission === 'screenRecording' ? 'granted' : requiredPermission === 'accessibility' ? 'required' : 'unknown',
               screenRecording: 'unknown',
@@ -102,7 +102,6 @@ export function createComputerUseOnboarding(deps: {
                   const previouslyObservedReady = lastObservedReady;
                   lastObservedReady = nowReady;
                   if (nowReady) {
-                    state.showActions = true;
                     state.message = controls.canContinue
                       ? '权限已就绪，点击“继续任务”完成验证。'
                       : '权限已就绪，点击“完成”验证。';
@@ -125,7 +124,7 @@ export function createComputerUseOnboarding(deps: {
           };
           const check = async (continueAfter = false) => {
             if (closed || state.busy) return;
-            state.busy = true; state.showActions = true; state.message = ''; update();
+            state.busy = true; state.message = ''; update();
             try { state.permissions = await controls.check(); }
             catch { state.permissions = unknown(); }
             if (closed) return;
@@ -144,14 +143,13 @@ export function createComputerUseOnboarding(deps: {
             if (state.busy) return;
             if (action === 'copyPath') {
               deps.copyPath(helperApp);
-              state.showActions = true;
               state.message = '程序路径已复制，可在系统设置中点击“+”添加。';
               update();
               return;
             }
             // A screen-specific check may take a screenshot. Returning from
             // Settings must never trigger a check or another system prompt.
-            if (action === 'returned') { state.showActions = true; update(); return; }
+            if (action === 'returned') return;
             if (action === 'recheck') { void check(); return; }
             if (action === 'continue') { if (ready(state.permissions, state.requiredPermission)) void check(true); return; }
             if (action !== state.requiredPermission || state.permissions.failure === 'helperPauseFailed') return;
@@ -161,7 +159,7 @@ export function createComputerUseOnboarding(deps: {
             // No helper is running here. Opening one link does not close the panel.
             void deps.openSettings(`x-apple.systempreferences:com.apple.preference.security?${pane}`).catch(error => {
               finishRequest?.(false);
-              deps.reportError(error); state.showActions = true; state.message = '系统设置未能打开，请重试。'; update();
+              deps.reportError(error); state.message = '系统设置未能打开，请重试。'; update();
             });
           };
           controls.signal.addEventListener('abort', cancel, { once: true });

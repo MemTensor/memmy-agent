@@ -267,6 +267,98 @@ describe("HttpMemoryClient", () => {
     expect(calls).toBe(1);
   });
 
+  describe.each(["search", "startTurn"] as const)("retrieval budget for %s", entry => {
+    const recall = (client: ReturnType<typeof createHttpMemoryClient>) => entry === "search"
+      ? client.search({ query: "find the order" })
+      : client.startTurn({ sessionId: "session-1", turnId: "turn-1", query: "find the order" });
+
+    it("stops after the Memory service reports an exhausted budget", async () => {
+      const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+        error: { code: "memory_retrieval_deadline_exceeded", message: "Memory retrieval deadline exceeded" }
+      }, { status: 504 }));
+      const client = createHttpMemoryClient({
+        baseUrl: "http://memory.test", token: "test", timeoutMs: 20_000, maxRetries: 2
+      }, { fetchImpl });
+
+      await expect(recall(client)).rejects.toMatchObject({ code: "memory_retrieval_deadline_exceeded", status: 504 });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      const budget = Number(new Headers(fetchImpl.mock.calls[0]?.[1]?.headers).get("x-memmy-retrieval-budget-ms"));
+      expect(budget).toBeGreaterThan(0);
+      expect(budget).toBeLessThanOrEqual(8_000);
+    });
+
+    it("uses one deadline for both attempts and backoff", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+      const budgetHeaders: number[] = [];
+      const signals: Array<AbortSignal | null | undefined> = [];
+      const timeoutMs = 500;
+      const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+        budgetHeaders.push(Number(new Headers(init?.headers).get("x-memmy-retrieval-budget-ms")));
+        signals.push(init?.signal);
+        if (budgetHeaders.length === 1) return Response.json({
+          error: { code: "memory_layer_unavailable", message: "temporarily unavailable" }
+        }, { status: 503 });
+        return new Promise<Response>((_resolve, reject) => {
+          init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true });
+        });
+      });
+      const client = createHttpMemoryClient({
+        baseUrl: "http://memory.test", token: "test", timeoutMs, maxRetries: 3
+      }, { fetchImpl });
+      try {
+        const result = recall(client).catch(error => error);
+        await vi.advanceTimersByTimeAsync(499);
+        expect(budgetHeaders).toEqual([500, 400]);
+        expect(signals[0]).toBe(signals[1]);
+        expect(signals[1]?.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await result).toMatchObject({ code: "memory_retrieval_deadline_exceeded", status: 504 });
+        expect(signals[1]?.aborted).toBe(true);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(fetchImpl).toHaveBeenCalledTimes(2);
+      } finally {
+        random.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not retry if the upstream caller disconnects during backoff", async () => {
+      vi.useFakeTimers();
+      try {
+        const controller = new AbortController();
+        const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}, { status: 503 }));
+        const client = createHttpMemoryClient({
+          baseUrl: "http://memory.test", token: "", timeoutMs: 8_000, maxRetries: 2
+        }, { fetchImpl });
+        const input = { sessionId: "session-1", query: "find the order" };
+        const result = client[entry](input, { signal: controller.signal }).catch(error => error);
+        await vi.advanceTimersByTimeAsync(1);
+        controller.abort();
+        await vi.advanceTimersByTimeAsync(500);
+        expect(await result).toBe(controller.signal.reason);
+        expect(fetchImpl).toHaveBeenCalledOnce();
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("does not send a retry after the deadline expires during backoff", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      try {
+        const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}, { status: 503 }));
+        const client = createHttpMemoryClient({
+          baseUrl: "http://memory.test", token: "test", timeoutMs: 40, maxRetries: 2
+        }, { fetchImpl });
+        const result = recall(client).catch(error => error);
+        await vi.advanceTimersByTimeAsync(40);
+        expect(await result).toMatchObject({ code: "memory_retrieval_deadline_exceeded", status: 504 });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(fetchImpl).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("propagates a cancelled panel subscription to fetch without retrying", async () => {
     const controller = new AbortController();
     let started!: () => void;

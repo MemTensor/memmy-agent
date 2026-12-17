@@ -3,7 +3,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import {
+  ANTIGRAVITY_FULL_TRANSCRIPT_NAME,
   ANTIGRAVITY_SOURCE_ID,
+  ANTIGRAVITY_TRANSCRIPT_NAME,
   antigravityAppDirectory,
   findAntigravityTranscript,
   readAntigravityTranscript
@@ -11,6 +13,7 @@ import {
 import { remainingMessageCapacity, streamConversationWindow } from "../conversation-window.js";
 import { readDirectoryIfExists } from "../read-directory.js";
 import { redactSecrets } from "../secret-redactor.js";
+import { discoverSessionFile, readSessionFile } from "../session-file-io.js";
 import type { SourceAdapter } from "../types.js";
 
 interface TranscriptFile {
@@ -43,7 +46,10 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
       for (const entry of await readDirectoryIfExists(brain)) {
         options.signal?.throwIfAborted();
         if (!entry.isDirectory()) continue;
-        const file = await findAntigravityTranscript(join(brain, entry.name, ".system_generated", "logs"));
+        const logs = join(brain, entry.name, ".system_generated", "logs");
+        // The finder handles optional missing transcripts. Either candidate can fail its stat.
+        const file = await discoverSessionFile(join(logs, ANTIGRAVITY_FULL_TRANSCRIPT_NAME), () =>
+          discoverSessionFile(join(logs, ANTIGRAVITY_TRANSCRIPT_NAME), () => findAntigravityTranscript(logs), brain), brain);
         if (file) files.push({ conversationId: entry.name, ...file });
       }
       files.sort((left, right) =>
@@ -70,8 +76,9 @@ export function createAntigravitySourceAdapter(dataPath = antigravityAppDirector
             || (!!summary.status && summary.status !== "CASCADE_RUN_STATUS_IDLE")),
           signal: options.signal
         });
+        const window = streamConversationWindow(input, options.since, options.signal, remaining, options.fullHistory);
         try {
-          for await (const message of streamConversationWindow(input, options.since, options.signal, remaining, options.fullHistory)) {
+          for await (const message of readSessionFile(file.path, window, brain)) {
             emitted += 1;
             yield { ...message, sourceId, workspacePath: workspacePath ?? null, gitRoot: null, ...(title ? { sessionTitle: title } : {}) };
           }

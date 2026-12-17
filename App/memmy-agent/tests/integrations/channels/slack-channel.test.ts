@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
-import { SLACK_MAX_MESSAGE_LEN, SlackChannel, SlackConfig } from "../../../src/integrations/channels/slack.js";
+import { SLACK_MAX_MESSAGE_LEN, SlackChannel, SlackConfig } from "../../../src/integrations/channels/providers/slack/channel.js";
 import { getMediaDir } from "../../../src/config/paths.js";
 
 const slackSdkMock = vi.hoisted(() => {

@@ -3,6 +3,8 @@ import { deriveIntegrationState, type IntegrationConnectionState, type Integrati
 import { IntegrationLogoBadge, type IntegrationMeta } from "../integrations/integration-meta.js";
 import type { MessageKey } from "../i18n/messages.js";
 import { useTranslation } from "../i18n/use-translation.js";
+import { useImConnectionsTranslation } from "../i18n/im-connections-messages.js";
+import { IM_CHANNEL_CARD_TEXT } from "../integrations/channel-card-status.js";
 
 export interface IntegrationCardProps {
   meta: IntegrationMeta;
@@ -12,23 +14,27 @@ export interface IntegrationCardProps {
 
 export function IntegrationCard(props: IntegrationCardProps) {
   const { t } = useTranslation();
+  const { t: imT, channel: channelCatalog } = useImConnectionsTranslation();
+  const copy = props.meta.isChannel ? channelCatalog[props.meta.slug as keyof typeof channelCatalog] : undefined;
+  const meta = copy ? { ...props.meta, ...copy } : props.meta;
   const state = deriveIntegrationState(props.connection);
   const labelKey = integrationCardLabelKey(state);
   const actionKey = state === "connected" ? "tools.modal.manage" : "tools.modal.connect";
   const variantClass = props.meta.isChannel ? "integration-card-channel" : "integration-card-integration";
-  const statusLabel = labelKey ? t(labelKey) : "";
+  const imCopy = IM_CHANNEL_CARD_TEXT[state];
+  const statusLabel = meta.isChannel ? imT(imCopy.label) : labelKey ? t(labelKey) : "";
 
   return (
     <button
       type="button"
       className={`integration-card rounded-card ${variantClass} ${integrationCardStatusClass(state)}`}
-      title={props.meta.description}
-      aria-label={statusLabel ? `${props.meta.name}, ${statusLabel}. ${t(actionKey)}.` : `${props.meta.name}. ${t(actionKey)}.`}
-      onClick={() => props.onClick(props.meta)}
+      title={meta.description}
+      aria-label={meta.isChannel ? `${meta.name}, ${statusLabel}. ${imT(imCopy.description)}.` : statusLabel ? `${meta.name}, ${statusLabel}. ${t(actionKey)}.` : `${meta.name}. ${t(actionKey)}.`}
+      onClick={() => props.onClick(meta)}
     >
-      <IntegrationLogoBadge slug={props.meta.slug} name={props.meta.name} surface={props.meta.surface} sizeClassName="integration-card-logo" />
+      <IntegrationLogoBadge slug={meta.slug} name={meta.name} surface={meta.surface} sizeClassName="integration-card-logo" />
       <span className="integration-card-content">
-        <span className="integration-card-name">{props.meta.name}</span>
+        <span className="integration-card-name">{meta.name}</span>
         <span className={`integration-card-state-label ${integrationCardStatusTextClass(state)}`}>{statusLabel}</span>
       </span>
     </button>

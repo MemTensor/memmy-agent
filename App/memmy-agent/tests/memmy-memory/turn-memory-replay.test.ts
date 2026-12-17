@@ -22,9 +22,17 @@ import { RequestContext } from "../../src/core/agent-runtime/tools/context.js";
 const roots: string[] = [];
 const loops: AgentLoop[] = [];
 const hooks: MemmyMemoryHook[] = [];
+function completedExchange(id: string, content: string): Record<string, any>[] {
+  return [
+    { role: "assistant", content: "", tool_calls: [{ id, type: "function", function: { name: "inspect", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: id, name: "inspect", content },
+  ];
+}
 function setup(memory = true, respond?: (args: any, call: number) => LLMResponse | Promise<LLMResponse>) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "turn-memory-replay-"));
   roots.push(workspace);
+  // Keep the automatic knowledge hook away from the installed desktop runtime.
+  vi.stubEnv("MEMMY_HOME", workspace);
   const client = {
     openSession: vi.fn(async () => ({ sessionId: "memory-session" })),
     startTurn: vi.fn(async (turnId: string) => ({ injectedContext: `MEMORY_${turnId}`, sourceMemoryIds: [turnId] })),
@@ -87,6 +95,7 @@ afterEach(async () => {
   for (const hook of hooks.splice(0)) await hook.flushPendingWrites();
   for (const loop of loops.splice(0)) await loop.closeRuntimeTools();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -161,7 +170,7 @@ describe("memory follows its owning user turn", () => {
     expect(JSON.stringify(session.messages)).not.toContain("OLD_MEMORY");
   });
 
-  it("keeps snipHistory active and drops the old user packet as a unit", () => {
+  it("keeps user packets intact when no completed tool exchanges can be omitted", () => {
     const provider = { estimatePromptTokens: (messages: any[], tools: any[]) => [estimatePromptTokens(messages, tools), "test"] };
     const messages = [
       { role: "system", content: "system" },
@@ -171,8 +180,8 @@ describe("memory follows its owning user turn", () => {
     ];
     const spec = new AgentRunSpec({ provider: provider as any, messages, contextWindowTokens: 10_000, contextBlockLimit: 500 });
     const result = new AgentRunner(provider as any).snipHistory(spec, messages);
-    expect(JSON.stringify(result)).not.toContain("OLD_MEMORY");
-    expect(result.at(-1)?.content).toBe(messages.at(-1)?.content);
+    expect(result).toEqual(messages);
+    expect(estimatePromptTokens(result)).toBeGreaterThan(500);
   });
 
   it.each(["empty", "unavailable"])("labels the current request even when recall is %s", async (mode) => {
@@ -445,9 +454,11 @@ describe("memory follows its owning user turn", () => {
     const context = { turnId: "ACTIVE" };
     const messages = [
       { role: "system", content: "system" },
-      { role: "user", content: "old context ".repeat(2000) }, { role: "assistant", content: "old answer" },
+      { role: "user", content: "previous task" },
+      ...completedExchange("old", "old context ".repeat(2000)),
       { role: "user", content: renderMemmyContextPacket("CURRENT_MEMORY", "turn_start", "the real task", "ACTIVE") },
-      { role: "assistant", content: "partial answer ".repeat(2000) },
+      ...completedExchange("recent", "recent observation"),
+      ...completedExchange("last", "last observation"),
       withMemmyMemoryPrompt({ role: "user", content: "continue" }, context, "length_recovery"),
     ];
     const spec = new AgentRunSpec({ provider: provider as any, messages,
@@ -462,14 +473,16 @@ describe("memory follows its owning user turn", () => {
     expect(estimatePromptTokens(request)).toBeLessThanOrEqual(700);
   });
 
-  it.each([false, true])("keeps a new goal task as the trimming anchor with memory enabled=%s", async (memory) => {
+  it.each([false, true])("keeps goal instructions and user messages when trimming tool history with memory enabled=%s", async (memory) => {
     const f = setup(memory);
     const provider = { ...f.provider, estimatePromptTokens: (messages: any[]) => [estimatePromptTokens(messages), "test"] };
     const result = await new AgentRunner(provider as any).run(new AgentRunSpec({
       messages: [
         { role: "system", content: "system" },
-        { role: "user", content: "obsolete user task ".repeat(2000) },
-        { role: "assistant", content: "finished" },
+        { role: "user", content: "previous user task" },
+        ...completedExchange("old", "obsolete observation ".repeat(2000)),
+        ...completedExchange("recent", "recent observation"),
+        ...completedExchange("last", "last observation"),
         { role: "user", content: "Resume the authorized goal objective.", internal_context: "goal_continuation" },
       ],
       hook: memory ? f.hook : undefined, provider: provider as any, sessionKey: "goal-budget", turnId: "GOAL",
@@ -478,14 +491,15 @@ describe("memory follows its owning user turn", () => {
     }));
     expect(result.stopReason).toBe("completed");
     expect(f.requests).toHaveLength(1);
-    expect(JSON.stringify(f.requests[0])).not.toContain("obsolete user task");
+    expect(JSON.stringify(f.requests[0])).not.toContain("obsolete observation");
+    expect(JSON.stringify(f.requests[0])).toContain("previous user task");
     expect(JSON.stringify(f.requests[0])).toContain("Resume the authorized goal objective.");
     expect(estimatePromptTokens(f.requests[0])).toBeLessThanOrEqual(700);
     if (memory) expectActiveTurn(f.requests[0], "GOAL");
     else expect(JSON.stringify(f.requests[0])).not.toContain("memmy_runtime_context");
   });
 
-  it("keeps the original request and its constraints when a user follow-up arrives after oversized tool output", async () => {
+  it("does not discard the latest oversized tool result or user constraints after a follow-up", async () => {
     const f = setup(true, (_args, call) => call === 1 ? new LLMResponse({ content: "checking",
       toolCalls: [new ToolCallRequest({ id: "inspect", name: "inspect", arguments: {} })],
     }) : new LLMResponse({ content: "done" }));
@@ -501,14 +515,15 @@ describe("memory follows its owning user turn", () => {
       ]).mockResolvedValue([]),
       contextWindowTokens: 10_000, maxTokens: 100, contextBlockLimit: 700,
     }));
-    expect(result.stopReason).toBe("completed");
-    expect(f.requests).toHaveLength(2);
-    expectActiveTurn(f.requests[1], "ACTIVE");
-    expect(JSON.stringify(f.requests[1])).toContain("Do not delete any files.");
-    expect(JSON.stringify(f.requests[1])).toContain("Do not contact external services.");
-    expect(JSON.stringify(f.requests[1])).toContain("MEMORY_ACTIVE");
-    expect(JSON.stringify(f.requests[1])).toContain("also include the details");
-    expect(estimatePromptTokens(f.requests[1])).toBeLessThanOrEqual(700);
+    expect(result.stopReason).toBe("error");
+    expect(result.response.errorCode).toBe("context_length_exceeded");
+    expect(f.requests).toHaveLength(1);
+    expectActiveTurn(f.requests[0], "ACTIVE");
+    expect(JSON.stringify(f.requests[0])).toContain("MEMORY_ACTIVE");
+    expect(JSON.stringify(result.messages)).toContain("Do not delete any files.");
+    expect(JSON.stringify(result.messages)).toContain("Do not contact external services.");
+    expect(JSON.stringify(result.messages)).toContain("also include the details");
+    expect(result.messages.find(message => message.tool_call_id === "inspect")?.content).toContain("large tool observation");
   });
 
   it("rejects a turn whose required user requests cannot fit instead of silently dropping one", async () => {
@@ -656,7 +671,10 @@ describe("memory follows its owning user turn", () => {
     } };
     const messages = [
       { role: "system", content: "system" },
-      { role: "user", content: "old context ".repeat(2000) }, { role: "assistant", content: "old response" },
+      { role: "user", content: "previous task" },
+      ...completedExchange("old", "old context ".repeat(2000)),
+      ...completedExchange("recent", "recent observation"),
+      ...completedExchange("last", "last observation"),
       { role: "user", content: "real task" }, { role: "assistant", content: "background result" },
     ];
     const original = structuredClone(messages);

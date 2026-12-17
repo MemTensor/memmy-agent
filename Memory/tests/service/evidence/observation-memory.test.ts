@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ModelExecutionInterruptedError } from "../../../src/model/execution-continuity.js";
 import { get_encoding } from "tiktoken";
 import { DEFAULT_MEMMY_CONFIG, type LlmClient, type MemoryDb } from "../../../src/index.js";
 import type { LlmMessage, LlmCompletionOptions } from "../../../src/model/types.js";
@@ -55,6 +56,35 @@ function skillSuggestion(secondId: string) {
 }
 
 describe("History meaningful-memory processing", () => {
+  it("refunds a paused summary lease and keeps the prior model failure", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let calls = 0;
+    const { service, db } = createTestService({ llm: model(input => {
+      if (++calls === 1) throw new Error("provider temporarily unavailable");
+      if (calls <= 3) throw new ModelExecutionInterruptedError(15_000);
+      return semantic(input);
+    }) });
+    const row = service.syncExternalEvidence(evidence);
+    const repos = new Repositories(db.db);
+    const id = repos.runtime.getPendingJob(row.id, "observation_extract")!.id;
+    const request = { targetMemoryIds: [row.id] };
+    expect(await service.runWorkerOnce(1, request)).toMatchObject({ failed: 1 });
+    const interruptedAfter = repos.runtime.getJob(id)!;
+    vi.setSystemTime(Date.parse(interruptedAfter.availableAt!));
+    for (let pause = 0; pause < 2; pause++) {
+      expect(await service.runWorkerOnce(1, request)).toMatchObject({ failed: 0, succeeded: 0 });
+      const deferred = repos.runtime.getJob(id)!;
+      expect(deferred).toMatchObject({ status: "queued", attempts: 1, failureCount: 1, lastError: interruptedAfter.lastError });
+      expect(repos.processing.get(row.id)).toMatchObject({
+        state: "summary_pending", attemptCount: 1, errorMessage: interruptedAfter.lastError
+      });
+      expect((await service.runWorkerOnce(1, request)).leased).toBe(0);
+      vi.setSystemTime(Date.parse(deferred.availableAt!));
+    }
+    expect(await service.runWorkerOnce(1, request)).toMatchObject({ failed: 0, succeeded: 1 });
+    expect(repos.runtime.getJob(id)).toMatchObject({ status: "succeeded", attempts: 2, failureCount: 1 });
+  });
+
   it.each([
     ["ja-JP", "録音機器の購入承認", "録音機器の購入承認は、観察時点ではまだ確認されていません。"],
     ["fr-FR", "Approbation du matériel audio", "L’approbation de cet achat n’était pas confirmée au moment observé."],
@@ -148,7 +178,9 @@ describe("History meaningful-memory processing", () => {
     const embedded: string[] = [];
     const { service, db } = createTestService({ llm: model(), embedder: createCapturingEmbedder(embedded),
       config: { ...DEFAULT_MEMMY_CONFIG, language: "en-US" } });
-    const row = service.syncExternalEvidence(evidence);
+    const provenance = { capture_complete_scope: "segment_finalized", coverage_scope: "supplied_records_only",
+      coverage_quality: "limited", ax_snapshot_records: 4, ax_partial_records: 1, capture_gap_count: 0, capture_diagnostic_count: 2 };
+    const row = service.syncExternalEvidence({ ...evidence, provenance });
     const repos = new Repositories(db.db);
     expect(service.memoryProcessingStatus([row.id]).items[0]?.state).toBe("summary_pending");
     expect((await service.search({ query: "Recording hardware", namespace })).hits).toEqual([]);
@@ -160,7 +192,7 @@ describe("History meaningful-memory processing", () => {
     expect(saved.memoryValue).toContain("## Blockers and open questions");
     expect(saved.memoryValue).not.toContain("WINDOW_SWITCH_ONLY_SENTINEL");
     expect(saved.properties.internal_info.external_evidence).toMatchObject({ source_content: evidence.content,
-      source_title: evidence.title, source_summary: evidence.summary });
+      source_title: evidence.title, source_summary: evidence.summary, provenance });
     expect(observationMemoryState(saved)).toMatchObject({ status: "processed", schema_version: 1 });
     expect(service.memoryProcessingStatus([row.id]).items[0]?.state).toBe("ready");
     expect(embedded.some((text) => text.includes("Procurement approval is pending"))).toBe(true);
@@ -168,9 +200,11 @@ describe("History meaningful-memory processing", () => {
     expect(saved.createdAt).toBe(evidence.startedAt);
     expect((await service.search({ query: "procurement approval", namespace })).hits.some((hit) => hit.id === row.id)).toBe(true);
     const generation = observationMemoryState(saved)?.generation;
-    service.syncExternalEvidence({ ...evidence, revision: "2026-10-09T10:11:00.000Z" });
+    service.syncExternalEvidence({ ...evidence, provenance, revision: "2026-10-09T10:11:00.000Z" });
     expect(observationMemoryState(repos.memories.get(row.id)!)?.generation).toBe(generation);
     expect(repos.memories.get(row.id)?.memoryValue).toBe(saved.memoryValue);
+    expect(repos.memories.get(row.id)?.properties.internal_info.external_evidence)
+      .toMatchObject({ provenance, source_content: evidence.content });
   });
 
   it("skips incidental activity without causing repeated source upload or recall", async () => {

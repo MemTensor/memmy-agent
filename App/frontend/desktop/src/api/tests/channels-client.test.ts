@@ -12,6 +12,39 @@ afterEach(() => {
 });
 
 describe("channels-client", () => {
+  it.each(["state", "start", "cancel", "disable"] as const)("sends WeCom office %s through the authenticated local API", async action => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe(`${config.baseUrl}/api/v1/channels/wecom/office/${action}`);
+      expect(init?.headers).toMatchObject({ "x-memmy-local-token": "token" });
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({});
+      return jsonResponse({ provider: "wecom", status: "ready", cliName: "wecom-cli", secret: "never-render" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await createHttpChannelsClient(config).wecomOffice!(action)).toEqual({ provider: "wecom", status: "ready", cliName: "wecom-cli" });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("waits for an old QR cancellation before opening a new scan", async () => {
+    let finish!: (response: Response) => void;
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/cancel")) return new Promise<Response>(resolve => { finish = resolve; });
+      return jsonResponse({ status: "pendingQr", connectionId: "channel-wecom-local" });
+    }));
+    const client = createHttpChannelsClient(config);
+    const cancel = client.cancelPendingConnect!("wecom");
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    const start = client.connect("wecom");
+    await Promise.resolve();
+    expect(calls).toHaveLength(1);
+    finish(jsonResponse({ ok: true }));
+    await Promise.all([cancel, start]);
+    expect(calls.map(url => url.split("/").pop())).toEqual(["cancel", "connect"]);
+  });
+
   it("http client 调用本地 channels 路由并携带 runtime token", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();

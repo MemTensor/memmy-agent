@@ -26,7 +26,7 @@ function harness() {
   const embeddingConfig = { ...config.embedding, provider: "openai_compatible" as const,
     endpoint: "https://embedding.test.invalid/v1", model: "embedding" };
   const evolutionProvider = providerDescriptor(modelConfig, controller.limits);
-  const embeddingProvider = providerDescriptor(embeddingConfig, controller.limits);
+  const embeddingProvider = providerDescriptor(embeddingConfig, controller.limits, "embedding");
   const llm: LlmClient = { config: modelConfig, isConfigured: () => true, complete: async () => "{}",
     completeJson: async <T extends Record<string, unknown>>(_messages: unknown, options: { operation: string }) => {
       if (options.operation !== "skill.batch_evolve.meta") throw new Error(`Unexpected operation ${options.operation}`);

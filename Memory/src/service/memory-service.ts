@@ -1,5 +1,6 @@
 import { accountHasCredits } from "../model/credit-checkpoint.js";
 import { rawTurnIdFromMemory, traceMetaWithSource } from "./evolution/trace-meta-with-source.js";
+import { prunedTurnJudgeInput } from "./evolution/turn-judge.js";
 import { runMaintenanceWorker, type MaintenanceEnvironment } from "./worker/startup-maintenance-thread.js";
 import { PolicyEvidenceMaintenance, type PolicyEvidenceRecovery } from "./evolution/policy-evidence-maintenance.js";
 import { finishStartupSteps, runStartupSteps } from "./worker/startup-reconciliation.js";
@@ -72,6 +73,7 @@ import {
   MemoryModelTaskRouter,
   type MemoryModelTaskContext
 } from "../model/task-routing.js";
+import { withInteractiveModelRequest } from "../model/request-scope.js";
 import {
   jobTypeConsumesMemoryBudget,
   jobTypeBudgetRoles,
@@ -309,6 +311,8 @@ interface DecisionRepairSummary {
   reason?: string;
   attachedPolicyIds?: string[];
 }
+
+type ScanRecoveryOptions = { retryFailedSummaries?: boolean };
 
 type InternalMemorySearchRequest = MemorySearchRequest & {
   episodeId?: string;
@@ -614,6 +618,7 @@ export class MemoryService {
     const evolutionOwner = this;
     this.evolutionJobs = new EvolutionJobProcessor({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
       get config() { return evolutionOwner.config; },
       get llm() { return evolutionOwner.llm; },
       get skillLlm() { return evolutionOwner.skillLlm; },
@@ -719,6 +724,7 @@ export class MemoryService {
     const embeddingJobOwner = this;
     this.embeddingJobs = new EmbeddingJobProcessor({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
       get embedder() { return embeddingJobOwner.embedder; },
       get llm() { return embeddingJobOwner.llm; },
       get capture() { return embeddingJobOwner.config.algorithm.capture; },
@@ -917,6 +923,8 @@ export class MemoryService {
     const retrievalOwner = this;
     this.retrieval = new RetrievalService({
       repos: this.repos,
+      localMemory: this.mode !== "cloud",
+      nonlocalReadAccess: namespace => this.nonlocalReadAccess(namespace),
       writeTransaction: this.writeCaptureTransaction.bind(this),
       get config() { return retrievalOwner.config; },
       get llm() { return retrievalOwner.llm; },
@@ -1077,7 +1085,7 @@ export class MemoryService {
   private observeModelTokens(event: MemoryModelUsageEvent): void {
     try {
       const descriptor = providerDescriptor({ provider: event.provider, endpoint: event.endpoint, model: event.model,
-        actualModelContext: event.actualModelContext }, this.concurrency.limits);
+        actualModelContext: event.actualModelContext }, this.concurrency.limits, event.kind === "embedding" ? "embedding" : "llm");
       observeWorker(this.workerMetrics, { type: "tokens", kind: event.kind === "memory_summary" ? "summary"
         : event.kind === "memory_evolution" ? "evolution" : "embedding",
         providerKey: descriptor.providers[0]!.key, modelKey: descriptor.providers.at(-1)!.key,
@@ -1270,7 +1278,8 @@ export class MemoryService {
     const roleKey = roles.join("/");
     let providers = cached.providers.get(roleKey);
     if (!providers) {
-      providers = roles.flatMap(role => providerDescriptor(context[role].config, this.concurrency.limits).providers);
+      providers = roles.flatMap(role =>
+        providerDescriptor(context[role].config, this.concurrency.limits, role === "embedding" ? "embedding" : "llm").providers);
       cached.providers.set(roleKey, providers);
     }
     return {
@@ -1974,8 +1983,10 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
-    return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
+    return withInteractiveModelRequest(async () => {
+      const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
+      return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
+    });
   }
 
   /** Keep a session write and its idempotency response between maintenance transactions. */
@@ -2009,7 +2020,7 @@ export class MemoryService {
     return result;
   }
 
-  async completeSourceTurn(request: SourceTurnCompleteRequest,
+  async completeSourceTurn(request: SourceTurnCompleteRequest & ScanRecoveryOptions,
     signalOrScheduled?: AbortSignal | (() => void), onEvolutionScheduled?: () => void): Promise<SourceTurnCompleteResponse> {
     const signal = typeof signalOrScheduled === "function" ? undefined : signalOrScheduled;
     const notifyEvolution = typeof signalOrScheduled === "function" ? signalOrScheduled : onEvolutionScheduled;
@@ -2136,7 +2147,8 @@ export class MemoryService {
     verbose: boolean;
     serverTime: string;
   }> {
-    return this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId);
+    return withInteractiveModelRequest(() =>
+      this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId));
   }
 
 
@@ -3629,6 +3641,7 @@ export class MemoryService {
     const rawTurnNamespace = session ? namespaceForSession(session) : namespaceForRawTurn(rawTurn);
     const at = nowIso();
     const mode = request.mode ?? "redact";
+    const turnJudge = rawTurn.messagePayload?.turn_judge;
     const redacted: RawTurnRecord = {
       ...rawTurn,
       userText: undefined,
@@ -3638,6 +3651,7 @@ export class MemoryService {
       toolResults: [],
       messagePayload: {
         ...(rawTurn.messagePayload ?? {}),
+        ...(isRecord(turnJudge) ? { turn_judge: { ...turnJudge, input: prunedTurnJudgeInput(turnJudge.input) } } : {}),
         governance: {
           redacted: true,
           mode,
@@ -3966,7 +3980,7 @@ export class MemoryService {
     return retried.length ? { ...result, accepted: true, job: result.job ?? jobToRef(retried[0]!.after) } : result;
   }
 
-  retryFailedMemoryProcessingOnScan(memoryId: string, request: RequestEnvelope = {}): boolean {
+  retryFailedMemoryProcessingOnScan(memoryId: string, request: RequestEnvelope & ScanRecoveryOptions = {}): boolean {
     let accepted: boolean;
     try {
       accepted = this.repos.transaction(() => {
@@ -3974,6 +3988,7 @@ export class MemoryService {
         const memory = this.repos.memories.get(memoryId);
         const processing = this.repos.processing.get(memoryId);
         if (!memory || !processing || !canRetryMemoryProcessing(memory, processing)) return false;
+        if (processing.stage === "summary" && request.retryFailedSummaries === false) return false;
         const scopedRequest = { ...request, namespace: request.namespace ?? {
           source: request.source ?? memory.agentId ?? "memmy", profileId: "default", userId: this.config.userId
         } };

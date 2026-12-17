@@ -150,14 +150,14 @@ describe("SubagentManager spawn", () => {
     expect(sm.sessionTasks.has("s1")).toBe(false);
   });
 
-  it("does not register session tasks without a session key", async () => {
+  it("uses the origin as the parent when no explicit session key is provided", async () => {
     const sm = manager();
     const block = deferred();
     sm.runner.run = vi.fn(() => block.promise);
 
     await sm.spawn("task");
 
-    expect(sm.sessionTasks.size).toBe(0);
+    expect(sm.sessionTasks.get("cli:direct")?.size).toBe(1);
     block.resolve(runResult());
     await tick();
   });

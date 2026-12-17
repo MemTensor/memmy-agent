@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex } from "../../../src/contracts/index.js";
 import { stableHash } from "../../../src/utils/id.js";
+import { RetrievalDeadlineError, withInteractiveModelRequest } from "../../../src/model/request-scope.js";
 import { RetrievalService } from "../../../src/service/retrieval/retrieval-service.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryDb } from "../../../src/storage/db.js";
@@ -229,6 +230,57 @@ describe("recall source groups and quota refill", () => {
     expect(result.memories[0]?.id).not.toBe("hidden");
     expect(requests.length).toBeGreaterThan(0);
     expect(requests.every(filter=>(filter as {tags:string[]}).tags.includes("python"))).toBe(true);
+  });
+
+  it.each(["abort", "deadline"] as const)("stops live L1 refill on %s before any new batch", async mode => {
+    const { service } = services.createTestService({ llm: createFailingLlm() });
+    const repos = (service as unknown as { repos: Repositories }).repos;
+    for (let i = 0; i < 30; i++) {
+      const row = memory(`pending-${i}`, undefined, { tags: ["agent-source"] });
+      repos.memories.insert(row);
+      repos.processing.save({ memoryId: row.id, state: "summary_pending", stage: "summary",
+        attemptCount: 0, manualRetryCount: 0, retryAction: "retry", updatedAt: row.updatedAt });
+    }
+    vi.spyOn(repos.memories, "hasVectorRows").mockReturnValue(false);
+    const controller = new AbortController();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(10);
+    const read = repos.memories.searchFtsIds.bind(repos.memories);
+    const batches = vi.spyOn(repos.memories, "searchFtsIds").mockImplementation((...args) => {
+      const result = read(...args);
+      queueMicrotask(() => {
+        if (mode === "abort") controller.abort(new Error("stop refill"));
+        else clock.mockReturnValue(110);
+      });
+      return result;
+    });
+    const userReads = vi.spyOn(repos.userMemories, "hasRecallVectors");
+    try {
+      const search = withInteractiveModelRequest(() => service.search({
+        namespace: { userId: "owner-a", source: "codex", profileId: "default" },
+        query: "python specialterm", layers: ["L1"]
+      }), { timeoutMs: 100, signal: controller.signal });
+      await expect(search).rejects.toThrow(mode === "abort" ? "stop refill" : RetrievalDeadlineError);
+      expect(batches).toHaveBeenCalledOnce();
+      expect(userReads).not.toHaveBeenCalled();
+    } finally { clock.mockRestore(); }
+  });
+
+  it("stops user memory paging and later channels on the same cancellation", async () => {
+    const { service } = services.createTestService({ llm: createFailingLlm() });
+    const repos = (service as unknown as { repos: Repositories }).repos;
+    const controller = new AbortController();
+    const fts = vi.spyOn(repos.userMemories, "searchFtsIds").mockImplementation((_user, _text, limit) => {
+      queueMicrotask(() => controller.abort(new Error("stop user reads")));
+      return Array.from({ length: limit }, (_, i) => ({ id: `gone-${i}`, score: 1, channel: "fts" as const }));
+    });
+    const pattern = vi.spyOn(repos.userMemories, "searchPatternIds");
+    const result = withInteractiveModelRequest(() => service.search({
+      namespace: { userId: "owner-a", source: "codex", profileId: "default" },
+      query: "python specialterm AB-12", layers: ["L1"], limit: 2
+    }), { signal: controller.signal });
+    await expect(result).rejects.toThrow("stop user reads");
+    expect(fts).toHaveBeenCalledOnce();
+    expect(pattern).not.toHaveBeenCalled();
   });
 
   it("fills the public MemoryService search quota and leaves historical rows unchanged", async () => {

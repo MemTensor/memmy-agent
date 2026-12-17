@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { it, expect, vi } from "vitest";
-import { WebSocketChannel } from "../../../src/integrations/channels/websocket.js";
+import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { SessionManager } from "../../../src/core/session/manager.js";
 import { shutdownNativePlugins } from "../../../src/tools/plugin-host/native-services.js";

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CronNotificationOutbox, type CronNotificationPayload } from "../../../src/integrations/channels/cron-notification-outbox.js";
+import { CronNotificationOutbox, type CronNotificationPayload } from "../../../src/integrations/channels/runtime/cron-notification-outbox.js";
 
 const roots: string[] = [];
 

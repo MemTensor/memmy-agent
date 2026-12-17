@@ -21,7 +21,8 @@ import { normalizeAgentIdKey } from "../../utils/agent-source-id.js";
 import { sanitizeMemmyProtocolText } from "../../utils/memmy-context-tags.js";
 import { clip, firstLine } from "../../utils/text.js";
 import { turnJudgeJobFlags } from "../evolution/turn-judge.js";
-import { isObservationMemory, observationJobPayload } from "../observation-memory-state.js";
+import { hasObservationInterruptionRecovery, isComputerHistoryObservation, isLegacyObservationAbort, isObservationMemory, observationJobPayload,
+  observationMemoryState, OBSERVATION_MEMORY_SCHEMA_VERSION } from "../observation-memory-state.js";
 import { externalSkillJobPayload } from "../evidence/history-skill-policy.js";
 import { canRetryMemoryProcessing, isManualRecoveryCandidate, processingWithRetryAction } from "./processing-retry-policy.js";
 import { importedSkillInfoFields, importedSkillInternalFields, isImportedSkillObservation, skillInternalFields, type ImportedSkillMemoryAddOptions } from "./memory-import-pipeline.js";
@@ -471,6 +472,9 @@ export class ImportJobProcessor {
       if (failed.activeJobId && d.runtime.getJob(failed.activeJobId)?.blockedReason === "configuration") continue;
       const memory = d.memories.get(failed.memoryId);
       if (!memory) continue;
+      if (isComputerHistoryObservation(memory) && observationMemoryState(memory)?.schema_version === OBSERVATION_MEMORY_SCHEMA_VERSION
+        && observationMemoryState(memory)?.status === "pending"
+        && (hasObservationInterruptionRecovery(memory) || isLegacyObservationAbort(failed.errorMessage))) continue;
       if (failed.stage !== "summary" && d.memories.hasVector(memory.id, "vec_summary")) {
         d.processing.update(memory.id, {
           state: "ready",

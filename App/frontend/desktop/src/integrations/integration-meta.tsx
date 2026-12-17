@@ -3,6 +3,9 @@ import { MessageCircle } from "lucide-react";
 import type { IntegrationAuthKind, IntegrationCategory } from "@memmy/local-api-contracts";
 import { ALL_INTEGRATION_CATALOG } from "./toolkit-catalog.js";
 import feishuLogoUrl from "../assets/channel-logos/feishu.svg";
+import { enUSImConnectionsMessages, zhCNImConnectionsMessages, localizedImChannelName } from "../i18n/im-connections-messages.js";
+import type { ResolvedLanguage } from "../i18n/messages.js";
+import wecomLogoUrl from "../assets/channel-logos/wecom.ico";
 import dingtalkLogoUrl from "../assets/channel-logos/dingtalk.svg";
 import wechatLogoUrl from "../assets/channel-logos/wechat.svg";
 
@@ -92,6 +95,7 @@ const channelIconBySlug: Record<string, ChannelIconDefinition> = {
 const channelLogoBySlug: Record<string, string> = {
   feishu: feishuLogoUrl,
   dingtalk: dingtalkLogoUrl,
+  wecom: wecomLogoUrl,
   wechat: wechatLogoUrl
 };
 
@@ -112,13 +116,14 @@ export const AGENT_CHANNEL_DISPLAY_BY_SLUG = {
   whatsapp: { name: "WhatsApp", logoSlug: "whatsapp" }
 } as const;
 
-export function agentChannelDisplay(channel: string): {
+export function agentChannelDisplay(channel: string, language: ResolvedLanguage = "zh-CN"): {
   name: string;
   logoSlug: string;
 } | null {
-  return Object.prototype.hasOwnProperty.call(AGENT_CHANNEL_DISPLAY_BY_SLUG, channel)
-    ? AGENT_CHANNEL_DISPLAY_BY_SLUG[channel as keyof typeof AGENT_CHANNEL_DISPLAY_BY_SLUG]
-    : null;
+  const key = channel === "wechat" ? "weixin" : channel;
+  if (!Object.prototype.hasOwnProperty.call(AGENT_CHANNEL_DISPLAY_BY_SLUG, key)) return null;
+  const display = AGENT_CHANNEL_DISPLAY_BY_SLUG[key as keyof typeof AGENT_CHANNEL_DISPLAY_BY_SLUG];
+  return { ...display, name: localizedImChannelName(language, key, display.name) };
 }
 
 /** Decorative compact channel icon used inside the Agent queue source slot. */
@@ -153,6 +158,7 @@ export function AgentQueueChannelIcon(props: { channel: string; className?: stri
 }
 
 const taskChannelByTitleSuffix = [
+  { slug: "wecom", name: zhCNImConnectionsMessages.channel.wecom.name, suffixes: [zhCNImConnectionsMessages.channel.wecom.name, enUSImConnectionsMessages.channel.wecom.name] },
   { slug: "telegram", name: "Telegram", suffixes: ["Telegram"] },
   { slug: "wechat", name: "\u5fae\u4fe1", suffixes: ["\u5fae\u4fe1", "WeChat"] },
   { slug: "discord", name: "Discord", suffixes: ["Discord"] },
@@ -168,7 +174,7 @@ export interface ImChannelTitleDisplay {
 }
 
 /** Split the six desktop-supported IM channel suffixes from projected task titles. */
-export function imChannelTitleDisplay(title: string): ImChannelTitleDisplay | null {
+export function imChannelTitleDisplay(title: string, language: ResolvedLanguage = "zh-CN"): ImChannelTitleDisplay | null {
   for (const channel of taskChannelByTitleSuffix) {
     for (const suffixName of channel.suffixes) {
       const suffix = ` · ${suffixName}`;
@@ -176,7 +182,7 @@ export function imChannelTitleDisplay(title: string): ImChannelTitleDisplay | nu
         return {
           title: title.slice(0, -suffix.length).trimEnd(),
           slug: channel.slug,
-          channelName: channel.name
+          channelName: localizedImChannelName(language, channel.slug, channel.name)
         };
       }
     }
@@ -222,8 +228,13 @@ export function guessIntegrationCategory(slug: string, name: string): Integratio
  *
  * @returns the 5 channels plus the full managed-auth table.
  */
-export function getAllIntegrationMeta(): IntegrationMeta[] {
-  return ALL_INTEGRATION_CATALOG.map((item) => createIntegrationMeta(item.slug, item.name, item.authKind, item.isChannel, item.authProvider));
+export function getAllIntegrationMeta(language: ResolvedLanguage = "en-US"): IntegrationMeta[] {
+  const catalog = (language === "en-US" ? enUSImConnectionsMessages : zhCNImConnectionsMessages).channel;
+  return ALL_INTEGRATION_CATALOG.map((item) => {
+    const meta = createIntegrationMeta(item.slug, item.name, item.authKind, item.isChannel, item.authProvider);
+    const channel = meta.isChannel ? catalog[meta.slug as keyof typeof catalog] : undefined;
+    return channel ? { ...meta, ...channel } : meta;
+  });
 }
 
 /**
@@ -233,8 +244,8 @@ export function getAllIntegrationMeta(): IntegrationMeta[] {
  * @param surface an optional tools page surface; when provided, disambiguates channel vs integration for the same slug.
  * @returns the matching display metadata; undefined when not found.
  */
-export function getIntegrationMeta(slug: string, surface?: IntegrationSurface): IntegrationMeta | undefined {
-  return getAllIntegrationMeta().find((item) => item.slug === slug && (!surface || item.surface === surface));
+export function getIntegrationMeta(slug: string, surface?: IntegrationSurface, language: ResolvedLanguage = "en-US"): IntegrationMeta | undefined {
+  return getAllIntegrationMeta(language).find((item) => item.slug === slug && (!surface || item.surface === surface));
 }
 
 /**

@@ -36,6 +36,13 @@ const slack: IntegrationMeta = {
 const connection: IntegrationConnection = { id: "conn-github", toolkit: "github", status: "ACTIVE" };
 
 describe("tools-slice", () => {
+  it("removes disconnected IM records while keeping cloud integrations", () => {
+    const ready = { ...initialToolsState, status: "ready" as const, connections: [connection,
+      { id: "wecom", toolkit: "wecom", status: "pending", surface: "channel" as const }] };
+    const next = toolsReducer(ready, { type: "tools/connectionsUpdated", surface: "channel", connections: [] });
+    expect(next.connections).toEqual([connection]);
+  });
+
   it("加载 connections 并按 slug 查询", () => {
     const loading = toolsReducer(initialToolsState, { type: "tools/loadStart" });
     const ready = toolsReducer(loading, {

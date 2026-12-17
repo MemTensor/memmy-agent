@@ -35,6 +35,7 @@ import { recorderFailureMessage, WINDOWS_HISTORY_STREAM_DISCONNECT } from "../..
 const streamDisconnect = "Memmy Computer History stream disconnected unexpectedly.";
 const initialConnectionClosed = "Memmy Computer Use.app closed the History connection.";
 const windowsStreamDisconnect = recorderFailureMessage(new Error(WINDOWS_HISTORY_STREAM_DISCONNECT));
+const startupTimeout = "Timed out waiting for Memmy Computer Use.app agent to start.";
 const granted: HistoryPermissions = { supported: true, accessibility: true, inputMonitoring: true };
 let root: string;
 let service: ComputerHistoryDemoService;
@@ -99,7 +100,8 @@ function summary(id: string) {
 }
 
 describe("Computer History native event stream reconnect", () => {
-  it.each([streamDisconnect, initialConnectionClosed, windowsStreamDisconnect])("rechecks permissions and resumes the same stream after %s", async (message) => {
+  it.each([streamDisconnect, initialConnectionClosed, windowsStreamDisconnect,
+    `human history recording failed: ${startupTimeout}`])("rechecks permissions and resumes the same stream after %s", async (message) => {
     const started = service.startObservation().observation;
     appendActivity("Before reconnect");
     const before = fs.readFileSync(eventsFile(), "utf8");
@@ -138,11 +140,61 @@ describe("Computer History native event stream reconnect", () => {
     appendActivity("Late stderr fixture");
     const child = state.children[0]!;
     child.exit(1, false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(service.snapshot().observation).toMatchObject({
+      state: "running", error: null, captureHealth: { status: "reconnecting" },
+    });
     child.stderr.write(streamDisconnect + "\n");
     child.emit("close", 1);
     await vi.advanceTimersByTimeAsync(500);
     expect(service.snapshot().observation).toMatchObject({ state: "running", error: null });
     expect(state.children).toHaveLength(2);
+  });
+
+  it("reports a genuine failure at the drain limit when close never arrives", async () => {
+    const id = service.startObservation().observation.segmentId!;
+    appendActivity("Missing close fixture");
+    const child = state.children[0]!;
+    child.exit(1, false);
+    child.stderr.write("A synthetic observer failure\n");
+    await vi.advanceTimersByTimeAsync(999);
+    expect(service.snapshot().observation).toMatchObject({
+      state: "running", error: null, captureHealth: { status: "reconnecting" },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(service.snapshot().observation).toMatchObject({
+      state: "failed", segmentId: null, error: "A synthetic observer failure",
+    });
+    expect(summary(id)).toContain("capture_complete: true");
+    expect(permissionReader).not.toHaveBeenCalled();
+  });
+
+  it("uses the existing reconnect budget when replacement preflight times out", async () => {
+    service.startObservation();
+    permissionReader.mockRejectedValueOnce(new Error(startupTimeout));
+    disconnect();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(state.children).toHaveLength(1);
+    expect(service.snapshot().observation).toMatchObject({
+      state: "running", error: null, captureHealth: { status: "reconnecting" },
+    });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(permissionReader).toHaveBeenCalledTimes(2);
+    expect(state.children).toHaveLength(2);
+  });
+
+  it("cancels a waiting start retry on a valid pause", async () => {
+    service.startObservation();
+    permissionReader.mockRejectedValueOnce(new Error(startupTimeout));
+    const pending = expect(service.startObservationWithPermissions()).resolves.toBeDefined();
+    await vi.advanceTimersByTimeAsync(100);
+    await service.pauseObservation();
+    await pending;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(permissionReader).toHaveBeenCalledOnce();
+    expect(state.children).toHaveLength(1);
+    expect(service.snapshot().observation.state).toBe("paused");
+    expect(intent()).toEqual({ state: "paused" });
   });
 
   it.each(["stop", "pause", "shutdown"])("cancels the backoff when the user requests %s", async (action) => {
@@ -170,8 +222,10 @@ describe("Computer History native event stream reconnect", () => {
     if (action === "stop") await service.stopObservation();
     else if (action === "pause") await service.pauseObservation();
     else await service.shutdown();
+    const before = service.snapshot().observation;
     resolvePermissions(granted);
     await vi.advanceTimersByTimeAsync(10_000);
+    expect(service.snapshot().observation).toEqual(before);
     expect(state.children).toHaveLength(1);
     expect(service.snapshot().observation.state).toBe(action === "pause" ? "paused" : "stopped");
   });
@@ -192,8 +246,19 @@ describe("Computer History native event stream reconnect", () => {
     expect(service.snapshot().observation.state).toBe(action === "pause" ? "paused" : "stopped");
   });
 
-  it.each(["accessibility", "inputMonitoring"] as const)("stops and closes existing evidence when %s was revoked", async (permission) => {
-    permissionReader.mockResolvedValue({ ...granted, [permission]: false });
+  it("reconnects and keeps recording when Input Monitoring is disabled", async () => {
+    permissionReader.mockResolvedValue({ ...granted, inputMonitoring: false });
+    const id = service.startObservation().observation.segmentId!;
+    appendActivity("Optional input fixture");
+    disconnect();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(state.children).toHaveLength(2);
+    expect(service.snapshot().observation).toMatchObject({ state: "running", error: null, segmentId: id });
+    expect(intent()).toEqual({ state: "running" });
+  });
+
+  it("stops and closes existing evidence when Accessibility was revoked", async () => {
+    permissionReader.mockResolvedValue({ ...granted, accessibility: false });
     const id = service.startObservation().observation.segmentId!;
     appendActivity("Permission revoked fixture");
     disconnect();
@@ -229,7 +294,7 @@ describe("Computer History native event stream reconnect", () => {
     expect(intent()).toEqual({ state: "stopped" });
   });
 
-  it("closes a general failure immediately and does not reuse an earlier disconnect log", async () => {
+  it("closes a general failure on close and does not reuse an earlier disconnect log", async () => {
     const id = service.startObservation().observation.segmentId!;
     appendActivity("Generic failure fixture");
     disconnect();

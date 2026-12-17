@@ -46,7 +46,7 @@ afterEach(async () => {
 });
 
 describe("recorder transition ordering", () => {
-  it("restores an explicitly running recorder after agent restart, and keeps pause across restarts", async () => {
+  it.each([true, false])("restores running and paused intent across restarts with Input Monitoring=%s", async (inputMonitoring) => {
     service.startObservation();
     const intentFile = path.join(root, "histories", "recording-intent.json");
     expect(JSON.parse(fs.readFileSync(intentFile, "utf8"))).toEqual({ state: "running" });
@@ -59,7 +59,7 @@ describe("recorder transition ordering", () => {
     const reopen = () => new ComputerHistoryDemoService({ recorderScript,
       historyDirectory: path.join(root, "histories"), recordingDirectory: path.join(root, "recordings"),
       workflowDirectory: path.join(root, "workflows"), observationSettingsFile: path.join(root, "settings.json"),
-      permissionReader: async () => ({ supported: true, accessibility: true, inputMonitoring: true }),
+      permissionReader: async () => ({ supported: true, accessibility: true, inputMonitoring }),
     });
     service = reopen();
     await service.restoreObservationOnLaunch();
@@ -145,6 +145,66 @@ describe("recorder transition ordering", () => {
     child.exit();
     await vi.advanceTimersByTimeAsync(0);
     expect(service.snapshot().observation).toMatchObject({ state: "stopped", error: null });
+  });
+
+  it("keeps the same writer when the first subscription and Stop overlap a continuous rotation", async () => {
+    vi.setSystemTime(new Date("2026-09-13T00:09:59Z"));
+    service.startObservation();
+    const child = state.children[0];
+    child.stdout.write('[recorder-capabilities] {"continuousOutput":true}\n');
+    let rotationId = "";
+    child.stdin.once("data", chunk => { rotationId = JSON.parse(chunk.toString()).id; });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(rotationId).toBeTruthy();
+    const acquiring = service.acquireEventCapture();
+    const stopped = service.stopObservation();
+    child.stdout.write("[recorder-rotation] " + JSON.stringify({ id: rotationId, complete: true }) + "\n");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(child.signals).toEqual([]);
+    const subscription = await acquiring;
+    await stopped;
+    expect(service.snapshot().observation).toMatchObject({ state: "stopped", segmentId: "2026-09-13T00-10-00Z" });
+    const releasing = subscription.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(child.signals).toEqual(["SIGTERM"]);
+    child.exit();
+    await releasing;
+    expect(state.children).toHaveLength(1);
+    expect(service.snapshot().observation.segmentId).toBeNull();
+  });
+
+  it("restores a shared pause when the last release overlaps a continuous rotation", async () => {
+    vi.setSystemTime(new Date("2026-09-13T00:09:59Z"));
+    service.startObservation();
+    const child = state.children[0];
+    const subscription = await service.acquireEventCapture();
+    child.stdout.write('[recorder-capabilities] {"continuousOutput":true}\n');
+    let rotationId = "";
+    child.stdin.once("data", chunk => { rotationId = JSON.parse(chunk.toString()).id; });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await service.pauseObservation();
+    const released = subscription.release();
+    expect(service.observationStatus().state).toBe("paused");
+    child.stdout.write("[recorder-rotation] " + JSON.stringify({ id: rotationId, complete: true }) + "\n");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(child.signals).toEqual(["SIGTERM"]);
+    child.exit();
+    await released;
+    expect(service.snapshot().observation).toMatchObject({ state: "paused", segmentId: "2026-09-13T00-10-00Z" });
+    expect(state.children).toHaveLength(1);
+  });
+
+  it("keeps the shared segment until the last release after a hotkey stop", async () => {
+    const { segmentId } = service.startObservation().observation;
+    const subscription = await service.acquireEventCapture();
+    writeStop("stop_hotkey");
+    state.children[0].exit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(service.snapshot().observation).toMatchObject({ state: "stopped", error: null, segmentId });
+    expect((await subscription.checkpoint()).running).toBe(false);
+    await subscription.release();
+    expect(service.snapshot().observation.segmentId).toBeNull();
+    expect(state.children).toHaveLength(1);
   });
 
   it.each([{}, { busy: true }])("retries a rejected checkpoint (%j) without stopping the active recorder", async refusal => {
@@ -352,6 +412,7 @@ describe("recorder transition ordering", () => {
     await vi.advanceTimersByTimeAsync(0);
     service.startObservation();
     state.children[1].exit();
+    state.children[1].emit("close", 0);
     expect(service.snapshot().observation.state).toBe("failed");
   });
 
@@ -359,6 +420,7 @@ describe("recorder transition ordering", () => {
     service.startObservation();
     writeStop("helper_exit:1");
     state.children[0].exit(code);
+    state.children[0].emit("close", code);
     expect(service.snapshot().observation.state).toBe("failed");
   });
 
@@ -366,6 +428,7 @@ describe("recorder transition ordering", () => {
     service.startObservation();
     writeStop("stop_hotkey");
     state.children[0].exit(1);
+    state.children[0].emit("close", 1);
     expect(service.snapshot().observation.state).toBe("failed");
   });
 

@@ -9,6 +9,9 @@ import { afterAll, test } from "vitest";
 const source = fs.readFileSync(fileURLToPath(new URL(
   "../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url,
 )), "utf8");
+const packaged = fs.readFileSync(fileURLToPath(new URL(
+  "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift", import.meta.url,
+)), "utf8");
 const swiftModuleCache = fs.mkdtempSync(path.join(os.tmpdir(), "recorder-privacy-swift-cache-"));
 afterAll(() => fs.rmSync(swiftModuleCache, { recursive: true, force: true }));
 function production(from: string, until: string): string {
@@ -176,7 +179,8 @@ func timestamp() -> String { "2026-10-09T00:00:00Z" }
 func nextEventId() -> String { "synthetic-event" }
 func applicationEnvelope(_ app: [String: Any]) -> [String: Any] { app }
 func emit(_ payload: [String: Any], expectedSession: UInt64? = nil) { emitted.append(payload) }
-func axSnapshot(window: AXUIElement, windowKey: String, deduplicate: Bool = false) -> [String: Any]? { nil }
+${production("enum AXSnapshotAttempt", "// A throttled call")}
+func axSnapshot(window: AXUIElement, windowKey: String, eventId: String, deduplicate: Bool = false) -> AXSnapshotAttempt? { nil }
 ${production("func emitEvent(", "func currentWindow(")}
 ${production("func resolveTarget(", "func modifierList(")}
 ${production("let callback:", "// MARK: - Entry point")}
@@ -334,15 +338,16 @@ func weChatRecipients() -> [String: String] { [:] }
 func excludesUnconsentedWeChat(_ app: [String: Any]) -> Bool { false }
 func applicationEnvelope(_ app: [String: Any]) -> [String: Any] { app }
 func emit(_ payload: [String: Any], expectedSession: UInt64? = nil) { emitted.append(payload) }
-func axSnapshot(window: AXUIElement, windowKey: String, deduplicate: Bool = false) -> [String: Any]? {
+${production("enum AXSnapshotAttempt", "// A throttled call")}
+func axSnapshot(window: AXUIElement, windowKey: String, eventId: String, deduplicate: Bool = false) -> AXSnapshotAttempt? {
   snapshotReads += 1; lastTreeKey = windowKey; lastTreeAt = Date()
   if switchAppDuringSnapshot { frontPid = 2 }
-  return ["mode": "fullTree", "text": "SYNTHETIC_TREE"]
+  return .snapshot(["mode": "fullTree", "text": "SYNTHETIC_TREE"])
 }
 typealias Context = (payload: [String: Any], element: AXUIElement?)
 var contexts: [Context] = []
 func currentWindow(pid: pid_t, bundleId: String) -> Context { contexts.count > 1 ? contexts.removeFirst() : contexts[0] }
-${production("func emitEvent(", "func currentWindow(")}
+${packaged.slice(packaged.indexOf("func emitEvent("), packaged.indexOf("func currentWindow("))}
 let a = AXUIElement("AXWindow"), b = AXUIElement("AXWindow")
 let normal: [String: Any] = ["browser": true, "url": "https://public.example/"]
 var outcomes: [String: Any] = [:]
@@ -354,6 +359,8 @@ func scenario(_ name: String, first: Context, latest: Context, switchApp: Bool =
   outcomes[name] = ["emitted": emitted.count, "snapshotReads": snapshotReads, "baselineCleared": lastTreeKey == nil && lastTreeAt == nil]
 }
 scenario("normal", first: (normal, a), latest: (normal, a))
+scenario("privateAfterRead", first: (normal, a), latest: (["privateBrowsing": true, "url": "https://public.example/"], a))
+scenario("unknownAfterRead", first: (normal, a), latest: (["privateBrowsingUnknown": true, "url": "https://public.example/"], a))
 scenario("samePidOtherWindow", first: (normal, a), latest: (normal, b))
 scenario("navigation", first: (normal, a), latest: (["browser": true, "url": "https://other.example/"], a))
 scenario("appSwitchDuringRead", first: (normal, a), latest: (normal, a), switchApp: true)
@@ -361,7 +368,7 @@ print(String(data: try JSONSerialization.data(withJSONObject: outcomes), encodin
 `);
   assert.equal(result.normal.emitted, 1);
   assert.equal(result.normal.snapshotReads, 1);
-  for (const name of ["samePidOtherWindow", "navigation", "appSwitchDuringRead"]) {
+  for (const name of ["samePidOtherWindow", "navigation", "appSwitchDuringRead", "privateAfterRead", "unknownAfterRead"]) {
     assert.equal(result[name].emitted, 0, name);
     assert.equal(result[name].baselineCleared, true, name);
   }

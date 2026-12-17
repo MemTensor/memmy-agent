@@ -4,7 +4,8 @@ import type { BrowserWindow } from 'electron';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PermissionPanel, PermissionPanelState } from '../src/main/computer-use-onboarding.js';
 
-const mocks = vi.hoisted(() => ({ getFileIcon: vi.fn(), thumbnail: vi.fn(), stat: vi.fn(), follow: vi.fn(), windows: [] as any[] }));
+const mocks = vi.hoisted(() => ({ getFileIcon: vi.fn(), thumbnail: vi.fn(), stat: vi.fn(), follow: vi.fn(),
+  workArea: { x: 0, y: 0, width: 1200, height: 900 }, windows: [] as any[] }));
 vi.mock('node:fs/promises', () => ({ stat: mocks.stat }));
 vi.mock('../src/main/computer-use-settings-window.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/main/computer-use-settings-window.js')>(),
@@ -16,7 +17,7 @@ vi.mock('electron', async () => {
     destroyed = false;
     bounds: any;
     webContents = Object.assign(new EventEmitter(), {
-      mainFrame: {}, send: vi.fn(), startDrag: vi.fn(), setWindowOpenHandler: vi.fn(),
+      mainFrame: {}, send: vi.fn(), startDrag: vi.fn(), setWindowOpenHandler: vi.fn(), getZoomFactor: vi.fn(() => 1),
     });
     constructor(readonly options: any) { super(); this.bounds = { x: options.x, y: options.y, width: options.width, height: options.height }; mocks.windows.push(this); }
     setMenu() {}
@@ -34,11 +35,11 @@ vi.mock('electron', async () => {
   }
   return {
     app: { getFileIcon: mocks.getFileIcon }, nativeImage: { createThumbnailFromPath: mocks.thumbnail }, BrowserWindow: Window,
-    screen: { getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1200, height: 900 } }) },
+    screen: Object.assign(new EventEmitter(), { getDisplayMatching: () => ({ workArea: mocks.workArea }) }),
     ipcMain: Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() }),
   };
 });
-import { ipcMain } from 'electron';
+import { ipcMain, screen } from 'electron';
 import { permissionDragTarget, showComputerUsePermissionPanel } from '../src/main/computer-use-permission-panel.js';
 import { computerUsePermissionHtml } from '../src/main/computer-use-permission-view.js';
 
@@ -46,7 +47,7 @@ const channel = 'memmy:computer-use-permission-panel';
 const helperApp = '/Users/test/Applications/Memmy Development/Memmy Computer Use.app';
 const icon = { isEmpty: () => false, toDataURL: () => 'data:image/png;base64,aWNvbg==' };
 const initial = (): PermissionPanelState => ({
-  helperApp, busy: false, canContinue: true, showActions: false, requiredPermission: 'screenRecording', message: '',
+  helperApp, busy: false, canContinue: true, requiredPermission: 'screenRecording', message: '',
   permissions: { accessibility: 'granted', screenRecording: 'required' },
 });
 let panel: PermissionPanel;
@@ -61,6 +62,7 @@ const viewState = () => active().webContents.send.mock.calls.at(-1)?.[1];
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.windows.length = 0;
+  mocks.workArea = { x: 0, y: 0, width: 1200, height: 900 };
   mocks.stat.mockResolvedValue({ isDirectory: () => true });
   mocks.getFileIcon.mockResolvedValue(icon);
   mocks.thumbnail.mockResolvedValue(icon);
@@ -108,7 +110,7 @@ describe('permission panel native file drag', () => {
   it('starts the file drag synchronously so System Settings accepts the drop', () => {
     const preload = readFileSync(new URL('../src/preload/computer-use-permission-preload.cts', import.meta.url), 'utf8');
     expect(preload).toContain('ipcRenderer.sendSync(`${channel}:drag-helper`)');
-    expect(preload).not.toContain('ipcRenderer.send(');
+    expect(preload).not.toContain('ipcRenderer.send(`${channel}:drag-helper`)');
   });
 
   it('replies after starting a drag so subsequent close clicks remain responsive', async () => {
@@ -141,9 +143,9 @@ describe('permission panel native file drag', () => {
     expect(drag().returnValue).toBe(false);
     expect(viewState()?.dragError).toContain('复制程序路径');
   });
-  it('uses the measured native guide dimensions and lower-right placement', () => {
+  it('starts with logical dimensions and lower-right placement before measuring content', () => {
     show();
-    expect(active().options).toMatchObject({ type: 'panel', width: 545, height: 114, x: 649, y: 779, acceptFirstMouse: true });
+    expect(active().options).toMatchObject({ type: 'panel', width: 560, height: 200, x: 634, y: 693, acceptFirstMouse: true });
     // The accessory must remain visible while macOS System Settings is the
     // active app.  A BrowserWindow parent would make AppKit treat it as a
     // Memmy child and hide it behind the Settings window.
@@ -164,11 +166,11 @@ describe('permission panel native file drag', () => {
       show();
       const onFrame = mocks.follow.mock.calls.at(-1)![1];
       onFrame({ x: 200, y: 100, width: 850, height: 650 });
-      expect(active().setBounds).toHaveBeenCalledExactlyOnceWith({ x: 499, y: 629, width: 545, height: 114 }, false);
+      expect(active().setBounds).toHaveBeenCalledExactlyOnceWith({ x: 484, y: 543, width: 560, height: 200 }, false);
       onFrame({ x: 200, y: 100, width: 850, height: 650 });
       expect(active().setBounds).toHaveBeenCalledTimes(1);
       onFrame({ x: 250, y: 130, width: 850, height: 650 });
-      expect(active().setBounds).toHaveBeenLastCalledWith({ x: 549, y: 659, width: 545, height: 114 }, false);
+      expect(active().setBounds).toHaveBeenLastCalledWith({ x: 534, y: 573, width: 560, height: 200 }, false);
       onFrame(null);
       expect(active().setBounds).toHaveBeenCalledTimes(2);
       panel.close();
@@ -177,6 +179,46 @@ describe('permission panel native file drag', () => {
       if (previous === undefined) delete process.env.MEMMY_DEV_COMPUTER_USE_BINARY;
       else process.env.MEMMY_DEV_COMPUTER_USE_BINARY = previous;
     }
+  });
+
+  it('preserves measured height while following Settings, and adapts to display changes', () => {
+    show();
+    const event = { sender: active().webContents, senderFrame: active().webContents.mainFrame };
+    ipcMain.emit(`${channel}:resize`, event, 246);
+    const onFrame = mocks.follow.mock.calls.at(-1)![1];
+    onFrame({ x: 200, y: 100, width: 850, height: 650 });
+    expect(active().bounds).toEqual({ x: 484, y: 497, width: 560, height: 246 });
+    // Narrow work areas must reflow content, not scale the whole page.
+    mocks.workArea = { x: 0, y: 0, width: 400, height: 600 };
+    screen.emit('display-metrics-changed');
+    expect(active().bounds).toEqual({ x: 6, y: 348, width: 388, height: 246 });
+    ipcMain.emit(`${channel}:resize`, event, 310);
+    expect(active().bounds).toEqual({ x: 6, y: 284, width: 388, height: 310 });
+    mocks.workArea.height = 250;
+    screen.emit('display-metrics-changed');
+    expect(active().bounds).toMatchObject({ y: 6, height: 238 });
+    mocks.workArea.height = 600;
+    screen.emit('display-metrics-changed');
+    expect(active().bounds.height).toBe(310);
+    // Page zoom changes CSS-to-DIP conversion; display pixel density does not.
+    active().webContents.getZoomFactor.mockReturnValue(1.5);
+    ipcMain.emit(`${channel}:resize`, event, 220);
+    expect(active().bounds.height).toBe(330);
+    panel.close();
+    expect(ipcMain.listenerCount(`${channel}:resize`)).toBe(0);
+    expect(screen.listenerCount('display-metrics-changed')).toBe(0);
+    expect(screen.listenerCount('display-removed')).toBe(0);
+  });
+
+  it('ignores invalid sizes and resize requests from other windows or subframes', () => {
+    show();
+    const event = { sender: active().webContents, senderFrame: active().webContents.mainFrame };
+    for (const height of [undefined, null, '200', NaN, Infinity, -1, 0, 100_001]) {
+      ipcMain.emit(`${channel}:resize`, event, height);
+    }
+    ipcMain.emit(`${channel}:resize`, { ...event, sender: {} }, 300);
+    ipcMain.emit(`${channel}:resize`, { ...event, senderFrame: {} }, 300);
+    expect(active().setBounds).not.toHaveBeenCalled();
   });
 
   it('drags the signed Memmy app when the helper lives inside it', () => {

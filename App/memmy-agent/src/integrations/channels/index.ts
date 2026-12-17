@@ -1,13 +1,13 @@
-export * from "./base.js";
+export * from "./runtime/base-channel.js";
 export * from "./manager.js";
 export * from "./registry.js";
-export * from "./telegram.js";
-export * from "./feishu.js";
-export * from "./imessage.js";
-export * from "./qq.js";
-export * from "./dingtalk.js";
-export * from "./discord.js";
-export * from "./email.js";
+export * from "./providers/telegram/channel.js";
+export * from "./providers/feishu/channel.js";
+export * from "./providers/imessage/channel.js";
+export * from "./providers/qq/channel.js";
+export * from "./providers/dingtalk/channel.js";
+export * from "./providers/discord/channel.js";
+export * from "./providers/email/channel.js";
 export {
   DownloadError,
   EncryptionError,
@@ -30,12 +30,12 @@ export {
   UploadError,
   buildMatrixTextContent,
   setMatrixAttachmentDecryptor,
-} from "./matrix.js";
-export * from "./mochat.js";
-export * from "./msteams.js";
-export * from "./signal.js";
-export * from "./slack.js";
-export * from "./websocket.js";
-export { WecomChannel, WecomConfig } from "./wecom.js";
-export * from "./weixin.js";
-export * from "./whatsapp.js";
+} from "./providers/matrix/channel.js";
+export * from "./providers/mochat/channel.js";
+export * from "./providers/msteams/channel.js";
+export * from "./providers/signal/channel.js";
+export * from "./providers/slack/channel.js";
+export * from "./providers/websocket/channel.js";
+export { WecomChannel, WecomConfig } from "./providers/wecom/channel.js";
+export * from "./providers/weixin/channel.js";
+export * from "./providers/whatsapp/channel.js";

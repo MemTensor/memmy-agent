@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FeishuChannel } from "../../../src/integrations/channels/feishu.js";
+import { FeishuChannel } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 function md(content: string): Record<string, any> {
   return { tag: "markdown", content };
