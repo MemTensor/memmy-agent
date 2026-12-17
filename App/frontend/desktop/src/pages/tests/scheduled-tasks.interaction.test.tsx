@@ -29,6 +29,7 @@ const snapshot = (...jobs: EnterpriseScheduleJob[]) => ({
 });
 const mutate = vi.fn();
 const list = vi.fn();
+const upload = vi.fn();
 let root: Root;
 let app: AppStateContextValue;
 function Observe() {
@@ -50,7 +51,7 @@ async function configureModel() {
 beforeEach(async () => {
   const clients = { memmyAgent: {
     listScheduledTasks: list.mockResolvedValue(snapshot(task, { ...task, id: "2", system: true, name: "dream" })),
-    mutateScheduledTask: mutate,
+    mutateScheduledTask: mutate, uploadScheduleAttachments: upload,
   } } as unknown as AppClients;
   root = createRoot(document.body.appendChild(document.createElement("div")));
   await act(async () => root.render(<AppProviders>
@@ -64,6 +65,7 @@ afterEach(() => {
   act(() => root.unmount());
   document.body.replaceChildren();
   mutate.mockReset();
+  upload.mockReset();
 });
 
 async function click(label: string, scope = ".schedule-page") {
@@ -294,4 +296,19 @@ it("automatically removes successful feedback while keeping the task list visibl
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("ignores an upload that completes after the user closes and reopens the form", async () => {
+  const pending = Promise.withResolvers<unknown[]>();
+  upload.mockReturnValueOnce(pending.promise);
+  await click("添加定时任务");
+  const input = document.querySelector<HTMLInputElement>('.schedule-page input[type="file"]')!;
+  const file = new File(["draft"], "notes.txt", { type: "text/plain" });
+  Object.defineProperty(input, "files", { value: [file] });
+  await act(async () => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(upload).toHaveBeenCalledOnce();
+  await click("取消");
+  await click("添加定时任务");
+  await act(async () => pending.resolve([{ reference: "old", name: file.name, mime: file.type, bytes: file.size }]));
+  expect(document.querySelector(".schedule-attachments")).toBeNull();
 });

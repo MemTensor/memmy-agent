@@ -197,6 +197,7 @@ export function SchedulesPage() {
     previousScheduleClient.current = scheduleClient;
     scheduleClientGeneration.current += 1;
     setBusy(false);
+    setUploading(false);
     loadGeneration.current += 1;
     scheduleRevision.current = 0;
     setLoadedClient(null);
@@ -435,8 +436,11 @@ export function SchedulesPage() {
   }
 
   async function uploadAttachments(event: ChangeEvent<HTMLInputElement>) {
-    const files = [...(event.target.files ?? [])];
-    event.target.value = "";
+    const input = event.currentTarget;
+    const generation = scheduleClientGeneration.current;
+    const stillEditing = () => fileInputRef.current === input && generation === scheduleClientGeneration.current;
+    const files = [...(input.files ?? [])];
+    input.value = "";
     if (!clients || files.length === 0) return;
     if (draft.attachments.length + files.length > 10) {
       setError(t("attachmentsTooMany", { count: 10 }));
@@ -457,14 +461,15 @@ export function SchedulesPage() {
       const uploaded = await clients.memmyAgent.uploadScheduleAttachments(classified.map(({ file, classification }) => ({
         file, mime: classification!.mime
       })));
+      if (!stillEditing()) return;
       setDraft(current => ({
         ...current,
         attachments: [...current.attachments, ...uploaded.filter(file => !current.attachments.some(item => item.reference === file.reference))]
       }));
     } catch (error) {
-      setError(errorMessage(error, t("attachmentUploadFailed")));
+      if (stillEditing()) setError(errorMessage(error, t("attachmentUploadFailed")));
     } finally {
-      setUploading(false);
+      if (stillEditing()) setUploading(false);
     }
   }
 
