@@ -558,6 +558,10 @@ describe("History meaningful-memory processing", () => {
     for (const source of sources) service.syncExternalEvidence({ ...source, content: source.content + " updated",
       revision: "2026-10-09T11:00:00.000Z" });
     expect(childJob().id).toBe(initial.id);
+    const generation = observationMemoryState(repos.memories.get(child.id)!)?.generation;
+    expect(generation).not.toBe(initial.payload.observationGeneration);
+    expect(childJob().payload.observationGeneration).toBe(generation);
+    expect(childJob().dedupeKey).toBe(`observation_extract:${child.id}:${generation}`);
     expect(db.db.prepare("SELECT count(*) AS n FROM evolution_jobs WHERE target_memory_id=? AND job_type='observation_extract'").get(child.id)).toEqual({ n: 1 });
     await runWorkerRounds(service, 5);
     service.reconcileWorkerStartup();

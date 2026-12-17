@@ -13,6 +13,7 @@ import { hasObservationInterruptionRecovery, isLegacyObservationAbort, isObserva
 import { lookupExternalEvidence } from "../external-evidence-source.js";
 import { namespaceForMemory } from "../namespace/namespace-scope.js";
 import type { RuntimeNamespace } from "../../types.js";
+import { evolutionJobDedupeKey } from "../worker/job-handlers.js";
 import { resolveObservationQuote } from "./observation-quote-grounding.js";
 
 export class ObservationDependenciesPendingError extends Error {
@@ -83,18 +84,30 @@ export class ObservationMemoryPipeline {
     const oldState = observationMemoryState(memory);
     const { processing, runtime } = this.deps.repos;
     const previous = processing.get(memory.id);
-    if (reason === "evidence.parent_updated" && oldState?.status === "pending") {
+    const generation = stableHash([memory.id, origin.revision, raw, reason, at, oldState?.generation]);
+    if ((reason === "evidence.parent_updated" || reason === "evidence.parent_processed") && oldState?.status === "pending") {
       const current = previous?.activeJobId ? runtime.getJob(previous.activeJobId) : undefined;
-      // A waiting job has not consumed any parent output. Re-read the parents
-      // when it runs instead of replacing it on each notification.
-      if (current && current.status !== "leased" && this.matches(current, memory)
-          && (current.status === "queued" || current.status === "failed")) {
-        this.reconcile(current, at);
-        return memory;
+      // A source revision invalidates the aggregate even while it is waiting.
+      // Refresh the version and dedupe key together without resetting any credit
+      // hold or backoff. A completion notification only checks readiness.
+      if (current && (current.status === "queued" || current.status === "failed") && this.matches(current, memory)) {
+        if (reason === "evidence.parent_processed") {
+          this.reconcile(current, at);
+          return memory;
+        }
+        const payload = { ...current.payload, observationGeneration: generation };
+        const dedupeKey = evolutionJobDedupeKey({ ...current, payload });
+        if (dedupeKey && typeof oldState.generation === "string"
+            && runtime.refreshObservationGeneration(current.id, oldState.generation, generation, dedupeKey, at)) {
+          const updated = this.deps.repos.memories.update({ ...memory, updatedAt: at, properties: { ...memory.properties,
+            internal_info: { ...memory.properties.internal_info, observation_memory: { ...oldState, generation } } } });
+          this.reconcile({ ...current, payload, dedupeKey }, at);
+          this.appendChange(updated, memory, reason, at);
+          return updated;
+        }
       }
       if (previous?.state === "failed" && previous.stage === "summary") return memory;
     }
-    const generation = stableHash([memory.id, origin.revision, raw, reason, at, oldState?.generation]);
     const next: MemoryRow = {
       ...memory, status: "activated", memoryValue: raw, contentHash: stableHash(raw), updatedAt: at,
       info: { ...memory.info, title, summary },

@@ -5332,6 +5332,14 @@ export class RuntimeRepository {
         AND blocked_reason IS NOT ?`).run(reason, at, id, reason);
   }
 
+  refreshObservationGeneration(id: string, previous: string, generation: string, dedupeKey: string, at: string): boolean {
+    const changed = this.db.prepare(`UPDATE evolution_jobs SET dedupe_key=?, updated_at=?,
+        payload_json=json_set(payload_json, '$.observationGeneration', ?)
+      WHERE id=? AND job_type='observation_extract' AND status IN ('queued','failed')
+        AND json_extract(payload_json, '$.observationGeneration')=?`).run(dedupeKey, at, generation, id, previous);
+    return changed.changes === 1;
+  }
+
   supersedeObservation(id: string, at: string): void {
     this.db.prepare(`UPDATE evolution_jobs SET status='dead_letter', blocked_reason='superseded', updated_at=?
       WHERE id=? AND job_type='observation_extract' AND status IN ('queued','failed')`).run(at, id);

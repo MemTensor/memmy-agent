@@ -755,7 +755,7 @@ export class MemoryService {
         if (observationMemoryState(memory)?.status === "skipped") this.retractExternalEvidenceSkills(memory.id, at, "source_updated");
         const origin = memory.properties.internal_info.external_evidence;
         if (isRecord(origin) && typeof origin.source === "string" && typeof origin.sourceRecordId === "string") {
-          this.invalidateDependentExternalEvidence(memory, origin.source, origin.sourceRecordId, at);
+          this.invalidateDependentExternalEvidence(memory, origin.source, origin.sourceRecordId, at, "processed");
         }
         this.reconcileAutomaticHistorySkills(at, 10_000, memory.id);
       }
@@ -778,7 +778,7 @@ export class MemoryService {
           const root = this.repos.memories.getWithoutVectors(job.targetMemoryId);
           const origin = root?.properties.internal_info.external_evidence;
           if (root && isRecord(origin) && typeof origin.source === "string" && typeof origin.sourceRecordId === "string") {
-            this.invalidateDependentExternalEvidence(root, origin.source, origin.sourceRecordId, at, true);
+            this.invalidateDependentExternalEvidence(root, origin.source, origin.sourceRecordId, at, "failed");
           }
         } else if (job.jobType === "episode_assignment" || job.jobType === "episode_finalize" || job.payload.turnJudge) {
           this.repos.transaction(() => dependencies.settle(job, at));
@@ -2710,7 +2710,8 @@ export class MemoryService {
     }
   }
 
-  private invalidateDependentExternalEvidence(root: MemoryRow, source: string, recordId: string, at: string, failed = false): void {
+  private invalidateDependentExternalEvidence(root: MemoryRow, source: string, recordId: string, at: string,
+    event: "updated" | "processed" | "failed" = "updated"): void {
     const pending = [recordId];
     const visited = new Set([root.id]);
     while (pending.length) {
@@ -2721,7 +2722,7 @@ export class MemoryService {
         if (!isRecord(origin) || !externalEvidenceSourceMatchesMemory(memory, source)
           || !Array.isArray(origin.parentSourceRecordIds) || !origin.parentSourceRecordIds.includes(parentId)) continue;
         visited.add(memory.id);
-        if (failed) {
+        if (event === "failed") {
           const active = this.repos.processing.get(memory.id)?.activeJobId;
           const job = active && this.repos.runtime.getJob(active);
           if (job) this.observationMemory.reconcile(job, at);
@@ -2729,7 +2730,7 @@ export class MemoryService {
         }
         if (typeof origin.sourceRecordId === "string") pending.push(origin.sourceRecordId);
         this.retractExternalEvidenceSkills(memory.id, at, "source_updated");
-        this.observationMemory.schedule(memory, "evidence.parent_updated", at);
+        this.observationMemory.schedule(memory, event === "processed" ? "evidence.parent_processed" : "evidence.parent_updated", at);
       }
     }
   }
