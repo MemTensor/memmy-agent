@@ -53,6 +53,14 @@ interface ParentReceipt {
   source: ChatSource;
 }
 
+interface SkillRetry {
+  revision: string;
+  sourceRevisions: string;
+  attempts: number;
+  nextAttemptAt: number;
+  error: string;
+}
+
 interface SyncState {
   clearedWindow?: { segmentId: string; rollupId: string };
   /** The local namespace this machine's History evidence already uses. */
@@ -70,6 +78,8 @@ interface SyncState {
   memoryIds: Record<string, string>;
   skillGroups: Record<string, { revision: string; sourceRecordIds: string[]; skillId?: string }>;
   pendingSkillGroups: Record<string, HistorySkillGroup>;
+  /** A failed source needs recovery, not another suggestion on every event. */
+  skillRetries: Record<string, SkillRetry>;
 }
 
 type SyncPayload = {
@@ -131,6 +141,12 @@ async function postEvidence(payload: SyncPayload): Promise<{ id: string; status?
   }
   return result as { id: string };
 }
+
+const deferredSkillReasons = ["source meaningful memory requires retry", "source summary model is not configured",
+  "source meaningful memory is still processing or requires retry", "Skill evolution is disabled",
+  "evolution model is not configured"];
+const isDeferredSkillError = (message: string) => deferredSkillReasons.some((reason) =>
+  message === `local Memory Skill suggestion failed (409): ${reason}`);
 
 async function suggestSkill(payload: {
   source: "computer_history"; groupId: string; revision: string;
@@ -341,7 +357,10 @@ export class HistoryMemoryAdapter {
       delete this.state.skillGroups[groupId];
     }
     for (const [groupId, group] of Object.entries(this.state.pendingSkillGroups)) {
-      if (group.sourceRecordIds.includes(id)) delete this.state.pendingSkillGroups[groupId];
+      if (group.sourceRecordIds.includes(id)) {
+        delete this.state.pendingSkillGroups[groupId];
+        delete this.state.skillRetries[groupId];
+      }
     }
     if (confirmedByMemory) {
       // A paused status check already confirmed the deletion. Do not send it back.
@@ -370,6 +389,7 @@ export class HistoryMemoryAdapter {
     }
     this.state.skillGroups = {};
     this.state.pendingSkillGroups = {};
+    this.state.skillRetries = {};
     this.state.pendingUpserts = {};
     try { this.writeState(); } finally { this.schedule(); }
   }
@@ -434,6 +454,7 @@ export class HistoryMemoryAdapter {
             break;
           }
           this.state.pendingSkillGroups[group.id] = group;
+          delete this.state.skillRetries[group.id];
           staged = true;
         }
         if (staged) this.writeState();
@@ -637,32 +658,57 @@ export class HistoryMemoryAdapter {
       }
       for (const group of Object.values(this.state.pendingSkillGroups)) {
         if (!this.input.enabled()) break;
+        if (this.stateNeedsPersistence) break;
         if (this.state.skillGroups[group.id]?.revision === group.revision) continue;
         if (group.sourceRecordIds.some((id) => !this.state.synced[id]
           || this.state.deleted[id] || failedEvidence.has(id))) continue;
+        const sourceRevisions = JSON.stringify(group.sourceRecordIds.map((id) => [id, this.state.synced[id]]));
+        const previousRetry = this.state.skillRetries[group.id];
+        const retry = previousRetry?.revision === group.revision && previousRetry.sourceRevisions === sourceRevisions
+          ? previousRetry : undefined;
+        if (retry && Date.now() < retry.nextAttemptAt) {
+          skillErrors.add(retry.error);
+          continue;
+        }
         try {
           const result = await (this.input.suggest ?? suggestSkill)({ source: "computer_history",
             groupId: group.id, revision: group.revision, sourceRecordIds: group.sourceRecordIds,
             actions: group.actions, namespace });
-          // Do not change existing Skill links if sync paused while the model was deciding.
-          if (!this.input.enabled() || group.sourceRecordIds.some((id) => this.state.deleted[id])) continue;
-          // Acknowledged evidence may still be awaiting semantic extraction.
-          // Keep the durable group, including after raw events expire, until
-          // the service can make a final decision on the workflow.
-          if (result.status === "pending") continue;
+          if (group.sourceRecordIds.some((id) => this.state.deleted[id])) continue;
+          // A normal response ends the failure streak even if sync paused in flight.
+          // Keep the pending group and existing Skill links until a final result can be applied.
+          if (!this.input.enabled() || result.status === "pending") {
+            if (previousRetry && this.state.skillRetries[group.id] === previousRetry) {
+              delete this.state.skillRetries[group.id];
+              this.writeState();
+            }
+            continue;
+          }
           const previous = this.state.skillGroups[group.id];
           if (previous?.skillId) this.input.onSkillCandidate?.({ ...group,
             sourceRecordIds: previous.sourceRecordIds }, null, previous.skillId);
           this.state.skillGroups[group.id] = { revision: group.revision,
             sourceRecordIds: group.sourceRecordIds, ...(result.id ? { skillId: result.id } : {}) };
           delete this.state.pendingSkillGroups[group.id];
+          delete this.state.skillRetries[group.id];
           if ((result.status === "active" || result.status === "candidate") && result.id) {
             this.input.onSkillCandidate?.(group, result.id);
           }
           this.writeState();
         } catch (error) {
           // A missing evolution model must not block evidence deletion/sync.
-          skillErrors.add(errorMessage(error));
+          const message = errorMessage(error);
+          skillErrors.add(message);
+          if (this.state.pendingSkillGroups[group.id] && isDeferredSkillError(message)) {
+            const attempts = Math.min((retry?.attempts ?? 0) + 1, 5);
+            this.state.skillRetries[group.id] = { revision: group.revision, sourceRevisions, attempts,
+              nextAttemptAt: Date.now() + Math.min(60_000 * 2 ** (attempts - 1), 600_000), error: message };
+            // Persist both the wait and the error across restarts. Source/group
+            // revision changes bypass it; an unchanged manual source retry is
+            // detected by a bounded probe within ten minutes. The status API
+            // reports activation/deletion only, not extraction/retry state.
+            try { this.writeState(); } catch (saveError) { errors.add(errorMessage(saveError)); }
+          }
         }
       }
     }
@@ -727,6 +773,18 @@ export class HistoryMemoryAdapter {
             ? { ...parsed.skillGroups } : {},
           pendingSkillGroups: parsed.pendingSkillGroups && typeof parsed.pendingSkillGroups === "object"
             && !Array.isArray(parsed.pendingSkillGroups) ? { ...parsed.pendingSkillGroups } : {},
+          skillRetries: Object.fromEntries(Object.entries(parsed.skillRetries && typeof parsed.skillRetries === "object"
+            && !Array.isArray(parsed.skillRetries) ? parsed.skillRetries : {}).filter(([id, value]) => {
+            const retry = value as Partial<SkillRetry> | null;
+            return parsed.pendingSkillGroups?.[id] && retry && typeof retry.revision === "string"
+              && typeof retry.sourceRevisions === "string" && retry.sourceRevisions.length <= 20_000
+              && Number.isSafeInteger(retry.attempts) && Number(retry.attempts) >= 1 && Number(retry.attempts) <= 5
+              && Number.isSafeInteger(retry.nextAttemptAt) && Number(retry.nextAttemptAt) >= 0
+              && typeof retry.error === "string" && isDeferredSkillError(retry.error);
+          }).map(([id, value]) => [id, { ...(value as SkillRetry),
+            // Wall-clock rollback or an invalid old wait must not postpone
+            // recovery beyond the same bounded ten-minute probe interval.
+            nextAttemptAt: Math.min((value as SkillRetry).nextAttemptAt, Date.now() + 600_000) }])) as Record<string, SkillRetry>,
           deleteAck: parsed.deleteAck && typeof parsed.deleteAck === "object" && !Array.isArray(parsed.deleteAck)
             ? { ...parsed.deleteAck } : {} };
       }
@@ -734,7 +792,7 @@ export class HistoryMemoryAdapter {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.stateCorrupt = true;
     }
-    return { synced: {}, parentReceipts: {}, skipped: {}, pendingUpserts: {}, deleted: {}, deleteAck: {}, memoryIds: {}, skillGroups: {}, pendingSkillGroups: {} };
+    return { synced: {}, parentReceipts: {}, skipped: {}, pendingUpserts: {}, deleted: {}, deleteAck: {}, memoryIds: {}, skillGroups: {}, pendingSkillGroups: {}, skillRetries: {} };
   }
 
   private writeState(durable = true): void {
