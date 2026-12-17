@@ -325,6 +325,17 @@ describe("worker business failure policy", () => {
       .toEqual({ code, retryAction });
   });
 
+  it.each([
+    ["积分不足，补足后自动继续", "PAUSED_CREDIT", "retry"],
+    ["积分暂被其他调用占用，请稍后重试", "CREDIT_BALANCE_RESERVED", "retry"],
+    ["平台调用结果待核实，积分不足", "CREDIT_CALL_UNCERTAIN", "none"],
+    ["CREDIT_CALL_UNCERTAIN", "CREDIT_CALL_UNCERTAIN", "none"],
+    ["invalid work memory job payload", "invalid_model_request", "none"]
+  ])("recognizes legacy account signals before a generic 40000 envelope (%s)", (detail, code, retryAction) => {
+    expect(classifyProcessingError(new ModelHttpError("request failed", "test", 400, "40000", detail,
+      undefined, undefined, "invalid_model_request"))).toEqual({ code, retryAction });
+  });
+
   it("keeps an explicit missing-model configuration error waiting for configuration", () => {
     expect(classifyProcessingError(new Error("model is not configured: missing API key")))
       .toEqual({ code: "model_configuration", retryAction: "open_settings" });

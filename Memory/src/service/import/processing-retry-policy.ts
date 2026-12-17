@@ -1,13 +1,15 @@
+import { creditFailure } from "../../model/credit-failure.js";
 import { traceMetaFromMemory } from "../../algorithm/plugin-algorithms.js";
 import type { MemoryProcessingRecord, MemoryRow } from "../../types.js";
 import { isObservationMemory } from "../observation-memory-state.js";
 
 export function isManualRecoveryCandidate(processing: MemoryProcessingRecord): boolean {
-  return processing.retryAction === "none" && processing.errorCode === "invalid_model_request";
+  return !creditFailure(processing.errorCode, processing.errorMessage) && processing.retryAction === "none" && processing.errorCode === "invalid_model_request";
 }
 
 export function canRetryMemoryProcessing(memory: MemoryRow, processing: MemoryProcessingRecord): boolean {
   if (processing.state !== "failed" || (processing.stage !== "summary" && processing.stage !== "embedding")) return false;
+  if (creditFailure(processing.errorCode, processing.errorMessage) === "CREDIT_CALL_UNCERTAIN") return false;
   if (memory.status === "deleted" || memory.deletedAt || !memory.memoryValue.trim()) return false;
   // Legacy generic 4xx failures may become runnable after a connection repair.
   // Corrupt, oversized and other explicitly terminal failures remain restricted.
