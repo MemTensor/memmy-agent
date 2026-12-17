@@ -12,6 +12,25 @@ afterEach(async () => {
 });
 
 describe("HttpMemoryClient", () => {
+  it("reports only the operation and timing of interrupted startup reads", async () => {
+    const report = vi.fn();
+    const client = createHttpMemoryClient({ baseUrl: "http://memory.test", token: "private", timeoutMs: 1000, maxRetries: 0 }, {
+      onReadInterrupted: report,
+      fetchImpl: async () => { throw new DOMException("private details", "TimeoutError"); }
+    });
+    await expect(client.health({ userId: "private" })).rejects.toThrow("memory layer timeout");
+    await expect(client.agentSources!.list()).rejects.toThrow("memory layer timeout");
+    await expect(client.agentSources!.status(AbortSignal.abort())).rejects.toThrow();
+    await expect(client.reloadConfig()).rejects.toThrow("memory layer timeout");
+    expect(report.mock.calls).toEqual([
+      [{ operation: "health", reason: "timeout", elapsedMs: expect.any(Number) }],
+      [{ operation: "agentSources", reason: "timeout", elapsedMs: expect.any(Number) }],
+      [{ operation: "agentSourceStatus", reason: "cancelled", elapsedMs: expect.any(Number) }]
+    ]);
+    report.mockImplementation(() => { throw new Error("log unavailable"); });
+    await expect(client.health()).rejects.toThrow("memory layer timeout");
+  });
+
   it("refreshes credentials before requests and never falls back to a stale token", async () => {
     const sent: (string | null)[] = [];
     let token: string | undefined;

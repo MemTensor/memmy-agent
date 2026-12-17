@@ -11,6 +11,7 @@ import { createAppStateStore } from "./infrastructure/app-state-store/index.js";
 import { createHttpCloudClient, type CloudClient } from "./adapters/outbound/cloud-client/index.js";
 import {
   createHttpMemoryClient,
+  type CreateHttpMemoryClientOptions,
   type MemoryClient,
   type MemoryLayerConfig
 } from "./adapters/outbound/memory-client/index.js";
@@ -88,6 +89,7 @@ export interface CreateLocalBackendOptions {
   bootstrapScenario?: BootstrapScenario;
   heartbeatIntervalMs?: number;
   memoryClient?: MemoryClient;
+  onMemoryReadInterrupted?: CreateHttpMemoryClientOptions["onReadInterrupted"];
   cloudClient?: CloudClient;
   agentAdapterRegistry?: AgentAdapterRegistry;
   agentAdapterPluginDirectories?: string[];
@@ -176,7 +178,7 @@ export async function createLocalBackend(options: CreateLocalBackendOptions): Pr
       appStateStore,
       runtimeToken: options.localToken
     });
-    const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env, memmyConfigPath);
+    const memoryClient = options.memoryClient ?? createDefaultMemoryClient(process.env, memmyConfigPath, options.onMemoryReadInterrupted);
     const memmyConfigWriter = createMemmyConfigWriter({
       configPath: memmyConfigPath,
       accountChannel: options.accountChannel
@@ -709,10 +711,15 @@ export function readMemoryLayerConfig(env: NodeJS.ProcessEnv, configPath = env.M
  * Memory is a process boundary: Desktop always talks to it over HTTP and never
  * reads the service-owned SQLite database.
  */
-function createDefaultMemoryClient(env: NodeJS.ProcessEnv, configPath: string): MemoryClient {
+function createDefaultMemoryClient(
+  env: NodeJS.ProcessEnv,
+  configPath: string,
+  onReadInterrupted?: CreateHttpMemoryClientOptions["onReadInterrupted"]
+): MemoryClient {
   const memoryLayerConfig = readMemoryLayerConfig(env, configPath);
   if (memoryLayerConfig) {
     return createHttpMemoryClient(memoryLayerConfig, {
+      onReadInterrupted,
       resolveToken: () => {
         const current = readMemoryLayerConfig(env, configPath);
         return current && sameHttpOrigin(memoryLayerConfig.baseUrl, current.baseUrl) ? current.token : undefined;

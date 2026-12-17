@@ -64,6 +64,12 @@ export interface MemoryLayerConfig {
 export interface CreateHttpMemoryClientOptions {
   /** Fetch impl. */
   fetchImpl?: typeof fetch;
+  /** Only allow fixed operation names and timing into the desktop startup log. */
+  onReadInterrupted?: (event: {
+    operation: "health" | "agentSources" | "agentSourceStatus";
+    reason: "timeout" | "cancelled";
+    elapsedMs: number;
+  }) => void;
   /** Refresh credentials for the pinned service before sending each request. */
   resolveToken?: () => string | undefined;
 }
@@ -182,7 +188,21 @@ export function createHttpMemoryClient(
         jitter: 0.2,
         shouldRetry: error => !signal?.aborted && !requestOptions.context?.signal?.aborted && shouldRetryMemoryLayerError(error)
       }
-    ).finally(() => {
+    ).catch(error => {
+      if (options.onReadInterrupted && (pathKey === "health" || pathKey === "agentSources" || pathKey === "agentSourceStatus")) {
+        const cancelled = callerSignal?.aborted;
+        if (cancelled || (error instanceof MemoryLayerError && isTimeoutError(error.cause))) {
+          try {
+            options.onReadInterrupted({
+              operation: pathKey,
+              reason: cancelled ? "cancelled" : "timeout",
+              elapsedMs: Math.round(performance.now() - startedAt)
+            });
+          } catch { /* Diagnostic failures must not replace the original error. */ }
+        }
+      }
+      throw error;
+    }).finally(() => {
       clearTimeout(timer);
       remainingBudget();
     });
