@@ -105,6 +105,18 @@ describe("package version guard", () => {
     expect(stale.stderr).toContain("does not match the requested version");
   });
 
+  it("rejects Intel release targets before building or signing a Mac installer", () => {
+    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+    // A mismatched version also stops the build if the architecture check regresses.
+    for (const args of [["--arch", "x64"], ["--arch=x64"], ["--x64"], ["--", "--x64"], ["--universal"]]) {
+      const result = spawnSync("bash", ["scripts/package-mac.sh", "--version", "9.9.9", ...args], {
+        cwd: repoRoot, encoding: "utf8"
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("macOS desktop releases require arm64");
+    }
+  });
+
   it("stops public package wrappers before build on version or config overrides", () => {
     const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
     const version = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).version;

@@ -23,14 +23,15 @@ resolve_target_cpu() {
 
   for arg in "$@"; do
     case "$arg" in
-      --arm64|arm64)
-        target_cpu="arm64"
-        ;;
-      --x64|x64)
-        target_cpu="x64"
+      --arm64|arm64|--x64|x64)
+        if [ -n "$target_cpu" ] && [ "$target_cpu" != "${arg#--}" ]; then
+          echo "Specify a single macOS package architecture." >&2
+          exit 1
+        fi
+        target_cpu="${arg#--}"
         ;;
       --universal|universal)
-        echo "Universal macOS packaging is not supported by this script yet; build --arm64 and --x64 separately." >&2
+        echo "Use --arm64 for the macOS desktop release." >&2
         exit 1
         ;;
     esac
