@@ -387,7 +387,7 @@ export function SchedulesPage() {
   }
 
   async function runNow(job: EnterpriseScheduleJob) {
-    const result = await mutate({ action: "run", target: { id: job.id, expectedVersion: job.version } }, t("runRejected"));
+    const result = await mutate({ action: "run", idempotencyKey: newIdempotencyKey(), target: { id: job.id, expectedVersion: job.version } }, t("runRejected"));
     const run = result?.runs.find(item => item.id === result.runId);
     if (run) {
       openRun(run);
@@ -404,6 +404,9 @@ export function SchedulesPage() {
     setNotice(t("batchConfirmed", { action: t(action), count: ids.length }));
     setSelectedIds([]);
     setBatchMode(false);
+    if (result.cancellationFailures?.length) {
+      setError(t("endCancellationFailed", { message: result.cancellationFailures.map(failure => failure.message).join("; ") }));
+    }
     if (action === "delete" && editingId && ids.includes(editingId)) closeForm();
     else if (editingId) editingVersion.current = result.jobs.find(job => job.id === editingId)?.version ?? null;
   }

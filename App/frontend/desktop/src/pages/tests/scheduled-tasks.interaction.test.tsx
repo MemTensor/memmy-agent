@@ -130,3 +130,12 @@ it("requires an available default model and keeps the three enterprise controls 
   await configureModel();
   expect(saveButton().disabled).toBe(false);
 });
+
+it("shows partial stop failures while retaining the ended job", async () => {
+  mutate.mockResolvedValueOnce({ ...snapshot({ ...task, status: "ended", endReason: "manual", runningCount: 1 }),
+    cancellationFailures: [{ scheduleId: task.id, message: "session disconnected" }] });
+  await click("结束");
+  await click("结束", '[role="dialog"]');
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("session disconnected");
+  expect(document.querySelector(".schedule-job-row")?.textContent).toContain("已结束");
+});
