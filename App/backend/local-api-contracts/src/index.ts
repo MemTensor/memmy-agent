@@ -26,6 +26,7 @@ export * from "./memory-l3-world-model.js";
 export * from "./endpoints.js";
 export * from "./cloud-service.js";
 export * from "./credits.js";
+export * from "./scheduled-tasks.js";
 export * from "./desktop-content.js";
 export * from "./desktop-runtime-manifest.js";
 export * from "./plugin.js";

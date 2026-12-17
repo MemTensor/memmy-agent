@@ -144,6 +144,7 @@ import {
 import type { ChannelAdminApi } from "../../../../entrypoints/frontend-bridge/channels-api.js";
 import { channelAdminAction, matchChannelRoute, type ChannelRoute } from "../../../../entrypoints/frontend-bridge/channel-routes.js";
 import { httpError, httpJsonResponse, httpResponse, requestBodyText, type HttpLikeResponse } from "../../../../entrypoints/frontend-bridge/http.js";
+import { handleScheduledTasks } from "../../../../entrypoints/frontend-bridge/scheduled-tasks.js";
 export { httpError, httpJsonResponse, httpResponse } from "../../../../entrypoints/frontend-bridge/http.js";
 import {
   ComputerHistoryApiError,
@@ -3755,6 +3756,16 @@ export class WebSocketChannel extends BaseChannel {
     if (got === "/api/projects") return this.handleProjectCreate(request);
     if (got === "/api/settings") return this.handleSettings(request);
     if (got === "/api/commands") return this.handleCommands(request);
+    if (got === "/api/webui/scheduled-tasks") {
+      if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
+      const cron = this.sessionDeletionServices?.cronService;
+      if (!cron || !this.sessionManager) return httpError(503, "scheduler unavailable");
+      try {
+        return handleScheduledTasks(request, cron, this.sessionManager, () => this.createStandaloneTaskCwd());
+      } catch {
+        return httpJsonResponse({ code: "scheduler_unavailable" }, { status: 503 });
+      }
+    }
     if (got === "/api/plugin-host/services") {
       if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
       if (String(request?.method ?? "GET").toUpperCase() !== "POST") return httpError(405, "Method not allowed");

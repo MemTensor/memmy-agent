@@ -50,7 +50,7 @@ function validateScheduleForAdd(schedule: CronSchedule): void {
   }
 }
 
-function computeNextRun(schedule: CronSchedule, baseMs = nowMs()): number | null {
+export function computeNextRun(schedule: CronSchedule, baseMs = nowMs()): number | null {
   if (schedule.kind === "at") {
     const at = schedule.atMs ?? (schedule.at ? Date.parse(schedule.at) : null);
     // Keep an overdue deadline so a one-time task can run once after a restart.
