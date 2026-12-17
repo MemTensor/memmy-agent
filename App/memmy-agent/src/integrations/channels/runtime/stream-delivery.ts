@@ -12,6 +12,7 @@ export function outboundMessage(message: OutboundMessage): ImOutboundMessage {
     buttons: message.buttons,
     metadata,
     replyToMessageId: message.replyTo ?? metadata.message_id,
+    ...(message.channel === "wecom" && metadata.wecomProactive === true ? { wecomProactive: true } : {}),
     threadKey: metadata.message_thread_id != null ? String(metadata.message_thread_id) : metadata.thread_id,
     media: message.media?.map(url => ({ url })),
   };

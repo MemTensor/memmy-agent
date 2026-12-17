@@ -154,9 +154,16 @@ export class ChannelManager {
   async pushScheduleResult(provider: string, content: string): Promise<"delivered" | "channel_unavailable"> {
     const channel = this.getChannel(provider === "wechat" ? "weixin" : provider);
     if (!channel?.isRunning) return "channel_unavailable";
-    const chatId = this.imSessionRouter?.scheduleRecipient(provider);
-    if (!chatId) throw new Error("No unique private chat found. Send the bot a direct message first.");
-    await channel.send(new OutboundMessage({ channel: channel.name, chatId, content }));
+    const route = this.imSessionRouter?.scheduleRoute(provider);
+    if (!route) throw new Error("No unique private chat found. Send the bot a direct message first.");
+    await channel.send(new OutboundMessage({
+      channel: channel.name, chatId: route.chatId, content,
+      metadata: {
+        ...route.metadata,
+        ...(route.threadKey ? { thread_id: route.threadKey } : {}),
+        ...(provider === "wecom" ? { wecomProactive: true } : {}),
+      },
+    }));
     return "delivered";
   }
 
