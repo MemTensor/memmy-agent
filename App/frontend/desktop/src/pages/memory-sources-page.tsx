@@ -5,7 +5,7 @@ import {
   MANAGED_AGENT_DISCOVERY_PENDING_DATA_PATH,
   type AgentSourceScanMode,
   type AgentSourceView,
-  type HealthStatus,
+  type AppBootstrapResponse,
   type ScanPreferences
 } from "@memmy/local-api-contracts";
 import { scanPreferencesWriter } from "../api/scan-preferences-writer.js";
@@ -1488,7 +1488,7 @@ function StatusBadge(props: { status: MemoryServiceStatus; okLabel: string; errL
   );
 }
 
-function memoryServiceStatusFromBootstrap(status: HealthStatus | undefined): MemoryServiceStatus {
+function memoryServiceStatusFromBootstrap(status: AppBootstrapResponse["health"]["memory"] | undefined): MemoryServiceStatus {
   if (status === "unavailable") {
     return "unavailable";
   }

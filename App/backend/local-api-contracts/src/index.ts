@@ -745,7 +745,7 @@ export const AppBootstrapResponseSchema = z.object({
     tokenUsage: TokenUsageDtoSchema,
     health: z.object({
         localApi: z.literal("ok"),
-        memory: HealthStatusSchema,
+        memory: HealthStatusSchema.or(z.literal("checking")),
         cloud: HealthStatusSchema
     }),
     // Legal.
