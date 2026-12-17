@@ -1,0 +1,60 @@
+---
+title: Teach Mode
+description: 每天重复的电脑操作，可以“教”给 Memmy 来做
+icon: MonitorPlay
+---
+
+import { TeachModeVideo } from "../../components/teach-mode/TeachModeVideo";
+import { TeachModeControls, TeachModePermissions } from "../../components/teach-mode/TeachModeGuide";
+import entry from "../../assets/teach-mode-entry-cn.jpg";
+import chat from "../../assets/teach-mode-chat-cn.png";
+import detail from "../../assets/teach-mode-detail-cn.jpg";
+
+<strong>你每天要花多少时间，重复昨天做过的工作？</strong>打开同样的页面，在几个应用之间来回切换，查找、复制、粘贴，再按固定的格式把结果整理好。<br />
+想交给 AI 做，又得先把流程写清楚，一遍遍打字：“去哪儿找信息？哪些信息要留下？遇到新情况时怎么办？”有这工夫，自己都做完了。<br />
+**那就直接演示一遍，“教会”它吧！Memmy** 新增功能 **Teach Mode 录制教学**。你在电脑上照常做一遍，Memmy 会把你的做法整理成一个可复用的技能（Skill）。下次遇到同类工作，它能直接接手 🙌
+
+<TeachModeVideo />
+
+## 开始录制
+
+在对话框里输入“录制我的工作流，生成技能”并发送，按提示完成授权。
+
+<ProductScreenshot src={entry} alt="在对话框里用自然语言发起录制，Memmy 提示已经开始录制" />
+
+<details>
+<summary>首次录制需要哪些权限？</summary>
+
+在 macOS 上，按提示开启「辅助功能」和「输入监控」。如果提示重启，重新打开 Memmy，回到原对话发送「继续」。
+
+演示 Chrome 或 Edge 中的操作时，建议启用 Memmy 浏览器扩展。选择「跳过」仍可录制桌面操作，但可能遗漏网页细节。
+
+<TeachModePermissions />
+
+</details>
+
+## 完成或丢弃录制
+
+看到**屏幕四周出现红框、底部悬浮条开始计时**，就可以切换到要演示的应用，照常操作。录制时请避开密码、验证码等敏感信息。
+
+<TeachModeControls src={chat} alt="微信窗口四周出现红框，录制悬浮条位于屏幕底部中央" />
+
+- **完成录制**时，点击计时器旁的红色停止键。红框和悬浮条消失后，Memmy 会保存录制并开始生成技能。一次最长录制 30 分钟，到时自动结束。
+- **丢弃录制**时，点击垃圾桶，在弹窗中选择「丢弃录制」。确认后，录制内容会被删除，无法恢复，也不会生成技能。
+- 如果**误点了垃圾桶**，在确认前选择「继续录制」，就能接着演示。
+
+如果悬浮条挡住了操作位置，按住右侧的三条横线，把它拖到空白处。
+
+## 复用技能
+
+回到原对话，查看生成的技能名称和使用示例。点击附件 `SKILL.md` 可以查看完整步骤。
+
+<ProductScreenshot src={detail} alt="原对话中显示已生成的技能、下次使用的示例和 SKILL.md 附件" />
+
+下次遇到同类任务，开个新对话，告诉 Memmy 用哪个技能、这次要做什么。
+
+![按照地址变更的技能，处理我新收到的微信消息](../../assets/teach-mode-reuse-cn.jpg)
+
+## 相关说明
+
+[对话与任务](/docs/desktop/workbench) · [查看和复用技能](/docs/memory/learned-skills) · [让 Memmy 操作电脑](/docs/desktop/computer-use)
