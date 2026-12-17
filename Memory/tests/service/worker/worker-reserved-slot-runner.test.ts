@@ -29,7 +29,7 @@ function harness(process: WorkerRunnerDeps["jobHandlers"]["processJob"] = async 
   const unexpected = () => { throw new Error("Unexpected fixture dependency"); };
   const deps: WorkerRunnerDeps = {
     repos, concurrency, scheduling: { algorithm: "wrr", aging: { enabled: false } },
-    schedulingShadow: { enabled: false }, embedder: createCapturingEmbedder([]),
+    embedder: createCapturingEmbedder([]),
     capture: { embedAfterCapture: true }, embeddingRetryWorkerId: "reserved-slot",
     memoryAddEnabled: () => true, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
     memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }),

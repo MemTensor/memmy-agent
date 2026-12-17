@@ -62,7 +62,6 @@ import {
 import { ObservationDependenciesPendingError } from "../evidence/observation-memory-pipeline.js";
 import { isObservationMemory, observationJobPayload, observationMemoryState, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "../observation-memory-state.js";
 import { externalSkillGeneration, externalSkillJobPayload } from "../evidence/history-skill-policy.js";
-import { WorkerSchedulingShadow, type WorkerSchedulingComparison } from "./worker-scheduling-shadow.js";
 import { WorkerScheduler } from "./worker-scheduler.js";
 import { claimFairWorkerBatch, createFairWorkerScan, releaseFairWorkerResources, releaseFairWorkerDependencies, FAIR_CLAIM_BATCH_LIMIT, type FairClaimedWork } from "./fair-worker-queue.js";
 import { resolveWorkerSchedulingOptions, type WorkerSchedulingOptions, type ResolvedWorkerSchedulingOptions } from "./worker-scheduling-options.js";
@@ -175,10 +174,6 @@ export interface WorkerRunnerDeps {
   observer?: WorkerObserver;
   prepareExecution?: (work: FairClaimedWork) => PreparedWorkerExecution;
   prepareExecutionBatch?: () => (work: FairClaimedWork) => PreparedWorkerExecution;
-  schedulingShadow?: {
-    enabled?: boolean;
-    onComparison?: (comparison: WorkerSchedulingComparison) => void;
-  };
   nowIso: () => string;
   nowMs?: () => number;
   encodeChangeCursor: (changeSeq: number) => string;
@@ -229,7 +224,6 @@ export class WorkerRunner {
   private readonly executionConfiguration = new WeakMap<object, string>();
   private readonly observedFinished = new WeakSet<object>();
   private readonly observedStarted = new WeakSet<object>();
-  private readonly schedulingShadow: WorkerSchedulingShadow;
   private readonly concurrency: WorkerConcurrencyController;
   private readonly wakeListeners = new Set<() => void>();
   private nextCreditCheckAt = 0;
@@ -242,7 +236,6 @@ export class WorkerRunner {
     // Environment settings are fixed at process launch. Reject invalid startup
     // configuration instead of repeatedly waking an un-runnable worker.
     resolveWorkerSchedulingOptions(deps.scheduling);
-    this.schedulingShadow = new WorkerSchedulingShadow(deps.repos.runtime);
     this.concurrency = deps.concurrency ?? new WorkerConcurrencyController();
     this.unsubscribeConcurrency = this.concurrency.subscribe(() => this.notifyWorkAvailable());
   }
@@ -650,24 +643,6 @@ export class WorkerRunner {
         this.deps.appendJobChange(after, "queued", before);
       }
       observeWorker(this.deps.observer, { type: "lease", queue: "main", action: "recovered", count: expiredBudgeted.length });
-    }
-    // Diagnostics compare both algorithms; they never control real claims. A preview failure cannot prevent
-    // the existing worker from claiming or executing its normal selection.
-    if ((this.deps.schedulingShadow?.enabled ?? process.env.MEMMY_WORKER_SCHEDULER_SHADOW !== "0")) {
-      try {
-        const comparison = this.schedulingShadow.sample({
-          at: this.deps.nowIso(), limit: normalizedLimit, targetMemoryIds, laneWeights: options.laneWeights,
-          priorityCohortOnly: request.priorityCohortOnly,
-          allowedJobTypes: allowedWhenPaused, excludedJobTypes: this.excludedLeaseJobTypes(),
-          includeRetries: !(this.deps.memoryBudgetPaused() && this.deps.memoryBudgetJobConsumes("embedding"))
-        });
-        if (comparison) {
-          workerLogger.info("scheduler.shadow", { ...comparison });
-          this.deps.schedulingShadow?.onComparison?.(comparison);
-        }
-      } catch (error) {
-        workerLogger.warn("scheduler.shadow_failed", memoryErrorFields(error));
-      }
     }
     return this.runFairWorkerOnce(normalizedLimit, request, options, false, execution);
   }
