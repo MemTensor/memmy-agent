@@ -343,15 +343,22 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         ...state,
         agentSources: { ...state.agentSources, isLoading: true, error: state.agentSources.scanStamp?.status === "failed" ? state.agentSources.error : null }
       };
-    case "agentSources/refreshRequested":
+    case "agentSources/manualAdded":
+    case "agentSources/refreshRequested": {
+      let items = state.agentSources.items;
+      if (action.type === "agentSources/manualAdded") {
+        if (action.generation !== state.agentSources.scanStateSyncGeneration || state.agentSources.scanStateSyncRequired) return state;
+        // A complete read may already have returned this source with fresher statistics.
+        if (!items.some(item => item.sourceId === action.source.sourceId)) items = [...items, action.source];
+      }
       return { ...state, agentSources: { ...state.agentSources,
+        items,
         sourcesRevision: state.agentSources.sourcesRevision + 1,
         sourcesStatus: state.agentSources.sourcesStatus === "pending" ? "pending" : "stale" } };
+    }
     case "agentSources/loaded":
-      if (action.request && (action.request.generation !== state.agentSources.scanStateSyncGeneration ||
-        action.request.revision !== state.agentSources.sourcesRevision || state.agentSources.scanStateSyncRequired)) return state;
-      // fall through
-    case "agentSources/refreshed":
+      if (action.request.generation !== state.agentSources.scanStateSyncGeneration ||
+        action.request.revision !== state.agentSources.sourcesRevision || state.agentSources.scanStateSyncRequired) return state;
       return {
         ...state,
         agentSources: { ...state.agentSources, items: action.sources, sourcesStatus: "ready" as const, isLoading: false, error: state.agentSources.scanStamp?.status === "failed" ? state.agentSources.error : null }

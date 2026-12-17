@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppClients } from "../../../api/client-types.js";
 import { AppProviders, useApiClients } from "../../../app/providers.js";
 import { AgentSourceScanReconciler } from "../../../app/agent-source-scan-reconciler.js";
+import { useAgentSourceListSync } from "../../../app/use-agent-source-sync.js";
 import { useAppState } from "../../../state/app-state.js";
 import { appActions } from "../../../state/app-actions.js";
 import { SourcesSubPage } from "../sources-sub-page.js";
@@ -595,8 +596,11 @@ describe("SourcesSubPage memory service recovery", () => {
 });
 
 function ClientsHarness(props: { clients: AppClients; showPage?: boolean }) {
-  const { setClients } = useApiClients();
+  const { clients, setClients } = useApiClients();
   stateApi = useAppState();
+  // These cases script scan snapshots for the restart/clear reconciler.
+  // Mount the independent list owner without consuming an extra status snapshot.
+  useAgentSourceListSync(stateApi.state.agentSources.sourcesStatus === "idle" ? null : clients?.agentSources ?? null);
   useEffect(() => { setClients(props.clients); }, [props.clients, setClients]);
   return <><AgentSourceScanReconciler />{props.showPage === false ? null : <SourcesSubPage />}</>;
 }

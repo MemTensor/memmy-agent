@@ -49,7 +49,7 @@ describe("authoritative scan order", () => {
     state = reduce(state, a.agentSourceScanProgressReceived(progress(2)));
     expect(reduce(state, a.agentSourceScanStatusReceived({ active: false, progress: null, version: version(1), status: "idle" }, 0))).toBe(state);
     expect(reduce(state, a.agentSourceScanStatusReceived({ active: false, progress: null }, 0))).toBe(state);
-    state = reduce(state, a.agentSourcesLoaded([]));
+    state = reduce(state, a.agentSourcesLoaded([], { generation: 0, revision: 0 }));
     state = reduce(state, a.agentSourcesFailed("list failed"));
     expect(state.agentSources.scanProgress).toEqual(progress(2));
     expect(state.agentSources.isScanning).toBe(true);
@@ -131,7 +131,7 @@ it("preserves failure feedback when a restored failed attempt advances generatio
   expect(state.agentSources.recentScanCompletions).toBe(recent);
 });
 
-for (const refresh of [a.agentSourcesLoading(), a.agentSourcesLoaded([]), a.agentSourcesRefreshed([])]) {
+for (const refresh of [a.agentSourcesLoading(), a.agentSourcesLoaded([], { generation: 0, revision: 0 }), a.agentSourcesRefreshRequested()]) {
   it(`retains failed scan feedback across ${refresh.type} and restart, until retry`, () => {
     let state = reduce(running(), a.agentSourceScanCompleted({ ...completion(2), succeeded: false }));
     state = reduce(state, a.agentSourcesFailed("Import failed: unreadable history"));

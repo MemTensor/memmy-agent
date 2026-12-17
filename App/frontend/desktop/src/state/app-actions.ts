@@ -112,9 +112,9 @@ export type AppAction =
   | { type: "onboarding/updated"; onboarding: Partial<OnboardingStateDto> }
   | { type: "agentSources/loading" }
   | { type: "agentSources/refreshRequested" }
-  | { type: "agentSources/loaded"; sources: AgentSourceView[]; request?: { generation: number; revision: number } }
+  | { type: "agentSources/loaded"; sources: AgentSourceView[]; request: { generation: number; revision: number } }
   | { type: "agentSources/backgroundScanStatus"; status: AgentSourceScanStatusResponse; generation: number; requestGeneration: number }
-  | { type: "agentSources/refreshed"; sources: AgentSourceView[] }
+  | { type: "agentSources/manualAdded"; source: AgentSourceView; generation: number }
   | { type: "agentSources/error"; message: string }
   | { type: "agentSources/scanAvailability"; unavailable: AgentSourceScanUnavailable | null }
   | { type: "agentSources/restartStarted"; baseGeneration: number | null }
@@ -227,7 +227,7 @@ export const appActions = {
     return { type: "agentSources/refreshRequested" };
   },
 
-  agentSourcesLoaded(sources: AgentSourceView[], request?: { generation: number; revision: number }): AppAction {
+  agentSourcesLoaded(sources: AgentSourceView[], request: { generation: number; revision: number }): AppAction {
     return { type: "agentSources/loaded", sources, request };
   },
 
@@ -235,8 +235,8 @@ export const appActions = {
     return { type: "agentSources/backgroundScanStatus", status, generation, requestGeneration };
   },
 
-  agentSourcesRefreshed(sources: AgentSourceView[]): AppAction {
-    return { type: "agentSources/refreshed", sources };
+  agentSourceManualAdded(source: AgentSourceView, generation: number): AppAction {
+    return { type: "agentSources/manualAdded", source, generation };
   },
 
   agentSourceScanAvailability(unavailable: AgentSourceScanUnavailable | null): AppAction {

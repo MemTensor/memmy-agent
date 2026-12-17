@@ -108,7 +108,7 @@ function RuntimeApp() {
   const retry = useCallback(() => setBootKey((value) => value + 1), []);
 
   const reconcileScan = useAgentSourceSync(clients?.agentSources ?? null);
-  useScanCompletions(clients?.agentSources ?? null, state.agentSources, dispatch, t);
+  useScanCompletions(Boolean(clients?.agentSources), state.agentSources, dispatch, t);
 
   useEffect(() => {
     setAnalyticsUserMode(state.bootstrap?.app.userMode ?? "unset");

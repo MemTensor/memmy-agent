@@ -51,6 +51,23 @@ function backgroundRead(name: string, read: (signal: AbortSignal) => Promise<boo
   };
 }
 
+/** The only ordinary list reader. A local addition or scan invalidates its revision. */
+export function useAgentSourceListSync(client: Pick<AgentSourceClient, "listSources"> | null) {
+  const { state, dispatch } = useAppState();
+  const { scanStateSyncRequired, scanStateSyncGeneration, sourcesStatus, sourcesRevision } = state.agentSources;
+  useEffect(() => {
+    if (!client || scanStateSyncRequired || sourcesStatus === "ready") return;
+    const list = backgroundRead("sources", async signal => {
+      const items = await client.listSources({ signal, requireMemory: true });
+      if (!signal.aborted) {
+        dispatch(appActions.agentSourcesLoaded(items, { generation: scanStateSyncGeneration, revision: sourcesRevision }));
+      }
+      return true;
+    });
+    return list.stop;
+  }, [client, dispatch, scanStateSyncRequired, scanStateSyncGeneration, sourcesStatus, sourcesRevision]);
+}
+
 /** Remains mounted on Home. Restart and clear have their own version-gated reconciler. */
 export function useAgentSourceSync(client: AgentSourceClient | null) {
   const { state, dispatch } = useAppState();
@@ -59,20 +76,10 @@ export function useAgentSourceSync(client: AgentSourceClient | null) {
   const latest = useRef(sources);
   latest.current = sources;
   const scanRead = useRef<ReturnType<typeof backgroundRead> | null>(null);
-  const enabled = state.startup.status === "ready" && !startup.blocked && !sources.scanStateSyncRequired;
-  const { scanStateSyncGeneration, sourcesStatus, sourcesRevision } = sources;
-
-  useEffect(() => {
-    if (!enabled || !client || sourcesStatus === "ready") return;
-    const list = backgroundRead("sources", async signal => {
-      const items = await client.listSources({ signal, requireMemory: true });
-      if (!signal.aborted && latest.current.scanStateSyncGeneration === scanStateSyncGeneration) {
-        dispatch(appActions.agentSourcesLoaded(items, { generation: scanStateSyncGeneration, revision: sourcesRevision }));
-      }
-      return true;
-    });
-    return list.stop;
-  }, [client, dispatch, enabled, scanStateSyncGeneration, sourcesStatus, sourcesRevision]);
+  const ready = state.startup.status === "ready" && !startup.blocked;
+  useAgentSourceListSync(ready ? client : null);
+  const enabled = ready && !sources.scanStateSyncRequired;
+  const { scanStateSyncGeneration } = sources;
 
   useEffect(() => {
     if (!enabled || !client) return;

@@ -11,6 +11,7 @@ export function AgentSourceScanReconciler() {
   const { state, dispatch } = useAppState();
   const { clients } = useApiClients();
   const { memoryServiceRestarting, memoryDataClearing, scanStateSyncGeneration, scanStateSyncReason, scanStateSyncRequired } = state.agentSources;
+  const clearRevision = scanStateSyncReason === "clear" ? state.agentSources.sourcesRevision : undefined;
 
   useEffect(() => {
     if (!clients || !scanStateSyncRequired || !scanStateSyncReason || memoryServiceRestarting || memoryDataClearing) return undefined;
@@ -62,7 +63,7 @@ export function AgentSourceScanReconciler() {
       window.clearInterval(interval);
       inFlight?.abort();
     };
-  }, [clients, dispatch, memoryDataClearing, memoryServiceRestarting, scanStateSyncGeneration, scanStateSyncReason, scanStateSyncRequired]);
+  }, [clients, dispatch, memoryDataClearing, memoryServiceRestarting, scanStateSyncGeneration, scanStateSyncReason, scanStateSyncRequired, clearRevision]);
 
   return null;
 }

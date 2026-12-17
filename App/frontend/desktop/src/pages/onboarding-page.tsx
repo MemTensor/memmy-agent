@@ -97,12 +97,13 @@ export function OnboardingPage() {
   const effectiveGuidanceCompleted = guidanceCompleted && !firstEncounterReportPending;
   const firstScanReady = state.agentSources.sourcesStatus === "ready" && Boolean(state.agentSources.scanStamp)
     && !state.agentSources.scanUnavailable && !state.agentSources.scanStateSyncRequired;
+  const scanAuthorized = onboarding?.scanPermission === "scan_only" || onboarding?.scanPermission === "scan_and_write_skill";
   const shouldResumeFirstScan = Boolean(
     onboarding &&
     firstEncounterReportPending &&
     !onboarding.completed &&
     onboarding.currentStep === "scan_permission_required" &&
-    (onboarding.scanPermission === "scan_only" || onboarding.scanPermission === "scan_and_write_skill")
+    scanAuthorized
   );
   const resumedFirstScanStep: FirstScanStep | null = shouldResumeFirstScan
     ? onboarding?.scanPermission === "scan_and_write_skill"
@@ -158,7 +159,7 @@ export function OnboardingPage() {
   }, [activeFirstScanStep, clients, dispatch, firstReportPayload, onboarding?.scanPermission, track]);
 
   useEffect(() => {
-    if (!firstScanReady || !shouldResumeFirstScan || firstScanStep || !clients || hasResumedFirstScan.current) {
+    if (!shouldResumeFirstScan || firstScanStep || !clients || hasResumedFirstScan.current) {
       return;
     }
 
@@ -166,7 +167,24 @@ export function OnboardingPage() {
     void resumeFirstScan().catch((error) => {
       console.warn("resume first agent source scan failed", error);
     });
-  }, [clients, firstScanReady, firstScanStep, shouldResumeFirstScan]);
+  }, [clients, firstScanStep, shouldResumeFirstScan]);
+
+  // The report samples locally. Only the durable import needs a current
+  // Memory snapshot. Observe scans started by Memory even while the list lags.
+  const { isScanning, scanStamp, scanControl, memoryDataClearing, memoryServiceRestarting } = state.agentSources;
+  useEffect(() => {
+    if (!clients || !firstScanStep || !scanAuthorized || onboarding?.completed || hasStartedAgentSourceScan.current) return;
+    if (isScanning || scanStamp?.status === "running" || scanStamp?.status === "paused" ||
+        (hasResumedFirstScan.current && scanStamp?.status === "completed")) {
+      hasStartedAgentSourceScan.current = true;
+      return;
+    }
+    if (!firstScanReady || memoryDataClearing || memoryServiceRestarting || scanControl) return;
+    void startFirstScanInBackground().catch((error) => {
+      console.warn("start first agent source scan failed", error);
+    });
+  }, [clients, firstScanStep, scanAuthorized, onboarding?.completed, firstScanReady, isScanning, scanStamp,
+    scanControl, memoryDataClearing, memoryServiceRestarting]);
 
   useEffect(() => {
     if (!shouldAdvancePastFirstReport || !clients) {
@@ -275,9 +293,7 @@ export function OnboardingPage() {
                 console.warn("granting collab agent access failed", error);
               });
             }
-            void startFirstScanInBackground().catch((error) => {
-              console.warn("start first agent source scan failed", error);
-            });
+            startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
             const conflicts = await detectExistingMemoryPluginConflicts();
             if (conflicts.length > 0) {
               setPluginConflicts(conflicts);
@@ -286,7 +302,7 @@ export function OnboardingPage() {
               return;
             }
           }
-          await startFirstScanWithAnimation();
+          startFirstScanWithAnimation();
         } catch (error) {
           console.warn("start first agent source scan failed", error);
         }
@@ -301,9 +317,7 @@ export function OnboardingPage() {
 
     prepareFirstScanUi(onboarding?.scanPermission === "scan_and_write_skill" ? "checking_plugins" : "scanning");
     if (onboarding?.scanPermission === "scan_and_write_skill") {
-      void startFirstScanInBackground().catch((error) => {
-        console.warn("resume first agent source scan failed", error);
-      });
+      startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
       const conflicts = await detectExistingMemoryPluginConflicts();
       if (conflicts.length > 0) {
         setPluginConflicts(conflicts);
@@ -313,7 +327,7 @@ export function OnboardingPage() {
       }
     }
 
-    await startFirstScanWithAnimation();
+    startFirstScanWithAnimation();
   }
 
   function prepareFirstScanUi(step: FirstScanStep = "scanning") {
@@ -357,7 +371,7 @@ export function OnboardingPage() {
     setPluginConflictOpen(false);
     setPluginConflicts([]);
     void finishMemoryPluginConflictInstall(replace, conflicts);
-    await startFirstScanWithAnimation();
+    startFirstScanWithAnimation();
   }
 
   async function returnToScanPermission() {
@@ -405,7 +419,7 @@ export function OnboardingPage() {
             : clients.agentSources.installSkill(conflict.sourceId)
         )
       );
-      dispatch(appActions.agentSourcesRefreshed(await clients.agentSources.listSources()));
+      dispatch(appActions.agentSourcesRefreshRequested());
     } catch (error) {
       console.warn("resolve memory plugin conflict failed", error);
       dispatch(appActions.agentSourcesFailed(error instanceof Error ? error.message : String(error)));
@@ -414,25 +428,14 @@ export function OnboardingPage() {
     }
   }
 
-  async function startFirstScanWithAnimation() {
-    if (!clients || !firstScanReady || state.agentSources.memoryDataClearing) {
-      return;
-    }
-
+  function startFirstScanWithAnimation() {
     setFirstScanStep("scanning");
     setFirstScanAnimationStartedAt(Date.now());
-    await startFirstScanInBackground();
+    startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
   }
 
   async function startFirstScanInBackground() {
-    if (!clients || !firstScanReady || state.agentSources.memoryDataClearing) {
-      return;
-    }
-
-    startFirstReport(detectedFirstEncounterAgents(state.agentSources.items));
-    if (hasStartedAgentSourceScan.current || state.agentSources.isScanning || state.agentSources.scanControl) {
-      return;
-    }
+    if (!clients) return;
     hasStartedAgentSourceScan.current = true;
     try {
       await startAgentSourceScan({
@@ -454,7 +457,7 @@ export function OnboardingPage() {
   }
 
   function completeFirstScan(agents: DiscoveredAgent[]) {
-    if (!firstScanReady || pluginConflictOpen || firstScanStep === "plugin_conflict" || firstScanStep === "checking_plugins") {
+    if (!firstScanStep || pluginConflictOpen || firstScanStep === "plugin_conflict" || firstScanStep === "checking_plugins") {
       return;
     }
 

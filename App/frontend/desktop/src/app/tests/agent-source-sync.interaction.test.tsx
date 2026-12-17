@@ -10,6 +10,7 @@ import { appActions as actions } from "../../state/app-actions.js";
 import { AppStateProvider, useAppState } from "../../state/app-state.js";
 import { creditErrorPreviewBootstrap } from "../credits-error-preview-bootstrap.js";
 import { useAgentSourceSync } from "../use-agent-source-sync.js";
+import { startAgentSourceScan } from "../../pages/memory-source-scan.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const idle = { active: false, progress: null, status: "idle", version: { generation: 1, sequence: 0 } } as const;
@@ -103,6 +104,46 @@ it("retries just the missing list and preserves a valid list on a later timeout"
   await advance(5_000);
   expect(app.state.agentSources.items).toEqual([]);
   expect(getScanStatus).toHaveBeenCalledOnce();
+});
+
+it("merges manual additions into the latest list without accepting partial statistics as ready", async () => {
+  const codex = { ...source, sourceId: "codex", messageCount: 55 };
+  const manual = { ...source, sourceId: "manual", messageCount: 0 };
+  let finish!: (items: AgentSourceView[]) => void;
+  listSources.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockRejectedValue(new Error("offline"));
+  await mount();
+  const generation = app.state.agentSources.scanStateSyncGeneration;
+  await act(async () => { app.dispatch(actions.agentSourceManualAdded(manual, generation)); });
+  await act(async () => { finish([]); });
+  expect(app.state.agentSources).toMatchObject({ sourcesStatus: "pending", items: [manual] });
+  listSources.mockResolvedValue([codex, { ...manual, messageCount: 3 }]);
+  await advance(5_000);
+  expect(app.state.agentSources.sourcesStatus).toBe("ready");
+  const complete = app.state.agentSources.items;
+  expect(complete).toEqual([codex, { ...manual, messageCount: 3 }]);
+  listSources.mockRejectedValue(new Error("offline"));
+  await act(async () => { app.dispatch(actions.agentSourceManualAdded(manual, generation)); });
+  expect(app.state.agentSources).toMatchObject({ sourcesStatus: "stale", items: complete });
+  await act(async () => { app.dispatch(actions.accountUpdated({ userId: "other" })); });
+  await act(async () => { app.dispatch(actions.agentSourceManualAdded(manual, generation)); });
+  expect(app.state.agentSources.items).toEqual([]);
+  expect(listSources.mock.calls.every(([options]) => options?.requireMemory)).toBe(true);
+});
+
+it("continues strict reads on Home after the 12-second scan fallback until statistics recover", async () => {
+  const codex = { ...source, messageCount: 55 };
+  listSources.mockRejectedValue(new Error("offline"));
+  await mount();
+  await act(async () => {
+    await startAgentSourceScan({ clients: { agentSources: { startScan: async () => ({ jobId: "j" }) } },
+      dispatch: app.dispatch, queuedMessage: "queued", scheduleFallback: (fn, delay) => setTimeout(fn, delay) });
+  });
+  await advance(12_000);
+  expect(app.state.agentSources.sourcesStatus).toBe("pending");
+  listSources.mockResolvedValue([codex]);
+  await advance(5_000);
+  expect(listSources.mock.calls.every(([options]) => options?.requireMemory)).toBe(true);
+  expect(app.state.agentSources).toMatchObject({ sourcesStatus: "ready", items: [codex] });
 });
 
 it("recovers a missing scan snapshot on Home without overlapping heartbeats or losing newer progress", async () => {

@@ -43,9 +43,9 @@ describe("RuntimeApp bootstrap loading", () => {
     expect(source).toContain("const translationRef = useRef(t);");
     expect(source).toContain("translationRef.current = t;");
     const completions = readFileSync(resolve(__dirname, "..", "use-scan-completions.ts"), "utf8");
-    expect(source).toContain("useScanCompletions(clients?.agentSources ?? null, state.agentSources, dispatch, t)");
-    expect(completions).toContain("formatScanCompletedError(completion.results, sources, latest.current.translate)");
-    expect(completions).toContain("formatAgentSourceScanRequestError(error, undefined, latest.current.translate)");
+    expect(source).toContain("useScanCompletions(Boolean(clients?.agentSources), state.agentSources, dispatch, t)");
+    expect(completions).toContain("formatScanCompletedError(completion.results, state.items, translate)");
+    expect(completions).toContain("dispatch(appActions.agentSourcesRefreshRequested())");
   });
 
   it("routes validated plugin capability events into the plugin UI host", () => {

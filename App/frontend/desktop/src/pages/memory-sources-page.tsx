@@ -282,19 +282,8 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
     if (!clients || startup.blocked || state.agentSources.scanStateSyncRequired) return;
     // The app already owns any pending first read or recovery, even if this page unmounts.
     if (state.agentSources.sourcesStatus === "pending" || state.agentSources.sourcesStatus === "stale") return;
-    const controller = new AbortController();
     dispatch(appActions.agentSourcesLoading());
-    void clients.agentSources
-      .listSources({ signal: controller.signal, requireMemory: true })
-      .then((sources) => {
-        if (!controller.signal.aborted) dispatch(appActions.agentSourcesRefreshed(sources));
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) return;
-        dispatch(appActions.agentSourcesRefreshRequested());
-        dispatch(appActions.agentSourcesFailed(error instanceof Error ? error.message : String(error)));
-      });
-    return () => controller.abort();
+    dispatch(appActions.agentSourcesRefreshRequested());
   }, [clients, dispatch, startup.blocked, state.agentSources.scanStateSyncGeneration]);
 
   useEffect(() => {
@@ -621,10 +610,7 @@ export function MemorySourcesContent(props: MemorySourcesContentProps = {}) {
     void clients.agentSources
       .addManualSource({ displayName: manualName })
       .then((source) => {
-        dispatch(appActions.agentSourcesRefreshed([
-          ...state.agentSources.items.filter((candidate) => candidate.sourceId !== source.sourceId),
-          source
-        ]));
+        dispatch(appActions.agentSourceManualAdded(source, state.agentSources.scanStateSyncGeneration));
         setManualName("");
         setManualHistoryPath("");
         closeManualSource();
