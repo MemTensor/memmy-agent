@@ -161,3 +161,59 @@ it.each(ENTERPRISE_SCHEDULE_TEMPLATES)("opens template $id with the assigned mod
   expect(document.querySelectorAll(".schedule-field__error")).toHaveLength(0);
   expect([...document.querySelectorAll<HTMLButtonElement>(".schedule-form-actions button")].find((button) => button.textContent === "保存")?.disabled).toBe(false);
 });
+
+it("returns an existing job to the list when the active sidebar route is clicked again", () => {
+  act(() => app.dispatch(appActions.navigate("/scheduled-tasks")));
+  act(() => document.querySelector<HTMLButtonElement>(".schedule-job-row__main")!.click());
+  expect(document.querySelector(".schedule-form-title")?.textContent).toBe("定时任务 / 汇总");
+  clickText("定时任务", ".app-frame-nav-button");
+  expect(document.querySelector(".schedule-page--form")).toBeNull();
+  expect(document.querySelector(".schedule-job-row__main strong")?.textContent).toBe("汇总");
+  expect(app.state.navigation.currentPath).toBe("/scheduled-tasks");
+  expect(app.state.navigation.history.filter((path) => path === "/scheduled-tasks")).toHaveLength(1);
+  expect(mutate).not.toHaveBeenCalled();
+  // A second click while already on the list remains a normal navigation.
+  clickText("定时任务", ".app-frame-nav-button");
+  expect(document.querySelector(".schedule-job-row__main")).not.toBeNull();
+});
+
+it("toggles a job instead of opening it while batch managing", () => {
+  clickText("批量管理");
+  const row = document.querySelector<HTMLButtonElement>(".schedule-job-row__main");
+  const checkbox = document.querySelector<HTMLInputElement>("input[aria-label='选择 汇总']");
+  expect(row).not.toBeNull();
+  expect(checkbox).not.toBeNull();
+  act(() => row!.click());
+  expect(document.querySelector(".schedule-page--form")).toBeNull();
+  expect(checkbox!.checked).toBe(true);
+  expect(document.body.textContent).toContain("已选 1 项");
+  act(() => document.querySelector<HTMLElement>(".schedule-job-row__next")!.click());
+  expect(checkbox!.checked).toBe(false);
+  act(() => checkbox!.click());
+  expect(checkbox!.checked).toBe(true);
+  expect(document.querySelector(".schedule-page--form")).toBeNull();
+  clickText("完成");
+  act(() => document.querySelector<HTMLButtonElement>(".schedule-job-row__main")!.click());
+  expect(document.querySelector(".schedule-form-title")?.textContent).toContain("汇总");
+});
+
+it("does not ask the user to fill a time zone", () => {
+  clickText("添加定时任务");
+  expect(document.body.textContent).not.toContain("时区");
+  expect(document.querySelector("input[placeholder='Asia/Shanghai']")).toBeNull();
+  expect(document.body.textContent).toContain("生效区间");
+});
+
+it("also leaves a new schedule without creating it and opens a fresh draft next time", () => {
+  act(() => app.dispatch(appActions.navigate("/scheduled-tasks")));
+  const nav = [...document.querySelectorAll(".app-frame-nav-button")].map(item => item.textContent);
+  expect(nav.indexOf("新任务")).toBeGreaterThanOrEqual(0);
+  expect(nav[nav.indexOf("新任务") + 1]).toBe("定时任务");
+  clickText("添加定时任务");
+  clickText("定时任务", ".app-frame-nav-button");
+  expect(document.querySelector(".schedule-page--form")).toBeNull();
+  expect(mutate).not.toHaveBeenCalled();
+  clickText("添加定时任务");
+  expect(document.querySelector(".schedule-form-title")?.textContent).toBe("添加定时任务");
+  expect([...document.querySelectorAll(".schedule-form-actions button")].some((button) => button.textContent === "立即执行")).toBe(false);
+});
