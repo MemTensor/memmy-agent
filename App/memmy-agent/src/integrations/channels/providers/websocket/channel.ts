@@ -1152,6 +1152,9 @@ export class WebSocketChannel extends BaseChannel {
     if (!this.sessionManager || !this.isRuntimeReady() || this.scheduleOwner !== owner) {
       throw new ScheduleCatalogError("engine_unavailable", "The engine is not ready.");
     }
+    // BaseChannel silently drops disallowed senders. Reject before creating a
+    // session so a restricted gateway cannot leave this run pending forever.
+    if (!this.isAllowed("cron")) throw new ScheduleCatalogError("engine_unavailable", "The gateway does not allow scheduled tasks.");
     const model = this.scheduleModel(request);
     const { text, media } = schedulePrompt(request);
     if (!this.validScheduleMedia(request.attachments.map(file => file.reference))) throw new Error("Attachment unavailable.");

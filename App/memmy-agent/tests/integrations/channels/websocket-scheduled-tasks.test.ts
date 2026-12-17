@@ -225,6 +225,17 @@ describe("scheduled task management", () => {
     expect((await request()).every(row => row.endReason === "limit")).toBe(true);
   });
 
+  it("rejects disallowed scheduled senders before allocating a session or counting a start", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(channel, "isAllowed").mockImplementation(sender => sender !== "cron");
+    await request(save(null));
+    await vi.advanceTimersByTimeAsync(61000);
+    const { jobs, runs } = await snapshot();
+    expect(runs[0]).toMatchObject({ status: "failed", startedAt: null, sessionKey: null, errorCode: "engine_unavailable" });
+    expect(jobs[0]).toMatchObject({ runningCount: 0, scheduledRunCount: 0 });
+    expect(bus.inboundSize).toBe(0);
+  });
+
   it("waits for readiness, does not count a failed admission and isolates accounts", async () => {
     vi.useFakeTimers();
     let owner = "a";
