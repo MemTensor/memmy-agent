@@ -1,7 +1,8 @@
 import type Database from "better-sqlite3";
 import { sourceVersion } from "./source-changes.js";
 import {projectPanelLogSql} from "./panel-log-summary.js";
-import { memoryDisplayedSourceSql } from "./panel-source-sql.js";
+import { panelMemorySourceSql } from "./panel-source-sql.js";
+import { panelIsInternalSource } from "../utils/panel-source.js";
 import { RAW_SOURCE_SQL } from "./memory-relations.js";
 import type { MemoryStatsRow } from "../types.js";
 /** Rebuildable presentation data. Source tables and their authorization remain authoritative. */
@@ -146,7 +147,6 @@ export function fillPanelCacheBatch(source: Database.Database, part: PanelCacheP
       db.prepare(`DELETE FROM ${dirty} WHERE id IN (SELECT value FROM json_each(?))`).run(keys);
     })();
   } else {
-    const displayed=memoryDisplayedSourceSql("CASE WHEN json_type(info_json,'$.source')='text' THEN json_extract(info_json,'$.source') END", "m");
     const query=part==="visibility"?`SELECT m.id,${RAW_SOURCE_SQL} FROM memories m WHERE m.id IN (SELECT value FROM json_each(?))`
       :part==="memories"?`WITH projected AS MATERIALIZED (
         SELECT id,user_id,memory_layer,status,created_at,updated_at,session_id,conversation_id,agent_id,app_id,
@@ -155,7 +155,7 @@ export function fillPanelCacheBatch(source: Database.Database, part: PanelCacheP
           AND COALESCE(json_extract(properties_json,'$.internal_info.memory_kind'),'') != 'span'
           AND NOT (memory_layer='Skill' AND COALESCE(json_extract(properties_json,'$.internal_info.source_kind'),'')='plugin'))
         SELECT m.id,m.memory_layer,m.status,m.created_at,m.updated_at,
-        panel_source(${displayed},CASE WHEN json_type(properties_json,'$.internal_info.source')='text' THEN json_extract(properties_json,'$.internal_info.source') END,session_id,conversation_id,agent_id,app_id),${RAW_SOURCE_SQL},m.session_id FROM projected m`
+        ${panelMemorySourceSql("m")},${RAW_SOURCE_SQL},m.session_id FROM projected m`
       :`SELECT id,tool_name,source_agent,called_at,duration_ms,success,
         CASE WHEN json_valid(output_json) THEN CASE WHEN json_type(output_json,'$.stats.topRelevance') IN ('integer','real') AND json_extract(output_json,'$.stats.topRelevance') BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308 THEN max(0,json_extract(output_json,'$.stats.topRelevance')) END END
         FROM api_logs WHERE id IN (SELECT value FROM json_each(?))`;
@@ -223,6 +223,7 @@ export function panelVisibleMemoryIds(db: Database.Database, ids: readonly strin
 }
 export function* panelMemoryStats(db: Database.Database, prepared = false): IterableIterator<MemoryStatsRow> {
   if (!prepared) ensurePanelCache(db, ["memories"]);
+  let workMemory: Database.Statement | undefined;
   for (const row of db.prepare(`SELECT id,memory_layer,status,created_at,updated_at,source FROM panel_memory_facts f WHERE ${visibleFactSql("f")}`).iterate() as IterableIterator<{
     id: string;
     memory_layer: MemoryStatsRow["memoryLayer"];
@@ -231,7 +232,15 @@ export function* panelMemoryStats(db: Database.Database, prepared = false): Iter
     updated_at: string;
     source: string;
   }>) {
-    yield { id: row.id, memoryLayer: row.memory_layer, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at, infoSource: row.source };
+    const stats: MemoryStatsRow = { id: row.id, memoryLayer: row.memory_layer, status: row.status,
+      createdAt: row.created_at, updatedAt: row.updated_at, infoSource: row.source };
+    // v4 facts omit memory_kind. Only ambiguous L1 labels need a primary-key
+    // lookup so ordinary traces keep their existing internal-source grouping.
+    if (row.memory_layer === "L1" && panelIsInternalSource(row.source)) {
+      workMemory ??= db.prepare("SELECT 1 FROM memories WHERE id=? AND json_extract(properties_json,'$.internal_info.memory_kind')='work_memory'");
+      if (workMemory.get(row.id)) stats.displayedSource = row.source;
+    }
+    yield stats;
   }
 }
 export function panelAnalysisLogs(db: Database.Database, prepared = false) {

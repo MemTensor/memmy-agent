@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { panelSourceForMemory } from "../../../src/service/read-model/panel.js";
+import { panelSourceDistribution, panelSourceForMemory } from "../../../src/service/read-model/panel.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import type { MemoryRow } from "../../../src/types.js";
 import { createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
@@ -39,6 +39,35 @@ describe("legacy Work Memory source compatibility", () => {
     expect(Object.fromEntries(service.panelOverviewSummary().sourceDistribution.map((item) => [item.source, item.count])))
       .toEqual({ memmy: 1, codex: 1, manual_team: 1 });
     expect(db.db.prepare("SELECT * FROM memories ORDER BY id").all()).toEqual(before);
+  });
+
+  it("keeps an internal-looking session Agent in Other across browse, search and statistics", async () => {
+    const { db, service } = createTestService();
+    const repos = new Repositories(db.db);
+    const session = service.openSession({ namespace: { source: "memory-agent", profileId: "default", userId: "local-user" } });
+    const memory = repos.memories.insert(workMemory("legacy_custom", session.sessionId));
+    expect(service.getMemory(memory.id).item.metadata.source).toBe("memory-agent");
+    for (const q of [undefined, "补单"]) {
+      const other = { layer: "L1" as const, excludedSourceAgents: ["memmy-agent", "codex", "cursor", "claude_code"], q };
+      const memmy = { layer: "L1" as const, sourceAgent: "memmy-agent", q };
+      expect(service.panelItems(other).items.map(item => item.id)).toEqual([memory.id]);
+      expect(service.panelItems(memmy).total).toBe(0);
+      const browse = await service.browsePanel({ op: "create", filter: other }, {});
+      expect("items" in browse && browse.items).toMatchObject([{ id: memory.id, metadata: { source: "memory-agent" } }]);
+      const excluded = await service.browsePanel({ op: "create", filter: memmy }, {});
+      expect("items" in excluded && excluded.items).toEqual([]);
+    }
+    const expected = [{ source: "memory-agent", count: 1, percentage: 100 }];
+    expect(service.panelOverviewSummary().sourceDistribution).toEqual(expected);
+    expect(panelSourceDistribution(repos.memories.listStats())).toEqual(expected);
+  });
+
+  it("leaves the existing internal-source grouping of ordinary traces unchanged", () => {
+    const { db, service } = createTestService();
+    const trace = workMemory("ordinary", undefined, { agentId: "memory-agent" });
+    trace.properties.internal_info.memory_kind = "trace";
+    new Repositories(db.db).memories.insert(trace);
+    expect(service.panelOverviewSummary().sourceDistribution).toEqual([{ source: "memmy", count: 1, percentage: 100 }]);
   });
 
   it("preserves explicit provenance and existing host identifiers before falling back to the session", () => {

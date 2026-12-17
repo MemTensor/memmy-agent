@@ -44,7 +44,7 @@ function panelIsInternalSourceValue(value: unknown): boolean {
   return typeof value === "string" && panelIsInternalSource(value.trim().toLowerCase());
 }
 
-function panelIsInternalSource(value: string): boolean {
+export function panelIsInternalSource(value: string): boolean {
   return /^(?:turn|worker|panel|system|feedback|memory|session|episode|recall|skill_trial|l2_candidate)(?:[.:_-]|$)/.test(value);
 }
 

@@ -52,7 +52,7 @@ function panelSpanGoalForMemory(memory: MemoryRow): string | undefined {
 export function panelSourceDistribution(memories: MemoryStatsRow[]): Array<{ source: string; count: number; percentage: number }> {
   const counts = new Map<string, number>();
   for (const memory of memories) {
-    const rawSource = panelSourceForStatsRow(memory);
+    const rawSource = memory.displayedSource ?? panelSourceForStatsRow(memory);
     // Aggregate History with Memmy here; individual records retain their source metadata.
     const source = rawSource === "computer_history" ? "memmy" : rawSource;
     counts.set(source, (counts.get(source) ?? 0) + 1);
@@ -112,7 +112,6 @@ export function panelSourceForMemory(memory: MemoryRow, sourceSession?: MemorySo
     sourceSession.id === memory.sessionId && sourceSession.userId === memory.userId
     ? sourceSession.source : undefined;
   return panelSourceForStatsRow({
-
     conversationId: memory.conversationId,
     sessionId: memory.sessionId,
     agentId: memory.agentId,

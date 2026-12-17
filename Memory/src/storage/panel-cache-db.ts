@@ -31,33 +31,38 @@ export function openPanelCache(source: Database.Database, path: string): Databas
   try {
     chmodSync(cachePath,0o600);
     for (const ext of ["-wal","-shm"]) if (existsSync(cachePath+ext)) chmodSync(cachePath+ext,0o600);
-    cache.exec("CREATE TABLE IF NOT EXISTS panel_source_file(singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL)");
+    cache.exec(`CREATE TABLE IF NOT EXISTS panel_source_file(singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS panel_cache_migrations(name TEXT PRIMARY KEY);`);
     const stat = statSync(path);
     const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
-    if (cache.prepare("SELECT identity FROM panel_source_file WHERE singleton=1").pluck().get() !== identity) {
+    const state = cache.prepare(`SELECT identity,
+      EXISTS(SELECT 1 FROM panel_cache_migrations WHERE name='work_memory_sources') AS migrated
+      FROM panel_source_file WHERE singleton=1`).get() as { identity: string; migrated: number } | undefined;
+    if (state?.identity !== identity) {
       resetPanelCache(source);
       cache.prepare("INSERT OR REPLACE INTO panel_source_file VALUES(1,?)").run(identity);
     }
     // This attachment inherits the source connection's readonly open mode.
     // All cross-database joins are reads; only the separate cache handle writes.
     source.prepare("ATTACH DATABASE ? AS panel").run(cachePath);
-    refreshLegacyWorkMemorySources(source, cache);
+    if (!state?.migrated) migrateWorkMemorySources(source, cache, state?.identity === identity);
     return cache;
   } catch (error) { cache.close(); throw error; }
 }
 
-// Existing v4 facts predate the owning-session fallback. Reuse the normal memory
-// projection queue only when the displayed source would actually change.
-function refreshLegacyWorkMemorySources(source: Database.Database, cache: Database.Database): void {
-  const stale = source.prepare(`SELECT m.id FROM (
+// New caches use the corrected projection from the start. Only pre-existing v4
+// facts need checking, and the durable queue survives a restart before refilling.
+function migrateWorkMemorySources(source: Database.Database, cache: Database.Database, existing: boolean): void {
+  const stale = existing ? source.prepare(`SELECT m.id FROM (
       SELECT id, source FROM panel.panel_memory_facts
       WHERE memory_layer='L1' AND session_id IS NOT NULL AND source IN ('unknown','memmy')
     ) f JOIN memories m ON m.id=f.id
     WHERE m.deleted_at IS NULL AND NULLIF(trim(m.app_id),'') IS NULL
       AND json_extract(m.properties_json,'$.internal_info.memory_kind')='work_memory'
-      AND f.source <> ${memoryDisplayedSourceSql("NULL", "m")}`).pluck().all();
-  if (!stale.length) return;
+      AND f.source <> ${memoryDisplayedSourceSql("NULL", "m")}`).pluck().all() : [];
   cache.transaction(() => {
+    const marked = cache.prepare("INSERT OR IGNORE INTO panel_cache_migrations(name) VALUES('work_memory_sources')").run();
+    if (!marked.changes || !stale.length) return;
     cache.prepare("INSERT OR IGNORE INTO panel_memory_dirty SELECT value,0 FROM json_each(?)").run(JSON.stringify(stale));
     // Both snapshots include the memory source distribution.
     cache.exec("DELETE FROM panel_statistics WHERE section IN ('overview','full')");

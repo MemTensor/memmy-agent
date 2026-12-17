@@ -1,3 +1,12 @@
+// Both the work-memory branch and this fallback produce a final display label.
+// Passing that label back through panel_source would reinterpret custom Agent names.
+export function panelMemorySourceSql(row: "memories" | "m"): string {
+  return memoryDisplayedSourceSql(`panel_source(
+    CASE WHEN json_type(info_json, '$.source')='text' THEN json_extract(info_json, '$.source') END,
+    CASE WHEN json_type(properties_json, '$.internal_info.source')='text' THEN json_extract(properties_json, '$.internal_info.source') END,
+    session_id, conversation_id, agent_id, app_id)`, row);
+}
+
 /** Shared source projection: keep panel filters and cached statistics identical. */
 export function memoryDisplayedSourceSql(fallback: string, row?: "memories" | "m"): string {
   const candidate = "$.internal_info.external_evidence_candidate";
