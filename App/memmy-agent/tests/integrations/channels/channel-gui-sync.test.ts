@@ -5,11 +5,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Config } from "../../../src/config/schema.js";
 import { AgentLoop } from "../../../src/core/agent-runtime/loop.js";
+import { AgentRunResult } from "../../../src/core/agent-runtime/runner.js";
 import { InboundMessage } from "../../../src/core/runtime-messages/events.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
 import { SessionManager } from "../../../src/core/session/manager.js";
-import { GuiSessionProjection, toGuiChatId } from "../../../src/entrypoints/frontend-bridge/gui-session-projection.js";
-import { GuiTranscriptMirror } from "../../../src/entrypoints/frontend-bridge/gui-transcript-sync.js";
+import { GUI_IM_CHANNELS, GuiSessionProjection, toGuiChatId } from "../../../src/entrypoints/frontend-bridge/gui-session-projection.js";
+import { GatewayTranscriptMonitor, GuiTranscriptMirror } from "../../../src/entrypoints/frontend-bridge/gui-transcript-sync.js";
 import { readTranscriptLines, replayTranscriptToUiMessages } from "../../../src/entrypoints/frontend-bridge/transcript.js";
 import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 import { LLMResponse } from "../../../src/providers/base.js";
@@ -69,6 +70,106 @@ afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
   }
   vi.restoreAllMocks();
+});
+
+function subagentFixture(channel: string) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "memmy-im-subagent-")));
+  roots.push(root);
+  process.env.MEMMY_AGENT_DATA_DIR = root;
+  const sessions = new SessionManager(path.join(root, "sessions"));
+  const loop = new AgentLoop({
+    workspace: root, sessionManager: sessions,
+    provider: { generation: { maxTokens: 256 }, getDefaultModel: () => "test-model" },
+    config: new Config({ fileMemory: { enabled: false }, memmyMemory: { enabled: false } }),
+  });
+  const parent = sessions.getOrCreate(`${channel}:canonical-session`);
+  Object.assign(parent.metadata, { webui: true, webuiProjectId: null, webuiWorkspaceCwd: root });
+  sessions.save(parent);
+  const spawn = (label: string, originChannel = channel) => loop.subagents.spawn({
+    sessionKey: parent.key, originChannel, originChatId: "external-recipient",
+    parentTurnId: "parent-turn", task: "private task", label,
+  });
+  return { root, sessions, loop, parent, spawn };
+}
+
+it.each([...Object.keys(GUI_IM_CHANNELS), "websocket", "cli"])("projects %s child updates onto the parent desktop chat", async channel => {
+  const { loop, spawn, parent } = subagentFixture(channel);
+  const chatId = toGuiChatId(parent.key);
+  loop.subagents.runner.run = async () => new AgentRunResult({ finalContent: "private result", stopReason: "completed" });
+  await spawn("child");
+  await Promise.all(loop.subagents.runningTasks.values());
+  const report = loop.subagents.pendingResults(parent.key)[0].report!;
+  loop.subagents.acknowledgeResults(parent.key, [{ role: "user", content: report }], "parent-turn");
+  const updates = [];
+  while (loop.bus.outboundSize) {
+    const msg = loop.bus.outbound.getNowait()!;
+    if (!msg.metadata.subagentStateSync) continue;
+    expect(msg).toMatchObject({ channel: "websocket", chatId, content: "" });
+    expect(JSON.stringify(msg.metadata)).not.toContain("private");
+    updates.push(msg.metadata.subagentTasks);
+  }
+  expect(updates).toMatchObject([
+    [{ state: "running", label: "child" }],
+    [{ state: "complete", pendingResult: true }],
+    [{ state: "complete", pendingResult: false, resultTurnId: "parent-turn" }],
+  ]);
+  expect(loop.bus.inbound.getNowait()).toMatchObject({ sessionKey: parent.key, chatId: `${channel}:external-recipient` });
+});
+
+it.each(["internal", "cli"])("keeps updates local for a %s parent without a desktop chat", async channel => {
+  const { loop, parent, sessions, spawn } = subagentFixture(channel);
+  if (channel === "cli") delete parent.metadata.webui;
+  loop.subagents.runner.run = async () => new AgentRunResult({ finalContent: "done", stopReason: "completed" });
+  await spawn("private", "websocket");
+  await Promise.all(loop.subagents.runningTasks.values());
+  expect(sessions.readSessionFile(parent.key)?.metadata.subagentTasks).toMatchObject([
+    { state: "complete", pendingResult: true },
+  ]);
+  while (loop.bus.outboundSize) expect(loop.bus.outbound.getNowait()?.metadata.subagentStateSync).toBeFalsy();
+});
+
+it("keeps the latest child snapshot when an IM turn saves after transcript cache invalidation", async () => {
+  const { loop, sessions, root, parent, spawn } = subagentFixture("dingtalk");
+  const chatId = toGuiChatId(parent.key);
+  const ws = new WebSocketChannel({}, loop.bus, { sessionManager: sessions, workspacePath: root });
+  const received: Record<string, any>[] = [];
+  const client = { send: async (raw: string) => { received.push(JSON.parse(raw)); } };
+  const attach = () => ws.dispatchEnvelope(client, "desktop", { type: "attach", chat_id: chatId });
+  const flushUpdates = async () => {
+    while (loop.bus.outboundSize) await ws.send(loop.bus.outbound.getNowait()!);
+    return received.filter(event => event.event === "subagent_state").at(-1)?.subagent_tasks;
+  };
+  await attach();
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  loop.subagents.runner.run = async () => {
+    await gate;
+    return new AgentRunResult({ finalContent: "done", stopReason: "completed" });
+  };
+  await spawn("zebra-A");
+  await spawn("zebra-B", "websocket");
+  expect(await flushUpdates()).toMatchObject([{ state: "running" }, { state: "running" }]);
+  const monitor = new GatewayTranscriptMonitor({
+    projection: new GuiSessionProjection(sessions), onRecord: () => {}, onRefresh: () => {},
+  });
+  new GuiTranscriptMirror(sessions, root).sessionUpdated(parent.key);
+  await monitor.scan();
+  finish();
+  await Promise.all(loop.subagents.runningTasks.values());
+  const reports = loop.subagents.pendingResults(parent.key).map(task => ({ role: "user", content: task.report }));
+  loop.subagents.acknowledgeResults(parent.key, reports, "parent-turn");
+  parent.addMessage("assistant", "both finished");
+  sessions.save(parent);
+  const expected = expect.arrayContaining(["zebra-A", "zebra-B"].map(label => expect.objectContaining({
+    label, state: "complete", pendingResult: false, resultTurnId: "parent-turn",
+  })));
+  const disk = sessions.readSessionFile(parent.key)!;
+  expect(disk.messages.at(-1).content).toBe("both finished");
+  expect(disk.metadata.subagentTasks).toEqual(expected);
+  expect(await flushUpdates()).toEqual(expected);
+  received.length = 0;
+  await attach();
+  expect(received).toContainEqual({ event: "subagent_state", chat_id: chatId, subagent_tasks: expected });
 });
 
 describe.each([

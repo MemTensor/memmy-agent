@@ -1950,3 +1950,4 @@ export function agentSourceScanExecutionKey(scan: { jobId: string; attemptId?: s
 }
 
 export * from "./office-integrations.js";
+export * from "./personal-tools.js";

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { initialToolsState } from "../../state/tools-slice.js";
 import { ToolsPageView, type ToolsSection } from "../tools-page.js";
+import type { PersonalTool, PersonalToolInput } from "@memmy/local-api-contracts";
 
 vi.mock("../app-frame.js", () => ({ AppFrame: ({ children }: { children: ReactNode }) => <>{children}</> }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -125,13 +126,22 @@ it("opens only My tools as a subpage and keeps IM and plugin filters in the cata
   }
 });
 
-it("keeps personal drafts above connected official tools and outside the main catalog", async () => {
+it("saves personal tools above connected official tools and restores them on reentry", async () => {
   const onChange = vi.fn();
+  let saved: PersonalTool[] = [];
+  const personalTools = {
+    list: vi.fn(async () => saved),
+    save: vi.fn(async ({ credentials, ...input }: PersonalToolInput, id = crypto.randomUUID()) => {
+      saved = [{ ...input, id }];
+      return saved[0]!;
+    }),
+    remove: vi.fn(async () => { saved = []; return { ok: true as const }; })
+  };
   const render = async (myTools: boolean, search = "") => act(async () => root.render(
     <I18nProvider language="zh-CN">
       <ToolsPageView tools={{ ...initialToolsState, status: "ready", connections: [
         { id: "official", toolkit: "github", status: "ACTIVE", surface: "integration" }
-      ] }} section="connections" search={search} connectionFilter={myTools ? "connected" : "all"}
+      ] }} personalTools={personalTools} section="connections" search={search} connectionFilter={myTools ? "connected" : "all"}
         onConnectionFilterChange={onChange} onSearchChange={() => {}}
         onOpenIntegration={() => {}} onModalClose={() => {}} onConnectionsChanged={() => {}} />
     </I18nProvider>
@@ -161,7 +171,22 @@ it("keeps personal drafts above connected official tools and outside the main ca
   expect(document.querySelector(".personal-tool-method")).toBeNull();
   expect(document.querySelector<HTMLInputElement>(".personal-tool-form input[type=url]")?.value).toBe("");
   await fill(".personal-tool-form input[type=url]", "https://example.com/mcp");
-  await act(async () => document.querySelector("form.personal-tool-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  await click(".personal-tool-auth button");
+  await click('.personal-tool-auth [role=option][id$="-option-2"]');
+  const submit = async () => act(async () => {
+    document.querySelector("form.personal-tool-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await submit();
+  expect(personalTools.save).not.toHaveBeenCalled();
+  await fill(".personal-tool-credentials input[type=password]", "fixture-token");
+  personalTools.save.mockRejectedValueOnce(new Error("offline"));
+  await submit();
+  expect(document.querySelector(".personal-tool-form [role=alert]")).not.toBeNull();
+  expect(container.querySelector(".personal-tool-card")).toBeNull();
+  await submit();
+  expect(personalTools.save).toHaveBeenLastCalledWith(expect.objectContaining({
+    type: "mcp", auth: "bearer", credentials: { secret: "fixture-token" }
+  }), undefined);
   expect(container.querySelector(".personal-tool-card")?.textContent).toContain("知识检索");
   expect(container.querySelector(".personal-tool-meta")?.textContent).toBe("MCP Server");
   expect(container.querySelector(".my-tools .lucide-pencil, .my-tools .lucide-ellipsis")).toBeNull();
@@ -173,6 +198,19 @@ it("keeps personal drafts above connected official tools and outside the main ca
   expect(onChange).toHaveBeenCalledWith("all", "connections");
   await render(false);
   expect(container.querySelector(".my-tools")).toBeNull();
+  personalTools.list.mockClear();
   await render(true);
   expect(container.querySelector(".personal-tool-card")?.textContent).toContain("知识检索");
+  expect(personalTools.list).toHaveBeenCalledOnce();
+  await click(".personal-tool-card");
+  expect(document.querySelector<HTMLInputElement>(".personal-tool-credentials input")?.value).toBe("");
+  await fill(".personal-tool-form input[required]", "编辑后");
+  await submit();
+  expect(personalTools.save).toHaveBeenLastCalledWith(expect.objectContaining({ credentials: undefined }), saved[0]!.id);
+  expect(container.querySelector(".personal-tool-card")?.textContent).toContain("编辑后");
+  await click(".personal-tool-card");
+  await click(".personal-tool-remove");
+  await click(".personal-tool-confirm .button-danger");
+  expect(personalTools.remove).toHaveBeenCalledOnce();
+  expect(container.querySelector(".personal-tool-card")).toBeNull();
 });

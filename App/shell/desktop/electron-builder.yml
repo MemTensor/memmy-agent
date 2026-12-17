@@ -14,6 +14,8 @@ directories:
 files:
   - dist/**/*
   - package.json
+  - "!**/node_modules/@koromix/koffi-*/**"
+  - "!**/node_modules/koffi/**"
   - "!dist/runtime/memory/**"
   - "!dist/native/sqlcipher/**"
   # Plugins load from extraResources; exclude the duplicate ASAR copy.

@@ -17,10 +17,14 @@ it("shows running children and only resumes the selected interrupted child after
   try {
     act(() => root.render(<I18nProvider language="en-US"><AgentSubagentBar tasks={tasks} activeTurnId="turn" disabled={false} onResume={onResume} /></I18nProvider>));
     expect(container.textContent).toContain("Active subagents: 1");
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    act(() => container.querySelector<HTMLButtonElement>(".agent-subagent-bar__trigger")!.click());
     expect(container.textContent).toContain("Interrupted");
-    expect(container.querySelector("details")?.open).toBe(true);
+    expect(container.textContent).toContain("Subagents this turn");
+    expect(container.querySelectorAll(".agent-subagent-bar__avatar")).toHaveLength(2);
+    expect(container.querySelector(".agent-subagent-bar__copy strong")?.textContent).toBe("Default Agent");
     expect(onResume).not.toHaveBeenCalled();
-    act(() => container.querySelector<HTMLButtonElement>("button")!.click());
+    act(() => container.querySelector<HTMLButtonElement>(".agent-subagent-bar__resume")!.click());
     expect(onResume).toHaveBeenCalledExactlyOnceWith(tasks[1]);
   } finally { act(() => root.unmount()); }
 });
@@ -46,13 +50,37 @@ it("keeps result handoff visible, hides after the result turn ends and does not 
     render([consumed], "result-turn");
     expect(container.textContent).toContain("Main agent is summarizing results");
     render([consumed], null);
-    expect(container.querySelector("details")).toBeNull();
+    expect(container.querySelector(".agent-subagent-bar")).toBeNull();
     render([consumed], "unrelated-next-turn");
-    expect(container.querySelector("details")).toBeNull();
+    expect(container.querySelector(".agent-subagent-bar")).toBeNull();
     render([consumed, { ...task, taskId: "other" }], "result-turn");
-    expect(container.querySelector("summary")?.textContent).toBe("Active subagents: 1");
+    expect(container.querySelector(".agent-subagent-bar__trigger")?.textContent).toBe("Active subagents: 1");
+    act(() => container.querySelector<HTMLButtonElement>(".agent-subagent-bar__trigger")!.click());
     expect(container.querySelectorAll("li")).toHaveLength(1);
   } finally { act(() => root.unmount()); }
+});
+
+it("dismisses the popover with Escape or an outside click and keeps disabled resume inactive", () => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const onResume = vi.fn();
+  try {
+    act(() => root.render(<I18nProvider language="zh-CN"><AgentSubagentBar
+      tasks={[{ taskId: "a", parentTurnId: "turn", label: "zebra-A", state: "interrupted", startedAt: "now", updatedAt: "now" }]}
+      activeTurnId={null} disabled onResume={onResume} /></I18nProvider>));
+    const trigger = container.querySelector<HTMLButtonElement>(".agent-subagent-bar__trigger")!;
+    act(() => trigger.click());
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain("默认Agent");
+    act(() => container.querySelector<HTMLButtonElement>(".agent-subagent-bar__resume")!.click());
+    expect(onResume).not.toHaveBeenCalled();
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+    act(() => trigger.click());
+    act(() => document.body.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+  } finally { act(() => root.unmount()); container.remove(); }
 });
 
 it.each(["complete", "failed", "cancelled"] as const)("hides retained %s records without pending results", state => {

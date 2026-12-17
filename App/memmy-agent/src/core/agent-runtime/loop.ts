@@ -122,7 +122,8 @@ import { TaskPlanRuntime } from "./task-plan-runtime.js";
 import { createTaskPlanContinuation } from "./task-plan-continuation.js";
 import { createArtifactDeliveryContinuation } from "./artifact-delivery-continuation.js";
 import { FileStateStore } from "./tools/file-state.js";
-import { connectMissingServers, handleRuntimeControl, reloadLock, runtimeLines as mcpRuntimeLines, sessionExtra as mcpSessionExtra } from "./tools/mcp.js";
+import { connectMissingServers, handleRuntimeControl, reloadLock, reloadServers, runtimeLines as mcpRuntimeLines, sessionExtra as mcpSessionExtra } from "./tools/mcp.js";
+import { PersonalToolLoader } from "./personal-tools.js";
 import { BrowserSessionManager, type BrowserScope } from "./tools/browser.js";
 import { ContextBuilder } from "./context.js";
 import { BUILTIN_SKILLS_DIR } from "./skills.js";
@@ -135,6 +136,7 @@ import {
 import { AgentHook, AgentHookContext, CompositeAgentHook } from "./hook.js";
 import { loadExternalAgentHooks } from "./external-hook-loader.js";
 import { SubagentManager } from "./subagent.js";
+import type { SubagentRecord } from "./subagent-store.js";
 import { sessionToolDiscovery } from "./tool-discovery.js";
 import { AutoCompact } from "./autocompact.js";
 import { configuredModelPresets, defaultSelectionSignature, makePresetSnapshotLoader, normalizePresetName } from "./model-presets.js";
@@ -155,6 +157,7 @@ import {
   ProjectStore,
   WebuiProjectError,
 } from "../../entrypoints/frontend-bridge/projects.js";
+import { resolveGuiChatId } from "../../entrypoints/frontend-bridge/gui-session-projection.js";
 import { isGuiImChannel } from "../../integrations/channels/runtime/channel-names.js";
 
 export const UNIFIED_SESSION_KEY = "unified:default";
@@ -835,9 +838,11 @@ export class AgentLoop {
   private activePresetValue: string | null = null;
   defaultSelectionSignature: any[] | null = null;
   mcpServers: Record<string, any>;
+  private readonly personalTools = new PersonalToolLoader(() => this.tools, this);
   mcpStacks: Record<string, any>;
   mcpConnected: boolean;
   mcpConnecting: boolean;
+  pendingMcpReload = false;
   private browserRegistryInitialized = false;
   private runtimeToolsInitialization: Promise<void> | null = null;
   private runtimeToolsClosed = false;
@@ -957,20 +962,7 @@ export class AgentLoop {
     );
     this.subagents = new SubagentManager({
       stateDir: path.join(this.sessions.root, "subagents"),
-      onStateChange: (parentKey, records) => {
-        const parent = this.sessions.get(parentKey);
-        if (!parent) return;
-        const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt, report, consumed, resultTurnId }) =>
-          ({ taskId, parentTurnId, label, state, startedAt, updatedAt,
-            pendingResult: report !== null && !consumed, resultTurnId: resultTurnId ?? null }));
-        parent.metadata.subagentTasks = tasks;
-        this.sessions.save(parent);
-        const route = records.at(-1);
-        if (route?.channel === "websocket") void this.bus.publishOutbound(new OutboundMessage({
-          channel: route.channel, chatId: route.chatId, content: "",
-          metadata: { subagentStateSync: true, subagentTasks: tasks },
-        })).catch(error => console.warn("Unable to publish subagent state", error));
-      },
+      onStateChange: (parentKey, records) => this.publishSubagentState(parentKey, records),
       provider: this.provider,
       workspace: this.workspace,
       bus: this.bus,
@@ -1154,8 +1146,27 @@ export class AgentLoop {
     );
     const registry = new ToolLoader({ workspace: this.workspace, ctx: toolCtx }).loadRegistry(toolCtx);
     if (includeConnectedMcp) this.copyConnectedMcpTools(registry);
+    this.personalTools.registerInto(registry);
     this.registerHookTools(toolCtx, phase, registry);
     return registry;
+  }
+
+  private publishSubagentState(parentKey: string, records: readonly SubagentRecord[]): void {
+    const parent = this.sessions.get(parentKey);
+    if (!parent) return;
+    const tasks = records.map(({ taskId, parentTurnId, label, state, startedAt, updatedAt, report, consumed, resultTurnId }) => ({
+      taskId, parentTurnId, label, state, startedAt, updatedAt,
+      pendingResult: report !== null && !consumed,
+      resultTurnId: resultTurnId ?? null,
+    }));
+    this.sessions.saveSubagentSnapshot(parent, tasks);
+
+    const chatId = resolveGuiChatId(parent);
+    if (!chatId) return;
+    void this.bus.publishOutbound(new OutboundMessage({
+      channel: "websocket", chatId, content: "",
+      metadata: { subagentStateSync: true, subagentTasks: tasks },
+    })).catch(error => console.warn("Unable to publish subagent state", error));
   }
 
   private createTurnSubagentManager(selection: ResolvedModelSelection): Record<string, any> {
@@ -1281,7 +1292,7 @@ export class AgentLoop {
       reportStage("external-hooks-ready");
       await initializeDesktopScreenCapture();
       reportStage("screen-capture-ready");
-      await this.connectMcp();
+      await Promise.all([this.connectMcp(), this.personalTools.start()]);
       reportStage("mcp-settled");
       await this.browserSessionManager.initialize();
       reportStage("browser-tools-ready");
@@ -1356,6 +1367,7 @@ export class AgentLoop {
   }
 
   async closeMcp(): Promise<void> {
+    await this.personalTools.close();
     const stacks = this.mcpStacks;
     if (!stacks || typeof stacks !== "object") return;
     for (const stack of Object.values(stacks) as any[]) {
@@ -5870,6 +5882,13 @@ export class AgentLoop {
     this.messageLoopReady = true;
     this.reportStartupStage("message-loop-ready", startedAt);
     while (this.running) {
+      const canReloadMcp = this.activeTasks.size === 0 && this.pendingQueues.size === 0 && this.turnSlots.size === 0;
+      if (canReloadMcp && this.pendingMcpReload) {
+        this.pendingMcpReload = false;
+        const result = await reloadServers(this, this.tools).catch(() => null);
+        if (!result?.ok) console.warn("Deferred MCP reload did not complete successfully");
+        continue;
+      }
       const inbound = this.bus.inbound.getNowait();
       if (!inbound) {
         this.autoCompact.checkExpired(
@@ -5882,7 +5901,6 @@ export class AgentLoop {
       const buffered = this.applyImAttachmentBuffer(this.normalizeSharedInboundMessage(inbound));
       if (!buffered) continue;
       const msg = buffered;
-      const canReloadMcp = this.activeTasks.size === 0 && this.pendingQueues.size === 0 && this.turnSlots.size === 0;
       if (await handleRuntimeControl(this, msg, this.tools, canReloadMcp)) continue;
       const raw = msg.content.trim();
       const effectiveKey = this.effectiveSessionKey(msg);

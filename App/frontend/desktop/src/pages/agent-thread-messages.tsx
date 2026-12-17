@@ -10,7 +10,7 @@ import { AgentCreditsLimitNotice } from "./credits-status-notice.js";
  * component keeps activity grouped and renders the complete trace list returned
  * by live WebSocket events and /webui-thread history.
  */
-import { Fragment, memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type SVGProps } from "react";
+import { Fragment, createContext, memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type SVGProps } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertCircle,
@@ -47,6 +47,7 @@ import {
   type AttachmentCopyTarget,
   type InAppFilePreviewHandler,
 } from "./agent-message-content.js";
+import { AgentSubagentIcon } from "../components/agent-subagent-icon.js";
 import { Memmy } from "../components/mascot/memmy.js";
 import { Tooltip } from "../components/tooltip.js";
 import { withoutDemoGuideHint } from "../lib/demo-guide-hint.js";
@@ -57,12 +58,14 @@ import { WINDOW_CONTROLS_OVERLAY_SAFE_TOP_STYLE } from "../theme/window-controls
 import type { AgentChatMediaAttachment, AgentChatMessage, AgentCompactionStatus, AgentRetryWaitStatus } from "../state/agent-chat-slice.js";
 import type { RecallEvidenceOutput, RecallHit } from "@memmy/local-api-contracts";
 import type { MemoryRuntimeClient } from "../api/memory-runtime-client.js";
-import type { AgentTaskPlanState } from "../api/memmy-agent-client.js";
+import type { AgentTaskPlanState, AgentSubagentTask } from "../api/memmy-agent-client.js";
 import {
   activityPreviewFileFromEdit,
   activityPreviewFileFromToolEvent,
   formatToolCallTrace,
   summarizeToolCall,
+  isSubagentToolEvent,
+  subagentTaskIdForToolEvent,
   type ActivityPreviewFile,
   type AgentFileEdit,
   type AgentToolProgressEvent,
@@ -89,7 +92,11 @@ import {
   type AgentQuestionResponse,
 } from "./agent-question-card.js";
 
+const EMPTY_SUBAGENT_TASKS: readonly AgentSubagentTask[] = [];
+const SubagentTasksContext = createContext(EMPTY_SUBAGENT_TASKS);
+
 interface AgentThreadMessagesProps {
+  subagentTasks?: readonly AgentSubagentTask[];
   messages: AgentChatMessage[];
   afterMessageId?: string | null;
   afterMessageContent?: ReactNode;
@@ -313,7 +320,7 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
   }, [activityRunningByKey, pendingAssistIndex, props.isSending, units]);
 
   return (
-    <>
+    <SubagentTasksContext.Provider value={props.subagentTasks ?? EMPTY_SUBAGENT_TASKS}>
       {units.map((unit, index) => {
         if (unit.type === "retry_wait") {
           return <RetryWaitStatusLine key={unit.status.id} status={unit.status} />;
@@ -394,7 +401,7 @@ export const AgentThreadMessages = memo(function AgentThreadMessages(props: Agen
       {shouldShowThinkingPlaceholder(props.messages, props.isSending) && (
         <ThinkingPlaceholder />
       )}
-    </>
+    </SubagentTasksContext.Provider>
   );
 }, areAgentThreadMessagesPropsEqual);
 
@@ -414,6 +421,7 @@ function insertsBefore(
 
 function areAgentThreadMessagesPropsEqual(previous: AgentThreadMessagesProps, next: AgentThreadMessagesProps): boolean {
   return previous.messages === next.messages
+    && previous.subagentTasks === next.subagentTasks
     && previous.afterMessageId === next.afterMessageId
     && previous.afterMessageContent === next.afterMessageContent
     && previous.inserts === next.inserts
@@ -3083,6 +3091,13 @@ function TraceLine(props: { item: ActivityToolStepItem; t: Translate; onOpenActi
     <PluginToolActivity toolCallId={toolCallId} /></>;
 }
 function BaselineTraceLine(props: { item: ActivityToolStepItem; t: Translate; onOpenActivityFile?: (file: ActivityPreviewFile) => void }) {
+  const tasks = useContext(SubagentTasksContext);
+  const subagent = isSubagentToolEvent(props.item.event);
+  const taskId = subagentTaskIdForToolEvent(props.item.event);
+  const task = taskId ? tasks.find(candidate => candidate.taskId === taskId) : undefined;
+  const active = task?.state === "running";
+  const status = task ? props.t(`home.subagents.${active ? "working" : task.state}`) : undefined;
+  const detail = task?.label ?? props.item.detail;
   const pluginLabel = usePluginCapabilityLabel(props.item.event);
   const question = toolEventName(props.item.event) === "ask_question";
   const actionLabel = question ? props.t("home.question.asked") : pluginLabel;
@@ -3093,24 +3108,25 @@ function BaselineTraceLine(props: { item: ActivityToolStepItem; t: Translate; on
     : null;
   const summary = (
     <>
-      <Icon size={13} aria-hidden="true" className="agent-activity-timeline-item__icon" />
+      {subagent ? <AgentSubagentIcon active={active} /> : <Icon size={13} aria-hidden="true" className="agent-activity-timeline-item__icon" />}
       <div className="agent-activity-timeline-item__body">
         <p className="agent-activity-timeline-item__line">
           {actionLabel ? <span className="agent-activity-timeline-item__verb">{actionLabel}{isPluginToolFailure(props.item.event) ? ` · ${props.t("plugin.ui.task.failed")}` : ""}</span>
             : props.item.verb ? <span className="agent-activity-timeline-item__verb">{isPluginToolFailure(props.item.event) ? props.t("plugin.ui.task.failed") : props.item.verb}</span> : null}
-          {!actionLabel && props.item.detail ? (
+          {!actionLabel && detail ? (
             <ActivityFileControl file={file} className="agent-activity-timeline-item__detail" onOpen={props.onOpenActivityFile}>
-              {props.item.detail}
+              {detail}
             </ActivityFileControl>
           ) : null}
+          {status && !active ? <span className="agent-activity-timeline-item__detail">{status}</span> : null}
         </p>
       </div>
     </>
   );
-  const className = `agent-activity-timeline-item agent-activity-timeline-item--tool agent-activity-timeline-item--${category}`;
+  const className = `agent-activity-timeline-item agent-activity-timeline-item--tool agent-activity-timeline-item--${category}${active ? " agent-subagent-row--busy" : ""}`;
   if (props.item.details.length > 0) {
     return (
-      <details className={`${className} agent-activity-tool-details`}>
+      <details className={`${className} agent-activity-tool-details`} aria-busy={active || undefined} title={status}>
         <summary className="agent-activity-tool-details__summary">
           {summary}
           <ChevronRight size={12} aria-hidden="true" className="agent-activity-tool-details__chevron" />
@@ -3120,7 +3136,7 @@ function BaselineTraceLine(props: { item: ActivityToolStepItem; t: Translate; on
     );
   }
   return (
-    <div className={className}>
+    <div className={className} aria-busy={active || undefined} title={status}>
       {summary}
     </div>
   );
@@ -3348,11 +3364,21 @@ function buildActivitySegments(messages: AgentChatMessage[], t: Translate): Acti
       key: `${messageKey}:file-edit:${edit.call_id}:${edit.path}:${index}`
     }));
     const items = [...toolItems, ...fileEditItems];
-    if (items.length) {
-      appendToolGroupSegment(segments, `${messageKey}:toolgroup`, items, t);
+    // Delegations stay individually visible between ordinary tool groups.
+    for (let start = 0; start < items.length;) {
+      let end = start + 1;
+      if (!isSubagentActivityItem(items[start]!)) {
+        while (end < items.length && !isSubagentActivityItem(items[end]!)) end += 1;
+      }
+      appendToolGroupSegment(segments, `${messageKey}:toolgroup:${start}`, items.slice(start, end), t);
+      start = end;
     }
   });
   return segments;
+}
+
+function isSubagentActivityItem(item: ActivityRenderItem): boolean {
+  return item.type === "toolStep" && isSubagentToolEvent(item.event);
 }
 
 function appendToolGroupSegment(
@@ -3362,14 +3388,17 @@ function appendToolGroupSegment(
   t: Translate
 ): void {
   const previous = segments.at(-1);
-  const mergedItems = previous?.type === "toolGroup" ? [...previous.items, ...items] : items;
+  const group = previous?.type === "toolGroup"
+    && !isSubagentActivityItem(items[0]!)
+    && !isSubagentActivityItem(previous.items[0]!) ? previous : undefined;
+  const mergedItems = group ? [...group.items, ...items] : items;
   const summary = toolGroupLabel(mergedItems, t);
-  if (previous?.type === "toolGroup") {
-    previous.key = `${previous.key}+${key}`;
-    previous.label = summary.text;
-    previous.added = summary.added;
-    previous.deleted = summary.deleted;
-    previous.items = mergedItems;
+  if (group) {
+    group.key = `${group.key}+${key}`;
+    group.label = summary.text;
+    group.added = summary.added;
+    group.deleted = summary.deleted;
+    group.items = mergedItems;
     return;
   }
   segments.push({
