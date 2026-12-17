@@ -1,0 +1,354 @@
+.tm-permissions {
+  display: block;
+  width: 100%;
+  margin: 0;
+  border: none;
+  pointer-events: none;
+}
+/* Trim only the extra space above and below the centered input field. */
+#nd-page .prose img[src*="/teach-mode-reuse-"] {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 2 / 1;
+  object-fit: cover;
+  object-position: center;
+}
+/* Use full, unrecorded app views. The demo adds a single movable control bar. */
+.tm-guide {
+  container-type: inline-size;
+}
+.tm-native {
+  --bar-w: 192px;
+  --bar-h: 52px;
+  position: relative;
+  overflow: hidden;
+  margin: 0 15px;
+  width: calc(100% - 30px);
+  aspect-ratio: 8 / 5;
+  background: #edf2f4;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  color: white;
+  isolation: isolate;
+}
+.tm-native[data-recording="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 3px solid #f95d55;
+  pointer-events: none;
+}
+.tm-scene .product-screenshot {
+  margin: 0;
+}
+.tm-native .tm-scene .product-screenshot-open {
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  border: 0;
+  cursor: zoom-in;
+}
+.tm-native .tm-scene .product-screenshot-open img {
+  width: 100%;
+  height: auto;
+  display: block;
+  margin: 0;
+}
+.tm-native .tm-scene .product-screenshot-open:focus-visible {
+  outline: 3px solid #0b7d6d;
+  outline-offset: -6px;
+}
+.tm-guide .product-guide-reset {
+  flex: none;
+}
+.tm-try {
+  color: #41554f;
+  font-size: 14px;
+  font-weight: 550;
+}
+.tm-native .tm-scene .product-screenshot-dialog {
+  color: #26312e;
+}
+.tm-pointer {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  gap: 1px;
+  white-space: nowrap;
+  color: #086e5b;
+  font-size: 14px;
+  line-height: 1.6;
+  font-weight: 650;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: #ffffffed;
+  box-shadow: 0 1px 4px #12292214;
+}
+.tm-pointer svg {
+  filter: drop-shadow(0 1px white);
+}
+.tm-native .bar {
+  position: absolute;
+  left: calc(50% - var(--bar-w) / 2);
+  bottom: max(12px, 2.4%);
+  color: white;
+}
+.tm-native .handle {
+  touch-action: none;
+  cursor: grab;
+}
+.tm-native .handle:active {
+  cursor: grabbing;
+}
+.tm-native .end {
+  border-radius: 30px 0 0 30px;
+}
+.tm-native .handle {
+  border-radius: 0 30px 30px 0;
+}
+.tm-veil {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  background: #13202933;
+  padding: 6px;
+}
+.tm-key {
+  display: flex;
+  justify-content: space-evenly;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 8px;
+  color: #35423f;
+  font-size: 14px;
+}
+.tm-key span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.tm-key svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+.tm-key .tm-stop-icon {
+  color: #d83c3c;
+  padding: 3px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+.tm-guide .product-guide-caption {
+  font-size: 13px;
+  line-height: 1.65;
+  color: #56645f;
+}
+.tm-native :where(.confirm, .bar) button {
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  background: transparent;
+  font: inherit;
+}
+.tm-native :where(.confirm, .bar) button:focus-visible {
+  outline: 2px solid white;
+  outline-offset: -4px;
+}
+.tm-native .bar {
+  --recording-red: #ff8080;
+  display: grid;
+  grid-template-columns: 88fr 36fr 24fr;
+  width: var(--bar-w);
+  height: var(--bar-h);
+  border: 1px solid #272729;
+  border-radius: 999px;
+  background: #343436;
+  box-shadow: 0 3px 8px #111d1c26;
+  font-size: 17px;
+  line-height: 1;
+  user-select: none;
+}
+.tm-native .end {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 0;
+  color: var(--recording-red);
+  font-weight: 600;
+}
+.tm-native .end:hover,
+.tm-native .discard:hover {
+  background: #ffffff0f;
+}
+.tm-native .stop {
+  width: 1.5em;
+  height: 1.5em;
+  display: grid;
+  place-items: center;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+  flex: none;
+}
+.tm-native .stop::after {
+  content: "";
+  width: 0.5em;
+  height: 0.5em;
+  border-radius: 2px;
+  background: currentColor;
+}
+.tm-native .time {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.2px;
+}
+.tm-native .discard,
+.tm-native .handle {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-left: 1px solid #ffffff40;
+}
+.tm-native .bar button svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.tm-native .discard svg {
+  width: 1.5em;
+  height: 1.5em;
+  stroke-width: 1.7;
+}
+.tm-native .handle svg {
+  width: 0.84em;
+  height: 1.16em;
+  stroke-width: 1.4;
+  color: #d6d6d8;
+}
+.tm-native .confirm {
+  width: min(348px, 100%);
+  padding: 18px;
+  border: 1px solid #3b3b3b;
+  border-radius: 14px;
+  background: #2f2f2f;
+  box-shadow: 0 4px 12px #0002;
+}
+.tm-native .confirm strong {
+  display: block;
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.tm-native .confirm p {
+  margin: 0 0 16px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: #dedede;
+}
+.tm-native .actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.tm-native .actions button {
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.tm-native .keep {
+  background: #ffffff1f;
+}
+.tm-native .keep:hover {
+  background: #ffffff2e;
+}
+.tm-native .drop {
+  background: #bf3338;
+}
+.tm-native .drop:hover {
+  background: #aa292e;
+}
+
+.tm-native .handle {
+  cursor: grab;
+}
+@container (max-width: 520px) {
+  .tm-guide .product-guide-toolbar {
+    padding: 9px 6px;
+    gap: 2px;
+  }
+  .tm-guide .product-guide-toolbar button {
+    font-size: 12px;
+    padding: 6px;
+    white-space: nowrap;
+  }
+  .tm-native {
+    --bar-w: 146px;
+    --bar-h: 40px;
+    width: calc(100% - 16px);
+    margin: 0 8px;
+  }
+  .tm-native .bar {
+    font-size: 14px;
+    bottom: 8px;
+  }
+  .tm-guide .product-guide-toolbar {
+    padding: 8px 6px;
+    gap: 2px;
+    align-items: center;
+  }
+  .tm-native .tm-scene .product-screenshot-open > span {
+    display: none;
+  }
+  .tm-native:has(.tm-veil) {
+    min-height: 192px;
+  }
+  .tm-pointer {
+    display: none;
+  }
+  .tm-try {
+    padding-inline-start: 6px;
+    font-size: 13px;
+  }
+  .tm-key {
+    font-size: 12px;
+    align-items: flex-start;
+  }
+  .tm-key span {
+    flex-direction: column;
+    text-align: center;
+    gap: 5px;
+    flex: 1;
+  }
+  .tm-native .confirm {
+    padding: 14px;
+    min-width: 0;
+  }
+  .tm-native .confirm p {
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .tm-native .actions button {
+    padding-inline: 8px;
+    font-size: 13px;
+  }
+  .tm-native .actions button {
+    flex: 1 0 auto;
+  }
+}
+@media (max-width: 470px) {
+  .tm-permissions {
+    height: 402px;
+  }
+}

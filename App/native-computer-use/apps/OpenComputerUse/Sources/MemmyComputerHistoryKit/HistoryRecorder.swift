@@ -720,35 +720,82 @@ func enqueueEnrichment(key: String? = nil, _ capture: @escaping () -> Void) {
 let privateWindowTitleMarkers = [
   "(incognito)", "(private)", "(inprivate)", "(无痕)", "（无痕）", "无痕模式",
   "无痕浏览", "隐私浏览", "私密浏览", "(シークレット", "シークレット モード",
-  "(プライベート", "private browsing", "private browsing", "navegação privada",
+  "(プライベート", "private browsing", "[private]", "navegação privada",
   "navigation privée", "navigazione privata", "navegación privada", "inkognito",
-  "incognito", "inprivate", "anonym", "privat", "privé", "privado", "prywat",
+  "incognito", "inprivate", "privates fenster", "navigation privata", "privatus",
+  "privé", "privado", "prywat",
   "privatno", "gizli", "súkrom", "частн", "инкогнито", "приват", "приватний",
   "개인정보 보호", "시크릿", "プライベート",
 ]
+let privateWindowTitleStems = ["anonym", "privat"]
 
 func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: Bool = false) -> Bool? {
   guard pageDetected || browserBundleIds.contains(bundleId) else { return false }
-  if let title = accessibilityString(window, kAXTitleAttribute as CFString),
-     privateWindowTitleMarkers.contains(where: { title.lowercased().contains($0.lowercased()) }) { return true }
+  // Read the actual suffix, never the end of the 240-character display preview.
+  // Chromium reuses the same profile button in normal, guest and private windows.
+  var rawTitle: CFTypeRef?
+  guard copyAXAttribute(window, kAXTitleAttribute as CFString, &rawTitle) == .success,
+        let title = rawTitle as? String, !title.isEmpty else { return nil }
+  let markerText = title.prefix(240).lowercased()
+  if privateWindowTitleMarkers.contains(where: { markerText.contains($0) }) { return true }
+
+  // Native macOS AX views verified together on Chrome and Edge 159. A page
+  // title, a user-chosen profile name or a single view ID cannot attest mode.
+  let views: (suffix: String, address: String, profile: String)?
+  switch bundleId {
+  case "com.google.Chrome": views = (" - Google Chrome", "view_1012", "view_1018")
+  case "com.microsoft.edgemac": views = (" - Microsoft Edge", "view_1017", "view_1009")
+  default:
+    views = nil
+  }
+  // A normal Chrome/Edge suffix puts "Private Cloud" or "Anonymous Survey"
+  // in the page title. Still require the native toolbar evidence below.
+  let hasNormalSuffix = views.map { title.hasSuffix($0.suffix) } ?? false
+  if !hasNormalSuffix && privateWindowTitleStems.contains(where: { markerText.contains($0) }) { return true }
+  if let views, !hasNormalSuffix {
+    // Only the browser's mode suffix identifies a guest. The page title can
+    // contain the same word, e.g. "Calendar (Guest) - Google Chrome".
+    let modes = [" (Guest)", "（访客）", "（訪客）", " (来宾)", " (來賓)", " (Incognito)", " (InPrivate)", "（无痕）"]
+    return modes.contains(where: { title.hasSuffix(views.suffix + $0) }) ? true : nil
+  }
 
   let chromiumProfileBrowsers: Set<String> = [
     "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev",
     "com.google.Chrome.canary", "org.chromium.Chromium",
   ]
-  let privateControlNames = ["incognito", "inprivate", "无痕", "无痕模式", "无痕浏览", "隐私浏览", "私密浏览", "private browsing", "シークレット", "シークレット モード"]
+  let privateControlNames = [
+    "incognito", "inprivate", "无痕", "无痕模式", "无痕浏览", "隐私浏览", "私密浏览", "private browsing",
+    "シークレット", "シークレット モード", "inprivate 浏览",
+  ]
+  let guestProfiles: Set<String> = ["guest", "guest profile", "访客", "訪客", "来宾", "來賓", "来宾个人资料", "來賓個人資料"]
   let addressNames: Set<String> = ["地址和搜索栏", "address and search bar", "網址和搜尋列", "地址與搜尋列"]
   let excludedRoles: Set<String> = ["AXWebArea", "AXList", "AXOutline", "AXTable", "AXMenu", "AXRadioButton"]
   var queue: [(AXUIElement, Int, AXUIElement?)] = [(window, 0, nil)]
   var visited = 0
-  // Attribute observations are grouped by the actual AXToolbar identity. A
-  // bookmark named You cannot authorize its window because its toolbar has
-  // no browser address/search control. Never infer provenance from its name.
-  var toolbars: [AXUIElement] = []
-  var toolbarAddress: [Bool] = []
-  var toolbarNormal: [Bool] = []
-  var toolbarPrivate: [Bool] = []
-  var toolbarComplete: [Bool] = []
+  // Only an explicitly unsupported attribute is evidence of an older
+  // toolbar. Timeouts, missing values and conflicting IDs cannot authorize it.
+  enum ViewID: Equatable { case unsupported, invalid, value(String) }
+  func viewID(_ element: AXUIElement) -> ViewID {
+    var raw: CFTypeRef?
+    switch copyAXAttribute(element, "AXDOMIdentifier" as CFString, &raw) {
+    case .attributeUnsupported: return .unsupported
+    case .success:
+      if let id = raw as? String, !id.isEmpty { return .value(id) }
+      return .invalid
+    default: return .invalid
+    }
+  }
+  // Address and profile evidence must belong to the same native toolbar.
+  struct Toolbar {
+    let element: AXUIElement
+    let id: ViewID
+    var address = false
+    var matchedAddress = false
+    var matchedProfile = false
+    var privateMode = false
+    var complete = true
+  }
+  var toolbars: [Toolbar] = []
   let deadline = Date().addingTimeInterval(0.15)
   while !queue.isEmpty && visited < 120 && Date() < deadline {
     let (current, queuedDepth, enclosingToolbar) = queue.removeFirst()
@@ -757,7 +804,7 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
     AXUIElementSetMessagingTimeout(current, 0.03)
     guard let role = accessibilityString(current, kAXRoleAttribute as CFString) else {
       if let toolbar = enclosingToolbar,
-         let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+         let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
       continue
     }
     // Website controls, page/user lists and tab labels are never mode evidence.
@@ -765,14 +812,12 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
     var toolbar = enclosingToolbar
     if role == "AXToolbar" {
       toolbar = current
-      toolbars.append(current)
-      toolbarAddress.append(false); toolbarNormal.append(false); toolbarPrivate.append(false)
-      toolbarComplete.append(true)
+      toolbars.append(Toolbar(element: current, id: views == nil ? .unsupported : viewID(current)))
       // Completeness belongs to this native toolbar, independently of the
       // window's page, bookmarks, or other chrome branches.
       depth = 0
     }
-    if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) {
+    if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) {
       // Structural nodes need no labels. Avoid spending the small native AX
       // budget on unrelated groups before the address/profile controls.
       let labels = ["AXTextField", "AXComboBox", "AXButton"].contains(role)
@@ -780,15 +825,34 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
             accessibilityString(current, $0 as CFString)?.lowercased()
           } : []
       if ["AXTextField", "AXComboBox"].contains(role),
-         labels.contains(where: { addressNames.contains($0) }) { toolbarAddress[index] = true }
+         labels.contains(where: { addressNames.contains($0) }) {
+        toolbars[index].address = true
+        if let views {
+          let id = viewID(current)
+          toolbars[index].matchedAddress = toolbars[index].id == .value("view_1000")
+            ? id == .value(views.address) : toolbars[index].id == .unsupported && id == .unsupported
+        } else {
+          toolbars[index].matchedAddress = true
+        }
+      }
       if role == "AXButton" {
         if labels.contains(where: { label in privateControlNames.contains(where: { marker in
           label == marker || label.hasPrefix(marker + " (") || label.hasPrefix(marker + "（")
-        }) }) { toolbarPrivate[index] = true }
-        // Only verified Chrome native profile labels are positive normal-mode
-        // evidence. Named/custom profiles remain unknown rather than guessing.
-        if chromiumProfileBrowsers.contains(bundleId), labels.contains(where: { $0 == "您" || $0 == "you" }) {
-          toolbarNormal[index] = true
+        }) }) { toolbars[index].privateMode = true }
+        let isDefault = chromiumProfileBrowsers.contains(bundleId) && labels.contains { $0 == "您" || $0 == "you" }
+        if let views, depth == 1 {
+          let id = viewID(current)
+          if toolbars[index].id == .value("view_1000"), id == .value(views.profile) {
+            if labels.contains(where: guestProfiles.contains) { toolbars[index].privateMode = true }
+            toolbars[index].matchedProfile = !labels.isEmpty
+              && accessibilityString(current, "AXPopupValue" as CFString) == "menu"
+          } else if toolbars[index].id == .unsupported {
+            if id != .unsupported { toolbars[index].complete = false }
+            if labels.contains(where: guestProfiles.contains) { toolbars[index].privateMode = true }
+            if isDefault { toolbars[index].matchedProfile = true }
+          }
+        } else if views == nil, isDefault {
+          toolbars[index].matchedProfile = true
         }
       }
     }
@@ -796,16 +860,16 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
     let result = copyAXAttribute(current, kAXChildrenAttribute as CFString, &childrenRef)
     if result == .attributeUnsupported || result == .noValue { continue }
     guard result == .success, let children = childrenRef as? [AXUIElement] else {
-      if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+      if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
       continue
     }
     if depth >= 6 {
       if !children.isEmpty, let toolbar,
-         let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+         let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
       continue
     }
     if children.count > 24, let toolbar,
-       let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+       let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
     let next = children.prefix(24).map { ($0, depth + 1, toolbar) }
     // Finish the actual toolbar before visiting another window branch. A
     // slow unrelated AX node cannot invalidate an already verified toolbar.
@@ -814,15 +878,11 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
   }
   // A deadline/node limit during this toolbar's scan still fails closed.
   for (_, _, toolbar) in queue {
-    if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+    if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
   }
-  for index in toolbars.indices where toolbarAddress[index] && toolbarPrivate[index] { return true }
-  // SafariWindow?IsSecure alone does not establish browsing mode. Safari and
-  // unsupported/custom-profile windows stay unknown until a normal-mode
-  // signal can be verified. An incomplete candidate-toolbar scan cannot
-  // authorize normal capture.
-  let normalProfile = toolbars.indices.contains {
-    toolbarAddress[$0] && toolbarNormal[$0] && toolbarComplete[$0]
+  if toolbars.contains(where: { $0.address && $0.privateMode }) { return true }
+  let normalProfile = toolbars.contains {
+    $0.complete && $0.matchedAddress && $0.matchedProfile
   }
   return normalProfile ? false : nil
 }

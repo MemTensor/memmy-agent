@@ -21,13 +21,13 @@ button:focus-visible,[draggable=true]:focus-visible{outline:2px solid #1685ee;ou
 .tile:active{cursor:grabbing}.tile[aria-disabled=true]{cursor:default}.tile:hover{background:#f8f8f8}
 .tile img{flex:none;width:30px;height:30px;object-fit:contain;pointer-events:none}
 .tile strong{min-width:0;overflow-wrap:anywhere;font-size:16px;line-height:1.5;font-weight:400;color:#343434}
-.aftercare{grid-column:2/-1;min-width:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 10px;color:#666;font-size:13px;line-height:1.5}
-.message{flex-basis:100%;min-width:0;overflow-wrap:anywhere}
+.aftercare{grid-column:2/-1;min-width:0;display:flex;align-items:center;gap:10px;color:#666;font-size:13px;line-height:1.5}
+.message{flex:1;min-width:0;overflow-wrap:anywhere}
 .link{min-height:32px;padding:5px 2px;border:0;background:transparent;color:#555;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
 .link:disabled{opacity:.5}
 .primary{min-height:32px;padding:5px 11px;border:0;border-radius:6px;background:#147ce9;color:#fff;white-space:nowrap;font-size:13px}
 .primary:hover{background:#086bd5}.primary:disabled{opacity:.5;cursor:default}
-@media(max-width:420px){.aftercare{grid-column:1/-1}}
+@media(max-width:420px){.aftercare{grid-column:1/-1;flex-wrap:wrap}.message{flex-basis:100%}}
 </style></head><body><main class="panel" role="dialog" aria-label="Memmy 权限">
 <svg class="arrow" viewBox="0 0 64 80" aria-hidden="true"><path d="M32 4 5 37c-2 3 0 6 4 6h10v27c0 3 2 5 5 5h16c3 0 5-2 5-5V43h10c4 0 6-3 4-6L32 4Z" fill="#0785f5" stroke="#fff" stroke-width="4" stroke-linejoin="round"/></svg>
 <button id="settings" class="heading" title="打开系统设置" disabled>将 Memmy 拖入上方列表，允许辅助功能</button>

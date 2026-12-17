@@ -2,6 +2,8 @@ import OpenAI from "openai";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { OpenAICompatProvider } from "../../src/providers/openai-compat-provider.js";
 import { chatExceptions } from "../../src/providers/protocol-preference.js";
+import { Config } from "../../src/config/schema.js";
+import { makeProvider } from "../../src/providers/factory.js";
 
 const args = { messages: [{ role: "user", content: "Return JSON" }] };
 const chat = { choices: [{ message: { content: "OK" }, finish_reason: "stop" }] };
@@ -18,6 +20,32 @@ function provider(fetch: typeof globalThis.fetch, extraBody = {}) {
 beforeEach(() => chatExceptions.clear());
 
 describe("protocol boundaries with the real OpenAI SDK", () => {
+  it.each(["chat", "chatStream"] as const)("sends %s only to the protocol selected for the preset, even after a 400", async method => {
+    const apiBase = "https://llm.example/v1";
+    const model = "MiniMax/MiniMax-M4";
+    const preset = { provider: "custom", source: "byok", model, capabilities: ["agent"] };
+    const config = new Config({
+      providers: { custom: { apiKey: "test", endpoints: {
+        responses: { apiBase, protocol: "openai-responses" },
+        chat: { apiBase, protocol: "openai-chat-completions" },
+      } } },
+      modelPresets: { chat: { ...preset, endpoint: "chat" }, responses: { ...preset, endpoint: "responses" } },
+    });
+    const paths: string[] = [];
+    const fetch: typeof globalThis.fetch = async url => {
+      const path = new URL(String(url)).pathname;
+      paths.push(path);
+      const message = path === "/v1/responses" ? `Unsupported model: ${model}.` : "/chat/completions is not supported. Use /v1/responses.";
+      return json({ error: { message } }, 400);
+    };
+    for (const presetName of ["chat", "responses"]) {
+      const p = makeProvider(config, { presetName }) as OpenAICompatProvider;
+      p.client = new OpenAI({ apiKey: "test", baseURL: apiBase, maxRetries: 0, fetch });
+      expect((await p[method](args)).finishReason).toBe("error");
+    }
+    expect(paths).toEqual(["/v1/chat/completions", "/v1/responses"]);
+  });
+
   it.each([false, true])("honors backend no-retry headers (stream=%s)", async streaming => {
     const fetch = vi.fn().mockImplementation(async () => json({ error: { message: "upstream response could not be decoded" } }, 502, { "x-should-retry": "false" }));
     const p = provider(fetch); p.spec = { name: "memmy_account" };
