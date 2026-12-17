@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScheduledTaskListSchema, type EnterpriseScheduleJob, type EnterpriseScheduleDefinition } from "@memmy/local-api-contracts";
+import { CronTool } from "../../../src/core/agent-runtime/tools/cron.js";
+import { RequestContext } from "../../../src/core/agent-runtime/tools/context.js";
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { readWebuiSessionBinding, SessionManager } from "../../../src/core/session/manager.js";
 import { CronService } from "../../../src/cron/service.js";
@@ -279,5 +281,29 @@ describe("scheduled task management", () => {
     await complete();
     expect((await snapshot()).runs[0].deliveryStatus).toBe("not_requested");
     expect(push).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the same catalog and rules for all seven chat actions and rejects stale turns", async () => {
+    await channel.startSchedules();
+    const tool = new CronTool(cron, "Asia/Shanghai");
+    const chatId = crypto.randomUUID(), turnId = crypto.randomUUID();
+    const sessionKey = `websocket:${chatId}`;
+    sessions.save(sessions.getOrCreate(sessionKey));
+    tool.setContext(new RequestContext({ sessionKey, chatId, channel: "websocket", metadata: { turn_id: turnId } }));
+    await channel.sendRunStatus(chatId, "running", { startedAt: Date.now(), turnId });
+    const added = JSON.parse(await tool.execute({ action: "add", message: "brief", max_runs: 3,
+      schedule_expression: JSON.stringify({ rule: { kind: "daily", time: "08:00" }, timeZone: "Asia/Shanghai" }) }));
+    const job_id = added.job.id;
+    expect((await request())[0]).toMatchObject({ id: job_id, maxRuns: 3, modelMode: "auto" });
+    await tool.execute({ action: "update", job_id, name: "updated", active_until: "2099-12-31" });
+    expect((await request())[0]).toMatchObject({ maxRuns: 3, name: "updated", activeUntil: "2099-12-31" });
+    for (const [action, status] of [["pause", "paused"], ["resume", "active"], ["end", "ended"]]) {
+      await tool.execute({ action, job_id });
+      expect(JSON.parse(await tool.execute({ action: "list" })).jobs[0].status).toBe(status);
+    }
+    await tool.execute({ action: "remove", job_id });
+    expect(await request()).toEqual([]);
+    await channel.sendRunStatus(chatId, "idle", { turnId });
+    expect(await tool.execute({ action: "list" })).toContain("current session and turn");
   });
 });

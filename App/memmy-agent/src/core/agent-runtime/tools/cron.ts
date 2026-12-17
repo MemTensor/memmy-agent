@@ -3,41 +3,8 @@ import { CronService } from "../../../cron/service.js";
 import { RequestContext, RequestContextStore } from "./context.js";
 import { Tool } from "./base.js";
 
-const CRON_PARAMETERS = {
-  type: "object",
-  properties: {
-    action: { type: "string", description: "Action to perform" },
-    name: {
-      type: "string",
-      description: "Optional short human-readable label for the job. Defaults to first 30 chars of message.",
-    },
-    message: {
-      type: "string",
-      description:
-        "REQUIRED when action='add'. Instruction for the agent to execute when the job triggers. Not used for action='list' or action='remove'.",
-    },
-    every_seconds: { type: "integer", description: "Interval in seconds (for recurring tasks)" },
-    cron_expr: { type: "string", description: "Cron expression like '0 9 * * *' (for scheduled tasks)" },
-    tz: {
-      type: "string",
-      description:
-        "Optional IANA timezone for cron expressions. When omitted with cron_expr, the tool's default timezone applies.",
-    },
-    at: {
-      type: "string",
-      description: "ISO datetime for one-time execution. Naive values use the tool's default timezone.",
-    },
-    deliver: {
-      type: "boolean",
-      description: "Whether to deliver the execution result to the user channel (default true)",
-      default: true,
-    },
-    job_id: { type: "string", description: "REQUIRED when action='remove'. Job ID to remove." },
-  },
-  required: ["action"],
-  description:
-    "Action-specific parameters: add requires a non-empty message plus one schedule; remove requires job_id; list only needs action.",
-};
+import { CRON_PARAMETERS } from "./desktop-schedule-schema.js";
+import { DESKTOP_CRON_DESCRIPTION, executeDesktopSchedule } from "./desktop-schedule-tool.js";
 
 const OMITTED = Symbol("omitted");
 
@@ -146,6 +113,7 @@ export class CronTool extends Tool {
   }
 
   get description(): string {
+    if (this.cron.scheduleAccess) return DESKTOP_CRON_DESCRIPTION;
     return `Schedule reminders and recurring tasks. Actions: add, list, remove. If tz is omitted, cron expressions and naive ISO times default to ${this.defaultTimezone}.`;
   }
 
@@ -178,7 +146,16 @@ export class CronTool extends Tool {
     job_id?: string | null;
     jobId?: string | null;
     deliver?: boolean;
+    max_runs?: number | null;
+    active_from?: string | null;
+    active_until?: string | null;
+    schedule_expression?: string;
   } = {}): Promise<string> {
+    if (this.cron.scheduleAccess) {
+      const context = this.requestContext.get();
+      if (!context?.channel || !context.chatId) return "Error: no session context (channel/chatId)";
+      return executeDesktopSchedule(params, await this.cron.scheduleAccess(), context, this.defaultTimezone);
+    }
     const action = params.action ?? "list";
     if (action === "add") {
       if (this.inCronContext) return "Error: cannot schedule new jobs from within a cron job execution";
