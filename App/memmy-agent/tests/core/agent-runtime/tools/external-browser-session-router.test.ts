@@ -34,6 +34,100 @@ function bindingOf(router: ExternalBrowserSessionRouter, scope: typeof scopeA, t
   return (router as any).chats.get(JSON.stringify(Object.values(scope)))?.tabs.get(`${tab.connectionId}:${tab.tabId}`);
 }
 
+describe("external browser Page.close", () => {
+  const confirmed = { status: 'closed', tabId: claim.tabId, commandAcknowledged: true, tabRemoved: true };
+  const state = { url: claim.url, origin: new URL(claim.url).origin };
+
+  it.each(['chrome', 'edge'] as const)('accepts a confirmed %s close after removal without reading the tab again', async browser => {
+    const tab = { ...claim, browser };
+    const tabs = [tab];
+    const bridge = fakeBridge(tabs);
+    const command = vi.fn(async (_bound: unknown, operation: string) => {
+      if (!tabs.length) throw new Error('No tab with id: 9');
+      if (operation === 'cdpWrite') { tabs.pop(); return confirmed; }
+      return state;
+    });
+    bridge.command = command;
+    const approve = vi.fn(async () => true);
+    const router = new ExternalBrowserSessionRouter(bridge, async () => true);
+    try {
+      router.selectClaim(scopeA, tab);
+      const result = await router.cdp(scopeA, tab, 'cdpWrite', { method: 'Page.close' }, approve);
+      expect(JSON.parse(result)).toEqual(confirmed);
+      expect(approve).toHaveBeenCalledExactlyOnceWith(claim.url, 'Page.close', undefined);
+      expect(command.mock.calls.map(call => call[1])).toEqual(['allowOrigin', 'tabState', 'tabState', 'cdpWrite']);
+    } finally { router.closeAll(); }
+  });
+
+  it.each(['timeout', 'disconnect', 'missing evidence', 'wrong tab'])('does not claim success on %s', async reason => {
+    const bridge = fakeBridge();
+    const command = vi.fn(async (_bound: unknown, operation: string) => {
+      if (operation !== 'cdpWrite') return state;
+      if (reason === 'disconnect') throw new Error('External browser disconnected');
+      if (reason === 'missing evidence') return {};
+      if (reason === 'wrong tab') return { ...confirmed, tabId: 8 };
+      return { ...confirmed, status: 'unconfirmed', reason: 'timeout', tabRemoved: false };
+    });
+    bridge.command = command;
+    const router = new ExternalBrowserSessionRouter(bridge, async () => true);
+    try {
+      router.selectClaim(scopeA, claim);
+      const result = JSON.parse(await router.cdp(scopeA, claim, 'cdpWrite', { method: 'Page.close' }, async () => true));
+      expect(result).toMatchObject({ status: 'unconfirmed', tabId: claim.tabId });
+      if (reason === 'disconnect') expect(result.reason).toBe('External browser disconnected');
+      if (reason === 'timeout') expect(result).toMatchObject({ reason: 'timeout', commandAcknowledged: true, tabRemoved: false });
+      expect(command.mock.calls.map(call => call[1])).toEqual(['allowOrigin', 'tabState', 'tabState', 'cdpWrite']);
+    } finally { router.closeAll(); }
+  });
+
+  it.each(['denied', 'missing', 'rejected', 'revoked', 'aborted', 'ended'] as const)('keeps %s checks for the closing request', async reason => {
+    const tabs = [claim];
+    const bridge = fakeBridge(tabs);
+    const policy = new BrowserUseSitePolicyReader();
+    const decision = vi.spyOn(policy, 'decision').mockReturnValue('allow');
+    const controller = new AbortController();
+    const router = new ExternalBrowserSessionRouter(bridge, async () => true, 'external', policy);
+    const command = vi.fn(async (_bound: unknown, operation: string) => {
+      if (operation !== 'cdpWrite') return state;
+      if (reason === 'rejected') throw new Error('Permission denied by browser');
+      if (reason === 'revoked') decision.mockImplementation((_url, capability) => capability === 'access' ? 'block' : 'allow');
+      if (reason === 'aborted') controller.abort();
+      if (reason === 'ended') await router.finishTurn(scopeA);
+      return confirmed;
+    });
+    bridge.command = command;
+    try {
+      router.selectClaim(scopeA, claim);
+      if (reason === 'missing') tabs.pop();
+      await expect(router.cdp(scopeA, claim, 'cdpWrite', { method: 'Page.close' },
+        async () => reason !== 'denied', controller.signal)).rejects.toThrow({
+          denied: /not approved/, missing: /disconnected/, rejected: /Permission denied by browser/,
+          revoked: /no longer approved/, aborted: /no longer approved/, ended: /changed/,
+        }[reason]);
+      expect(command.mock.calls.filter(call => call[1] === 'cdpWrite'))
+        .toHaveLength(['missing', 'denied'].includes(reason) ? 0 : 1);
+    } finally { router.closeAll(); }
+  });
+
+  it('still rechecks the parent tab for a Page.close targeting an attached frame', async () => {
+    const bridge = fakeBridge();
+    let sent = false;
+    bridge.command = vi.fn(async (_bound, operation) => {
+      if (operation === 'cdpTarget') return {
+        sessionId: 'child', targetId: 'frame', url: claim.url, origin: state.origin, revision: 1,
+      };
+      if (operation === 'cdpWrite') { sent = true; return {}; }
+      return sent ? { ...state, url: 'https://changed.test/' } : state;
+    });
+    const router = new ExternalBrowserSessionRouter(bridge, async () => true);
+    try {
+      router.selectClaim(scopeA, claim);
+      await expect(router.cdp(scopeA, claim, 'cdpWrite', { method: 'Page.close', target: { sessionId: 'child' } },
+        async () => true)).rejects.toThrow(/site changed while reading/);
+    } finally { router.closeAll(); }
+  });
+});
+
 describe("external browser session router", () => {
   it('reports an unresponsive refresh without losing connection facts or offering stale pages', async () => {
     const bridge = fakeBridge();
