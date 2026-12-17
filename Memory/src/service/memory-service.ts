@@ -231,6 +231,7 @@ import {
 } from "./session/session-turn-service.js";
 import { SkillTrialResolver } from "./trials/skill-trial-resolver.js";
 import { WorkMemoryPipeline } from "./work-memory/work-memory-pipeline.js";
+import { DependencyRecovery } from "./worker/dependency-recovery.js";
 import { ObservationMemoryPipeline } from "./evidence/observation-memory-pipeline.js";
 import { lookupExternalEvidence, lookupExternalEvidenceSkill, externalEvidenceSourceMatchesMemory, externalEvidenceNamespaceForMemory, namespaceIdFromMemory, namespaceIdFromContext } from "./external-evidence-source.js";
 import { observationMemoryState, isObservationMemoryProcessed, OBSERVATION_SUMMARY_MODEL_UNCONFIGURED } from "./observation-memory-state.js";
@@ -759,13 +760,30 @@ export class MemoryService {
         this.reconcileAutomaticHistorySkills(at, 10_000, memory.id);
       }
     });
+    const reconcileObservation = this.observationMemory.reconcile.bind(this.observationMemory);
+    const dependencies = new DependencyRecovery({
+      repos: this.repos, enqueueJob: this.enqueueJob.bind(this), reconcileObservation,
+      markTurnJudgeFailed: job => this.embeddingJobs.markTurnJudgeFailed(job)
+    });
     const workerRunnerOwner = this;
     this.workerRunner = new WorkerRunner({
       concurrency: this.concurrency,
       observer: this.workerMetrics,
       prepareExecution: this.prepareWorkerExecution.bind(this),
       prepareExecutionBatch: this.prepareWorkerExecutionBatch.bind(this),
-      onTurnJudgeDeadLetter: (job) => this.embeddingJobs.markTurnJudgeFailed(job),
+      recoverDependencies: at => dependencies.startup(at),
+      reconcileObservation,
+      onJobSettled: (job, at) => {
+        if (job.jobType === "observation_extract" && job.targetMemoryId) {
+          const root = this.repos.memories.getWithoutVectors(job.targetMemoryId);
+          const origin = root?.properties.internal_info.external_evidence;
+          if (root && isRecord(origin) && typeof origin.source === "string" && typeof origin.sourceRecordId === "string") {
+            this.invalidateDependentExternalEvidence(root, origin.source, origin.sourceRecordId, at, true);
+          }
+        } else if (job.jobType === "episode_assignment" || job.jobType === "episode_finalize" || job.payload.turnJudge) {
+          this.repos.transaction(() => dependencies.settle(job, at));
+        }
+      },
       repos: this.repos,
       get embedder() { return workerRunnerOwner.embedder; },
       get capture() { return workerRunnerOwner.config.algorithm.capture; },
@@ -2692,20 +2710,23 @@ export class MemoryService {
     }
   }
 
-  private invalidateDependentExternalEvidence(root: MemoryRow, source: string, recordId: string, at: string): void {
-    const filter = { memoryLayer: "L1" as const, status: ["activated", "archived", "resolving"] as Array<MemoryRow["status"]>,
-      memoryKind: "observed_activity" as const, userId: root.userId };
-    const memories = this.repos.memories.list(filter, this.repos.memories.count(filter));
+  private invalidateDependentExternalEvidence(root: MemoryRow, source: string, recordId: string, at: string, failed = false): void {
     const pending = [recordId];
     const visited = new Set([root.id]);
     while (pending.length) {
       const parentId = pending.shift()!;
-      for (const memory of memories) {
+      for (const memory of this.repos.memories.observationDependents(root.userId, parentId)) {
         if (visited.has(memory.id) || namespaceIdFromMemory(memory) !== namespaceIdFromMemory(root)) continue;
         const origin = memory.properties.internal_info.external_evidence;
         if (!isRecord(origin) || !externalEvidenceSourceMatchesMemory(memory, source)
           || !Array.isArray(origin.parentSourceRecordIds) || !origin.parentSourceRecordIds.includes(parentId)) continue;
         visited.add(memory.id);
+        if (failed) {
+          const active = this.repos.processing.get(memory.id)?.activeJobId;
+          const job = active && this.repos.runtime.getJob(active);
+          if (job) this.observationMemory.reconcile(job, at);
+          continue;
+        }
         if (typeof origin.sourceRecordId === "string") pending.push(origin.sourceRecordId);
         this.retractExternalEvidenceSkills(memory.id, at, "source_updated");
         this.observationMemory.schedule(memory, "evidence.parent_updated", at);

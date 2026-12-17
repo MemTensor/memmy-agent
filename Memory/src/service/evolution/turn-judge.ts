@@ -1054,6 +1054,7 @@ const TURN_JUDGE_JOB_FLAG_KEYS = [
   "promptVersion",
   "rawTurnId",
   "turnAt",
+  "assignmentGeneration",
   "turnJudgeCatchUp",
   "turnJudgeNoise"
 ] as const;
