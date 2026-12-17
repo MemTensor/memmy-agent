@@ -32,6 +32,21 @@ describe("IM session policy", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
 
+  it("only resolves a single private schedule recipient on the current account", async () => {
+    let account = "account-a";
+    const create = () => new ImSessionRouter(sessions, () => clock, undefined, () => account);
+    const scoped = create();
+    await scoped.route(inbound("group", {}, "telegram", "group"), reply, false);
+    expect(scoped.scheduleRecipient("telegram")).toBeNull();
+    await scoped.route(inbound("hello"), reply, true);
+    expect(create().scheduleRecipient("telegram")).toBe("chat");
+    account = "account-b";
+    expect(scoped.scheduleRecipient("telegram")).toBeNull();
+    account = "account-a";
+    await scoped.route(inbound("second", {}, "telegram", "other"), reply, true);
+    expect(scoped.scheduleRecipient("telegram")).toBeNull();
+  });
+
   // Same boundaries as main im-agent-router.test.ts: the clock measures inbound gaps, not model completion.
   it("continues within 60 minutes and starts a new Session after a 60-minute gap", async () => {
     const first = (await router.route(inbound("one"), reply))!;

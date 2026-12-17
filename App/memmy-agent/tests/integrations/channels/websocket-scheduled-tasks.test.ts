@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ScheduledTaskListSchema, type ScheduledTask } from "@memmy/local-api-contracts";
+import { ScheduledTaskListSchema, type EnterpriseScheduleJob, type EnterpriseScheduleDefinition } from "@memmy/local-api-contracts";
 import { MessageBus } from "../../../src/core/runtime-messages/index.js";
 import { readWebuiSessionBinding, SessionManager } from "../../../src/core/session/manager.js";
 import { CronService } from "../../../src/cron/service.js";
@@ -16,10 +16,19 @@ describe("scheduled task management", () => {
   let sessions: SessionManager;
   let token: string;
   const endpoint = "/api/webui/scheduled-tasks";
-  const create = { action: "create", name: "Morning", message: "Summarize", language: "en-US",
-    schedule: { kind: "every", everyMs: 60_000 } };
-  const target = ({ id, updatedAtMs }: ScheduledTask) => ({ id, updatedAtMs });
-
+  const target = ({ id, version }: EnterpriseScheduleJob) => ({ id, expectedVersion: version });
+  const save = (job: EnterpriseScheduleJob | null, patch: Partial<EnterpriseScheduleDefinition> = {}) => ({
+    action: "save", target: job && target(job), language: "en-US", idempotencyKey: crypto.randomUUID(),
+    definition: {
+      name: "Morning", prompt: "Summarize", projectId: null, engineId: "memmy", instanceId: "memmy",
+      modelMode: "auto", modelPresetId: null, model: null, attachments: [],
+      activeFrom: null, activeUntil: null, timeZone: "Asia/Shanghai", rule: { kind: "every", everySeconds: 60 },
+      delivery: { enabled: false, channel: null, recipientLabel: null }, ...patch,
+    },
+  });
+  const batch = (action: string, ...jobs: EnterpriseScheduleJob[]) => ({
+    action: "batch", input: { action, jobs: jobs.map(target), idempotencyKey: crypto.randomUUID() },
+  });
   beforeEach(async () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "scheduled-tasks-"));
     vi.stubEnv("MEMMY_AGENT_DATA_DIR", root);
@@ -40,69 +49,113 @@ describe("scheduled task management", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  async function request(input?: unknown, status = 200) {
+  async function snapshot(input?: unknown, status = 200) {
     const response = await channel.dispatchHttp({}, {
       path: endpoint, method: input ? "POST" : "GET",
       headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(input),
     });
     expect(response?.status, String(response?.body)).toBe(status);
-    return status === 200 ? ScheduledTaskListSchema.parse(JSON.parse(String(response?.body))).jobs : [];
+    return status === 200 ? ScheduledTaskListSchema.parse(JSON.parse(String(response?.body))) : { jobs: [], runs: [] };
+  }
+
+  async function request(input?: unknown, status = 200) {
+    return (await snapshot(input, status)).jobs;
   }
 
   it("persists the full lifecycle and binds a real delivery session without running the prompt on creation", async () => {
     expect((await channel.dispatchHttp({}, { path: endpoint }))?.status).toBe(401);
+    const create = save(null);
     const [job] = await request(create);
+    expect(await request(create)).toEqual([job]);
     const saved = cron.getJob(job.id)!;
     expect(saved.payload.sessionKey).toBe(`websocket:${saved.payload.to}`);
     expect(saved.payload.deliver).toBe(true);
     const session = sessions.get(saved.payload.sessionKey!)!;
     expect(fs.existsSync(readWebuiSessionBinding(session).cwd)).toBe(true);
     expect(session.messages).toHaveLength(0);
-    const [edited] = await request({ ...target(job), action: "update", name: "Edited", message: "New" });
-    expect(edited.nextRunAtMs).toBe(job.nextRunAtMs);
-    const [paused] = await request({ ...target(edited), action: "setEnabled", enabled: false });
-    expect(paused.nextRunAtMs).toBeNull();
-    const [changed] = await request({ ...target(paused), action: "update", name: "Edited", message: "New",
-      schedule: { kind: "cron", expr: "0 9 * * 1-5", tz: "Asia/Shanghai" } });
-    expect(changed.enabled).toBe(false);
-    const [resumed] = await request({ ...target(changed), action: "setEnabled", enabled: true });
-    expect(resumed.nextRunAtMs).toBeGreaterThan(Date.now());
+    const [edited] = await request(save(job, { name: "Edited", prompt: "New" }));
+    expect(edited.nextRunAt).toBe(job.nextRunAt);
+    const [paused] = await request(batch("pause", edited));
+    expect(paused.nextRunAt).toBeNull();
+    const [changed] = await request(save(paused, { rule: { kind: "cron", expression: "0 9 * * 1-5" } }));
+    expect(changed.status).toBe("paused");
+    const [resumed] = await request(batch("resume", changed));
+    expect(Date.parse(resumed.nextRunAt!)).toBeGreaterThan(Date.now());
     expect(new CronService(cron.storePath).getJob(job.id)?.payload.sessionKey).toBe(session.key);
-    expect(await request({ ...target(resumed), action: "delete" })).toEqual([]);
+    expect(await request(batch("delete", resumed))).toEqual([]);
     expect(await request()).toEqual([]);
   });
 
-  it("runs a one-time task once at its edited deadline and keeps the delivery session", async () => {
+  it("keeps one-time tasks and their results after the edited deadline and a restart", async () => {
     vi.useFakeTimers();
-    const onJob = vi.fn();
-    cron.onJob = onJob;
-    const [job] = await request({ ...create, schedule: { kind: "at", atMs: Date.now() + 2000 } });
+    cron.onJob = vi.fn(async () => "done");
+    const at = (delay: number) => ({ kind: "at" as const, at: new Date(Date.now() + delay).toISOString() });
+    const [job] = await request(save(null, { rule: at(2000) }));
     const sessionKey = cron.getJob(job.id)!.payload.sessionKey!;
-    await request({ ...target(job), action: "update", name: "Later", message: "edited",
-      schedule: { kind: "at", atMs: Date.now() + 5000 } });
+    await request(save(job, { name: "Later", rule: at(5000) }));
     await vi.advanceTimersByTimeAsync(3000);
-    expect(onJob).not.toHaveBeenCalled();
+    expect(cron.onJob).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(3000);
-    expect(onJob).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "Later" }));
-    expect(await request()).toEqual([]);
+    await cron.start();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(cron.onJob).toHaveBeenCalledTimes(1);
+    const { jobs, runs } = await snapshot();
+    expect(jobs[0]).toMatchObject({ name: "Later", status: "ended", nextRunAt: null });
+    expect(runs).toMatchObject([{ trigger: "scheduled", status: "completed", summary: "done", ordinal: 1 }]);
     expect(sessions.get(sessionKey)).not.toBeNull();
   });
 
-  it("lists protected jobs but rejects modifications, invalid schedules and stale writes", async () => {
+  it("does not consume the automatic limit on manual runs", async () => {
+    vi.useFakeTimers();
+    cron.onJob = async () => "result";
+    const [job] = await request(save(null, { maxRuns: 1 }));
+    await request({ action: "run", target: target(job) });
+    await vi.advanceTimersByTimeAsync(1000);
+    const trial = await snapshot();
+    expect(trial.jobs[0]).toMatchObject({ nextRunAt: job.nextRunAt, scheduledRunCount: 0 });
+    expect(trial.runs[0]).toMatchObject({ trigger: "manual", status: "completed" });
+    await vi.advanceTimersByTimeAsync(120000);
+    const result = await snapshot();
+    expect(result.jobs[0]).toMatchObject({ endReason: "limit", status: "ended", scheduledRunCount: 1 });
+    expect(result.runs).toHaveLength(2);
+  });
+
+  it("rejects a stale batch atomically and cancels a running job only when ended", async () => {
+    const [first] = await request(save(null));
+    const second = (await request(save(null, { name: "second" }))).find(job => job.id !== first.id)!;
+    await request(batch("pause", first, { ...second, version: 1 }), 409);
+    expect((await request()).every(job => job.status === "active")).toBe(true);
+    cron.onJob = (_, signal) => new Promise<void>(resolve => signal!.addEventListener("abort", () => resolve()));
+    await request({ action: "run", target: target(first) });
+    const paused = await request(batch("pause", first, second));
+    expect(cron.activeRun(first.id)).toBeDefined();
+    await request(batch("end", ...paused));
+    expect((await snapshot()).runs[0].status).toBe("cancelled");
+  });
+
+  it("still lists legacy invalid expressions so they can be corrected without hiding other tasks", async () => {
+    cron.addJob({ name: "legacy", message: "old", schedule: new CronSchedule({ kind: "cron", expr: "invalid" }) });
+    const jobs = await request(save(null));
+    expect(jobs).toHaveLength(2);
+    const broken = jobs.find(job => job.name === "legacy")!;
+    const fixed = await request(save(broken, { name: "repaired" }));
+    expect(fixed.find(job => job.id === broken.id)?.nextRunAt).not.toBeNull();
+  });
+
+  it("lists protected jobs but rejects modifications and invalid schedules, keeping legacy routes", async () => {
     cron.registerSystemJob(new CronJob({ id: "dream", system: true, schedule: { kind: "every", everyMs: 60000 } }));
     const [system] = await request();
     expect(system.system).toBe(true);
-    await request({ ...target(system), action: "setEnabled", enabled: false }, 403);
-    await request({ ...target(system), action: "delete" }, 403);
-    for (const schedule of [{ kind: "at", atMs: 1 }, { kind: "cron", expr: "70 25 * * *", tz: null },
-      { kind: "cron", expr: "0 9 * * *", tz: "Unknown/Zone" }]) {
-      await request({ ...create, schedule }, 422);
-    }
+    await request(batch("pause", system), 403);
+    await request(batch("delete", system), 403);
+    await request(save(null, { rule: { kind: "at", at: new Date(1).toISOString() } }), 422);
+    await request(save(null, { rule: { kind: "cron", expression: "70 25 * * *" } }), 400);
+    await request(save(null, { timeZone: "Unknown/Zone" }), 400);
     expect(fs.existsSync(path.join(root, "tasks"))).toBe(false);
     const job = cron.addJob({ name: "IM", message: "test", channel: "telegram", to: "room",
       schedule: new CronSchedule({ kind: "every", everyMs: 60000 }) });
-    await request({ id: job.id, updatedAtMs: 0, action: "delete" }, 409);
-    await request({ id: job.id, updatedAtMs: job.updatedAtMs, action: "update", name: "IM", message: "edited" });
+    const legacy = (await request()).find(entry => entry.id === job.id)!;
+    await request(save(legacy, { prompt: "edited" }));
     expect(cron.getJob(job.id)?.payload).toMatchObject({ channel: "telegram", to: "room", message: "edited" });
   });
 });

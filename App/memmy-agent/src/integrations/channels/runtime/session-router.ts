@@ -17,6 +17,7 @@ export function isNewSessionCommand(text: string): boolean {
 const bindingSchema = z.object({
   sessionId: z.string().min(1),
   lastInboundAt: z.number().finite().optional(),
+  direct: z.boolean().optional(),
 });
 type Binding = z.infer<typeof bindingSchema>;
 
@@ -31,7 +32,22 @@ export class ImSessionRouter {
     this.#file = path.join(sessions.root, "im-channels", "routes.local.bin");
   }
 
-  route(message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>): Promise<InboundMessage | null> {
+  // Never infer the recipient from a group or choose between multiple private chats.
+  scheduleRecipient(provider: string): string | null {
+    this.#load();
+    const account = this.accountId();
+    if (!account) return null;
+    const prefix = `${account}\u0000${provider}\u0000`;
+    const recipients = new Set<string>();
+    for (const [key, binding] of this.#routes) {
+      if (binding.direct && key.startsWith(prefix) && this.#isLive(binding.sessionId)) {
+        recipients.add(key.slice(prefix.length).split("\u0000")[0]);
+      }
+    }
+    return recipients.size === 1 ? [...recipients][0] : null;
+  }
+
+  route(message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>, direct?: boolean): Promise<InboundMessage | null> {
     const provider = message.channel === "weixin" ? "wechat" : message.channel;
     const chatId = message.chatId || message.senderId || "";
     const threadKey = message.metadata.message_thread_id ?? message.metadata.thread_id ?? message.sessionKeyOverride ?? "";
@@ -39,7 +55,7 @@ export class ImSessionRouter {
     const accountId = this.accountId();
     const key = accountId ? `${accountId}\u0000${legacyKey}` : legacyKey;
     const previous = this.#inFlight.get(key) ?? Promise.resolve(null);
-    const current = previous.catch(() => null).then(() => this.#handle(key, legacyKey, accountId, message, reply));
+    const current = previous.catch(() => null).then(() => this.#handle(key, legacyKey, accountId, message, reply, direct));
     this.#inFlight.set(key, current);
     void current.finally(() => {
       if (this.#inFlight.get(key) === current) this.#inFlight.delete(key);
@@ -50,7 +66,7 @@ export class ImSessionRouter {
   #isLive(sessionId: string): boolean { return this.sessions.get(sessionId) !== null; }
   #now(): number { return this.now(); }
 
-  async #handle(key: string, legacyKey: string, accountId: string, message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>): Promise<InboundMessage | null> {
+  async #handle(key: string, legacyKey: string, accountId: string, message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>, direct?: boolean): Promise<InboundMessage | null> {
     if (message.internal) return message;
     if ((!message.content.trim() && !message.media.length) || !message.chatId) return null;
     this.#load();
@@ -79,7 +95,7 @@ export class ImSessionRouter {
       session.metadata.imRoute = { channel: message.channel, chatId: message.chatId };
       this.sessions.save(session, { fsync: true });
     }
-    this.#routes.set(key, { sessionId, lastInboundAt: now });
+    this.#routes.set(key, { sessionId, lastInboundAt: now, direct });
     this.#save();
     message.sessionKeyOverride = sessionId;
     return message;

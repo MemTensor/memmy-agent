@@ -3761,7 +3761,13 @@ export class WebSocketChannel extends BaseChannel {
       const cron = this.sessionDeletionServices?.cronService;
       if (!cron || !this.sessionManager) return httpError(503, "scheduler unavailable");
       try {
-        return handleScheduledTasks(request, cron, this.sessionManager, () => this.createStandaloneTaskCwd());
+        const status = await this.channelAdmin?.status().catch(() => null);
+        const targets = (status?.connections ?? []).flatMap(({ status, provider, displayName }) =>
+          status === "connected" && provider && displayName ? [{ channel: String(provider), recipientLabel: String(displayName) }] : []);
+        return handleScheduledTasks(request, cron, this.sessionManager,
+          projectId => this.assistRunBinding(projectId),
+          paths => this.resolveEnvelopeMediaPaths(paths)[1] === null,
+          targets);
       } catch {
         return httpJsonResponse({ code: "scheduler_unavailable" }, { status: 503 });
       }

@@ -1,4 +1,5 @@
 import { disposeOfficeRuntime } from "../../integrations/office/runtime.js";
+import { deliverableArtifactKind } from "@memmy/local-api-contracts";
 import { Command } from "commander";
 import { mutateRuntimeConfig, mutateRuntimeConfigSync } from "@memmy/migrations";
 import fs from "node:fs";
@@ -1380,7 +1381,7 @@ export async function gateway({
   if (messageTool instanceof MessageTool)
     messageTool.setSendCallback((msg) => deliverToChannel(msg));
 
-  cron.onJob = async (job: CronJob) => {
+  cron.onJob = async (job: CronJob, signal?: AbortSignal) => {
     if (job.payload.kind === "systemEvent") {
       if (job.name === "dream") {
         if (loop.fileMemoryEnabled === true && loop.dream) {
@@ -1415,7 +1416,8 @@ export async function gateway({
         readWebuiSessionBinding(targetSession),
       );
     }
-    const scheduledForMs = job.state.nextRunAtMs ?? Date.now();
+    const run = cron.activeRun(job.id)?.detail;
+    const scheduledForMs = run?.trigger === "manual" ? Date.parse(run.triggeredAt) : job.state.nextRunAtMs ?? Date.now();
     const cronContext: CronDeliveryContext = {
       jobId: job.id,
       jobName: job.name,
@@ -1428,7 +1430,8 @@ export async function gateway({
       goalActiveAtDue: channel === "websocket" ? loop.isSessionGoalActive(targetSessionKey) : false,
       deliverySequence: 0,
     };
-    const prompt =
+    const definition = job.desktop?.definition;
+    const prompt = definition ? message :
       "The scheduled time has arrived. Deliver this reminder to the user now, " +
       "as a brief and natural message in their language. Speak directly to them - " +
       "do not narrate progress, summarize, include user IDs, or add status reports " +
@@ -1463,12 +1466,25 @@ export async function gateway({
           sessionKey: `cron:${job.id}`,
           channel,
           chatId,
-          metadata: { ...(channel === "websocket" ? cronExecutionMetadata(channel, job.payload.channelMeta ?? {}) : {}), automatedCreditUsage: true },
+          ...(signal ? { abortSignal: signal } : {}),
+          ...(definition?.attachments.length ? { media: definition.attachments.map(file => file.reference) } : {}),
+          metadata: {
+            ...(channel === "websocket" ? cronExecutionMetadata(channel, job.payload.channelMeta ?? {}) : {}),
+            ...(definition?.modelPresetId ? { model_preset: definition.modelPresetId } : {}),
+            automatedCreditUsage: true,
+          },
           onProgress: async () => undefined,
           messageSendCallback,
           sessionBindingOverride: targetSessionBinding,
         });
+        if (signal?.aborted) return null;
         content = response?.content ?? "";
+        if (run && response?.media) {
+          run.artifacts = response.media.flatMap(url => {
+            const kind = deliverableArtifactKind(url);
+            return kind ? [{ id: crypto.randomUUID(), name: path.basename(url), kind, url }] : [];
+          });
+        }
         if (response?.metadata?.modelErrorCategory) {
           throw new Error(`scheduled task model failure: ${String(response.metadata.modelErrorCategory)}`);
         }
@@ -1476,6 +1492,7 @@ export async function gateway({
           throw new Error("scheduled task returned no deliverable result");
         }
       } catch (error) {
+        if (signal?.aborted) return null;
         if (job.payload.deliver) {
           await deliverToChannel(
             new OutboundMessage({
@@ -1497,6 +1514,17 @@ export async function gateway({
           msgTool.resetRecordChannelDelivery(deliveryRecordToken);
       }
 
+      const delivery = definition?.delivery;
+      if (run && delivery?.enabled && delivery.channel && content.trim()) {
+        run.deliveryStatus = "pending";
+        try {
+          run.deliveryStatus = await manager.pushScheduleResult(delivery.channel, content);
+        } catch (error) {
+          run.deliveryStatus = "failed";
+          run.deliveryError = error instanceof Error && error.message ? error.message : "Delivery failed";
+        }
+      }
+      if (signal?.aborted) return null;
       if (job.payload.deliver && sentInCronTarget) return content;
 
       if (job.payload.deliver && content.trim()) {

@@ -1,39 +1,30 @@
 import { z } from "zod";
+import {
+  EnterpriseScheduleBatchInputSchema, EnterpriseScheduleCapabilitiesSchema,
+  EnterpriseScheduleDefinitionSchema, EnterpriseScheduleJobSchema, EnterpriseScheduleRunSchema,
+} from "./schedules/schedules.js";
 
-const schedule = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("at"), atMs: z.number().int() }),
-  z.object({ kind: z.literal("every"), everyMs: z.number().positive() }),
-  z.object({ kind: z.literal("cron"), expr: z.string(), tz: z.string().nullable() }),
-]);
+export * from "./schedules/schedules.js";
+export * from "./schedules/schedule-rule-expression.js";
+export * from "./schedules/schedule-catalog.js";
+export * from "./schedules/schedule-artifacts.js";
 
-const fields = {
-  name: z.string().trim().min(1).max(200),
-  message: z.string().trim().min(1).max(100_000),
-};
-const target = { id: z.string().min(1), updatedAtMs: z.number() };
-
+const target = z.strictObject({ id: z.string().min(1), expectedVersion: z.number().int().positive() });
 export const ScheduledTaskMutationSchema = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("create"), ...fields, schedule, language: z.enum(["zh-CN", "en-US"]) }),
-  z.strictObject({ action: z.literal("update"), ...target, ...fields, schedule: schedule.optional() }),
-  z.strictObject({ action: z.literal("setEnabled"), ...target, enabled: z.boolean() }),
-  z.strictObject({ action: z.literal("delete"), ...target }),
+  z.strictObject({
+    action: z.literal("save"), target: target.nullable(), definition: EnterpriseScheduleDefinitionSchema,
+    language: z.enum(["zh-CN", "en-US"]), idempotencyKey: z.string().uuid(),
+  }),
+  z.strictObject({ action: z.literal("run"), target }),
+  z.strictObject({ action: z.literal("batch"), input: EnterpriseScheduleBatchInputSchema }),
 ]);
 
 export const ScheduledTaskListSchema = z.object({
-  jobs: z.array(z.object({
-    ...target,
-    name: z.string(),
-    message: z.string(),
-    schedule: schedule.nullable(),
-    enabled: z.boolean(),
-    system: z.boolean(),
-    channel: z.string().nullable(),
-    nextRunAtMs: z.number().nullable(),
-    lastRunAtMs: z.number().nullable(),
-    lastStatus: z.enum(["ok", "error", "skipped"]).nullable(),
-  })),
+  jobs: z.array(EnterpriseScheduleJobSchema),
+  runs: z.array(EnterpriseScheduleRunSchema),
+  capabilities: EnterpriseScheduleCapabilitiesSchema,
+  runId: z.string().optional(),
 });
 
-export type ScheduledTask = z.infer<typeof ScheduledTaskListSchema>["jobs"][number];
-export type TaskSchedule = z.infer<typeof schedule>;
+export type ScheduledTaskSnapshot = z.infer<typeof ScheduledTaskListSchema>;
 export type ScheduledTaskMutation = z.infer<typeof ScheduledTaskMutationSchema>;
