@@ -313,8 +313,10 @@
   color: var(--color-text-ink);
 }
 
-.agent-question-card .agent-question-card__skip:hover:not(:disabled) {
-  color: var(--color-text-ink);
+.agent-question-card .agent-question-card__skip:hover:not(:disabled),
+.agent-question-card .agent-question-card__skip:focus-visible:not(:disabled) {
+  background: var(--color-action-sky-hover);
+  color: #fff;
 }
 
 .agent-question-card .agent-question-card__continue {

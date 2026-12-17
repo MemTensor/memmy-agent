@@ -139,11 +139,16 @@ func installHooks(ctx context.Context, events chan<- action) error {
 		// Create the thread queue before another goroutine can post WM_QUIT.
 		var initial message
 		user.NewProc("PeekMessageW").Call(uintptr(unsafe.Pointer(&initial)), 0, 0, 0, 0)
-		queue := func(a action) {
+		getTickCount := kernel.NewProc("GetTickCount")
+		queue := func(a action, eventTick uint32) {
 			if a.Window == "" || a.PID == 0 {
 				return
 			}
-			a.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+			now := time.Now()
+			tick, _, _ := getTickCount.Call()
+			// Hook and WinEvent timestamps use the same wrapping millisecond clock.
+			a.firstObservedAt = now.Add(-time.Duration(uint32(tick)-eventTick) * time.Millisecond)
+			a.Timestamp = now.UTC().Format(time.RFC3339Nano)
 			bindOrigin(&a)
 			select {
 			case events <- a:
@@ -161,15 +166,15 @@ func installHooks(ctx context.Context, events chan<- action) error {
 					case 0x201:
 						a.Kind = "mouse.click"
 						a.Button = "left"
-						queue(a)
+						queue(a, r.Time)
 					case 0x204:
 						a.Kind = "mouse.context_menu"
 						a.Button = "right"
-						queue(a)
+						queue(a, r.Time)
 					case 0x207:
 						a.Kind = "mouse.click"
 						a.Button = "middle"
-						queue(a)
+						queue(a, r.Time)
 					case 0x20a, 0x20e:
 						a.Kind = "mouse.scroll"
 						a.Delta = int32(int16(r.Data >> 16))
@@ -177,7 +182,7 @@ func installHooks(ctx context.Context, events chan<- action) error {
 						if wparam == 0x20e {
 							a.ScrollAxis = "horizontal"
 						}
-						queue(a)
+						queue(a, r.Time)
 					}
 				}
 			}
@@ -199,7 +204,7 @@ func installHooks(ctx context.Context, events chan<- action) error {
 							}
 						}
 						window, pid := foregroundIdentity()
-						queue(action{Kind: "keyboard.keydown", Window: window, PID: pid, Key: key, KeyCode: safeCode, Count: 1, Modifiers: modifiers})
+						queue(action{Kind: "keyboard.keydown", Window: window, PID: pid, Key: key, KeyCode: safeCode, Count: 1, Modifiers: modifiers}, r.Time)
 					}
 				}
 			}
@@ -233,7 +238,7 @@ func installHooks(ctx context.Context, events chan<- action) error {
 			if event == 0x8005 {
 				kind = "focus.changed"
 			}
-			queue(action{Kind: kind, Window: window, PID: pid})
+			queue(action{Kind: kind, Window: window, PID: pid}, uint32(at))
 			return 0
 		})
 		setHook := user.NewProc("SetWindowsHookExW")

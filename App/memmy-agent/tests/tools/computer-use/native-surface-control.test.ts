@@ -241,15 +241,14 @@ it('keeps a live pointer action and its following observation on the same native
   ]);
 });
 
-it('posts Windows preview clicks to the target HWND without using the macOS-only SkyLight path', async () => {
-  const invoke = vi.fn(async (name: string, _args: Record<string, unknown>) => name === 'click' ? { content: [] } : frame(PNG_A));
+it.each([{ targetWindowId: 52 }, { targetPid: 20 }])('withholds Windows preview input without a complete binding: %j', async binding => {
+  const invoke = vi.fn();
   const handler = createNativeSurfaceActionHandler({
     managed: { invoke }, context: {} as any, timeout: 30, appName: 'Notepad', identity,
-    platform: 'win32', initialFrame: { url: `data:image/png;base64,${PNG_A}`, width: 1, height: 1 },
+    platform: 'win32', initialFrame: { url: '', width: 1, height: 1, ...binding },
   });
   await handler(click);
-  expect(invoke.mock.calls[1]?.[0]).toBe('click');
-  expect(invoke.mock.calls[1]?.[1]).toEqual({ app: 'Notepad', x: 0, y: 0, click_method: 'app_post' });
+  expect(invoke).not.toHaveBeenCalled();
 });
 
 it('binds Windows PiP clicks and reobservations to the same safe 64-bit HWND and token', async () => {
@@ -262,9 +261,23 @@ it('binds Windows PiP clicks and reobservations to the same safe 64-bit HWND and
     initialFrame: { url: `data:image/png;base64,${PNG_A}`, width: 1, height: 1, targetWindowId: hwnd, targetPid: 20 } });
   await handler({ ...click, targetWindowId: hwnd, frameMode: 'live', frameWidth: 1, frameHeight: 1 });
   expect(invoke.mock.calls.map(call => [call[0], call[1]])).toEqual([
-    ['get_app_state', { app: 'WPS', window_id: hwnd }],
-    ['click', { app: 'WPS', x: 0, y: 0, click_method: 'app_post', window_id: hwnd, observation_id: 'windows-observation' }],
-    ['get_app_state', { app: 'WPS', window_id: hwnd }],
+    ['get_app_state', { app: '20', window_id: hwnd }],
+    ['click', { app: '20', x: 0, y: 0, click_method: 'app_post', window_id: hwnd, observation_id: 'windows-observation' }],
+    ['get_app_state', { app: '20', window_id: hwnd }],
+  ]);
+});
+
+it('sends a Windows preview key to the observed PID and window', async () => {
+  const state = { ...frame(PNG_A), _meta: { memmyComputerUse: { pid: 20, targetWindowID: 52 } } };
+  const invoke = vi.fn(async (_name: string, _args: Record<string, unknown>) => state);
+  const handle = createNativeSurfaceActionHandler({ managed: { invoke }, context: {} as any, timeout: 30,
+    appName: '20', identity, platform: 'win32', initialFrame: {
+      url: `data:image/png;base64,${PNG_A}`, width: 1, height: 1, targetPid: 20, targetWindowId: 52 } });
+  await handle({ ...click, action: 'key', key: 'Enter' });
+  expect(invoke.mock.calls.map(([name, args]) => [name, args])).toEqual([
+    ['get_app_state', { app: '20', window_id: 52 }],
+    ['press_key', { app: '20', window_id: 52, key: 'Return' }],
+    ['get_app_state', { app: '20', window_id: 52 }],
   ]);
 });
 
@@ -366,15 +379,34 @@ it.each(['darwin', 'win32'] as const)('does not substitute another %s window aft
   expect(reveal).toHaveBeenCalledTimes(1);
 });
 
-it('sends a desktop preview wheel to the target window at the selected coordinate', async () => {
-  const invoke = vi.fn(async (name: string, _args: Record<string, unknown>) => name === 'scroll' ? { content: [] } : frame(PNG_A));
+it.each(['Notepad', '20'])('scrolls the original Windows window once after observation by %s', async appName => {
+  const state = { ...frame(PNG_A), _meta: { memmyComputerUse: { pid: 20, targetWindowID: 52 } } };
+  const invoke = vi.fn(async (name: string, args: Record<string, unknown>) => {
+    if (args.app !== '20' || args.window_id !== 52) return { isError: true, content: [] };
+    return name === 'get_app_state' ? state : { content: [] };
+  });
   const handler = createNativeSurfaceActionHandler({
-    managed: { invoke }, context: {} as any, timeout: 30, appName: 'Notepad', identity,
-    platform: 'win32', initialFrame: { url: `data:image/png;base64,${PNG_A}`, width: 1, height: 1 },
+    managed: { invoke }, context: {} as any, timeout: 30, appName, identity, platform: 'win32',
+    initialFrame: { url: `data:image/png;base64,${PNG_A}`, width: 1, height: 1, targetPid: 20, targetWindowId: 52 },
   });
   await handler({ ...click, action: 'scroll', deltaY: 120, frameMode: 'live', frameWidth: 1, frameHeight: 1 });
-  expect(invoke.mock.calls.map(call => call[0])).toEqual(['get_app_state', 'scroll', 'get_app_state']);
-  expect(invoke.mock.calls[1]?.[1]).toEqual({ app: 'Notepad', x: 0, y: 0, direction: 'down', pages: 1 });
+  expect(invoke.mock.calls).toMatchObject([
+    ['get_app_state', { app: '20', window_id: 52 }, 30, {}, undefined],
+    ['scroll', { app: '20', window_id: 52, x: 0, y: 0, direction: 'down', pages: 1 }, 30, {}, undefined],
+    ['get_app_state', { app: '20', window_id: 52 }, 30, {}, undefined],
+  ]);
+});
+
+it('withholds scrolling when the original Windows window closed and a sibling remains', async () => {
+  const invoke = vi.fn(async () => ({ isError: true, content: [], _meta: { memmyComputerUse: {
+    pid: 20, targetWindowUnavailable: true, requestedWindowID: 52, availableWindows: [{ windowID: 53 }],
+  } } }));
+  const handler = createNativeSurfaceActionHandler({
+    managed: { invoke }, context: {} as any, timeout: 30, appName: 'Notepad', identity, platform: 'win32',
+    initialFrame: { url: '', width: 1, height: 1, targetPid: 20, targetWindowId: 52 },
+  });
+  await handler({ ...click, action: 'scroll', deltaY: 120 });
+  expect(invoke.mock.calls).toEqual([['get_app_state', { app: '20', window_id: 52 }, 30, {}, undefined]]);
 });
 
 it('bounds a wheel burst while retaining its latest position and the following click order', async () => {

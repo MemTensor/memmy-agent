@@ -2,16 +2,17 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+
+export const recorderSource = fs.readFileSync(new URL(
+  "../../../../../native-computer-use/apps/OpenComputerUse/Sources/MemmyComputerHistoryKit/HistoryRecorder.swift", import.meta.url,
+), "utf8");
 
 /** Runs production Swift functions against synthetic AX/CG values, never an event tap. */
 export function nativePrivacyFixture(directory: string): Record<string, any> {
-  const source = fs.readFileSync(fileURLToPath(new URL(
-    "../../../../src/tools/computer-history/mac/human-recorder.swift", import.meta.url,
-  )), "utf8");
+  const source = recorderSource;
   const sourcePolicy = source.slice(source.indexOf("let separatelyAuthorizedSourceBundleIds:"), source.indexOf("func emit("));
   const classifier = source.slice(source.indexOf("let keyNames:"), source.indexOf("func characters("));
-  const weChatConsent = source.slice(source.indexOf("func excludesUnconsentedWeChat("), source.indexOf("func timestamp()"));
+  const weChatConsent = source.slice(source.indexOf("private let foregroundScopeLock"), source.indexOf("func timestamp()"));
   const focus = source.slice(source.indexOf("struct FocusSnapshot"), source.indexOf("func applicationEnvelope("));
   const resolver = source.slice(source.indexOf("func resolveTarget("), source.indexOf("func modifierList("));
   const callback = source.slice(source.indexOf("let callback:"), source.indexOf("// MARK: - Entry point"));
@@ -24,6 +25,7 @@ struct CGPoint { var x: Double; var y: Double }
 enum EventType { case leftMouseDown, rightMouseDown, leftMouseUp, keyDown, scrollWheel, tapDisabledByTimeout, tapDisabledByUserInput, other }
 enum EventField { case mouseEventClickState, keyboardEventKeycode }
 final class CGEvent {
+  let timestamp = DispatchTime.now().uptimeNanoseconds
   let location = CGPoint(x: 0, y: 0)
   let text: String
   init(_ text: String) { self.text = text }
@@ -43,7 +45,7 @@ let kAXWindowMovedNotification = "move"
 let kAXRoleAttribute = "role", kAXSubroleAttribute = "subrole"
 enum AXResult { case success }
 func AXUIElementGetPid(_ element: AXUIElement, _ pid: inout pid_t) -> AXResult { pid = 1; return .success }
-func emitSelectionChanged(_ element: AXUIElement) {}
+func emitSelectionChanged(_ element: AXUIElement, occurredAt: Date = Date()) {}
 func refreshFocusedElement(pid: pid_t) {}
 let axStateLock = NSLock()
 var observedPid: pid_t? = 1
@@ -80,11 +82,11 @@ func secureInputActive() -> Bool { false }
 func characters(from event: CGEvent) -> String { event.text }
 let enrichmentQueue = DispatchQueue(label: "native-privacy-fixture.enrichment")
 func enqueueEnrichment(key: String? = nil, _ work: @escaping () -> Void) { enrichmentQueue.async(execute: work) }
-func requestScrollSample(application: [String: Any]) {}
+func requestScrollSample(application: [String: Any], occurredAt: Date = Date()) {}
 var eventTap: Int? = nil
-var dragOrigin: (point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
+var dragOrigin: (occurredAt: Date, point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
 var emitted: [[String: Any]] = []
-func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
   var value = extra; value["kind"] = kind; emitted.append(value)
 }
 let currentFixtureWindow = AXUIElement("Current window", "AXWindow")
@@ -101,6 +103,8 @@ var fixtureLines: [String] = []
 func axTreeLines(window: AXUIElement) -> [String] { fixtureLines }
 ${sourcePolicy}
 ${classifier}
+let emitLock = NSLock()
+let historyNativeSessionId = "fixture"
 ${weChatConsent}
 ${focus}
 ${resolver}

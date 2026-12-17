@@ -3,12 +3,15 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import Darwin
 
 let emitLock = NSLock()
 // The product runs this recorder inside Memmy Computer Use.app. The CLI keeps
 // stdout output for source builds and standalone diagnostics.
 var historyEventSink: ((String) -> Void)?
 var historySessionId: UInt64 = 0
+var historyNativeSessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+var historyNativeSequence: UInt64 = 0
 
 let separatelyAuthorizedSourceBundleIds: Set<String> = ["com.tencent.xinwechat", "com.tencent.wechat"]
 
@@ -17,13 +20,17 @@ func isSeparatelyAuthorizedSource(_ application: [String: Any]) -> Bool {
 }
 
 func emit(_ payload: [String: Any], expectedSession: UInt64? = nil) {
-  guard JSONSerialization.isValidJSONObject(payload),
-        let data = try? JSONSerialization.data(withJSONObject: payload),
-        let line = String(data: data, encoding: .utf8)
-  else { return }
   emitLock.lock()
   defer { emitLock.unlock() }
   if let expectedSession, expectedSession != historySessionId { return }
+  var ordered = payload
+  ordered["nativeSessionId"] = historyNativeSessionId
+  ordered["nativeSequence"] = historyNativeSequence + 1
+  guard JSONSerialization.isValidJSONObject(ordered),
+        let data = try? JSONSerialization.data(withJSONObject: ordered),
+        let line = String(data: data, encoding: .utf8)
+  else { return }
+  historyNativeSequence += 1
   if let historyEventSink {
     historyEventSink(line)
   } else {
@@ -43,12 +50,64 @@ func applicationPayload(_ application: NSRunningApplication? = NSWorkspace.share
   ]
 }
 
-// Both the window observer and the database reader use this one consent file.
-// When it is absent or invalid, stop before querying AX or keyboard focus.
+// Host controls select a subscriber. Teach also needs the matching live manifest
+// written by the Host after recording preflight has completed.
+private let foregroundScopeLock = NSLock()
+private var sharedHistorySubscriber = true
+private var teachForegroundSession = ""
+
+public func setHistoryForegroundScope(history: Bool, teach: String) {
+  foregroundScopeLock.lock()
+  sharedHistorySubscriber = history
+  teachForegroundSession = UUID(uuidString: teach)?.uuidString.lowercased() == teach ? teach : ""
+  foregroundScopeLock.unlock()
+}
+
+private func activeTeachManifest(_ id: String) -> Bool {
+  guard !id.isEmpty else { return false }
+  let fm = FileManager.default
+  let home = fm.homeDirectoryForCurrentUser
+  emitLock.lock()
+  let nonce = historyNativeSessionId
+  emitLock.unlock()
+  let binding = home.appendingPathComponent(".memmy/computer-history/foreground-streams/\(nonce)")
+  guard let raw = privateForegroundFile(binding, limit: 8192),
+        let directory = String(data: raw, encoding: .utf8), directory.hasPrefix("/") else { return false }
+  let folder = URL(fileURLWithPath: directory)
+  guard folder.lastPathComponent == id,
+        let data = privateForegroundFile(folder.appendingPathComponent("session.json"), limit: 200_000),
+        let session = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+  return session["id"] as? String == id && session["pluginId"] as? String == "teach-mode"
+    && session["state"] as? String == "recording" && session["endedAt"] is NSNull
+}
+
+private func privateForegroundFile(_ file: URL, limit: Int) -> Data? {
+  let fm = FileManager.default
+  guard let attrs = try? fm.attributesOfItem(atPath: file.path),
+        attrs[.type] as? FileAttributeType == .typeRegular,
+        (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+        let mode = attrs[.posixPermissions] as? NSNumber, mode.intValue & 0o077 == 0,
+        let bytes = attrs[.size] as? NSNumber, bytes.intValue <= limit,
+        (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return nil }
+  return try? Data(contentsOf: file)
+}
+
+private func weChatRecipients() -> [String: String] {
+  foregroundScopeLock.lock()
+  let history = sharedHistorySubscriber, teach = teachForegroundSession
+  foregroundScopeLock.unlock()
+  var recipients: [String: String] = [:]
+  if activeTeachManifest(teach) { recipients["weChatTeachSession"] = teach }
+  if history, let consent = historyWeChatConsent() { recipients["weChatHistoryConsent"] = consent }
+  return recipients
+}
+
 func excludesUnconsentedWeChat(_ application: [String: Any]) -> Bool {
-  guard let bundleId = application["bundleId"] as? String,
-        separatelyAuthorizedSourceBundleIds.contains(bundleId.lowercased())
-  else { return false }
+  guard let id = application["bundleId"] as? String, separatelyAuthorizedSourceBundleIds.contains(id.lowercased()) else { return false }
+  return weChatRecipients().isEmpty
+}
+
+private func historyWeChatConsent() -> String? {
   let file = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent(".memmy/computer-history/wechat/consent.json")
   guard (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
@@ -59,14 +118,20 @@ func excludesUnconsentedWeChat(_ application: [String: Any]) -> Bool {
         let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         state["version"] as? Int == 1,
         state["enabled"] as? Bool == true,
-        state["consentId"] as? String != nil,
+        let consentId = state["consentId"] as? String, !consentId.isEmpty,
         state["consentedAt"] as? String != nil
-  else { return true }
-  return false
+  else { return nil }
+  return consentId
 }
 
 func timestamp() -> String {
-  ISO8601DateFormatter().string(from: Date())
+  timestampAt(Date())
+}
+
+func timestampAt(_ date: Date) -> String {
+  let formatter = ISO8601DateFormatter()
+  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+  return formatter.string(from: date)
 }
 
 // Diagnostics never carry an app, title, URL, text, or a window identity.
@@ -74,6 +139,7 @@ func timestamp() -> String {
 let diagnosticLock = NSLock()
 var diagnosticLastAt: [String: Date] = [:]
 var diagnosticCounts: [String: Int] = [:]
+var diagnosticPendingAt: [String: Date] = [:]
 let diagnosticQueue = DispatchQueue(label: "human-recorder.diagnostics")
 var pendingDiagnostics: [String: (payload: [String: Any], session: UInt64)] = [:]
 var pendingDiagnosticOrder: [String] = []
@@ -122,11 +188,15 @@ func emitRecorderDiagnostic(code: String, count: Int? = nil, minimumInterval: Ti
   if let expected, expected != recorderSession() { return }
   let now = Date()
   diagnosticLock.lock()
-  if let count { diagnosticCounts[code, default: 0] += count }
+  if let count {
+    diagnosticCounts[code, default: 0] += count
+    diagnosticPendingAt[code] = now
+  }
   if let last = diagnosticLastAt[code], now.timeIntervalSince(last) < minimumInterval {
     diagnosticLock.unlock(); return
   }
   let accumulated = diagnosticCounts.removeValue(forKey: code)
+  diagnosticPendingAt.removeValue(forKey: code)
   diagnosticLastAt[code] = now
   diagnosticLock.unlock()
   var payload: [String: Any] = ["type": "recorder.diagnostic", "timestamp": timestamp(), "code": code]
@@ -135,6 +205,25 @@ func emitRecorderDiagnostic(code: String, count: Int? = nil, minimumInterval: Ti
   // A stalled output sink must not stall the input tap's overflow path. Only
   // one pending content-free payload per diagnostic code is retained.
   queueRecorderDiagnostic(payload, session: session)
+}
+
+// Throttled faults must not remain hidden behind a successful checkpoint.
+// Original observation times preserve the Host's readiness ordering. Pending
+// faults also mark this boundary conservatively partial, including counts
+// that could straddle its timestamp cutoff.
+func flushCheckpointDiagnostics(session: UInt64) -> [String] {
+  diagnosticLock.lock()
+  let counts = diagnosticCounts, times = diagnosticPendingAt
+  let faults: Set<String> = ["observer_unavailable", "observer_notifications_unavailable", "ax_snapshot_budget_exceeded",
+    "enrichment_backlog", "privacy_unknown", "input_monitoring_unavailable"]
+  let waiting = pendingDiagnostics.keys.filter { faults.contains($0) }
+  diagnosticCounts.removeAll(); diagnosticPendingAt.removeAll()
+  diagnosticLock.unlock()
+  for (code, count) in counts {
+    queueRecorderDiagnostic(["type": "recorder.diagnostic", "timestamp": timestampAt(times[code] ?? Date()),
+      "code": code, "count": count], session: session)
+  }
+  return Set(Array(counts.keys) + waiting).sorted()
 }
 
 // AX calls have an individual timeout, but a tree of individually slow calls
@@ -529,7 +618,7 @@ let enrichmentQueueKey = DispatchSpecificKey<Bool>()
 // MARK: - Bounded enrichment scheduling
 
 final class HistoryEnrichmentScheduler {
-  private struct Work { let key: String?; let run: () -> Void }
+  private struct Work { let key: String?; let barrier: Bool; let run: () -> Void }
   private let lock = NSLock()
   private let queue: DispatchQueue
   private let limit: Int
@@ -545,8 +634,9 @@ final class HistoryEnrichmentScheduler {
     lock.lock()
     // Replace a queued sampling job with its newest state. Input jobs have no
     // key and preserve their order, including mouse-down/up drag endpoints.
-    if let key, let index = pending.firstIndex(where: { $0.key == key }) {
-      pending[index] = Work(key: key, run: run)
+    let afterBarrier = (pending.lastIndex(where: { $0.barrier }) ?? -1) + 1
+    if let key, let index = pending.indices.dropFirst(afterBarrier).first(where: { pending[$0].key == key }) {
+      pending[index] = Work(key: key, barrier: false, run: run)
       lock.unlock(); return
     }
     var dropped = false
@@ -557,7 +647,7 @@ final class HistoryEnrichmentScheduler {
         lock.unlock(); overflow(); return
       }
     }
-    pending.append(Work(key: key, run: run))
+    pending.append(Work(key: key, barrier: false, run: run))
     let start = !draining
     draining = true
     lock.unlock()
@@ -567,6 +657,19 @@ final class HistoryEnrichmentScheduler {
 
   func cancelPending() {
     lock.lock(); pending.removeAll(); lock.unlock()
+  }
+
+  // Control markers cannot be dropped or replaced by sampling coalescence.
+  // The caller also bounds outstanding requests to sixteen.
+  func checkpoint(_ run: @escaping () -> Void) -> Bool {
+    lock.lock()
+    guard pending.filter({ $0.barrier }).count < 16 else { lock.unlock(); return false }
+    pending.append(Work(key: nil, barrier: true, run: run))
+    let start = !draining
+    draining = true
+    lock.unlock()
+    if start { queue.async { self.drain() } }
+    return true
   }
 
   private func drain() {
@@ -608,35 +711,82 @@ func enqueueEnrichment(key: String? = nil, _ capture: @escaping () -> Void) {
 let privateWindowTitleMarkers = [
   "(incognito)", "(private)", "(inprivate)", "(无痕)", "（无痕）", "无痕模式",
   "无痕浏览", "隐私浏览", "私密浏览", "(シークレット", "シークレット モード",
-  "(プライベート", "private browsing", "private browsing", "navegação privada",
+  "(プライベート", "private browsing", "[private]", "navegação privada",
   "navigation privée", "navigazione privata", "navegación privada", "inkognito",
-  "incognito", "inprivate", "anonym", "privat", "privé", "privado", "prywat",
+  "incognito", "inprivate", "privates fenster", "navigation privata", "privatus",
+  "privé", "privado", "prywat",
   "privatno", "gizli", "súkrom", "частн", "инкогнито", "приват", "приватний",
   "개인정보 보호", "시크릿", "プライベート",
 ]
+let privateWindowTitleStems = ["anonym", "privat"]
 
 func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: Bool = false) -> Bool? {
   guard pageDetected || browserBundleIds.contains(bundleId) else { return false }
-  if let title = accessibilityString(window, kAXTitleAttribute as CFString),
-     privateWindowTitleMarkers.contains(where: { title.lowercased().contains($0.lowercased()) }) { return true }
+  // Read the actual suffix, never the end of the 240-character display preview.
+  // Chromium reuses the same profile button in normal, guest and private windows.
+  var rawTitle: CFTypeRef?
+  guard copyAXAttribute(window, kAXTitleAttribute as CFString, &rawTitle) == .success,
+        let title = rawTitle as? String, !title.isEmpty else { return nil }
+  let markerText = title.prefix(240).lowercased()
+  if privateWindowTitleMarkers.contains(where: { markerText.contains($0) }) { return true }
+
+  // Native macOS AX views verified together on Chrome and Edge 159. A page
+  // title, a user-chosen profile name or a single view ID cannot attest mode.
+  let views: (suffix: String, address: String, profile: String)?
+  switch bundleId {
+  case "com.google.Chrome": views = (" - Google Chrome", "view_1012", "view_1018")
+  case "com.microsoft.edgemac": views = (" - Microsoft Edge", "view_1017", "view_1009")
+  default:
+    views = nil
+  }
+  // A normal Chrome/Edge suffix puts "Private Cloud" or "Anonymous Survey"
+  // in the page title. Still require the native toolbar evidence below.
+  let hasNormalSuffix = views.map { title.hasSuffix($0.suffix) } ?? false
+  if !hasNormalSuffix && privateWindowTitleStems.contains(where: { markerText.contains($0) }) { return true }
+  if let views, !hasNormalSuffix {
+    // Only the browser's mode suffix identifies a guest. The page title can
+    // contain the same word, e.g. "Calendar (Guest) - Google Chrome".
+    let modes = [" (Guest)", "（访客）", "（訪客）", " (来宾)", " (來賓)", " (Incognito)", " (InPrivate)", "（无痕）"]
+    return modes.contains(where: { title.hasSuffix(views.suffix + $0) }) ? true : nil
+  }
 
   let chromiumProfileBrowsers: Set<String> = [
     "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev",
     "com.google.Chrome.canary", "org.chromium.Chromium",
   ]
-  let privateControlNames = ["incognito", "inprivate", "无痕", "无痕模式", "无痕浏览", "隐私浏览", "私密浏览", "private browsing", "シークレット", "シークレット モード"]
+  let privateControlNames = [
+    "incognito", "inprivate", "无痕", "无痕模式", "无痕浏览", "隐私浏览", "私密浏览", "private browsing",
+    "シークレット", "シークレット モード", "inprivate 浏览",
+  ]
+  let guestProfiles: Set<String> = ["guest", "guest profile", "访客", "訪客", "来宾", "來賓", "来宾个人资料", "來賓個人資料"]
   let addressNames: Set<String> = ["地址和搜索栏", "address and search bar", "網址和搜尋列", "地址與搜尋列"]
   let excludedRoles: Set<String> = ["AXWebArea", "AXList", "AXOutline", "AXTable", "AXMenu", "AXRadioButton"]
   var queue: [(AXUIElement, Int, AXUIElement?)] = [(window, 0, nil)]
   var visited = 0
-  // Attribute observations are grouped by the actual AXToolbar identity. A
-  // bookmark named You cannot authorize its window because its toolbar has
-  // no browser address/search control. Never infer provenance from its name.
-  var toolbars: [AXUIElement] = []
-  var toolbarAddress: [Bool] = []
-  var toolbarNormal: [Bool] = []
-  var toolbarPrivate: [Bool] = []
-  var toolbarComplete: [Bool] = []
+  // Only an explicitly unsupported attribute is evidence of an older
+  // toolbar. Timeouts, missing values and conflicting IDs cannot authorize it.
+  enum ViewID: Equatable { case unsupported, invalid, value(String) }
+  func viewID(_ element: AXUIElement) -> ViewID {
+    var raw: CFTypeRef?
+    switch copyAXAttribute(element, "AXDOMIdentifier" as CFString, &raw) {
+    case .attributeUnsupported: return .unsupported
+    case .success:
+      if let id = raw as? String, !id.isEmpty { return .value(id) }
+      return .invalid
+    default: return .invalid
+    }
+  }
+  // Address and profile evidence must belong to the same native toolbar.
+  struct Toolbar {
+    let element: AXUIElement
+    let id: ViewID
+    var address = false
+    var matchedAddress = false
+    var matchedProfile = false
+    var privateMode = false
+    var complete = true
+  }
+  var toolbars: [Toolbar] = []
   let deadline = Date().addingTimeInterval(0.15)
   while !queue.isEmpty && visited < 120 && Date() < deadline {
     let (current, queuedDepth, enclosingToolbar) = queue.removeFirst()
@@ -645,7 +795,7 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
     AXUIElementSetMessagingTimeout(current, 0.03)
     guard let role = accessibilityString(current, kAXRoleAttribute as CFString) else {
       if let toolbar = enclosingToolbar,
-         let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+         let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
       continue
     }
     // Website controls, page/user lists and tab labels are never mode evidence.
@@ -653,14 +803,12 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
     var toolbar = enclosingToolbar
     if role == "AXToolbar" {
       toolbar = current
-      toolbars.append(current)
-      toolbarAddress.append(false); toolbarNormal.append(false); toolbarPrivate.append(false)
-      toolbarComplete.append(true)
+      toolbars.append(Toolbar(element: current, id: views == nil ? .unsupported : viewID(current)))
       // Completeness belongs to this native toolbar, independently of the
       // window's page, bookmarks, or other chrome branches.
       depth = 0
     }
-    if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) {
+    if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) {
       // Structural nodes need no labels. Avoid spending the small native AX
       // budget on unrelated groups before the address/profile controls.
       let labels = ["AXTextField", "AXComboBox", "AXButton"].contains(role)
@@ -668,15 +816,34 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
             accessibilityString(current, $0 as CFString)?.lowercased()
           } : []
       if ["AXTextField", "AXComboBox"].contains(role),
-         labels.contains(where: { addressNames.contains($0) }) { toolbarAddress[index] = true }
+         labels.contains(where: { addressNames.contains($0) }) {
+        toolbars[index].address = true
+        if let views {
+          let id = viewID(current)
+          toolbars[index].matchedAddress = toolbars[index].id == .value("view_1000")
+            ? id == .value(views.address) : toolbars[index].id == .unsupported && id == .unsupported
+        } else {
+          toolbars[index].matchedAddress = true
+        }
+      }
       if role == "AXButton" {
         if labels.contains(where: { label in privateControlNames.contains(where: { marker in
           label == marker || label.hasPrefix(marker + " (") || label.hasPrefix(marker + "（")
-        }) }) { toolbarPrivate[index] = true }
-        // Only verified Chrome native profile labels are positive normal-mode
-        // evidence. Named/custom profiles remain unknown rather than guessing.
-        if chromiumProfileBrowsers.contains(bundleId), labels.contains(where: { $0 == "您" || $0 == "you" }) {
-          toolbarNormal[index] = true
+        }) }) { toolbars[index].privateMode = true }
+        let isDefault = chromiumProfileBrowsers.contains(bundleId) && labels.contains { $0 == "您" || $0 == "you" }
+        if let views, depth == 1 {
+          let id = viewID(current)
+          if toolbars[index].id == .value("view_1000"), id == .value(views.profile) {
+            if labels.contains(where: guestProfiles.contains) { toolbars[index].privateMode = true }
+            toolbars[index].matchedProfile = !labels.isEmpty
+              && accessibilityString(current, "AXPopupValue" as CFString) == "menu"
+          } else if toolbars[index].id == .unsupported {
+            if id != .unsupported { toolbars[index].complete = false }
+            if labels.contains(where: guestProfiles.contains) { toolbars[index].privateMode = true }
+            if isDefault { toolbars[index].matchedProfile = true }
+          }
+        } else if views == nil, isDefault {
+          toolbars[index].matchedProfile = true
         }
       }
     }
@@ -684,16 +851,16 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
     let result = copyAXAttribute(current, kAXChildrenAttribute as CFString, &childrenRef)
     if result == .attributeUnsupported || result == .noValue { continue }
     guard result == .success, let children = childrenRef as? [AXUIElement] else {
-      if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+      if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
       continue
     }
     if depth >= 6 {
       if !children.isEmpty, let toolbar,
-         let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+         let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
       continue
     }
     if children.count > 24, let toolbar,
-       let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+       let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
     let next = children.prefix(24).map { ($0, depth + 1, toolbar) }
     // Finish the actual toolbar before visiting another window branch. A
     // slow unrelated AX node cannot invalidate an already verified toolbar.
@@ -702,15 +869,11 @@ func frontWindowIsPrivate(window: AXUIElement, bundleId: String, pageDetected: B
   }
   // A deadline/node limit during this toolbar's scan still fails closed.
   for (_, _, toolbar) in queue {
-    if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0, toolbar) }) { toolbarComplete[index] = false }
+    if let toolbar, let index = toolbars.firstIndex(where: { CFEqual($0.element, toolbar) }) { toolbars[index].complete = false }
   }
-  for index in toolbars.indices where toolbarAddress[index] && toolbarPrivate[index] { return true }
-  // SafariWindow?IsSecure alone does not establish browsing mode. Safari and
-  // unsupported/custom-profile windows stay unknown until a normal-mode
-  // signal can be verified. An incomplete candidate-toolbar scan cannot
-  // authorize normal capture.
-  let normalProfile = toolbars.indices.contains {
-    toolbarAddress[$0] && toolbarNormal[$0] && toolbarComplete[$0]
+  if toolbars.contains(where: { $0.address && $0.privateMode }) { return true }
+  let normalProfile = toolbars.contains {
+    $0.complete && $0.matchedAddress && $0.matchedProfile
   }
   return normalProfile ? false : nil
 }
@@ -756,12 +919,14 @@ func applicationEnvelope(_ application: [String: Any]? = nil) -> [String: Any] {
   return payload
 }
 
-func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
+func emitEvent(kind: String, occurredAt: Date = Date(), application: [String: Any]? = nil, expectedWindow: AXUIElement? = nil, expectedUrl: String? = nil, extra: [String: Any]) {
   emitLock.lock()
   let session = (Thread.current.threadDictionary[historyWorkSessionKey] as? NSNumber)?.uint64Value ?? historySessionId
   emitLock.unlock()
   let source = application ?? applicationPayload()
-  guard !excludesUnconsentedWeChat(source) else { return }
+  let isWeChat = separatelyAuthorizedSourceBundleIds.contains((source["bundleId"] as? String ?? "").lowercased())
+  let recipients = isWeChat ? weChatRecipients() : [:]
+  guard !isWeChat || !recipients.isEmpty else { return }
   let at = timestamp()
   let capture = {
     guard !excludesUnconsentedWeChat(source) else { return }
@@ -782,7 +947,7 @@ func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: 
             window["url"] as? String == expectedUrl else { return }
     }
     var payload: [String: Any] = [
-      "kind": kind, "id": nextEventId(), "timestamp": at,
+      "kind": kind, "id": nextEventId(), "timestamp": at, "occurredAtMs": Int64(occurredAt.timeIntervalSince1970 * 1000),
       "app": applicationEnvelope(source), "window": window,
     ]
     // Read the URL from this event's actual window, including same-tab
@@ -816,6 +981,12 @@ func emitEvent(kind: String, application: [String: Any]? = nil, expectedWindow: 
           latest.payload["privateBrowsingUnknown"] as? Bool != true else {
       resetAXSamplingCache()
       return
+    }
+    if isWeChat {
+      let current = weChatRecipients()
+      let allowed = recipients.filter { current[$0.key] == $0.value }
+      guard !allowed.isEmpty else { return }
+      for (key, value) in allowed { payload[key] = value }
     }
     emit(payload, expectedSession: session)
   }
@@ -870,6 +1041,8 @@ func currentWindow(pid: pid_t, bundleId: String) -> (payload: [String: Any], ele
 }
 
 func refreshFocusedElement(pid: pid_t) {
+  let foreground = applicationPayload()
+  guard foreground["pid"] as? pid_t == pid, !excludesUnconsentedWeChat(foreground) else { return }
   let app = AXUIElementCreateApplication(pid)
   AXUIElementSetMessagingTimeout(app, 0.2)
   var ref: CFTypeRef?
@@ -890,7 +1063,7 @@ func refreshFocusedElement(pid: pid_t) {
 
 // Selected text is the single highest-volume semantic signal: it reports what
 // the user is actually reading or editing without any coordinate involved.
-func emitSelectionChanged(_ element: AXUIElement) {
+func emitSelectionChanged(_ element: AXUIElement, occurredAt: Date = Date()) {
   let application = applicationPayload()
   enqueueEnrichment {
     guard !secureInputActive(), !excludesUnconsentedWeChat(application),
@@ -931,7 +1104,7 @@ func emitSelectionChanged(_ element: AXUIElement) {
     if target.isEmpty { target = ["role": "AXUnknown"] }
     selection["target"] = target
     guard latest.payload["url"] as? String == context.payload["url"] as? String else { return }
-    emitEvent(kind: "selection.changed", application: application, expectedWindow: window,
+    emitEvent(kind: "selection.changed", occurredAt: occurredAt, application: application, expectedWindow: window,
       expectedUrl: context.payload["url"] as? String, extra: ["selection": selection])
   }
 }
@@ -1020,6 +1193,7 @@ func axSnapshot(window: AXUIElement, windowKey: String, deduplicate: Bool = fals
 }
 
 let axObserverCallback: AXObserverCallback = { _, element, notification, _ in
+  let occurredAt = Date()
   guard !excludesUnconsentedWeChat(applicationPayload()) else { return }
   let name = notification as String
   switch name {
@@ -1033,7 +1207,7 @@ let axObserverCallback: AXObserverCallback = { _, element, notification, _ in
     focusedElementGeneration &+= 1
     axStateLock.unlock()
   case kAXSelectedTextChangedNotification:
-    emitSelectionChanged(element)
+    emitSelectionChanged(element, occurredAt: occurredAt)
   case kAXValueChangedNotification:
     // Only the foreground focused control may trigger a fresh window snapshot.
     // Background controls and password fields cannot cause their contents to
@@ -1050,7 +1224,7 @@ let axObserverCallback: AXObserverCallback = { _, element, notification, _ in
             focusSnapshotIsCurrent(focus, pid: pid),
             accessibilityString(element, kAXRoleAttribute as CFString) != "AXSecureTextField",
             accessibilityString(element, kAXSubroleAttribute as CFString) != "AXSecureTextField" else { return }
-      emitEvent(kind: "accessibility.changed", extra: [:])
+      emitEvent(kind: "accessibility.changed", occurredAt: occurredAt, extra: [:])
     }
   case kAXFocusedWindowChangedNotification, kAXWindowMovedNotification:
     var pid: pid_t = 0
@@ -1063,7 +1237,7 @@ let axObserverCallback: AXObserverCallback = { _, element, notification, _ in
     if name == kAXFocusedWindowChangedNotification {
       enqueueEnrichment(key: "focus-refresh") { refreshFocusedElement(pid: pid) }
     }
-    emitEvent(kind: "window.changed", extra: [:])
+    emitEvent(kind: "window.changed", occurredAt: occurredAt, extra: [:])
   default:
     break
   }
@@ -1185,7 +1359,7 @@ let eventMask = (1 << CGEventType.leftMouseDown.rawValue)
 
 var eventTap: CFMachPort?
 // Read and written only on enrichmentQueue, in the order tap events arrive.
-var dragOrigin: (point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
+var dragOrigin: (occurredAt: Date, point: CGPoint, target: [String: Any], pid: pid_t, window: AXUIElement, url: String?)?
 
 // Mouse targets come from the event position. A previously focused editor can
 // remain focused while a button or another non-focusable control is clicked.
@@ -1206,7 +1380,7 @@ func modifierList(_ event: CGEvent) -> [String] {
 let samplingLock = NSLock()
 var lastScrollSampleAt: Date?
 
-func requestScrollSample(application: [String: Any]) {
+func requestScrollSample(application: [String: Any], occurredAt: Date = Date()) {
   let now = Date()
   samplingLock.lock()
   if let last = lastScrollSampleAt, now.timeIntervalSince(last) < 0.5 {
@@ -1214,10 +1388,14 @@ func requestScrollSample(application: [String: Any]) {
   }
   lastScrollSampleAt = now
   samplingLock.unlock()
-  emitEvent(kind: "sampling.changed", application: application, extra: [:])
+  emitEvent(kind: "sampling.changed", occurredAt: occurredAt, application: application, extra: [:])
 }
 
 let callback: CGEventTapCallBack = { _, type, event, _ in
+  // CGEvent timestamps are nanoseconds since boot. Preserve the input time
+  // across callback delivery and the subsequent accessibility enrichment.
+  let deliveryAge = ProcessInfo.processInfo.systemUptime - Double(event.timestamp) / 1_000_000_000
+  let occurredAt = event.timestamp > 0 && deliveryAge >= 0 ? Date(timeIntervalSinceNow: -deliveryAge) : Date.distantPast
   // WeChat has a separate message-source consent flow. Do not enrich its
   // keyboard or pointer events through the general screen recorder.
   if isSeparatelyAuthorizedSource(applicationPayload()) { return Unmanaged.passUnretained(event) }
@@ -1239,13 +1417,14 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
          context.payload["privateBrowsing"] as? Bool != true,
          context.payload["privateBrowsingUnknown"] as? Bool != true {
         target = resolveTarget(at: point, pid: pid, window: window)
-        if type == .leftMouseDown { dragOrigin = (point, target, pid, window, context.payload["url"] as? String) }
+        if type == .leftMouseDown { dragOrigin = (occurredAt, point, target, pid, window, context.payload["url"] as? String) }
       } else if type == .leftMouseDown { dragOrigin = nil }
       if target.isEmpty { target = ["role": "AXUnknown"] }
       var mouse: [String: Any] = ["button": button, "clickCount": clickCount, "target": target]
       if !modifiers.isEmpty { mouse["modifiers"] = modifiers }
       emitEvent(
         kind: type == .rightMouseDown ? "mouse.context_menu" : "mouse.click",
+        occurredAt: occurredAt,
         application: application,
         expectedWindow: context.element,
         expectedUrl: context.payload["url"] as? String,
@@ -1275,10 +1454,11 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
       if destination.isEmpty { destination = ["role": "AXUnknown"] }
       emitEvent(
         kind: "mouse.drag",
+        occurredAt: origin.occurredAt,
         application: application,
         expectedWindow: context.element,
         expectedUrl: context.payload["url"] as? String,
-        extra: ["mouse": ["origin": ["element": origin.target], "destination": ["element": destination]]]
+        extra: ["completedAtMs": Int64(occurredAt.timeIntervalSince1970 * 1000), "mouse": ["origin": ["element": origin.target], "destination": ["element": destination]]]
       )
     }
   case .keyDown:
@@ -1314,13 +1494,13 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
             var keyboard = classified["keyboard"] as? [String: Any]
       else { return }
       keyboard["target"] = target
-      emitEvent(kind: kind, application: application, expectedWindow: context.element,
+      emitEvent(kind: kind, occurredAt: occurredAt, application: application, expectedWindow: context.element,
         expectedUrl: context.payload["url"] as? String, extra: ["keyboard": keyboard])
     }
   case .tapDisabledByTimeout, .tapDisabledByUserInput:
     if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
   case .scrollWheel:
-    requestScrollSample(application: applicationPayload())
+    requestScrollSample(application: applicationPayload(), occurredAt: occurredAt)
   default:
     break
   }
@@ -1333,15 +1513,16 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
 
 var historyRunLoopSource: CFRunLoopSource?
 var historyWorkspaceObserver: NSObjectProtocol?
+var historyRecording = false
 var historySamplingTimer: Timer?
 var inputMonitoringWasReady: Bool?
 
 func historySamplingTick(expectedSession: UInt64? = nil) {
   if let expectedSession {
-    guard eventTap != nil, recorderSession() == expectedSession else { return }
+    guard historyRecording, recorderSession() == expectedSession else { return }
   }
   emitRecorderDiagnostic(code: "heartbeat")
-  let inputMonitoring = CGPreflightListenEventAccess()
+  let inputMonitoring = eventTap != nil && CGPreflightListenEventAccess()
   if inputMonitoring {
     if inputMonitoringWasReady != true { emitRecorderDiagnostic(code: "input_monitoring_ready", minimumInterval: 0) }
   } else {
@@ -1359,33 +1540,33 @@ func historySamplingTick(expectedSession: UInt64? = nil) {
   emitEvent(kind: "sampling.changed", application: application, extra: [:])
 }
 
-public func startHistoryRecorder(output: @escaping (String) -> Void) throws {
-  guard eventTap == nil else { throw NSError(domain: "MemmyComputerHistory", code: 1,
+public func startHistoryRecorder(shared: Bool = false, output: @escaping (String) -> Void) throws {
+  guard !historyRecording else { throw NSError(domain: "MemmyComputerHistory", code: 1,
     userInfo: [NSLocalizedDescriptionKey: "Computer History is already recording."]) }
-  guard CGPreflightListenEventAccess() else {
-    throw NSError(domain: "MemmyComputerHistory", code: 2,
-      userInfo: [NSLocalizedDescriptionKey: "Input Monitoring permission is required for Memmy Computer Use."])
-  }
+  setHistoryForegroundScope(history: !shared, teach: "")
   enrichmentQueue.setSpecific(key: enrichmentQueueKey, value: true)
-  guard let tap = CGEvent.tapCreate(
+  // Input events enrich History; AX notifications and sampling work without them.
+  let tap = CGPreflightListenEventAccess() ? CGEvent.tapCreate(
     tap: .cgSessionEventTap,
     place: .headInsertEventTap,
     options: .listenOnly,
     eventsOfInterest: CGEventMask(eventMask),
     callback: callback,
     userInfo: nil
-  ) else {
-    throw NSError(domain: "MemmyComputerHistory", code: 2,
-      userInfo: [NSLocalizedDescriptionKey: "Unable to create the event tap. Grant Input Monitoring to Memmy Computer Use and restart it."])
-  }
+  ) : nil
+  historyRecording = true
   emitLock.lock()
   historySessionId &+= 1
+  historyNativeSessionId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+  historyNativeSequence = 0
   historyEventSink = output
+  let nonce = historyNativeSessionId
   emitLock.unlock()
+  if shared { emit(["kind": "foreground.challenge", "nonce": nonce]) }
   enrichmentScheduler.cancelPending()
   inputMonitoringWasReady = nil
   diagnosticLock.lock()
-  diagnosticLastAt.removeAll(); diagnosticCounts.removeAll()
+  diagnosticLastAt.removeAll(); diagnosticCounts.removeAll(); diagnosticPendingAt.removeAll()
   pendingDiagnostics.removeAll(); pendingDiagnosticOrder.removeAll()
   diagnosticLock.unlock()
   samplingLock.lock(); lastScrollSampleAt = nil; samplingLock.unlock()
@@ -1400,10 +1581,12 @@ public func startHistoryRecorder(output: @escaping (String) -> Void) throws {
     if !isSeparatelyAuthorizedSource(payload), let pid = payload["pid"] as? pid_t { observeApplication(pid: pid) }
     emitEvent(kind: "window.changed", application: payload, extra: [:])
   }
-  let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-  historyRunLoopSource = source
-  CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-  CGEvent.tapEnable(tap: tap, enable: true)
+  if let tap {
+    let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+    historyRunLoopSource = source
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    CGEvent.tapEnable(tap: tap, enable: true)
+  }
   if !isSeparatelyAuthorizedSource(applicationPayload()), let pid = applicationPayload()["pid"] as? pid_t {
     observeApplication(pid: pid)
   }
@@ -1416,11 +1599,12 @@ public func startHistoryRecorder(output: @escaping (String) -> Void) throws {
 }
 
 public func stopHistoryRecorder() {
-  guard let tap = eventTap else { return }
+  guard historyRecording else { return }
+  historyRecording = false
   historySamplingTimer?.invalidate(); historySamplingTimer = nil
   inputMonitoringWasReady = nil
   enrichmentScheduler.cancelPending()
-  CGEvent.tapEnable(tap: tap, enable: false)
+  if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: false) }
   if let source = historyRunLoopSource {
     CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
     historyRunLoopSource = nil
@@ -1452,4 +1636,66 @@ public func stopHistoryRecorder() {
   observedPid = nil
   observedObserver = nil
   axStateLock.unlock()
+}
+
+/// Orders a marker after already accepted enrichment and diagnostic work.
+/// Interval coverage remains the Host's responsibility; this confirms a boundary.
+public func checkpointHistoryRecorder(id: String) {
+  guard UUID(uuidString: id)?.uuidString.lowercased() == id else { return }
+  let session = recorderSession()
+  let accepted = enrichmentScheduler.checkpoint {
+    guard recorderSession() == session else { return }
+    let issues = flushCheckpointDiagnostics(session: session)
+    diagnosticQueue.sync {}
+    emit(["kind": "session.checkpoint", "id": id, "complete": true, "issues": issues], expectedSession: session)
+  }
+  if !accepted {
+    emit(["kind": "session.checkpoint", "id": id, "complete": false], expectedSession: session)
+  }
+}
+
+/// Bounded stdin controls shared by the standalone recorder and app proxy.
+/// Cancelling never closes the caller's stdin. Owned resources close on its queue.
+public final class HistoryControlInput: @unchecked Sendable {
+  private let source: DispatchSourceRead
+  private let descriptor: Int32
+  private let scope: @Sendable (Bool, String) -> Void
+  private let checkpoint: @Sendable (String) -> Void
+  private let end: @Sendable () -> Void
+  private var bytes: [UInt8] = []
+  private var overflow = false
+
+  public init(fileDescriptor: Int32, onScope: @escaping @Sendable (Bool, String) -> Void = { _, _ in }, onCheckpoint: @escaping @Sendable (String) -> Void,
+              onEnd: @escaping @Sendable () -> Void, onClose: @escaping @Sendable () -> Void = {}) {
+    descriptor = fileDescriptor; scope = onScope; checkpoint = onCheckpoint; end = onEnd
+    source = DispatchSource.makeReadSource(fileDescriptor: fileDescriptor,
+      queue: DispatchQueue(label: "human-recorder.controls"))
+    source.setEventHandler { [weak self] in self?.readControls() }
+    source.setCancelHandler(handler: onClose)
+    source.resume()
+  }
+
+  public func cancel() { source.cancel() }
+  deinit { source.cancel() }
+
+  private func readControls() {
+    let capacity = 4096
+    var input = [UInt8](repeating: 0, count: capacity)
+    let count = Darwin.read(descriptor, &input, capacity)
+    if count < 0 && (errno == EINTR || errno == EAGAIN) { return }
+    guard count > 0 else { end(); source.cancel(); return }
+    for byte in input.prefix(count) {
+      if byte == 10 {
+        if !overflow, let request = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
+           let kind = request["kind"] as? String {
+          if kind == "checkpoint", let id = request["id"] as? String,
+             UUID(uuidString: id)?.uuidString.lowercased() == id { checkpoint(id) }
+          if kind == "foreground.scope", let history = request["history"] as? Bool, let teach = request["teach"] as? String,
+             teach.isEmpty || UUID(uuidString: teach)?.uuidString.lowercased() == teach { scope(history, teach) }
+        }
+        bytes.removeAll(keepingCapacity: true); overflow = false
+      } else if bytes.count >= 512 { overflow = true }
+      else if !overflow { bytes.append(byte) }
+    }
+  }
 }

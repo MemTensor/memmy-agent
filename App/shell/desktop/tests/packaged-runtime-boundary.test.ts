@@ -1937,7 +1937,7 @@ describe("desktop packaged runtime boundaries", () => {
     const rootPackage = readJson<PackageJson>(rootPackagePath);
     const scripts = rootPackage.scripts ?? {};
 
-    expect(packageMacSource).toContain("Usage: package-mac.sh --version <version> --arch <arm64|x64> --edition <cn|intl> --sign <signed|unsigned>");
+    expect(packageMacSource).toContain("Usage: package-mac.sh --version <version> --arch <arm64> --edition <cn|intl> --sign <signed|unsigned>");
     expect(packageMacSource).toContain("--version is required. Example: --version 0.0.1");
     expect(packageMacSource).toContain('export MEMMY_DESKTOP_VERSION="$VERSION"');
     expect(packageMacSource).toContain("export MEMMY_ACCOUNT_CHANNEL=phone");
@@ -1951,10 +1951,12 @@ describe("desktop packaged runtime boundaries", () => {
     expect(scripts["package:mac:arm64:cn:unsigned"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch arm64 --edition cn --sign unsigned");
     expect(scripts["package:mac:arm64:intl:signed"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch arm64 --edition intl --sign signed");
     expect(scripts["package:mac:arm64:intl:unsigned"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch arm64 --edition intl --sign unsigned");
-    expect(scripts["package:mac:x64:cn:signed"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch x64 --edition cn --sign signed");
-    expect(scripts["package:mac:x64:cn:unsigned"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch x64 --edition cn --sign unsigned");
-    expect(scripts["package:mac:x64:intl:signed"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch x64 --edition intl --sign signed");
-    expect(scripts["package:mac:x64:intl:unsigned"]).toBe("bash scripts/package-mac.sh --version $npm_package_version --arch x64 --edition intl --sign unsigned");
+    expect(scripts["package:mac"]).toContain("build-dmg.sh --arm64");
+    expect(scripts["package:mac:unsigned"]).toContain("build-dmg.sh --arm64");
+    const desktopScripts = readJson<PackageJson>(desktopPackagePath).scripts ?? {};
+    expect(desktopScripts["dist:mac"]).toContain("build-dmg.sh --arm64");
+    expect(desktopScripts["dist:mac:unsigned"]).toContain("build-dmg.sh --arm64");
+    expect(Object.keys(scripts).filter(name => name.startsWith("package:mac:x64"))).toEqual([]);
   });
 
   it("supports Windows signing through PFX files and SimplySign certificate store thumbprints", () => {
