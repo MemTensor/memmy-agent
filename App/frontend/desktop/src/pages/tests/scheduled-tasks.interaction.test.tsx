@@ -9,6 +9,8 @@ import { useAppState, type AppStateContextValue } from "../../state/app-state.js
 import { appActions } from "../../state/app-actions.js";
 import { assignCatalogPreset, createModelWorkspace, upsertByokPreset } from "../../state/model-workspace.js";
 import { mockBootstrap } from "./fixtures/bootstrap.js";
+import { ENTERPRISE_SCHEDULE_TEMPLATES } from "../enterprise-schedule-model.js";
+import { zhCNScheduleMessages } from "../../i18n/schedule-messages.js";
 import { SchedulesPage } from "../schedules-page.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -138,4 +140,24 @@ it("shows partial stop failures while retaining the ended job", async () => {
   await click("结束", '[role="dialog"]');
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("session disconnected");
   expect(document.querySelector(".schedule-job-row")?.textContent).toContain("已结束");
+});
+
+function clickText(text: string, selector = "button") {
+  const button = [...document.querySelectorAll<HTMLButtonElement>(selector)].find((item) => item.textContent === text);
+  expect(button, text).toBeDefined();
+  act(() => button!.click());
+}
+
+it.each(ENTERPRISE_SCHEDULE_TEMPLATES)("opens template $id with the assigned model and translated prompt", async (template) => {
+  await configureModel();
+  clickText("从模板添加");
+  const card = [...document.querySelectorAll<HTMLButtonElement>(".schedule-template-card")].find((button) => button.querySelector("strong")?.textContent === zhCNScheduleMessages[template.nameKey]);
+  expect(card).toBeDefined();
+  act(() => card!.click());
+  expect(document.querySelector(".schedule-form-title")?.textContent).toBe("添加定时任务");
+  expect(document.querySelector(".schedule-agent-picker")).toBeNull();
+  expect(document.querySelector(".agent-model-selector__button")?.textContent).toContain("test-model");
+  expect(document.querySelector<HTMLTextAreaElement>(".schedule-prompt-input")?.value).toBe(zhCNScheduleMessages[template.promptKey]);
+  expect(document.querySelectorAll(".schedule-field__error")).toHaveLength(0);
+  expect([...document.querySelectorAll<HTMLButtonElement>(".schedule-form-actions button")].find((button) => button.textContent === "保存")?.disabled).toBe(false);
 });
