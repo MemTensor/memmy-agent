@@ -121,9 +121,22 @@ export async function handleScheduledTasks(
         if (!validateMedia(definition.attachments.map(file => file.reference))) return failure(422, "invalid_media");
         const broken = target && cron.getJob(target.id);
         if (broken && target) {
-          if (broken.updatedAtMs !== target.expectedVersion || cron.activeRun(target.id)) return failure(409, "task_changed");
-          // A malformed CLI rule cannot enter the catalog until it is repaired.
-          await controller.createJob(owner, { ...definition, idempotencyKey }, current);
+          // Repair in a private copy of the book. Validation, schedule computation
+          // and the idempotency entry must all succeed before retiring the old timer.
+          await controller.importLegacy(owner, state => {
+            if (!current() || broken.updatedAtMs !== target.expectedVersion || cron.activeRun(target.id)) {
+              throw new ScheduleCatalogError("version_conflict", "The legacy task has changed.");
+            }
+            if (!state.jobs.some(job => job.id === target.id)) {
+              const previous = describeJob(broken, false);
+              state.jobs.unshift({ ...previous, ...definition, anchorAt: new Date().toISOString() });
+              state.runs.push(...legacyRuns(broken));
+              state.runs.sort((a, b) => b.triggeredAt.localeCompare(a.triggeredAt));
+            }
+            return [target.id];
+          }, book => {
+            book.updateJob(target.id, { ...definition, expectedVersion: target.expectedVersion, idempotencyKey });
+          });
           cron.removeJob(broken.id);
         } else if (target) await controller.updateJob(owner, target.id, { ...definition, expectedVersion: target.expectedVersion, idempotencyKey }, current);
         else await controller.createJob(owner, { ...definition, idempotencyKey }, current);

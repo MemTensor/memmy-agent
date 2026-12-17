@@ -11,7 +11,7 @@ import { RequestContext } from "../../../src/core/agent-runtime/tools/context.js
 import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { readWebuiSessionBinding, SessionManager } from "../../../src/core/session/manager.js";
 import { CronService } from "../../../src/cron/service.js";
-import { CronJob, CronSchedule } from "../../../src/cron/types.js";
+import { CronJob, CronRunRecord, CronSchedule } from "../../../src/cron/types.js";
 import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 describe("scheduled task management", () => {
@@ -161,12 +161,21 @@ describe("scheduled task management", () => {
   });
 
   it("still lists legacy invalid expressions so they can be corrected without hiding other tasks", async () => {
-    cron.addJob({ name: "legacy", message: "old", schedule: new CronSchedule({ kind: "cron", expr: "invalid" }) });
+    const old = cron.addJob({ name: "legacy", message: "old", schedule: new CronSchedule({ kind: "cron", expr: "invalid" }) });
+    old.state.runHistory.push(new CronRunRecord({ status: "error", error: "previous failure" }));
+    cron.saveStore();
     const jobs = await request(save(null));
     expect(jobs).toHaveLength(2);
     const broken = jobs.find(job => job.name === "legacy")!;
-    const fixed = await request(save(broken, { name: "repaired" }));
-    expect(fixed.find(job => job.name === "repaired")?.nextRunAt).toBeTruthy();
+    await request(save({ ...broken, version: 1 }), 409);
+    expect(cron.getJob(old.id)).not.toBeNull();
+    const repair = save(broken, { name: "repaired" });
+    const fixed = await request(repair);
+    expect(fixed.find(job => job.id === old.id)).toMatchObject({ name: "repaired", nextRunAt: expect.any(String) });
+    const retried = await snapshot(repair);
+    expect(retried.jobs).toHaveLength(2);
+    expect(retried.runs).toMatchObject([{ scheduleId: old.id, errorMessage: "previous failure" }]);
+    expect(cron.getJob(old.id)).toBeNull();
   });
 
   it("lists protected jobs but rejects modifications and invalid schedules, keeping legacy routes", async () => {

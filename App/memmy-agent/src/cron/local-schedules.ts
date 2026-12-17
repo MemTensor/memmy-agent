@@ -173,12 +173,17 @@ export class LocalScheduleController {
     });
   }
 
-  async importLegacy(identity: ScheduleIdentity, migrate: (state: ScheduleCatalogState) => string[]): Promise<string[]> {
+  async importLegacy(
+    identity: ScheduleIdentity,
+    migrate: (state: ScheduleCatalogState) => string[],
+    beforePersist?: (catalog: ScheduleCatalog) => void,
+  ): Promise<string[]> {
     return this.#run(identity, book => {
       const state = book.getState();
       const ids = migrate(state);
       if (ids.length) {
         const next = this.#createBook(state);
+        beforePersist?.(next);
         const key = accountDirectory(identity);
         this.#write(key, next.getState());
         this.#books.set(key, next);
