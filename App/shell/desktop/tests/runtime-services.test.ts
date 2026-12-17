@@ -12,7 +12,6 @@ import {
   bundledMemoryInstallArguments,
   createAgentGatewayStarter,
   ensureMemoryService,
-  hasMemoryOwnerProgressed,
   matchesMemoryServiceCommandLine,
   preparePackagedBrowser,
   preparePackagedRuntimeConfig,
@@ -24,7 +23,6 @@ import {
   resolveRuntimeEntryPaths,
   runPackagedMigrationCommand,
   restartExternalMemoryService,
-  sampleMemoryOwnerProgress,
   spawnNodeService,
   startAgentGatewayWithRecovery,
   startPackagedBrowserPreparation,
@@ -171,7 +169,7 @@ describe("packaged desktop runtime config", () => {
       "const server = http.createServer((request, response) => {",
       "  if (request.url === '/api/v1/health') {",
       "    response.writeHead(200, { 'content-type': 'application/json' });",
-      "    response.end(JSON.stringify({ ok: true, protocolVersion: 1 }));",
+      "    response.end(JSON.stringify({ ok: true, storage: { ready: true }, protocolVersion: 1 }));",
       "    return;",
       "  }",
       "  if (request.url === '/api/v1/auth/check') {",
@@ -376,7 +374,7 @@ describe("packaged desktop runtime config", () => {
         if (request.method === "GET" && request.url === "/api/v1/health") {
           expect(request.headers.authorization).toBeUndefined();
           response.writeHead(200, { "content-type": "application/json" });
-          response.end(JSON.stringify({ ok: true, protocolVersion: 1 }));
+          response.end(JSON.stringify({ ok: true, storage: { ready: true }, protocolVersion: 1 }));
           return;
         }
         if (request.method === "POST" && request.url === "/api/v1/admin/shutdown") {
@@ -546,7 +544,7 @@ describe("packaged desktop runtime config", () => {
         const health = req.url === "/api/v1/health";
         const authenticated = req.headers.authorization === `Bearer ${token}`;
         res.writeHead(health || authenticated ? 200 : 401, { "content-type": "application/json" });
-        res.end(JSON.stringify(health ? { ok: true, protocolVersion: 1 } : { authenticated, authVersion: 1 }));
+        res.end(JSON.stringify(health ? { ok: true, storage: { ready: true }, protocolVersion: 1 } : { authenticated, authVersion: 1 }));
       });
       testServers.push(server);
       await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -644,7 +642,7 @@ describe("packaged desktop runtime config", () => {
         response.end(JSON.stringify({ authenticated: true, authVersion: 1 })); return;
       }
       response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ ok: true, protocolVersion: 1 }));
+      response.end(JSON.stringify({ ok: true, storage: { ready: true }, protocolVersion: 1 }));
     });
     testServers.push(server);
     setTimeout(() => server.listen(port, "127.0.0.1"), 100);
@@ -688,7 +686,7 @@ describe("packaged desktop runtime config", () => {
       }
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({
-        ok: false,
+        ok: false, storage: { ready: true },
         protocolVersion: 1,
         serviceVersion: "2.1.3",
         models: { summary: { lastError: "model unavailable" } }
@@ -1975,47 +1973,6 @@ describe("spawnNodeService 落盘与 env 注入", () => {
     await stopManagedChild(managed);
 
     expect(managed.exitDescription).toBe("signal SIGKILL");
-  });
-});
-
-describe("Memory lock owner progress", () => {
-  it("accounts for the database and its journal companions", async () => {
-    const root = await makeTempRoot();
-    const databasePath = join(root, "memory.sqlite");
-    await writeFile(databasePath, "a");
-    await writeFile(`${databasePath}-wal`, "bb");
-
-    const sample = sampleMemoryOwnerProgress(process.pid, databasePath);
-
-    expect(sample.databaseBytes).toBe(3);
-    expect(sample.databaseMtimeMs).toBeGreaterThan(0);
-    expect(sample.cpuMs).toBeGreaterThanOrEqual(0);
-  });
-
-  it("treats a database write as progress", async () => {
-    const root = await makeTempRoot();
-    const databasePath = join(root, "memory.sqlite");
-    await writeFile(databasePath, "a");
-    const previous = sampleMemoryOwnerProgress(process.pid, databasePath);
-
-    await writeFile(`${databasePath}-wal`, "growing");
-
-    expect(hasMemoryOwnerProgressed(previous, sampleMemoryOwnerProgress(process.pid, databasePath))).toBe(true);
-  });
-
-  it("treats accumulated cpu time alone as progress", () => {
-    const idle = { cpuMs: 5_000, databaseBytes: 10, databaseMtimeMs: 100 };
-    expect(hasMemoryOwnerProgressed(idle, { ...idle, cpuMs: 6_200 })).toBe(true);
-    expect(hasMemoryOwnerProgressed(idle, { ...idle, cpuMs: 5_100 })).toBe(false);
-  });
-
-  it("reports no progress once the process and the database go quiet", async () => {
-    const root = await makeTempRoot();
-    const databasePath = join(root, "memory.sqlite");
-    await writeFile(databasePath, "a");
-    const previous = sampleMemoryOwnerProgress(process.pid, databasePath);
-
-    expect(hasMemoryOwnerProgressed(previous, { ...previous })).toBe(false);
   });
 });
 

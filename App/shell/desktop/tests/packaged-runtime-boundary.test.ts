@@ -1636,9 +1636,9 @@ describe("desktop packaged runtime boundaries", () => {
     expect(source).not.toContain("await preparePackagedBrowser(entries, runtimeConfig, options)");
     expect(source).toContain('[entries.agentEntry, "internal", "browser-prepare"]');
     expect(source.indexOf("browserPreparation ??= startPackagedBrowserPreparation")).toBeLessThan(
-      source.indexOf("const memoryReady = ensureMemoryService"),
+      source.indexOf("const memoryReady = memoryStartup.run(() => ensureMemoryService"),
     );
-    expect(source).toContain("const memoryReady = ensureMemoryService");
+    expect(source).toContain("const memoryReady = memoryStartup.run(() => ensureMemoryService");
     expect(source).toContain("Memory service unavailable during desktop startup");
     expect(source).toContain("readLiveMemoryServerLock(runtimeConfig.memoryDatabasePath)");
     expect(source).toContain("browserPreparation?.stop()");
@@ -1661,7 +1661,7 @@ describe("desktop packaged runtime boundaries", () => {
 
   it("publishes managed runtime services while Memory continues initializing", () => {
     const source = readFileSync(runtimeServicesPath, "utf8");
-    const startupIndex = source.indexOf("const memoryReady = ensureMemoryService");
+    const startupIndex = source.indexOf("const memoryReady = memoryStartup.run(() => ensureMemoryService");
     const gatewayIndex = source.indexOf(
       "if (!options.deferAgentGatewayStartup) await startAgentGateway();",
       startupIndex,
