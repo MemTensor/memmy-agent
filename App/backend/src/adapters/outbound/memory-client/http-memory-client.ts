@@ -193,9 +193,9 @@ export function createHttpMemoryClient(
   return {
     agentSources: {
       connectionState: (sourceId) => request("GET", "agentSourceConnectionState", z.object({ connectionState: z.enum(["connected", "disconnected"]).nullable(), connectionEvent: z.object({ id: z.string().min(1), revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(), state: z.enum(["connected", "disconnected"]), kind: z.enum(["skill", "plugin"]).optional() }).optional() }), { params: { sourceId }, maxRetries: 0 }),
-      list: () => request("GET", "agentSources", MemoryAgentSourceListSchema),
+      list: (signal) => request("GET", "agentSources", MemoryAgentSourceListSchema, { signal }),
       start: (input) => request("POST", "agentSourceScan", AgentSourceScanJobResponseSchema, { body: input, maxRetries: 0 }),
-      status: () => request("GET", "agentSourceStatus", MemoryAgentSourceScanStateSchema),
+      status: (signal) => request("GET", "agentSourceStatus", MemoryAgentSourceScanStateSchema, { signal }),
       results: (jobId, cursor = "0", limit = 100) => request("GET", "agentSourceResults", ScanResultPageSchema, { params: { jobId }, query: { cursor, limit } }),
       pause: (input) => request("POST", "agentSourcePause", MemoryScanControlResponseSchema, { body: input ?? {}, maxRetries: 0 }),
       cancel: (input) => request("POST", "agentSourceCancel", MemoryScanControlResponseSchema, { body: input ?? {}, maxRetries: 0 })
