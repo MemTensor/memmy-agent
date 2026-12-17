@@ -625,6 +625,7 @@ export class HistoryMemoryAdapter {
       }
       for (const group of Object.values(this.state.pendingSkillGroups)) {
         if (!this.input.enabled()) break;
+        if (this.stateNeedsPersistence) break;
         if (this.state.skillGroups[group.id]?.revision === group.revision) continue;
         if (group.sourceRecordIds.some((id) => !this.state.synced[id]
           || this.state.deleted[id] || failedEvidence.has(id))) continue;
@@ -640,13 +641,14 @@ export class HistoryMemoryAdapter {
           const result = await (this.input.suggest ?? suggestSkill)({ source: "computer_history",
             groupId: group.id, revision: group.revision, sourceRecordIds: group.sourceRecordIds,
             actions: group.actions, namespace });
-          // Do not change existing Skill links if sync paused while the model was deciding.
-          if (!this.input.enabled() || group.sourceRecordIds.some((id) => this.state.deleted[id])) continue;
-          // Acknowledged evidence may still be awaiting semantic extraction.
-          // Keep the durable group, including after raw events expire, until
-          // the service can make a final decision on the workflow.
-          if (result.status === "pending") {
-            if (previousRetry) { delete this.state.skillRetries[group.id]; this.writeState(); }
+          if (group.sourceRecordIds.some((id) => this.state.deleted[id])) continue;
+          // A normal response ends the failure streak even if sync paused in flight.
+          // Keep the pending group and existing Skill links until a final result can be applied.
+          if (!this.input.enabled() || result.status === "pending") {
+            if (previousRetry && this.state.skillRetries[group.id] === previousRetry) {
+              delete this.state.skillRetries[group.id];
+              this.writeState();
+            }
             continue;
           }
           const previous = this.state.skillGroups[group.id];

@@ -298,3 +298,41 @@ test("one deferred Skill allows other uploads and groups, survives pause, and cl
   expect(state().pendingSkillGroups).toEqual({});
   expect(adapter.memoryIdFor(entries[1]!.id)).toBe(entries[1]!.id);
 });
+
+test("a failed Skill retry-state save stops new suggestions while remote revocations still run", async () => {
+  const { root, entries } = fixture();
+  const first = entries[0]!.id;
+  const stateFile = path.join(root, "memory-sync-state.json");
+  let enabled = false;
+  let failSave = false;
+  const rename = fs.renameSync;
+  vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    if (String(to) === stateFile && failSave) throw new Error("retry state save unavailable");
+    return rename(from, to);
+  });
+  const suggestions: string[] = [];
+  const deletes: string[] = [];
+  const adapter = new HistoryMemoryAdapter({ historyDirectory: root, enabled: () => enabled,
+    userId: () => "local-user", listEvidence: () => entries,
+    post: async ({ action, sourceRecordId }) => {
+      if (action === "delete") deletes.push(sourceRecordId);
+      return { id: sourceRecordId };
+    },
+    listSkillGroups: () => entries.map(({ id }) => ({ id, revision, sourceRecordIds: [id], actions: [] })),
+    suggest: async ({ groupId }) => {
+      suggestions.push(groupId);
+      if (groupId !== first) return { status: "pending" };
+      failSave = true;
+      throw new Error("local Memory Skill suggestion failed (409): source meaningful memory requires retry");
+    } });
+  adapters.push(adapter);
+  enabled = true;
+  await adapter.flushNow();
+  expect(suggestions).toEqual([first]);
+  expect(adapter.status().error).toBe("retry state save unavailable");
+
+  expect(() => adapter.remove(first)).toThrow("retry state save unavailable");
+  await adapter.flushNow();
+  expect(deletes).toEqual([first]);
+  expect(suggestions).toEqual([first]);
+});

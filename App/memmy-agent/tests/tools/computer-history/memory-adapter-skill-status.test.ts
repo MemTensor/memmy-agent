@@ -244,3 +244,59 @@ test("a new group revision bypasses the wait and a pending result clears only th
   expect(suggest).toHaveBeenCalledTimes(3);
   await adapter.close();
 });
+
+test.each(["pending", "active", "candidate", "skipped"] as const)(
+  "a late %s response after pausing sync clears only the previous Skill backoff", async (status) => {
+    const input = fixture();
+    const file = path.join(input.root, "memory-sync-state.json");
+    const previous = { revision: "old", skillId: "prior-skill", sourceRecordIds: ids };
+    writeFileSync(file, JSON.stringify({ synced: {}, deleted: {}, skillGroups: { group: previous } }));
+    const state = () => JSON.parse(readFileSync(file, "utf8"));
+    let enabled = false;
+    let now = Date.parse(revision);
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    let pauseDuringSuggestion = false;
+    const suggest = vi.fn(async () => {
+      if (!pauseDuringSuggestion) {
+        throw new Error("local Memory Skill suggestion failed (409): source meaningful memory requires retry");
+      }
+      enabled = false;
+      return { status, ...(status === "active" || status === "candidate" ? { id: "new-skill" } : {}) };
+    });
+    const linked = vi.fn();
+    const adapter = new HistoryMemoryAdapter({ ...input, enabled: () => enabled,
+      listSkillGroups: () => [group], suggest, onSkillCandidate: linked });
+    try {
+      enabled = true;
+      for (const [index, minutes] of [1, 2, 4, 8].entries()) {
+        await adapter.flushNow();
+        now += minutes * 60_000;
+        expect(state().skillRetries.group).toMatchObject({ attempts: index + 1, nextAttemptAt: now });
+      }
+
+      // Pausing without a response must preserve the retry, even once it is due.
+      const retry = state().skillRetries.group;
+      enabled = false;
+      await adapter.flushNow();
+      expect(suggest).toHaveBeenCalledTimes(4);
+      expect(state().skillRetries.group).toEqual(retry);
+
+      enabled = true;
+      pauseDuringSuggestion = true;
+      await adapter.flushNow();
+      expect(suggest).toHaveBeenCalledTimes(5);
+      const paused = state();
+      expect(paused.pendingSkillGroups.group).toEqual(group);
+      expect(paused.skillGroups.group).toEqual(previous);
+      expect(linked).not.toHaveBeenCalled();
+      expect(paused.skillRetries.group).toBeUndefined();
+
+      enabled = true;
+      pauseDuringSuggestion = false;
+      await adapter.flushNow();
+      expect(suggest).toHaveBeenCalledTimes(6);
+      expect(state().skillRetries.group).toMatchObject({ attempts: 1, nextAttemptAt: now + 60_000 });
+    } finally {
+      await adapter.close();
+    }
+  });
