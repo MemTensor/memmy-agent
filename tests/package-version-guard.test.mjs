@@ -108,13 +108,27 @@ describe("package version guard", () => {
   it("rejects Intel release targets before building or signing a Mac installer", () => {
     const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
     // A mismatched version also stops the build if the architecture check regresses.
-    for (const args of [["--arch", "x64"], ["--arch=x64"], ["--x64"], ["--", "--x64"], ["--universal"]]) {
+    const unsupportedTargets = [
+      ["--arch", "x64"], ["--arch=x64"], ["--x64"], ["--", "--x64"], ["--universal"],
+      ["--x64=true"], ["--universal=true"], ["--mac=dmg:x64"], ["-m", "dmg:universal"],
+      ["--no-arm64"], ["--arm64=false"]
+    ];
+    for (const args of unsupportedTargets) {
       const result = spawnSync("bash", ["scripts/package-mac.sh", "--version", "9.9.9", ...args], {
         cwd: repoRoot, encoding: "utf8"
       });
       expect(result.status).toBe(1);
       expect(result.stderr).toContain("macOS desktop releases require arm64");
     }
+
+    // Exercise the direct npm entrypoints' argument parser without starting a build.
+    const script = readFileSync(join(repoRoot, "scripts/internal/mac/build-dmg.sh"), "utf8");
+    const resolver = script.slice(script.indexOf("resolve_target_cpu()"), script.indexOf("write_desktop_edition_manifest()"));
+    const resolveTarget = (args) => spawnSync("bash", [
+      "-c", resolver + '\nresolve_target_cpu --arm64 "$@"', "--", ...args
+    ], { encoding: "utf8" });
+    expect(resolveTarget([]).stdout.trim()).toBe("arm64");
+    for (const args of unsupportedTargets) expect(resolveTarget(args).status).toBe(1);
   });
 
   it("stops public package wrappers before build on version or config overrides", () => {

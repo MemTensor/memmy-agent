@@ -30,8 +30,9 @@ resolve_target_cpu() {
         fi
         target_cpu="${arg#--}"
         ;;
-      --universal|universal)
-        echo "Use --arm64 for the macOS desktop release." >&2
+      # electron-builder also accepts boolean flags and target:arch selectors.
+      --x64=*|*:x64|--universal|universal|--universal=*|*:universal|--no-arm64|--arm64=*|--arch|--arch=*)
+        echo "Use a single explicit architecture flag for macOS packaging." >&2
         exit 1
         ;;
     esac

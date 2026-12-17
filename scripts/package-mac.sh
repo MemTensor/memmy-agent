@@ -132,7 +132,7 @@ package_log "Package request: platform=mac version=$VERSION arch=$ARCH edition=$
 if [ "${#PASSTHROUGH_ARGS[@]}" -gt 0 ]; then
   for passthrough_arg in "${PASSTHROUGH_ARGS[@]}"; do
     case "$passthrough_arg" in
-      --x64|x64|--universal|universal|--arch|--arch=*)
+      --x64|x64|--x64=*|*:x64|--universal|universal|--universal=*|*:universal|--no-arm64|--arm64=*|--arch|--arch=*)
         echo "macOS desktop releases require arm64." >&2
         exit 1
         ;;
