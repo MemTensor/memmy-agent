@@ -3697,7 +3697,9 @@ export class RuntimeRepository {
     const raw = rawTurnId ? this.getRawTurn(rawTurnId) : undefined;
     if (!raw || raw.deletedAt || raw.redactedAt) return false;
     const assignment = raw.messagePayload?.episode_assignment;
-    if (isRecord(assignment) && assignment.status === "failed") return false;
+    // Ending a turn's ordering dependency does not supply attribution.
+    // Feedback, reward and reflection still need a real episode.
+    if (isRecord(assignment) && assignment.status === "failed") return true;
     return !raw.episodeId || (isRecord(assignment) && ["pending", "selected", "applying"].includes(String(assignment.status)));
   }
 

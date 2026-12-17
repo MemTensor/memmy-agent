@@ -456,6 +456,8 @@ describe("turn.judge.v2 routing (switch on)", () => {
     service.reconcileWorkerStartup();
     expect(rawTurnPayload(db, first.rawTurnId).episode_assignment).toMatchObject({ status: "failed", failedJobId: selection.id });
     expect(rawTurnPayload(db, next.rawTurnId).episode_assignment.status).toBe("assigned");
+    expect(repos.runtime.isRawTurnAttributionPending(first.rawTurnId)).toBe(true);
+    expect(repos.runtime.isRawTurnAttributionPending(next.rawTurnId)).toBe(false);
     expect(repos.runtime.getJob(selection.id)).toMatchObject({ status: "dead_letter", blockedReason: "credit_uncertain", leaseCount: 1 });
     const confirmation = jobsOf(db, "episode_finalize").find(job => JSON.parse(job.payload_json).rawTurnId === first.rawTurnId)!;
     expect(confirmation.blocked_reason).toBe("dependency_failed");

@@ -475,11 +475,10 @@ export class ImportJobProcessor {
       if (!memory) continue;
       if (failed.stage === "summary") {
         const previous = d.runtime.latestJobForTarget(failed.memoryId, summaryProcessingJobType(memory));
-        // A restart cannot grant an unlimited model retry budget. Keep the
-        // existing single lifecycle recovery for a legacy observation failure.
+        // Preserve normal capture recovery. A restart must not grant each
+        // failed Computer History generation an unlimited model retry budget.
         if (previous?.status === "dead_letter" && (previous.blockedReason === "credit_uncertain"
-            || previous.payload.turnJudge || (previous.jobType === "observation_extract"
-              && previous.payload.source === "memory.processing.lifecycle_retry"))) continue;
+            || (previous.jobType === "observation_extract" && previous.payload.source === "memory.processing.lifecycle_retry"))) continue;
       }
       if (isComputerHistoryObservation(memory) && observationMemoryState(memory)?.schema_version === OBSERVATION_MEMORY_SCHEMA_VERSION
         && observationMemoryState(memory)?.status === "pending"
