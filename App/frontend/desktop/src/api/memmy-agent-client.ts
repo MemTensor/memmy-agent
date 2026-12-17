@@ -1561,11 +1561,32 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
   }
 
   async listScheduledTasks(signal?: AbortSignal): Promise<ScheduledTaskSnapshot> {
-    return this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { signal });
+    return this.schedulePages(await this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { signal }), signal);
   }
 
   async mutateScheduledTask(input: ScheduledTaskMutation): Promise<ScheduledTaskSnapshot> {
-    return this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { method: "POST", body: input });
+    const first = await this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { method: "POST", body: input });
+    return this.schedulePages(first);
+  }
+
+  private async schedulePages(first: ScheduledTaskSnapshot, signal?: AbortSignal): Promise<ScheduledTaskSnapshot> {
+    if (!first.hasNext) return first;
+    // A new execution shifts every offset. Restart the read, never the mutation.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let snapshot = first;
+      const runs = [...first.runs];
+      for (let page = 2; page <= 100; page++) {
+        snapshot = await this.request(`/api/webui/scheduled-tasks?page=${page}`, ScheduledTaskListSchema, { signal });
+        if (snapshot.revision !== first.revision) break;
+        runs.push(...snapshot.runs);
+        if (!snapshot.hasNext) return { ...first, runs, hasNext: false };
+        if (page === 100) throw new Error("Schedule run pagination exceeded the safety limit.");
+      }
+      const latest = await this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { signal });
+      first = { ...latest, runId: first.runId, cancellationFailures: first.cancellationFailures };
+      if (!first.hasNext) return first;
+    }
+    throw new Error("Schedule history changed during pagination.");
   }
 
   async listSlashCommands(): Promise<MemmyAgentSlashCommand[]> {

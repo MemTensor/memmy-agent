@@ -2506,3 +2506,19 @@ class FakeSocket implements WebSocketLike {
     this.onclose?.({ code } as CloseEvent);
   }
 }
+
+it("restarts a paged history read on revision changes without repeating a mutation", async () => {
+  const page = (revision: number, hasNext: boolean) => ({
+    revision, hasNext, jobs: [], runs: [], capabilities: { imBound: false, imTargets: [], imChannel: null, imRecipientLabel: null },
+  });
+  const responses = [bootstrap, { ...page(1, true), runId: "run" }, page(2, false), page(2, true), page(2, false)];
+  const calls: string[] = [];
+  const client = createMemmyAgentClient({ baseUrl: "http://127.0.0.1:18980", fetchFn: async (url, init) => {
+    calls.push(`${init?.method ?? "GET"} ${String(url)}`);
+    return Response.json(responses.shift());
+  } });
+  const result = await client.mutateScheduledTask({ action: "run", target: { id: "1", expectedVersion: 1 } });
+  expect(result).toMatchObject({ runId: "run", revision: 2, hasNext: false });
+  expect(calls.filter(value => value.startsWith("POST") && value.includes("scheduled-tasks"))).toHaveLength(1);
+  expect(calls.filter(value => value.endsWith("?page=2"))).toHaveLength(2);
+});
