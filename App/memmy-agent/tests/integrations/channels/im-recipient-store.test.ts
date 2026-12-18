@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { ImRecipientStore } from "../../../src/integrations/channels/runtime/im-recipient-store.js";
+import { ImRecipientStore, migrateLegacyRecipients } from "../../../src/integrations/channels/runtime/im-recipient-store.js";
 
 let root: string;
 beforeEach(() => { root = mkdtempSync(path.join(tmpdir(), "scheduled-recipients-")); });
@@ -32,4 +32,16 @@ it("treats unreadable recipients as empty without touching the session bindings"
   writeFileSync(recipientFile(), "corrupt");
   expect(store.loadRecipients()).toEqual({});
   expect(readFileSync(recipientFile(), "utf8")).toBe("corrupt");
+});
+
+it("does not replace a newer owner on re-migration or invent a last chat for undated legacy ties", () => {
+  const store = new ImRecipientStore(root, "a");
+  const telegram = { provider: "telegram", chatId: "current" } as const;
+  store.saveRecipients({ telegram });
+  migrateLegacyRecipients(root, {
+    [["a", "telegram", "old"].join("\u0000")]: { chatId: "old", metadata: {} },
+    [["a", "wechat", "one"].join("\u0000")]: { chatId: "one", metadata: {} },
+    [["a", "wechat", "two"].join("\u0000")]: { chatId: "two", metadata: {} },
+  }, new Map());
+  expect(store.loadRecipients()).toEqual({ telegram });
 });
