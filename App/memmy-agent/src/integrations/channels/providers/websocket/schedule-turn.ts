@@ -14,7 +14,13 @@ export function schedulePrompt(request: ScheduleExecutionRequest) {
   return { text, media: images.map(image => image.reference) };
 }
 
+function turnPhase(status: string): ScheduleTurnObservation["phase"] | null {
+  if (status === "accepted" || status === "running" || status === "stop" || status === "cancel" || status === "error" || status === "denied" || status === "interrupted") return status;
+  return null;
+}
+
 export class ScheduleTurn extends AssistRunRecorder {
+  private terminalPhase: ScheduleTurnObservation["phase"] | null = null;
   private readonly receipts = new Map<string, ScheduleRunToolReceipt>();
   private readonly media: { path: string }[] = [];
 
@@ -25,6 +31,13 @@ export class ScheduleTurn extends AssistRunRecorder {
 
   override consume(event: Record<string, any>) {
     if (this.finished || (event.turn_id && event.turn_id !== this.executionId)) return;
+    if (event.event === "turn_end" || event.event === "message" || event.event === "error") {
+      const phase = turnPhase(event.metadata?.stopReason ?? event.stop_reason ?? event.status ?? event.reason);
+      if (phase && phase !== "accepted" && phase !== "running" && phase !== "stop") {
+        this.terminalPhase = phase;
+        if (typeof event.error === "string") this.error = event.error;
+      }
+    }
     if (event.event === "message") {
       for (const file of event.media_paths ?? event.media ?? []) {
         if (typeof file === "string") this.media.push({ path: file });
@@ -44,11 +57,11 @@ export class ScheduleTurn extends AssistRunRecorder {
   }
 
   observation(): ScheduleTurnObservation {
+    const phase = this.terminalPhase ?? (this.status === "done" ? "stop" : this.status === "stopped" ? "cancel" : "error");
     return {
-      sessionId: this.chatId, turnId: this.executionId,
-      phase: this.status === "done" ? "stop" : this.status === "stopped" ? "cancel" : "error",
+      sessionId: this.chatId, turnId: this.executionId, phase,
       summary: this.error ?? (this.reply || null),
-      artifacts: collectScheduleRunArtifacts({ cwd: this.cwd, tools: [...this.receipts.values()], media: this.media }),
+      ...(phase === "stop" ? { artifacts: collectScheduleRunArtifacts({ cwd: this.cwd, tools: [...this.receipts.values()], media: this.media }) } : {}),
     };
   }
 }
