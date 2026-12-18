@@ -35,7 +35,7 @@ export const CRON_PARAMETERS = {
       description: "Whether to deliver the execution result to the user channel (default true)",
       default: true,
     },
-    job_id: { type: "string", description: "REQUIRED when action='remove', 'update', 'pause', 'resume' or 'end'. Use the job ID from list." },
+    job_id: { type: "string", description: "REQUIRED for update/pause/resume/end/remove. Use the job ID from list." },
   },
   required: ["action"],
   description:
