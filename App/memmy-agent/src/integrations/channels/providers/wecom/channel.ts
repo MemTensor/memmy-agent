@@ -226,6 +226,7 @@ export class WecomChannel extends BaseChannel {
     if (generation !== this.generation || !handoff.isCurrent()) return;
     this.assertOwner();
     await this.handleMessage({ senderId: message.senderId, chatId: message.chatId, content: message.text, media,
+      imRoute: message,
       metadata: { ...message.metadata, message_id: message.messageId }, isDm: message.metadata?.chatType !== "group" });
     handoff.commit();
   }

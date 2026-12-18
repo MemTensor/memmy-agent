@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
+import { type InboundMessage, OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
 import { WecomChannel, WecomConfig } from "../../../src/integrations/channels/providers/wecom/channel.js";
 const fixture = vi.hoisted(() => ({ instances: [] as any[] }));
@@ -33,8 +33,13 @@ const message = () => new OutboundMessage({ channel: "wecom", chatId: "user", co
 describe("WeCom runtime adapter", () => {
   it("uses authenticated status and preserves the incoming callback identity", async () => {
     const current = await channel(); const transport = fixture.instances[0]; const commit = vi.fn();
+    const route = vi.fn(async (message: InboundMessage) => message);
+    current.routeInbound = route;
     await transport.inbound({ chatId: "user", senderId: "user", text: "hello", messageId: "message", metadata: { wecomReqId: "request", chatType: "single" } }, undefined, { isCurrent: () => true, commit });
     expect((await current.bus.consumeInbound()).metadata).toMatchObject({ wecomReqId: "request", message_id: "message", wantsStream: true });
+    expect(route).toHaveBeenCalledWith(expect.anything(), true, expect.objectContaining({
+      chatId: "user", metadata: { wecomReqId: "request", chatType: "single" },
+    }));
     expect(commit).toHaveBeenCalledOnce();
     transport.options.onStatus("restarting", "disconnected");
     expect(current.running).toBe(false); expect(current.lastError).toBe("disconnected");
