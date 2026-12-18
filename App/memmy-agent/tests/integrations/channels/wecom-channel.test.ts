@@ -39,6 +39,22 @@ describe("WeCom runtime adapter", () => {
     transport.options.onStatus("restarting", "disconnected");
     expect(current.running).toBe(false); expect(current.lastError).toBe("disconnected");
   });
+  it("sends a schedule to the last group proactively even with a saved callback", async () => {
+    const current = await channel();
+    const transport = fixture.instances[0];
+    const push = new OutboundMessage({ channel: "wecom", chatId: "group", content: "scheduled report",
+      metadata: { wecomProactive: true, botId: "bot", chatType: "group", wecomReqId: "last-callback", wecomCallbackAt: Date.now() } });
+    await current.send(push);
+    expect(transport.send).toHaveBeenCalledOnce();
+    expect(transport.send.mock.calls[0][0]).toMatchObject({
+      chatId: "group", wecomProactive: true, metadata: { botId: "bot", chatType: "group" },
+    });
+    expect(transport.stream).not.toHaveBeenCalled();
+    push.metadata.botId = "previous-bot";
+    await expect(current.send(push)).rejects.toThrow("WeCom push belongs to a different bot");
+    expect(transport.send).toHaveBeenCalledOnce();
+  });
+
   it("acknowledges only after Memmy accepts the inbound message", async () => {
     const current = await channel();
     let finish!: () => void;

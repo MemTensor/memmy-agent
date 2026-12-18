@@ -141,7 +141,7 @@ export class WecomChannel extends BaseChannel {
   }
   override async send(message: OutboundMessage): Promise<void> {
     const outbound = outboundMessage(message);
-    if (message.metadata?.agentProgress || !(message.metadata?.wecomReqId || message.metadata?.message_id || message.metadata?.turnId)) {
+    if (outbound.wecomProactive || message.metadata?.agentProgress || !(message.metadata?.wecomReqId || message.metadata?.message_id || message.metadata?.turnId)) {
       await this.gateway.send(outbound, { assertCurrent: () => this.assertOwner() });
       return;
     }
