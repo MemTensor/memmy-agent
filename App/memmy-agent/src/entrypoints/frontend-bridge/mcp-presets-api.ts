@@ -250,6 +250,21 @@ export const MCP_PRESETS = [
     "Node.js, npx, and Supabase access token",
     "MVP config starts read-only by default.",
   ),
+  new McpPreset(
+    "health-vietnam",
+    "Health Vietnam",
+    "docs",
+    "Search 15-language evidence-based health guides and run 41 WHO Asia-Pacific clinical & nutrition calculators (non-diagnostic).",
+    "https://github.com/healthvietnam/healthvietnam.com",
+    "streamableHttp",
+    true,
+    "healthvietnam.com",
+    "#059669",
+    { type: "streamableHttp", url: "https://healthvietnam.com/mcp", tool_timeout: 45 },
+    [],
+    "Network access",
+    "Educational health data only (zero-auth read-only MCP; non-diagnostic).",
+  ),
 ];
 
 function queryFirst(query: QueryParams, key: string): string | null {
