@@ -61,10 +61,10 @@ export function channelAdminAction(action: string, value = ""): ChannelRoute {
 /** Match only published admin endpoints so other paths continue through the gateway. */
 export function matchChannelRoute(path: string): ChannelRoute | undefined {
   const office = path.match(
-    /^\/api\/channels\/(wecom|dingtalk)\/office\/(state|start|cancel|disable)$/,
+    /^\/api\/channels\/(feishu|wecom|dingtalk)\/office\/(state|start|cancel|disable)$/,
   );
   if (office) {
-    const method = office[1] === "wecom" ? "wecomOffice" : "dingtalkOffice";
+    const method = office[1] === "feishu" ? "feishuOffice" : office[1] === "wecom" ? "wecomOffice" : "dingtalkOffice";
     const action = office[2] as Parameters<ChannelAdminApi[typeof method]>[0];
     return post((admin, body) => admin[method](action, body));
   }

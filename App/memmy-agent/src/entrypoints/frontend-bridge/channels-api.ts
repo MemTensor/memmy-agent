@@ -46,6 +46,7 @@ export interface ChannelAdminApi {
   wecomLogin(action: "start" | "poll" | "cancel" | "disconnect", token?: string, input?: ConnectChannelInput): Promise<ConnectChannelResponse>;
   dingtalkLogin(action: "start" | "poll" | "cancel", token?: string): Promise<Record<string, any>>;
   dingtalkOffice(action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState>;
+  feishuOffice(action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState>;
   wecomOffice(action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState>;
   definitions(): { channels: ChannelDefinition[] };
   status(): Promise<{ connections: Array<Record<string, any>> }>;
@@ -132,7 +133,7 @@ const CHANNEL_DEFINITIONS: ChannelDefinition[] = [
   },
 ];
 
-async function handleOfficeAction(provider: "dingtalk" | "wecom", action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState> {
+async function handleOfficeAction(provider: "feishu" | "dingtalk" | "wecom", action: OfficeAction, options?: unknown): Promise<OfficeIntegrationState> {
   const office = officeRuntime();
   const state = action === "state" ? await office.getState(provider)
     : action === "start" ? await office.start(provider, OfficeIntegrationStartOptionsSchema.parse(options ?? {}))
@@ -190,6 +191,7 @@ export function createChannelAdmin(
       }
     },
     dingtalkOffice: (action, options) => handleOfficeAction("dingtalk", action, options),
+    feishuOffice: (action, options) => handleOfficeAction("feishu", action, options),
     wecomOffice: (action, options) => handleOfficeAction("wecom", action, options),
     definitions() {
       return {

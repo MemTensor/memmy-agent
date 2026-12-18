@@ -81,9 +81,11 @@ it("reads the current WeCom bot credentials only within the owning employee runt
   expect(getChannelConfig("wecom")).toEqual(mock.channels.wecom);
   mock.channels.wecom = { enabled: true, botId: "bot-b", secret: "rotated-secret" };
   expect(getChannelConfig("wecom")).toEqual(mock.channels.wecom);
-  expect(getChannelConfig("feishu")).toBeNull();
+  mock.channels.feishu = { enabled: true, appId: "app", appSecret: "secret" };
+  expect(getChannelConfig("feishu")).toEqual(mock.channels.feishu);
   mock.accountId = "second-account";
   expect(getChannelConfig("wecom")).toBeNull();
+  expect(getChannelConfig("feishu")).toBeNull();
 });
 
 it("passes current bot credentials to Office when the saved modelExtra is stale", async () => {
