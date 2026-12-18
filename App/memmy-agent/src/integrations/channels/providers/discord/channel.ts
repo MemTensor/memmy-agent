@@ -136,6 +136,8 @@ export class DiscordBotClient {
       guild: message.guild,
       author: message.author,
       reference: message.reference,
+      referenced_message: message.referenced_message ?? message.reference?.resolved ??
+        (message.mentions?.repliedUser ? { author: message.mentions.repliedUser } : undefined),
       attachments,
       mentions,
     };
@@ -304,9 +306,12 @@ export class DiscordChannel extends BaseChannel {
     if (!channel) return;
     this.rememberChannel(channel);
     if (!this.isChannelAllowed(channel)) return;
-    const isGuild = message.guild != null;
-    const isThread = channelParentKey(channel) != null;
-    const isReplyToBot = String(message.reference?.resolved?.author?.id ?? "") === this.botUserId;
+    const isGuild = (message.guild_id ?? message.guild) != null;
+    const isThread = Boolean(message.thread?.id) || (channel.isThread?.() ?? channelParentKey(channel) != null);
+    const referenced = message.referenced_message ?? message.reference?.resolved;
+    const isReplyToBot = String(referenced?.author?.id ?? "") === this.botUserId;
+    const forBot = !isGuild || isThread || isReplyToBot ||
+      message.mentions?.some((user: any) => String(user.id) === this.botUserId);
     if (
       isGuild &&
       this.config.groupPolicy === "mention" &&
@@ -331,7 +336,7 @@ export class DiscordChannel extends BaseChannel {
       reply_to: message.reference?.message_id != null ? String(message.reference.message_id) : null,
     };
     let sessionKey: string | null = null;
-    const parentId = channelParentKey(channel);
+    const parentId = isThread ? channelParentKey(channel) : null;
     if (parentId) {
       metadata.parent_channel_id = parentId;
       metadata.contextChatId = parentId;
@@ -341,10 +346,10 @@ export class DiscordChannel extends BaseChannel {
     await this.handleMessage({
       senderId: authorId,
       chatId: String(channel.id),
-      imRoute: {
-        chatId: String(channel.id), threadKey: metadata.thread_id,
+      imRoute: !message.author?.bot && forBot && (message.content || message.attachments?.length) ? {
+        chatId: String(channel.id), threadKey: isThread ? String(channel.id) : undefined,
         metadata: { guildId: message.guild_id ?? message.guild?.id, messageReference: message.message_reference ?? message.reference },
-      },
+      } : null,
       content,
       media,
       metadata,

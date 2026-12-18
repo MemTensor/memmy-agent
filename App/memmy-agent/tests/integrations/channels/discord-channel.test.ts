@@ -123,6 +123,23 @@ class FakeAttachment {
 }
 
 describe("DiscordChannel", () => {
+  it("distinguishes categories, bot replies, threads and bots for scheduled delivery", async () => {
+    const channel = new DiscordChannel({ allowFrom: ["*"], groupPolicy: "open" }, new MessageBus());
+    channel.botUserId = "999";
+    channel.saveAttachments = async () => [[], []];
+    const routes: unknown[] = [];
+    channel.handleMessage = async ({ imRoute }) => { routes.push(imRoute); };
+    const message = makeMessage({ guildId: 1, parentChannelId: 23 });
+    message.channel.isThread = () => false;
+    await channel.onMessage(message);
+    await channel.onMessage({ ...message, referenced_message: { author: { id: "999" } } });
+    message.channel.isThread = () => true;
+    await channel.onMessage(message);
+    await channel.onMessage(makeMessage({ authorBot: true }));
+    expect(routes).toEqual([null, expect.objectContaining({ threadKey: undefined }),
+      expect.objectContaining({ threadKey: "456" }), null]);
+  });
+
   it("creates a discord.js client when a token is configured", async () => {
     const channel = new DiscordChannel(
       new DiscordConfig({ enabled: true, token: "discord-token", allowFrom: ["*"], intents: 123 }),
