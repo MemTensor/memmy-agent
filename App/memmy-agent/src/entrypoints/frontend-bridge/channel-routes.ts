@@ -95,6 +95,7 @@ export function matchChannelRoute(path: string): ChannelRoute | undefined {
   const legacyLogin = path.match(/^\/api\/channels\/(weixin|feishu)\/login\/([^/]+)$/);
   if (legacyLogin) {
     const [, provider, value] = legacyLogin;
+    if (value === "cancel") return post(admin => admin.cancelPendingLogin(provider === "feishu" ? "feishu" : "weixin"));
     if (value === "start") return channelAdminAction(`${provider}-login-start`);
     return channelAdminAction(`${provider}-login-poll`, decodeURIComponent(value));
   }

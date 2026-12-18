@@ -7,6 +7,7 @@ import { ChannelManager } from "../../integrations/channels/manager.js";
 import { loadConfig } from "../../config/loader.js";
 import { readChannelSection } from "../../config/schema.js";
 import {
+  cancelFeishuRegistration,
   pollFeishuRegistration,
   startFeishuRegistration,
 } from "../../integrations/channels/providers/feishu/registration.js";
@@ -52,6 +53,7 @@ export interface ChannelAdminApi {
   status(): Promise<{ connections: Array<Record<string, any>> }>;
   configure(runtimeChannel: string): Promise<{ status: ChannelStatus; running: boolean }>;
   stop(runtimeChannel: string): Promise<{ status: ChannelStatus; running: boolean }>;
+  cancelPendingLogin(provider: "feishu" | "weixin"): Promise<{ ok: true }>;
   startWeixinLogin(): Promise<Record<string, any>>;
   pollWeixinLogin(pollToken: string): Promise<Record<string, any>>;
   startFeishuLogin(): Promise<Record<string, any>>;
@@ -153,6 +155,13 @@ export function createChannelAdmin(
   manager: ChannelManager,
   options: ChannelAdminOptions = {},
 ): ChannelAdminApi {
+  let feishuScan = 0;
+  let feishuToken: string | undefined;
+  function cancelFeishu() {
+    feishuScan++;
+    if (feishuToken) cancelFeishuRegistration(feishuToken);
+    feishuToken = undefined;
+  }
   const registrations = {
     dingtalk: new DingtalkRegistration(fetch, process.env.MEMMY_DINGTALK_REGISTRATION_SOURCE),
   };
@@ -277,8 +286,25 @@ export function createChannelAdmin(
       return result;
     },
 
+    async cancelPendingLogin(provider) {
+      if (provider === "feishu") cancelFeishu();
+      else {
+        const channel = manager.getChannel("weixin");
+        if (channel && "cancelPendingLogin" in channel && typeof channel.cancelPendingLogin === "function") channel.cancelPendingLogin();
+      }
+      return { ok: true };
+    },
+
     async startFeishuLogin() {
-      return startFeishuRegistration();
+      cancelFeishu();
+      const generation = feishuScan;
+      const result = await startFeishuRegistration();
+      if (generation !== feishuScan) {
+        if (result.pollToken) cancelFeishuRegistration(result.pollToken);
+        return { status: "expired" };
+      }
+      feishuToken = result.pollToken;
+      return result;
     },
 
     async pollFeishuLogin(pollToken) {

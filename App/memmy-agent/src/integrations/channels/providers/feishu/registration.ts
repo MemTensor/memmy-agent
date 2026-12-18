@@ -24,6 +24,13 @@ export type FeishuRegistrationResponse = {
 
 const sessions = new Map<string, FeishuRegistrationSession>();
 
+export function cancelFeishuRegistration(pollToken: string): void {
+  const session = sessions.get(pollToken);
+  if (!session) return;
+  sessions.delete(pollToken);
+  session.controller.abort();
+}
+
 export async function startFeishuRegistration(): Promise<FeishuRegistrationResponse> {
   const pollToken = randomUUID();
   const session: FeishuRegistrationSession = {
