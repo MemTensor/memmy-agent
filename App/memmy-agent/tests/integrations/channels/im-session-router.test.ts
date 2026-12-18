@@ -72,6 +72,25 @@ describe("IM session policy", () => {
     expect(create().scheduleRoute("wechat")).toEqual({ provider: "wechat", ...route, metadata: {} });
   });
 
+  it("does not let a repeated WeCom reset overwrite a newer recipient or reset the new session", async () => {
+    let account = "a";
+    const scoped = new ImSessionRouter(sessions, () => clock, undefined, () => account);
+    const reset = (botId: string) => inbound("/new", { botId, message_id: "reset" }, "wecom", "first");
+    await scoped.route(reset("bot"), reply);
+    const next = () => scoped.route(inbound("next", {}, "wecom", "first"), reply);
+    const session = await next();
+    await scoped.route(inbound("hi", {}, "wecom", "group"), reply);
+    await scoped.route(reset("bot"), reply);
+    expect(scoped.scheduleRecipient("wecom")).toBe("group");
+    expect(reply).toHaveBeenCalledOnce();
+    expect((await next())?.sessionKey).toBe(session?.sessionKey);
+    await scoped.route(reset("different-bot"), reply);
+    account = "b";
+    await scoped.route(reset("bot"), reply);
+    expect(reply).toHaveBeenCalledTimes(3);
+    expect(scoped.scheduleRecipient("wecom")).toBe("first");
+  });
+
   it("remembers a media-only chat and ignores empty or internal messages", async () => {
     const scoped = new ImSessionRouter(sessions, () => clock, undefined, () => "account");
     const media = inbound("", {}, "telegram", "media");

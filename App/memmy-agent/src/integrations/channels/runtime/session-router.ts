@@ -30,6 +30,7 @@ type Binding = z.infer<typeof bindingSchema>;
 
 export class ImSessionRouter {
   readonly #owners = new Map<ChannelProvider, StoredImRecipient>();
+  readonly #wecomNewSessionReplies = new Set<string>();
   #ownerKey: string | null = null;
   #store: ImRecipientStore | null = null;
   readonly #routes = new Map<string, Binding>();
@@ -77,6 +78,7 @@ export class ImSessionRouter {
     if (account === this.#ownerKey) return;
     this.#load();
     this.#owners.clear();
+    this.#wecomNewSessionReplies.clear();
     this.#ownerKey = account;
     this.#store = new ImRecipientStore(this.sessions.root, account);
     for (const saved of Object.values(this.#store.loadRecipients())) this.#owners.set(saved.provider, saved);
@@ -127,15 +129,21 @@ export class ImSessionRouter {
         this.#routes.delete(legacyKey);
       }
     }
+    const resetSession = isNewSessionCommand(message.content) && !message.media.length;
+    const botId = route?.metadata?.botId;
+    const messageId = message.metadata.message_id ?? message.metadata.messageId;
+    const resetKey = resetSession && route?.provider === "wecom" && typeof botId === "string" && messageId
+      ? JSON.stringify([botId, route.chatId, messageId]) : undefined;
     if (accountId && route) {
       this.#bindOwner(accountId);
+      if (resetKey && this.#wecomNewSessionReplies.has(resetKey)) return null;
       this.#rememberOwner(route);
     }
-    const resetSession = isNewSessionCommand(message.content) && !message.media.length;
     const now = this.#now();
     if (resetSession) {
       this.#routes.delete(key);
       this.#save();
+      if (accountId && resetKey) this.#wecomNewSessionReplies.add(resetKey);
       await reply(new OutboundMessage({ channel: message.channel, chatId,
         content: NEW_SESSION_REPLY, metadata: message.metadata }));
       return null;
