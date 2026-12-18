@@ -1776,12 +1776,14 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
   }
 
   async uploadScheduleAttachments(attachments: { file: File; mime: string }[]): Promise<EnterpriseScheduleAttachment[]> {
-    const response = await this.uploadForm("/api/webui/scheduled-tasks/attachments", () => {
-      const form = new FormData();
-      for (const { file, mime } of attachments) form.append("files", file.slice(0, file.size, mime), file.name);
-      return form;
-    });
-    return z.object({ attachments: z.array(EnterpriseScheduleAttachmentSchema) }).parse(await response.json()).attachments;
+    return Promise.all(attachments.map(async ({ file, mime }) => {
+      const response = await this.uploadForm("/api/webui/scheduled-tasks/attachments", () => {
+        const form = new FormData();
+        form.append("files", file.slice(0, file.size, mime), file.name);
+        return form;
+      });
+      return z.object({ attachments: z.tuple([EnterpriseScheduleAttachmentSchema]) }).parse(await response.json()).attachments[0];
+    }));
   }
 
   private async uploadForm(path: string, buildBody: () => FormData): Promise<Response> {
