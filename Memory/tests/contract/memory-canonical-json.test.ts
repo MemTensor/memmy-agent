@@ -17,6 +17,29 @@ describe("canonical Memory JSON", () => {
     );
   });
 
+  it("orders identically to the allocating reference on mixed BMP, supplementary, and lone-surrogate strings", () => {
+    const reference = (left: string, right: string): number => {
+      const leftPoints = Array.from(left, (character) => character.codePointAt(0) ?? 0);
+      const rightPoints = Array.from(right, (character) => character.codePointAt(0) ?? 0);
+      const length = Math.min(leftPoints.length, rightPoints.length);
+      for (let index = 0; index < length; index += 1) {
+        const delta = leftPoints[index]! - rightPoints[index]!;
+        if (delta !== 0) return delta;
+      }
+      return leftPoints.length - rightPoints.length;
+    };
+    const samples = [
+      "", "a", "z", "ab", "aa", "\u754c", "\uD83D\uDE00", "\u{1F400}", "\u{10000}", "\uD83D",
+      "a\uD83D\uDE00", "\uD83D\uDE00a", "\uD83D\uDE00\uD83D\uDE00", "a\u{10000}", "\u{10000}a",
+      "\u00e9", "z\u0301"
+    ];
+    for (const left of samples) {
+      for (const right of samples) {
+        expect(Math.sign(compareUnicodeCodePoints(left, right))).toBe(Math.sign(reference(left, right)));
+      }
+    }
+  });
+
   it("rejects values that JSON would coerce, omit, or stringify ambiguously", () => {
     expect(() => canonicalJson({ value: Number.NaN } as never)).toThrow(/non-finite/);
     expect(() => canonicalJson({ value: undefined } as never)).toThrow(/non-JSON/);
