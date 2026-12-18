@@ -354,7 +354,7 @@ describe("scheduled task management", () => {
     await request(save(ended), 422);
   });
 
-  it("offers only connected, running IM targets and preserves their display names and order", async () => {
+  it("offers connected targets in the desktop and limits the chat tool to running ones", async () => {
     channel.channelAdmin = { status: async () => ({ connections: [
       { status: "connected", running: false, provider: "telegram", displayName: "Stopped" },
       { status: "connected", running: true, provider: "wechat", displayName: "WeChat" },
@@ -363,8 +363,13 @@ describe("scheduled task management", () => {
     ] }) } as any;
     expect(await snapshot()).toMatchObject({ capabilities: {
       imBound: true, imChannel: null, imRecipientLabel: null,
-      imTargets: [{ channel: "wechat", recipientLabel: "WeChat" }, { channel: "feishu", recipientLabel: "Feishu" }],
+      imTargets: [{ channel: "telegram", recipientLabel: "Stopped" },
+        { channel: "wechat", recipientLabel: "WeChat" }, { channel: "feishu", recipientLabel: "Feishu" }],
     } });
+    const { controller, owner } = await channel.startSchedules();
+    expect((await controller.listJobs(owner)).capabilities.imTargets).toEqual([
+      { channel: "wechat", recipientLabel: "WeChat" }, { channel: "feishu", recipientLabel: "Feishu" },
+    ]);
   });
 
   function connectTelegram() {

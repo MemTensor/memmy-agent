@@ -1034,10 +1034,10 @@ export class WebSocketChannel extends BaseChannel {
     if (!this.schedules) {
       this.schedules = new LocalScheduleController(cron.root, {
         isReady: identity => identity === account() && cron.running && this.isRuntimeReady(),
-        refresh: async () => {
+        refresh: async source => {
           const status = await this.channelAdmin?.status().catch(() => null);
           return (status?.connections ?? [])
-            .filter(item => item.status === "connected" && item.running)
+            .filter(item => item.status === "connected" && (source === "desktop" || item.running))
             .map(item => ({ channel: item.provider, recipientLabel: item.displayName }));
         },
         validate: binding => { this.scheduleModel(binding); },

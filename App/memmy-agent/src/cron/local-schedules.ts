@@ -15,7 +15,7 @@ type ScheduleIdentity = string;
 type LocalScheduleOptions = {
   validate?: (binding: { engineId: string; instanceId: string }) => void;
   recover?: (sessionKey: string, turnId: string) => ScheduleTurnObservation | null;
-  refresh?: () => Promise<ScheduleCatalogState["imTargets"]>;
+  refresh?: (source: "desktop" | "tool") => Promise<ScheduleCatalogState["imTargets"]>;
 };
 function accountDirectory(identity: ScheduleIdentity) {
   return createHash("sha256").update(identity).digest("hex");
@@ -204,7 +204,7 @@ export class LocalScheduleController {
   }
 
   listJobs(identity: ScheduleIdentity, query?: string) {
-    return this.#run(identity, (book) => book.listJobs(query));
+    return this.#run(identity, (book) => book.listJobs(query), "tool");
   }
 
   listRuns(identity: ScheduleIdentity, input?: { query?: string; scheduleId?: string; page?: number; pageSize?: number }) {
@@ -288,7 +288,7 @@ export class LocalScheduleController {
     if (!isCurrent()) throw new Error("The schedule request's employee or turn is no longer active.");
   }
 
-  async #run<T>(identity: ScheduleIdentity, work: (book: ScheduleCatalog) => Promise<T> | T): Promise<T> {
+  async #run<T>(identity: ScheduleIdentity, work: (book: ScheduleCatalog) => Promise<T> | T, source: "desktop" | "tool" = "desktop"): Promise<T> {
     const key = accountDirectory(identity);
     const operation = this.#queue.then(async () => {
       // Preference callbacks for an old account may persist its book, but must
@@ -299,7 +299,7 @@ export class LocalScheduleController {
       if (authoritative) book.setPermissionTier(authoritative);
       try {
         if (this.#refresh && this.#active === identity) {
-          const imTargets = await this.#refresh();
+          const imTargets = await this.#refresh(source);
           book.reportContext({ permissionTier: authoritative ?? "default", imTargets });
         }
         return await work(book);
