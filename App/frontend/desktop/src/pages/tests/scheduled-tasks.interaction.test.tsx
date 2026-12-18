@@ -298,6 +298,23 @@ it("automatically removes successful feedback while keeping the task list visibl
   }
 });
 
+it("checks empty files and image size, and leaves the count check to save", async () => {
+  await click("添加定时任务");
+  const input = document.querySelector<HTMLInputElement>('.schedule-page input[type="file"]')!;
+  const select = async (files: File[]) => {
+    Object.defineProperty(input, "files", { value: files, configurable: true });
+    await act(async () => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+  };
+  await select([new File([], "empty.txt")]);
+  expect(document.body.textContent).toContain("附件为空。");
+  await select([new File([new Uint8Array(6 * 1024 * 1024 + 1)], "large.png", { type: "image/png" })]);
+  expect(document.body.textContent).toContain("图片过大。");
+  expect(upload).not.toHaveBeenCalled();
+  upload.mockResolvedValueOnce([]);
+  await select(Array.from({ length: 11 }, (_, i) => new File([String(i)], i + ".txt")));
+  expect(upload.mock.lastCall?.[0]).toHaveLength(11);
+});
+
 it("ignores an upload that completes after the user closes and reopens the form", async () => {
   const pending = Promise.withResolvers<unknown[]>();
   upload.mockReturnValueOnce(pending.promise);

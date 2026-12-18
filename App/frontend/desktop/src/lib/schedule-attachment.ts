@@ -4,6 +4,8 @@ export const AGENT_FILE_TARGET_MAX_BYTES = 10 * 1024 * 1024;
 /** Short video and audio clips need more room than images and documents. */
 export const AGENT_MEDIA_TARGET_MAX_BYTES = 50 * 1024 * 1024;
 
+const AGENT_ATTACHMENT_UNSAFE_FILENAME_CHARS = /[<>:"\/\\|?*\x00-\x1F]/g;
+
 export const AGENT_DOCUMENT_MIME_BY_EXTENSION = {
   ".pdf": "application/pdf",
   ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -11,7 +13,7 @@ export const AGENT_DOCUMENT_MIME_BY_EXTENSION = {
   ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 } as const;
 
-// Scheduled audio and video are staged as files.
+// Video and audio reach Engine Host as file attachments; it samples frames or transcribes them.
 export const AGENT_MEDIA_MIME_BY_EXTENSION = {
   ".mp4": "video/mp4",
   ".mov": "video/quicktime",
@@ -59,6 +61,14 @@ export interface AgentAttachmentClassification {
   kind: AgentAttachmentKind;
   mime: AgentUploadMime;
   extension: string;
+}
+
+/**
+ * Count gate shared by the composer file button, drag and paste, and schedule uploads.
+ * Attachment count is unlimited. Callers still enforce per-file size and type.
+ */
+export function exceedsAttachmentCount(_currentCount: number, _incomingCount: number): boolean {
+  return false;
 }
 
 /** The picker stays open to every file. Raster images are recognized after selection. */
@@ -115,6 +125,22 @@ function genericAttachmentMime(extension: string, declaredMime: string): string 
 /** Size limit for one classified attachment: video and audio get the larger media budget. */
 export function agentAttachmentMaxBytes(classification: AgentAttachmentClassification): number {
   return /^(?:audio|video)\//u.test(classification.mime) ? AGENT_MEDIA_TARGET_MAX_BYTES : AGENT_FILE_TARGET_MAX_BYTES;
+}
+
+export function safeAgentAttachmentFilename(name: string, classification: AgentAttachmentClassification): string {
+  const fallback = classification.kind === "image"
+    ? `image${agentImageExtensionForMime(classification.mime as AgentImageMime)}`
+    : `attachment${classification.extension}`;
+  const safe = safeAgentAttachmentBaseName(name, fallback);
+  const ext = classification.kind === "image"
+    ? agentImageExtensionForMime(classification.mime as AgentImageMime)
+    : classification.extension;
+  return safe.replace(/\.[^.]*$/, "") + ext;
+}
+
+function safeAgentAttachmentBaseName(name: string, fallback: string): string {
+  const base = (name || fallback).split(/[\\/]/).pop()?.replace(AGENT_ATTACHMENT_UNSAFE_FILENAME_CHARS, "_").trim() || fallback;
+  return base && base !== "." && base !== ".." ? base : fallback;
 }
 
 function fileExtension(name: string): string {

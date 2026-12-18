@@ -11,6 +11,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import "./schedules-page.css";
+import { AGENT_IMAGE_TARGET_MAX_BYTES } from "../lib/agent-image-encode.js";
 import { formatScheduleExpression, parseScheduleExpression } from "@memmy/local-api-contracts";
 import type {
   ScheduledTaskSnapshot, ScheduledTaskMutation,
@@ -58,7 +59,7 @@ import { useAppState } from "../state/app-state.js";
 import { createModelWorkspace } from "../state/model-workspace.js";
 import {
   agentAttachmentAccept, agentAttachmentMaxBytes,
-  classifyAgentAttachmentFile,
+  classifyAgentAttachmentFile, exceedsAttachmentCount,
 } from "../lib/schedule-attachment.js";
 import { AppFrame, shouldCreateNewAgentDraft } from "./app-frame.js";
 import { clearFocusedAgentTarget } from "../app/routes.js";
@@ -445,8 +446,8 @@ export function SchedulesPage() {
     const files = [...(input.files ?? [])];
     input.value = "";
     if (!clients || files.length === 0) return;
-    if (draft.attachments.length + files.length > 10) {
-      setError(t("attachmentsTooMany", { count: 10 }));
+    if (exceedsAttachmentCount(draft.attachments.length, files.length)) {
+      setError(t("attachmentsTooMany", { count: draft.attachments.length + files.length }));
       return;
     }
     const classified = files.map((file) => ({ file, classification: classifyAgentAttachmentFile(file) }));
@@ -457,6 +458,10 @@ export function SchedulesPage() {
     if (classified.some((item) => item.file.size > agentAttachmentMaxBytes(item.classification!))) {
       setError(t("attachmentTooLarge"));
       return;
+    }
+    for (const { file, classification } of classified) {
+      if (!file.size) return setError(t(classification?.kind === "image" ? "attachmentInvalidImage" : "attachmentEmpty"));
+      if (classification?.kind === "image" && file.size > AGENT_IMAGE_TARGET_MAX_BYTES) return setError(t("attachmentImageTooLarge"));
     }
     setUploading(true);
     setError(null);
