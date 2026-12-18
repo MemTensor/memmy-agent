@@ -1271,3 +1271,53 @@
   font-size: 12px;
   color: color-mix(in srgb, var(--color-text-ink) 68%, transparent);
 }
+
+.schedule-page .agent-model-selector__control.select-control--compact,
+.schedule-page .agent-model-selector__button {
+  width: max-content;
+  max-width: 180px;
+}
+.schedule-page .agent-model-selector__button .select-control__selection {
+  overflow: visible;
+}
+.schedule-page .agent-model-selector__button:focus-visible {
+  outline: 2px solid var(--color-action-sky);
+  outline-offset: 2px;
+}
+.schedule-page .agent-composer-toolbar__leading {
+  flex-wrap: wrap;
+}
+.schedule-page .composer-actions {
+  flex-wrap: nowrap;
+}
+.schedule-page .agent-model-selector__button {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  white-space: nowrap;
+  opacity: 0.88;
+}
+.schedule-page .agent-model-selector__button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-canvas-oat) 64%, transparent) !important;
+  color: color-mix(in srgb, var(--color-text-ink) 78%, transparent);
+}
+.schedule-page .agent-model-selector__button:disabled,
+.schedule-page .agent-model-selector__button.is-disabled,
+.schedule-page .agent-model-selector__button:disabled:hover,
+.schedule-page .agent-model-selector__button.is-disabled:hover {
+  cursor: not-allowed;
+  background: transparent !important;
+}
+.schedule-page .agent-model-selector__button > span {
+  white-space: nowrap;
+}
+.schedule-page .agent-model-selector__button svg {
+  display: block;
+  flex: 0 0 auto;
+}
+.schedule-page .agent-model-selector__button--locked {
+  gap: 6px;
+}
+.schedule-page .agent-model-selector__button--locked.is-disabled {
+  opacity: 0.55;
+}
