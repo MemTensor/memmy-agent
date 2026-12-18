@@ -197,6 +197,11 @@ export function createHttpMemoryClient(
       }), { body: {} });
     },
 
+    async desktopTaskId(sessionId) {
+      const schema = z.object({ taskId: z.string().min(1).nullable() });
+      return (await request("POST", "desktopTaskId", schema, { body: { sessionId } })).taskId;
+    },
+
     async openSession(input, context) {
       return request("POST", "openSession", OpenSessionOutputSchema, { body: input, context });
     },

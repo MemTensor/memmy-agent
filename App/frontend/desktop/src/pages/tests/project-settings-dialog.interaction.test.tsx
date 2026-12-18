@@ -16,7 +16,7 @@ import { ApiRequestError } from "../../api/http.js";
 import type { CollabClient } from "../../api/collab-client.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { getCollabProjectsSnapshot } from "../../app/collab-projects-store.js";
-import { ProjectBoardSettingsDialog } from "../collab-page.js";
+import { ProjectBoardSettingsDialog, ProjectTaskPickerDialog } from "../collab-page.js";
 
 const mocks = vi.hoisted(() => ({
   listProjectTasks: vi.fn(),
@@ -173,15 +173,52 @@ describe("项目设置弹窗", () => {
     expect(labels).toEqual(["文件夹", "协作"]);
   });
 
-  it("所有者：共享给成员的任务一行报 x / y，点整行去选择，左下角是停止共享", async () => {
-    mocks.listProjectTasks.mockResolvedValue([{ synced: true }, { synced: false }]);
+  it.each([true, false])("共享方式独立于可选任务数量保存（有任务 %s）", async (hasTasks) => {
+    const projectTaskSettings = vi.fn().mockResolvedValue({
+      defaultTaskMode: "project_info",
+      tasks: hasTasks ? [
+        { conversationId: "a", title: "版本规划", lastQuestion: "", included: true, synced: false },
+        { conversationId: "b", title: "归档任务", lastQuestion: "", included: true, archived: true }
+      ] : []
+    });
+    const saveProjectTasks = vi.fn().mockResolvedValue({ uploaded: 0, removed: 0, failed: 0 });
+    const onSaved = vi.fn();
+    await act(async () => root.render(
+      <I18nProvider language="zh-CN">
+        <ProjectTaskPickerDialog open collab={client({ projectTaskSettings, saveProjectTasks })}
+          project={SHARED as Parameters<typeof ProjectTaskPickerDialog>[0]["project"]}
+          onSaved={onSaved} onFailed={handlers.onFailed} onClose={handlers.onClose} />
+      </I18nProvider>
+    ));
+    await flush();
+    const modes = document.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+    expect(modes[0]?.checked).toBe(true);
+    expect(document.body.textContent).toContain("相关内容整理为事项，成员可追溯来源");
+    expect(document.body.textContent).toContain("同时在看板展示任务，成员可查看和引用");
+    expect(document.body.textContent).not.toContain("归档任务");
+    const help = document.querySelector<HTMLButtonElement>("legend button[aria-label='共享方式说明']")!;
+    expect(document.body.textContent).not.toContain("已同步的项目信息");
+    await act(async () => help.click());
+    expect(document.querySelector("[role='note']")?.textContent).toContain("已同步的项目信息仍会保留");
+    await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(document.querySelector("[role='note']")).toBeNull();
+    expect(handlers.onClose).not.toHaveBeenCalled();
+    expect(modes[0]?.checked).toBe(true);
+    await act(async () => modes[1]!.click());
+    await act(async () => button("确定")!.click());
+    expect(saveProjectTasks).toHaveBeenCalledWith("cloud-1", hasTasks ? ["a"] : [], "full_task");
+    expect(onSaved).toHaveBeenCalledOnce();
+  });
+
+  it("所有者：共享的任务一行报 x / y，点整行去选择，左下角是停止共享", async () => {
+    mocks.listProjectTasks.mockResolvedValue([{ included: true, synced: false, shareMode: "project_info" }, { included: false, synced: false }]);
     await render();
 
     // The member count sits in the board header, so settings no longer repeats a "shared · N members" row
     // and has no group card title.
     expect(document.body.textContent).not.toContain("已共享");
     expect(document.querySelector("h3")).toBeNull();
-    const pick = fieldButton("共享给成员的任务")!;
+    const pick = fieldButton("共享的任务")!;
     expect(pick.textContent).toContain("1 / 2");
     // Once shared there is no sharing switch, and it no longer explains why members cannot be stopped.
     expect(switchNamed("开启项目协作")).toBeNull();
@@ -283,7 +320,7 @@ describe("项目设置弹窗", () => {
     // There is no danger button and the footer holds only "Done".
     expect(Array.from(document.querySelectorAll(".modal-footer button")).map((node) => node.textContent)).toEqual(["完成"]);
     // An unshared project has no shared-tasks row.
-    expect(document.body.textContent).not.toContain("共享给成员的任务");
+    expect(document.body.textContent).not.toContain("共享的任务");
 
     await act(async () => switchNamed("开启项目协作")!.click());
     await flush();
@@ -335,22 +372,22 @@ describe("项目设置弹窗", () => {
     expect(Array.from(document.querySelectorAll(".modal-footer button")).map((node) => node.textContent)).toEqual(["完成"]);
   });
 
-  it("共享给成员的任务按读取结果给值：暂无、x / y，读取中只转圈", async () => {
+  it("共享的任务按读取结果给值：暂无、x / y，读取中只转圈", async () => {
     mocks.listProjectTasks.mockResolvedValue([]);
     await render();
-    expect(fieldButton("共享给成员的任务")?.textContent).toContain("暂无");
+    expect(fieldButton("共享的任务")?.textContent).toContain("暂无");
 
     await act(async () => root.unmount());
     root = createRoot(container);
-    mocks.listProjectTasks.mockResolvedValue([{ synced: true }, { synced: false }, { synced: true }]);
+    mocks.listProjectTasks.mockResolvedValue([{ included: true, synced: false, shareMode: "project_info" }, { included: false, synced: false }, { included: true, synced: false, shareMode: "project_info" }]);
     await render();
-    expect(fieldButton("共享给成员的任务")?.textContent).toContain("2 / 3");
+    expect(fieldButton("共享的任务")?.textContent).toContain("2 / 3");
 
     await act(async () => root.unmount());
     root = createRoot(container);
     mocks.listProjectTasks.mockReturnValue(new Promise(() => undefined));
     await render();
-    expect(fieldButton("共享给成员的任务")?.querySelector("[role='status'][aria-label='加载中…']")).toBeTruthy();
+    expect(fieldButton("共享的任务")?.querySelector("[role='status'][aria-label='加载中…']")).toBeTruthy();
     expect(document.body.textContent).not.toContain("暂无");
     expect(document.body.textContent).not.toContain(" / ");
   });
@@ -359,25 +396,25 @@ describe("项目设置弹窗", () => {
     // 18 of the 21 tasks are archived; the dialog lists only the 3 that are not, and the ratio in settings
     // has to match that set.
     mocks.listProjectTasks.mockResolvedValue([
-      { conversationId: "a", synced: true, archived: false },
+      { conversationId: "a", included: true, synced: false, shareMode: "project_info", archived: false },
       { conversationId: "b", synced: false, archived: false },
       { conversationId: "c", synced: false, archived: false },
-      { conversationId: "d", synced: true, archived: true },
-      { conversationId: "e", synced: true, archived: true }
+      { conversationId: "d", included: true, synced: false, shareMode: "project_info", archived: true },
+      { conversationId: "e", included: true, synced: false, shareMode: "project_info", archived: true }
     ]);
     await render();
 
-    expect(fieldButton("共享给成员的任务")?.textContent).toContain("1 / 3");
+    expect(fieldButton("共享的任务")?.textContent).toContain("1 / 3");
   });
 
   it("全都归档时不报比例，与弹窗的空状态一致", async () => {
     mocks.listProjectTasks.mockResolvedValue([
-      { conversationId: "a", synced: true, archived: true },
+      { conversationId: "a", included: true, synced: false, shareMode: "project_info", archived: true },
       { conversationId: "b", synced: false, archived: true }
     ]);
     await render();
 
-    expect(fieldButton("共享给成员的任务")?.textContent).toContain("暂无");
+    expect(fieldButton("共享的任务")?.textContent).toContain("暂无");
   });
 
   it("文件夹只显示末级目录名，完整路径在悬停提示里，整行是「在文件夹中显示」", async () => {
