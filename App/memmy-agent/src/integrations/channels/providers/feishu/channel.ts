@@ -976,6 +976,7 @@ export class FeishuChannel extends BaseChannel {
     await this.handleMessage({
       senderId,
       chatId: replyTo,
+      imRoute: { chatId, threadKey: threadId ?? rootId ?? undefined, metadata: { chatType, messageType: msgType } },
       content,
       media: mediaPaths,
       metadata: {

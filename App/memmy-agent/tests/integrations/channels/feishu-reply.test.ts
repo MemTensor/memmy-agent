@@ -515,6 +515,10 @@ describe("Feishu inbound reply metadata", () => {
     await channel.onMessage(makeFeishuEvent({ parentId: "om_parent", rootId: "om_root" }));
 
     expect(captured).toHaveLength(1);
+    expect(captured[0].chatId).toBe("ou_alice");
+    expect(captured[0].imRoute).toEqual({
+      chatId: "oc_abc", threadKey: "om_root", metadata: { chatType: "p2p", messageType: "text" },
+    });
     expect(captured[0].metadata).toMatchObject({
       parent_id: "om_parent",
       root_id: "om_root",
