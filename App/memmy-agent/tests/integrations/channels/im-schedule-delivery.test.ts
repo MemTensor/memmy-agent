@@ -70,6 +70,19 @@ describe("MemMate main schedule delivery to the channel owner", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it("distinguishes an unavailable router, missing owner and disconnected connector in that order", async () => {
+    await expect(new ChannelManager({}, new MessageBus()).pushScheduleResult("wechat", "report"))
+      .rejects.toThrow("The IM service has not started yet.");
+    await expect(manager.pushScheduleResult("wechat", "report")).rejects.toThrow("push recipient is unknown");
+    const channel = register("weixin");
+    await channel.handleMessage({ senderId: "a", chatId: "wx", content: "hi" });
+    channel.running = false;
+    await expect(manager.pushScheduleResult("wechat", "report")).rejects.toThrow("wechat is not connected");
+    const restarted = new ChannelManager({}, new MessageBus(), { sessionManager: sessions, imAccountId: () => account });
+    await expect(restarted.pushScheduleResult("wechat", "report")).rejects.toThrow("wechat is not connected");
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("keeps connector routing metadata out of the agent message and uses it for the push", async () => {
     const channel = register("weixin");
     await channel.handleMessage({

@@ -277,7 +277,7 @@ type WebSocketChannelOptions = {
 type SessionDeletionServices = {
   scheduleOwner?: () => string;
   activeScheduleTurn?: ScheduleAccess["activeTurn"];
-  pushSchedule?: (channel: string, text: string) => Promise<"delivered" | "channel_unavailable">;
+  pushSchedule?: (channel: string, text: string) => Promise<"delivered">;
   cronService: CronService;
   sessionDagQueue: SessionDagQueueManager | null;
 };
@@ -1062,9 +1062,9 @@ export class WebSocketChannel extends BaseChannel {
           for (const connection of this.guiNotificationConnections()) void this.safeSendTo(connection, { event: "schedules_changed" });
         },
         deliver: async request => {
-          if (this.scheduleOwner !== account() || await services.pushSchedule?.(request.channel, scheduleDeliveryText(request)) !== "delivered") {
-            throw new Error("The IM push service is unavailable.");
-          }
+          if (this.scheduleOwner !== account()) throw new Error("The account has changed.");
+          if (!services.pushSchedule) throw new Error("The IM service has not started yet.");
+          await services.pushSchedule(request.channel, scheduleDeliveryText(request));
         },
         onCompleted: async (identity, completion) => {
           if (identity !== account()) return false;

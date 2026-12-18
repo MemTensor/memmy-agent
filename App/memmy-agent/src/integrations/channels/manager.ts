@@ -136,9 +136,15 @@ export class ChannelManager {
     this.channels[channel.name] = channel;
   }
 
+  private getImSessionRouter(): ImSessionRouter | undefined {
+    if (!this.sessionManager) return undefined;
+    return this.imSessionRouter ??= new ImSessionRouter(this.sessionManager, undefined, this.createImSession, this.imAccountId);
+  }
+
   private bindImSessionRouter(channel: BaseChannel): void {
-    if (!this.sessionManager || !isGuiImChannel(channel.name)) return;
-    const router = this.imSessionRouter ??= new ImSessionRouter(this.sessionManager, undefined, this.createImSession, this.imAccountId);
+    if (!isGuiImChannel(channel.name)) return;
+    const router = this.getImSessionRouter();
+    if (!router) return;
     channel.routeInbound = async (message, direct, imRoute) => {
       try {
         return await router.route(message, async confirmation => {
@@ -152,19 +158,22 @@ export class ChannelManager {
     };
   }
 
-  async pushScheduleResult(provider: string, content: string): Promise<"delivered" | "channel_unavailable"> {
-    const channel = this.getChannel(provider === "wechat" ? "weixin" : provider);
-    if (!channel?.isRunning) return "channel_unavailable";
-    if (!this.imSessionRouter) throw new Error("The IM service has not started yet.");
+  async pushScheduleResult(provider: string, content: string): Promise<"delivered"> {
+    const router = this.getImSessionRouter();
+    if (!router) throw new Error("The IM service has not started yet.");
     const target = ChannelProviderSchema.parse(provider === "weixin" ? "wechat" : provider);
-    await this.imSessionRouter.sendToOwner(target, content, message => channel.send(new OutboundMessage({
-      channel: channel.name, chatId: message.chatId, content: message.text,
-      metadata: {
-        ...message.metadata,
-        ...(message.threadKey ? { thread_id: message.threadKey } : {}),
-        ...(message.wecomProactive ? { wecomProactive: true } : {}),
-      },
-    })));
+    await router.sendToOwner(target, content, message => {
+      const channel = this.getChannel(message.provider === "wechat" ? "weixin" : message.provider);
+      if (!channel?.isRunning) throw new Error(`${message.provider} is not connected`);
+      return channel.send(new OutboundMessage({
+        channel: channel.name, chatId: message.chatId, content: message.text,
+        metadata: {
+          ...message.metadata,
+          ...(message.threadKey ? { thread_id: message.threadKey } : {}),
+          ...(message.wecomProactive ? { wecomProactive: true } : {}),
+        },
+      }));
+    });
     return "delivered";
   }
 
