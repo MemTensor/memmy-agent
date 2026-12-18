@@ -141,6 +141,32 @@ it("refreshes on schedule events and ignores a stale revision", async () => {
   }
 });
 
+it("saves against the current job version while preserving an unsaved edit across a refresh", async () => {
+  await configureModel();
+  await act(async () => document.querySelector<HTMLButtonElement>(".schedule-job-row__main")!.click());
+  const name = document.querySelector<HTMLInputElement>(".schedule-input")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "未保存的修改");
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  list.mockResolvedValueOnce({ ...snapshot({ ...task, version: 13, status: "active" }), revision: 2 });
+  await act(async () => { window.dispatchEvent(new Event("memmy:schedules-changed")); });
+  expect(name.value).toBe("未保存的修改");
+  mutate.mockResolvedValueOnce({ ...snapshot({ ...task, version: 14, name: name.value }), revision: 3 });
+  await click("保存");
+  expect(mutate).toHaveBeenCalledWith(expect.objectContaining({
+    target: { id: task.id, expectedVersion: 13 }, definition: expect.objectContaining({ name: "未保存的修改" }),
+  }));
+});
+
+it("navigates to other sidebar routes without saving the form", async () => {
+  act(() => app.dispatch(appActions.navigate("/scheduled-tasks")));
+  await click("添加定时任务");
+  clickText("连接与工具", ".app-frame-nav-button");
+  expect(app.state.navigation.currentPath).toBe("/tools");
+  expect(mutate).not.toHaveBeenCalled();
+});
+
 it("requires an available default model and keeps the three enterprise controls hidden", async () => {
   await act(async () => document.querySelector<HTMLButtonElement>(".schedule-job-row__main")!.click());
   await act(async () => {
