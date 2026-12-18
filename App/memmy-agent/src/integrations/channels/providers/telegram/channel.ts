@@ -377,6 +377,19 @@ export class TelegramChannel extends BaseChannel {
       : `telegram:${message.chat_id ?? message.chatId}:topic:${threadId}`;
   }
 
+  static inboundRoute(message: any) {
+    const threadId = message.message_thread_id ?? message.messageThreadId;
+    return {
+      chatId: String(message.chat_id ?? message.chatId),
+      threadKey: threadId ? String(threadId) : undefined,
+      metadata: {
+        chatType: message.chat?.type ?? "private",
+        replyToMessageId: message.reply_to_message?.message_id ?? message.replyToMessage?.messageId,
+        messageThreadId: threadId,
+      },
+    };
+  }
+
   static buildMessageMetadata(message: any, user: any): Record<string, any> {
     const reply = message?.reply_to_message ?? message?.replyToMessage;
     return {
@@ -526,6 +539,7 @@ export class TelegramChannel extends BaseChannel {
       senderId,
       chatId: String(message.chat_id ?? message.chatId),
       content,
+      imRoute: TelegramChannel.inboundRoute(message),
       metadata: TelegramChannel.buildMessageMetadata(message, user),
       sessionKey: TelegramChannel.deriveTopicSessionKey(message),
       isDm: (message.chat?.type ?? "private") === "private",
@@ -570,12 +584,13 @@ export class TelegramChannel extends BaseChannel {
     }
     const content = contentParts.length ? contentParts.join("\n") : "[empty message]";
     const metadata = TelegramChannel.buildMessageMetadata(message, user);
+    const imRoute = TelegramChannel.inboundRoute(message);
     const sessionKey = TelegramChannel.deriveTopicSessionKey(message);
     if (message.media_group_id) {
       const key = `${strChatId}:${message.media_group_id}`;
       let buf = this.mediaGroupBuffers.get(key);
       if (!buf) {
-        buf = { senderId, chatId: strChatId, contents: [], media: [], metadata, sessionKey };
+        buf = { senderId, chatId: strChatId, contents: [], media: [], metadata, imRoute, sessionKey };
         this.mediaGroupBuffers.set(key, buf);
         this.startTyping(strChatId);
         await this.addReaction(strChatId, metadata.message_id, this.config.reactEmoji);
@@ -599,6 +614,7 @@ export class TelegramChannel extends BaseChannel {
       chatId: strChatId,
       content,
       media: mediaPaths,
+      imRoute,
       metadata,
       sessionKey,
     });
@@ -619,6 +635,7 @@ export class TelegramChannel extends BaseChannel {
       content: buf.contents.join("\n") || "[empty message]",
       media: [...new Set<string>(buf.media)],
       metadata: buf.metadata,
+      imRoute: buf.imRoute,
       sessionKey: buf.sessionKey,
     });
   }

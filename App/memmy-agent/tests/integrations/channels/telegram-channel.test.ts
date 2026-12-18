@@ -213,6 +213,14 @@ describe("Telegram channel", () => {
     }));
   });
 
+  it("preserves the Telegram topic and native metadata for a scheduled push", () => {
+    expect(TelegramChannel.inboundRoute({
+      chat_id: -123, chat: { type: "supergroup" }, message_thread_id: 42, reply_to_message: { message_id: 7 },
+    })).toEqual({
+      chatId: "-123", threadKey: "42", metadata: { chatType: "supergroup", messageThreadId: 42, replyToMessageId: 7 },
+    });
+  });
+
   it("normalizes and forwards inbound Telegram messages", async () => {
     const bus = new MessageBus();
     const channel = new TelegramChannel({ allowFrom: ["42"] }, bus);
