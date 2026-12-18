@@ -170,6 +170,11 @@ class HttpMemmyAgentAdminClient implements MemmyAgentAdminClient {
       { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(options ?? {}) });
   }
 
+  async feishuOffice(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions) {
+    return this.request(`/api/channels/feishu/office/${action}`, OfficeIntegrationStateSchema,
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(options ?? {}) });
+  }
+
   async wecomOffice(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions) {
     return this.request(`/api/channels/wecom/office/${action}`, OfficeIntegrationStateSchema,
       { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(options ?? {}) });
