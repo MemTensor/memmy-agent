@@ -128,7 +128,7 @@ describe("DiscordChannel", () => {
     channel.botUserId = "999";
     channel.saveAttachments = async () => [[], []];
     const routes: unknown[] = [];
-    channel.handleMessage = async ({ imRoute }) => { routes.push(imRoute); };
+    channel.handleMessage = async input => { if (typeof input !== "string") routes.push(input.imRoute); };
     const message = makeMessage({ guildId: 1, parentChannelId: 23 });
     message.channel.isThread = () => false;
     await channel.onMessage(message);

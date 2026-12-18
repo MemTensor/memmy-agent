@@ -5,7 +5,7 @@ describe("Feishu bot mention detection", () => {
   it("does not bind open groups or user mentions as schedule destinations", async () => {
     const channel = new FeishuChannel({ groupPolicy: "open", allowFrom: ["*"] });
     const routes: unknown[] = [];
-    channel.handleMessage = async ({ imRoute }) => { routes.push(imRoute); };
+    channel.handleMessage = async input => { if (typeof input !== "string") routes.push(input.imRoute); };
     const sender = { sender_id: { open_id: "alice" } };
     const message = { chat_type: "group", chat_id: "group", content: '{"text":"hello"}' };
     for (const mentions of [[], [{ id: { open_id: "ou_user", user_id: "1" } }], [{ key: "@_all" }]]) {

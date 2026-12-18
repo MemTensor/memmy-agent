@@ -406,7 +406,7 @@ describe("Telegram channel", () => {
     channel.startTyping = vi.fn();
     channel.addReaction = async () => undefined;
     const routes: unknown[] = [];
-    channel.handleMessage = async ({ imRoute }) => { routes.push(imRoute); };
+    channel.handleMessage = async input => { if (typeof input !== "string") routes.push(input.imRoute); };
     const effective_user = { id: 42 };
     const message = { chat_id: 123, chat: { type: "group" }, text: "/new@memmy_bot" };
     await channel.processMessageUpdate({ effective_user, message }, {});
