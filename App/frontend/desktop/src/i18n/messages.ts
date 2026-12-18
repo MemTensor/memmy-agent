@@ -5701,7 +5701,7 @@ export const enUSMessages: Record<keyof typeof zhCNMessages, string> = {
   "onboarding.permission.writeBody": "Keep using your Agents; when you switch tools or start a new chat, relevant context is synced and injected automatically",
   "onboarding.permission.collabTitle": "Use shared projects in your usual Agents",
   "onboarding.permission.collabBody": "Installs shared projects into those Agents so a task can be added to a project right from the chat; only the tasks you choose to share are synced to members",
-  "onboarding.permission.noticeAccount": "You can change this later in Memory → Cross-Agent access and Settings → Preferences → Shared projects",
+  "onboarding.permission.noticeAccount": "Change this later in Cross-Agent access or Shared projects.",
   "onboarding.permission.notice": "You can change this later in Memory -> Cross-Agent access",
   "onboarding.permission.saveFailed": "Could not save scanning settings. Please try again.",
   "onboarding.permission.none": "Deny",
