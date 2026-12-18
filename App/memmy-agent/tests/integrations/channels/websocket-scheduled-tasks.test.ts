@@ -12,6 +12,8 @@ import { MessageBus, OutboundMessage } from "../../../src/core/runtime-messages/
 import { readWebuiSessionBinding, SessionManager } from "../../../src/core/session/manager.js";
 import { CronService } from "../../../src/cron/service.js";
 import { CronJob, CronRunRecord, CronSchedule } from "../../../src/cron/types.js";
+import { ChannelManager } from "../../../src/integrations/channels/manager.js";
+import { BaseChannel } from "../../../src/integrations/channels/runtime/base-channel.js";
 import { WebSocketChannel } from "../../../src/integrations/channels/providers/websocket/channel.js";
 
 describe("scheduled task management", () => {
@@ -297,6 +299,47 @@ describe("scheduled task management", () => {
     expect(extended.status).toBe("active");
     const [ended] = await request(batch("end", extended));
     await request(save(ended), 422);
+  });
+
+  function connectTelegram() {
+    const manager = new ChannelManager({}, bus, { sessionManager: sessions, imAccountId: () => "local-user" });
+    const telegram = new BaseChannel("telegram", { allowFrom: ["*"] }, bus);
+    telegram.running = true;
+    const send = vi.spyOn(telegram, "send").mockResolvedValue(undefined);
+    manager.register(telegram);
+    channel.sessionDeletionServices!.pushSchedule = (provider, text) => manager.pushScheduleResult(provider, text);
+    channel.channelAdmin = { status: async () => ({ connections: [{ status: "connected", provider: "telegram", displayName: "Bot" }] }) } as any;
+    return { telegram, send };
+  }
+
+  it("resolves the latest Telegram topic at completion even when the recipient changed during the run", async () => {
+    const { telegram, send } = connectTelegram();
+    await telegram.handleMessage({ senderId: "a", chatId: "first", content: "hello", isDm: true });
+    await bus.consumeInbound();
+    const [job] = await request(save(null, { delivery: { enabled: true, channel: "telegram", recipientLabel: "Bot" } }));
+    await request({ action: "run", target: target(job) });
+    await telegram.handleMessage({ senderId: "b", chatId: "group", content: "hi", isDm: false,
+      imRoute: { chatId: "group", threadKey: "42", metadata: { chatType: "supergroup", messageThreadId: 42 } } });
+    expect(send).not.toHaveBeenCalled();
+    await complete();
+    await vi.waitFor(async () => expect((await snapshot()).runs[0].deliveryStatus).toBe("delivered"));
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toMatchObject({
+      chatId: "group", metadata: { thread_id: "42", chatType: "supergroup" },
+      content: "Scheduled task “Morning” completed\n\ndone",
+    });
+  });
+
+  it("records a delivery failure when the connected bot has no recipient, without failing the run", async () => {
+    const { send } = connectTelegram();
+    const [job] = await request(save(null, { delivery: { enabled: true, channel: "telegram", recipientLabel: "Bot" } }));
+    await request({ action: "run", target: target(job) });
+    await complete();
+    await vi.waitFor(async () => expect((await snapshot()).runs[0]).toMatchObject({
+      status: "completed", deliveryStatus: "failed",
+      deliveryError: "No message from you has been received by the bot in Telegram, so the push recipient is unknown. Send the bot a message in Telegram first.",
+    }));
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("delivers only after completion and never follows a disabled legacy IM route", async () => {
