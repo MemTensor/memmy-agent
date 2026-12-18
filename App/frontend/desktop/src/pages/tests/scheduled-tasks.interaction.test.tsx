@@ -51,7 +51,12 @@ async function configureModel() {
 beforeEach(async () => {
   const clients = { memmyAgent: {
     listScheduledTasks: list.mockResolvedValue(snapshot(task, { ...task, id: "2", system: true, name: "dream" })),
-    mutateScheduledTask: mutate, uploadScheduleAttachments: upload,
+    mutateScheduledTask: async (input: unknown) => {
+      const result = await mutate(input);
+      list.mockResolvedValue(result);
+      return result;
+    },
+    uploadScheduleAttachments: upload,
   } } as unknown as AppClients;
   root = createRoot(document.body.appendChild(document.createElement("div")));
   await act(async () => root.render(<AppProviders>
@@ -114,6 +119,15 @@ it("creates a job from a translated template and exposes the run filters", async
   await click("运行记录");
   await click("筛选运行记录");
   expect(document.querySelector(".schedule-run-filter__button")?.getAttribute("aria-expanded")).toBe("true");
+});
+
+it("refreshes after a successful mutation and ignores ordinary window focus", async () => {
+  const calls = list.mock.calls.length;
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(list).toHaveBeenCalledTimes(calls);
+  mutate.mockResolvedValueOnce(snapshot({ ...task, status: "active" }));
+  await click("恢复");
+  expect(list).toHaveBeenCalledTimes(calls + 1);
 });
 
 it("refreshes on schedule events and ignores a stale revision", async () => {

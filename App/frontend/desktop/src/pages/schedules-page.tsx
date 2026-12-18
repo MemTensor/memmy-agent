@@ -226,11 +226,9 @@ export function SchedulesPage() {
     const refresh = () => { void load(); };
     refresh();
     window.addEventListener("memmy:schedules-changed", refresh);
-    window.addEventListener("focus", refresh);
     return () => {
       loadGeneration.current++;
       window.removeEventListener("memmy:schedules-changed", refresh);
-      window.removeEventListener("focus", refresh);
     };
   }, [load, state.account.userId]);
 
@@ -373,7 +371,11 @@ export function SchedulesPage() {
     setUploading(false);
   }
 
-  async function mutate(input: ScheduledTaskMutation, fallback: string) {
+  async function mutate(
+    input: ScheduledTaskMutation,
+    fallback: string,
+    onSuccess: (result: ScheduledTaskSnapshot) => void,
+  ) {
     if (!scheduleClient || busy) return null;
     const generation = scheduleClientGeneration.current;
     loadGeneration.current++;
@@ -384,7 +386,9 @@ export function SchedulesPage() {
       const result = await scheduleClient.mutateScheduledTask(input);
       if (generation !== scheduleClientGeneration.current) return null;
       showSnapshot(result);
-      return result;
+      onSuccess(result);
+      await load();
+      return generation === scheduleClientGeneration.current ? result : null;
     } catch (error) {
       if (generation === scheduleClientGeneration.current) {
         setError(mutationErrorMessage(error, fallback, t));
@@ -408,35 +412,54 @@ export function SchedulesPage() {
     const target = editingJob ? { id: editingJob.id, expectedVersion: editingJob.version } : null;
     const fingerprint = JSON.stringify({ scheduleId: editingJob?.id ?? null, version: editingJob?.version ?? null, definition });
     const idempotencyKey = intentKey(saveIntent, fingerprint);
-    const result = await mutate({ action: "save", definition, target, idempotencyKey, language }, t("saveRejected"));
-    if (!result) return;
-    setNotice(t(editingJob ? "updateConfirmed" : "createConfirmed"));
-    saveIntent.current = null;
-    closeForm();
+    await mutate({ action: "save", definition, target, idempotencyKey, language }, t("saveRejected"), () => {
+      setNotice(t(editingJob ? "updateConfirmed" : "createConfirmed"));
+      saveIntent.current = null;
+      closeForm();
+    });
   }
 
   async function runNow(job: EnterpriseScheduleJob) {
-    const result = await mutate({ action: "run", idempotencyKey: newIdempotencyKey(), target: { id: job.id, expectedVersion: job.version } }, t("runRejected"));
-    const run = result?.runs.find(item => item.id === result.runId);
-    if (run) {
+    if (!clients || busy || job.runningCount > 0 || job.status === "ended") return;
+    const target = { id: job.id, expectedVersion: job.version };
+    await mutate({ action: "run", idempotencyKey: newIdempotencyKey(), target }, t("runRejected"), result => {
+      const run = result.runs.find(item => item.id === result.runId);
+      if (!run) return;
       openRun(run);
       setNotice(t("runAccepted", { status: scheduleRunStatusLabel(run.status, t) }));
-    }
+    });
   }
 
   async function applyBatch(action: BatchAction, ids: string[]) {
-    const targets = jobs.filter(job => ids.includes(job.id)).map(job => ({ id: job.id, expectedVersion: job.version }));
-    if (targets.length !== ids.length) return setError(t("jobsChanged"));
-    const result = await mutate({ action: "batch", input: { action, jobs: targets, idempotencyKey: newIdempotencyKey() } }, t("batchRejected"));
-    setPendingBatch(null);
-    if (!result) return;
-    setNotice(t("batchConfirmed", { action: t(action), count: ids.length }));
-    setSelectedIds([]);
-    setBatchMode(false);
-    if (result.cancellationFailures?.length) {
-      setError(t("endCancellationFailed", { message: result.cancellationFailures.map(failure => failure.message).join("; ") }));
+    if (!clients || busy || ids.length === 0) return;
+    const clientGeneration = scheduleClientGeneration.current;
+    const selectedJobs = ids.map((id) => jobs.find((job) => job.id === id)).filter((job): job is EnterpriseScheduleJob => Boolean(job));
+    if (selectedJobs.length !== ids.length) {
+      setError(t("jobsChanged"));
+      return;
     }
-    if (action === "delete" && editingId && ids.includes(editingId)) closeForm();
+    const input = {
+      action,
+      jobs: selectedJobs.map((job) => ({ id: job.id, expectedVersion: job.version })),
+      idempotencyKey: newIdempotencyKey()
+    };
+    const result = await mutate({ action: "batch", input }, t("batchRejected"), snapshot => {
+      const affectedIds = snapshot.affectedIds ?? ids;
+      const retainedRunIds = snapshot.retainedRunIds ?? [];
+      const verb = t(action);
+      setNotice(action === "delete" && retainedRunIds.length > 0
+        ? t("batchConfirmedRetained", { action: verb, count: affectedIds.length, retained: retainedRunIds.length })
+        : t("batchConfirmed", { action: verb, count: affectedIds.length }));
+      setSelectedIds([]);
+      setBatchMode(false);
+      setPendingBatch(null);
+      if (action === "delete" && editingId && ids.includes(editingId)) closeForm();
+    });
+    if (clientGeneration !== scheduleClientGeneration.current) return;
+    if (!result) setPendingBatch(null);
+    if (result?.cancellationFailures?.length) {
+      setError(t("endCancellationFailed", { message: result.cancellationFailures.map((failure) => failure.message).join("; ") }));
+    }
   }
 
   async function uploadAttachments(event: ChangeEvent<HTMLInputElement>) {
@@ -698,6 +721,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
   const selectedPresetId = props.draft.modelPresetId ?? defaultPresetId;
   const selected = candidates.find(item => item.presetId === selectedPresetId);
   const modelUnavailable = !selected?.available || Boolean(props.draft.modelPresetId && selected.model !== props.draft.model);
+  const FormMain = props.editingJob?.system ? "fieldset" : "main";
   const pushChannelId = useId();
   const pushAllowed = Boolean(props.capabilities?.imBound);
   const pushTarget = resolveScheduleImTarget(props.capabilities, props.draft.pushChannel);
@@ -720,7 +744,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
           </div>
         </header>
         <div className={`schedule-form-body${props.editingJob ? " schedule-form-body--split" : ""}`}>
-          <fieldset className="schedule-form-main" disabled={props.editingJob?.system}>
+          <FormMain className="schedule-form-main" {...(props.editingJob?.system ? { disabled: true } : {})}>
             {props.editingJob ? <ScheduleSavedSummary job={props.editingJob} runs={props.runs} /> : null}
             <div className="schedule-banner" role="note">{t(props.editingJob?.system ? "protectedTask" : "policyBanner")}</div>
             {props.editingJob?.status === "paused" || props.editingJob?.status === "ended" ? (
@@ -813,7 +837,7 @@ export function ScheduleForm(props: ScheduleFormProps) {
               ) : null}
             </div>
             {props.editingJob ? <p className="schedule-created">{t("createdMeta", { date: formatDateTime(props.editingJob.createdAt, language), source: props.editingJob.source.kind === "im" ? t("sourceIm", { channel: localizedImChannelName(language, props.editingJob.source.channel ?? "", "IM") }) : t("sourceDesktop") })}</p> : null}
-          </fieldset>
+          </FormMain>
           {props.editingJob ? <aside className="schedule-history"><h2>{t("history", { count: props.runs.length })}</h2><p className="schedule-field__hint">{props.editingJob.timeZone}</p>{props.runs.length ? <ul>{props.runs.map((run) => <li key={run.id}><button type="button" onClick={() => props.onOpenRun(run)}><span>{formatDateTime(run.triggeredAt, language, props.editingJob!.timeZone)}<small className="schedule-history__meta">{run.trigger === "scheduled" ? run.ordinal ? t("automaticOrdinal", { count: run.ordinal }) : t("scheduledTrigger") : t("manualRunNote")}</small></span><strong className={`schedule-run-status schedule-run-status--${run.status}`}>{scheduleRunStatusLabel(run.status, t)}</strong></button></li>)}</ul> : <p className="schedule-empty-copy">{t("noHistory")}</p>}</aside> : null}
         </div>
       </div>
