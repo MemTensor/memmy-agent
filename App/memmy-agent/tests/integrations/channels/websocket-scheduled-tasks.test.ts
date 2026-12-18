@@ -282,6 +282,24 @@ describe("scheduled task management", () => {
     expect(bus.inboundSize).toBe(0);
   });
 
+  it("wakes on authenticated system resume without waiting for a clock tick or replaying a backlog", async () => {
+    vi.useFakeTimers();
+    await request(save(null));
+    const path = endpoint + "/wake";
+    const wake = (method = "POST", auth = true) => channel.dispatchHttp({}, {
+      path, method, headers: auth ? { authorization: `Bearer ${token}` } : {},
+    });
+    vi.setSystemTime(Date.now() + 12 * 60_000);
+    token = JSON.parse(String(channel.handleBootstrap({ remoteAddress: ["127.0.0.1"] }, {}).body)).token;
+    expect((await wake("POST", false))?.status).toBe(401);
+    expect((await wake("GET"))?.status).toBe(405);
+    expect(bus.inboundSize).toBe(0);
+    expect((await wake())?.status).toBe(200);
+    await wake();
+    expect(bus.inboundSize).toBe(1);
+    await complete();
+  });
+
   it("defers a deadline while account configuration is unreadable and wakes on recovery", async () => {
     vi.useFakeTimers();
     let owner = "a";

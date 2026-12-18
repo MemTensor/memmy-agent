@@ -4013,11 +4013,17 @@ export class WebSocketChannel extends BaseChannel {
     if (got === "/api/projects") return this.handleProjectCreate(request);
     if (got === "/api/settings") return this.handleSettings(request);
     if (got === "/api/commands") return this.handleCommands(request);
-    if (got === "/api/webui/scheduled-tasks") {
+    if (got === "/api/webui/scheduled-tasks" || got === "/api/webui/scheduled-tasks/wake") {
       if (!this.checkApiToken(request)) return httpError(401, "Unauthorized");
       const cron = this.sessionDeletionServices?.cronService;
       if (!cron || !this.sessionManager) return httpError(503, "scheduler unavailable");
       try {
+        if (got === "/api/webui/scheduled-tasks/wake") {
+          if (request.method !== "POST") return httpError(405, "method not allowed");
+          const access = await this.startSchedules();
+          if (access.current()) await access.controller.wake();
+          return httpJsonResponse({ ok: true });
+        }
         return await handleScheduledTasks(request, cron, await this.startSchedules(),
           paths => this.validScheduleMedia(paths));
       } catch {
