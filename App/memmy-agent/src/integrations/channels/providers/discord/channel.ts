@@ -341,6 +341,10 @@ export class DiscordChannel extends BaseChannel {
     await this.handleMessage({
       senderId: authorId,
       chatId: String(channel.id),
+      imRoute: {
+        chatId: String(channel.id), threadKey: metadata.thread_id,
+        metadata: { guildId: message.guild_id ?? message.guild?.id, messageReference: message.message_reference ?? message.reference },
+      },
       content,
       media,
       metadata,

@@ -240,6 +240,7 @@ describe("DiscordChannel", () => {
     );
     expect(handled).toHaveLength(1);
     expect(handled[0]).toMatchObject({ chatId: "777", sessionKey: "discord:456:thread:777" });
+    expect(handled[0].imRoute).toMatchObject({ chatId: "777", threadKey: "777", metadata: { messageReference: { message_id: 321 } } });
     expect(handled[0].metadata).toMatchObject({
       reply_to: "321",
       contextChatId: "456",
