@@ -139,12 +139,12 @@ export class ChannelManager {
   private bindImSessionRouter(channel: BaseChannel): void {
     if (!this.sessionManager || !isGuiImChannel(channel.name)) return;
     const router = this.imSessionRouter ??= new ImSessionRouter(this.sessionManager, undefined, this.createImSession, this.imAccountId);
-    channel.routeInbound = async (message, direct) => {
+    channel.routeInbound = async (message, direct, imRoute) => {
       try {
         return await router.route(message, async confirmation => {
           try { await channel.send(confirmation); }
           catch (error) { channel.lastError = error instanceof Error ? error.message : String(error); }
-        }, direct);
+        }, direct, imRoute);
       } catch (error) {
         channel.lastError = error instanceof Error ? error.message : String(error);
         throw error;

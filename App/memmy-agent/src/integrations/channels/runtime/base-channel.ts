@@ -11,6 +11,7 @@ import {
   isApproved,
   PAIRING_CODE_META_KEY,
 } from "../../channel-auth/index.js";
+import type { ImInboundRoute } from "./messages.js";
 
 function configValue(config: any, key: string): any {
   if (!config) return undefined;
@@ -26,6 +27,7 @@ export interface ChannelHandleMessageOptions {
   metadata?: Record<string, any>;
   sessionKey?: string | null;
   isDm?: boolean;
+  imRoute?: ImInboundRoute;
   turnAdmission?: TurnAdmissionMode;
   expectedTurnId?: string | null;
   turnSource?: TurnSource | null;
@@ -46,7 +48,7 @@ export class BaseChannel {
   running = false;
   /** Most recent user-actionable error, mainly insufficient permissions, exposed to the frontend across channels. */
   lastError: string | null = null;
-  routeInbound: ((message: InboundMessage, direct?: boolean) => Promise<InboundMessage | null>) | null = null;
+  routeInbound: ((message: InboundMessage, direct?: boolean, imRoute?: ImInboundRoute) => Promise<InboundMessage | null>) | null = null;
 
   constructor(nameOrConfig: string | any = {}, configOrBus: any = {}, maybeBus?: MessageBus) {
     if (typeof nameOrConfig === "string") {
@@ -149,7 +151,7 @@ export class BaseChannel {
     sessionKey?: string | null,
     isDm = false,
   ): Promise<void> {
-    const options =
+    const options: ChannelHandleMessageOptions =
       typeof senderIdOrOptions === "object"
         ? senderIdOrOptions
         : {
@@ -202,11 +204,11 @@ export class BaseChannel {
       expectedTurnId,
       turnSource,
     });
-    await this.publishInbound(message, optionIsDm);
+    await this.publishInbound(message, optionIsDm, options.imRoute);
   }
 
-  protected async publishInbound(message: InboundMessage, direct?: boolean): Promise<void> {
-    const routed = this.routeInbound ? await this.routeInbound(message, direct) : message;
+  protected async publishInbound(message: InboundMessage, direct?: boolean, imRoute?: ImInboundRoute): Promise<void> {
+    const routed = this.routeInbound ? await this.routeInbound(message, direct, imRoute) : message;
     if (routed) await this.bus.publishInbound(routed);
   }
 

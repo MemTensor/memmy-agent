@@ -70,6 +70,21 @@ describe("MemMate main schedule delivery to the channel owner", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it("keeps connector routing metadata out of the agent message and uses it for the push", async () => {
+    const channel = register("weixin");
+    await channel.handleMessage({
+      senderId: "sender", chatId: "runtime-chat", content: "hello", metadata: { message_id: "m-1" },
+      imRoute: { chatId: "wx-user", threadKey: "topic", metadata: { contextToken: "ctx-1" } },
+    });
+    const inbound = await manager.bus.consumeInbound();
+    expect(inbound.chatId).toBe("runtime-chat");
+    expect(inbound.metadata).not.toHaveProperty("contextToken");
+    await manager.pushScheduleResult("wechat", "summary");
+    expect(outboundMessage(send.mock.calls[0][0])).toMatchObject({
+      provider: "wechat", chatId: "wx-user", metadata: { contextToken: "ctx-1" }, threadKey: "topic",
+    });
+  });
+
   it("sends once to the latest group topic without replying to an old message", async () => {
     const telegram = register("telegram");
     await telegram.handleMessage({ senderId: "a", chatId: "first", content: "hi", isDm: true });

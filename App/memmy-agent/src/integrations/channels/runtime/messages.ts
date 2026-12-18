@@ -22,6 +22,9 @@ export interface ImInboundMessage {
   raw?: unknown;
 }
 
+/** Connector route kept out of the agent transcript, including IM reply credentials. */
+export type ImInboundRoute = Pick<ImInboundMessage, "chatId" | "conversationId" | "threadKey" | "metadata">;
+
 export interface ImOutboundMessage {
   provider: ChannelProvider;
   chatId: string;

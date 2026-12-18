@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import path from "node:path";
 import { z } from "zod";
 import { ChannelProviderSchema, type ChannelProvider } from "@memmy/local-api-contracts";
-import type { ImOutboundMessage } from "./messages.js";
+import type { ImInboundRoute, ImOutboundMessage } from "./messages.js";
 import { ImRecipientStore, migrateLegacyRecipients, type StoredImRecipient } from "./im-recipient-store.js";
 import { InboundMessage, OutboundMessage } from "../../../core/runtime-messages/index.js";
 import { SessionManager, type Session } from "../../../core/session/manager.js";
@@ -87,15 +87,17 @@ export class ImSessionRouter {
     this.#store!.saveRecipients(Object.fromEntries(this.#owners));
   }
 
-  route(message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>, direct?: boolean): Promise<InboundMessage | null> {
+  route(
+    message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>,
+    direct?: boolean, imRoute?: ImInboundRoute,
+  ): Promise<InboundMessage | null> {
     const provider = message.channel === "weixin" ? "wechat" : message.channel;
     const chatId = message.chatId || message.metadata.conversationId || message.senderId || "";
-    const threadKey = message.metadata.threadKey ?? message.metadata.message_thread_id ?? message.metadata.thread_id ?? message.metadata.root_id ?? "";
     const sessionThread = message.metadata.message_thread_id ?? message.metadata.thread_id ?? message.sessionKeyOverride ?? "";
     const legacyKey = `${provider}\u0000${chatId}\u0000${sessionThread}`;
     const accountId = this.accountId();
     const channel = ChannelProviderSchema.safeParse(provider);
-    const route = channel.success ? { provider: channel.data, chatId, ...(threadKey ? { threadKey: String(threadKey) } : {}) } : null;
+    const route = channel.success ? recipientRoute(channel.data, message, imRoute) : null;
     const key = accountId ? `${accountId}\u0000${legacyKey}` : legacyKey;
     const previous = this.#inFlight.get(key) ?? Promise.resolve(null);
     const current = previous.catch(() => null).then(() => this.#handle(key, legacyKey, accountId, message, reply, direct, route));
@@ -114,7 +116,7 @@ export class ImSessionRouter {
     reply: (message: OutboundMessage) => Promise<void>, direct: boolean | undefined, route: StoredImRecipient | null,
   ): Promise<InboundMessage | null> {
     if (message.internal) return message;
-    const chatId = route?.chatId ?? message.chatId;
+    const chatId = message.chatId || route?.chatId;
     if ((!message.content.trim() && !message.media.length) || !chatId || accountId !== this.accountId()) return null;
     this.#load();
     // Older bindings were shared across accounts; migrate only a proven owner.
@@ -127,14 +129,7 @@ export class ImSessionRouter {
     }
     if (accountId && route) {
       this.#bindOwner(accountId);
-      // The runtime puts the inbound envelope in metadata. A scheduled push
-      // uses the route, never a reply to the original message.
-      const metadata = { ...message.metadata };
-      for (const key of ["message_id", "messageId", "wantsStream", "threadKey", "message_thread_id", "thread_id"]) delete metadata[key];
-      this.#rememberOwner({
-        ...route,
-        ...(Object.keys(metadata).length ? { metadata } : {}),
-      });
+      this.#rememberOwner(route);
     }
     const resetSession = isNewSessionCommand(message.content) && !message.media.length;
     const now = this.#now();
@@ -185,4 +180,21 @@ export class ImSessionRouter {
       renameSync(temporary, this.#file);
     } finally { rmSync(temporary, { force: true }); }
   }
+}
+
+function recipientRoute(provider: ChannelProvider, message: InboundMessage, imRoute?: ImInboundRoute): StoredImRecipient | null {
+  const source = imRoute ?? message.metadata;
+  const chatId = (imRoute ? imRoute.chatId : message.chatId) || source.conversationId || message.senderId;
+  if (!chatId) return null;
+  const threadKey = imRoute ? imRoute.threadKey
+    : message.metadata.threadKey ?? message.metadata.message_thread_id ?? message.metadata.thread_id ?? message.metadata.root_id;
+  const metadata = { ...(imRoute ? imRoute.metadata : message.metadata) };
+  if (!imRoute) {
+    // Legacy channels put envelope fields on metadata. Do not reply to the inbound message.
+    for (const key of ["message_id", "messageId", "wantsStream", "threadKey", "message_thread_id", "thread_id"]) delete metadata[key];
+  }
+  return {
+    provider, chatId, ...(threadKey ? { threadKey: String(threadKey) } : {}),
+    ...(Object.keys(metadata).length ? { metadata } : {}),
+  };
 }
