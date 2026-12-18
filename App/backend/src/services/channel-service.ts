@@ -384,8 +384,20 @@ export function createChannelService(options: CreateChannelServiceOptions): Chan
     },
 
     async cancelPendingConnect(provider) {
-      if (provider !== "wecom" || !options.memmyAgentAdminClient.wecomLogin) throw Error("QR cancellation unavailable");
-      await options.memmyAgentAdminClient.wecomLogin("cancel");
+      const client = options.memmyAgentAdminClient;
+      if (provider === "wecom" && client.wecomLogin) {
+        await client.wecomLogin("cancel");
+      } else if (provider === "dingtalk") {
+        const state = registrations[provider];
+        ++state.epoch;
+        state.poll = undefined;
+        state.token = undefined;
+        await botLogin(provider, "cancel");
+      } else if ((provider === "feishu" || provider === "wechat") && client.cancelPendingLogin) {
+        await client.cancelPendingLogin(provider === "wechat" ? "weixin" : "feishu");
+      } else {
+        throw Error("QR cancellation unavailable");
+      }
       return { ok: true };
     },
 

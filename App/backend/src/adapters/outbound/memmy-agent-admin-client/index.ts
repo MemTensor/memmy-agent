@@ -24,6 +24,7 @@ export interface MemmyAgentAdminClient {
   getSessionWorkspace?(sessionKey: string): Promise<string | null>;
   configureChannel(runtimeChannel: string): Promise<{ status: ChannelStatus; running: boolean }>;
   stopChannel(runtimeChannel: string): Promise<{ status: ChannelStatus; running: boolean }>;
+  cancelPendingLogin?(provider: "feishu" | "weixin"): Promise<{ ok: boolean }>;
   startWeixinLogin(): Promise<{ status: ChannelStatus; qrCodeDataUrl?: string; pollToken?: string }>;
   pollWeixinLogin(pollToken: string): Promise<{ status: ChannelStatus; qrCodeDataUrl?: string; pollToken?: string }>;
   startFeishuLogin(): Promise<{ status: ChannelStatus; qrCodeDataUrl?: string; pollToken?: string }>;

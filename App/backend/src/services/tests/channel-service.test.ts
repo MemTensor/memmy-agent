@@ -30,6 +30,7 @@ function createHarness() {
     getChannelConnections: vi.fn(async () => ({ connections: [] })),
     configureChannel: vi.fn(async () => ({ status: "connected", running: true })),
     stopChannel: vi.fn(async () => ({ status: "disabled", running: false })),
+    cancelPendingLogin: vi.fn(async () => ({ ok: true })),
     startWeixinLogin: vi.fn(async () => ({
       status: "pendingQr",
       qrCodeDataUrl: "data:image/png;base64,qr",
@@ -337,6 +338,14 @@ describe("WeCom gateway boundary", () => {
     expect(memmyAgentAdminClient.wecomOffice).toHaveBeenCalledTimes(4);
     expect(memmyAgentAdminClient.wecomLogin).not.toHaveBeenCalled();
     expect(patchCalls).toEqual([]);
+  });
+
+  it("cancels messaging QR sessions without disconnecting configured accounts", async () => {
+    const { service, memmyAgentAdminClient } = createHarness();
+    for (const provider of ["feishu", "wechat", "dingtalk"] as const) await service.cancelPendingConnect!(provider);
+    expect(memmyAgentAdminClient.cancelPendingLogin.mock.calls).toEqual([["feishu"], ["weixin"]]);
+    expect(memmyAgentAdminClient.dingtalkLogin).toHaveBeenCalledWith("cancel", undefined);
+    expect(memmyAgentAdminClient.stopChannel).not.toHaveBeenCalled();
   });
 
   it("forwards scan, poll and cancellation without receiving or saving credentials", async () => {

@@ -146,6 +146,10 @@ class HttpMemmyAgentAdminClient implements MemmyAgentAdminClient {
     return this.request(`/api/channels/${encodeURIComponent(runtimeChannel)}/stop`, ChannelRuntimeActionResponseSchema, { method: "POST" });
   }
 
+  async cancelPendingLogin(provider: "feishu" | "weixin") {
+    return this.request(`/api/channels/${provider}/login/cancel`, z.object({ ok: z.boolean() }), { method: "POST" });
+  }
+
   async startWeixinLogin() {
     return this.request("/api/channels/weixin/login/start", WeixinLoginResponseSchema, { method: "POST" });
   }
