@@ -454,6 +454,26 @@ describe("scheduled task management", () => {
     expect(await tool.execute({ action: "list" })).toContain("current session and turn");
   });
 
+  it("reuses identical attachments across selections and rejects empty files and oversized images", async () => {
+    const upload = async (blob: Blob, name: string) => {
+      const form = new FormData();
+      form.append("files", blob, name);
+      const req = new Request("http://localhost/", { method: "POST", body: form });
+      return channel.dispatchHttp({}, {
+        path: endpoint + "/attachments", method: "POST", body: Buffer.from(await req.arrayBuffer()),
+        headers: { authorization: `Bearer ${token}`, "content-type": req.headers.get("content-type") },
+      });
+    };
+    const file = new Blob(["same"], { type: "text/plain" });
+    const first = await upload(file, "a.txt");
+    const second = await upload(file, "b.txt");
+    expect(first?.status).toBe(200);
+    expect(JSON.parse(String(second?.body)).attachments[0].reference)
+      .toBe(JSON.parse(String(first?.body)).attachments[0].reference);
+    expect((await upload(new Blob([]), "empty.txt"))?.status).toBe(415);
+    expect((await upload(new Blob([new Uint8Array(6 * 1024 * 1024 + 1)], { type: "image/png" }), "huge.png"))?.status).toBe(413);
+  });
+
   it("stages audio, video and arbitrary files privately, passing raster images separately", async () => {
     const form = new FormData();
     form.append("files", new Blob(["audio"], { type: "audio/mpeg" }), "clip.mp3");

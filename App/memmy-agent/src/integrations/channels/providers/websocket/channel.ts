@@ -3164,8 +3164,10 @@ export class WebSocketChannel extends BaseChannel {
         }
         const file = entry as any;
         const declaredMime = String(file.type ?? "").toLowerCase();
-        if (scheduled && file.size > (/^(audio|video)\//u.test(declaredMime) ? 50 : 10) * 1024 * 1024) {
-          return failUpload(httpError(413, "Schedule attachment is too large."));
+        if (scheduled) {
+          if (!file.size) return failUpload(httpError(415, "The attachment is empty."));
+          const maxMiB = IMAGE_MIME_ALLOWED.has(declaredMime) ? 6 : /^(audio|video)\//u.test(declaredMime) ? 50 : 10;
+          if (file.size > maxMiB * 1024 * 1024) return failUpload(httpError(413, "Schedule attachment is too large."));
         }
         const bytes = Buffer.from(await file.arrayBuffer());
         const originalName = typeof file.name === "string" && file.name.trim() ? file.name : "attachment";
@@ -3175,9 +3177,16 @@ export class WebSocketChannel extends BaseChannel {
           }
           // Private schedule files are referenced by the engine, never served as signed web content.
           const name = safeFilename(originalName);
-          const target = path.join(mediaDir, `${crypto.randomUUID()}-${name}`);
-          fs.writeFileSync(target, bytes, { flag: "wx", mode: 0o600 });
-          savedPaths.push(target);
+          // Match data URL identity across selections without sending large inline blobs through the catalog.
+          const digest = crypto.createHash("sha256").update(declaredMime).update("\0").update(bytes).digest("hex");
+          const extension = path.extname(name).toLowerCase();
+          const target = path.join(mediaDir, digest + (/^\.[a-z0-9]{1,16}$/.test(extension) ? extension : ""));
+          try {
+            fs.writeFileSync(target, bytes, { flag: "wx", mode: 0o600 });
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !fs.lstatSync(target).isFile() ||
+              !fs.readFileSync(target).equals(bytes)) throw error;
+          }
           saved.push({ reference: fs.realpathSync(target), name, mime: declaredMime || "application/octet-stream", bytes: bytes.length });
           continue;
         }
