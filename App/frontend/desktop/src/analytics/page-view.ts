@@ -15,6 +15,7 @@ const ROUTE_PAGE_TITLES: Record<AppRoutePath, string> = {
   "/scheduled-tasks": "Scheduled Tasks",
   "/pet": "Pet",
   "/tools": "Tools",
+  "/im-assistant": "IM Assistant",
   "/plugins": "Plugins",
   "/memory": "Memory",
   "/knowledge": "Knowledge",

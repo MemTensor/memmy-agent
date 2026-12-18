@@ -586,6 +586,7 @@ export function requestDesyncedAgentQueueSnapshots(
 export function isAgentRuntimeBridgeRoute(path: AppRoutePath): boolean {
   return path === "/main"
     || path === "/scheduled-tasks"
+    || path === "/im-assistant"
     || path === "/pet"
     || path === "/tools"
     || path === "/settings"
