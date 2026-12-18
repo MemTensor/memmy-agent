@@ -6,10 +6,12 @@ import { isRecord } from "../../utils/json.js";
 import { stableHash } from "../../utils/id.js";
 import { isLocalWorkspaceUri, sha256Hex } from "../../contracts/index.js";
 
-export type RecallSourceResolver = (memory: MemoryRow) => string | undefined;
+export type RecallSourceRow = Pick<MemoryRow, "id" | "memoryLayer" | "memoryValue" | "contentHash" | "info" | "properties">;
+export type RecallSourceResolver = (memory: RecallSourceRow) => string | undefined;
+type Origin = {turn_id: string; origin: string | null};
 
 /** Request-local, verified aliases only. Sessions alone never establish a memory's origin. */
-export function createRecallSourceResolver(repos: Repositories): RecallSourceResolver {
+export function createRecallSourceResolver(repos: Repositories) {
   const scopes = new Map<string, Map<string, string | undefined>>();
   const canonicalScope = (source: string, profile: string, namespace: string, tenantId: string | null): string => {
     const key = JSON.stringify([source, profile, tenantId]);
@@ -38,7 +40,28 @@ export function createRecallSourceResolver(repos: Repositories): RecallSourceRes
     }
     return scopes.get(key)!.get(namespace) ?? namespace;
   };
-  return memory => sourceKey(memory, repos, canonicalScope);
+  const origins = new Map<string, Origin | undefined>();
+  const keys = new WeakMap<RecallSourceRow, string | undefined>();
+  const resolve: RecallSourceResolver = memory => {
+    if (!keys.has(memory)) keys.set(memory, sourceKey(memory, repos, canonicalScope, origins));
+    return keys.get(memory);
+  };
+  const preload = (rows: readonly RecallSourceRow[]) => {
+    const missing = new Set<string>();
+    for (const row of rows) {
+      if (row.memoryLayer !== "L1" || Object.hasOwn(row.info, "native_origin_v1")) continue;
+      const trace = row.properties.internal_info.trace;
+      const raw = text(row.info.raw_turn_id) ?? (isRecord(trace) ? text(trace.raw_turn_id) : undefined);
+      if (raw && !origins.has(raw)) missing.add(raw);
+    }
+    if (!missing.size) return;
+    const results = repos.db.prepare(`SELECT id, turn_id, message_payload_json -> '$.native_origin_v1' AS origin
+      FROM raw_turns WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL`)
+      .all(JSON.stringify([...missing])) as Array<Origin & {id: string}>;
+    for (const id of missing) origins.set(id, undefined);
+    for (const row of results) origins.set(row.id, row);
+  };
+  return Object.assign(resolve, {preload});
 }
 
 export interface CrossAccountCandidateDedupResult {
@@ -129,8 +152,9 @@ export function recallSourceKey(memory: MemoryRow, repos: Repositories): string 
   return createRecallSourceResolver(repos)(memory);
 }
 
-function sourceKey(memory: MemoryRow, repos: Repositories,
-  canonicalScope: (source: string, profile: string, namespace: string, tenantId: string | null) => string): string | undefined {
+function sourceKey(memory: RecallSourceRow, repos: Repositories,
+  canonicalScope: (source: string, profile: string, namespace: string, tenantId: string | null) => string,
+  origins: Map<string, Origin | undefined>): string | undefined {
   const internal = memory.properties.internal_info;
   if (memory.memoryLayer !== "L1" || (internal.memory_kind ?? "trace") !== "trace") return undefined;
   const trace = isRecord(internal.trace) ? internal.trace : undefined;
@@ -139,12 +163,12 @@ function sourceKey(memory: MemoryRow, repos: Repositories,
   let origin: unknown = memory.info.native_origin_v1;
   const rawId = text(memory.info.raw_turn_id) ?? text(trace?.raw_turn_id);
   if (!Object.hasOwn(memory.info, "native_origin_v1") && rawId) {
-    const raw = repos.db.prepare("SELECT message_payload_json FROM raw_turns WHERE id=? AND turn_id=? AND deleted_at IS NULL")
-      .get(rawId, turnId) as {message_payload_json: string} | undefined;
-    if (raw) {
-      const payload: unknown = JSON.parse(raw.message_payload_json);
-      if (isRecord(payload)) origin = payload.native_origin_v1;
+    if (!origins.has(rawId)) {
+      origins.set(rawId, repos.db.prepare(`SELECT turn_id, message_payload_json -> '$.native_origin_v1' AS origin
+        FROM raw_turns WHERE id=? AND deleted_at IS NULL`).get(rawId) as Origin | undefined);
     }
+    const raw = origins.get(rawId);
+    if (raw?.turn_id === turnId && raw.origin) origin = JSON.parse(raw.origin);
   }
   let source: unknown;
   if (isRecord(origin)) {

@@ -115,7 +115,7 @@ export function maintainMemoryRelations(db: Database.Database, id: string, inval
   // New raw turns opt in at creation. Keep this inverse relation in the same
   // transaction as insert/update/import, including tombstones. Stale IDs are
   // harmless: readers revalidate each target's current declared provenance.
-  const rawIds = db.prepare(`SELECT json_extract(info_json,'$.raw_turn_id') AS direct,
+  const rawIds = cachedStatement(db, `SELECT json_extract(info_json,'$.raw_turn_id') AS direct,
     json_extract(properties_json,'$.internal_info.trace.raw_turn_id') AS trace,
     json_extract(properties_json,'$.internal_info.span.raw_turn_id') AS span,
     CASE WHEN json_extract(properties_json,'$.internal_info.memory_kind')='span'
@@ -131,12 +131,9 @@ export function maintainMemoryRelations(db: Database.Database, id: string, inval
         AND NOT EXISTS(SELECT 1 FROM json_each(message_payload_json,'$.captured_memory_ids') WHERE value=?)`)
       .run(id, rawId, id);
   }
-  const memory = db
-    .prepare(
-      `SELECT id,user_id AS userId,session_id AS sessionId,memory_layer AS layer,updated_at AS at,
+  const memory = cachedStatement(db, `SELECT id,user_id AS userId,session_id AS sessionId,memory_layer AS layer,updated_at AS at,
     ${RAW_SOURCE_SQL} AS rawId,${EPISODE_SOURCE_SQL} AS episodeId,${POLICY_SOURCES_SQL} AS sources
-    FROM memories m WHERE id=? AND deleted_at IS NULL AND status!='deleted'`
-    )
+    FROM memories m WHERE id=? AND deleted_at IS NULL AND status!='deleted'`)
     .get(id) as
     | {
         id: string;
