@@ -1584,7 +1584,7 @@ class HttpMemmyAgentClient implements MemmyAgentClient {
         if (page === 100) throw new Error("Schedule run pagination exceeded the safety limit.");
       }
       const latest = await this.request("/api/webui/scheduled-tasks", ScheduledTaskListSchema, { signal });
-      first = { ...latest, runId: first.runId, cancellationFailures: first.cancellationFailures };
+      first = { ...latest, runId: first.runId, affectedIds: first.affectedIds, retainedRunIds: first.retainedRunIds, cancellationFailures: first.cancellationFailures };
       if (!first.hasNext) return first;
     }
     throw new Error("Schedule history changed during pagination.");

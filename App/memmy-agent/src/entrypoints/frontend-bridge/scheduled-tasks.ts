@@ -90,6 +90,8 @@ export async function handleScheduledTasks(
   if (!cron.running || !current()) return failure(503, "scheduler_unavailable");
   const params = new URL(request.path ?? "/", "http://localhost").searchParams;
   let runId: string | undefined;
+  let affectedIds: string[] | undefined;
+  let retainedRunIds: string[] | undefined;
   let cancellationFailures: { scheduleId: string; message: string }[] | undefined;
   if (method !== "GET" && method !== "POST") return failure(405, "method_not_allowed");
   try {
@@ -115,7 +117,7 @@ export async function handleScheduledTasks(
         }, current);
         runId = result.run.id;
       } else if (input.action === "batch") {
-        cancellationFailures = (await controller.batch(owner, input.input, current)).cancellationFailures;
+        ({ affectedIds, retainedRunIds, cancellationFailures } = await controller.batch(owner, input.input, current));
       } else {
         const { definition, target, idempotencyKey } = input;
         if (!validateMedia(definition.attachments.map(file => file.reference))) return failure(422, "invalid_media");
@@ -151,7 +153,7 @@ export async function handleScheduledTasks(
       if (active) runs.push(active.detail);
       runs.push(...legacyRuns(job));
     }
-    return httpJsonResponse({ jobs, runs, revision, hasNext, capabilities, cancellationFailures, runId });
+    return httpJsonResponse({ jobs, runs, revision, hasNext, capabilities, affectedIds, retainedRunIds, cancellationFailures, runId });
   } catch (error) {
     if (error instanceof ScheduleCatalogError) {
       return failure(["invalid", "engine_unavailable", "model_selection_unavailable"].includes(error.code) ? 422 : 409, error.code);

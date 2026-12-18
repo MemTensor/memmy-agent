@@ -156,7 +156,7 @@ describe("scheduled task management", () => {
     const paused = await request(batch("pause", first, second));
     expect(paused.find(item => item.id === first.id)?.runningCount).toBe(1);
     const result = await snapshot(batch("end", ...paused));
-    expect(result).toMatchObject({ cancellationFailures: [{ scheduleId: first.id }] });
+    expect(result).toMatchObject({ affectedIds: paused.map(job => job.id), retainedRunIds: [result.runs[0].id], cancellationFailures: [{ scheduleId: first.id }] });
     expect(result.runs[0].status).toBe("running");
     await complete();
     expect((await snapshot()).runs[0].status).toBe("completed");

@@ -22,6 +22,8 @@ export const ScheduledTaskMutationSchema = z.discriminatedUnion("action", [
 export const ScheduledTaskListSchema = z.object({
   revision: z.number().optional(),
   hasNext: z.boolean().optional(),
+  affectedIds: z.array(z.string()).optional(),
+  retainedRunIds: z.array(z.string()).optional(),
   cancellationFailures: z.array(z.object({ scheduleId: z.string(), message: z.string() })).optional(),
   // Pre-catalog CLI records remain visible for repair without weakening new writes.
   jobs: z.array(EnterpriseScheduleJobSchema.safeExtend({
