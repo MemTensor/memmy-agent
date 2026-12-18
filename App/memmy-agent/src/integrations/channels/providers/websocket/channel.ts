@@ -1018,6 +1018,7 @@ export class WebSocketChannel extends BaseChannel {
     this.schedulePendingProjectDeletionContinuation();
   }
 
+  private readonly scheduleTurns = new Map<string, ScheduleTurn>();
   private schedules: LocalScheduleController | null = null;
   private scheduleOwner: string | null = null;
   private bindingSchedules: Promise<void> = Promise.resolve();
@@ -1043,11 +1044,14 @@ export class WebSocketChannel extends BaseChannel {
         executor: {
           start: request => this.startScheduleTurn(request, account()),
           cancel: async handle => {
-            if (!this.stopCurrentTurn || !await this.stopCurrentTurn(handle.sessionKey, handle.turnId)) {
+            const turn = this.scheduleTurns.get(handle.turnId);
+            if (turn?.chatId !== handle.sessionId || handle.sessionKey !== `websocket:${handle.sessionId}`) {
               throw new Error("The engine session for this execution was not found. Check its state in the conversation.");
             }
-            // stopCurrentTurn waits for the exact dispatch to settle. Its trailing
-            // idle event alone cannot distinguish cancellation from completion.
+            if (turn.finished) return turn.observation();
+            const stopped = await this.stopCurrentTurn?.(handle.sessionKey, handle.turnId);
+            if (turn.finished) return turn.observation();
+            if (!stopped) throw new Error("The engine session for this execution was not found. Check its state in the conversation.");
             return { sessionId: handle.sessionId, turnId: handle.turnId, phase: "cancel", summary: null };
           },
         },
@@ -1170,13 +1174,16 @@ export class WebSocketChannel extends BaseChannel {
     };
     this.sessionManager.save(session, { fsync: true });
     const turn = new ScheduleTurn(chatId, turnId, binding.cwd);
+    this.scheduleTurns.set(turnId, turn);
     const controller = this.schedules!;
     const connection = this.assistRunConnection(turn);
     this.attachConnection(connection, chatId);
     const unsubscribe = turn.onChange(() => {
       if (!turn.finished) return;
       unsubscribe();
-      void controller.observe(owner, turn.observation()).catch(() => console.warn("Scheduled result could not be recorded"));
+      void controller.observe(owner, turn.observation())
+        .catch(() => console.warn("Scheduled result could not be recorded"))
+        .finally(() => this.scheduleTurns.delete(turnId));
     });
     try {
       await this.handleMessage({
@@ -1193,6 +1200,7 @@ export class WebSocketChannel extends BaseChannel {
       });
     } catch (error) {
       unsubscribe();
+      this.scheduleTurns.delete(turnId);
       this.safeCleanupConnection(connection);
       this.sessionManager.deleteSession(sessionKey);
       throw error;
@@ -2146,6 +2154,7 @@ export class WebSocketChannel extends BaseChannel {
     const unsubscribe = recorder.onChange(() => {
       if (!recorder.finished) return;
       unsubscribe();
+      this.scheduleTurns.delete(turnId);
       this.safeCleanupConnection(connection);
       // When the UI is not subscribed to this task it misses the end event of this turn: broadcast once so the
       // "running" state leaves the sidebar and the project promptly.

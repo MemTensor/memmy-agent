@@ -162,6 +162,15 @@ describe("scheduled task management", () => {
     expect((await snapshot()).runs[0].status).toBe("completed");
   });
 
+  it("keeps the real result when a run completes while end is waiting for cancellation", async () => {
+    const [job] = await request(save(null));
+    const [running] = await request({ action: "run", target: target(job) });
+    channel.stopCurrentTurn = async () => { await complete("finished first"); return 0; };
+    const result = await snapshot(batch("end", running));
+    expect(result.cancellationFailures ?? []).toEqual([]);
+    expect(result.runs[0]).toMatchObject({ status: "completed", summary: "finished first" });
+  });
+
   it("still lists legacy invalid expressions so they can be corrected without hiding other tasks", async () => {
     const old = cron.addJob({ name: "legacy", message: "old", schedule: new CronSchedule({ kind: "cron", expr: "invalid" }) });
     old.state.runHistory.push(new CronRunRecord({ status: "error", error: "previous failure" }));
