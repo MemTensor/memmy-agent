@@ -1181,7 +1181,8 @@ export class WebSocketChannel extends BaseChannel {
     try {
       await this.handleMessage({
         senderId: "cron", chatId, sessionKey, content: text, media, isDm: false, turnAdmission: "queue",
-        turnSource: { kind: "gui", channel: "websocket" },
+        // As in the host scheduler, an automated turn has no composer origin.
+        turnSource: null,
         metadata: {
           webui: true, automatedCreditUsage: true, callSource: "cron", scheduleRunId: request.runId,
           client_request_id: turnId, turn_id: turnId, message_id: turnId,

@@ -207,7 +207,9 @@ describe("scheduled task management", () => {
       await request(input);
       await request(input);
       expect(bus.inboundSize).toBe(1);
-      await complete("summary " + i);
+      const message = await complete("summary " + i);
+      expect(message.turnSource).toBeNull();
+      expect(message.metadata.turn_source).toBeUndefined();
     }
     const { runs } = await snapshot();
     expect(runs).toHaveLength(25);
