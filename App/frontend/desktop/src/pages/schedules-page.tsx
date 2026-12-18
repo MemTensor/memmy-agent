@@ -46,8 +46,8 @@ import { useTransientFeedback } from "../lib/use-transient-feedback.js";
 import { AgentFileIconTile } from "./agent-file-attachment-chip.js";
 import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { Modal } from "../components/modal.js";
-import { AgentModelSelector } from "../components/agent-model-selector.js";
-import { Select } from "../components/Select.js";
+import { AgentModelSelector, engineAgentCandidates } from "../components/schedule-model-selector.js";
+import { Select } from "../components/schedule-select.js";
 import { Tooltip } from "../components/tooltip.js";
 import { resizeComposerTextarea } from "../lib/composer-textarea.js";
 import { localizedImChannelName, useScheduleTranslation, type ScheduleTranslate } from "../i18n/schedule-messages.js";
@@ -55,7 +55,7 @@ import { MemmyAgentRequestError } from "../api/memmy-agent-client.js";
 import { useOptionalApiClients } from "../app/providers.js";
 import { appActions, agentActions, createAgentOperationError } from "../state/app-actions.js";
 import { useAppState } from "../state/app-state.js";
-import { createModelWorkspace, getTaskModelCandidates } from "../state/model-workspace.js";
+import { createModelWorkspace } from "../state/model-workspace.js";
 import {
   agentAttachmentAccept, agentAttachmentMaxBytes,
   classifyAgentAttachmentFile,
@@ -523,7 +523,6 @@ export function SchedulesPage() {
           onUpload={uploadAttachments}
           onRemoveAttachment={(reference) => patchDraft({ attachments: draft.attachments.filter((item) => item.reference !== reference) })}
           onCancel={closeForm}
-          onOpenModelSettings={rememberDraft}
           onConnectIm={openImConnections}
           onGoHome={openScheduleHome}
           onSave={() => void saveDraft()}
@@ -625,7 +624,6 @@ interface ScheduleFormProps {
   onRemoveAttachment: (reference: string) => void;
   onCancel: () => void;
   onConnectIm: () => void;
-  onOpenModelSettings?: () => void;
   onGoHome?: () => void;
   onSave: () => void;
   onRun: () => void;
@@ -690,10 +688,11 @@ export function ScheduleForm(props: ScheduleFormProps) {
   const { state } = useAppState();
   const mode = state.bootstrap?.app.userMode === "byok" ? "byok" : "account";
   const workspace = createModelWorkspace(state.modelConfig);
-  const candidates = getTaskModelCandidates(workspace, mode);
+  const modelCatalog = workspace.catalog;
+  const candidates = engineAgentCandidates(modelCatalog, mode, props.draft.engineId);
   const defaultPresetId = workspace.catalog.modelAssignments[mode].agent.default;
   const selectedPresetId = props.draft.modelPresetId ?? defaultPresetId;
-  const selected = candidates.find(item => item.id === selectedPresetId);
+  const selected = candidates.find(item => item.presetId === selectedPresetId);
   const modelUnavailable = !selected?.available || Boolean(props.draft.modelPresetId && selected.model !== props.draft.model);
   const pushChannelId = useId();
   const pushAllowed = Boolean(props.capabilities?.imBound);
@@ -759,13 +758,11 @@ export function ScheduleForm(props: ScheduleFormProps) {
                       </Tooltip>
                     </div>
                     <div className="composer-actions">
-                      <AgentModelSelector mode={mode} scopeKey="schedule" forcedPresetId={selectedPresetId} disabled={props.busy}
-                        onOpenModelSettings={props.onOpenModelSettings}
-                        onDefaultModelSelected={(presetId) => {
-                          const preset = candidates.find(item => item.id === presetId);
-                          const manual = preset && presetId !== defaultPresetId;
-                          props.onPatch({ modelPresetId: manual ? presetId : null, model: manual ? preset.model : null });
-                        }} />
+                      <AgentModelSelector mode={mode} scopeKey="schedule" engineId={props.draft.engineId || null} catalog={modelCatalog} selectedPresetId={selectedPresetId} disabled={props.busy} onSelect={(presetId) => {
+                        const preset = engineAgentCandidates(modelCatalog, mode, props.draft.engineId).find((item) => item.presetId === presetId);
+                        const manual = Boolean(preset && presetId !== defaultPresetId);
+                        props.onPatch({ modelPresetId: manual ? presetId : null, model: manual ? preset?.model ?? null : null });
+                      }} />
                     </div>
                   </div>
                   <input ref={props.fileInputRef} hidden type="file" multiple accept={agentAttachmentAccept()} onChange={props.onUpload} />
