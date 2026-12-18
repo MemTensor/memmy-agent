@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SessionManager } from "../../../src/core/session/manager.js";
+import { ChannelManager } from "../../../src/integrations/channels/manager.js";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
 import { SessionManager } from "../../../src/core/session/manager.js";
@@ -254,6 +256,32 @@ describe("Weixin inbound processing", () => {
     expect(inbound.content).toBe("hello");
     expect(channel.contextTokens["wx-user"]).toBe("ctx-1");
     expect(bus.inbound.size).toBe(0);
+  });
+
+  it("restores the scheduled recipient token without exposing it to the agent and prefers the live cache", async () => {
+    const { channel, bus, root } = makeChannel();
+    const sessions = new SessionManager(path.join(root, "sessions"));
+    const bind = () => {
+      const manager = new ChannelManager({}, bus, { sessionManager: sessions, imAccountId: () => "a" });
+      manager.register(channel);
+      return manager;
+    };
+    bind();
+    await channel.processMessage({ message_type: 1, message_id: "m-schedule", from_user_id: "wx-user",
+      context_token: "ctx-owner", item_list: [{ type: ITEM_TEXT, text_item: { text: "ping" } }] });
+    expect((await bus.consumeInbound()).metadata).not.toHaveProperty("contextToken");
+    const manager = bind();
+    channel.running = true;
+    channel.client = {};
+    channel.authToken = "token";
+    vi.spyOn(channel, "getTypingTicket").mockResolvedValue("");
+    const send = vi.spyOn(channel, "sendText").mockResolvedValue(undefined);
+    delete channel.contextTokens["wx-user"];
+    await manager.pushScheduleResult("wechat", "first");
+    expect(send).toHaveBeenLastCalledWith("wx-user", "first", "ctx-owner");
+    channel.contextTokens["wx-user"] = "ctx-new";
+    await manager.pushScheduleResult("wechat", "second");
+    expect(send).toHaveBeenLastCalledWith("wx-user", "second", "ctx-new");
   });
 
   it("uses cached context tokens for outbound replies", async () => {

@@ -673,6 +673,7 @@ export class WeixinChannel extends BaseChannel {
       chatId: fromUserId,
       content,
       media: mediaPaths,
+      imRoute: { chatId: fromUserId, threadKey: fromUserId, metadata: ctxToken ? { contextToken: ctxToken } : {} },
       metadata: { message_id: msgId, messageId: msgId },
       isDm: true,
     });
@@ -895,7 +896,7 @@ export class WeixinChannel extends BaseChannel {
     await this.flushToolHints(chatId);
     if (!isProgress) await this.stopTyping(chatId, { clearRemote: true });
 
-    let contextToken = this.contextTokens[chatId] ?? "";
+    let contextToken = String(this.contextTokens[chatId] ?? metadata.contextToken ?? "");
     contextToken = await this.refreshContextTokenIfStale(chatId, contextToken);
     if (!contextToken) throw new Error(`WeChat context_token missing for chat_id=${chatId}, cannot send`);
 
