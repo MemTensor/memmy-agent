@@ -169,12 +169,25 @@ export class ImSessionRouter {
       const data = JSON.parse(value);
       const routes = z.record(z.string(), bindingSchema).parse(data.version === 2 || data.version === 3 ? data.routes : data);
       for (const [key, binding] of Object.entries(routes)) this.#routes.set(key, binding);
-      if (data.version === 2) {
-        migrateLegacyRecipients(this.sessions.root, data.recipients, this.#routes);
+      if (data.version !== 3) {
+        const recipients = data.version === 2 ? data.recipients : this.#legacyRecipients();
+        migrateLegacyRecipients(this.sessions.root, recipients, this.#routes);
         this.#save();
       }
     }
     this.#loaded = true;
+  }
+
+  // Before v2 only live, account-scoped direct bindings were valid recipients.
+  #legacyRecipients() {
+    const recipients: Record<string, unknown> = {};
+    for (const [key, binding] of this.#routes) {
+      const [owner, provider, chatId, threadKey] = key.split("\u0000");
+      if (!owner || !provider || !chatId || threadKey === undefined) continue;
+      if (!binding.direct || !this.#isLive(binding.sessionId)) continue;
+      recipients[key] = { chatId, threadKey: threadKey || undefined, metadata: {} };
+    }
+    return recipients;
   }
 
   #save(): void {

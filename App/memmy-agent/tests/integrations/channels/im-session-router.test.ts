@@ -112,6 +112,29 @@ describe("IM session policy", () => {
     expect(restarted.scheduleRecipient("wechat")).toBe("user");
   });
 
+  it("upgrades pre-v2 recipients without reviving deleted, unscoped or non-recipient bindings", async () => {
+    const live = (await router.route(inbound(), reply))!;
+    const file = path.join(sessions.root, "im-channels", "routes.local.bin");
+    const encryption = createLocalCredentialEncryption(sessions.root);
+    const binding = { sessionId: live.sessionKey, direct: true };
+    const key = (account: string, chat: string, topic = "") => [account, "telegram", chat, topic].join("\u0000");
+    writeFileSync(file, encryption.encryptString(JSON.stringify({
+      [key("a", "chat", "7")]: { ...binding, lastInboundAt: 3 },
+      [key("a", "chat", "4")]: { ...binding, lastInboundAt: 1 },
+      [key("b", "other")]: binding,
+      [key("a", "deleted")]: { ...binding, sessionId: "telegram:gone", lastInboundAt: 5 },
+      [key("a", "group")]: { ...binding, direct: false, lastInboundAt: 6 },
+      [["telegram", "shared", ""].join("\u0000")]: binding,
+    })));
+    const read = (account: string) => new ImSessionRouter(sessions, () => clock, undefined, () => account).scheduleRoute("telegram");
+    expect(read("a")).toMatchObject({ chatId: "chat", threadKey: "7" });
+    expect(read("b")?.chatId).toBe("other");
+    expect(read("c")).toBeNull();
+    expect(JSON.parse(encryption.decryptString(readFileSync(file))).version).toBe(3);
+    sessions.delete(live.sessionKey);
+    expect(read("a")?.chatId).toBe("chat");
+  });
+
   it("migrates the latest v2 recipient by inbound time for each account", async () => {
     await router.route(inbound(), reply);
     const file = path.join(sessions.root, "im-channels", "routes.local.bin");

@@ -54,7 +54,7 @@ const legacyRecipientSchema = z.object({
   metadata: z.record(z.string(), z.unknown()),
 });
 
-// v2 stored an entry per chat. Use the inbound clock for repeated contacts,
+// v1 keyed by thread and v2 by chat. Use the inbound clock for repeated contacts,
 // never the order in which the encrypted object happened to be serialized.
 export function migrateLegacyRecipients(
   root: string, value: unknown, routes: ReadonlyMap<string, { lastInboundAt?: number }>,
@@ -66,7 +66,8 @@ export function migrateLegacyRecipients(
     const [account, provider] = key.split("\u0000");
     const channel = ChannelProviderSchema.safeParse(provider);
     if (!account || !channel.success) continue;
-    const at = routes.get(`${key}\u0000${recipient.threadKey ?? ""}`)?.lastInboundAt
+    const at = routes.get(key)?.lastInboundAt
+      ?? routes.get(`${key}\u0000${recipient.threadKey ?? ""}`)?.lastInboundAt
       ?? routes.get(`${key}\u0000`)?.lastInboundAt ?? 0;
     const owners = accounts.get(account) ?? new Map<ChannelProvider, TimedRoute>();
     const previous = owners.get(channel.data);
