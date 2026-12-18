@@ -56,6 +56,7 @@ import type { MessageKey, MessageValues, ResolvedLanguage } from "../i18n/messag
 import { WINDOW_CONTROLS_OVERLAY_SAFE_TOP_STYLE } from "../theme/window-controls-overlay.js";
 import type { AgentChatMediaAttachment, AgentChatMessage, AgentCompactionStatus, AgentRetryWaitStatus } from "../state/agent-chat-slice.js";
 import type { RecallEvidenceOutput, RecallHit } from "@memmy/local-api-contracts";
+import { ProjectRecallCard, projectRecallKey, recallBody } from "./memory/project-recall-list.js";
 import type { MemoryRuntimeClient } from "../api/memory-runtime-client.js";
 import type { AgentTaskPlanState } from "../api/memmy-agent-client.js";
 import {
@@ -896,6 +897,7 @@ const SingleMessage = memo(function SingleMessage(props: SingleMessageProps) {
               </div>
               {props.recallEvidenceTurnId && props.memoryRuntimeClient ? (
                 <TurnRecallEvidence
+                  key={props.recallEvidenceTurnId}
                   turnId={props.recallEvidenceTurnId}
                   client={props.memoryRuntimeClient}
                   trailingAction={copyAction}
@@ -1008,6 +1010,15 @@ const SingleMessage = memo(function SingleMessage(props: SingleMessageProps) {
 
 type RecallMember = NonNullable<RecallHit["members"]>[number];
 
+function recallEvidenceRows(evidence: RecallEvidenceOutput) {
+  type ProjectEntry = NonNullable<RecallEvidenceOutput["projectMemories"]>[number];
+  const rows: Array<RecallEvidenceOutput["hits"][number] | ProjectEntry> = [...evidence.hits];
+  for (const item of evidence.projectMemories ?? []) {
+    rows.splice(item.position ?? rows.length, 0, item);
+  }
+  return rows;
+}
+
 function TurnRecallEvidence(props: {
   turnId: string;
   client: Pick<MemoryRuntimeClient, "recallEvidence" | "deleteMemory">;
@@ -1025,12 +1036,19 @@ function TurnRecallEvidence(props: {
   const pendingDeleteMembersRef = useRef(new Map<string, RecallMember[]>());
   const mountedRef = useRef(true);
   const lifecycleGenerationRef = useRef(0);
+  const evidenceRequest = useRef(0);
 
   useEffect(() => {
     const generation = lifecycleGenerationRef.current + 1;
     lifecycleGenerationRef.current = generation;
     mountedRef.current = true;
+    if (generation > 1) {
+      setEvidence(null);
+      setLoading(false);
+      setOpen(false);
+    }
     return () => {
+      evidenceRequest.current++;
       if (lifecycleGenerationRef.current === generation) mountedRef.current = false;
       const members = uniqueRecallMembers([...pendingDeleteMembersRef.current.values()].flat());
       pendingDeleteMembersRef.current.clear();
@@ -1081,19 +1099,24 @@ function TurnRecallEvidence(props: {
   const toggle = async () => {
     if (open) {
       setOpen(false);
+      evidenceRequest.current++;
+      setLoading(false);
+      if (evidence?.projectMemories?.length) setEvidence(null);
       flushPendingDeletes();
       return;
     }
     setOpen(true);
     if (evidence || loading) return;
+    const request = ++evidenceRequest.current;
     setLoading(true);
     setLoadError(false);
     try {
-      setEvidence(await props.client.recallEvidence(props.turnId));
+      const result = await props.client.recallEvidence(props.turnId);
+      if (request === evidenceRequest.current) setEvidence(result);
     } catch {
-      setLoadError(true);
+      if (request === evidenceRequest.current) setLoadError(true);
     } finally {
-      setLoading(false);
+      if (request === evidenceRequest.current) setLoading(false);
     }
   };
 
@@ -1147,12 +1170,13 @@ function TurnRecallEvidence(props: {
               {t("home.memoryEvidence.deleteFailed")}
             </p>
           ) : null}
-          {!loading && !loadError && evidence?.hits.length === 0 ? (
+          {!loading && !loadError && evidence?.hits.length === 0 && !evidence.projectMemories?.length ? (
             <p className="rounded-xl border border-border-stone/50 bg-background-paper/90 px-3.5 py-3">
               {t("home.memoryEvidence.empty")}
             </p>
           ) : null}
-          {evidence?.hits.map((hit) => {
+          {evidence && recallEvidenceRows(evidence).map((hit) => {
+            if ("projectId" in hit) return <ProjectRecallCard key={projectRecallKey(hit)} memory={hit} />;
             const members = recallMembers(hit);
             const deleted = members.length > 0 && members.every((member) => deletedIds.has(member.id));
             const pendingDelete = pendingDeleteHitIds.has(hit.id);
@@ -1198,8 +1222,8 @@ function TurnRecallEvidence(props: {
                     {hit.sourceSkillVersion ? ` @ ${hit.sourceSkillVersion}` : ""}
                   </p>
                 ) : null}
-                <p className="mt-2 whitespace-pre-wrap break-words text-[13px] leading-[1.6] text-text-ink/70">
-                  {hit.snippet}
+                <p className="agent-memory-evidence-content mt-2 text-[13px] leading-[1.6] text-text-ink/70">
+                  {hit.injectedContent ? recallBody(traceId, hit.injectedContent) : hit.snippet}
                 </p>
                 <div className="mt-1.5 flex flex-wrap items-center gap-x-2 text-[10px] text-text-ink/40">
                   {hit.sourceTurnId ? <span>{t("home.memoryEvidence.sourceConversation")}</span> : null}

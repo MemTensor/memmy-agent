@@ -2,7 +2,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../../i18n/i18n-provider.js";
 import { MemoryAddDetail, MemorySearchDetail } from "../logs-sub-page.js";
 
@@ -113,6 +113,52 @@ describe("memory log Markdown interactions", () => {
     expect(container.querySelector("script")).toBeNull();
     expect(container.textContent).toContain("安全链接");
     expect(container.textContent).toContain("示意图");
+  });
+
+  it("renders one joint ranking in model order, without repeating the injected subset", async () => {
+    const scope = { source: "memmy-agent", sessionId: "session-1", turnId: "turn-1" };
+    const topic = { id: "topic_a", projectId: "p", kind: "topics" };
+    const decision = { id: "decision_a", projectId: "p", kind: "decisions" };
+    const local = [
+      { refId: "trace_1", tier: "L1", content: "本地保留" },
+      { refId: "policy_2", tier: "L2", content: "本地过滤" },
+      { refId: "skill_3", tier: "Skill", content: "未进入重排" }
+    ];
+    const read = vi.fn(async (_scope: unknown, memory: { id: string }) => ({
+      content: memory.id === topic.id ? "保留的主题内容" : "**被过滤的决策内容**"
+    }));
+    await act(async () => {
+      root.render(
+        <I18nProvider language="zh-CN">
+          <MemorySearchDetail input={{ query: "展示规范" }} output={{
+            candidates: local, filtered: local, injectedProjectMemories: [topic],
+            jointRanking: {
+              kept: [{ project: topic }, { localIds: ["trace_1"] }],
+              llmFiltered: [{ localIds: ["policy_2"] }, { project: decision }],
+              projectRecalled: 5, llmApplied: true
+            }
+          }} projectRecallScope={scope} readProjectMemory={read} />
+        </I18nProvider>
+      );
+    });
+
+    expect(read).toHaveBeenCalledTimes(2);
+    const groups = container.querySelectorAll(".memory-log-candidate-group");
+    expect(groups).toHaveLength(2);
+    expect(container.textContent).toContain("5 条，其中 2 条参与 LLM 联合重排");
+    expect(container.textContent).not.toContain("注入");
+    expect(container.textContent).not.toContain("未进入重排");
+    expect(Array.from(container.querySelectorAll(".memory-log-count"), item => item.textContent)).toEqual(["2", "2"]);
+    expect(Array.from(container.querySelectorAll(".memory-log-layer"), item => item.textContent))
+      .toEqual(["topic", "L1", "L2", "decision"]);
+    expect(groups[0]?.textContent).toContain("保留的主题内容");
+    expect(groups[0]?.textContent).toContain("本地保留");
+    expect(groups[1]?.textContent).toContain("本地过滤");
+    const dropped = groups[1]!.querySelector<HTMLDetailsElement>(".memory-log-candidate--project")!;
+    expect(dropped.closest(".memory-log-candidate-group")?.textContent).toContain("LLM 过滤");
+    expect(dropped.querySelector(".memory-log-layer")?.textContent).toBe("decision");
+    await act(async () => dropped.querySelector("summary")!.click());
+    expect(dropped.querySelector("strong")?.textContent).toBe("被过滤的决策内容");
   });
 
   it("renders memory_add fallback detail as Markdown", async () => {

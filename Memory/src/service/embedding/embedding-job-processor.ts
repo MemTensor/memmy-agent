@@ -63,6 +63,7 @@ import {
 import { canonicalWorkMemoryText } from "../work-memory/work-memory-pipeline.js";
 import { isL3FieldSnapshotMemory } from "../l3-field/snapshot-memory.js";
 import { isObservationMemory, isObservationMemoryProcessed, observationJobPayload } from "../observation-memory-state.js";
+import { FOREGROUND_TURN_PRIORITY } from "../worker/job-policy-registry.js";
 
 type TraceMeta = NonNullable<ReturnType<typeof traceMetaFromMemory>>;
 type TurnCaptureDecision = {
@@ -862,7 +863,8 @@ export class EmbeddingJobProcessor {
         sessionId: sourceMemory.sessionId,
         episodeId: job.episodeId,
         targetMemoryId: upsert.memory.id,
-        payload: { contentHash: stableHash(upsert.memory.content) },
+        payload: { contentHash: stableHash(upsert.memory.content),
+          ...(job.basePriority === FOREGROUND_TURN_PRIORITY ? { foregroundTurn: true } : {}) },
         maxAttempts: 6,
         createdAt: at
       });
@@ -943,7 +945,8 @@ export class EmbeddingJobProcessor {
     return this.deps.enqueueJob({
       jobType: "embedding", userId: memory.userId, sessionId: memory.sessionId, episodeId: source.episodeId,
       targetMemoryId: memory.id,
-      payload: { reason, sourceJobId: source.id, ...observationJobPayload(memory) },
+      payload: { reason, sourceJobId: source.id, ...observationJobPayload(memory),
+        ...(source.basePriority === FOREGROUND_TURN_PRIORITY ? { foregroundTurn: true } : {}) },
       maxAttempts: 6, createdAt: at
     });
   }

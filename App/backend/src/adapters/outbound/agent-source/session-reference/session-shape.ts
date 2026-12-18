@@ -45,9 +45,6 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
   if (nativeTitle) {
     builder.nativeTitle = nativeTitle;
   }
-  if (message.role === "system") {
-    return;
-  }
   if (message.role === "user") {
     builder.memoryTarget = undefined;
     builder.memorySourceTurnId = undefined;
@@ -69,15 +66,19 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
     return;
   }
   let turn = builder.turns.at(-1);
-  if (!turn) {
-    turn = { question: "", reply: "", steps: [], startedAt: message.createdAt };
-    builder.turns.push(turn);
-  }
-  if (builder.memoryTarget === turn && hasStagedSourceTurn(message)) {
+  // Codex puts the completed turn on a synthetic system marker. Read its metadata
+  // before discarding the marker, without displaying it or creating an empty turn.
+  if (turn && builder.memoryTarget === turn && hasStagedSourceTurn(message)
+    && (message.role !== "system" || message.sourceId === "codex")) {
     const native = sourceTurnFromMessages([message]);
     if (native?.status === "succeeded" && native.turnId === builder.memorySourceTurnId) {
       turn.projectMemory = nativeMemoryTurn(native);
     }
+  }
+  if (message.role === "system") return;
+  if (!turn) {
+    turn = { question: "", reply: "", steps: [], startedAt: message.createdAt };
+    builder.turns.push(turn);
   }
   if (message.role === "assistant") {
     const text = message.content.trim();

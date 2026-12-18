@@ -32,7 +32,8 @@ export const sourceRead = z.object({
 }).strict();
 export type SourceRead = z.infer<typeof sourceRead>;
 export const turnRead = session.extend({
-  turn_id: id, memory_id: id, project_id: id.optional(), source_read: sourceRead.optional()
+  turn_id: id, memory_id: id, project_id: id.optional(), source_read: sourceRead.optional(),
+  recall_query: z.string().trim().min(1).max(8192).optional()
 });
 export type TurnRead = z.infer<typeof turnRead>;
 export const workspaceRead = z.object({

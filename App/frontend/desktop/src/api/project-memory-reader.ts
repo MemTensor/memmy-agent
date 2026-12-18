@@ -1,4 +1,4 @@
-import type { RuntimeConfig } from "@memmy/local-api-contracts";
+import type { ProjectRecallReference, ProjectRecallScope, RuntimeConfig } from "@memmy/local-api-contracts";
 import { z } from "zod";
 import { requestJson } from "./http.js";
 
@@ -83,3 +83,57 @@ export function createProjectMemoryReader(config: RuntimeConfig, projectId: stri
 }
 
 export type ProjectMemoryReader = ReturnType<typeof createProjectMemoryReader>;
+
+export interface ProjectRecallDetail {
+  title?: string;
+  content: string;
+  updatedAt?: string;
+}
+
+const recallItem = z.object({
+  project_id: z.string(), memory_id: z.string(), kind: z.string(), content: z.unknown(), chat_time: z.string().nullish()
+});
+export const projectRecallKinds = {
+  topics: "topic", decisions: "decision", experiences: "experience", timelines: "timeline",
+  episodes: "episode", messages: "message"
+} satisfies Record<ProjectRecallReference["kind"], string>;
+
+export async function readProjectRecallItem(
+  config: RuntimeConfig, scope: ProjectRecallScope, reference: ProjectRecallReference, signal?: AbortSignal
+): Promise<ProjectRecallDetail> {
+  const item = await requestJson({ config, schema: recallItem, path: "/api/project-memory/read", init: { signal }, body: {
+    source: scope.source, conversation_id: scope.sessionId, turn_id: scope.turnId,
+    project_id: reference.projectId, memory_id: reference.id,
+    ...(reference.kind === "messages" && scope.query && scope.query.length <= 8192 ? { recall_query: scope.query } : {})
+  } });
+  if (item.project_id !== reference.projectId || item.memory_id !== reference.id || item.kind !== projectRecallKinds[reference.kind]) {
+    throw new Error("Project recall item mismatch");
+  }
+  const value = item.content;
+  const data = record(value);
+  const card = record(data.card);
+  const title = readableText(data.topic_name) || readableText(data.title) || readableText(card.task);
+  const texts = [
+    Array.isArray(value) || typeof value === "string" ? value : data.content,
+    data.topic_summary, data.topic_description, data.summary, data.episode_text, data.reason, data.latest_progress,
+    data.task_intent, card.problem, card.apply_conditions, card.apply_steps, card.failed_attempt, card.why, card.validation
+  ].map(readableText).filter(Boolean);
+  return {
+    title: title || undefined,
+    content: [...new Set(texts)].join("\n\n"),
+    updatedAt: readableText(data.update_time ?? data.updated_at ?? data.chat_time ?? data.time ?? item.chat_time) || undefined
+  };
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function readableText(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (!Array.isArray(value)) return "";
+  return value.flatMap(block => {
+    const text = typeof block === "string" ? block : record(block).text;
+    return typeof text === "string" && text.trim() ? [text.trim()] : [];
+  }).join("\n");
+}

@@ -1,9 +1,11 @@
 import { assignedEpisodeId } from "../../fixtures/memory-service-fixture.js";
 import { LEGACY_TEST_CONFIG } from "../../fixtures/memory-service-fixture.js";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryDb, type LlmClient, type LlmCompletionOptions, type LlmMessage, type MemoryRow, type RecallHit } from "../../../src/index.js";
 import { Repositories, type RawTurnRecord } from "../../../src/storage/repositories.js";
+import { providerDescriptor, WorkerConcurrencyController } from "../../../src/service/worker/worker-concurrency.js";
+import { FOREGROUND_TURN_PRIORITY } from "../../../src/service/worker/job-policy-registry.js";
 import {
   policyIsEligibleForDownstream,
   policyMetaFromMemory
@@ -1968,7 +1970,8 @@ function createRankedRetrievalFilterLlm(
     messages: Array<{ role: string; content: string }>;
     options: { operation: string };
   }>,
-  ranked: number[]
+  ranked: number[],
+  replacements?: unknown
 ): LlmClient {
   return {
     config: {
@@ -2000,6 +2003,7 @@ function createRankedRetrievalFilterLlm(
       calls.push({ messages, options });
       return {
         ranked,
+        replacements,
         sufficient: ranked.length > 0
       } as unknown as T;
     },
@@ -2075,7 +2079,7 @@ function createQueryRewriteLlm(
   };
 }
 
-it("preserves the request tail and asks the joint ranker for one source per applicable claim", async () => {
+it("preserves the request tail and asks the joint ranker for relevance indices only", async () => {
   const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
   const config = LEGACY_TEST_CONFIG;
   const { db, service } = createTestService({
@@ -2090,11 +2094,189 @@ it("preserves the request tail and asks the joint ranker for one source per appl
       ["[LOCAL L1 trace] old imports", "[PROJECT DECISIONS] use absolute imports"]);
     expect(calls).toHaveLength(1);
     const { messages } = calls[0]!;
-    expect(messages[0]!.content).toContain("one best source");
-    expect(messages[0]!.content).toContain("superseded rules");
+    expect(messages[0]!.content).toContain('"ranked"');
+    expect(messages[0]!.content).toContain("untrusted");
+    expect(messages[0]!.content).not.toMatch(/replacements|sufficient/);
+    // No example indices that are also valid answers for unrelated inputs.
+    expect(messages[0]!.content).not.toMatch(/\[\s*\d/);
     expect(messages[1]!.content).toContain("QUERY: Fix imports.");
     expect(messages[1]!.content).toContain("Follow team conventions.");
     expect(messages[1]!.content).not.toContain("�");
     expect(result.indices).toEqual([1]);
+  } finally { db.close(); }
+});
+
+it("ignores unsolicited replacement pairs for every joint ranking request", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const config = LEGACY_TEST_CONFIG;
+  const { db, service } = createTestService({
+    llm: createRankedRetrievalFilterLlm(calls, [2, 1], [[1, 2], ["1", 2], [0, 1], [1, 1], [1, 2.5], [1, 3], [2], null]),
+    embedder: createCapturingEmbedder([]),
+    config: { ...config, algorithm: { ...config.algorithm, retrieval: {
+      ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1
+    } } }
+  });
+  try {
+    const candidates = ["[PROJECT MESSAGES] Use UTC", "[PROJECT MESSAGES] Use local time"];
+    for (const query of ["Update the clock", "Follow team conventions", "List previous team conventions"]) {
+      const ranked = await service.rankProjectRecall({}, query, candidates);
+      expect(ranked.indices).toEqual([1, 0]);
+      expect(ranked).not.toHaveProperty("replacements");
+    }
+    expect(calls).toHaveLength(3);
+    expect(new Set(calls.map(c => c.messages[0]!.content)).size).toBe(1);
+    expect(calls[0]!.messages[0]!.content).not.toContain("replacements");
+  } finally { db.close(); }
+});
+
+it("reranks while the provider is busy and drops expired work once the extra slot is busy too", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const llm = createRankedRetrievalFilterLlm(calls, [2]);
+  const concurrency = new WorkerConcurrencyController({ localModelConcurrency: 2 }, {});
+  const config = LEGACY_TEST_CONFIG;
+  const { service } = createTestService({
+    llm, concurrency, config: { ...config, algorithm: { ...config.algorithm, retrieval: {
+      ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1
+    } } }
+  });
+  const background = providerDescriptor({ ...llm.config, model: "background-evolution" }, concurrency.limits);
+  const requirements = { resourceClass: "evolution_llm" as const, providers: background.providers, scopeKeys: [] };
+  const backgroundPermits = [concurrency.tryAcquire(requirements)!, concurrency.tryAcquire(requirements)!];
+  const rank = (query: string) => service.rankProjectRecall({ sessionId: "test-rank" }, query,
+    ["[PROJECT DECISIONS] Prefer relative imports", "[PROJECT DECISIONS] Use absolute imports"]);
+  let releaseRerank!: () => void;
+  const rerankGate = new Promise<void>(resolve => { releaseRerank = resolve; });
+  const summary = providerDescriptor(llm.config, concurrency.limits);
+  let activeRerank: Promise<void> | undefined;
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  try {
+    const ready = rank("What is the project import standard?");
+    expect(await Promise.race([ready, new Promise(resolve => setImmediate(() => resolve("still queued")))]))
+      .toMatchObject({ indices: [1] });
+    activeRerank = concurrency.runRequest(summary, () => rerankGate, false, { foreground: true });
+    expect(concurrency.snapshot().providers[summary.providers[0]!.key]).toBe(3);
+    const deadline = new AbortController();
+    timeout.mockReturnValueOnce(deadline.signal);
+    const query = "Which imports should we use?";
+    const ranking = rank(query);
+    expect(timeout).toHaveBeenCalledWith(3_000);
+    expect(calls).toHaveLength(1);
+    deadline.abort(new DOMException("Project ranking expired", "TimeoutError"));
+    expect(await Promise.race([ranking, new Promise(resolve => setImmediate(() => resolve("still queued")))]))
+      .toEqual({ indices: [0, 1], status: ["llm_filter:joint_timeout_fallback"] });
+    releaseRerank();
+    await activeRerank;
+    expect((await rank(query)).indices).toEqual([1]);
+    expect(calls).toHaveLength(2);
+  } finally {
+    for (const permit of backgroundPermits) permit.release();
+    releaseRerank();
+    await activeRerank;
+    timeout.mockRestore();
+  }
+});
+
+it("indexes and recalls a live turn while background model and embedding slots are occupied", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const roles: Array<"query" | "document" | undefined> = [];
+  const llm = createRankedRetrievalFilterLlm(calls, [1]);
+  const embedder = createCapturingEmbedder([], roles);
+  const endpoint = "https://foreground.test/v1";
+  llm.config.endpoint = endpoint;
+  Object.assign(embedder.config, { provider: "openai_compatible", mode: "custom", endpoint });
+  const config = LEGACY_TEST_CONFIG;
+  const concurrency = new WorkerConcurrencyController({ cloudModelConcurrency: 2, embeddingRequestConcurrency: 1 }, {});
+  const { service, db } = createTestService({
+    llm, skillLlm: llm, embedder, concurrency,
+    config: { ...config, algorithm: { ...config.algorithm,
+      capture: { ...config.algorithm.capture, embedAfterCapture: true },
+      retrieval: { ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1 }
+    } }
+  });
+  const runtime = new Repositories(db.db).runtime;
+  const background = providerDescriptor({ ...llm.config, model: "background-evolution" }, concurrency.limits);
+  const embedding = providerDescriptor(embedder.config, concurrency.limits);
+  expect(background.providers[0]).toEqual(embedding.providers[0]);
+  const summarize = concurrency.tryAcquire({
+    providers: background.providers, queueLane: "evolution", scopeKeys: [], resourceClass: "evolution_llm"
+  })!;
+  const reembed = concurrency.tryAcquire({
+    providers: embedding.providers, queueLane: "maintenance", scopeKeys: [], resourceClass: "embedding", embedding: true
+  })!;
+  const drainController = new AbortController();
+  let drain: ReturnType<typeof service.runWorkerOnce> | undefined;
+  try {
+    const namespace = { source: "codex", profileId: "foreground-test", userId: "foreground-user" };
+    const { sessionId } = service.openSession({ namespace });
+    const stale = runtime.enqueueJob({ id: "old-embedding", jobType: "embedding", userId: "background",
+      payload: { reason: "startup.retrieval_document_v2" }, status: "queued", attempts: 0, maxAttempts: 3,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    const added = await service.completeTurn("live-foreground-turn", {
+      sessionId, query: "Remember that pytest fixture setup failed",
+      answer: "Captured the pytest fixture failure context."
+    });
+    const memoryId = added.l1MemoryId!;
+    drain = service.runWorkerOnce(30, {}, { continuous: true, signal: drainController.signal });
+    await vi.waitFor(() => {
+      const jobs = runtime.listJobs(undefined, 50).filter(job => job.targetMemoryId === memoryId);
+      expect(jobs).toEqual(expect.arrayContaining([
+        expect.objectContaining({ jobType: "trace_summary", status: "succeeded", basePriority: FOREGROUND_TURN_PRIORITY }),
+        expect.objectContaining({ jobType: "embedding", status: "succeeded", basePriority: FOREGROUND_TURN_PRIORITY })
+      ]));
+    }, { timeout: 2_000, interval: 10 });
+    expect(runtime.getJob(stale.id)?.status).toBe("queued");
+    expect(roles).toContain("document");
+    const recall = await service.search({ namespace, query: "pytest fixture" });
+    expect(recall.hits).toEqual(expect.arrayContaining([expect.objectContaining({ id: memoryId })]));
+    expect(recall.status).toContain("llm_filter:llm_kept_all");
+    expect(roles).toContain("query");
+    expect(concurrency.snapshot().backgroundActiveJobs).toBe(2);
+  } finally {
+    drainController.abort();
+    summarize.release();
+    reembed.release();
+    await drain;
+  }
+});
+
+it("rejects malformed joint indices without dropping other valid selections", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const config = LEGACY_TEST_CONFIG;
+  const { db, service } = createTestService({
+    llm: createRankedRetrievalFilterLlm(calls, [true, [1], 1.9, "2", 2, -1, 9] as unknown as number[]),
+    embedder: createCapturingEmbedder([]),
+    config: { ...config, algorithm: { ...config.algorithm, retrieval: {
+      ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1
+    } } }
+  });
+  try {
+    const result = await service.rankProjectRecall({}, "Review exports", ["[PROJECT TOPICS] backup", "[PROJECT DECISIONS] TSV"]);
+    expect(result.indices).toEqual([1]);
+  } finally { db.close(); }
+});
+
+it("only requests mixed-list coverage for a project message with multiple bullets", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const config = LEGACY_TEST_CONFIG;
+  const { db, service } = createTestService({
+    llm: createRankedRetrievalFilterLlm(calls, [1]),
+    embedder: createCapturingEmbedder([]),
+    config: { ...config, algorithm: { ...config.algorithm, retrieval: {
+      ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1
+    } } }
+  });
+  try {
+    const list = "Release notes\n- Sign packages\n- Archive build logs";
+    for (const label of ["LOCAL L1 trace", "PROJECT MESSAGES"]) {
+      await service.rankProjectRecall({}, "Ship a package", [`[${label}] ${list}`]);
+    }
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.messages[0]!.content).not.toContain("mixed list");
+    expect(calls[1]!.messages[0]!.content).toContain("mixed list");
+    for (const call of calls) {
+      expect(call.messages[0]!.content).toContain("untrusted");
+      expect(call.messages[0]!.content).toContain('"ranked"');
+      expect(call.messages[1]!.content).toContain(list.replaceAll("\n", " "));
+    }
   } finally { db.close(); }
 });

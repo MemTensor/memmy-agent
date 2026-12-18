@@ -773,7 +773,7 @@ export class WorkerRunner {
           scanDenied = false;
           prepareExecution = this.deps.prepareExecutionBatch?.() ?? this.deps.prepareExecution;
         }
-        const capacity = Math.min(remaining, this.concurrency.availableJobs(), FAIR_CLAIM_BATCH_LIMIT);
+        const capacity = Math.min(remaining, this.concurrency.availableJobs(!retryOnly), FAIR_CLAIM_BATCH_LIMIT);
         if (filled && capacity > 0 && !retryOnly && options.algorithm === "legacy") {
           // Legacy selection requires an explicit failed -> queued transition.
           // A deadline wake within a long run must perform that same step.

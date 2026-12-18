@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
+import { createCodexSourceAdapter } from "@memmy/agent-source-readers/adapters/codex/adapter";
 import { createSourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
 import type { ConversationMessage, SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { cleanQuestion, createLocalSessionReader, isInternalUserMessage } from "../local-session-reader.js";
@@ -233,6 +234,32 @@ describe("local session reader", () => {
     expect(scanned).toEqual([100]);
   });
 
+  it("captures complete Codex turns from task_complete without displaying the marker or syncing partial replies", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "memmy-codex-link-"));
+    try {
+      const conversationId = "c-linked";
+      const transcript = codexRollout(conversationId, ["succeeded", "failed", "incomplete"]);
+      await writeFile(join(directory, "rollout-c-linked.jsonl"), transcript);
+      const reader = readerWith([createCodexSourceAdapter({ sessionsRoot: directory })]);
+      const input = { sourceId: "codex", conversationIds: [conversationId] };
+      const plain = await reader.readMany(input);
+      expect(plain.sessions[0]?.turns.every(turn => !turn.projectMemory)).toBe(true);
+      const batch = await reader.readMany({ ...input, projectMemory: true });
+      const turns = batch.sessions[0]!.turns;
+      expect(turns).toHaveLength(3);
+      expect(turns[0]?.steps).toEqual([]);
+      expect(turns[0]?.reply).toBe("存档里的回答");
+      expect(turns[0]?.projectMemory).toEqual({ id: "t-1", messages: [
+        { role: "user", content: "存档里的问题", chat_time: "2026-10-01T08:00:00.000Z" },
+        { role: "assistant", content: "存档里的回答", chat_time: "2026-10-01T08:00:04.000Z" }
+      ] });
+      expect(turns[1]?.projectMemory).toBeUndefined();
+      expect(turns[2]?.projectMemory).toBeUndefined();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("decompresses an archived session and reads it like a plain one", async () => {
     const directory = await mkdtemp(join(tmpdir(), "memmy-archive-test-"));
     try {
@@ -265,7 +292,8 @@ describe("local session reader", () => {
       }]);
 
       // A batch read picks it up too, so it is no longer listed as having no readable content.
-      const batch = await reader.readMany({ sourceId: "codex", conversationIds: [conversationId] });
+      const batch = await reader.readMany({ sourceId: "codex", conversationIds: [conversationId], projectMemory: true });
+      expect(batch.sessions[0]?.turns[0]?.projectMemory?.id).toBe("t-1");
       expect(batch.unreadable).toEqual([]);
       expect(batch.sessions.map((item) => item.conversationId)).toEqual([conversationId]);
     } finally {
@@ -385,22 +413,24 @@ function message(
   };
 }
 
-/** A minimal Codex rollout: the archive tests need one question, one reply and a turn completion marker. */
-function codexRollout(conversationId: string): string {
-  const rows = [
-    { type: "session_meta", timestamp: "2026-10-01T08:00:00.000Z", payload: { id: conversationId, cwd: "/repo" } },
-    { type: "turn_context", timestamp: "2026-10-01T08:00:00.000Z", payload: { turn_id: "t-1", cwd: "/repo" } },
-    {
-      type: "response_item",
-      timestamp: "2026-10-01T08:00:01.000Z",
-      payload: { type: "message", role: "user", content: [{ type: "input_text", text: "存档里的问题" }] }
-    },
-    {
-      type: "response_item",
-      timestamp: "2026-10-01T08:00:03.000Z",
-      payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "存档里的回答" }] }
-    },
-    { type: "event_msg", timestamp: "2026-10-01T08:00:04.000Z", payload: { type: "task_complete", turn_id: "t-1" } }
+/** A final reply without task_complete is still an unfinished Codex turn. */
+function codexRollout(conversationId: string, states: ("succeeded" | "failed" | "incomplete")[] = ["succeeded"]): string {
+  const rows: object[] = [
+    { type: "session_meta", timestamp: "2026-10-01T08:00:00.000Z", payload: { id: conversationId, cwd: "/repo" } }
   ];
+  for (const [index, status] of states.entries()) {
+    const turn_id = `t-${index + 1}`;
+    const at = (seconds: number) => new Date(Date.UTC(2026, 9, 1, 8, index, seconds)).toISOString();
+    rows.push(
+      { type: "turn_context", timestamp: at(0), payload: { turn_id, cwd: "/repo" } },
+      { type: "response_item", timestamp: at(1),
+        payload: { type: "message", role: "user", content: [{ type: "input_text", text: "存档里的问题" }] } },
+      { type: "response_item", timestamp: at(3),
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "存档里的回答" }] } }
+    );
+    if (status !== "incomplete") {
+      rows.push({ type: "event_msg", timestamp: at(4), payload: { type: "task_complete", turn_id, status } });
+    }
+  }
   return `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
 }
