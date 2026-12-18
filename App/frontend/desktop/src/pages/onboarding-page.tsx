@@ -34,8 +34,7 @@ import { formatAgentSourceScanRequestError } from "./agent-source-scan-error.js"
 import { FirstEncounterReport } from "./first-encounter-report.js";
 import {
   firstEncounterFollowUpMode,
-  hasDetectedRelayAgents,
-  type RelayAgentOption
+  resolveReportRelayAgents
 } from "./first-encounter-relay-challenge.js";
 import {
   streamFirstEncounterReport,
@@ -511,7 +510,7 @@ export function OnboardingPage() {
               payload.relayPrompt
             );
           }
-          setFirstScanAgents(payload.agents.length > 0 ? payload.agents : seedAgents);
+          setFirstScanAgents(payload.agents);
           firstScanVisualComplete.current = true;
           // Persist into a real chat as soon as the report exists, so later
           // navigation / WS timing cannot drop the generated content.
@@ -815,7 +814,7 @@ export function OnboardingPage() {
           payload={firstReportPayload}
           isStreaming={firstReportIsStreaming}
           simulateStreaming={firstReportShouldSimulate}
-          followUpMode={firstReportPayload.emptyHistory && followUpMode === "relay" ? null : followUpMode}
+          followUpMode={followUpMode === "relay" && (firstReportPayload.emptyHistory || !relayAgents.length) ? null : followUpMode}
           agents={relayAgents}
           onOpenAgent={openFirstEncounterRelayAgent}
           onVerifyMemory={verifyFirstEncounterRelayMemory}
@@ -914,40 +913,6 @@ function detectedFirstEncounterAgents(sources: readonly AgentSourceView[]): Disc
       name: source.displayName,
       conversations: source.messageCount
     }));
-}
-
-/** Prefer live scan sources; fall back to report agents so the relay card still renders in mock. */
-function resolveReportRelayAgents(
-  sources: Array<{
-    sourceId: string;
-    displayName?: string;
-    available: boolean;
-    builtin: boolean;
-    messageCount: number;
-    status: RelayAgentOption["status"];
-  }>,
-  reportAgents: DiscoveredAgent[]
-): RelayAgentOption[] {
-  const fromSources: RelayAgentOption[] = sources.map((source) => ({
-    sourceId: source.sourceId,
-    displayName: source.displayName,
-    available: source.available,
-    builtin: source.builtin,
-    messageCount: source.messageCount,
-    status: source.status
-  }));
-  if (hasDetectedRelayAgents(fromSources)) {
-    return fromSources;
-  }
-
-  return reportAgents.map((agent) => ({
-    sourceId: agent.sourceId,
-    displayName: agent.name,
-    available: true,
-    builtin: true,
-    messageCount: Math.max(1, agent.conversations ?? 1),
-    status: "not_connected" as const
-  }));
 }
 
 /** Handles to readable first report error. */
