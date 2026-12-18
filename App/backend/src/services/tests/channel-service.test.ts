@@ -72,7 +72,7 @@ describe("channel service", () => {
           enabled: true,
           fields: []
         }),
-        expect.objectContaining({ id: "feishu", runtimeChannel: "feishu", authKind: "form", enabled: true }),
+        expect.objectContaining({ id: "feishu", runtimeChannel: "feishu", authKind: "qrCode", enabled: true }),
         expect.objectContaining({
           id: "discord",
           runtimeChannel: "discord",

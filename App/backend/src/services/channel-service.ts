@@ -43,7 +43,7 @@ const CHANNEL_DEFINITIONS: ChannelDefinitionsResponse = ChannelDefinitionsRespon
       id: "feishu",
       runtimeChannel: "feishu",
       name: "Feishu",
-      authKind: "form",
+      authKind: "qrCode",
       enabled: true,
       capabilities: ["receiveText", "sendText", "streaming"],
       fields: [

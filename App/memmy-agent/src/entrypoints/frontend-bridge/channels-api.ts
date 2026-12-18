@@ -72,7 +72,7 @@ const CHANNEL_DEFINITIONS: ChannelDefinition[] = [
     id: "feishu",
     runtimeChannel: "feishu",
     name: "Feishu",
-    authKind: "form",
+    authKind: "qrCode",
     enabled: true,
     capabilities: ["receiveText", "sendText", "streaming"],
     fields: [
