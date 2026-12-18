@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { compileRetrievalQuery, retrievePluginMemories } from "../../src/algorithm/plugin-algorithms.js";
+import { compileRetrievalQuery, extractErrorSignatures, retrievePluginMemories } from "../../src/algorithm/plugin-algorithms.js";
+import { bigramMatch, buildRecallIndexBatch, readableGrams } from "../../src/storage/recall-index.js";
 import { MemoryDb } from "../../src/storage/db.js";
 import { Repositories } from "../../src/storage/repositories.js";
 import { IndexedCandidatePool } from "../../src/service/retrieval/indexed-candidate-pool.js";
@@ -31,14 +32,89 @@ it.each([
   expect(compiled.structuralFragments).toContain(identifier);
 });
 
-it("deduplicates identifiers, prioritizes them within eight keywords and retains error signatures", () => {
+it("prioritizes literal identifiers without promoting a generated error into structural search", () => {
   const compiled = compileRetrievalQuery("ID01 ID02 ID03 ID04 ID05 ID06 ID01", {
     queryVecText: "TypeError: invalid payment request",
     keywords: ["id01", "订单", "金额", "商家", "结算"]
   });
   expect(compiled.keywords).toEqual(["ID01", "ID02", "ID03", "ID04", "ID05", "ID06", "订单", "金额"]);
-  expect(compiled.structuralFragments).toContain("TypeError: invalid payment request");
-  expect(compiled.structuralFragments.filter(term => term === "ID01")).toHaveLength(1);
+  expect(compiled.structuralFragments).toEqual(["ID01", "ID02", "ID03", "ID04", "ID05", "ID06"]);
+  expect(compiled.text).toBe("TypeError: invalid payment request");
+});
+
+it.each([128, 129, 160])("keeps both fragment routes indexable for a %i-character generated error", size => {
+  const raw = "请查询 AB-20261030-419 和 P-1 的记录";
+  const queryVecText = "TypeError: ".padEnd(size, "x");
+  const before = compileRetrievalQuery(raw, rewrite);
+  const compiled = compileRetrievalQuery(raw, { ...rewrite, queryVecText });
+  expect(compiled.text).toBe(queryVecText);
+  expect(compiled.patternTerms).toEqual(before.patternTerms);
+  expect(compiled.structuralFragments).toEqual(["AB-20261030-419", "P-1"]);
+  expect(bigramMatch(compiled.patternTerms)).toBeDefined();
+  expect(bigramMatch(compiled.structuralFragments)).toBeDefined();
+});
+
+it("keeps a long generated 'not found' sentence out of an otherwise valid identifier search", () => {
+  const ids = Array.from({ length: 8 }, (_, i) => "AB-20261030-" + (410 + i));
+  const queryVecText = "service: not found in ".padEnd(144, "x");
+  const stored = extractErrorSignatures({ agentText: queryVecText, toolCalls: [], rawReflection: null });
+  expect(stored).toEqual([queryVecText]);
+  expect(bigramMatch([...ids, ...stored])).toBeUndefined();
+  const compiled = compileRetrievalQuery(ids.join(" "), { ...rewrite, queryVecText });
+  expect(compiled.structuralFragments).toEqual(ids);
+  expect(bigramMatch(compiled.structuralFragments)).toBeDefined();
+});
+
+it("extracts short original error features even if the model or rewrite removes them", () => {
+  const raw = "订单 P-1 发生 SQLException: " + "details ".repeat(240)
+    + "\nECONNRESET at checkout.submitPayment (/src/checkout.ts)";
+  const expected = ["P-1", "SQLException", "ECONNRESET", "submitPayment", "checkout.ts"];
+  for (const compiled of [
+    compileRetrievalQuery(raw),
+    compileRetrievalQuery(raw, rewrite),
+    compileRetrievalQuery("TypeError: generated stack in invented.js", null, { identifierSource: raw })
+  ]) {
+    expect(compiled.structuralFragments).toEqual(expected);
+    expect(bigramMatch(compiled.structuralFragments)).toBeDefined();
+  }
+  expect(extractErrorSignatures({ agentText: raw, toolCalls: [], rawReflection: null }))
+    .toContainEqual(expect.stringMatching(/^SQLException: details/));
+});
+
+it("preserves a missing command from the original diagnostic, without the trailing log", () => {
+  expect(compileRetrievalQuery("pg_config executable not found " + "details ".repeat(100), rewrite).structuralFragments)
+    .toEqual(["pg_config"]);
+  expect(compileRetrievalQuery("zsh: command not found: my-cli", rewrite).structuralFragments).toEqual(["my-cli"]);
+  expect(compileRetrievalQuery("bash: my-cli: command not found", rewrite).structuralFragments).toEqual(["my-cli"]);
+});
+
+it("avoids ordinary function and file mentions, duplicated codes and partial oversized tokens", () => {
+  expect(compileRetrievalQuery("Review renderTable() in view.ts and update APP_MODE and TypeError$Factory", rewrite).structuralFragments).toEqual([]);
+  expect(compileRetrievalQuery("renderTable is not a function in view.ts", rewrite).structuralFragments)
+    .toEqual(["renderTable", "view.ts"]);
+  expect(compileRetrievalQuery("file not found in folder (see checkout.ts)", rewrite).structuralFragments).toEqual(["checkout.ts"]);
+  const raw = "ERR_CONNECTION_REFUSED ERR_CONNECTION_REFUSED " + "A".repeat(150) + "Error: details";
+  expect(compileRetrievalQuery(raw, rewrite).structuralFragments).toEqual(["ERR_CONNECTION_REFUSED"]);
+  const invalidId = compileRetrievalQuery("查编号「订单\u00007」的 ECONNRESET", rewrite);
+  expect(invalidId.structuralFragments).toEqual(["订单\u00007", "ECONNRESET"]);
+  expect(bigramMatch(invalidId.structuralFragments)).toBeUndefined();
+});
+
+it("never spends the literal identifiers' posting budget on optional error features", () => {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const pairs = [...alphabet].flatMap(a => [...alphabet].map(b => a + b));
+  // Six literal IDs consume 483 distinct postings. The exception type would
+  // push the combined expression past 512, but is indexable on its own.
+  const ids = Array.from({ length: 6 }, (_, i) => "0" + pairs.slice(i * 46, (i + 1) * 46).join(""));
+  const longType = "X" + pairs.filter(pair => /^[k-z][a-z]$/.test(pair)).slice(0, 40).join("") + "Exception";
+  expect(bigramMatch(ids)).toBeDefined();
+  expect(bigramMatch([longType])).toBeDefined();
+  expect(compileRetrievalQuery(longType, rewrite).structuralFragments).toEqual([longType]);
+  expect(bigramMatch([...ids, longType.toLowerCase()])).toBeUndefined();
+  expect(compileRetrievalQuery([...ids, longType].join(" "), rewrite).structuralFragments).toEqual(ids);
+  const overBudget = [...ids, longType + "0"];
+  expect(compileRetrievalQuery(overBudget.join(" "), rewrite).structuralFragments).toEqual(overBudget);
+  expect(bigramMatch(overBudget)).toBeUndefined();
 });
 
 it("keeps a literal identifier from the middle of a truncated query without a model extract", () => {
@@ -73,6 +149,26 @@ function trace(id: string, number: string, at: string, details?: {
     } } }
   };
 }
+
+it("recalls an L1 error by its original code from indexed and fallback storage", () => {
+  const db = new MemoryDb({ path: ":memory:" });
+  try {
+    const repos = new Repositories(db.db);
+    repos.memories.insert(trace("trace-error", "", "2026-10-01T00:00:00Z", {
+      summary: "Network connection", userText: "ECONNRESET while connecting", value: 0.5
+    }));
+    repos.memories.insert(trace("trace-other", "", "2026-10-02T00:00:00Z", {
+      summary: "TypeError: generated message", userText: "review", value: 0.5
+    }));
+    expect(buildRecallIndexBatch(db.db)).toBe(true);
+    expect(readableGrams(db.db)).toBe("recall_grams_v3");
+    const compiled = compileRetrievalQuery("排查 ECONNRESET", { ...rewrite, queryVecText: "TypeError: generated message" });
+    for (const useIndex of [true, false]) {
+      const hits = repos.memories.searchStructuralIds(compiled.structuralFragments, { memoryLayer: "L1" }, 10, useIndex);
+      expect(hits.map(hit => hit.id)).toEqual(["trace-error"]);
+    }
+  } finally { db.close(); }
+});
 
 it("retains a literal L1 candidate against 40 newer similar records and merges channel scores by ID", async () => {
   const db = new MemoryDb({ path: ":memory:" });

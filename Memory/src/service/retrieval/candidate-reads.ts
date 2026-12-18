@@ -1,6 +1,6 @@
 import type { MemoryProcessingRecord, MemoryRow } from "../../types.js";
 import type { MemorySearchIdHit, Repositories } from "../../storage/repositories.js";
-import { readableGrams, recallMetadataReady, recallRevision, routingReady } from "../../storage/recall-index.js";
+import { pendingRecallIds, readableGrams, recallMetadataReadable, recallRevision, recallSnapshot, routingReadable } from "../../storage/recall-index.js";
 import type { GramTable } from "../../storage/recall-grams.js";
 import { RecallValueCache } from "../../storage/recall-values.js";
 import { RecallVectorWindows, SkillVectorWindows } from "../../storage/recall-vector-window.js";
@@ -21,14 +21,19 @@ export class CandidateReads {
   readonly states = new Map<string, MemoryProcessingRecord>();
   sources: ReturnType<typeof createRecallSourceResolver>;
 
-  constructor(private readonly repos: Repositories) {
+  constructor(readonly repos: Repositories) {
     this.sources = createRecallSourceResolver(repos);
     // Pin the old path if a new generation is still building. A switch in the
     // middle of a request must not affect its rewrite/refill rounds.
     try {
-      this.useIndex = recallMetadataReady(repos.db);
-      this.useRouting = this.useIndex && routingReady(repos.db);
-      this.grams = this.useIndex ? readableGrams(repos.db) : null;
+      const pinned = recallSnapshot(repos.db, () => {
+        const useIndex = recallMetadataReadable(repos.db);
+        return {useIndex, useRouting: useIndex && routingReadable(repos.db),
+          grams: useIndex ? readableGrams(repos.db) : null};
+      });
+      this.useIndex = pinned.useIndex;
+      this.useRouting = pinned.useRouting;
+      this.grams = pinned.grams;
     } catch {
       this.useIndex = false;
       this.useRouting = false;
@@ -63,14 +68,15 @@ export class CandidateReads {
         this.sources = createRecallSourceResolver(this.repos);
         this.revision = revision;
       }
-      const missing = ids.filter(id => !this.rows.has(id));
+      const pending = pendingRecallIds(db, ids);
+      const missing = ids.filter(id => !this.rows.has(id) && !pending.has(id));
       if (missing.length) {
         const fresh = this.repos.memories.getMany(missing);
         for (const row of fresh) this.rows.set(row.id, row);
         for (const state of this.repos.processing.getMany(missing)) this.states.set(state.memoryId, state);
         this.sources.preload(fresh);
       }
-      return ids.map(id => this.rows.get(id)).filter((row): row is MemoryRow => row !== undefined);
+      return ids.filter(id => !pending.has(id)).map(id => this.rows.get(id)).filter((row): row is MemoryRow => row !== undefined);
     })();
   }
 }

@@ -104,3 +104,28 @@ describe("first binding lookup through existing indexes", () => {
     expect(repos.runtime.l1MemoryIdsForRawTurn(raw.id).sort()).toEqual(["first", "later"]);
   });
 });
+
+it("publishes the final trace and span once per changed binding in the source transaction", async () => {
+  const { db, repos, raw, add, episode } = await setup();
+  add("linked-trace");
+  add("linked-span", { properties_json: JSON.stringify({internal_info: {
+    memory_kind: "span", trace: {raw_turn_id:raw.id}, span: {source_trace_id:"linked-trace",raw_turn_id:raw.id}
+  }}) });
+  const target = repos.runtime.createEpisode({...episode,id:"other-topic",l1MemoryIds:[],rawTurnIds:[]});
+  db.db.exec(`CREATE TEMP TABLE published(id TEXT);
+    CREATE TEMP TRIGGER count_publications AFTER INSERT ON recall_meta_v1
+    WHEN NEW.id LIKE 'linked-%' BEGIN INSERT INTO published VALUES(NEW.id); END`);
+  const check = (n: number) => {
+    expect(db.db.prepare("SELECT count(*) FROM published").pluck().get()).toBe(n);
+    expect(db.db.prepare("SELECT id FROM recall_pending_v1 WHERE id LIKE 'linked-%'").all()).toEqual([]);
+    expect(db.db.prepare(`SELECT m.id FROM memories m LEFT JOIN recall_meta_v1 d ON d.id=m.id
+      WHERE m.id LIKE 'linked-%' AND m.version IS NOT d.version`).all()).toEqual([]);
+  };
+  repos.runtime.bindRawTurnEpisode(raw.id, episode.id, episode.updatedAt);
+  check(2);
+  repos.runtime.bindRawTurnEpisode(raw.id, episode.id, episode.updatedAt);
+  check(2);
+  repos.runtime.rebindRawTurnEpisode(raw.id, episode.id, target.id);
+  check(4);
+  expect(repos.memories.get("linked-span")?.info.episode_id).toBe(target.id);
+});

@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { getLoadablePath as getSqliteVecLoadablePath } from "sqlite-vec";
-import { installRecallIndex } from "./recall-index.js";
+import { attachRecallReader, installRecallIndex } from "./recall-index.js";
 import { getSchemaVersion, migrate, SCHEMA_VERSION } from "./schema.js";
 import { SQLITE_VEC_VERSION } from "./sqlite-vec-store.js";
 import { protectJobLeaseWrites } from "./job-lease-context.js";
@@ -26,6 +26,34 @@ export interface MemoryDbStartupStage {
   elapsedMs: number;
   currentSchemaVersion?: number;
   targetSchemaVersion: number;
+}
+
+// Reuse the paths resolved at startup. In the packaged binary, resolving the
+// native binding again would copy the addon on every interactive search.
+const readerBindings = new WeakMap<Database.Database, { nativeBinding?: string; extension: string }>();
+
+/** Pin a WAL read view without putting the service writer in a transaction. */
+export function openRecallReader(writer: Database.Database): Database.Database | undefined {
+  const paths = readerBindings.get(writer);
+  if (!paths || writer.memory || writer.inTransaction) return undefined;
+  const reader = new Database(writer.name, {
+    readonly: true, fileMustExist: true, timeout: 0,
+    ...(paths.nativeBinding ? { nativeBinding: paths.nativeBinding } : {})
+  });
+  try {
+    if (reader.pragma("journal_mode", { simple: true }) !== "wal") {
+      reader.close();
+      return undefined;
+    }
+    reader.loadExtension(paths.extension);
+    // BEGIN alone is deferred until the first read.
+    reader.exec("BEGIN; SELECT 1 FROM memories LIMIT 1");
+    attachRecallReader(writer, reader);
+    return reader;
+  } catch (error) {
+    reader.close();
+    throw error;
+  }
 }
 
 export class MemoryDb {
@@ -56,7 +84,9 @@ export class MemoryDb {
     stage("database.opened");
     const extensionPath = packagedNativeAssetPath(getSqliteVecLoadablePath());
     const unpackedPath = extensionPath.replace(/app\.asar([\\/])/, "app.asar.unpacked$1");
-    this.db.loadExtension(existsSync(unpackedPath) ? unpackedPath : extensionPath);
+    const extension = existsSync(unpackedPath) ? unpackedPath : extensionPath;
+    this.db.loadExtension(extension);
+    readerBindings.set(this.db, { nativeBinding, extension });
     stage("sqlite_vec.loaded");
     const loadedVersion = (this.db.prepare(`SELECT vec_version() AS version`).get() as { version: string }).version;
     if (loadedVersion !== `v${SQLITE_VEC_VERSION}`) {

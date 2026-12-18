@@ -98,17 +98,19 @@ export class IndexedCandidatePool {
     return this.deps.repos.memories.count(this.candidateFilter(input));
   }
 
-  hasRetrievalCandidates(input: CandidateScope): boolean {
-    return input.layers.length > 0 && this.deps.repos.memories.exists(this.candidateFilter(input));
+  hasRetrievalCandidates(input: CandidateScope, repos = this.deps.repos): boolean {
+    return input.layers.length > 0 && repos.memories.exists(this.candidateFilter(input));
   }
 
-  hasRetrievalVectorCandidates(input: CandidateScope): boolean {
-    return input.layers.length > 0 && this.deps.repos.memories.hasVectorRows(this.candidateFilter(input));
+  hasRetrievalVectorCandidates(input: CandidateScope, repos = this.deps.repos): boolean {
+    return input.layers.length > 0 && repos.memories.hasVectorRows(this.candidateFilter(input));
   }
 
   async indexedRetrievalCandidatePool(input: {
     userId: string;
     reads?: CandidateReads;
+    skillReads?: CandidateReads;
+    installedSkillNames?: ReadonlySet<string>;
     compiledQuery: CompiledRetrievalQuery;
     queryVector?: number[];
     pendingVector?: Promise<number[] | undefined>;
@@ -146,6 +148,11 @@ export class IndexedCandidatePool {
       return undefined;
     };
     const reads = input.reads ?? new CandidateReads(this.deps.repos);
+    const skillReads = input.skillReads ?? reads;
+    const skillRepos = skillReads.repos;
+    const installed = input.installedSkillNames ?? (input.layers.includes("Skill") && input.currentAgentId
+      ? skillRepos.listInstalledSkillNamesForAgent(input.currentAgentId) : new Set<string>());
+    const skillIds = new Set<string>();
     const groupCache = new Map<string, string[]>();
     const recentGroups = new Set<string>();
     const keyOf = (memory: RecallSourceRow) => reads.sources(memory) ?? `id:${memory.id}`;
@@ -278,9 +285,15 @@ export class IndexedCandidatePool {
     const collectRoutes = (layers: readonly MemoryLayer[], extraPool: number): Array<Promise<MemorySearchIdHit[]>> => {
       const routeTasks: Array<Promise<MemorySearchIdHit[]>> = [];
       for (const layer of layers) {
+        const routeReads = layer === "Skill" ? skillReads : reads;
+        const repository = routeReads.repos.memories;
+        const markLayer = (hits: MemorySearchIdHit[]) => {
+          if (layer === "Skill") for (const hit of hits) skillIds.add(hit.id);
+          return hits;
+        };
         const addRoute = (run: () => MemorySearchIdHit[] | Promise<MemorySearchIdHit[]>): void => {
           // L1 records the precise stop reason in refill, including on its first page.
-          routeTasks.push(Promise.resolve().then(() => layer !== "L1" && stopReason() ? [] : run()));
+          routeTasks.push(Promise.resolve().then(() => layer !== "L1" && stopReason() ? [] : run()).then(markLayer));
         };
         const filter: MemoryFilter = layer === "Skill" ? skillFilter : {
           ...commonFilter,
@@ -307,8 +320,8 @@ export class IndexedCandidatePool {
             if (!vector || stop) return [];
             queryVector = vector;
             if (layer !== "L1") {
-              const hits = this.deps.repos.memories.searchVectorIds(vector, "vec", filter, vectorPool,
-                layer === "Skill" ? {skills: reads.skills} : {});
+              const hits = repository.searchVectorIds(vector, "vec", filter, vectorPool,
+                layer === "Skill" ? {skills: skillReads.skills} : {});
               return stopReason() ? [] : hits;
             }
             const tags = input.config.tagFilter === "off" ? [] : input.compiledQuery.tags;
@@ -323,32 +336,32 @@ export class IndexedCandidatePool {
           };
           // Always attach to the pending promise, even when a request is
           // cancelled before the first microtask can run.
-          routeTasks.push(Promise.resolve().then(runVector));
+          routeTasks.push(Promise.resolve().then(runVector).then(markLayer));
         }
 
         const keyword = (channel: string, terms: unknown, run: (scope: MemoryFilter, take: number) => MemorySearchIdHit[]) => {
           if (layer !== "Skill") return addRoute(() => refill(filter, keywordPool, channel, run));
           const key = JSON.stringify([filter, channel, terms]);
           addRoute(() => refill(filter, keywordPool, channel, () =>
-            reads.skillRoute(key, keywordPool, take => run(filter, take))));
+            skillReads.skillRoute(key, keywordPool, take => run(filter, take))));
         };
         if (input.compiledQuery.ftsMatch) {
           keyword("fts", input.compiledQuery.ftsMatch, (scoped, limit) =>
-            this.deps.repos.memories.searchFtsIds(input.compiledQuery.ftsMatch, scoped, limit, layer === "L1", reads.useIndex));
+            repository.searchFtsIds(input.compiledQuery.ftsMatch, scoped, limit, layer === "L1", routeReads.useIndex));
         }
         if (input.compiledQuery.patternTerms.length > 0) {
           keyword("pattern", input.compiledQuery.patternTerms, (scoped, limit) =>
-            this.deps.repos.memories.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill", reads.useIndex, reads.grams, reads.values));
+            repository.searchPatternIds(input.compiledQuery.patternTerms, scoped, limit, layer === "Skill", routeReads.useIndex, routeReads.grams, routeReads.values));
         }
         if (layer === "Skill" && importedBodyTerms.length > 0) {
           // Both imported routes share actual coverage, so a time-ranked legacy
           // pattern hit cannot overwrite the body route's relevance evidence.
           if (input.compiledQuery.patternTerms.length > 0) {
             keyword("importedPattern", importedBodyTerms, (scoped, take) =>
-              this.deps.repos.memories.searchImportedSkillPatternIds(importedBodyTerms, scoped, take));
+              repository.searchImportedSkillPatternIds(importedBodyTerms, scoped, take));
           }
           keyword("importedBody", importedBodyTerms, (scoped, take) =>
-            this.deps.repos.memories.searchImportedSkillBodyIds(importedBodyTerms, scoped, take));
+            repository.searchImportedSkillBodyIds(importedBodyTerms, scoped, take));
         }
         if (layer === "L1" && input.compiledQuery.structuralFragments.length > 0) {
           // Exact identifiers and error signatures have their own shortlist before
@@ -362,7 +375,8 @@ export class IndexedCandidatePool {
 
     const routeTasks = collectRoutes(input.layers, 0);
     if (input.targetSkillId && input.layers.includes("Skill") && !stopReason()) {
-      const target = this.deps.repos.memories.list(skillFilter, 1)[0];
+      const target = skillRepos.memories.listForRecall(skillFilter, 1)[0];
+      if (target) skillIds.add(target.id);
       if (target && !stopReason()) routeTasks.push(Promise.resolve([{ id: target.id, score: 1, channel: "vec" }]));
     }
     if (routeTasks.length === 0) {
@@ -382,14 +396,20 @@ export class IndexedCandidatePool {
       }
       const newIds = dedupeStrings(flattenedHits.map((hit) => hit.id)).filter((id) => !seenIds.has(id));
       for (const id of newIds) seenIds.add(id);
-      return load(newIds).filter((memory) =>
-        this.isMemoryReadyForRetrieval(memory, reads) &&
-        this.isSkillVisibleToAgent(memory, input.currentAgentId)
-      );
+      if (!skillIds.size) return load(newIds).filter(row => this.isMemoryReadyForRetrieval(row, reads));
+      // Preserve the original channel order when hydrating from two read views.
+      const ordinary = load(newIds.filter(id => !skillIds.has(id)));
+      const skills = skillReads.read(newIds.filter(id => skillIds.has(id)));
+      const byId = new Map([...ordinary, ...skills].map(row => [row.id, row]));
+      return newIds.flatMap(id => {
+        const row = byId.get(id);
+        return row && this.isMemoryReadyForRetrieval(row, skillIds.has(id) ? skillReads : reads)
+          && this.isSkillVisibleToAgent(row, input.currentAgentId, skillRepos) ? [row] : [];
+      });
     };
 
     const takenNames = new Set<string>();
-    const grouped = this.groupImportedSkillsByName(await loadHits(routeTasks), channelScoresByMemory, skillFilter, takenNames);
+    const grouped = this.groupImportedSkillsByName(await loadHits(routeTasks), channelScoresByMemory, skillFilter, takenNames, installed, skillRepos);
     let readyMemories = grouped.memories;
     // Same-name copies dropped by grouping would otherwise leave the Skill
     // layer short; widen the Skill queries by the number dropped so far until
@@ -402,7 +422,7 @@ export class IndexedCandidatePool {
         await loadHits(collectRoutes(["Skill"], removed)),
         channelScoresByMemory,
         skillFilter,
-        takenNames
+        takenNames, installed, skillRepos
       );
       readyMemories = [...readyMemories, ...refill.memories];
       if (seenIds.size === seenBefore) break;
@@ -429,15 +449,16 @@ export class IndexedCandidatePool {
     memories: readonly MemoryRow[],
     channelScoresByMemory: Map<string, SeededChannelScores>,
     filter: MemoryFilter,
-    takenNames: Set<string>
+    takenNames: Set<string>,
+    installed: ReadonlySet<string>,
+    repos: Repositories
   ): { memories: MemoryRow[]; removed: number } {
     const currentAgentId = filter.excludedImportedSkillSourceAgentId;
     const named = memories.filter((memory) => isImportedSkill(memory) && importedSkillName(memory));
     if (named.length === 0) return { memories: [...memories], removed: 0 };
-    const installed = currentAgentId ? this.deps.repos.listInstalledSkillNamesForAgent(currentAgentId) : new Set<string>();
     const names = dedupeStrings(named.map((memory) => importedSkillName(memory)!))
       .filter((name) => !installed.has(name) && !takenNames.has(name));
-    const latest = this.deps.repos.memories.latestImportedSkillsByName(names, filter);
+    const latest = repos.memories.latestImportedSkillsByName(names, filter);
     const groupScores = new Map<string, SeededChannelScores>();
     for (const memory of named) {
       const name = importedSkillName(memory)!;
@@ -461,8 +482,8 @@ export class IndexedCandidatePool {
         continue;
       }
       const chosenId = latest.get(name) ?? memory.id;
-      const eligible = this.deps.repos.memories.list({ ...filter, ids: [chosenId, memory.id] }, 2)
-        .filter(candidate => this.isMemoryReadyForRetrieval(candidate) && this.isSkillVisibleToAgent(candidate, currentAgentId));
+      const eligible = repos.memories.listForRecall({ ...filter, ids: [chosenId, memory.id] }, 2)
+        .filter(candidate => this.isMemoryReadyForRetrieval(candidate, undefined, repos) && this.isSkillVisibleToAgent(candidate, currentAgentId, repos));
       const usable = eligible.find(candidate => candidate.id === chosenId) ?? eligible[0];
       if (!usable) {
         removed += 1;
@@ -475,11 +496,11 @@ export class IndexedCandidatePool {
     return { memories: kept, removed };
   }
 
-  private isSkillVisibleToAgent(memory: MemoryRow, currentAgentId?: string): boolean {
+  private isSkillVisibleToAgent(memory: MemoryRow, currentAgentId: string | undefined, repos: Repositories): boolean {
     if (memory.memoryLayer !== "Skill") return true;
     const internal = memory.properties.internal_info;
     if (!isImportedSkill(memory)) return true;
-    if (!this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) return false;
+    if (!repos.isImportedSkillEligibleForEmbedding(memory)) return false;
     const sourceAgentId = typeof internal.source_agent_id === "string"
       ? internal.source_agent_id.trim()
       : "";
@@ -487,8 +508,8 @@ export class IndexedCandidatePool {
     return !currentAgentId || normalizeAgentId(sourceAgentId) !== normalizeAgentId(currentAgentId);
   }
 
-  isMemoryReadyForRetrieval(memory: MemoryRow, reads?: CandidateReads): boolean {
-    const processing = reads ? reads.states.get(memory.id) : this.deps.repos.processing.get(memory.id);
+  isMemoryReadyForRetrieval(memory: MemoryRow, reads?: CandidateReads, repos = this.deps.repos): boolean {
+    const processing = reads ? reads.states.get(memory.id) : repos.processing.get(memory.id);
     if (!processing || !this.deps.memoryHasImportPipeline(memory)) return isMemoryReadyForRetrieval(memory);
     if (processing.state === "ready" || processing.state === "ready_text_only") return true;
     if (

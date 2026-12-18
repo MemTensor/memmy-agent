@@ -3,6 +3,8 @@ import type { MemoryFilter } from "../types.js";
 import { encodeGrams, type GramSource, type GramTable } from "./recall-grams.js";
 import { recallBodyVisibleSql } from "./recall-values.js";
 import { dropRouting, publishRouting, routingObjects, routingSchema, verifyRouting } from "./recall-routing.js";
+import { clearRetry, deferIndexRow, delayedKeys } from "./index-retry.js";
+import { retryFtsRepairs } from "./fts-maintenance.js";
 import { cachedStatement } from "./cached-statement.js";
 import { createMemoryLogger } from "../logging/logger.js";
 
@@ -315,17 +317,18 @@ function source(db: Database.Database, id: string): SourceRow | undefined {
 export function syncRecallIndex(db: Database.Database, id: string, vectorsOnly = false): void {
   if (!initialized.has(db)) return;
   lastWrite.set(db, Date.now());
+  const nested = db.inTransaction;
   try {
     // Skip savepoints for other layers and for vectors nested in an L1
     // memory write. The closing memory write publishes both atomically.
     const pending = cachedStatement(db, "SELECT content FROM recall_pending_v1 WHERE id=?");
-    if (db.inTransaction) {
+    if (nested) {
       const dirty = pending.get(id) as {content: number} | undefined;
       if (!dirty || (vectorsOnly && dirty.content)) return;
     }
     db.transaction(() => {
       const dirty = pending.get(id) as {content: number} | undefined;
-      if (!dirty) return;
+      if (!dirty || (vectorsOnly && dirty.content)) return;
       if (dirty.content) {
         const row = source(db, id);
         publish(db, id, row, row && encodeGrams(row));
@@ -337,7 +340,10 @@ export function syncRecallIndex(db: Database.Database, id: string, vectorsOnly =
         cachedStatement(db, "DELETE FROM recall_pending_v1 WHERE id=?").run(id);
       }
     })();
+    clearRetry(db, VERSION, id);
+    clearRetry(db, ROUTING, id);
   } catch (error) {
+    if (nested && !db.inTransaction) throw error;
     repairOnError(db, error);
     logger.warn("recall_index.write_deferred", { code: errorCode(error) });
   }
@@ -355,31 +361,84 @@ export function recallRevision(db: Database.Database): string {
   return `${changes.n}:${db.pragma("data_version", {simple: true})}`;
 }
 
+// A published generation stays readable while individual writes are pending.
+// Only maintenance, cutover and legacy retirement require an empty queue.
+function published(db: Database.Database, target: number): boolean {
+  return Boolean(cachedStatement(db, `SELECT 1 FROM recall_index_state
+    WHERE target=? AND readable=target AND phase='ready'`).get(target));
+}
+
+/** A pinned WAL reader shares the writer's installed schema, never its write privileges. */
+export function attachRecallReader(writer: Database.Database, reader: Database.Database): void {
+  if (initialized.has(writer)) initialized.add(reader);
+}
+
+export function recallMetadataReadable(db: Database.Database): boolean {
+  return initialized.has(db) && published(db, VERSION);
+}
+
 export function recallMetadataReady(db: Database.Database): boolean {
-  return initialized.has(db) && Boolean(cachedStatement(db, `SELECT 1 FROM recall_index_state
-    WHERE target=? AND readable=target AND phase='ready' AND NOT EXISTS (SELECT 1 FROM recall_pending_v1)`).get(VERSION));
+  return recallMetadataReadable(db) && !cachedStatement(db, "SELECT 1 FROM recall_pending_v1 LIMIT 1").get();
 }
 
-function gramsReady(db: Database.Database): boolean {
-  return structure(db).grams && Boolean(cachedStatement(db, `SELECT 1 FROM recall_index_state WHERE target=? AND readable=target
-    AND phase='ready' AND NOT EXISTS (SELECT 1 FROM recall_grams_pending_v3)`).get(GRAMS));
+function gramsReadable(db: Database.Database): boolean {
+  return structure(db).grams && published(db, GRAMS);
 }
 
-export function routingReady(db: Database.Database): boolean {
+export function routingReadable(db: Database.Database): boolean {
   const catalog = structure(db);
-  return catalog.routing && catalog.stats && Boolean(cachedStatement(db, `SELECT 1 FROM recall_index_state WHERE target=? AND readable=target
-    AND phase='ready' AND NOT EXISTS (SELECT 1 FROM recall_route_pending_v3)
-    AND EXISTS(SELECT 1 FROM recall_stats_v3 WHERE id=1)`).get(ROUTING));
+  return catalog.routing && catalog.stats && published(db, ROUTING) &&
+    Boolean(cachedStatement(db, "SELECT 1 FROM recall_stats_v3 WHERE id=1").get());
 }
 
 export function recallIndexReady(db: Database.Database): boolean {
-  return recallMetadataReady(db) && gramsReady(db) && routingReady(db);
+  return recallMetadataReady(db) && gramsReadable(db) && routingReadable(db) &&
+    !cachedStatement(db, "SELECT 1 FROM recall_grams_pending_v3 LIMIT 1").get() &&
+    !cachedStatement(db, "SELECT 1 FROM recall_route_pending_v3 LIMIT 1").get();
+}
+
+type RecallId = "memories.id" | "v.memory_id" | "s.memory_id" | "candidate.value";
+
+// Build and execute in one read snapshot. With no outstanding work the hot
+// queries keep their original plans. Never enumerate the queue per request.
+export function recallExclusions(db: Database.Database, id: RecallId = "memories.id", mapped = false): string {
+  const clauses: string[] = [];
+  if (!recallMetadataReadable(db)) return "";
+  if (cachedStatement(db, "SELECT 1 FROM recall_pending_v1 LIMIT 1").get()) {
+    clauses.push(`NOT EXISTS (SELECT 1 FROM recall_pending_v1 p WHERE p.id=${id})`);
+  }
+  if (gramsReadable(db) && cachedStatement(db, "SELECT 1 FROM recall_grams_pending_v3 LIMIT 1").get()) {
+    const docid = mapped ? "memories.docid" : `(SELECT d.docid FROM recall_meta_v1 d WHERE d.id=${id})`;
+    clauses.push(`NOT EXISTS (SELECT 1 FROM recall_grams_pending_v3 p WHERE p.docid=${docid})`);
+  }
+  if (routingReadable(db) && cachedStatement(db, "SELECT 1 FROM recall_route_pending_v3 LIMIT 1").get()) {
+    clauses.push(`NOT EXISTS (SELECT 1 FROM recall_route_pending_v3 p WHERE p.id=${id})`);
+  }
+  if (cachedStatement(db, "SELECT 1 FROM fts_repair_queue WHERE kind='memories' LIMIT 1").get()) {
+    clauses.push(`NOT EXISTS (SELECT 1 FROM fts_repair_queue p WHERE p.kind='memories' AND p.memory_id=${id})`);
+  }
+  return clauses.length ? " AND " + clauses.join(" AND ") : "";
+}
+
+export function recallSnapshot<T>(db: Database.Database, read: () => T): T {
+  return db.inTransaction ? read() : db.transaction(read)();
+}
+
+export function pendingRecallIds(db: Database.Database, ids: readonly string[]): Set<string> {
+  if (!ids.length) return new Set();
+  return recallSnapshot(db, () => {
+    const exclusions = recallExclusions(db, "candidate.value");
+    if (!exclusions) return new Set<string>();
+    const rows = cachedStatement(db, `SELECT candidate.value AS id FROM json_each(?) candidate
+      WHERE NOT (1${exclusions})`).all(JSON.stringify(ids)) as {id:string}[];
+    return new Set(rows.map(row => row.id));
+  });
 }
 
 // Never upgrade a request's pinned generation in a later refill.
 export function readableGrams(db: Database.Database, pinned?: GramTable | null): GramTable | null {
   if (pinned === null) return null;
-  if ((!pinned || pinned === "recall_grams_v3") && gramsReady(db)) return "recall_grams_v3";
+  if ((!pinned || pinned === "recall_grams_v3") && gramsReadable(db)) return "recall_grams_v3";
   return legacyGrams(db, pinned);
 }
 
@@ -396,7 +455,7 @@ export function supportsSlimFilter(filter: MemoryFilter): boolean {
 export function indexedRead<T>(db: Database.Database, read: () => T, gramQuery = false): T | undefined {
   if (!initialized.has(db)) return;
   try {
-    return db.transaction(() => recallMetadataReady(db) ? read() : undefined)();
+    return recallSnapshot(db, () => recallMetadataReadable(db) ? read() : undefined);
   } catch (error) {
     repairOnError(db, error, gramQuery);
   }
@@ -421,6 +480,7 @@ function markRepair(db: Database.Database, target: number): void {
 }
 
 function repairOnError(db: Database.Database, error: unknown, gramQuery = false): void {
+  if (db.readonly) return;
   const code = errorCode(error);
   const message = error instanceof Error ? error.message : "";
   if (!code.startsWith("SQLITE_CORRUPT") && !/no such (?:table|index): .*recall_/.test(message)) return;
@@ -444,32 +504,54 @@ interface Prepared extends BatchKey {
   terms?: string;
 }
 
-function readBatch(db: Database.Database, state: BuildState & {target: number}): Prepared[] {
-  const gramsOnly = state.target === GRAMS;
+function prepareEntry(db: Database.Database, target: number, key: BatchKey): {entry: Prepared; bytes: number} {
+  if (target === ROUTING || key.id === null) return {entry: key, bytes: 0};
+  const row = target === VERSION ? source(db, key.id) : undefined;
+  const fields = target === GRAMS
+    ? cachedStatement(db, `SELECT ${gramFields} FROM memories
+        WHERE id=? AND memory_layer='L1' AND deleted_at IS NULL`).get(key.id) as GramSource | undefined
+    : row;
+  const bytes = fields ? Buffer.byteLength(fields.memory_value) + Buffer.byteLength(fields.searchable_info)
+    + Buffer.byteLength(fields.searchable_properties) + Buffer.byteLength(fields.tags_json) : 0;
+  return {entry: {...key, row, terms: fields && encodeGrams(fields)}, bytes};
+}
+
+function pendingKeys(db: Database.Database, target: number): BatchKey[] {
+  const delayed = delayedKeys(db, target);
+  const key = target === GRAMS ? "p.docid" : "p.id";
+  const source = target === GRAMS
+    ? "d.id, p.docid FROM recall_grams_pending_v3 p LEFT JOIN recall_meta_v1 d ON d.docid=p.docid"
+    : target === ROUTING ? "p.id FROM recall_route_pending_v3 p" : "p.id FROM recall_pending_v1 p";
+  // An older client may have queued a dependent projection for the same
+  // ID. Do not validate stale metadata while its source write is in backoff.
+  const id = target === GRAMS ? "d.id" : "p.id";
+  return cachedStatement(db, `SELECT ${source} WHERE 1
+    ${target === VERSION ? "" : `AND NOT EXISTS (SELECT 1 FROM recall_pending_v1 b WHERE b.id=${id})`}
+    ${delayed.length ? `AND ${key} NOT IN (SELECT value FROM json_each(?))` : ""}
+    ORDER BY ${key} LIMIT ?`).all(...(delayed.length ? [JSON.stringify(delayed)] : []), BATCH_SIZE) as BatchKey[];
+}
+
+function retryKey(target: number, key: BatchKey): string | number {
+  return target === GRAMS ? key.docid! : key.id!;
+}
+
+function readBatch(db: Database.Database, state: BuildState & {target: number}, pending?: BatchKey[]): Prepared[] {
   // Walk the stable text primary key, independent of VACUUM and rowid reuse.
-  // A deleted mapping still needs its old posting removed from the new table.
-  const keys = state.phase === "scan"
-    ? db.prepare(`SELECT ${state.target !== VERSION ? "id, docid FROM recall_meta_v1" : "id FROM memories"}
-        ${state.cursor === null ? "" : "WHERE id > ?"} ORDER BY id LIMIT ?`)
-      .all(...(state.cursor === null ? [] : [state.cursor]), BATCH_SIZE)
-    : db.prepare(gramsOnly
-      ? `SELECT d.id, p.docid FROM recall_grams_pending_v3 p LEFT JOIN recall_meta_v1 d ON d.docid=p.docid
-          ORDER BY p.docid LIMIT ?`
-      : state.target === ROUTING ? "SELECT id FROM recall_route_pending_v3 ORDER BY id LIMIT ?"
-      : "SELECT id FROM recall_pending_v1 ORDER BY id LIMIT ?").all(BATCH_SIZE);
-  if (state.target === ROUTING) return keys as Prepared[];
+  const keys = pending ?? db.prepare(`SELECT ${state.target !== VERSION ? "id, docid FROM recall_meta_v1" : "id FROM memories"}
+    ${state.cursor === null ? "" : "WHERE id > ?"} ORDER BY id LIMIT ?`)
+    .all(...(state.cursor === null ? [] : [state.cursor]), BATCH_SIZE) as BatchKey[];
   const batch: Prepared[] = [];
   let bytes = 0;
   const start = performance.now();
-  for (const key of keys as BatchKey[]) {
-    const row = !gramsOnly && key.id !== null ? source(db, key.id) : undefined;
-    const fields = gramsOnly && key.id !== null
-      ? cachedStatement(db, `SELECT ${gramFields} FROM memories
-          WHERE id=? AND memory_layer='L1' AND deleted_at IS NULL`).get(key.id) as GramSource | undefined
-      : row;
-    batch.push({...key, row, terms: fields && encodeGrams(fields)});
-    if (fields) bytes += Buffer.byteLength(fields.memory_value) + Buffer.byteLength(fields.searchable_info)
-      + Buffer.byteLength(fields.searchable_properties) + Buffer.byteLength(fields.tags_json);
+  for (const key of keys) {
+    try {
+      const prepared = prepareEntry(db, state.target, key);
+      batch.push(prepared.entry);
+      bytes += prepared.bytes;
+    } catch (error) {
+      if (!pending) throw error; // A full scan must never advance past a failed row.
+      deferIndexRow(db, state.target, retryKey(state.target, key), error);
+    }
     if (bytes >= 256 * 1024 || performance.now() - start >= 8) break;
   }
   return batch;
@@ -500,9 +582,55 @@ function verifyBatch(db: Database.Database, batch: Prepared[], target: number, i
   }
 }
 
+function writeEntry(db: Database.Database, target: number, entry: Prepared, joint = false): void {
+  if (target === VERSION) publish(db, entry.id!, entry.row, entry.terms);
+  if (target === GRAMS) replaceGrams(db, "recall_grams_v3", entry.docid!, entry.terms);
+  if (joint || target === ROUTING) publishRouting(db, entry.id!);
+}
+
+const verifyIndividually = new WeakMap<Database.Database, number>();
+const waiting = new WeakSet<Database.Database>();
+
+function repairBatch(db: Database.Database, revision: string, target: number, batch: Prepared[]): void {
+  const split = verifyIndividually.get(db) === target || batch.length === 1;
+  const written: Prepared[] = [];
+  let verifying = false;
+  try {
+    db.transaction(() => {
+      if (recallRevision(db) !== revision) return;
+      const publishOne = db.transaction((entry: Prepared) => {
+        writeEntry(db, target, entry);
+        if (split) verifyBatch(db, [entry], target, target !== GRAMS);
+      });
+      for (const entry of batch) {
+        try {
+          publishOne(entry);
+          written.push(entry);
+        } catch (error) {
+          if (!db.inTransaction) throw error;
+          deferIndexRow(db, target, retryKey(target, entry), error);
+        }
+      }
+      if (!split && written.length) {
+        verifying = true;
+        verifyBatch(db, written, target, target !== GRAMS);
+        verifying = false;
+      }
+    }).immediate();
+  } catch (error) {
+    // A page-level validation failure rolls back the page. Verify its rows
+    // separately in the next bounded slice, outside this writer lock.
+    if (verifying) verifyIndividually.set(db, target);
+    throw error;
+  }
+  if (split && written.length) verifyIndividually.delete(db);
+  for (const entry of written) clearRetry(db, target, retryKey(target, entry));
+}
+
 /** One synchronous slice. No source reads or tokenization under the writer lock. */
 export function buildRecallIndexBatch(db: Database.Database): boolean {
   if (!initialized.has(db) || db.inTransaction) return false;
+  waiting.delete(db);
   const revision = recallRevision(db);
   const states = db.prepare("SELECT target,phase,cursor FROM recall_index_state").all() as (BuildState & {target: number})[];
   const base = states.find(s => s.target === VERSION);
@@ -531,8 +659,11 @@ export function buildRecallIndexBatch(db: Database.Database): boolean {
     }).immediate();
     return false;
   }
+  if (recallIndexReady(db)) {
+    for (const target of [VERSION, GRAMS, ROUTING]) clearRetry(db, target);
+    return true;
+  }
   const metaReady = recallMetadataReady(db);
-  if (metaReady && gramsReady(db) && routingReady(db)) return true;
   // Drain base writes first. A scan over the existing mapping can build both
   // projections from the same page without rewriting a single v1 row.
   let state = base;
@@ -541,18 +672,36 @@ export function buildRecallIndexBatch(db: Database.Database): boolean {
     else if (routing.phase === "scan") state = routing;
     else state = cachedStatement(db, "SELECT 1 FROM recall_grams_pending_v3").get() ? grams : routing;
   }
+  if (state.phase === "ready") {
+    // Ready may also mean a scan just reached its end, before cutover.
+    // Never confuse a deferred head with an empty queue.
+    let outstanding = false;
+    for (const projection of [base, grams, routing]) {
+      if (projection.phase !== "ready") continue;
+      const table = projection.target === VERSION ? "recall_pending_v1"
+        : projection.target === GRAMS ? "recall_grams_pending_v3" : "recall_route_pending_v3";
+      if (!cachedStatement(db, `SELECT 1 FROM ${table} LIMIT 1`).get()) continue;
+      outstanding = true;
+      const keys = pendingKeys(db, projection.target);
+      if (keys.length) {
+        const batch = readBatch(db, projection, keys);
+        if (batch.length) repairBatch(db, revision, projection.target, batch);
+        return false;
+      }
+    }
+    if (outstanding) {
+      waiting.add(db);
+      return false;
+    }
+  }
   const joint = state.target === GRAMS && grams.phase === "scan" &&
     routing.phase === "scan" && grams.cursor === routing.cursor;
-  const batch = readBatch(db, state);
+  const batch = state.phase === "scan" ? readBatch(db, state) : [];
   return db.transaction(() => {
     // A concurrent source write (even without a version bump) or checkpoint
     // invalidates the whole page. Nothing from the stale snapshot is published.
     if (recallRevision(db) !== revision) return false;
-    for (const entry of batch) {
-      if (state.target === VERSION) publish(db, entry.id!, entry.row, entry.terms);
-      if (state.target === GRAMS) replaceGrams(db, "recall_grams_v3", entry.docid!, entry.terms);
-      if (joint || state.target === ROUTING) publishRouting(db, entry.id!);
-    }
+    for (const entry of batch) writeEntry(db, state.target, entry, joint);
     const targets = joint ? [GRAMS, ROUTING] : [state.target];
     if (batch.length) {
       verifyBatch(db, batch, state.target, joint || state.target !== GRAMS);
@@ -608,10 +757,12 @@ export function startRecallIndexMaintenance(db: Database.Database, signal: Abort
     try {
       const finished = withoutLockWait(db, () => {
         if (recallIndexReady(db)) retireLegacyGrams(db);
-        return buildRecallIndexBatch(db);
+        const done = buildRecallIndexBatch(db);
+        if (done || waiting.has(db)) retryFtsRepairs(db);
+        return done;
       });
       failures = 0;
-      schedule(finished ? 5_000 : Math.max(20, (performance.now() - start) * 12));
+      schedule(finished ? 5_000 : Math.max(waiting.has(db) ? 500 : 20, (performance.now() - start) * 12));
     } catch (error) {
       const code = errorCode(error);
       if (!isLockConflict(code)) {

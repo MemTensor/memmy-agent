@@ -8,7 +8,7 @@ import { createSourceRegistry } from "../../src/agent-source/adapters/source-reg
 import { createSkillTargetRegistry } from "../../src/agent-source/integration/target-registry.js";
 import { importedSkillContentHash } from "../../src/storage/imported-skill.js";
 import { buildUserMemory } from "../../src/service/user-memory/user-memory.js";
-import { Repositories } from "../../src/storage/repositories.js";
+import { MemoryRepository, Repositories } from "../../src/storage/repositories.js";
 import { stableHash } from "../../src/utils/id.js";
 import { createCapturingEmbedder, createFailingLlm, createMemoryServiceFixture, LEGACY_TEST_CONFIG } from "../fixtures/memory-service-fixture.js";
 const fixture = createMemoryServiceFixture();
@@ -78,19 +78,48 @@ async function harness() {
   return { ...h, post, get };
 }
 describe("imported Skill asynchronous recall and response copies", () => {
-  it.each(["delete", "disconnect", "archive", "policy", "installed", "superseded"])("revalidates %s while the filter is awaiting and excludes every log copy", async transition => {
+  it.each(["extract", "filter"].flatMap(stage =>
+    ["delete", "disconnect", "archive", "policy", "installed", "superseded"].map(transition => ({ stage, transition }))
+  ))("applies $transition at the right boundary during $stage", async ({ stage, transition }) => {
     const pending = gate();
-    const llm = { ...createFailingLlm(), async completeJson(_messages: unknown, options: { operation: string }) {
-      if (options.operation.includes("filter")) { pending.enter(); await pending.released; return { selected: [1] }; }
+    const filterInputs: unknown[] = [];
+    const llm = { ...createFailingLlm(), async completeJson(messages: unknown, options: { operation: string }) {
+      if (options.operation.includes("filter")) filterInputs.push(messages);
+      if (options.operation.includes(stage)) { pending.enter(); await pending.released; }
+      if (options.operation.includes("filter")) return { selected: [1] };
       return { queryVecText: "synthetic workflow marker", keywords: ["synthetic", "workflow", "marker"] };
     } };
     const { service, db } = fixture.createTestService({ config: structuredClone(config), llm: llm as any, embedder: createCapturingEmbedder([]) });
     const id = imported(service);
-    const response = service.search({ namespace, query: "synthetic workflow marker", layers: ["Skill"], includeInjectedContext: true });
-    await pending.entered; revoke(service, id, transition); pending.release();
+    const inventory = vi.spyOn(Repositories.prototype, "listInstalledSkillNamesForAgent");
+    const search = () => service.search({ namespace, query: "synthetic workflow marker", layers: ["Skill"], includeInjectedContext: true });
+    const response = search();
+    await pending.entered;
+    expect(db.db.inTransaction).toBe(false);
+    revoke(service, id, transition);
+    pending.release();
     const result = await response;
-    expect(result.hits.map(hit => hit.id)).not.toContain(id); expect(JSON.stringify(result)).not.toContain(marker);
-    for (const [table, column] of [["api_logs", "output_json"], ["recall_events", "request_json"]]) expect(db.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} LIKE ?`).get(`%${marker}%`)).toEqual({ n: 0 });
+    expect(inventory).toHaveBeenCalledTimes(1);
+    const revoked = transition === "disconnect" || transition === "policy";
+    expect(result.hits.some(hit => hit.id === id)).toBe(!revoked);
+    expect(result.sourceMemoryIds.includes(id)).toBe(!revoked);
+    expect(result.candidateMemoryIds.includes(id)).toBe(!revoked);
+    expect(result.injectedContext.markdown.includes(marker)).toBe(!revoked);
+    expect(JSON.stringify(result)).not.toContain("New version.");
+    if (stage === "extract") {
+      expect(JSON.stringify(filterInputs).includes(marker)).toBe(!revoked);
+      expect(JSON.stringify(filterInputs)).not.toContain("New version.");
+    }
+    if (revoked || transition === "delete") {
+      expect(JSON.stringify(result).includes(marker)).toBe(!revoked);
+      for (const [table, column] of [["api_logs", "output_json"], ["recall_events", "request_json"]]) {
+        expect(db.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} LIKE ?`).get(`%${marker}%`)).toEqual({ n: 0 });
+      }
+    }
+    const next = await search();
+    expect(next.hits.map(hit => hit.id)).not.toContain(id);
+    if (transition === "superseded") expect(next.injectedContext.markdown).toContain("New version.");
+    else expect(JSON.stringify(next)).not.toContain(marker);
   });
   it.each(["memory.search", "turn.start"].flatMap(operation => ["delete", "disconnect", "archive", "policy", "superseded"].map(transition => ({ operation, transition }))))("does not replay revoked Skills from public $operation after $transition", async ({ operation, transition }) => {
     const h = await harness(); const id = imported(h.service); const session = await h.post("/api/v1/sessions/open", { namespace });
@@ -103,6 +132,104 @@ describe("imported Skill asynchronous recall and response copies", () => {
     expect(hits.map((hit: { id: string }) => hit.id)).not.toContain(id);
     if (transition !== "superseded") expect(JSON.stringify(retried)).not.toContain(marker);
   });
+  it.each(["memory.search", "turn.start"])("builds the installed inventory once through %s delivery and cache writes", async operation => {
+    const h = await harness();
+    const id = imported(h.service);
+    const session = await h.post("/api/v1/sessions/open", { namespace });
+    const path = operation === "memory.search" ? "/api/v1/memory/search" : "/api/v1/turns/start";
+    const request = { namespace, sessionId: session.sessionId, adapterId: "fixture", requestId: operation,
+      query: "synthetic workflow marker", layers: ["Skill"], verbose: true, includeInjectedContext: true };
+    const inventory = vi.spyOn(Repositories.prototype, "listInstalledSkillNamesForAgent");
+    const resolved = vi.spyOn(MemoryRepository.prototype, "resolvedSkillInstallationsForAgent");
+    expect(JSON.stringify(await h.post(path, request))).toContain(marker);
+    expect(inventory).toHaveBeenCalledExactlyOnceWith("claude_code");
+    expect(resolved).toHaveBeenCalledTimes(1);
+    revoke(h.service, id, "installed");
+    resolved.mockClear();
+    expect(JSON.stringify(await h.post(path, request))).not.toContain(marker);
+    expect(resolved).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(await h.post(path, { ...request, namespace: { ...namespace, source: "cursor" },
+      sessionId: (await h.post("/api/v1/sessions/open", { namespace: { ...namespace, source: "cursor" } })).sessionId,
+      requestId: "other-agent" }))).toContain(marker);
+    expect(inventory).toHaveBeenLastCalledWith("cursor");
+  });
+
+  it("keeps a same-name registration until the next recall when uninstalled during extraction", async () => {
+    const pending = gate();
+    const llm = createFailingLlm();
+    vi.spyOn(llm, "completeJson").mockImplementation(async (_, options) => {
+      if (options.operation.includes("filter")) return { selected: [1] };
+      pending.enter();
+      await pending.released;
+      return { keywords: ["synthetic", "workflow"] };
+    });
+    const { service } = fixture.createTestService({ config: structuredClone(config), llm });
+    const id = imported(service);
+    revoke(service, id, "installed");
+    const search = () => service.search({ namespace, query: "synthetic workflow marker", layers: ["Skill"] });
+    const response = search();
+    await pending.entered;
+    service.reconcileAgentSkills({ namespace, sourceAgentId: "claude_code", complete: true,
+      skills: [], registrations: [], registrationsComplete: true });
+    pending.release();
+    expect((await response).hits.map(hit => hit.id)).not.toContain(id);
+    expect((await search()).hits.map(hit => hit.id)).toContain(id);
+  });
+
+  it("rebuilds the prompt if a queued filter loses access before dispatch", async () => {
+    const pending = gate();
+    const sent: unknown[] = [];
+    const llm = createFailingLlm();
+    vi.spyOn(llm, "completeJson").mockImplementation(async (messages, options) => {
+      if (!options.operation.includes("filter")) return { keywords: ["synthetic", "workflow"] };
+      pending.enter();
+      await pending.released;
+      options.onInputPrepared?.(messages);
+      sent.push(messages);
+      return { selected: [1] };
+    });
+    const { service } = fixture.createTestService({ config: structuredClone(config), llm });
+    const id = imported(service);
+    const manual = service.addMemory({ namespace, layer: "Skill", title: "Manual fixture",
+      content: "synthetic workflow marker MANUAL-KEPT", deferProcessing: true });
+    const pendingSearch = service.search({ namespace, query: "synthetic workflow marker", layers: ["Skill"] });
+    await pending.entered;
+    revoke(service, id, "policy");
+    pending.release();
+    const result = await pendingSearch;
+    expect(sent).toHaveLength(1);
+    expect(JSON.stringify(sent)).not.toContain(marker);
+    expect(result.hits.map(hit => hit.id)).toEqual([manual.id]);
+    expect(JSON.stringify(result)).not.toContain(marker);
+  });
+
+  it("checks authorization again when the event writer is admitted", async () => {
+    const { service, db } = fixture.createTestService({ config: structuredClone(config), llm: { ...createFailingLlm(), isConfigured: () => false } });
+    const id = imported(service);
+    const pending = gate();
+    type Write = <T>(run: () => T, signal?: AbortSignal) => Promise<T>;
+    const admission = (service as unknown as { retrieval: { deps: { writeTransaction: Write } } }).retrieval.deps;
+    const write = admission.writeTransaction;
+    vi.spyOn(admission, "writeTransaction").mockImplementation(async (run, signal) => {
+      pending.enter();
+      await pending.released;
+      return write(run, signal);
+    });
+    const response = service.search({ namespace, query: "synthetic workflow marker", layers: ["Skill"] });
+    await pending.entered;
+    revoke(service, id, "disconnect");
+    pending.release();
+    const result = await response;
+    expect(result.hits).toEqual([]);
+    expect(result.candidateMemoryIds).not.toContain(id);
+    expect(result.sourceMemoryIds).not.toContain(id);
+    expect(JSON.stringify(result)).not.toContain(marker);
+    const event = new Repositories(db.db).runtime.getRecallEvent(result.searchEventId);
+    expect(event?.candidateMemoryIds).not.toContain(id);
+    expect(JSON.stringify(event)).not.toContain(marker);
+    expect(db.db.prepare("SELECT 1 FROM api_logs WHERE output_json LIKE ?").get(`%${marker}%`)).toBeUndefined();
+  });
+
   it("scrubs old add summary copies and rejects a late recalled snapshot cache writer", async () => {
     const h = await harness(); const id = imported(h.service); const repos = new Repositories(h.db.db);
     const request = { namespace, adapterId: "fixture", requestId: "late", query: "synthetic workflow marker", layers: ["Skill"] as const };
@@ -115,7 +242,7 @@ describe("imported Skill asynchronous recall and response copies", () => {
     expect(h.db.db.prepare("SELECT COUNT(*) AS n FROM idempotency_keys WHERE response_json LIKE ?").get(`%${marker}%`)).toEqual({ n: 0 });
     expect(repos.runtime.getIdempotency("memory.add:fixture:old")?.response).toMatchObject({ id, memoryLayer: "Skill", summary: "" });
   });
-  it("revalidates before a fallback model sees candidates revoked during the primary filter", async () => {
+  it.each(["disconnect", "policy", "delete", "installed"])("checks %s before a fallback model sees the candidates", async transition => {
     const pending = gate();
     const fallbackInputs: unknown[] = [];
     const primary = { ...createFailingLlm(), async completeJson(_messages: unknown, options: { operation: string }) {
@@ -127,10 +254,12 @@ describe("imported Skill asynchronous recall and response copies", () => {
     const id = imported(service);
     const response = service.search({ namespace, query: "synthetic workflow marker", layers: ["Skill"] });
     await pending.entered;
-    revoke(service, id, "delete");
+    revoke(service, id, transition);
     pending.release();
-    expect((await response).hits).toEqual([]);
-    expect(fallbackInputs).toEqual([]);
+    const revoked = transition === "disconnect" || transition === "policy";
+    expect((await response).hits.some(hit => hit.id === id)).toBe(!revoked);
+    expect(JSON.stringify(fallbackInputs).includes(marker)).toBe(!revoked);
+    if (revoked) expect(fallbackInputs).toEqual([]);
   });
 
   it("validates already-stored and late-written snapshots while preserving unrelated idempotency", async () => {
@@ -185,7 +314,7 @@ describe("imported Skill asynchronous recall and response copies", () => {
       memoryTypes: ["User Preference"], content: "synthetic workflow marker", createdAt: "2026-11-01T00:00:00Z" }), embedding: [1, 0, 0] });
     const response = service.search({ namespace, query: "synthetic workflow marker", layers: ["Skill", "L1"] });
     await pending.entered;
-    revoke(service, id, "delete");
+    revoke(service, id, "policy");
     pending.release();
     expect((await response).hits).toEqual([]);
     expect(JSON.stringify(filterInputs)).not.toContain(marker);
@@ -269,7 +398,7 @@ describe("imported Skill asynchronous recall and response copies", () => {
     await pending.entered;
     revoke(h.service, id, transition);
     pending.release();
-    expect(JSON.stringify(await response)).not.toContain(marker);
+    expect(JSON.stringify(await response).includes(marker)).toBe(transition === "delete");
     expect(h.db.db.prepare("SELECT COUNT(*) AS n FROM idempotency_keys WHERE response_json LIKE ?").get(`%${marker}%`)).toEqual({ n: 0 });
   });
 
@@ -284,7 +413,7 @@ describe("imported Skill asynchronous recall and response copies", () => {
     const manual = await service.addMemory({ namespace, layer: "Skill", title: "Manual fixture", content: "synthetic workflow marker MANUAL-KEPT", deferProcessing: true });
     const response = service.search({ namespace, query: "synthetic workflow marker", layers: ["Skill"] });
     await pending.entered;
-    revoke(service, id, "delete");
+    revoke(service, id, "disconnect");
     pending.release();
     const result = await response;
     expect(result.hits.map(hit => hit.id)).toContain(manual.id);

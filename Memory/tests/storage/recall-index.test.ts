@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { compileRetrievalQuery } from "../../src/algorithm/plugin-algorithms.js";
 import { CandidateReads } from "../../src/service/retrieval/candidate-reads.js";
 import { IndexedCandidatePool } from "../../src/service/retrieval/indexed-candidate-pool.js";
+import { retryFtsRepairs } from "../../src/storage/fts-maintenance.js";
 import { MemoryDb } from "../../src/storage/db.js";
 import {
   bigramMatch, buildRecallIndexBatch, installRecallIndex, recallIndexReady, recallMetadataReady,
@@ -56,7 +57,8 @@ function memory(id: string, body = "记忆检索 release", patch: Partial<Memory
 
 function drain(db: MemoryDb["db"]) {
   for (let i = 0; i < 500; ++i) {
-    if (buildRecallIndexBatch(db)) return;
+    retryFtsRepairs(db, 32);
+    if (buildRecallIndexBatch(db) && !db.prepare("SELECT 1 FROM fts_repair_queue").get()) return;
   }
   throw new Error("Recall indexing did not converge");
 }
@@ -169,6 +171,9 @@ describe("L1 text projections", () => {
     }
     set.run('{"turn_id":"1.3.1"}', "c");
     expect(read()).toEqual([]);
+    expect(values.parsed).toBe(1);
+    drain(db);
+    expect(m.searchStructuralIds(["1.3.1"], l1, 10, false, undefined, values)).toEqual([]);
     expect(values.parsed).toBeGreaterThan(1);
   });
 
@@ -187,7 +192,7 @@ describe("L1 text projections", () => {
       expect(m.searchStructuralIds(["12345678901234568000000000"], l1)).toEqual([]);
     };
     expect(recallIndexReady(db)).toBe(false);
-    check();
+    expect(m.searchPatternIds(["xy"], l1).map(hit => hit.id)).toEqual(["a"]);
     drain(db);
     check();
   });
@@ -756,15 +761,21 @@ describe("live index upgrade", () => {
     expect(db.prepare("SELECT l1_count FROM recall_stats_v3").pluck().get()).toBe(70);
   });
 
-  it("rolls back the derived write only and serves canonical reads until recovery", () => {
-    const {m, db} = open();
+  it("isolates a failed publication and keeps healthy rows indexed until recovery", () => {
+    const {m, db, repos} = open();
+    m.insert(memory("healthy", "正常内容"));
     db.exec(`CREATE TRIGGER fail_posting BEFORE INSERT ON recall_meta_v1 BEGIN SELECT RAISE(ABORT,'failed'); END`);
     m.insert(memory("kept"));
     expect(recallIndexReady(db)).toBe(false);
-    expect(m.searchPatternIds(["记忆"], l1)).toHaveLength(1);
-    expect(() => buildRecallIndexBatch(db)).toThrow("failed");
+    expect(m.get("kept")?.memoryValue).toContain("记忆");
+    expect(m.searchPatternIds(["记忆"], l1)).toEqual([]);
+    expect(m.searchPatternIds(["正常"], l1).map(h => h.id)).toEqual(["healthy"]);
+    expect(new CandidateReads(repos)).toMatchObject({useIndex: true, useRouting: true, grams: "recall_grams_v3"});
+    vi.useFakeTimers({toFake: ["Date"]});
+    expect(buildRecallIndexBatch(db)).toBe(false);
     expect(db.prepare("SELECT id FROM recall_pending_v1").pluck().get()).toBe("kept");
     db.exec("DROP TRIGGER fail_posting");
+    vi.advanceTimersByTime(60_000);
     drain(db);
     expect(recallIndexReady(db)).toBe(true);
     db.exec("DROP TABLE recall_grams_v3");
@@ -855,8 +866,8 @@ describe("vector reads and request lifetime", () => {
     const read = () => m.searchVectorIds([1,0], "vec_summary", {...l1,tags:["abc"]}).map(hit=>hit.id);
     expect(read()).toEqual(["a"]);
     db.exec("DELETE FROM recall_tags_v3");
-    expect(new CandidateReads(repos).useRouting).toBe(false);
-    expect(read()).toEqual(["a"]);
+    expect(new CandidateReads(repos).useRouting).toBe(true);
+    expect(read()).toEqual([]);
     drain(db);
     expect(read()).toEqual(["a"]);
     db.exec("DROP TRIGGER recall_route_recall_tags_v3_DELETE; DELETE FROM recall_tags_v3");
@@ -909,17 +920,18 @@ describe("vector reads and request lifetime", () => {
 
   it("preserves the look-ahead row and resets after an exclusion is withdrawn", () => {
     const {db, m, repos} = open();
-    // Metadata alone is enough here. Observe exactly what is handed to KNN.
-    const insert = db.prepare(`INSERT INTO recall_meta_v1(id,memory_layer,status,updated_at,created_at,tags_json,
-      info_json,properties_json,version) VALUES(?,'L1','activated',?,?,'[]','{}','{}',1)`);
-    const vector = db.prepare(`INSERT INTO recall_vectors_v1(id,memory_id,vector_field,embedding_dim,updated_at)
+    // Use the source tables to publish both the mapping and covering rows.
+    const insert = db.prepare(`INSERT INTO memories(id,timeline,user_id,memory_value,memory_layer,created_at,updated_at)
+      VALUES(?,?,'local','entry','L1',?,?)`);
+    const vector = db.prepare(`INSERT INTO memory_vector_entries(id,memory_id,vector_field,embedding_dim,updated_at)
       VALUES(?,?,'vec_summary',2,?)`);
     db.transaction(() => {
       for (let i=1; i<=2004; i++) {
-        insert.run(String(i), at, at);
+        insert.run(String(i), at, at, at);
         vector.run(i, String(i), at);
       }
     })();
+    drain(db);
     vi.spyOn(repos.vectors, "search").mockReturnValue([]);
     const windows = new RecallVectorWindows();
     const read = (excludedIds: string[]) => {
@@ -930,6 +942,11 @@ describe("vector reads and request lifetime", () => {
       return page!;
     };
     expect(read([]).ids.at(-1)).toBe("5");
+    db.exec("INSERT INTO recall_route_pending_v3 VALUES ('2004')");
+    expect(read([]).ids.at(-1)).toBe("4");
+    expect(read([]).ids).not.toContain("2004");
+    drain(db);
+    expect(read([]).ids[0]).toBe("2004");
     const next = read(["2004"]);
     expect(next.more).toBe(true);
     expect(next.ids.at(-1)).toBe("4");
@@ -1038,4 +1055,181 @@ describe("vector reads and request lifetime", () => {
     expect(new CandidateReads(repos).read(["b"])).toHaveLength(1);
     expect(batch).toHaveBeenCalledTimes(4);
   });
+});
+
+describe("incremental index availability", () => {
+  it.each([
+    "INSERT INTO recall_pending_v1 VALUES ('b',1)",
+    "INSERT INTO recall_pending_v1 VALUES ('b',0)",
+    "INSERT INTO recall_grams_pending_v3 SELECT docid FROM recall_meta_v1 WHERE id='b'",
+    "INSERT INTO recall_route_pending_v3 VALUES ('b')",
+    "INSERT INTO fts_repair_queue VALUES ('memories','b')"
+  ])("excludes before LIMIT across channels while other rows stay indexed for %s", sql => {
+    const {m, db, repos, pool} = open();
+    const reads = new CandidateReads(repos);
+    for (const id of ["a", "b", "c", "d"]) {
+      m.insert(memory(id, "release 订单 AB-4781", {tags: ["all", id]}));
+      repos.vectors.upsert(id, {vectorField: "vec_summary", vector: [1, id.charCodeAt(0) - 97]}, at);
+    }
+    const channels = (filter: MemoryFilter) => [
+      m.searchPatternIds(["订单"], filter, 3),
+      m.searchPatternIds(["单"], filter, 3),
+      m.searchStructuralIds(["AB-4781"], filter, 3),
+      m.searchFtsIds("release", filter, 3, true),
+      m.searchVectorIds([1,0], "vec_summary", filter, 3, {windows: reads.windows}),
+      m.searchVectorIds([1,0], "vec_summary", {...filter, tags:["all"]}, 3, {windows: reads.windows, anyOfTags:["all","b"]}),
+      m.searchPatternIds(["订单"], filter, 3, false, false),
+      m.searchFtsIds("release", filter, 3, true, false),
+      m.searchVectorIds([1,0], "vec_summary", filter, 3, {useIndex:false})
+    ];
+    const full = channels(l1);
+    expect(reads.read(["b"])).toHaveLength(1);
+    db.exec("INSERT INTO fts_repair_queue VALUES ('user_memories','b')");
+    expect(channels(l1)).toEqual(full);
+    const reference = channels({...l1, excludedIds: ["b"]});
+    expect(reference.every(hits => hits.length === 3 && hits.every(hit => hit.id !== "b"))).toBe(true);
+    db.exec(sql);
+    expect(new CandidateReads(repos)).toMatchObject({useIndex:true, useRouting:true, grams:"recall_grams_v3"});
+    expect(channels(l1)).toEqual(reference);
+    const scope = {userId:"local", layers:["L1" as const], tags:["b"]};
+    expect(pool.hasRetrievalCandidates(scope)).toBe(false);
+    expect(pool.hasRetrievalVectorCandidates(scope)).toBe(false);
+    expect(m.list({...l1, tags:["b"]})).toHaveLength(1);
+    expect(reads.read(["b"])).toEqual([]);
+    drain(db);
+    expect(channels(l1)).toEqual(full);
+    expect(reads.read(["b"])).toHaveLength(1);
+  });
+
+  it("commits source changes, fences both versions, and repairs from the latest non-deleted row", () => {
+    const {db,m,repos} = open();
+    for (const id of ["changed", "gone", "moved"]) m.insert(memory(id,"previous111"));
+    db.exec(`CREATE TRIGGER stop_tags BEFORE INSERT ON recall_tags_v3 BEGIN SELECT RAISE(ABORT,'fault'); END`);
+    for (const id of ["changed", "gone", "moved"]) {
+      m.update({...m.get(id)!, memoryValue:"changed222", tags:["new"]});
+      repos.vectors.upsert(id, {vectorField:"vec_summary", vector:[1,0]}, at);
+    }
+    expect(db.prepare("SELECT content FROM recall_pending_v1").pluck().all()).toEqual([1,1,1]);
+    expect(m.searchFtsIds("changed222",l1)).toEqual([]);
+    expect(m.searchPatternIds(["previous111","changed222"],l1)).toEqual([]);
+    expect(m.searchVectorIds([1,0],"vec_summary",l1)).toEqual([]);
+    db.exec(`DROP TRIGGER stop_tags; DELETE FROM memories WHERE id='gone';
+      UPDATE memories SET memory_layer='L2' WHERE id='moved';
+      UPDATE memories SET memory_value='latest333' WHERE id='changed'`);
+    drain(db);
+    expect(m.searchFtsIds("changed222",l1)).toEqual([]);
+    expect(m.searchFtsIds("latest333",l1).map(h => h.id)).toEqual(["changed"]);
+    expect(m.searchPatternIds(["latest333"],l1).map(h => h.id)).toEqual(["changed"]);
+    expect(db.prepare("SELECT id FROM recall_meta_v1").pluck().all()).toEqual(["changed"]);
+  });
+
+  it("invalidates affected replayed search and turn results without rerunning writes", () => {
+    const {db, m, repos: {runtime}} = open();
+    m.insert(memory("member"));
+    runtime.saveIdempotency("turn.start:x", "hash", { hits: [{id: "group", memberMemoryIds: ["member"]}] });
+    runtime.saveIdempotency("memory.search:x", "hash", { candidateMemoryIds: ["member"] });
+    runtime.saveIdempotency("memory.search:y", "hash", { sourceMemoryIds: ["healthy"] });
+    runtime.saveIdempotency("memory.add:x", "hash", { id: "member", memoryLayer: "L1" });
+    expect(runtime.getIdempotency("turn.start:x")).toBeDefined();
+    db.exec("INSERT INTO recall_pending_v1 VALUES('member',0)");
+    expect(runtime.getIdempotency("turn.start:x")).toBeUndefined();
+    expect(runtime.getIdempotency("memory.search:x")).toBeUndefined();
+    expect(runtime.getIdempotency("memory.search:y")).toBeDefined();
+    expect(runtime.getIdempotency("memory.add:x")).toBeDefined();
+  });
+
+  it.each(["grams", "vector", "fts"] as const)("isolates a real %s write failure until the latest state is published", stage => {
+    const {db, m, repos} = open();
+    m.insert(memory("healthy", "otherorder"));
+    m.insert(memory("broken", "oldorder"));
+    const fault = {
+      grams: "BEFORE DELETE ON recall_grams_pending_v3",
+      vector: "BEFORE INSERT ON recall_vectors_v1",
+      fts: "BEFORE DELETE ON fts_repair_queue WHEN OLD.kind='memories' AND OLD.memory_id='broken'"
+    }[stage];
+    db.exec(`CREATE TRIGGER fail_write ${fault} BEGIN SELECT RAISE(ABORT,'fault'); END`);
+    if (stage === "vector") {
+      repos.vectors.upsert("broken", {vectorField:"vec_summary", vector:[1,0]}, at);
+      expect(db.prepare("SELECT content FROM recall_pending_v1 WHERE id='broken'").pluck().get()).toBe(0);
+    } else {
+      m.update({...m.get("broken")!, memoryValue: "neworder"});
+      expect(m.get("broken")?.memoryValue).toBe("neworder");
+    }
+    expect(m.searchFtsIds("oldorder", l1)).toEqual([]);
+    expect(m.searchFtsIds("neworder", l1)).toEqual([]);
+    expect(m.searchPatternIds(["oldorder","neworder","otherorder"],l1).map(h => h.id)).toEqual(["healthy"]);
+    expect(m.searchVectorIds([1,0], "vec_summary", l1)).toEqual([]);
+    db.exec("DROP TRIGGER fail_write");
+    drain(db);
+    if (stage === "vector") {
+      expect(m.searchVectorIds([1,0], "vec_summary", l1).map(h => h.id)).toEqual(["broken"]);
+    } else {
+      expect(m.searchFtsIds("oldorder", l1)).toEqual([]);
+      expect(m.searchFtsIds("neworder", l1).map(h => h.id)).toEqual(["broken"]);
+    }
+  });
+
+  it("skips a failed source read during preparation and retries from fresh data", () => {
+    const {db,m} = open();
+    vi.useFakeTimers({toFake:["Date"]});
+    for (const id of ["a","b"]) m.insert(memory(id));
+    db.exec("UPDATE memories SET version=version+1");
+    const prepare = db.prepare.bind(db);
+    let failed = false;
+    const spy = vi.spyOn(db, "prepare").mockImplementation(sql => {
+      if (!failed && sql.includes("AS searchable_info")) {
+        expect(db.inTransaction).toBe(false);
+        failed = true;
+        throw new Error("source unavailable");
+      }
+      return prepare(sql);
+    });
+    buildRecallIndexBatch(db);
+    spy.mockRestore();
+    buildRecallIndexBatch(db);
+    expect(failed).toBe(true);
+    expect(db.prepare("SELECT id FROM recall_pending_v1").pluck().all()).toEqual(["a"]);
+    db.exec("UPDATE memories SET memory_value='freshbody' WHERE id='a'");
+    vi.advanceTimersByTime(60_000);
+    drain(db);
+    expect(m.searchPatternIds(["freshbody"],l1).map(h => h.id)).toEqual(["a"]);
+  });
+
+  it("splits a rolled-back page after verification fails, then retries only the faulty row", () => {
+    const {db,m} = open();
+    vi.useFakeTimers({toFake:["Date"]});
+    for (const id of ["a","b"]) m.insert(memory(id));
+    db.exec(`UPDATE memories SET version=version+1;
+      CREATE TRIGGER stale AFTER INSERT ON recall_meta_v1 WHEN NEW.id='a' BEGIN
+        UPDATE recall_meta_v1 SET version=version-1 WHERE id=NEW.id;
+      END`);
+    expect(() => buildRecallIndexBatch(db)).toThrow("Inconsistent recall index page");
+    expect(db.prepare("SELECT COUNT(*) FROM recall_pending_v1").pluck().get()).toBe(2);
+    buildRecallIndexBatch(db);
+    expect(db.prepare("SELECT id FROM recall_pending_v1").pluck().all()).toEqual(["a"]);
+    expect(m.searchPatternIds(["记忆"],l1).map(h => h.id)).toEqual(["b"]);
+    db.exec("DROP TRIGGER stale");
+    vi.advanceTimersByTime(60_000);
+    drain(db);
+  });
+
+  it("does not let a failing queue head block the other 4999 records or dependent queues", () => {
+    const {db,m} = open();
+    vi.useFakeTimers({toFake:["Date"]});
+    m.insert(memory("independent"));
+    db.exec(`UPDATE recall_meta_v1 SET updated_at=updated_at;
+      WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<4999)
+      INSERT INTO recall_pending_v1 SELECT printf('row-%04d',n),1 FROM seq;
+      CREATE TRIGGER fail_one BEFORE DELETE ON recall_pending_v1 WHEN OLD.id='row-0000'
+        BEGIN SELECT RAISE(ABORT,'one'); END`);
+    for (let i=0; i<240; i++) buildRecallIndexBatch(db);
+    expect(db.prepare("SELECT id FROM recall_pending_v1").pluck().all()).toEqual(["row-0000"]);
+    expect(db.prepare("SELECT 1 FROM recall_grams_pending_v3").get()).toBeUndefined();
+    expect(db.prepare("SELECT 1 FROM recall_route_pending_v3").get()).toBeUndefined();
+    expect(m.searchPatternIds(["记忆"],l1)).toHaveLength(1);
+    db.exec("DROP TRIGGER fail_one");
+    expect(buildRecallIndexBatch(db)).toBe(false);
+    vi.advanceTimersByTime(60_000);
+    drain(db);
+  }, 15_000);
 });

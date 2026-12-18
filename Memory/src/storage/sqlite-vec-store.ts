@@ -176,14 +176,28 @@ export class SqliteVecStore {
 
   replace(memoryId: string, vectors: MemoryVectorValue[], updatedAt: string): void {
     this.db.transaction(() => {
-      this.deleteMemory(memoryId);
-      for (const vector of vectors) {
-        this.upsert(memoryId, vector, updatedAt);
-      }
+      this.removeVectors(memoryId);
+      for (const vector of vectors) this.writeVector(memoryId, vector, updatedAt);
+      syncRecallIndex(this.db, memoryId, true);
     })();
   }
 
+  // The sqlite-vec payload and its entry are one source write. Only the
+  // derived recall projection may fail independently, inside its savepoint.
+  private mutate(memoryId: string, change: () => void): void {
+    const run = () => {
+      change();
+      syncRecallIndex(this.db, memoryId, true);
+    };
+    if (this.db.inTransaction) run();
+    else this.db.transaction(run)();
+  }
+
   upsert(memoryId: string, value: MemoryVectorValue, updatedAt: string): void {
+    this.mutate(memoryId, () => this.writeVector(memoryId, value, updatedAt));
+  }
+
+  private writeVector(memoryId: string, value: MemoryVectorValue, updatedAt: string): void {
     assertVector(value.vector);
     const prior = this.db
       .prepare(
@@ -229,32 +243,23 @@ export class SqliteVecStore {
     this.db
       .prepare(`INSERT INTO ${table} (rowid, embedding) VALUES (?, ?)`)
       .run(BigInt(entry.id), vectorToBuffer(value.vector));
-    syncRecallIndex(this.db, memoryId, true);
   }
 
   deleteMemory(memoryId: string): void {
-    const rows = this.db
-      .prepare(`SELECT id, embedding_dim FROM memory_vector_entries WHERE memory_id = ?`)
-      .all(memoryId) as Array<{ id: number; embedding_dim: number }>;
-    for (const row of rows) {
-      this.deleteVectorRow(row.id, row.embedding_dim);
-    }
-    this.db.prepare(`DELETE FROM memory_vector_entries WHERE memory_id = ?`).run(memoryId);
-    syncRecallIndex(this.db, memoryId, true);
+    this.mutate(memoryId, () => this.removeVectors(memoryId));
+  }
+
+  private removeVectors(memoryId: string, field?: MemoryVectorField): void {
+    const where = "memory_id = ?" + (field ? " AND vector_field = ?" : "");
+    const params = field ? [memoryId, field] : [memoryId];
+    const rows = this.db.prepare(`SELECT id, embedding_dim FROM memory_vector_entries WHERE ${where}`)
+      .all(...params) as Array<{ id: number; embedding_dim: number }>;
+    for (const row of rows) this.deleteVectorRow(row.id, row.embedding_dim);
+    if (rows.length) this.db.prepare(`DELETE FROM memory_vector_entries WHERE ${where}`).run(...params);
   }
 
   delete(memoryId: string, vectorField: MemoryVectorField): void {
-    const row = this.db
-      .prepare(
-        `SELECT id, embedding_dim
-         FROM memory_vector_entries
-         WHERE memory_id = ? AND vector_field = ?`
-      )
-      .get(memoryId, vectorField) as { id: number; embedding_dim: number } | undefined;
-    if (!row) return;
-    this.deleteVectorRow(row.id, row.embedding_dim);
-    this.db.prepare(`DELETE FROM memory_vector_entries WHERE id = ?`).run(row.id);
-    syncRecallIndex(this.db, memoryId, true);
+    this.mutate(memoryId, () => this.removeVectors(memoryId, vectorField));
   }
 
   getMany(memoryIds: string[]): Map<string, MemoryVectorValue[]> {
@@ -409,18 +414,23 @@ export class SqliteVecStore {
 
   importRows(rows: SerializedMemoryVector[]): void {
     this.db.transaction(() => {
+      const changed = new Set<string>();
       for (const row of rows) {
         const vector = bufferToVector(Buffer.from(row.embedding, "base64"));
         if (vector.length !== row.embedding_dim) {
           throw new Error(`invalid vector dimension for ${row.memory_id}:${row.vector_field}`);
         }
-        this.upsert(row.memory_id, {
+        this.writeVector(row.memory_id, {
           vectorField: row.vector_field,
           vector,
           embeddingModel: row.embedding_model,
           embeddingProvider: row.embedding_provider
         }, row.updated_at);
+        changed.add(row.memory_id);
       }
+      // A deferred or failed content publication keeps content=1 across
+      // both import transactions. Vector-only sync cannot spend a new quota.
+      for (const id of changed) syncRecallIndex(this.db, id, true);
     })();
   }
 

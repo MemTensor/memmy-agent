@@ -96,7 +96,7 @@ describe("imported skill grouping in recall", () => {
     expect(result.channelScoresByMemory.get(latest!)?.fts).toBe(1);
     expect(result.channelScoresByMemory.get(extra!)?.fts).toBeCloseTo(1/3);
     expect(result.channelScoresByMemory.has(hidden!)).toBe(false);
-    expect(inventory).toHaveBeenCalledTimes(2);
+    expect(inventory).toHaveBeenCalledTimes(1);
   });
 
   it("recalls one copy of a same-named skill: the most recently modified one", async () => {

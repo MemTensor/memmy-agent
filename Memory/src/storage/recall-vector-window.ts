@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { recallRevision } from "./recall-index.js";
+import { recallExclusions, recallRevision } from "./recall-index.js";
 import { chooseVectorRoute, type TagConditions, type VectorRoute } from "./recall-routing.js";
 import { VECTOR_SEARCH_WINDOW, type DirectDistances } from "./sqlite-vec-store.js";
 
@@ -71,7 +71,7 @@ export class RecallVectorWindows {
         const tagKey = JSON.stringify(tags);
         route = this.routes.get(tagKey);
         if (!route) {
-          route = chooseVectorRoute(db, tags);
+          route = chooseVectorRoute(db, tags, tags.all.length || tags.any.length ? recallExclusions(db, "s.memory_id") : "");
           this.routes.set(tagKey, route);
         }
         if (route.path === "ids" && !route.ids.length) return [];
@@ -83,7 +83,7 @@ export class RecallVectorWindows {
         : route ? "recall_cover_v3 v" : "recall_vectors_v1 v CROSS JOIN recall_meta_v1 memories ON memories.id=v.memory_id";
       const more = db.prepare(`SELECT v.memory_id AS id, v.id AS vector_id, v.embedding_dim, v.updated_at AS vector_updated_at
         FROM ${source}
-        WHERE ${scope.where}${route?.path === "recent" ? route.where : ""}
+        WHERE ${scope.where}${recallExclusions(db, "v.memory_id")}${route?.path === "recent" ? route.where : ""}
           ${excluded.size ? "AND v.memory_id NOT IN (SELECT value FROM json_each(?))" : ""}
           ${after ? "AND (v.updated_at, v.id) < (?, ?)" : ""}
         ORDER BY v.updated_at DESC, v.id DESC LIMIT ?`)

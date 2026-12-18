@@ -20,14 +20,15 @@ import {
   type AgentSkillInstallations
 } from "./imported-skill.js";
 import {
-  bigramMatch, indexedGramRead, indexedRead, resetRecallIndex, routingReady, searchableJsonSql, supportsSlimFilter, syncRecallIndex
+  bigramMatch, indexedGramRead, indexedRead, pendingRecallIds, recallExclusions, recallSnapshot,
+  resetRecallIndex, routingReadable, searchableJsonSql, supportsSlimFilter, syncRecallIndex
 } from "./recall-index.js";
 import type { GramTable } from "./recall-grams.js";
 import { RecallValueCache, recallBodyVisibleSql, registerRecallValues, withRecallValueScan } from "./recall-values.js";
 import { tagConditions } from "./recall-routing.js";
 import { RecallVectorWindows, type SkillVectorWindows } from "./recall-vector-window.js";
 import { resetSourceGeneration } from "./source-changes.js";
-import { writeFts, repairFts, isBusy } from "./fts-maintenance.js";
+import { writeFts, repairFts, maintainMemoryFts } from "./fts-maintenance.js";
 import { sharedProjectIds, sharedProjectIdentity } from "../service/namespace/shared-project.js";
 import { DEVICE_MEMORY_OWNER } from "../service/namespace/memory-owner.js";
 import {
@@ -154,6 +155,7 @@ const BUNDLE_TABLES = [
   "artifacts",
   "audit_logs"
 ] as const;
+const MAX_INLINE_IMPORT_MEMORIES = 2_000;
 const CLEAR_MEMORY_TABLES = [
   ...BUNDLE_TABLES,
   "memories_fts",
@@ -868,11 +870,11 @@ export class MemoryRepository {
   }
 
   /** Batch variant for target progress checks; memory vectors live in a separate table. */
-  getManyWithoutVectors(ids: readonly string[]): MemoryRow[] {
+  getManyWithoutVectors(ids: readonly string[], options: { includeDeleted?: boolean } = {}): MemoryRow[] {
     if (ids.length === 0) return [];
     const statement = this.db.prepare(`
       SELECT * FROM memories
-      WHERE id IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND deleted_at IS NULL
+      WHERE id IN (SELECT CAST(value AS TEXT) FROM json_each(?)) ${options.includeDeleted ? "" : "AND deleted_at IS NULL"}
     `);
     const rows: MemorySqlRow[] = [];
     for (let offset = 0; offset < ids.length; offset += 500) {
@@ -1298,15 +1300,15 @@ export class MemoryRepository {
     const result = new Map<string, string>();
     if (names.length === 0) return result;
     const built = buildMemoryWhere({ ...filter, memoryLayer: "Skill", status: ["activated", "resolving"], eligibleImportedSkillsOnly: true }, this.db);
-    const rows = this.db.prepare(
-      `SELECT id, json_extract(properties_json, '$.internal_info.normalized_name') AS normalizedName,
-         json_extract(properties_json, '$.internal_info.name') AS name, json_extract(info_json, '$.title') AS title
-       FROM memories
-       WHERE ${built.where}
-         AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1
-         AND trim(COALESCE(json_extract(properties_json, '$.internal_info.source_agent_id'), '')) != ''
-       ORDER BY COALESCE(json_extract(properties_json, '$.internal_info.source_modified_at'), timeline, created_at) DESC, id`
-    ).all(...built.params) as Array<{ id: string; normalizedName: unknown; name: unknown; title: unknown }>;
+    const rows = recallSnapshot(this.db, () => this.db.prepare(
+        `SELECT id, json_extract(properties_json, '$.internal_info.normalized_name') AS normalizedName,
+           json_extract(properties_json, '$.internal_info.name') AS name, json_extract(info_json, '$.title') AS title
+         FROM memories
+         WHERE ${built.where}${recallExclusions(this.db)}
+           AND memmy_is_imported_skill(properties_json, info_json, tags_json, memory_key) = 1
+           AND trim(COALESCE(json_extract(properties_json, '$.internal_info.source_agent_id'), '')) != ''
+         ORDER BY COALESCE(json_extract(properties_json, '$.internal_info.source_modified_at'), timeline, created_at) DESC, id`
+      ).all(...built.params) as Array<{ id: string; normalizedName: unknown; name: unknown; title: unknown }>);
     const wanted = new Set(names.map(normalizeSkillName));
     for (const row of rows) {
       const rawName = [row.normalizedName, row.name, row.title].find(value => typeof value === "string" && value.trim());
@@ -1473,6 +1475,16 @@ export class MemoryRepository {
       )
       .all(...built.params, limit, offset) as MemorySqlRow[];
     return this.hydrateMany(rows.map(memoryFromSql));
+  }
+
+  /** Keep panel, export and maintenance reads independent of recall publication. */
+  listForRecall(filter: MemoryFilter, limit = -1): MemoryRow[] {
+    return recallSnapshot(this.db, () => {
+      const built = this.memoryWhere(filter);
+      const rows = this.db.prepare(`SELECT * FROM memories WHERE ${built.where}${recallExclusions(this.db)}
+        ORDER BY created_at DESC, updated_at DESC, id DESC LIMIT ?`).all(...built.params, limit) as MemorySqlRow[];
+      return this.hydrateMany(rows.map(memoryFromSql));
+    });
   }
 
   listStats(): MemoryStatsRow[] {
@@ -1673,9 +1685,17 @@ export class MemoryRepository {
     return this.hydrateMany(rows.map(memoryFromSql));
   }
 
+  /** Cheap admission hint only. The scoped existence query remains authoritative. */
+  hasRetrievalRows(layers: readonly MemoryLayer[]): boolean {
+    if (!layers.length) return false;
+    return recallSnapshot(this.db, () => Boolean(this.db.prepare(`SELECT 1 FROM memories
+        WHERE memory_layer IN (${layers.map(() => "?").join(",")})
+          AND status IN ('activated', 'resolving') AND deleted_at IS NULL${recallExclusions(this.db)} LIMIT 1`).get(...layers)));
+  }
+
   exists(filter: MemoryFilter = {}): boolean {
     const built = this.memoryWhere(filter);
-    return Boolean(this.db.prepare(`SELECT 1 FROM memories WHERE ${built.where} LIMIT 1`).get(...built.params));
+    return recallSnapshot(this.db, () => Boolean(this.db.prepare(`SELECT 1 FROM memories WHERE ${built.where}${recallExclusions(this.db)} LIMIT 1`).get(...built.params)));
   }
 
   count(filter: MemoryFilter = {}): number {
@@ -1696,15 +1716,15 @@ export class MemoryRepository {
       status: filter.status ?? ["activated", "resolving"]
     });
     const poolLimit = Math.min(Math.max(limit + offset, limit), 500);
-    const rows = this.db
-      .prepare(
-        `SELECT *
-         FROM memories
-         WHERE ${built.where}
-         ORDER BY updated_at DESC
-         LIMIT ?`
-      )
-      .all(...built.params, poolLimit) as MemorySqlRow[];
+    const rows = recallSnapshot(this.db, () => this.db
+        .prepare(
+          `SELECT *
+           FROM memories
+           WHERE ${built.where}${recallExclusions(this.db)}
+           ORDER BY updated_at DESC
+           LIMIT ?`
+        )
+        .all(...built.params, poolLimit) as MemorySqlRow[]);
 
     const tagFilter = filter.tags?.map((tag) => tag.toLowerCase()) ?? [];
     const scored = rows
@@ -1830,22 +1850,22 @@ export class MemoryRepository {
     // A valid step identifies the unit without retaining its body. For
     // legacy rows without a step, the original body/hash is part of the key.
     const step = "json_extract(properties_json,'$.internal_info.trace.step_index')";
-    const rows = this.db.prepare(`SELECT id, memory_layer, content_hash, info_json,
-      CASE WHEN json_type(properties_json,'$.internal_info.trace.step_index') IN ('integer','real') AND ${step} >= 0 AND ${step} = CAST(${step} AS INTEGER)
-        THEN '' ELSE memory_value END AS memory_value,
-      json_object('internal_info', json_object(
-        'memory_kind', properties_json -> '$.internal_info.memory_kind',
-        'trace', json_object(
-          'turn_id', properties_json -> '$.internal_info.trace.turn_id',
-          'raw_turn_id', properties_json -> '$.internal_info.trace.raw_turn_id',
-          'step_index', properties_json -> '$.internal_info.trace.step_index',
-          'unit_version', properties_json -> '$.internal_info.trace.unit_version',
-          'sub_step_total', properties_json -> '$.internal_info.trace.sub_step_total'))) AS properties_json
-      FROM memories WHERE ${built.where}
-      AND COALESCE(json_extract(info_json,'$.turn_id'),json_extract(properties_json,'$.internal_info.trace.turn_id'))=?
-      ${stepIndex === undefined ? "" : `AND ${step}=?`}
-      ORDER BY memories.id LIMIT ?`).all(...built.params, turnId, ...(stepIndex === undefined ? [] : [stepIndex]), limit) as
-        Array<Pick<MemorySqlRow, "id" | "memory_layer" | "content_hash" | "memory_value" | "info_json" | "properties_json">>;
+    const rows = recallSnapshot(this.db, () => this.db.prepare(`SELECT id, memory_layer, content_hash, info_json,
+        CASE WHEN json_type(properties_json,'$.internal_info.trace.step_index') IN ('integer','real') AND ${step} >= 0 AND ${step} = CAST(${step} AS INTEGER)
+          THEN '' ELSE memory_value END AS memory_value,
+        json_object('internal_info', json_object(
+          'memory_kind', properties_json -> '$.internal_info.memory_kind',
+          'trace', json_object(
+            'turn_id', properties_json -> '$.internal_info.trace.turn_id',
+            'raw_turn_id', properties_json -> '$.internal_info.trace.raw_turn_id',
+            'step_index', properties_json -> '$.internal_info.trace.step_index',
+            'unit_version', properties_json -> '$.internal_info.trace.unit_version',
+            'sub_step_total', properties_json -> '$.internal_info.trace.sub_step_total'))) AS properties_json
+        FROM memories WHERE ${built.where}${recallExclusions(this.db)}
+        AND COALESCE(json_extract(info_json,'$.turn_id'),json_extract(properties_json,'$.internal_info.trace.turn_id'))=?
+        ${stepIndex === undefined ? "" : `AND ${step}=?`}
+        ORDER BY memories.id LIMIT ?`).all(...built.params, turnId, ...(stepIndex === undefined ? [] : [stepIndex]), limit) as
+          Array<Pick<MemorySqlRow, "id" | "memory_layer" | "content_hash" | "memory_value" | "info_json" | "properties_json">>);
     return rows.map(row => ({
       id: row.id, memoryLayer: row.memory_layer, contentHash: row.content_hash, memoryValue: row.memory_value,
       info: JSON.parse(row.info_json) as MemoryRow["info"],
@@ -1861,6 +1881,14 @@ export class MemoryRepository {
     options: MemoryVectorSearchOptions = {}
   ): MemorySearchIdHit[] {
     if (query.length === 0 || limit <= 0) return [];
+    // Resolve the route, filter the window and read vec0 in the same snapshot.
+    return recallSnapshot(this.db, () => this.readVectorHits(query, vectorField, filter, limit, options));
+  }
+
+  private readVectorHits(
+    query: number[], vectorField: EmbeddingRetryVectorField, filter: MemoryFilter,
+    limit: number, options: MemoryVectorSearchOptions
+  ): MemorySearchIdHit[] {
     const scoped: MemoryFilter = { ...filter, status: filter.status ?? ["activated", "resolving"] };
     const anyTag = buildAnyTagWhere(options.anyOfTags);
     const identity = options.identity ?? vectorEmbeddingIdentity(query);
@@ -1869,18 +1897,16 @@ export class MemoryRepository {
     const parameters = [...vectorParams, ...anyTag.params];
     if (scoped.memoryLayer === "Skill" && options.skills) {
       const skills = options.skills;
-      return this.db.transaction(() => {
-        const key = JSON.stringify([scoped, vectorParams, options.anyOfTags]);
-        const page = skills.read(this.db, key, () =>
-          this.originalVectorWindow(scoped, Boolean(identity), anyTag.where, parameters));
-        const window = page.rows.slice(0, candidateWindow);
-        options.onWindow?.(window.map(row => row.id), page.rows.length > candidateWindow);
-        const candidates = window.map(row => ({id: row.vector_id, memoryId: row.id, embeddingDim: row.embedding_dim}));
-        return this.vectors.search(query, candidates, limit, page.distances).map(hit => ({...hit, channel: vectorField}));
-      })();
+      const key = JSON.stringify([scoped, vectorParams, options.anyOfTags]);
+      const page = skills.read(this.db, key, () =>
+        this.originalVectorWindow(scoped, Boolean(identity), anyTag.where, parameters));
+      const window = page.rows.slice(0, candidateWindow);
+      options.onWindow?.(window.map(row => row.id), page.rows.length > candidateWindow);
+      const candidates = window.map(row => ({id: row.vector_id, memoryId: row.id, embeddingDim: row.embedding_dim}));
+      return this.vectors.search(query, candidates, limit, page.distances).map(hit => ({...hit, channel: vectorField}));
     }
     const indexed = options.useIndex !== false && supportsSlimFilter(scoped) ? indexedRead(this.db, () => {
-      const routed = options.useRouting !== false && routingReady(this.db);
+      const routed = options.useRouting !== false && routingReadable(this.db);
       const built = buildMemoryWhere({ ...scoped, excludedIds: undefined, tags: routed ? undefined : scoped.tags },
         this.db, routed ? "cover" : true);
       return (options.windows ?? new RecallVectorWindows()).read(this.db, {
@@ -1907,7 +1933,7 @@ export class MemoryRepository {
                 memory_vector_entries.embedding_dim AS embedding_dim
          FROM memory_vector_entries
          JOIN memories ON memories.id = memory_vector_entries.memory_id
-         WHERE ${built.where}
+         WHERE ${built.where}${recallExclusions(this.db)}
            AND memory_vector_entries.vector_field = ?
            AND memory_vector_entries.embedding_dim = ?
            ${identity ? "AND memory_vector_entries.embedding_provider = ? AND memory_vector_entries.embedding_model = ?" : ""}
@@ -1927,15 +1953,15 @@ export class MemoryRepository {
       ...filter,
       status: filter.status ?? ["activated", "resolving"]
     });
-    const row = this.db
-      .prepare(
-        `SELECT 1 AS ok
-         FROM memory_vector_entries
-         JOIN memories ON memories.id = memory_vector_entries.memory_id
-         WHERE ${built.where}
-         LIMIT 1`
-      )
-      .get(...built.params) as { ok: number } | undefined;
+    const row = recallSnapshot(this.db, () => this.db
+        .prepare(
+          `SELECT 1 AS ok
+           FROM memory_vector_entries
+           JOIN memories ON memories.id = memory_vector_entries.memory_id
+           WHERE ${built.where}${recallExclusions(this.db)}
+           LIMIT 1`
+        )
+        .get(...built.params) as { ok: number } | undefined);
     return Boolean(row);
   }
 
@@ -1955,6 +1981,7 @@ export class MemoryRepository {
     const smallLayer = scoped.memoryLayer === "Skill" || scoped.memoryLayer === "L2" || scoped.memoryLayer === "L3";
     const search = (slim: boolean) => {
       const built = buildMemoryWhere(scoped, this.db, slim && !smallLayer);
+      built.where += recallExclusions(this.db, "memories.id", slim && !smallLayer);
       if (slim && smallLayer) {
         // FTS5's id is UNINDEXED. Looking it up for every common L1 hit
         // loads the text pages again for each small layer. The unary + keeps
@@ -2002,7 +2029,7 @@ export class MemoryRepository {
     try {
       const indexed = useIndex && (smallLayer || supportsSlimFilter(scoped))
         ? indexedRead(this.db, () => search(true)) : undefined;
-      return (indexed ?? search(false)).map((row, index) => ({ id: row.id, score: 1 / (index + 1), channel: "fts" }));
+      return (indexed ?? recallSnapshot(this.db, () => search(false))).map((row, index) => ({ id: row.id, score: 1 / (index + 1), channel: "fts" }));
     } catch (error) {
       if (strict) throw error;
       return [];
@@ -2118,15 +2145,12 @@ export class MemoryRepository {
 
   reindexFts(memory: MemoryRow): void {
     syncRecallIndex(this.db, memory.id);
-    try {
+    maintainMemoryFts(this.db, memory.id, () => {
       writeFts(this.db, "memories", memory.id, !memory.deletedAt && memory.status !== "deleted"
         && !isIdentityOnlyImportedSkill(memory) && !hasRestrictedImportedSkillContent(memory)
         && !isL3FieldSnapshotMemory(memory)
         ? [memory.id, retrievalDocumentForMemory(memory), memory.tags.join(" ")] : undefined);
-    } catch (error) {
-      if (isBusy(error)) throw error;
-      this.db.prepare("INSERT OR IGNORE INTO fts_repair_queue(kind,memory_id) VALUES('memories',?)").run(memory.id);
-    }
+    });
   }
 
   private hydrate(memory: MemoryRow): MemoryRow {
@@ -2172,7 +2196,7 @@ export class MemoryRepository {
         const rows = this.db.prepare(`SELECT memories.id
           FROM (SELECT id AS matched, updated_at AS recency, kind FROM recall_meta_v1 AS memories
             ${ordered ? "INDEXED BY recall_recent_v1" : ""}
-            WHERE ${prefilter}${slim.where}) AS shortlist
+            WHERE ${prefilter}${slim.where}${recallExclusions(this.db, "memories.id", true)}) AS shortlist
           CROSS JOIN memories ON memories.id = shortlist.matched
           WHERE ${l1.sql(true)}
           ORDER BY shortlist.recency DESC, shortlist.matched DESC LIMIT ?`)
@@ -2204,7 +2228,7 @@ export class MemoryRepository {
       .prepare(
         `SELECT memories.id AS id ${importedSkillOnly ? `, (${coverage}) / ${normalized.length} AS coverage` : ""}
          FROM memories
-         WHERE ${built.where}
+         WHERE ${built.where}${recallExclusions(this.db)}
            ${importedSkillOnly ? `AND ${imported} = 1` : ""}
            ${excludeImportedSkills ? `AND (memories.memory_layer != 'Skill' OR ${imported} = 0)` : ""}
            AND (${predicate})
@@ -2212,7 +2236,7 @@ export class MemoryRepository {
          LIMIT ?`
       )
       .all(...(importedSkillOnly ? params : []), ...built.params, ...params, limit) as Array<{ id: string; coverage?: number }>;
-    const rows = layers === "L1" || mixed ? scan(read) : read();
+    const rows = recallSnapshot(this.db, () => layers === "L1" || mixed ? scan(read) : read());
     return rows.map((row, index) => ({ id: row.id, score: row.coverage ?? 1 / (index + 1), channel }));
   }
 }
@@ -3641,6 +3665,7 @@ export class RuntimeRepository {
           .run({to:raw.episodeId!,from:fromEpisodeId??null,id});
         this.db.prepare("UPDATE memories SET properties_json=json_set(properties_json,'$.info.episode_id',?) WHERE id=? AND json_type(properties_json,'$.info')='object'").run(raw.episodeId,id);
         this.db.prepare("UPDATE memories SET properties_json=json_set(properties_json,'$.internal_info.episode_id',?) WHERE id=? AND json_type(properties_json,'$.internal_info.episode_id') IS NOT NULL").run(raw.episodeId,id);
+        syncRecallIndex(this.db, id);
       }
       maintainMemoryRelations(this.db,id,invalidate,migration);
       const policies=this.db.prepare(`SELECT DISTINCT l.l2_memory_id FROM trace_policy_links l JOIN memories p ON p.id=l.l2_memory_id
@@ -4726,25 +4751,34 @@ export class RuntimeRepository {
     }
   }
 
-  /** Returns undefined for recall snapshots whose imported content must be retrieved afresh. */
-  sanitizeIdempotencyResponse(key: string, response: unknown, currentAgentId?: string): unknown {
+  /** Returning undefined invalidates only a read result. Never replay a write to refresh its response. */
+  sanitizeIdempotencyResponse(key: string, response: unknown, currentAgentId?: string, installedNames?: () => ReadonlySet<string>): unknown {
     if (!key.startsWith("memory.search:") && !key.startsWith("turn.start:") && !key.startsWith("memory.add:")) return response;
     if (key.startsWith("memory.add:") && (!isRecordLike(response) || response.memoryLayer !== "Skill")) return response;
+    if (!key.startsWith("memory.add:") && isRecordLike(response)) {
+      const ids = [...asStringArray(response.candidateMemoryIds), ...asStringArray(response.sourceMemoryIds)];
+      for (const hit of Array.isArray(response.hits) ? response.hits : []) {
+        if (!isRecordLike(hit)) continue;
+        if (typeof hit.id === "string") ids.push(hit.id);
+        ids.push(...asStringArray(hit.memberMemoryIds));
+      }
+      if (pendingRecallIds(this.db, ids).size) return undefined;
+    }
     if (!this.db.prepare("SELECT 1 FROM memories WHERE memory_layer = 'Skill' LIMIT 1").get()) return response;
     const rows = this.db.prepare(`SELECT DISTINCT m.* FROM memories m JOIN json_tree(?) j ON j.value = m.id
       WHERE m.memory_layer = 'Skill'
         AND memmy_is_imported_skill(m.properties_json, m.info_json, m.tags_json, m.memory_key) = 1
         AND j.type = 'text'`).all(toJson(response)) as MemorySqlRow[];
     const installed = rows.length && currentAgentId
-      ? installedSkillNames(new MemoryRepository(this.db, new SqliteVecStore(this.db)), currentAgentId) : undefined;
+      ? installedNames?.() ?? installedSkillNames(new MemoryRepository(this.db, new SqliteVecStore(this.db)), currentAgentId) : undefined;
     const revoked = rows.map(memoryFromSql).filter(memory => isImportedSkill(memory)
       && !importedSkillEligibleForRecall(this.db, memory, currentAgentId, installed));
     if (revoked.length === 0) return response;
     return key.startsWith("memory.add:") ? redactSkillBody(response) : undefined;
   }
 
-  saveIdempotency(key: string, requestHash: string, response: unknown, createdAt = nowIso(), currentAgentId?: string): void {
-    response = this.sanitizeIdempotencyResponse(key, response, currentAgentId);
+  saveIdempotency(key: string, requestHash: string, response: unknown, createdAt = nowIso(), currentAgentId?: string, installedNames?: () => ReadonlySet<string>): void {
+    response = this.sanitizeIdempotencyResponse(key, response, currentAgentId, installedNames);
     if (response === undefined) return;
     this.db
       .prepare(
@@ -4757,7 +4791,7 @@ export class RuntimeRepository {
       .run(key, requestHash, toJson(response), createdAt);
   }
 
-  getIdempotency(key: string, currentAgentId?: string): { requestHash: string; response: unknown } | undefined {
+  getIdempotency(key: string, currentAgentId?: string, installedNames?: () => ReadonlySet<string>): { requestHash: string; response: unknown } | undefined {
     const row = this.db
       .prepare(`SELECT request_hash, response_json FROM idempotency_keys WHERE key = ?`)
       .get(key) as { request_hash: string; response_json: string } | undefined;
@@ -4765,7 +4799,7 @@ export class RuntimeRepository {
       return undefined;
     }
     const parsed = parseJson(row.response_json, undefined);
-    const response = this.sanitizeIdempotencyResponse(key, parsed, currentAgentId);
+    const response = this.sanitizeIdempotencyResponse(key, parsed, currentAgentId, installedNames);
     if (response === undefined) {
       this.db.prepare("DELETE FROM idempotency_keys WHERE key = ?").run(key);
       return undefined;
@@ -7002,6 +7036,8 @@ export class RuntimeRepository {
       }>
     };
     this.db.transaction(() => {
+      // Count accepted writes in bundle order, not input rows or later vector entries.
+      const writtenMemories: string[] = [];
       const keptL3Units = this.existingL3Units(tables, conflictStrategy);
       // Unfinished work of a kept unit that this database does not have: its Sessions' traces must be
       // frozen again here, so their cursors are moved back below the first trace no batch here covers.
@@ -7032,6 +7068,10 @@ export class RuntimeRepository {
       const acceptedL3Memories = new Set<string>();
       for (const table of BUNDLE_TABLES) {
         const rows = Array.isArray(tables[table]) ? tables[table] as Array<Record<string, unknown>> : [];
+        if (!rows.length) continue;
+        // The schema is stable for this transaction. Reuse it for every
+        // conflict probe and column selection, even for large bundles.
+        const tableColumns = this.tableColumns(table);
         for (const row of rows) {
           // Runtime panel tokens belong to this database instance, never to an export.
           if (table === "runtime_kv" && row.key === "panel_safety_token") continue;
@@ -7065,7 +7105,7 @@ export class RuntimeRepository {
           if (identity) {
             recordMigrationMap(result.migrationMap, table, identity.sourceId, identity.sourceId);
           }
-          const existed = identity !== undefined && this.rowExists(table, identity.columns, identity.values);
+          const existed = identity !== undefined && this.rowExists(table, identity.columns, identity.values, tableColumns);
           if (table === "runtime_kv" && (isProjectEnvironmentScanBoundaryKey(normalized.key) ||
               isL3FieldDeletionBoundaryKey(normalized.key))) {
             // Local publication and deletion metadata cannot come from a bundle.
@@ -7112,18 +7152,20 @@ export class RuntimeRepository {
             throw new Error(`import conflict for ${table}.${identity!.primaryKey}=${identity!.sourceId}`);
           }
           const columns = Object.keys(normalized)
-            .filter((column) => this.tableColumns(table).includes(column));
+            .filter((column) => tableColumns.includes(column));
           if (columns.length === 0) {
             continue;
           }
           const placeholders = columns.map(() => "?").join(", ");
           const values = columns.map((column) => normalizeBundleSqlValue(normalized[column]));
           const verb = conflictStrategy === "replace" ? "INSERT OR REPLACE" : "INSERT";
-          this.db
-            .prepare(`${verb} INTO ${table} (${columns.join(", ")}) VALUES (${placeholders})`)
+          cachedStatement(this.db, `${verb} INTO ${table} (${columns.join(", ")}) VALUES (${placeholders})`)
             .run(...values);
           if (table === "l3_world_model_scopes" && typeof normalized.scope_key === "string") acceptedL3Scopes.add(normalized.scope_key);
-          if (table === "memories" && normalized.memory_layer === "L3" && typeof normalized.id === "string") acceptedL3Memories.add(normalized.id);
+          if (table === "memories" && typeof normalized.id === "string") {
+            writtenMemories.push(normalized.id);
+            if (normalized.memory_layer === "L3") acceptedL3Memories.add(normalized.id);
+          }
           if (table === "evolution_jobs" && normalized.job_type === "project_environment_profile" &&
               ["queued", "leased", "failed"].includes(String(normalized.status))) {
             const payload = parseJson<Record<string, unknown>>(String(normalized.payload_json), {});
@@ -7179,8 +7221,12 @@ export class RuntimeRepository {
           cancelL3WorldModelTraceTarget(this.db, target.batchId, target.field, nowIso());
         }
       }
-      for (const row of Array.isArray(tables.memories) ? tables.memories : []) {
-        if (row && typeof row.id === "string") { maintainMemoryRelations(this.db,row.id,false); repairFts(this.db,"memories",row.id); }
+      for (const [position, id] of writtenMemories.entries()) {
+        maintainMemoryRelations(this.db, id, false);
+        maintainMemoryFts(this.db, id, () => repairFts(this.db, "memories", id));
+        // Beyond the cap the durable content marker owns the whole row,
+        // including vectors imported in the next transaction.
+        if (position < MAX_INLINE_IMPORT_MEMORIES) syncRecallIndex(this.db, id);
       }
       for (const row of Array.isArray(tables.user_memories) ? tables.user_memories : []) {
         if (row && typeof row.id === "string") repairFts(this.db,"user_memories",row.id);
@@ -7258,13 +7304,14 @@ export class RuntimeRepository {
     }
     return null;
   }
-  private rowExists(table: BundleTableName, columns: string[], values: Array<string | number>): boolean {
-    const tableColumns = this.tableColumns(table);
+  private rowExists(
+    table: BundleTableName, columns: string[], values: Array<string | number>, tableColumns = this.tableColumns(table)
+  ): boolean {
     if (columns.length === 0 || columns.some((column) => !tableColumns.includes(column))) {
       return false;
     }
     const where = columns.map((column) => `${column} = ?`).join(" AND ");
-    const row = this.db.prepare(`SELECT 1 AS ok FROM ${table} WHERE ${where} LIMIT 1`).get(...values) as
+    const row = cachedStatement(this.db, `SELECT 1 AS ok FROM ${table} WHERE ${where} LIMIT 1`).get(...values) as
       | { ok: number }
       | undefined;
     return Boolean(row);
@@ -8727,6 +8774,33 @@ export class Repositories {
   /** Shared source gate for candidates and all embedding queues; reload after await. */
   isImportedSkillEligibleForEmbedding(memory: MemoryRow): boolean {
     return importedSkillSourceEligible(this.db, memory);
+  }
+
+  /** A snapshot freezes the version, never the source authorization. */
+  isSkillSnapshotAuthorized(
+    previous: MemoryRow, current: MemoryRow | undefined, connections: Map<string, boolean>
+  ): boolean {
+    if (!current || current.userId !== previous.userId || current.memoryLayer !== "Skill") return false;
+    if (!isImportedSkill(previous)) return !isImportedSkill(current);
+    const source = previous.properties.internal_info.source_agent_id;
+    if (typeof source !== "string" || !source) return false;
+    if (!connections.has(source)) connections.set(source, !this.isAgentSkillSourceDisconnected(source));
+    if (!connections.get(source)) return false;
+    // Follow a version change for policy only. Never supply its text to this request.
+    const seen = new Set<string>();
+    for (;;) {
+      if (!current || seen.has(current.id) || !isImportedSkill(current)
+        || current.userId !== previous.userId || current.properties.internal_info.source_agent_id !== source
+        || importedSkillSourceIdentity(current) !== importedSkillSourceIdentity(previous)
+        || hasRestrictedImportedSkillContent(current) || isUnverifiedLegacySkillCollision(current)) return false;
+      const next = current.properties.internal_info.superseded_by_skill_id;
+      if (typeof next !== "string" || !next) break;
+      seen.add(current.id);
+      current = this.memories.getIncludingDeleted(next);
+    }
+    // User deletion strips the body. Its empty tombstone alone is not a policy change.
+    if (current.deletedAt && current.properties.internal_info.deleted_current === true) return true;
+    return importedSkillSourceState(current) === "present";
   }
 
   /** Returns only Skill vector targets that belong to ineligible imported Skills or plugin registrations. */

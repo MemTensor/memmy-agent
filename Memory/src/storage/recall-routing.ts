@@ -110,7 +110,7 @@ function tagChecks(alias: string, all: string[], any: string[]) {
   return {where: clauses.map(s => " AND " + s).join(""), params: [...all, ...any]};
 }
 
-export function chooseVectorRoute(db: Database.Database, {all, any}: TagConditions): VectorRoute {
+export function chooseVectorRoute(db: Database.Database, {all, any}: TagConditions, exclusions = ""): VectorRoute {
   if (all.length || any.length) {
     const stats = cachedStatement(db, "SELECT l1_count FROM recall_stats_v3 WHERE id=1").get() as {l1_count: number};
     const threshold = l1TagRoutingThreshold(stats.l1_count);
@@ -119,7 +119,7 @@ export function chooseVectorRoute(db: Database.Database, {all, any}: TagConditio
     const seed = all.length ? all.slice(0, 1) : any;
     const rest = all.length ? tagChecks("s", all.slice(1), any) : {where: "", params: []};
     const rows = db.prepare(`SELECT ${seed.length > 1 ? "DISTINCT" : ""} s.memory_id FROM recall_tags_v3 s
-      WHERE s.tag IN (${seed.map(() => "?").join(",")})${rest.where} LIMIT ?`)
+      WHERE s.tag IN (${seed.map(() => "?").join(",")})${rest.where}${exclusions} LIMIT ?`)
       .pluck().all(...seed, ...rest.params, threshold + 1) as string[];
     if (rows.length <= threshold) return {path: "ids", ids: rows};
   }

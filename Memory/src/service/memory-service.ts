@@ -224,6 +224,7 @@ import {
   retrievedMemorySourceIds,
   turnStartMemoryLayers
 } from "./retrieval/retrieval-service.js";
+import type { SkillRecall } from "./retrieval/skill-recall.js";
 import {
   SessionTurnService,
   allowsLegacyHistoryCapture,
@@ -1632,19 +1633,25 @@ export class MemoryService {
     }
     const requestHash = stableHash({ operation, fingerprint });
     const currentAgentId = this.resolveContext(request).namespace.source;
-    const existing = this.repos.runtime.getIdempotency(idempotencyKey, currentAgentId);
-    if (existing) {
-      if (existing.requestHash !== requestHash) {
-        throw new MemoryServiceError("conflict", "idempotency key reused with different request body");
+    const execute = async (skills?: SkillRecall): Promise<T> => {
+      const names = skills ? () => skills.installed(currentAgentId) : undefined;
+      const existing = this.repos.runtime.getIdempotency(idempotencyKey, currentAgentId, names);
+      if (existing) {
+        if (existing.requestHash !== requestHash) {
+          throw new MemoryServiceError("conflict", "idempotency key reused with different request body");
+        }
+        return withDuplicateFlag(existing.response) as T;
       }
-      return withDuplicateFlag(existing.response) as T;
-    }
-    const result = await scopedRun();
-    const response = operation === "memory.search" || operation === "turn.start"
-      ? this.retrieval.refreshImportedSkillResponse(result, request, operation === "turn.start" ? "turn_start" : "search")
-      : this.repos.runtime.sanitizeIdempotencyResponse(idempotencyKey, result, currentAgentId) as T;
-    this.repos.runtime.saveIdempotency(idempotencyKey, requestHash, response, nowIso(), currentAgentId);
-    return response;
+      const result = await scopedRun();
+      const response = skills
+        ? this.retrieval.refreshImportedSkillResponse(result, request, operation === "turn.start" ? "turn_start" : "search")
+        : this.repos.runtime.sanitizeIdempotencyResponse(idempotencyKey, result, currentAgentId) as T;
+      if (!skills || skills.cacheable) {
+        this.repos.runtime.saveIdempotency(idempotencyKey, requestHash, response, nowIso(), currentAgentId, names);
+      }
+      return response;
+    };
+    return recallPolicyKey ? this.retrieval.withSkillRecall(execute) : execute();
   }
 
   async idempotentExact<T>(
@@ -1990,10 +1997,10 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    return this.withForegroundRetrieval(async () => {
+    return this.withForegroundRetrieval(() => this.retrieval.withSkillRecall(async () => {
       const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
       return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
-    });
+    }));
   }
 
   /** Keep a session write and its idempotency response between maintenance transactions. */
