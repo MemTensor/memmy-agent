@@ -2,6 +2,18 @@ import { describe, expect, it } from "vitest";
 import { FeishuChannel } from "../../../src/integrations/channels/providers/feishu/channel.js";
 
 describe("Feishu bot mention detection", () => {
+  it("does not bind open groups or user mentions as schedule destinations", async () => {
+    const channel = new FeishuChannel({ groupPolicy: "open", allowFrom: ["*"] });
+    const routes: unknown[] = [];
+    channel.handleMessage = async ({ imRoute }) => { routes.push(imRoute); };
+    const sender = { sender_id: { open_id: "alice" } };
+    const message = { chat_type: "group", chat_id: "group", content: '{"text":"hello"}' };
+    for (const mentions of [[], [{ id: { open_id: "ou_user", user_id: "1" } }], [{ key: "@_all" }]]) {
+      await channel.onMessage({ sender, message: { ...message, mentions } });
+    }
+    expect(routes).toEqual([null, null, expect.objectContaining({ chatId: "group" })]);
+  });
+
   it("matches the exact bot open id", () => {
     const channel = new FeishuChannel();
     channel.botOpenId = channel.botOpenId = "ou_bot";
