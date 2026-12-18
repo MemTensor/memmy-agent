@@ -19,7 +19,7 @@ const Input = z.object({
 
 export const DESKTOP_CRON_DESCRIPTION = "Manage real local Scheduled Tasks: add, list, update, pause, resume, end, remove. Use standard Cron or general JSON schedule_expression for complex schedules; max_runs is the automatic execution limit (omit/null for unlimited). Never put a stopping condition only in name/message. scheduledRunCount is cumulative automatic starts; runningCount is only current concurrency, NOT cumulative progress. The computer must be awake and this desktop running and signed in. Local results and optional delivery to the employee's connected IM channel are separate; never promise IM delivery when disabled. Tasks execute with current employee permissions.";
 
-export async function executeDesktopSchedule(raw: Record<string, unknown>, access: ScheduleAccess, context: RequestContext, zone: string) {
+export async function executeDesktopSchedule(raw: Record<string, unknown>, access: ScheduleAccess, context: RequestContext) {
   const { controller, owner } = access;
   const sessionKey = context.sessionKey ?? `${context.channel}:${context.chatId}`;
   const turnId = context.metadata.turn_id ?? context.metadata.turnId;
@@ -52,7 +52,7 @@ export async function executeDesktopSchedule(raw: Record<string, unknown>, acces
     const every = params.every_seconds ?? params.everySeconds, expression = params.cron_expr ?? params.cronExpr;
     const selectors = [every, expression, params.at, params.schedule_expression].filter(value => value !== undefined && value !== null && value !== "").length;
     if (selectors > 1 || !existing && selectors !== 1) throw new Error("Provide exactly one of every_seconds, cron_expr, at, or schedule_expression.");
-    const timeZone = params.tz || existing?.timeZone || zone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const timeZone = params.tz || existing?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
     new Intl.DateTimeFormat("en-US", { timeZone }).format();
     const rule: EnterpriseScheduleRule | undefined = every != null ? { kind: "every", everySeconds: every }
       : expression ? { kind: "cron", expression } : params.at ? { kind: "at", at: parseScheduleTimestamp(params.at, timeZone) } : existing?.rule;

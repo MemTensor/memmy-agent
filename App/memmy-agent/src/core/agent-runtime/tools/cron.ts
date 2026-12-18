@@ -154,7 +154,7 @@ export class CronTool extends Tool {
     if (this.cron.scheduleAccess) {
       const context = this.requestContext.get();
       if (!context?.channel || !context.chatId) return "Error: no session context (channel/chatId)";
-      return executeDesktopSchedule(params, await this.cron.scheduleAccess(), context, this.defaultTimezone);
+      return executeDesktopSchedule(params, await this.cron.scheduleAccess(), context);
     }
     const action = params.action ?? "list";
     if (action === "add") {
