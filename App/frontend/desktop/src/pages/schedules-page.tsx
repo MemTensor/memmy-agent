@@ -47,7 +47,7 @@ import { useTransientFeedback } from "../lib/use-transient-feedback.js";
 import { AgentFileIconTile } from "./agent-file-attachment-chip.js";
 import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { Modal } from "../components/modal.js";
-import { AgentModelSelector, engineAgentCandidates } from "../components/schedule-model-selector.js";
+import { AgentModelSelector, defaultEngineAgentPresetId, engineAgentCandidates, scheduleDraftModelAvailable } from "../components/schedule-model-selector.js";
 import { Select } from "../components/schedule-select.js";
 import { Tooltip } from "../components/tooltip.js";
 import { resizeComposerTextarea } from "../lib/composer-textarea.js";
@@ -408,6 +408,11 @@ export function SchedulesPage() {
 
     const validation = validateScheduleDraft(draft, projects.map(project => project.id), t, capabilities);
     if (validation) return setError(validation);
+    const mode = state.bootstrap?.app.userMode === "byok" ? "byok" : "account";
+    if (!scheduleDraftModelAvailable(draft, createModelWorkspace(state.modelConfig).catalog, mode)) {
+      setError(t("validationModel"));
+      return;
+    }
     const definition = scheduleDefinitionFromDraft(draft, capabilities);
     const target = editingJob ? { id: editingJob.id, expectedVersion: editingJob.version } : null;
     const fingerprint = JSON.stringify({ scheduleId: editingJob?.id ?? null, version: editingJob?.version ?? null, definition });
@@ -714,13 +719,10 @@ export function ScheduleForm(props: ScheduleFormProps) {
   const customRuleInvalid = scheduleDraftRuleError(props.draft) !== null;
   const { state } = useAppState();
   const mode = state.bootstrap?.app.userMode === "byok" ? "byok" : "account";
-  const workspace = createModelWorkspace(state.modelConfig);
-  const modelCatalog = workspace.catalog;
-  const candidates = engineAgentCandidates(modelCatalog, mode, props.draft.engineId);
-  const defaultPresetId = workspace.catalog.modelAssignments[mode].agent.default;
+  const modelCatalog = createModelWorkspace(state.modelConfig).catalog;
+  const defaultPresetId = defaultEngineAgentPresetId(modelCatalog, mode, props.draft.engineId);
   const selectedPresetId = props.draft.modelPresetId ?? defaultPresetId;
-  const selected = candidates.find(item => item.presetId === selectedPresetId);
-  const modelUnavailable = !selected?.available || Boolean(props.draft.modelPresetId && selected.model !== props.draft.model);
+  const modelUnavailable = !scheduleDraftModelAvailable(props.draft, modelCatalog, mode);
   const FormMain = props.editingJob?.system ? "fieldset" : "main";
   const pushChannelId = useId();
   const pushAllowed = Boolean(props.capabilities?.imBound);

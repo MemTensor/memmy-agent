@@ -1,10 +1,15 @@
-import type { ModelConfigView, TextModelItemView } from "@memmy/local-api-contracts";
+import {
+  resolveAssignedModel, type ModelConfigView, type TextModelItemView,
+  type RuntimeModelCatalog, type RuntimeCatalogProvider, type RuntimeCatalogPreset, type RuntimeCatalogEndpoint,
+} from "@memmy/local-api-contracts";
 import { useTranslation } from "../i18n/use-translation.js";
 import type { ModelWorkspaceMode } from "../state/model-workspace.js";
 import { createModelWorkspace, getTaskModelCandidates, resolveThinkingConfigForModel } from "../state/model-workspace.js";
 import { Tooltip } from "./tooltip.js";
 import { Select, type SelectOption } from "./schedule-select.js";
 import { AgentThinkingControl } from "./agent-thinking-control.js";
+
+import type { EnterpriseScheduleDraft } from "../pages/enterprise-schedule-model.js";
 
 const SESSION_MODEL_AUTO = "auto";
 
@@ -23,6 +28,63 @@ export function engineAgentCandidates(
     const preset = byId.get(presetId);
     return preset && preset.available && preset.capabilities.includes("agent") ? [preset] : [];
   });
+}
+
+export function defaultEngineAgentPresetId(
+  catalog: ModelConfigView | null | undefined,
+  mode: ModelWorkspaceMode,
+  engineId: string | null | undefined
+): string | null {
+  if (!catalog || !engineId) return null;
+  const bound = catalog.modelAssignments[mode].agent;
+  if (!bound?.candidates.length) return null;
+  const candidates = engineAgentCandidates(catalog, mode, engineId);
+  if (bound.default && candidates.some((preset) => preset.presetId === bound.default)) return bound.default;
+  return candidates[0]?.presetId ?? null;
+}
+
+function runtimeCatalogFromView(view: ModelConfigView): RuntimeModelCatalog {
+    const providers: Record<string, RuntimeCatalogProvider> = {};
+    const modelPresets: Record<string, RuntimeCatalogPreset> = {};
+    for (const provider of view.providers) {
+        const endpoints: Record<string, RuntimeCatalogEndpoint> = {};
+        for (const endpoint of provider.endpoints) {
+            endpoints[endpoint.endpointId] = {
+                apiBase: endpoint.apiBase,
+                protocol: endpoint.protocol,
+                ...(endpoint.apiKey ? { apiKey: endpoint.apiKey } : {})
+            };
+        }
+        providers[provider.provider] = {
+            ...(provider.apiKey ? { apiKey: provider.apiKey } : {}),
+            ...(provider.ownerAccountId ? { ownerAccountId: provider.ownerAccountId } : {}),
+            endpoints
+        };
+        for (const model of provider.models) {
+            modelPresets[model.presetId] = {
+                provider: model.provider,
+                endpoint: model.endpointId,
+                model: model.model,
+                source: model.source,
+                ...(model.ownerAccountId ? { ownerAccountId: model.ownerAccountId } : {}),
+                capabilities: model.capabilities
+            };
+        }
+    }
+    return { providers, modelPresets, modelAssignments: view.modelAssignments };
+}
+
+export function scheduleDraftModelAvailable(draft: EnterpriseScheduleDraft, catalog: ModelConfigView, mode: ModelWorkspaceMode): boolean {
+  const presetId = draft.modelPresetId ?? defaultEngineAgentPresetId(catalog, mode, draft.engineId);
+  if (!engineAgentCandidates(catalog, mode, draft.engineId).some((preset) => preset.presetId === presetId)) return false;
+  const resolved = resolveAssignedModel({
+    catalog: runtimeCatalogFromView(catalog),
+    mode,
+    activeAccountId: mode === "account" ? catalog.modelAssignments.account.ownerAccountId : null,
+    capability: "agent",
+    requestedPreset: presetId
+  });
+  return resolved.ok && (!draft.modelPresetId || resolved.context.model === draft.model);
 }
 
 export interface AgentModelSelectorProps {

@@ -7,10 +7,12 @@ import type { AppClients } from "../../api/client-types.js";
 import { ApiClientsContext, AppProviders } from "../../app/providers.js";
 import { useAppState, type AppStateContextValue } from "../../state/app-state.js";
 import { appActions } from "../../state/app-actions.js";
-import { assignCatalogPreset, createModelWorkspace, upsertByokPreset } from "../../state/model-workspace.js";
+import { assignCatalogPreset, createModelWorkspace, setTaskModelCandidates, upsertByokPreset } from "../../state/model-workspace.js";
 import { mockBootstrap } from "./fixtures/bootstrap.js";
 import { ENTERPRISE_SCHEDULE_TEMPLATES } from "../enterprise-schedule-model.js";
 import { zhCNScheduleMessages } from "../../i18n/schedule-messages.js";
+import { scheduleDraftModelAvailable } from "../../components/schedule-model-selector.js";
+import { emptyEnterpriseScheduleDraft } from "../enterprise-schedule-model.js";
 import { SchedulesPage } from "../schedules-page.js";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -151,6 +153,34 @@ it("requires an available default model and keeps the three enterprise controls 
   expect(document.querySelector(".schedule-agent-picker")).toBeNull();
   await configureModel();
   expect(saveButton().disabled).toBe(false);
+});
+
+it("keeps an unavailable manual model visible until the user selects an offered model", async () => {
+  await configureModel();
+  const initial = createModelWorkspace(app.state.modelConfig);
+  const alternate = upsertByokPreset(initial, {
+    presetId: "alternate", provider: "openai", endpoint: "https://model.example.test/v1",
+    protocol: "openai-chat-completions", model: "sales-alternate", capabilities: ["agent"],
+  });
+  const workspace = setTaskModelCandidates(alternate.workspace, "byok", ["test-chat", alternate.presetId]);
+  const draft = { ...emptyEnterpriseScheduleDraft({ engineId: "memmy", instanceId: "memmy" }),
+    modelPresetId: alternate.presetId, model: "sales-alternate" };
+  expect(scheduleDraftModelAvailable(draft, workspace.catalog, "byok")).toBe(true);
+  expect(scheduleDraftModelAvailable({ ...draft, model: "withdrawn" }, workspace.catalog, "byok")).toBe(false);
+  act(() => app.dispatch(appActions.modelConfigUpdated({ catalog: workspace.catalog })));
+  clickText("添加定时任务");
+  const trigger = () => document.querySelector<HTMLButtonElement>(".agent-model-selector__button")!;
+  act(() => trigger().click());
+  expect([...document.querySelectorAll(".agent-model-selector__menu [role=option]")].map(item => item.textContent))
+    .toEqual(["test-model", "sales-alternate"]);
+  clickText("sales-alternate", ".agent-model-selector__menu button");
+  act(() => app.dispatch(appActions.modelConfigUpdated({ catalog: initial.catalog })));
+  expect(trigger().disabled).toBe(false);
+  expect(document.querySelector(".agent-model-selector")?.getAttribute("title")).toContain("当前模型或连接已失效");
+  expect(document.body.textContent).toContain(zhCNScheduleMessages.validationModel);
+  act(() => trigger().click());
+  clickText("test-model", ".agent-model-selector__menu button");
+  expect(document.body.textContent).not.toContain(zhCNScheduleMessages.validationModel);
 });
 
 it("shows partial stop failures while retaining the ended job", async () => {
