@@ -3,10 +3,10 @@ import { useImOffice } from "../use-im-office.js";
 import { useImOfficeTranslation } from "../i18n/im-office-messages.js";
 import { useImConnectionsTranslation } from "../i18n/im-connections-messages.js";
 import { ImOfficePanel } from "./im-office-panel.js";
-import type { ImOfficeClient } from "../api/im-office-client.js";
+import { channelOfficeClient } from "../api/im-office-client.js";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { ChannelProvider, ConnectChannelInput, ConnectChannelResponse, OfficeProvider, OfficeIntegrationStartOptions } from "@memmy/local-api-contracts";
+import type { ChannelProvider, ConnectChannelInput, ConnectChannelResponse } from "@memmy/local-api-contracts";
 import type { ChannelsClient } from "../api/channels-client.js";
 import { TOOL_CONNECTION_CANCELLED_ERROR_CODE, type IntegrationConnection } from "../../../integrations/connection-state.js";
 import { IntegrationLogoBadge, type IntegrationMeta } from "../../../integrations/integration-meta.js";
@@ -131,19 +131,7 @@ export function ConnectChannelModal(props: ConnectChannelModalProps) {
   const provider = toChannelProvider(props.channel?.slug);
   const autoQrProvider = provider === "dingtalk" || provider === "wecom";
   const { t: officeT } = useImOfficeTranslation();
-  const officeClient = useMemo<ImOfficeClient>(() => {
-    const run = (officeProvider: OfficeProvider, action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions) => {
-      const office = officeProvider === "wecom" ? props.client.wecomOffice : officeProvider === "dingtalk" ? props.client.dingtalkOffice : undefined;
-      if (!office) return Promise.reject(new Error("officeUnavailable"));
-      return office(action, options);
-    };
-    return {
-      getState: (provider) => run(provider, "state"),
-      start: (provider, options) => run(provider, "start", options),
-      cancel: (provider) => run(provider, "cancel"),
-      disable: (provider) => run(provider, "disable"),
-    };
-  }, [props.client]);
+  const officeClient = useMemo(() => channelOfficeClient(props.client), [props.client]);
   const office = useImOffice(props.open ? provider : null, officeClient);
   const [officeSelected, setOfficeSelected] = useState(true);
   const autoStartOffice = useRef(false);

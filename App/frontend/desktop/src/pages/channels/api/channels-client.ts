@@ -18,6 +18,7 @@ import {
 import { requestJson } from "../../../api/http.js";
 
 export interface ChannelsClient {
+  feishuOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
   wecomOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
   dingtalkOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
   listDefinitions(): Promise<ChannelDefinitionsResponse>;
@@ -48,6 +49,10 @@ export const channelEndpointPaths = {
 export function createHttpChannelsClient(config: RuntimeConfig): ChannelsClient {
   let qrCancellation: Promise<void> | undefined;
   return {
+    async feishuOffice(action, options) {
+      return requestJson({ config, path: `/api/v1/channels/feishu/office/${action}`, schema: OfficeIntegrationStateSchema,
+        init: { method: "POST" }, body: options ?? {} });
+    },
     async wecomOffice(action, options) {
       return requestJson({ config, path: `/api/v1/channels/wecom/office/${action}`, schema: OfficeIntegrationStateSchema,
         init: { method: "POST" }, body: options ?? {} });
