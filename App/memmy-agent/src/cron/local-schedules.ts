@@ -46,6 +46,7 @@ export class LocalScheduleController {
   readonly #recover?: LocalScheduleOptions["recover"];
   readonly #refresh?: LocalScheduleOptions["refresh"];
   readonly #books = new Map<string, ScheduleCatalog>();
+  readonly #restore = new Map<string, Set<string>>();
   #queue: Promise<void> = Promise.resolve();
   #cancelTimer: (() => void) | null = null;
   #timerGeneration = 0;
@@ -99,41 +100,49 @@ export class LocalScheduleController {
       this.#write(key, next.getState());
       this.#books.set(key, next);
     }
-    const completions = await this.#run(identity, async book => {
-      const state = book.getState();
-      for (const run of state.runs) {
-        if (run.status !== "running" || !run.sessionKey) continue;
-        const link = state.links.find(row => row.runId === run.id);
-        if (!link) continue;
-        book.observeTurn(this.#recover?.(run.sessionKey, link.turnId) ?? {
-          ...link, phase: "interrupted", summary: "The desktop was restarted before the task finished."
-        });
-      }
-      // A restored completion can notify the desktop, never re-send an old IM.
-      for (const request of book.takeDeliveries()) book.settleDelivery(request.runId, "Interrupted by restart.");
-      for (const run of state.runs) {
-        if (run.status === "completed" && run.deliveryStatus === "pending") book.settleDelivery(run.id, "Interrupted by restart.");
-      }
-      if (this.#canRun(identity)) await book.tick();
-      return completedRuns(book.getState(), new Set());
-    });
-    await this.#announce(identity, completions);
+    const running = this.#open(key).getState().runs.filter(run => run.status === "running");
+    this.#restore.set(key, new Set(running.map(run => run.id)));
+    await this.wake();
   }
 
   async observe(identity: ScheduleIdentity, observation: ScheduleTurnObservation): Promise<void> {
-    const { deliveries, completions } = await this.#run(identity, async book => {
-      if (!book.observeTurn(observation)) return { deliveries: [], completions: [] };
-      const state = book.getState();
-      const link = state.links.find(item => item.sessionId === observation.sessionId && item.turnId === observation.turnId);
-      const completions = link ? completedRuns(state, new Set([link.runId])).filter(row => row.runId === link.runId) : [];
-      return { deliveries: book.takeDeliveries(), completions };
+    await this.#reconcile(identity, observation);
+  }
+
+  async #reconcile(identity: ScheduleIdentity, observation?: ScheduleTurnObservation): Promise<void> {
+    const { deliveries, completions } = await this.#run(identity, async (book) => {
+      const newlyCompleted = new Set<string>();
+      if (observation && book.observeTurn(observation) && observation.phase === "stop") {
+        const link = book.getState().links.find(item => item.sessionId === observation.sessionId && item.turnId === observation.turnId);
+        if (link) newlyCompleted.add(link.runId);
+      }
+      // The gateway persists transcripts separately. Only runs present at bind
+      // can be restored, never a dispatch started after the engine became ready.
+      const key = accountDirectory(identity);
+      const pending = this.#restore.get(key);
+      if (pending && this.#canRun(identity)) {
+        const state = book.getState();
+        for (const run of state.runs) {
+          if (!pending.has(run.id) || run.status !== "running" || !run.sessionKey) continue;
+          const link = state.links.find(row => row.runId === run.id);
+          if (!link) continue;
+          const restored = this.#recover?.(run.sessionKey, link.turnId);
+          if (restored && restored.sessionId === link.sessionId && restored.turnId === link.turnId) {
+            book.observeTurn(restored);
+          } else {
+            book.observeTurn({ ...link, phase: "interrupted", summary: "The desktop was restarted before the task finished." });
+          }
+        }
+        this.#restore.delete(key);
+      }
+      // Readiness and restored turns arrive independently of the timer. A due
+      // job waits here instead of consuming a failed run during engine startup.
+      if (this.#canRun(identity)) await book.tick();
+      return { deliveries: book.takeDeliveries(), completions: completedRuns(book.getState(), newlyCompleted) };
     });
     await this.#announce(identity, completions);
     for (const request of deliveries) {
-      if (this.#active !== identity) {
-        await this.#run(identity, book => book.settleDelivery(request.runId, "The account has changed."));
-        continue;
-      }
+      if (!this.#active || accountDirectory(this.#active) !== accountDirectory(identity)) return;
       let error: string | null = null;
       try {
         if (!this.#deliver) throw new Error("The IM push service is unavailable.");
@@ -268,7 +277,7 @@ export class LocalScheduleController {
     const identity = this.#active;
     if (!identity) return Promise.resolve();
     this.#clearTimer();
-    return this.#run(identity, async book => { if (this.#canRun(identity)) await book.tick(); });
+    return this.#reconcile(identity);
   }
 
   #canRun(identity: ScheduleIdentity): boolean {
