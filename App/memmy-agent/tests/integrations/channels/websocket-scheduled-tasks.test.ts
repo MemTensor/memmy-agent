@@ -301,6 +301,19 @@ describe("scheduled task management", () => {
     await request(save(ended), 422);
   });
 
+  it("offers only connected, running IM targets and preserves their display names and order", async () => {
+    channel.channelAdmin = { status: async () => ({ connections: [
+      { status: "connected", running: false, provider: "telegram", displayName: "Stopped" },
+      { status: "connected", running: true, provider: "wechat", displayName: "WeChat" },
+      { status: "starting", running: true, provider: "discord", displayName: "Starting" },
+      { status: "connected", running: true, provider: "feishu", displayName: "Feishu" },
+    ] }) } as any;
+    expect(await snapshot()).toMatchObject({ capabilities: {
+      imBound: true, imChannel: null, imRecipientLabel: null,
+      imTargets: [{ channel: "wechat", recipientLabel: "WeChat" }, { channel: "feishu", recipientLabel: "Feishu" }],
+    } });
+  });
+
   function connectTelegram() {
     const manager = new ChannelManager({}, bus, { sessionManager: sessions, imAccountId: () => "local-user" });
     const telegram = new BaseChannel("telegram", { allowFrom: ["*"] }, bus);
@@ -308,7 +321,7 @@ describe("scheduled task management", () => {
     const send = vi.spyOn(telegram, "send").mockResolvedValue(undefined);
     manager.register(telegram);
     channel.sessionDeletionServices!.pushSchedule = (provider, text) => manager.pushScheduleResult(provider, text);
-    channel.channelAdmin = { status: async () => ({ connections: [{ status: "connected", provider: "telegram", displayName: "Bot" }] }) } as any;
+    channel.channelAdmin = { status: async () => ({ connections: [{ status: "connected", running: true, provider: "telegram", displayName: "Bot" }] }) } as any;
     return { telegram, send };
   }
 
@@ -345,7 +358,7 @@ describe("scheduled task management", () => {
   it("delivers only after completion and never follows a disabled legacy IM route", async () => {
     const push = vi.fn(async () => "delivered" as const);
     channel.sessionDeletionServices!.pushSchedule = push;
-    channel.channelAdmin = { status: async () => ({ connections: [{ status: "connected", provider: "telegram", displayName: "Bot" }] }) } as any;
+    channel.channelAdmin = { status: async () => ({ connections: [{ status: "connected", running: true, provider: "telegram", displayName: "Bot" }] }) } as any;
     cron.addJob({ name: "IM", message: "task", channel: "telegram", to: "private", deliver: true,
       schedule: new CronSchedule({ kind: "every", everyMs: 60000 }) });
     const [legacy] = await request();

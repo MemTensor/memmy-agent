@@ -1035,8 +1035,9 @@ export class WebSocketChannel extends BaseChannel {
         isReady: identity => identity === account() && cron.running && this.isRuntimeReady(),
         refresh: async () => {
           const status = await this.channelAdmin?.status().catch(() => null);
-          return (status?.connections ?? []).flatMap(({ status, provider, displayName }) =>
-            status === "connected" && provider && displayName ? [{ channel: String(provider), recipientLabel: String(displayName) }] : []);
+          return (status?.connections ?? [])
+            .filter(item => item.status === "connected" && item.running)
+            .map(item => ({ channel: item.provider, recipientLabel: item.displayName }));
         },
         validate: binding => { this.scheduleModel(binding); },
         executor: {
