@@ -11,6 +11,7 @@ export function AgentSourceScanReconciler() {
   const { state, dispatch } = useAppState();
   const { clients } = useApiClients();
   const { memoryServiceRestarting, memoryDataClearing, scanStateSyncGeneration, scanStateSyncReason, scanStateSyncRequired } = state.agentSources;
+  const clearRevision = scanStateSyncReason === "clear" ? state.agentSources.sourcesRevision : undefined;
 
   useEffect(() => {
     if (!clients || !scanStateSyncRequired || !scanStateSyncReason || memoryServiceRestarting || memoryDataClearing) return undefined;
@@ -41,7 +42,7 @@ export function AgentSourceScanReconciler() {
         dispatch(appActions.agentSourceScanAvailability(status.unavailable ?? null));
         if (status.unavailable) return;
         const sources = scanStateSyncReason === "clear"
-          ? await raceWithAbort(clients.agentSources.listSources())
+          ? await raceWithAbort(clients.agentSources.listSources({ signal: controller.signal, requireMemory: true }))
           : undefined;
         if (!active || controller.signal.aborted) return;
         dispatch(appActions.agentSourceScanStateSynchronized(scanStateSyncGeneration, status, sources));
@@ -62,7 +63,7 @@ export function AgentSourceScanReconciler() {
       window.clearInterval(interval);
       inFlight?.abort();
     };
-  }, [clients, dispatch, memoryDataClearing, memoryServiceRestarting, scanStateSyncGeneration, scanStateSyncReason, scanStateSyncRequired]);
+  }, [clients, dispatch, memoryDataClearing, memoryServiceRestarting, scanStateSyncGeneration, scanStateSyncReason, scanStateSyncRequired, clearRevision]);
 
   return null;
 }

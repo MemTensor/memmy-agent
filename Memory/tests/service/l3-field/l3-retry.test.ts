@@ -158,6 +158,45 @@ describe("L3 retries through the job queue", () => {
     expect(repos.l3Field.getBatch(first!.batch_id)!.status).toBe("applied");
   });
 
+  it("never replays an uncertain L3 call on startup or a bulk retry", async () => {
+    const complete = vi.fn<LlmClient["complete"]>(async () => { throw new Error("CREDIT_CALL_UNCERTAIN"); });
+    const { service, repos, freeze, unitJobs } = setup(complete);
+    await freeze("uncertain");
+    await service.runWorkerOnce(50);
+    const { id, batch_id } = unitJobs()[0]!;
+    const before = repos.runtime.getJob(id);
+    expect(before).toMatchObject({ status: "dead_letter", blockedReason: "credit_uncertain" });
+    complete.mockClear();
+    for (let restart = 0; restart < 2; restart++) {
+      service.reconcileWorkerStartup();
+      expect(service.retryFailedL3Batches({
+        requestId: "9353298b-4d3d-46f0-9178-27c27e81543e", adapterId: "codex-memory", source: "codex",
+        namespace: { source: "codex", profileId: "default", sessionKey: "x", userId: "u1" }
+      }).requeued).toBe(0);
+      await service.runWorkerOnce(50);
+    }
+    expect(complete).not.toHaveBeenCalled();
+    expect(repos.runtime.getJob(id)).toEqual(before);
+    expect(repos.l3Field.getBatch(batch_id)?.status).toBe("failed");
+  });
+
+  it("skips a whole page of legacy uncertain jobs before limiting normal L3 retries", () => {
+    const { repos } = setup(vi.fn());
+    const errors = ["平台调用结果待核实", "HTTP 502 扣费状态不确定", "credit_call_uncertain", "积分不足 CREDIT_CALL_UNCERTAIN"];
+    for (let i = 0; i < 35; i++) {
+      const batch = repos.l3Field.freezeUnitBatch({ userId: "u", machineId: MACHINE_ID, sessionId: "s", trigger: "close",
+        startTraceSeq: i, endTraceSeq: i, l1MemoryIds: [], rawTurnIds: [] });
+      repos.l3Field.setBatchStatus(batch.id, i === 34 ? "applied" : "failed");
+      repos.runtime.enqueueJob(job({ id: String(i), status: "dead_letter", scopeKey: batch.machineUnitKey,
+        scopeSeq: batch.scopeSeq, payload: { batchId: batch.id }, lastError: i < 32 ? errors[i % 4] : undefined }));
+    }
+    repos.db.prepare("UPDATE evolution_jobs SET blocked_reason='credit_uncertain' WHERE id='32'").run();
+    const before = repos.runtime.getJob("0");
+    expect(repos.l3Field.requeueDeadLetterBatchesOnce(undefined, 32)).toEqual(["33"]);
+    expect(repos.l3Field.requeueDeadLetterBatches("u")).toEqual([]);
+    expect(repos.runtime.getJob("0")).toEqual(before);
+  });
+
   it("gives a dead-lettered batch one automatic rerun when the worker starts, and only one", async () => {
     let failing = true;
     const complete = vi.fn<LlmClient["complete"]>(async () => {

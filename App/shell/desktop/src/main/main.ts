@@ -1555,6 +1555,8 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
   memoryServiceControl = memoryControl;
   const desktopInstallFingerprint = app.isPackaged ? await resolveDesktopInstallFingerprint() : undefined;
   const desktopVersion = resolveDesktopAppVersion();
+  // A long outage can produce many retries. Record each interruption kind once per launch.
+  const reportedMemoryReads = new Set<string>();
   localBackend = await createLocalBackend({
     desktopVersion: desktopVersion === process.versions.electron ? undefined : desktopVersion,
     // databasePath: the desktop-side local SQLite database path.
@@ -1574,6 +1576,12 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
       ?? (app.isPackaged ? join(process.resourcesPath, "bundled-plugins") : undefined),
     memoryBaseUrl: memoryControl.baseUrl,
     memoryReady: services?.memory.ready,
+    onMemoryReadInterrupted(event) {
+      const key = `${event.operation}:${event.reason}`;
+      if (reportedMemoryReads.has(key)) return;
+      reportedMemoryReads.add(key);
+      void writePackagedStartupLog(`boot:memory-read:${JSON.stringify(event)}`);
+    },
     agentGatewayReady: services?.agentGatewayReady,
     personalToolsChanged: () => services?.syncPersonalTools() ?? Promise.resolve(),
     skipAgentMcpReload: Boolean(services),

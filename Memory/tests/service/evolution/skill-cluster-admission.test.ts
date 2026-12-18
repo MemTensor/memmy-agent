@@ -49,7 +49,7 @@ function harness() {
       embedding: roles.includes("embedding"), run: operation => operation() };
   };
   const runner = new WorkerRunner({ repos, concurrency: controller, prepareExecution: prepare,
-    scheduling: { algorithm: "wrr" }, schedulingShadow: { enabled: false }, embedder: createCapturingEmbedder([]),
+    scheduling: { algorithm: "wrr" }, embedder: createCapturingEmbedder([]),
     capture: { embedAfterCapture: true }, embeddingRetryWorkerId: "cluster-review",
     memoryAddEnabled: () => true, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
     memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }), memoryBudgetNextWakeAtMs: () => Date.now(),

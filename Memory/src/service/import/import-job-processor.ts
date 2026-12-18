@@ -24,6 +24,7 @@ import { turnJudgeJobFlags } from "../evolution/turn-judge.js";
 import { hasObservationInterruptionRecovery, isComputerHistoryObservation, isLegacyObservationAbort, isObservationMemory, observationJobPayload,
   observationMemoryState, OBSERVATION_MEMORY_SCHEMA_VERSION } from "../observation-memory-state.js";
 import { externalSkillJobPayload } from "../evidence/history-skill-policy.js";
+import { creditFailure } from "../../model/credit-failure.js";
 import { canRetryMemoryProcessing, isManualRecoveryCandidate, processingWithRetryAction } from "./processing-retry-policy.js";
 import { importedSkillInfoFields, importedSkillInternalFields, isImportedSkillObservation, skillInternalFields, type ImportedSkillMemoryAddOptions } from "./memory-import-pipeline.js";
 
@@ -142,7 +143,7 @@ export interface ImportJobProcessorDeps {
   runtime: {
     appendChange(change: Record<string, unknown>): number;
     getJob(id: string): EvolutionJobRecord | undefined;
-    latestJobForTarget(targetMemoryId: string, jobType: JobType): { payload: Record<string, unknown> } | undefined;
+    latestJobForTarget(targetMemoryId: string, jobType: JobType): EvolutionJobRecord | undefined;
   };
 }
 
@@ -447,10 +448,15 @@ export class ImportJobProcessor {
       const latest = d.processing.get(memoryId);
       if (!latest || !canRetryMemoryProcessing(memory, latest)) return latest ? { accepted: false, processing: latest } : undefined;
       const summaryJobType = summaryProcessingJobType(memory);
+      // A rescan or manual retry can arrive before startup has classified the
+      // old failure. The job may be the only record carrying the credit error.
+      const previous = latest.stage === "summary" ? d.runtime.latestJobForTarget(memory.id, summaryJobType) : undefined;
+      if (previous?.status === "dead_letter" && (previous.blockedReason === "credit_uncertain"
+          || creditFailure(previous.blockedReason, previous.lastError))) return { accepted: false, processing: latest };
       const job = d.enqueueJob({ jobType: latest.stage === "summary" ? summaryJobType : "embedding", userId: memory.userId,
         sessionId: memory.sessionId, targetMemoryId: memory.id, payload: { source: "memory.processing.manual_retry", previousErrorCode: latest.errorCode ?? undefined, ...observationJobPayload(memory), ...externalSkillJobPayload(memory),
           ...(latest.stage === "summary" && summaryJobType === "trace_summary"
-            ? turnJudgeJobFlags(d.runtime.latestJobForTarget(memory.id, "trace_summary")?.payload)
+            ? turnJudgeJobFlags(previous?.payload)
             : {}) },
         maxAttempts: latest.stage === "summary" ? 3 : 6, createdAt: at });
       const processing = d.processing.save({ ...latest, state: latest.stage === "summary" ? "summary_pending" : "embedding_pending", activeJobId: job.id,
@@ -468,10 +474,17 @@ export class ImportJobProcessor {
     for (const failed of d.processing.listByStates(["failed"], limit)) {
       // Configuration blocks resume via the worker's configuration fingerprint
       // change or an explicit manual retry, never on every service restart.
-      if (!failed.stage || failed.retryAction === "none") continue;
+      if (!failed.stage || failed.retryAction === "none" || creditFailure(failed.errorCode, failed.errorMessage)) continue;
       if (failed.activeJobId && d.runtime.getJob(failed.activeJobId)?.blockedReason === "configuration") continue;
       const memory = d.memories.get(failed.memoryId);
       if (!memory) continue;
+      if (failed.stage === "summary") {
+        const previous = d.runtime.latestJobForTarget(failed.memoryId, summaryProcessingJobType(memory));
+        // Preserve normal capture recovery. A restart must not grant each
+        // failed Computer History generation an unlimited model retry budget.
+        if (previous?.status === "dead_letter" && (previous.blockedReason === "credit_uncertain" || creditFailure(previous.blockedReason, previous.lastError)
+            || (previous.jobType === "observation_extract" && previous.payload.source === "memory.processing.lifecycle_retry"))) continue;
+      }
       if (isComputerHistoryObservation(memory) && observationMemoryState(memory)?.schema_version === OBSERVATION_MEMORY_SCHEMA_VERSION
         && observationMemoryState(memory)?.status === "pending"
         && (hasObservationInterruptionRecovery(memory) || isLegacyObservationAbort(failed.errorMessage))) continue;

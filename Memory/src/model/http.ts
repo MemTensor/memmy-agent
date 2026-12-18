@@ -1,3 +1,4 @@
+import { creditFailure } from "./credit-failure.js";
 import { interactiveModelSignal, isBackgroundModelRequest } from "./request-scope.js";
 import { ModelExecutionInterruptedError, modelExecutionContinuity } from "./execution-continuity.js";
 import { creditCheckpoint } from "./credit-checkpoint.js";
@@ -42,12 +43,21 @@ export class ModelHttpError extends Error {
 }
 
 /** Credit failures must reach the job owner before any retry or fallback model call. */
+export function modelCreditFailure(error: unknown) {
+  if (!(error instanceof ModelHttpError)) return error instanceof Error ? creditFailure(undefined, error.message) : undefined;
+  const code = error.errorCode?.toUpperCase();
+  // A generic account envelope may hide the real business code. An explicit
+  // unrelated provider error must not be reclassified from arbitrary prose.
+  const generic = !code || code === "40000" || code === "INVALID_MODEL_REQUEST" || error.errorCategory === "invalid_model_request";
+  return creditFailure(code, generic ? [error.message, error.detail].join(" ") : undefined);
+}
+
 export function isCreditModelError(error: unknown): boolean {
-  const codes = ["CREDIT_INSUFFICIENT", "CREDIT_BALANCE_RESERVED", "CREDIT_CALL_UNCERTAIN", "40308", "40309"];
+  if (modelCreditFailure(error)) return true;
   if (error instanceof ModelHttpError && error.errorCode !== undefined) {
-    return codes.includes(error.errorCode.toUpperCase());
+    return error.errorCode === "40308" || error.errorCode === "40309";
   }
-  return error instanceof Error && /\b(?:CREDIT_INSUFFICIENT|CREDIT_BALANCE_RESERVED|CREDIT_CALL_UNCERTAIN|40308|40309)\b/i.test(error.message);
+  return error instanceof Error && /\b(?:40308|40309)\b/.test(error.message);
 }
 
 export async function postJsonWithRetry<T>(

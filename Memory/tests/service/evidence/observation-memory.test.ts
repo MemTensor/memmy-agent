@@ -437,6 +437,189 @@ describe("History meaningful-memory processing", () => {
     expect(calls).toEqual([false, true]);
   });
 
+  it.each([true, false])("requires the current generation's stored result before trusting success (saved %s)", async saved => {
+    const generate = vi.fn(semantic);
+    const { service, db } = createTestService({ llm: model(generate) });
+    const repos = new Repositories(db.db);
+    const { id } = service.syncExternalEvidence(evidence);
+    const old = repos.runtime.latestJobForTarget(id, "observation_extract")!;
+    if (saved) await runWorkerRounds(service, 3);
+    else db.db.prepare("UPDATE evolution_jobs SET status='succeeded' WHERE id=?").run(old.id);
+    const before = repos.memories.get(id)!;
+    db.db.prepare("UPDATE memory_processing_state SET state='summary_pending',stage='summary',active_job_id=? WHERE memory_id=?")
+      .run(old.id, id);
+    service.reconcileWorkerStartup();
+    service.reconcileWorkerStartup();
+    await service.runWorkerOnce(10);
+    expect(generate).toHaveBeenCalledTimes(saved ? 1 : 0);
+    expect(repos.memories.get(id)?.memoryValue).toBe(before.memoryValue);
+    expect(repos.runtime.latestJobForTarget(id, "observation_extract")?.id).toBe(old.id);
+    if (saved) expect(["ready", "ready_text_only"]).toContain(repos.processing.get(id)?.state);
+    else expect(repos.processing.get(id)).toMatchObject({ state: "failed", errorCode: "missing_observation_result" });
+  });
+
+  it("can stop between credit recovery pages and resume without duplicating a delivery", () => {
+    const generate = vi.fn(semantic);
+    const { service, db } = createTestService({ llm: model(generate) });
+    const repos = new Repositories(db.db);
+    const ids = db.db.transaction(() => Array.from({ length: 33 }, (_, index) => {
+      const { id } = service.syncExternalEvidence({ ...evidence, sourceRecordId: `history-${index}` });
+      const job = repos.runtime.latestJobForTarget(id, "observation_extract")!;
+      db.db.prepare("UPDATE evolution_jobs SET status='dead_letter', last_error='积分不足' WHERE id=?").run(job.id);
+      repos.processing.update(id, { state: "failed", stage: "summary", activeJobId: null, errorCode: "invalid_model_request",
+        errorMessage: "积分不足", retryAction: "none", updatedAt: new Date().toISOString() }, ["summary_pending"]);
+      return id;
+    }))();
+    const first = service["workerRunner"]["deps"].recoverDependencies!(new Date().toISOString());
+    expect(first.next().done).toBe(false);
+    first.return(undefined);
+    expect(repos.runtime.creditPausedJobs()).toHaveLength(32);
+    expect(db.db.inTransaction).toBe(false);
+    service.reconcileWorkerStartup();
+    service.reconcileWorkerStartup();
+    const paused = repos.runtime.creditPausedJobs();
+    expect(paused).toHaveLength(ids.length);
+    expect(new Set(paused.map(job => job.targetMemoryId))).toEqual(new Set(ids));
+    expect(new Set(paused.map(job => job.payload.previousJobId)).size).toBe(ids.length);
+    expect([...repos.processing.startupRepairIds(100)].filter(Boolean)).toEqual([]);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it.each(["积分不足", "积分暂被其他调用占用，请稍后重试", "CREDIT_CALL_UNCERTAIN", "bad request"])(
+    "restores only a verified credit hold once and keeps the original failure (%s)", async message => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const generate = vi.fn(semantic);
+      const { service, db } = createTestService({ llm: model(generate) });
+      const repos = new Repositories(db.db);
+      const row = service.syncExternalEvidence(evidence);
+      const old = repos.runtime.latestJobForTarget(row.id, "observation_extract")!;
+      db.db.prepare("UPDATE evolution_jobs SET status='dead_letter',last_error=? WHERE id=?").run(message, old.id);
+      repos.processing.update(row.id, { state: "failed", stage: "summary", activeJobId: null, errorCode: "invalid_model_request",
+        errorMessage: message, retryAction: "none", updatedAt: new Date().toISOString() }, ["summary_pending"]);
+      service.reconcileWorkerStartup();
+      service.reconcileWorkerStartup();
+      const successor = repos.runtime.getPendingJob(row.id, "observation_extract");
+      expect(repos.runtime.getJob(old.id)).toMatchObject({ status: "dead_letter", lastError: message });
+      expect(repos.memories.get(row.id)?.memoryValue).toBe(evidence.content);
+      if (!message.startsWith("积分")) {
+        expect(successor).toBeUndefined();
+        if (message === "CREDIT_CALL_UNCERTAIN") expect(() => service.retryMemoryProcessing(row.id)).toThrow();
+        return;
+      }
+      expect(successor?.payload.previousJobId).toBe(old.id);
+      const runner = (service as any).workerRunner;
+      runner.deps.canResumeCredits = async () => false;
+      if (message === "积分不足") expect(successor?.payload.creditState).toBe("PAUSED_CREDIT");
+      else expect(successor?.availableAt).toBe(new Date(Date.now() + 30_000).toISOString());
+      await service.runWorkerOnce(5);
+      expect(generate).not.toHaveBeenCalled();
+      runner.deps.canResumeCredits = async () => true;
+      vi.setSystemTime(Date.now() + 31_000);
+      await runWorkerRounds(service, 2);
+      service.reconcileWorkerStartup();
+      await service.runWorkerOnce(5);
+      expect(generate).toHaveBeenCalledTimes(1);
+      expect(observationMemoryState(repos.memories.get(row.id)!)?.status).toBe("processed");
+    });
+
+  it("parks a six-parent rollup on terminal failure, coalesces notifications and wakes exactly once", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const aggregates: Input[] = [];
+    let fail = true;
+    const { service, db } = createTestService({ llm: model(input => {
+      if (input.aggregate) aggregates.push(input);
+      else if (fail && input.sources[0]?.content.includes("blocked")) throw new Error("CREDIT_CALL_UNCERTAIN");
+      return semantic(input);
+    }) });
+    const repos = new Repositories(db.db);
+    const sources = Array.from({ length: 6 }, (_, i) => ({ ...evidence, sourceRecordId: `source-${i}`,
+      content: evidence.content + (i === 5 ? " blocked" : "") }));
+    const parents = sources.map(source => service.syncExternalEvidence(source));
+    const child = service.syncExternalEvidence({ ...evidence, sourceRecordId: "window-6h-summary",
+      content: "Six hours of activity.", parentSourceRecordIds: sources.map(source => source.sourceRecordId) });
+    const childJob = () => repos.runtime.latestJobForTarget(child.id, "observation_extract")!;
+    const initial = childJob();
+    expect(initial.blockedReason).toBe("dependency");
+    await runWorkerRounds(service, 3);
+    expect(childJob()).toMatchObject({ id: initial.id, blockedReason: "dependency_failed", leaseCount: 0 });
+    const failed = parents[5]!.id;
+    expect(repos.processing.get(failed)).toMatchObject({ state: "failed", errorCode: "CREDIT_CALL_UNCERTAIN" });
+    for (let i = 0; i < 3; i++) {
+      vi.setSystemTime(Date.now() + 60_000);
+      service.reconcileWorkerStartup();
+      await service.runWorkerOnce(10);
+    }
+    expect(childJob()).toMatchObject({ id: initial.id, leaseCount: 0 });
+    expect(aggregates).toEqual([]);
+    expect(() => service.retryMemoryProcessing(failed)).toThrow();
+    expect(repos.memories.get(failed)?.memoryValue).toBe(sources[5]!.content);
+    // Corrected evidence is an explicit new generation, never a replay of the uncertain call.
+    fail = false;
+    for (const source of sources) service.syncExternalEvidence({ ...source, content: source.content + " updated",
+      revision: "2026-10-09T11:00:00.000Z" });
+    expect(childJob().id).toBe(initial.id);
+    const generation = observationMemoryState(repos.memories.get(child.id)!)?.generation;
+    expect(generation).not.toBe(initial.payload.observationGeneration);
+    expect(childJob().payload.observationGeneration).toBe(generation);
+    expect(childJob().dedupeKey).toBe(`observation_extract:${child.id}:${generation}`);
+    expect(db.db.prepare("SELECT count(*) AS n FROM evolution_jobs WHERE target_memory_id=? AND job_type='observation_extract'").get(child.id)).toEqual({ n: 1 });
+    await runWorkerRounds(service, 5);
+    service.reconcileWorkerStartup();
+    await runWorkerRounds(service, 2);
+    expect(aggregates).toHaveLength(1);
+    expect(aggregates[0]!.sources).toHaveLength(7);
+    expect(childJob()).toMatchObject({ id: initial.id, status: "succeeded", leaseCount: 1 });
+    expect(observationMemoryState(repos.memories.get(child.id)!)?.status).toBe("processed");
+  });
+
+  it("parks a legacy runnable claim without a timer or attempt when its parent is missing", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const generate = vi.fn(semantic);
+    const { service, db } = createTestService({ llm: model(generate) });
+    const repos = new Repositories(db.db);
+    const { id } = service.syncExternalEvidence({ ...evidence, sourceRecordId: "old-polling-window",
+      parentSourceRecordIds: ["not-uploaded"] });
+    const job = repos.runtime.latestJobForTarget(id, "observation_extract")!;
+    db.db.prepare(`UPDATE evolution_jobs SET blocked_reason=NULL, lease_count=35803,
+      payload_json=json_set(payload_json,'$.runAfter',?) WHERE id=?`).run(new Date().toISOString(), job.id);
+    const run = () => service.runWorkerOnce(1, { targetMemoryIds: [id] });
+    expect((await run()).leased).toBe(1);
+    expect(repos.runtime.getJob(job.id)).toMatchObject({ status: "queued", blockedReason: "dependency",
+      attempts: 0, failureCount: 0, leaseCount: 35804 });
+    expect(repos.runtime.getJob(job.id)!.payload.runAfter).toBeUndefined();
+    for (let i = 0; i < 4; i++) {
+      vi.setSystemTime(Date.now() + 30_001);
+      expect((await run()).leased).toBe(0);
+    }
+    expect(repos.runtime.getJob(job.id)?.leaseCount).toBe(35804);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("repairs missed wakeups on restart, retiring obsolete generations without losing their diagnostics", async () => {
+    const { service, db } = createTestService({ llm: model() });
+    const repos = new Repositories(db.db);
+    const child = service.syncExternalEvidence({ ...evidence, sourceRecordId: "window-6h-summary",
+      parentSourceRecordIds: [evidence.sourceRecordId] });
+    const current = repos.runtime.latestJobForTarget(child.id, "observation_extract")!;
+    expect(current.blockedReason).toBe("dependency");
+    expect((await service.runWorkerOnce(1, { targetMemoryIds: [child.id] })).leased).toBe(0);
+    const parent = service.syncExternalEvidence(evidence);
+    await service.runWorkerOnce(10, { targetMemoryIds: [parent.id] });
+    expect(repos.runtime.getJob(current.id)?.blockedReason).toBeFalsy();
+    db.db.prepare("UPDATE evolution_jobs SET blocked_reason='dependency' WHERE id=?").run(current.id);
+    for (let index = 0; index < 5; index++) {
+      repos.runtime.enqueueJob({ ...current, id: `old-${index}`, dedupeKey: `legacy-${index}`,
+        payload: { ...current.payload, observationGeneration: `old-${index}` } });
+    }
+    db.db.prepare("UPDATE evolution_jobs SET last_error='old diagnostic' WHERE id LIKE 'old-%'").run();
+    service.reconcileWorkerStartup();
+    service.reconcileWorkerStartup();
+    expect(repos.runtime.getJob(current.id)?.blockedReason).toBeFalsy();
+    expect(db.db.prepare("SELECT count(*) AS n FROM evolution_jobs WHERE status='dead_letter' AND blocked_reason='superseded' AND last_error='old diagnostic'").get()).toEqual({ n: 5 });
+    await runWorkerRounds(service, 2);
+    expect(repos.runtime.getJob(current.id)).toMatchObject({ status: "succeeded", leaseCount: 1 });
+  });
+
   it("consolidates processed parents and invalidates derived memory when a parent changes", async () => {
     const inputs: Input[] = [];
     const { service, db } = createTestService({ llm: model((input) => { inputs.push(input); return semantic(input); }) });

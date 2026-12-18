@@ -52,7 +52,7 @@ const IMPORT_PROCESSING_TIMEOUT_MS = 2_400_000;
 const IMPORT_PROGRESS_POLL_INTERVAL_MS = 250;
 /** Contract for agent source service. */
 export interface AgentSourceService {
-  list(): Promise<AgentSourceView[]>;
+  list(input?: { requireMemory?: boolean; signal?: AbortSignal }): Promise<AgentSourceView[]>;
   addManual(input: AddManualInput): Promise<AgentSourceView>;
   importManaged(sourceId: string, input: ManagedAgentSourceImportInput): Promise<ManagedAgentSourceImportResult>;
   syncManaged(sourceId: string): Promise<ManagedAgentSourceImportResult>;
@@ -106,8 +106,8 @@ export function createAgentSourceService(options: CreateAgentSourceServiceOption
   const compensation = createConnectionCompensation(async sourceId => (await options.memoryClient.agentSources?.connectionState(sourceId))?.connectionEvent);
 
   return {
-    async list() {
-      return await listSources(options);
+    async list(input) {
+      return await listSources(options, input);
     },
 
     async addManual(input) {
@@ -521,7 +521,10 @@ export function createAgentSourceService(options: CreateAgentSourceServiceOption
 }
 
 /** Handles list sources. */
-async function listSources(options: CreateAgentSourceServiceOptions): Promise<AgentSourceView[]> {
+async function listSources(options: CreateAgentSourceServiceOptions, input?: {
+  requireMemory?: boolean;
+  signal?: AbortSignal;
+}): Promise<AgentSourceView[]> {
   const persisted = options.agentSourceRepository.listSources();
   const persistedById = new Map(persisted.map((source) => [source.sourceId, source]));
   const builtinViews = await Promise.all(options.sourceRegistry.list().map(async (adapter) => {
@@ -551,8 +554,10 @@ async function listSources(options: CreateAgentSourceServiceOptions): Promise<Ag
   }));
 
   const memorySources = options.memoryClient.agentSources
-    ? await options.memoryClient.agentSources.list().then((result) => result.sources).catch((error: unknown) => {
-      if (!memoryScanUnavailable(error)) throw error;
+    ? await options.memoryClient.agentSources.list(input?.signal).then((result) => result.sources).catch((error: unknown) => {
+      // A partial local list must not finish startup synchronization during a transient outage.
+      const unavailable = memoryScanUnavailable(error);
+      if (!unavailable || (input?.requireMemory && unavailable.code === "memory_layer_unavailable")) throw error;
       // Discovery and managed sources remain available without a compatible scanner.
       // The separate scan status reports the reason; no second scan is started here.
       return [];

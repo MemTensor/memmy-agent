@@ -1784,7 +1784,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     status: source.status
   }));
   const relayAgents = relayAgentOptions(agentSourceOptions);
-  const hasDetectedAgents = hasDetectedRelayAgents(agentSourceOptions);
+  const hasDetectedAgents = state.agentSources.sourcesStatus !== "pending" && hasDetectedRelayAgents(agentSourceOptions);
 
   const rememberFirstEncounterRelayChatIfArmed = useCallback((chatId: string) => {
     const storage = typeof window === "undefined" ? undefined : window.sessionStorage;

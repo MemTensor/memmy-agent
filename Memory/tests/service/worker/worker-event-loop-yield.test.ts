@@ -20,7 +20,7 @@ function harness(maxActiveJobs = 4, embeddingRequestConcurrency?: number) {
   let peakJobs = 0;
   const unexpected = () => { throw new Error("Unexpected model or startup operation"); };
   const deps: WorkerRunnerDeps = {
-    repos, concurrency, scheduling: { algorithm: "wrr" }, schedulingShadow: { enabled: false },
+    repos, concurrency, scheduling: { algorithm: "wrr" },
     embedder: createCapturingEmbedder([]), capture: { embedAfterCapture: false }, embeddingRetryWorkerId: "event-loop-test",
     memoryAddEnabled: () => true, memoryBudgetPaused: () => false, memoryBudgetJobConsumes: () => false,
     memoryBudgetModelSources: () => ({ embedding: { mode: "local" } }), memoryBudgetNextWakeAtMs: () => Date.now(),

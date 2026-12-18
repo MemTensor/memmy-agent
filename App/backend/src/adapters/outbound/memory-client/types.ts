@@ -74,9 +74,9 @@ export interface UpdateObservedSkillOutput extends ApproveObservedSkillOutput {
 
 export interface AgentSourceScanClient {
   connectionState(sourceId: string): Promise<{ connectionState: "connected" | "disconnected" | null; connectionEvent?: { id: string; revision?: number; state: "connected" | "disconnected"; kind?: "skill" | "plugin" } }>;
-  list(): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceList>;
+  list(signal?: AbortSignal): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceList>;
   start(input: import("@memmy/local-api-contracts").AgentSourceScanInput): Promise<import("@memmy/local-api-contracts").AgentSourceScanJobResponse>;
-  status(): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceScanState>;
+  status(signal?: AbortSignal): Promise<import("@memmy/local-api-contracts").MemoryAgentSourceScanState>;
   results(jobId: string, cursor?: string, limit?: number): Promise<import("@memmy/local-api-contracts").ScanResultPage>;
   pause(input?: import("@memmy/local-api-contracts").ScanControlInput): Promise<import("@memmy/local-api-contracts").MemoryScanControlResponse>;
   cancel(input?: import("@memmy/local-api-contracts").ScanControlInput): Promise<import("@memmy/local-api-contracts").MemoryScanControlResponse>;

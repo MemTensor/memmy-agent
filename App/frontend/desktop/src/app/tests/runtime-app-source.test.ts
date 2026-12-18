@@ -43,9 +43,9 @@ describe("RuntimeApp bootstrap loading", () => {
     expect(source).toContain("const translationRef = useRef(t);");
     expect(source).toContain("translationRef.current = t;");
     const completions = readFileSync(resolve(__dirname, "..", "use-scan-completions.ts"), "utf8");
-    expect(source).toContain("useScanCompletions(clients?.agentSources ?? null, state.agentSources, dispatch, t)");
-    expect(completions).toContain("formatScanCompletedError(completion.results, sources, latest.current.translate)");
-    expect(completions).toContain("formatAgentSourceScanRequestError(error, undefined, latest.current.translate)");
+    expect(source).toContain("useScanCompletions(Boolean(clients?.agentSources), state.agentSources, dispatch, t)");
+    expect(completions).toContain("formatScanCompletedError(completion.results, state.items, translate)");
+    expect(completions).toContain("dispatch(appActions.agentSourcesRefreshRequested())");
   });
 
   it("routes validated plugin capability events into the plugin UI host", () => {
@@ -56,17 +56,12 @@ describe("RuntimeApp bootstrap loading", () => {
     expect(source).toContain("receivePluginEvent(parsed.payload)");
   });
 
-  it("reconciles scan status on heartbeat for active scans and unavailable services", () => {
+  it("delegates scan reconciliation without waiting for Memory to route", () => {
     const source = readFileSync(resolve(__dirname, "../..", "app.tsx"), "utf8");
-
-    expect(source).toContain("const isScanningRef = useRef(false);");
-    expect(source).toContain("isScanningRef.current = state.agentSources.isScanning;");
-    expect(source).toContain("events.addEventListener(\"app.heartbeat\", () => {");
-    expect(source).toContain("if (isScanningRef.current || scanUnavailableRef.current || scanStateRef.current.scanProgress || scanStateRef.current.scanControl) {");
-    expect(source).toContain("dispatch(appActions.agentSourceScanAvailability(status.unavailable ?? null));");
-    expect(source).toContain("if (status.unavailable) return;");
-    expect(source).toContain("void reconcileAgentSourceScanStatus(clients.agentSources);");
-    expect(source).not.toContain("events.addEventListener(\"app.heartbeat\", () => dispatch(appActions.eventStatusChanged(\"heartbeat\")));");
+    expect(source).toContain('reconcileScan("connected")');
+    expect(source).toContain('reconcileScan("heartbeat")');
+    expect(source).not.toContain("clients.agentSources.listSources(");
+    expect(source).not.toContain("clients.agentSources.getScanStatus(");
   });
 
   it("keeps desktop update coordination above route-scoped content", () => {
