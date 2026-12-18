@@ -199,7 +199,20 @@ it("keeps an unavailable manual model visible until the user selects an offered 
   act(() => trigger().click());
   expect([...document.querySelectorAll(".agent-model-selector__menu [role=option]")].map(item => item.textContent))
     .toEqual(["test-model", "sales-alternate"]);
-  clickText("sales-alternate", ".agent-model-selector__menu button");
+  const key = (value: string) => act(() => {
+    trigger().dispatchEvent(new KeyboardEvent("keydown", { key: value, bubbles: true, cancelable: true }));
+  });
+  key("Escape");
+  expect(trigger().getAttribute("aria-expanded")).toBe("false");
+  expect(trigger().textContent).toBe("test-model");
+  key(" ");
+  key("ArrowUp");
+  expect(document.querySelector(".agent-model-selector__menu .select-control__option--active")?.textContent).toBe("sales-alternate");
+  key("ArrowDown");
+  key("ArrowDown");
+  key("Enter");
+  expect(trigger().textContent).toBe("sales-alternate");
+  expect(trigger().getAttribute("aria-expanded")).toBe("false");
   act(() => app.dispatch(appActions.modelConfigUpdated({ catalog: initial.catalog })));
   expect(trigger().disabled).toBe(false);
   expect(document.querySelector(".agent-model-selector")?.getAttribute("title")).toContain("当前模型或连接已失效");
