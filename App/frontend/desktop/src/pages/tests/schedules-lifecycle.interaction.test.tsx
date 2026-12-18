@@ -214,7 +214,7 @@ describe("scheduled task lifecycle controls", () => {
 
   it.each([
     new Error("任务版本已变化，请刷新后重试。"),
-    new MemmyAgentRequestError("Conflict", 409, "version_conflict")
+    new MemmyAgentRequestError("定时任务已被更新，请刷新后重试。", 409, "version_conflict")
   ])("keeps the last confirmed state on failure and disables duplicate actions while waiting (%s)", async (failure) => {
     let rejectBatch!: (reason: unknown) => void;
     batch.mockImplementationOnce(() => new Promise((_, reject) => { rejectBatch = reject; }));
@@ -226,7 +226,7 @@ describe("scheduled task lifecycle controls", () => {
     expect(batch).toHaveBeenCalledTimes(1);
     expect(row().classList.contains("schedule-job-row--active")).toBe(true);
     await act(async () => rejectBatch(failure));
-    expect(document.querySelector(".schedule-alert--error")?.textContent).toContain("任务版本已变化");
+    expect(document.querySelector(".schedule-alert--error")?.textContent).toContain(failure.message);
     expect(row().classList.contains("schedule-job-row--active")).toBe(true);
     expect(findButton("暂停", row())?.disabled).toBe(false);
     expect(document.body.textContent).not.toContain("已暂停 1 项");

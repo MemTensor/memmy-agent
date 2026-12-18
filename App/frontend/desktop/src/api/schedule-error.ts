@@ -9,11 +9,10 @@ export interface AgentErrorEnvelope {
 }
 
 const DEFAULT_ERROR_CODE = "ENGINE_EXECUTION_FAILED";
-const defaultErrorMessage = () => "Engine execution failed.";
 const SECURITY_UNAVAILABLE_PATTERN = /(?:^|:\s*)ENGINE_SECURITY_UNAVAILABLE(?=\s*(?::|·|$))/;
 
 /** Converts any transport/runtime failure into the public shape consumed by the chat UI. */
-export function normalizeAgentError(value: unknown, fallbackCode = DEFAULT_ERROR_CODE): AgentErrorEnvelope {
+export function normalizeAgentError(value: unknown, fallbackCode = DEFAULT_ERROR_CODE, fallbackMessage = "The engine failed. Try again later."): AgentErrorEnvelope {
   if (isRecord(value)) {
     const nested = isRecord(value.error) ? value.error : undefined;
     const source = nested ?? value;
@@ -21,7 +20,7 @@ export function normalizeAgentError(value: unknown, fallbackCode = DEFAULT_ERROR
     // must survive both its remote-method prefix and a subsequent Error object.
     const embedded = extractJsonObject(stringValue(source.message) ?? "");
     if (!stringValue(source.code) && embedded && (stringValue(embedded.code) || stringValue(embedded.message))) {
-      const parsed = normalizeAgentError(stringValue(source.message)!, fallbackCode);
+      const parsed = normalizeAgentError(stringValue(source.message)!, fallbackCode, fallbackMessage);
       const status = parsed.status ?? finiteStatus(source.status ?? value.status);
       const requestId = parsed.requestId ?? stringValue(source.requestId ?? value.requestId);
       return { ...parsed,
@@ -40,12 +39,13 @@ export function normalizeAgentError(value: unknown, fallbackCode = DEFAULT_ERROR
       stringValue(source.message)
         ?? stringValue(source.detail)
         ?? (sourceError && sourceError !== code ? sourceError : undefined)
-        ?? defaultErrorMessage()
+        ?? fallbackMessage,
+      fallbackMessage
     );
     return {
       code,
       message,
-      ...(stringValue(source.diagnostic) ? { diagnostic: sanitizeErrorMessage(stringValue(source.diagnostic)!) } : {}),
+      ...(stringValue(source.diagnostic) ? { diagnostic: sanitizeErrorMessage(stringValue(source.diagnostic)!, fallbackMessage) } : {}),
       ...(status !== undefined ? { status } : {}),
       ...(typeof source.retryable === "boolean" ? { retryable: source.retryable } : {}),
       ...(stringValue(source.requestId) ? { requestId: stringValue(source.requestId)! } : {})
@@ -56,7 +56,7 @@ export function normalizeAgentError(value: unknown, fallbackCode = DEFAULT_ERROR
     const text = value.trim();
     const embedded = extractJsonObject(text);
     if (embedded) {
-      const parsed = normalizeAgentError(embedded, fallbackCode);
+      const parsed = normalizeAgentError(embedded, fallbackCode, fallbackMessage);
       const status = parsed.status ?? statusFromText(text);
       if (status === undefined || status === parsed.status) return parsed;
       return {
@@ -68,12 +68,12 @@ export function normalizeAgentError(value: unknown, fallbackCode = DEFAULT_ERROR
     const status = statusFromText(text);
     return {
       code: SECURITY_UNAVAILABLE_PATTERN.test(text) ? "ENGINE_SECURITY_UNAVAILABLE" : status ? `HTTP_${status}` : fallbackCode,
-      message: sanitizeErrorMessage(text || defaultErrorMessage()),
+      message: sanitizeErrorMessage(text || fallbackMessage, fallbackMessage),
       ...(status !== undefined ? { status } : {})
     };
   }
 
-  return { code: fallbackCode, message: defaultErrorMessage() };
+  return { code: fallbackCode, message: fallbackMessage };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,10 +110,10 @@ function extractJsonObject(value: string): Record<string, unknown> | undefined {
   }
 }
 
-function sanitizeErrorMessage(value: string): string {
+function sanitizeErrorMessage(value: string, fallbackMessage: string): string {
   return value
     .replace(/Bearer\s+[^\s,}]+/gi, "Bearer [REDACTED]")
     .replace(/,?\s*url:\s*\S+/gi, "")
     .trim()
-    .slice(0, 2_000) || defaultErrorMessage();
+    .slice(0, 2_000) || fallbackMessage;
 }

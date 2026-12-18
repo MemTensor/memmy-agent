@@ -49,6 +49,14 @@ describe("ScheduleRunErrorNotice", () => {
     expect(rule).not.toContain("overflow: hidden");
   });
 
+  it.each([
+    ["zh-CN", "引擎执行失败，请稍后重试。"],
+    ["en-US", "The engine failed. Try again later."],
+  ])("uses the %s engine fallback for a missing diagnostic", (language, message) => {
+    act(() => root.render(<I18nProvider language={language}><ScheduleRunErrorNotice code={null} message=" " fallbackLabel="Failed" /></I18nProvider>));
+    expect(container.querySelector(".schedule-run-detail__error-text")?.textContent).toBe(message);
+  });
+
   it("keeps a plain failure message and falls back when no code is stored", () => {
     act(() => {
       root.render(<I18nProvider language="zh-CN"><ScheduleRunErrorNotice code={null} message="上一次执行尚未结束。" fallbackLabel="执行失败" /></I18nProvider>);

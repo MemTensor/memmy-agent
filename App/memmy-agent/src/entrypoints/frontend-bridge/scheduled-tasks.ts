@@ -8,8 +8,8 @@ import type { CronJob } from "../../cron/types.js";
 import type { LocalScheduleController } from "../../cron/local-schedules.js";
 import { httpJsonResponse, requestBodyText, type HttpLikeResponse } from "./http.js";
 
-function failure(status: number, code: string): HttpLikeResponse {
-  return httpJsonResponse({ code }, { status });
+function failure(status: number, code: string, message?: string): HttpLikeResponse {
+  return httpJsonResponse({ code, message }, { status });
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -156,7 +156,7 @@ export async function handleScheduledTasks(
     return httpJsonResponse({ jobs, runs, revision, hasNext, capabilities, affectedIds, retainedRunIds, cancellationFailures, runId });
   } catch (error) {
     if (error instanceof ScheduleCatalogError) {
-      return failure(["invalid", "engine_unavailable", "model_selection_unavailable"].includes(error.code) ? 422 : 409, error.code);
+      return failure(["invalid", "engine_unavailable", "model_selection_unavailable"].includes(error.code) ? 422 : 409, error.code, error.message);
     }
     throw error;
   }

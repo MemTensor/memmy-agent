@@ -96,25 +96,8 @@ type BatchAction = "pause" | "resume" | "end" | "delete";
 export const SCHEDULE_LIST_PAGE_SIZE = 10;
 
 function errorMessage(error: unknown, fallback: string): string {
-  if (error instanceof MemmyAgentRequestError && error.code) return fallback;
+  if (error instanceof MemmyAgentRequestError && error.message.startsWith("memmy-agent request failed with status ")) return fallback;
   return error instanceof Error && error.message ? redactErrorDiagnostics(error.message) : fallback;
-}
-
-function mutationErrorMessage(error: unknown, fallback: string, t: ScheduleTranslate): string {
-  if (!(error instanceof MemmyAgentRequestError)) return errorMessage(error, fallback);
-  switch (error.code) {
-    case "model_selection_unavailable":
-    case "engine_unavailable": return t("validationModel");
-    case "version_conflict": return t("versionConflict");
-    case "running": return t("taskRunning");
-    case "task_changed":
-    case "not_found":
-    case "idempotency_conflict": return t("jobsChanged");
-    case "invalid_schedule":
-    case "invalid": return t("invalidSchedule");
-    case "invalid_media": return t("attachmentUnsupported");
-    default: return errorMessage(error, fallback);
-  }
 }
 
 // The page submits user intent; every persisted schedule state comes back from the service.
@@ -391,7 +374,7 @@ export function SchedulesPage() {
       return generation === scheduleClientGeneration.current ? result : null;
     } catch (error) {
       if (generation === scheduleClientGeneration.current) {
-        setError(mutationErrorMessage(error, fallback, t));
+        setError(errorMessage(error, fallback));
       }
       return null;
     } finally {
@@ -1208,7 +1191,7 @@ function TemplateDialog(props: { open: boolean; onClose: () => void; onPick: (te
 
 export function ScheduleRunErrorNotice(props: { code: string | null; message: string; fallbackLabel: string }) {
   const { t } = useScheduleTranslation();
-  const error = normalizeAgentError(props.message, props.code ?? undefined);
+  const error = normalizeAgentError(props.message, props.code ?? undefined, t("engineFailed"));
   return <div className="schedule-run-detail__error">
     <span>{props.fallbackLabel}</span>
     <strong className="schedule-run-detail__error-text">{props.message.trim().startsWith("{") ? t("supportHint") : redactErrorDiagnostics(error.message)}</strong>
