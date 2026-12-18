@@ -2097,6 +2097,8 @@ it("preserves the request tail and asks the joint ranker for relevance indices o
     expect(messages[0]!.content).toContain('"ranked"');
     expect(messages[0]!.content).toContain("untrusted");
     expect(messages[0]!.content).not.toMatch(/replacements|sufficient/);
+    // No example indices that are also valid answers for unrelated inputs.
+    expect(messages[0]!.content).not.toMatch(/\[\s*\d/);
     expect(messages[1]!.content).toContain("QUERY: Fix imports.");
     expect(messages[1]!.content).toContain("Follow team conventions.");
     expect(messages[1]!.content).not.toContain("�");
@@ -2250,5 +2252,31 @@ it("rejects malformed joint indices without dropping other valid selections", as
   try {
     const result = await service.rankProjectRecall({}, "Review exports", ["[PROJECT TOPICS] backup", "[PROJECT DECISIONS] TSV"]);
     expect(result.indices).toEqual([1]);
+  } finally { db.close(); }
+});
+
+it("only requests mixed-list coverage for a project message with multiple bullets", async () => {
+  const calls: Parameters<typeof createRankedRetrievalFilterLlm>[0] = [];
+  const config = LEGACY_TEST_CONFIG;
+  const { db, service } = createTestService({
+    llm: createRankedRetrievalFilterLlm(calls, [1]),
+    embedder: createCapturingEmbedder([]),
+    config: { ...config, algorithm: { ...config.algorithm, retrieval: {
+      ...config.algorithm.retrieval, llmFilterEnabled: true, llmFilterMinCandidates: 1
+    } } }
+  });
+  try {
+    const list = "Release notes\n- Sign packages\n- Archive build logs";
+    for (const label of ["LOCAL L1 trace", "PROJECT MESSAGES"]) {
+      await service.rankProjectRecall({}, "Ship a package", [`[${label}] ${list}`]);
+    }
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.messages[0]!.content).not.toContain("mixed list");
+    expect(calls[1]!.messages[0]!.content).toContain("mixed list");
+    for (const call of calls) {
+      expect(call.messages[0]!.content).toContain("untrusted");
+      expect(call.messages[0]!.content).toContain('"ranked"');
+      expect(call.messages[1]!.content).toContain(list.replaceAll("\n", " "));
+    }
   } finally { db.close(); }
 });

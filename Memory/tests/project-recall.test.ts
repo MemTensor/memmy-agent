@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { mixProjectRecall, awaitLocalRecall, prepareProjectRecall } from "../src/server/project-memory.js";
+import { DesktopProjectMemory, mixProjectRecall, awaitLocalRecall, prepareProjectRecall } from "../src/server/project-memory.js";
 import { countSummaryTokens } from "../src/model/llm.js";
 import { RECALLED_HISTORICAL_EVIDENCE } from "../src/service/retrieval/retrieval-service.js";
 import type { InjectedContext } from "../src/types.js";
@@ -668,4 +668,282 @@ it("labels an active decision only when its entire source prefix matches the gat
     expect(await run(change)).toContain(content);
   }
   expect(await run({}, "Show original sources")).toContain(content);
+});
+
+it("offers only a missing passage alongside the original candidates without expanding the injection budget", async () => {
+  const source = { conversation_id: "c", message_id: "m" };
+  const message = { ...source, project_id: "p", role: "user", relativity: 0.8, content: "[2026-03-12] Ship the invoice as `JSON`. Sign it with `Ed25519`." };
+  const decision = { id: "d", project_id: "p", status: 0, chat_time: "2026-03-12", sources: [source],
+    content: "Ship the invoice as `JSON`.", relativity: 0.99 };
+  const other = { ...decision, id: "e", content: "Store one copy.", sources: [], relativity: 0.95 };
+  const rank = vi.fn(async (_: string[]) => ({ indices: [1, 2, 0], status: ["llm_filter:llm_filtered"] }));
+  const run = (change = {}, query = "Update invoicing") => mixProjectRecall(local,
+    { project_mem: { messages: [{ ...message, ...change }], decisions: [decision, other] } }, query, { limit: 2, rank });
+  const result = await run();
+  const lines = () => rank.mock.calls.at(-1)![0].filter(s => s.startsWith("[PROJECT "));
+  expect(lines().slice(0, 2).every(s => s.startsWith("[PROJECT DECISIONS]"))).toBe(true);
+  expect(lines()[2]).toBe("[PROJECT MESSAGES] [2026-03-12] … Sign it with `Ed25519`.");
+  expect(result.projectMemory!.selectedIds).toEqual(["e", "m"]);
+  expect(result.projectMemory!.blocks[1]).toBe("id: m\n[2026-03-12] … Sign it with `Ed25519`.");
+  for (const change of [{ role: "assistant" }, { truncated: true }, { conversation_id: "other" },
+    { project_id: "other" }, { content: "Ship the invoice as `JSON`. Only on this branch." },
+    { content: "Ship the invoice as `JSON`. Display `format('Before. After')` beside `status`." },
+    { content: "Ship the invoice as `JSON`. Use `JSON`." }]) {
+    await run(change);
+    expect(lines()).toHaveLength(2);
+  }
+  await run({ relativity: 1 }, "Show original messages");
+  expect(lines()).toHaveLength(2);
+  expect(lines().join(" ")).toContain(message.content);
+});
+
+it("widens only the initial project pool, staying within the API cap in a single call", async () => {
+  const client = new DesktopProjectMemory();
+  const call = vi.spyOn(client, "call").mockResolvedValue({});
+  const run = (query: string, limit: number) => client.searchTurn({ sessionId: "s", query }, "t", limit);
+  await run("Review invoices", 8);
+  await run("Review invoices", 27);
+  await run("Show original messages", 8);
+  expect(call.mock.calls.map(([path, body]) => [path, body.limit, body.turn_id])).toEqual([
+    ["search", 12, "t"], ["search", 30, "t"], ["search", 8, "t"]
+  ]);
+});
+
+it("prefers independent requirements to a shared working directory or command line", async () => {
+  const decisions = [{ id: "policy", project_id: "p", relativity: 0.92, content: "Sign all published files." }];
+  const episodes = [{ id: "earlier", project_id: "p", relativity: 0.87,
+    content: "Repair in /work/report/server. Run make check after editing parser.go." }];
+  const top = async (query: string) => (await mixProjectRecall(local, { project_mem: { decisions, episodes } }, query,
+    { limit: 1, rank: async () => ({ indices: [0], status: [] }) })).projectMemory!.selectedIds;
+  expect(await top("Change `archive.go` in /work/report. Run `make check`.")).toEqual(["policy"]);
+  expect(await top("Change `parser.go` in /work/report.")).toEqual(["earlier"]);
+  expect(await top("Look up `earlier`.")).toEqual(["earlier"]);
+});
+
+it("softens unmatched call-specific or temporary evidence only for targeted requests", async () => {
+  const common = { project_id: "p", status: 0, chat_time: "2026-04-01" };
+  const run = async (query: string, content: string, score = 0.84) => {
+    const decisions = [{ ...common, id: "old", relativity: 0.96, content },
+      { ...common, id: "policy", relativity: score, content: "Retry outbound requests." }];
+    const result = await mixProjectRecall(local, { project_mem: { decisions } }, query,
+      { limit: 1, rank: async () => ({ indices: [0], status: [] }) });
+    return result.projectMemory!.selectedIds;
+  };
+  const old = "Use `Billing.reconcile(batch)` to reconcile receipts.";
+  expect(await run("Fix `Notifier.flush()`", old)).toEqual(["policy"]);
+  expect(await run("Fix `Billing.reconcile`", old)).toEqual(["old"]);
+  expect(await run("Explain the billing process", old)).toEqual(["old"]);
+  expect(await run("Show previous rules for `Notifier.flush()`", old)).toEqual(["old"]);
+  expect(await run("Fix `Notifier.flush()`", old, 0.45)).toEqual(["old"]);
+  expect(await run("Fix `Notifier.flush()`", "Disable retries for this change.")).toEqual(["policy"]);
+  expect(await run("Fix `Notifier.flush()`", "Disable retries only when offline.")).toEqual(["old"]);
+});
+
+it("excludes the verified gateway header from lexical similarity without changing the injected dates", async () => {
+  const common = { project_id: "p", status: "active", chat_time: "2026-04-01T11:00:00Z", speaker: "Fran" };
+  const prefix = "[2026-04-01T11:00:00Z | Fran | active] ";
+  const decisions = [{ ...common, id: "a", content: prefix + "Sign packages before publication.", relativity: 1 },
+    { ...common, id: "b", content: prefix + "Retain receipts for auditing.", relativity: 0.95 },
+    { ...common, id: "c", content: "Configure the remote for uploads.", relativity: 0.91 }];
+  const mixed = await mixProjectRecall(local, { project_mem: { decisions } }, "Release a build",
+    { limit: 2, rank: async () => ({ indices: [0, 1], status: [] }) });
+  expect(mixed.projectMemory!.selectedIds).toEqual(["a", "b"]);
+  expect(mixed.projectMemory!.blocks[1]).toContain("[2026-04-01T11:00:00Z | Fran | active project decision]");
+});
+
+it("downweights untyped tool envelopes while preserving explicit user statements and historical lookups", async () => {
+  const shell = JSON.stringify({ command: '/bin/sh -c "echo done"' });
+  const tools = JSON.stringify({ tools: [{ name: "ls", description: "list files" }] });
+  const top = async (content: string, role?: string, query = "Review export") => {
+    const messages = [{ project_id: "p", conversation_id: "s", message_id: "m", relativity: 1, content, role }];
+    const decisions = [{ project_id: "p", id: "policy", relativity: 0.8, content: "Sign exports." }];
+    return (await mixProjectRecall(local, { project_mem: { messages, decisions } }, query,
+      { limit: 1, rank: async () => ({ indices: [0], status: [] }) })).projectMemory!.selectedIds;
+  };
+  const discovered = JSON.stringify({ ...JSON.parse(tools), omittedForBudget: 0, hint: "See the tool schema." });
+  const patch = JSON.stringify({ input: "*** Begin Patch\n*** Update File: abc\n@@\n-xyz\n+def\n*** End Patch" });
+  for (const body of [shell, tools, discovered, patch]) {
+    expect(await top(body)).toEqual(["policy"]);
+    expect(await top(body, "user")).toEqual(["m"]);
+    expect(await top(body, undefined, "Show original messages")).toEqual(["m"]);
+  }
+  expect(await top(JSON.stringify({ ...JSON.parse(discovered), metadata: "user" }))).toEqual(["m"]);
+  expect(await top(JSON.stringify({ input: "*** Begin Patch" }))).toEqual(["m"]);
+  expect(await top('{"command":"copy"}')).toEqual(["m"]);
+  expect(await top('{"tools":["pen"]}')).toEqual(["m"]);
+});
+
+it("compacts verified project dates for ranking only and preserves same-day ordering evidence", async () => {
+  const stamp = "2026-09-02T11:18:19+08:00";
+  const entry = (id: string, time: string, body: string) => ({
+    id, status: 0, speaker: "Lee", chat_time: time, project_id: "p",
+    content: `[${time} | Lee | active] ${body}`, relativity: 0.9
+  });
+  const a = entry("first", stamp, "Use signed links.");
+  const rank = vi.fn(async (_: string[]) => ({ indices: [0], status: [] }));
+  const run = (decisions: Record<string, unknown>[], query = "Implement downloads") =>
+    mixProjectRecall(local, { project_mem: { decisions } }, query, { limit: 4, rank });
+  const input = () => rank.mock.calls.at(-1)![0];
+  const result = await run([a]);
+  expect(input()[0]).toBe("[PROJECT DECISIONS] [2026-09-02 | Lee | active] Use signed links.");
+  expect(input().at(-1)).toBe("[LOCAL L1 trace] local diagnosis");
+  expect(result.projectMemory!.blocks[0]).toContain(`[${stamp} | Lee | active project decision]`);
+  const second = entry("second", "2026-09-02T12:30:00+08:00", "Never cache the link.");
+  await run([a, second]);
+  expect(input()[0]).toContain(stamp);
+  expect(input()[1]).toContain(second.chat_time);
+  await run([a], "Read `first`");
+  expect(input()[0]).toContain(stamp);
+  await run([a], "Show original sources");
+  expect(input()[0]).toContain(a.content);
+  for (const change of [{ speaker: "Sam" }, { status: 2 }, { truncated: true }, { conflicts: [{ content: "Wait." }] }]) {
+    await run([{ ...a, ...change }]);
+    expect(input()[0]).toContain(a.content);
+  }
+});
+
+it("uses saved header space for new source messages without replacing the main shortlist or local rows", async () => {
+  const time = "2026-09-02T11:18:19+08:00";
+  const decision = (id: string, text: string, relativity: number, origin = id) => ({
+    id, status: 0, speaker: "Lee", chat_time: time, project_id: "p", topic_ids: ["shared"],
+    sources: [{ conversation_key: "one", message_id: origin }],
+    content: `[${time} | Lee | active] ${text}`, relativity
+  });
+  const main = [decision("one", "Sign downloads.", 1), decision("two", "Rotate keys monthly.", 0.99),
+    decision("three", "Keep audit logs.", 0.98), decision("four", "Store files offsite.", 0.97)];
+  const extra = decision("extra", "Mask names.", 0.88);
+  const rank = vi.fn(async (lines: string[]) => ({ indices: lines.map((_, i) => i), status: [] }));
+  const run = (others: Record<string, unknown>[]) => mixProjectRecall(local,
+    { project_mem: { decisions: [...main, ...others] } }, "Protect exports", { limit: 4, rank });
+  const input = () => rank.mock.calls.at(-1)![0];
+  const result = await run([decision("dup", "Use HSM.", 0.92, "two"), extra]);
+  expect(result.projectMemory!.selectedIds).toEqual(main.map(d => d.id));
+  expect(input()).toHaveLength(6);
+  expect(input()[4]).toContain("Mask names.");
+  expect(input()[5]).toBe("[LOCAL L1 trace] local diagnosis");
+  const original = main.map(d => "[PROJECT DECISIONS] " + d.content.replace("active]", "active project decision]"));
+  expect(countSummaryTokens(input().slice(0, -1).join("\n"))).toBeLessThan(countSummaryTokens(original.join("\n")));
+  for (const change of [{ sources: [] }, { relativity: 0.05 }, { project_id: "q" }, { status: 1 },
+    { content: extra.content.repeat(20) }, { sources: main[0]!.sources }]) {
+    await run([{ ...extra, ...change }]);
+    expect(input()).toHaveLength(5);
+  }
+  await run([{ ...extra, sources: [{ conversation_key: "another", message_id: "one" }] }]);
+  expect(input()[4]).toContain("Mask names.");
+});
+
+it("keeps a multi-paragraph question and its example together for project ranking", async () => {
+  const content = "Can you change the delivery method? The report is delayed.\n\nExample: select the next weekday.";
+  const cloud = { project_mem: { messages: [{ project_id: "p", conversation_id: "c", message_id: "m", content }] } };
+  const rank = vi.fn(async (_: string[]) => ({ indices: [0], status: [] }));
+  const result = await mixProjectRecall(local, cloud, "Check report status", { limit: 2, rank });
+  expect(rank.mock.calls[0]![0]).toEqual(["[PROJECT MESSAGES] " + content, "[LOCAL L1 trace] local diagnosis"]);
+  expect(result.projectMemory!.blocks[0]).toBe("id: m\n" + content);
+});
+
+it("recovers an independent recurring rule from a summary without widening the ranking input", async () => {
+  const first = "Every release must record its digest in `manifest.txt`.";
+  const example = { id: "example", project_id: "p", status: 0, chat_time: "2026-08-19",
+    content: "For example, display 'Orange grove' as the caption.", relativity: 0.94 };
+  const summary = { id: "summary", project_id: "p", content: first + " Pat updated a different package.", relativity: 0.8 };
+  const rank = vi.fn(async (_: string[]) => ({ indices: [0], status: [] }));
+  const run = (episode = {}, decision = {}, query = "Update `pack.rs`", extra: object[] = []) =>
+    mixProjectRecall(local, { project_mem: { decisions: [{ ...example, ...decision }, ...extra],
+      episodes: [{ ...summary, ...episode }] } }, query, { limit: 1, rank });
+  const result = await run();
+  expect(rank.mock.calls.at(-1)![0]).toEqual(["[PROJECT EPISODES] " + first, "[LOCAL L1 trace] local diagnosis"]);
+  expect(result.projectMemory!.blocks).toEqual(["id: summary\n" + first]);
+  expect(result.projectInjections![0]!.reference).toEqual({ id: "summary", kind: "episodes", projectId: "p" });
+  const retained = async (...args: Parameters<typeof run>) => {
+    expect((await run(...args)).projectMemory!.selectedIds).toEqual(["example"]);
+  };
+  await retained({}, {}, "Implement `example`");
+  await retained({}, {}, "Use 'Orange grove' in `pack.rs`");
+  await retained({}, {}, "Show original sources for `pack.rs`");
+  await retained({}, {}, "Update package");
+  await retained({}, { content: "Set state to 'pending'." });
+  await retained({}, { content: "Always use plain text, for example 'hello'." });
+  await retained({}, {}, undefined, [{ ...example, id: "archive", status: 1, content: "Retire manifest.txt.", relativity: 0.1 }]);
+  for (const change of [{ project_id: "q" }, { truncated: true }, { conflicts: [{ content: "Wait." }] },
+    { relativity: 0.2 }, { content: first + " Except for previews." }, { content: "This time " + first },
+    { content: "An update changed `manifest.txt`." }, { content: "Each build must pass." }]) {
+    await retained(change);
+  }
+  expect((await run({ content: "每次发布必须更新 `manifest.txt`。然后执行了打包。" })).projectMemory!.blocks)
+    .toEqual(["id: summary\n每次发布必须更新 `manifest.txt`。"]);
+});
+
+it("separates current project evidence from past work without changing sources or the local lane", async () => {
+  const time = "2026-09-01T09:30:00+08:00";
+  const decision = (id: string, text: string) => ({
+    id, status: 0, speaker: "Lee", chat_time: time, project_id: "p",
+    content: `[${time} | Lee | active] ${text}`, relativity: 0.9
+  });
+  const first = decision("first", "Use signed links.");
+  const other = decision("second", "Retain an audit trail.");
+  const run = (query: string, change = {}, indices = [0, 1], budget = 3000) =>
+    mixProjectRecall(local, { project_mem: { decisions: [first, { ...other, ...change }] } },
+      query, { limit: 3, rank: async () => ({ indices, status: ["llm_filter:llm_filtered"] }), budget });
+  const a = await run("Implement exports");
+  const b = await run("What is our policy?");
+  expect(a.projectMemory!.header).toContain("Active project decisions are listed newest first");
+  expect(b.projectMemory!.header).toBe(RECALLED_HISTORICAL_EVIDENCE);
+  expect(a.projectMemory!.blocks).toEqual(b.projectMemory!.blocks);
+  expect(a.projectInjections).toEqual(b.projectInjections);
+  const mixed = await run("添加导出", {}, [0, 1, 2]);
+  const control = await run("What is our policy?", {}, [0, 1, 2]);
+  expect(mixed.projectMemory!.header!.startsWith(RECALLED_HISTORICAL_EVIDENCE)).toBe(true);
+  expect(mixed.injectedContext.sections).toEqual(control.injectedContext.sections);
+  expect(mixed.projectMemory!.blocks).toEqual(control.projectMemory!.blocks);
+  const tight = await run("添加导出", {}, [0, 1, 2], control.projectMemory!.tokenEstimate);
+  expect(tight.injectedContext).toEqual(control.injectedContext);
+  expect((await run("Show original sources for this change")).projectMemory!.header).toBe(RECALLED_HISTORICAL_EVIDENCE);
+  expect((await run("Update `first`")).projectMemory!.header).toBe(RECALLED_HISTORICAL_EVIDENCE);
+  for (const change of [{ status: 1 }, { speaker: "Sam" }, { project_id: "q" }, { truncated: true }]) {
+    expect((await run("Fix exports", change)).projectMemory!.header).toBe(RECALLED_HISTORICAL_EVIDENCE);
+  }
+});
+
+it("orders only trusted, dated project statements and keeps local positions and references paired", async () => {
+  const decision = (id: string, time: string, rule: string) => ({
+    id, status: 0, project_id: "p", speaker: "Jo", chat_time: time,
+    content: `[${time} | Jo | active] ${rule}`, relativity: 0.9
+  });
+  const decisions = [
+    decision("past", "2025-09-02T12:00:00+01:00", "Use signed URLs."),
+    decision("recent", "2025-09-02T10:00:00-05:00", "Set expiration.")
+  ];
+  const messages = [{ project_id: "p", conversation_id: "s", message_id: "m",
+    content: "I exported the reports.", relativity: 0.7 }];
+  const run = (query: string) => mixProjectRecall(local, { project_mem: { decisions, messages } }, query, {
+    limit: 4, rank: async rows => ({
+      indices: ["exported", "diagnosis", "signed", "expiration"].map(s => rows.findIndex(r => r.includes(s))),
+      status: ["llm_filter:llm_kept_all"]
+    })
+  });
+  const result = await run("Implement export reminders");
+  expect(result.projectMemory!.selectedIds).toEqual(["recent", "memory-trace_log", "past", "m"]);
+  expect(result.projectInjections!.map(i => i.position)).toEqual([0, 2, 3]);
+  for (const i of result.projectInjections!) {
+    expect(i.content).toBe(result.projectMemory!.blocks[i.position]);
+    expect(i.content.startsWith("id: " + i.reference.id + "\n")).toBe(true);
+  }
+  expect((await run("Show original sources for this change")).projectMemory!.selectedIds)
+    .toEqual(["m", "memory-trace_log", "past", "recent"]);
+});
+
+it("distinguishes an implementation request from a request for a diagnostic artifact", async () => {
+  const { needsOriginalEvidence } = await import("../src/service/retrieval/project-evidence.js");
+  expect(needsOriginalEvidence("Add an option to colorize the stack trace.")).toBe(false);
+  expect(needsOriginalEvidence("Show the stack trace and fix the bug.")).toBe(true);
+  expect(needsOriginalEvidence("Investigate the traceback below and update the driver.")).toBe(true);
+  expect(needsOriginalEvidence("Fix the failing command. Traceback (most recent call last)")).toBe(true);
+});
+
+it("keeps a self-contained policy change when later sentences describe individual work", async () => {
+  const { episodeRequirement } = await import("../src/service/retrieval/project-evidence.js");
+  const text = "Going forward, every export must include a digest.";
+  expect(episodeRequirement(text + " This time we used the batcher.")?.text).toBe(text);
+  expect(episodeRequirement(text + " Except for source archives.")).toBeUndefined();
+  expect(episodeRequirement("This task requires an export for each customer.")).toBeUndefined();
 });
