@@ -60,9 +60,9 @@ describe("schedule form return from IM Assistant", () => {
 
     clickText("去连接");
 
-    expect(app.state.navigation.currentPath).toBe("/tools");
-    expect(app.state.navigation.history).toEqual(["/welcome", "/scheduled-tasks", "/tools"]);
-    expect(window.location.hash).toBe("#tools-channels");
+    expect(app.state.navigation.currentPath).toBe("/im-assistant");
+    expect(app.state.navigation.history).toEqual(["/welcome", "/scheduled-tasks", "/im-assistant"]);
+    expect(window.location.hash).not.toBe("#tools-channels");
     expect(window.sessionStorage.getItem(SCHEDULE_FORM_RETURN_KEY)).toContain("晨会简报");
 
     imBound = true;

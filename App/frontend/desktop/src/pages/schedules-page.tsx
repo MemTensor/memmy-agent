@@ -361,8 +361,7 @@ export function SchedulesPage() {
 
   function openImConnections() {
     rememberDraft();
-    window.history.replaceState(window.history.state, "", "#tools-channels");
-    dispatch(appActions.navigate("/tools"));
+    dispatch(appActions.navigate("/im-assistant"));
   }
 
   function closeForm() {
