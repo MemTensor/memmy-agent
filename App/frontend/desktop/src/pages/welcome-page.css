@@ -1,0 +1,230 @@
+/* The phone form has one divider above API Key. Email has it inside the social login group. */
+.welcome-page {
+  --welcome-muted: #586c68;
+  --welcome-placeholder: #707875;
+  --welcome-border: #f2f2f2;
+  --welcome-error: #bb4d5b;
+  --welcome-padding: clamp(16px, 12vh - 61px, 24px);
+}
+
+.welcome-scroll {
+  padding-block: var(--welcome-padding);
+}
+
+/* Auto margins center short forms but keep the top reachable when the form overflows. */
+.welcome-layout {
+  flex: none;
+  margin-block: auto;
+}
+
+.welcome-brand {
+  margin-bottom: var(--welcome-padding);
+}
+
+.welcome-page .welcome-brand-subtitle {
+  padding-block: 1px;
+  color: var(--welcome-muted);
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.welcome-page .welcome-login-card {
+  border-radius: var(--radius-card);
+  outline: 1px solid var(--welcome-border);
+  outline-offset: -1px;
+  box-shadow: 0 2px 8px rgb(17 29 28 / 6%);
+}
+
+.welcome-page .welcome-login-card__banner {
+  color: #585f5a;
+}
+
+.welcome-page > button,
+.welcome-page .social-login-divider {
+  color: var(--welcome-muted);
+}
+
+.welcome-page > button:hover {
+  color: var(--color-text-ink);
+}
+
+.welcome-page .social-login-divider::before,
+.welcome-page .social-login-divider::after {
+  background: #f5f5f5;
+}
+
+.welcome-page .welcome-or {
+  margin-block: 16px;
+  line-height: 16px;
+}
+
+/* Leave the phone layout at its normal size until the available height is constrained. */
+@media (max-height: 710px) {
+  .welcome-page[data-channel="phone"] .welcome-brand-mascot img {
+    max-width: clamp(144px, 46vh - 150px, 176px);
+  }
+
+  .welcome-page[data-channel="phone"] .welcome-brand-subtitle {
+    margin-top: clamp(4px, 8vh - 47px, 9.6px);
+  }
+
+  .welcome-page[data-channel="phone"] .welcome-login-card__body {
+    padding-block: clamp(16px, 13vh - 67px, 25px) clamp(16px, 20vh - 112px, 30px);
+  }
+
+  .welcome-page .welcome-or {
+    margin-block: clamp(10px, 9vh - 48px, 16px);
+  }
+}
+
+.welcome-page[data-channel="email"] {
+  --welcome-padding: clamp(16px, 8vh - 46px, 24px);
+}
+
+.welcome-page[data-channel="email"] .welcome-brand-mascot img {
+  max-width: clamp(128px, 80vh - 448px, 176px);
+}
+
+.welcome-page[data-channel="email"] .welcome-brand-subtitle {
+  margin-top: clamp(4px, 6vh - 43px, 9.6px);
+}
+
+.welcome-page[data-channel="email"] .welcome-login-card__body {
+  padding-block: clamp(14px, 10vh - 62px, 25px) clamp(16px, 10vh - 59px, 30px);
+}
+
+.welcome-page .welcome-login-card__body .social-login-actions {
+  margin-top: clamp(12px, 8vh - 48px, 22px);
+  gap: clamp(10px, 6vh - 35px, 18px);
+}
+
+.welcome-page[data-channel="email"] .welcome-byok-button {
+  margin-top: clamp(14px, 5vh - 23px, 24px);
+}
+
+@media (max-height: 744px) {
+  .welcome-page[data-channel="email"] .welcome-brand {
+    margin-bottom: 12px;
+  }
+
+  .welcome-page[data-channel="email"] form > :not(:last-child) {
+    margin-block: 0 12px;
+  }
+
+  .welcome-page .social-login-actions__buttons {
+    gap: 8px;
+  }
+}
+
+.welcome-page .auth-code-form-input {
+  height: 46px;
+  padding: 0 14px;
+  border: 1px solid var(--welcome-border);
+  border-radius: var(--radius-input);
+  color: var(--color-text-ink);
+  background: var(--color-surface);
+}
+
+.welcome-page .auth-code-form-input::placeholder {
+  color: var(--welcome-placeholder);
+  opacity: 1;
+}
+
+.welcome-page .auth-code-form-input:hover {
+  border-color: #eaeaea;
+}
+
+.welcome-page .auth-code-form-input:focus {
+  border-color: var(--color-action-sky);
+}
+
+.welcome-page .auth-code-form-input[aria-invalid="true"] {
+  border-color: var(--welcome-error);
+}
+
+.welcome-page form [role="alert"] {
+  color: var(--welcome-error);
+  line-height: 18px;
+}
+
+.welcome-page .auth-code-form-terms {
+  color: var(--welcome-muted);
+  font-size: 10px;
+}
+
+.welcome-page .auth-code-form-terms button {
+  color: #257567;
+}
+
+.welcome-page :is(button, input):focus-visible {
+  outline: 2px solid #68958d;
+  outline-offset: 2px;
+}
+
+.welcome-page :is(.auth-code-form-action, .social-login-button, .welcome-byok-button) {
+  height: 48px;
+  padding-block: 0;
+  border-radius: var(--radius-btn);
+  font-size: 14px;
+  line-height: 20px;
+  gap: 8px;
+  box-shadow: none;
+  scale: none;
+}
+
+.welcome-page .auth-code-form-action {
+  font-weight: 600;
+}
+
+.welcome-page .auth-code-form-action[type="button"] {
+  height: 46px;
+}
+
+.welcome-page .auth-code-form-action:hover:enabled {
+  background: #50b4a3;
+}
+
+.welcome-page .auth-code-form-action:active:enabled {
+  background: #2f8f7f;
+}
+
+.welcome-page :is(.social-login-button, .welcome-byok-button) {
+  border: 1px solid var(--welcome-border);
+  background: var(--color-surface);
+  color: #405753;
+  font-weight: 500;
+}
+
+.welcome-page .welcome-byok-button {
+  height: 44px;
+  font-weight: 400;
+}
+
+.welcome-page :is(.social-login-button, .welcome-byok-button):hover:enabled {
+  border-color: #eaeaea;
+  background: #fbfbfb;
+  box-shadow: none;
+}
+
+.welcome-page :is(.social-login-button, .welcome-byok-button):active:enabled {
+  background: #ebebeb;
+}
+
+.welcome-page :is(.auth-code-form-action, .social-login-button, .welcome-byok-button):disabled {
+  font-weight: 400;
+  color: #6e6e6e;
+  background: var(--welcome-border);
+  border-color: transparent;
+  cursor: not-allowed;
+  opacity: 1;
+}
+
+.welcome-page :is(button, input) {
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .welcome-page :is(button, input, .welcome-login-card__banner) {
+    transition: none;
+  }
+}

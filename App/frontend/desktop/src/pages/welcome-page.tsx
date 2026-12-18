@@ -21,6 +21,7 @@ import { openExternalUrl } from "../utils/open-url.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { appActions } from "../state/app-actions.js";
 import { useAppState } from "../state/app-state.js";
+import "./welcome-page.css";
 
 /** Handles welcome page. */
 export function WelcomePage() {
@@ -193,34 +194,30 @@ export function WelcomePage() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-canvas-oat relative overflow-hidden">
+    <div className="welcome-page h-screen flex flex-col bg-canvas-oat relative overflow-hidden" data-channel={channel}>
       <div className="absolute top-[-80px] right-[-60px] w-64 h-64 bg-action-sky/15 rounded-full blur-3xl" />
       <div className="absolute bottom-[-60px] left-[-40px] w-56 h-56 bg-action-sky/10 rounded-full blur-3xl" />
       <div className="absolute top-[40%] left-[10%] w-40 h-40 bg-action-sky/15 rounded-full blur-3xl" />
 
       <LanguageToggleButton language={language} onClick={toggleLanguage} />
 
-      <div className="flex-1 flex flex-col items-center justify-center px-4 relative z-10 min-h-0 overflow-y-auto py-6">
-        <div className="w-full max-w-md flex flex-col items-center">
-          <div className="text-center mb-6">
+      <div className="welcome-scroll flex-1 flex flex-col items-center px-4 relative z-10 min-h-0 overflow-y-auto">
+        <div className="welcome-layout w-full max-w-md flex flex-col items-center">
+          <div className="welcome-brand text-center">
             <div className="welcome-brand-mascot flex justify-center">
               <Memmy pose="wave" size={176} className="memmy-wave" />
             </div>
             <span className="welcome-brand-name text-3xl font-extrabold tracking-tight text-text-ink">{t("brand.name")}</span>
-            <p className="welcome-brand-subtitle text-base text-text-ink/50">{t("brand.subtitle")}</p>
+            <p className="welcome-brand-subtitle">{t("brand.subtitle")}</p>
           </div>
 
-          <div className="w-full">
-            <div className="welcome-login-card shadow-lg overflow-hidden">
-            {/* Welcome page module. */}
+          <div className="welcome-login-card w-full overflow-hidden">
             {showLoginBanner && (
-              <div
-                className="welcome-login-card__banner w-full flex items-center gap-2.5 text-left"
-              >
+              <div className="welcome-login-card__banner w-full flex items-center gap-2.5 text-left">
                 <span className="w-6 h-6 rounded-full bg-action-sky/15 flex items-center justify-center text-action-sky shrink-0">
                   <Gift size={14} strokeWidth={2.2} />
                 </span>
-                <span className="text-sm text-text-ink/70">
+                <span className="text-sm">
                   {t("credits.welcome.gift")}
                 </span>
               </div>
@@ -259,22 +256,19 @@ export function WelcomePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 mt-4 mb-4">
-            <div className="flex-1 h-px bg-border-stone/60" />
-            <span className="text-xs text-text-ink/45">{t("welcome.or")}</span>
-            <div className="flex-1 h-px bg-border-stone/60" />
-          </div>
+          {channel === "phone" && (
+            <div className="welcome-or social-login-divider w-full">{t("welcome.or")}</div>
+          )}
 
           <button
             type="button"
             disabled={modePersistencePending}
             onClick={() => void useOwnApiKey()}
-            className="welcome-byok-action w-full flex items-center justify-center gap-2.5 py-3 text-sm text-text-ink/75 hover:text-action-sky transition-all cursor-pointer shadow-sm disabled:opacity-45 disabled:cursor-not-allowed"
+            className="welcome-byok-button w-full flex items-center justify-center cursor-pointer"
           >
             <Key size={15} />
             {t("welcome.byok.quickAction")}
           </button>
-          </div>
         </div>
       </div>
     </div>
