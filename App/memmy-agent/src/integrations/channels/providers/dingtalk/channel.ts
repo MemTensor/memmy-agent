@@ -149,6 +149,7 @@ export class DingtalkChannel extends BaseChannel {
       senderId: message.senderId,
       chatId: message.chatId,
       content: message.text,
+      imRoute: message,
       media,
       metadata: {
         ...message.metadata,
