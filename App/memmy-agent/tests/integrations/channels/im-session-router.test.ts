@@ -40,6 +40,8 @@ describe("IM session policy", () => {
     expect(scoped.scheduleRecipient("telegram")).toBe("group");
     await scoped.route(inbound("hello"), reply, true);
     expect(create().scheduleRecipient("telegram")).toBe("chat");
+    await scoped.route(inbound("button", {}, "telegram", "elsewhere"), reply, true, null);
+    expect(create().scheduleRecipient("telegram")).toBe("chat");
     account = "account-b";
     expect(scoped.scheduleRecipient("telegram")).toBeNull();
     account = "account-a";

@@ -91,7 +91,7 @@ export class ImSessionRouter {
 
   route(
     message: InboundMessage, reply: (message: OutboundMessage) => Promise<void>,
-    direct?: boolean, imRoute?: ImInboundRoute,
+    direct?: boolean, imRoute?: ImInboundRoute | null,
   ): Promise<InboundMessage | null> {
     const provider = message.channel === "weixin" ? "wechat" : message.channel;
     const chatId = message.chatId || message.metadata.conversationId || message.senderId || "";
@@ -99,7 +99,7 @@ export class ImSessionRouter {
     const legacyKey = `${provider}\u0000${chatId}\u0000${sessionThread}`;
     const accountId = this.accountId();
     const channel = ChannelProviderSchema.safeParse(provider);
-    const route = channel.success ? recipientRoute(channel.data, message, imRoute) : null;
+    const route = channel.success && imRoute !== null ? recipientRoute(channel.data, message, imRoute) : null;
     const key = accountId ? `${accountId}\u0000${legacyKey}` : legacyKey;
     const previous = this.#inFlight.get(key) ?? Promise.resolve(null);
     const current = previous.catch(() => null).then(() => this.#handle(key, legacyKey, accountId, message, reply, direct, route));

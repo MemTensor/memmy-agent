@@ -27,7 +27,8 @@ export interface ChannelHandleMessageOptions {
   metadata?: Record<string, any>;
   sessionKey?: string | null;
   isDm?: boolean;
-  imRoute?: ImInboundRoute;
+  // Omit to infer the route. Explicit null keeps local interactions out of scheduled delivery.
+  imRoute?: ImInboundRoute | null;
   turnAdmission?: TurnAdmissionMode;
   expectedTurnId?: string | null;
   turnSource?: TurnSource | null;
@@ -48,7 +49,7 @@ export class BaseChannel {
   running = false;
   /** Most recent user-actionable error, mainly insufficient permissions, exposed to the frontend across channels. */
   lastError: string | null = null;
-  routeInbound: ((message: InboundMessage, direct?: boolean, imRoute?: ImInboundRoute) => Promise<InboundMessage | null>) | null = null;
+  routeInbound: ((message: InboundMessage, direct?: boolean, imRoute?: ImInboundRoute | null) => Promise<InboundMessage | null>) | null = null;
 
   constructor(nameOrConfig: string | any = {}, configOrBus: any = {}, maybeBus?: MessageBus) {
     if (typeof nameOrConfig === "string") {
@@ -207,7 +208,7 @@ export class BaseChannel {
     await this.publishInbound(message, optionIsDm, options.imRoute);
   }
 
-  protected async publishInbound(message: InboundMessage, direct?: boolean, imRoute?: ImInboundRoute): Promise<void> {
+  protected async publishInbound(message: InboundMessage, direct?: boolean, imRoute?: ImInboundRoute | null): Promise<void> {
     const routed = this.routeInbound ? await this.routeInbound(message, direct, imRoute) : message;
     if (routed) await this.bus.publishInbound(routed);
   }
