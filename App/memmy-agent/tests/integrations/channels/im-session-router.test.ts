@@ -63,6 +63,15 @@ describe("IM session policy", () => {
     expect(create().scheduleRoute("telegram")).toEqual({ provider: "telegram", chatId: "chat", threadKey: "42", metadata: { botId: "bot" } });
   });
 
+  it("replaces a WeChat token with the connector's explicit empty metadata on rebind", async () => {
+    const create = () => new ImSessionRouter(sessions, () => clock, undefined, () => "account");
+    const scoped = create();
+    const route = { chatId: "wx", threadKey: "wx" };
+    await scoped.route(inbound("one", {}, "weixin", "wx"), reply, true, { ...route, metadata: { contextToken: "old" } });
+    await scoped.route(inbound("two", {}, "weixin", "wx"), reply, true, { ...route, metadata: {} });
+    expect(create().scheduleRoute("wechat")).toEqual({ provider: "wechat", ...route, metadata: {} });
+  });
+
   it("remembers a media-only chat and ignores empty or internal messages", async () => {
     const scoped = new ImSessionRouter(sessions, () => clock, undefined, () => "account");
     const media = inbound("", {}, "telegram", "media");

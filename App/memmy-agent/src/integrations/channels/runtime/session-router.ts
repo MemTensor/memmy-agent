@@ -195,6 +195,6 @@ function recipientRoute(provider: ChannelProvider, message: InboundMessage, imRo
   }
   return {
     provider, chatId, ...(threadKey ? { threadKey: String(threadKey) } : {}),
-    ...(Object.keys(metadata).length ? { metadata } : {}),
+    ...(imRoute?.metadata || Object.keys(metadata).length ? { metadata } : {}),
   };
 }
