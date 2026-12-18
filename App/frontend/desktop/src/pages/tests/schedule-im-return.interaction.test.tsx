@@ -44,6 +44,7 @@ describe("schedule form return from IM Assistant", () => {
   afterEach(() => {
     if (root) act(() => root?.unmount());
     root = null;
+    imBound = false;
     document.body.replaceChildren();
     window.sessionStorage.removeItem(SCHEDULE_FORM_RETURN_KEY);
     window.history.replaceState(null, "", "/");
@@ -113,6 +114,17 @@ describe("schedule form return from IM Assistant", () => {
     await renderPage(false);
     expect(document.querySelector<HTMLInputElement>('input[placeholder="给这个定时任务起个名字"]')?.value).toBe("需要继续编辑的计划");
     expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="自定义规则或表达式"]')?.value).toBe(incomplete);
+    expect(window.sessionStorage.getItem(SCHEDULE_FORM_RETURN_KEY)).toBeNull();
+  });
+
+  it("keeps the draft when navigation remounts only the page under an already initialized client", async () => {
+    await renderPage(false);
+    clickText("添加定时任务");
+    setControlValue('input[placeholder="给这个定时任务起个名字"]', "晨会简报");
+    clickText("去连接");
+    await act(async () => root!.render(<AppProviders><Seeder />{null}</AppProviders>));
+    await act(async () => root!.render(<AppProviders><Seeder /><SchedulesPage /></AppProviders>));
+    expect(document.querySelector<HTMLInputElement>('input[placeholder="给这个定时任务起个名字"]')?.value).toBe("晨会简报");
     expect(window.sessionStorage.getItem(SCHEDULE_FORM_RETURN_KEY)).toBeNull();
   });
 

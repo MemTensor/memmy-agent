@@ -152,7 +152,8 @@ export function SchedulesPage() {
   const loadGeneration = useRef(0);
   const scheduleRevision = useRef(0);
   const saveIntent = useRef<{ fingerprint: string; key: string } | null>(null);
-  const previousScheduleClient = useRef(scheduleClient);
+  const previousOwner = useRef(state.account.userId);
+  const previousScheduleClient = useRef<typeof scheduleClient>(null);
   const scheduleClientGeneration = useRef(0);
   const hasLoadedSnapshot = scheduleClient !== null && loadedClient === scheduleClient;
   const projects = state.agent.projects;
@@ -193,7 +194,9 @@ export function SchedulesPage() {
   // A background refresh keeps this client's last snapshot, including an empty
   // list. A different client must load its own data before any list is shown.
   useLayoutEffect(() => {
-    const replacingClient = previousScheduleClient.current !== null;
+    const replacingClient = previousScheduleClient.current !== null
+      && (previousScheduleClient.current !== scheduleClient || previousOwner.current !== state.account.userId);
+    previousOwner.current = state.account.userId;
     previousScheduleClient.current = scheduleClient;
     scheduleClientGeneration.current += 1;
     setBusy(false);
