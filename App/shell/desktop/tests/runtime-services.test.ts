@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import YAML from "yaml";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PERSONAL_TOOLS_READY, PERSONAL_TOOLS_SYNC, PERSONAL_TOOLS_APPLIED } from "@memmy/local-api-contracts";
 import {
   AgentGatewaySupervisor,
   bundledMemoryInstallArguments,
@@ -33,7 +34,7 @@ import {
   type ManagedChild,
   type PackagedRuntimeConfig,
   type RuntimeEntryPaths,
-  type StartPackagedRuntimeServicesOptions
+  type StartManagedRuntimeServicesOptions
 } from "../src/main/runtime-services.js";
 
 const tempRoots: string[] = [];
@@ -1200,6 +1201,24 @@ describe("AgentGatewaySupervisor", () => {
     vi.restoreAllMocks();
   });
 
+  it("syncs private tool settings only with the managed child and matches acknowledgements", async () => {
+    const readPersonalTools = vi.fn(() => []);
+    const { supervisor, spawned } = createSupervisorHarness({ readPersonalTools });
+    await supervisor.syncPersonalTools();
+    expect(readPersonalTools).not.toHaveBeenCalled();
+    await supervisor.ensureStarted();
+    const child = spawned[0]!.process;
+    const send = vi.fn();
+    Object.assign(child, { connected: true, send });
+    const listeners = child.listenerCount("message");
+    child.emit("message", { type: PERSONAL_TOOLS_READY });
+    expect(send).toHaveBeenCalledWith({ type: PERSONAL_TOOLS_SYNC, requestId: expect.any(String), tools: [] }, expect.any(Function));
+    child.emit("message", { type: PERSONAL_TOOLS_APPLIED, requestId: "unrelated" });
+    expect(child.listenerCount("message")).toBe(listeners + 1);
+    child.emit("message", { type: PERSONAL_TOOLS_APPLIED, requestId: send.mock.calls[0]![0].requestId });
+    expect(child.listenerCount("message")).toBe(listeners);
+  });
+
   it("defers Agent startup until requested and shares one in-flight attempt", async () => {
     let resolveProbe!: (result: "ready") => void;
     const probe = vi.fn(() => new Promise<"ready">((resolve) => {
@@ -2010,6 +2029,7 @@ describe("Memory lock owner identification", () => {
 });
 
 function createSupervisorHarness(overrides: {
+  readPersonalTools?: StartManagedRuntimeServicesOptions["readPersonalTools"];
   configPath?: string;
   useRealProbe?: boolean;
   probe?: ReturnType<typeof vi.fn>;
@@ -2034,7 +2054,8 @@ function createSupervisorHarness(overrides: {
     agentGatewayHealthPort: 18970,
     agentGatewayBootstrapSecret: "gateway-secret"
   };
-  const options: StartPackagedRuntimeServicesOptions = {
+  const options: StartManagedRuntimeServicesOptions = {
+    readPersonalTools: overrides.readPersonalTools,
     appPath: "/app",
     appDatabaseFile: "/memmy/app.sqlite",
     resourcesPath: "/resources",

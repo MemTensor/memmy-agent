@@ -159,6 +159,28 @@ describe("Teach Mode permission prompt", () => {
     expect(card().querySelector(".ch__browser-help code")?.textContent).toBe("edge://extensions");
   });
 
+  it.each(["browser-launch-failed", "browser-not-found"] as const)("keeps the folder draggable on %s", async status => {
+    vi.mocked(window.memmy!.prepareBrowserExtension!).mockResolvedValueOnce({ status, directory: "C:\\Memmy\\browser-extension" });
+    await render(granted, false, [], undefined, true);
+    await click("去安装");
+    const rows = card().querySelectorAll<HTMLButtonElement>(".ch__browser-option");
+    await act(async () => rows[0].click());
+    expect(card().querySelector(".ch__browser-instruction code")?.textContent).toBe("chrome://extensions");
+    expect(card().querySelector(".ch__memmy-drag")?.getAttribute("draggable")).toBe("true");
+    await act(async () => rows[1].click());
+    expect(card().textContent).not.toContain("chrome://extensions");
+    expect(card().querySelector(".ch__browser-instruction")).toBeNull();
+  });
+
+  it("does not offer dragging when the bundled extension is missing", async () => {
+    vi.mocked(window.memmy!.prepareBrowserExtension!).mockResolvedValueOnce({ status: "extension-missing", directory: null });
+    await render(granted, false, [], undefined, true);
+    await click("去安装");
+    await act(async () => card().querySelector<HTMLButtonElement>(".ch__browser-option")!.click());
+    expect(card().querySelector(".ch__error")).not.toBeNull();
+    expect(card().querySelector(".ch__memmy-drag")).toBeNull();
+  });
+
   it("stops offering installation once a browser extension is enabled", async () => {
     window.memmy!.getBrowserExtensionInstallation = vi.fn().mockResolvedValue({
       chrome: { installed: true, enabled: true }, edge: { installed: false, enabled: false },

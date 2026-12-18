@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-// Source-only diagnostics. Packaged Memmy runs human-recorder.swift in the
+// Source-only diagnostics. Packaged Memmy runs HistoryRecorder.swift in the
 // Memmy Computer Use.app process, using its LaunchServices permission identity.
 let arguments = Set(CommandLine.arguments.dropFirst())
 if arguments.contains("--permissions") || arguments.contains("--request-permissions") {

@@ -791,6 +791,7 @@ verify_packaged_windows_unpacked_artifacts() {
   local packaged_embedding_model="$UNPACKED_DIR/resources/embedding-models/$EMBEDDING_MODEL_ID"
 
   require_packaged_runtime_file "$UNPACKED_DIR/resources/app.asar"
+  require_packaged_runtime_file "$UNPACKED_DIR/resources/koffi/win32_x64/koffi.node"
   node "$ROOT_DIR/scripts/internal/shared/verify-browser-extension.mjs" \
     "$(to_node_readable_path "$DESKTOP_DIR/extensions/memmy-browser")" \
     "$(to_node_readable_path "$UNPACKED_DIR/resources/browser-extension")"
@@ -1014,6 +1015,11 @@ node "$ROOT_DIR/scripts/internal/win/verify-desktop-sqlite-vec.mjs" staged \
   "$(to_node_readable_path "$ROOT_DIR/App/backend/package.json")" \
   "$(to_node_readable_path "$ROOT_DIR/node_modules/sqlite-vec/package.json")" \
   "$(to_node_readable_path "$RUNTIME_DIR/memory/node_modules/sqlite-vec-windows-x64")"
+
+package_step_start "Stage Windows x64 lock-screen power support"
+node "$ROOT_DIR/scripts/internal/win/create-koffi-runtime-manifest.mjs" "$(to_node_readable_path "$RUNTIME_DIR/windows-power")"
+npm_ci_win_x64 "$RUNTIME_DIR/windows-power"
+require_packaged_runtime_file "$RUNTIME_DIR/windows-power/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node"
 
 package_step_start "Stage Windows memmy-agent runtime files"
 cp -R "$AGENT_DIR/dist" "$RUNTIME_DIR/memmy-agent/dist"

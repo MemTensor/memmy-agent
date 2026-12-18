@@ -14,6 +14,8 @@ directories:
 files:
   - dist/**/*
   - package.json
+  - "!**/node_modules/@koromix/koffi-*/**"
+  - "!dist/runtime/windows-power/**"
   - "!dist/runtime/memory/**"
   - "!dist/native/sqlcipher/**"
   - "!**/node_modules/sqlite-vec-{darwin,linux}-*{,/**}"
@@ -56,6 +58,11 @@ asarUnpack:
   - "dist/renderer/**"
 
 extraResources:
+  # Koffi searches resources/koffi/<platform>_<arch> outside app.asar.
+  - from: dist/runtime/windows-power/node_modules/@koromix/koffi-win32-x64/win32_x64
+    to: koffi/win32_x64
+    filter:
+      - koffi.node
   # The desktop dependency collector reads host modules when cross-building.
   # Preserve the ASAR JS wrapper and expose its exact Windows DLL through the
   # normal resources/node_modules ancestor lookup without changing host modules.

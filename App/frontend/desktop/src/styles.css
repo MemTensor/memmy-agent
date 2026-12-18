@@ -13615,6 +13615,98 @@ body.memmy-platform-windows :is(
   height: 16px;
 }
 
+/* Keep the account name visible alongside the expanded update action. */
+.app-frame-sidebar-footer--compound:has(.app-frame-sidebar-update-button) {
+  gap: 1px;
+}
+
+.app-frame-sidebar-footer--compound:has(.app-frame-sidebar-update-button) .app-frame-sidebar-footer-account > span {
+  padding-right: 0;
+  gap: 6px;
+}
+
+.app-frame-sidebar-footer--compound:has(.app-frame-sidebar-update-button) .app-frame-profile-text {
+  margin-right: 0;
+}
+
+.app-frame-sidebar-footer--compound:has(.app-frame-sidebar-update-button) .app-frame-profile-meta {
+  display: none;
+}
+
+.app-frame-mobile-connect {
+  display: flex;
+  flex: 0 0 auto;
+}
+.app-frame-mobile-connect__menu {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-border-stone) 48%, transparent);
+  border-radius: var(--radius-card);
+  background: var(--color-background-paper);
+  box-shadow: var(--shadow-popover);
+}
+.app-frame-mobile-connect__row {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.app-frame-mobile-connect__label {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+.app-frame-mobile-connect__title {
+  color: color-mix(in srgb, var(--color-text-ink) 72%, transparent);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+}
+.app-frame-mobile-connect__hint {
+  color: color-mix(in srgb, var(--color-text-ink) 55%, transparent);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.app-frame-mobile-connect__row .settings-switch-track {
+  width: 36px;
+  height: 20px;
+  background: color-mix(in srgb, var(--color-text-ink) 18%, transparent);
+  border-color: transparent;
+}
+
+.app-frame-mobile-connect__row .settings-switch-thumb {
+  width: 16px;
+  height: 16px;
+  top: 1px;
+  left: 1px;
+}
+
+.app-frame-mobile-connect__row .settings-switch-input:checked + .settings-switch-track .settings-switch-thumb {
+  transform: translateX(16px);
+}
+
+.app-frame-mobile-connect__row .settings-switch-input:focus-visible + .settings-switch-track {
+  outline: 2px solid var(--color-action-sky);
+  outline-offset: 2px;
+}
+
+.app-frame-mobile-connect__row .settings-switch-input:disabled + .settings-switch-track {
+  opacity: 0.55;
+}
+
+.app-frame-sidebar-footer-anchor:has(.app-frame-mobile-connect__menu) .app-frame-sidebar-footer-popover {
+  visibility: hidden;
+}
+
 .app-frame-sidebar-update-button {
   display: inline-flex;
   flex: 0 0 auto;

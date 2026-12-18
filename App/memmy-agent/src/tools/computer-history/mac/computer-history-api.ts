@@ -2237,7 +2237,7 @@ export class ComputerHistoryDemoService {
     this.permissions = permissions;
     if (!permissions.supported) throw new ComputerHistoryApiError(400, "Computer History recording requires macOS or Windows 11");
     if (!permissions.accessibility) {
-      this.finalizeSegment(previous);
+      void this.finalizeSegment(previous);
       this.completeObservationStop();
       return;
     }

@@ -102,7 +102,8 @@ function prepareMcpBridgeLock(serverName: "composio" | "plugins", failures = 1) 
   const staleBridge = { type: "streamableHttp", url: "http://127.0.0.1:1/old-bridge", headers: { "x-memmy-mcp-token": "old-token" } };
   writeFileSync(memmyConfigPath, YAML.stringify({
     memmyMemory: { domain: "keep" },
-    tools: { mcpServers: { legacyCustom, composio: staleBridge, plugins: staleBridge } }
+    tools: { mcpServers: { legacyCustom, composio: staleBridge, plugins: staleBridge,
+      memmy_personal: { type: "streamableHttp", url: "http://127.0.0.1:9001/mcp/personal", headers: { "x-memmy-mcp-token": "old-token" } } } }
   }), "utf8");
   let remaining = failures;
   mcpBridgeWrites.beforePatch = (name) => {
@@ -499,6 +500,7 @@ describe("local api", () => {
     expect(servers.composio.headers["x-memmy-mcp-token"]).toMatch(/^mmt_/);
     expect(servers.composio.headers["x-memmy-mcp-token"]).not.toBe("old-token");
     expect(servers.plugins.headers).toEqual(servers.composio.headers);
+    expect(servers.memmy_personal).toBeUndefined();
     expect(fixture.reloadSnapshots).toEqual([config]);
     expect(mcpBridgeWrites.events.slice(-3)).toEqual(["written:composio", "written:plugins", "reload"]);
     expect(fixture.timers.scheduled).toHaveLength(1);

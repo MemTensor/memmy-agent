@@ -320,6 +320,7 @@ function ExtensionSetup({ t, extensions }: {
 }) {
   const [selected, setSelected] = useState<Browser | null>(null);
   const [prepared, setPrepared] = useState<Browser | null>(null);
+  const [manual, setManual] = useState(false);
   const [preparing, setPreparing] = useState<Browser | null>(null);
   const [showDemo, setShowDemo] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -332,11 +333,14 @@ function ExtensionSetup({ t, extensions }: {
   const prepare = async (browser: Browser) => {
     if (preparingRef.current) return;
     preparingRef.current = true;
-    setSelected(browser); setPreparing(browser); setPrepared(null); setShowDemo(false); setError(null);
+    setSelected(browser); setPreparing(browser); setPrepared(null); setManual(false); setShowDemo(false); setError(null);
     try {
       const result = await window.memmy?.prepareBrowserExtension?.(browser, false);
-      if (result?.status !== "browser-opened" || !result.directory) throw new Error();
-      if (mounted.current) setPrepared(browser);
+      if (!result?.directory || result.status === "extension-missing") throw new Error();
+      if (mounted.current) {
+        setPrepared(browser);
+        setManual(result.status !== "browser-opened");
+      }
     } catch {
       if (mounted.current) setError(t("plugins.teachPermission.extensionPrepareFailed", { browser: browserName(browser) }));
     } finally {
@@ -360,7 +364,7 @@ function ExtensionSetup({ t, extensions }: {
         className={`ch__browser-option${active ? " is-selected" : ""}`}
         aria-expanded={active} aria-controls="teach-permission-extension-steps"
         onClick={() => {
-          if (state === "enabled") { setSelected(browser); setError(null); setShowDemo(false); }
+          if (state === "enabled") { setSelected(browser); setManual(false); setError(null); setShowDemo(false); }
           else void prepare(browser);
         }}>
         <img src={browser === "chrome" ? chromeIcon : edgeIcon} alt="" />
@@ -389,6 +393,9 @@ function ExtensionSetup({ t, extensions }: {
           demoReplay: t("settings.computerUse.extensionDemoReplay"),
         }} />
       </div> : <>
+        {manual && extension !== "enabled" ? <p className="ch__browser-instruction" role="status">
+          {t("plugins.teachPermission.extensionOpenManually", values)} <code>{selected}://extensions</code>
+        </p> : null}
         {error ? <div role="alert" className="ch__error"><p>{error}</p>
           <Button type="button" variant="ghost" size="sm" disabled={preparing !== null} onClick={() => void prepare(selected)}>{t("computerHistory.permissions.retry")}</Button>
         </div>

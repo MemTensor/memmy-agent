@@ -1,4 +1,5 @@
 import { BrowserWindow, ipcMain, screen, type Display, type Rectangle } from 'electron';
+import { InstalledPluginsSchema } from '@memmy/local-api-contracts';
 import { join } from 'node:path';
 import { syncRecordingFrame } from './teaching-recording-frame.js';
 
@@ -384,21 +385,40 @@ function createPanel() {
     window.showInactive();
     reportVisibility(window.isVisible());
   });
-  void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html())}`).catch(() => dispose());
+  void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html())}`)
+    .catch(() => { if (panel === window) dispose(); });
   syncTimer = setInterval(() => { followPointerDisplay(); void syncFromHost(); }, followTickMs);
   syncTimer.unref();
 }
 
+const pluginRemoved = Symbol('plugin removed');
+
 // The owning plugin and capability come from the renderer, never from a hardcoded name.
-async function invokeRecording(config: { baseUrl: string; localToken: string }, conversationId: string,
+async function invokeRecording(config: { baseUrl: string; localToken: string }, session: TeachingRecordingControlState,
   input: { action: 'status' | 'stop' | 'cancel'; session_id?: string },
-  target: { pluginId?: string; capabilityId?: string } = {}): Promise<Record<string, unknown>> {
-  const pluginId = target.pluginId ?? 'teach-mode', capabilityId = target.capabilityId ?? 'recording';
+  removalChecks: Map<string, Promise<boolean>>): Promise<Record<string, unknown> | typeof pluginRemoved> {
+  const { conversationId, pluginId = 'teach-mode', capabilityId = 'recording' } = session;
   const path = `/api/v1/plugins/${encodeURIComponent(pluginId)}/capabilities/${encodeURIComponent(capabilityId)}/invoke`;
   const response = await fetch(new URL(path, config.baseUrl), {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-memmy-local-token': config.localToken },
     body: JSON.stringify({ conversationId, origin: 'user', background: input.action === 'status', input }),
   });
+  if (response.status === 409) {
+    const body = await response.json() as { error?: { code?: string } };
+    // A suspended or updating plugin can also be unavailable. Only a fresh,
+    // valid list of installed plugins can confirm that its owner is gone.
+    if (body?.error?.code === 'plugin_unavailable') {
+      let check = removalChecks.get(session.id);
+      if (!check) {
+        check = fetch(new URL('/api/v1/plugins', config.baseUrl), {
+          headers: { 'x-memmy-local-token': config.localToken }, cache: 'no-store', signal: AbortSignal.timeout(2_000),
+        }).then(async list => list.ok && InstalledPluginsSchema.parse(await list.json()).every(item => item.id !== pluginId))
+          .finally(() => removalChecks.delete(session.id));
+        removalChecks.set(session.id, check);
+      }
+      if (await check) return pluginRemoved;
+    }
+  }
   if (!response.ok) throw new Error(`Teach Mode control request failed: ${response.status}`);
   const result = await response.json() as { event?: { type?: string; output?: unknown } };
   if (result.event?.type !== 'result' || !result.event.output || typeof result.event.output !== 'object')
@@ -429,6 +449,15 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
   let syncing = false;
   let controlError: string | null = null;
   let mutationEpoch = 0;
+  // The stop request and its independent confirmation may finish in either order.
+  const removalChecks = new Map<string, Promise<boolean>>();
+  const removedSessions = new Set<string>();
+  const dismissRemoved = (session: TeachingRecordingControlState) => {
+    removedSessions.add(session.id);
+    endedSessions.add(session.id);
+    // As on stop, keep the renderer's fallback hidden until it clears this recording.
+    if (current?.id === session.id) dispose(false);
+  };
   const sendPendingFinishes = () => {
     const main = getMainWindow();
     if (!main || main.isDestroyed() || main.webContents.isDestroyed?.() || main.webContents.isLoading?.()) return;
@@ -455,9 +484,10 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
     try {
       for (let tick = 0; tick < maxConfirmTicks && generation === followGeneration; tick++) {
         if (tick) await new Promise(resolve => setTimeout(resolve, confirmTickMs).unref?.());
-        if (generation !== followGeneration) return;
-        const output = await invokeRecording(config, session.conversationId, { action: 'status' },
-          { pluginId: session.pluginId, capabilityId: session.capabilityId }).catch(() => null);
+        if (generation !== followGeneration || removedSessions.has(session.id)) return;
+        const output = await invokeRecording(config, session, { action: 'status' }, removalChecks).catch(() => null);
+        if (generation !== followGeneration || removedSessions.has(session.id)) return;
+        if (output === pluginRemoved) { dismissRemoved(session); return; }
         const match = output ? findSession(output, session.id) : undefined;
         if (!match) continue;
         if (endedForAnnounce(match.state) && announceFinished(session, match, directControl)) return;
@@ -501,10 +531,12 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
     const session = current, config = getRuntimeConfig();
     if (!session || !config || syncing) return;
     syncing = true;
-    const epoch = mutationEpoch;
+    const epoch = mutationEpoch, generation = followGeneration;
     try {
-      const output = await invokeRecording(config, session.conversationId, { action: 'status' },
-        { pluginId: session.pluginId, capabilityId: session.capabilityId });
+      const output = await invokeRecording(config, session, { action: 'status' }, removalChecks);
+      if (generation !== followGeneration) return;
+      // Removal is terminal for this ID even if a stop or discard closed the bar mid-request.
+      if (output === pluginRemoved) { dismissRemoved(session); return; }
       if (current?.id !== session.id || epoch !== mutationEpoch) return;
       const candidates = [output.active, ...(Array.isArray(output.sessions) ? output.sessions : [])];
       const match = candidates.find(value => value && typeof value === 'object'
@@ -593,7 +625,7 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
     if (fromConfirmation && value.action !== 'cancel') return;
     const session = current, config = getRuntimeConfig(), requested = value.action;
     if (!config) return;
-    const target = { pluginId: session.pluginId, capabilityId: session.capabilityId };
+    const generation = followGeneration;
     mutationEpoch++;
     controlError = null;
     // The request's response waits for saving, which can take minutes; the bar does not.
@@ -601,8 +633,10 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
     dispose(false);
     // A stop is confirmed by asking the Host whether capture has stopped, not by the response.
     if (requested === 'stop') void confirmEnded(session);
-    void invokeRecording(config, session.conversationId, { action: requested, session_id: session.id }, target)
+    void invokeRecording(config, session, { action: requested, session_id: session.id }, removalChecks)
       .then(output => {
+        if (generation !== followGeneration || removedSessions.has(session.id)) return;
+        if (output === pluginRemoved) { dismissRemoved(session); return; }
         if (!['starting', 'recording', 'finalizing', 'ready', 'cancelled', 'failed'].includes(String(output.state)))
           throw new Error('Teach Mode returned an invalid recording state');
         // Only an ending counts: a discard removes the recording instead.
@@ -610,7 +644,13 @@ export function registerTeachingRecordingControls(getMainWindow: () => BrowserWi
         if (!savedOrGone(output.state) && output.state !== 'finalizing') void confirmEnded(session);
       })
       .catch(async () => {
-        const output = await invokeRecording(config, session.conversationId, { action: 'status' }, target).catch(() => null);
+        if (generation !== followGeneration || removedSessions.has(session.id)) return;
+        let output = await invokeRecording(config, session, { action: 'status' }, removalChecks).catch(() => null);
+        // An offline fallback can fail before a concurrent, bounded uninstall check finishes.
+        const pending = !output && removalChecks.get(session.id);
+        if (pending && await pending.catch(() => false)) output = pluginRemoved;
+        if (generation !== followGeneration || removedSessions.has(session.id)) return;
+        if (output === pluginRemoved) { dismissRemoved(session); return; }
         const match = output ? findSession(output, session.id) : undefined;
         if (!output || match?.state === 'starting' || match?.state === 'recording') { reopenWithError(session); return; }
         if (match && requested === 'stop') announceFinished(session, match, true);

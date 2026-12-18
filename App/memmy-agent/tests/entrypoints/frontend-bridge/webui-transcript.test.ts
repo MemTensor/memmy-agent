@@ -632,6 +632,26 @@ describe("webui transcript replay", () => {
     expect(assistantMessages[0].content).toBe("hello");
   });
 
+  it.each([
+    { kind: "progress", text: "" },
+    { kind: "tool_hint", text: "  " },
+  ])("ignores legacy empty $kind between stream end and final answer", ({ kind, text }) => {
+    const answer = "zebra-A\nzebra-B";
+    const messages = replayTranscriptToUiMessages([
+      { event: "user", chat_id: "t-im", text: "q" },
+      { event: "delta", chat_id: "t-im", text: answer },
+      { event: "stream_end", chat_id: "t-im" },
+      { event: "message", chat_id: "t-im", kind, text, content: text },
+      { event: "message", chat_id: "t-im", text: answer, latency_ms: 42 },
+      { event: "turn_end", chat_id: "t-im" },
+    ]);
+
+    expect(messages).toMatchObject([
+      { role: "user" },
+      { role: "assistant", content: answer, latencyMs: 42 },
+    ]);
+  });
+
   it("suppresses redundant stream after assistant media delivery", () => {
     const messages = replayTranscriptToUiMessages([
       { event: "user", chat_id: "t-img-delivery", text: "画一张图" },
