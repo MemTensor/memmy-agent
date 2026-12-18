@@ -44,9 +44,9 @@ describe("schedule form return", () => {
     expect(readScheduleFormReturn(storage)).toEqual(snapshot);
   });
 
-  it("retains the original edit version and never restores another account's draft", () => {
+  it("retains the edited job id and never restores another account's draft", () => {
     const storage = new MemoryStorage();
-    const snapshot = { owner: "a", editingId: "job", editingVersion: 7, draft: emptyEnterpriseScheduleDraft() };
+    const snapshot = { owner: "a", editingId: "job", draft: emptyEnterpriseScheduleDraft() };
     rememberScheduleFormReturn(snapshot, storage);
     expect(readScheduleFormReturn(storage, "a")).toEqual(snapshot);
     expect(readScheduleFormReturn(storage, "b")).toBeNull();

@@ -6,7 +6,6 @@ export const SCHEDULE_FORM_RETURN_KEY = "memmy.scheduleFormReturn";
 
 export interface ScheduleFormReturn {
   owner?: string | null;
-  editingVersion?: number | null;
   editingId: string | null;
   draft: EnterpriseScheduleDraft;
 }
@@ -19,7 +18,6 @@ export function rememberScheduleFormReturn(snapshot: ScheduleFormReturn, storage
   try {
     target.setItem(SCHEDULE_FORM_RETURN_KEY, JSON.stringify({
       owner: snapshot.owner,
-      editingVersion: snapshot.editingVersion,
       editingId: snapshot.editingId,
       draft: snapshot.draft
     }));
@@ -62,14 +60,13 @@ function resolveStorage(storage?: FormStorage): FormStorage | null {
 
 function parseScheduleFormReturn(raw: string): ScheduleFormReturn | null {
   try {
-    const value = JSON.parse(raw) as { owner?: unknown; editingVersion?: unknown; editingId?: unknown; draft?: unknown };
+    const value = JSON.parse(raw) as { owner?: unknown; editingId?: unknown; draft?: unknown };
     const draft = draftFromUnknown(value.draft);
     if (!draft) return null;
     if (value.editingId !== null && (typeof value.editingId !== "string" || value.editingId.length === 0)) return null;
-    const { owner, editingVersion } = value;
+    const { owner } = value;
     if (owner !== undefined && !nullableString(owner)) return null;
-    if (editingVersion != null && !integerIn(editingVersion, 1, Number.MAX_SAFE_INTEGER)) return null;
-    return { owner, editingVersion, editingId: value.editingId, draft };
+    return { owner, editingId: value.editingId, draft };
   } catch {
     return null;
   }

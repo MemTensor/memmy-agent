@@ -157,7 +157,6 @@ export function SchedulesPage() {
   const scheduleClientGeneration = useRef(0);
   const hasLoadedSnapshot = scheduleClient !== null && loadedClient === scheduleClient;
   const projects = state.agent.projects;
-  const editingVersion = useRef<number | null>(restoredForm?.editingVersion ?? null);
 
   const showSnapshot = useCallback((snapshot: ScheduledTaskSnapshot) => {
     if (snapshot.revision != null && snapshot.revision < scheduleRevision.current) return;
@@ -326,7 +325,6 @@ export function SchedulesPage() {
   function openCreate(template?: EnterpriseScheduleTemplate) {
     saveIntent.current = null;
     setEditingId(null);
-    editingVersion.current = null;
     setDraft(template
       ? scheduleDraftFromTemplate(template, defaultsFor(), t)
       : emptyEnterpriseScheduleDraft(defaultsFor()));
@@ -339,7 +337,6 @@ export function SchedulesPage() {
 
   function openEdit(job: EnterpriseScheduleJob) {
     saveIntent.current = null;
-    editingVersion.current = job.version;
     setEditingId(job.id);
     setDraft(scheduleDraftFromJob(job));
     setNotice(null);
@@ -348,7 +345,7 @@ export function SchedulesPage() {
   }
 
   function rememberDraft() {
-    rememberScheduleFormReturn({ owner: state.account.userId, editingId, editingVersion: editingVersion.current, draft });
+    rememberScheduleFormReturn({ owner: state.account.userId, editingId, draft });
   }
 
   function openScheduleHome() {
@@ -400,12 +397,17 @@ export function SchedulesPage() {
 
   async function saveDraft() {
     if (busy || uploading || editingJob?.system || scheduleIsManuallyEnded(editingJob)) return;
-    if (editingId && !editingJob) return setError(t("saveRejected"));
+    if (editingId && !editingJob) {
+      if (!loading) setError(t("saveRejected"));
+      return;
+    }
+
     const validation = validateScheduleDraft(draft, projects.map(project => project.id), t, capabilities);
     if (validation) return setError(validation);
     const definition = scheduleDefinitionFromDraft(draft, capabilities);
-    const target = editingJob ? { id: editingJob.id, expectedVersion: editingVersion.current ?? editingJob.version } : null;
-    const idempotencyKey = intentKey(saveIntent, JSON.stringify({ target, definition }));
+    const target = editingJob ? { id: editingJob.id, expectedVersion: editingJob.version } : null;
+    const fingerprint = JSON.stringify({ scheduleId: editingJob?.id ?? null, version: editingJob?.version ?? null, definition });
+    const idempotencyKey = intentKey(saveIntent, fingerprint);
     const result = await mutate({ action: "save", definition, target, idempotencyKey, language }, t("saveRejected"));
     if (!result) return;
     setNotice(t(editingJob ? "updateConfirmed" : "createConfirmed"));
@@ -435,7 +437,6 @@ export function SchedulesPage() {
       setError(t("endCancellationFailed", { message: result.cancellationFailures.map(failure => failure.message).join("; ") }));
     }
     if (action === "delete" && editingId && ids.includes(editingId)) closeForm();
-    else if (editingId) editingVersion.current = result.jobs.find(job => job.id === editingId)?.version ?? null;
   }
 
   async function uploadAttachments(event: ChangeEvent<HTMLInputElement>) {
