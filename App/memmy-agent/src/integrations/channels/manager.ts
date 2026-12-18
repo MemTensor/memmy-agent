@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ChannelProviderSchema } from "@memmy/local-api-contracts";
 import { readChannelSection } from "../../config/schema.js";
 import { MessageBus, OutboundMessage } from "../../core/runtime-messages/index.js";
 import type {
@@ -154,16 +155,16 @@ export class ChannelManager {
   async pushScheduleResult(provider: string, content: string): Promise<"delivered" | "channel_unavailable"> {
     const channel = this.getChannel(provider === "wechat" ? "weixin" : provider);
     if (!channel?.isRunning) return "channel_unavailable";
-    const route = this.imSessionRouter?.scheduleRoute(provider);
-    if (!route) throw new Error("No unique private chat found. Send the bot a direct message first.");
-    await channel.send(new OutboundMessage({
-      channel: channel.name, chatId: route.chatId, content,
+    if (!this.imSessionRouter) throw new Error("The IM service has not started yet.");
+    const target = ChannelProviderSchema.parse(provider === "weixin" ? "wechat" : provider);
+    await this.imSessionRouter.sendToOwner(target, content, message => channel.send(new OutboundMessage({
+      channel: channel.name, chatId: message.chatId, content: message.text,
       metadata: {
-        ...route.metadata,
-        ...(route.threadKey ? { thread_id: route.threadKey } : {}),
-        ...(provider === "wecom" ? { wecomProactive: true } : {}),
+        ...message.metadata,
+        ...(message.threadKey ? { thread_id: message.threadKey } : {}),
+        ...(message.wecomProactive ? { wecomProactive: true } : {}),
       },
-    }));
+    })));
     return "delivered";
   }
 

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import path from "node:path";
 import { z } from "zod";
 import { ChannelProviderSchema, type ChannelProvider } from "@memmy/local-api-contracts";
+import type { ImOutboundMessage } from "./messages.js";
 import { ImRecipientStore, migrateLegacyRecipients, type StoredImRecipient } from "./im-recipient-store.js";
 import { InboundMessage, OutboundMessage } from "../../../core/runtime-messages/index.js";
 import { SessionManager, type Session } from "../../../core/session/manager.js";
@@ -11,6 +12,10 @@ import { createLocalCredentialEncryption } from "./credential-encryption.js";
 // MemMate main 736b9c212, im-agent-router.ts.
 /** P0: an IM chat starts a new Session after `/new` or a gap of at least 60 minutes. */
 export const IM_SESSION_IDLE_MS = 60 * 60 * 1000;
+const CHANNEL_LABELS: Record<ChannelProvider, string> = {
+  wechat: "WeChat", feishu: "Feishu", dingtalk: "DingTalk", wecom: "WeCom",
+  telegram: "Telegram", discord: "Discord", imessage: "iMessage",
+};
 const NEW_SESSION_REPLY = "A new session has started. Following messages will use the new conversation.";
 export function isNewSessionCommand(text: string): boolean {
   return /^\/new(?:@\S+)?$/iu.test(text.trim());
@@ -47,6 +52,25 @@ export class ImSessionRouter {
     this.#bindOwner(account);
     const channel = ChannelProviderSchema.safeParse(provider);
     return channel.success ? this.#owners.get(channel.data) ?? null : null;
+  }
+
+  async sendToOwner(
+    provider: ChannelProvider, text: string, send: (message: ImOutboundMessage) => Promise<void>,
+  ): Promise<void> {
+    const account = this.accountId();
+    if (!account) throw new Error("IM router owner changed");
+    this.#bindOwner(account);
+    const route = this.#owners.get(provider);
+    if (!route) {
+      const label = CHANNEL_LABELS[provider];
+      throw new Error(`No message from you has been received by the bot in ${label}, so the push recipient is unknown. Send the bot a message in ${label} first.`);
+    }
+    await send({
+      provider: route.provider, chatId: route.chatId, conversationId: route.chatId, text,
+      ...(route.provider === "wecom" ? { wecomProactive: true } : {}),
+      ...(route.threadKey ? { threadKey: route.threadKey } : {}),
+      ...(route.metadata ? { metadata: route.metadata } : {}),
+    });
   }
 
   #bindOwner(account: string): void {
