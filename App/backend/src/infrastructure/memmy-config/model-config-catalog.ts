@@ -376,6 +376,7 @@ function memoryProvider(providerId: string, protocol: string | undefined): strin
   if (protocol === "openai-responses") return "openai_responses";
   if (protocol === "anthropic-messages" || providerId === "anthropic") return "anthropic";
   if (protocol === "gemini-generate-content" || providerId === "gemini") return "gemini";
+  if (protocol === "openai-chat-completions" && (providerId === "sglang" || providerId === "vllm")) return providerId;
   return "openai_compatible";
 }
 

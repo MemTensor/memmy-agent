@@ -30,6 +30,8 @@ const PROTOCOL_LOGO_URLS: Record<Protocol, string> = {
   doubao: doubaoLogoUrl,
   stepfun: stepfunLogoUrl,
   xiaomi: xiaomiLogoUrl,
+  sglang: customLogoUrl,
+  vllm: customLogoUrl,
   custom: customLogoUrl
 };
 

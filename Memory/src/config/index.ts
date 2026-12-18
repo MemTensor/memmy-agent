@@ -14,15 +14,30 @@ import {
 } from "../contracts/index.js";
 import { resolveTimeZone } from "../utils/time.js";
 
-export type LlmProviderName =
-  | ""
-  | "local_only"
-  | "openai_compatible"
-  | "openai_responses"
-  | "gemini"
-  | "anthropic"
-  | "bedrock"
-  | "host";
+const LLM_PROVIDER_NAMES = [
+  "",
+  "local_only",
+  "openai_compatible",
+  "openai_responses",
+  "sglang",
+  "vllm",
+  "gemini",
+  "anthropic",
+  "bedrock",
+  "host"
+] as const;
+
+export type LlmProviderName = (typeof LLM_PROVIDER_NAMES)[number];
+
+const LLM_RUNTIME_PROVIDER_EXCLUSIONS = new Set<LlmProviderName>([
+  "",
+  "local_only",
+  "openai_responses"
+]);
+
+export function isOpenAiCompatibleSelfHostedProvider(provider: LlmProviderName): boolean {
+  return provider === "sglang" || provider === "vllm";
+}
 
 export type LlmVendorName =
   | ""
@@ -962,20 +977,15 @@ function memoryRuntimeProvider(
   return memoryLlmProvider(provider);
 }
 
+function isLlmRuntimeProvider(provider: string): provider is LlmProviderName {
+  const normalized = provider as LlmProviderName;
+  return LLM_PROVIDER_NAMES.includes(normalized) && !LLM_RUNTIME_PROVIDER_EXCLUSIONS.has(normalized);
+}
+
 function memoryLlmProvider(provider: string): LlmProviderName {
-  switch (provider) {
-    case "anthropic":
-      return "anthropic";
-    case "google":
-    case "gemini":
-      return "gemini";
-    case "bedrock":
-      return "bedrock";
-    case "host":
-      return "host";
-    default:
-      return "openai_compatible";
-  }
+  if (provider === "google") return "gemini";
+  if (isLlmRuntimeProvider(provider)) return provider;
+  return "openai_compatible";
 }
 
 function memoryLlmVendor(
@@ -1011,7 +1021,9 @@ function memoryLlmVendor(
       } as const)[provider as "dashscope" | "moonshot" | "qianfan" | "volcengine" | "xiaomi_mimo"]
         ?? provider as LlmVendorName;
     default:
-      return runtimeProvider === "openai_compatible" ? "openai_compatible" : "";
+      return runtimeProvider === "openai_compatible" || isOpenAiCompatibleSelfHostedProvider(runtimeProvider)
+        ? "openai_compatible"
+        : "";
   }
 }
 
@@ -1447,16 +1459,7 @@ function skillInjectionMode(value: unknown, fallback: "summary" | "full"): "summ
 
 function llmProvider(value: unknown, fallback: LlmProviderName): LlmProviderName {
   const provider = optionalString(value) as LlmProviderName | undefined;
-  if (
-    provider === "" ||
-    provider === "local_only" ||
-    provider === "openai_compatible" ||
-    provider === "openai_responses" ||
-    provider === "gemini" ||
-    provider === "anthropic" ||
-    provider === "bedrock" ||
-    provider === "host"
-  ) {
+  if (provider !== undefined && LLM_PROVIDER_NAMES.includes(provider)) {
     return provider;
   }
   return fallback;
