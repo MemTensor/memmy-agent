@@ -162,6 +162,30 @@ describe("scheduled task management", () => {
     expect((await snapshot()).runs[0].status).toBe("completed");
   });
 
+  it("binds the receipt to the final answer and persists only the owning GUI acknowledgement", async () => {
+    let owner = "alice";
+    channel.setSessionDeletionServices({ cronService: cron, sessionDagQueue: null, scheduleOwner: () => owner });
+    const [job] = await request(save(null));
+    await request({ action: "run", target: target(job) });
+    const msg = await complete("result");
+    const deliveryId = msg.metadata.scheduleRunId;
+    const receipt = () => sessions.get(msg.sessionKey)!.metadata.cronDelivery;
+    await vi.waitFor(() => expect(receipt()).toMatchObject({ deliveryId, turnId: msg.metadata.turn_id, cronJobId: job.id }));
+    const thread = channel.handleWebuiThreadGet({ headers: { authorization: `Bearer ${token}` } }, encodeURIComponent(msg.sessionKey));
+    expect(JSON.parse(String(thread.body)).messages.at(-1)).toMatchObject({
+      content: "result", metadata: { deliveryId, proactiveDelivery: "cron", replayed: true },
+    });
+    const gui = { send: vi.fn(), remoteAddress: ["127.0.0.1"] };
+    channel.attachConnection(gui, "other");
+    const ack = () => channel.dispatchEnvelope(gui, "other", { type: "cron_delivery_ack", delivery_id: deliveryId });
+    owner = "bob";
+    await ack();
+    expect(receipt().acknowledgedAtMs).toBeUndefined();
+    owner = "alice";
+    await ack();
+    expect(receipt().acknowledgedAtMs).toEqual(expect.any(Number));
+  });
+
   it("keeps the real result when a run completes while end is waiting for cancellation", async () => {
     const [job] = await request(save(null));
     const [running] = await request({ action: "run", target: target(job) });

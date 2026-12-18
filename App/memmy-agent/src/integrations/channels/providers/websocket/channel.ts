@@ -1073,15 +1073,33 @@ export class WebSocketChannel extends BaseChannel {
         onCompleted: async (identity, completion) => {
           if (identity !== account()) return false;
           const chatId = completion.sessionId;
-          if (!this.sessionManager?.get(completion.sessionKey)) return false;
-          if (!completion.replayed) {
-            await this.sendCronNotification({
-              event: "message", chat_id: chatId, turn_id: completion.turnId,
-              text: completion.summary || completion.scheduleName, content: completion.summary || completion.scheduleName,
-              metadata: { proactiveDelivery: "cron", scheduleOwner: identity, deliveryId: completion.runId, cronJobId: completion.scheduleId,
-                cronJobName: completion.scheduleName, deliveredAtMs: completion.finishedAtMs, replayed: false },
-            });
-          }
+          if (completion.sessionKey !== `websocket:${chatId}`) return false;
+          const session = this.sessionManager?.get(completion.sessionKey) as Session | null;
+          if (!session || session.metadata.scheduleRunId !== completion.runId ||
+            session.metadata.scheduleId !== completion.scheduleId) return false;
+          const existing = session.metadata.cronDelivery;
+          if (existing && (existing.deliveryId !== completion.runId || existing.turnId !== completion.turnId ||
+            existing.scheduleOwner !== identity)) return false;
+          if (existing?.acknowledgedAtMs) return true;
+          const delivery = existing ?? {
+            proactiveDelivery: "cron", scheduleOwner: identity, deliveryId: completion.runId, turnId: completion.turnId,
+            cronJobId: completion.scheduleId, cronJobName: completion.scheduleName.slice(0, 256),
+            deliveredAtMs: completion.finishedAtMs, ...(completion.replayed ? { replayed: true } : {}),
+          };
+          session.metadata.cronDelivery = delivery;
+          this.sessionManager.save(session, { fsync: true });
+          const media = readTranscriptLines(completion.sessionKey)
+            .filter(line => line.event === "message" && line.turn_id === completion.turnId)
+            .flatMap(line => Array.isArray(line.media) ? line.media.filter((file): file is string => typeof file === "string") : []);
+          const text = completion.summary ?? "";
+          const payload = {
+            event: "message", chat_id: chatId, turn_id: completion.turnId, text, content: text,
+            completed_at: new Date(completion.finishedAtMs).toISOString(),
+            metadata: { ...delivery, replayed: false },
+          };
+          await this.sendCronNotification({
+            ...payload, media_urls: this.augmentTranscriptUserMedia(media, completion.sessionKey),
+          }, { ...payload, media_paths: media });
           this.queueGlobalSessionUpdated(chatId, "thread");
           return true;
         },
@@ -2939,6 +2957,11 @@ export class WebSocketChannel extends BaseChannel {
       augmentAssistantText: (text: string) => this.rewriteLocalMarkdownImages(text, resolved.canonicalSessionKey),
     });
     if (!data) return httpError(404, "webui thread not found");
+    const delivery = surface === "gui" && this.sessionManager?.get?.(resolved.canonicalSessionKey)?.metadata?.cronDelivery;
+    if (delivery && delivery.scheduleOwner === (this.sessionDeletionServices?.scheduleOwner?.() ?? "local-user")) {
+      const answer = [...data.messages].reverse().find(row => row.role === "assistant" && row.turnId === delivery.turnId);
+      if (answer) answer.metadata = { ...answer.metadata, ...delivery, replayed: true };
+    }
     return httpJsonResponse(data);
   }
 
@@ -4979,7 +5002,21 @@ export class WebSocketChannel extends BaseChannel {
       if ((this.connectionSurface.get(connection) ?? "gui") !== "gui"
         || !this.connectionChats.has(connection)
         || typeof deliveryId !== "string" || !deliveryId.trim() || deliveryId.length > 256) return;
-      try { this.cronNotificationOutbox().remove(deliveryId); }
+      try {
+        const outbox = this.cronNotificationOutbox();
+        const pending = outbox.list().find(row => row.deliveryId === deliveryId);
+        const owner = (pending?.metadata as { scheduleOwner?: string } | undefined)?.scheduleOwner;
+        if (owner && pending) {
+          if (owner !== (this.sessionDeletionServices?.scheduleOwner?.() ?? "local-user")) return;
+          const session = this.sessionManager?.get(`websocket:${pending.chat_id}`) as Session | null;
+          const delivery = session?.metadata.cronDelivery;
+          if (!session || delivery?.deliveryId !== deliveryId || delivery.scheduleOwner !== owner ||
+            delivery.turnId !== pending.turn_id || session.metadata.scheduleRunId !== deliveryId) return;
+          delivery.acknowledgedAtMs ??= Date.now();
+          this.sessionManager.save(session, { fsync: true });
+        }
+        outbox.remove(deliveryId);
+      }
       catch { console.warn("[websocket] cron notification acknowledgement could not be saved; queue preserved"); }
       return;
     }
