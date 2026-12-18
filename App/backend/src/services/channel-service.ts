@@ -164,6 +164,7 @@ const LOCAL_CHANNEL_CONNECT: Partial<Record<ChannelProvider, { runtimeChannel: C
 
 export interface ChannelService {
   dingtalkOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
+  feishuOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
   wecomOffice?(action: "state" | "start" | "cancel" | "disable", options?: OfficeIntegrationStartOptions): Promise<OfficeIntegrationState>;
   listDefinitions(): Promise<ChannelDefinitionsResponse>;
   listConnections(): Promise<ChannelConnectionsResponse>;
@@ -215,6 +216,10 @@ export function createChannelService(options: CreateChannelServiceOptions): Chan
   });
 
   return {
+    async feishuOffice(action, input) {
+      if (!options.memmyAgentAdminClient.feishuOffice) throw new Error("Feishu office integration is unavailable. Restart the app.");
+      return options.memmyAgentAdminClient.feishuOffice(action, OfficeIntegrationStartOptionsSchema.parse(input ?? {}));
+    },
     async wecomOffice(action, input) {
       if (!options.memmyAgentAdminClient.wecomOffice) throw new Error("WeCom office integration is unavailable. Restart the app.");
       return options.memmyAgentAdminClient.wecomOffice(action, OfficeIntegrationStartOptionsSchema.parse(input ?? {}));
