@@ -2154,7 +2154,6 @@ export class WebSocketChannel extends BaseChannel {
     const unsubscribe = recorder.onChange(() => {
       if (!recorder.finished) return;
       unsubscribe();
-      this.scheduleTurns.delete(turnId);
       this.safeCleanupConnection(connection);
       // When the UI is not subscribed to this task it misses the end event of this turn: broadcast once so the
       // "running" state leaves the sidebar and the project promptly.
