@@ -1,0 +1,208 @@
+.im-connections-page {
+  container: im-connections / inline-size;
+  color: var(--color-text-ink);
+}
+
+.im-connections-heading {
+  margin-bottom: 24px;
+}
+
+.im-connections-heading h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -.6px;
+  line-height: 1.4;
+}
+
+.im-connections-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.im-connection-card {
+  --im-state-color: var(--color-ink-muted);
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px;
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  background: var(--color-background-paper);
+  color: var(--color-text-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.im-connection-card:hover {
+  border-color: var(--color-action-sky);
+  background: color-mix(in srgb, var(--color-action-sky) 3%, var(--color-background-paper));
+  box-shadow: 0 3px 12px color-mix(in srgb, var(--color-text-ink) 4%, transparent);
+}
+
+.im-connection-card:focus-visible {
+  outline: 2px solid var(--color-action-sky);
+  outline-offset: 3px;
+}
+
+.im-connection-card--connected {
+  --im-state-color: var(--color-action-sky-hover);
+  border-color: color-mix(in srgb, var(--color-action-sky) 42%, var(--color-line));
+  background: color-mix(in srgb, var(--color-action-sky) 3%, var(--color-background-paper));
+}
+
+.im-connection-card--connecting {
+  --im-state-color: var(--color-status-warning);
+}
+
+.im-connection-card--expired,
+.im-connection-card--error {
+  --im-state-color: var(--color-status-error);
+}
+
+.im-connection-card-main {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 14px;
+}
+
+.im-connection-card-logo {
+  --im-card-logo-size: 36px;
+  display: grid;
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  place-items: center;
+}
+
+.im-connection-card-logo[data-channel="feishu"],
+.im-connection-card-logo[data-channel="wechat"] {
+  --im-card-logo-size: 42px;
+}
+
+.im-connection-card-logo[data-channel="dingtalk"] {
+  --im-card-logo-size: 48px;
+}
+
+.im-connection-card-logo :is(.integration-logo-slot, .channel-integration-icon) {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+}
+
+.im-connection-card-logo :is(.integration-logo-badge, .channel-integration-icon-badge, .generic-integration-icon-badge) {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  border-radius: 12px;
+}
+
+.im-connection-card-logo .integration-logo-image {
+  width: var(--im-card-logo-size);
+  height: var(--im-card-logo-size);
+  max-width: none;
+  max-height: none;
+  padding: 0;
+}
+
+.im-connection-card-logo :is(.channel-integration-icon-badge, .generic-integration-icon-badge) svg {
+  width: 36px;
+  height: 36px;
+}
+
+.im-connection-card-info {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.im-connection-card-name {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.im-connection-card-description {
+  color: var(--color-ink-muted);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.im-connection-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 18px;
+  padding-top: 13px;
+  border-top: 1px solid var(--border-content-panel);
+  font-size: 11px;
+  line-height: 17px;
+}
+
+.im-connection-card-statuses {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 4px;
+}
+
+.im-connection-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--im-state-color);
+}
+
+.im-connection-card-dot {
+  width: 5px;
+  height: 5px;
+  flex: 0 0 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.im-connection-card-office {
+  padding-left: 10px;
+  border-left: 1px solid var(--color-line);
+  color: var(--color-ink-muted);
+}
+
+.im-connection-card-office.is-ready {
+  color: var(--color-action-sky-hover);
+}
+
+.im-connection-card-action {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+  color: var(--color-action-sky-hover);
+  font-weight: 500;
+}
+
+.im-connection-card--unsupported .im-connection-card-action {
+  color: var(--color-ink-muted);
+}
+
+@container im-connections (max-width: 620px) {
+  .im-connections-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+}
+
+@container im-connections (max-width: 360px) {
+  .im-connection-card {
+    padding: 16px;
+  }
+}
