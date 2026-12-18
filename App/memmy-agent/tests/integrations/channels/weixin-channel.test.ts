@@ -143,6 +143,19 @@ describe("Weixin protocol helpers", () => {
     expect(decryptAesEcb(ciphertext, keyB64).toString()).toBe("hello-weixin-padding");
   });
 
+  it("discards a confirmed scan received after the IM dialog cancels it", async () => {
+    const { channel } = makeChannel(["*"], { appId: "cli_memmy" });
+    channel.client = {};
+    vi.spyOn(channel, "fetchQrCode").mockResolvedValue(["qr-1", "data:image/png;base64,qr"]);
+    vi.spyOn(channel, "apiGetWithBase").mockImplementation(async () => {
+      channel.cancelPendingLogin();
+      return { status: "confirmed", bot_token: "cancelled-token" };
+    });
+    const started = await channel.startLoginSession(true);
+    expect(await channel.pollLoginSession(started.pollToken)).toEqual({ status: "expired" });
+    expect(channel.authToken).not.toBe("cancelled-token");
+  });
+
   it("starts and polls a UI QR login session", async () => {
     const { channel, root } = makeChannel(["*"], { appId: "cli_memmy" });
     channel.client = {};
