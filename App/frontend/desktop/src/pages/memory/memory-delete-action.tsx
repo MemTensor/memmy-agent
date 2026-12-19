@@ -7,6 +7,7 @@ export interface MemoryDrawerDeleteActionProps {
   onDelete: () => Promise<void>;
   /** Another action shown before the delete button, such as archive. */
   secondaryAction?: ReactNode;
+  confirmHint?: string;
 }
 
 export function MemoryDrawerDeleteAction(props: MemoryDrawerDeleteActionProps) {
@@ -61,7 +62,7 @@ export function MemoryDrawerDeleteAction(props: MemoryDrawerDeleteActionProps) {
             </button>
           )}
         </div>
-        {confirming && <div className="memory-delete-action__hint">{t("memory.delete.confirmHint")}</div>}
+        {confirming && <div className="memory-delete-action__hint">{props.confirmHint ?? t("memory.delete.confirmHint")}</div>}
         {error && <div className="memory-delete-action__error">{error}</div>}
       </div>
     </footer>

@@ -1,3 +1,4 @@
+import { ManagedSkills } from "./managed-skills.js";
 import {readMemoryPanelDetail} from "../../api/memory-runtime-client.js";
 import { usePanelReadGuard, usePanelVisibilityLifecycle, usePanelVisible } from "./panel-visibility.js";
 import { canPreservePanelResult } from "./panel-view-status.js";
@@ -127,6 +128,14 @@ function skillsCacheKeys(query: string, page: number): string[] {
 }
 
 export function SkillsSubPage(props: SkillsSubPageProps) {
+  if (props.client?.manageRecordedSkill && props.client.getPanelMemory && !isSkillsDemoEnabled()) {
+    return <ManagedSkills client={props.client} openRequest={props.openRequest}/>;
+  }
+  return <LegacySkillsSubPage {...props}/>;
+}
+
+/** Older embedded clients have only flat memory records, without source instances. */
+function LegacySkillsSubPage(props: SkillsSubPageProps) {
   const canRead = usePanelReadGuard(props.client);
   const { t } = useTranslation();
   const { track } = useAnalytics();

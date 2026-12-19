@@ -1,0 +1,814 @@
+import { formatMessage, messageCatalogs, type MessageKey, type MessageValues } from "../../i18n/messages.js";
+import { Component, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  Check,
+  ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Ellipsis,
+  History,
+  Info,
+  Pencil,
+  LoaderCircle
+} from "lucide-react";
+import { MemoryAgentFilter } from "./memory-agent-filter.js";
+import { useTranslation } from "../../i18n/use-translation.js";
+import { userTimeZone } from "../../lib/user-time-zone.js";
+import { agentSourceLogoUrl, agentSourceDisplayName, MEMORY_AGENT_SOURCE_VALUES } from "../agent-source-logos.js";
+import "./skill-library.css";
+import { MemoryRefreshButton } from "./memory-refresh-button.js";
+import { MemoryPagination } from "./memory-pagination.js";
+import { MemoryStateBox } from "./memory-state-box.js";
+import { MemoryDrawerDeleteAction } from "./memory-delete-action.js";
+import { MemoryMarkdown } from "./memory-markdown.js";
+import { Wand2, Search, X } from "./memory-prototype-icons.js";
+
+export interface Skill {
+  instance: string;
+  record: string;
+  source: string;
+  name: string;
+  state: "active" | "candidate" | "archived";
+  title: [string, string];
+  description: [string, string];
+  time: string;
+  created: string;
+  pending: boolean;
+  version?: string | null;
+}
+export type SkillGroup = { item: Skill; choices: Skill[] };
+export type Previous = { id: string; label?: string | null; time: string; body?: string };
+export interface Detail extends Skill {
+  body: string;
+  revision: number;
+  when?: string;
+  language?: string;
+  related: { title: string; summary: string }[];
+  history: Previous[];
+  historyCount: number;
+  edited?: boolean;
+  changed?: boolean;
+}
+type Selector = (item: Skill) => void;
+type Fold = { current: Detail; revoked: boolean; expanded: boolean; onExpand: (next: boolean) => void };
+type VersionsProps = Fold & { version: string; onVersion: (id: string) => void };
+type Scroll = { bodyRef: RefObject<HTMLDivElement | null> };
+type SourcesProps = { current: Detail; choices: Skill[]; select: Selector; revoked: boolean };
+type DrawerProps = SourcesProps &
+  VersionsProps & {
+    close: () => void;
+    toggle: () => void;
+    remove: () => Promise<void>;
+    update: (body: string) => Promise<boolean>;
+    more: boolean;
+    onMore: (open: boolean) => void;
+    busy: boolean;
+  };
+interface ListProps {
+  records: SkillGroup[];
+  search: string;
+  filter: string;
+  setSearch: (query: string) => void;
+  setFilter: (source: string) => void;
+  page: number;
+  changePage: (page: number) => void;
+  open: Selector;
+  picked?: Skill;
+  refresh: () => Promise<void>;
+  available: string[];
+  total: number;
+  error?: string;
+  loading: boolean;
+}
+
+export const skillSources = [
+  "memmy",
+  "teach-mode",
+  "computer_history",
+  ...MEMORY_AGENT_SOURCE_VALUES.filter((id) => id !== "memmy-agent")
+];
+export function sourceName(source: string, english: boolean) {
+  switch (source) {
+    case "memmy":
+      return copyText(Number(english), "memory.skills.library.automatic");
+    case "teach-mode":
+      return "Memmy Teach Mode";
+    case "computer_history":
+      return copyText(Number(english), "memory.skills.library.historySource");
+    case "other":
+      return copyText(Number(english), "memory.skills.library.others");
+    default:
+      return agentSourceDisplayName(source);
+  }
+}
+const names = (source: string, l: number) => sourceName(source, !!l);
+function copyText(language: number, key: MessageKey, values?: MessageValues) {
+  return formatMessage(messageCatalogs[language ? "en-US" : "zh-CN"][key], values);
+}
+function useLocale() {
+  return useTranslation().language === "zh-CN" ? 0 : 1;
+}
+function format(value: string, english: number, showYear = false) {
+  const date = new Date(value),
+    timeZone = userTimeZone();
+  if (Number.isNaN(date.getTime())) return value;
+  const time = date.toLocaleTimeString("en-GB", { timeZone, hour: "2-digit", minute: "2-digit" });
+  if (english)
+    return (
+      date.toLocaleDateString("en-US", {
+        timeZone,
+        month: "short",
+        day: "numeric",
+        ...(showYear ? { year: "numeric" } : {})
+      }) +
+      ", " +
+      time
+    );
+  const [year, month, day] = date.toLocaleDateString("sv-SE", { timeZone }).split("-").map(Number);
+  return copyText(english, showYear ? "memory.skills.library.dateYear" : "memory.skills.library.date", {
+    year: year!,
+    month: month!,
+    day: day!,
+    time
+  });
+}
+class SkillBody extends Component<{ text: string }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? (
+      <pre className="sk-plain">{this.props.text}</pre>
+    ) : (
+      <MemoryMarkdown text={this.props.text} />
+    );
+  }
+}
+
+function Logo({ s, filter = false }: { s: string; filter?: boolean }) {
+  const memmyIcon = s === "memmy" || s === "teach-mode" || s === "computer_history";
+  const url = agentSourceLogoUrl(memmyIcon ? "memmy" : s);
+  const icon = <Ellipsis size={15} />;
+  const base = filter ? "memory-source-filter__logo" : "sk-source-img";
+  const tag = memmyIcon ? base + " " + base + "--memmy" : base;
+  return url ? (
+    <img alt="" className={tag} src={url} draggable={false} />
+  ) : (
+    <span className={"sk-svg sk-svg--" + s} aria-hidden="true">
+      {icon}
+    </span>
+  );
+}
+function SourceIcon({ item, multiple }: { item: Skill; multiple: boolean }) {
+  const logo = <Logo s={item.source} />;
+  return multiple && item.state === "archived" ? (
+    <span className="sk-paused-source" aria-hidden="true">
+      {logo}
+    </span>
+  ) : (
+    logo
+  );
+}
+function sourceLabel(item: Skill, l: number) {
+  return names(item.source, l) + (item.state === "archived" ? copyText(l, "memory.skills.library.disabled") : "");
+}
+function State({ item, choices = [] }: { item: Skill; choices?: Skill[] }) {
+  const l = useLocale();
+  const enabled = choices.filter((x) => x.state === "active").length;
+  if (enabled > 0 && choices.some((x) => x.state === "archived")) {
+    return (
+      <span className="memory-pill memory-pill--skill-partial">
+        {copyText(l, "memory.skills.library.partial", { enabled, total: choices.length })}
+      </span>
+    );
+  }
+
+  // Multiple installations from one app share a single icon. Its available
+  // installation determines the aggregate state, even if the default is archived.
+  const state = choices.length && enabled === choices.length ? "active" : item.state;
+  return (
+    <span className={"memory-pill memory-pill--skill-" + state}>
+      {copyText(l, ("memory.skills.library." + state) as MessageKey)}
+    </span>
+  );
+}
+function Setup() {
+  const { t } = useTranslation();
+  return (
+    <span className="sk-pending">
+      <LoaderCircle size={12} />
+      {t("memory.skills.settingUp")}
+    </span>
+  );
+}
+function Card({ item, choices, open, selected }: SkillGroup & { open: Selector; selected: boolean }) {
+  const l = useLocale();
+  const logos = Array.from(new Set(choices.map((x) => x.source)), (source) => {
+    const items = choices.filter((x) => x.source === source);
+    return items.find((x) => x.state === "active") ?? items.find((x) => x.state === "candidate") ?? items[0]!;
+  });
+  return (
+    <article className={"memory-card sk-card" + (selected ? " memory-card--selected" : "")} data-card={item.name}>
+      <div className="memory-card__body">
+        <div className="sk-row">
+          <h4 className="memory-card__title">
+            <button type="button" className="sk-open" onClick={() => open(item)}>
+              {item.title[l]}
+            </button>
+          </h4>
+          <State item={item} choices={logos} />
+        </div>
+        <div className="memory-card__summary">{item.description[l]}</div>
+        <div className="memory-card__meta">
+          <div className="sk-icons" aria-label={copyText(l, "memory.skills.library.sources")}>
+            {logos.map((x) => (
+              <button
+                type="button"
+                key={x.instance}
+                data-source={x.source}
+                className="sk-avatar"
+                onClick={() => open(x)}
+                aria-label={
+                  copyText(l, "memory.skills.library.openSource", { source: names(x.source, l) }) +
+                  (x.state === "archived" ? copyText(l, "memory.skills.library.disabled") : "")
+                }
+              >
+                <SourceIcon item={x} multiple={logos.length > 1} />
+                <span className="sk-tip" aria-hidden="true">
+                  {sourceLabel(x, l)}
+                </span>
+              </button>
+            ))}
+          </div>
+          {item.pending && (
+            <>
+              <Setup />
+              <i className="sk-sep" />
+            </>
+          )}
+          <time dateTime={item.time.replace(" ", "T")}>
+            {copyText(l, "memory.skills.library.updated")}
+            {format(item.time, l)}
+          </time>
+          <span className="memory-card__tail">
+            <ChevronRight size={15} />
+          </span>
+        </div>
+      </div>
+    </article>
+  );
+}
+export function SkillList({
+  records,
+  search,
+  filter,
+  setSearch,
+  setFilter,
+  page,
+  changePage,
+  open,
+  picked,
+  refresh,
+  available,
+  total,
+  error,
+  loading
+}: ListProps) {
+  const l = useLocale(),
+    { t } = useTranslation();
+  const pages = Math.ceil(total / 20);
+  const sources = skillSources.filter((s) => available.includes(s) || s === filter);
+  return (
+    <section className="memory-panel sk-page">
+      <div className="memory-panel__header">
+        <div className="memory-panel__header-main">
+          <h3 className="memory-panel__title">
+            <Wand2 size={18} className="text-text-ink/60" />
+            {t("memory.skills.title")}
+          </h3>
+          <p className="memory-panel__subtitle">{t("memory.skills.intro")}</p>
+        </div>
+        <MemoryRefreshButton onClick={refresh} />
+      </div>
+      <div className="memory-toolbar">
+        <div className="memory-source-search-control" data-skill-source={filter}>
+          <label className="memory-search">
+            <Search size={15} className="memory-search__icon" />
+            <input
+              type="search"
+              value={search}
+              autoComplete="off"
+              placeholder={
+                filter === "teach-mode" && window.innerWidth < 410
+                  ? copyText(l, "memory.skills.library.shortSearch")
+                  : l && window.innerWidth < 530
+                    ? "Search skills"
+                    : t("memory.skills.searchPurpose")
+              }
+              aria-label={copyText(l, "memory.skills.library.search")}
+              className="memory-search__input"
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) changePage(1);
+              }}
+            />
+          </label>
+          <MemoryAgentFilter
+            id="memory-skill-agent-filter"
+            label={copyText(l, "memory.skills.library.filter")}
+            sources={sources}
+            allShort={l ? "All" : undefined}
+            shortOther={l ? "Other" : undefined}
+            allLabel={copyText(l, "memory.skills.library.all")}
+            otherLabel={copyText(l, "memory.skills.library.others")}
+            value={filter}
+            onValueChange={setFilter}
+            getLabel={(s) => names(s, l)}
+            shortLabel={(s) => (s === "memmy" ? "Memmy" : s === "computer_history" && l ? "History" : names(s, l))}
+            renderIcon={(s) => <Logo s={s} filter />}
+          />
+        </div>
+      </div>
+      <span className="sr-only" aria-live="polite">
+        {total}
+        {copyText(l, "memory.skills.library.count")}
+      </span>
+      {error ? (
+        <MemoryStateBox tone="error" message={error} />
+      ) : loading ? (
+        <MemoryStateBox message={t("common.loading")} />
+      ) : total > 0 ? (
+        <>
+          <div className="memory-list">
+            {records.map(({ item, choices }) => (
+              <Card
+                key={item.instance}
+                item={item}
+                choices={choices}
+                open={open}
+                selected={choices.some((c) => c.instance === picked?.instance)}
+              />
+            ))}
+          </div>
+          <MemoryPagination
+            data={{ page, pageSize: 20, total, totalPages: pages, hasPrev: page > 1, hasNext: page < pages }}
+            onPageChange={changePage}
+          />
+        </>
+      ) : (
+        <div className="sk-empty">
+          <MemoryStateBox
+            message={filter || search ? copyText(l, "memory.skills.library.empty") : t("memory.skills.empty")}
+          />
+          {(search || filter) && (
+            <button
+              type="button"
+              className="memory-delete-cancel-button"
+              onClick={() => {
+                setSearch("");
+                setFilter("");
+              }}
+            >
+              {copyText(l, "memory.skills.library.clear")}
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Sources({ current, choices, select, revoked }: SourcesProps) {
+  const l = useLocale(),
+    x = current;
+  const [refOpen, setRefOpen] = useState(false);
+  const local = x.source === "memmy",
+    taught = x.source === "teach-mode",
+    observed = x.source === "computer_history";
+  return (
+    <section className="sk-source-area">
+      <div className="sk-provenance">
+        <span className="sk-key">{copyText(l, "memory.skills.library.source")}</span>
+        <div className="sk-switch" role="group" aria-label={copyText(l, "memory.skills.library.skillSource")}>
+          {choices.map((other) => {
+            const on = other.instance === x.instance;
+            const installs = choices.filter((peer) => peer.source === other.source);
+            const number = installs.length > 1 ? " · " + (installs.indexOf(other) + 1) : "";
+            return choices.length > 1 ? (
+              <button
+                key={other.instance}
+                type="button"
+                className="sk-source"
+                aria-label={sourceLabel(other, l) + number}
+                aria-pressed={on}
+                onClick={() => !on && select(other)}
+              >
+                <SourceIcon item={other} multiple />
+                {names(other.source, l) + number}
+                {on && <Check size={13} strokeWidth={2.4} />}
+              </button>
+            ) : (
+              <span key={other.instance} className="sk-source sk-single">
+                <Logo s={other.source} />
+                {names(other.source, l)}
+              </span>
+            );
+          })}
+        </div>
+      </div>
+      <div className="sk-context">
+        {local ? (
+          x.related.length ? (
+            <>
+              <span>{copyText(l, "memory.skills.library.related")}</span>
+              <button
+                className="sk-reference"
+                type="button"
+                disabled={revoked && !refOpen}
+                aria-expanded={refOpen}
+                onClick={() => setRefOpen(!refOpen)}
+              >
+                {x.related.map((r) => r.title).join(l ? ", " : "、")}
+                {refOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
+            </>
+          ) : null
+        ) : taught ? (
+          copyText(l, "memory.skills.library.recorded")
+        ) : observed ? (
+          x.state === "candidate" ? (
+            copyText(l, "memory.skills.library.inferred")
+          ) : x.edited ? (
+            copyText(l, "memory.skills.library.edited")
+          ) : (
+            copyText(l, "memory.skills.library.unverified")
+          )
+        ) : (
+          <>
+            <span>{copyText(l, "memory.skills.library.installed", { source: names(x.source, l) })}</span>
+            {x.version && (
+              <>
+                <i className="sk-sep" />
+                <span>
+                  {copyText(l, "memory.skills.library.version")}
+                  {x.version}
+                </span>
+              </>
+            )}
+          </>
+        )}
+      </div>
+      {refOpen && <p className="sk-ref-body">{x.related.map((r) => r.summary).join(" ")}</p>}
+    </section>
+  );
+}
+function PreviousVersions({
+  current,
+  revoked,
+  expanded,
+  version,
+  onExpand,
+  onVersion,
+  bodyRef
+}: VersionsProps & Scroll) {
+  const l = useLocale();
+  const versions = current.history;
+  const group = useRef<HTMLElement>(null),
+    buttons = useRef<Record<string, HTMLButtonElement | null>>({}),
+    anchor = useRef<string | null>(null);
+  const [triggered, mark] = useState(false);
+  function ensureVisible(el: HTMLElement | null | undefined, offset = 0, always = false) {
+    const frame = bodyRef.current;
+    if (!el || !frame) return;
+    const a = el.getBoundingClientRect(),
+      b = frame.getBoundingClientRect();
+    if (always || a.top < b.top || a.bottom > b.bottom) frame.scrollTop += a.top - b.top - offset;
+  }
+  useLayoutEffect(() => {
+    if (!triggered) return;
+    if (version) ensureVisible(buttons.current[version], 0, true);
+    else if (anchor.current) ensureVisible(buttons.current[anchor.current], 12);
+    else if (expanded) {
+      const frame = bodyRef.current,
+        g = group.current;
+      if (frame && g) {
+        const r = g.getBoundingClientRect(),
+          b = frame.getBoundingClientRect();
+        if (r.bottom > b.bottom) frame.scrollTop += Math.min(r.top - b.top - 10, r.bottom - b.bottom + 10);
+      }
+    }
+    anchor.current = null;
+  }, [expanded, version, triggered]);
+  if (!current.historyCount) return null;
+  return (
+    <section ref={group} className="sk-fold sk-previous">
+      <button
+        type="button"
+        className="sk-summary"
+        disabled={revoked && !expanded}
+        aria-expanded={expanded}
+        onClick={() => {
+          mark(true);
+          if (expanded) onVersion("");
+          onExpand(!expanded);
+        }}
+      >
+        <History size={16} />
+        {copyText(l, "memory.skills.library.versions")}
+        <span className="sk-count">{current.historyCount}</span>
+        <ChevronDown size={16} className="sk-chevron" />
+      </button>
+      {expanded && (
+        <div className="memory-skill-timeline">
+          {versions.map((v) => {
+            const up = v.id === version;
+            return (
+              <section key={v.id} className="memory-skill-timeline__item">
+                <div className="memory-skill-timeline__rail">
+                  <span
+                    className={"memory-skill-timeline__dot" + (up ? " memory-skill-timeline__dot--succeeded" : "")}
+                  />
+                </div>
+                <div className="memory-skill-timeline__body">
+                  <button
+                    type="button"
+                    ref={(b) => {
+                      buttons.current[v.id] = b;
+                    }}
+                    className="memory-skill-timeline__head sk-ver"
+                    aria-expanded={up}
+                    disabled={revoked && !up}
+                    onClick={() => {
+                      mark(true);
+                      anchor.current = v.id;
+                      onVersion(up ? "" : v.id);
+                    }}
+                  >
+                    <ChevronRight className="sk-vchevron" size={15} />
+                    {v.label && (
+                      <span>
+                        {copyText(l, "memory.skills.library.version")}
+                        {v.label}
+                      </span>
+                    )}
+                    <span className="memory-skill-timeline__time">{format(v.time, l, true)}</span>
+                    {up && (
+                      <span className="sk-collapse">
+                        {copyText(l, "memory.skills.library.collapse")}
+                        <ChevronUp size={13} />
+                      </span>
+                    )}
+                  </button>
+                  {up && <div className="sk-version-body">{v.body && <SkillBody text={v.body} />}</div>}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+function MoreInfo({ current, expanded, onExpand, revoked, bodyRef }: Fold & Scroll) {
+  const l = useLocale();
+  const [copy, setCopy] = useState(""),
+    idRef = useRef<HTMLElement>(null),
+    group = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (!expanded) return;
+    const f = bodyRef.current,
+      el = group.current;
+    if (f && el && el.getBoundingClientRect().bottom > f.getBoundingClientRect().bottom) f.scrollTop = f.scrollHeight;
+  }, [expanded]);
+  async function copyName() {
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(current.name);
+      copied = true;
+    } catch {
+      if (!idRef.current) return;
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(idRef.current);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      try {
+        copied = document.execCommand("copy");
+      } catch {}
+      if (copied) sel?.removeAllRanges();
+    }
+    setCopy(copied ? copyText(l, "memory.skills.library.copied") : copyText(l, "memory.skills.library.manualCopy"));
+    setTimeout(() => setCopy(""), 1900);
+  }
+  return (
+    <section ref={group} className="sk-fold sk-more">
+      <button
+        className="sk-summary"
+        type="button"
+        aria-expanded={expanded}
+        disabled={revoked && !expanded}
+        onClick={() => onExpand(!expanded)}
+      >
+        <Info size={16} />
+        {copyText(l, "memory.skills.library.more")}
+        <ChevronDown className="sk-chevron" size={16} />
+      </button>
+      {expanded && (
+        <dl>
+          <div>
+            <dt>{copyText(l, "memory.skills.library.identifier")}</dt>
+            <dd>
+              <code ref={idRef}>{current.name}</code>
+              <button
+                type="button"
+                className="sk-copy"
+                aria-label={copyText(l, "memory.skills.library.copyIdentifier")}
+                onClick={copyName}
+              >
+                {copy ? <span role="status">{copy}</span> : <Copy size={13} />}
+              </button>
+            </dd>
+          </div>
+          <div>
+            <dt>{copyText(l, "memory.skills.library.created")}</dt>
+            <dd>{format(current.created, l, true)}</dd>
+          </div>
+          <div>
+            <dt>{copyText(l, "memory.skills.library.updatedLabel")}</dt>
+            <dd>{format(current.time, l, true)}</dd>
+          </div>
+        </dl>
+      )}
+    </section>
+  );
+}
+
+export function Drawer({
+  current,
+  choices,
+  select,
+  close,
+  revoked,
+  toggle,
+  remove,
+  update,
+  expanded,
+  onExpand,
+  version,
+  onVersion,
+  more,
+  onMore,
+  busy
+}: DrawerProps) {
+  const l = useLocale(),
+    { t } = useTranslation(),
+    x = current;
+  const body = useRef<HTMLDivElement>(null),
+    closeBtn = useRef<HTMLButtonElement>(null);
+  const [editing, edit] = useState(false),
+    [draft, setDraft] = useState(x.body);
+  const history = x.source === "computer_history",
+    pending = x.state === "candidate";
+  useLayoutEffect(() => {
+    closeBtn.current?.focus({ preventScroll: true });
+  }, []);
+  useLayoutEffect(() => {
+    if (editing) {
+      const editor = body.current?.querySelector("textarea");
+      editor?.focus({ preventScroll: true });
+      if (editor && body.current)
+        body.current.scrollTop += editor.getBoundingClientRect().top - body.current.getBoundingClientRect().top - 12;
+    }
+  }, [editing]);
+  return (
+    <div className="memory-drawer-backdrop">
+      <div aria-hidden="true" className="memory-drawer-backdrop__close" onClick={close} />
+      <aside className="memory-drawer sk-detail" role="dialog" aria-modal="true" aria-labelledby="sk-title">
+        <header className="memory-drawer__header">
+          <div className="sk-name">
+            <div className="sk-headerline">
+              <h4 className="memory-drawer__title" id="sk-title">
+                {x.title[l]}
+              </h4>
+              <State item={x} />
+              {x.pending && <Setup />}
+            </div>
+            <p>{x.description[l]}</p>
+          </div>
+          <button
+            ref={closeBtn}
+            className="memory-drawer__close"
+            onClick={close}
+            aria-label={copyText(l, "memory.skills.library.close")}
+            type="button"
+          >
+            <X size={16} />
+          </button>
+        </header>
+        <div ref={body} className="memory-drawer__body">
+          {x.when && x.when !== x.description[l] && (
+            <div className="sk-when">
+              <span className="sk-key">{copyText(l, "memory.skills.library.when")}</span>
+              <p>{x.when}</p>
+            </div>
+          )}
+          <Sources current={x} choices={choices} select={select} revoked={revoked} />
+          {x.changed && <p className="sk-hint">{copyText(l, "memory.skills.library.sourceChanged")}</p>}
+          <section className="memory-detail-card sk-text">
+            <div className="sk-text-heading">
+              <h5>{copyText(l, "memory.skills.library.body")}</h5>
+              {x.language && (
+                <span className="sk-language">
+                  {x.language === "zh"
+                    ? copyText(l, "memory.skills.library.chinese")
+                    : copyText(l, "memory.skills.library.english")}
+                </span>
+              )}
+              {history && !editing && (
+                <button className="sk-edit" type="button" disabled={revoked} onClick={() => edit(true)}>
+                  <Pencil size={12} />
+                  {t("common.edit")}
+                </button>
+              )}
+            </div>
+            {editing ? (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!revoked && draft.trim()) {
+                    if (await update(draft)) edit(false);
+                  }
+                }}
+              >
+                <textarea
+                  aria-label={t("memory.skills.editBody")}
+                  className="memory-skill-editor__body"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  maxLength={50000}
+                />
+                <div className="sk-hint">
+                  {revoked ? copyText(l, "memory.skills.library.draft") : t("memory.skills.editHint")}
+                </div>
+                <div className="memory-skill-editor__actions">
+                  <button
+                    className="memory-skill-editor__button"
+                    type="submit"
+                    disabled={revoked || busy || !draft.trim()}
+                  >
+                    {t("common.save")}
+                  </button>
+                  <button
+                    className="memory-skill-editor__button"
+                    type="button"
+                    onClick={() => {
+                      edit(false);
+                      setDraft(x.body);
+                    }}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <SkillBody text={x.body} />
+            )}
+          </section>
+          <div className="sk-extras">
+            <PreviousVersions
+              current={x}
+              revoked={revoked}
+              expanded={expanded}
+              onExpand={onExpand}
+              version={version}
+              onVersion={onVersion}
+              bodyRef={body}
+            />
+            <MoreInfo current={x} revoked={revoked} expanded={more} onExpand={onMore} bodyRef={body} />
+          </div>
+        </div>
+        <div className="sk-actions" inert={revoked || editing || busy} aria-disabled={revoked || editing || busy}>
+          <MemoryDrawerDeleteAction
+            key={x.instance + x.state}
+            confirmHint={t("memory.skills.confirmSourceDelete")}
+            onDelete={remove}
+            secondaryAction={
+              <button
+                type="button"
+                className={"memory-delete-cancel-button sk-status-action" + (pending ? " sk-confirm" : "")}
+                disabled={revoked || editing || busy}
+                onClick={toggle}
+              >
+                {pending
+                  ? copyText(l, "memory.skills.library.enable")
+                  : t(x.state === "archived" ? "memory.skills.reactivate" : "memory.skills.archive")}
+              </button>
+            }
+          />
+        </div>
+      </aside>
+    </div>
+  );
+}
