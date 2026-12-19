@@ -98,6 +98,7 @@ import { createPluginHostServiceRouter } from "./plugin-host-service-router.js";
 import { resolvePluginModelSelection } from "./plugin-model-policy.js";
 
 export interface BackendServices {
+  generatedSkills?: ReturnType<typeof createGeneratedPluginSkills>;
   credits: CreditsService;
   memoryClient: MemoryClient;
   agentAdapterRegistry: AgentAdapterRegistry;
@@ -463,6 +464,7 @@ export function createBackendServices(options: CreateBackendServicesOptions): Ba
         }
       }
     }),
+    generatedSkills: generated,
     personalTools: createPersonalToolsRepository(options.appStateStore),
     integrations: createIntegrationService({
       cloudClient: options.cloudClient,

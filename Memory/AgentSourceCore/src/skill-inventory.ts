@@ -49,7 +49,25 @@ export interface AgentSkillInventoryOptions {
   checkpoint?: () => Promise<void>;
 }
 
-const EXCLUDED_ENTRY_NAMES = new Set(["memmy-memory", "node_modules", ".git"]);
+const EXCLUDED_ENTRY_NAMES = new Set(["node_modules", ".git"]);
+export const connectionSkills = { memory: "memmy-memory", resume: "memmy-resume", project: "memmy-project" } as const;
+const connectionMarker = "# memmy-managed: agent-connection/v1";
+export function connectionHeader(name: string): string {
+  return 'name: ' + name + '\n' + connectionMarker;
+}
+
+/** Match the writer's marker or a legacy installation with our actual template. */
+export function isConnectionSkill(location: string, body: string): boolean {
+  const parts = location.replaceAll("\\", "/").split("/");
+  if (parts.at(-1)?.toLowerCase() === "skill.md") parts.pop();
+  const folder = parts.at(-1) ?? "";
+  if (body.startsWith("---") && body.split(/\r?\n---/u, 1)[0]?.split(/\r?\n/u).includes(connectionMarker)) return true;
+  if (Object.values(connectionSkills).some(id => folder.startsWith("." + id + ".") && folder.endsWith(".tmp"))) return true;
+  if (folder === connectionSkills.memory) return !body.includes("name:") || /^# Memmy Memory(?: CLI Skill)?\s*$/mu.test(body)
+    || body.includes("Use shared Memmy memory when prior context may be relevant.");
+  if (folder === connectionSkills.resume) return body.includes("# Memmy Resume") && body.includes("memmy-memory search");
+  return folder === connectionSkills.project && body.includes("# Memmy 协作项目") && body.includes("memmy-project");
+}
 const MAX_DIRECTORY_DEPTH = 2;
 
 export interface SkillFrontmatter {
@@ -146,6 +164,7 @@ export async function readAgentSkillInventory(
     await checkpoint();
     try {
       const item = await readSkillItem(skillsRoot, filePath);
+      if (isConnectionSkill(item.sourceSkillPath, item.content)) continue;
       items.push(item);
       if (item.frontmatterError) errors.push({ path: filePath, reason: item.frontmatterError });
       if (item.policyError) errors.push({ path: join(dirname(filePath), "agents", "openai.yaml"), reason: item.policyError });

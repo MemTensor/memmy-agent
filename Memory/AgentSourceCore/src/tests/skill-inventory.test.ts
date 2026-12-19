@@ -184,6 +184,10 @@ describe("readAgentSkillInventory", () => {
     writeSkill(root, "shared/linked-skill", "---\nname: linked-skill\n---\nLinked.\n");
     writeSkill(skills, "plain", "---\nname: plain\n---\nPlain.\n");
     writeSkill(skills, "memmy-memory", "internal");
+    writeSkill(skills, "memmy-user", "---\nname: memmy-user\n---\n# User");
+    writeSkill(skills, "future", "---\nname: future\n# memmy-managed: agent-connection/v1\n---\nInternal");
+    writeSkill(skills, ".memmy-project.old.123.tmp", "internal");
+    writeSkill(skills, "memmy-resume", "# Memmy Resume\nmemmy-memory search");
     symlinkSync(join(root, "shared/linked-skill"), join(skills, "linked-skill"), "junction");
     symlinkSync(join(root, "missing-target"), join(skills, "broken-skill"), "junction");
     symlinkSync(skills, join(skills, "plain", "loop"), "junction");
@@ -191,7 +195,7 @@ describe("readAgentSkillInventory", () => {
     const inventory = await readAgentSkillInventory(skills);
 
     expect(inventory.complete).toBe(true);
-    expect(inventory.items.map((item) => item.sourceSkillId)).toEqual(["linked-skill", "plain"]);
+    expect(inventory.items.map((item) => item.sourceSkillId)).toEqual(["linked-skill", "memmy-user", "plain"]);
   });
 
   it("marks the inventory incomplete when a SKILL.md cannot be read", async () => {

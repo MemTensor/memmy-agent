@@ -1,3 +1,4 @@
+import { connectionHeader, connectionSkills } from "@memmy/agent-source-core";
 /**
  * The `memmy-project` skill: teaches an agent to find and read the sessions of the person's shared Memmy projects,
  * and to add the current conversation to one project, with the `memmy-project` command. It is its own skill, apart
@@ -9,7 +10,7 @@
  * default skills: when to use it and when not, a command card, the rules per step, and scenarios that pin down the
  * judgement calls.
  */
-export const MEMMY_PROJECT_SKILL_DIRECTORY_NAME = "memmy-project";
+export const MEMMY_PROJECT_SKILL_DIRECTORY_NAME = connectionSkills.project;
 
 export const MEMMY_PROJECT_BOOTSTRAP_START_MARKER = "<!-- memmy-project:start v=1 -->";
 export const MEMMY_PROJECT_BOOTSTRAP_END_MARKER = "<!-- memmy-project:end v=1 -->";
@@ -92,7 +93,7 @@ export function renderMemmyProjectSkillFile(options: MemmyProjectSkillOptions = 
   const agentDataDirectory = dataDirectory?.trim();
   return [
     "---",
-    "name: memmy-project",
+    connectionHeader(connectionSkills.project),
     // A plain YAML scalar: no colon followed by a space, or the rest would be read as another key.
     "description: Memmy 协作项目的命令入口，处理四类事。用户问某位成员或同事、某个项目里做过什么、怎么定的、为什么这样做、进展到哪时，先用本技能，再查本地代码、网页或聊天记录；用户不一定提到 Memmy，项目名与本地目录同名时也先当作协作项目查。当前工作目录属于协作项目时，问到项目里以前的事，即使没提成员和项目也先查。一、查成员和用户本人在项目里做过什么、怎么定的、进展到哪，唯一入口是 memmy-project 命令：消息里的 Memmy 任务链接（【Memmy】共享任务「…」 https://…/api/s/…），「看看张三在分享接口上的进展」「这个当时怎么定的」「接着张三的接口把测试补上」「继续我昨天在 Memmy 里做的分享弹窗」，以及项目知识库。二、把当前对话加入协作项目或共享给成员：「把这个会话加到项目里」「把这个任务共享给项目成员」。三、请另一位成员电脑上的 Agent 执行并取回结果：「让李四在他电脑上跑一下这个脚本」「我这复现不了，请体验者那边查一下日志和版本」「看看张三电脑上装的是哪个版本」「他那边的报错日志拿过来看看」。需要的信息只在别人的电脑上时，用第三类，不要在本机执行，也不要让用户自己去问。四、修改项目的背景与规范：「项目背景与规范里补一条」「把这条约定写进项目规范」时，先读当前全文，把改好的全文给用户看并等他确认，再用 memmy-project instructions set 写入；只有所有者能改，写入前必须先确认。不负责用户本人的记忆（用你可用的记忆能力或工具），也不用于与成员无关的本地工作。 Use it before searching local code, the web or chat logs whenever the user asks what a teammate or a project did, decided, or how far it got, even without mentioning Memmy. Also use it for a pasted Memmy task link, adding the current chat to a Memmy project, or asking a teammate's computer to run something and return the result.",
     "---",

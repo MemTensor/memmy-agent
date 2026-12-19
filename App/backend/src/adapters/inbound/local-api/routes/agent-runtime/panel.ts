@@ -10,6 +10,14 @@ import { cancellableRuntimeContextFromRequest as panelRequestContext } from "../
 import type { AgentRuntimeRouteDeps } from "./index.js";
 
 export function registerPanelRoutes(app: FastifyInstance, deps: AgentRuntimeRouteDeps): void {
+  app.post("/api/v1/panel/recorded-skills/:id", { preHandler: deps.authenticateRuntimeToken },
+    withErrorEnvelope(async (request, reply) => {
+      const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+      const { action } = z.object({ action: z.enum(["archive", "reactivate", "delete"]) }).strict().parse(request.body);
+      if (!deps.services.generatedSkills) throw new Error("Skill registry unavailable");
+      await deps.services.generatedSkills.manage(id, action);
+      return reply.send({ ok: true });
+    }));
   app.get("/api/v1/panel/memory/:id",{preHandler:deps.authenticateRuntimeToken},withErrorEnvelope(async(request,reply)=>{
     const {id}=z.object({id:z.string().min(1)}).parse(request.params);
     return reply.send(await deps.services.panel.memory(id,panelRequestContext(request,reply,deps.timeZone)));

@@ -23,6 +23,19 @@ export function listPluginSkills(root = PLUGIN_SKILLS_ROOT, dataRoot = pluginDat
         if (!/^[a-z0-9][a-z0-9._-]{0,127}$/.test(entry.pluginId) || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(entry.name)) continue;
         // Match the native canonical paths written by Backend fs.promises.realpath, including Windows 8.3 aliases.
         const ownerRoot = fs.realpathSync.native(path.join(dataRoot, entry.pluginId));
+        if (entry.pluginId === "teach-mode") {
+          // An interrupted index replacement must never restore an archived registration.
+          const registry = JSON.parse(fs.readFileSync(path.join(ownerRoot, ".generated-skills.json"), "utf8"));
+          if (!entry.instanceId || !Array.isArray(registry) || !registry.some(row => row.instanceId === entry.instanceId
+            && row.name === entry.name && !row.archived && !row.deleting && row.directory === entry.directory
+            && JSON.stringify(row.files) === JSON.stringify(entry.files) && JSON.stringify(row.checks) === JSON.stringify(entry.checks))) continue;
+          if (entry.directory !== path.join(ownerRoot, "generated-skills", entry.name)) continue;
+          const source = JSON.parse(fs.readFileSync(path.join(entry.directory, "references/source.json"), "utf8"));
+          if (!/^[a-f0-9-]{36}$/.test(source.sessionId)) continue;
+          const session = JSON.parse(fs.readFileSync(path.join(ownerRoot, "event-sessions", source.sessionId, "session.json"), "utf8"));
+          if (source.schema !== "memmy.recorded-skill/v1" || session.id !== source.sessionId || session.pluginId !== entry.pluginId
+            || session.eventsSha256 !== source.eventsSha256 || entry.checks?.["event-sessions/" + session.id + "/events.jsonl"] !== source.eventsSha256) continue;
+        }
         const directory = fs.realpathSync.native(entry.directory);
         if (!within(ownerRoot, directory) || typeof entry.files !== "object" || !entry.files["SKILL.md"]) continue;
         const files = Object.entries(entry.files);
