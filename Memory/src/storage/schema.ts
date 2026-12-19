@@ -1,5 +1,6 @@
 import { installSourceChanges } from "./source-changes.js";
 import { installFtsMappings, writeFts } from "./fts-maintenance.js";
+import { installSkillSchema } from "./skill-schema.js";
 import { installPanelSafetyTriggers } from "./panel-security.js";
 import type Database from "better-sqlite3";
 import { installQueueSchedulingSchema } from "./queue-scheduling-schema.js";
@@ -912,6 +913,7 @@ export function migrate(db: Database.Database): void {
       // l3_items created by an earlier build of the new L3 lacks this column.
       addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
       installPanelSafetyTriggers(db);
+      installSkillSchema(db);
       // Remove derived data from the business file before installing the change journal.
       for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'panel_cache_*'").all() as Array<{name:string}>)
         db.exec(`DROP TRIGGER "${row.name.replaceAll('"', '""')}"`);

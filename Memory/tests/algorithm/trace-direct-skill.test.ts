@@ -22,7 +22,7 @@ import {
 it("keeps the existing display title when a rebuild echoes its proposed invocation name", () => {
   const names = ["check_cache", "verify"];
   expect(generatedSkillTitle("zh", names, "verify", "缓存校验", "检查并修复配置")).toBe("缓存校验");
-  expect(() => generatedSkillTitle("zh", names, "check_cache", "verify", "Repair cache handling")).toThrow(/display title/);
+  expect(generatedSkillTitle("zh", names, "check_cache", "verify", "Repair cache handling")).toBe("技能接入中");
 });
 
 const thresholds = { success: 0.5, failure: -0.15 };

@@ -1,3 +1,5 @@
+import { contentInstruction, displayInstruction, validPresentation, type Presentation } from "../../algorithm/skill-presentation.js";
+import { localizeGuide, savedSkillLanguage, generatedSkillTitle } from "../../algorithm/skill-display.js";
 import { ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
 import { isCreditModelError } from "../../model/http.js";
 import { revisionInputHash } from "./episode-revision.js";
@@ -39,7 +41,7 @@ import { logEvolutionDecision } from "./evolution-logging.js";
 type TraceMeta = NonNullable<ReturnType<typeof traceMetaFromMemory>>;
 type PolicyMeta = NonNullable<ReturnType<typeof policyMetaFromMemory>>;
 type SkillMeta = NonNullable<ReturnType<typeof skillMetaFromMemory>>;
-type SkillDraft = NonNullable<ReturnType<typeof buildSkillDraft>>;
+type SkillDraft = NonNullable<ReturnType<typeof buildSkillDraft>> & { presentation?: Presentation; title?: string; contentLanguage?: string };
 type SkillFailureKind = "verification" | "llm_invalid" | "llm_refusal" | "llm_transport";
 type SkillEnhancementResult =
   | { ok: true; draft: SkillDraft; llmCalled: true }
@@ -183,7 +185,7 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
       const invocationGuide = shouldArchive
         ? skill.invocationGuide
         : renderSkillInvocationGuide({
-            name: skill.name,
+            name: skill.name, language: savedSkillLanguage(memory), displayTitle: String(memory.info.title ?? skill.name),
             procedureJson: nextProcedure,
             policy: activePolicies[0]!
           });
@@ -663,6 +665,7 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
         value: verifiedDraft.invocationGuide,
         tags: verifiedDraft.tags,
         info: {
+          ...draft.presentation, title: draft.title,
           name: verifiedDraft.name,
           eta: verifiedDraft.eta,
           status: verifiedDraft.status,
@@ -670,6 +673,7 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
         },
         internal: {
           source: "worker.skill_crystallization.v7",
+          contentLanguage: draft.contentLanguage, displaySchemaVersion: 1,
           plugin_algorithm: "skill.crystallization.v7",
           read_only: false,
           generated_by_memory_base: true,
@@ -984,7 +988,7 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
       ...[...evidenceTraces, ...revisionEvidence].flatMap((trace) => [trace.userText, trace.agentText, trace.reflection])
     ];
     const steeredLanguage = steeredPromptLanguage(this.deps.config.language, languageSamples);
-    const outputLanguage = skillOutputLanguageFor(
+    const outputLanguage = savedSkillLanguage(existingSkill?.memory) ?? skillOutputLanguageFor(
       this.deps.config.algorithm.skill.outputLanguageMode,
       steeredLanguage
     );
@@ -1432,7 +1436,7 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
         },
         {
           role: "system",
-          content: languageSteeringLine(outputLanguage)
+          content: [languageSteeringLine(outputLanguage),contentInstruction,displayInstruction].join("\n")
         },
         {
           role: "user",
@@ -1547,10 +1551,14 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
       const skillName = rebuild
         ? existingSkill?.name ?? fallback.name
         : coerceSkillName(result.name, `skill_${policy.id.slice(-6)}`);
-      const displayTitle = skillText(result.display_title ?? result.displayTitle ?? policy.title ?? skillName) || skillName;
+      const presentation = validPresentation(result);
+      const displayTitle = generatedSkillTitle(outputLanguage,[skillName],
+        presentation.displayTitle[outputLanguage.startsWith("zh") ? "zh-CN" : "en-US"],
+        result.display_title,result.displayTitle,policy.title,existingSkill?.memory.info.title);
       const invocationGuide = renderSkillInvocationGuide({
         name: skillName,
         displayTitle,
+        language: outputLanguage,
         procedureJson,
         policy
       });
@@ -1559,6 +1567,7 @@ export class SkillPipeline<D extends SkillPolicyDeps = SkillPipelineDeps> {
         llmCalled: true,
         draft: {
           ...fallback,
+          presentation, title: displayTitle, contentLanguage: outputLanguage,
           name: skillName,
           invocationGuide,
           procedureJson,
@@ -2315,6 +2324,7 @@ function coerceSkillName(value: unknown, fallback: string): string {
 }
 
 function renderSkillInvocationGuide(input: {
+  language?: string;
   name: string;
   displayTitle?: string;
   procedureJson: Record<string, unknown>;
@@ -2400,7 +2410,7 @@ function renderSkillInvocationGuide(input: {
     lines.push("");
   }
 
-  return lines.join("\n").trimEnd();
+  return localizeGuide(lines.join("\n").trimEnd(),input.language);
 }
 
 function dedupeCaseInsensitiveStrings(values: string[]): string[] {

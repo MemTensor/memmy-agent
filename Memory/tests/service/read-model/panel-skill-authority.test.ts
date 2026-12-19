@@ -2,7 +2,7 @@ import "../../fixtures/isolated-user-home.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { MemoryDb } from "../../../src/storage/db.js";
 import { importedSkillContentHash } from "../../../src/storage/imported-skill.js";
-import { MemoryRepository, Repositories } from "../../../src/storage/repositories.js";
+import { Repositories } from "../../../src/storage/repositories.js";
 import type { MemoryRow } from "../../../src/types.js";
 import { createFailingLlm, createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
 
@@ -43,24 +43,16 @@ it.each(["list", "search", "fixed page"] as const)("drops withdrawn Skill bytes 
     } finally { writer.close(); }
     return;
   }
-  let withdrawn = false;
-  const read = MemoryRepository.prototype.getManyForDisplay;
-  const spy = vi.spyOn(MemoryRepository.prototype, "getManyForDisplay")
-    .mockImplementation(function (this: MemoryRepository, ids) {
-      if (!withdrawn && ids.includes(created.id)) {
-        writer.db.prepare("UPDATE memories SET deleted_at='2026-11-12T00:00:00.000Z' WHERE id=?").run(created.id);
-        withdrawn = true;
-      }
-      return read.call(this, ids);
-    });
+  // Restricted records no longer reach the per-page hydration stage at all.
   try {
+    expect(service.panelItems({namespace, layer:"Skill"}).total).toBe(0);
+    expect(writer.db.prepare("UPDATE memories SET deleted_at='2026-11-12T00:00:00.000Z' WHERE id=?").run(created.id).changes).toBe(1);
     const response = service.panelItems({ namespace, layer: "Skill", ...(mode === "search" ? { q: secret } : {}) });
-    expect(withdrawn).toBe(true);
     expect(JSON.stringify(response)).not.toContain(secret);
     if (!("items" in response)) throw new Error("Expected panel items");
     expect(response.items?.map(item => item.id)).not.toContain(created.id);
     const refreshed = service.panelItems({ namespace, layer: "Skill" });
     expect(refreshed.total).toBe(0);
     expect(refreshed.items.map(item => item.id)).not.toContain(created.id);
-  } finally { spy.mockRestore(); writer.close(); }
+  } finally { writer.close(); }
 });

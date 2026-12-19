@@ -36,7 +36,7 @@ import { newId, stableHash } from "../../utils/id.js";
 import { firstLine } from "../../utils/text.js";
 import { sanitizeMemmyProtocolText } from "../../utils/memmy-context-tags.js";
 import { normalizeAgentIdKey } from "../../utils/agent-source-id.js";
-import { frontmatterBoolean, frontmatterString, parseSkillFrontmatter } from "@memmy/agent-source-core";
+import { isConnectionSkill, frontmatterBoolean, frontmatterString, parseSkillFrontmatter } from "@memmy/agent-source-core";
 import { importedSkillInfoFields, importedSkillInternalFields, memoryAddKey, skillInternalFields, type ImportedSkillMemoryAddOptions } from "./memory-import-pipeline.js";
 
 const migrationLogger = createMemoryLogger("agent-skill-library");
@@ -151,7 +151,7 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
   constructor(private readonly deps: Deps) {}
 
   reconcile(this: AgentSkillLibrary, request: AgentSkillReconcileRequest): AgentSkillReconcileResult {
-    request = { ...request, skills: request.skills.map(normalizeSkillObservation) };
+    request = { ...request, skills: request.skills.filter(item => !isConnectionSkill(item.sourceSkillPath, item.content)).map(normalizeSkillObservation) };
     const sourceAgentId = normalizeAgentIdKey(request.sourceAgentId);
     const userId = this.deps.resolveUserId(request);
     const at = this.deps.nowIso();
@@ -167,6 +167,8 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
       this.recordConnection(request, at);
       if (request.connectionState) result.connectionEvent = this.connectionEvent(sourceAgentId);
       const disconnected = this.isDisconnected(sourceAgentId);
+      // A partial enumeration proves neither removal nor a move. Defer only ambiguous new copies.
+      request = this.resolveMoves(request, sourceAgentId, userId, disconnected);
       this.recordInstallations(request, at);
       const groups = groupBySourceIdentity(this.deps.repos.memories.listImportedSkillsForSource(sourceAgentId));
       const scannedIds = new Set<string>();
@@ -298,6 +300,53 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     } else if (this.connectionState(request.sourceAgentId) === undefined && this.isDisconnected(request.sourceAgentId)) {
       this.deps.repos.runtime.setKv(agentSkillConnectionKey(request.sourceAgentId), "disconnected", at);
     }
+  }
+
+  private resolveMoves(this: AgentSkillLibrary, request: AgentSkillReconcileRequest, agent: string, owner: string, disconnected: boolean) {
+    if (!request.skills.length || disconnected) return request;
+    const groups = groupBySourceIdentity(this.deps.repos.memories.listImportedSkillsForSource(agent));
+    const seen = new Set(request.skills.map(skill => skill.sourceSkillId));
+    const old = new Map<string, MemoryRow[][]>(), added = new Map<string, AgentSkillReconcileSkill[]>();
+    const fingerprint = (content: string) => importedSkillContentHash(content);
+    for (const [key, versions] of groups) {
+      if (seen.has(key) || isRegistrationGroup(versions) || versions.some(row => row.userId !== owner)) continue;
+      const current = currentImportedSkillVersion(versions);
+      if (!current || isDeleted(current) || importedSkillSourceState(current) !== "present") continue;
+      const hash = fingerprint(current.memoryValue);
+      old.set(hash, [...old.get(hash) ?? [], versions]);
+    }
+    for (const skill of request.skills) {
+      if (groups.has(skill.sourceSkillId)) continue;
+      const hash = fingerprint(skill.content);
+      added.set(hash, [...added.get(hash) ?? [], skill]);
+    }
+    const deferred = new Set<AgentSkillReconcileSkill>();
+    for (const [hash, candidates] of added) {
+      const matches = old.get(hash);
+      if (!matches) continue;
+      if (!request.complete) {
+        for (const skill of candidates) deferred.add(skill);
+        continue;
+      }
+      if (matches.length !== 1 || candidates.length !== 1) continue;
+      const skill = candidates[0]!, versions = matches[0]!;
+      const previous = currentImportedSkillVersion(versions)!;
+      // Different explicit installation IDs at the same path are not a move.
+      if (!previous.properties.internal_info.source_skill_path ||
+          previous.properties.internal_info.source_skill_path === skill.sourceSkillPath) continue;
+      const declared = frontmatterString(parseSkillFrontmatter(skill.content).data, "name");
+      if (declared && importedSkillName(previous) !== normalizeSkillName(declared)) continue;
+      for (const row of versions) {
+        const moved = withImportFields(row, { source_skill_id: skill.sourceSkillId, source_skill_path: skill.sourceSkillPath }, row.updatedAt);
+        if (!declared && row.id === previous.id) {
+          moved.info = { ...row.info, name: skill.title, title: skill.title };
+          moved.properties.internal_info.normalized_name = normalizeSkillName(skill.title);
+        }
+        if (isDeleted(row)) this.deps.repos.memories.rewriteDeletedRow(moved);
+        else this.deps.repos.memories.updateMaintenance(moved);
+      }
+    }
+    return deferred.size ? { ...request, skills: request.skills.filter(skill => !deferred.has(skill)) } : request;
   }
 
   /** Scan observations remain useful even when memory import is blocked or fails. */
@@ -1417,6 +1466,7 @@ function scanFields(skill: AgentSkillReconcileSkill, policyObserved: boolean): R
   return {
     source_kind: "file",
     normalized_name: normalizeSkillName(skill.title),
+    name_declared: Boolean(frontmatterString(parseSkillFrontmatter(skill.content).data, "name")),
     source_modified_at: skill.modifiedAt,
     skill_description: skill.description ?? null,
     has_supporting_files: skill.hasSupportingFiles === true,

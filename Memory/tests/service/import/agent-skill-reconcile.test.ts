@@ -210,7 +210,7 @@ describe("agent skill reconcile", () => {
     expect(rows(db, "shared")[0]).toMatchObject({ status: "activated", reason: null, memory_value: "Shared body." });
   });
 
-  it("omits invocation-policy archives only from Skill list pages and their search results", async () => {
+  it("excludes invocation-policy archives from the Skill list, search and overview", async () => {
     const { db, service } = createTestService();
     const visible = Array.from({ length: 20 }, (_, i) => skill(`visible-${i}`, `Instructions ${i}`));
     service.reconcileAgentSkills({
@@ -237,7 +237,7 @@ describe("agent skill reconcile", () => {
     expect(service.panelItems({ ...search, namespace })).toMatchObject({ total: 0, items: [] });
     expect(await service.browsePanel({ op: "create", filter: search }, { namespace }))
       .toMatchObject({ total: 0, items: [] });
-    expect(service.panelOverviewSummary().counts.skills).toBe(21);
+    expect(service.panelOverviewSummary().counts.skills).toBe(20);
     expect(service.getMemory(hidden.id, { namespace })).toMatchObject({ id: hidden.id, status: "archived" });
     expect(rows(db, "explicit-only")[0]).toEqual(hidden);
   });

@@ -1,0 +1,544 @@
+import { legacyGuideFields } from "../algorithm/legacy-skill-guide.js";
+import { savedSkillLanguage, localizeGuide } from "../algorithm/skill-display.js";
+import { randomUUID } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  isConnectionSkill,
+  readOwnedFile,
+  readRecordedEntry,
+  recordedHash,
+  recordedOwner,
+  recordedSession,
+  type RecordedEntry
+} from "@memmy/agent-source-core";
+import type { Repositories } from "./repositories.js";
+import type { MemoryRow } from "../types.js";
+import { isRecord } from "../utils/json.js";
+import { normalizeAgentIdKey } from "../utils/agent-source-id.js";
+import { DEVICE_MEMORY_OWNER } from "../service/namespace/memory-owner.js";
+import { isHistoryEvidenceSkill } from "../service/evidence/history-skill-policy.js";
+import { invalidatePanelViews } from "./panel-security.js";
+import {
+  importedSkillSourceIdentity,
+  importedSkillArchiveReason,
+  importedSkillSourceState,
+  isImportedSkill,
+  normalizeSkillName
+} from "./imported-skill.js";
+import {
+  completeDisplay,
+  displayInput,
+  extractedDisplay,
+  text,
+  type DisplayInput,
+  type Presentation
+} from "../algorithm/skill-presentation.js";
+
+export interface Instance {
+  id: string;
+  current_id: string;
+  group_id: string;
+  name: string;
+  status: MemoryRow["status"];
+  owner: string;
+  source: string;
+  installation: string;
+  visible: number;
+  revision: number;
+  updated_at: string;
+  created_at: string;
+  source_version: string | null;
+  content_language: string | null;
+}
+export interface Display {
+  current_content_hash: string;
+  display_source_hash: string | null;
+  display_source: string;
+  generated_at: number | null;
+  display_status: string;
+  title: string;
+  description: string;
+  due: number | null;
+  attempts: number;
+  lease: string | null;
+}
+export const displayFromRow = (row: Display): Presentation => ({
+  displayTitle: JSON.parse(row.title),
+  displayDescription: JSON.parse(row.description)
+});
+
+export function eligibleSkill(memory: MemoryRow) {
+  const internal = memory.properties.internal_info;
+  const origin = internal.external_evidence_candidate;
+  if (
+    memory.memoryLayer !== "Skill" ||
+    memory.deletedAt ||
+    memory.status === "deleted" ||
+    internal.source_kind === "plugin" ||
+    !memory.memoryValue.trim() ||
+    internal.source_review_required === true ||
+    (isRecord(origin) && origin.source_status === "deleted")
+  )
+    return false;
+  if (!isImportedSkill(memory)) return true;
+  const reason = importedSkillArchiveReason(memory);
+  return (
+    (!reason || reason === "user") &&
+    !internal.superseded_by_skill_id &&
+    importedSkillSourceState(memory) === "present" &&
+    !isConnectionSkill(String(internal.source_skill_path ?? importedSkillSourceIdentity(memory)), memory.memoryValue)
+  );
+}
+
+export function skillSource(row: MemoryRow) {
+  if (isHistoryEvidenceSkill(row)) return "computer_history";
+  const internal = row.properties.internal_info;
+  if (isImportedSkill(row)) return normalizeAgentIdKey(String(internal.source_agent_id ?? row.agentId ?? "other"));
+  return (internal.generated_by_memory_base && !internal.external_evidence_candidate) ||
+    !row.agentId ||
+    row.agentId === "memmy-agent"
+    ? "memmy"
+    : normalizeAgentIdKey(row.agentId);
+}
+function nameGroup(owner: string, name: string) {
+  return JSON.stringify([owner, "name", normalizeSkillName(name)]);
+}
+function versionLabel(value: unknown) {
+  const label = text(value);
+  return !label || /^[a-f\d]{16,}$/i.test(label) ? null : label;
+}
+
+/** This projection only processes changed records. Documents never enter the panel cache. */
+export class SkillCatalog {
+  private get db() {
+    return this.repos.db;
+  }
+  private recorded = new Map<string, RecordedEntry>();
+  private signatures = new Map<string, string>();
+  constructor(
+    readonly repos: Repositories,
+    readonly appDatabase?: string
+  ) {}
+
+  get(id: string) {
+    return this.db.prepare("SELECT * FROM skill_instances WHERE id=?").get(id) as Instance | undefined;
+  }
+  display(id: string) {
+    return this.db.prepare("SELECT * FROM skill_display WHERE instance_id=?").get(id) as Display | undefined;
+  }
+  private registration(id: string, owner: string, source: string, installation: string) {
+    const previous = this.db
+      .prepare("SELECT i.* FROM skill_versions v JOIN skill_instances i ON i.id=v.instance_id WHERE v.record_id=?")
+      .get(id) as Instance | undefined;
+    if (previous && previous.owner === owner && previous.source === source) return previous;
+    if (previous) this.remove(id);
+    return this.db
+      .prepare("SELECT * FROM skill_instances WHERE owner=? AND source=? AND installation=?")
+      .get(owner, source, installation) as Instance | undefined;
+  }
+  private remove(id: string) {
+    this.db.prepare("DELETE FROM skill_instances WHERE current_id=?").run(id);
+    this.db.prepare("DELETE FROM skill_versions WHERE record_id=?").run(id);
+  }
+  private hide(id: string) {
+    this.db
+      .prepare(
+        "DELETE FROM skill_versions WHERE record_id IN (SELECT original_id FROM skill_guide_upgrade JOIN skill_instances i ON instance_id=i.id WHERE i.current_id=?)"
+      )
+      .run(id);
+    this.db
+      .prepare(
+        "DELETE FROM skill_guide_upgrade WHERE instance_id IN (SELECT id FROM skill_instances WHERE current_id=?)"
+      )
+      .run(id);
+    this.db
+      .prepare(
+        "DELETE FROM skill_display_baseline WHERE instance_id IN (SELECT id FROM skill_instances WHERE current_id=?)"
+      )
+      .run(id);
+    this.db.prepare("UPDATE skill_instances SET visible=0,revision=revision+1 WHERE current_id=?").run(id);
+    this.db
+      .prepare(
+        "UPDATE skill_display SET lease=NULL,due=NULL WHERE instance_id IN (SELECT id FROM skill_instances WHERE current_id=?)"
+      )
+      .run(id);
+  }
+  sync() {
+    const dirty = this.db.prepare("SELECT id FROM skill_dirty").pluck().all() as string[];
+    const recordings = this.recordingChanges();
+    if (!dirty.length && !recordings) return;
+    this.repos.transaction(() => {
+      const visible = this.repos.memories.visibleEvidenceIds(dirty, true);
+      const histories: MemoryRow[] = [];
+      for (const id of dirty) {
+        const row = this.repos.memories.getWithoutVectors(id);
+        if (!row || row.status === "deleted" || row.memoryLayer !== "Skill") this.remove(id);
+        else if (
+          importedSkillArchiveReason(row) === "superseded" ||
+          row.properties.internal_info.superseded_by_skill_id
+        ) {
+          histories.push(row);
+        } else if (!visible.has(id) || !eligibleSkill(row)) this.hide(id);
+        else this.acceptMemory(row);
+        this.db.prepare("DELETE FROM skill_dirty WHERE id=?").run(id);
+      }
+      for (const row of histories) {
+        const internal = row.properties.internal_info;
+        const source = skillSource(row);
+        const instance = this.registration(row.id, row.userId, source, importedSkillSourceIdentity(row));
+        if (!instance || instance.current_id === row.id) {
+          this.hide(row.id);
+          continue;
+        }
+        const readable =
+          visible.has(row.id) &&
+          row.memoryValue.trim() &&
+          importedSkillSourceState(row) === "present" &&
+          !isConnectionSkill(String(internal.source_skill_path ?? ""), row.memoryValue);
+        this.recordVersion(
+          instance.id,
+          row.id,
+          readable ? 1 : 0,
+          versionLabel(internal.source_skill_version),
+          text(internal.source_modified_at, row.createdAt)
+        );
+      }
+      if (recordings) this.syncRecordings(recordings);
+      this.defaults();
+      invalidatePanelViews(this.db);
+    });
+    if (recordings) {
+      this.signatures = recordings.next;
+      this.recorded = recordings.records;
+    }
+  }
+  // Name grouping is independent of the installation identity. Only a complete,
+  // byte-identical file can link two different directory-derived names.
+  private regroupCopies() {
+    const names = this.db
+      .prepare(
+        "SELECT i.owner,i.name,d.copy_key FROM skill_derived_names d JOIN skill_instances i ON i.id=d.instance_id WHERE i.visible=1"
+      )
+      .all() as { owner: string; name: string; copy_key: string }[];
+    const aliases = new Map<string, string>(),
+      copies = new Map<string, string>();
+    const canonical = (name: string) => {
+      while (aliases.has(name)) name = aliases.get(name)!;
+      return name;
+    };
+    for (const row of names) {
+      const key = JSON.stringify([row.owner, row.copy_key]);
+      const group = canonical(nameGroup(row.owner, row.name));
+      const other = canonical(copies.get(key) ?? group);
+      if (other !== group) aliases.set(group > other ? group : other, group > other ? other : group);
+      copies.set(key, group);
+    }
+    if (
+      !aliases.size &&
+      !this.db.prepare("SELECT 1 FROM skill_instances WHERE json_extract(group_id,'$[1]')='copy' LIMIT 1").get()
+    )
+      return;
+    const items = this.db
+      .prepare("SELECT id,owner,name,group_id FROM skill_instances WHERE visible=1")
+      .all() as Instance[];
+    const update = this.db.prepare("UPDATE skill_instances SET group_id=? WHERE id=?");
+    const members = new Set(Array.from(aliases.values(), canonical));
+    for (const item of items) {
+      const base = canonical(nameGroup(item.owner, item.name));
+      const group = members.has(base) ? JSON.stringify([item.owner, "copy", base]) : base;
+      if (group !== item.group_id) update.run(group, item.id);
+    }
+  }
+  private defaults() {
+    this.regroupCopies();
+    // Preserve a user's valid representative across a rename or a confirmed copy.
+    this.db.exec(
+      "INSERT OR IGNORE INTO skill_defaults SELECT i.group_id,i.id FROM skill_instances i JOIN skill_defaults d ON i.id=d.instance_id WHERE i.visible=1 AND d.group_id!=i.group_id ORDER BY i.id"
+    );
+    this.db.exec(`DELETE FROM skill_defaults WHERE NOT EXISTS (SELECT 1 FROM skill_instances i
+      WHERE i.id=skill_defaults.instance_id AND i.group_id=skill_defaults.group_id AND i.visible=1);
+      INSERT OR IGNORE INTO skill_defaults(group_id,instance_id)
+      SELECT group_id,id FROM skill_instances WHERE visible=1
+      ORDER BY (source='memmy') DESC, updated_at DESC, id`);
+  }
+  private recordVersion(instance: string, id: string, readable: number, version: string | null, at: string) {
+    this.db
+      .prepare(
+        `INSERT INTO skill_versions VALUES(?,?,?,?,?) ON CONFLICT(record_id) DO UPDATE SET
+      readable=excluded.readable, source_version=excluded.source_version, updated_at=excluded.updated_at
+      WHERE instance_id=excluded.instance_id`
+      )
+      .run(id, instance, readable, version, at);
+  }
+  private acceptMemory(row: MemoryRow) {
+    const source = skillSource(row);
+    const internal = row.properties.internal_info;
+    const external = isImportedSkill(row);
+    const installation = external ? importedSkillSourceIdentity(row) : row.id;
+    const prev = this.registration(row.id, row.userId, source, installation);
+    const input = displayInput(row.memoryValue, row);
+    const name = input.name || text(internal.title, row.info.title, input.title);
+    const key = normalizeSkillName(name);
+    if (!key) {
+      this.hide(row.id);
+      return;
+    }
+    const fromDirectory = external && internal.name_declared === false;
+    const group = nameGroup(row.userId, name);
+    const id = prev?.id ?? randomUUID();
+    const version = versionLabel(internal.source_skill_version);
+    this.put(
+      {
+        id,
+        current_id: row.id,
+        group_id: group,
+        owner: row.userId,
+        source,
+        name,
+        installation,
+        status: row.status,
+        visible: 1,
+        created_at: prev?.created_at ?? row.createdAt,
+        updated_at: text(internal.source_modified_at, row.updatedAt),
+        source_version: version,
+        content_language: external
+          ? input.language
+          : text(internal.contentLanguage, savedSkillLanguage(row), prev?.content_language, input.language) || null,
+        revision: (prev?.revision ?? 0) + 1
+      },
+      input,
+      prev
+    );
+    if (!external && source === "memmy" && legacyGuideFields(row)) {
+      this.db
+        .prepare("INSERT OR IGNORE INTO skill_guide_upgrade(instance_id,original_id,source_hash,due) VALUES(?,?,?,?)")
+        .run(id, randomUUID(), row.contentHash, Date.now());
+    }
+    if (fromDirectory)
+      this.db.prepare("INSERT OR REPLACE INTO skill_derived_names VALUES(?,?)").run(id, recordedHash(row.memoryValue));
+    else this.db.prepare("DELETE FROM skill_derived_names WHERE instance_id=?").run(id);
+    this.recordVersion(id, row.id, 1, version, text(internal.source_modified_at, row.createdAt));
+  }
+  private put(item: Instance, data: DisplayInput, previous?: Instance) {
+    const old = this.display(item.id);
+    const same = old?.current_content_hash === data.hash;
+    if (same && previous) item.updated_at = previous.updated_at;
+    this.db
+      .prepare(
+        `INSERT INTO skill_instances VALUES(@id,@owner,@source,@installation,@current_id,@group_id,@name,
+      @status,@visible,@revision,@created_at,@updated_at,@content_language,@source_version)
+      ON CONFLICT(id) DO UPDATE SET current_id=excluded.current_id,installation=excluded.installation,
+      group_id=excluded.group_id,name=excluded.name,status=excluded.status,visible=1,revision=excluded.revision,
+      updated_at=excluded.updated_at,content_language=excluded.content_language,source_version=excluded.source_version`
+      )
+      .run(item);
+    const native = completeDisplay(data.native);
+    const reusable = old && old.display_source_hash === data.hash;
+    if (
+      native &&
+      reusable &&
+      previous?.visible &&
+      old.display_source === "native" &&
+      old.title === JSON.stringify(data.native.displayTitle) &&
+      old.description === JSON.stringify(data.native.displayDescription)
+    )
+      return;
+    if (!native && reusable && old) {
+      if (!previous?.visible && item.source === "computer_history") this.baseline(item.id, data);
+      this.db
+        .prepare(
+          "UPDATE skill_display SET current_content_hash=?,display_status='ready',due=NULL,lease=NULL WHERE instance_id=?"
+        )
+        .run(data.hash, item.id);
+      return;
+    }
+    if (same && old && previous?.visible && !native && !old.lease) return;
+    const manual = data.edited && !!old?.display_source_hash;
+    const copy = native ? data.native : manual && old ? displayFromRow(old) : extractedDisplay(data);
+    const ready = native || (!manual && completeDisplay(copy));
+    // Current automatic producers supply display fields in the original request.
+    // A malformed result must not start an additional paid request on every sync.
+    const ownGeneration =
+      !!item.content_language &&
+      !data.edited &&
+      (item.source === "memmy" || item.source === "computer_history") &&
+      data.fromCurrentProducer;
+    const due = ready || ownGeneration ? null : Date.now() + (data.edited ? 60_000 : 0);
+    this.db
+      .prepare(
+        `INSERT INTO skill_display(instance_id,title,description,current_content_hash,display_source_hash,display_source,
+      display_status,schema_version,generated_at,due) VALUES(?,?,?,?,?,?,?,1,?,?)
+      ON CONFLICT(instance_id) DO UPDATE SET title=excluded.title,description=excluded.description,current_content_hash=excluded.current_content_hash,
+      display_source_hash=excluded.display_source_hash,display_source=excluded.display_source,display_status=excluded.display_status,
+      generated_at=excluded.generated_at,due=excluded.due,attempts=0,lease=NULL`
+      )
+      .run(
+        item.id,
+        JSON.stringify(copy.displayTitle),
+        JSON.stringify(copy.displayDescription),
+        data.hash,
+        ready ? data.hash : manual ? old!.display_source_hash : null,
+        native ? "native" : manual ? old!.display_source : "rules",
+        ready ? "ready" : manual ? "compare" : "pending",
+        ready ? Date.now() : (old?.generated_at ?? null),
+        due
+      );
+    if (ready && item.source === "computer_history") this.baseline(item.id, data);
+  }
+  baseline(id: string, data: DisplayInput) {
+    const b = data.baseline;
+    this.db
+      .prepare("INSERT OR REPLACE INTO skill_display_baseline VALUES(?,1,?,?,?,?)")
+      .run(id, b.title, b.description, b.triggerContext, b.body);
+  }
+  private recordingChanges() {
+    if (!this.appDatabase) return;
+    const dataPath = join(dirname(this.appDatabase), "plugin-data");
+    let root = dataPath;
+    try {
+      root = realpathSync.native(dataPath);
+    } catch {
+      /* Registry not initialized yet. */
+    }
+    const path = join(root, recordedOwner, ".generated-skills.json");
+    const stamp = (file: string) => {
+      try {
+        const s = lstatSync(file);
+        return [s.ino, s.size, s.mtimeMs, s.ctimeMs, realpathSync.native(file)].join("/");
+      } catch {
+        return "missing";
+      }
+    };
+    const signature = stamp(path);
+    if (signature === "missing" && this.signatures.get("registry") === "missing") return;
+    let records = this.recorded;
+    if (signature !== this.signatures.get("registry")) {
+      try {
+        const raw: RecordedEntry[] = JSON.parse(readOwnedFile(path, 8_000_000).toString());
+        records = new Map(
+          raw
+            .filter(
+              (row) =>
+                row.instanceId &&
+                recordedSession.test(row.instanceId) &&
+                typeof row.directory === "string" &&
+                typeof row.name === "string" &&
+                row.directory === join(root, recordedOwner, "generated-skills", row.name) &&
+                /^[a-z0-9][a-z0-9-]{0,63}$/.test(row.name)
+            )
+            .map((row) => [row.instanceId!, row])
+        );
+        if (
+          new Set(raw.map((row) => row.name)).size !== raw.length ||
+          new Set(raw.map((row) => row.instanceId)).size !== raw.length
+        )
+          records = new Map();
+      } catch {
+        records = new Map();
+      }
+    }
+    const next = new Map<string, string>([["registry", signature]]);
+    for (const [id, entry] of records) {
+      const files = [
+        ...Object.keys(entry.files ?? {})
+          .filter((k) => !k.includes(".."))
+          .map((key) => join(entry.directory, key)),
+        ...Object.keys(entry.checks ?? {})
+          .filter((k) => !k.includes(".."))
+          .flatMap((key) => [join(root, recordedOwner, key), join(root, recordedOwner, dirname(key), "session.json")])
+      ];
+      next.set(id, JSON.stringify([entry, files.map(stamp)]));
+    }
+    if (next.size !== this.signatures.size || [...next].some(([key, value]) => this.signatures.get(key) !== value)) {
+      return { records, next, root };
+    }
+  }
+  private syncRecordings({ records, next, root }: NonNullable<ReturnType<SkillCatalog["recordingChanges"]>>) {
+    for (const id of this.db
+      .prepare("SELECT id FROM skill_instances WHERE source='teach-mode'")
+      .pluck()
+      .all() as string[]) {
+      if (records.has(id)) continue;
+      let removed = false;
+      try {
+        removed = readOwnedFile(join(root, recordedOwner, ".removed-skills", id), 8).toString() === "true";
+      } catch {
+        /* A missing or unreadable registry is not evidence of deletion. */
+      }
+      if (removed) this.remove(id);
+      else this.hide(id);
+    }
+    for (const [id, entry] of records) {
+      const previous = this.get(id);
+      if (previous && previous.source !== recordedOwner) continue;
+      if (entry.deleting) {
+        this.remove(id);
+        continue;
+      }
+      if (previous && this.signatures.get(id) === next.get(id)) continue;
+      let result;
+      try {
+        result = readRecordedEntry(root, entry);
+      } catch {
+        this.hide(id);
+        continue;
+      }
+      const installation = JSON.stringify([entry.name, result.sessionId, result.draftSha256, result.eventsSha256]);
+      if (previous && previous.installation !== installation) {
+        this.hide(id);
+        continue;
+      }
+      const data = displayInput(result.body);
+      this.put(
+        {
+          id,
+          owner: DEVICE_MEMORY_OWNER,
+          source: recordedOwner,
+          installation,
+          current_id: id,
+          name: entry.name,
+          group_id: nameGroup(DEVICE_MEMORY_OWNER, entry.name),
+          status: entry.archived ? "archived" : "activated",
+          visible: 1,
+          revision: (previous?.revision ?? 0) + 1,
+          created_at: previous?.created_at ?? result.updatedAt,
+          updated_at: result.updatedAt,
+          source_version: null,
+          content_language: data.language
+        },
+        data,
+        previous
+      );
+    }
+  }
+  content(item: Instance) {
+    if (!item.visible) return;
+    if (item.source === recordedOwner && this.appDatabase) {
+      const entry = this.recorded.get(item.id);
+      if (entry && !entry.deleting) {
+        try {
+          const { body } = readRecordedEntry(join(dirname(this.appDatabase), "plugin-data"), entry);
+          return { body, data: displayInput(body), row: undefined };
+        } catch {
+          return;
+        }
+      }
+      return;
+    }
+    const row = this.repos.memories.getWithoutVectors(item.current_id);
+    if (
+      row &&
+      row.userId === item.owner &&
+      eligibleSkill(row) &&
+      this.repos.memories.visibleEvidenceIds([row.id], true).has(row.id)
+    ) {
+      const data = displayInput(row.memoryValue, row);
+      const body =
+        !data.edited && !isImportedSkill(row) && row.properties.internal_info.generated_by_memory_base
+          ? localizeGuide(row.memoryValue, item.content_language ?? undefined)
+          : row.memoryValue;
+      return { body, data, row };
+    }
+  }
+}

@@ -405,7 +405,7 @@ describe("pure old-writer collision before startup or any directory scan", () =>
     try {
       const panel = service.panelItems({ namespace, layer: "Skill", page: 1, limit: 50 });
       expect(JSON.stringify(panel)).not.toContain(secretMarker);
-      expect(panel.items.find(item => item.id === coldEligibleId)?.summary).toContain(eligibleMarker);
+      expect(panel.items.find(item => item.id === coldEligibleId)?.summary).toBe("eligible desc");
       expect(panel.items.find(item => item.id === archivedId)?.status).toBe("archived");
       const filtered = service.panelItems({ namespace, layer: "Skill", q: secretMarker, limit: 50 });
       expect(JSON.stringify(filtered)).not.toContain(secretMarker);

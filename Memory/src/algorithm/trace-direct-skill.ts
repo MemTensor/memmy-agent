@@ -1,3 +1,4 @@
+import { localizeGuide, sectionKey } from "./skill-display.js";
 import {
   SKILL_CRYSTALLIZE_PROMPT,
   crossLanguageSkillGrounding,
@@ -774,8 +775,9 @@ export function clipSkillGuide(guide: string, maxChars = MEMORY_PACKET_SKILL_FUL
   if (text.length <= maxChars) return text;
   const packed = packSkillGuideSections(text);
   if (packed.length <= maxChars) return packed;
-  const budget = Math.max(0, maxChars - SKILL_GUIDE_TRUNCATION_MARK.length);
-  return `${packed.slice(0, budget).replace(/\s+$/u, "")}${SKILL_GUIDE_TRUNCATION_MARK}`;
+  const marker = /\*\*(?:适用场景|操作步骤|参数说明|操作建议)\*\*/.test(text) ? "\n…[已截断]" : SKILL_GUIDE_TRUNCATION_MARK;
+  const budget = Math.max(0, maxChars - marker.length);
+  return `${packed.slice(0, budget).replace(/\s+$/u, "")}${marker}`;
 }
 
 function packSkillGuideSections(guide: string): string {
@@ -790,7 +792,7 @@ function packSkillGuideSections(guide: string): string {
       continue;
     }
     sections.push({
-      key: (match[1] ?? "").trim().toLowerCase(),
+      key: sectionKey(match[1] ?? ""),
       chunk: chunk.trim()
     });
   }
@@ -817,7 +819,7 @@ function packSkillGuideSections(guide: string): string {
   return ordered.join("\n\n").trim();
 }
 
-export function renderDirectSkillGuide(displayTitle: string, procedure: DirectSkillProcedureJson): string {
+export function renderDirectSkillGuide(displayTitle: string, procedure: DirectSkillProcedureJson, language?: string): string {
   const lines: string[] = [`# ${displayTitle}`, ""];
   if (procedure.retrievalBlurb) lines.push(procedure.retrievalBlurb, "");
   if (procedure.summary) lines.push(procedure.summary, "");
@@ -872,7 +874,7 @@ export function renderDirectSkillGuide(displayTitle: string, procedure: DirectSk
     for (const item of procedure.preconditions) lines.push(`- ${item}`);
     lines.push("");
   }
-  return lines.join("\n").trimEnd();
+  return localizeGuide(lines.join("\n").trimEnd(),language);
 }
 
 export function renderDirectSkillCrystallizeSystem(metaSkillMd: string): string {

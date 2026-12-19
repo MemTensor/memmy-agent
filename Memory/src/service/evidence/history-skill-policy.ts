@@ -79,6 +79,6 @@ export function editedSkillDisplay(body: string): { title?: string; summary?: st
   const title = field("name") || prose.match(/^#\s+(.+)$/mu)?.[1]?.trim();
   const summary = field("description") || prose.split(/\r?\n/u).map((line) => line.trim())
     .find((line) => line && !/^#|^\*\*|^[-*]\s|^\d+[.)]\s/u.test(line));
-  const trigger = prose.match(/(?:^\*\*When to use\*\*|^#{1,4}\s+(?:When to use|适用场景|何时使用))\s*\r?\n([^\n]+)/imu)?.[1]?.trim();
+  const trigger = prose.match(/(?:^\*\*(?:When to use|适用场景)\*\*|^#{1,4}\s+(?:When to use|适用场景|何时使用))\s*\r?\n([^\n]+)/imu)?.[1]?.trim();
   return { title: title?.slice(0, 160), summary: summary?.slice(0, 1_200), trigger: trigger?.slice(0, 500) };
 }

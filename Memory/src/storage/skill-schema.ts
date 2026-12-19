@@ -1,0 +1,50 @@
+import type Database from "better-sqlite3";
+
+/** Derived display data is disposable on downgrade. The business record and its import key are untouched. */
+export function installSkillSchema(db: Database.Database) {
+  const fresh = !db.prepare("SELECT 1 FROM sqlite_master WHERE name='skill_instances'").get();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS skill_instances (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, source TEXT NOT NULL, installation TEXT NOT NULL,
+      current_id TEXT UNIQUE, group_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL,
+      visible INTEGER NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      content_language TEXT, source_version TEXT, UNIQUE(owner,source,installation)
+    );
+    CREATE INDEX IF NOT EXISTS skill_visible ON skill_instances(visible,group_id,updated_at DESC);
+    CREATE TABLE IF NOT EXISTS skill_versions (
+      record_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES skill_instances(id) ON DELETE CASCADE,
+      readable INTEGER NOT NULL, source_version TEXT, updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS skill_history ON skill_versions(instance_id,readable,updated_at DESC);
+    CREATE TABLE IF NOT EXISTS skill_derived_names (
+      instance_id TEXT PRIMARY KEY REFERENCES skill_instances(id) ON DELETE CASCADE,
+      copy_key TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS skill_defaults (
+      group_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES skill_instances(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS skill_display (
+      instance_id TEXT PRIMARY KEY REFERENCES skill_instances(id) ON DELETE CASCADE,
+      title TEXT NOT NULL, description TEXT NOT NULL, current_content_hash TEXT NOT NULL, display_source_hash TEXT,
+      display_source TEXT NOT NULL, display_status TEXT NOT NULL, schema_version INTEGER NOT NULL,
+      generated_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, due INTEGER, lease TEXT
+    );
+    CREATE INDEX IF NOT EXISTS skill_due ON skill_display(due) WHERE due IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS skill_guide_upgrade (
+      instance_id TEXT PRIMARY KEY REFERENCES skill_instances(id) ON DELETE CASCADE,
+      original_id TEXT NOT NULL UNIQUE, original_body TEXT, source_hash TEXT NOT NULL, due INTEGER, lease TEXT
+    );
+    CREATE TABLE IF NOT EXISTS skill_display_baseline (
+      instance_id TEXT PRIMARY KEY REFERENCES skill_instances(id) ON DELETE CASCADE, schema_version INTEGER NOT NULL,
+      title TEXT NOT NULL, description TEXT NOT NULL, trigger_context TEXT NOT NULL, body TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS skill_dirty (id TEXT PRIMARY KEY);
+    CREATE TRIGGER IF NOT EXISTS skill_mark_insert AFTER INSERT ON memories WHEN NEW.memory_layer='Skill'
+      BEGIN INSERT INTO skill_dirty VALUES(NEW.id) ON CONFLICT DO NOTHING; END;
+    CREATE TRIGGER IF NOT EXISTS skill_mark_update AFTER UPDATE ON memories WHEN OLD.memory_layer='Skill' OR NEW.memory_layer='Skill'
+      BEGIN INSERT INTO skill_dirty VALUES(NEW.id) ON CONFLICT DO NOTHING; END;
+    CREATE TRIGGER IF NOT EXISTS skill_mark_delete AFTER DELETE ON memories WHEN OLD.memory_layer='Skill'
+      BEGIN INSERT INTO skill_dirty VALUES(OLD.id) ON CONFLICT DO NOTHING; END;
+  `);
+  if (fresh) db.exec("INSERT OR IGNORE INTO skill_dirty SELECT id FROM memories WHERE memory_layer='Skill'");
+}

@@ -1,0 +1,371 @@
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { afterEach, expect, it, vi } from "vitest";
+import { createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
+import { Repositories } from "../../../src/storage/repositories.js";
+import { SkillCatalog, displayFromRow } from "../../../src/storage/skill-catalog.js";
+import { skillMembers, skillPage, skillPanelResource } from "../../../src/service/read-model/skill-panel.js";
+import { insertActiveSkillMemoryForTest } from "../../fixtures/evolution-fixture.js";
+import { runDisplayJob, runSkillMaintenance } from "../../../src/service/worker/skill-display.js";
+import { GetMemoryOutputSchema } from "../../../src/contracts/memory-runtime.js";
+
+const { cleanup, createTestService } = createMemoryServiceFixture();
+afterEach(cleanup);
+const namespace = { source: "claude_code", profileId: "default", userId: "skill-tests" };
+const bilingual = {
+  displayTitle: { "zh-CN": "创建测试报告", "en-US": "Create Test Reports" },
+  displayDescription: { "zh-CN": "整理测试结果并保存报告。", "en-US": "Write a report containing test results." }
+};
+function skill(directory: string, name: string, body: string) {
+  const content = (name ? "---\nname: " + name + "\n---\n" : "") + body;
+  return {
+    sourceSkillId: directory,
+    sourceSkillPath: "/fixture/" + directory + "/SKILL.md",
+    title: name || directory,
+    content,
+    contentHash: createHash("sha256").update(content).digest("hex"),
+    modifiedAt: "2026-12-10T00:00:00.000Z"
+  };
+}
+function setup() {
+  const { db, service } = createTestService(),
+    catalog = new SkillCatalog(new Repositories(db.db));
+  const scan = (skills: ReturnType<typeof skill>[], sourceAgentId = "codex", complete = true) =>
+    service.reconcileAgentSkills({ namespace, sourceAgentId, complete, skills });
+  const list = () => service.panelItems({ layer: "Skill" });
+  const selected = () => String(list().items[0]?.metadata?.instance);
+  const read = (id: string, what = "detail") =>
+    GetMemoryOutputSchema.parse(service.getPanelMemory("skill-view:" + id + ":" + what)).item;
+  const completeJson = vi.fn(async () => bilingual);
+  const run = () =>
+    runDisplayJob(
+      catalog,
+      {
+        isConfigured: () => true,
+        async completeJson<T extends Record<string, unknown>>() {
+          return (await completeJson()) as unknown as T;
+        }
+      },
+      () => true
+    );
+  return { db, service, catalog, scan, list, selected, read, run, completeJson };
+}
+
+it("groups before paging, isolates history and mutations, preserves the default through archive and switches only on loss", () => {
+  const { scan, service, list, selected, read, catalog } = setup();
+  const main = skill("alpha", "report-writer", "Make a report.");
+  const codex = scan([main]).skills[0]!.memoryId!;
+  const first = selected();
+  const cursor = scan([skill("copy", "report-writer", "Cursor-only steps")], "cursor").skills[0]!.memoryId!;
+  expect(list().total).toBe(1);
+  expect(read(first).metadata.choices).toHaveLength(2);
+  expect(read(codex).body).toContain("Make a report");
+  expect(read(cursor).body).toContain("Cursor-only");
+  expect(service.panelItems({ layer: "Skill", sourceAgent: "cursor" }).items[0]?.id).toBe(cursor);
+  const original = list().items[0]!;
+  service.archiveMemory(codex, { namespace });
+  expect(list().items[0]).toMatchObject({ status: "archived", title: original.title, updatedAt: original.updatedAt });
+  service.archiveMemory(cursor, { namespace });
+  expect(selected()).toBe(first);
+  expect(list().total).toBe(1);
+  service.reactivateSkill(cursor, { namespace });
+  expect(selected()).toBe(first);
+  service.deleteMemory(codex, { namespace });
+  expect(list().items[0]?.id).toBe(cursor);
+  expect(catalog.display(first)).toBeUndefined();
+  expect(() => read(first)).toThrow();
+  const records = Array.from({ length: 20 }, (_, n) => skill("d" + n, "skill-" + n, "# Same Title\n\nSame purpose."));
+  scan(records);
+  expect(list().total).toBe(21);
+  expect(list().items).toHaveLength(20);
+  const page = service.panelItems({ layer: "Skill", page: 2 });
+  expect(page.items).toHaveLength(1);
+  expect(new Set([...list().items, ...page.items].map((x) => x.id)).size).toBe(21);
+  expect(service.panelOverviewSummary().counts.skills).toBe(21);
+});
+it.each(["report", ""])(
+  "recognizes complete moves, never publishes ambiguous partial duplicates, and preserves copies separately (%s)",
+  async (name) => {
+    const { scan, service, list, selected, read, run, completeJson } = setup();
+    const previous = skill("old", name, "# Create Reports\n\nCollect evidence."),
+      next = skill("new", name, "# Create Reports\n\nCollect evidence.");
+    const id = scan([previous]).skills[0]!.memoryId!,
+      instance = selected();
+    await run();
+    service.archiveMemory(id, { namespace });
+    const at = list().items[0]!.updatedAt;
+    scan([next], "codex", false);
+    expect(selected()).toBe(instance);
+    scan([next]);
+    expect(list().items[0]).toMatchObject({ id, updatedAt: at, status: "archived", metadata: { instance } });
+    expect(read(instance).metadata.historyCount).toBe(0);
+    await run();
+    expect(completeJson).toHaveBeenCalledTimes(1);
+    scan([next, previous]);
+    expect(list().total).toBe(1);
+    expect(read(instance).metadata.choices).toHaveLength(2);
+  }
+);
+it("does not overwrite new display data when V1 finishes after V2, and reads only requested versions", async () => {
+  const { scan, selected, read, run, completeJson, catalog, service } = setup();
+  const v1 = skill("one", "report", "Original article."),
+    v2 = skill("one", "report", "Rewritten version.");
+  const old = scan([v1]).skills[0]!.memoryId!,
+    instance = selected();
+  let finish!: (value: typeof bilingual) => void;
+  completeJson.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+  );
+  const pending = run();
+  scan([v2]);
+  expect(selected()).toBe(instance);
+  expect(await run()).toBe("generated");
+  finish({ ...bilingual, displayTitle: { ...bilingual.displayTitle, "en-US": "Wrong Older Result" } });
+  expect(await pending).toBe("stale");
+  expect(displayFromRow(catalog.display(instance)!)).toEqual(bilingual);
+  expect(read(instance).body).toContain("Rewritten");
+  const history = read(instance, "history");
+  expect(history.body).toBe("");
+  expect(history.metadata.history).toMatchObject([{ id: old }]);
+  expect(read(instance, "version:" + old).body).toContain("Original");
+  expect(service.panelItems({ layer: "Skill", q: "测试结果" }).total).toBe(1);
+  expect(service.panelItems({ layer: "Skill", q: "test reports" }).total).toBe(1);
+  scan([v2]);
+  await run();
+  expect(completeJson).toHaveBeenCalledTimes(2);
+});
+it("drops an outstanding request across disconnect and reconnect; recovery reuses completed text", async () => {
+  const { scan, selected, list, run, service, completeJson, read, catalog } = setup();
+  const source = skill("demo", "report", "Original article.");
+  scan([source]);
+  const id = selected();
+  const disconnect = () =>
+    service.reconcileAgentSkills({
+      namespace,
+      sourceAgentId: "codex",
+      complete: false,
+      disconnected: true,
+      skills: []
+    });
+  const resume = () =>
+    service.reconcileAgentSkills({
+      namespace,
+      sourceAgentId: "codex",
+      complete: true,
+      connectionState: "connected",
+      skills: [source]
+    });
+  const pending = run();
+  disconnect();
+  expect(list().total).toBe(0);
+  expect(() => read(id)).toThrow();
+  resume();
+  expect(await pending).toBe("stale");
+  expect(await run()).toBe("generated");
+  disconnect();
+  expect(catalog.display(id)?.display_source).toBe("model");
+  resume();
+  expect(selected()).toBe(id);
+  await run();
+  expect(completeJson).toHaveBeenCalledTimes(2);
+});
+
+it("rechecks withdrawal after selecting page members and expires the open snapshot", async () => {
+  const { db, service, scan, list } = setup();
+  scan([skill("abc", "private-skill", "Do not disclose this draft.")]);
+  const view = await service.browsePanel({ op: "create", filter: { layer: "Skill" } }, {});
+  expect(view).toMatchObject({ total: 1, items: [{ id: list().items[0]!.id }] });
+  const ids = skillMembers(db.db, {});
+  db.db.prepare("UPDATE memories SET deleted_at='2026-12-18T00:00:00.000Z' WHERE id=?").run(list().items[0]!.id);
+  expect(skillPage(db.db, ids, {})).toEqual([]);
+  await expect(
+    (async () => {
+      await service.browsePanel({ op: "page", page: 1, viewId: (view as { viewId: string }).viewId }, {});
+    })()
+  ).rejects.toThrow(/expired|refresh/);
+  expect(list().total).toBe(0);
+});
+it("keeps same-name installations grouped even when one name was inferred from the folder", () => {
+  const { scan, list, selected, read } = setup();
+  scan([skill("writer", "", "# Write reports\n\nSource A.")]);
+  scan([skill("writer", "writer", "# Write reports\n\nSource B.")], "cursor");
+  expect(list().total).toBe(1);
+  expect(read(selected()).metadata.choices).toHaveLength(2);
+});
+it("stops invalid responses after three attempts and prefers native metadata without additional inference", async () => {
+  const { scan, run, completeJson, db, catalog, selected } = setup();
+  const input = skill("manual", "notes", "Notes.");
+  scan([input]);
+  completeJson.mockResolvedValue({
+    ...bilingual,
+    displayTitle: { ...bilingual.displayTitle, "en-US": "Instructions" }
+  });
+  for (let i = 0; i < 3; i++) {
+    db.db.prepare("UPDATE skill_display SET due=0 WHERE due IS NOT NULL").run();
+    expect(await run()).toBe("failed");
+    scan([input]);
+  }
+  expect(catalog.display(selected())?.due).toBeNull();
+  await run();
+  expect(completeJson).toHaveBeenCalledTimes(3);
+  const rich = skill(
+    "manual",
+    "",
+    "---\nname: notes\ndisplayTitle:\n  zh-CN: 创建测试报告\n  en-US: Create Test Reports\ndisplayDescription:\n  zh-CN: 整理测试结果并保存报告。\n  en-US: Write a report containing test results.\n---\nNotes."
+  );
+  scan([rich]);
+  expect(catalog.display(selected())?.display_source).toBe("native");
+  await run();
+  expect(completeJson).toHaveBeenCalledTimes(3);
+});
+it("upgrades only an ambiguous old generated guide once and retains its prior text", async () => {
+  const { db, catalog, selected, read } = setup();
+  const procedure = {
+    summary: "核对软件发布之前的验证结果。",
+    triggerContext: "交付应用程序的新版本之前",
+    steps: [
+      { title: "Review", body: "Review all issues in this build" },
+      { title: "Export", body: "Export the results as a report" }
+    ]
+  };
+  const guide =
+    "# Review\n\n" +
+    procedure.summary +
+    "\n\n**When to use**\n" +
+    procedure.triggerContext +
+    "\n\n**Procedure**\n" +
+    procedure.steps.map((s, n) => n + 1 + ". **" + s.title + "** - " + s.body).join("\n");
+  insertActiveSkillMemoryForTest(db, {
+    id: "old-report",
+    userId: "local-user",
+    sessionId: "report",
+    agentId: "memmy",
+    profileId: "default",
+    name: "report",
+    invocationGuide: guide,
+    procedureJson: procedure
+  });
+  const instance = selected();
+  const save = vi.fn(
+    (row: NonNullable<ReturnType<typeof catalog.repos.memories.get>>, result: { body: string }, language: string) => {
+      catalog.repos.memories.update({
+        ...row,
+        memoryValue: result.body,
+        properties: { ...row.properties, internal_info: { ...row.properties.internal_info, contentLanguage: language } }
+      });
+    }
+  );
+  const llm = {
+    isConfigured: () => true,
+    async completeJson<T extends Record<string, unknown>>(messages: { role: string; content: string }[]) {
+      const data = JSON.parse(messages[1]!.content);
+      return (data.fields
+        ? {
+            fields: data.fields.map((s: string) =>
+              s.startsWith("Review all")
+                ? "核对本次构建的所有问题"
+                : s.startsWith("Export the")
+                  ? "将结果导出为报告"
+                  : s
+            ),
+            title: "复核发布改动"
+          }
+        : bilingual) as unknown as T;
+    }
+  };
+  for (let i = 0; i < 2; i++) await runSkillMaintenance(catalog, llm, () => true, { language: "zh", save });
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(read(instance).body).toContain("核对本次构建的所有问题");
+  const history = read(instance, "history").metadata.history as { id: string }[];
+  expect(history).toHaveLength(1);
+  expect(read(instance, "version:" + history[0]!.id).body).toBe(guide);
+});
+
+it("lists verified recorded skills independently of the activation index; withdrawal retains display until explicit removal", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "skill-catalog-")));
+  try {
+    const { db } = setup();
+    const catalog = new SkillCatalog(new Repositories(db.db), join(root, "memmy.db"));
+    const pluginId = "teach-mode",
+      sessionId = randomUUID(),
+      instanceId = randomUUID(),
+      name = "export-report";
+    const folder = join(root, "plugin-data", pluginId),
+      directory = join(folder, "generated-skills", name);
+    mkdirSync(join(directory, "references"), { recursive: true });
+    const recording = join(folder, "event-sessions", sessionId);
+    mkdirSync(recording, { recursive: true });
+    const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+    const source = {
+      pluginId,
+      sessionId,
+      schema: "memmy.recorded-skill/v1",
+      eventsSha256: hash("private recording"),
+      draftSha256: hash("draft")
+    };
+    writeFileSync(join(recording, "session.json"), JSON.stringify({ ...source, id: sessionId }));
+    const events = join(recording, "events.jsonl");
+    writeFileSync(events, "private recording");
+    const files: Record<string, string> = {};
+    for (const [key, body] of Object.entries({
+      "SKILL.md": "---\nname: " + name + "\n---\n# Export a report\n\nPublish results.",
+      "references/source.json": JSON.stringify(source),
+      "references/teaching-gaps.json": "{}",
+      "references/events.jsonl": "private evidence"
+    })) {
+      writeFileSync(join(directory, key), body);
+      files[key] = hash(body);
+    }
+    const registry = join(folder, ".generated-skills.json"),
+      entry = {
+        instanceId,
+        name,
+        directory,
+        files,
+        checks: { ["event-sessions/" + sessionId + "/events.jsonl"]: source.eventsSha256 }
+      };
+    writeFileSync(registry, JSON.stringify([entry]));
+    catalog.sync();
+    expect(skillMembers(db.db, {})).toEqual([instanceId]);
+    const detail = () => skillPanelResource(catalog, "skill-view:" + instanceId + ":detail").item;
+    expect(detail().body).toContain("Publish results");
+    const seen = vi.fn();
+    await runDisplayJob(
+      catalog,
+      {
+        isConfigured: () => true,
+        async completeJson<T extends Record<string, unknown>>(messages: unknown) {
+          seen(JSON.stringify(messages));
+          return bilingual as unknown as T;
+        }
+      },
+      () => true
+    );
+    expect(seen).toHaveBeenCalledOnce();
+    expect(seen.mock.calls[0]![0]).not.toMatch(/private|sessionId|draftSha256/);
+    writeFileSync(registry, JSON.stringify([{ ...entry, archived: true }]));
+    catalog.sync();
+    expect(detail().status).toBe("archived");
+    writeFileSync(events, "invalid");
+    catalog.sync();
+    expect(skillMembers(db.db, {})).toEqual([]);
+    expect(detail).toThrow();
+    expect(catalog.display(instanceId)?.display_source).toBe("model");
+    writeFileSync(events, "private recording");
+    catalog.sync();
+    expect(detail().status).toBe("archived");
+    expect(catalog.display(instanceId)?.due).toBeNull();
+    mkdirSync(join(folder, ".removed-skills"));
+    writeFileSync(join(folder, ".removed-skills", instanceId), "true");
+    writeFileSync(registry, "[]");
+    catalog.sync();
+    expect(catalog.display(instanceId)).toBeUndefined();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
