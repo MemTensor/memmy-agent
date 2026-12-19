@@ -1,4 +1,4 @@
-import { realpathSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, renameSync, realpathSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -134,6 +134,45 @@ describe("Memmy Teach Mode user skills", () => {
     await f.store.manage(f.registry()[0]!.instanceId, "delete");
     expect(f.registry()).toEqual([]);
     expect(() => readFileSync(join(f.capture, "events.jsonl"))).toThrow();
+  });
+  it("preserves shared exports and finishes an interrupted cleanup without touching a new directory", async () => {
+    const f = recorded(), first = f.bundle("first");
+    await f.store.publish(pluginId, first);
+    await f.store.publish(pluginId, f.bundle("second"));
+    const [a, b] = f.registry();
+    const workspace = join(realpathSync.native(f.data), "workspace");
+    const scope = hash("conversation");
+    const target = join(workspace, ".teach-evidence", pluginId, scope, sessionId + "-export");
+    mkdirSync(target, { recursive: true });
+    for (const file of ["events.jsonl", "session.json"]) writeFileSync(join(target, file), readFileSync(join(f.capture, file)));
+    writeFileSync(join(f.capture, "export-" + sessionId + ".json"), JSON.stringify({ workspace, scope, target }));
+    writeFileSync(join(first.directory, "keep.txt"), "user file");
+    await f.store.manage(a!.instanceId, "delete");
+    expect(readFileSync(join(first.directory, "keep.txt"), "utf8")).toBe("user file");
+    expect(existsSync(join(first.directory, "SKILL.md"))).toBe(false);
+    expect(existsSync(join(target, "events.jsonl"))).toBe(true);
+    renameSync(workspace, workspace + ".offline");
+    await expect(f.store.manage(b!.instanceId, "delete")).rejects.toThrow();
+    expect(f.list()).toEqual([]);
+    expect(f.registry()[0]).toMatchObject({ deleting: true });
+    const replacement = f.bundle("second");
+    renameSync(workspace + ".offline", workspace);
+    const restarted = createGeneratedPluginSkills(f.data, join(f.skills, "active.json"));
+    await restarted.reset();
+    expect(f.registry()).toEqual([]);
+    expect(existsSync(target)).toBe(false);
+    expect(existsSync(f.capture)).toBe(false);
+    expect(existsSync(join(replacement.directory, "SKILL.md"))).toBe(true);
+    expect(existsSync(join(f.root, ".removed-skills", b!.instanceId))).toBe(true);
+  });
+  it("does not apply a stale confirmation when another registration has replaced its target", async () => {
+    const f = recorded(), first = f.bundle("first");
+    await f.store.publish(pluginId, first);
+    const [previous] = f.registry();
+    writeFileSync(join(f.root, ".generated-skills.json"), JSON.stringify([{ ...first, instanceId: sessionId }]));
+    await expect(f.store.manage(previous!.instanceId, "delete")).rejects.toThrow("registry changed");
+    expect(existsSync(join(first.directory, "SKILL.md"))).toBe(true);
+    expect(f.list()).toEqual([]);
   });
   it("rejects drafts, altered provenance and paths outside the managed directory", async () => {
     const f = recorded(), first = f.bundle("first");

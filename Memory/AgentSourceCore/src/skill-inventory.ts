@@ -63,7 +63,7 @@ export function isConnectionSkill(location: string, body: string): boolean {
   const folder = parts.at(-1) ?? "";
   if (body.startsWith("---") && body.split(/\r?\n---/u, 1)[0]?.split(/\r?\n/u).includes(connectionMarker)) return true;
   if (Object.values(connectionSkills).some(id => folder.startsWith("." + id + ".") && folder.endsWith(".tmp"))) return true;
-  if (folder === connectionSkills.memory) return !body.includes("name:") || /^# Memmy Memory(?: CLI Skill)?\s*$/mu.test(body)
+  if (folder === connectionSkills.memory) return /^# Memmy Memory(?: CLI Skill)?\s*$/mu.test(body)
     || body.includes("Use shared Memmy memory when prior context may be relevant.");
   if (folder === connectionSkills.resume) return body.includes("# Memmy Resume") && body.includes("memmy-memory search");
   return folder === connectionSkills.project && body.includes("# Memmy 协作项目") && body.includes("memmy-project");

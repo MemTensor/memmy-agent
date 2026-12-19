@@ -1,7 +1,6 @@
 /** Persistent generated contributions; the active index contains no executable code. */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, lstat, realpath } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
 import { join, resolve, relative, isAbsolute, sep } from "node:path";
 import { recordedOwner, readRecordedEntry } from "@memmy/agent-source-core";
 import { cleanRecordedSkill } from "./recorded-skill-cleanup.js";
@@ -10,7 +9,7 @@ import { z } from "zod";
 const Entry = z.object({ name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
   directory: z.string().min(1), files: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)),
   checks: z.record(z.string(), z.string().regex(/^[a-f0-9]{64}$/)).optional() });
-const Registration = Entry.extend({ instanceId: z.string().uuid().optional(), archived: z.boolean().optional(), deleting: z.boolean().optional() });
+const Registration = Entry.extend({ instanceId: z.string().uuid().optional(), archived: z.boolean().optional(), deleting: z.boolean().optional(), deletionTarget: z.string().optional() });
 type Entry = z.infer<typeof Registration>;
 export interface GeneratedPluginSkills {
   publish(pluginId: string, input: unknown): Promise<void>;
@@ -49,6 +48,13 @@ export function createGeneratedPluginSkills(dataRoot: string, indexPath: string,
     await flush();
   };
   const finishDelete = async (entry: Entry[], target: Entry) => {
+    // A fast delete can finish between two catalog reads. Keep only the opaque
+    // deletion receipt so a disconnected catalog can distinguish it from revocation.
+    if (!target.instanceId) throw new Error("Missing recorded skill identity");
+    const receipts=join(await realpath(dataRoot),recordedOwner,".removed-skills");
+    await mkdir(receipts,{recursive:true,mode:0o700});
+    if(await realpath(receipts)!==receipts)throw new Error("Invalid removal receipt directory");
+    await atomic(join(receipts,target.instanceId),true);
     cleanRecordedSkill(dataRoot, target, entry);
     await saveRecorded(entry.filter(item => item !== target));
   };
@@ -77,11 +83,17 @@ export function createGeneratedPluginSkills(dataRoot: string, indexPath: string,
   return {
     manage: (instanceId, action) => serial(async () => {
       const all = entries.get(recordedOwner) ?? [];
+      const stored = z.array(Registration).parse(await readJson(file(recordedOwner), []));
+      if (JSON.stringify(stored) !== JSON.stringify(z.array(Registration).parse(all))) throw new Error("Skill registry changed; reload");
       const item = all.find(entry => entry.instanceId === instanceId);
       if (!item || all.filter(e => e.instanceId === instanceId).length !== 1) throw new Error("Unknown recorded skill");
       if (item.deleting && action !== "delete") throw new Error("Removal pending");
       if (!item.deleting) readRecordedEntry(dataRoot, item);
       const target = { ...item, archived: action !== "reactivate", deleting: action === "delete" };
+      if (!item.deleting && target.deleting) {
+        const directory=await lstat(item.directory);
+        target.deletionTarget=[directory.dev,directory.ino,directory.birthtimeMs].join("/");
+      }
       const next = all.map(entry => entry === item ? target : entry);
       await saveRecorded(next);
       if (target.deleting) await finishDelete(next, target);

@@ -183,7 +183,7 @@ describe("readAgentSkillInventory", () => {
     const skills = join(root, "skills");
     writeSkill(root, "shared/linked-skill", "---\nname: linked-skill\n---\nLinked.\n");
     writeSkill(skills, "plain", "---\nname: plain\n---\nPlain.\n");
-    writeSkill(skills, "memmy-memory", "internal");
+    writeSkill(skills, "memmy-memory", "# Memmy Memory");
     writeSkill(skills, "memmy-user", "---\nname: memmy-user\n---\n# User");
     writeSkill(skills, "future", "---\nname: future\n# memmy-managed: agent-connection/v1\n---\nInternal");
     writeSkill(skills, ".memmy-project.old.123.tmp", "internal");
