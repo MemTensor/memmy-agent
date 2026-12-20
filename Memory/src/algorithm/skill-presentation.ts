@@ -108,7 +108,7 @@ function issue(
   if (
     title
       ? !cleanTitle(value, locale) || /^[\da-f]{8,}$|[a-z\d]{24,}|_\w+_/iu.test(value)
-      : /^(?:#|---|\||\x60{3})|(?:步骤\s*1|step 1).+(?:步骤\s*2|step 2)/iu.test(value)
+      : /^[\w]+(?:[-_][\w]+){2,}$|^(?:#|---|\||\x60{3})|(?:步骤\s*1|step 1).+(?:步骤\s*2|step 2)/iu.test(value)
   )
     return "format";
 }
@@ -193,12 +193,15 @@ export function displayInput(body: string, memory?: MemoryRow): DisplayInput {
     .split(/\r?\n\s*\r?\n/u)
     .map((block) => block.replace(/^#+[^\n]*(?:\n|$)/gmu, "").trim())
     .find((block) => block && !/^(?:---|[-*]\s|>|\d+[.)]|[|])/u.test(block));
-  const purposeCandidates = external
-    ? [original.description, internal.skill_description, firstParagraph].map((v) => text(v)).filter(Boolean)
+  // Importers also copy the file's description to retrievalBlurb. Its independent
+  // frontmatter provenance survives that copy, subject to the same prose checks.
+  const originalPurposes = external
+    ? [original.description, internal.skill_description].map((v) => text(v)).filter(Boolean)
     : [];
+  const purposeCandidates = external && firstParagraph ? [...originalPurposes, firstParagraph] : originalPurposes;
   const retrieval = [procedure.retrievalBlurb, procedure.retrieval_blurb, triggerContext]
     .map((v) => text(v))
-    .filter(Boolean);
+    .filter((ref) => !!ref && !originalPurposes.some((purpose) => sameText(purpose, ref)));
   const native = edited
     ? validPresentation({})
     : mergeDisplay(

@@ -113,6 +113,10 @@ export async function runSkillJob(
         WHERE id=? AND status='leased' AND lease_token=? AND json_type(payload_json,'$.modelSteps') IS NOT NULL`
         )
         .run(job.id, job.leaseToken ?? null);
+      // JSON.parse errors may include excerpts of the response. Only the
+      // structured field errors below are safe to pass to the job ledger.
+      if (job.jobType === "skill_display" && error instanceof SyntaxError)
+        throw new InvalidSkillOutput("Invalid skill display (malformed JSON)");
     }
     throw error;
   }

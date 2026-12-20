@@ -700,6 +700,15 @@ it("rolls back enqueue with projection, and does not advance the successful fing
   expect(h.ready()).toBe(1);
 });
 
+it("does not persist a malformed response excerpt in the task error", async () => {
+  const h = harness();
+  h.infer.mockRejectedValueOnce(new SyntaxError("private response excerpt"));
+  h.seed(1);
+  await h.auto();
+  expect(h.sql.prepare("SELECT last_error FROM evolution_jobs WHERE job_type='skill_display'").pluck().get())
+    .toBe("Invalid skill display (malformed JSON)");
+});
+
 it("retries invalid model output but reuses a valid checkpoint after a local commit failure", async () => {
   const h = harness();
   let billed = 0;

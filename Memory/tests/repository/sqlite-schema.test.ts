@@ -704,6 +704,7 @@ describe("repository sqlite schema contract", () => {
         DROP INDEX uq_evolution_jobs_l3_immutable_dedupe;
         DROP INDEX uq_evolution_jobs_scope_seq;
         DROP INDEX idx_active_scope_predecessors;
+        DROP INDEX skill_display_binding;
         DROP TRIGGER evolution_jobs_policy_dirty;
         ALTER TABLE evolution_jobs DROP COLUMN scope_key;
         ALTER TABLE evolution_jobs DROP COLUMN scope_seq;
