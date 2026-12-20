@@ -44,7 +44,7 @@ export function retireSkillJobs(repos: Repositories, instanceId: string, keepGui
 
 export function needsDisplayJob(display: Display) {
   // An edited skill can still show its previous copy while comparison is pending.
-  return display.display_status !== "ready" || !completeDisplay(storedPresentation(display));
+  return display.display_status === "compare" || !completeDisplay(storedPresentation(display));
 }
 
 /** Runs in the catalog transaction. A deterministic ID also finds terminal jobs

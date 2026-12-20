@@ -158,6 +158,22 @@ it("recovers eight empty v1 projections once, keeping valid native and extracted
   expect(h.sql.prepare("SELECT * FROM skill_versions ORDER BY record_id").all()).toEqual(history);
 });
 
+it("repairs a stale pending marker without paying when all four fields arrive before execution", async () => {
+  const h = harness();
+  h.seed(1);
+  const id = String(h.jobs()[0]!.payload.instanceId);
+  h.sql
+    .prepare("UPDATE skill_display SET title=?,description=? WHERE instance_id=?")
+    .run(JSON.stringify(bilingual.displayTitle), JSON.stringify(bilingual.displayDescription), id);
+  expect(h.catalog.display(id)?.display_status).toBe("pending");
+  await h.auto();
+  const saved = h.catalog.display(id)!;
+  expect(saved.display_status).toBe("ready");
+  expect(saved.display_source_hash).toBe(saved.current_content_hash);
+  expect(JSON.parse(saved.title)).toEqual(bilingual.displayTitle);
+  expect(h.infer).not.toHaveBeenCalled();
+});
+
 it("validates stale ready markers and discards a paid result when native fields arrive during inference", async () => {
   const h = harness();
   generated(h, "late", { displayTitle: {}, displayDescription: {} });

@@ -52,7 +52,12 @@ function readTask(catalog: SkillCatalog, job: EvolutionJobRecord) {
   const content = catalog.content(item);
   if (!content || content.data.hash !== display.current_content_hash) return;
   if (job.jobType === "skill_display") {
-    if (!needsDisplayJob(display)) return;
+    if (!needsDisplayJob(display)) {
+      // A complete projection can arrive after enqueue with a stale pending
+      // marker. Repair the marker and baseline through the normal write path.
+      if (display.display_status !== "ready") catalog.repos.transaction(() => catalog.reconcileJobs(id));
+      return;
+    }
   } else if (
     job.jobType !== "skill_guide_upgrade" ||
     item.source !== "memmy" ||
