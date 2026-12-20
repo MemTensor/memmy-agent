@@ -298,3 +298,40 @@ it("shows one source icon but allows opening each copy of a same-agent skill", a
   await click(".sk-source:last-child");
   expect(container.textContent).toContain("current second");
 });
+
+it.each([
+  ["failed", "展示信息补全失败", "Skill details unavailable", "Clash Verge Rev"],
+  ["credit_uncertain", "接入待核实", "Setup pending verification", "· 7F3A"]
+])(
+  "shows a stable label and a localized terminal notice instead of a spinner for %s",
+  async (setupIssue, zh, en, label) => {
+    const option = {
+      ...make("memmy"),
+      name: "long_unreadable_private_skill_identifier",
+      displayTitle: {},
+      displayDescription: {},
+      setupIssue,
+      fallbackLabel: label
+    };
+    const item = {
+      ...skillPanelDetailFixture.item,
+      id: option.record,
+      metadata: { instance: option.instance, choices: [option], historyCount: 0 }
+    };
+    const { container, click, draw } = await render(false, {
+      listPanelItems: async () => panelItemsOutput([item]),
+      getPanelMemory: async () => ({ ...skillPanelDetailFixture, item })
+    });
+    await click(".sk-open");
+    for (const selector of [".sk-card", ".sk-detail"]) {
+      const node = container.querySelector(selector)!;
+      expect(node.textContent).toContain(label);
+      expect(node.textContent).toContain(zh);
+      expect(node.textContent).toContain("暂无描述");
+      expect(node.querySelector(".sk-pending svg")).toBeNull();
+    }
+    await draw("en-US");
+    expect(container.textContent).toContain(en);
+    expect(container.textContent).toContain("No description");
+  }
+);

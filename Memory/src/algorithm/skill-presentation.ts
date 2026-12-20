@@ -13,6 +13,10 @@ export type DisplayInput = {
   description: string;
   triggerContext: string;
   body: string;
+  /** Only external purpose prose can be promoted. The other fields remain model context. */
+  purposeCandidates: string[];
+  retrieval: string[];
+  heading: string;
   native: Presentation;
   baseline: Baseline;
   hash: string;
@@ -54,25 +58,85 @@ export function cleanTitle(value: unknown, locale: Locale) {
     return "";
   return title;
 }
-export function validPresentation(value: unknown): Presentation {
-  const data = fields(value),
-    titles = fields(data.displayTitle),
-    descriptions = fields(data.displayDescription);
-  const result: Presentation = { displayTitle: {}, displayDescription: {} };
+export const displayRuleVersion = 1;
+export type DisplayIssue = {
+  field: keyof Presentation;
+  locale: Locale;
+  reason:
+    | "missing"
+    | "type"
+    | "empty"
+    | "placeholder"
+    | "length"
+    | "format"
+    | "truncated"
+    | "language"
+    | "same_as_title"
+    | "retrieval"
+    | "examples";
+  characters?: number;
+};
+const placeholders =
+  /^(?:技能接入中|setting up skill|展示信息补全失败|skill details unavailable|接入待核实|setup pending verification|暂无描述|no description|技能|skill)$/iu;
+const examples =
+  /常见(?:查询|问法|请求)|用户可能(?:会)?(?:问|说|输入)|(?:查询|问句|用户请求)示例|(?:处理如|涵盖)[“"‘']|(?:example|sample|common|typical) (?:queries|prompts|requests)|users? (?:may|might) (?:ask|say)|[?？].+[?？]/iu;
+const retrieval =
+  /(?:^|[。.!！？?]\s*)(?:当(?:用户|需要|遇到).{0,360}(?:时(?:触发|使用|调用|启用)|触发此)|(?:适用场景|触发条件|触发词|使用场景)[：:]|(?:please )?use (?:this|the) (?:skill|tool|workflow) (?:when|if|to)|when (?:the )?user[s]? (?:ask|need|want)|triggers? (?:on|when)|when to use\b)|<\/?(?:response-annotations|current_user_request|memmy_memory_context|system|tool_call)\b/iu;
+const sameText = (a: string, b: string) => a.replace(/\s+/gu, " ").trim() === b.replace(/\s+/gu, " ").trim();
+
+function issue(
+  raw: unknown,
+  value: string,
+  locale: Locale,
+  title: boolean
+): DisplayIssue["reason"] | undefined {
+  if (raw === undefined || raw === null) return "missing";
+  if (typeof raw !== "string") return "type";
+  if (!value) return "empty";
+  if (placeholders.test(value)) return "placeholder";
+  if (/…|\.{3}/u.test(value)) return "truncated";
+  if (/[\r\n]|^\s*(?:[-*>]\s|\d+[.)、])|(?:^|\s)1[.)、].+2[.)、]/u.test(value)) return "format";
+  if (Array.from(value).length > (title ? (locale === "zh-CN" ? 24 : 48) : 600)) return "length";
+  if (
+    locale === "zh-CN"
+      ? !/\p{Script=Han}/u.test(value)
+      : /\p{Script=Han}/u.test(value) || !/[a-z]/iu.test(value)
+  )
+    return "language";
+  if (examples.test(value)) return "examples";
+  if (retrieval.test(value)) return "retrieval";
+  if (
+    title
+      ? !cleanTitle(value, locale) || /^[\da-f]{8,}$|[a-z\d]{24,}|_\w+_/iu.test(value)
+      : /^(?:#|---|\||\x60{3})|(?:步骤\s*1|step 1).+(?:步骤\s*2|step 2)/iu.test(value)
+  )
+    return "format";
+}
+
+/** Issues contain no model text. A rejected description never removes an independent title. */
+export function inspectDisplay(value: unknown, references: string[] = []) {
+  const data = fields(value);
+  const copy: Presentation = { displayTitle: {}, displayDescription: {} };
+  const issues: DisplayIssue[] = [];
   for (const locale of locales) {
-    const title = cleanTitle(titles[locale], locale);
-    const desc = text(descriptions[locale]);
-    if (title && title !== desc) result.displayTitle[locale] = title;
-    if (
-      desc &&
-      desc.length <= 600 &&
-      !/[\r\n]/.test(desc) &&
-      (locale === "zh-CN" ? /\p{Script=Han}/u.test(desc) : !/\p{Script=Han}/u.test(desc))
-    ) {
-      result.displayDescription[locale] = desc;
+    for (const field of ["displayTitle", "displayDescription"] as const) {
+      const pair = data[field];
+      const raw = fields(pair)[locale];
+      const title = field === "displayTitle";
+      const candidate = title ? cleanTitle(raw, locale) || text(raw) : text(raw);
+      let reason = pair != null && !isRecord(pair) ? ("type" as const) : issue(raw, candidate, locale, title);
+      if (!reason && !title) {
+        if (sameText(candidate, copy.displayTitle[locale] ?? "")) reason = "same_as_title";
+        else if (references.some((ref) => sameText(candidate, ref))) reason = "retrieval";
+      }
+      if (reason) issues.push({ field, locale, reason, characters: Array.from(candidate).length });
+      else copy[field][locale] = candidate;
     }
   }
-  return result;
+  return { copy, issues };
+}
+export function validPresentation(value: unknown): Presentation {
+  return inspectDisplay(value).copy;
 }
 export function completeDisplay(value: Presentation) {
   return locales.every((locale) => value.displayTitle[locale] && value.displayDescription[locale]);
@@ -124,6 +188,17 @@ export function displayInput(body: string, memory?: MemoryRow): DisplayInput {
     first
   );
   const triggerContext = text(procedure.triggerContext, procedure.trigger_context, original.triggerContext);
+  // Keep hash and edit comparison inputs identical across presentation rule upgrades.
+  const firstParagraph = prose
+    .split(/\r?\n\s*\r?\n/u)
+    .map((block) => block.replace(/^#+[^\n]*(?:\n|$)/gmu, "").trim())
+    .find((block) => block && !/^(?:---|[-*]\s|>|\d+[.)]|[|])/u.test(block));
+  const purposeCandidates = external
+    ? [original.description, internal.skill_description, firstParagraph].map((v) => text(v)).filter(Boolean)
+    : [];
+  const retrieval = [procedure.retrievalBlurb, procedure.retrieval_blurb, triggerContext]
+    .map((v) => text(v))
+    .filter(Boolean);
   const native = edited
     ? validPresentation({})
     : mergeDisplay(
@@ -160,6 +235,9 @@ export function displayInput(body: string, memory?: MemoryRow): DisplayInput {
     title,
     description,
     triggerContext,
+    purposeCandidates,
+    retrieval,
+    heading: heading ?? "",
     native,
     baseline,
     hash,
@@ -169,23 +247,50 @@ export function displayInput(body: string, memory?: MemoryRow): DisplayInput {
   };
 }
 
+function readableName(name: string) {
+  if (/^[a-z]{2,14}(?:[-_][a-z]{2,14}){1,2}$/i.test(name)) return name.replace(/[-_]/g, " ");
+  return /^[\da-f]{8,}$|[a-z\d]{24,}|[_/\\]|(?:-[\w]+){2,}/iu.test(name) ? "" : name;
+}
+
 export function extractedDisplay(input: DisplayInput) {
-  const { name, title, description } = input;
   const displayTitle: Pair = {},
     displayDescription: Pair = {};
-  for (const lang of locales) {
-    const shortName = /^[a-z]{2,14}(?:-[a-z]{2,14}){1,2}$/i.test(name) ? name.replaceAll("-", " ") : name;
-    const candidate = cleanTitle(title, lang) || cleanTitle(shortName, lang);
-    if (candidate && candidate !== description) displayTitle[lang] = candidate;
-    if (description && description.length <= 500 && /\p{Script=Han}/u.test(description) === (lang === "zh-CN"))
-      displayDescription[lang] = description;
-    if (!description && !input.body.replace(/^#.*$/gm, "").trim())
-      displayDescription[lang] = lang === "zh-CN" ? "暂无描述" : "No description";
+  for (const locale of locales) {
+    for (const raw of [input.title, input.heading, readableName(input.name)]) {
+      const candidate = cleanTitle(raw, locale);
+      if (candidate && candidate !== input.description && !issue(raw, candidate, locale, true)) {
+        displayTitle[locale] = candidate;
+        break;
+      }
+    }
+    for (const candidate of input.purposeCandidates) {
+      if (
+        candidate !== displayTitle[locale] &&
+        !issue(candidate, candidate, locale, false) &&
+        !input.retrieval.some((ref) => sameText(candidate, ref))
+      ) {
+        displayDescription[locale] = candidate;
+        break;
+      }
+    }
   }
   return validPresentation(mergeDisplay({ displayTitle, displayDescription }, input.native));
 }
 
-export function storedPresentation(row: { title: string; description: string }) {
+/** An object mentioned verbatim in context can label the card, never count as a completed title. */
+export function temporaryObject(input: DisplayInput) {
+  const words = input.name.split(/[-_]+/u);
+  const context = [input.title, input.heading, input.description, input.triggerContext, input.body].join(
+    "\n"
+  );
+  for (const match of context.matchAll(/\b[A-Z][A-Za-z0-9]*(?: [A-Z][A-Za-z0-9]*){1,5}\b/gu)) {
+    const tokens = match[0].toLowerCase().split(" ");
+    if (tokens.every((word, i) => words[i]?.toLowerCase() === word) && match[0].length <= 48) return match[0];
+  }
+  return "";
+}
+
+export function storedPresentation(row: { title: string; description: string }, references: string[] = []) {
   const parse = (json: string): unknown => {
     try {
       return JSON.parse(json);
@@ -193,7 +298,10 @@ export function storedPresentation(row: { title: string; description: string }) 
       return {};
     }
   };
-  return validPresentation({ displayTitle: parse(row.title), displayDescription: parse(row.description) });
+  return inspectDisplay(
+    { displayTitle: parse(row.title), displayDescription: parse(row.description) },
+    references
+  ).copy;
 }
 
 /** Ukkonen band, capped at k. Unicode code points count as one edit. */

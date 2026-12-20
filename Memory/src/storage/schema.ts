@@ -913,6 +913,13 @@ export function migrate(db: Database.Database): void {
       // l3_items created by an earlier build of the new L3 lacks this column.
       addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
       installSkillSchema(db);
+      addColumnIfMissing(db, "skill_display", "rule_version", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "skill_display", "repair_pending", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "skill_display", "fallback_label", "TEXT");
+      db.exec('CREATE TRIGGER IF NOT EXISTS skill_panel_rules AFTER UPDATE OF rule_version,fallback_label ON skill_display ' +
+        'WHEN OLD.rule_version IS NOT NEW.rule_version OR OLD.fallback_label IS NOT NEW.fallback_label ' +
+        "BEGIN INSERT INTO skill_panel_changes(instance_id,kind) VALUES(NEW.instance_id,'card') " +
+        'ON CONFLICT(instance_id,kind) DO UPDATE SET seq=excluded.seq; END;');
       installPanelSafetyTriggers(db);
       addColumnIfMissing(db, "skill_instances", "content_revision", "INTEGER NOT NULL DEFAULT 1");
       addColumnIfMissing(db, "skill_instances", "permission_revision", "INTEGER NOT NULL DEFAULT 1");

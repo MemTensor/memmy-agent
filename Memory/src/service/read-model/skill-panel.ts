@@ -1,7 +1,13 @@
 import type Database from "better-sqlite3";
 import { isConnectionSkill } from "@memmy/agent-source-core";
 import type { MemoryDetailItem, MemoryStatus, PanelMemoryListItem, RequestEnvelope } from "../../types.js";
-import { displayFromRow, type Instance, type Display, type SkillCatalog } from "../../storage/skill-catalog.js";
+import {
+  displayFromRow,
+  type Instance,
+  type Display,
+  type SkillCatalog
+} from "../../storage/skill-catalog.js";
+import { displayRuleVersion } from "../../algorithm/skill-presentation.js";
 import { importedSkillSourceState } from "../../storage/imported-skill.js";
 import { skillCardOrder, skillSourceOrder } from "../../storage/skill-order.js";
 import { MemoryServiceError } from "../../utils/error.js";
@@ -41,7 +47,7 @@ function match(input: Filter) {
   if (input.q?.trim()) {
     where += ` AND (instr(lower(i.name),?)>0 OR instr(lower(coalesce(json_extract(d.title,'$."zh-CN"'),'')),?)>0
       OR instr(lower(coalesce(json_extract(d.title,'$."en-US"'),'')),?)>0
-      OR instr(lower(coalesce(json_extract(d.description,'$."zh-CN"'),'') || ' ' || coalesce(json_extract(d.description,'$."en-US"'),'')),?)>0)`;
+      OR (d.rule_version=${displayRuleVersion} AND instr(lower(coalesce(json_extract(d.description,'$."zh-CN"'),'') || ' ' || coalesce(json_extract(d.description,'$."en-US"'),'')),?)>0))`;
     params.push(...Array<string>(4).fill(input.q.trim().toLowerCase()));
   }
   return { params, where };
@@ -122,6 +128,12 @@ function choices(db: Database.Database, ids: string[], filter: Filter) {
     )
     .all(...params, JSON.stringify(ids)) as Row[];
 }
+function visibleCopy(row: Row) {
+  const copy = displayFromRow(row);
+  // While startup is checking the previous rule, never publish an unchecked purpose.
+  if (row.rule_version !== displayRuleVersion) copy.displayDescription = {};
+  return copy;
+}
 function option(row: Row) {
   return {
     instance: row.id,
@@ -132,18 +144,20 @@ function option(row: Row) {
     updatedAt: row.updated_at,
     createdAt: row.created_at,
     version: row.source_version,
-    pending: !["ready", "compare"].includes(row.display_status),
-    ...displayFromRow(row)
+    pending: row.display_status === "pending",
+    setupIssue: ["failed", "credit_uncertain"].includes(row.display_status) ? row.display_status : undefined,
+    fallbackLabel: row.fallback_label ?? undefined,
+    ...visibleCopy(row)
   };
 }
 function summary(row: Row) {
-  const copy = displayFromRow(row);
+  const copy = visibleCopy(row);
   return {
     id: row.current_id,
     kind: "skill" as const,
     memoryLayer: "Skill" as const,
     status: row.status,
-    title: copy.displayTitle["zh-CN"] || copy.displayTitle["en-US"] || row.name,
+    title: copy.displayTitle["zh-CN"] || copy.displayTitle["en-US"] || row.fallback_label || row.source,
     summary: copy.displayDescription["zh-CN"] || copy.displayDescription["en-US"] || "",
     tags: [],
     createdAt: row.created_at,

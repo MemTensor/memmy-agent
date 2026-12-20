@@ -35,6 +35,7 @@ export interface Skill {
   time: string;
   created: string;
   pending: boolean;
+  setupIssue?: "failed" | "credit_uncertain";
   version?: string | null;
 }
 export type SkillGroup = { item: Skill; choices: Skill[] };
@@ -196,12 +197,18 @@ function State({ item, choices = [] }: { item: Skill; choices?: Skill[] }) {
     </span>
   );
 }
-function Setup() {
+function Setup({ issue }: { issue?: Skill["setupIssue"] }) {
   const { t } = useTranslation();
   return (
     <span className="sk-pending">
-      <LoaderCircle size={12} />
-      {t("memory.skills.settingUp")}
+      {!issue && <LoaderCircle size={12} />}
+      {t(
+        issue === "credit_uncertain"
+          ? "memory.skills.setupVerification"
+          : issue === "failed"
+            ? "memory.skills.setupFailed"
+            : "memory.skills.settingUp"
+      )}
     </span>
   );
 }
@@ -249,9 +256,9 @@ const Card = memo(function Card({
               </button>
             ))}
           </div>
-          {item.pending && (
+          {(item.pending || item.setupIssue) && (
             <>
-              <Setup />
+              <Setup issue={item.setupIssue} />
               <i className="sk-sep" />
             </>
           )}
@@ -774,7 +781,7 @@ export function Drawer({
                 {x.title[l]}
               </h4>
               <State item={x} />
-              {x.pending && <Setup />}
+              {(x.pending || x.setupIssue) && <Setup issue={x.setupIssue} />}
             </div>
             <p>{x.description[l]}</p>
           </div>

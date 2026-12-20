@@ -1,6 +1,7 @@
 import { planSkillJobs, retireSkillJobs } from "./skill-jobs.js";
 import { orderSkillJobs, skillDefaultJoin, skillInstanceOrder } from "./skill-order.js";
 import { savedSkillLanguage, localizeGuide } from "../algorithm/skill-display.js";
+import { stableHash } from "../utils/id.js";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -29,6 +30,8 @@ import {
 import {
   completeDisplay,
   displayInput,
+  displayRuleVersion,
+  temporaryObject,
   extractedDisplay,
   mergeDisplay,
   storedPresentation,
@@ -57,6 +60,9 @@ export interface Instance {
 }
 export interface Display {
   schema_version: number;
+  rule_version: number;
+  repair_pending: number;
+  fallback_label: string | null;
   current_content_hash: string;
   display_source_hash: string | null;
   display_source: string;
@@ -223,16 +229,23 @@ export class SkillCatalog {
       });
       yield;
     }
-    // Older producers occasionally marked incomplete rows as ready. Validate
-    // the small projection in batches, opening a body only for a broken row.
-    const ready = this.db.prepare(`SELECT i.id,d.title,d.description FROM skill_instances i
+    // Once per rule revision, check the original input even for complete, model-labelled
+    // projections. Older versions could mix retrieved prose and generated translations.
+    const ready = this.db.prepare(`SELECT i.id,d.title,d.description,d.rule_version FROM skill_instances i
       JOIN skill_display d ON i.id=d.instance_id WHERE i.visible=1 AND i.id>?
       AND d.display_status='ready' ORDER BY i.id LIMIT ?`);
     cursor = "";
     for (;;) {
-      const rows = ready.all(cursor, pageSize) as { id: string; title: string; description: string }[];
+      const rows = ready.all(cursor, pageSize) as {
+        id: string;
+        title: string;
+        description: string;
+        rule_version: number;
+      }[];
       if (!rows.length) break;
-      const broken = rows.filter((r) => !completeDisplay(storedPresentation(r)));
+      const broken = rows.filter(
+        (r) => r.rule_version < displayRuleVersion || !completeDisplay(storedPresentation(r))
+      );
       if (broken.length)
         this.repos.transaction(() => {
           for (const row of broken) this.reconcileJobs(row.id);
@@ -487,11 +500,17 @@ export class SkillCatalog {
     same: boolean
   ) {
     const native = completeDisplay(data.native);
-    const saved = old && storedPresentation(old);
     const reusable = old?.display_source_hash === data.hash;
+    const saved = old && storedPresentation(old, data.retrieval);
     const manual = data.edited && !reusable && !!old?.display_source_hash && saved && completeDisplay(saved);
-    // A previously compared minor edit retains the last successful baseline.
-    if (manual && same && previous?.visible) return;
+    // Never replace the successful comparison baseline for a previously accepted small edit.
+    if (manual && same && previous?.visible) {
+      if (old.rule_version < displayRuleVersion)
+        this.db
+          .prepare("UPDATE skill_display SET rule_version=? WHERE instance_id=?")
+          .run(displayRuleVersion, item.id);
+      return;
+    }
     const retained = saved && (reusable || (same && !old?.display_source_hash)) ? saved : undefined;
     const copy = manual
       ? saved
@@ -501,20 +520,39 @@ export class SkillCatalog {
           ? validPresentation(mergeDisplay(extractedDisplay(data), retained, data.native))
           : extractedDisplay(data);
     const ready = !manual && completeDisplay(copy);
+    const legacyDefect =
+      same &&
+      old &&
+      old.rule_version < displayRuleVersion &&
+      old.display_status === "ready" &&
+      retained &&
+      !completeDisplay(retained);
+    const repair = Number(!ready && !!(legacyDefect || (same && old?.repair_pending)));
     const status = ready ? "ready" : manual ? "compare" : "pending";
-    const source = native ? "native" : manual || reusable ? old!.display_source : "rules";
+    const source = native ? "native" : manual || reusable || repair ? old!.display_source : "rules";
     const title = JSON.stringify(copy.displayTitle),
       description = JSON.stringify(copy.displayDescription);
     const unchanged =
       old && old.title === title && old.description === description && old.display_source === source;
-    if (unchanged && same && previous?.visible && old.display_status === status && (!ready || reusable)) return;
+    if (
+      unchanged &&
+      same &&
+      previous?.visible &&
+      old.display_status === status &&
+      (!ready || reusable) &&
+      old.rule_version === displayRuleVersion
+    )
+      return;
+    const fallback = Object.keys(copy.displayTitle).length
+      ? null
+      : temporaryObject(data) || this.shortLabel(item);
     this.db
       .prepare(
         `INSERT INTO skill_display(instance_id,title,description,current_content_hash,display_source_hash,display_source,
-      display_status,schema_version,generated_at) VALUES(?,?,?,?,?,?,?,1,?)
+      display_status,schema_version,generated_at,rule_version,repair_pending,fallback_label) VALUES(?,?,?,?,?,?,?,1,?,?,?,?)
       ON CONFLICT(instance_id) DO UPDATE SET title=excluded.title,description=excluded.description,current_content_hash=excluded.current_content_hash,
       display_source_hash=excluded.display_source_hash,display_source=excluded.display_source,display_status=excluded.display_status,
-      generated_at=excluded.generated_at,
+      generated_at=excluded.generated_at,rule_version=excluded.rule_version,repair_pending=excluded.repair_pending,fallback_label=excluded.fallback_label,
       due=CASE WHEN @keep THEN skill_display.due END,
       attempts=CASE WHEN @keep THEN skill_display.attempts ELSE 0 END,
       lease=CASE WHEN @keep THEN skill_display.lease END`
@@ -528,9 +566,23 @@ export class SkillCatalog {
         source,
         status,
         ready && !unchanged ? Date.now() : (old?.generated_at ?? null),
+        displayRuleVersion,
+        repair,
+        fallback,
         { keep: Number(same && !ready) }
       );
-    if (ready && item.source === "computer_history") this.baseline(item.id, data);
+    if (ready && item.source === "computer_history" && (!reusable || !previous?.visible))
+      this.baseline(item.id, data);
+  }
+  private shortLabel(item: Instance) {
+    const code = stableHash(item.id).toUpperCase();
+    const occupied = this.db.prepare(
+      "SELECT 1 FROM skill_display d JOIN skill_instances i ON i.id=d.instance_id " +
+        "WHERE i.owner=? AND i.source=? AND i.id!=? AND d.fallback_label=? LIMIT 1"
+    );
+    let n = 4;
+    while (n < code.length && occupied.get(item.owner, item.source, item.id, "· " + code.slice(0, n))) n += 2;
+    return "· " + code.slice(0, n);
   }
   baseline(id: string, data: DisplayInput) {
     const b = data.baseline;

@@ -1,5 +1,6 @@
 import { contentInstruction, displayInstruction, validPresentation } from "../algorithm/skill-presentation.js";
 import { runSkillJob } from "./worker/skill-display.js";
+import { settleDisplay } from "../storage/skill-jobs.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
 import { accountHasCredits } from "../model/credit-checkpoint.js";
@@ -827,6 +828,10 @@ export class MemoryService {
       recoverDependencies: at => dependencies.startup(at),
       reconcileObservation,
       onJobSettled: (job, at) => {
+        if (job.jobType === "skill_display") {
+          settleDisplay(this.repos, job);
+          return;
+        }
         if (job.jobType === "skill_guide_upgrade" && typeof job.payload.instanceId === "string") {
           const id = job.payload.instanceId;
           this.repos.transaction(() => this.skillCatalog.reconcileJobs(id));

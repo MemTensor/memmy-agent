@@ -1,6 +1,11 @@
 import { recordedOwner } from "@memmy/agent-source-core";
 import { legacyGuideFields } from "../algorithm/legacy-skill-guide.js";
-import { completeDisplay, storedPresentation, type DisplayInput } from "../algorithm/skill-presentation.js";
+import {
+  completeDisplay,
+  displayRuleVersion,
+  storedPresentation,
+  type DisplayInput
+} from "../algorithm/skill-presentation.js";
 import type { MemoryRow } from "../types.js";
 import { stableHash } from "../utils/id.js";
 import type { EvolutionJobRecord, Repositories } from "./repositories.js";
@@ -47,6 +52,37 @@ export function needsDisplayJob(display: Display) {
   return display.display_status === "compare" || !completeDisplay(storedPresentation(display));
 }
 
+// The rule revision never changes business identity or the original queue key.
+// Check the entire binding before allowing a single replacement for a bad success.
+function sameBindingJobs(repos: Repositories, item: Instance, display: Display) {
+  const ids = repos.db
+    .prepare("SELECT id FROM evolution_jobs WHERE job_type='skill_display' AND scope_key=?")
+    .pluck()
+    .all(scope(item.id)) as string[];
+  return ids.map((id) => repos.runtime.getJob(id)!).filter((job) => matchesSkillJob(job, item, display));
+}
+
+function uncertain(job: EvolutionJobRecord) {
+  return job.blockedReason === "credit_uncertain" || job.lastError?.includes("CREDIT_CALL_UNCERTAIN");
+}
+
+export function settleDisplay(repos: Repositories, job: EvolutionJobRecord) {
+  if (
+    job.status !== "dead_letter" ||
+    job.jobType !== "skill_display" ||
+    typeof job.payload.instanceId !== "string"
+  )
+    return;
+  const id = job.payload.instanceId;
+  const instance = repos.db.prepare("SELECT * FROM skill_instances WHERE id=?").get(id) as Instance | undefined;
+  const display = repos.db.prepare("SELECT * FROM skill_display WHERE instance_id=?").get(id) as Display | undefined;
+  if (!instance || !display || display.display_status === "ready" || !matchesSkillJob(job, instance, display))
+    return;
+  repos.db
+    .prepare("UPDATE skill_display SET display_status=? WHERE instance_id=?")
+    .run(uncertain(job) ? "credit_uncertain" : "failed", id);
+}
+
 /** Runs in the catalog transaction. A deterministic ID also finds terminal jobs
  * (active dedupe alone would restart exhausted/uncertain work on each scan). */
 export function planSkillJobs(
@@ -64,9 +100,23 @@ export function planSkillJobs(
   const identity = binding(item, display);
   let wake = false;
   function ensure(jobType: SkillJob, due: number, failures = 0, wait = false, guideHash?: string) {
-    const key = stableHash([jobType, item.owner, targetMemoryId, identity, guideHash]);
+    let key = stableHash([jobType, item.owner, targetMemoryId, identity, guideHash]);
+    let current: EvolutionJobRecord | undefined;
+    if (jobType === "skill_display") {
+      const jobs = sameBindingJobs(repos, item, display);
+      current =
+        jobs.find(uncertain) ??
+        jobs.find((j) => j.status === "dead_letter") ??
+        jobs.find((j) => j.status !== "succeeded") ??
+        jobs[0];
+      if (current && (current.status === "dead_letter" || uncertain(current))) return current;
+      if (current?.status === "succeeded" && display.repair_pending) {
+        key = stableHash([key, "display-repair", displayRuleVersion]);
+        current = undefined;
+      }
+    }
     const id = "job_" + key;
-    const current = runtime.getJob(id);
+    current ??= runtime.getJob(id);
     const runAfter = new Date(due).toISOString();
     if (!current) {
       wake = true;
@@ -77,7 +127,11 @@ export function planSkillJobs(
         targetMemoryId,
         scopeKey: scope(item.id),
         dedupeKey: jobType + ":" + key,
-        payload: { ...identity, ...(guideHash ? { guideHash } : {}), runAfter },
+        payload: {
+          ...identity,
+          ...(guideHash ? { guideHash } : { ruleVersion: displayRuleVersion }),
+          runAfter
+        },
         status: "queued",
         blockedReason: wait ? "dependency" : null,
         attempts: failures,
@@ -90,7 +144,7 @@ export function planSkillJobs(
     if (!wait && current.blockedReason === "dependency") {
       db.prepare(
         "UPDATE evolution_jobs SET blocked_reason=NULL,updated_at=? WHERE id=? AND blocked_reason='dependency'"
-      ).run(at, id);
+      ).run(at, current.id);
       wake = true;
     }
     // A save that normalizes to the same text extends the debounce, never the retry budget.
@@ -104,7 +158,7 @@ export function planSkillJobs(
     ) {
       db.prepare(
         "UPDATE evolution_jobs SET payload_json=json_set(payload_json,'$.runAfter',?),updated_at=? WHERE id=?"
-      ).run(runAfter, at, id);
+      ).run(runAfter, at, current.id);
       wake = true;
     }
     return current;
@@ -136,6 +190,9 @@ export function planSkillJobs(
     needsDisplayJob(display) && display.attempts < attemptsLimit
       ? ensure("skill_display", display.due ?? now + (data.edited ? 60_000 : 0), display.attempts, wait)
       : undefined;
+  if (fill?.status === "dead_letter") settleDisplay(repos, fill);
+  else if (display.attempts >= attemptsLimit && display.display_status !== "ready")
+    db.prepare("UPDATE skill_display SET display_status='failed' WHERE instance_id=?").run(item.id);
   retireSkillJobs(repos, item.id, guide?.id, fill?.id);
   // No second timer or claim. Transfer legacy progress and its deadline exactly once.
   if (display.due !== null || display.lease || (fill && display.attempts)) {

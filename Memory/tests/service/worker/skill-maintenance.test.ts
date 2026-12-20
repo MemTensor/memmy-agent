@@ -741,3 +741,122 @@ it("restores a superseded import when the current record is in a different start
   expect(h.sql.prepare("SELECT record_id FROM skill_versions").pluck().all().sort()).toEqual([a, b].sort());
   expect(h.jobs().map((job) => job.targetMemoryId)).toEqual([b]);
 });
+
+it("repairs only the matching legacy purpose once despite a prior successful request, including archived cards", async () => {
+  const h = harness();
+  const blurb = "为测试报告整理证据和结果。";
+  generated(h, "old-blurb", { skill: { procedure_json: { retrievalBlurb: blurb } } });
+  h.catalog.sync();
+  const id = String(h.jobs()[0]!.payload.instanceId);
+  expect(JSON.parse(h.catalog.display(id)!.description)).toEqual({});
+  await h.auto();
+  const before = h.catalog.display(id)!;
+  const original = h.jobs()[0]!;
+  h.sql.exec("UPDATE memories SET status='archived' WHERE id='old-blurb'");
+  h.catalog.sync();
+  const record = h.catalog.get(id)!;
+  expect(record.status).toBe("archived");
+  h.sql
+    .prepare("UPDATE skill_display SET rule_version=0,description=? WHERE instance_id=?")
+    .run(JSON.stringify({ "en-US": "Keep this good purpose.", "zh-CN": blurb }), id);
+  const search = () => h.service.panelItems({ layer: "Skill", q: blurb }).total;
+  expect(search()).toBe(0);
+  h.service.reconcileWorkerStartup();
+  h.service.reconcileWorkerStartup();
+  expect(h.jobs()).toHaveLength(2);
+  expect(h.jobs()[0]).toMatchObject({ id: original.id, status: "succeeded" });
+  expect(JSON.parse(h.catalog.display(id)!.description)).toEqual({ "en-US": "Keep this good purpose." });
+  const repair = h.jobs()[1]!;
+  expect(repair.status).toBe("queued");
+  h.infer.mockResolvedValueOnce({ displayDescription: { "zh-CN": "整理报告并汇总测试结果。" } });
+  await h.auto();
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  expect(h.infer).toHaveBeenCalledTimes(2);
+  expect(h.catalog.display(id)).toMatchObject({
+    display_status: "ready",
+    title: before.title,
+    current_content_hash: before.current_content_hash,
+    repair_pending: 0
+  });
+  expect(JSON.parse(h.catalog.display(id)!.description)).toEqual({
+    "zh-CN": "整理报告并汇总测试结果。",
+    "en-US": "Keep this good purpose."
+  });
+  expect(h.catalog.get(id)).toMatchObject({
+    content_revision: record.content_revision,
+    updated_at: record.updated_at
+  });
+  expect(h.catalog.content(h.catalog.get(id)!)!.data.description).toBe(blurb);
+  expect(search()).toBe(0);
+});
+
+it("does not touch a qualified native purpose or requeue an uncertain charge during the rule upgrade", async () => {
+  const h = harness();
+  const purpose =
+    "检查定时任务的触发条件并定位漏执行原因，结合 JavaScript 版本和日志分析更改后各项计划任务未正常执行的具体原因。";
+  generated(h, "valid-purpose", {
+    ...bilingual,
+    displayDescription: { ...bilingual.displayDescription, "zh-CN": purpose }
+  });
+  h.seed(1);
+  h.infer.mockRejectedValueOnce(new Error("CREDIT_CALL_UNCERTAIN"));
+  await h.auto();
+  const id = String(h.jobs()[0]!.payload.instanceId);
+  expect(h.catalog.display(id)?.display_status).toBe("credit_uncertain");
+  h.sql.exec("UPDATE skill_display SET rule_version=0");
+  h.service.reconcileWorkerStartup();
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  expect(h.jobs()).toMatchObject([{ status: "dead_letter", blockedReason: "credit_uncertain" }]);
+  expect(h.infer).toHaveBeenCalledOnce();
+  expect(h.service.panelItems({ layer: "Skill" }).items.find((i) => i.id === "valid-purpose")?.summary).toBe(
+    purpose
+  );
+  const data = h.service.panelItems({ layer: "Skill" }).items.find((i) => i.metadata?.instance === id);
+  expect(data?.metadata?.choices).toMatchObject([{ pending: false, setupIssue: "credit_uncertain" }]);
+});
+
+it("keeps the partial values, useful object and safe diagnostics after three invalid replies", async () => {
+  const h = harness();
+  const name = "clash_verge_rev_config_troubleshoot";
+  insertActiveSkillMemoryForTest(h.db, {
+    id: name,
+    name,
+    sessionId: name,
+    userId: "local-user",
+    agentId: "memmy",
+    profileId: "default",
+    invocationGuide: "# 技能接入中\n\n检查 Clash Verge Rev 配置。",
+    procedureJson: { retrievalBlurb: "当用户遇到 Clash Verge Rev 警告时使用。用户可能会问：如何解决？" }
+  });
+  h.catalog.sync();
+  const id = String(h.jobs()[0]!.payload.instanceId);
+  expect(h.catalog.display(id)?.fallback_label).toBe("Clash Verge Rev");
+  h.infer.mockResolvedValue({
+    displayTitle: { "zh-CN": "技能接入中", "en-US": "Instructions" },
+    displayDescription: {
+      "zh-CN": "检查 Clash Verge Rev 的配置。",
+      "en-US": "Use this skill when a secret appears."
+    }
+  });
+  for (let n = 0; n < 3; n++) {
+    h.sql.exec("UPDATE evolution_jobs SET available_at=NULL WHERE job_type='skill_display'");
+    await h.auto();
+  }
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  expect(h.infer).toHaveBeenCalledTimes(3);
+  expect(h.infer.mock.calls[0]![1].excerpt).not.toContain("技能接入中");
+  const last = h.jobs()[0]!.lastError;
+  expect(last).toContain("displayTitle");
+  expect(last).toContain("zh-CN");
+  expect(last).toContain("placeholder");
+  expect(last).toContain("retrieval");
+  expect(last).not.toContain("secret");
+  expect(h.catalog.display(id)).toMatchObject({ display_status: "failed", display_source_hash: null });
+  const card = h.service.panelItems({ layer: "Skill" }).items[0]!;
+  expect(card.title).toBe("Clash Verge Rev");
+  expect(card.summary).toBe("检查 Clash Verge Rev 的配置。");
+  expect(card.metadata?.choices).toMatchObject([{ pending: false, setupIssue: "failed" }]);
+});

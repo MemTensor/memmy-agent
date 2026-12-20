@@ -43,6 +43,8 @@ const choice = z.object({
   updatedAt: z.string(),
   createdAt: z.string(),
   pending: z.boolean(),
+  setupIssue: z.enum(["failed", "credit_uncertain"]).optional(),
+  fallbackLabel: z.string().optional(),
   displayTitle: pair,
   displayDescription: pair
 });
@@ -61,7 +63,11 @@ const detail = group.extend({
 });
 const versions = z.array(z.object({ id: z.string(), time: z.string(), label: z.string().nullish() }));
 function display(x: z.infer<typeof choice>): Skill {
-  const fallback = x.name.length <= 30 ? x.name : "";
+  const fallback = (english: boolean) => {
+    const label = x.fallbackLabel;
+    if (label && !label.startsWith("· ")) return label;
+    return sourceName(x.source, english) + " " + (label || "· " + x.instance.slice(0, 4).toUpperCase());
+  };
   const title = x.displayTitle,
     description = x.displayDescription;
   return {
@@ -70,8 +76,8 @@ function display(x: z.infer<typeof choice>): Skill {
     time: x.updatedAt,
     created: x.createdAt,
     title: [
-      title["zh-CN"] || title["en-US"] || fallback || messageCatalogs["zh-CN"]["memory.skills.title"],
-      title["en-US"] || title["zh-CN"] || fallback || messageCatalogs["en-US"]["memory.skills.title"]
+      title["zh-CN"] || title["en-US"] || fallback(false),
+      title["en-US"] || title["zh-CN"] || fallback(true)
     ],
     description: [
       description["zh-CN"] || description["en-US"] || messageCatalogs["zh-CN"]["memory.skills.noDescription"],

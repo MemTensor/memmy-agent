@@ -5,6 +5,7 @@ import {
   completeDisplay,
   displayInput,
   extractedDisplay,
+  inspectDisplay,
   needsDisplayRefresh
 } from "../../src/algorithm/skill-presentation.js";
 import { localizeGuide } from "../../src/algorithm/skill-display.js";
@@ -82,4 +83,43 @@ it("matches exact Unicode Levenshtein thresholds on 10,000 reproducible cases", 
     if (changedBy(a.join(""), b.join(""), k) !== prev[b.length]! >= k)
       throw new Error(JSON.stringify({ a, b, k, prev }));
   }
+});
+
+it("promotes only clean external prose, without publishing a trigger or placeholder", () => {
+  for (const bad of [
+    "Use this skill when creating reports.",
+    "常见查询包括写报告。",
+    "用户可能会问：如何做？",
+    "当用户编写报告时触发。",
+    "整理 <response-annotations> 标签。",
+    "1. Copy. 2. Paste.",
+    "暂无描述",
+    "No description",
+    "Draft a report…"
+  ]) {
+    const data = displayInput("---\nname: reports\ndescription: '" + bad + "'\n---\n# Report");
+    expect(data.description).toBe(bad);
+    expect(extractedDisplay(data).displayDescription).toEqual({});
+  }
+  const purpose = "检查定时任务的触发条件并定位漏执行原因。";
+  const data = displayInput(
+    "---\nname: reports\ndescription: Use this skill when running tasks.\n---\n# Report\n\n" + purpose
+  );
+  expect(extractedDisplay(data).displayDescription).toEqual({ "zh-CN": purpose });
+  expect(extractedDisplay(displayInput("# Overview")).displayDescription).toEqual({});
+});
+
+it("distinguishes reasons without logging a rejected value or erasing its good title", () => {
+  const result = inspectDisplay({
+    displayTitle: { "zh-CN": "技能接入中", "en-US": "Draft Reports" },
+    displayDescription: { "zh-CN": 45, "en-US": "Draft Reports" }
+  });
+  expect(result.copy).toEqual({ displayTitle: { "en-US": "Draft Reports" }, displayDescription: {} });
+  expect(result.issues.map((x) => x.reason)).toEqual(["placeholder", "type", "same_as_title"]);
+  const bad = inspectDisplay({
+    displayTitle: { "en-US": "标题" },
+    displayDescription: { "zh-CN": " ", "en-US": "A".repeat(601) }
+  });
+  expect(bad.issues.map((x) => x.reason)).toEqual(["missing", "empty", "language", "length"]);
+  expect(JSON.stringify(result.issues)).not.toContain("Draft Reports");
 });
