@@ -169,7 +169,8 @@ import { memoryCaptureQaHash, normalizeMemoryCaptureSource } from "../utils/memo
 import { clip,firstLine } from "../utils/text.js";
 import { nowIso, resolveTimeZone } from "../utils/time.js";
 import {
-  EmbeddingJobProcessor
+  EmbeddingJobProcessor,
+  SummaryModelUnconfiguredError
 } from "./embedding/embedding-job-processor.js";
 import { EvolutionJobProcessor } from "./evolution/evolution-job-processor.js";
 import { traceReflectionWasScored,traceSortKey } from "./evolution/span-pipeline.js";
@@ -579,6 +580,9 @@ export class MemoryService {
       nowIso,
       namespaceIdFromSession
     });
+    // An endpoint may still be present while the assigned summary model is unavailable.
+    // Check it before leasing and again on the execution snapshot after a config reload.
+    const skillMaintenanceEnabled = () => this.mode !== "cloud" && !this.llm.config.selectionError;
     const workerHandlerOwner = this;
     this.workerHandlers = createWorkerJobHandlers({
       episodeTitleIsCurrent: (episode) => this.episodeTitle.isCurrent(episode),
@@ -592,6 +596,7 @@ export class MemoryService {
       traceSortKey,
       processors: {
         skillMaintenance: async job => {
+          if (!skillMaintenanceEnabled()) throw new SummaryModelUnconfiguredError();
           await runSkillJob(this.skillCatalog, job, this.llm, {
             language: this.config.language?.startsWith("zh") ? "zh" : "en",
             save: (row, guide, language) => {
@@ -841,7 +846,7 @@ export class MemoryService {
       memoryBudgetModelSources: () => this.budgetModelSources(),
       memoryBudgetNextWakeAtMs: () => this.tokenBudgetLedger.nextWakeAtMs(),
       memoryBudgetNextReconcileAtMs: () => this.nextAppBudgetReconcileAtMs(),
-      skillMaintenanceEnabled: () => this.mode !== "cloud",
+      skillMaintenanceEnabled,
       summaryModelConfigured: () => workerRunnerOwner.llm.isConfigured(),
       configurationFingerprint: () => {
         const config = workerRunnerOwner.effectiveModelConfig();

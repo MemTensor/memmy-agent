@@ -101,7 +101,7 @@ function harness(path = ":memory:") {
         .pluck()
         .all() as string[]
     ).map((id) => repos.runtime.getJob(id)!);
-  return { db, sql, catalog, service, runner, seed, auto, ready, enqueue, infer, jobs };
+  return { db, sql, catalog, service, runner, seed, auto, ready, enqueue, infer, llm, jobs };
 }
 
 it.each([9, 17, 25, 162])(
@@ -362,6 +362,25 @@ it("holds summary jobs while unconfigured or paused, resumes credits, and never 
   await h.auto();
   expect(h.infer).toHaveBeenCalledTimes(3);
   expect(h.ready()).toBe(1);
+});
+
+it("waits for a valid model assignment even when a summary endpoint is configured", async () => {
+  const h = harness();
+  h.seed(2);
+  h.llm.config.selectionError = "model_selection_unavailable";
+  expect(h.llm.isConfigured()).toBe(true);
+  const ids = h.jobs().map((job) => job.id);
+  for (let i = 0; i < 2; i++) {
+    await h.auto();
+    expect(h.infer).not.toHaveBeenCalled();
+    expect(h.jobs().map((job) => job.id)).toEqual(ids);
+    expect(h.jobs().every((job) => job.status === "queued" && !job.attempts && !job.failureCount)).toBe(true);
+  }
+  delete h.llm.config.selectionError;
+  await h.auto();
+  expect(h.ready()).toBe(2);
+  expect(h.infer).toHaveBeenCalledTimes(2);
+  expect(h.jobs().map((job) => job.id)).toEqual(ids);
 });
 
 it("keeps targeted manual limits and stops admitting skills during shutdown", async () => {
