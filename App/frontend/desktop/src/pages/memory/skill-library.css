@@ -33,14 +33,26 @@
 }
 .sk-page .sk-pager {
   position: relative;
+  width: fit-content;
+  max-width: 100%;
+  margin-inline-start: auto;
 }
 .sk-page .sk-page-recovery {
   display: flex;
   position: absolute;
-  inset-inline-start: 2px;
-  bottom: 8px;
+  inset-inline-end: calc(100% + 6px);
+  bottom: 9px;
   color: var(--sk-muted);
   pointer-events: none;
+}
+@media (max-width: 760px) {
+  .sk-page .sk-pager {
+    margin-inline-start: 0;
+  }
+  .sk-page .sk-page-recovery {
+    inset-inline-start: calc(100% + 6px);
+    inset-inline-end: auto;
+  }
 }
 .sk-page .sk-page-error {
   display: flex;
