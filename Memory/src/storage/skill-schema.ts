@@ -11,6 +11,8 @@ export function installSkillSchema(db: Database.Database) {
       content_language TEXT, source_version TEXT, UNIQUE(owner,source,installation)
     );
     CREATE INDEX IF NOT EXISTS skill_visible ON skill_instances(visible,group_id,updated_at DESC);
+    CREATE INDEX IF NOT EXISTS skill_display_queue ON evolution_jobs(user_id)
+      WHERE job_type='skill_display' AND status IN ('queued','failed');
     CREATE TABLE IF NOT EXISTS skill_versions (
       record_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES skill_instances(id) ON DELETE CASCADE,
       readable INTEGER NOT NULL, source_version TEXT, updated_at TEXT NOT NULL

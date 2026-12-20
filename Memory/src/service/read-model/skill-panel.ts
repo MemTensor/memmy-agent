@@ -3,6 +3,7 @@ import { isConnectionSkill } from "@memmy/agent-source-core";
 import type { MemoryDetailItem, MemoryStatus, PanelMemoryListItem, RequestEnvelope } from "../../types.js";
 import { displayFromRow, type Instance, type Display, type SkillCatalog } from "../../storage/skill-catalog.js";
 import { importedSkillSourceState } from "../../storage/imported-skill.js";
+import { skillCardOrder, skillSourceOrder } from "../../storage/skill-order.js";
 import { MemoryServiceError } from "../../utils/error.js";
 import { isRecord } from "../../utils/json.js";
 import type { MemoryGetResponse } from "./episode.js";
@@ -55,7 +56,7 @@ export function skillMembers(db: Database.Database, input: Filter, groups?: stri
       `SELECT id FROM (
     SELECT i.id,i.updated_at,i.group_id,row_number() OVER (PARTITION BY i.group_id
       ORDER BY (i.id=g.instance_id) DESC, (i.source='memmy') DESC, i.updated_at DESC, i.id) AS rank
-    ${select} ${where} ${subset}) WHERE rank=1 ORDER BY updated_at DESC,group_id`
+    ${select} ${where} ${subset}) card WHERE rank=1 ORDER BY ${skillCardOrder}`
     )
     .pluck()
     .all(...params) as string[];
@@ -117,7 +118,7 @@ function choices(db: Database.Database, ids: string[], filter: Filter) {
     .prepare(
       `SELECT i.*,d.* ${select} ${where}
     AND i.group_id IN (SELECT group_id FROM skill_instances WHERE id IN (SELECT value FROM json_each(?)))
-    ORDER BY i.created_at,i.source,i.id`
+    ORDER BY ${skillSourceOrder}`
     )
     .all(...params, JSON.stringify(ids)) as Row[];
 }

@@ -58,11 +58,11 @@ function harness(path = ":memory:") {
   });
   const runner = (service as unknown as { workerRunner: { deps: WorkerRunnerDeps; nextCreditCheckAt: number } })
     .workerRunner;
-  const seed = (n: number, suffix = "") =>
+  const seed = (n: number, suffix = "", sourceAgentId = "codex") =>
     service
       .reconcileAgentSkills({
         namespace,
-        sourceAgentId: "codex",
+        sourceAgentId,
         complete: true,
         skills: Array.from({ length: n }, (_, index) => {
           const name = "synthetic-" + index;
@@ -104,12 +104,18 @@ function harness(path = ":memory:") {
   return { db, sql, catalog, service, runner, seed, auto, ready, enqueue, infer, llm, jobs };
 }
 
-function generated(h: ReturnType<typeof harness>, id: string, fields: object) {
+function generated(h: ReturnType<typeof harness>, id: string, fields: object, userId = "local-user") {
   insertActiveSkillMemoryForTest(h.db, {
-    id, name: id, sessionId: id, userId: "local-user", agentId: "memmy", profileId: "default",
+    id,
+    name: id,
+    sessionId: id,
+    userId,
+    agentId: "memmy",
+    profileId: "default",
     invocationGuide: "# Create reports\n\nCollect test results."
   });
-  h.sql.prepare(`UPDATE memories SET properties_json=json_patch(properties_json,?) WHERE id=?`)
+  h.sql
+    .prepare(`UPDATE memories SET properties_json=json_patch(properties_json,?) WHERE id=?`)
     .run(JSON.stringify({ internal_info: { contentLanguage: "en", displaySchemaVersion: 1, ...fields } }), id);
 }
 
@@ -125,18 +131,23 @@ it("recovers eight empty v1 projections once, keeping valid native and extracted
   h.sql.exec("DELETE FROM evolution_jobs WHERE job_type='skill_display'");
   // Startup also rebuilds retrieval_index. Compare the business timestamp on
   // the instance and exclude the independent index from the source payload.
-  const snapshot = () => h.sql.prepare(`SELECT m.id,m.version,i.updated_at,m.memory_value,m.info_json,
+  const snapshot = () =>
+    h.sql
+      .prepare(
+        `SELECT m.id,m.version,i.updated_at,m.memory_value,m.info_json,
     json_remove(m.properties_json,'$.internal_info.retrieval_index') AS properties
-    FROM memories m JOIN skill_instances i ON m.id=i.current_id ORDER BY m.id`).all();
+    FROM memories m JOIN skill_instances i ON m.id=i.current_id ORDER BY m.id`
+      )
+      .all();
   const before = snapshot();
   const history = h.sql.prepare("SELECT * FROM skill_versions ORDER BY record_id").all();
   h.service.reconcileWorkerStartup();
   h.service.reconcileWorkerStartup();
   expect(h.jobs()).toHaveLength(9);
-  expect(h.jobs().some(j => j.targetMemoryId === "complete")).toBe(false);
+  expect(h.jobs().some((j) => j.targetMemoryId === "complete")).toBe(false);
   await h.auto();
   expect(h.ready()).toBe(10);
-  const partial = h.jobs().find(j => j.targetMemoryId === "partial")!;
+  const partial = h.jobs().find((j) => j.targetMemoryId === "partial")!;
   const result = h.catalog.display(String(partial.payload.instanceId))!;
   expect(JSON.parse(result.title)).toEqual({ "zh-CN": "检查测试进度", "en-US": "Create reports" });
   expect(JSON.parse(result.description)["zh-CN"]).toBe(bilingual.displayDescription["zh-CN"]);
@@ -157,7 +168,9 @@ it("validates stale ready markers and discards a paid result when native fields 
   h.service.reconcileWorkerStartup();
   expect(h.jobs()).toHaveLength(1);
   h.infer.mockImplementationOnce(async () => {
-    h.sql.prepare("UPDATE memories SET info_json=json_patch(info_json,?) WHERE id='late'").run(JSON.stringify(bilingual));
+    h.sql
+      .prepare("UPDATE memories SET info_json=json_patch(info_json,?) WHERE id='late'")
+      .run(JSON.stringify(bilingual));
     return { ...bilingual, displayTitle: { ...bilingual.displayTitle, "zh-CN": "过期标题" } };
   });
   await h.auto();
@@ -165,6 +178,114 @@ it("validates stale ready markers and discards a paid result when native fields 
   expect(result.display_source).toBe("native");
   expect(JSON.parse(result.title)).toEqual(bilingual.displayTitle);
   expect(h.infer).toHaveBeenCalledOnce();
+});
+
+it("claims default instances in actual page order before all copies, including existing and missed jobs", async () => {
+  const h = harness();
+  const targets = h.seed(45);
+  h.enqueue("unrelated", "skill_trial_resolve");
+  h.seed(3, " other", "cursor");
+  h.service.archiveMemory(targets[0]!, { namespace });
+  const cards = [1, 2, 3].flatMap((page) => h.service.panelItems({ layer: "Skill", page }).items);
+  expect(cards).toHaveLength(45);
+  const primary = cards.map((x) => x.id);
+  const secondary = cards.flatMap((x) =>
+    (x.metadata?.choices as { record: string }[]).filter((c) => c.record !== x.id).map((c) => c.record)
+  );
+  expect(secondary).toHaveLength(3);
+  const expected = [...primary, ...secondary];
+  const ordered = () =>
+    h.sql
+      .prepare("SELECT target_memory_id FROM evolution_jobs WHERE job_type='skill_display' ORDER BY enqueue_seq")
+      .pluck()
+      .all();
+  expect(ordered()).toEqual(expected);
+  const saved = () =>
+    h.sql
+      .prepare(
+        `SELECT id,dedupe_key,first_queued_at,available_at,failure_count,attempts,
+    blocked_reason,payload_json FROM evolution_jobs WHERE job_type='skill_display' ORDER BY id`
+      )
+      .all();
+  const other = h.catalog.repos.runtime.getJob("unrelated")!.enqueueSeq;
+  // Restore a reversed legacy backlog alongside eight missing jobs.
+  h.sql
+    .prepare(
+      "DELETE FROM evolution_jobs WHERE target_memory_id IN (SELECT value FROM json_each(?)) AND job_type='skill_display'"
+    )
+    .run(JSON.stringify(primary.slice(0, 8)));
+  h.sql.exec("UPDATE evolution_jobs SET enqueue_seq=-enqueue_seq WHERE job_type='skill_display'");
+  const slots = h.sql
+    .prepare(
+      "SELECT id,-enqueue_seq AS seq FROM evolution_jobs WHERE job_type='skill_display' ORDER BY enqueue_seq"
+    )
+    .all() as { id: string; seq: number }[];
+  for (const [n, job] of slots.entries())
+    h.sql
+      .prepare("UPDATE evolution_jobs SET enqueue_seq=? WHERE id=?")
+      .run(slots[slots.length - 1 - n]!.seq, job.id);
+  const before = saved();
+  const revision = h.catalog.repos.runtime.scheduling.getSelectionRevision();
+  await h.service.reconcileWorkerStartupInBackground(new AbortController().signal);
+  expect(ordered()).toEqual(expected);
+  expect(saved()).toEqual(expect.arrayContaining(before));
+  expect(h.catalog.repos.runtime.getJob("unrelated")!.enqueueSeq).toBe(other);
+  expect(h.catalog.repos.runtime.scheduling.getSelectionRevision()).toBeGreaterThan(revision);
+  const still = saved();
+  for (const page of [3, 1, 2]) h.service.panelItems({ layer: "Skill", page });
+  h.service.panelItems({ layer: "Skill", q: "sample", sourceAgent: "cursor" });
+  h.service.reconcileWorkerStartup();
+  expect(saved()).toEqual(still);
+  expect(ordered()).toEqual(expected);
+  expect(h.infer).not.toHaveBeenCalled();
+  const actual: string[] = [];
+  const handlers = h.runner.deps.jobHandlers;
+  const process = handlers.processJob;
+  handlers.processJob = async (job) => {
+    if (job.jobType === "skill_display") actual.push(job.targetMemoryId!);
+    if (job.id !== "unrelated") return process(job);
+  };
+  await h.auto();
+  expect(actual).toEqual(expected);
+  expect(h.infer).toHaveBeenCalledTimes(48);
+}, 20000);
+
+it("leaves an in-flight lease and delayed deadline untouched when a newer card arrives", async () => {
+  const h = harness();
+  const ids = h.seed(4);
+  const hold = deferred(),
+    entered = deferred();
+  const seen: string[] = [];
+  const deadline = new Date(Date.now() + 60000).toISOString();
+  h.sql
+    .prepare("UPDATE evolution_jobs SET available_at=? WHERE job_type='skill_display' AND target_memory_id=?")
+    .run(deadline, ids[1]);
+  h.infer.mockImplementation(async (_op, data) => {
+    seen.push(String(data.name));
+    if (seen.length === 1) {
+      entered.resolve();
+      await hold.promise;
+    }
+    return bilingual;
+  });
+  const running = h.auto();
+  try {
+    await entered.promise;
+    const leased = h.jobs().find((job) => job.status === "leased")!;
+    generated(h, "new-first", { displayTitle: {}, displayDescription: {} }, leased.userId);
+    h.catalog.sync();
+    expect(h.service.panelItems({ layer: "Skill" }).items[0]?.id).toBe("new-first");
+    expect(h.catalog.repos.runtime.getJob(leased.id)).toEqual(leased);
+    expect(h.jobs().find((job) => job.targetMemoryId === ids[1])?.availableAt).toBe(deadline);
+  } finally {
+    hold.resolve();
+    await running;
+  }
+  expect(seen).toEqual(["synthetic-0", "new-first", "synthetic-2", "synthetic-3"]);
+  h.sql.exec("UPDATE evolution_jobs SET available_at=NULL WHERE job_type='skill_display' AND status='queued'");
+  await h.auto();
+  expect(seen.at(-1)).toBe("synthetic-1");
+  expect(h.ready()).toBe(5);
 });
 
 it.each([9, 17, 25, 162])(

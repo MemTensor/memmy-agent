@@ -1,4 +1,5 @@
 import { planSkillJobs, retireSkillJobs } from "./skill-jobs.js";
+import { orderSkillJobs, skillDefaultJoin, skillInstanceOrder } from "./skill-order.js";
 import { savedSkillLanguage, localizeGuide } from "../algorithm/skill-display.js";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
@@ -119,6 +120,7 @@ export class SkillCatalog {
     return this.repos.db;
   }
   recovered = false;
+  private orderChanged = false;
   private recorded = new Map<string, RecordedEntry>();
   private signatures = new Map<string, string>();
   constructor(
@@ -146,7 +148,10 @@ export class SkillCatalog {
   }
   private retire(id: string) {
     const instance = this.db.prepare("SELECT id FROM skill_instances WHERE current_id=?").pluck().get(id);
-    if (typeof instance === "string") retireSkillJobs(this.repos, instance);
+    if (typeof instance === "string") {
+      retireSkillJobs(this.repos, instance);
+      this.orderChanged = true;
+    }
   }
   private remove(id: string) {
     this.retire(id);
@@ -198,24 +203,24 @@ export class SkillCatalog {
     }
     while (this.sync({ limit: pageSize })) yield;
     this.repos.transaction(() => this.defaults());
-    cursor = "";
-    for (;;) {
-      const ids = this.db
-        .prepare(
-          `SELECT i.id FROM skill_instances i
+    // Take a lightweight ordered worklist after all groups have a default.
+    // Recheck each identity and its permissions in the individual batch.
+    const pending = this.db
+      .prepare(
+        `SELECT i.id FROM skill_instances i ${skillDefaultJoin}
         LEFT JOIN skill_display d ON d.instance_id=i.id
-        LEFT JOIN skill_guide_upgrade g ON g.instance_id=i.id
-        WHERE i.visible=1 AND i.id>? AND (d.instance_id IS NULL OR d.display_status!='ready'
-          OR d.due IS NOT NULL OR d.lease IS NOT NULL OR g.due IS NOT NULL)
-        ORDER BY i.id LIMIT ?`
-        )
-        .pluck()
-        .all(cursor, pageSize) as string[];
-      if (!ids.length) break;
+        LEFT JOIN skill_guide_upgrade u ON u.instance_id=i.id
+        WHERE i.visible=1 AND (d.instance_id IS NULL OR d.display_status!='ready'
+          OR d.due IS NOT NULL OR d.lease IS NOT NULL OR u.due IS NOT NULL)
+        ORDER BY ${skillInstanceOrder}`
+      )
+      .pluck()
+      .all() as string[];
+    for (let offset = 0; offset < pending.length; offset += pageSize) {
+      const ids = pending.slice(offset, offset + pageSize);
       this.repos.transaction(() => {
         for (const id of ids) this.reconcileJobs(id);
       });
-      cursor = ids[ids.length - 1]!;
       yield;
     }
     // Older producers occasionally marked incomplete rows as ready. Validate
@@ -228,12 +233,16 @@ export class SkillCatalog {
       const rows = ready.all(cursor, pageSize) as { id: string; title: string; description: string }[];
       if (!rows.length) break;
       const broken = rows.filter((r) => !completeDisplay(storedPresentation(r)));
-      if (broken.length) this.repos.transaction(() => {
-        for (const row of broken) this.reconcileJobs(row.id);
-      });
+      if (broken.length)
+        this.repos.transaction(() => {
+          for (const row of broken) this.reconcileJobs(row.id);
+        });
       cursor = rows[rows.length - 1]!.id;
       yield;
     }
+    // HTTP manual, scan and background admissions share the startup barrier.
+    // Include unclaimed jobs from the previous build before releasing it.
+    this.repos.transaction(() => orderSkillJobs(this.repos));
     this.recovered = true;
   }
   reconcileJobs(id: string) {
@@ -255,13 +264,9 @@ export class SkillCatalog {
   }
   private wakePending = false;
   private plan(item: Instance, display: Display, data: DisplayInput, row?: MemoryRow, editedNow = false) {
-    if (
-      !this.local ||
-      !planSkillJobs(this.repos, item, display, data, row, editedNow) ||
-      this.wakePending ||
-      !this.wakeWorker
-    )
-      return;
+    if (!this.local || !planSkillJobs(this.repos, item, display, data, row, editedNow)) return;
+    this.orderChanged = true;
+    if (this.wakePending || !this.wakeWorker) return;
     // Nested catalog transactions commit synchronously. Coalesce all notifications
     // from one producer before rearming the existing idle/continuous worker.
     this.wakePending = true;
@@ -317,8 +322,12 @@ export class SkillCatalog {
         );
       }
       if (recordings) this.syncRecordings(recordings);
-      if (!options.livePage) this.defaults();
+      if (!options.livePage) {
+        this.defaults();
+        if (this.local && !options.limit && this.orderChanged) orderSkillJobs(this.repos);
+      }
     });
+    this.orderChanged = false;
     if (recordings) {
       this.signatures = recordings.next;
       this.recorded = recordings.records;
@@ -449,6 +458,13 @@ export class SkillCatalog {
       permission_revision: (previous?.permission_revision ?? 0) + Number(!previous?.visible)
     };
     if (same && previous) item.updated_at = previous.updated_at;
+    if (
+      !previous?.visible ||
+      !same ||
+      previous.group_id !== item.group_id ||
+      previous.current_id !== item.current_id
+    )
+      this.orderChanged = true;
     this.db
       .prepare(
         `INSERT INTO skill_instances(id,owner,source,installation,current_id,group_id,name,status,visible,revision,
@@ -477,14 +493,20 @@ export class SkillCatalog {
     // A previously compared minor edit retains the last successful baseline.
     if (manual && same && previous?.visible) return;
     const retained = saved && (reusable || (same && !old?.display_source_hash)) ? saved : undefined;
-    const copy = manual ? saved : native ? data.native : retained
-      ? validPresentation(mergeDisplay(extractedDisplay(data), retained, data.native))
-      : extractedDisplay(data);
+    const copy = manual
+      ? saved
+      : native
+        ? data.native
+        : retained
+          ? validPresentation(mergeDisplay(extractedDisplay(data), retained, data.native))
+          : extractedDisplay(data);
     const ready = !manual && completeDisplay(copy);
     const status = ready ? "ready" : manual ? "compare" : "pending";
     const source = native ? "native" : manual || reusable ? old!.display_source : "rules";
-    const title = JSON.stringify(copy.displayTitle), description = JSON.stringify(copy.displayDescription);
-    const unchanged = old && old.title === title && old.description === description && old.display_source === source;
+    const title = JSON.stringify(copy.displayTitle),
+      description = JSON.stringify(copy.displayDescription);
+    const unchanged =
+      old && old.title === title && old.description === description && old.display_source === source;
     if (unchanged && same && previous?.visible && old.display_status === status && (!ready || reusable)) return;
     this.db
       .prepare(

@@ -59,6 +59,14 @@ export class QueueSchedulingStore {
     return selectionRevisions.get(this.db) ?? 0;
   }
 
+  /** Existing FIFO slots changed. Retire buffered candidates and wait sets,
+   * including scans held by another connection to this database. */
+  invalidateOrder(): void {
+    this.db.prepare(`UPDATE worker_deadline_revision SET revision=revision+1,
+      rescan_revision=rescan_revision+1 WHERE singleton=1`).run();
+    selectionRevisions.set(this.db, this.getSelectionRevision() + 1);
+  }
+
   isPendingCandidate(candidate: SchedulingCandidate): boolean {
     const table = candidate.queue === "main" ? "evolution_jobs" : "embedding_retry_queue";
     return !!cachedStatement(this.db, `SELECT 1 FROM ${table} WHERE id = ? AND enqueue_seq = ?
