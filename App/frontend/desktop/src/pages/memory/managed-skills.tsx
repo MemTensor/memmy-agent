@@ -25,6 +25,7 @@ import type { MemoryReferenceOpenRequest } from "./memory-reference-tags.js";
 import { toMemoryDetailErrorMessage } from "./memory-detail-error.js";
 import {
   Drawer,
+  LearningContext,
   SkillList,
   skillSources,
   sourceName,
@@ -44,6 +45,7 @@ const choice = z.object({
   updatedAt: z.string(),
   createdAt: z.string(),
   pending: z.boolean(),
+  retryVersion: z.string().optional(),
   setupIssue: z.enum(["failed", "credit_uncertain"]).optional(),
   fallbackLabel: z.string().optional(),
   displayTitle: pair,
@@ -64,13 +66,10 @@ const detail = group.extend({
 });
 const versions = z.array(z.object({ id: z.string(), time: z.string(), label: z.string().nullish() }));
 function display(x: z.infer<typeof choice>): Skill {
-  const fallback = (english: boolean) => {
-    const label = x.fallbackLabel;
-    if (label && !label.startsWith("· ")) return label;
-    return sourceName(x.source, english) + " " + (label || "· " + x.instance.slice(0, 4).toUpperCase());
-  };
-  const title = x.displayTitle,
-    description = x.displayDescription;
+  const readable = (value?: string) => (value && !/·\s*[0-9A-F]{4,64}\s*$/i.test(value) ? value : undefined);
+  const fallback = (english: boolean) => readable(x.fallbackLabel) || sourceName(x.source, english);
+  const title = { "zh-CN": readable(x.displayTitle["zh-CN"]), "en-US": readable(x.displayTitle["en-US"]) };
+  const description = x.displayDescription;
   return {
     ...x,
     state: x.status === "activated" ? "active" : x.status === "archived" ? "archived" : "candidate",
@@ -517,6 +516,72 @@ export function ManagedSkills({
       if (canRead()) setBusy(false);
     }
   }
+  const requests = useRef(new Map<string, string>());
+  const [inFlight, setInFlight] = useState<ReadonlyMap<string, string>>(new Map());
+  useLayoutEffect(() => {
+    setInFlight(new Map());
+    return () => requests.current.clear();
+  }, [client]);
+  async function retry(item: Skill) {
+    const { instance, retryVersion: version } = item;
+    if (!canRead() || !version || !client.retrySkillLearning || requests.current.has(instance)) return;
+    const operationId = crypto.randomUUID();
+    const input = { instance, version, operationId };
+    requests.current.set(instance, operationId);
+    setInFlight((old) => new Map(old).set(instance, version));
+    const valid = () => canRead() && requests.current.get(instance) === operationId;
+    try {
+      // A timeout can follow a successful submission. Only look up this receipt.
+      const lookup = () => client.retrySkillLearning!({ ...input, checkOnly: true });
+      const result = await client.retrySkillLearning(input).catch(lookup);
+      if (!valid() || result.status === "declined") return;
+      const { item: response } = await resource(instance, "access");
+      const next = readGroup(response.metadata).choices.find((x) => x.instance === instance);
+      if (!valid() || !next || next.record !== item.record || next.time !== item.time) return;
+      // Merge presentation only. A concurrent archive or a switch to another
+      // installation must not be rolled back by an older access response.
+      const merge = <T extends Skill>(x: T): T => {
+        if (
+          x.instance !== instance ||
+          x.record !== item.record ||
+          x.time !== item.time ||
+          x.retryVersion !== version
+        )
+          return x;
+        return {
+          ...x,
+          title: next.title,
+          description: next.description,
+          pending: next.pending,
+          setupIssue: next.setupIssue,
+          retryVersion: next.retryVersion
+        };
+      };
+      setList(
+        (old) =>
+          old && {
+            ...old,
+            records: old.records.map((r) =>
+              r.choices.some((x) => x.instance === instance)
+                ? { item: merge(r.item), choices: r.choices.map(merge) }
+                : r
+            )
+          }
+      );
+      setOpened((old) => old && { item: merge(old.item), choices: old.choices.map(merge) });
+    } catch {
+      // Keep the last confirmed state. Normal panel polling reconciles late receipts.
+    } finally {
+      if (requests.current.get(instance) === operationId) {
+        requests.current.delete(instance);
+        setInFlight((old) => {
+          const next = new Map(old);
+          next.delete(instance);
+          return next;
+        });
+      }
+    }
+  }
   const dialog = opened && current && (
     <div className="sk-frame" lang={language} style={!visible ? { display: "none" } : undefined}>
       <Drawer
@@ -562,40 +627,48 @@ export function ManagedSkills({
   const shell = panel.current?.closest(".sidebar-shell");
   return (
     <div className="sk-frame" ref={panel} lang={language}>
-      <SkillList
-        records={list?.records ?? []}
-        search={query}
-        filter={filter}
-        setSearch={(q) => {
-          listing.current?.abort();
-          setQuery(q);
-          requestedPage.current = 1;
-        }}
-        setFilter={(s) => {
-          listing.current?.abort();
-          setFilter(s);
-          requestedPage.current = 1;
-        }}
-        page={list?.page ?? 1}
-        changePage={(n, search) => {
-          const repeat = listing.current && n === requestedPage.current;
-          const action = search ? "search" : repeat ? "repeat" : firstChange.current ? "firstPageChange" : "page";
-          const click = new SkillPageTiming(action, list?.page ?? 1, n);
-          if (!search) firstChange.current = false;
-          requestedPage.current = n;
-          void submit(() => refresh(search ? "search" : undefined, click));
-        }}
-        open={(x) => void open(x.instance)}
-        picked={current}
-        refresh={() => refresh("refresh")}
-        retry={() => void refresh()}
-        available={available}
-        total={list?.total ?? 0}
-        error={error}
-        recovering={recovering}
-        loading={!list}
-      />
-      {shell && dialog ? createPortal(dialog, shell) : dialog}
+      <LearningContext.Provider value={{ inFlight, retry }}>
+        <SkillList
+          records={list?.records ?? []}
+          search={query}
+          filter={filter}
+          setSearch={(q) => {
+            listing.current?.abort();
+            setQuery(q);
+            requestedPage.current = 1;
+          }}
+          setFilter={(s) => {
+            listing.current?.abort();
+            setFilter(s);
+            requestedPage.current = 1;
+          }}
+          page={list?.page ?? 1}
+          changePage={(n, search) => {
+            const repeat = listing.current && n === requestedPage.current;
+            const action = search
+              ? "search"
+              : repeat
+                ? "repeat"
+                : firstChange.current
+                  ? "firstPageChange"
+                  : "page";
+            const click = new SkillPageTiming(action, list?.page ?? 1, n);
+            if (!search) firstChange.current = false;
+            requestedPage.current = n;
+            void submit(() => refresh(search ? "search" : undefined, click));
+          }}
+          open={(x) => void open(x.instance)}
+          picked={current}
+          refresh={() => refresh("refresh")}
+          retry={() => void refresh()}
+          available={available}
+          total={list?.total ?? 0}
+          error={error}
+          recovering={recovering}
+          loading={!list}
+        />
+        {shell && dialog ? createPortal(dialog, shell) : dialog}
+      </LearningContext.Provider>
     </div>
   );
 }

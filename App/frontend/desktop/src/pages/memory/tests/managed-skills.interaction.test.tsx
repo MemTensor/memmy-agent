@@ -300,17 +300,18 @@ it("shows one source icon but allows opening each copy of a same-agent skill", a
 });
 
 it.each([
-  ["failed", "展示信息补全失败", "Skill details unavailable", "Clash Verge Rev"],
-  ["credit_uncertain", "接入待核实", "Setup pending verification", "· 7F3A"]
+  ["failed", "Clash Verge Rev", "Clash Verge Rev"],
+  ["credit_uncertain", "· 7F3A", "Memmy 自动总结"]
 ])(
   "shows a stable label and a localized terminal notice instead of a spinner for %s",
-  async (setupIssue, zh, en, label) => {
+  async (setupIssue, label, shown) => {
     const option = {
       ...make("memmy"),
       name: "long_unreadable_private_skill_identifier",
       displayTitle: {},
       displayDescription: {},
       setupIssue,
+      retryVersion: "a".repeat(64),
       fallbackLabel: label
     };
     const item = {
@@ -325,13 +326,139 @@ it.each([
     await click(".sk-open");
     for (const selector of [".sk-card", ".sk-detail"]) {
       const node = container.querySelector(selector)!;
-      expect(node.textContent).toContain(label);
-      expect(node.textContent).toContain(zh);
+      expect(node.textContent).toContain(shown);
+      expect(node.textContent).not.toContain("7F3A");
+      expect(node.textContent).toContain("学习未完成");
       expect(node.textContent).toContain("暂无描述");
-      expect(node.querySelector(".sk-pending svg")).toBeNull();
+      expect(node.querySelector(".sk-retry:not([disabled]) svg")).not.toBeNull();
     }
     await draw("en-US");
-    expect(container.textContent).toContain(en);
+    expect(container.textContent).toContain("Learning incomplete");
     expect(container.textContent).toContain("No description");
   }
 );
+
+it("shares retry progress, preserves archived state and never opens the drawer on a retry click", async () => {
+  const version = "a".repeat(64);
+  const option = {
+    ...make("memmy"),
+    status: "archived",
+    setupIssue: "failed" as string | undefined,
+    retryVersion: version
+  };
+  const item = {
+    ...skillPanelDetailFixture.item,
+    id: option.record,
+    metadata: { instance: option.instance, choices: [option] }
+  };
+  let finish!: () => void;
+  const submit = vi.fn(async () => {
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    return { status: "accepted" as const };
+  });
+  const list = vi.fn(async () => panelItemsOutput([item]));
+  const { container, click, draw } = await render(false, {
+    listPanelItems: list,
+    retrySkillLearning: submit,
+    getPanelMemory: async () => ({ ...skillPanelDetailFixture, item })
+  });
+  const card = container.querySelector(".sk-card");
+  await click(".sk-card .sk-retry");
+  expect(container.querySelector(".sk-detail")).toBeNull();
+  expect(container.textContent).toContain("技能学习中");
+  await click(".sk-open");
+  await draw("en-US");
+  expect(container.querySelectorAll('.sk-retry:disabled[aria-busy="true"]')).toHaveLength(2);
+  expect(container.querySelector(".sk-detail")?.textContent).toContain("Learning in progress");
+  await click(".sk-detail .sk-retry");
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenCalledWith({ instance: "memmy", version, operationId: expect.any(String) });
+  const frame = container.querySelector<HTMLDivElement>(".memory-drawer__body")!;
+  const text = frame.querySelector<HTMLElement>(".sk-text")!;
+  frame.scrollTop = 260;
+  text.getBoundingClientRect = () => ({
+    top: (container.querySelector("#sk-title")?.textContent === "Save Issues" ? 184 : 164) - frame.scrollTop
+  }) as DOMRect;
+  const position = text.getBoundingClientRect().top;
+  option.setupIssue = undefined;
+  option.displayTitle["en-US"] = "Save Issues";
+  await act(async () => finish());
+  expect(text.getBoundingClientRect().top).toBe(position);
+  expect(container.querySelector(".sk-card")).toBe(card);
+  expect(container.querySelector(".sk-pending, .sk-sep")).toBeNull();
+  for (const selector of [".sk-card", ".sk-detail"]) {
+    expect(container.querySelector(selector)?.textContent).toContain("Save Issues");
+    expect(container.querySelector(selector)?.textContent).toContain("Disabled");
+  }
+  expect(list).toHaveBeenCalledOnce();
+});
+
+it("looks up a lost receipt without a second submission, and allows another user action after denial", async () => {
+  const option = { ...make("codex"), setupIssue: "credit_uncertain", retryVersion: "a".repeat(64) };
+  const item = {
+    ...skillPanelDetailFixture.item,
+    id: option.record,
+    metadata: { instance: option.instance, choices: [option] }
+  };
+  const submit = vi
+    .fn<NonNullable<MemoryRuntimeClient["retrySkillLearning"]>>()
+    .mockRejectedValueOnce(new Error("lost response"))
+    .mockResolvedValue({ status: "declined" });
+  const { container, click } = await render(false, {
+    listPanelItems: async () => panelItemsOutput([item]),
+    retrySkillLearning: submit,
+    getPanelMemory: async () => ({ ...skillPanelDetailFixture, item })
+  });
+  await click(".sk-open");
+  await click(".sk-detail .sk-retry");
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit.mock.calls[1]![0]).toEqual({ ...submit.mock.calls[0]![0], checkOnly: true });
+  expect(container.querySelectorAll(".sk-retry:not([disabled])")).toHaveLength(2);
+  expect(container.textContent).not.toContain("lost response");
+  await click(".sk-detail .sk-retry");
+  expect(submit.mock.calls[2]![0].operationId).not.toBe(submit.mock.calls[0]![0].operationId);
+});
+
+it("only retries the selected installation and leaves the reader on a different source after a late reply", async () => {
+  const selected = {
+    ...make("codex"),
+    setupIssue: "credit_uncertain" as string | undefined,
+    retryVersion: "b".repeat(64)
+  };
+  const primary = make("teach-mode");
+  primary.displayTitle["zh-CN"] = "录制验收流程";
+  const item = (instance: string) => ({
+    ...skillPanelDetailFixture.item,
+    id: "record-" + instance,
+    metadata: { instance, choices: [primary, selected] },
+    body: "current " + instance
+  });
+  let finish!: () => void;
+  const submit = vi.fn(async () => {
+    await new Promise<void>((resolve) => { finish = resolve; });
+    return { status: "accepted" as const };
+  });
+  const { container, click } = await render(false, {
+    listPanelItems: async () => panelItemsOutput([item(primary.instance)]),
+    retrySkillLearning: submit,
+    getPanelMemory: async (key) => ({ ...skillPanelDetailFixture, item: item(key.split(":")[1]!) })
+  });
+  await click(".sk-open");
+  await click(".sk-source[aria-pressed=false]");
+  await click(".sk-detail .sk-retry");
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ instance: selected.instance }));
+  expect(container.querySelector(".sk-card .sk-retry")).toBeNull();
+  await click(".sk-source[aria-pressed=false]");
+  const scroll = container.querySelector<HTMLDivElement>(".memory-drawer__body")!;
+  scroll.scrollTop = 115;
+  selected.setupIssue = undefined;
+  selected.displayTitle["zh-CN"] = "生成验收说明";
+  await act(async () => finish());
+  expect(container.querySelector(".sk-detail")?.textContent).toContain("current teach-mode");
+  expect(container.querySelector(".sk-detail")?.textContent).not.toContain("生成验收说明");
+  expect(container.querySelector(".sk-card")?.textContent).toContain("录制验收流程");
+  expect(scroll.scrollTop).toBe(115);
+  expect(submit).toHaveBeenCalledTimes(1);
+});

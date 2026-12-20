@@ -260,11 +260,59 @@
 }
 .sk-pending {
   font-size: 11px;
+  line-height: 16px;
   color: var(--sk-muted);
-  gap: 5px;
+  gap: 4px;
+  white-space: nowrap;
 }
-.sk-page-recovery svg,
-.sk-pending svg {
+/* Size both states to the longer label. Keep the text start and retry target fixed. */
+.sk-pending [role="status"] {
+  display: inline-block;
+  text-align: left;
+}
+.sk-pending [role="status"]::after {
+  display: block;
+  content: attr(data-reserve);
+  height: 0;
+  visibility: hidden;
+  overflow: hidden;
+}
+.sk-pending .sk-retry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  z-index: 1;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin: -3px -4px -3px -2px;
+  background: none;
+  border: 0;
+  border-radius: 5px;
+  color: inherit;
+  padding: 0;
+  transition: color var(--duration-fast);
+}
+.sk-pending .sk-retry:is(:hover, :focus-visible):enabled {
+  color: var(--color-action-sky-hover);
+}
+.sk-pending .sk-retry:disabled {
+  opacity: 1;
+}
+.sk-pending .sk-retry[aria-busy="true"] svg {
+  animation: memory-refresh-spin 800ms linear infinite;
+}
+.sk-pending .sk-retry[aria-busy="true"] {
+  cursor: wait;
+}
+.sk-pending .sk-retry[aria-busy="false"]:disabled {
+  opacity: 0.55;
+}
+.sk-page .memory-card__meta time {
+  white-space: nowrap;
+}
+.sk-page-recovery svg {
   animation: memory-refresh-spin 1.5s linear infinite;
 }
 .sk-empty {

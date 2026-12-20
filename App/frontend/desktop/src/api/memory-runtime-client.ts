@@ -12,6 +12,7 @@ import {
   AddMemoryInputSchema,
   AddMemoryOutputSchema,
   DeleteMemoryOutputSchema,
+  SkillLearningOutputSchema, type SkillLearningInput, type SkillLearningOutput,
   SkillArchiveStateOutputSchema,
   DeletePanelTaskOutputSchema,
   GetMemoryOutputSchema,
@@ -87,6 +88,7 @@ export const MEMORY_RUNTIME_ENDPOINTS = [
   "PATCH /api/v1/evidence/skills/:id",
   "POST /api/v1/memory/processing/status",
   "POST /api/v1/memory/:id/processing/retry",
+  "POST /api/v1/skills/learning/retry",
   "GET /api/v1/memory/:id",
   "DELETE /api/v1/memory/:id",
   "GET /api/v1/memory/recalls/:queryId",
@@ -135,6 +137,7 @@ export interface MemoryRuntimeClient {
   deleteMemory(id: string): Promise<DeleteMemoryOutput>;
   approveObservedSkill?(id: string): Promise<{ id: string; status: "activated"; serverTime: string }>;
   manageRecordedSkill?(id: string, action: "archive" | "reactivate" | "delete"): Promise<void>;
+  retrySkillLearning?(input: SkillLearningInput): Promise<SkillLearningOutput>;
   archiveSkill?(id: string): Promise<SkillArchiveState>;
   reactivateSkill?(id: string): Promise<SkillArchiveState>;
   updateObservedSkill?(id: string, input: { body: string; expectedVersion: number }): Promise<{ id: string; status: "activated"; version: number; serverTime: string }>;
@@ -273,6 +276,16 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
       await requestJson({config,path: "/api/v1/panel/recorded-skills/" + encodeURIComponent(id),
         schema: z.object({ok:z.literal(true)}), body:{action}});
       if (action === "delete") invalidatePanel();
+    },
+
+    async retrySkillLearning(input) {
+      return requestJson({
+        config,
+        path: "/api/v1/skills/learning/retry",
+        schema: SkillLearningOutputSchema,
+        body: input,
+        init: { signal: AbortSignal.timeout(8000) }
+      });
     },
 
     async archiveSkill(id) {

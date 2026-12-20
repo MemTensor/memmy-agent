@@ -60,7 +60,7 @@ describe("memory runtime client", () => {
   });
 
   it("declares the memory runtime endpoints exposed under /api/v1", () => {
-    expect(MEMORY_RUNTIME_ENDPOINTS).toHaveLength(28);
+    expect(MEMORY_RUNTIME_ENDPOINTS).toHaveLength(29);
     expect(MEMORY_RUNTIME_ENDPOINTS).toEqual([
       "GET /api/v1/health",
       "POST /api/v1/admin/reload-config",
@@ -74,6 +74,7 @@ describe("memory runtime client", () => {
       "PATCH /api/v1/evidence/skills/:id",
       "POST /api/v1/memory/processing/status",
       "POST /api/v1/memory/:id/processing/retry",
+      "POST /api/v1/skills/learning/retry",
       "GET /api/v1/memory/:id",
       "DELETE /api/v1/memory/:id",
       "GET /api/v1/memory/recalls/:queryId",

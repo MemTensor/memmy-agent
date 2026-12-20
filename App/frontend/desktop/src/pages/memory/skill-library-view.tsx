@@ -1,5 +1,16 @@
 import { formatMessage, messageCatalogs, type MessageKey, type MessageValues } from "../../i18n/messages.js";
-import { Component, createRef, memo, useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  Component,
+  createContext,
+  useContext,
+  createRef,
+  memo,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject
+} from "react";
 import {
   Check,
   ChevronRight,
@@ -22,7 +33,7 @@ import { MemoryPagination } from "./memory-pagination.js";
 import { MemoryStateBox } from "./memory-state-box.js";
 import { MemoryDrawerDeleteAction } from "./memory-delete-action.js";
 import { MemoryMarkdown } from "./memory-markdown.js";
-import { Wand2, Search, X } from "./memory-prototype-icons.js";
+import { Wand2, Search, X, RefreshCw } from "./memory-prototype-icons.js";
 
 export interface Skill {
   instance: string;
@@ -35,6 +46,7 @@ export interface Skill {
   time: string;
   created: string;
   pending: boolean;
+  retryVersion?: string;
   setupIssue?: "failed" | "credit_uncertain";
   version?: string | null;
 }
@@ -197,18 +209,42 @@ function State({ item, choices = [] }: { item: Skill; choices?: Skill[] }) {
     </span>
   );
 }
-function Setup({ issue }: { issue?: Skill["setupIssue"] }) {
+export const LearningContext = createContext<{
+  inFlight: ReadonlyMap<string, string>;
+  retry: (item: Skill) => void;
+} | null>(null);
+
+function Learning({ item, revoked = false }: { item: Skill; revoked?: boolean }) {
   const { t } = useTranslation();
+  const l = useLocale();
+  const learning = useContext(LearningContext);
+  const busy =
+    item.pending || (!!item.retryVersion && learning?.inFlight.get(item.instance) === item.retryVersion);
+  const state = t(busy ? "memory.skills.learning" : "memory.skills.incomplete");
   return (
-    <span className="sk-pending">
-      {!issue && <LoaderCircle size={12} />}
-      {t(
-        issue === "credit_uncertain"
-          ? "memory.skills.setupVerification"
-          : issue === "failed"
-            ? "memory.skills.setupFailed"
-            : "memory.skills.settingUp"
-      )}
+    <span className="sk-pending" data-phase={busy ? "learning" : "incomplete"}>
+      <span
+        role="status"
+        data-reserve={t(busy ? "memory.skills.incomplete" : "memory.skills.learning")}
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {state}
+      </span>
+      <button
+        type="button"
+        className="sk-retry"
+        disabled={busy || revoked || !item.retryVersion || !learning}
+        aria-busy={busy}
+        aria-label={busy ? state : t("memory.skills.retryLearning") + " · " + item.title[l]}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!busy && !revoked) learning?.retry(item);
+        }}
+      >
+        <RefreshCw size={13} aria-hidden="true" />
+      </button>
     </span>
   );
 }
@@ -258,7 +294,7 @@ const Card = memo(function Card({
           </div>
           {(item.pending || item.setupIssue) && (
             <>
-              <Setup issue={item.setupIssue} />
+              <Learning item={item} />
               <i className="sk-sep" />
             </>
           )}
@@ -732,6 +768,35 @@ function MoreInfo({ current, expanded, onExpand, revoked, bodyRef }: Fold & Scro
   );
 }
 
+type ReadingPosition = { node: Element; top: number };
+type DrawerBodyProps = {
+  bodyRef: RefObject<HTMLDivElement | null>;
+  item: Detail;
+  children: React.ReactNode;
+};
+
+// The fixed header can gain a line when a missing purpose arrives. Preserve the
+// position of the text on screen, including when the trigger section disappears.
+class DrawerBody extends Component<DrawerBodyProps, object, ReadingPosition | null> {
+  getSnapshotBeforeUpdate(previous: DrawerBodyProps): ReadingPosition | null {
+    const { bodyRef, item } = this.props;
+    const frame = bodyRef.current;
+    if (!frame?.scrollTop || previous.item === item || previous.item.instance !== item.instance ||
+        previous.item.record !== item.record || previous.item.body !== item.body) return null;
+    const node = frame.querySelector(".sk-text");
+    return node && { node, top: node.getBoundingClientRect().top };
+  }
+  componentDidUpdate(_previous: DrawerBodyProps, _state: object, snapshot?: ReadingPosition | null) {
+    const frame = this.props.bodyRef.current;
+    if (frame && snapshot && frame.contains(snapshot.node)) {
+      frame.scrollTop += snapshot.node.getBoundingClientRect().top - snapshot.top;
+    }
+  }
+  render() {
+    return <div ref={this.props.bodyRef} className="memory-drawer__body">{this.props.children}</div>;
+  }
+}
+
 export function Drawer({
   current,
   choices,
@@ -781,7 +846,7 @@ export function Drawer({
                 {x.title[l]}
               </h4>
               <State item={x} />
-              {(x.pending || x.setupIssue) && <Setup issue={x.setupIssue} />}
+              {(x.pending || x.setupIssue) && <Learning item={x} revoked={revoked} />}
             </div>
             <p>{x.description[l]}</p>
           </div>
@@ -795,7 +860,7 @@ export function Drawer({
             <X size={16} />
           </button>
         </header>
-        <div ref={body} className="memory-drawer__body">
+        <DrawerBody bodyRef={body} item={x}>
           {x.when && x.when !== x.description[l] && (
             <div className="sk-when">
               <span className="sk-key">{copyText(l, "memory.skills.library.when")}</span>
@@ -876,7 +941,7 @@ export function Drawer({
             />
             <MoreInfo current={x} revoked={revoked} expanded={more} onExpand={onMore} bodyRef={body} />
           </div>
-        </div>
+        </DrawerBody>
         <div className="sk-actions" inert={revoked || editing || busy} aria-disabled={revoked || editing || busy}>
           <MemoryDrawerDeleteAction
             key={x.instance + x.state}
