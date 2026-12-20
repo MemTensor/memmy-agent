@@ -14,6 +14,7 @@ import {
   OkResponseSchema,
   AddMemoryOutputSchema,
   AgentSkillReconcileOutputSchema,
+  SkillLearningOutputSchema,
   SkillArchiveStateOutputSchema,
   ApiErrorBodySchema,
   CloseSessionOutputSchema,
@@ -306,6 +307,10 @@ export function createHttpMemoryClient(
         context,
         ...(input.connectionState !== undefined || input.disconnected === true ? { maxRetries: 0 } : {})
       });
+    },
+
+    async retrySkillLearning(input, context) {
+      return request("POST", "retrySkillLearning", SkillLearningOutputSchema, { body: input, context, maxRetries: 0 });
     },
 
     async archiveSkill(skillId, context) {

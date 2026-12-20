@@ -1,3 +1,5 @@
+import { retryVersion } from "../../storage/skill-jobs.js";
+import { withdrawnIds } from "../../storage/skill-permissions.js";
 import { timePanelStage } from "../panel/skill-timing.js";
 import type Database from "better-sqlite3";
 import { isConnectionSkill } from "@memmy/agent-source-core";
@@ -8,7 +10,7 @@ import {
   type Display,
   type SkillCatalog
 } from "../../storage/skill-catalog.js";
-import { displayRuleVersion } from "../../algorithm/skill-presentation.js";
+import { displayRuleVersion, externalDisplayRule, legacyLabel } from "../../algorithm/skill-presentation.js";
 import { importedSkillSourceState } from "../../storage/imported-skill.js";
 import { skillCardOrder, skillSourceOrder } from "../../storage/skill-order.js";
 import { MemoryServiceError } from "../../utils/error.js";
@@ -25,9 +27,15 @@ type Row = Instance & Display;
 const select = `FROM skill_instances i JOIN skill_display d ON i.id=d.instance_id
   JOIN skill_defaults g ON i.group_id=g.group_id WHERE i.visible=1
     AND NOT EXISTS(SELECT 1 FROM skill_dirty WHERE id=i.current_id)`;
-function match(input: Filter) {
+const validRule = "(d.work_rule=" + externalDisplayRule + " OR (d.work_rule=" + displayRuleVersion + " AND d.rule_version=" + displayRuleVersion + "))";
+function match(db: Database.Database, input: Filter) {
   const params: string[] = [];
   let where = "";
+  const hidden = withdrawnIds(db);
+  if (hidden.length) {
+    where += " AND i.id NOT IN (SELECT value FROM json_each(?))";
+    params.push(JSON.stringify(hidden));
+  }
   if (input.namespace?.userId) {
     where += " AND i.owner=?";
     params.push(input.namespace.userId);
@@ -46,16 +54,16 @@ function match(input: Filter) {
     params.push(input.status);
   }
   if (input.q?.trim()) {
-    where += ` AND (instr(lower(i.name),?)>0 OR instr(lower(coalesce(json_extract(d.title,'$."zh-CN"'),'')),?)>0
+    where += ` AND (instr(lower(i.name),?)>0 OR (${validRule} AND (instr(lower(coalesce(json_extract(d.title,'$."zh-CN"'),'')),?)>0
       OR instr(lower(coalesce(json_extract(d.title,'$."en-US"'),'')),?)>0
-      OR (d.rule_version=${displayRuleVersion} AND instr(lower(coalesce(json_extract(d.description,'$."zh-CN"'),'') || ' ' || coalesce(json_extract(d.description,'$."en-US"'),'')),?)>0))`;
+      OR instr(lower(coalesce(json_extract(d.description,'$."zh-CN"'),'') || ' ' || coalesce(json_extract(d.description,'$."en-US"'),'')),?)>0)))`;
     params.push(...Array<string>(4).fill(input.q.trim().toLowerCase()));
   }
   return { params, where };
 }
 
 export function skillMembers(db: Database.Database, input: Filter, groups?: string[]) {
-  const { params, where } = match(input);
+  const { params, where } = match(db, input);
   const subset = groups ? " AND i.group_id IN (SELECT value FROM json_each(?))" : "";
   if (groups) params.push(JSON.stringify(groups));
   return timePanelStage("members", () => db
@@ -111,7 +119,7 @@ export function skillPanelDelta(db: Database.Database, since: number, input: Fil
   return { revision, rebuild: rebuild || !!matching?.size, pages };
 }
 export function skillCount(db: Database.Database, input: Filter) {
-  const { params, where } = match(input);
+  const { params, where } = match(db, input);
   return Number(
     db
       .prepare("SELECT count(DISTINCT i.group_id) " + select + where)
@@ -120,7 +128,7 @@ export function skillCount(db: Database.Database, input: Filter) {
   );
 }
 function choices(db: Database.Database, ids: string[], filter: Filter) {
-  const { params, where } = match(filter);
+  const { params, where } = match(db, filter);
   return db
     .prepare(
       `SELECT i.*,d.* ${select} ${where}
@@ -132,8 +140,13 @@ function choices(db: Database.Database, ids: string[], filter: Filter) {
 function visibleCopy(row: Row) {
   const copy = displayFromRow(row);
   // While startup is checking the previous rule, never publish an unchecked purpose.
-  if (row.rule_version !== displayRuleVersion) copy.displayDescription = {};
+  if (row.work_rule !== externalDisplayRule &&
+      (row.work_rule !== displayRuleVersion || row.rule_version !== displayRuleVersion))
+    return { displayTitle: {}, displayDescription: {} } as typeof copy;
   return copy;
+}
+function fallback(row: Row) {
+  return row.fallback_label && !legacyLabel.test(row.fallback_label) ? row.fallback_label : undefined;
 }
 function option(row: Row) {
   return {
@@ -145,9 +158,11 @@ function option(row: Row) {
     updatedAt: row.updated_at,
     createdAt: row.created_at,
     version: row.source_version,
-    pending: row.display_status === "pending",
+    pending: row.display_status === "pending" || row.display_status === "compare" ||
+      (!row.work_rule && row.display_status === "ready"),
+    retryVersion: row.failure_id ? retryVersion(row, row) : undefined,
     setupIssue: ["failed", "credit_uncertain"].includes(row.display_status) ? row.display_status : undefined,
-    fallbackLabel: row.fallback_label ?? undefined,
+    fallbackLabel: fallback(row),
     ...visibleCopy(row)
   };
 }
@@ -158,7 +173,7 @@ function summary(row: Row) {
     kind: "skill" as const,
     memoryLayer: "Skill" as const,
     status: row.status,
-    title: copy.displayTitle["zh-CN"] || copy.displayTitle["en-US"] || row.fallback_label || row.source,
+    title: copy.displayTitle["zh-CN"] || copy.displayTitle["en-US"] || fallback(row) || row.source,
     summary: copy.displayDescription["zh-CN"] || copy.displayDescription["en-US"] || "",
     tags: [],
     createdAt: row.created_at,
@@ -169,7 +184,7 @@ function summary(row: Row) {
 export function skillPage(db: Database.Database, ids: string[], input: Filter): PanelMemoryListItem[] {
   if (!ids.length) return [];
   const rows = timePanelStage("pageQuery", () => choices(db, ids, input));
-  const scope = match({ namespace: input.namespace });
+  const scope = match(db, { namespace: input.namespace });
   const availableSources = timePanelStage("pageQuery", () => db
     .prepare("SELECT DISTINCT i.source " + select + scope.where)
     .pluck()

@@ -1,4 +1,5 @@
 import { parseSkillFrontmatter, recordedHash } from "@memmy/agent-source-core";
+import { isImportedSkill } from "../storage/imported-skill.js";
 import { isRecord } from "../utils/json.js";
 import type { MemoryRow } from "../types.js";
 
@@ -13,8 +14,8 @@ export type DisplayInput = {
   description: string;
   triggerContext: string;
   body: string;
-  /** Only external purpose prose can be promoted. The other fields remain model context. */
-  purposeCandidates: string[];
+  /** Only a verified imported memory is external. Recorded skills use an owned file. */
+  imported: boolean;
   retrieval: string[];
   heading: string;
   native: Presentation;
@@ -59,6 +60,9 @@ export function cleanTitle(value: unknown, locale: Locale) {
   return title;
 }
 export const displayRuleVersion = 1;
+export const externalDisplayRule = 2;
+export const correctionVersion = 1;
+export const legacyLabel = /(?:^|\s)·\s*[0-9a-f]{4,64}$/iu;
 export type DisplayIssue = {
   field: keyof Presentation;
   locale: Locale;
@@ -93,7 +97,12 @@ function issue(
   if (raw === undefined || raw === null) return "missing";
   if (typeof raw !== "string") return "type";
   if (!value) return "empty";
-  if (placeholders.test(value)) return "placeholder";
+  if (
+    legacyLabel.test(value) ||
+    /^(?:技能学习中|学习未完成|learning in progress|learning incomplete)$/iu.test(value) ||
+    placeholders.test(value)
+  )
+    return "placeholder";
   if (/…|\.{3}/u.test(value)) return "truncated";
   if (/[\r\n]|^\s*(?:[-*>]\s|\d+[.)、])|(?:^|\s)1[.)、].+2[.)、]/u.test(value)) return "format";
   if (Array.from(value).length > (title ? (locale === "zh-CN" ? 24 : 48) : 600)) return "length";
@@ -101,6 +110,20 @@ function issue(
     locale === "zh-CN"
       ? !/\p{Script=Han}/u.test(value)
       : /\p{Script=Han}/u.test(value) || !/[a-z]/iu.test(value)
+  )
+    return "language";
+  if (
+    !title &&
+    /^(?:adapted|ported|forked|translated|copied|derived) (?:from|by)\b|^(?:由.+)?(?:移植自|改编自|翻译自|源自)|^copyright\b/iu.test(
+      value
+    )
+  )
+    return "format";
+  if (
+    !title &&
+    locale === "zh-CN" &&
+    /^[^\p{Script=Han}]+[（(][^()（）]*\p{Script=Han}[^()（）]*[)）][.。]?$/u.test(value) &&
+    /[a-z]{3,} .*[a-z]{3,}/i.test(value)
   )
     return "language";
   if (examples.test(value)) return "examples";
@@ -166,7 +189,8 @@ export function displayInput(body: string, memory?: MemoryRow): DisplayInput {
   const procedure = fields(skill.procedure_json);
   const original = parseSkillFrontmatter(body).data;
   const edited = fields(internal.external_evidence_candidate).human_modified === true;
-  const external = !memory || internal.read_only === true;
+  const imported = !!memory && isImportedSkill(memory);
+  const external = !memory || imported;
   const prose = body
     .replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\n---[ \t]*(?:\r?\n|$)/u, "")
     .replace(/^\s*(\x60{3,}|~{3,})[^\n]*\n[\s\S]*?^\s*\1\s*$/gmu, "")
@@ -188,33 +212,26 @@ export function displayInput(body: string, memory?: MemoryRow): DisplayInput {
     first
   );
   const triggerContext = text(procedure.triggerContext, procedure.trigger_context, original.triggerContext);
-  // Keep hash and edit comparison inputs identical across presentation rule upgrades.
-  const firstParagraph = prose
-    .split(/\r?\n\s*\r?\n/u)
-    .map((block) => block.replace(/^#+[^\n]*(?:\n|$)/gmu, "").trim())
-    .find((block) => block && !/^(?:---|[-*]\s|>|\d+[.)]|[|])/u.test(block));
-  // Importers also copy the file's description to retrievalBlurb. Its independent
-  // frontmatter provenance survives that copy, subject to the same prose checks.
   const originalPurposes = external
     ? [original.description, internal.skill_description].map((v) => text(v)).filter(Boolean)
     : [];
-  const purposeCandidates = external && firstParagraph ? [...originalPurposes, firstParagraph] : originalPurposes;
   const retrieval = [procedure.retrievalBlurb, procedure.retrieval_blurb, triggerContext]
     .map((v) => text(v))
     .filter((ref) => !!ref && !originalPurposes.some((purpose) => sameText(purpose, ref)));
-  const native = edited
-    ? validPresentation({})
-    : mergeDisplay(
-        ...[
-          original,
-          fields(original.metadata),
-          fields(fields(original.metadata).memmy),
-          procedure,
-          skill,
-          internal,
-          info
-        ].map(validPresentation)
-      );
+  const native =
+    edited || imported
+      ? validPresentation({})
+      : mergeDisplay(
+          ...[
+            original,
+            fields(original.metadata),
+            fields(fields(original.metadata).memmy),
+            procedure,
+            skill,
+            internal,
+            info
+          ].map(validPresentation)
+        );
   const effective = prose.replace(
     /^#{2,}\s*(?:When to use|Procedure|Parameters|Preconditions|Examples|Tools used|Decision guidance|适用场景|操作步骤|参数说明|前置条件|使用示例|使用工具|操作建议)\s*$/gimu,
     ""
@@ -238,7 +255,7 @@ export function displayInput(body: string, memory?: MemoryRow): DisplayInput {
     title,
     description,
     triggerContext,
-    purposeCandidates,
+    imported,
     retrieval,
     heading: heading ?? "",
     native,
@@ -256,6 +273,7 @@ function readableName(name: string) {
 }
 
 export function extractedDisplay(input: DisplayInput) {
+  if (input.imported) return validPresentation({});
   const displayTitle: Pair = {},
     displayDescription: Pair = {};
   for (const locale of locales) {
@@ -263,16 +281,6 @@ export function extractedDisplay(input: DisplayInput) {
       const candidate = cleanTitle(raw, locale);
       if (candidate && candidate !== input.description && !issue(raw, candidate, locale, true)) {
         displayTitle[locale] = candidate;
-        break;
-      }
-    }
-    for (const candidate of input.purposeCandidates) {
-      if (
-        candidate !== displayTitle[locale] &&
-        !issue(candidate, candidate, locale, false) &&
-        !input.retrieval.some((ref) => sameText(candidate, ref))
-      ) {
-        displayDescription[locale] = candidate;
         break;
       }
     }

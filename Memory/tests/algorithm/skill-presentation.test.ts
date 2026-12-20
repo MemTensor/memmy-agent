@@ -85,7 +85,7 @@ it("matches exact Unicode Levenshtein thresholds on 10,000 reproducible cases", 
   }
 });
 
-it("promotes only clean external prose, without publishing a trigger or placeholder", () => {
+it("uses external prose as input only, without publishing a trigger or placeholder", () => {
   for (const bad of [
     "Use this skill when creating reports.",
     "常见查询包括写报告。",
@@ -105,7 +105,7 @@ it("promotes only clean external prose, without publishing a trigger or placehol
   const data = displayInput(
     "---\nname: reports\ndescription: Use this skill when running tasks.\n---\n# Report\n\n" + purpose
   );
-  expect(extractedDisplay(data).displayDescription).toEqual({ "zh-CN": purpose });
+  expect(extractedDisplay(data).displayDescription).toEqual({});
   expect(extractedDisplay(displayInput("# Overview")).displayDescription).toEqual({});
 });
 

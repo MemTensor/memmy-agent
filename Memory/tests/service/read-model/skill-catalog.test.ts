@@ -144,17 +144,14 @@ it("does not overwrite new display data when V1 finishes after V2, and reads onl
   expect(await run()).toBe("generated");
   finish({ ...bilingual, displayTitle: { ...bilingual.displayTitle, "zh-CN": "过期的旧标题" } });
   expect(await pending).toBe("stale");
-  expect(displayFromRow(catalog.display(instance)!)).toEqual({
-    displayTitle: { ...bilingual.displayTitle, "en-US": "report" },
-    displayDescription: { ...bilingual.displayDescription, "en-US": "Rewritten version." }
-  });
+  expect(displayFromRow(catalog.display(instance)!)).toEqual(bilingual);
   expect(read(instance).body).toContain("Rewritten");
   const history = read(instance, "history");
   expect(history.body).toBe("");
   expect(history.metadata.history).toMatchObject([{ id: old }]);
   expect(read(instance, "version:" + old).body).toContain("Original");
   expect(service.panelItems({ layer: "Skill", q: "测试结果" }).total).toBe(1);
-  expect(service.panelItems({ layer: "Skill", q: "rewritten version" }).total).toBe(1);
+  expect(service.panelItems({ layer: "Skill", q: "rewritten version" }).total).toBe(0);
   scan([v2]);
   await run();
   expect(completeJson).toHaveBeenCalledTimes(2);
@@ -295,7 +292,7 @@ it("keeps same-name installations grouped even when one name was inferred from t
   expect(list().total).toBe(1);
   expect(read(selected()).metadata.choices).toHaveLength(2);
 });
-it("stops invalid responses after three attempts and prefers native metadata without additional inference", async () => {
+it("stops invalid responses after three attempts and ignores third-party display metadata", async () => {
   const { scan, run, completeJson, db, catalog, selected, service } = setup();
   const input = skill("manual", "notes", "Notes.");
   scan([input]);
@@ -320,7 +317,7 @@ it("stops invalid responses after three attempts and prefers native metadata wit
     "---\nname: notes\ndisplayTitle:\n  zh-CN: 创建测试报告\n  en-US: Create Test Reports\ndisplayDescription:\n  zh-CN: 整理测试结果并保存报告。\n  en-US: Write a report containing test results.\n---\nNotes."
   );
   scan([rich]);
-  expect(catalog.display(selected())?.display_source).toBe("native");
+  expect(catalog.display(selected())?.display_source).not.toBe("native");
   await run();
   expect(completeJson).toHaveBeenCalledTimes(3);
 });

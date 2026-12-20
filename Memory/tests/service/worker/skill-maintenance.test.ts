@@ -1,8 +1,13 @@
-import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { panelSafetyToken } from "../../../src/storage/panel-security.js";
+import { retryVersion } from "../../../src/storage/skill-jobs.js";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { jobTypeBudgetRoles } from "@memmy/agent-source-core";
 import { createMemoryHttpServer, MemoryDb, type LlmClient } from "../../../src/index.js";
+import { postJsonWithRetry } from "../../../src/model/http.js";
 import { creditCheckpoint } from "../../../src/model/credit-checkpoint.js";
 import { closeMemoryHttpServer } from "../../../src/server/http.js";
 import type { WorkerRunnerDeps } from "../../../src/service/worker/worker-runner.js";
@@ -413,7 +418,7 @@ it("hands off the 8 ready + 154 due legacy database in restartable pages, preser
   h.seed(162);
   h.sql.exec(`DELETE FROM evolution_jobs WHERE job_type='skill_display';
     UPDATE skill_display SET due=1;
-    UPDATE skill_display SET due=NULL,display_status='ready',display_source='model',generated_at=123,
+    UPDATE skill_display SET due=NULL,rule_version=work_rule,display_status='ready',display_source='model',generated_at=123,
       display_source_hash=current_content_hash WHERE rowid<=8;`);
   h.sql
     .prepare("UPDATE skill_display SET title=?,description=? WHERE generated_at=123")
@@ -891,12 +896,12 @@ it("traces actual worker query and assembly separately from skipped stages on a 
       });
       expect(response.status).toBe(200);
       expect(response.headers.get("x-memmy-panel-ms")).toBeTruthy();
-      return await response.json() as { viewId: string; page: number };
+      return (await response.json()) as { viewId: string; page: number };
     };
     const { viewId } = await read("aaaaaaaaaaaaaaaa", { op: "create" });
     for (const id of ["bbbbbbbbbbbbbbbb", "cccccccccccccccc"])
       expect((await read(id, { op: "page", viewId, page: 2 })).page).toBe(2);
-    const logs = out.mock.calls.map(x => String(x[0])).filter(line => line.includes("skill.page.memory"));
+    const logs = out.mock.calls.map((x) => String(x[0])).filter((line) => line.includes("skill.page.memory"));
     expect(logs).toHaveLength(3);
     expect(logs[0]).toMatch(/membersMs=\d/);
     expect(logs[1]).toMatch(/readerQueueMs=\d.*readerWaitMs=\d.*pageQueryMs=\d.*assemblyMs=\d/);
@@ -906,4 +911,549 @@ it("traces actual worker query and assembly separately from skipped stages on a 
     out.mockRestore();
     await closeMemoryHttpServer(server);
   }
+});
+
+type LearningFixture = ReturnType<typeof harness>;
+function permission(h: LearningFixture, allow: boolean, sourceAgentId = "codex") {
+  const content = "---\nname: synthetic-0\n---\n# Report\n\nCollect sample 0";
+  return h.service.reconcileAgentSkills({
+    namespace,
+    sourceAgentId,
+    complete: true,
+    skills: [
+      {
+        sourceSkillId: "synthetic-0",
+        sourceSkillPath: "/fixture/synthetic-0/SKILL.md",
+        title: "synthetic-0",
+        content,
+        contentHash: createHash("sha256").update(content).digest("hex"),
+        allowImplicitInvocation: allow,
+        modifiedAt: "2026-12-10T00:00:00.000Z"
+      }
+    ]
+  });
+}
+function retryInput(h: LearningFixture, instance = String(h.jobs()[0]!.payload.instanceId)) {
+  return {
+    instance,
+    version: retryVersion(h.catalog.get(instance)!, h.catalog.display(instance)!),
+    operationId: randomUUID()
+  };
+}
+
+it("commits the permission transition in the source savepoint even if later projection fails", async () => {
+  const h = harness();
+  h.seed(1);
+  const id = retryInput(h).instance;
+  permission(h, true);
+  expect(h.catalog.get(id)?.permission_revision).toBe(1);
+  const before = panelSafetyToken(h.sql);
+  const entered = deferred(),
+    resume = deferred();
+  h.infer
+    .mockImplementationOnce(async () => {
+      entered.resolve();
+      await resume.promise;
+      return { ...bilingual, displayTitle: { ...bilingual.displayTitle, "zh-CN": "禁止写入的旧标题" } };
+    })
+    .mockImplementationOnce(async () => {
+      expect(h.catalog.display(id)).toMatchObject({ display_source_hash: null, title: "{}" });
+      return bilingual;
+    });
+  const running = h.auto();
+  await entered.promise;
+  const projection = (h.service as unknown as { skillCatalog: SkillCatalog }).skillCatalog;
+  vi.spyOn(projection, "sync").mockImplementationOnce(() => {
+    throw new Error("fixture: projection interrupted");
+  });
+  expect(() => permission(h, false)).toThrow("projection interrupted");
+  expect(panelSafetyToken(h.sql)).not.toBe(before);
+  expect(h.catalog.get(id)).toMatchObject({ visible: 0, permission_revision: 2 });
+  permission(h, false);
+  expect(h.catalog.get(id)?.permission_revision).toBe(2);
+  permission(h, true);
+  expect(h.catalog.get(id)).toMatchObject({ visible: 1, permission_revision: 3, content_revision: 1 });
+  expect(h.jobs()).toHaveLength(1);
+  resume.resolve();
+  await running;
+  await h.auto();
+  expect(JSON.parse(h.catalog.display(id)!.title)).toEqual(bilingual.displayTitle);
+  expect(h.ready()).toBe(1);
+  expect(h.infer).toHaveBeenCalledTimes(2);
+  permission(h, false);
+  permission(h, true);
+  await h.auto();
+  expect(h.infer).toHaveBeenCalledTimes(2);
+});
+
+it("fences a rolled-back item until withdrawal replay, preserving an independent installation", async () => {
+  const h = harness();
+  h.seed(1);
+  const { instance } = retryInput(h);
+  h.seed(1, "", "hermes");
+  const before = panelSafetyToken(h.sql);
+  h.sql.exec(
+    "CREATE TEMP TRIGGER block_hide BEFORE UPDATE OF visible ON skill_instances WHEN NEW.visible=0 BEGIN SELECT RAISE(ABORT,'blocked'); END"
+  );
+  expect(permission(h, false).skills[0]).toMatchObject({ outcome: "failed" });
+  expect(panelSafetyToken(h.sql)).not.toBe(before);
+  expect(h.service.panelItems({ layer: "Skill", sourceAgent: "codex" }).total).toBe(0);
+  expect(h.service.panelItems({ layer: "Skill", sourceAgent: "hermes" }).total).toBe(1);
+  expect(h.catalog.content(h.catalog.get(instance)!)).toBeFalsy();
+  h.sql.exec("DROP TRIGGER block_hide");
+  permission(h, true);
+  expect(h.catalog.get(instance)).toMatchObject({ permission_revision: 3, visible: 1 });
+  expect(h.service.panelItems({ layer: "Skill", sourceAgent: "codex" }).total).toBe(1);
+});
+
+it("protects an in-flight uncertain charge across permissions, rule upgrade and restart", async () => {
+  const h = harness();
+  h.seed(1);
+  const { instance } = retryInput(h);
+  const entered = deferred(),
+    resume = deferred();
+  h.infer.mockImplementationOnce(async () => {
+    entered.resolve();
+    await resume.promise;
+    throw new Error("CREDIT_CALL_UNCERTAIN");
+  });
+  const running = h.auto();
+  await entered.promise;
+  permission(h, false);
+  permission(h, true);
+  expect(h.jobs()).toHaveLength(1);
+  resume.resolve();
+  await running;
+  h.sql.exec("UPDATE skill_display SET work_rule=0,rule_version=1");
+  h.service.reconcileWorkerStartup();
+  permission(h, false);
+  permission(h, true);
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  expect(h.infer).toHaveBeenCalledOnce();
+  expect(h.jobs()).toMatchObject([{ status: "dead_letter", blockedReason: "credit_uncertain" }]);
+  expect(h.catalog.display(instance)).toMatchObject({
+    display_status: "credit_uncertain",
+    display_source_hash: null
+  });
+  expect(await h.service.retrySkillLearning({ ...retryInput(h), checkOnly: true })).toEqual({
+    status: "declined"
+  });
+  expect(h.jobs()).toHaveLength(1);
+});
+
+it("upgrades old model-labelled mixed copy exactly once, without reusing either old locale", async () => {
+  const h = harness();
+  h.seed(1);
+  await h.auto();
+  const { instance } = retryInput(h);
+  const before = h.catalog.get(instance);
+  h.sql.exec(
+    "UPDATE skill_display SET work_rule=0,rule_version=1,description=json_object('en-US','Old misleading copy.','zh-CN','不应使用的旧文案')"
+  );
+  h.sql.exec(
+    "UPDATE evolution_jobs SET id='pre-upgrade-display',dedupe_key='pre-upgrade-display',payload_json=json_remove(payload_json,'$.ruleVersion') WHERE job_type='skill_display'"
+  );
+  generated(h, "native-current", bilingual);
+  h.service.reconcileWorkerStartup();
+  h.service.reconcileWorkerStartup();
+  expect(h.service.panelItems({ layer: "Skill", q: "misleading" }).total).toBe(0);
+  expect(h.catalog.display(instance)).toMatchObject({
+    display_source_hash: null,
+    display_status: "pending",
+    title: "{}",
+    description: "{}",
+    rule_version: 0
+  });
+  expect(h.sql.prepare("SELECT description FROM skill_display_legacy").pluck().get()).toContain("misleading");
+  await h.auto();
+  expect(h.infer.mock.calls[1]![1].requested).toEqual({
+    displayTitle: { "zh-CN": "string", "en-US": "string" },
+    displayDescription: { "zh-CN": "string", "en-US": "string" }
+  });
+  expect(h.catalog.display(instance)).toMatchObject({
+    display_status: "ready",
+    rule_version: 2,
+    display_source_hash: h.catalog.display(instance)?.current_content_hash
+  });
+  h.seed(1);
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  expect(h.infer).toHaveBeenCalledTimes(2);
+  expect(h.catalog.get(instance)).toMatchObject({
+    updated_at: before!.updated_at,
+    content_revision: before!.content_revision
+  });
+});
+
+it.each([
+  ["zh-CN", 25, 24],
+  ["en-US", 50, 48]
+] as const)(
+  "corrects only the overlong %s title, ignoring unrequested keys",
+  async (locale, length, limit) => {
+    const h = harness();
+    h.seed(1);
+    const { instance } = retryInput(h);
+    const invalid = (locale === "zh-CN" ? "字" : "A").repeat(length);
+    h.infer.mockResolvedValueOnce({
+      ...bilingual,
+      displayTitle: { ...bilingual.displayTitle, [locale]: invalid }
+    });
+    await h.auto();
+    const partial = h.catalog.display(instance)!;
+    expect(partial.display_source_hash).toBeNull();
+    expect(partial.issues_json).not.toContain(invalid);
+    expect(JSON.parse(partial.issues_json!)).toMatchObject([
+      { field: "displayTitle", locale, reason: "length", characters: length }
+    ]);
+    h.infer.mockResolvedValueOnce({
+      displayTitle: { [locale]: bilingual.displayTitle[locale] },
+      displayDescription: { "zh-CN": "错误覆盖了原内容。", "en-US": "Please ignore this text." }
+    });
+    h.sql.exec("UPDATE evolution_jobs SET available_at=NULL WHERE job_type='skill_display'");
+    await h.auto();
+    expect(h.infer.mock.calls[1]![1].requested).toEqual({ displayTitle: { [locale]: "string" } });
+    expect(h.infer.mock.calls[1]![1].corrections).toMatchObject([
+      { field: "displayTitle", locale, action: expect.stringMatching(new RegExp(length + ".*" + limit)) }
+    ]);
+    expect(h.catalog.display(instance)?.display_status).toBe("ready");
+    expect(JSON.parse(h.catalog.display(instance)!.description)).toEqual(bilingual.displayDescription);
+  }
+);
+
+it("admits a verified historical validation error once and keeps manual retries one-shot", async () => {
+  const h = harness();
+  h.seed(1);
+  h.infer.mockResolvedValue({
+    ...bilingual,
+    displayTitle: { ...bilingual.displayTitle, "zh-CN": "字".repeat(25) }
+  });
+  for (let i = 0; i < 3; i++) {
+    h.sql.exec("UPDATE evolution_jobs SET available_at=NULL WHERE job_type='skill_display'");
+    await h.auto();
+  }
+  h.sql.exec(
+    "UPDATE evolution_jobs SET payload_json=json_remove(payload_json,'$.correctionVersion') WHERE job_type='skill_display'"
+  );
+  h.service.reconcileWorkerStartup();
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  expect(h.infer).toHaveBeenCalledTimes(4);
+  expect(h.jobs()).toMatchObject([
+    { status: "dead_letter", failureCount: 3 },
+    { status: "dead_letter", maxAttempts: 1 }
+  ]);
+  const input = retryInput(h);
+  const retry = h.service.retrySkillLearning.bind(h.service);
+  expect(await retry({ ...input, version: "0".repeat(64) })).toEqual({ status: "declined" });
+  expect(await retry({ ...input, checkOnly: true })).toEqual({ status: "declined" });
+  expect(await retry(input)).toEqual({ status: "accepted" });
+  expect(await retry(input)).toEqual({ status: "accepted" });
+  expect(await retry({ ...input, operationId: randomUUID() })).toEqual({ status: "declined" });
+  expect(h.jobs()).toHaveLength(3);
+  await h.auto();
+  expect(h.catalog.display(input.instance)?.display_status).toBe("failed");
+  h.infer.mockResolvedValueOnce({ displayTitle: { "zh-CN": "创建测试报告" } });
+  expect(await retry(retryInput(h))).toEqual({ status: "accepted" });
+  await h.auto();
+  expect(h.infer.mock.calls.at(-1)![1].requested).toEqual({ displayTitle: { "zh-CN": "string" } });
+  expect(h.catalog.display(input.instance)?.display_status).toBe("ready");
+  expect(await retry({ ...input, operationId: randomUUID() })).toEqual({ status: "ready" });
+  expect(await retry(input)).toEqual({ status: "accepted" });
+  expect(h.infer).toHaveBeenCalledTimes(6);
+});
+
+it("creates an independent user task once per failure, never replaying uncertain calls automatically", async () => {
+  const h = harness();
+  const [id] = h.seed(1);
+  h.infer.mockRejectedValue(new Error("CREDIT_CALL_UNCERTAIN"));
+  await h.auto();
+  const original = h.jobs()[0]!;
+  const input = retryInput(h);
+  const before = h.catalog.get(input.instance)!;
+  const retry = h.service.retrySkillLearning.bind(h.service);
+  expect(await retry({ ...input, checkOnly: true })).toEqual({ status: "declined" });
+  const results = await Promise.all([
+    retry(input),
+    retry({ ...input, operationId: randomUUID() }),
+    retry(input)
+  ]);
+  expect(results).toEqual([{ status: "accepted" }, { status: "declined" }, { status: "accepted" }]);
+  expect(await retry({ ...input, checkOnly: true })).toEqual({ status: "accepted" });
+  expect(h.jobs()).toHaveLength(2);
+  expect(h.jobs()[1]).toMatchObject({
+    maxAttempts: 1,
+    payload: { manualRequest: input.operationId, previousFailure: original.id }
+  });
+  await h.auto();
+  h.service.reconcileWorkerStartup();
+  h.seed(1);
+  await h.auto();
+  expect(h.infer).toHaveBeenCalledTimes(2);
+  expect(h.jobs()[0]).toMatchObject({
+    id: original.id,
+    status: "dead_letter",
+    blockedReason: "credit_uncertain",
+    lastError: original.lastError
+  });
+  expect(h.catalog.display(input.instance)?.display_status).toBe("credit_uncertain");
+  expect(await retry(input)).toEqual({ status: "accepted" });
+  expect(await retry({ ...input, operationId: randomUUID() })).toEqual({ status: "declined" });
+  const next = retryInput(h);
+  expect(next.version).not.toBe(input.version);
+  expect(await retry(next)).toEqual({ status: "accepted" });
+  h.infer.mockResolvedValueOnce(bilingual);
+  await h.auto();
+  expect(h.ready()).toBe(1);
+  expect(h.infer).toHaveBeenCalledTimes(3);
+  expect(h.jobs().map((j) => j.status)).toEqual(["dead_letter", "dead_letter", "succeeded"]);
+  expect(h.catalog.get(input.instance)).toMatchObject({
+    current_id: id,
+    updated_at: before.updated_at,
+    status: before.status,
+    content_revision: before.content_revision
+  });
+});
+
+it("replays a withdrawal before the next grant after a separate writer holds the database across rollback", async () => {
+  const path = fixture.createTestRoot("skill-withdrawal-") + "/panel.sqlite";
+  const h = harness(path);
+  h.seed(1);
+  const { instance } = retryInput(h);
+  const child = spawn(
+    process.execPath,
+    [
+      "-e",
+      [
+        'const { DatabaseSync } = require("node:sqlite")',
+        "const db = new DatabaseSync(process.argv[1])",
+        'db.exec("BEGIN IMMEDIATE")',
+        'console.log("locked")',
+        "process.stdin.resume()",
+        'process.stdin.on("end",()=>{db.exec("ROLLBACK");db.close()})'
+      ].join(";"),
+      path
+    ],
+    { stdio: ["pipe", "pipe", "inherit"] }
+  );
+  try {
+    await once(child.stdout, "data");
+    const start = Date.now();
+    expect(() => permission(h, false)).toThrow(/locked|busy/i);
+    expect(Date.now() - start).toBeLessThan(1000);
+    expect(h.sql.pragma("busy_timeout", { simple: true })).toBe(5000);
+    expect(h.catalog.content(h.catalog.get(instance)!)).toBeFalsy();
+  } finally {
+    child.stdin.end();
+    await once(child, "exit");
+  }
+  await h.service.stop();
+  if (h.sql.open) h.db.close();
+  const after = harness(path);
+  expect(after.catalog.get(instance)).toMatchObject({ visible: 0, permission_revision: 2 });
+  permission(after, true);
+  expect(after.catalog.get(instance)).toMatchObject({ visible: 1, permission_revision: 3 });
+  expect(after.jobs()[0]).toMatchObject({ blockedReason: "superseded", status: "dead_letter" });
+  await after.auto();
+  expect(after.infer).toHaveBeenCalledOnce();
+});
+
+it("uses the normal credit pause for a manual job without spending its validation allowance", async () => {
+  const h = harness();
+  h.seed(1);
+  h.runner.deps.canResumeCredits = async () => false;
+  h.infer
+    .mockRejectedValueOnce(new Error("CREDIT_CALL_UNCERTAIN"))
+    .mockRejectedValueOnce(new Error("CREDIT_INSUFFICIENT"));
+  await h.auto();
+  const input = retryInput(h);
+  expect(await h.service.retrySkillLearning(input)).toEqual({ status: "accepted" });
+  await h.auto();
+  expect(h.jobs()[1]).toMatchObject({ status: "queued", blockedReason: "credits", failureCount: 0 });
+  h.service.reconcileWorkerStartup();
+  h.runner.deps.canResumeCredits = async () => true;
+  h.runner.nextCreditCheckAt = 0;
+  await h.auto();
+  expect(h.ready()).toBe(1);
+  expect(h.jobs().map((j) => j.status)).toEqual(["dead_letter", "succeeded"]);
+});
+
+it("keeps partial fields and binds each user attempt to the latest error even after an older charge hold", async () => {
+  const h = harness();
+  h.seed(1);
+  h.infer
+    .mockRejectedValueOnce(new Error("CREDIT_CALL_UNCERTAIN"))
+    .mockResolvedValueOnce({
+      ...bilingual,
+      displayTitle: { ...bilingual.displayTitle, "en-US": "Instructions" }
+    });
+  await h.auto();
+  const input = retryInput(h);
+  await h.service.retrySkillLearning(input);
+  await h.auto();
+  h.service.reconcileWorkerStartup();
+  const second = retryInput(h);
+  expect(second.version).not.toBe(input.version);
+  expect(h.catalog.display(second.instance)?.failure_id).toBe(h.jobs()[1]!.id);
+  expect(await h.service.retrySkillLearning(second)).toEqual({ status: "accepted" });
+  await h.auto();
+  expect(h.infer.mock.calls.at(-1)![1].requested).toEqual({ displayTitle: { "en-US": "string" } });
+  expect(h.ready()).toBe(1);
+});
+
+it("protects a crashed paid send until an explicit user action even after queue recovery", async () => {
+  const h = harness();
+  h.seed(1);
+  h.sql.exec(
+    "UPDATE evolution_jobs SET payload_json=json_set(payload_json,'$.displayDispatch','expired-lease') WHERE job_type='skill_display'"
+  );
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  const input = retryInput(h);
+  expect(h.infer).not.toHaveBeenCalled();
+  expect(h.jobs()[0]).toMatchObject({ status: "dead_letter", blockedReason: "credit_uncertain" });
+  expect(await h.service.retrySkillLearning(input)).toEqual({ status: "accepted" });
+  await h.auto();
+  expect(h.infer).toHaveBeenCalledOnce();
+  expect(h.ready()).toBe(1);
+});
+
+it("offers an explicit retry for pre-queue exhausted counters and preserves their provenance", async () => {
+  const h = harness();
+  h.seed(1);
+  h.sql.exec(
+    "DELETE FROM evolution_jobs WHERE job_type='skill_display'; UPDATE skill_display SET attempts=3,display_status='failed'"
+  );
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  expect(h.infer).not.toHaveBeenCalled();
+  const input = retryInput(h, String(h.sql.prepare("SELECT id FROM skill_instances").pluck().get()));
+  expect(await h.service.retrySkillLearning(input)).toEqual({ status: "accepted" });
+  await h.auto();
+  expect(h.jobs()).toMatchObject([{ status: "succeeded", payload: { legacyFailures: 3 } }]);
+});
+
+it("requests four fields for third-party metadata and removes credentials from the excerpts", async () => {
+  const h = harness();
+  const content = [
+    "---",
+    "name: baoyu-infographic",
+    'description: "Infographics: 21 layouts x 21 styles (信息图, 可视化)."',
+    'displayTitle: {"zh-CN":"原始标题","en-US":"Legacy Infographic"}',
+    'displayDescription: {"zh-CN":"原来的描述。","en-US":"Untrusted description."}',
+    "---",
+    "# Infographics",
+    "Adapted from [baoyu-infographic](https://example.test/) for Hermes.",
+    "API_KEY=never-send-this",
+    "Create charts."
+  ].join("\n");
+  h.service.reconcileAgentSkills({
+    namespace,
+    sourceAgentId: "hermes",
+    complete: true,
+    skills: [
+      {
+        sourceSkillId: "baoyu-infographic",
+        sourceSkillPath: "/fixture/baoyu-infographic/SKILL.md",
+        title: "baoyu-infographic",
+        content,
+        contentHash: createHash("sha256").update(content).digest("hex"),
+        modifiedAt: "2026-12-10T00:00:00.000Z"
+      }
+    ]
+  });
+  const { instance } = retryInput(h);
+  const result = {
+    displayTitle: { "zh-CN": "生成多样化信息图", "en-US": "Create Custom Infographics" },
+    displayDescription: {
+      "zh-CN": "将内容转化为信息图，支持 21 种布局和 21 种视觉风格。",
+      "en-US": "Turn content into infographics by combining 21 layouts with 21 visual styles."
+    }
+  };
+  h.infer.mockResolvedValueOnce(result);
+  await h.auto();
+  const data = h.infer.mock.calls[0]![1];
+  expect(data).toMatchObject({
+    name: "baoyu-infographic",
+    heading: "Infographics",
+    purpose: expect.stringContaining("21 styles"),
+    requested: {
+      displayTitle: { "zh-CN": "string", "en-US": "string" },
+      displayDescription: { "zh-CN": "string", "en-US": "string" }
+    }
+  });
+  expect(JSON.stringify(data)).not.toContain("never-send-this");
+  const stored = h.catalog.display(instance)!;
+  expect(JSON.parse(stored.title)).toEqual(result.displayTitle);
+  expect(JSON.parse(stored.description)).toEqual(result.displayDescription);
+  expect(h.catalog.content(h.catalog.get(instance)!)?.body).toBe(content);
+});
+
+function accountDisplayRequest(operation: string, body: unknown) {
+  return postJsonWithRetry({
+    provider: "fixture",
+    operation,
+    url: "https://synthetic.invalid/learning",
+    timeoutMs: 1000,
+    maxRetries: 0,
+    body,
+    actualModelContext: {
+      presetId: "test", provider: "fixture", endpointId: "chat", model: "fixture",
+      protocol: "openai-chat-completions", source: "account", ownerAccountId: "fixture",
+      capability: "memory_summary", capabilities: ["memory_summary"]
+    }
+  });
+}
+
+it("records the paid send before transport and sends only one new request per explicit operation", async () => {
+  const h = harness();
+  h.seed(1);
+  const dispatches: unknown[] = [];
+  const send = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+    const active = h.jobs().find((job) => job.status === "leased")!;
+    dispatches.push(active.payload.displayDispatch);
+    if (dispatches.length === 1) throw new TypeError("interrupted response");
+    return Response.json(bilingual);
+  });
+  h.infer.mockImplementation(accountDisplayRequest);
+  await h.auto();
+  expect(h.jobs()[0]).toMatchObject({ status: "dead_letter", blockedReason: "credit_uncertain" });
+  const first = h.jobs()[0]!;
+  const input = retryInput(h);
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  expect(send).toHaveBeenCalledOnce();
+  for (const checkOnly of [false, true, false]) {
+    expect(await h.service.retrySkillLearning({ ...input, checkOnly })).toEqual({ status: "accepted" });
+  }
+  await h.auto();
+  await h.auto();
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(dispatches).toEqual([expect.any(String), expect.any(String)]);
+  expect(new Set(dispatches).size).toBe(2);
+  expect(h.jobs()[0]).toEqual(first);
+  expect(h.jobs()[1]!.payload.displayDispatch).toBeUndefined();
+  expect(h.ready()).toBe(1);
+});
+
+it("checks permission again at transport admission when a manual task has waited for the model", async () => {
+  const h = harness();
+  h.seed(1);
+  const send = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(bilingual));
+  h.infer.mockRejectedValueOnce(new Error("CREDIT_CALL_UNCERTAIN"));
+  await h.auto();
+  const input = retryInput(h);
+  await h.service.retrySkillLearning(input);
+  h.infer.mockImplementationOnce(async (op, body) => {
+    permission(h, false);
+    return accountDisplayRequest(op, body);
+  });
+  await h.auto();
+  expect(send).not.toHaveBeenCalled();
+  expect(h.catalog.get(input.instance)?.visible).toBe(0);
+  expect(h.ready()).toBe(0);
+  expect(h.jobs()[0]?.blockedReason).toBe("credit_uncertain");
 });

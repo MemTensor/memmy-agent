@@ -1,7 +1,7 @@
+import { hideSkill, withdrawnIds } from "./skill-permissions.js";
 import { planSkillJobs, retireSkillJobs } from "./skill-jobs.js";
 import { orderSkillJobs, skillDefaultJoin, skillInstanceOrder } from "./skill-order.js";
 import { savedSkillLanguage, localizeGuide } from "../algorithm/skill-display.js";
-import { stableHash } from "../utils/id.js";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -31,6 +31,8 @@ import {
   completeDisplay,
   displayInput,
   displayRuleVersion,
+  externalDisplayRule,
+  legacyLabel,
   temporaryObject,
   extractedDisplay,
   mergeDisplay,
@@ -61,6 +63,9 @@ export interface Instance {
 export interface Display {
   schema_version: number;
   rule_version: number;
+  work_rule: number;
+  issues_json: string | null;
+  failure_id: string | null;
   repair_pending: number;
   fallback_label: string | null;
   current_content_hash: string;
@@ -165,32 +170,8 @@ export class SkillCatalog {
     this.db.prepare("DELETE FROM skill_versions WHERE record_id=?").run(id);
   }
   private hide(id: string) {
-    this.retire(id);
-    this.db
-      .prepare(
-        "DELETE FROM skill_versions WHERE record_id IN (SELECT original_id FROM skill_guide_upgrade JOIN skill_instances i ON instance_id=i.id WHERE i.current_id=?)"
-      )
-      .run(id);
-    this.db
-      .prepare(
-        "DELETE FROM skill_guide_upgrade WHERE instance_id IN (SELECT id FROM skill_instances WHERE current_id=?)"
-      )
-      .run(id);
-    this.db
-      .prepare(
-        "DELETE FROM skill_display_baseline WHERE instance_id IN (SELECT id FROM skill_instances WHERE current_id=?)"
-      )
-      .run(id);
-    this.db
-      .prepare(
-        "UPDATE skill_instances SET visible=0,revision=revision+1,permission_revision=permission_revision+1 WHERE current_id=? AND visible=1"
-      )
-      .run(id);
-    this.db
-      .prepare(
-        "UPDATE skill_display SET lease=NULL,due=NULL WHERE instance_id IN (SELECT id FROM skill_instances WHERE current_id=?)"
-      )
-      .run(id);
+    hideSkill(this.repos, id);
+    this.orderChanged = true;
   }
   // Recheck unfinished projections, including those written by the pre-queue build.
   // No transaction spans a yield, a comparison worker or an LLM call.
@@ -217,7 +198,7 @@ export class SkillCatalog {
         LEFT JOIN skill_display d ON d.instance_id=i.id
         LEFT JOIN skill_guide_upgrade u ON u.instance_id=i.id
         WHERE i.visible=1 AND (d.instance_id IS NULL OR d.display_status!='ready'
-          OR d.due IS NOT NULL OR d.lease IS NOT NULL OR u.due IS NOT NULL)
+          OR d.work_rule=0 OR d.due IS NOT NULL OR d.lease IS NOT NULL OR u.due IS NOT NULL)
         ORDER BY ${skillInstanceOrder}`
       )
       .pluck()
@@ -260,7 +241,7 @@ export class SkillCatalog {
   }
   reconcileJobs(id: string) {
     const item = this.get(id);
-    if (!this.local || !item?.visible) return;
+    if (!this.local || !item?.visible || withdrawnIds(this.db).includes(id)) return;
     const current = this.content(item);
     if (!current) {
       this.hide(item.current_id);
@@ -499,19 +480,33 @@ export class SkillCatalog {
     old: Display | undefined,
     same: boolean
   ) {
-    const native = completeDisplay(data.native);
-    const reusable = old?.display_source_hash === data.hash;
-    const saved = old && storedPresentation(old, data.retrieval);
+    const rule = data.imported ? externalDisplayRule : displayRuleVersion;
+    const upgrade =
+      data.imported &&
+      old &&
+      (old.work_rule !== rule || (old.display_status === "ready" && old.rule_version !== rule));
+    if (upgrade) {
+      this.db
+        .prepare(
+          "INSERT OR IGNORE INTO skill_display_legacy SELECT instance_id,display_source_hash,rule_version," +
+            "title,description,display_source,generated_at FROM skill_display WHERE instance_id=?"
+        )
+        .run(item.id);
+    }
+    const native = !data.imported && completeDisplay(data.native);
+    const reusable = !upgrade && old?.display_source_hash === data.hash;
+    const saved = old && !upgrade ? storedPresentation(old, data.retrieval) : undefined;
     const manual = data.edited && !reusable && !!old?.display_source_hash && saved && completeDisplay(saved);
     // Never replace the successful comparison baseline for a previously accepted small edit.
     if (manual && same && previous?.visible) {
-      if (old.rule_version < displayRuleVersion)
+      if (old.rule_version < displayRuleVersion || !old.work_rule)
         this.db
-          .prepare("UPDATE skill_display SET rule_version=? WHERE instance_id=?")
+          .prepare("UPDATE skill_display SET rule_version=?,work_rule=1 WHERE instance_id=?")
           .run(displayRuleVersion, item.id);
       return;
     }
-    const retained = saved && (reusable || (same && !old?.display_source_hash)) ? saved : undefined;
+    const retained =
+      saved && (reusable || (same && (!old?.display_source_hash || old.issues_json))) ? saved : undefined;
     const copy = manual
       ? saved
       : native
@@ -528,8 +523,22 @@ export class SkillCatalog {
       retained &&
       !completeDisplay(retained);
     const repair = Number(!ready && !!(legacyDefect || (same && old?.repair_pending)));
-    const status = ready ? "ready" : manual ? "compare" : "pending";
-    const source = native ? "native" : manual || reusable || repair ? old!.display_source : "rules";
+    const status = ready
+      ? "ready"
+      : manual
+        ? "compare"
+        : same && old && ["failed", "credit_uncertain"].includes(old.display_status)
+          ? old.display_status
+          : "pending";
+    const source = data.imported
+      ? ready || (old?.issues_json && same && !upgrade)
+        ? "model"
+        : "pending"
+      : native
+        ? "native"
+        : manual || reusable || repair
+          ? old!.display_source
+          : "rules";
     const title = JSON.stringify(copy.displayTitle),
       description = JSON.stringify(copy.displayDescription);
     const unchanged =
@@ -540,19 +549,22 @@ export class SkillCatalog {
       previous?.visible &&
       old.display_status === status &&
       (!ready || reusable) &&
-      old.rule_version === displayRuleVersion
+      old.work_rule === rule &&
+      (!ready || old.rule_version === rule) &&
+      !legacyLabel.test(old.fallback_label ?? "")
     )
       return;
-    const fallback = Object.keys(copy.displayTitle).length
-      ? null
-      : temporaryObject(data) || this.shortLabel(item);
+    const fallback = Object.keys(copy.displayTitle).length ? null : temporaryObject(data) || null;
     this.db
       .prepare(
         `INSERT INTO skill_display(instance_id,title,description,current_content_hash,display_source_hash,display_source,
-      display_status,schema_version,generated_at,rule_version,repair_pending,fallback_label) VALUES(?,?,?,?,?,?,?,1,?,?,?,?)
+      display_status,schema_version,generated_at,rule_version,repair_pending,fallback_label,work_rule) VALUES(?,?,?,?,?,?,?,1,?,?,?,?,?)
       ON CONFLICT(instance_id) DO UPDATE SET title=excluded.title,description=excluded.description,current_content_hash=excluded.current_content_hash,
       display_source_hash=excluded.display_source_hash,display_source=excluded.display_source,display_status=excluded.display_status,
       generated_at=excluded.generated_at,rule_version=excluded.rule_version,repair_pending=excluded.repair_pending,fallback_label=excluded.fallback_label,
+      work_rule=excluded.work_rule,
+      issues_json=CASE WHEN @keep AND skill_display.work_rule=excluded.work_rule THEN skill_display.issues_json END,
+      failure_id=CASE WHEN @keep THEN skill_display.failure_id END,
       due=CASE WHEN @keep THEN skill_display.due END,
       attempts=CASE WHEN @keep THEN skill_display.attempts ELSE 0 END,
       lease=CASE WHEN @keep THEN skill_display.lease END`
@@ -562,27 +574,22 @@ export class SkillCatalog {
         title,
         description,
         data.hash,
-        ready ? data.hash : manual ? old!.display_source_hash : null,
+        ready
+          ? data.hash
+          : manual || (!upgrade && same && old?.issues_json)
+            ? old!.display_source_hash
+            : null,
         source,
         status,
         ready && !unchanged ? Date.now() : (old?.generated_at ?? null),
-        displayRuleVersion,
+        data.imported && !ready ? 0 : rule,
         repair,
         fallback,
+        rule,
         { keep: Number(same && !ready) }
       );
     if (ready && item.source === "computer_history" && (!reusable || !previous?.visible))
       this.baseline(item.id, data);
-  }
-  private shortLabel(item: Instance) {
-    const code = stableHash(item.id).toUpperCase();
-    const occupied = this.db.prepare(
-      "SELECT 1 FROM skill_display d JOIN skill_instances i ON i.id=d.instance_id " +
-        "WHERE i.owner=? AND i.source=? AND i.id!=? AND d.fallback_label=? LIMIT 1"
-    );
-    let n = 4;
-    while (n < code.length && occupied.get(item.owner, item.source, item.id, "· " + code.slice(0, n))) n += 2;
-    return "· " + code.slice(0, n);
   }
   baseline(id: string, data: DisplayInput) {
     const b = data.baseline;
@@ -717,7 +724,7 @@ export class SkillCatalog {
     }
   }
   content(item: Instance) {
-    if (!item.visible) return;
+    if (!item.visible || withdrawnIds(this.db).includes(item.id)) return;
     if (item.source === recordedOwner && this.appDatabase) {
       const entry = this.recorded.get(item.id);
       if (entry && !entry.deleting) {

@@ -1,5 +1,5 @@
 import { creditFailure } from "./credit-failure.js";
-import { interactiveModelSignal, isBackgroundModelRequest } from "./request-scope.js";
+import { checkModelSend, interactiveModelSignal, isBackgroundModelRequest } from "./request-scope.js";
 import { ModelExecutionInterruptedError, modelExecutionContinuity } from "./execution-continuity.js";
 import { creditCheckpoint } from "./credit-checkpoint.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
@@ -109,6 +109,7 @@ async function postJsonAttempts<T>(
     if (interrupted) throw interrupted;
     // Background admission or retry backoff can outlive the originating claim.
     assertCurrentJobLease();
+    checkModelSend(input.actualModelContext?.source === "account");
     const controller = new AbortController();
     const attemptSignal = AbortSignal.any([signal, controller.signal]);
     let response: Response | undefined;

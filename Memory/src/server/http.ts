@@ -4,7 +4,7 @@ import { isImportedSkillObservation } from "../service/import/memory-import-pipe
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
 import { assertLocalAgentSourceRequest, isAgentSourceScanPath, routeAgentSourceScan } from "./agent-source-api.js";
-import {PanelLogsInputSchema} from "../contracts/memory-runtime.js";
+import {SkillLearningInputSchema, PanelLogsInputSchema} from "../contracts/memory-runtime.js";
 import { PanelBrowseInputSchema } from "../contracts/memory-runtime.js";
 import { PanelTaskDetailInputSchema, PanelTaskFieldInputSchema } from "../contracts/memory-runtime.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -106,6 +106,7 @@ export const API_ROUTES = [
   "PATCH /api/v1/evidence/skills/:id",
   "POST /api/v1/memory/processing/status",
   "POST /api/v1/memory/:id/processing/retry",
+  "POST /api/v1/skills/learning/retry",
   "GET /api/v1/memory/:id",
   "DELETE /api/v1/memory/:id",
   "POST /api/v1/worker/run",
@@ -1299,6 +1300,16 @@ async function routeRequest(
     const request = ownerBoundRequest(envelopeWithPrincipal(asObject(body, "panel.task.delete"), principal), principal) as MemoryGovernanceRequest;
     const id = decodeMatchSegment(panelTaskDelete, 1);
     return publicDeletePanelTaskResponse(service.deletePanelTask(id, request, localPanel));
+  }
+
+  if (method === "POST" && path === "/api/v1/skills/learning/retry") {
+    requireMemoryWrite(principal);
+    if (principal.kind !== "local") throw new MemoryServiceError("forbidden", "Local service token required");
+    const parsed = SkillLearningInputSchema.safeParse(body);
+    if (!parsed.success) throw new MemoryServiceError("invalid_argument", "Invalid skill learning request");
+    const result = await service.retrySkillLearning(parsed.data, { namespace: principal.namespace });
+    if (result.status === "accepted" && !parsed.data.checkOnly) autoWorker.schedule();
+    return result;
   }
 
   // The desktop App archives and reactivates skills with its service token,

@@ -1,7 +1,9 @@
 import { timePanelStage } from "./panel/skill-timing.js";
 import { contentInstruction, displayInstruction, validPresentation } from "../algorithm/skill-presentation.js";
 import { runSkillJob } from "./worker/skill-display.js";
-import { settleDisplay } from "../storage/skill-jobs.js";
+import { retrySkillLearning } from "./skill-learning.js";
+import type { SkillLearningInput } from "../contracts/memory-runtime.js";
+import { settleDisplay, matchesSkillJob, currentRule } from "../storage/skill-jobs.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
 import { accountHasCredits } from "../model/credit-checkpoint.js";
@@ -777,6 +779,7 @@ export class MemoryService {
       enqueueJob: (input) => this.enqueueJob(input),
       namespaceIdFromMemory
     });
+    if (this.mode !== "cloud") this.replaySkillWithdrawals();
     const embeddingJobOwner = this;
     this.embeddingJobs = new EmbeddingJobProcessor({
       repos: this.repos,
@@ -830,7 +833,15 @@ export class MemoryService {
       reconcileObservation,
       onJobSettled: (job, at) => {
         if (job.jobType === "skill_display") {
-          settleDisplay(this.repos, job);
+          this.repos.transaction(() => {
+            settleDisplay(this.repos, job);
+            const id = job.payload.instanceId;
+            if (typeof id !== "string") return;
+            const item = this.skillCatalog.get(id);
+            const display = this.skillCatalog.display(id);
+            if (item?.visible && display && display.current_content_hash === job.payload.contentHash &&
+                (!matchesSkillJob(job,item,display) || !currentRule(job,display))) this.skillCatalog.reconcileJobs(id);
+          });
           return;
         }
         if (job.jobType === "skill_guide_upgrade" && typeof job.payload.instanceId === "string") {
@@ -1133,6 +1144,7 @@ export class MemoryService {
     if (this.stopping) return this.stopping;
     this.closing = true;
     this.tokenUsageRecorder.stop();
+    clearTimeout(this.withdrawalReplay);
     this.budgetAbort.abort();
     // Close request admission synchronously before the worker releases provider
     // slots, then keep storage alive through complete foreground business work.
@@ -2324,9 +2336,35 @@ export class MemoryService {
       && request.registrations === undefined && request.registrationsComplete !== true
       && (request.connectionState === "connected" || request.connectionState === "disconnected" || request.disconnected === true);
     if (!connectionOnly) this.assertMemoryAddEnabled();
-    const result = this.agentSkills.reconcile(request);
+    let result: AgentSkillReconcileResult;
+    try {
+      result = this.agentSkills.reconcile(request);
+    } catch (error) {
+      this.scheduleSkillWithdrawalReplay();
+      throw error;
+    }
+    if (result.skills.some(skill => skill.outcome === "failed")) this.scheduleSkillWithdrawalReplay();
     this.skillCatalog.sync();
     return result;
+  }
+
+  private withdrawalReplay?: NodeJS.Timeout;
+  private scheduleSkillWithdrawalReplay(attempt = 0) {
+    if (this.withdrawalReplay || this.mode === "cloud" || attempt >= 3) return;
+    this.withdrawalReplay = setTimeout(() => {
+      this.withdrawalReplay = undefined;
+      if (!this.budgetAbort.signal.aborted && this.repos.db.open) this.replaySkillWithdrawals(attempt + 1);
+    }, 250 * 4 ** attempt);
+    this.withdrawalReplay.unref();
+  }
+  private replaySkillWithdrawals(attempt = 0) {
+    try {
+      this.agentSkills.recoverWithdrawals();
+    } catch (error) {
+      // The independent journal still excludes these installations from reads and writes.
+      serviceLogger.warn("agent_skill.withdrawal_pending", memoryErrorFields(error));
+      this.scheduleSkillWithdrawalReplay(attempt);
+    }
   }
 
   /**
@@ -4081,6 +4119,15 @@ export class MemoryService {
     serverTime: string;
   } {
     return this.importJobs.memoryProcessingStatus(memoryIds, request);
+  }
+
+  async retrySkillLearning(input: SkillLearningInput, request: RequestEnvelope = {}) {
+    if (this.mode === "cloud") throw new MemoryServiceError("forbidden", "Local skills only");
+    this.assertMemorySearchEnabled();
+    if (!input.checkOnly) this.assertMemoryAddEnabled();
+    const result = retrySkillLearning(this.skillCatalog, input, request.namespace?.userId);
+    if (result.status === "accepted" && !input.checkOnly) this.notifyProcessingRecovery();
+    return result;
   }
 
   retryMemoryProcessing(memoryId: string, request: RequestEnvelope = {}): {

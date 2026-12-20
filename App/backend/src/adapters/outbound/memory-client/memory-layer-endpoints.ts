@@ -24,6 +24,7 @@ export const MEMORY_LAYER_PATHS = Object.freeze({
   embeddingInference: "/api/v1/models/embedding/infer",
   addMemory: "/api/v1/memory/add",
   reconcileAgentSkills: "/api/v1/agent-skills/reconcile",
+  retrySkillLearning: "/api/v1/skills/learning/retry",
   archiveSkill: "/api/v1/skills/archive",
   reactivateSkill: "/api/v1/skills/reactivate",
   getMemory: "/api/v1/memory/:id",

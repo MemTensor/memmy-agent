@@ -1052,3 +1052,16 @@ export const ApiErrorBodySchema = z.object({
   })
 });
 export type ApiErrorBody = z.infer<typeof ApiErrorBodySchema>;
+
+/** A user-initiated learning task or a read-only lookup of the same operation. */
+export const SkillLearningInputSchema = z.object({
+  instance: z.string().min(1).max(256),
+  version: z.string().regex(/^[a-f0-9]{64}$/),
+  operationId: z.string().uuid(),
+  checkOnly: z.boolean().optional()
+}).strict();
+export type SkillLearningInput = z.infer<typeof SkillLearningInputSchema>;
+export const SkillLearningOutputSchema = z.object({
+  status: z.enum(["accepted", "ready", "declined"])
+});
+export type SkillLearningOutput = z.infer<typeof SkillLearningOutputSchema>;

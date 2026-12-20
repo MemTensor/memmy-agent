@@ -42,6 +42,16 @@ export function installSkillSchema(db: Database.Database) {
       instance_id TEXT PRIMARY KEY REFERENCES skill_instances(id) ON DELETE CASCADE, schema_version INTEGER NOT NULL,
       title TEXT NOT NULL, description TEXT NOT NULL, trigger_context TEXT NOT NULL, body TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS skill_display_legacy (
+      instance_id TEXT PRIMARY KEY REFERENCES skill_instances(id) ON DELETE CASCADE,
+      source_hash TEXT, rule_version INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL,
+      display_source TEXT NOT NULL, generated_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS skill_display_retries (
+      request_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES skill_instances(id) ON DELETE CASCADE,
+      failure_id TEXT NOT NULL, binding TEXT NOT NULL, job_id TEXT NOT NULL UNIQUE,
+      hold_id TEXT, created_at INTEGER NOT NULL, UNIQUE(instance_id,binding)
+    );
     CREATE TABLE IF NOT EXISTS skill_dirty (id TEXT PRIMARY KEY);
     -- Only the latest change of each kind per instance is needed. Readers see
     -- the revision and the matching projection together after commit.

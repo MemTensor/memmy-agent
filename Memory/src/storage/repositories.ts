@@ -159,7 +159,7 @@ const BUNDLE_TABLES = [
 const MAX_INLINE_IMPORT_MEMORIES = 2_000;
 const CLEAR_MEMORY_TABLES = [
   ...BUNDLE_TABLES,
-  "skill_dirty", "skill_guide_upgrade", "skill_display_baseline", "skill_display", "skill_derived_names", "skill_defaults", "skill_versions", "skill_instances",
+  "skill_dirty", "skill_display_retries", "skill_display_legacy", "skill_guide_upgrade", "skill_display_baseline", "skill_display", "skill_derived_names", "skill_defaults", "skill_versions", "skill_instances",
   "memories_fts",
   "user_memories_fts",
   "memories_fts_ids",

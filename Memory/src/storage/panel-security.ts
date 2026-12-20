@@ -1,9 +1,11 @@
+import { withdrawnIds } from "./skill-permissions.js";
 import type Database from "better-sqlite3";
 import { RAW_SOURCE_SQL } from "./memory-relations.js";
 
 /** A reset token, not a change log: any destructive/visibility change invalidates panel views. */
 export function panelSafetyToken(db: Database.Database): string {
-  return String(
+  const pending = withdrawnIds(db);
+  return (pending.length ? JSON.stringify(pending) : "") + String(
     db.prepare("SELECT value_json FROM runtime_kv WHERE key='panel_safety_token'").pluck().get() ?? "missing"
   );
 }

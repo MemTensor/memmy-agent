@@ -3,6 +3,7 @@ import {
   AddMemoryInputSchema,
   DeleteMemoryInputSchema,
   MemoryApiLogsInputSchema,
+  SkillLearningInputSchema,
   MemoryProcessingStatusInputSchema
 } from "@memmy/local-api-contracts";
 import { z } from "zod";
@@ -96,6 +97,15 @@ export function registerMemoryRoutes(app: FastifyInstance, deps: AgentRuntimeRou
         params.id,
         runtimeContextFromRequest(request, deps.timeZone)
       ));
+    })
+  );
+
+  app.post(
+    "/api/v1/skills/learning/retry",
+    { preHandler: deps.authenticateRuntimeToken },
+    withErrorEnvelope(async (request, reply) => {
+      const input = SkillLearningInputSchema.parse(request.body);
+      return reply.send(await deps.services.memoryClient.retrySkillLearning(input, runtimeContextFromRequest(request, deps.timeZone)));
     })
   );
 

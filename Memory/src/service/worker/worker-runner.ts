@@ -1207,7 +1207,7 @@ export class WorkerRunner {
     if (!completed) return this.lostLeaseResult(job);
     try {
       this.deps.appendJobChange(completed, "succeeded", job);
-      if (job.payload.turnJudge === true || job.jobType === "skill_guide_upgrade") this.deps.onJobSettled?.(completed, this.deps.nowIso());
+      if (job.payload.turnJudge === true || job.jobType === "skill_guide_upgrade" || job.jobType === "skill_display") this.deps.onJobSettled?.(completed, this.deps.nowIso());
     } catch (error) {
       // The lease-fenced completion already committed. Retrying the job would replay a paid request.
       workerLogger.warn("job.success_notification_failed", { ...workerJobLogFields(completed), ...memoryErrorFields(error) });
@@ -1304,7 +1304,7 @@ export class WorkerRunner {
     const resumed = configurationBlocked && this.executionConfigurationChanged(job)
       ? this.resumeConfigurationBlockedMainJobs([job.id])[0]?.after
       : undefined;
-    if (failedJob.status === "dead_letter") this.deps.onJobSettled?.(failedJob, this.deps.nowIso());
+    if (failedJob.status === "dead_letter" || job.jobType === "skill_display") this.deps.onJobSettled?.(failedJob, this.deps.nowIso());
     workerLogger.error("job.failed", {
       ...workerJobLogFields(failedJob),
       terminal: failedJob.status === "dead_letter",
