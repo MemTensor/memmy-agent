@@ -135,11 +135,14 @@ export function createHttpMemoryClient(
         const token = options.resolveToken ? options.resolveToken() : config.token;
         const body = hasBody ? JSON.stringify(requestOptions.body) : undefined;
         const remaining = remainingBudget();
+        const timing = pathKey === "panelBrowse" ? requestOptions.context?.skillTiming : undefined;
+        timing?.forward();
         const response = await fetchWithMappedNetworkErrors(fetchImpl, url, {
           method,
           headers: {
             ...(hasBody ? { "content-type": "application/json" } : {}),
             "x-memmy-time-zone": normalizeTimeZoneOffset(requestOptions.context?.timeZone),
+            ...(timing ? { "x-memmy-skill-trace": timing.header } : {}),
             ...(remaining === undefined ? {} : { [RETRIEVAL_BUDGET_HEADER]: String(remaining) }),
             ...(requestOptions.context?.userId ? { "x-memmy-user-id": requestOptions.context.userId } : {}),
             ...(token ? { authorization: `Bearer ${token}` } : {})
@@ -148,6 +151,7 @@ export function createHttpMemoryClient(
           signal: retrieval ? signal : combineAbortSignals(AbortSignal.timeout(timeoutMs), callerSignal)
         }, callerSignal);
 
+        try { timing?.receive(response); } catch { /* Missing diagnostic metadata is harmless. */ }
         if (response.ok) {
           try {
             return await response.json();

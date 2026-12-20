@@ -1,3 +1,4 @@
+import { timePanelStage } from "../panel/skill-timing.js";
 import type Database from "better-sqlite3";
 import { isConnectionSkill } from "@memmy/agent-source-core";
 import type { MemoryDetailItem, MemoryStatus, PanelMemoryListItem, RequestEnvelope } from "../../types.js";
@@ -57,7 +58,7 @@ export function skillMembers(db: Database.Database, input: Filter, groups?: stri
   const { params, where } = match(input);
   const subset = groups ? " AND i.group_id IN (SELECT value FROM json_each(?))" : "";
   if (groups) params.push(JSON.stringify(groups));
-  return db
+  return timePanelStage("members", () => db
     .prepare(
       `SELECT id FROM (
     SELECT i.id,i.updated_at,i.group_id,row_number() OVER (PARTITION BY i.group_id
@@ -65,7 +66,7 @@ export function skillMembers(db: Database.Database, input: Filter, groups?: stri
     ${select} ${where} ${subset}) card WHERE rank=1 ORDER BY ${skillCardOrder}`
     )
     .pluck()
-    .all(...params) as string[];
+    .all(...params) as string[]);
 }
 
 export function skillPanelRevision(db: Database.Database) {
@@ -167,7 +168,15 @@ function summary(row: Row) {
 }
 export function skillPage(db: Database.Database, ids: string[], input: Filter): PanelMemoryListItem[] {
   if (!ids.length) return [];
-  const rows = choices(db, ids, input);
+  const rows = timePanelStage("pageQuery", () => choices(db, ids, input));
+  const scope = match({ namespace: input.namespace });
+  const availableSources = timePanelStage("pageQuery", () => db
+    .prepare("SELECT DISTINCT i.source " + select + scope.where)
+    .pluck()
+    .all(...scope.params));
+  return timePanelStage("assembly", () => assembleSkillPage(ids, rows, availableSources));
+}
+function assembleSkillPage(ids: string[], rows: Row[], availableSources: unknown[]): PanelMemoryListItem[] {
   const byId = new Map(rows.map((r) => [r.id, r]));
   const byGroup = new Map<string, Row[]>();
   for (const row of rows) {
@@ -175,11 +184,6 @@ export function skillPage(db: Database.Database, ids: string[], input: Filter): 
     members.push(row);
     byGroup.set(row.group_id, members);
   }
-  const scope = match({ namespace: input.namespace });
-  const availableSources = db
-    .prepare("SELECT DISTINCT i.source " + select + scope.where)
-    .pluck()
-    .all(...scope.params);
   return ids.flatMap((id) => {
     const row = byId.get(id);
     if (!row) return [];

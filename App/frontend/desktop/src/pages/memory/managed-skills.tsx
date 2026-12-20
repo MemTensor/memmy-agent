@@ -1,3 +1,4 @@
+import { SkillPageTiming } from "../../api/skill-page-timing.js";
 import { createPortal } from "react-dom";
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { messageCatalogs } from "../../i18n/messages.js";
@@ -133,6 +134,7 @@ export function ManagedSkills({
     canRead = usePanelReadGuard(client);
   const [list, setList] = useState<{
     records: SkillGroup[];
+    timing: SkillPageTiming;
     total: number;
     page: number;
     query: string;
@@ -140,6 +142,11 @@ export function ManagedSkills({
   }>();
   const [recovering, setRecovering] = useState(false);
   const requestedPage = useRef(1);
+  const firstChange = useRef(true);
+  const activeTiming = useRef<SkillPageTiming | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (list && activeTiming.current === list.timing) list.timing.committed(list.page);
+  }, [list]);
   const lastItems = useRef<unknown>(null);
   const [available, setAvailable] = useState<string[]>([]);
   const [error, setError] = useState<string>();
@@ -169,19 +176,25 @@ export function ManagedSkills({
       autoDismissMs: 5000
     });
   }
-  async function refresh(reason?: "search" | "refresh" | "poll") {
+  async function refresh(reason?: "search" | "refresh" | "poll", click?: SkillPageTiming) {
     if (!canRead()) return;
     if (
       reason === "poll" &&
       (listing.current || !list || error || mutating.current || query !== list.query || filter !== list.filter)
     )
       return;
+    activeTiming.current?.end("superseded");
     listing.current?.abort();
+    const action = reason === "poll" ? "check" : reason ?? (!list ? "initial" :
+      query !== list.query ? "search" : filter !== list.filter ? "filter" : error ? "retry" : "update");
+    const timing = click ?? new SkillPageTiming(action, list?.page ?? 0, requestedPage.current);
+    activeTiming.current = timing;
     const request = new AbortController();
     listing.current = request;
     const page = requestedPage.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = () => {
+      if (request.signal.aborted) timing.end("cancelled");
       clearTimeout(timer);
       if (listing.current !== request) return;
       listing.current = null;
@@ -191,6 +204,7 @@ export function ManagedSkills({
     if (reason !== "poll") setError(undefined);
     if (reason === "refresh") client.refreshPanelView?.("Skill");
     try {
+      timing.submit();
       const result = await client.listPanelItems(
         {
           layer: "Skill",
@@ -204,7 +218,9 @@ export function ManagedSkills({
         },
         request.signal,
         {
+          timing,
           recovering() {
+            timing.recovered = true;
             timer = setTimeout(() => {
               if (!request.signal.aborted && canRead()) setRecovering(true);
             }, 201);
@@ -218,12 +234,13 @@ export function ManagedSkills({
           }
         }
       );
-      if (request.signal.aborted || !canRead()) return;
+      timing.received();
+      if (request.signal.aborted || !canRead()) return timing.end("cancelled");
       if (result.page > 1 && (result.page - 1) * 20 >= result.total) {
         requestedPage.current = Math.max(1, Math.ceil(result.total / 20));
         return void refresh();
       }
-      if (reason === "poll" && lastItems.current === result.items) return;
+      if (reason === "poll" && lastItems.current === result.items) return timing.end("completed", result.page);
       lastItems.current = result.items;
       const records = result.items.map((item) => readGroup(item.metadata));
       requestedPage.current = result.page;
@@ -235,7 +252,7 @@ export function ManagedSkills({
           const prev = prior.get(r.item.instance);
           return prev && JSON.stringify(prev.choices) === JSON.stringify(r.choices) ? prev : r;
         });
-        return { records: stable, page: result.page, total: result.total, query, filter };
+        return { records: stable, page: result.page, total: result.total, query, filter, timing };
       });
       setError(undefined);
       view.clear();
@@ -247,7 +264,9 @@ export function ManagedSkills({
           })
         );
     } catch (e) {
-      if (request.signal.aborted || !canRead() || (e instanceof Error && e.name === "AbortError")) return;
+      if (request.signal.aborted || !canRead() || (e instanceof Error && e.name === "AbortError"))
+        return timing.end("cancelled");
+      timing.end("failed");
       if (e instanceof ApiRequestError && [401, 403, 404].includes(e.status)) clearList();
       setError(t("memory.skills.pageError"));
       if (reason === "refresh") throw e;
@@ -303,12 +322,14 @@ export function ManagedSkills({
   }
   useLayoutEffect(() => {
     close();
+    firstChange.current = true;
     requestedPage.current = 1;
     setAvailable([]);
     setBusy(false);
     mutating.current = false;
     return () => {
       stopReading();
+      activeTiming.current?.end("cancelled");
       listing.current?.abort();
     };
   }, [client]);
@@ -556,10 +577,13 @@ export function ManagedSkills({
           requestedPage.current = 1;
         }}
         page={list?.page ?? 1}
-        changePage={(n) => {
-          const search = n === requestedPage.current;
+        changePage={(n, search) => {
+          const repeat = listing.current && n === requestedPage.current;
+          const action = search ? "search" : repeat ? "repeat" : firstChange.current ? "firstPageChange" : "page";
+          const click = new SkillPageTiming(action, list?.page ?? 1, n);
+          if (!search) firstChange.current = false;
           requestedPage.current = n;
-          void submit(() => refresh(search ? "search" : undefined));
+          void submit(() => refresh(search ? "search" : undefined, click));
         }}
         open={(x) => void open(x.instance)}
         picked={current}

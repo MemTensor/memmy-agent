@@ -73,7 +73,7 @@ interface ListProps {
   setSearch: (query: string) => void;
   setFilter: (source: string) => void;
   page: number;
-  changePage: (page: number) => void;
+  changePage: (page: number, search?: boolean) => void;
   open: Selector;
   picked?: Skill;
   refresh: () => Promise<void>;
@@ -389,7 +389,7 @@ export function SkillList({
               className="memory-search__input"
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) changePage(1);
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) changePage(1, true);
               }}
             />
           </label>

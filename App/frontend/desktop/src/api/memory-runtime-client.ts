@@ -1,3 +1,4 @@
+import { SkillPageTiming } from "./skill-page-timing.js";
 import {PanelLogsOutputSchema,PanelLogDetailOutputSchema,type PanelLogsInput,type PanelLogsOutput,type PanelLogDetailOutput} from "@memmy/local-api-contracts";
 import {PanelStatsOutputSchema,PanelOverviewStatsOutputSchema,type PanelStatsOutput,type PanelOverviewStatsOutput} from "@memmy/local-api-contracts";
 import { PanelBrowseClient, type SkillBrowseEvents } from "./panel-browse-client.js";
@@ -151,10 +152,16 @@ export interface MemoryRuntimeClient {
 
 export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRuntimeClient {
   const panelQueue = new PanelRequestQueue(2, true);
-  const browse = new PanelBrowseClient((input, signal) => panelQueue.request(
+  const browse = new PanelBrowseClient((input, signal, trace) => panelQueue.request(
     `browse:${JSON.stringify(input)}`,
-    sharedSignal => requestJson({config,path:"/api/v1/panel/browse",schema:PanelBrowseOutputSchema,body:input,init:{signal:sharedSignal}}),
-    signal
+    (sharedSignal, span) => {
+      const send = (header?: string, received?: (response: Response) => void) => requestJson({
+        config, path: "/api/v1/panel/browse", schema: PanelBrowseOutputSchema, body: input, received,
+        init: { signal: sharedSignal, ...(header && { headers: { "x-memmy-skill-trace": header } }) }
+      });
+      return span ? span.send(input.op, sharedSignal, send) : send();
+    },
+    signal, trace
   ), isUnsupportedPanelRoute);
   const invalidatePanel = () => {
     // Retire old statistics/details before new-generation listeners subscribe.
@@ -170,8 +177,16 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
         layer:section as PanelItemsInput["layer"],page:1,
         ...(section === "UserMemory" ? {userSummary:true} : {})
       };
-      await browse.list(section,input,signal);
-      return true;
+      const timing = section === "Skill" ? new SkillPageTiming("prefetch", 0, 1) : undefined;
+      timing?.submit();
+      try {
+        const result = await browse.list(section,input,signal,timing ? { timing, recovering() {}, invalidate() {} } : undefined);
+        timing?.end("completed", result?.page);
+        return true;
+      } catch (error) {
+        timing?.end(signal?.aborted ? "cancelled" : "failed");
+        throw error;
+      }
     },
     listPanelLogs:(input,callerSignal)=>panelQueue.request(`panel:logs:${JSON.stringify(input)}`,signal=>requestJson({config,path:"/api/v1/panel/logs",schema:PanelLogsOutputSchema,body:input,init:{signal}}),callerSignal),
     getPanelLogDetail:(id,callerSignal)=>panelQueue.request(`panel:log:${id}`,signal=>requestJson({config,path:`/api/v1/panel/logs/${id}`,schema:PanelLogDetailOutputSchema,init:{signal}}),callerSignal),

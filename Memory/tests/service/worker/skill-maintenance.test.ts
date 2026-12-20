@@ -860,3 +860,41 @@ it("keeps the partial values, useful object and safe diagnostics after three inv
   expect(card.summary).toBe("检查 Clash Verge Rev 的配置。");
   expect(card.metadata?.choices).toMatchObject([{ pending: false, setupIssue: "failed" }]);
 });
+
+it("traces actual worker query and assembly separately from skipped stages on a cached page", async () => {
+  const h = harness(fixture.createTestRoot("skill-timing-") + "/panel.sqlite");
+  h.seed(23);
+  const server = createMemoryHttpServer({
+    service: h.service, auth: { localServiceToken: "fixture" }, workerStartupFallbackMs: 3600000,
+    workerPostHealthDelayMs: 3600000, startAgentSourceAutomation: false
+  });
+  vi.stubEnv("MEMMY_LOG_LEVEL", "info");
+  const out = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  try {
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no listener");
+    const read = async (request: string, input: object) => {
+      const response = await fetch("http://127.0.0.1:" + address.port + "/api/v1/panel/browse", {
+        method: "POST", headers: { authorization: "Bearer fixture", "content-type": "application/json",
+          "x-memmy-skill-trace": "1234567890abcdef." + request },
+        body: JSON.stringify({ ...input, filter: { section: "items", layer: "Skill", q: "synthetic-" } })
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-memmy-panel-ms")).toBeTruthy();
+      return await response.json() as { viewId: string; page: number };
+    };
+    const { viewId } = await read("aaaaaaaaaaaaaaaa", { op: "create" });
+    for (const id of ["bbbbbbbbbbbbbbbb", "cccccccccccccccc"])
+      expect((await read(id, { op: "page", viewId, page: 2 })).page).toBe(2);
+    const logs = out.mock.calls.map(x => String(x[0])).filter(line => line.includes("skill.page.memory"));
+    expect(logs).toHaveLength(3);
+    expect(logs[0]).toMatch(/membersMs=\d/);
+    expect(logs[1]).toMatch(/readerQueueMs=\d.*readerWaitMs=\d.*pageQueryMs=\d.*assemblyMs=\d/);
+    expect(logs[2]).toMatch(/pageQueryMs=skipped/);
+    expect(logs.join("")).not.toMatch(/synthetic-|fixture/);
+  } finally {
+    out.mockRestore();
+    await closeMemoryHttpServer(server);
+  }
+});

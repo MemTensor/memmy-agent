@@ -86,3 +86,29 @@ describe("panel display contracts", () => {
     ]);
   });
 });
+
+it("binds skill timing to the HTTP request only and ignores malformed or unrelated trace headers", async () => {
+  const received: unknown[] = [];
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  try {
+    app = Fastify();
+    const panel = { browse: async (_: unknown, ctx: { skillTiming?: { header: string } }) => {
+      received.push(ctx.skillTiming?.header);
+      return { ok: true };
+    }};
+    registerPanelRoutes(app, { services: { panel }, authenticateRuntimeToken: async () => {} } as unknown as AgentRuntimeRouteDeps);
+    const trace = "1111111111111111.2222222222222222";
+    for (const [layer, id] of [["Skill", trace], ["Skill", "private"], ["L1", trace]] as const) {
+      const reply = await app.inject({
+        method: "POST", url: "/api/v1/panel/browse", headers: { "x-memmy-skill-trace": id },
+        payload: { op: "create", filter: { section: "items", layer, q: "confidential" } }
+      });
+      expect(reply.statusCode).toBe(200);
+      expect(!!reply.headers["x-memmy-panel-ms"]).toBe(id === trace && layer === "Skill");
+    }
+    expect(received).toEqual([trace, undefined, undefined]);
+    await vi.waitFor(() => expect(info).toHaveBeenCalledWith("skill.page.desktop",
+      expect.objectContaining({ operationId: "1111111111111111", requestId: "2222222222222222", status: 200 })));
+    expect(JSON.stringify(info.mock.calls)).not.toMatch(/confidential|private/);
+  } finally { info.mockRestore(); }
+});

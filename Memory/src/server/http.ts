@@ -1,3 +1,4 @@
+import { skillHttpTiming } from "../service/panel/skill-timing.js";
 import { INTERACTIVE_RETRIEVAL_TIMEOUT_MS, RETRIEVAL_BUDGET_HEADER, RetrievalDeadlineError, withDirectInference, withInteractiveModelRequest } from "../model/request-scope.js";
 import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
@@ -315,6 +316,9 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
         requestId,
         controller.signal
       );
+      const timing = method === "POST" && url.pathname === "/api/v1/panel/browse"
+        ? skillHttpTiming(request.headers["x-memmy-skill-trace"], body, startedAtMonotonic) : undefined;
+      if (timing) response.once("close", () => timing.finish(response.writableFinished ? response.statusCode : "cancelled"));
       const recall = method === "POST" &&
         (url.pathname === "/api/v1/turns/start" || url.pathname === "/api/v1/memory/search");
       const budgetHeader = request.headers[RETRIEVAL_BUDGET_HEADER];
@@ -323,7 +327,8 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
       const result = await (recall ? withInteractiveModelRequest(route, {
         signal: controller.signal,
         timeoutMs: Math.min(callerBudget, INTERACTIVE_RETRIEVAL_TIMEOUT_MS) - (performance.now() - startedAtMonotonic)
-      }) : route());
+      }) : timing ? timing.run(route) : route());
+      if (timing) response.setHeader("x-memmy-panel-ms", (performance.now() - startedAtMonotonic).toFixed(2));
       if (request.method === "POST" && url.pathname === "/api/v1/admin/shutdown") {
         response.once("finish", () => options.onShutdownRequested?.());
       }

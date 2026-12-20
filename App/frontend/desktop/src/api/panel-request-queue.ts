@@ -1,3 +1,4 @@
+import type { QueueStage, SkillRequestSpan } from "./skill-page-timing.js";
 import { ApiRequestError } from "./http.js";
 
 interface Subscriber<T> {
@@ -7,7 +8,8 @@ interface Subscriber<T> {
 }
 interface Pending<T> {
   controller: AbortController;
-  run: (signal: AbortSignal) => Promise<T>;
+  run: (signal: AbortSignal, span?: SkillRequestSpan) => Promise<T>;
+  span?: SkillRequestSpan;
   subscribers: Set<Subscriber<T>>;
   started: boolean;
 }
@@ -20,7 +22,8 @@ export class PanelRequestQueue {
     return this.active === 0 && this.pending.size === 0;
   }
 
-  constructor(private readonly concurrency = 2, private readonly retryTransient = false) {}
+  constructor(private readonly concurrency = 2, private readonly retryTransient = false,
+    private readonly stage: QueueStage = "http") {}
 
   clear(): void {
     for (const task of this.pending.values()) {
@@ -34,13 +37,14 @@ export class PanelRequestQueue {
     this.pending.clear();
   }
 
-  request<T>(key: string, run: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  request<T>(key: string, run: (signal: AbortSignal, span?: SkillRequestSpan) => Promise<T>,
+    signal?: AbortSignal, trace?: SkillRequestSpan): Promise<T> {
     if (signal?.aborted) return Promise.reject(signal.reason ?? abortError());
     let entry = this.pending.get(key) as Pending<T> | undefined;
     if (!entry) {
-      entry = { run, controller: new AbortController(), subscribers: new Set(), started: false };
+      entry = { run, span: trace?.child(this.stage), controller: new AbortController(), subscribers: new Set(), started: false };
       this.pending.set(key, entry as Pending<unknown>);
-    }
+    } else if (entry.span) trace?.child(this.stage, entry.span);
     const task = entry;
     const promise = new Promise<T>((resolve, reject) => {
       const onAbort = () => {
@@ -70,6 +74,7 @@ export class PanelRequestQueue {
       void Promise.resolve()
         .then(() => {
           if (task.controller.signal.aborted) throw abortError();
+          task.span?.dispatched();
           return this.run(task);
         })
         .then(
@@ -88,7 +93,7 @@ export class PanelRequestQueue {
     const delays = this.retryTransient ? [250, 750, 1500] : [];
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
-      try { return await task.run(signal); }
+      try { return await task.run(signal, task.span); }
       catch (error) {
         signal.throwIfAborted();
         const transient = error instanceof TypeError || error instanceof ApiRequestError && [502, 503, 504].includes(error.status);

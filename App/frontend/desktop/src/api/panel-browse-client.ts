@@ -1,3 +1,4 @@
+import { SkillPageTiming, type SkillRequestSpan } from "./skill-page-timing.js";
 import { ApiRequestError } from "./http.js";
 import {
   PanelBrowseCheckSchema,
@@ -10,6 +11,7 @@ import {
 import { PanelRequestQueue } from "./panel-request-queue.js";
 
 export interface SkillBrowseEvents {
+  timing?: SkillPageTiming;
   recovering(): void;
   invalidate(reason: "visibility" | "scope"): void;
 }
@@ -47,8 +49,8 @@ interface Selection {
 export class PanelBrowseClient {
   private views = new Map<string, View>();
   private selections = new Map<string, Selection>();
-  private requests = new PanelRequestQueue(2);
-  private creations = new PanelRequestQueue(2);
+  private requests = new PanelRequestQueue(2, false, "browse");
+  private creations = new PanelRequestQueue(2, false, "create");
   private cached = new Map<PanelBrowsePage, { view: View; page: number; bytes: number }>();
   private nextGeneration = 0;
   get idle(): boolean {
@@ -59,7 +61,7 @@ export class PanelBrowseClient {
   }
   private unsupported = false;
   constructor(
-    private readonly request: (input: PanelBrowseInput, signal?: AbortSignal) => Promise<PanelBrowseOutput>,
+    private readonly request: (input: PanelBrowseInput, signal?: AbortSignal, span?: SkillRequestSpan) => Promise<PanelBrowseOutput>,
     private readonly missing: (error: unknown) => boolean,
     private readonly budget = 5 * 1024 * 1024
   ) {}
@@ -81,7 +83,7 @@ export class PanelBrowseClient {
     const combined = signal ? AbortSignal.any([signal, selected.controller.signal]) : selected.controller.signal;
     return this.requests.request(
       `${section}:${selected.generation}:${requestedPage}`,
-      async (sharedSignal) => {
+      async (sharedSignal, span) => {
         const valid = () => {
           if (this.selections.get(section) !== selected || sharedSignal.aborted) throw abortError();
         };
@@ -101,9 +103,9 @@ export class PanelBrowseClient {
               createdNow = true;
               view = await this.creations.request(
                 `${section}:${selected.generation}`,
-                async (createSignal) => {
+                async (createSignal, creating) => {
                   const created = PanelBrowsePageSchema.parse(
-                    await this.request({ op: "create", filter }, createSignal)
+                    await this.request({ op: "create", filter }, createSignal, creating)
                   );
                   if (this.selections.get(section) !== selected || createSignal.aborted) {
                     this.release(created.viewId, filter);
@@ -117,7 +119,7 @@ export class PanelBrowseClient {
                   if (previous) this.dispose(previous);
                   return replacement;
                 },
-                sharedSignal
+                sharedSignal, span
               );
             }
             valid();
@@ -134,7 +136,7 @@ export class PanelBrowseClient {
               const checked = PanelBrowseCheckSchema.parse(
                 await this.request(
                   { op: "check", viewId: view.identity.viewId, filter, ...(skills && { page }) },
-                  sharedSignal
+                  sharedSignal, span
                 )
               );
               valid();
@@ -156,9 +158,10 @@ export class PanelBrowseClient {
                 result = undefined;
               }
             }
+            if (result && !createdNow && span) span.cached = true;
             if (!result) {
               result = PanelBrowsePageSchema.parse(
-                await this.request({ op: "page", viewId: view.identity.viewId, page, filter }, sharedSignal)
+                await this.request({ op: "page", viewId: view.identity.viewId, page, filter }, sharedSignal, span)
               );
             }
             valid();
@@ -184,6 +187,7 @@ export class PanelBrowseClient {
               if (error.message !== "Panel view expired; refresh") withdraw();
               if (!attempted) {
                 attempted = true;
+                if (span) span.recovered = true;
                 events?.recovering();
                 continue;
               }
@@ -208,7 +212,7 @@ export class PanelBrowseClient {
           }
         }
       },
-      combined
+      combined, events?.timing
     );
   }
 
@@ -220,8 +224,17 @@ export class PanelBrowseClient {
       const page = view.lastPage ?? 1;
       const cached = view.pages.get(page);
       const { section: _section, ...filter } = view.filter;
-      const result = await this.list(section, { ...filter, page }, signal);
-      return { updated: result !== cached };
+      const timing = new SkillPageTiming("check", page, page);
+      timing.submit();
+      try {
+        const result = await this.list(section, { ...filter, page }, signal,
+          { timing, recovering() {}, invalidate() {} });
+        timing.end("completed", result?.page);
+        return { updated: result !== cached };
+      } catch (error) {
+        timing.end(signal?.aborted ? "cancelled" : "failed");
+        throw error;
+      }
     }
     const checked = PanelBrowseCheckSchema.parse(
       await this.request({ op: "check", viewId: view.identity.viewId, filter: view.filter }, signal)

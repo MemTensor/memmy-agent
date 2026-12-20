@@ -1,3 +1,4 @@
+import type { SkillPageTiming } from "../../../utils/skill-page-timing.js";
 import type { PanelTaskCheckOutput } from "@memmy/local-api-contracts";
 import type {PanelLogsInput,PanelLogsOutput,PanelLogDetailOutput} from "@memmy/local-api-contracts";
 import type {PanelStatsOutput} from "@memmy/local-api-contracts";
@@ -50,6 +51,7 @@ import type {
 
 /** Contract for memory client. */
 export interface MemoryRequestContext {
+  skillTiming?: SkillPageTiming;
   /** Gateway-local monotonic deadline. Only remaining milliseconds cross HTTP. */
   retrievalDeadlineAt?: number;
   signal?: AbortSignal;

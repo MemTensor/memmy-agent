@@ -1,3 +1,4 @@
+import { timePanelStage } from "./skill-timing.js";
 import type { PanelMemoryBudget } from "./memory-budget.js";
 import { randomUUID } from "node:crypto";
 import { MemoryServiceError } from "../../utils/error.js";
@@ -44,6 +45,9 @@ export class PanelBrowse {
     return JSON.stringify(input.namespace ?? {});
   }
   private get(id: string, input: Input): View {
+    return timePanelStage("view", () => this.checkedView(id, input));
+  }
+  private checkedView(id: string, input: Input): View {
     const view = this.views.get(id);
     if (!view || view.scope !== this.scope(input))
       throw new MemoryServiceError(

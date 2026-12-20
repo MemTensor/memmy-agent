@@ -1,3 +1,4 @@
+import { timePanelStage } from "./panel/skill-timing.js";
 import { contentInstruction, displayInstruction, validPresentation } from "../algorithm/skill-presentation.js";
 import { runSkillJob } from "./worker/skill-display.js";
 import { settleDisplay } from "../storage/skill-jobs.js";
@@ -405,7 +406,7 @@ export class MemoryService {
 
   async readPanel<T>(method:string,args:unknown[],signal?:AbortSignal):Promise<{safety:string;data:T;bytes?:number}> {
     if(this.closing)throw new MemoryServiceError("conflict","Memory service is stopping");
-    if (method.startsWith("overview") || (args[method === "page" ? 1 : 0] as {layer?: string})?.layer === "Skill") this.skillCatalog.sync();
+    if (method.startsWith("overview") || (args[method === "page" ? 1 : 0] as {layer?: string})?.layer === "Skill") timePanelStage("catalog", () => this.skillCatalog.sync());
     if(this.repos.db.name !== ":memory:") {
       this.panelReader ??= new PanelReader(this.repos.db.name, 30_000, () => {
         const activity = this.concurrency.snapshot();
@@ -434,7 +435,7 @@ export class MemoryService {
   }
 
   browsePanel(input: {op:"create"|"page"|"check"|"release";viewId?:string;page?:number;filter?:Parameters<PanelReadModel["panelMembers"]>[0]}, request:RequestEnvelope,signal?:AbortSignal,local=this.mode!=="cloud") {
-    if (input.op !== "release") this.skillCatalog.sync();
+    if (input.op !== "release") timePanelStage("catalog", () => this.skillCatalog.sync());
     this.panelBrowse ??= new PanelBrowse({
       memory:this.panelMemory,read:this.readPanel.bind(this),safety:()=>panelSafetyToken(this.repos.db),
       skillRevision: () => skillPanelRevision(this.repos.db),
