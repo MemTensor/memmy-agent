@@ -76,6 +76,7 @@ interface ListProps {
   open: Selector;
   picked?: Skill;
   refresh: () => Promise<void>;
+  retry: () => void;
   available: string[];
   total: number;
   error?: string;
@@ -278,12 +279,13 @@ class SkillCards extends Component<
   private list = createRef<HTMLDivElement>();
   getSnapshotBeforeUpdate(previous: Readonly<SkillCards["props"]>): Anchor | null {
     const list = this.list.current;
-    if (!list || previous.page !== this.props.page || previous.records === this.props.records) return null;
+    if (!list || previous.records === this.props.records) return null;
     let scroll: Element | null = list.parentElement;
     while (scroll && !/auto|scroll|overlay/.test(getComputedStyle(scroll).overflowY))
       scroll = scroll.parentElement;
     scroll ??= document.scrollingElement;
     if (!scroll || !scroll.scrollTop) return null;
+    if (previous.page !== this.props.page) return { scroll, cards: [], offset: scroll.scrollTop };
     const bounds =
       scroll === document.scrollingElement
         ? { top: 0, bottom: window.innerHeight }
@@ -294,8 +296,13 @@ class SkillCards extends Component<
     });
     return { scroll, cards, offset: scroll.scrollTop };
   }
-  componentDidUpdate(_previous: Readonly<SkillCards["props"]>, _state: object, snapshot?: Anchor | null) {
-    if (!snapshot || snapshot.scroll.scrollTop !== snapshot.offset) return;
+  componentDidUpdate(previous: Readonly<SkillCards["props"]>, _state: object, snapshot?: Anchor | null) {
+    if (!snapshot) return;
+    if (previous.page !== this.props.page) {
+      snapshot.scroll.scrollTop = 0;
+      return;
+    }
+    if (snapshot.scroll.scrollTop !== snapshot.offset) return;
     const card = snapshot.cards.find(({ node }) => node.isConnected);
     if (card) snapshot.scroll.scrollTop += card.node.getBoundingClientRect().top - card.top;
   }
@@ -328,6 +335,7 @@ export function SkillList({
   open,
   picked,
   refresh,
+  retry,
   available,
   total,
   error,
@@ -401,11 +409,7 @@ export function SkillList({
       {error && (
         <div className="sk-page-error" role="alert">
           {error}
-          <button
-            type="button"
-            className="memory-delete-cancel-button"
-            onClick={() => void refresh().catch(() => undefined)}
-          >
+          <button type="button" className="memory-delete-cancel-button" onClick={retry}>
             {t("app.error.retry")}
           </button>
         </div>
@@ -424,6 +428,7 @@ export function SkillList({
               </span>
             )}
             <MemoryPagination
+              deferPageChange
               data={{ page, pageSize: 20, total, totalPages: pages, hasPrev: page > 1, hasNext: page < pages }}
               onPageChange={changePage}
             />

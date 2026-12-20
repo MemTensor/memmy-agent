@@ -126,7 +126,8 @@ export class PanelBrowseClient {
             } else if (skills && current && current.identity.safety !== view.identity.safety) {
               withdraw();
             }
-            const page = refreshing && !skills ? 1 : Math.min(requestedPage, view.identity.totalPages);
+            // Only an explicit toolbar refresh resets pagination. Recovery keeps the target page.
+            const page = refreshing ? 1 : Math.min(requestedPage, view.identity.totalPages);
             const cached = view.pages.get(page);
             let result = cached;
             if (cached && !(createdNow && page === 1)) {

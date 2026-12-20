@@ -150,7 +150,9 @@ it.each([150, 200, 250])("retains cards and the committed page during %i ms of a
 });
 it("retains safe content after a failed retry, localizes the error and retries the same target manually", async () => {
   let calls = 0;
+  const toolbarRefresh = vi.fn();
   const { container, click } = await render(false, {
+    refreshPanelView: toolbarRefresh,
     async listPanelItems(input, _signal, events) {
       if (++calls === 2) {
         events!.recovering();
@@ -159,12 +161,25 @@ it("retains safe content after a failed retry, localizes the error and retries t
       return cards(input.page!, input.page === 2 ? "手动重试成功" : "第一页");
     }
   });
-  await click(next);
+  container.style.overflowY = "auto";
+  container.scrollTop = 670;
+  const input = container.querySelector<HTMLInputElement>(".memory-pagination__input")!;
+  input.focus();
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "2");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => input.blur());
+  expect(input.value).toBe("1");
+  expect(container.scrollTop).toBe(670);
   expect(container.textContent).toContain("第一页");
   expect(container.textContent).not.toContain("Panel view expired");
   expect(container.querySelector("[role=alert]")?.textContent).toContain("重试");
   await click(".sk-page-error button");
   expect(container.textContent).toContain("手动重试成功");
+  expect(input.value).toBe("2");
+  expect(container.scrollTop).toBe(0);
+  expect(toolbarRefresh).not.toHaveBeenCalled();
   expect(calls).toBe(3);
 });
 it("applies the latest navigation only and cancels the local timer when a search supersedes recovery", async () => {

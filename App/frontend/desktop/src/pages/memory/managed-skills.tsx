@@ -558,6 +558,7 @@ export function ManagedSkills({
         open={(x) => void open(x.instance)}
         picked={current}
         refresh={() => refresh("refresh")}
+        retry={() => void refresh()}
         available={available}
         total={list?.total ?? 0}
         error={error}
