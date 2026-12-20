@@ -104,6 +104,69 @@ function harness(path = ":memory:") {
   return { db, sql, catalog, service, runner, seed, auto, ready, enqueue, infer, llm, jobs };
 }
 
+function generated(h: ReturnType<typeof harness>, id: string, fields: object) {
+  insertActiveSkillMemoryForTest(h.db, {
+    id, name: id, sessionId: id, userId: "local-user", agentId: "memmy", profileId: "default",
+    invocationGuide: "# Create reports\n\nCollect test results."
+  });
+  h.sql.prepare(`UPDATE memories SET properties_json=json_patch(properties_json,?) WHERE id=?`)
+    .run(JSON.stringify({ internal_info: { contentLanguage: "en", displaySchemaVersion: 1, ...fields } }), id);
+}
+
+it("recovers eight empty v1 projections once, keeping valid native and extracted fields and business data", async () => {
+  const h = harness();
+  for (let i = 0; i < 8; i++) generated(h, "auto-" + i, { displayTitle: {}, displayDescription: {} });
+  generated(h, "complete", bilingual);
+  generated(h, "partial", {
+    displayTitle: { "zh-CN": "检查测试进度", "en-US": "Instructions" },
+    displayDescription: { "zh-CN": "  " }
+  });
+  h.catalog.sync();
+  h.sql.exec("DELETE FROM evolution_jobs WHERE job_type='skill_display'");
+  // Startup also rebuilds retrieval_index. Compare the business timestamp on
+  // the instance and exclude the independent index from the source payload.
+  const snapshot = () => h.sql.prepare(`SELECT m.id,m.version,i.updated_at,m.memory_value,m.info_json,
+    json_remove(m.properties_json,'$.internal_info.retrieval_index') AS properties
+    FROM memories m JOIN skill_instances i ON m.id=i.current_id ORDER BY m.id`).all();
+  const before = snapshot();
+  const history = h.sql.prepare("SELECT * FROM skill_versions ORDER BY record_id").all();
+  h.service.reconcileWorkerStartup();
+  h.service.reconcileWorkerStartup();
+  expect(h.jobs()).toHaveLength(9);
+  expect(h.jobs().some(j => j.targetMemoryId === "complete")).toBe(false);
+  await h.auto();
+  expect(h.ready()).toBe(10);
+  const partial = h.jobs().find(j => j.targetMemoryId === "partial")!;
+  const result = h.catalog.display(String(partial.payload.instanceId))!;
+  expect(JSON.parse(result.title)).toEqual({ "zh-CN": "检查测试进度", "en-US": "Create reports" });
+  expect(JSON.parse(result.description)["zh-CN"]).toBe(bilingual.displayDescription["zh-CN"]);
+  h.service.reconcileWorkerStartup();
+  await h.auto();
+  expect(h.infer).toHaveBeenCalledTimes(9);
+  expect(snapshot()).toEqual(before);
+  expect(h.sql.prepare("SELECT * FROM skill_versions ORDER BY record_id").all()).toEqual(history);
+});
+
+it("validates stale ready markers and discards a paid result when native fields arrive during inference", async () => {
+  const h = harness();
+  generated(h, "late", { displayTitle: {}, displayDescription: {} });
+  h.catalog.sync();
+  const id = String(h.jobs()[0]!.payload.instanceId);
+  h.sql.exec(`DELETE FROM evolution_jobs WHERE job_type='skill_display';
+    UPDATE skill_display SET display_status='ready', display_source_hash=current_content_hash, title='{}'`);
+  h.service.reconcileWorkerStartup();
+  expect(h.jobs()).toHaveLength(1);
+  h.infer.mockImplementationOnce(async () => {
+    h.sql.prepare("UPDATE memories SET info_json=json_patch(info_json,?) WHERE id='late'").run(JSON.stringify(bilingual));
+    return { ...bilingual, displayTitle: { ...bilingual.displayTitle, "zh-CN": "过期标题" } };
+  });
+  await h.auto();
+  const result = h.catalog.display(id)!;
+  expect(result.display_source).toBe("native");
+  expect(JSON.parse(result.title)).toEqual(bilingual.displayTitle);
+  expect(h.infer).toHaveBeenCalledOnce();
+});
+
 it.each([9, 17, 25, 162])(
   "drains %i skills in one continuous pass while unrelated jobs are still running",
   async (total) => {

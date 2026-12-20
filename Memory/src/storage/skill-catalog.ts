@@ -30,9 +30,11 @@ import {
   completeDisplay,
   displayInput,
   extractedDisplay,
+  mergeDisplay,
+  storedPresentation,
   text,
-  type DisplayInput,
-  type Presentation
+  validPresentation,
+  type DisplayInput
 } from "../algorithm/skill-presentation.js";
 
 export interface Instance {
@@ -66,10 +68,7 @@ export interface Display {
   attempts: number;
   lease: string | null;
 }
-export const displayFromRow = (row: Display): Presentation => ({
-  displayTitle: JSON.parse(row.title),
-  displayDescription: JSON.parse(row.description)
-});
+export const displayFromRow = storedPresentation;
 
 export function eligibleSkill(memory: MemoryRow) {
   const internal = memory.properties.internal_info;
@@ -220,6 +219,22 @@ export class SkillCatalog {
       cursor = ids[ids.length - 1]!;
       yield;
     }
+    // Older producers occasionally marked incomplete rows as ready. Validate
+    // the small projection in batches, opening a body only for a broken row.
+    const ready = this.db.prepare(`SELECT i.id,d.title,d.description FROM skill_instances i
+      JOIN skill_display d ON i.id=d.instance_id WHERE i.visible=1 AND i.id>?
+      AND d.display_status='ready' ORDER BY i.id LIMIT ?`);
+    cursor = "";
+    for (;;) {
+      const rows = ready.all(cursor, pageSize) as { id: string; title: string; description: string }[];
+      if (!rows.length) break;
+      const broken = rows.filter((r) => !completeDisplay(storedPresentation(r)));
+      if (broken.length) this.repos.transaction(() => {
+        for (const row of broken) this.reconcileJobs(row.id);
+      });
+      cursor = rows[rows.length - 1]!.id;
+      yield;
+    }
     this.recovered = true;
   }
   reconcileJobs(id: string) {
@@ -236,7 +251,8 @@ export class SkillCatalog {
       else this.put(item, current.data, item);
       return;
     }
-    this.plan(item, display, current.data, current.row);
+    this.updateDisplay(item, current.data, item, display, true);
+    this.plan(item, this.display(id)!, current.data, current.row);
   }
   private wakePending = false;
   private plan(item: Instance, display: Display, data: DisplayInput, row?: MemoryRow, editedNow = false) {
@@ -456,46 +472,42 @@ export class SkillCatalog {
     same: boolean
   ) {
     const native = completeDisplay(data.native);
-    const reusable = old && old.display_source_hash === data.hash;
-    if (
-      native &&
-      reusable &&
-      previous?.visible &&
-      old.display_source === "native" &&
-      old.title === JSON.stringify(data.native.displayTitle) &&
-      old.description === JSON.stringify(data.native.displayDescription)
-    )
-      return;
-    if (!native && reusable && old) {
-      if (!previous?.visible && item.source === "computer_history") this.baseline(item.id, data);
-      this.db
-        .prepare(
-          "UPDATE skill_display SET current_content_hash=?,display_status='ready',due=NULL,lease=NULL WHERE instance_id=?"
-        )
-        .run(data.hash, item.id);
-      return;
-    }
-    if (same && old && previous?.visible && !native) return;
-    const manual = data.edited && !!old?.display_source_hash;
-    const copy = native ? data.native : manual && old ? displayFromRow(old) : extractedDisplay(data);
-    const ready = native || (!manual && completeDisplay(copy));
+    const saved = old && storedPresentation(old);
+    const reusable = old?.display_source_hash === data.hash;
+    const manual = data.edited && !reusable && !!old?.display_source_hash && saved && completeDisplay(saved);
+    // A previously compared minor edit retains the last successful baseline.
+    if (manual && same && previous?.visible) return;
+    const retained = saved && (reusable || (same && !old?.display_source_hash)) ? saved : undefined;
+    const copy = manual ? saved : native ? data.native : retained
+      ? validPresentation(mergeDisplay(extractedDisplay(data), retained, data.native))
+      : extractedDisplay(data);
+    const ready = !manual && completeDisplay(copy);
+    const status = ready ? "ready" : manual ? "compare" : "pending";
+    const source = native ? "native" : manual || reusable ? old!.display_source : "rules";
+    const title = JSON.stringify(copy.displayTitle), description = JSON.stringify(copy.displayDescription);
+    const unchanged = old && old.title === title && old.description === description && old.display_source === source;
+    if (unchanged && same && previous?.visible && old.display_status === status && (!ready || reusable)) return;
     this.db
       .prepare(
         `INSERT INTO skill_display(instance_id,title,description,current_content_hash,display_source_hash,display_source,
       display_status,schema_version,generated_at) VALUES(?,?,?,?,?,?,?,1,?)
       ON CONFLICT(instance_id) DO UPDATE SET title=excluded.title,description=excluded.description,current_content_hash=excluded.current_content_hash,
       display_source_hash=excluded.display_source_hash,display_source=excluded.display_source,display_status=excluded.display_status,
-      generated_at=excluded.generated_at,due=NULL,attempts=0,lease=NULL`
+      generated_at=excluded.generated_at,
+      due=CASE WHEN @keep THEN skill_display.due END,
+      attempts=CASE WHEN @keep THEN skill_display.attempts ELSE 0 END,
+      lease=CASE WHEN @keep THEN skill_display.lease END`
       )
       .run(
         item.id,
-        JSON.stringify(copy.displayTitle),
-        JSON.stringify(copy.displayDescription),
+        title,
+        description,
         data.hash,
         ready ? data.hash : manual ? old!.display_source_hash : null,
-        native ? "native" : manual ? old!.display_source : "rules",
-        ready ? "ready" : manual ? "compare" : "pending",
-        ready ? Date.now() : (old?.generated_at ?? null)
+        source,
+        status,
+        ready && !unchanged ? Date.now() : (old?.generated_at ?? null),
+        { keep: Number(same && !ready) }
       );
     if (ready && item.source === "computer_history") this.baseline(item.id, data);
   }

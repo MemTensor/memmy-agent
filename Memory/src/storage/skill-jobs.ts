@@ -1,6 +1,6 @@
 import { recordedOwner } from "@memmy/agent-source-core";
 import { legacyGuideFields } from "../algorithm/legacy-skill-guide.js";
-import type { DisplayInput } from "../algorithm/skill-presentation.js";
+import { completeDisplay, storedPresentation, type DisplayInput } from "../algorithm/skill-presentation.js";
 import type { MemoryRow } from "../types.js";
 import { stableHash } from "../utils/id.js";
 import type { EvolutionJobRecord, Repositories } from "./repositories.js";
@@ -42,13 +42,9 @@ export function retireSkillJobs(repos: Repositories, instanceId: string, keepGui
     .run(new Date().toISOString(), scope(instanceId), keepGuide, keepDisplay);
 }
 
-export function producerOwnsDisplay(item: Instance, data: DisplayInput) {
-  return (
-    !!item.content_language &&
-    !data.edited &&
-    data.fromCurrentProducer &&
-    (item.source === "memmy" || item.source === "computer_history")
-  );
+export function needsDisplayJob(display: Display) {
+  // An edited skill can still show its previous copy while comparison is pending.
+  return display.display_status !== "ready" || !completeDisplay(storedPresentation(display));
 }
 
 /** Runs in the catalog transaction. A deterministic ID also finds terminal jobs
@@ -137,7 +133,7 @@ export function planSkillJobs(
     : undefined;
   const wait = !!guide && guide.status !== "dead_letter" && guide.status !== "succeeded";
   const fill =
-    display.display_status !== "ready" && !producerOwnsDisplay(item, data) && display.attempts < attemptsLimit
+    needsDisplayJob(display) && display.attempts < attemptsLimit
       ? ensure("skill_display", display.due ?? now + (data.edited ? 60_000 : 0), display.attempts, wait)
       : undefined;
   retireSkillJobs(repos, item.id, guide?.id, fill?.id);

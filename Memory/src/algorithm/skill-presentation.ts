@@ -18,7 +18,6 @@ export type DisplayInput = {
   hash: string;
   edited: boolean;
   language: "zh" | "en" | null;
-  fromCurrentProducer: boolean;
 };
 export const displayInstruction =
   'Also return displayTitle and displayDescription, each an object with "zh-CN" and "en-US" strings. Write an independent, complete task goal as a short title (6–16 Chinese characters / 3–8 English words), plus one sentence explaining the purpose in each language. No identifier, markdown, steps, truncation or unsupported outcomes.';
@@ -156,7 +155,6 @@ export function displayInput(body: string, memory?: MemoryRow): DisplayInput {
     : /[a-z]{2}/iu.test(description || prose)
       ? "en"
       : null;
-  const fromCurrentProducer = internal.displaySchemaVersion === 1;
   return {
     name,
     title,
@@ -167,7 +165,6 @@ export function displayInput(body: string, memory?: MemoryRow): DisplayInput {
     hash,
     edited,
     language,
-    fromCurrentProducer,
     body: prose.slice(0, 1800)
   };
 }
@@ -185,7 +182,18 @@ export function extractedDisplay(input: DisplayInput) {
     if (!description && !input.body.replace(/^#.*$/gm, "").trim())
       displayDescription[lang] = lang === "zh-CN" ? "暂无描述" : "No description";
   }
-  return mergeDisplay({ displayTitle, displayDescription }, input.native);
+  return validPresentation(mergeDisplay({ displayTitle, displayDescription }, input.native));
+}
+
+export function storedPresentation(row: { title: string; description: string }) {
+  const parse = (json: string): unknown => {
+    try {
+      return JSON.parse(json);
+    } catch {
+      return {};
+    }
+  };
+  return validPresentation({ displayTitle: parse(row.title), displayDescription: parse(row.description) });
 }
 
 /** Ukkonen band, capped at k. Unicode code points count as one edit. */

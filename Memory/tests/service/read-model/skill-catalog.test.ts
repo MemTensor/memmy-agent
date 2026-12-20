@@ -131,16 +131,19 @@ it("does not overwrite new display data when V1 finishes after V2, and reads onl
   scan([v2]);
   expect(selected()).toBe(instance);
   expect(await run()).toBe("generated");
-  finish({ ...bilingual, displayTitle: { ...bilingual.displayTitle, "en-US": "Wrong Older Result" } });
+  finish({ ...bilingual, displayTitle: { ...bilingual.displayTitle, "zh-CN": "过期的旧标题" } });
   expect(await pending).toBe("stale");
-  expect(displayFromRow(catalog.display(instance)!)).toEqual(bilingual);
+  expect(displayFromRow(catalog.display(instance)!)).toEqual({
+    displayTitle: { ...bilingual.displayTitle, "en-US": "report" },
+    displayDescription: { ...bilingual.displayDescription, "en-US": "Rewritten version." }
+  });
   expect(read(instance).body).toContain("Rewritten");
   const history = read(instance, "history");
   expect(history.body).toBe("");
   expect(history.metadata.history).toMatchObject([{ id: old }]);
   expect(read(instance, "version:" + old).body).toContain("Original");
   expect(service.panelItems({ layer: "Skill", q: "测试结果" }).total).toBe(1);
-  expect(service.panelItems({ layer: "Skill", q: "test reports" }).total).toBe(1);
+  expect(service.panelItems({ layer: "Skill", q: "rewritten version" }).total).toBe(1);
   scan([v2]);
   await run();
   expect(completeJson).toHaveBeenCalledTimes(2);
@@ -209,7 +212,7 @@ it("stops invalid responses after three attempts and prefers native metadata wit
   scan([input]);
   completeJson.mockResolvedValue({
     ...bilingual,
-    displayTitle: { ...bilingual.displayTitle, "en-US": "Instructions" }
+    displayTitle: { ...bilingual.displayTitle, "zh-CN": "使用说明" }
   });
   for (let i = 0; i < 3; i++) {
     db.db.prepare("UPDATE evolution_jobs SET available_at=NULL WHERE job_type='skill_display'").run();

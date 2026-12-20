@@ -7,12 +7,14 @@ import type { LlmClient } from "../../model/types.js";
 import type { SkillCatalog } from "../../storage/skill-catalog.js";
 import type { EvolutionJobRecord } from "../../storage/repositories.js";
 import { assertCurrentJobLease } from "../../storage/job-lease-context.js";
-import { matchesSkillJob, producerOwnsDisplay } from "../../storage/skill-jobs.js";
+import { matchesSkillJob, needsDisplayJob } from "../../storage/skill-jobs.js";
 import { SummaryModelUnconfiguredError } from "../embedding/embedding-job-processor.js";
 import {
   completeDisplay,
   displayInstruction,
+  extractedDisplay,
   mergeDisplay,
+  storedPresentation,
   validPresentation,
   type Baseline,
   type DisplayInput
@@ -51,7 +53,7 @@ function readTask(catalog: SkillCatalog, job: EvolutionJobRecord) {
   const content = catalog.content(item);
   if (!content || content.data.hash !== display.current_content_hash) return;
   if (job.jobType === "skill_display") {
-    if (display.display_status === "ready" || producerOwnsDisplay(item, content.data)) return;
+    if (!needsDisplayJob(display)) return;
   } else if (
     job.jobType !== "skill_guide_upgrade" ||
     item.source !== "memmy" ||
@@ -161,7 +163,7 @@ async function processSkillJob(
       FROM skill_display_baseline WHERE instance_id=? AND schema_version=1`
       )
       .get(item.id) as Baseline | undefined;
-    if (before && !(await compare(before, data.baseline))) {
+    if (before && completeDisplay(storedPresentation(task.display)) && !(await compare(before, data.baseline))) {
       return catalog.repos.transaction(() => {
         if (!readTask(catalog, job)) return "stale";
         db.prepare("UPDATE skill_display SET display_status='ready' WHERE instance_id=?").run(item.id);
@@ -193,7 +195,12 @@ async function processSkillJob(
   return catalog.repos.transaction(() => {
     const latest = readTask(catalog, job);
     if (!latest) return "stale";
-    const copy = mergeDisplay(validPresentation(result), latest.data.native);
+    // A substantial edit invalidates the old baseline's copy. Otherwise fill
+    // only the missing fields, including when native data arrived mid-request.
+    const valid = latest.display.display_status === "compare"
+      ? extractedDisplay(latest.data)
+      : storedPresentation(latest.display);
+    const copy = validPresentation(mergeDisplay(validPresentation(result), valid, latest.data.native));
     if (!completeDisplay(copy)) throw new InvalidSkillOutput("Invalid skill display");
     db.prepare(
       `UPDATE skill_display SET title=?,description=?,display_status='ready',display_source='model',
