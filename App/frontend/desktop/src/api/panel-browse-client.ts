@@ -9,11 +9,32 @@ import {
 } from "@memmy/local-api-contracts";
 import { PanelRequestQueue } from "./panel-request-queue.js";
 
+export interface SkillBrowseEvents {
+  recovering(): void;
+  invalidate(reason: "visibility" | "scope"): void;
+}
+// A budget conflict or a failed request is not a request to rebuild the view.
+function expired(error: unknown): error is ApiRequestError {
+  return (
+    error instanceof ApiRequestError &&
+    error.status === 409 &&
+    [
+      "Panel view expired; refresh",
+      "Panel view expired; visibility changed",
+      "Panel view expired; scope unknown",
+      "Panel changed during read; refresh",
+      "Panel changed while preparing; refresh",
+      "Panel visibility changed during preparation"
+    ].includes(error.message)
+  );
+}
+
 interface View {
   key: string;
   filter: NonNullable<PanelBrowseInput["filter"]>;
   identity: Pick<PanelBrowsePage, "viewId" | "instanceId" | "safety" | "totalPages">;
   pages: Map<number, PanelBrowsePage>;
+  lastPage?: number;
 }
 interface Selection {
   key: string;
@@ -43,7 +64,12 @@ export class PanelBrowseClient {
     private readonly budget = 5 * 1024 * 1024
   ) {}
 
-  list(section: string, input: PanelItemsInput, signal?: AbortSignal): Promise<PanelBrowsePage | undefined> {
+  list(
+    section: string,
+    input: PanelItemsInput,
+    signal?: AbortSignal,
+    events?: SkillBrowseEvents
+  ): Promise<PanelBrowsePage | undefined> {
     if (this.unsupported) return Promise.resolve(undefined);
     const { page: requestedPage = 1, ...filterInput } = input;
     const filter = { ...filterInput, section: section === "tasks" ? ("tasks" as const) : ("items" as const) };
@@ -59,67 +85,126 @@ export class PanelBrowseClient {
         const valid = () => {
           if (this.selections.get(section) !== selected || sharedSignal.aborted) throw abortError();
         };
-        try {
+        const skills = section === "Skill";
+        let attempted = false;
+        let withdrawn = false;
+        const withdraw = () => {
+          if (!withdrawn) events?.invalidate("visibility");
+          withdrawn = true;
+        };
+        for (;;) {
           let view = this.views.get(section);
-          const refreshing = selected.refresh;
-          let createdNow = false;
-          if (!view || view.key !== key || refreshing) {
-            createdNow = true;
-            view = await this.creations.request(
-              `${section}:${selected.generation}`,
-              async (createSignal) => {
-                const created = PanelBrowsePageSchema.parse(await this.request({ op: "create", filter }, createSignal));
-                if (this.selections.get(section) !== selected || createSignal.aborted) {
-                  this.release(created.viewId, filter);
-                  throw abortError();
-                }
-                const replacement: View = { key, filter, identity: identity(created), pages: new Map() };
-                const previous = this.views.get(section);
-                this.views.set(section, replacement);
-                selected.refresh = false;
-                this.cache(replacement, created);
-                if (previous) this.dispose(previous);
-                return replacement;
-              },
-              sharedSignal
-            );
+          try {
+            const refreshing = selected.refresh;
+            let createdNow = false;
+            if (!view || view.key !== key || refreshing) {
+              createdNow = true;
+              view = await this.creations.request(
+                `${section}:${selected.generation}`,
+                async (createSignal) => {
+                  const created = PanelBrowsePageSchema.parse(
+                    await this.request({ op: "create", filter }, createSignal)
+                  );
+                  if (this.selections.get(section) !== selected || createSignal.aborted) {
+                    this.release(created.viewId, filter);
+                    throw abortError();
+                  }
+                  const replacement: View = { key, filter, identity: identity(created), pages: new Map() };
+                  const previous = this.views.get(section);
+                  this.views.set(section, replacement);
+                  selected.refresh = false;
+                  this.cache(replacement, created);
+                  if (previous) this.dispose(previous);
+                  return replacement;
+                },
+                sharedSignal
+              );
+            }
+            valid();
+            if (skills && current && current.identity.instanceId !== view.identity.instanceId) {
+              events?.invalidate("scope");
+            } else if (skills && current && current.identity.safety !== view.identity.safety) {
+              withdraw();
+            }
+            const page = refreshing && !skills ? 1 : Math.min(requestedPage, view.identity.totalPages);
+            const cached = view.pages.get(page);
+            let result = cached;
+            if (cached && !(createdNow && page === 1)) {
+              const checked = PanelBrowseCheckSchema.parse(
+                await this.request(
+                  { op: "check", viewId: view.identity.viewId, filter, ...(skills && { page }) },
+                  sharedSignal
+                )
+              );
+              valid();
+              if (
+                checked.instanceId !== cached.instanceId ||
+                checked.safety !== cached.safety ||
+                checked.viewId !== cached.viewId
+              ) {
+                if (skills && checked.instanceId !== cached.instanceId) events?.invalidate("scope");
+                throw new ApiRequestError(
+                  skills ? "Panel view expired; visibility changed" : "Panel view expired; refresh",
+                  409,
+                  "conflict"
+                );
+              }
+              if (skills && (checked.pageRevision !== cached.pageRevision || checked.updated)) {
+                this.cached.delete(cached);
+                view.pages.delete(page);
+                result = undefined;
+              }
+            }
+            if (!result) {
+              result = PanelBrowsePageSchema.parse(
+                await this.request({ op: "page", viewId: view.identity.viewId, page, filter }, sharedSignal)
+              );
+            }
+            valid();
+            if (this.views.get(section) !== view || result.viewId !== view.identity.viewId) throw abortError();
+            if (result.instanceId !== view.identity.instanceId || result.safety !== view.identity.safety) {
+              if (!skills) throw abortError();
+              if (result.instanceId !== view.identity.instanceId) events?.invalidate("scope");
+              throw new ApiRequestError("Panel view expired; visibility changed", 409, "conflict");
+            }
+            const newer = view.pages.get(result.page);
+            if (skills && newer && (newer.pageRevision ?? -1) > (result.pageRevision ?? -1)) return newer;
+            view.identity = identity(result);
+            view.lastPage = result.page;
+            this.cache(view, result);
+            return result;
+          } catch (error) {
+            valid();
+            if (skills && expired(error)) {
+              if (view && this.views.get(section) === view) {
+                this.views.delete(section);
+                this.dispose(view);
+              }
+              if (error.message !== "Panel view expired; refresh") withdraw();
+              if (!attempted) {
+                attempted = true;
+                events?.recovering();
+                continue;
+              }
+            }
+            if (
+              skills &&
+              error instanceof ApiRequestError &&
+              [401, 403, 404].includes(error.status) &&
+              !this.missing(error)
+            ) {
+              events?.invalidate(error.status === 401 ? "scope" : "visibility");
+              if (view && this.views.get(section) === view) {
+                this.views.delete(section);
+                this.dispose(view);
+              }
+            }
+            if (!current && this.missing(error)) {
+              this.unsupported = true;
+              return undefined;
+            }
+            throw error;
           }
-          valid();
-          const page = refreshing ? 1 : Math.min(requestedPage, view.identity.totalPages);
-          const cached = view.pages.get(page);
-          let result: PanelBrowsePage;
-          if (cached && createdNow && page === 1) {
-            result = cached;
-          } else if (cached) {
-            const checked = PanelBrowseCheckSchema.parse(
-              await this.request({ op: "check", viewId: view.identity.viewId, filter }, sharedSignal)
-            );
-            if (checked.instanceId !== cached.instanceId || checked.safety !== cached.safety)
-              throw new ApiRequestError("Panel view expired; refresh", 409, "conflict");
-            result = cached;
-          } else {
-            result = PanelBrowsePageSchema.parse(
-              await this.request({ op: "page", viewId: view.identity.viewId, page, filter }, sharedSignal)
-            );
-          }
-          valid();
-          if (
-            this.views.get(section) !== view ||
-            result.viewId !== view.identity.viewId ||
-            result.instanceId !== view.identity.instanceId ||
-            result.safety !== view.identity.safety
-          )
-            throw abortError();
-          view.identity = identity(result);
-          this.cache(view, result);
-          return result;
-        } catch (error) {
-          valid();
-          if (!current && this.missing(error)) {
-            this.unsupported = true;
-            return undefined;
-          }
-          throw error;
         }
       },
       combined
@@ -130,6 +215,13 @@ export class PanelBrowseClient {
     signal?.throwIfAborted();
     const view = this.views.get(section);
     if (!view) return { updated: false };
+    if (section === "Skill") {
+      const page = view.lastPage ?? 1;
+      const cached = view.pages.get(page);
+      const { section: _section, ...filter } = view.filter;
+      const result = await this.list(section, { ...filter, page }, signal);
+      return { updated: result !== cached };
+    }
     const checked = PanelBrowseCheckSchema.parse(
       await this.request({ op: "check", viewId: view.identity.viewId, filter: view.filter }, signal)
     );

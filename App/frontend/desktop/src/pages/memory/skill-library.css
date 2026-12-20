@@ -29,6 +29,25 @@
 .sk-frame .sk-page .memory-list {
   position: relative;
   z-index: 1;
+  overflow-anchor: none;
+}
+.sk-page .sk-pager {
+  position: relative;
+}
+.sk-page .sk-page-recovery {
+  display: flex;
+  position: absolute;
+  inset-inline-start: 2px;
+  bottom: 8px;
+  color: var(--sk-muted);
+  pointer-events: none;
+}
+.sk-page .sk-page-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--sk-soft);
 }
 .sk-frame .memory-source-filter__menu {
   overscroll-behavior: contain;
@@ -232,6 +251,7 @@
   color: var(--sk-muted);
   gap: 5px;
 }
+.sk-page-recovery svg,
 .sk-pending svg {
   animation: memory-refresh-spin 1.5s linear infinite;
 }

@@ -27,6 +27,7 @@ import { canRetryMemoryProcessing } from "./import/processing-retry-policy.js";
 import {PanelStats} from "./panel/stats.js";
 import { PanelReader } from "./panel/reader.js";
 import { PanelBrowse } from "./panel/browse.js";
+import { skillPanelDelta, skillPanelRevision } from "./read-model/skill-panel.js";
 import { panelSafetyToken } from "../storage/panel-security.js";
 import { userMemoryPanelItem } from "./read-model/panel-read.js";
 import {
@@ -433,12 +434,17 @@ export class MemoryService {
 
   browsePanel(input: {op:"create"|"page"|"check"|"release";viewId?:string;page?:number;filter?:Parameters<PanelReadModel["panelMembers"]>[0]}, request:RequestEnvelope,signal?:AbortSignal,local=this.mode!=="cloud") {
     if (input.op !== "release") this.skillCatalog.sync();
-    this.panelBrowse ??= new PanelBrowse({memory:this.panelMemory,read:this.readPanel.bind(this),safety:()=>panelSafetyToken(this.repos.db),change:()=>`${this.repos.runtime.latestChangeSeq()}:${this.repos.db.prepare("SELECT total_changes()").pluck().get()}:${this.repos.db.pragma("data_version",{simple:true})}`});
+    this.panelBrowse ??= new PanelBrowse({
+      memory:this.panelMemory,read:this.readPanel.bind(this),safety:()=>panelSafetyToken(this.repos.db),
+      skillRevision: () => skillPanelRevision(this.repos.db),
+      skillDelta: (since, query, ids) => skillPanelDelta(this.repos.db, since, query, ids),
+      change:()=>`${this.repos.runtime.latestChangeSeq()}:${this.repos.db.prepare("SELECT total_changes()").pluck().get()}:${this.repos.db.pragma("data_version",{simple:true})}`
+    });
     const filter=this.panelInput({...input.filter,...request},local);
     if(input.op==="create") return this.panelBrowse.create(filter,signal);
     if(!input.viewId) throw new MemoryServiceError("invalid_argument","Missing panel view id");
     if(input.op==="page") return this.panelBrowse.page(input.viewId,input.page??1,filter,signal);
-    if(input.op==="check") return this.panelBrowse.check(input.viewId,filter);
+    if(input.op==="check") return this.panelBrowse.check(input.viewId,filter,input.page);
     return this.panelBrowse.release(input.viewId,filter);
   }
   private readonly retrieval: RetrievalService;

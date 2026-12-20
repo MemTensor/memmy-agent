@@ -912,8 +912,8 @@ export function migrate(db: Database.Database): void {
       }
       // l3_items created by an earlier build of the new L3 lacks this column.
       addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
-      installPanelSafetyTriggers(db);
       installSkillSchema(db);
+      installPanelSafetyTriggers(db);
       addColumnIfMissing(db, "skill_instances", "content_revision", "INTEGER NOT NULL DEFAULT 1");
       addColumnIfMissing(db, "skill_instances", "permission_revision", "INTEGER NOT NULL DEFAULT 1");
       // Remove derived data from the business file before installing the change journal.

@@ -80,7 +80,9 @@ parentPort!.on("message", async ({ id, method, args, stop }) => {
     }
     if(method==="cacheClear")clearLegacyStatistics(workerData.path);
     const target=sourceVersion(db.db).seq;
-    await prepare(partsFor(method,args),target);
+    const skillPage = (method === "members" || method === "items" || method === "page") &&
+      (args[method === "page" ? 1 : 0] as { layer?: string } | undefined)?.layer === "Skill";
+    if (!skillPage) await prepare(partsFor(method,args),target);
     if(method==="logDetail") {
       while(await writeBatch(()=>fillPanelCacheBatch(db.db,"logs",128,[args[0]])))await setImmediate();
       while(await writeBatch(()=>fillPanelCacheBatch(db.db,"visibility",128)))await setImmediate();

@@ -10,7 +10,7 @@ import { skillMembers, skillPage, skillPanelResource } from "../../../src/servic
 import { insertActiveSkillMemoryForTest } from "../../fixtures/evolution-fixture.js";
 import { DEFAULT_MEMMY_CONFIG, type LlmClient } from "../../../src/index.js";
 import { runSkillJob } from "../../../src/service/worker/skill-display.js";
-import { GetMemoryOutputSchema } from "../../../src/contracts/memory-runtime.js";
+import { GetMemoryOutputSchema, PanelBrowsePageSchema } from "../../../src/contracts/memory-runtime.js";
 
 const { cleanup, createTestService } = createMemoryServiceFixture();
 afterEach(cleanup);
@@ -36,7 +36,7 @@ function setup() {
     config: DEFAULT_MEMMY_CONFIG.summary,
     isConfigured: () => true,
     complete: async () => "",
-    status: () => ({provider: "test", configured: true, remote: false}),
+    status: () => ({ provider: "test", configured: true, remote: false }),
     async completeJson<T extends Record<string, unknown>>() {
       return (await completeJson()) as unknown as T;
     }
@@ -51,8 +51,13 @@ function setup() {
     GetMemoryOutputSchema.parse(service.getPanelMemory("skill-view:" + id + ":" + what)).item;
   // Invoke specific scheduled inputs directly to simulate old results arriving
   // after another request. Production admission serializes these operations.
-  const run = () => {
-    const id = db.db.prepare("SELECT id FROM evolution_jobs WHERE job_type='skill_display' AND status='queued' ORDER BY rowid DESC LIMIT 1").pluck().get();
+  const run = (target?: string) => {
+    const id = db.db
+      .prepare(
+        "SELECT id FROM evolution_jobs WHERE job_type='skill_display' AND status='queued' AND (? IS NULL OR target_memory_id=?) ORDER BY rowid DESC LIMIT 1"
+      )
+      .pluck()
+      .get(target ?? null, target ?? null);
     if (typeof id !== "string") return;
     return runSkillJob(catalog, catalog.repos.runtime.getJob(id)!, llm, { language: "zh", save: vi.fn() });
   };
@@ -72,7 +77,11 @@ it("groups before paging, isolates history and mutations, preserves the default 
   expect(service.panelItems({ layer: "Skill", sourceAgent: "cursor" }).items[0]?.id).toBe(cursor);
   const original = list().items[0]!;
   service.archiveMemory(codex, { namespace });
-  expect(list().items[0]).toMatchObject({ status: "archived", title: original.title, updatedAt: original.updatedAt });
+  expect(list().items[0]).toMatchObject({
+    status: "archived",
+    title: original.title,
+    updatedAt: original.updatedAt
+  });
   service.archiveMemory(cursor, { namespace });
   expect(selected()).toBe(first);
   expect(list().total).toBe(1);
@@ -82,7 +91,9 @@ it("groups before paging, isolates history and mutations, preserves the default 
   expect(list().items[0]?.id).toBe(cursor);
   expect(catalog.display(first)).toBeUndefined();
   expect(() => read(first)).toThrow();
-  const records = Array.from({ length: 20 }, (_, n) => skill("d" + n, "skill-" + n, "# Same Title\n\nSame purpose."));
+  const records = Array.from({ length: 20 }, (_, n) =>
+    skill("d" + n, "skill-" + n, "# Same Title\n\nSame purpose.")
+  );
   scan(records);
   expect(list().total).toBe(21);
   expect(list().items).toHaveLength(20);
@@ -184,6 +195,84 @@ it("drops an outstanding request across disconnect and reconnect; recovery reuse
   expect(completeJson).toHaveBeenCalledTimes(2);
 });
 
+it("refreshes affected pages only, including new bilingual search hits, without expiring either panel", async () => {
+  const { db, service, scan, catalog, completeJson, run } = setup();
+  scan(Array.from({ length: 45 }, (_, i) => skill("d" + i, "report-" + i, "Run example " + i)));
+  const read = vi.spyOn(service, "readPanel");
+  const open = async (q?: string) =>
+    PanelBrowsePageSchema.parse(
+      await service.browsePanel(
+        {
+          op: "create",
+          filter: { layer: "Skill", sourceAgent: "codex", q }
+        },
+        {}
+      )
+    );
+  const first = await open();
+  const empty = await open("测试结果");
+  const other = PanelBrowsePageSchema.parse(
+    await service.browsePanel({ op: "create", filter: { layer: "L1" } }, {})
+  );
+  const page = async (n: number, viewId = first.viewId) =>
+    PanelBrowsePageSchema.parse(await service.browsePanel({ op: "page", page: n, viewId }, {}));
+  const check = (n: number) => service.browsePanel({ op: "check", page: n, viewId: first.viewId }, {});
+  const second = await page(2);
+  expect(first.total).toBe(45);
+  const target = first.items![0]!.id;
+  read.mockClear();
+  db.db.prepare("UPDATE memories SET info_json=json_set(info_json,'$.support',42) WHERE id=?").run(target);
+  expect(await check(1)).toMatchObject({ updated: false, pageRevision: first.pageRevision });
+  expect((await page(1)).items).toEqual(first.items);
+  expect(read).not.toHaveBeenCalled();
+  expect(await run(target)).toBe("generated");
+  expect(completeJson).toHaveBeenCalledOnce();
+  expect(await check(1)).toMatchObject({ updated: true, safety: first.safety });
+  expect(await check(2)).toMatchObject({ updated: false, pageRevision: second.pageRevision });
+  expect((await page(3)).items).toHaveLength(5);
+  const updated = await page(1);
+  expect(updated.items![0]!.title).toBe(bilingual.displayTitle["zh-CN"]);
+  expect(updated.pageRevision).not.toBe(first.pageRevision);
+  expect((await page(2)).items).toEqual(second.items);
+  expect(read.mock.calls.map((c) => c[0])).toEqual(["page", "page"]);
+  expect(await service.browsePanel({ op: "check", viewId: other.viewId }, {})).toMatchObject({
+    safety: other.safety
+  });
+  expect(empty.total).toBe(0);
+  expect(await page(1, empty.viewId)).toMatchObject({ total: 1, items: [{ id: target }] });
+  service.archiveMemory(target, { namespace });
+  expect(await page(1)).toMatchObject({ total: 45, safety: first.safety });
+  expect((await page(1)).items![0]).toMatchObject({ id: target, status: "archived" });
+  expect(completeJson).toHaveBeenCalledOnce();
+  expect(catalog.display(String(first.items![0]!.metadata?.instance))?.display_status).toBe("ready");
+});
+
+it("never publishes an outdated in-flight read and updates membership when a card arrives", async () => {
+  const { db, service, scan } = setup();
+  const records = Array.from({ length: 21 }, (_, i) => skill("d" + i, "report-" + i, "Run example " + i));
+  scan(records);
+  const target = skillMembers(db.db, {})[20]!;
+  const read = service.readPanel.bind(service);
+  let changed = false;
+  vi.spyOn(service, "readPanel").mockImplementation(async (method, args, signal) => {
+    const result = await read(method, args, signal);
+    if (method === "page" && (args[0] as string[]).includes(target) && !changed) {
+      changed = true;
+      db.db
+        .prepare("UPDATE skill_display SET title=? WHERE instance_id=?")
+        .run(JSON.stringify(bilingual.displayTitle), target);
+    }
+    return result;
+  });
+  const first = PanelBrowsePageSchema.parse(
+    await service.browsePanel({ op: "create", filter: { layer: "Skill" } }, {})
+  );
+  const second = () => service.browsePanel({ op: "page", viewId: first.viewId, page: 2 }, {});
+  expect(await second()).toMatchObject({ items: [{ title: bilingual.displayTitle["zh-CN"] }] });
+  scan([...records, skill("extra", "new-item", "More data")]);
+  expect(await second()).toMatchObject({ total: 22, viewId: first.viewId });
+});
+
 it("rechecks withdrawal after selecting page members and expires the open snapshot", async () => {
   const { db, service, scan, list } = setup();
   scan([skill("abc", "private-skill", "Do not disclose this draft.")]);
@@ -217,8 +306,9 @@ it("stops invalid responses after three attempts and prefers native metadata wit
   for (let i = 0; i < 3; i++) {
     db.db.prepare("UPDATE evolution_jobs SET available_at=NULL WHERE job_type='skill_display'").run();
     expect((await service.runWorkerOnce(10)).failed).toBe(1);
-    expect(db.db.prepare("SELECT status,failure_count FROM evolution_jobs WHERE job_type='skill_display'").get())
-      .toEqual({ status: i === 2 ? "dead_letter" : "failed", failure_count: i + 1 });
+    expect(
+      db.db.prepare("SELECT status,failure_count FROM evolution_jobs WHERE job_type='skill_display'").get()
+    ).toEqual({ status: i === 2 ? "dead_letter" : "failed", failure_count: i + 1 });
     scan([input]);
   }
   expect(catalog.display(selected())?.due).toBeNull();
@@ -263,11 +353,18 @@ it("upgrades only an ambiguous old generated guide once and retains its prior te
   });
   const instance = selected();
   const save = vi.fn(
-    (row: NonNullable<ReturnType<typeof catalog.repos.memories.get>>, result: { body: string }, language: string) => {
+    (
+      row: NonNullable<ReturnType<typeof catalog.repos.memories.get>>,
+      result: { body: string },
+      language: string
+    ) => {
       catalog.repos.memories.update({
         ...row,
         memoryValue: result.body,
-        properties: { ...row.properties, internal_info: { ...row.properties.internal_info, contentLanguage: language } }
+        properties: {
+          ...row.properties,
+          internal_info: { ...row.properties.internal_info, contentLanguage: language }
+        }
       });
     }
   );
@@ -289,8 +386,11 @@ it("upgrades only an ambiguous old generated guide once and retains its prior te
         : bilingual) as unknown as T;
     }
   };
-  const id = String(db.db.prepare("SELECT id FROM evolution_jobs WHERE job_type='skill_guide_upgrade'").pluck().get());
-  for (let i = 0; i < 2; i++) await runSkillJob(catalog, catalog.repos.runtime.getJob(id)!, llm, { language: "zh", save });
+  const id = String(
+    db.db.prepare("SELECT id FROM evolution_jobs WHERE job_type='skill_guide_upgrade'").pluck().get()
+  );
+  for (let i = 0; i < 2; i++)
+    await runSkillJob(catalog, catalog.repos.runtime.getJob(id)!, llm, { language: "zh", save });
   expect(save).toHaveBeenCalledTimes(1);
   expect(read(instance).body).toContain("核对本次构建的所有问题");
   const history = read(instance, "history").metadata.history as { id: string }[];
@@ -347,7 +447,9 @@ it("lists verified recorded skills independently of the activation index; withdr
     const detail = () => skillPanelResource(catalog, "skill-view:" + instanceId + ":detail").item;
     expect(detail().body).toContain("Publish results");
     const seen = vi.fn();
-    const jobId = String(db.db.prepare("SELECT id FROM evolution_jobs WHERE job_type='skill_display'").pluck().get());
+    const jobId = String(
+      db.db.prepare("SELECT id FROM evolution_jobs WHERE job_type='skill_display'").pluck().get()
+    );
     const job = catalog.repos.runtime.getJob(jobId)!;
     expect(job.targetMemoryId).toBeUndefined();
     await runSkillJob(

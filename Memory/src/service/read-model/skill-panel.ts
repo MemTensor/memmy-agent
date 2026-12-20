@@ -46,17 +46,61 @@ function match(input: Filter) {
   return { params, where };
 }
 
-export function skillMembers(db: Database.Database, input: Filter) {
+export function skillMembers(db: Database.Database, input: Filter, groups?: string[]) {
   const { params, where } = match(input);
+  const subset = groups ? " AND i.group_id IN (SELECT value FROM json_each(?))" : "";
+  if (groups) params.push(JSON.stringify(groups));
   return db
     .prepare(
       `SELECT id FROM (
     SELECT i.id,i.updated_at,i.group_id,row_number() OVER (PARTITION BY i.group_id
       ORDER BY (i.id=g.instance_id) DESC, (i.source='memmy') DESC, i.updated_at DESC, i.id) AS rank
-    ${select} ${where}) WHERE rank=1 ORDER BY updated_at DESC,group_id`
+    ${select} ${where} ${subset}) WHERE rank=1 ORDER BY updated_at DESC,group_id`
     )
     .pluck()
     .all(...params) as string[];
+}
+
+export function skillPanelRevision(db: Database.Database) {
+  return Number(db.prepare("SELECT coalesce(max(seq),0) FROM skill_panel_changes").pluck().get());
+}
+
+/** Only inspect groups touched since this view last checked. A new search hit
+ * can come from a previously invisible group, or from a secondary source. */
+export function skillPanelDelta(db: Database.Database, since: number, input: Filter, ids: string[]) {
+  const revision = skillPanelRevision(db);
+  if (revision === since) return;
+  const changed = db
+    .prepare(
+      `SELECT DISTINCT i.group_id,c.kind FROM skill_panel_changes c
+    JOIN skill_instances i ON i.id=c.instance_id WHERE c.seq>? AND i.visible=1
+    AND (? IS NULL OR i.owner=?)`
+    )
+    .all(since, input.namespace?.userId ?? null, input.namespace?.userId ?? null) as {
+    group_id: string;
+    kind: string;
+  }[];
+  const pages = new Set<number>();
+  if (revision < since || changed.some((c) => c.kind === "members")) return { revision, rebuild: true, pages };
+  if (!changed.length) return { revision, rebuild: false, pages };
+  const groups = changed.map((c) => c.group_id);
+  const affected = new Set(
+    db
+      .prepare(
+        `SELECT id FROM skill_instances WHERE visible=1
+    AND group_id IN (SELECT value FROM json_each(?))`
+      )
+      .pluck()
+      .all(JSON.stringify(groups))
+  );
+  const matching = input.q?.trim() || input.status ? new Set(skillMembers(db, input, groups)) : undefined;
+  let rebuild = false;
+  ids.forEach((id, index) => {
+    if (!affected.has(id)) return;
+    if (matching && !matching.delete(id)) rebuild = true;
+    pages.add(1 + Math.floor(index / 20));
+  });
+  return { revision, rebuild: rebuild || !!matching?.size, pages };
 }
 export function skillCount(db: Database.Database, input: Filter) {
   const { params, where } = match(input);
@@ -181,7 +225,8 @@ export function skillPanelResource(catalog: SkillCatalog, key: string): MemoryGe
       )
       .all(id, row.current_id);
   } else if (part === "version" && version) {
-    if (!db.prepare("SELECT 1" + history + " AND record_id=?").get(id, row.current_id, version)) return unavailable();
+    if (!db.prepare("SELECT 1" + history + " AND record_id=?").get(id, row.current_id, version))
+      return unavailable();
     const saved = db
       .prepare("SELECT original_body FROM skill_guide_upgrade WHERE instance_id=? AND original_id=?")
       .pluck()

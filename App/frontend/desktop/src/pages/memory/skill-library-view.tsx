@@ -1,5 +1,5 @@
 import { formatMessage, messageCatalogs, type MessageKey, type MessageValues } from "../../i18n/messages.js";
-import { Component, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { Component, createRef, memo, useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   Check,
   ChevronRight,
@@ -79,6 +79,7 @@ interface ListProps {
   available: string[];
   total: number;
   error?: string;
+  recovering?: boolean;
   loading: boolean;
 }
 
@@ -203,7 +204,12 @@ function Setup() {
     </span>
   );
 }
-function Card({ item, choices, open, selected }: SkillGroup & { open: Selector; selected: boolean }) {
+const Card = memo(function Card({
+  item,
+  choices,
+  open,
+  selected
+}: SkillGroup & { open: Selector; selected: boolean }) {
   const l = useLocale();
   const logos = Array.from(new Set(choices.map((x) => x.source)), (source) => {
     const items = choices.filter((x) => x.source === source);
@@ -259,7 +265,58 @@ function Card({ item, choices, open, selected }: SkillGroup & { open: Selector; 
       </div>
     </article>
   );
+});
+
+type Anchor = { scroll: Element; offset: number; cards: { node: Element; top: number }[] };
+// Capture the actual scroll parent immediately before React changes the DOM.
+// Waiting for a layout effect to measure both sides would lose the old position.
+class SkillCards extends Component<
+  Pick<ListProps, "page" | "records" | "open" | "picked">,
+  object,
+  Anchor | null
+> {
+  private list = createRef<HTMLDivElement>();
+  getSnapshotBeforeUpdate(previous: Readonly<SkillCards["props"]>): Anchor | null {
+    const list = this.list.current;
+    if (!list || previous.page !== this.props.page || previous.records === this.props.records) return null;
+    let scroll: Element | null = list.parentElement;
+    while (scroll && !/auto|scroll|overlay/.test(getComputedStyle(scroll).overflowY))
+      scroll = scroll.parentElement;
+    scroll ??= document.scrollingElement;
+    if (!scroll || !scroll.scrollTop) return null;
+    const bounds =
+      scroll === document.scrollingElement
+        ? { top: 0, bottom: window.innerHeight }
+        : scroll.getBoundingClientRect();
+    const cards = Array.from(list.children).flatMap((node) => {
+      const { top, bottom } = node.getBoundingClientRect();
+      return top < bounds.bottom && bottom > bounds.top ? [{ node, top }] : [];
+    });
+    return { scroll, cards, offset: scroll.scrollTop };
+  }
+  componentDidUpdate(_previous: Readonly<SkillCards["props"]>, _state: object, snapshot?: Anchor | null) {
+    if (!snapshot || snapshot.scroll.scrollTop !== snapshot.offset) return;
+    const card = snapshot.cards.find(({ node }) => node.isConnected);
+    if (card) snapshot.scroll.scrollTop += card.node.getBoundingClientRect().top - card.top;
+  }
+  render() {
+    const { records, open, picked } = this.props;
+    return (
+      <div className="memory-list" ref={this.list}>
+        {records.map(({ item, choices }) => (
+          <Card
+            key={item.instance}
+            item={item}
+            choices={choices}
+            open={open}
+            selected={choices.some((c) => c.instance === picked?.instance)}
+          />
+        ))}
+      </div>
+    );
+  }
 }
+
 export function SkillList({
   records,
   search,
@@ -274,11 +331,17 @@ export function SkillList({
   available,
   total,
   error,
+  recovering,
   loading
 }: ListProps) {
   const l = useLocale(),
     { t } = useTranslation();
   const pages = Math.ceil(total / 20);
+  const latestOpen = useRef(open);
+  useLayoutEffect(() => {
+    latestOpen.current = open;
+  }, [open]);
+  const openCard = useCallback<Selector>((item) => latestOpen.current(item), []);
   const sources = skillSources.filter((s) => available.includes(s) || s === filter);
   return (
     <section className="memory-panel sk-page">
@@ -335,27 +398,36 @@ export function SkillList({
         {total}
         {copyText(l, "memory.skills.library.count")}
       </span>
-      {error ? (
-        <MemoryStateBox tone="error" message={error} />
-      ) : loading ? (
-        <MemoryStateBox message={t("common.loading")} />
+      {error && (
+        <div className="sk-page-error" role="alert">
+          {error}
+          <button
+            type="button"
+            className="memory-delete-cancel-button"
+            onClick={() => void refresh().catch(() => undefined)}
+          >
+            {t("app.error.retry")}
+          </button>
+        </div>
+      )}
+      {loading ? (
+        error ? null : (
+          <MemoryStateBox message={t("common.loading")} />
+        )
       ) : total > 0 ? (
         <>
-          <div className="memory-list">
-            {records.map(({ item, choices }) => (
-              <Card
-                key={item.instance}
-                item={item}
-                choices={choices}
-                open={open}
-                selected={choices.some((c) => c.instance === picked?.instance)}
-              />
-            ))}
+          <SkillCards page={page} records={records} picked={picked} open={openCard} />
+          <div className="sk-pager">
+            {recovering && (
+              <span className="sk-page-recovery" role="status" aria-label={t("common.loading")}>
+                <LoaderCircle size={14} />
+              </span>
+            )}
+            <MemoryPagination
+              data={{ page, pageSize: 20, total, totalPages: pages, hasPrev: page > 1, hasNext: page < pages }}
+              onPageChange={changePage}
+            />
           </div>
-          <MemoryPagination
-            data={{ page, pageSize: 20, total, totalPages: pages, hasPrev: page > 1, hasNext: page < pages }}
-            onPageChange={changePage}
-          />
         </>
       ) : (
         <div className="sk-empty">
@@ -580,7 +652,8 @@ function MoreInfo({ current, expanded, onExpand, revoked, bodyRef }: Fold & Scro
     if (!expanded) return;
     const f = bodyRef.current,
       el = group.current;
-    if (f && el && el.getBoundingClientRect().bottom > f.getBoundingClientRect().bottom) f.scrollTop = f.scrollHeight;
+    if (f && el && el.getBoundingClientRect().bottom > f.getBoundingClientRect().bottom)
+      f.scrollTop = f.scrollHeight;
   }, [expanded]);
   async function copyName() {
     let copied = false;
@@ -599,7 +672,9 @@ function MoreInfo({ current, expanded, onExpand, revoked, bodyRef }: Fold & Scro
       } catch {}
       if (copied) sel?.removeAllRanges();
     }
-    setCopy(copied ? copyText(l, "memory.skills.library.copied") : copyText(l, "memory.skills.library.manualCopy"));
+    setCopy(
+      copied ? copyText(l, "memory.skills.library.copied") : copyText(l, "memory.skills.library.manualCopy")
+    );
     setTimeout(() => setCopy(""), 1900);
   }
   return (
@@ -679,7 +754,8 @@ export function Drawer({
       const editor = body.current?.querySelector("textarea");
       editor?.focus({ preventScroll: true });
       if (editor && body.current)
-        body.current.scrollTop += editor.getBoundingClientRect().top - body.current.getBoundingClientRect().top - 12;
+        body.current.scrollTop +=
+          editor.getBoundingClientRect().top - body.current.getBoundingClientRect().top - 12;
     }
   }, [editing]);
   return (

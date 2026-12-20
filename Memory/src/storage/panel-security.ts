@@ -25,6 +25,7 @@ export function installPanelSafetyTriggers(db: Database.Database): void {
     AND EXISTS (SELECT 1 FROM episodes WHERE id=NEW.episode_id
       AND session_id=NEW.session_id AND user_id IS NEW.user_id)`;
   const changes: Record<string, string> = {
+    skill_instances: "OLD.visible IS NOT NEW.visible OR OLD.owner IS NOT NEW.owner OR OLD.source IS NOT NEW.source",
     memories:
       `OLD.deleted_at IS NOT NEW.deleted_at OR (OLD.status='deleted') != (NEW.status='deleted') OR OLD.user_id IS NOT NEW.user_id OR OLD.session_id IS NOT NEW.session_id OR OLD.visibility IS NOT NEW.visibility
         OR (${RAW_SOURCE_SQL.replaceAll("m.","OLD.")}) IS NOT (${RAW_SOURCE_SQL.replaceAll("m.","NEW.")})`,

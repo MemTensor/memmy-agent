@@ -1,6 +1,6 @@
 import {PanelLogsOutputSchema,PanelLogDetailOutputSchema,type PanelLogsInput,type PanelLogsOutput,type PanelLogDetailOutput} from "@memmy/local-api-contracts";
 import {PanelStatsOutputSchema,PanelOverviewStatsOutputSchema,type PanelStatsOutput,type PanelOverviewStatsOutput} from "@memmy/local-api-contracts";
-import { PanelBrowseClient } from "./panel-browse-client.js";
+import { PanelBrowseClient, type SkillBrowseEvents } from "./panel-browse-client.js";
 import { PanelBrowseOutputSchema } from "@memmy/local-api-contracts";
 import { PanelTaskSummariesOutputSchema, type PanelTaskSummariesOutput } from "@memmy/local-api-contracts";
 import {
@@ -143,7 +143,7 @@ export interface MemoryRuntimeClient {
   listMemoryLogs(input: MemoryApiLogsInput, signal?: AbortSignal): Promise<MemoryApiLogsOutput>;
   getPanelOverview(): Promise<PanelOverviewOutput>;
   getPanelAnalysis(): Promise<PanelAnalysisOutput>;
-  listPanelItems(input: PanelItemsInput, signal?: AbortSignal): Promise<PanelItemsOutput>;
+  listPanelItems(input: PanelItemsInput, signal?: AbortSignal, events?: SkillBrowseEvents): Promise<PanelItemsOutput>;
   listPanelTaskSummaries?(input: PanelTasksInput, signal?: AbortSignal): Promise<PanelTaskSummariesOutput | PanelTasksOutput>;
   listPanelTasks(input: PanelTasksInput, signal?: AbortSignal): Promise<PanelTasksOutput>;
   deletePanelTask(id: string): Promise<DeletePanelTaskOutput>;
@@ -257,7 +257,7 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
     async manageRecordedSkill(id, action) {
       await requestJson({config,path: "/api/v1/panel/recorded-skills/" + encodeURIComponent(id),
         schema: z.object({ok:z.literal(true)}), body:{action}});
-      invalidatePanel();
+      if (action === "delete") invalidatePanel();
     },
 
     async archiveSkill(id) {
@@ -327,8 +327,8 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
       return requestJson({ config, path: "/api/v1/panel/analysis", schema: PanelAnalysisOutputSchema });
     },
 
-    async listPanelItems(input, signal) {
-      const page=await browse.list(input.layer ?? "L1",input,signal);
+    async listPanelItems(input, signal, events) {
+      const page=await browse.list(input.layer ?? "L1",input,signal,events);
       if(page) return {items:page.items??[],page:page.page,pageSize:page.pageSize,total:page.total,totalPages:page.totalPages,hasNext:page.hasNext,hasPrev:page.hasPrev,serverTime:page.serverTime};
       const path = withQuery("/api/v1/panel/items", PanelItemsInputSchema.parse(input));
       return panelQueue.request(path, (sharedSignal) => requestJson({ config, path, schema: PanelItemsOutputSchema, init: { signal: sharedSignal } }), signal);

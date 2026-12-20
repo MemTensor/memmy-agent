@@ -7,7 +7,8 @@ export function usePanelViewStatus(
   client: MemoryRuntimeClient | null,
   section: string,
   invalidate: () => void,
-  reload?: () => Promise<unknown>
+  reload?: () => Promise<unknown>,
+  pageCheck?: { run: () => Promise<unknown>; interval: number }
 ) {
   const [expired, setExpired] = useState(false);
   const visible = usePanelVisible();
@@ -47,7 +48,9 @@ export function usePanelViewStatus(
       if (requestAbort.current === controller) requestAbort.current = null;
     }
   }
-  usePanelPoll(Boolean(client?.checkPanelView), check, 60_000, true);
+  // The skill list checks the visible page revision through its normal cached
+  // read, sharing the same cancellation, target and recovery as navigation.
+  usePanelPoll(Boolean(client?.checkPanelView), pageCheck?.run ?? check, pageCheck?.interval ?? 60_000, !pageCheck);
   // A new service must never reveal details retained from the previous client.
   useLayoutEffect(() => {
     generation.current++;

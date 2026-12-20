@@ -905,12 +905,13 @@ export const PanelBrowseInputSchema = z.object({
 });
 export type PanelBrowseInput = z.infer<typeof PanelBrowseInputSchema>;
 export const PanelBrowsePageSchema = z.object({
+  pageRevision:z.number().int().nonnegative().optional(),
   viewId:z.string(), instanceId:z.string(), safety:z.string(), createdAt:IsoTimeSchema,
   page:z.number().int().positive(), pageSize:z.literal(20), total:z.number().int().nonnegative(),totalPages:z.number().int().positive(),hasNext:z.boolean(),hasPrev:z.boolean(),
   items:z.array(PanelMemoryListItemSchema).optional(), tasks:z.array(PanelTaskSummarySchema).optional(), serverTime:IsoTimeSchema
 });
 export type PanelBrowsePage = z.infer<typeof PanelBrowsePageSchema>;
-export const PanelBrowseCheckSchema = z.object({viewId:z.string(),instanceId:z.string(),safety:z.string(),updated:z.boolean(),serverTime:IsoTimeSchema});
+export const PanelBrowseCheckSchema = z.object({viewId:z.string(),instanceId:z.string(),safety:z.string(),updated:z.boolean(),pageRevision:z.number().int().nonnegative().optional(),serverTime:IsoTimeSchema});
 export const PanelBrowseOutputSchema = z.union([PanelBrowsePageSchema,PanelBrowseCheckSchema,z.object({ok:z.literal(true)})]);
 export type PanelBrowseOutput = z.infer<typeof PanelBrowseOutputSchema>;
 

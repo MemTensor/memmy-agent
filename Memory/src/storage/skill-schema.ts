@@ -39,6 +39,30 @@ export function installSkillSchema(db: Database.Database) {
       title TEXT NOT NULL, description TEXT NOT NULL, trigger_context TEXT NOT NULL, body TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS skill_dirty (id TEXT PRIMARY KEY);
+    -- Only the latest change of each kind per instance is needed. Readers see
+    -- the revision and the matching projection together after commit.
+    CREATE TABLE IF NOT EXISTS skill_panel_changes (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      instance_id TEXT NOT NULL REFERENCES skill_instances(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL, UNIQUE(instance_id,kind)
+    );
+    CREATE TRIGGER IF NOT EXISTS skill_panel_insert AFTER INSERT ON skill_display
+      BEGIN INSERT INTO skill_panel_changes(instance_id,kind) VALUES(NEW.instance_id,'members')
+        ON CONFLICT(instance_id,kind) DO UPDATE SET seq=excluded.seq; END;
+    CREATE TRIGGER IF NOT EXISTS skill_panel_default AFTER INSERT ON skill_defaults
+      BEGIN INSERT INTO skill_panel_changes(instance_id,kind) VALUES(NEW.instance_id,'members')
+        ON CONFLICT(instance_id,kind) DO UPDATE SET seq=excluded.seq; END;
+    CREATE TRIGGER IF NOT EXISTS skill_panel_update AFTER UPDATE ON skill_instances
+      WHEN OLD.group_id IS NOT NEW.group_id OR OLD.name IS NOT NEW.name OR OLD.updated_at IS NOT NEW.updated_at
+        OR OLD.current_id IS NOT NEW.current_id OR OLD.status IS NOT NEW.status OR OLD.source_version IS NOT NEW.source_version
+      BEGIN INSERT INTO skill_panel_changes(instance_id,kind) VALUES(NEW.id,
+        CASE WHEN OLD.group_id IS NOT NEW.group_id OR OLD.updated_at IS NOT NEW.updated_at
+          THEN 'members' ELSE 'card' END)
+        ON CONFLICT(instance_id,kind) DO UPDATE SET seq=excluded.seq; END;
+    CREATE TRIGGER IF NOT EXISTS skill_panel_display AFTER UPDATE ON skill_display
+      WHEN OLD.title IS NOT NEW.title OR OLD.description IS NOT NEW.description OR OLD.display_status IS NOT NEW.display_status
+      BEGIN INSERT INTO skill_panel_changes(instance_id,kind) VALUES(NEW.instance_id,'card')
+        ON CONFLICT(instance_id,kind) DO UPDATE SET seq=excluded.seq; END;
     CREATE TRIGGER IF NOT EXISTS skill_mark_insert AFTER INSERT ON memories WHEN NEW.memory_layer='Skill'
       BEGIN INSERT INTO skill_dirty VALUES(NEW.id) ON CONFLICT DO NOTHING; END;
     CREATE TRIGGER IF NOT EXISTS skill_mark_update AFTER UPDATE ON memories WHEN OLD.memory_layer='Skill' OR NEW.memory_layer='Skill'

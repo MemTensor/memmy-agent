@@ -18,7 +18,6 @@ import { isRecord } from "../utils/json.js";
 import { normalizeAgentIdKey } from "../utils/agent-source-id.js";
 import { DEVICE_MEMORY_OWNER } from "../service/namespace/memory-owner.js";
 import { isHistoryEvidenceSkill } from "../service/evidence/history-skill-policy.js";
-import { invalidatePanelViews } from "./panel-security.js";
 import {
   importedSkillSourceIdentity,
   importedSkillArchiveReason,
@@ -319,7 +318,6 @@ export class SkillCatalog {
       }
       if (recordings) this.syncRecordings(recordings);
       if (!options.livePage) this.defaults();
-      invalidatePanelViews(this.db);
     });
     if (recordings) {
       this.signatures = recordings.next;
@@ -399,7 +397,8 @@ export class SkillCatalog {
       return;
     }
     const fromDirectory = external && internal.name_declared === false;
-    const group = nameGroup(row.userId, name);
+    // Do not temporarily split a copy group on a statistics-only refresh.
+    const group = prev?.name === name ? prev.group_id : nameGroup(row.userId, name);
     const id = prev?.id ?? randomUUID();
     const version = versionLabel(internal.source_skill_version);
     this.put(

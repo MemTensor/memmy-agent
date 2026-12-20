@@ -19,7 +19,6 @@ import {
   type Baseline,
   type DisplayInput
 } from "../../algorithm/skill-presentation.js";
-import { invalidatePanelViews } from "../../storage/panel-security.js";
 
 async function compare(before: Baseline, after: Baseline) {
   const source = import.meta.url.endsWith(".ts");
@@ -207,7 +206,6 @@ async function processSkillJob(
       generated_at=?,display_source_hash=current_content_hash WHERE instance_id=?`
     ).run(JSON.stringify(copy.displayTitle), JSON.stringify(copy.displayDescription), Date.now(), item.id);
     if (item.source === "computer_history") catalog.baseline(item.id, latest.data);
-    invalidatePanelViews(db);
     return "generated";
   });
 }
