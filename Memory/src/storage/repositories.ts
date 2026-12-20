@@ -4904,16 +4904,18 @@ export class RuntimeRepository {
     cachedStatement(this.db, `INSERT INTO evolution_jobs (
           id, job_type, status, dedupe_key, user_id, session_id, episode_id, target_memory_id,
           scope_key, scope_seq, payload_json, attempts, max_attempts, leased_until, last_error,
-          created_at, updated_at
+          failure_count, blocked_reason, created_at, updated_at
         ) VALUES (
           @id, @jobType, @status, @dedupeKey, @userId, @sessionId, @episodeId, @targetMemoryId,
           @scopeKey, @scopeSeq, @payloadJson, @attempts, @maxAttempts, @leasedUntil, @lastError,
-          @createdAt, @updatedAt
+          @failureCount, @blockedReason, @createdAt, @updatedAt
         )`
       )
       .run({
         ...job,
         dedupeKey: job.dedupeKey ?? null,
+        failureCount: job.failureCount ?? 0,
+        blockedReason: job.blockedReason ?? null,
         sessionId: job.sessionId ?? null,
         episodeId: job.episodeId ?? null,
         targetMemoryId: job.targetMemoryId ?? null,

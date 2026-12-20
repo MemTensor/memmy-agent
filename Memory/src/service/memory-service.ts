@@ -1,5 +1,5 @@
 import { contentInstruction, displayInstruction, validPresentation } from "../algorithm/skill-presentation.js";
-import { nextDisplayJob, runSkillMaintenance } from "./worker/skill-display.js";
+import { runSkillJob } from "./worker/skill-display.js";
 import { SkillCatalog } from "../storage/skill-catalog.js";
 import { skillPanelResource } from "./read-model/skill-panel.js";
 import { accountHasCredits } from "../model/credit-checkpoint.js";
@@ -362,7 +362,6 @@ export class MemoryService {
   private readonly projectEnvironment: ProjectEnvironmentService;
   private readonly l3UnitUpdate: L3UnitUpdatePipeline;
   private readonly l3MachineProfileRefreshedAt = new Map<string, number>();
-  private displayCompletion?: Promise<unknown>;
   private readonly skillCatalog: SkillCatalog;
   private readonly panelReadModel: PanelReadModel;
   private panelReader?: PanelReader;
@@ -500,7 +499,12 @@ export class MemoryService {
     this.concurrency = options.concurrency ?? new WorkerConcurrencyController();
     this.viewerEndpoint = options.viewerEndpoint;
     this.repos = options.backend?.repositories() ?? new Repositories(requireMemoryDb(options).db);
-    this.skillCatalog = new SkillCatalog(this.repos, options.mode === "cloud" ? undefined : process.env.MEMMY_APP_DATABASE);
+    this.skillCatalog = new SkillCatalog(this.repos, options.mode === "cloud" ? undefined : process.env.MEMMY_APP_DATABASE,
+      () => {
+        if (this.closing) return;
+        if (this.capturePendingListener) this.notifyProcessingRecovery();
+        else this.notifyWorkerWorkAvailable();
+      }, options.mode !== "cloud");
     // Match the repositories' own connection: a pre-built backend owns the file,
     // and production servers are wired that way rather than with a raw `db`.
     this.embeddingMaintenanceReader = new EmbeddingMaintenanceReader({
@@ -587,6 +591,31 @@ export class MemoryService {
       traceReflectionWasScored,
       traceSortKey,
       processors: {
+        skillMaintenance: async job => {
+          await runSkillJob(this.skillCatalog, job, this.llm, {
+            language: this.config.language?.startsWith("zh") ? "zh" : "en",
+            save: (row, guide, language) => {
+              const at = nowIso();
+              const internal = row.properties.internal_info;
+              const skill = isRecord(internal.skill) ? internal.skill : {};
+              const info = { ...row.info, title: guide.title };
+              const fields = { invocation_guide: guide.body, procedure_json: guide.procedure };
+              const updated = this.repos.memories.update({
+                ...row, info, updatedAt: at, memoryValue: guide.body, contentHash: stableHash(guide.body),
+                properties: { ...row.properties, info, internal_info: {
+                  ...internal, ...fields, contentLanguage: language,
+                  skill: { ...skill, ...fields, content_revised_at: at, content_revision: Number(skill.content_revision ?? 1) + 1 }
+                } }
+              });
+              this.repos.runtime.appendChange({
+                memoryId: row.id, namespaceId: namespaceIdFromMemory(row), kind: "skill", op: "updated",
+                entityId: row.id, userId: row.userId, changeType: "update", before: row, after: updated,
+                source: "skill.guide_upgrade", createdAt: at
+              });
+              this.scheduleExternalSkillEmbedding(updated, "skill.guide_upgrade", at);
+            }
+          });
+        },
         import: {
           summarizeCapturedTrace: this.summarizeCapturedTrace.bind(this),
           summarizeImportedTrace: this.summarizeImportedTrace.bind(this),
@@ -787,6 +816,11 @@ export class MemoryService {
       recoverDependencies: at => dependencies.startup(at),
       reconcileObservation,
       onJobSettled: (job, at) => {
+        if (job.jobType === "skill_guide_upgrade" && typeof job.payload.instanceId === "string") {
+          const id = job.payload.instanceId;
+          this.repos.transaction(() => this.skillCatalog.reconcileJobs(id));
+          return;
+        }
         if (job.jobType === "observation_extract" && job.targetMemoryId) {
           const root = this.repos.memories.getWithoutVectors(job.targetMemoryId);
           const origin = root?.properties.internal_info.external_evidence;
@@ -807,6 +841,7 @@ export class MemoryService {
       memoryBudgetModelSources: () => this.budgetModelSources(),
       memoryBudgetNextWakeAtMs: () => this.tokenBudgetLedger.nextWakeAtMs(),
       memoryBudgetNextReconcileAtMs: () => this.nextAppBudgetReconcileAtMs(),
+      skillMaintenanceEnabled: () => this.mode !== "cloud",
       summaryModelConfigured: () => workerRunnerOwner.llm.isConfigured(),
       configurationFingerprint: () => {
         const config = workerRunnerOwner.effectiveModelConfig();
@@ -815,24 +850,11 @@ export class MemoryService {
       },
       beforeRun: async request => {
         await this.ensureAppBudgetReconciled();
-        if (request && !request.targetMemoryIds && !this.displayCompletion && this.canFillDisplay()) {
-          this.displayCompletion = this.withModelTaskContext(() => runSkillMaintenance(this.skillCatalog,this.llm,() => this.canFillDisplay(),{
-            language:this.config.language?.startsWith("zh")?"zh":"en",
-            save:(row,guide,language)=>{
-              const at=nowIso(),internal=row.properties.internal_info;
-              const skill=isRecord(internal.skill)?internal.skill:{};
-              const info={...row.info,title:guide.title};
-              const fields={invocation_guide:guide.body,procedure_json:guide.procedure};
-              const updated=this.repos.memories.update({...row, info,updatedAt:at,memoryValue:guide.body,contentHash:stableHash(guide.body),
-                properties:{...row.properties,info,internal_info:{...internal,...fields,contentLanguage:language,
-                  skill:{...skill,...fields,content_revised_at:at,content_revision:Number(skill.content_revision??1)+1}}}});
-              this.repos.runtime.appendChange({memoryId:row.id,namespaceId:namespaceIdFromMemory(row),kind:"skill",op:"updated",
-                entityId:row.id,userId:row.userId,changeType:"update",before:row,after:updated,source:"skill.guide_upgrade",createdAt:at});
-              this.scheduleExternalSkillEmbedding(updated,"skill.guide_upgrade",at);
-            }
-          }))
-            .catch(error => serviceLogger.warn("skill.display_failed",memoryErrorFields(error)))
-            .finally(() => { this.displayCompletion = undefined; });
+        if (request && !request.targetMemoryIds && this.mode !== "cloud" && this.memoryAddEnabled()) {
+          // Discover files/records from other writers. Execution belongs to the
+          // durable queue and never runs independently of worker admission.
+          if (!this.skillCatalog.recovered) await runStartupSteps(this.skillCatalog.recover(32), this.budgetAbort.signal);
+          else this.skillCatalog.sync();
         }
         // Run upgrade planning inside the shared worker entry so stop and scoped
         // requests retain the same boundary as ordinary durable work.
@@ -1108,7 +1130,7 @@ export class MemoryService {
     // A display-only scan is safe to recompute and must not keep running while
     // other accepted work drains during shutdown.
     this.embeddingMaintenanceReader.cancelDiscardableStats();
-    this.stopping = Promise.all([stopped, this.displayCompletion, modelsStopped, requestsStopped, readerStopped, this.legacyCaptureMigration?.catch(() => {}), this.skillMaintenance]).then(async () => {
+    this.stopping = Promise.all([stopped, modelsStopped, requestsStopped, readerStopped, this.legacyCaptureMigration?.catch(() => {}), this.skillMaintenance]).then(async () => {
       // Reads that a maintenance run depends on get a bounded grace period before
       // the worker is terminated, so shutdown cannot hang on a stuck scan.
       await this.embeddingMaintenanceReader.stop();
@@ -1165,11 +1187,6 @@ export class MemoryService {
 
   private memoryBudgetJobConsumes(jobType: string): boolean {
     return jobTypeConsumesMemoryBudget(jobType, this.budgetModelSources());
-  }
-
-  private canFillDisplay() {
-    return !this.closing && this.mode !== "cloud" && this.memoryAddEnabled() && this.llm.isConfigured()
-      && !(this.isMemoryBudgetPaused() && this.memoryBudgetJobConsumes("import_summary"));
   }
 
   private shouldDeferBudgetedEmbedding(): boolean {
@@ -2709,7 +2726,7 @@ export class MemoryService {
         entityId: updated.id, userId: updated.userId, changeType: "update", before: memory, after: updated,
         source: "evidence.skill_edit", createdAt: at });
       this.scheduleExternalSkillEmbedding(updated, "evidence.skill_edit", at);
-      this.skillCatalog.sync();
+      this.skillCatalog.sync({ editedId: updated.id });
       return { id: updated.id, status: "activated", version: updated.version, serverTime: at };
     });
   }
@@ -4187,8 +4204,7 @@ export class MemoryService {
     const workerAt = this.workerRunner.nextWorkerRunAt();
     const upgradeAt = this.config.algorithm.enableMemoryAdd && !this.shouldDeferBudgetedEmbedding()
       ? this.embeddingMaintenance().nextUpgradeAttemptAt() : undefined;
-    const displayAt = this.canFillDisplay() && !this.displayCompletion ? nextDisplayJob(this.skillCatalog) : undefined;
-    const times = [workerAt, upgradeAt, displayAt].filter((time): time is number => Number.isFinite(time));
+    const times = [workerAt, upgradeAt].filter((time): time is number => Number.isFinite(time));
     return times.length ? Math.min(...times) : undefined;
   }
 
@@ -4265,6 +4281,7 @@ export class MemoryService {
     for (let attempt = 1; ; attempt++) {
       try {
         result = yield* this.workerRunner.startupRecoverySteps(limit, policyWork);
+        if (this.memoryAddEnabled()) yield* this.skillCatalog.recover(pageSize);
         break;
       } catch (error) {
         serviceLogger.error("worker.startup_recovery_failed", { attempt, ...memoryErrorFields(error) });

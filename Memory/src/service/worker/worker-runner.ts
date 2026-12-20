@@ -76,7 +76,7 @@ export const SUMMARY_WORKER_CONCURRENCY = 4;
 export const EMBEDDING_RETRY_LEASE_MS = 5 * 60_000;
 export const WORKER_LEASE_SECONDS = 60;
 export const WORKER_HEARTBEAT_MS = 20_000;
-const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title"];
+const SUMMARY_JOBS_REQUIRING_MODEL: readonly string[] = ["episode_assignment", "trace_summary", "import_summary", "observation_extract", "episode_title", "skill_display", "skill_guide_upgrade"];
 const WORKER_TURN_JOB_LIMIT = 32;
 
 const workerLogger = createMemoryLogger("worker");
@@ -163,6 +163,7 @@ export interface WorkerRunnerDeps {
   memoryBudgetModelSources: () => Parameters<typeof allowedMemoryBudgetJobTypes>[0];
   memoryBudgetNextWakeAtMs: () => number;
   memoryBudgetNextReconcileAtMs?: () => number | undefined;
+  skillMaintenanceEnabled?: () => boolean;
   summaryModelConfigured: () => boolean;
   canResumeCredits?: (jobType: string) => Promise<boolean>;
   configurationFingerprint?: () => string;
@@ -1206,7 +1207,7 @@ export class WorkerRunner {
     if (!completed) return this.lostLeaseResult(job);
     try {
       this.deps.appendJobChange(completed, "succeeded", job);
-      if (job.payload.turnJudge === true) this.deps.onJobSettled?.(completed, this.deps.nowIso());
+      if (job.payload.turnJudge === true || job.jobType === "skill_guide_upgrade") this.deps.onJobSettled?.(completed, this.deps.nowIso());
     } catch (error) {
       // The lease-fenced completion already committed. Retrying the job would replay a paid request.
       workerLogger.warn("job.success_notification_failed", { ...workerJobLogFields(completed), ...memoryErrorFields(error) });
@@ -1754,6 +1755,7 @@ export class WorkerRunner {
   private excludedLeaseJobTypes(): readonly string[] | undefined {
     const held = [
       ...(this.summaryJobsHeld() ?? []),
+      ...(this.deps.skillMaintenanceEnabled?.() === false ? ["skill_display", "skill_guide_upgrade"] : []),
       ...(this.deps.evolutionModelConfigured?.() === false ? L3_RETRY_JOB_TYPES : [])
     ];
     // One L3 runs at a time; the other's jobs wait in the queue for the switch to turn back.

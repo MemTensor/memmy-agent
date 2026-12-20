@@ -8,7 +8,8 @@ import { Repositories } from "../../../src/storage/repositories.js";
 import { SkillCatalog, displayFromRow } from "../../../src/storage/skill-catalog.js";
 import { skillMembers, skillPage, skillPanelResource } from "../../../src/service/read-model/skill-panel.js";
 import { insertActiveSkillMemoryForTest } from "../../fixtures/evolution-fixture.js";
-import { runDisplayJob, runSkillMaintenance } from "../../../src/service/worker/skill-display.js";
+import { DEFAULT_MEMMY_CONFIG, type LlmClient } from "../../../src/index.js";
+import { runSkillJob } from "../../../src/service/worker/skill-display.js";
 import { GetMemoryOutputSchema } from "../../../src/contracts/memory-runtime.js";
 
 const { cleanup, createTestService } = createMemoryServiceFixture();
@@ -30,7 +31,17 @@ function skill(directory: string, name: string, body: string) {
   };
 }
 function setup() {
-  const { db, service } = createTestService(),
+  const completeJson = vi.fn(async () => bilingual);
+  const llm: LlmClient = {
+    config: DEFAULT_MEMMY_CONFIG.summary,
+    isConfigured: () => true,
+    complete: async () => "",
+    status: () => ({provider: "test", configured: true, remote: false}),
+    async completeJson<T extends Record<string, unknown>>() {
+      return (await completeJson()) as unknown as T;
+    }
+  };
+  const { db, service } = createTestService({ llm }),
     catalog = new SkillCatalog(new Repositories(db.db));
   const scan = (skills: ReturnType<typeof skill>[], sourceAgentId = "codex", complete = true) =>
     service.reconcileAgentSkills({ namespace, sourceAgentId, complete, skills });
@@ -38,18 +49,13 @@ function setup() {
   const selected = () => String(list().items[0]?.metadata?.instance);
   const read = (id: string, what = "detail") =>
     GetMemoryOutputSchema.parse(service.getPanelMemory("skill-view:" + id + ":" + what)).item;
-  const completeJson = vi.fn(async () => bilingual);
-  const run = () =>
-    runDisplayJob(
-      catalog,
-      {
-        isConfigured: () => true,
-        async completeJson<T extends Record<string, unknown>>() {
-          return (await completeJson()) as unknown as T;
-        }
-      },
-      () => true
-    );
+  // Invoke specific scheduled inputs directly to simulate old results arriving
+  // after another request. Production admission serializes these operations.
+  const run = () => {
+    const id = db.db.prepare("SELECT id FROM evolution_jobs WHERE job_type='skill_display' AND status='queued' ORDER BY rowid DESC LIMIT 1").pluck().get();
+    if (typeof id !== "string") return;
+    return runSkillJob(catalog, catalog.repos.runtime.getJob(id)!, llm, { language: "zh", save: vi.fn() });
+  };
   return { db, service, catalog, scan, list, selected, read, run, completeJson };
 }
 
@@ -198,7 +204,7 @@ it("keeps same-name installations grouped even when one name was inferred from t
   expect(read(selected()).metadata.choices).toHaveLength(2);
 });
 it("stops invalid responses after three attempts and prefers native metadata without additional inference", async () => {
-  const { scan, run, completeJson, db, catalog, selected } = setup();
+  const { scan, run, completeJson, db, catalog, selected, service } = setup();
   const input = skill("manual", "notes", "Notes.");
   scan([input]);
   completeJson.mockResolvedValue({
@@ -206,8 +212,10 @@ it("stops invalid responses after three attempts and prefers native metadata wit
     displayTitle: { ...bilingual.displayTitle, "en-US": "Instructions" }
   });
   for (let i = 0; i < 3; i++) {
-    db.db.prepare("UPDATE skill_display SET due=0 WHERE due IS NOT NULL").run();
-    expect(await run()).toBe("failed");
+    db.db.prepare("UPDATE evolution_jobs SET available_at=NULL WHERE job_type='skill_display'").run();
+    expect((await service.runWorkerOnce(10)).failed).toBe(1);
+    expect(db.db.prepare("SELECT status,failure_count FROM evolution_jobs WHERE job_type='skill_display'").get())
+      .toEqual({ status: i === 2 ? "dead_letter" : "failed", failure_count: i + 1 });
     scan([input]);
   }
   expect(catalog.display(selected())?.due).toBeNull();
@@ -278,7 +286,8 @@ it("upgrades only an ambiguous old generated guide once and retains its prior te
         : bilingual) as unknown as T;
     }
   };
-  for (let i = 0; i < 2; i++) await runSkillMaintenance(catalog, llm, () => true, { language: "zh", save });
+  const id = String(db.db.prepare("SELECT id FROM evolution_jobs WHERE job_type='skill_guide_upgrade'").pluck().get());
+  for (let i = 0; i < 2; i++) await runSkillJob(catalog, catalog.repos.runtime.getJob(id)!, llm, { language: "zh", save });
   expect(save).toHaveBeenCalledTimes(1);
   expect(read(instance).body).toContain("核对本次构建的所有问题");
   const history = read(instance, "history").metadata.history as { id: string }[];
@@ -335,8 +344,12 @@ it("lists verified recorded skills independently of the activation index; withdr
     const detail = () => skillPanelResource(catalog, "skill-view:" + instanceId + ":detail").item;
     expect(detail().body).toContain("Publish results");
     const seen = vi.fn();
-    await runDisplayJob(
+    const jobId = String(db.db.prepare("SELECT id FROM evolution_jobs WHERE job_type='skill_display'").pluck().get());
+    const job = catalog.repos.runtime.getJob(jobId)!;
+    expect(job.targetMemoryId).toBeUndefined();
+    await runSkillJob(
       catalog,
+      job,
       {
         isConfigured: () => true,
         async completeJson<T extends Record<string, unknown>>(messages: unknown) {
@@ -344,7 +357,7 @@ it("lists verified recorded skills independently of the activation index; withdr
           return bilingual as unknown as T;
         }
       },
-      () => true
+      { language: "zh", save: vi.fn() }
     );
     expect(seen).toHaveBeenCalledOnce();
     expect(seen.mock.calls[0]![0]).not.toMatch(/private|sessionId|draftSha256/);

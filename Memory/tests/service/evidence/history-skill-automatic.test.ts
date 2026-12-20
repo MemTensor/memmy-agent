@@ -3,7 +3,6 @@ import { DEFAULT_MEMMY_CONFIG, type LlmClient } from "../../../src/index.js";
 import type { LlmMessage, LlmCompletionOptions } from "../../../src/model/types.js";
 import type { MemoryRow } from "../../../src/types.js";
 import {SkillCatalog} from "../../../src/storage/skill-catalog.js";
-import {runDisplayJob} from "../../../src/service/worker/skill-display.js";
 import { Repositories } from "../../../src/storage/repositories.js";
 import { stableHash } from "../../../src/utils/id.js";
 import { externalSkillGeneration } from "../../../src/service/evidence/history-skill-policy.js";
@@ -360,7 +359,8 @@ describe("automatic History Skill lifecycle", () => {
 it("debounces human edits in a separate worker and advances the baseline only on successful regeneration",async()=>{
  const both={displayTitle:{"en-US":"Review Release Changes","zh-CN":"复核发布改动"},
   displayDescription:{"en-US":"Review release notes and record issues.","zh-CN":"检查发布说明并记录问题。"}};
- const {service,db}=createTestService({llm:observationModel(),skillLlm:skillModel(()=>({...draft,...both}))});
+ const llm=observationModel();
+ const {service,db}=createTestService({llm,skillLlm:skillModel(()=>({...draft,...both}))});
  const result=await service.suggestExternalEvidenceSkill(await seed(service));
  const catalog=new SkillCatalog(new Repositories(db.db));
  const panel=()=>service.panelItems({layer:"Skill"});
@@ -370,23 +370,30 @@ it("debounces human edits in a separate worker and advances the baseline only on
  const start=catalog.repos.memories.get(result.id!)!;
  let version=start.version;
  const save=(body:string)=>{version=service.updateExternalEvidenceSkill(start.id,{body,expectedVersion:version},{namespace}).version};
- const dueNow=()=>db.db.prepare("UPDATE skill_display SET due=0 WHERE instance_id=? AND due IS NOT NULL").run(id);
+ const scheduled = () => db.db.prepare(`SELECT json_extract(payload_json,'$.runAfter') FROM evolution_jobs
+   WHERE job_type='skill_display' AND status='queued' AND target_memory_id=?`).pluck().all(start.id) as string[];
+ const dueNow = () => db.db.prepare(`UPDATE evolution_jobs SET payload_json=json_remove(payload_json,'$.runAfter')
+   WHERE job_type='skill_display' AND target_memory_id=? AND status='queued'`).run(start.id);
  let count=0;
- const llm=skillModel(()=>{count++;return both});
- const run=()=>runDisplayJob(catalog,llm,()=>true);
+ llm.completeJson=skillModel(()=>{count++;return both}).completeJson;
+ const run=()=>service.runWorkerOnce(10);
  const base=()=>db.db.prepare("SELECT * FROM skill_display_baseline WHERE instance_id=?").get(id);
  const snapshot=base();
  save(start.memoryValue+"\nExtra note.");
- expect(catalog.display(id)!.due).toBeGreaterThan(Date.now()+55000);
+ expect(scheduled()).toHaveLength(1);
+ expect(Date.parse(scheduled()[0]!)).toBeGreaterThan(Date.now()+55000);
  await run();expect(count).toBe(0);
- dueNow();expect(await run()).toBe("reused");
+ dueNow();expect((await run()).failed).toBe(0);
+ expect(catalog.display(id)?.display_status).toBe("ready");expect(count).toBe(0);
  expect(base()).toEqual(snapshot);
  expect(catalog.display(id)?.display_source_hash).toBe(original.display_source_hash);
  save(start.memoryValue+"\nMore detail.");
  save(start.memoryValue);
+ expect(scheduled()).toHaveLength(0);
  dueNow();await run();expect(count).toBe(0);
  save(start.memoryValue+"\n"+"large cumulative rewrite of all individual steps ".repeat(4));
- dueNow();expect(await run()).toBe("generated");expect(count).toBe(1);
+ expect(scheduled()).toHaveLength(1);
+ dueNow();expect((await run()).failed).toBe(0);expect(count).toBe(1);
  expect(base()).not.toEqual(snapshot);
  expect(catalog.display(id)?.current_content_hash).toBe(catalog.display(id)?.display_source_hash);
  expect(catalog.repos.memories.get(result.id!)?.version).toBe(version);

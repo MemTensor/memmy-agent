@@ -59,6 +59,8 @@ export const JobTypeSchema = z.enum([
   "l3_unit_update",
   "project_environment_profile",
   "skill_crystallization",
+  "skill_display",
+  "skill_guide_upgrade",
   "skill_trial_resolve",
   "decision_repair",
   "work_memory_extract",

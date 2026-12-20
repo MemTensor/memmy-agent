@@ -1,4 +1,4 @@
-import { legacyGuideFields } from "../algorithm/legacy-skill-guide.js";
+import { planSkillJobs, retireSkillJobs } from "./skill-jobs.js";
 import { savedSkillLanguage, localizeGuide } from "../algorithm/skill-display.js";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
@@ -46,12 +46,15 @@ export interface Instance {
   installation: string;
   visible: number;
   revision: number;
+  content_revision: number;
+  permission_revision: number;
   updated_at: string;
   created_at: string;
   source_version: string | null;
   content_language: string | null;
 }
 export interface Display {
+  schema_version: number;
   current_content_hash: string;
   display_source_hash: string | null;
   display_source: string;
@@ -87,7 +90,10 @@ export function eligibleSkill(memory: MemoryRow) {
     (!reason || reason === "user") &&
     !internal.superseded_by_skill_id &&
     importedSkillSourceState(memory) === "present" &&
-    !isConnectionSkill(String(internal.source_skill_path ?? importedSkillSourceIdentity(memory)), memory.memoryValue)
+    !isConnectionSkill(
+      String(internal.source_skill_path ?? importedSkillSourceIdentity(memory)),
+      memory.memoryValue
+    )
   );
 }
 
@@ -114,11 +120,14 @@ export class SkillCatalog {
   private get db() {
     return this.repos.db;
   }
+  recovered = false;
   private recorded = new Map<string, RecordedEntry>();
   private signatures = new Map<string, string>();
   constructor(
     readonly repos: Repositories,
-    readonly appDatabase?: string
+    readonly appDatabase?: string,
+    private readonly wakeWorker?: () => void,
+    private readonly local = true
   ) {}
 
   get(id: string) {
@@ -137,11 +146,17 @@ export class SkillCatalog {
       .prepare("SELECT * FROM skill_instances WHERE owner=? AND source=? AND installation=?")
       .get(owner, source, installation) as Instance | undefined;
   }
+  private retire(id: string) {
+    const instance = this.db.prepare("SELECT id FROM skill_instances WHERE current_id=?").pluck().get(id);
+    if (typeof instance === "string") retireSkillJobs(this.repos, instance);
+  }
   private remove(id: string) {
+    this.retire(id);
     this.db.prepare("DELETE FROM skill_instances WHERE current_id=?").run(id);
     this.db.prepare("DELETE FROM skill_versions WHERE record_id=?").run(id);
   }
   private hide(id: string) {
+    this.retire(id);
     this.db
       .prepare(
         "DELETE FROM skill_versions WHERE record_id IN (SELECT original_id FROM skill_guide_upgrade JOIN skill_instances i ON instance_id=i.id WHERE i.current_id=?)"
@@ -157,17 +172,98 @@ export class SkillCatalog {
         "DELETE FROM skill_display_baseline WHERE instance_id IN (SELECT id FROM skill_instances WHERE current_id=?)"
       )
       .run(id);
-    this.db.prepare("UPDATE skill_instances SET visible=0,revision=revision+1 WHERE current_id=?").run(id);
+    this.db
+      .prepare(
+        "UPDATE skill_instances SET visible=0,revision=revision+1,permission_revision=permission_revision+1 WHERE current_id=? AND visible=1"
+      )
+      .run(id);
     this.db
       .prepare(
         "UPDATE skill_display SET lease=NULL,due=NULL WHERE instance_id IN (SELECT id FROM skill_instances WHERE current_id=?)"
       )
       .run(id);
   }
-  sync() {
-    const dirty = this.db.prepare("SELECT id FROM skill_dirty").pluck().all() as string[];
+  // Recheck unfinished projections, including those written by the pre-queue build.
+  // No transaction spans a yield, a comparison worker or an LLM call.
+  *recover(pageSize: number) {
+    if (!this.local) return;
+    // A superseded import can precede its current record by several pages.
+    // Leave history dirty until every live installation has an identity.
+    const page = this.db.prepare("SELECT id FROM skill_dirty WHERE id>? ORDER BY id LIMIT ?").pluck();
+    let cursor = "";
+    for (;;) {
+      const ids = page.all(cursor, pageSize) as string[];
+      if (!ids.length) break;
+      this.sync({ livePage: ids });
+      cursor = ids[ids.length - 1]!;
+      yield;
+    }
+    while (this.sync({ limit: pageSize })) yield;
+    this.repos.transaction(() => this.defaults());
+    cursor = "";
+    for (;;) {
+      const ids = this.db
+        .prepare(
+          `SELECT i.id FROM skill_instances i
+        LEFT JOIN skill_display d ON d.instance_id=i.id
+        LEFT JOIN skill_guide_upgrade g ON g.instance_id=i.id
+        WHERE i.visible=1 AND i.id>? AND (d.instance_id IS NULL OR d.display_status!='ready'
+          OR d.due IS NOT NULL OR d.lease IS NOT NULL OR g.due IS NOT NULL)
+        ORDER BY i.id LIMIT ?`
+        )
+        .pluck()
+        .all(cursor, pageSize) as string[];
+      if (!ids.length) break;
+      this.repos.transaction(() => {
+        for (const id of ids) this.reconcileJobs(id);
+      });
+      cursor = ids[ids.length - 1]!;
+      yield;
+    }
+    this.recovered = true;
+  }
+  reconcileJobs(id: string) {
+    const item = this.get(id);
+    if (!this.local || !item?.visible) return;
+    const current = this.content(item);
+    if (!current) {
+      this.hide(item.current_id);
+      return;
+    }
+    const display = this.display(id);
+    if (!display || display.current_content_hash !== current.data.hash) {
+      if (current.row) this.acceptMemory(current.row);
+      else this.put(item, current.data, item);
+      return;
+    }
+    this.plan(item, display, current.data, current.row);
+  }
+  private wakePending = false;
+  private plan(item: Instance, display: Display, data: DisplayInput, row?: MemoryRow, editedNow = false) {
+    if (
+      !this.local ||
+      !planSkillJobs(this.repos, item, display, data, row, editedNow) ||
+      this.wakePending ||
+      !this.wakeWorker
+    )
+      return;
+    // Nested catalog transactions commit synchronously. Coalesce all notifications
+    // from one producer before rearming the existing idle/continuous worker.
+    this.wakePending = true;
+    queueMicrotask(() => {
+      this.wakePending = false;
+      this.wakeWorker?.();
+    });
+  }
+  sync(options: { limit?: number; editedId?: string; livePage?: string[] } = {}) {
+    const dirty =
+      options.livePage ??
+      (this.db
+        .prepare("SELECT id FROM skill_dirty LIMIT ?")
+        .pluck()
+        .all(options.limit ?? -1) as string[]);
     const recordings = this.recordingChanges();
-    if (!dirty.length && !recordings) return;
+    if (!dirty.length && !recordings) return false;
     this.repos.transaction(() => {
       const visible = this.repos.memories.visibleEvidenceIds(dirty, true);
       const histories: MemoryRow[] = [];
@@ -178,9 +274,10 @@ export class SkillCatalog {
           importedSkillArchiveReason(row) === "superseded" ||
           row.properties.internal_info.superseded_by_skill_id
         ) {
+          if (options.livePage) continue;
           histories.push(row);
         } else if (!visible.has(id) || !eligibleSkill(row)) this.hide(id);
-        else this.acceptMemory(row);
+        else this.acceptMemory(row, options.editedId === row.id);
         this.db.prepare("DELETE FROM skill_dirty WHERE id=?").run(id);
       }
       for (const row of histories) {
@@ -205,13 +302,14 @@ export class SkillCatalog {
         );
       }
       if (recordings) this.syncRecordings(recordings);
-      this.defaults();
+      if (!options.livePage) this.defaults();
       invalidatePanelViews(this.db);
     });
     if (recordings) {
       this.signatures = recordings.next;
       this.recorded = recordings.records;
     }
+    return true;
   }
   // Name grouping is independent of the installation identity. Only a complete,
   // byte-identical file can link two different directory-derived names.
@@ -271,7 +369,7 @@ export class SkillCatalog {
       )
       .run(id, instance, readable, version, at);
   }
-  private acceptMemory(row: MemoryRow) {
+  private acceptMemory(row: MemoryRow, editedNow = false) {
     const source = skillSource(row);
     const internal = row.properties.internal_info;
     const external = isImportedSkill(row);
@@ -304,35 +402,59 @@ export class SkillCatalog {
         source_version: version,
         content_language: external
           ? input.language
-          : text(internal.contentLanguage, savedSkillLanguage(row), prev?.content_language, input.language) || null,
+          : text(internal.contentLanguage, savedSkillLanguage(row), prev?.content_language, input.language) ||
+            null,
         revision: (prev?.revision ?? 0) + 1
       },
       input,
-      prev
+      prev,
+      row,
+      editedNow
     );
-    if (!external && source === "memmy" && legacyGuideFields(row)) {
-      this.db
-        .prepare("INSERT OR IGNORE INTO skill_guide_upgrade(instance_id,original_id,source_hash,due) VALUES(?,?,?,?)")
-        .run(id, randomUUID(), row.contentHash, Date.now());
-    }
     if (fromDirectory)
-      this.db.prepare("INSERT OR REPLACE INTO skill_derived_names VALUES(?,?)").run(id, recordedHash(row.memoryValue));
+      this.db
+        .prepare("INSERT OR REPLACE INTO skill_derived_names VALUES(?,?)")
+        .run(id, recordedHash(row.memoryValue));
     else this.db.prepare("DELETE FROM skill_derived_names WHERE instance_id=?").run(id);
     this.recordVersion(id, row.id, 1, version, text(internal.source_modified_at, row.createdAt));
   }
-  private put(item: Instance, data: DisplayInput, previous?: Instance) {
-    const old = this.display(item.id);
+  private put(
+    next: Omit<Instance, "content_revision" | "permission_revision">,
+    data: DisplayInput,
+    previous?: Instance,
+    row?: MemoryRow,
+    editedNow = false
+  ) {
+    const old = this.display(next.id);
     const same = old?.current_content_hash === data.hash;
+    const item = {
+      ...next,
+      content_revision:
+        (previous?.content_revision ?? 0) + Number(!same || previous?.current_id !== next.current_id),
+      permission_revision: (previous?.permission_revision ?? 0) + Number(!previous?.visible)
+    };
     if (same && previous) item.updated_at = previous.updated_at;
     this.db
       .prepare(
-        `INSERT INTO skill_instances VALUES(@id,@owner,@source,@installation,@current_id,@group_id,@name,
-      @status,@visible,@revision,@created_at,@updated_at,@content_language,@source_version)
+        `INSERT INTO skill_instances(id,owner,source,installation,current_id,group_id,name,status,visible,revision,
+      created_at,updated_at,content_language,source_version,content_revision,permission_revision) VALUES(@id,@owner,@source,@installation,@current_id,@group_id,@name,
+      @status,@visible,@revision,@created_at,@updated_at,@content_language,@source_version,@content_revision,@permission_revision)
       ON CONFLICT(id) DO UPDATE SET current_id=excluded.current_id,installation=excluded.installation,
       group_id=excluded.group_id,name=excluded.name,status=excluded.status,visible=1,revision=excluded.revision,
+      content_revision=excluded.content_revision,permission_revision=excluded.permission_revision,
       updated_at=excluded.updated_at,content_language=excluded.content_language,source_version=excluded.source_version`
       )
       .run(item);
+    this.updateDisplay(item, data, previous, old, same);
+    this.plan(item, this.display(item.id)!, data, row, editedNow);
+  }
+  private updateDisplay(
+    item: Instance,
+    data: DisplayInput,
+    previous: Instance | undefined,
+    old: Display | undefined,
+    same: boolean
+  ) {
     const native = completeDisplay(data.native);
     const reusable = old && old.display_source_hash === data.hash;
     if (
@@ -353,25 +475,17 @@ export class SkillCatalog {
         .run(data.hash, item.id);
       return;
     }
-    if (same && old && previous?.visible && !native && !old.lease) return;
+    if (same && old && previous?.visible && !native) return;
     const manual = data.edited && !!old?.display_source_hash;
     const copy = native ? data.native : manual && old ? displayFromRow(old) : extractedDisplay(data);
     const ready = native || (!manual && completeDisplay(copy));
-    // Current automatic producers supply display fields in the original request.
-    // A malformed result must not start an additional paid request on every sync.
-    const ownGeneration =
-      !!item.content_language &&
-      !data.edited &&
-      (item.source === "memmy" || item.source === "computer_history") &&
-      data.fromCurrentProducer;
-    const due = ready || ownGeneration ? null : Date.now() + (data.edited ? 60_000 : 0);
     this.db
       .prepare(
         `INSERT INTO skill_display(instance_id,title,description,current_content_hash,display_source_hash,display_source,
-      display_status,schema_version,generated_at,due) VALUES(?,?,?,?,?,?,?,1,?,?)
+      display_status,schema_version,generated_at) VALUES(?,?,?,?,?,?,?,1,?)
       ON CONFLICT(instance_id) DO UPDATE SET title=excluded.title,description=excluded.description,current_content_hash=excluded.current_content_hash,
       display_source_hash=excluded.display_source_hash,display_source=excluded.display_source,display_status=excluded.display_status,
-      generated_at=excluded.generated_at,due=excluded.due,attempts=0,lease=NULL`
+      generated_at=excluded.generated_at,due=NULL,attempts=0,lease=NULL`
       )
       .run(
         item.id,
@@ -381,8 +495,7 @@ export class SkillCatalog {
         ready ? data.hash : manual ? old!.display_source_hash : null,
         native ? "native" : manual ? old!.display_source : "rules",
         ready ? "ready" : manual ? "compare" : "pending",
-        ready ? Date.now() : (old?.generated_at ?? null),
-        due
+        ready ? Date.now() : (old?.generated_at ?? null)
       );
     if (ready && item.source === "computer_history") this.baseline(item.id, data);
   }
@@ -446,11 +559,17 @@ export class SkillCatalog {
           .map((key) => join(entry.directory, key)),
         ...Object.keys(entry.checks ?? {})
           .filter((k) => !k.includes(".."))
-          .flatMap((key) => [join(root, recordedOwner, key), join(root, recordedOwner, dirname(key), "session.json")])
+          .flatMap((key) => [
+            join(root, recordedOwner, key),
+            join(root, recordedOwner, dirname(key), "session.json")
+          ])
       ];
       next.set(id, JSON.stringify([entry, files.map(stamp)]));
     }
-    if (next.size !== this.signatures.size || [...next].some(([key, value]) => this.signatures.get(key) !== value)) {
+    if (
+      next.size !== this.signatures.size ||
+      [...next].some(([key, value]) => this.signatures.get(key) !== value)
+    ) {
       return { records, next, root };
     }
   }

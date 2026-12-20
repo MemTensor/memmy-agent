@@ -914,6 +914,8 @@ export function migrate(db: Database.Database): void {
       addColumnIfMissing(db, "l3_items", "removed_evidence_at", "TEXT");
       installPanelSafetyTriggers(db);
       installSkillSchema(db);
+      addColumnIfMissing(db, "skill_instances", "content_revision", "INTEGER NOT NULL DEFAULT 1");
+      addColumnIfMissing(db, "skill_instances", "permission_revision", "INTEGER NOT NULL DEFAULT 1");
       // Remove derived data from the business file before installing the change journal.
       for (const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'panel_cache_*'").all() as Array<{name:string}>)
         db.exec(`DROP TRIGGER "${row.name.replaceAll('"', '""')}"`);

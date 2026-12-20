@@ -567,7 +567,7 @@ function createAutoWorkerDrain(
     if (!running) scheduleNextDueJob();
   });
 
-  // Capture failures still leave durable work, even when the HTTP response fails.
+  // Capture recovery and committed Skill batches share this wake-up, including non-HTTP producers.
   service.setCapturePendingListener(schedule);
 
   service.setPersistRecoveredListener(() => {
