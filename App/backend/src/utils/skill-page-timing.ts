@@ -1,5 +1,7 @@
 // Only opaque renderer-generated numbers cross the loopback boundaries.
 // Keep them separate from user scope, view parameters and request deduplication.
+export type SkillTimingSink = (event: "skill.page.desktop", fields: Record<string, string | number | undefined>) => void;
+
 export class SkillPageTiming {
   private forwarded?: number;
   private received?: number;
@@ -10,7 +12,8 @@ export class SkillPageTiming {
 
   constructor(
     readonly header: string,
-    elapsed: number
+    elapsed: number,
+    private readonly log: SkillTimingSink = console.info
   ) {
     this.start = performance.now() - elapsed;
   }
@@ -32,7 +35,7 @@ export class SkillPageTiming {
   finish(op: string, status: number | "cancelled") {
     try {
       const [operationId, requestId] = this.header.split(".");
-      console.info("skill.page.desktop", {
+      this.log("skill.page.desktop", {
         operationId,
         requestId,
         op,

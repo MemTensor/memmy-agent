@@ -140,6 +140,7 @@ import {
   getCurrentLogLevel,
   initLogger,
   writeProcessDiagnostic,
+  writeSkillPageTiming,
   setLogLevel as applyAndPersistLogLevel,
   type LogLevel
 } from "./logger.js";
@@ -1576,6 +1577,7 @@ async function startLocalApi(services: ManagedRuntimeServices | null): Promise<D
       ?? (app.isPackaged ? join(process.resourcesPath, "bundled-plugins") : undefined),
     memoryBaseUrl: memoryControl.baseUrl,
     memoryReady: services?.memory.ready,
+    onSkillPageTiming: writeSkillPageTiming,
     onMemoryReadInterrupted(event) {
       const key = `${event.operation}:${event.reason}`;
       if (reportedMemoryReads.has(key)) return;

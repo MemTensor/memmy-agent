@@ -74,7 +74,7 @@ export function registerPanelRoutes(app: FastifyInstance, deps: AgentRuntimeRout
     const ctx = panelRequestContext(request, reply, deps.timeZone);
     const header = request.headers["x-memmy-skill-trace"];
     if (input.filter?.layer === "Skill" && typeof header === "string" && /^[a-f0-9]{16}\.[a-f0-9]{16}$/.test(header)) {
-      const timing = new SkillPageTiming(header, reply.elapsedTime);
+      const timing = new SkillPageTiming(header, reply.elapsedTime, deps.onSkillPageTiming);
       ctx.skillTiming = timing;
       const cancelled = () => timing.finish(input.op, "cancelled");
       reply.raw.once("close", cancelled);
