@@ -35,12 +35,27 @@ export function createGeneratedPluginSkills(dataRoot: string, indexPath: string,
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
     throw new Error("Generated skill name conflicts with an existing static or workspace skill");
   };
-  const flush = async () => atomic(indexPath, [...active].flatMap(pluginId =>
-    (entries.get(pluginId) ?? []).filter(entry => {
-      if (pluginId !== recordedOwner) return true;
-      if (!entry.instanceId || entry.archived || entry.deleting) return false;
-      try { readRecordedEntry(dataRoot, entry); return true; } catch { return false; }
-    }).map(entry => ({ pluginId, ...entry }))));
+  // The registry owns every recording. Workspace precedence only affects the
+  // active index and is re-evaluated whenever that index is replaced.
+  const flush = async () => {
+    const index: Array<Entry & { pluginId: string }> = [];
+    for (const pluginId of active) {
+      for (const entry of entries.get(pluginId) ?? []) {
+        if (pluginId === recordedOwner) {
+          if (!entry.instanceId || entry.archived || entry.deleting) continue;
+          try {
+            await assertWorkspaceName(entry.name);
+            readRecordedEntry(dataRoot, entry);
+          } catch {
+            // A conflict or an unreadable path only disqualifies this entry.
+            continue;
+          }
+        }
+        index.push({ pluginId, ...entry });
+      }
+    }
+    await atomic(indexPath, index);
+  };
   const saveRecorded = async (next: Entry[]) => {
     await atomic(file(recordedOwner), next);
     entries.set(recordedOwner, next);
@@ -67,7 +82,6 @@ export function createGeneratedPluginSkills(dataRoot: string, indexPath: string,
     for (const item of restored) {
       if (names.has(item.name)) throw new Error("Duplicate recorded skill registration");
       names.add(item.name);
-      await assertWorkspaceName(item.name);
     }
     if (restored.some(item => !item.instanceId)) {
       for (const item of restored) item.instanceId ??= randomUUID();

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { createGeneratedPluginSkills } from "../plugin-generated-skills.js";
-import { listPluginSkills } from "../../../../memmy-agent/src/core/agent-runtime/plugin-skills.js";
+import { listPluginSkills, loadPluginSkill } from "../../../../memmy-agent/src/core/agent-runtime/plugin-skills.js";
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
@@ -97,6 +97,79 @@ describe("Memmy Teach Mode user skills", () => {
     const list = () => listPluginSkills(f.skills, f.data).map(skill => skill.name);
     return { ...f, root, capture, bundle, registry, list };
   }
+  it("keeps unrelated recordings callable and manageable when a workspace name becomes occupied", async () => {
+    const f = recorded(), a = f.bundle("first"), b = f.bundle("second");
+    const workspace = join(f.data, "workspace"), file = join(workspace, "first", "SKILL.md");
+    const restart = () => createGeneratedPluginSkills(f.data, join(f.skills, "active.json"), workspace);
+    await f.store.publish(pluginId, a);
+    await f.store.publish(pluginId, b);
+    const [first, second] = f.registry();
+    mkdirSync(join(workspace, "first"), { recursive: true });
+    writeFileSync(file, "user skill");
+    const store = restart();
+    await store.reset();
+    expect(f.list()).toEqual(["second"]);
+    expect(loadPluginSkill("second", f.skills, f.data)).toContain("# Title");
+    expect(loadPluginSkill("first", f.skills, f.data)).toBeNull();
+    expect(f.registry()).toEqual([first, second]);
+    await expect(store.publish(pluginId, a)).rejects.toThrow("static or workspace");
+    await store.manage(second!.instanceId, "archive");
+    expect(f.list()).toEqual([]);
+    await store.manage(second!.instanceId, "reactivate");
+    await store.activate(pluginId);
+    expect(f.list()).toEqual(["second"]);
+    expect(readFileSync(file, "utf8")).toBe("user skill");
+    renameSync(file, file + ".bak");
+    await store.activate(pluginId);
+    expect(f.list()).toEqual(["first", "second"]);
+    renameSync(file + ".bak", file);
+    await store.manage(first!.instanceId, "archive");
+    renameSync(file, file + ".bak");
+    await restart().reset();
+    expect(f.list()).toEqual(["second"]);
+    expect(f.registry()[0]).toMatchObject({instanceId: first!.instanceId, archived: true});
+  });
+
+  it("excludes just the unreadable workspace path and preserves registrations even when all conflict", async () => {
+    const f = recorded(), workspace = join(f.data, "workspace");
+    await f.store.publish(pluginId, f.bundle("first"));
+    await f.store.publish(pluginId, f.bundle("second"));
+    const before = f.registry();
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, "first"), "not a directory");
+    const store = createGeneratedPluginSkills(f.data, join(f.skills, "active.json"), workspace);
+    await store.reset();
+    expect(f.list()).toEqual(["second"]);
+    mkdirSync(join(workspace, "second"));
+    const file = join(workspace, "second", "SKILL.md");
+    writeFileSync(file, "user");
+    await store.reset();
+    expect(f.list()).toEqual([]);
+    expect(f.registry()).toEqual(before);
+    await store.manage(before[1]!.instanceId, "delete");
+    expect(f.registry()).toEqual([before[0]]);
+    expect(readFileSync(file, "utf8")).toBe("user");
+    rmSync(join(workspace, "first"));
+    writeFileSync(join(f.root, "generated-skills", "first", "SKILL.md"), "changed");
+    await store.reset();
+    expect(f.list()).toEqual([]);
+  });
+
+  it("still refuses corrupt registries, duplicate names and duplicate instance ids", async () => {
+    const f = recorded();
+    await f.store.publish(pluginId, f.bundle("first"));
+    await f.store.publish(pluginId, f.bundle("second"));
+    const [a,b] = f.registry();
+    for (const entries of [[a,{}],[a,{...b,name:a!.name}],[a,{...b,instanceId:a!.instanceId}]]) {
+      const file = join(f.root, ".generated-skills.json");
+      writeFileSync(file, JSON.stringify(entries));
+      await f.store.reset();
+      expect(JSON.parse(readFileSync(join(f.skills,"active.json"),"utf8"))).toEqual([]);
+      await expect(f.store.activate(pluginId)).rejects.toThrow();
+      expect(readFileSync(file, "utf8")).toBe(JSON.stringify(entries));
+    }
+  });
+
   it("migrates legacy registrations once and keeps states when the plugin is absent", async () => {
     const f = recorded(), first = f.bundle("first");
     writeFileSync(join(f.root, ".generated-skills.json"), JSON.stringify([first]));
