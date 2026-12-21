@@ -1,10 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
+import { runInNewContext } from "node:vm";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWindowsUpdateLauncherFile, waitForWindowsUpdateLauncher } from "../src/main/windows-update-launcher.js";
 import { createWindowsUpdateVerificationScript, windowsUpdatePowerShellExecutable, windowsUpdatePowerShellFile } from "../src/main/windows-update-validation.js";
 
@@ -84,11 +85,13 @@ public static class LauncherProbe {
 `;
 
 const guardProbeSource = `
+param([switch]$Shortcut)
 $ErrorActionPreference = 'Stop'
 $null = [Reflection.Assembly]::LoadFrom($env:MEMMY_TEST_GUI_PROBE)
 $resultPath = $env:MEMMY_TEST_GUARD_RESULT
 @{
   showWindow = [LauncherProbe]::InitialShowWindow()
+  shortcut = $Shortcut.IsPresent
   consoleVisible = [LauncherProbe]::ConsoleWindowVisible()
   workingDirectory = [Environment]::CurrentDirectory
 } | ConvertTo-Json -Compress | Set-Content -LiteralPath ($resultPath + '.tmp') -Encoding UTF8
@@ -208,9 +211,9 @@ describe.runIf(process.platform === "win32")("installed Windows GUI launch proxy
     writeFileSync(join(launcherDir, "MemmyLauncher.path"), installedFile("MemmyLauncher.path", installDir, launcherDir));
     writeFileSync(join(launcherDir, "MemmyLauncher.ps1"), Buffer.from("\uFEFF" + guardProbeSource, "utf16le"));
 
-    function launch(guardResultPath: string): void {
+    function launch(guardResultPath: string, shortcut = false): void {
       const wscript = join(systemRoot, "System32", "wscript.exe");
-      const result = spawnSync(wscript, [launcherPath], {
+      const result = spawnSync(wscript, [launcherPath, ...(shortcut ? ["shortcut"] : [])], {
         // Use pipes so WScript starts without the test runner's console.
         encoding: "utf8", windowsHide: true, timeout: 15_000,
         env: { ...process.env, APPDATA: appData, LOCALAPPDATA: localAppData,
@@ -236,8 +239,10 @@ describe.runIf(process.platform === "win32")("installed Windows GUI launch proxy
       if (lockPath === lockPaths[2]) rmSync(guiPath);
       mkdirSync(lockPath, { recursive: true });
       const guardResultPath = join(dirname(lockPath), "guard-result.json");
-      launch(guardResultPath);
+      const shortcut = lockPath !== lockPaths[1];
+      launch(guardResultPath, shortcut);
       const guard = JSON.parse(await readLaunchResult(guardResultPath));
+      expect(guard.shortcut).toBe(shortcut);
       expect(guard.showWindow).toBe(0); // STARTF_USESHOWWINDOW + SW_HIDE, before PowerShell runs.
       expect(guard.consoleVisible).toBe(false);
       expect(realpathSync.native(guard.workingDirectory)).toBe(launcherDir);
@@ -268,16 +273,16 @@ describe.runIf(process.platform === "win32")("installed PowerShell launch proxy"
 
       // Capture the final launch boundary; never start an app or touch real data.
       const capture = `function Start-Process {
-  param([string]$FilePath, [string]$WorkingDirectory)
+  param([string]$FilePath, [string]$WorkingDirectory, [string]$ArgumentList)
   @{ appExe = $FilePath; workingDirectory = $WorkingDirectory;
      promptPath = $script:promptPath; recoveryPath = $script:recoveryPath;
      migrationRecoveryPath = $script:migrationRecoveryPath;
      legacyUserDataRoot = $script:legacyUserDataRoot } |
     ConvertTo-Json -Compress | Set-Content -LiteralPath $env:MEMMY_INSTALLER_LAUNCH_RESULT -Encoding UTF8
 }\r\n`;
-      const generated = installedFile("MemmyLauncher.ps1", installDir, launcherDir).toString("utf16le").replace(/^\uFEFF/, "");
+      const generated = readFileSync(new URL("../build/MemmyLauncher.ps1", import.meta.url), "utf8");
       const scriptPath = join(launcherDir, "MemmyLauncher.ps1");
-      writeFileSync(scriptPath, Buffer.from("\uFEFF" + capture + generated, "utf16le"));
+      writeFileSync(scriptPath, windowsUpdatePowerShellFile(generated.replace("$ErrorActionPreference =", capture + "$ErrorActionPreference =")));
       const resultPath = join(root, "launch-result.json");
       const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
       const result = spawnSync(powershell,
@@ -298,4 +303,142 @@ describe.runIf(process.platform === "win32")("installed PowerShell launch proxy"
       });
     }, 60_000,
   );
+});
+
+describe("Windows Script Host shortcut routing", () => {
+  it.each([true, false])("routes launches and missing files (shortcut=%s)", (shortcut) => {
+    const source = readFileSync(new URL("../build/MemmyLauncher.js", import.meta.url), "utf8");
+    const shell = { Environment: () => String, Run: vi.fn(() => 0), Popup: vi.fn(), ShellExecute: vi.fn() };
+    const files = {
+      GetParentFolderName: dirname, BuildPath: join,
+      OpenTextFile: () => ({ ReadAll: () => "install/Memmy.exe", Close: vi.fn() }),
+      FileExists: vi.fn((_path: string) => true), FolderExists: vi.fn(() => false),
+    };
+    const launch = () => runInNewContext(source, {
+      ActiveXObject: function (name: string) { return name === "Scripting.FileSystemObject" ? files : shell; },
+      WScript: { ScriptFullName: "proxy/MemmyLauncher.js", Arguments: { length: Number(shortcut), Item: () => "shortcut" } }
+    });
+    launch();
+    expect(shell.ShellExecute).toHaveBeenCalledWith("install/Memmy.exe", shortcut ? "--memmy-shortcut" : "--memmy-login", "install", "open", 1);
+    files.FolderExists.mockReturnValueOnce(true);
+    launch();
+    files.FileExists.mockImplementation(path => path !== "install/Memmy.exe");
+    launch();
+    expect(shell.ShellExecute).toHaveBeenCalledTimes(1);
+    expect(shell.Run).toHaveBeenCalledTimes(2);
+    expect(shell.Run).toHaveBeenCalledWith(expect.stringMatching(shortcut ? / -Shortcut$/ : /Launcher\.ps1"$/), 0, shortcut);
+    expect(shell.Popup).not.toHaveBeenCalled();
+  });
+});
+
+const testShell = process.platform === "win32" ? windowsUpdatePowerShellExecutable() : process.env.MEMMY_TEST_PWSH;
+
+describe.runIf(Boolean(testShell))("shortcut behavior during Windows updates", () => {
+  function fixture() {
+    const root = mkdtempSync(join(tmpdir(), "memmy-shortcut-"));
+    roots.push(root);
+    const env = { ...process.env, USERPROFILE: root, LOCALAPPDATA: join(root, "Local"), APPDATA: join(root, "Roaming") };
+    const app = join(root, "Memmy.exe");
+    const guard = join(root, "MemmyLauncher.ps1");
+    const lock = join(env.APPDATA, "Memmy", "prepared-required-update.json.lock");
+    const relay = join(env.LOCALAPPDATA, "Memmy", "upgrade-staging", "active.lock");
+    const legacy = join(root, "data", "Memmy", "prepared-required-update.json.lock");
+    writeFileSync(join(root, "MemmyLauncher.path"), windowsUpdatePowerShellFile(app));
+    copyFileSync(new URL("../build/MemmyWindowsUpgradeRecovery.ps1", import.meta.url), join(root, "MemmyWindowsUpgradeRecovery.ps1"));
+    // Keep the real launcher and recovery logic. Stub only the GUI boundaries.
+    const source = readFileSync(new URL("../build/MemmyLauncher.ps1", import.meta.url), "utf8");
+    writeFileSync(guard, windowsUpdatePowerShellFile(source.replace("$ErrorActionPreference =",
+      "function Start-Process { 'launched' }\n$ErrorActionPreference =")));
+    writeFileSync(join(root, "MemmyUpdatePrompt.ps1"), 'param($Mode,$LockPath,$LanguagePath)\nWrite-Output $Mode\nexit 0');
+    function launch(shortcut = true) {
+      const result = spawnSync(testShell!, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", guard,
+        ...(shortcut ? ["-Shortcut"] : [])], { encoding: "utf8", env, windowsHide: true, timeout: 15_000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim();
+    }
+    return { root, app, lock, relay, legacy, launch, env };
+  }
+
+  it("only shortcuts request a single reopen, even without an exe or prompt marker and with overlapping locks", () => {
+    const { lock, relay, launch } = fixture();
+    mkdirSync(lock, { recursive: true });
+    mkdirSync(relay, { recursive: true });
+    const offer = join(lock, "reopen-on-click");
+    writeFileSync(offer, "{}");
+    expect(launch(false)).toBe("");
+    expect(existsSync(offer)).toBe(true);
+    expect(launch()).toBe("Reopening");
+    expect(launch()).toBe("Reopening");
+    expect(existsSync(offer)).toBe(false);
+    expect(readFileSync(join(lock, "reopen-requested"), "utf8")).toBe("{}");
+    expect(existsSync(join(relay, "reopen-requested"))).toBe(false);
+  }, 60_000);
+
+  it("distinguishes missing app files, a legacy update and a failed recovery", () => {
+    const { app, legacy, relay, launch } = fixture();
+    expect(launch(false)).toBe("");
+    expect(launch()).toBe("Missing");
+    mkdirSync(legacy, { recursive: true });
+    expect(launch()).toBe("Updating");
+    writeFileSync(app, "fixture");
+    mkdirSync(relay, { recursive: true });
+    writeFileSync(join(relay, "state.json"), "invalid recovery data");
+    expect(launch()).toBe("RecoveryFailed");
+    expect(existsSync(relay)).toBe(true);
+  }, 80_000);
+
+  it("keeps a long-running helper locked and launches only after stale lock recovery", () => {
+    const { app, lock, relay, launch } = fixture();
+    writeFileSync(app, "fixture");
+    mkdirSync(join(dirname(app), "data"), { recursive: true });
+    mkdirSync(relay, { recursive: true });
+    mkdirSync(lock, { recursive: true });
+    const owner = { pid: process.pid, started: new Date(Date.now() - process.uptime() * 1000).toISOString() };
+    writeFileSync(join(lock, "reopen-on-click"), JSON.stringify(owner));
+    const stale = new Date(Date.now() - 180_000);
+    utimesSync(relay, stale, stale);
+    utimesSync(lock, stale, stale);
+    expect(launch()).toBe("Reopening");
+    expect(existsSync(relay)).toBe(false);
+    writeFileSync(join(lock, "reopen-requested"), JSON.stringify({ ...owner, pid: -1 }));
+    utimesSync(lock, stale, stale);
+    expect(launch()).toBe("launched");
+    expect(existsSync(lock)).toBe(false);
+  }, 40_000);
+
+  it.each([
+    { clicks: 0, installExit: 0, opens: 0 },
+    { clicks: 2, installExit: 0, opens: 1 },
+    { clicks: 1, installExit: 5, opens: 0 },
+  ])("consumes the shortcut request only on success ($clicks clicks, exit $installExit)", ({ clicks, installExit, opens }) => {
+    const { root, lock, env } = fixture();
+    const { helperPath } = prepareUpdateHelper();
+    const source = readFileSync(helperPath, "utf16le");
+    // Exercise the shipping lock acquisition, shortcut, recovery and cleanup.
+    // Replace the entire handoff/install phase and process creation with probes.
+    const start = source.indexOf('  $readyPath = "$PSCommandPath.ready"');
+    const end = source.indexOf('  Write-MemmyUpdateLog "installer exit $installExit"');
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const probe = `
+  for ($i = 0; $i -lt ${clicks}; $i++) { & $env:MEMMY_GUARD -Shortcut }
+  $installExit = ${installExit}
+  function Start-MemmyAfterUpdate {
+    if (Test-Path -LiteralPath $lockPath) { throw 'reopened before releasing lock' }
+    Write-Host 'OPENED'
+    return $true
+  }
+`;
+    mkdirSync(dirname(lock), { recursive: true });
+    const script = join(root, "probe.ps1");
+    writeFileSync(script, windowsUpdatePowerShellFile(source.slice(1, start) + probe + source.slice(end)));
+    const run = spawnSync(testShell!, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+      "-LogPath", join(root, "update.log"), "-AppExe", join(root, "Memmy.exe"), "-MarkerPath", lock.slice(0, -5),
+      "-OpenAfterInstall", "0"], { env: { ...env, MEMMY_GUARD: join(root, "MemmyLauncher.ps1") }, encoding: "utf8", timeout: 30_000, windowsHide: true });
+    expect(run.status, run.stderr).toBe(installExit);
+    expect(run.stdout.match(/Reopening/g) ?? []).toHaveLength(clicks);
+    expect(run.stdout.match(/OPENED/g) ?? []).toHaveLength(opens);
+    expect(existsSync(lock)).toBe(false);
+  }, 40_000);
 });

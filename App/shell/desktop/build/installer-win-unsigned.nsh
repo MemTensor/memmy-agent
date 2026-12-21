@@ -999,53 +999,7 @@ Function MemmyInstallLaunchProxy
   FileWriteUTF16LE $1 "$INSTDIR\${PRODUCT_FILENAME}.exe"
   FileClose $1
 
-  ; Keep the upgrade/recovery script readable by Windows PowerShell 5.
-  FileOpen $1 "$0\MemmyLauncher.ps1" w
-  FileWriteByte $1 "255"
-  FileWriteByte $1 "254"
-  FileWriteUTF16LE $1 "$$ErrorActionPreference = 'SilentlyContinue'$\r$\n"
-  FileWriteUTF16LE $1 "$$appExe = [IO.File]::ReadAllText((Join-Path $$PSScriptRoot 'MemmyLauncher.path'), [Text.Encoding]::Unicode)$\r$\n"
-  FileWriteUTF16LE $1 "$$userDataRoot = Join-Path $$env:APPDATA 'Memmy'$\r$\n"
-  FileWriteUTF16LE $1 "$$legacyUserDataRoot = Join-Path (Split-Path -Parent $$appExe) 'data\Memmy'$\r$\n"
-  FileWriteUTF16LE $1 "$$powerShellPath = Join-Path $$env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'$\r$\n"
-  FileWriteUTF16LE $1 "$$promptPath = Join-Path $$PSScriptRoot 'MemmyUpdatePrompt.ps1'$\r$\n"
-  FileWriteUTF16LE $1 "$$recoveryPath = Join-Path $$PSScriptRoot 'MemmyWindowsUpgradeRecovery.ps1'$\r$\n"
-  FileWriteUTF16LE $1 "$$migrationRecoveryPath = Join-Path $$PSScriptRoot 'MemmyWindowsDataMigration.ps1'$\r$\n"
-  FileWriteUTF16LE $1 "$$migrationStatePath = Join-Path $$env:LOCALAPPDATA 'Memmy\data-migration\state.json'$\r$\n"
-  FileWriteUTF16LE $1 "$$migrationLogPath = Join-Path $$env:LOCALAPPDATA 'Memmy\upgrade-logs\data-migration.log'$\r$\n"
-  FileWriteUTF16LE $1 "$$upgradeLogPath = Join-Path $$env:LOCALAPPDATA 'Memmy\upgrade-logs\windows-upgrade.log'$\r$\n"
-  FileWriteUTF16LE $1 "$$languagePath = Join-Path $$userDataRoot 'update-prompt-language.txt'$\r$\n"
-  FileWriteUTF16LE $1 "$$markerPath = Join-Path $$userDataRoot 'prepared-required-update.json'$\r$\n"
-  FileWriteUTF16LE $1 "$$legacyMarkerPath = Join-Path $$legacyUserDataRoot 'prepared-required-update.json'$\r$\n"
-  FileWriteUTF16LE $1 "if (-not (Test-Path -LiteralPath $$markerPath -PathType Leaf) -and ((Test-Path -LiteralPath $$legacyMarkerPath -PathType Leaf) -or (Test-Path -LiteralPath ($$legacyMarkerPath + '.lock') -PathType Container))) {$\r$\n"
-  FileWriteUTF16LE $1 "  $$markerPath = $$legacyMarkerPath$\r$\n"
-  FileWriteUTF16LE $1 "  $$languagePath = Join-Path $$legacyUserDataRoot 'update-prompt-language.txt'$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "$$lockPath = $$markerPath + '.lock'$\r$\n"
-  FileWriteUTF16LE $1 "$$relayLockPath = Join-Path $$env:LOCALAPPDATA 'Memmy\upgrade-staging\active.lock'$\r$\n"
-  FileWriteUTF16LE $1 "if ((Test-Path -LiteralPath $$relayLockPath -PathType Container) -and (Test-Path -LiteralPath $$recoveryPath -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "  & $$powerShellPath -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $$recoveryPath -InstallDir (Split-Path -Parent $$appExe) -LockPath $$relayLockPath -LogPath $$upgradeLogPath -DirectMigrationStatePath $$migrationStatePath -DirectMigrationScriptPath $$migrationRecoveryPath -DirectMigrationLogPath $$migrationLogPath | Out-Null$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "if (Test-Path -LiteralPath $$relayLockPath -PathType Container) {$\r$\n"
-  FileWriteUTF16LE $1 "  $$lockPath = $$relayLockPath$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  ; A cancelled direct upgrade can leave the install-local marker lock behind. Run the
-  ; same age/process-aware recovery used for relay locks before treating it as an active lock.
-  FileWriteUTF16LE $1 "if ((Test-Path -LiteralPath $$lockPath -PathType Container) -and ($$lockPath.ToLowerInvariant() -ne $$relayLockPath.ToLowerInvariant()) -and (Test-Path -LiteralPath $$recoveryPath -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "  & $$powerShellPath -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $$recoveryPath -InstallDir (Split-Path -Parent $$appExe) -LockPath $$lockPath -LogPath $$upgradeLogPath -DirectMigrationStatePath $$migrationStatePath -DirectMigrationScriptPath $$migrationRecoveryPath -DirectMigrationLogPath $$migrationLogPath | Out-Null$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "$$promptMarkerPath = $$markerPath + '.prompt'$\r$\n"
-  FileWriteUTF16LE $1 "if ((Test-Path -LiteralPath $$lockPath -PathType Container) -and (Test-Path -LiteralPath $$promptMarkerPath -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "  if ((Test-Path -LiteralPath $$powerShellPath -PathType Leaf) -and (Test-Path -LiteralPath $$promptPath -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "    & $$powerShellPath -STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $$promptPath -LockPath $$lockPath -AppExe $$appExe -LanguagePath $$languagePath | Out-Null$\r$\n"
-  FileWriteUTF16LE $1 "  }$\r$\n"
-  FileWriteUTF16LE $1 "  exit 0$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "if ((Test-Path -LiteralPath $$lockPath -PathType Container) -or -not (Test-Path -LiteralPath $$appExe -PathType Leaf)) {$\r$\n"
-  FileWriteUTF16LE $1 "  exit 0$\r$\n"
-  FileWriteUTF16LE $1 "}$\r$\n"
-  FileWriteUTF16LE $1 "Start-Process -FilePath $$appExe -WorkingDirectory (Split-Path -Parent $$appExe)$\r$\n"
-  FileClose $1
+  File /oname=MemmyLauncher.ps1 "${BUILD_RESOURCES_DIR}\MemmyLauncher.ps1"
 
   SetOutPath "$INSTDIR"
 FunctionEnd
@@ -1080,7 +1034,7 @@ FunctionEnd
 
   StrCpy $3 "$newStartMenuLink"
   IfFileExists "$3" 0 memmy_point_desktop_shortcut
-  CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\"" "$2" 0 "" "" "${APP_DESCRIPTION}"
+  CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\" shortcut" "$2" 0 "" "" "${APP_DESCRIPTION}"
   ClearErrors
   StrCpy $4 "1"
 
@@ -1103,7 +1057,7 @@ FunctionEnd
 
   memmy_point_new_desktop_shortcut:
     StrCpy $3 "$newDesktopLink"
-    CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\"" "$2" 0 "" "" "${APP_DESCRIPTION}"
+    CreateShortCut "$3" "$SYSDIR\wscript.exe" "$\"$1$\" shortcut" "$2" 0 "" "" "${APP_DESCRIPTION}"
     ClearErrors
     StrCpy $4 "1"
 
