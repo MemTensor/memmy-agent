@@ -14,7 +14,7 @@ import { readRecentSessionsFromMetadata } from "./session-metadata/index.js";
 import { createSessionGrouper, type LocalSessionGroup, type SessionGrouper } from "./session-group.js";
 import { appendMessage, finishSession, type SessionBuilder } from "./session-shape.js";
 import { createStoreDigest, type StoreDigest } from "./store-digest.js";
-import type { LinkedMemoryTurn } from "../../../../services/project-memory/contracts.js";
+import type { LinkedMemoryTurn } from "../../../../shared/project-memory-message.js";
 
 export type { LocalSessionGroup } from "./session-group.js";
 export { cleanQuestion, isHumanQuestion, isInternalUserMessage, stripInjectedContext } from "./session-shape.js";
@@ -583,7 +583,8 @@ async function readSessions(
     for (const limit of [recentLimit, WIDE_SESSIONS_PER_SOURCE]) {
       if (!remaining.size) break;
       const builders = new Map<string, SessionBuilder>();
-      for await (const message of adapter.scan({ order: "recent_first", maxScanTargets: limit, maxConversations: limit, fullHistory: true })) {
+      for await (const message of adapter.scan({ order: "recent_first", maxScanTargets: limit, maxConversations: limit, fullHistory: true,
+        ...(captureProjectMemory ? { projectMemoryConversationIds: remaining } : {}) })) {
         if (!remaining.has(message.conversationId)) {
           continue;
         }

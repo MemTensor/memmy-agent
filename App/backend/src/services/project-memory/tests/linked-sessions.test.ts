@@ -8,6 +8,32 @@ import { createAppStateStore } from "../../../infrastructure/app-state-store/ind
 import { LinkedProjectMemory } from "../linked-sessions.js";
 import { ProjectMemoryService } from "../service.js";
 
+it("captures Claude user image blocks and references documents without reading files or including tool images", async () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-claude-image-"));
+  try {
+    const path = join(root, "session-1.jsonl");
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } };
+    const file = { type: "document", title: "manual.md", source: { type: "text", data: "private file" } };
+    writeFileSync(path, [
+      ["user", [image, file, { type: "text", text: "Describe it" }]],
+      ["assistant", [{ type: "tool_use", id: "t", name: "Read", input: {} }]],
+      ["user", [{ type: "tool_result", tool_use_id: "t", content: [image] }]],
+      ["assistant", [{ type: "text", text: "Done" }]]
+    ].map(([role, content], i) => JSON.stringify({ type: role, uuid: "m" + i, sessionId: "session-1",
+      timestamp: "2026-12-11T02:00:00Z", message: { role, content } })).join("\n"));
+    const read = (capture: boolean) => readClaudeSessionFile({
+      descriptor: { sourceId: "claude_code", displayName: "Claude Code", builtin: true, dataPath: root },
+      detect: async () => true, async *scan() {}
+    }, () => null, path, "/repo", capture);
+    expect(JSON.stringify(await read(false))).not.toContain(image.source.data);
+    const session = await read(true);
+    expect(session!.turns[0]!.projectMemory?.images).toEqual(["data:image/png;base64," + image.source.data]);
+    expect(session!.turns[0]!.projectMemory?.messages[0]?.content).toContain("manual.md");
+    expect(JSON.stringify(session)).not.toContain("private file");
+    expect(session!.turns).toHaveLength(1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 it("queues only opted-in sessions through the project memory endpoint and resumes them in order after restart", async () => {
   const root = mkdtempSync(join(tmpdir(), "memmy-linked-memory-"));
   const databasePath = join(root, "app.sqlite");

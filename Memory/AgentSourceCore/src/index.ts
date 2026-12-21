@@ -1,4 +1,5 @@
 export * from "./source-turn.js";
+export * from "./project-attachments.js";
 export * from "./antigravity-source-turn.js";
 export * from "./antigravity-memory-plugin.js";
 export * from "./codex-source-turn.js";
@@ -61,6 +62,8 @@ export interface ScanOptions {
   signal?: AbortSignal;
   /** Production scanners set this to bypass legacy whole-window buffering. */
   fullHistory?: boolean;
+  /** Only linked-session reads may retain image data, scoped to the requested conversations. */
+  projectMemoryConversationIds?: ReadonlySet<string>;
   onProgress?: (progress: ScanProgress) => void;
 }
 

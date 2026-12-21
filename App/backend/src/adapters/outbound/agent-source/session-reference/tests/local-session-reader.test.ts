@@ -260,6 +260,55 @@ describe("local session reader", () => {
     }
   });
 
+  it("retains Codex user images only for a linked turn, before redaction, excluding host data and file bodies", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "memmy-image-link-"));
+    try {
+      const conversationId = "c-linked";
+      const url = "data:image/png;base64,iVBORw0KGgo" + "a".repeat(1025);
+      const rows = codexRollout(conversationId, ["succeeded", "succeeded"]).trim().split("\n").map(row => JSON.parse(row));
+      const user = rows[2].payload;
+      user.content.push({ type: "input_image", image_url: url },
+        { type: "input_image", image_url: "data:image/png;base64,QUJD" },
+        { type: "input_file", path: "/repo/spec.md", file_data: "file body" },
+        { type: "input_text", text: "data:image/jpeg;base64,/9j/AAAA" });
+      user.internal_chat_message_metadata_passthrough = {
+        content_item_kinds: ["user.text", "user.image", "plugins.recommendations", "user.file", "user.text"]
+      };
+      await writeFile(join(directory, "rollout-c-linked.jsonl"), rows.map(row => JSON.stringify(row)).join("\n"));
+      const reader = readerWith([createCodexSourceAdapter({ sessionsRoot: directory })]);
+      const input = { sourceId: "codex", conversationIds: [conversationId] };
+      const plain = await reader.readMany(input);
+      expect(JSON.stringify(plain)).not.toContain(url);
+      const linked = await reader.readMany({ ...input, projectMemory: true });
+      const turns = linked.sessions[0]!.turns;
+      expect(turns[0]!.projectMemory?.images).toEqual([url, "data:image/jpeg;base64,/9j/AAAA"]);
+      expect(turns[0]!.projectMemory?.messages[0]?.content).toContain("/repo/spec.md");
+      expect(turns[1]!.projectMemory?.images).toBeUndefined();
+      expect(JSON.stringify(linked)).not.toContain("file body");
+      expect(turns[0]!.question).not.toContain("base64");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("lists an image-only Codex task without exposing its bytes to the picker", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "memmy-codex-image-"));
+    try {
+      const id = "c-image";
+      const url = "data:image/png;base64,iVBORw0KGgo=";
+      const rows = codexRollout(id).trim().split("\n").map(row => JSON.parse(row));
+      rows[2].payload.content = [{ type: "input_image", image_url: url }];
+      rows[2].payload.internal_chat_message_metadata_passthrough = { content_item_kinds: ["user.image"] };
+      await writeFile(join(directory, "rollout-c-image.jsonl"), rows.map(row => JSON.stringify(row)).join("\n"));
+      const reader = readerWith([createCodexSourceAdapter({ sessionsRoot: directory })]);
+      const listed = await reader.available({});
+      expect(listed.sessions[0]?.conversationId).toBe(id);
+      expect(JSON.stringify(listed)).not.toContain(url);
+      const batch = await reader.readMany({ sourceId: "codex", conversationIds: [id], projectMemory: true });
+      expect(batch.sessions[0]?.turns[0]?.projectMemory?.images).toEqual([url]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   it("decompresses an archived session and reads it like a plain one", async () => {
     const directory = await mkdtemp(join(tmpdir(), "memmy-archive-test-"));
     try {
