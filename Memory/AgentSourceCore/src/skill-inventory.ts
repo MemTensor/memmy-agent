@@ -47,6 +47,7 @@ export interface AgentSkillInventory {
 export interface AgentSkillInventoryOptions {
   /** Called between filesystem steps so a scan can pause or abort. */
   checkpoint?: () => Promise<void>;
+  onItem?: (item: AgentSkillInventoryItem) => void;
 }
 
 const EXCLUDED_ENTRY_NAMES = new Set(["node_modules", ".git"]);
@@ -162,8 +163,9 @@ export async function readAgentSkillInventory(
   const items: AgentSkillInventoryItem[] = [];
   for (const filePath of files) {
     await checkpoint();
+    let item: AgentSkillInventoryItem;
     try {
-      const item = await readSkillItem(skillsRoot, filePath);
+      item = await readSkillItem(skillsRoot, filePath);
       if (isConnectionSkill(item.sourceSkillPath, item.content)) continue;
       items.push(item);
       if (item.frontmatterError) errors.push({ path: filePath, reason: item.frontmatterError });
@@ -171,7 +173,9 @@ export async function readAgentSkillInventory(
     } catch (error) {
       complete = false;
       errors.push({ path: filePath, reason: errorReason(error) });
+      continue;
     }
+    options.onItem?.(item);
   }
   return { complete, items, errors };
 }

@@ -248,6 +248,56 @@ describe("SourcesSubPage memory service recovery", () => {
     expect(container.textContent).not.toContain("memory layer network error");
   });
 
+  it.each(["summary", "embedding", "skill"])("keeps a ready local store available after %s errors", async (model) => {
+    await render(createClients(async () => ({ ...healthy, ok: false, [model]: { error: "offline" } })));
+    expect(container.textContent).toContain("运行中");
+    expect(container.textContent).not.toContain("暂不可用");
+  });
+
+  it("preserves counts during status timeouts and when paused, restoring the correct phase", async () => {
+    await render(createClients(async () => healthy));
+    const progress = { jobId: "skill-task", sourceId: "codex", phase: "skills" as const, current: 328, total: 420 };
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanProgressReceived(progress)));
+    const bar = () => container.querySelector('[role="progressbar"]');
+    expect(bar()?.getAttribute("aria-valuenow")).toBe("78");
+    expect(container.textContent).toContain("正在同步技能（第 3/4 步）");
+    expect(container.textContent).toContain("Codex · 已处理 328/420 个技能");
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanAvailability({ code: "memory_layer_unavailable", message: "timeout" })));
+    await advance(25_000);
+    expect(bar()?.getAttribute("aria-valuenow")).toBe("78");
+    expect(container.textContent).not.toMatch(/暂时无法连接|重新连接/);
+    await act(async () => {
+      stateApi.dispatch(appActions.agentSourceScanAvailability(null));
+      stateApi.dispatch(appActions.agentSourceScanProgressReceived({ ...progress, current: 400, phase: "stopped", pausedPhase: "skills" }));
+    });
+    expect(container.textContent).toContain("同步已暂停（第 3/4 步）");
+    expect(bar()?.getAttribute("aria-valuenow")).toBe("95");
+    expect(container.querySelector('button[aria-label="继续"]')).not.toBeNull();
+  });
+
+  it("offers a single-source retry after a skill-only failure and dismisses feedback independently", async () => {
+    const clients = createClients(async () => healthy);
+    const source = { builtin: true, sourceId: "deepseek_harness", displayName: "DeepSeek Harness", available: false,
+      dataPath: "/fixture", status: "not_connected" as const, messageCount: 0, lastScannedAt: null };
+    clients.agentSources.listSources = vi.fn(async () => [source]);
+    clients.config.updateOnboarding = vi.fn(async () => ({} as never));
+    const start = vi.fn(async () => ({ jobId: "retry" }));
+    clients.agentSources.startScan = start;
+    await render(clients);
+    const completion = { jobId: "completed", sourceId: "all", succeeded: false, results: [{
+      sourceId: source.sourceId, discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: [], errorCount: 12,
+      skills: { checked: 0, imported: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, format: 0, restricted: 0,
+        unknown: 0, failed: 12, reason: "busy" as const }
+    }] };
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompleted(completion)));
+    await act(async () => stateApi.dispatch(appActions.agentSourceScanCompletionExpired(completion.jobId)));
+    expect(container.textContent).toContain("数据库繁忙，DeepSeek Harness 的 12 个技能未能保存");
+    const retry = [...container.querySelectorAll("button")].find(button => button.textContent === "重试");
+    expect(retry?.disabled).toBe(false);
+    await act(async () => retry!.click());
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ sourceId: source.sourceId }));
+  });
+
   it("does not overlap probes while a health request is still pending", async () => {
     const pending = deferred<typeof healthy>();
     const health = vi.fn().mockResolvedValueOnce(healthy).mockReturnValueOnce(pending.promise).mockResolvedValue(healthy);
@@ -276,7 +326,8 @@ describe("SourcesSubPage memory service recovery", () => {
     expect(health).toHaveBeenCalledTimes(1);
     await advance(1);
     expect(firstSignal?.aborted).toBe(true);
-    expect(container.textContent).toContain("记忆服务连接超时");
+    expect(container.textContent).not.toContain("记忆服务连接超时");
+    expect(container.textContent).not.toContain("暂不可用");
     await advance(5_000);
     expect(health).toHaveBeenCalledTimes(2);
 

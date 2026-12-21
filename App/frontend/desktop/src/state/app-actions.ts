@@ -48,6 +48,7 @@ export interface AgentSourceScanProgress extends importScanStamp {
   attemptStartedAt?: string;
   sourceId: string;
   phase: ScanPhase;
+  pausedPhase?: ScanPhase;
   current: number;
   total: number;
   message?: string;
@@ -130,6 +131,7 @@ export type AppAction =
   | { type: "agentSources/scanCancelRequested"; jobId: string }
   | { type: "agentSources/scanCancelFailed"; message: string }
   | { type: "agentSources/scanCompleted"; scan?: AgentSourceScanFinished }
+  | { type: "agentSources/scanFeedbackDismissed" }
   | { type: "agentSources/scanCompletionExpired"; jobId: string; attemptId?: string }
   | { type: "scanPreferences/updated"; preferences: Partial<ScanPreferences> }
   | { type: "preferredMode/updated"; preferredMode: PreferredMode }

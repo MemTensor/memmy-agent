@@ -321,7 +321,7 @@ export const AgentSourceStatusSchema = z.enum(["not_connected", "skill_installed
 export type AgentSourceStatus = z.infer<typeof AgentSourceStatusSchema>;
 
 /** Schema for scan phase. */
-export const ScanPhaseSchema = z.enum(["scan", "add", "summarize", "done", "stopped"]);
+export const ScanPhaseSchema = z.enum(["scan", "add", "saving_messages", "finding_skills", "skills", "finalizing", "summarize", "done", "stopped"]);
 export type ScanPhase = z.infer<typeof ScanPhaseSchema>;
 
 /** Schema for agent source view. */
@@ -559,6 +559,7 @@ export const AgentSourceScanProgressPayloadSchema = z.object({
     jobId: z.string().min(1),
     sourceId: z.string().min(1),
     phase: ScanPhaseSchema,
+    pausedPhase: ScanPhaseSchema.optional(),
     current: z.number().int().nonnegative(),
     total: z.number().int().nonnegative(),
     message: z.string().optional()
@@ -570,6 +571,46 @@ export const AgentSourceScanUnavailableSchema = z.object({
     message: z.string()
 });
 export type AgentSourceScanUnavailable = z.infer<typeof AgentSourceScanUnavailableSchema>;
+
+/** Schema for scan result. */
+export const ScanResultSchema = z.object({
+    sourceId: z.string().min(1),
+    conversationErrorCount: z.number().int().nonnegative().optional(),
+    skills: z.object({
+        checked: z.number().int().nonnegative(),
+        imported: z.number().int().nonnegative(),
+        created: z.number().int().nonnegative(),
+        updated: z.number().int().nonnegative(),
+        unchanged: z.number().int().nonnegative(),
+        skipped: z.number().int().nonnegative(),
+        format: z.number().int().nonnegative(),
+        restricted: z.number().int().nonnegative(),
+        unknown: z.number().int().nonnegative(),
+        failed: z.number().int().nonnegative(),
+        reason: z.enum(["read", "busy", "write", "history", "catalog"]).optional(),
+        failures: z.object({
+            read: z.number().int().nonnegative(),
+            busy: z.number().int().nonnegative(),
+            write: z.number().int().nonnegative(),
+            history: z.number().int().nonnegative(),
+            catalog: z.number().int().nonnegative()
+        }).partial().optional()
+    }).optional(),
+    discoveredConversations: z.number().int().nonnegative(),
+    emittedMessages: z.number().int().nonnegative(),
+    skipped: z.number().int().nonnegative(),
+    memoryIds: z.array(z.string().min(1)).optional(),
+    memoryIdCount: z.number().int().nonnegative().optional(),
+    errorCount: z.number().int().nonnegative().optional(),
+    detailsTruncated: z.boolean().optional(),
+    errors: z.array(
+        z.object({
+            conversationId: z.string().min(1),
+            reason: z.string().min(1)
+        })
+    )
+});
+export type ScanResult = z.infer<typeof ScanResultSchema>;
 
 export const AgentSourceScanStatusResponseSchema = z.object({
     version: ScanVersionSchema.optional(),
@@ -586,6 +627,7 @@ export const AgentSourceScanStatusResponseSchema = z.object({
         jobId: z.string().min(1),
         sourceId: z.string().min(1),
         succeeded: z.boolean(),
+        results: z.array(ScanResultSchema).optional(),
         completedAt: z.string().datetime()
     }).nullable().optional()
 });
@@ -621,25 +663,6 @@ export const OkResponseSchema = z.object({
     ok: z.literal(true)
 });
 export type OkResponse = z.infer<typeof OkResponseSchema>;
-
-/** Schema for scan result. */
-export const ScanResultSchema = z.object({
-    sourceId: z.string().min(1),
-    discoveredConversations: z.number().int().nonnegative(),
-    emittedMessages: z.number().int().nonnegative(),
-    skipped: z.number().int().nonnegative(),
-    memoryIds: z.array(z.string().min(1)).optional(),
-    memoryIdCount: z.number().int().nonnegative().optional(),
-    errorCount: z.number().int().nonnegative().optional(),
-    detailsTruncated: z.boolean().optional(),
-    errors: z.array(
-        z.object({
-            conversationId: z.string().min(1),
-            reason: z.string().min(1)
-        })
-    )
-});
-export type ScanResult = z.infer<typeof ScanResultSchema>;
 
 /** Schema for paged persisted scan details. */
 export const ScanResultPageSchema = z.object({
@@ -1918,6 +1941,7 @@ export * from './desktop-screen-capture.js';
 export * from './computer-use-onboarding.js';
 
 /** Memory owns scan execution; desktop translates this state into its existing events. */
+const MemoryScanPhaseSchema = z.enum([...ScanPhaseSchema.options, "discover", "read", "redact", "emit", "prepare"]);
 export const MemoryAgentSourceScanStateSchema = z.object({
     version: ScanVersionSchema.optional(),
     status: ScanLifecycleSchema.optional(),
@@ -1927,7 +1951,8 @@ export const MemoryAgentSourceScanStateSchema = z.object({
     sourceId: z.string().nullable(),
     mode: AgentSourceScanModeSchema.nullable(),
     progress: AgentSourceScanProgressPayloadSchema.omit({ jobId: true, attemptId: true, attemptStartedAt: true }).extend({
-        phase: z.enum(["discover", "read", "redact", "emit", "scan", "prepare", "add", "summarize", "done", "stopped"])
+        phase: MemoryScanPhaseSchema,
+        pausedPhase: MemoryScanPhaseSchema.optional()
     }).nullable(),
     startedAt: z.string().nullable(),
     completedAt: z.string().nullable(),

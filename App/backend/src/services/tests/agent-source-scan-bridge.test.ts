@@ -165,3 +165,31 @@ it("keeps the all-source task scope separate from its current source progress", 
     expect(AgentSourceScanProgressPayloadSchema.parse(progress.mock.calls[0]![0])).toMatchObject({ sourceId: "pi", requestedSourceId: "all", mode: "full" });
   } finally { await bridge.dispose(); }
 });
+
+it("keeps stage and per-source outcomes through polling as well as events, including paused scans", async () => {
+  let state: MemoryAgentSourceScanState = { ...empty(), jobId: "job", sourceId: "all", running: true };
+  const bus = createProgressBus();
+  const completed = vi.fn();
+  bus.on("agent_source.scan_completed", completed);
+  const bridge = createAgentSourceScanBridge({ status: async () => state } as AgentSourceScanClient, bus, 60_000);
+  try {
+    for (const phase of ["saving_messages", "finding_skills", "skills", "finalizing"] as const) {
+      state.progress = { phase, sourceId: "codex", current: 328, total: 420 };
+      expect(AgentSourceScanProgressPayloadSchema.parse((await bridge.status()).progress)).toMatchObject(state.progress);
+    }
+    state = { ...state, running: false, progress: { sourceId: "codex", phase: "stopped", pausedPhase: "skills", current: 328, total: 420 } };
+    expect((await bridge.status()).progress).toMatchObject(state.progress!);
+    const base = { discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: [], conversationErrorCount: 0 };
+    const skills = { checked: 0, imported: 0, created: 0, updated: 0, unchanged: 0, skipped: 0, format: 0, restricted: 0,
+      unknown: 0, failed: 12, reason: "busy" as const };
+    state = { ...state, error: "sync failed", completedAt: new Date().toISOString(), results: [
+      { ...base, sourceId: "codex", memoryIds: ["example"], emittedMessages: 5727 },
+      { ...base, sourceId: "cursor", errorCount: 12, skills }
+    ] };
+    const { completion } = await bridge.status();
+    expect(completion?.results?.[0]).not.toHaveProperty("memoryIds");
+    expect(completion?.results?.[1]).toMatchObject({ sourceId: "cursor", skills, errorCount: 12 });
+    expect(completed.mock.calls[0]![0].results[0].errors).toEqual([]);
+    expect(completed.mock.calls[0]![0].results[1].skills).toEqual(skills);
+  } finally { await bridge.dispose(); }
+});

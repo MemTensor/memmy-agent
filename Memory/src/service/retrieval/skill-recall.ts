@@ -1,3 +1,4 @@
+import { pendingSkillAccess } from "../../storage/skill-permissions.js";
 import { openRecallReader } from "../../storage/db.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
 import { pendingRecallIds, recallRevision } from "../../storage/recall-index.js";
@@ -18,6 +19,7 @@ export function matchesRecallVersion(prior: MemoryRow, current?: MemoryRow): boo
 export class SkillRecall {
   private reader?: Repositories;
   private readonly inventories = new Map<string, ReadonlySet<string>>();
+  private readonly permissions = new Map<string, string>();
   private readonly versions = new Map<string, MemoryRow>();
   // Include ordinary candidates in the publication check across model waits.
   // Only Skills use the pinned body and installation policy below.
@@ -55,6 +57,7 @@ export class SkillRecall {
     // Late provider callbacks can retain the async context after cancellation.
     this.inventories.clear();
     this.versions.clear();
+    this.permissions.clear();
     this.candidates.clear();
     this.selected.clear();
     this.denied.clear();
@@ -76,7 +79,10 @@ export class SkillRecall {
     for (const row of rows) {
       if (this.candidates.has(row.id)) continue;
       this.candidates.add(row.id);
-      if (row.memoryLayer === "Skill") this.versions.set(row.id, row);
+      if (row.memoryLayer === "Skill") {
+        this.versions.set(row.id, row);
+        if (isImportedSkill(row)) this.permissions.set(row.id, this.repos.skillRevision(row.id,true));
+      }
       this.revision = undefined;
     }
   }
@@ -99,6 +105,12 @@ export class SkillRecall {
   /** Only reuse decisions until the next commit (including another connection). */
   revalidate(): void {
     if (!this.candidates.size) return;
+    // Journal updates are deliberately outside SQLite. Revocation is sticky for this request.
+    if (this.versions.size) {
+      for (const id of pendingSkillAccess(this.live.db).records) {
+        if (this.versions.has(id)) { this.denied.add(id); this.changed.add(id); }
+      }
+    }
     const revision = recallRevision(this.live.db);
     if (revision === this.revision) return;
     for (const id of pendingRecallIds(this.live.db, [...this.candidates])) {
@@ -119,6 +131,8 @@ export class SkillRecall {
     for (const [id, original] of this.versions) {
       const row = byId.get(id);
       if (!this.live.isSkillSnapshotAuthorized(original, row, connections)) this.denied.add(id);
+      if (this.permissions.has(id) && row?.version !== original.version && row?.memoryValue === original.memoryValue && !row?.properties.internal_info.superseded_by_skill_id
+        && this.permissions.get(id) !== this.live.skillRevision(id,true)) this.denied.add(id);
       // Do not write back a stale or already scrubbed body to logs or a replay cache.
       if (!row || row.deletedAt || row.status !== original.status || row.version !== original.version
         || row.memoryValue !== original.memoryValue || this.denied.has(id)) this.changed.add(id);

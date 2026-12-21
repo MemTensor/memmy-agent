@@ -1,3 +1,7 @@
+import { cleanSkillCopies, cleanupPrefix, releaseCopies, restrictCopies } from "../../storage/skill-copies.js";
+import { recallRevision } from "../../storage/recall-index.js";
+import { SkillSourceIndex } from "./skill-source-index.js";
+import { runSkillSteps, scanMetrics, type ScanMetrics, type SkillScanControl, type SkillSteps } from "./skill-sync.js";
 import {
   acknowledgeWithdrawal, hideSkill, journalWithdrawals, pendingWithdrawals, type Withdrawal
 } from "../../storage/skill-permissions.js";
@@ -154,10 +158,73 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
   constructor(private readonly deps: Deps) {}
 
   reconcile(this: AgentSkillLibrary, request: AgentSkillReconcileRequest): AgentSkillReconcileResult {
-    request = { ...request, skills: request.skills.filter(item => !isConnectionSkill(item.sourceSkillPath, item.content)).map(normalizeSkillObservation) };
+    return runSkillSteps(this.deps.repos, this.scan(request, {}, scanMetrics()));
+  }
+
+  /** File discovery can yield long before the complete inventory exists. Fence known installations now. */
+  observer(this: AgentSkillLibrary, rawSource: string) {
+    const source = normalizeAgentIdKey(rawSource);
+    const owner = this.deps.resolveUserId({});
+    const { db } = this.deps.repos;
+    const visible = db.prepare(`SELECT id,current_id,permission_revision FROM skill_instances
+      WHERE owner=? AND source=? AND installation=? AND visible=1`);
+    let legacy: Map<string, Withdrawal> | undefined;
+    return (skill: AgentSkillReconcileSkill) => {
+      const reason = restriction(skill);
+      if (!reason) return;
+      const event = visible.get(owner, source, skill.sourceSkillId) as
+        Pick<Withdrawal, "id" | "current_id" | "permission_revision"> | undefined;
+      if (event) journalWithdrawals(db, [{ ...event, owner, source, reason }]);
+      else {
+        legacy ??= this.unprojected(source, owner);
+        const row = legacy.get(skill.sourceSkillId) ?? legacy.get(skill.sourceSkillPath);
+        if (row) journalWithdrawals(db, [{ ...row, reason }]);
+      }
+    };
+  }
+
+  private unprojected(source: string, owner: string) {
+    const { repos } = this.deps;
+    const rows = repos.db
+      .prepare(
+        `SELECT m.id FROM memories m WHERE m.memory_layer='Skill' AND m.user_id=?
+      AND memmy_imported_skill_agent_id(json_extract(m.properties_json,'$.internal_info.source_agent_id'))=?
+      AND memmy_is_imported_skill(properties_json,info_json,tags_json,memory_key)=1
+      AND m.memory_value!='' AND m.deleted_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM skill_instances i WHERE i.current_id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM skill_versions v WHERE v.record_id=m.id)`
+      )
+      .pluck()
+      .all(owner, source) as string[];
+    const legacy = new Map<string, Withdrawal>();
+    for (const [key, versions] of groupBySourceIdentity(repos.memories.getManyWithoutVectors(rows))) {
+      const row = currentImportedSkillVersion(versions);
+      if (!row || importedSkillArchiveReason(row) === "source_missing") continue;
+      legacy.set(key, {
+        id: row.id,
+        current_id: row.id,
+        recordVersion: row.version,
+        records: versions.map((r) => r.id),
+        permission_revision: 0,
+        source,
+        owner,
+        reason: "policy_unknown"
+      });
+    }
+    return legacy;
+  }
+
+  *scan(
+    this: AgentSkillLibrary,
+    request: AgentSkillReconcileRequest,
+    control: SkillScanControl,
+    metrics: ScanMetrics
+  ): SkillSteps<AgentSkillReconcileResult> {
     const sourceAgentId = normalizeAgentIdKey(request.sourceAgentId);
     const userId = this.deps.resolveUserId(request);
     const at = this.deps.nowIso();
+    const { repos } = this.deps;
+    const { db } = repos;
     const result: AgentSkillReconcileResult = {
       sourceAgentId,
       skills: [],
@@ -165,109 +232,378 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
       registrations: 0,
       serverTime: at
     };
-    this.recoverWithdrawals(sourceAgentId);
-    const { db } = this.deps.repos;
+    const observations: AgentSkillReconcileSkill[] = [];
+    for (const item of request.skills) {
+      if (!isConnectionSkill(item.sourceSkillPath, item.content)) observations.push(normalizeSkillObservation(item));
+      if (observations.length && observations.length % 50 === 0) yield;
+    }
+    request = { ...request, sourceAgentId, skills: observations };
+    if (observations.length) control.progress?.(0, observations.length);
+    const index = new SkillSourceIndex(repos, sourceAgentId, userId);
+    yield* index.load();
+    yield* this.replay(sourceAgentId, metrics, index);
+    for (const identity of index.legacy) {
+      yield {
+        phase: "prepare",
+        write: () => {
+          this.repairLegacyManualSkillsInTransaction(at, 50, sourceAgentId, identity);
+          this.repairLegacySourceFacts(at, 50, sourceAgentId, identity);
+        }
+      };
+    }
+    if (index.legacy.size) yield* index.load();
+    // Older databases have no proof of cleanup. Only inspect restricted records from this source.
+    const cold = [...index.groups.values()]
+      .flat()
+      .filter((entry) => entry.restricted && !entry.plugin && !repos.runtime.getKv(cleanupPrefix + entry.id));
+    for (let offset = 0; offset < cold.length; offset += 50) {
+      yield {
+        phase: "permissions",
+        write: () => {
+          for (const entry of cold.slice(offset, offset + 50)) {
+            const row = repos.memories.getWithoutVectors(entry.id);
+            if (!row || row.userId !== userId || !hasRestrictedImportedSkillContent(row)) continue;
+            if (row.memoryValue)
+              this.applyState(
+                row,
+                desiredFromRepairedSource(row, importedSkillSourceState(row)),
+                at,
+                "agent_skill_legacy_restricted"
+              );
+            else {
+              restrictCopies(repos, row, at);
+              this.clearSkillIndex(row.id, true);
+            }
+          }
+        }
+      };
+    }
+    yield* cleanSkillCopies(repos, userId, sourceAgentId, metrics);
+
     const removals = this.withdrawals(request, sourceAgentId, userId);
     const receipt = journalWithdrawals(db, removals);
-    if (!receipt) this.reconcileSource(request, result, userId);
-    else {
-      this.shortWrite(() => this.reconcileSource(request, result, userId));
-      if (!result.skills.some(s => s.outcome === "failed")) acknowledgeWithdrawal(db, receipt);
+    metrics.restrictions += removals.length;
+    const previous = this.connectionState(sourceAgentId);
+    const stored = repos.runtime.getKv(agentSkillInstallationsKey(sourceAgentId));
+    const eventId = request.connectionEventId?.trim();
+    const explicit =
+      request.connectionState && (!eventId || !this.seenConnectionEventIds(sourceAgentId).includes(eventId));
+    if (
+      explicit ||
+      (request.disconnected && previous !== "disconnected") ||
+      (!previous && this.isDisconnected(sourceAgentId)) ||
+      (!stored && index.groups.size)
+    ) {
+      yield {
+        phase: "permissions",
+        write: () => {
+          if (!stored && index.groups.size) this.seedInstallations(sourceAgentId, at);
+          this.recordConnection(request, at);
+        }
+      };
     }
+    if (request.connectionState) result.connectionEvent = this.connectionEvent(sourceAgentId);
+    const disconnected = this.isDisconnected(sourceAgentId);
+    const scannedIds = new Set(request.skills.map((skill) => skill.sourceSkillId));
+    const old = new Map<string, MemoryRow[]>();
+    for (const [id, entries] of index.groups) {
+      if (scannedIds.has(id) || entries[0]?.plugin) continue;
+      old.set(id, index.versions(id));
+      if (old.size % 50 === 0) yield;
+    }
+    // A partial enumeration can defer an ambiguous copy, but cannot prove a removal.
+    const moves = new Map<string, string>();
+    request = this.resolveMoves(request, index, old, disconnected, moves);
+    const total = request.skills.length;
+    let cursor = 0;
+    while (cursor < total) {
+      const start = Date.now();
+      const unchanged = new Map<number, AgentSkillReconcileResult["skills"][number]>();
+      const plan = (skill: AgentSkillReconcileSkill) => {
+        const identity = moves.get(skill.sourceSkillId) ?? skill.sourceSkillId;
+        scannedIds.add(identity);
+        for (const ref of index.related(identity, skill.sourceSkillPath)) scannedIds.add(ref.identity);
+        return index.versions(identity, skill.sourceSkillPath);
+      };
+      const revision = recallRevision(db);
+      let end = cursor;
+      do {
+        const skill = request.skills[end]!;
+        const versions = plan(skill);
+        const match = this.unchanged(skill, versions, disconnected);
+        if (match && !moves.has(skill.sourceSkillId)) unchanged.set(end, match);
+        end++;
+      } while (end < total && end - cursor < 50 && Date.now() - start < 50);
+      const committed: AgentSkillReconcileResult["skills"] = [];
+      if (unchanged.size !== end - cursor) {
+        yield {
+          phase: "skills",
+          write: () => {
+            committed.length = 0;
+            const valid = recallRevision(db) === revision;
+            const offline = this.isDisconnected(sourceAgentId);
+            const began = Date.now();
+            for (let n = cursor; n < end; n++) {
+              const skill = request.skills[n]!;
+              const same = valid ? unchanged.get(n) : undefined;
+              if (same) committed.push(same);
+              else
+                try {
+                  committed.push(
+                    repos.transaction(() => {
+                      const versions = plan(skill);
+                      if (moves.has(skill.sourceSkillId)) this.applyMove(skill, versions);
+                      return this.reconcileSkill(sourceAgentId, userId, skill, versions, offline, at);
+                    })
+                  );
+                } catch (error) {
+                  if (isBusy(error)) throw error;
+                  committed.push({
+                    sourceSkillId: skill.sourceSkillId,
+                    outcome: "failed",
+                    error: error instanceof Error ? error.message : String(error)
+                  });
+                }
+              if (Date.now() - began >= 50) break;
+            }
+          }
+        };
+        for (const item of committed)
+          if (item.memoryId && item.outcome !== "failed") {
+            const row = repos.memories.getWithoutVectors(item.memoryId);
+            if (row) index.committed(row);
+          }
+      } else {
+        committed.push(...unchanged.values());
+        metrics.skipped += committed.length;
+        yield;
+      }
+      result.skills.push(...committed);
+      control.committed?.(committed);
+      cursor += committed.length;
+      control.progress?.(cursor, total);
+    }
+    const missing = [...old.keys()].filter((id) => !scannedIds.has(id));
+    for (let offset = 0; offset < missing.length; offset += 50) {
+      const ids = missing.slice(offset, offset + 50);
+      const needs = ids.filter((id) =>
+        index.versions(id).some((row) => {
+          if (isDeleted(row)) return false;
+          const reason = archiveReasonForReconcile(row, old.get(id));
+          if (disconnected)
+            return (
+              !!row.memoryValue ||
+              !["source_missing", "disconnected"].includes(String(row.properties.internal_info.source_state)) ||
+              repos.memories.hasVector(row.id, "vec")
+            );
+          return reason === "user"
+            ? (request.complete && row.properties.internal_info.source_state !== "source_missing") ||
+                Boolean(row.memoryValue && hasRestrictedImportedSkillContent(row))
+            : request.complete && reason !== "source_missing" && reason !== "superseded";
+        })
+      );
+      if (!needs.length) {
+        yield;
+        continue;
+      }
+      let archived = 0;
+      yield {
+        phase: "permissions",
+        write: () => {
+          archived = 0;
+          for (const id of needs)
+            archived += this.archiveMissing(
+              index.versions(id),
+              request.complete,
+              this.isDisconnected(sourceAgentId),
+              at
+            );
+        }
+      };
+      result.archived += archived;
+    }
+    if (request.registrations) {
+      const groups = new Map<string, MemoryRow[]>();
+      for (const [id, entries] of index.groups) if (entries[0]?.plugin) groups.set(id, index.versions(id));
+      const seen = new Set(request.registrations.map((entry) => entry.sourceSkillId));
+      const registrations = request.registrations.filter((entry) => {
+        const row = groups.get(entry.sourceSkillId)?.find((row) => !isDeleted(row));
+        const internal = row?.properties.internal_info;
+        return (
+          !row ||
+          row.status !== "archived" ||
+          internal?.archive_reason !== "registration" ||
+          internal.name !== entry.name ||
+          internal.source_skill_path !== entry.sourceSkillPath ||
+          internal.plugin_id !== entry.pluginId
+        );
+      });
+      for (let offset = 0; offset < registrations.length; offset += 50) {
+        yield {
+          phase: "skills",
+          write: () => {
+            this.reconcileRegistrations(
+              sourceAgentId,
+              userId,
+              registrations.slice(offset, offset + 50),
+              groups,
+              false,
+              at
+            );
+          }
+        };
+      }
+      const removed = [...groups].filter(
+        ([id, rows]) =>
+          !seen.has(id) && rows.some((row) => !isDeleted(row) && importedSkillArchiveReason(row) === "registration")
+      );
+      if (request.registrationsComplete)
+        for (let offset = 0; offset < removed.length; offset += 50) {
+          yield {
+            phase: "skills",
+            write: () => {
+              this.reconcileRegistrations(
+                sourceAgentId,
+                userId,
+                [],
+                new Map(removed.slice(offset, offset + 50)),
+                true,
+                at
+              );
+            }
+          };
+        }
+      result.registrations = request.registrations.length;
+    }
+    if (this.recordInstallations(request, at, index, true)) {
+      yield {
+        phase: "prepare",
+        write: () => {
+          this.recordInstallations(request, at, index);
+        }
+      };
+    }
+
+    if (receipt && !result.skills.some((item) => item.outcome === "failed")) acknowledgeWithdrawal(db, receipt);
+    yield* cleanSkillCopies(repos, userId, sourceAgentId, metrics);
     return result;
   }
 
-  private shortWrite(run: () => void) {
-    const { db } = this.deps.repos;
-    const previous = Number(db.pragma("busy_timeout", { simple: true }));
-    db.pragma("busy_timeout = 50");
-    try {
-      run();
-    } finally {
-      db.pragma("busy_timeout = " + previous);
+  private unchanged(
+    skill: AgentSkillReconcileSkill,
+    versions: MemoryRow[],
+    disconnected: boolean
+  ): AgentSkillReconcileResult["skills"][number] | undefined {
+    const current = currentImportedSkillVersion(versions);
+    if (!current) return;
+    if (deletedCurrentVersion(versions)) return { sourceSkillId: skill.sourceSkillId, outcome: "deleted_by_user" };
+    const internal = current.properties.internal_info;
+    const state = disconnected ? "disconnected" : (restriction(skill) ?? "present");
+    const desired = desiredFromSource(state, importedSkillArchiveReason(current) === "user");
+    if (skill.frontmatterError && typeof current.info.title === "string")
+      skill = { ...skill, title: current.info.title };
+    if (internal.eta !== 0.5 || skillRecord(current).eta !== 0.5 || current.info.eta !== 0.5) return;
+    if (
+      isDeleted(current) ||
+      internal.source_skill_id !== skill.sourceSkillId ||
+      internal.source_skill_path !== skill.sourceSkillPath ||
+      (skill.version && internal.source_skill_version !== skill.version) ||
+      !isUnchanged(current, skill, desired)
+    )
+      return;
+    for (const [key, value] of Object.entries(scanFields(skill, true))) {
+      if (key === "skill_description" && desiredIdentityOnly(desired)) continue;
+      if (JSON.stringify(internal[key]) !== JSON.stringify(value)) return;
     }
+    for (const other of versions) {
+      if (other.id === current.id || isDeleted(other)) continue;
+      if (
+        other.properties.internal_info.superseded_by_skill_id !== current.id ||
+        importedSkillArchiveReason(other) !== "superseded" ||
+        (desiredIdentityOnly(desired) && (other.memoryValue || other.properties.internal_info.source_state !== state))
+      )
+        return;
+    }
+    const { repos } = this.deps;
+    const retry = repos.runtime.getEmbeddingRetryByTarget("skill", current.id, "vec");
+    const hasVector = repos.memories.hasVector(current.id, "vec");
+    if (desired.status === "archived") {
+      if (retry || hasVector) return;
+    } else {
+      if (retry && retry.sourceText !== retrievalDocumentForMemory(current)) return;
+      if (hasVector && !retrievalDocumentIsCurrent(current)) return;
+      if (
+        !hasVector &&
+        this.deps.embedAfterCapture() &&
+        (!retry || retry.status === "succeeded") &&
+        !repos.runtime.hasPendingJob(current.id, "embedding")
+      )
+        return;
+    }
+    return { sourceSkillId: skill.sourceSkillId, outcome: "unchanged", memoryId: current.id };
   }
 
-  private reconcileSource(this: AgentSkillLibrary, request: AgentSkillReconcileRequest, result: AgentSkillReconcileResult, userId: string) {
-    const { sourceAgentId, serverTime: at } = result;
-    this.deps.repos.transaction(() => {
-      this.prepareSource(sourceAgentId, at);
-      this.recordConnection(request, at);
-      if (request.connectionState) result.connectionEvent = this.connectionEvent(sourceAgentId);
-      const disconnected = this.isDisconnected(sourceAgentId);
-      // A partial enumeration proves neither removal nor a move. Defer only ambiguous new copies.
-      request = this.resolveMoves(request, sourceAgentId, userId, disconnected);
-      this.recordInstallations(request, at);
-      const groups = groupBySourceIdentity(this.deps.repos.memories.listImportedSkillsForSource(sourceAgentId));
-      const scannedIds = new Set<string>();
-      for (const skill of request.skills) {
-        scannedIds.add(skill.sourceSkillId);
-        const versions = observationVersions(this.deps.repos.memories.listImportedSkillsForSource(sourceAgentId), skill.sourceSkillId, skill.sourceSkillPath);
-        for (const version of versions) scannedIds.add(importedSkillSourceIdentity(version));
-        try {
-          // Each skill is its own savepoint: a failed write leaves nothing half done.
-          result.skills.push(this.deps.repos.transaction(() =>
-            this.reconcileSkill(sourceAgentId, userId, skill, versions, disconnected, at)));
-        } catch (error) {
-          result.skills.push({
-            sourceSkillId: skill.sourceSkillId,
-            outcome: "failed",
-            error: error instanceof Error ? error.message : String(error)
-          });
+  private archiveMissing(versions: MemoryRow[], complete: boolean, disconnected: boolean, at: string) {
+    let archived = 0;
+    for (const version of versions) {
+      if (isDeleted(version)) continue;
+      const reason = archiveReasonForReconcile(version, versions);
+      if (disconnected) {
+        const sourceMissing =
+          reason === "source_missing" || version.properties.internal_info.source_state === "source_missing";
+        const desired: DesiredState = {
+          status: "archived",
+          reason: reason === "user" || reason === "superseded" || reason === "source_missing" ? reason : "disconnected",
+          sourceState: sourceMissing ? "source_missing" : "disconnected"
+        };
+        if (
+          version.properties.internal_info.source_state !== desired.sourceState ||
+          version.memoryValue ||
+          this.deps.repos.memories.hasVector(version.id, "vec")
+        ) {
+          const successor =
+            reason === "superseded" && typeof version.properties.internal_info.superseded_by_skill_id === "string"
+              ? version.properties.internal_info.superseded_by_skill_id
+              : undefined;
+          this.applyState(
+            sourceMissing ? stripBody(version, at) : version,
+            desired,
+            at,
+            "agent_skill_disconnected",
+            successor
+          );
+          archived += 1;
         }
+        continue;
       }
-      for (const [sourceSkillId, versions] of groups) {
-        if (scannedIds.has(sourceSkillId) || isRegistrationGroup(versions)) continue;
-        for (const version of versions) {
-          if (isDeleted(version)) continue;
-          const reason = archiveReasonForReconcile(version, versions);
-          if (disconnected) {
-            const sourceMissing = reason === "source_missing" || version.properties.internal_info.source_state === "source_missing";
-            const desired: DesiredState = {
-              status: "archived",
-              reason: reason === "user" || reason === "superseded" || reason === "source_missing" ? reason : "disconnected",
-              sourceState: sourceMissing ? "source_missing" : "disconnected"
-            };
-            if (version.properties.internal_info.source_state !== desired.sourceState || version.memoryValue
-              || this.deps.repos.memories.hasVector(version.id, "vec")) {
-              const successor = reason === "superseded" && typeof version.properties.internal_info.superseded_by_skill_id === "string"
-                ? version.properties.internal_info.superseded_by_skill_id : undefined;
-              this.applyState(sourceMissing ? stripBody(version, at) : version, desired, at, "agent_skill_disconnected", successor);
-              result.archived += 1;
-            }
-            continue;
-          }
-          if (reason === "user") {
-            // The user's archive stays, but what happened at the source is
-            // remembered so undoing the archive does not share it again.
-            const sourceState = request.complete ? "source_missing" : undefined;
-            const restrict = hasRestrictedImportedSkillContent(version);
-            if ((sourceState && version.properties.internal_info.source_state !== sourceState)
-              || (restrict && version.memoryValue)) {
-              const base = restrict ? stripBody(version, version.updatedAt) : version;
-              const updated = this.deps.repos.memories.updateMaintenance(
-                sourceState ? withImportFields(base, { source_state: sourceState }, version.updatedAt) : base
-              );
-              if (sourceState || restrict) hideSkill(this.deps.repos, updated.id);
-              if (restrict) {
-                this.deps.repos.runtime.scrubImportedSkillCopies(updated.id);
-                this.clearSkillIndex(updated.id);
-              }
-            }
-            continue;
-          }
-          if (reason === "superseded" || reason === "source_missing") continue;
-          if (request.complete) {
-            this.applyState(version, { status: "archived", reason: "source_missing" }, at, "agent_skill_source_missing");
-            result.archived += 1;
+      if (reason === "user") {
+        // The user's archive stays, but what happened at the source is
+        // remembered so undoing the archive does not share it again.
+        const sourceState = complete ? "source_missing" : undefined;
+        const restrict = hasRestrictedImportedSkillContent(version);
+        if (
+          (sourceState && version.properties.internal_info.source_state !== sourceState) ||
+          (restrict && version.memoryValue)
+        ) {
+          const base = restrict ? stripBody(version, version.updatedAt) : version;
+          const updated = this.deps.repos.memories.updateMaintenance(
+            sourceState ? withImportFields(base, { source_state: sourceState }, version.updatedAt) : base
+          );
+          if (sourceState || restrict) hideSkill(this.deps.repos, updated.id);
+          if (restrict) {
+            restrictCopies(this.deps.repos, updated, at);
+            this.clearSkillIndex(updated.id, true);
           }
         }
+        continue;
       }
-      if (request.registrations) {
-        result.registrations = this.reconcileRegistrations(sourceAgentId, userId, request.registrations, groups,
-          request.registrationsComplete === true, at);
+      if (reason === "superseded" || reason === "source_missing") continue;
+      if (complete) {
+        this.applyState(version, { status: "archived", reason: "source_missing" }, at, "agent_skill_source_missing");
+        archived += 1;
       }
-    });
+    }
+    return archived;
   }
 
   private withdrawals(request: AgentSkillReconcileRequest, source: string, owner: string): Withdrawal[] {
@@ -275,9 +611,7 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     const repeated = request.connectionEventId && this.seenConnectionEventIds(source).includes(request.connectionEventId);
     const disconnecting = disconnect && !repeated;
     const observed = new Map(request.skills.map(s => [s.sourceSkillId, s]));
-    const blocked = (skill: AgentSkillReconcileSkill) =>
-      skill.frontmatterError || skill.policyError || !skill.content.trim() ? "policy_unknown"
-      : skill.disableModelInvocation || skill.allowImplicitInvocation === false ? "invocation_policy" : undefined;
+    const blocked = restriction;
     if (!disconnecting && !request.complete && !request.skills.some(blocked)) return [];
     const rows = this.deps.repos.db.prepare(
       "SELECT i.id,i.current_id,i.permission_revision,i.source,i.installation," +
@@ -307,35 +641,69 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
       const skill = observed.get(installation) ?? (!explicit && path ? request.skills.find(s => s.sourceSkillPath === path) : undefined)
         ?? (path && moved?.sourceSkillPath !== path ? moved : undefined);
       const reason = disconnecting ? "disconnected" : skill ? blocked(skill) : request.complete ? "source_missing" : undefined;
-      if (reason) out.push({id,current_id,permission_revision,source,reason});
+      if (reason) out.push({id,current_id,permission_revision,source,owner,reason});
+    }
+    if (disconnecting || request.skills.some(blocked)) {
+      for (const [id,row] of this.unprojected(source,owner)) {
+        const item=observed.get(id)??request.skills.find(skill=>skill.sourceSkillPath===id);
+        const reason=disconnecting ? "disconnected" : item && blocked(item);
+        if (reason) out.push({...row,reason});
+      }
     }
     return out;
   }
 
   /** Replay a rolled-back withdrawal before any later grant. Idempotent across restarts. */
   recoverWithdrawals(source?: string) {
+    runSkillSteps(this.deps.repos,this.replay(source,scanMetrics()));
+  }
+
+  private *replay(source: string | undefined, metrics: ScanMetrics, index?: SkillSourceIndex): SkillSteps<void> {
     const { repos } = this.deps;
     const { db } = repos;
-    for (const [key,rows] of pendingWithdrawals(db)) {
+    for (const [key, rows] of pendingWithdrawals(db)) {
       if (source && rows[0]?.source !== source) continue;
-      this.shortWrite(() => repos.transaction(() => {
-        const at = this.deps.nowIso();
-        for (const event of rows) {
-          const active = db.prepare("SELECT 1 FROM skill_instances WHERE id=? AND current_id=? AND source=? AND permission_revision=? AND visible=1")
-            .get(event.id, event.current_id, event.source, event.permission_revision);
-          if (!active) continue;
-          const row = repos.memories.getWithoutVectors(event.current_id);
-          if (!row || isDeleted(row)) {
-            hideSkill(repos, event.current_id);
-            continue;
+      for (let offset = 0; offset < rows.length; offset += 50) {
+        const batch = rows.slice(offset, offset + 50);
+        yield {
+          phase: "permissions",
+          write: () => {
+            const at = this.deps.nowIso();
+            for (const event of batch) {
+              const active = db
+                .prepare(
+                  "SELECT 1 FROM skill_instances WHERE id=? AND current_id=? AND source=? AND permission_revision=? AND visible=1"
+                )
+                .get(event.id, event.current_id, event.source, event.permission_revision);
+              const row = repos.memories.getWithoutVectors(event.current_id);
+              if (!active && (!event.recordVersion || row?.version !== event.recordVersion)) continue;
+              if (event.owner && row && row.userId !== event.owner) continue;
+              if (!row || isDeleted(row)) {
+                hideSkill(repos, event.current_id);
+                continue;
+              }
+              if (event.reason === "disconnected")
+                this.recordConnection(
+                  { sourceAgentId: event.source, skills: [], complete: false, disconnected: true },
+                  at
+                );
+              const versions =
+                index?.owner === row.userId
+                  ? index.versions(importedSkillSourceIdentity(row))
+                  : repos.memories
+                      .listImportedSkillsForSource(event.source, {
+                        sourceSkillId: importedSkillSourceIdentity(row),
+                        withoutVectors: true
+                      })
+                      .filter((v) => v.userId === row.userId);
+              const desired = desiredFromSource(event.reason, importedSkillArchiveReason(row) === "user");
+              this.applyState(row, desired, at, "agent_skill_withdrawal_recovered");
+              this.supersedeOtherVersions(row.id, versions, desired, at);
+            }
           }
-          if (event.reason === "disconnected") this.recordConnection({sourceAgentId:event.source, skills:[], complete:false, disconnected:true},at);
-          const versions = repos.memories.listImportedSkillsForSource(event.source, {sourceSkillId:importedSkillSourceIdentity(row)});
-          const desired = desiredFromSource(event.reason, importedSkillArchiveReason(row) === "user");
-          this.applyState(row, desired, at, "agent_skill_withdrawal_recovered");
-          this.supersedeOtherVersions(row.id, versions, desired, at);
-        }
-      }, "immediate"));
+        };
+        metrics.replayed += batch.length;
+      }
       acknowledgeWithdrawal(db, key);
     }
   }
@@ -347,6 +715,7 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     if (state !== "present" || !row.memoryValue.trim()) {
       hideSkill(this.deps.repos, row.id);
     } else if (!row.properties.internal_info.superseded_by_skill_id) {
+      releaseCopies(this.deps.repos,row.id);
       this.deps.repos.db.prepare(
         "UPDATE skill_instances SET visible=1,revision=revision+1,permission_revision=permission_revision+1" +
         " WHERE current_id=? AND owner=? AND visible=0 AND source=?"
@@ -406,7 +775,7 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
         if (requestedId) {
           this.rememberConnectionEventId(request.sourceAgentId, id, seen, at);
         }
-      } else {
+      } else if (this.connectionState(request.sourceAgentId)!==explicit) {
         this.deps.repos.runtime.setKv(agentSkillConnectionKey(request.sourceAgentId), explicit, at);
       }
     } else if (this.connectionState(request.sourceAgentId) === undefined && this.isDisconnected(request.sourceAgentId)) {
@@ -414,9 +783,10 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     }
   }
 
-  private resolveMoves(this: AgentSkillLibrary, request: AgentSkillReconcileRequest, agent: string, owner: string, disconnected: boolean) {
+  private resolveMoves(request: AgentSkillReconcileRequest, index: SkillSourceIndex, groups:Map<string,MemoryRow[]>,
+    disconnected:boolean, moves:Map<string,string>) {
     if (!request.skills.length || disconnected) return request;
-    const groups = groupBySourceIdentity(this.deps.repos.memories.listImportedSkillsForSource(agent));
+    const owner = index.owner;
     const seen = new Set(request.skills.map(skill => skill.sourceSkillId));
     const old = new Map<string, MemoryRow[][]>(), added = new Map<string, AgentSkillReconcileSkill[]>();
     const fingerprint = (content: string) => importedSkillContentHash(content);
@@ -428,7 +798,7 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
       old.set(hash, [...old.get(hash) ?? [], versions]);
     }
     for (const skill of request.skills) {
-      if (groups.has(skill.sourceSkillId)) continue;
+      if (index.groups.has(skill.sourceSkillId)) continue;
       const hash = fingerprint(skill.content);
       added.set(hash, [...added.get(hash) ?? [], skill]);
     }
@@ -448,33 +818,43 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
           previous.properties.internal_info.source_skill_path === skill.sourceSkillPath) continue;
       const declared = frontmatterString(parseSkillFrontmatter(skill.content).data, "name");
       if (declared && importedSkillName(previous) !== normalizeSkillName(declared)) continue;
+      moves.set(skill.sourceSkillId,importedSkillSourceIdentity(previous));
+    }
+    return deferred.size ? { ...request, skills: request.skills.filter(skill => !deferred.has(skill)) } : request;
+  }
+
+  private applyMove(skill: AgentSkillReconcileSkill, versions: MemoryRow[]) {
+      const previous = currentImportedSkillVersion(versions);
+      if (!previous || isDeleted(previous) || importedSkillContentHash(previous.memoryValue)!==importedSkillContentHash(skill.content)) {
+        throw new Error("Skill installation changed during move");
+      }
+      const declared = frontmatterString(parseSkillFrontmatter(skill.content).data,"name");
       for (const row of versions) {
         const moved = withImportFields(row, { source_skill_id: skill.sourceSkillId, source_skill_path: skill.sourceSkillPath }, row.updatedAt);
         if (!declared && row.id === previous.id) {
           moved.info = { ...row.info, name: skill.title, title: skill.title };
           moved.properties.internal_info.normalized_name = normalizeSkillName(skill.title);
         }
+        Object.assign(row,moved);
         if (isDeleted(row)) this.deps.repos.memories.rewriteDeletedRow(moved);
         else this.deps.repos.memories.updateMaintenance(moved);
       }
-    }
-    return deferred.size ? { ...request, skills: request.skills.filter(skill => !deferred.has(skill)) } : request;
   }
 
   /** Scan observations remain useful even when memory import is blocked or fails. */
-  private recordInstallations(request: AgentSkillReconcileRequest, at: string): void {
+  private recordInstallations(request: AgentSkillReconcileRequest, at: string, index?: SkillSourceIndex, checkOnly=false) {
     const key = agentSkillInstallationsKey(request.sourceAgentId);
     const stored = this.deps.repos.runtime.getKv(key)?.value as AgentSkillInstallations | undefined;
     const previous = stored?.version === 1
       ? stored
       : this.deps.repos.memories.legacyInstalledSkillsForAgent(request.sourceAgentId);
     const previousSkills = new Map(previous.skills.map(entry => [entry.sourceSkillId, entry.normalizedName] as const));
-    const sourceMemories = this.deps.repos.memories.listImportedSkillsForSource(request.sourceAgentId);
+    const sourceMemories = index ? [] : this.deps.repos.memories.listImportedSkillsForSource(request.sourceAgentId);
     const skills = request.complete ? new Map<string, string>() : new Map(previousSkills);
     const registrations = new Map(previous.registrations.map(entry => [entry.sourceSkillId, entry.normalizedName] as const));
     for (const skill of request.skills) {
-      const related = observationVersions(sourceMemories, skill.sourceSkillId, skill.sourceSkillPath);
-      const aliases = new Set(related.map(importedSkillSourceIdentity));
+      const related = index ? [] : observationVersions(sourceMemories, skill.sourceSkillId, skill.sourceSkillPath);
+      const aliases = new Set(index ? index.related(skill.sourceSkillId,skill.sourceSkillPath).map(row=>row.identity) : related.map(importedSkillSourceIdentity));
       for (const memory of related) {
         const internal = memory.properties.internal_info;
         if (internal.source_skill_key && !internal.source_skill_id && !internal.source_skill_path) aliases.add(memory.id);
@@ -495,7 +875,11 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
       skills: [...skills].map(([sourceSkillId, normalizedName]) => ({ sourceSkillId, normalizedName })),
       registrations: [...registrations].map(([sourceSkillId, normalizedName]) => ({ sourceSkillId, normalizedName }))
     };
-    this.deps.repos.runtime.setKv(key, inventory, at);
+    const same = (old:AgentSkillInstallations["skills"],next:Map<string,string>) =>
+      next.size===old.length && old.every(entry=>next.get(entry.sourceSkillId)===entry.normalizedName);
+    if (same(previous.skills,skills) && same(previous.registrations,registrations) && (stored || !skills.size && !registrations.size)) return false;
+    if (!checkOnly) this.deps.repos.runtime.setKv(key, inventory, at);
+    return true;
   }
 
   *startupMaintenance(pageSize: number, enableMemoryAdd: () => boolean) {
@@ -1221,8 +1605,11 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     }, at);
     const desired = desiredState(evidence, live, disconnected, existing?.id);
     const persisted = this.persistVersion(sourceAgentId, skill, desired, at, template, policyObserved, existing, direct);
-    this.supersedeOtherVersions(persisted.memory.id, live, desired, at);
+    // All cleanup receipts use the permission revision committed by hideSkill.
     this.syncPermission(persisted.memory);
+    this.supersedeOtherVersions(persisted.memory.id, live, desired, at);
+    if (desiredIdentityOnly(desired)) restrictCopies(this.deps.repos,persisted.memory,at,persisted.created);
+    if (direct) runSkillSteps(this.deps.repos,cleanSkillCopies(this.deps.repos,userId,sourceAgentId,scanMetrics()));
     return persisted;
   }
 
@@ -1296,13 +1683,11 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
         || existing.timeline !== maintenance.timeline
         || existing.sessionId !== maintenance.sessionId || existing.conversationId !== maintenance.conversationId || existing.appId !== maintenance.appId;
       const saved = metadataChanged ? this.deps.repos.memories.updateMaintenance(maintenance) : existing;
-      if (restricted) this.deps.repos.runtime.scrubImportedSkillCopies(saved.id);
       this.reconcileSkillIndex(saved, at);
       return { memory: saved, created: false, previous: existing, outcome: "unchanged" };
     }
     const saved = existing ? this.deps.repos.memories.update(next) : this.deps.repos.memories.insert(next);
     this.appendChange(saved, existing, existing ? "updated" : "created", existing ? "update" : "create", at);
-    if (restricted) this.deps.repos.runtime.scrubImportedSkillCopies(saved.id);
     this.reconcileSkillIndex(saved, at);
     return { memory: saved, created: !existing, previous: existing, outcome: existing ? "updated" : "created" };
   }
@@ -1326,13 +1711,13 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     if (!supersededBy || restricted) this.syncPermission(saved);
     this.reconcileSkillIndex(saved, at);
     this.appendChange(saved, previous, "archived", changeType, at);
-    if (restricted) this.deps.repos.runtime.scrubImportedSkillCopies(saved.id);
+    if (restricted) restrictCopies(this.deps.repos,saved,at);
   }
 
   /** Representation metadata alone does not invalidate a current vector or owned retry. */
   private reconcileSkillIndex(memory: MemoryRow, at: string): void {
     if (!this.deps.repos.isImportedSkillEligibleForEmbedding(memory)) {
-      this.clearSkillIndex(memory.id);
+      this.clearSkillIndex(memory.id,hasRestrictedImportedSkillContent(memory));
       return;
     }
     const retry = this.deps.repos.runtime.getEmbeddingRetryByTarget("skill", memory.id, "vec");
@@ -1348,8 +1733,8 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
     }
   }
 
-  private clearSkillIndex(memoryId: string): void {
-    this.deps.repos.runtime.invalidateImportedSkillResponseCopies(memoryId);
+  private clearSkillIndex(memoryId: string, cleaning=false): void {
+    if (!cleaning) this.deps.repos.runtime.invalidateImportedSkillResponseCopies(memoryId);
     for (const field of SKILL_VECTOR_FIELDS) this.deps.repos.memories.deleteVector(memoryId, field);
     this.deps.repos.runtime.deleteEmbeddingRetriesForMemory(memoryId);
   }
@@ -1451,6 +1836,12 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
       createdAt: at
     });
   }
+}
+
+function restriction(skill:AgentSkillReconcileSkill) {
+  if (skill.frontmatterError || skill.policyError || !skill.content.trim()) return "policy_unknown";
+  if (skill.disableModelInvocation || skill.allowImplicitInvocation===false) return "invocation_policy";
+  return undefined;
 }
 
 /** Source policy and descriptions always come from the same parser for both adapters. */

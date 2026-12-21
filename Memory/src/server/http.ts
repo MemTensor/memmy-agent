@@ -213,6 +213,9 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
     activeRequests.add(handling);
     void handling.finally(() => activeRequests.delete(handling));
   });
+  // Correlate only local scan controls. No request bodies, user paths or model payloads.
+  let measuredAttempt: string | undefined;
+  let maxima: Record<string,number> = {};
   async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const startedAt = Date.now();
     const startedAtMonotonic = performance.now();
@@ -220,6 +223,28 @@ export function createMemoryHttpServer(options: MemoryHttpServerOptions): Server
     response.once("close",()=>controller.abort());
     const requestId = requestIdFromHeaders(request) ?? randomUUID();
     const requestPath = request.url?.split("?", 1)[0] ?? "<missing>";
+    if (/^\/(?:health|api\/v1\/(?:health|agent-sources\/scan(?:\/(?:status|stop|cancel))?))$/.test(requestPath)) {
+      response.once("finish", () => {
+        const scan = agentSources.scanIdentity?.();
+        if (!scan?.jobId) return;
+        if (scan.attemptId !== measuredAttempt) {
+          measuredAttempt = scan.attemptId;
+          maxima = {};
+        }
+        const op = requestPath.split("/").at(-1)!;
+        const durationMs = Date.now() - startedAt;
+        if ((maxima[op] ?? -1) >= durationMs) return;
+        maxima[op] = durationMs;
+        logger.info("scan.request_max", {
+          jobId: scan.jobId,
+          attemptId: scan.attemptId,
+          sourceId: scan.progress?.sourceId,
+          phase: scan.progress?.phase,
+          operation: op,
+          durationMs
+        });
+      });
+    }
     setSecurityHeaders(response);
 
     try {
@@ -1043,7 +1068,7 @@ async function routeRequest(
   if (method === "POST" && path === "/api/v1/agent-skills/reconcile") {
     requireMemoryWrite(principal);
     const request = agentSkillReconcileRequest(requestWithPrincipal<RequestEnvelope & Record<string, unknown>>(body, "agent-skills.reconcile", principal));
-    const result = service.reconcileAgentSkills(request);
+    const result = await service.reconcileAgentSkills({ ...request,scanControl:{} });
     autoWorker.schedule();
     return result;
   }

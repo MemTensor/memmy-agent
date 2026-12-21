@@ -20,10 +20,15 @@ export function createAgentSourceScanBridge(client: AgentSourceScanClient | unde
     return { version: state.version, status: state.status, jobId: state.jobId!, ...(state.attemptId ? { attemptId: state.attemptId } : {}),
       ...(state.startedAt ? { attemptStartedAt: state.startedAt } : {}) };
   }
-  function desktopProgress(progress: NonNullable<MemoryAgentSourceScanState["progress"]>) {
-    const phase = ["discover", "read", "redact", "emit", "prepare"].includes(progress.phase)
-      ? "scan" as const : progress.phase as "scan" | "add" | "summarize" | "done" | "stopped";
-    return { ...progress, phase };
+  type Progress = NonNullable<MemoryAgentSourceScanState["progress"]>;
+  function desktopPhase(phase: Progress["phase"]) {
+    switch (phase) {
+      case "discover": case "read": case "redact": case "emit": case "prepare": return "scan";
+      default: return phase;
+    }
+  }
+  function desktopProgress({ phase, pausedPhase, ...progress }: Progress) {
+    return { ...progress, phase: desktopPhase(phase), ...(pausedPhase ? { pausedPhase: desktopPhase(pausedPhase) } : {}) };
   }
   function succeeded(state: MemoryAgentSourceScanState) {
     return !state.error && (state.results ?? []).every((result) => (result.errorCount ?? result.errors.length) === 0 && result.errors.length === 0);
@@ -40,10 +45,10 @@ export function createAgentSourceScanBridge(client: AgentSourceScanClient | unde
     }
     if (!state.running && state.completedAt && agentSourceScanExecutionKey(identity(state)) !== lastCompletion) {
       lastCompletion = agentSourceScanExecutionKey(identity(state));
-      const results = state.results?.length ? state.results : [{
+      const results = state.results?.length ? [...state.results] : [{
         sourceId: state.sourceId, discoveredConversations: 0, emittedMessages: 0, skipped: 0, errors: []
       }];
-      if (state.error && !results.some((result) => result.errors.length)) {
+      if (state.error && results.length === 1 && results[0]?.sourceId === state.sourceId && !results[0].errors.length && !results[0].errorCount) {
         results[0] = { ...results[0]!, errors: [{ conversationId: "scan", reason: state.error }] };
       }
       bus.emit("agent_source.scan_completed", {
@@ -82,7 +87,12 @@ export function createAgentSourceScanBridge(client: AgentSourceScanClient | unde
         ...desktopProgress(state.progress ?? { sourceId: state.sourceId ?? "all", phase: "scan" as const, current: 0, total: 0 })
       } : null,
       ...(state.jobId && state.sourceId && state.completedAt ? { completion: {
-        ...identity(state), sourceId: state.sourceId, succeeded: succeeded(state), completedAt: state.completedAt
+        ...identity(state), sourceId: state.sourceId, succeeded: succeeded(state), completedAt: state.completedAt,
+        ...(state.results?.some(result => result.skills) ? {
+          results: state.results.map(({ memoryIds, errors, ...summary }) => ({
+            ...summary, errorCount: summary.errorCount ?? errors.length, errors: []
+          }))
+        } : {})
       } } : {})
     };
   }

@@ -22,6 +22,7 @@ export interface MemoryScanJobMeta { jobId: string; sourceId: string; mode: stri
 export interface MemoryAgentSourceScanStore extends ScanStore { readonly path: string;
   savePreparedBatch(turns: readonly PreparedTurn[], conversations: readonly PreparedConversation[]): void;
   requestedMode(): "initial_subset" | "incremental" | "full" | null | undefined;
+  saveProgress(value: string): void;
   saveRequestedMode(mode: "initial_subset" | "incremental" | "full" | null): void;
   beginSessionFile(): void;
   finishSessionFile(keep: boolean): void;
@@ -108,6 +109,7 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
       for (const conversation of conversations) store.saveConversationMeta(conversation);
     }),
     requestedMode() { return readScanRequestedMode(db); },
+    saveProgress(value) { cachedStatement(db,"INSERT OR REPLACE INTO scan_options(key,value) VALUES('progress',?)").run(value); },
     saveRequestedMode(mode) { db.prepare("INSERT OR REPLACE INTO scan_options(key,value) VALUES('requested_mode',?)").run(mode ?? "auto"); },
     beginAttempt(id, startedAt) {
       // Invalidate old modes before detection can be interrupted on an automatic retry.
@@ -121,7 +123,7 @@ export async function openMemoryAgentSourceScanStore(path: string, job: MemorySc
       cachedStatement(db, "UPDATE scan_results SET active=0 WHERE source_id=? AND conversation_id=? AND item_key=? AND error IS NOT NULL AND active=1").run(sourceId, conversationId, itemKey);
     },
     resolveSkillErrors(sourceId) {
-      cachedStatement(db, `UPDATE scan_results SET active=0 WHERE source_id=? AND error IS NOT NULL AND active=1 AND ${SKILL_RESULT}`).run(sourceId);
+      cachedStatement(db, `UPDATE scan_results SET active=0 WHERE source_id=? AND active=1 AND ${SKILL_RESULT}`).run(sourceId);
     },
     conversationErrorCount(sourceId) {
       return (db.prepare(`SELECT COUNT(*) AS count FROM scan_results WHERE source_id=? AND error IS NOT NULL AND active=1 AND NOT ${SKILL_RESULT}`).get(sourceId) as { count: number }).count;

@@ -30,7 +30,7 @@ export function useScanCompletions(enabled: boolean, state: AgentSourcesState,
       trackAgentSourceScanOutcome({ ...completion, succeeded: completion.succeeded ?? true });
       clearMemoryPanelCache();
       const stamp = state.scanStamp;
-      if (completion.succeeded === false && (!stamp?.jobId || agentSourceScanExecutionKey({ ...stamp, jobId: stamp.jobId }) === key)) {
+      if (completion.succeeded === false && !completion.results?.some(result => result.skills) && (!stamp?.jobId || agentSourceScanExecutionKey({ ...stamp, jobId: stamp.jobId }) === key)) {
         const error = completion.results ? formatScanCompletedError(completion.results, state.items, translate) : null;
         dispatch(appActions.agentSourcesFailed(error ?? translate("memory.scanFailed")));
       }

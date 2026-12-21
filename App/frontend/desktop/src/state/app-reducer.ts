@@ -54,6 +54,7 @@ export interface AgentSourcesState {
   lastFinishedScanJobId: string | null;
   finishedScanJobIds: string[];
   recentScanCompletions: AgentSourceScanCompletion[];
+  scanFeedback?: AgentSourceScanCompletion | null;
   scanPreferences: ScanPreferences;
 }
 
@@ -409,7 +410,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         // A successful clear invalidates earlier completion feedback. Keep feedback
         // from scans completed at/after this snapshot (including newer SSE updates).
         ...(state.agentSources.scanStateSyncReason === "clear" && state.agentSources.scanStateSyncRequireVersionAdvance && incomingVersion
-          ? { recentScanCompletions: reconciled.agentSources.recentScanCompletions.filter((completion) =>
+          ? { scanFeedback: reconciled.agentSources.scanFeedback?.version &&
+              compareScanVersions(reconciled.agentSources.scanFeedback.version, incomingVersion) >= 0 ? reconciled.agentSources.scanFeedback : null,
+              recentScanCompletions: reconciled.agentSources.recentScanCompletions.filter((completion) =>
               completion.version && compareScanVersions(completion.version, incomingVersion) >= 0) }
           : {}),
         scanStateSyncRequired: false, scanStateSyncBaseGeneration: null, scanStateSyncBaseVersion: null, scanStateSyncReason: null,
@@ -448,6 +451,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       return { ...state, agentSources: { ...state.agentSources, scanStamp: stamp,
         scanRequestGeneration: (state.agentSources.scanRequestGeneration ?? 0) + (reconciledExecution && !stamp.version ? 1 : 0),
         isScanning: false, activeScanSourceId: null, scanProgress: null, cancellingScanJobId: null, scanControl: null,
+        ...(cancelled && stamp.jobId && state.agentSources.scanProgress?.jobId === stamp.jobId
+          ? { scanFeedback: { ...stamp, jobId: stamp.jobId, sourceId: state.agentSources.scanProgress.sourceId } } : {}),
         finishedScanJobIds: cancelled ? [...state.agentSources.finishedScanJobIds.filter((id) => id !== cancelled), cancelled].slice(-20) : state.agentSources.finishedScanJobIds } };
     }
     case "agentSources/scanResumeAcknowledged": {
@@ -485,6 +490,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         agentSources: {
           ...state.agentSources,
           scanStamp: action.progress,
+          scanFeedback: null,
           scanRequestGeneration: (state.agentSources.scanRequestGeneration ?? 0) + (!action.progress.version &&
             (!state.agentSources.scanProgress || agentSourceScanExecutionKey(state.agentSources.scanProgress) !== agentSourceScanExecutionKey(action.progress)) ? 1 : 0),
           isScanning: action.progress.phase !== "stopped",
@@ -542,6 +548,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
           finishedScanJobIds: finishedExecution
             ? [...state.agentSources.finishedScanJobIds.filter((jobId) => jobId !== agentSourceScanExecutionKey(finishedExecution)), agentSourceScanExecutionKey(finishedExecution)].slice(-20)
             : state.agentSources.finishedScanJobIds,
+          // Keep the last result after the temporary green button expires. Repeated polls cannot reopen it.
+          scanFeedback: alreadyFinished ? state.agentSources.scanFeedback :
+            action.scan?.results?.some(result => result.skills) ? action.scan : null,
           recentScanCompletions: action.scan && !alreadyFinished
             ? [
                 ...state.agentSources.recentScanCompletions.filter((item) => item.sourceId !== action.scan?.sourceId),
@@ -551,6 +560,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         }
       };
     }
+    case "agentSources/scanFeedbackDismissed":
+      return { ...state, agentSources: { ...state.agentSources, scanFeedback: null } };
     case "agentSources/scanCompletionExpired":
       return {
         ...state,
