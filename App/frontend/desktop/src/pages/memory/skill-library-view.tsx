@@ -3,6 +3,7 @@ import {
   Component,
   createContext,
   useContext,
+  useId,
   createRef,
   memo,
   useCallback,
@@ -22,14 +23,11 @@ import {
   Pencil,
   LoaderCircle
 } from "lucide-react";
-import { MemoryAgentFilter } from "./memory-agent-filter.js";
+import { SkillTabs, SkillFilter, fromMemmy } from "./skill-navigation.js";
+import { skillSources, type SkillStatus, type SkillCounts } from "./skill-filters.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 import { userTimeZone } from "../../lib/user-time-zone.js";
-import {
-  agentSourceLogoUrl,
-  agentSourceDisplayName,
-  MEMORY_AGENT_SOURCE_VALUES
-} from "../agent-source-logos.js";
+import { agentSourceLogoUrl, agentSourceDisplayName } from "../agent-source-logos.js";
 import "./skill-library.css";
 import { MemoryRefreshButton } from "./memory-refresh-button.js";
 import { MemoryPagination } from "./memory-pagination.js";
@@ -87,6 +85,9 @@ type DrawerProps = SourcesProps & {
   updateCount: (field: "relatedCount" | "historyCount", count: number) => void;
 };
 interface ListProps {
+  status: SkillStatus;
+  counts: SkillCounts;
+  chooseStatus: (status: SkillStatus) => void;
   records: SkillGroup[];
   search: string;
   filter: string;
@@ -105,20 +106,12 @@ interface ListProps {
   loading: boolean;
 }
 
-export const skillSources = [
-  "memmy",
-  "teach-mode",
-  "computer_history",
-  ...MEMORY_AGENT_SOURCE_VALUES.filter((id) => id !== "memmy-agent")
-];
 export function sourceName(source: string, english: boolean) {
   switch (source) {
     case "memmy":
-      return copyText(Number(english), "memory.skills.library.automatic");
     case "teach-mode":
-      return "Memmy Teach Mode";
     case "computer_history":
-      return copyText(Number(english), "memory.skills.library.historySource");
+      return "Memmy";
     case "other":
       return copyText(Number(english), "memory.skills.library.others");
     default:
@@ -157,7 +150,7 @@ function format(value: string, english: number, showYear = false) {
   });
 }
 function Logo({ s, filter = false }: { s: string; filter?: boolean }) {
-  const memmyIcon = s === "memmy" || s === "teach-mode" || s === "computer_history";
+  const memmyIcon = fromMemmy(s);
   const url = agentSourceLogoUrl(memmyIcon ? "memmy" : s);
   const icon = <Ellipsis size={15} />;
   const base = filter ? "memory-source-filter__logo" : "sk-source-img";
@@ -277,7 +270,7 @@ const Card = memo(function Card({
                 type="button"
                 key={x.instance}
                 data-source={x.source}
-                className="sk-avatar"
+                className={fromMemmy(x.source) ? "sk-avatar sk-brand" : "sk-avatar"}
                 onClick={() => open(x)}
                 aria-label={
                   copyText(l, "memory.skills.library.openSource", { source: names(x.source, l) }) +
@@ -285,12 +278,14 @@ const Card = memo(function Card({
                 }
               >
                 <SourceIcon item={x} multiple={logos.length > 1} />
+                {fromMemmy(x.source) && "Memmy"}
                 <span className="sk-tip" aria-hidden="true">
                   {sourceLabel(x, l)}
                 </span>
               </button>
             ))}
           </div>
+          <i className="sk-rule" aria-hidden="true" />
           {(item.pending || item.setupIssue) && (
             <>
               <Learning item={item} />
@@ -367,6 +362,9 @@ class SkillCards extends Component<
 }
 
 export function SkillList({
+  status,
+  counts,
+  chooseStatus,
   records,
   search,
   filter,
@@ -386,6 +384,7 @@ export function SkillList({
 }: ListProps) {
   const l = useLocale(),
     { t } = useTranslation();
+  const id = useId();
   const pages = Math.ceil(total / 20);
   const latestOpen = useRef(open);
   useLayoutEffect(() => {
@@ -428,75 +427,85 @@ export function SkillList({
               }}
             />
           </label>
-          <MemoryAgentFilter
-            id="memory-skill-agent-filter"
-            label={copyText(l, "memory.skills.library.filter")}
-            sources={sources}
-            allShort={l ? "All" : undefined}
-            shortOther={l ? "Other" : undefined}
-            allLabel={copyText(l, "memory.skills.library.all")}
-            otherLabel={copyText(l, "memory.skills.library.others")}
-            value={filter}
-            onValueChange={setFilter}
-            getLabel={(s) => names(s, l)}
-            shortLabel={(s) =>
-              s === "memmy" ? "Memmy" : s === "computer_history" && l ? "History" : names(s, l)
-            }
-            renderIcon={(s) => <Logo s={s} filter />}
-          />
+          <SkillFilter value={filter} apply={setFilter} Logo={Logo} sources={sources} />
         </div>
       </div>
-      <span className="sr-only" aria-live="polite">
-        {total}
-        {copyText(l, "memory.skills.library.count")}
-      </span>
-      {error && (
-        <div className="sk-page-error" role="alert">
-          {error}
-          <button type="button" className="memory-delete-cancel-button" onClick={retry}>
-            {t("app.error.retry")}
-          </button>
-        </div>
-      )}
-      {loading ? (
-        error ? null : (
-          <MemoryStateBox message={t("common.loading")} />
-        )
-      ) : total > 0 ? (
-        <>
-          <SkillCards page={page} records={records} picked={picked} open={openCard} />
-          <div className="sk-pager">
-            {recovering && (
-              <span className="sk-page-recovery" role="status" aria-label={t("common.loading")}>
-                <LoaderCircle size={14} />
-              </span>
-            )}
-            <MemoryPagination
-              deferPageChange
-              data={{ page, pageSize: 20, total, totalPages: pages, hasPrev: page > 1, hasNext: page < pages }}
-              onPageChange={changePage}
-            />
-          </div>
-        </>
-      ) : (
-        <div className="sk-empty">
-          <MemoryStateBox
-            message={filter || search ? copyText(l, "memory.skills.library.empty") : t("memory.skills.empty")}
-          />
-          {(search || filter) && (
-            <button
-              type="button"
-              className="memory-delete-cancel-button"
-              onClick={() => {
-                setSearch("");
-                setFilter("");
-              }}
-            >
-              {copyText(l, "memory.skills.library.clear")}
+      <SkillTabs<SkillStatus>
+        id={id}
+        group="status"
+        label={t("memory.skills.library.statusTabs")}
+        value={status}
+        choose={chooseStatus}
+        options={[
+          ["all", t("memory.skills.library.any"), counts.all],
+          ["resolving", t("memory.skills.library.candidate"), counts.resolving],
+          ["activated", t("memory.skills.library.active"), counts.activated]
+        ]}
+      />
+      <div role="tabpanel" id={id + "-panel"} aria-labelledby={id + "-" + status}>
+        <span className="sr-only" aria-live="polite">
+          {total}
+          {copyText(l, "memory.skills.library.count")}
+        </span>
+        {error && (
+          <div className="sk-page-error" role="alert">
+            {error}
+            <button type="button" className="memory-delete-cancel-button" onClick={retry}>
+              {t("app.error.retry")}
             </button>
-          )}
-        </div>
-      )}
+          </div>
+        )}
+        {loading ? (
+          error ? null : (
+            <MemoryStateBox message={t("common.loading")} />
+          )
+        ) : total > 0 ? (
+          <>
+            <SkillCards page={page} records={records} picked={picked} open={openCard} />
+            <div className="sk-pager">
+              {recovering && (
+                <span className="sk-page-recovery" role="status" aria-label={t("common.loading")}>
+                  <LoaderCircle size={14} />
+                </span>
+              )}
+              <MemoryPagination
+                deferPageChange
+                data={{
+                  page,
+                  pageSize: 20,
+                  total,
+                  totalPages: pages,
+                  hasPrev: page > 1,
+                  hasNext: page < pages
+                }}
+                onPageChange={changePage}
+              />
+            </div>
+          </>
+        ) : (
+          <div className="sk-empty">
+            <MemoryStateBox
+              message={
+                filter || search || status !== "all"
+                  ? copyText(l, "memory.skills.library.empty")
+                  : t("memory.skills.empty")
+              }
+            />
+            {(search || filter) && (
+              <button
+                type="button"
+                className="memory-delete-cancel-button"
+                onClick={() => {
+                  setSearch("");
+                  setFilter("");
+                }}
+              >
+                {copyText(l, "memory.skills.library.clear")}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </section>
   );
 }
@@ -768,7 +777,11 @@ export function Drawer({
   }, [editing]);
   return (
     <div className="memory-drawer-backdrop">
-      <div aria-hidden="true" className="memory-drawer-backdrop__close" onClick={readingTask ? back : close} />
+      <div
+        aria-hidden="true"
+        className="memory-drawer-backdrop__close"
+        onClick={readingTask ? back : close}
+      />
       <aside
         className="memory-drawer sk-detail sk-main"
         role="dialog"
@@ -804,7 +817,9 @@ export function Drawer({
                         </span>
                       ))}
                   </div>
-                  <p data-reserve={active ? undefined : item.description[l]}>{active && item.description[l]}</p>
+                  <p data-reserve={active ? undefined : item.description[l]}>
+                    {active && item.description[l]}
+                  </p>
                 </div>
               );
             })}

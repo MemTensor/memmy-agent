@@ -1143,3 +1143,296 @@
 .sk-detail .sk-ver span {
   overflow-wrap: anywhere;
 }
+
+.sk-page {
+  container: skillPage / inline-size;
+}
+.sk-frame .sk-page .memory-toolbar {
+  margin: 0 0 5px;
+}
+.sk-frame .sk-page .memory-source-search-control {
+  z-index: 6;
+}
+.sk-frame .sk-page .memory-source-search-control:has([aria-expanded="true"]) {
+  border-color: var(--color-action-sky);
+}
+.sk-filter {
+  position: relative;
+  align-self: stretch;
+  display: flex;
+  align-items: stretch;
+}
+.sk-filter-trigger,
+.sk-menu button {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+  text-align: left;
+  font-size: 13px;
+  color: var(--sk-soft);
+  line-height: 20px;
+  white-space: nowrap;
+}
+.sk-filter-trigger {
+  max-width: 252px;
+  padding: 0 12px;
+  gap: 6px;
+  border-radius: var(--radius-input);
+}
+.sk-filter-trigger > .sk-source-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sk-filter-trigger > svg {
+  flex: none;
+  color: var(--sk-muted);
+}
+.sk-filter-trigger:hover,
+.sk-filter-trigger[aria-expanded="true"] > svg {
+  color: var(--sk-accent);
+}
+.sk-filter-trigger > img,
+.sk-filter-trigger > .memory-source-filter__all-icon {
+  flex: none;
+}
+.sk-flyout {
+  position: absolute;
+  z-index: 11;
+  top: calc(100% + 6px);
+  right: -1px;
+  width: 224px;
+  --menu-row: 34px;
+  --menu-max: max(132px, calc(100dvh - 230px));
+}
+.sk-menu {
+  position: relative;
+  background: var(--sk-paper);
+  border: 1px solid var(--sk-line);
+  border-radius: var(--radius-input);
+  box-shadow: var(--shadow-popover);
+  padding: 6px;
+  max-height: var(--menu-max);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.sk-menu button {
+  min-height: var(--menu-row);
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: color-mix(in srgb, var(--sk-ink) 80%, var(--sk-paper));
+}
+.sk-menu button:enabled:is(:hover, :focus-visible),
+.sk-menu [aria-expanded="true"] {
+  color: var(--sk-ink);
+  background: color-mix(in srgb, var(--color-action-sky-hover) 8%, var(--sk-paper));
+}
+.sk-menu button[aria-checked="true"],
+.sk-menu button[data-selected="true"] {
+  color: var(--sk-accent);
+  font-weight: 500;
+}
+.sk-menu-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  flex: none;
+  color: var(--sk-accent);
+}
+.sk-menu-end svg:last-child:not(:first-child),
+.sk-menu [aria-haspopup] .sk-menu-end svg:last-child {
+  color: var(--sk-muted);
+}
+.sk-method-menu {
+  position: absolute;
+  right: calc(100% + 5px);
+  top: var(--menu-row);
+  width: 178px;
+  max-height: calc(var(--menu-max) - var(--menu-row));
+}
+.sk-frame[lang="en-US"] .sk-method-menu {
+  width: 194px;
+}
+.sk-method-menu button {
+  padding-inline: 11px;
+}
+.sk-filter.sk-compact-filter .sk-method-menu {
+  right: 0;
+  top: 0;
+  width: 100%;
+  max-height: var(--menu-max);
+}
+.sk-filter .sk-menu-back {
+  border-bottom: 1px solid var(--sk-line);
+  margin-bottom: 4px;
+  color: var(--sk-muted);
+}
+.sk-frame .sk-tabs {
+  display: flex;
+  gap: 26px;
+  align-items: stretch;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--sk-line);
+  flex: none;
+}
+.sk-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  font-weight: 400;
+  height: 43px;
+  color: var(--sk-soft);
+  font-size: 14px;
+  line-height: 20px;
+  position: relative;
+  background: none;
+  border: 0;
+  padding: 1px 0 0;
+  white-space: nowrap;
+}
+.sk-tabs button:enabled:hover {
+  color: var(--sk-accent);
+}
+.sk-tabs button[aria-selected="true"] {
+  color: var(--sk-ink);
+  font-weight: 500;
+}
+.sk-tabs button[aria-selected="true"]::after {
+  content: "";
+  height: 2px;
+  position: absolute;
+  bottom: -1px;
+  inset-inline: 0;
+  background: var(--color-action-sky);
+  border-radius: 1px;
+}
+.sk-tabs .sk-count {
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  color: var(--sk-muted);
+}
+.sk-tabs button[aria-selected="true"] .sk-count {
+  color: var(--sk-accent);
+}
+.sk-tabs button .sk-count.sk-waiting {
+  background: color-mix(in srgb, var(--color-icon-ember) 13%, var(--sk-paper));
+  color: color-mix(in srgb, var(--color-icon-ember) 72%, var(--sk-ink));
+  min-width: 18px;
+  padding-inline: 5px;
+  border-radius: 6px;
+}
+.sk-tabs-status {
+  margin-bottom: 14px;
+}
+.sk-frame .sk-tabs-status button {
+  height: 42px;
+}
+.sk-frame .sk-avatar.sk-brand {
+  width: auto;
+  gap: 4px;
+  background: transparent;
+  border: none;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--sk-soft);
+}
+.sk-frame .sk-avatar.sk-brand:hover {
+  color: var(--sk-accent);
+}
+.sk-frame .sk-avatar.sk-brand img {
+  width: 16px;
+  height: 16px;
+}
+.sk-rule {
+  display: inline-flex;
+  flex: none;
+  height: 11px;
+  width: 1px;
+  background: var(--sk-line);
+  margin-inline: 4px;
+}
+.sk-avatar.sk-brand .sk-tip {
+  display: none;
+}
+
+.sk-frame .sk-tabs button:focus-visible {
+  outline-offset: 0;
+  border-radius: 4px;
+}
+.sk-frame .sk-menu button:focus-visible {
+  outline-offset: -2px;
+}
+.sk-frame .sk-empty {
+  padding-top: 20px;
+}
+@container skillPage (max-width:730px) {
+  .sk-frame .sk-filter-trigger {
+    max-width: 225px;
+  }
+}
+@container skillPage (max-width:530px) {
+  .sk-frame .sk-tabs {
+    gap: 0 18px;
+  }
+  .sk-frame .sk-tabs button {
+    gap: 4px;
+    font-size: 13px;
+    height: 39px;
+  }
+  .sk-frame .sk-filter-trigger {
+    max-width: 164px;
+    padding-inline: 4px 9px;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .sk-frame .sk-rule {
+    margin: 0;
+  }
+  .sk-frame .sk-filter-trigger .memory-source-filter__all-icon {
+    display: none;
+  }
+  .sk-frame .sk-card .memory-card__meta {
+    flex-wrap: wrap;
+  }
+  .sk-frame .sk-card .memory-card__tail {
+    margin-left: auto;
+  }
+}
+@container skillPage (max-width:415px) {
+  .sk-frame .sk-tabs-status {
+    gap: 0 14px;
+    justify-content: space-between;
+  }
+  .sk-frame .sk-tabs-status button {
+    font-size: 12.5px;
+  }
+  .sk-frame .sk-filter-trigger {
+    max-width: 133px;
+  }
+  .sk-frame .sk-filter-trigger > img {
+    display: none;
+  }
+}
+@container skillPage (max-width:360px) {
+  .sk-frame .sk-tabs-status {
+    gap: 0 8px;
+  }
+  .sk-frame .sk-tabs-status button {
+    gap: 3px;
+  }
+}
+@media (pointer: coarse) {
+  .sk-frame .sk-flyout {
+    --menu-row: 44px;
+  }
+  .sk-frame .sk-tabs button,
+  .sk-frame .sk-filter-trigger {
+    min-height: 44px;
+  }
+}

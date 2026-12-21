@@ -240,7 +240,7 @@ it("switches language and source, keeps an archived Teach Mode option, confirms 
   expect(container.querySelectorAll(".sk-card").length).toBe(1);
   expect(container.textContent).toContain("登记缺陷");
   await click(".sk-open");
-  expect(container.textContent).toContain("Memmy Teach Mode");
+  expect(container.querySelector(".sk-source")?.textContent).toBe("Memmy");
   await click(".sk-status-action");
   expect(manageRecordedSkill).toHaveBeenCalledWith("teach-mode", "archive");
   expect(container.textContent).toContain("已启用 1/2");
@@ -302,7 +302,7 @@ it("shows one source icon but allows opening each copy of a same-agent skill", a
 
 it.each([
   ["failed", "Clash Verge Rev", "Clash Verge Rev"],
-  ["credit_uncertain", "· 7F3A", "Memmy 自动总结"]
+  ["credit_uncertain", "· 7F3A", "Memmy"]
 ])(
   "shows a stable label and a localized terminal notice instead of a spinner for %s",
   async (setupIssue, label, shown) => {
@@ -715,4 +715,110 @@ it("freezes the current draft on withdrawal, rejects a late page and rechecks pe
   await click(".sk-source[aria-pressed=false]");
   expect(container.querySelector("textarea")).toBeNull();
   expect(frame.textContent).not.toContain("unsaved draft");
+});
+
+it("chooses title and purpose separately in the interface language without reloading", async () => {
+  const option = {
+    ...make("codex"),
+    displayTitle: { "zh-CN": "创建测试报告" },
+    displayDescription: { "en-US": "Write a report containing test results." },
+    fallbackLabel: "test-report"
+  };
+  const item = {
+    ...skillPanelDetailFixture.item,
+    id: option.record,
+    metadata: { instance: option.instance, choices: [option], historyCount: 0 }
+  };
+  const listPanelItems = vi.fn(async () => panelItemsOutput([item]));
+  const getPanelMemory = vi.fn(async () => ({ ...skillPanelDetailFixture, item }));
+  const { container, click, draw } = await render(false, { listPanelItems, getPanelMemory });
+  await click(".sk-open");
+  for (const selector of [".sk-card", ".sk-detail"]) {
+    const text = container.querySelector(selector)?.textContent;
+    expect(text).toContain("创建测试报告");
+    expect(text).toContain("暂无描述");
+    expect(text).not.toContain("Write a report");
+  }
+  await draw("en-US");
+  expect(container.querySelector(".sk-open")?.textContent).toBe("Codex");
+  for (const selector of [".sk-card", ".sk-detail"]) {
+    const text = container.querySelector(selector)?.textContent;
+    expect(text).not.toContain("创建测试报告");
+    expect(text).toContain("Write a report containing test results.");
+  }
+  expect(listPanelItems).toHaveBeenCalledTimes(1);
+  expect(getPanelMemory).toHaveBeenCalledTimes(1);
+});
+
+it("uses grouped totals across pages and preserves the active tab on an empty result", async () => {
+  const listPanelItems = vi.fn<MemoryRuntimeClient["listPanelItems"]>(async (input) =>
+    input.status === "resolving" ? panelItemsOutput([]) : cards(input.page!)
+  );
+  const countSkills = vi.fn<NonNullable<MemoryRuntimeClient["countSkills"]>>(async (input) =>
+    input.status === "resolving" ? 0 : 41
+  );
+  const { container, click } = await render(false, { listPanelItems, countSkills });
+  const counts = () => Array.from(container.querySelectorAll(".sk-count"), (n) => n.textContent);
+  expect(counts()).toEqual(["45", "0", "41"]);
+  expect(countSkills).toHaveBeenCalledTimes(2);
+  await click(next);
+  await click('[data-tab="resolving"]');
+  expect(listPanelItems.mock.calls.map(([input]) => [input.page, input.status])).toEqual([
+    [1, undefined],
+    [2, undefined],
+    [1, "resolving"]
+  ]);
+  expect(countSkills).toHaveBeenCalledTimes(2);
+  expect(container.querySelector("[role=tab][aria-selected=true]")?.getAttribute("data-tab")).toBe(
+    "resolving"
+  );
+  expect(container.querySelector(".sk-card")).toBeNull();
+  expect(counts()).toEqual(["45", "0", "41"]);
+});
+
+it("separates the Memmy union from each method and ignores obsolete or failed counts", async () => {
+  const available = ["memmy", "teach-mode", "computer_history", "codex", "custom"];
+  const listPanelItems = vi.fn<MemoryRuntimeClient["listPanelItems"]>(async (input) => {
+    const option = make(input.sourceAgent ?? "memmy");
+    if (input.excludedSourceAgents && !available.includes("cursor")) available.push("cursor");
+    return panelItemsOutput([
+      {
+        ...skillPanelDetailFixture.item,
+        metadata: {
+          instance: option.instance,
+          choices: [option],
+          availableSources: [...available]
+        }
+      }
+    ]);
+  });
+  let stale!: (n: number) => void;
+  const countSkills = vi.fn<NonNullable<MemoryRuntimeClient["countSkills"]>>(async (input) => {
+    if (input.status === "activated") throw new Error("unavailable");
+    if (!input.excludedSourceAgents && !input.sourceAgent)
+      return new Promise<number>((r) => {
+        stale = r;
+      });
+    return 1;
+  });
+  const { container, click } = await render(false, { listPanelItems, countSkills });
+  for (const method of ["__memmy__", "teach-mode", "computer_history", "memmy"]) {
+    await click(".sk-filter-trigger");
+    await click('.sk-origin-menu [data-source-key="__memmy__"]');
+    expect(container.querySelectorAll(".sk-method-menu button")).toHaveLength(4);
+    await click('.sk-method-menu [data-source-key="' + method + '"]');
+    const input = listPanelItems.mock.calls.at(-1)![0];
+    if (method === "__memmy__") expect(input.excludedSourceAgents).toEqual(["codex", "cursor", "custom"]);
+    else expect(input.sourceAgent).toBe(method);
+    expect(container.querySelector(".sk-brand")?.textContent).toContain("Memmy");
+  }
+  await act(async () => stale(99));
+  expect(container.querySelector("[data-tab=resolving] .sk-count")?.textContent).toBe("1");
+  expect(container.querySelector("[data-tab=activated] .sk-count")).toBeNull();
+  await click("[data-tab=activated]");
+  expect(listPanelItems.mock.calls.at(-1)![0]).toMatchObject({
+    sourceAgent: "memmy",
+    status: "activated",
+    page: 1
+  });
 });
