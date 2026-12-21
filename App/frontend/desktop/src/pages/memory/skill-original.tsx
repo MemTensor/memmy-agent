@@ -27,7 +27,6 @@ export function previewHeight(full: number, available: number, button: number) {
   return full <= available ? null : Math.max(0, Math.floor(available - button));
 }
 
-// Keep the collapsed rows in the budget even when their panels are open.
 // Read the uncut original, never the height of its masked preview.
 export function useBodyFit(
   bodyRef: RefObject<HTMLDivElement | null>,
@@ -35,23 +34,20 @@ export function useBodyFit(
   editing: boolean,
   language: number,
   content: string,
-  hasTasks: boolean,
-  hasHistory: boolean
+  visible: boolean
 ) {
   const [limit, setLimit] = useState<number | null>(null);
   useLayoutEffect(() => {
+    if (!visible) return;
     const frame = bodyRef.current;
     if (editing || !frame?.querySelector(".sk-reading")) {
       setLimit(null);
       return;
     }
-    const source = frame.querySelector<HTMLElement>(".sk-source-area")!;
     const card = frame.querySelector<HTMLElement>(".sk-text")!;
     const title = card.querySelector<HTMLElement>(".sk-text-heading")!;
     const clip = card.querySelector<HTMLElement>(".sk-reading")!;
     const full = clip.querySelector<HTMLElement>(".sk-original")!;
-    const extras = frame.querySelector<HTMLElement>(".sk-extras")!;
-    const entries = Array.from(extras.querySelectorAll<HTMLElement>(".sk-fold > .sk-summary"));
     const height = (node: HTMLElement) => node.getBoundingClientRect().height;
     const px = (x: string) => Number.parseFloat(x) || 0;
     const measure = () => {
@@ -60,19 +56,8 @@ export function useBodyFit(
       const control = px(box.getPropertyValue("--read-space"));
       const currentControl = card.dataset.body === "preview" ? control : 0;
       const fixed = height(card) - height(clip) - currentControl;
-      const links = entries.reduce(
-        (total, row) => total + height(row) + px(getComputedStyle(row.parentElement!).borderTopWidth),
-        0
-      );
       const used =
-        px(outer.paddingTop) +
-        px(outer.paddingBottom) +
-        px(outer.rowGap) * 2 +
-        height(source) +
-        px(getComputedStyle(source).marginTop) +
-        px(getComputedStyle(extras).marginTop) +
-        links +
-        fixed;
+        px(outer.paddingTop) + px(outer.paddingBottom) + px(box.marginTop) + px(box.marginBottom) + fixed;
       const available = height(frame) - used;
       const next = previewHeight(height(full), available, control);
       setLimit((previous) => (previous === next ? previous : next));
@@ -80,9 +65,9 @@ export function useBodyFit(
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    for (const node of [frame, source, title, full, ...entries]) observer.observe(node);
+    for (const node of [frame, title, full]) observer.observe(node);
     return () => observer.disconnect();
-  }, [instance, editing, language, content, hasTasks, hasHistory]);
+  }, [instance, editing, language, content, visible]);
   return editing ? null : limit;
 }
 

@@ -398,9 +398,9 @@ export function ManagedSkills({
           document.querySelectorAll<HTMLElement>(
             readingTask
               ? ".sk-full-task button:enabled"
-              : ".sk-detail button:enabled, .sk-detail textarea, .memmy-notification button"
+              : ".sk-detail button:enabled:not([tabindex='-1']), .sk-detail [role=tabpanel], .sk-detail textarea, .memmy-notification button"
           )
-        ).filter((element) => !element.closest("[inert]"));
+        ).filter((element) => !element.closest("[inert], [hidden]"));
         const position = elements.findIndex((element) => element === document.activeElement);
         if (
           elements.length &&

@@ -12,18 +12,8 @@ import {
   useState,
   type RefObject
 } from "react";
-import {
-  Check,
-  ChevronRight,
-  ChevronDown,
-  ChevronUp,
-  Copy,
-  Ellipsis,
-  Info,
-  Pencil,
-  LoaderCircle
-} from "lucide-react";
-import { SkillTabs, SkillFilter, fromMemmy } from "./skill-navigation.js";
+import { ChevronRight, ChevronDown, ChevronUp, Copy, Ellipsis, Pencil, LoaderCircle } from "lucide-react";
+import { SkillTabs, SkillFilter, fromMemmy, type TabOption } from "./skill-navigation.js";
 import { skillSources, type SkillStatus, type SkillCounts } from "./skill-filters.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 import { userTimeZone } from "../../lib/user-time-zone.js";
@@ -69,8 +59,7 @@ export interface Detail extends Skill {
   loadState?: "loading" | "failed";
 }
 type Selector = (item: Skill) => void;
-type Fold = { current: Detail; revoked: boolean; expanded: boolean; onExpand: (next: boolean) => void };
-type Scroll = { bodyRef: RefObject<HTMLDivElement | null> };
+type DetailTab = "body" | "tasks" | "versions" | "more";
 type SourcesProps = { current: Detail; choices: Skill[]; select: Selector };
 type DrawerProps = SourcesProps & {
   close: () => void;
@@ -519,7 +508,7 @@ function Sources({ current: x, choices, select }: SourcesProps) {
         <div className="sk-switch" role="group" aria-label={copyText(l, "memory.skills.library.skillSource")}>
           {choices.map((other) => {
             const on = other.instance === x.instance;
-            const installs = choices.filter((peer) => peer.source === other.source);
+            const installs = choices.filter((peer) => names(peer.source, l) === names(other.source, l));
             const number = installs.length > 1 ? " · " + (installs.indexOf(other) + 1) : "";
             return choices.length > 1 ? (
               <button
@@ -535,13 +524,11 @@ function Sources({ current: x, choices, select }: SourcesProps) {
               >
                 <SourceIcon item={other} multiple />
                 <span>{names(other.source, l) + number}</span>
-                {on && <Check size={13} strokeWidth={2.4} aria-hidden />}
               </button>
             ) : (
               <span key={other.instance} className="sk-source sk-single" aria-current="true">
                 <Logo s={other.source} />
                 <span>{names(other.source, l)}</span>
-                <Check size={13} strokeWidth={2.4} aria-hidden />
               </span>
             );
           })}
@@ -589,18 +576,10 @@ function OriginDetails({ current: x }: { current: Detail }) {
     </>
   );
 }
-function MoreInfo({ current, expanded, onExpand, revoked, bodyRef }: Fold & Scroll) {
+function MoreInfo({ current }: { current: Detail }) {
   const l = useLocale();
-  const [copy, setCopy] = useState(""),
-    idRef = useRef<HTMLElement>(null),
-    group = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    if (!expanded) return;
-    const f = bodyRef.current,
-      el = group.current;
-    if (f && el && el.getBoundingClientRect().bottom > f.getBoundingClientRect().bottom)
-      f.scrollTop = f.scrollHeight;
-  }, [expanded]);
+  const [copy, setCopy] = useState("");
+  const idRef = useRef<HTMLElement>(null);
   async function copyName() {
     let copied = false;
     try {
@@ -624,51 +603,40 @@ function MoreInfo({ current, expanded, onExpand, revoked, bodyRef }: Fold & Scro
     setTimeout(() => setCopy(""), 1900);
   }
   return (
-    <section ref={group} className="sk-fold sk-more">
-      <button
-        className="sk-summary"
-        type="button"
-        aria-expanded={expanded}
-        disabled={revoked && !expanded}
-        onClick={() => onExpand(!expanded)}
-      >
-        <Info size={16} />
-        {copyText(l, "memory.skills.library.more")}
-        <ChevronDown className="sk-chevron" size={16} />
-      </button>
-      {expanded && (
-        <dl>
-          <div>
-            <dt>{copyText(l, "memory.skills.library.identifier")}</dt>
-            <dd>
-              <code ref={idRef}>{current.name}</code>
-              <button
-                type="button"
-                className="sk-copy"
-                aria-label={copyText(l, "memory.skills.library.copyIdentifier")}
-                onClick={copyName}
-              >
-                {copy ? <span role="status">{copy}</span> : <Copy size={13} />}
-              </button>
-            </dd>
-          </div>
-          <OriginDetails current={current} />
-          <div>
-            <dt>{copyText(l, "memory.skills.library.created")}</dt>
-            <dd>{format(current.created, l, true)}</dd>
-          </div>
-          <div>
-            <dt>{copyText(l, "memory.skills.library.updatedLabel")}</dt>
-            <dd>{format(current.time, l, true)}</dd>
-          </div>
-        </dl>
-      )}
+    <section className="sk-more">
+      <dl>
+        <div>
+          <dt>{copyText(l, "memory.skills.library.identifier")}</dt>
+          <dd>
+            <code ref={idRef}>{current.name}</code>
+            <button
+              type="button"
+              className="sk-copy"
+              aria-label={copyText(l, "memory.skills.library.copyIdentifier")}
+              onClick={copyName}
+            >
+              {copy ? <span role="status">{copy}</span> : <Copy size={13} />}
+            </button>
+          </dd>
+        </div>
+        <OriginDetails current={current} />
+        <div>
+          <dt>{copyText(l, "memory.skills.library.created")}</dt>
+          <dd>{format(current.created, l, true)}</dd>
+        </div>
+        <div>
+          <dt>{copyText(l, "memory.skills.library.updatedLabel")}</dt>
+          <dd>{format(current.time, l, true)}</dd>
+        </div>
+      </dl>
     </section>
   );
 }
 
 type ReadingPosition = { node: Element; top: number };
 type DrawerBodyProps = {
+  tab: DetailTab;
+  id: string;
   bodyRef: RefObject<HTMLDivElement | null>;
   item: Detail;
   children: React.ReactNode;
@@ -682,13 +650,14 @@ class DrawerBody extends Component<DrawerBodyProps, object, ReadingPosition | nu
     const frame = bodyRef.current;
     if (
       !frame?.scrollTop ||
+      previous.tab !== this.props.tab ||
       previous.item === item ||
       previous.item.instance !== item.instance ||
       previous.item.record !== item.record ||
       previous.item.body !== item.body
     )
       return null;
-    const node = frame.querySelector(".sk-text");
+    const node = frame.querySelector(".sk-text:not([hidden]), .sk-extras:not([hidden])");
     return node && { node, top: node.getBoundingClientRect().top };
   }
   componentDidUpdate(_previous: DrawerBodyProps, _state: object, snapshot?: ReadingPosition | null) {
@@ -699,7 +668,14 @@ class DrawerBody extends Component<DrawerBodyProps, object, ReadingPosition | nu
   }
   render() {
     return (
-      <div ref={this.props.bodyRef} className="memory-drawer__body">
+      <div
+        ref={this.props.bodyRef}
+        className="memory-drawer__body"
+        role="tabpanel"
+        id={this.props.id + "-panel"}
+        aria-labelledby={this.props.id + "-" + this.props.tab}
+        tabIndex={0}
+      >
         {this.props.children}
       </div>
     );
@@ -728,11 +704,43 @@ export function Drawer({
     closeBtn = useRef<HTMLButtonElement>(null);
   const [editing, edit] = useState(false),
     [draft, setDraft] = useState("");
-  const [more, setMore] = useState(false);
+  const tabsId = useId();
+  const [requested, setTab] = useState<DetailTab>("body");
+  const positions = useRef<Partial<Record<DetailTab, number>>>({});
   const [full, setFull] = useState(false);
   const history = x.source === "computer_history",
     pending = x.state === "candidate";
   const blocked = revoked || !!x.loadState;
+  const tabs: TabOption<DetailTab>[] = [["body", t("memory.skills.library.contentTab")]];
+  if (x.relatedCount)
+    tabs.push([
+      "tasks",
+      t("memory.skills.library.related"),
+      x.relatedCount,
+      blocked && requested !== "tasks",
+      t("memory.skills.library.shortTasks")
+    ]);
+  if (x.historyCount)
+    tabs.push([
+      "versions",
+      t("memory.skills.library.versions"),
+      x.historyCount,
+      blocked && requested !== "versions",
+      t("memory.skills.library.shortVersions")
+    ]);
+  tabs.push([
+    "more",
+    t("memory.skills.library.more"),
+    undefined,
+    !!x.loadState,
+    t("memory.skills.library.shortMore")
+  ]);
+  const tab = tabs.some(([key]) => key === requested) ? requested : "body";
+  function switchTab(next: DetailTab) {
+    if (tab === next) return;
+    positions.current[tab] = body.current?.scrollTop ?? 0;
+    setTab(next);
+  }
   const selection = [x.instance, x.record, x.contentRevision, x.permissionRevision].join(":");
   const returnTo = useRef<{ top: number; link: HTMLButtonElement } | null>(null);
   const back = () => setReadingTask("");
@@ -742,7 +750,8 @@ export function Drawer({
     edit(false);
     setDraft("");
     setFull(false);
-    setMore(false);
+    positions.current = {};
+    setTab("body");
     if (body.current) body.current.scrollTop = 0;
     // A permission-only refresh must not discard an unsaved local draft.
   }, [x.instance, x.record, x.contentRevision]);
@@ -753,7 +762,11 @@ export function Drawer({
     (link.isConnected && !link.disabled ? link : closeBtn.current)?.focus({ preventScroll: true });
     returnTo.current = null;
   }, [readingTask]);
-  const limit = useBodyFit(body, selection, editing, l, x.body, x.relatedCount > 0, x.historyCount > 0);
+  const limit = useBodyFit(body, selection, editing, l, x.body, tab === "body");
+  useLayoutEffect(() => {
+    if (requested !== tab) setTab(tab);
+    if (body.current) body.current.scrollTop = positions.current[tab] ?? 0;
+  }, [tab, x.instance]);
   useLayoutEffect(() => {
     if (limit === null) setFull(false);
   }, [limit]);
@@ -834,8 +847,18 @@ export function Drawer({
             <X size={16} />
           </button>
         </header>
-        <DrawerBody bodyRef={body} item={x}>
+        <div className="sk-navigation">
           <Sources current={x} choices={choices} select={select} />
+          <SkillTabs
+            id={tabsId}
+            group="detail"
+            label={t("memory.skills.library.detailTabs")}
+            options={tabs}
+            value={tab}
+            choose={switchTab}
+          />
+        </div>
+        <DrawerBody bodyRef={body} item={x} tab={tab} id={tabsId}>
           {x.loadState ? (
             <div className="sk-read-status" role="status">
               {x.loadState === "loading" ? (
@@ -853,6 +876,7 @@ export function Drawer({
             <>
               <section
                 className="memory-detail-card sk-text"
+                hidden={tab !== "body"}
                 data-body={limit === null ? "fits" : preview ? "preview" : "open"}
               >
                 <div className="sk-text-heading">
@@ -943,9 +967,10 @@ export function Drawer({
                   </div>
                 )}
               </section>
-              <div key={selection} className="sk-extras">
+              <div key={selection} className="sk-extras" hidden={tab === "body"}>
                 {x.relatedCount > 0 && (
                   <SkillTimeline
+                    visible={tab === "tasks"}
                     key={"tasks-" + (x.tasksEpoch ?? 0)}
                     reader={reader}
                     total={x.relatedCount}
@@ -960,6 +985,7 @@ export function Drawer({
                 )}
                 {x.historyCount > 0 && (
                   <SkillTimeline
+                    visible={tab === "versions"}
                     key={"versions-" + (x.historyEpoch ?? 0)}
                     reader={reader}
                     total={x.historyCount}
@@ -968,7 +994,7 @@ export function Drawer({
                     formatTime={formatTime}
                   />
                 )}
-                <MoreInfo current={x} revoked={revoked} expanded={more} onExpand={setMore} bodyRef={body} />
+                {tab === "more" && <MoreInfo current={x} />}
               </div>
             </>
           )}

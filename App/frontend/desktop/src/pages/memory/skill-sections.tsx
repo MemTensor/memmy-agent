@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, History, ListChecks } from "lucide-react";
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 import { z } from "zod";
 import type { GetMemoryOutput } from "@memmy/local-api-contracts";
 import { useTranslation } from "../../i18n/use-translation.js";
@@ -64,70 +64,6 @@ export function useSkillRead({ load, blocked }: SkillReader) {
   return { read, cancel, status, feedback };
 }
 
-function SectionHeader({
-  expanded,
-  blocked,
-  bodyRef,
-  onToggle,
-  collapseLabel,
-  children
-}: {
-  expanded: boolean;
-  blocked: boolean;
-  bodyRef: Frame;
-  onToggle: () => void;
-  collapseLabel: string;
-  children: ReactNode;
-}) {
-  const header = useRef<HTMLButtonElement>(null);
-  const anchor = useRef<number | null>(null);
-  useLayoutEffect(() => {
-    const trigger = header.current,
-      frame = bodyRef.current;
-    if (!trigger || !frame) return;
-    if (!expanded) {
-      if (anchor.current !== null) {
-        frame.scrollTop +=
-          trigger.getBoundingClientRect().top - frame.getBoundingClientRect().top - anchor.current;
-        anchor.current = null;
-      }
-      return;
-    }
-    const section = trigger.parentElement!;
-    const measure = () =>
-      section.style.setProperty("--section-height", trigger.getBoundingClientRect().height + "px");
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const resize = new ResizeObserver(measure);
-    resize.observe(trigger);
-    return () => resize.disconnect();
-  }, [expanded, bodyRef]);
-  return (
-    <button
-      type="button"
-      className="sk-summary"
-      aria-expanded={expanded}
-      ref={header}
-      disabled={blocked && !expanded}
-      onClick={(e) => {
-        const frame = bodyRef.current;
-        if (expanded && frame)
-          anchor.current = Math.max(
-            0,
-            e.currentTarget.getBoundingClientRect().top - frame.getBoundingClientRect().top
-          );
-        onToggle();
-      }}
-    >
-      {children}
-      <span className="sk-section-action" aria-hidden="true">
-        {expanded && collapseLabel}
-        <ChevronDown className="sk-chevron" size={16} />
-      </span>
-    </button>
-  );
-}
-
 const entry = z.object({ id: z.string().min(1), time: z.string() });
 const versionRows = z.array(entry.extend({ label: z.string().nullish() }));
 const tasksPage = z.object({
@@ -135,10 +71,10 @@ const tasksPage = z.object({
   tasks: z.array(entry.extend({ title: z.string() })).max(5)
 });
 type Entry = z.infer<typeof entry> & { label?: string | null; title?: string };
-type ScrollTarget =
-  { kind: "section" } | { kind: "append"; index: number } | { kind: "entry"; row: HTMLElement; top: number };
+type ScrollTarget = { kind: "append"; index: number } | { kind: "entry"; row: HTMLElement; top: number };
 
 type SectionProps = {
+  visible: boolean;
   bodyRef: Frame;
   reader: SkillReader;
   total: number;
@@ -147,10 +83,17 @@ type SectionProps = {
   openTask?: (id: string, link: HTMLButtonElement) => void;
 };
 
-export function SkillTimeline({ bodyRef, reader, total, formatTime, onTotal, openTask }: SectionProps) {
+export function SkillTimeline({
+  visible,
+  bodyRef,
+  reader,
+  total,
+  formatTime,
+  onTotal,
+  openTask
+}: SectionProps) {
   const { t, language } = useTranslation();
   const tasks = !!openTask;
-  const [expanded, setExpanded] = useState(false);
   const [rows, setRows] = useState<Entry[]>([]);
   const [selected, select] = useState("");
   const [value, setValue] = useState<string>();
@@ -171,12 +114,10 @@ export function SkillTimeline({ bodyRef, reader, total, formatTime, onTotal, ope
           const ids = new Set(rows.map((r) => r.id));
           const added = page.tasks.filter((row) => !ids.has(row.id));
           if (rows.length && added.length) action.current = { kind: "append", index: rows.length };
-          else action.current = { kind: "section" };
           setRows([...rows, ...added]);
           onTotal(page.relatedCount);
         } else {
           const history = versionRows.parse(item.metadata.history);
-          action.current = { kind: "section" };
           setRows(history);
           onTotal(history.length);
         }
@@ -185,19 +126,13 @@ export function SkillTimeline({ bodyRef, reader, total, formatTime, onTotal, ope
         if (pageLock.current === token) pageLock.current = null;
       });
   }
-  function toggle() {
-    if (!expanded) loadRows();
-    else {
-      pages.cancel();
-      action.current = null;
-      pageLock.current = null;
-      detail.cancel();
-      setRows([]);
-      select("");
-      setValue(undefined);
-    }
-    setExpanded(!expanded);
-  }
+  // Keep pages and expansion local to this instance. Returning to a tab
+  // must not start a second request or move focus to a background result.
+  useLayoutEffect(() => {
+    if (visible && !rows.length && pages.status === "idle") loadRows();
+    if (!visible) action.current = null;
+    if (reader.blocked) pageLock.current = null;
+  }, [visible, reader.blocked]);
   function loadEntry(id: string) {
     void detail.read((tasks ? "task:" : "version:") + encodeURIComponent(id), (item) => {
       const target = tasks ? item.metadata.taskId : item.metadata.versionId;
@@ -219,10 +154,13 @@ export function SkillTimeline({ bodyRef, reader, total, formatTime, onTotal, ope
     const frame = bodyRef.current,
       el = section.current,
       target = action.current;
-    if (!frame || !el || !expanded || !target) return;
+    if (!visible || !frame || !el || !target) {
+      action.current = null;
+      return;
+    }
     const box = frame.getBoundingClientRect(),
       end = el.getBoundingClientRect().bottom;
-    const top = box.top + el.firstElementChild!.getBoundingClientRect().height;
+    const top = box.top;
     if (target.kind === "append") {
       const next = el.querySelectorAll<HTMLButtonElement>(".sk-ver")[target.index];
       if (next) {
@@ -241,119 +179,97 @@ export function SkillTimeline({ bodyRef, reader, total, formatTime, onTotal, ope
           : Math.max(top, target.top);
       frame.scrollTop += rect.top - position;
       if (selected && value === undefined && detail.status === "loading") return;
-    } else if (end > box.bottom) {
-      frame.scrollTop += Math.max(
-        0,
-        Math.min(el.getBoundingClientRect().top - box.top - 8, end - box.bottom + 10)
-      );
     }
     action.current = null;
-  }, [expanded, rows, selected, value, detail.status, bodyRef]);
+  }, [visible, rows, selected, value, detail.status, bodyRef]);
 
-  const caption = t(tasks ? "memory.skills.library.related" : "memory.skills.library.versions", {
-    count: total
-  });
   return (
-    <section ref={section} className={"sk-fold " + (tasks ? "sk-related" : "sk-previous")}>
-      <SectionHeader
-        expanded={expanded}
-        blocked={reader.blocked}
-        bodyRef={bodyRef}
-        onToggle={toggle}
-        collapseLabel={t(tasks ? "memory.skills.library.collapse" : "memory.skills.library.collapseList")}
-      >
-        {tasks ? <ListChecks size={16} aria-hidden /> : <History size={16} aria-hidden />}
-        <span>{caption}</span>
-      </SectionHeader>
-      {expanded && (
-        <>
-          <div className="memory-skill-timeline">
-            {rows.map((row) => {
-              const active = row.id === selected;
-              const date = new Date(row.time);
-              const time =
-                tasks && !Number.isNaN(date.getTime())
-                  ? date.toLocaleDateString(language, {
-                      timeZone: userTimeZone(),
-                      month: "short",
-                      day: "numeric"
-                    })
-                  : formatTime(row.time);
-              return (
-                <section className="memory-skill-timeline__item" key={row.id}>
-                  <div className="memory-skill-timeline__rail" aria-hidden="true">
-                    <span
-                      className={
-                        "memory-skill-timeline__dot" + (active ? " memory-skill-timeline__dot--succeeded" : "")
-                      }
-                    />
-                  </div>
-                  <div className="memory-skill-timeline__body">
-                    <button
-                      type="button"
-                      className={"memory-skill-timeline__head sk-ver" + (tasks ? " sk-task-head" : "")}
-                      aria-expanded={active}
-                      disabled={reader.blocked && !active}
-                      onClick={(e) => toggleEntry(row.id, e.currentTarget)}
-                    >
-                      <ChevronRight className="sk-vchevron" size={15} aria-hidden />
-                      {tasks ? (
-                        <span className="sk-task-name" dir="auto">
-                          {row.title || t("memory.skills.library.untitledTask")}
-                        </span>
+    <section ref={section} hidden={!visible} className={tasks ? "sk-related" : "sk-previous"}>
+      <div className="memory-skill-timeline">
+        {rows.map((row) => {
+          const active = row.id === selected;
+          const date = new Date(row.time);
+          const time =
+            tasks && !Number.isNaN(date.getTime())
+              ? date.toLocaleDateString(language, {
+                  timeZone: userTimeZone(),
+                  month: "short",
+                  day: "numeric"
+                })
+              : formatTime(row.time);
+          return (
+            <section className="memory-skill-timeline__item" key={row.id}>
+              <div className="memory-skill-timeline__rail" aria-hidden="true">
+                <span
+                  className={
+                    "memory-skill-timeline__dot" + (active ? " memory-skill-timeline__dot--succeeded" : "")
+                  }
+                />
+              </div>
+              <div className="memory-skill-timeline__body">
+                <button
+                  type="button"
+                  className={"memory-skill-timeline__head sk-ver" + (tasks ? " sk-task-head" : "")}
+                  aria-expanded={active}
+                  disabled={reader.blocked && !active}
+                  onClick={(e) => toggleEntry(row.id, e.currentTarget)}
+                >
+                  <ChevronRight className="sk-vchevron" size={15} aria-hidden />
+                  {tasks ? (
+                    <span className="sk-task-name" dir="auto">
+                      {row.title || t("memory.skills.library.untitledTask")}
+                    </span>
+                  ) : (
+                    row.label && (
+                      <span>
+                        {t("memory.skills.library.version")}
+                        {row.label}
+                      </span>
+                    )
+                  )}
+                  <time className="memory-skill-timeline__time" dateTime={row.time.replace(" ", "T")}>
+                    {time}
+                  </time>
+                  {!tasks && active && (
+                    <span className="sk-collapse">
+                      {t("memory.skills.library.collapse")}
+                      <ChevronUp size={13} aria-hidden />
+                    </span>
+                  )}
+                </button>
+                {active && (
+                  <div className={tasks ? "sk-task-description" : "sk-version-body"}>
+                    {detail.feedback(() => loadEntry(row.id))}
+                    {value !== undefined &&
+                      (openTask ? (
+                        <>
+                          <p dir="auto">{value || t("memory.skills.library.noTaskSummary")}</p>
+                          <button
+                            type="button"
+                            className="sk-full-link"
+                            disabled={reader.blocked}
+                            onClick={(e) => openTask(row.id, e.currentTarget)}
+                          >
+                            {t("memory.skills.library.viewTask")}
+                            <ArrowUpRight aria-hidden size={14} />
+                          </button>
+                        </>
                       ) : (
-                        row.label && (
-                          <span>
-                            {t("memory.skills.library.version")}
-                            {row.label}
-                          </span>
-                        )
-                      )}
-                      <time className="memory-skill-timeline__time" dateTime={row.time.replace(" ", "T")}>
-                        {time}
-                      </time>
-                      {!tasks && active && (
-                        <span className="sk-collapse">
-                          {t("memory.skills.library.collapse")}
-                          <ChevronUp size={13} aria-hidden />
-                        </span>
-                      )}
-                    </button>
-                    {active && (
-                      <div className={tasks ? "sk-task-description" : "sk-version-body"}>
-                        {detail.feedback(() => loadEntry(row.id))}
-                        {value !== undefined &&
-                          (openTask ? (
-                            <>
-                              <p dir="auto">{value || t("memory.skills.library.noTaskSummary")}</p>
-                              <button
-                                type="button"
-                                className="sk-full-link"
-                                disabled={reader.blocked}
-                                onClick={(e) => openTask(row.id, e.currentTarget)}
-                              >
-                                {t("memory.skills.library.viewTask")}
-                                <ArrowUpRight aria-hidden size={14} />
-                              </button>
-                            </>
-                          ) : (
-                            <SkillBody text={value} />
-                          ))}
-                      </div>
-                    )}
+                        <SkillBody text={value} />
+                      ))}
                   </div>
-                </section>
-              );
-            })}
-          </div>
-          {pages.feedback(loadRows)}
-          {tasks && total > rows.length && pages.status === "idle" && (
-            <button className="sk-load-next" type="button" disabled={reader.blocked} onClick={loadRows}>
-              {t("memory.skills.library.loadTasks")}
-              <ChevronDown size={14} aria-hidden />
-            </button>
-          )}
-        </>
+                )}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+      {pages.feedback(loadRows)}
+      {tasks && total > rows.length && pages.status === "idle" && (
+        <button className="sk-load-next" type="button" disabled={reader.blocked} onClick={loadRows}>
+          {t("memory.skills.library.loadTasks")}
+          <ChevronDown size={14} aria-hidden />
+        </button>
       )}
     </section>
   );

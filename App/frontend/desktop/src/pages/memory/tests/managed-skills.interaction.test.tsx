@@ -265,7 +265,8 @@ it("fetches only the expanded version, preserves current reading across withdraw
   const { container, getPanelMemory, click, access } = await render();
   await click(".sk-open");
   expect(getPanelMemory).toHaveBeenCalledTimes(1);
-  await click(".sk-previous .sk-summary");
+  expect(container.querySelector("[data-tab=tasks]")).toBeNull();
+  await click("[data-tab=versions]");
   expect(getPanelMemory.mock.calls.at(-1)?.[0]).toBe("skill-view:teach-mode:history");
   expect(container.textContent).not.toContain("older procedure");
   await click(".sk-ver");
@@ -538,7 +539,10 @@ it("keeps originals out of the localized header and loads tasks, summaries and d
   await click(".sk-open");
   const frame = container.querySelector<HTMLDivElement>(".sk-main .memory-drawer__body")!;
   expect(fetch).toHaveBeenCalledTimes(1);
-  expect(frame.textContent).toContain("Related tasks (13)");
+  expect(container.querySelector("[data-tab=tasks]")?.getAttribute("aria-label")).toBe("Related tasks 13");
+  expect(container.querySelectorAll(".sk-tabs-detail [role=tab]")).toHaveLength(4);
+  expect(container.querySelector(".sk-source .lucide-check")).toBeNull();
+  expect(container.querySelector(".sk-summary")).toBeNull();
   expect(frame.textContent).not.toMatch(/原始任务|Do not show|This trigger/);
   expect(frame.querySelector(".sk-yaml")?.textContent).toBe("---\nmetadata:\n  name: 'skill'\n---\n");
   for (const [offset, length] of [
@@ -546,7 +550,7 @@ it("keeps originals out of the localized header and loads tasks, summaries and d
     [5, 10],
     [10, 13]
   ] as const) {
-    await click(offset ? ".sk-related .sk-load-next" : ".sk-related .sk-summary");
+    await click(offset ? ".sk-related .sk-load-next" : "[data-tab=tasks]");
     expect(fetch.mock.calls.at(-1)?.[0]).toBe("skill-view:teach-mode:tasks:" + offset);
     expect(frame.querySelectorAll(".sk-task-head")).toHaveLength(length);
     if (offset) expect(document.activeElement).toBe(frame.querySelector(taskRow(offset + 1)));
@@ -577,14 +581,32 @@ it("keeps originals out of the localized header and loads tasks, summaries and d
     expect(frame.scrollTop).toBe(123);
     expect(frame.querySelectorAll(".sk-task-head")).toHaveLength(13);
   }
-  await click(".sk-related .sk-summary");
-  await click(".sk-related .sk-summary");
-  expect(frame.querySelectorAll(".sk-task-head")).toHaveLength(5);
-  expect(frame.querySelector(".sk-task-description")).toBeNull();
-  await click(".sk-previous .sk-summary");
+  const requests = fetch.mock.calls.length;
+  await click("[data-tab=body]");
+  expect(frame.scrollTop).toBe(0);
+  frame.scrollTop = 77;
+  await click("[data-tab=tasks]");
+  expect(frame.scrollTop).toBe(123);
+  expect(frame.querySelectorAll(".sk-task-head")).toHaveLength(13);
+  expect(frame.querySelector(".sk-full-link")).toBe(link);
+  expect(fetch).toHaveBeenCalledTimes(requests);
+  await click("[data-tab=versions]");
   await click(".sk-previous .sk-ver");
   expect(fetch.mock.calls.at(-1)?.[0]).toBe("skill-view:teach-mode:version:v%3A1");
   expect(frame.querySelectorAll(".sk-yaml")).toHaveLength(2);
+  frame.scrollTop = 49;
+  await click("[data-tab=body]");
+  expect(frame.scrollTop).toBe(77);
+  await click("[data-tab=versions]");
+  expect(frame.scrollTop).toBe(49);
+  expect(frame.querySelector(".sk-previous [aria-expanded=true]")).not.toBeNull();
+  await act(async () => {
+    container.querySelector("[data-tab=versions]")!.dispatchEvent(
+      new KeyboardEvent("keydown", {key:"ArrowRight",bubbles:true})
+    );
+  });
+  expect(document.activeElement).toBe(container.querySelector("[data-tab=more]"));
+  expect(frame.querySelector(".sk-more .sk-copy")).not.toBeNull();
   await click(".sk-main .memory-drawer__close");
   expect(document.activeElement).toBe(trigger);
 });
@@ -607,16 +629,17 @@ it("retains the loaded page on a transient failure and invalidates only a delete
   });
   await click(".sk-open");
   expect(container.querySelector(".sk-single")?.tagName).toBe("SPAN");
-  await click(".sk-previous .sk-summary");
+  await click("[data-tab=versions]");
   await click(".sk-previous .sk-ver");
-  await click(".sk-related .sk-summary");
+  await click("[data-tab=tasks]");
   await click(".sk-related .sk-load-next");
   expect(container.querySelectorAll(".sk-task-head")).toHaveLength(5);
   await click(".sk-related .sk-read-status button");
   expect(container.querySelectorAll(".sk-task-head")).toHaveLength(6);
   await click(taskRow(1));
-  expect(container.querySelector(".sk-related .sk-summary")?.textContent).toContain("5");
-  expect(container.querySelector(".sk-task-head")).toBeNull();
+  expect(container.querySelector("[data-tab=tasks]")?.textContent).toContain("5");
+  expect(container.querySelectorAll(".sk-task-head")).toHaveLength(5);
+  expect(container.querySelector(".sk-task-description")).toBeNull();
   expect(container.querySelector(".sk-version-body")?.textContent).toContain("Old teach-mode");
 });
 
@@ -643,7 +666,7 @@ it("ignores late summaries and keeps the drawer and source controls mounted acro
   await click(".sk-open");
   const drawer = container.querySelector(".sk-main")!;
   const codex = drawer.querySelector(".sk-source[aria-pressed=false]")!;
-  await click(".sk-related .sk-summary");
+  await click("[data-tab=tasks]");
   await click(taskRow(1));
   await click(taskRow(2));
   await act(async () => releaseSummary());
@@ -653,6 +676,8 @@ it("ignores late summaries and keeps the drawer and source controls mounted acro
   await click(switchToOther);
   expect(container.querySelector(".sk-main")).toBe(drawer);
   expect(document.activeElement).toBe(codex);
+  expect(drawer.querySelector("[data-tab=body]")?.getAttribute("aria-selected")).toBe("true");
+  expect(drawer.querySelector("[data-tab=tasks]")).toBeNull();
   expect(drawer.querySelector(".sk-original")).toBeNull();
   expect(drawer.querySelector(".sk-task-description")).toBeNull();
   await click(switchToOther);
@@ -698,7 +723,7 @@ it("freezes the current draft on withdrawal, rejects a late page and rechecks pe
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor, "unsaved draft");
     editor.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  await click(".sk-related .sk-summary");
+  await click("[data-tab=tasks]");
   frame.scrollTop = 92;
   allowed = false;
   await access(false);

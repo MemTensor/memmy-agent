@@ -374,6 +374,28 @@
   overflow-anchor: none;
   padding-top: 0;
 }
+.sk-main {
+  container: skillDrawer / inline-size;
+}
+.sk-frame .sk-main > .memory-drawer__header {
+  min-width: 0;
+  padding-bottom: 12px;
+  border-bottom: 0;
+}
+.sk-navigation {
+  padding-inline: 22px;
+  flex: none;
+}
+.sk-tabs-detail {
+  margin-top: 9px;
+}
+.sk-short-caption,
+.sk-main .memory-drawer__body [hidden] {
+  display: none;
+}
+.sk-main .memory-drawer__body {
+  padding-bottom: 18px;
+}
 .sk-detail .memory-drawer__body > * {
   flex: none;
   min-width: 0;
@@ -392,10 +414,7 @@
   color: var(--sk-muted);
   font-size: 12px;
   flex: none;
-  min-width: 48px;
-}
-.sk-frame:lang(en) .sk-key {
-  min-width: 73px;
+  min-width: 0;
 }
 .sk-switch {
   min-width: 0;
@@ -422,9 +441,6 @@
     background var(--duration-fast),
     border-color var(--duration-fast);
 }
-.sk-source[aria-pressed="false"] {
-  padding-inline: calc(var(--source-pad) + 9.5px);
-}
 .sk-source[aria-pressed="true"],
 .sk-source.sk-single {
   color: var(--sk-accent);
@@ -435,7 +451,6 @@
 .sk-source[aria-pressed="false"]:hover,
 .sk-copy:hover,
 .sk-edit:hover,
-.sk-summary:hover:enabled,
 .sk-ver:hover:enabled {
   background: var(--color-canvas-oat);
 }
@@ -498,13 +513,9 @@
   line-height: 19px;
   color: var(--sk-muted);
 }
-.sk-extras {
-  margin-top: -6px;
+.sk-detail .memory-drawer__body > .sk-extras {
+  margin-top: 14px;
 }
-.sk-extras .sk-fold + .sk-fold {
-  border-top: 1px solid var(--sk-line);
-}
-.sk-summary,
 .sk-ver {
   width: 100%;
   display: flex;
@@ -518,59 +529,17 @@
   color: color-mix(in srgb, var(--sk-ink) 83%, transparent);
   font-weight: 500;
 }
-.sk-summary > svg,
 .sk-ver > svg {
   color: var(--sk-muted);
   flex-shrink: 0;
 }
-.sk-chevron {
-  margin-left: auto;
-  transition: transform var(--duration-fast);
-}
-/* Pin only the expanded section being read. Keep its nested version immediately below. */
-.sk-section-action {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  margin-left: auto;
-  gap: 4px;
-  color: var(--sk-muted);
-  white-space: nowrap;
-  font-size: 12px;
-}
-.sk-summary[aria-expanded="true"] .sk-chevron {
-  transform: rotate(180deg);
-}
-.sk-summary[aria-expanded="true"] .sk-section-action {
-  color: var(--sk-accent);
-}
-.sk-fold {
-  --section-height: 44px;
-}
-.sk-fold:is(.sk-related, .sk-previous) > .sk-summary[aria-expanded="true"] {
-  position: sticky;
-  top: 0;
-  z-index: 3;
-  background: var(--sk-paper);
-  border-radius: 0;
-  box-shadow: 0 1px 0 var(--sk-line);
-}
-.sk-fold:is(.sk-related, .sk-previous) > .sk-summary[aria-expanded="true"]:hover {
-  background: color-mix(in srgb, var(--color-action-sky) 5%, var(--sk-paper));
-}
-.sk-fold > .sk-summary[aria-expanded="true"]:focus-visible {
-  outline-offset: -3px;
-}
-.sk-extras :is(.sk-ver, .sk-full-link, .sk-load-next) {
-  scroll-margin-top: var(--section-height);
-}
 .sk-previous .sk-ver[aria-expanded="true"] {
   position: sticky;
-  top: var(--section-height);
+  top: 0;
   z-index: 2;
 }
 .sk-previous .sk-version-body {
-  scroll-margin-top: calc(var(--section-height) + 44px);
+  scroll-margin-top: 44px;
 }
 .sk-detail button:disabled {
   opacity: 0.56;
@@ -723,12 +692,6 @@
   }
   .sk-frame .memory-drawer__footer {
     padding: 12px 16px;
-  }
-  .sk-frame .sk-provenance {
-    display: block;
-  }
-  .sk-frame .sk-switch {
-    margin-top: 5px;
   }
   .sk-frame .sk-source {
     --source-pad: 8px;
@@ -1094,16 +1057,12 @@
   .sk-frame .sk-text[data-body="open"] .sk-text-heading {
     margin-bottom: 1px;
   }
-  .sk-frame .sk-summary {
-    padding-block: 10px;
-  }
 }
 @media (pointer: coarse) {
   .sk-text {
     --read-space: 38px;
   }
   .sk-source[aria-pressed],
-  .sk-summary,
   .sk-body-toggle {
     min-height: 44px;
   }
@@ -1434,5 +1393,69 @@
   .sk-frame .sk-tabs button,
   .sk-frame .sk-filter-trigger {
     min-height: 44px;
+  }
+}
+
+@container skillDrawer (max-width: 530px) {
+  .sk-navigation {
+    padding-inline: 16px;
+  }
+  .sk-provenance {
+    gap: 8px;
+  }
+  .sk-switch {
+    gap: 5px;
+  }
+  .sk-frame .sk-detail .sk-source {
+    --source-pad: 6px;
+    gap: 4px;
+  }
+  .sk-frame .sk-tabs-detail {
+    margin-top: 6px;
+    gap: 0 18px;
+  }
+  .sk-tabs-detail button {
+    height: 36px;
+    gap: 4px;
+    font-size: 13px;
+  }
+}
+@container skillDrawer (max-width: 515px) {
+  .sk-frame:lang(en) .sk-tabs-detail .sk-short-caption {
+    display: inline;
+  }
+  .sk-frame:lang(en) .sk-tabs-detail .sk-tab-caption:has(+ .sk-short-caption) {
+    display: none;
+  }
+}
+@container skillDrawer (max-width: 415px) {
+  .sk-frame .sk-tabs-detail {
+    gap: 0 12px;
+  }
+  .sk-tabs-detail button {
+    font-size: 12px;
+    gap: 3px;
+  }
+  .sk-frame .sk-detail .sk-more dl {
+    padding-left: 2px;
+  }
+}
+@container skillDrawer (max-width: 360px) {
+  .sk-frame .sk-tabs-detail {
+    gap: 0 9px;
+  }
+  .sk-navigation {
+    padding-inline: 12px;
+  }
+}
+@media (max-height: 580px) and (pointer: fine) {
+  .sk-navigation .sk-source {
+    min-height: 26px;
+  }
+  .sk-frame .sk-navigation .sk-tabs {
+    margin-top: 4px;
+  }
+  .sk-tabs-detail button {
+    height: 34px;
   }
 }
