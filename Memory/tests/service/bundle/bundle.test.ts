@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { buildRecallIndexBatch, recallIndexReady } from "../../../src/storage/recall-index.js";
+import { Repositories } from "../../../src/storage/repositories.js";
 import { createMemoryServiceFixture } from "../../fixtures/memory-service-fixture.js";
 
 const {
@@ -171,4 +173,83 @@ describe("MemoryService / bundle", () => {
 
     db.close();
   });
+});
+
+describe("bundle recall publication", () => {
+  const at = "2026-12-18T00:00:00.000Z";
+  const row = (id: string, layer = "L1") => ({
+    id, timeline: at, user_id:"owner", memory_layer:layer, memory_value:"new-"+id,
+    created_at:at, updated_at:at, properties_json:JSON.stringify({internal_info:{memory_layer:layer}})
+  });
+  const vector = (id: string) => ({
+    memory_id:id, vector_field:"vec_summary", embedding_dim:2,
+    embedding:Buffer.from(new Float32Array([1,0]).buffer).toString("base64"), updated_at:at
+  });
+
+  it.each([0, 1999, 2000, 2001])("counts only accepted rows, with %i writes and skipped conflicts", size => {
+    const {service,db} = createTestService();
+    const repos = new Repositories(db.db);
+    service.importBundle({bundle:{tables:{memories:[row("skip")]}}});
+    const rows = Array.from({length:size}, (_, i) => row("bundle"+i, i === 0 ? "L2" : "L1"));
+    const ids = rows.slice(-2).filter(r => r.memory_layer === "L1").map(r => r.id);
+    const result = service.importBundle({bundle:{tables:{
+      memories:[row("skip"),...rows], memory_vectors:ids.map(vector)
+    }}});
+    expect(result.skipped.memories).toBe(1);
+    expect(result.inserted.memories ?? 0).toBe(size);
+    const deferred = size > 2000 ? ["bundle2000"] : [];
+    expect(db.db.prepare("SELECT id FROM recall_pending_v1").pluck().all()).toEqual(deferred);
+    expect(repos.memories.searchPatternIds(["new-skip"], {memoryLayer:"L1"})).toHaveLength(1);
+    if (ids.length) {
+      const filter = {memoryLayer:"L1" as const, ids};
+      expect(repos.memories.searchVectorIds([1,0], "vec_summary",filter).map(hit => hit.id).sort())
+        .toEqual(ids.filter(id => !deferred.includes(id)));
+      expect(repos.memories.searchPatternIds(["new-bundle2000"],filter)).toEqual([]);
+      buildRecallIndexBatch(db.db);
+      expect(repos.memories.searchVectorIds([1,0],"vec_summary",filter).map(hit => hit.id).sort()).toEqual(ids);
+    }
+    expect(recallIndexReady(db.db)).toBe(true);
+  }, 20_000);
+
+  it("applies the same cap to a policy-only import without creating L1 postings", () => {
+    const {service,db} = createTestService();
+    const {memories} = new Repositories(db.db);
+    const rows = Array.from({length:2001}, (_, i) => row("policy" + i, "L2"));
+    service.importBundle({bundle:{tables:{memories:rows}}});
+    const scope = {memoryLayer:"L2" as const, ids:["policy2000"]};
+    expect(db.db.prepare("SELECT id FROM recall_pending_v1").pluck().all()).toEqual(["policy2000"]);
+    expect(memories.list(scope)).toHaveLength(1);
+    expect(memories.listForRecall(scope)).toEqual([]);
+    expect(memories.searchFtsIds("policy2000", scope)).toEqual([]);
+    buildRecallIndexBatch(db.db);
+    expect(memories.searchFtsIds("policy2000", scope).map(hit => hit.id)).toEqual(["policy2000"]);
+    expect(db.db.prepare("SELECT 1 FROM recall_meta_v1 LIMIT 1").get()).toBeUndefined();
+  }, 20_000);
+
+  it("reserves failed slots, fences replacements through vector import, and rolls back conflicts", () => {
+    const {service,db} = createTestService();
+    const repos = new Repositories(db.db);
+    const failed = "item0", deferred = "item2000";
+    const read = (term:string) => repos.memories.searchPatternIds([term], {memoryLayer:"L1"}).map(h=>h.id);
+    service.importBundle({bundle:{tables:{memories:[failed,deferred].map(id=>({...row(id),memory_value:"oldtoken"}))}}});
+    db.db.exec(`CREATE TRIGGER fail_one BEFORE INSERT ON recall_meta_v1 WHEN NEW.id='item0'
+      BEGIN SELECT RAISE(ABORT,'failed'); END`);
+    const rows = Array.from({length:2001}, (_,i) => row("item"+i));
+    const result = service.importBundle({conflictStrategy:"replace",bundle:{tables:{
+      memories:rows, memory_vectors:[failed,deferred].map(vector)
+    }}});
+    expect(result.replaced.memories).toBe(2);
+    expect(db.db.prepare("SELECT id FROM recall_pending_v1 ORDER BY id").pluck().all()).toEqual([failed,deferred]);
+    expect(read("oldtoken")).toEqual([]);
+    expect(read("new-item2000")).toEqual([]);
+    expect(read("new-item1999")).toEqual(["item1999"]);
+    expect(() => repos.runtime.importBundleTables({memories:[row("rolled-back"),row(failed)]},
+      {conflictStrategy:"error"})).toThrow(/conflict/);
+    expect(repos.memories.get("rolled-back")).toBeUndefined();
+    db.db.exec("DROP TRIGGER fail_one");
+    for (let i=0; i<5 && !recallIndexReady(db.db); i++) buildRecallIndexBatch(db.db);
+    expect(read("new-item2000")).toEqual([deferred]);
+    expect(read("oldtoken")).toEqual([]);
+    expect(recallIndexReady(db.db)).toBe(true);
+  }, 20_000);
 });

@@ -7,6 +7,7 @@ import { finishStartupSteps, runStartupSteps } from "./worker/startup-reconcilia
 import { AgentSkillLibrary, type AgentSkillReconcileRequest, type AgentSkillReconcileResult } from "./import/agent-skill-library.js";
 import { isImportedSkill } from "../storage/imported-skill.js";
 import { PanelMemoryBudget } from "./panel/memory-budget.js";
+import { startRecallIndexMaintenance } from "../storage/recall-index.js";
 import { retryFtsRepairs } from "../storage/fts-maintenance.js";
 import { DEVICE_MEMORY_OWNER } from "./namespace/memory-owner.js";
 import { statsStore } from "./panel/stats-store.js";
@@ -223,6 +224,7 @@ import {
   retrievedMemorySourceIds,
   turnStartMemoryLayers
 } from "./retrieval/retrieval-service.js";
+import type { SkillRecall } from "./retrieval/skill-recall.js";
 import {
   SessionTurnService,
   allowsLegacyHistoryCapture,
@@ -480,6 +482,7 @@ export class MemoryService {
   private skillMaintenance: Promise<void> = Promise.resolve();
   private readonly maintenanceWriteEnabled = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
   private beforeWorkerRun?: () => Promise<void>;
+  private activeRetrievals = 0;
   private closing = false;
   private stopping?: Promise<void>;
   private viewerEndpoint?: string;
@@ -1022,6 +1025,11 @@ export class MemoryService {
       withDuplicateFlag
     });
     this.startLegacyCaptureMigration();
+    startRecallIndexMaintenance(this.repos.db, this.budgetAbort.signal, () => {
+      const activity = this.concurrency.snapshot();
+      return this.activeRetrievals > 0 || activity.activeJobs > activity.backgroundActiveJobs ||
+        activity.embeddingRequests > 0;
+    });
     serviceLogger.info("initialized", memoryConfigLogFields(this.config));
     this.tokenUsageRecorder.start();
     this.workerMetrics.start();
@@ -1643,19 +1651,25 @@ export class MemoryService {
     }
     const requestHash = stableHash({ operation, fingerprint });
     const currentAgentId = this.resolveContext(request).namespace.source;
-    const existing = this.repos.runtime.getIdempotency(idempotencyKey, currentAgentId);
-    if (existing) {
-      if (existing.requestHash !== requestHash) {
-        throw new MemoryServiceError("conflict", "idempotency key reused with different request body");
+    const execute = async (skills?: SkillRecall): Promise<T> => {
+      const names = skills ? () => skills.installed(currentAgentId) : undefined;
+      const existing = this.repos.runtime.getIdempotency(idempotencyKey, currentAgentId, names);
+      if (existing) {
+        if (existing.requestHash !== requestHash) {
+          throw new MemoryServiceError("conflict", "idempotency key reused with different request body");
+        }
+        return withDuplicateFlag(existing.response) as T;
       }
-      return withDuplicateFlag(existing.response) as T;
-    }
-    const result = await scopedRun();
-    const response = operation === "memory.search" || operation === "turn.start"
-      ? this.retrieval.refreshImportedSkillResponse(result, request, operation === "turn.start" ? "turn_start" : "search")
-      : this.repos.runtime.sanitizeIdempotencyResponse(idempotencyKey, result, currentAgentId) as T;
-    this.repos.runtime.saveIdempotency(idempotencyKey, requestHash, response, nowIso(), currentAgentId);
-    return response;
+      const result = await scopedRun();
+      const response = skills
+        ? this.retrieval.refreshImportedSkillResponse(result, request, operation === "turn.start" ? "turn_start" : "search")
+        : this.repos.runtime.sanitizeIdempotencyResponse(idempotencyKey, result, currentAgentId) as T;
+      if (!skills || skills.cacheable) {
+        this.repos.runtime.saveIdempotency(idempotencyKey, requestHash, response, nowIso(), currentAgentId, names);
+      }
+      return response;
+    };
+    return recallPolicyKey ? this.retrieval.withSkillRecall(execute) : execute();
   }
 
   async idempotentExact<T>(
@@ -2001,10 +2015,10 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    return withInteractiveModelRequest(async () => {
+    return this.withForegroundRetrieval(() => this.retrieval.withSkillRecall(async () => {
       const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
       return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
-    });
+    }));
   }
 
   /** Keep a session write and its idempotency response between maintenance transactions. */
@@ -2165,10 +2179,19 @@ export class MemoryService {
     verbose: boolean;
     serverTime: string;
   }> {
-    return withInteractiveModelRequest(() =>
+    return this.withForegroundRetrieval(() =>
       this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId));
   }
 
+
+  private async withForegroundRetrieval<T>(run: () => Promise<T>): Promise<T> {
+    this.activeRetrievals++;
+    try {
+      return await withInteractiveModelRequest(run);
+    } finally {
+      this.activeRetrievals--;
+    }
+  }
 
   private isMemoryReadyForRetrieval(memory: MemoryRow): boolean {
     return this.retrieval.isMemoryReadyForRetrieval(memory);

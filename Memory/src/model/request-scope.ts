@@ -58,6 +58,16 @@ export async function withInteractiveModelRequest<T>(
     INTERACTIVE_RETRIEVAL_TIMEOUT_MS), options.signal);
 }
 
+/** Cancelling speculative work must not expire its enclosing search or turn. */
+export function withRetrievalTaskSignal<T>(signal: AbortSignal, run: () => T): T {
+  const parent = retrievalRequest();
+  return requests.run({
+    signal: parent ? AbortSignal.any([parent.signal, signal]) : signal,
+    deadlineAt: parent?.deadlineAt ?? Infinity,
+    expire: parent?.expire ?? (() => {})
+  }, run);
+}
+
 /** Preserve the existing per-stage fallback deadline within the caller's budget. */
 export function withInteractiveModelTimeout<T>(run: () => Promise<T>, timeoutMs: number): Promise<T> {
   const parent = retrievalRequest();
