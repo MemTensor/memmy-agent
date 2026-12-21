@@ -5863,6 +5863,30 @@ export class RuntimeRepository {
     ).get(input.targetId, input.vectorField, Date.parse(input.since), ...input.sourceTexts));
   }
 
+  // Normal processing failures already restart via restartFailedProcessing.
+  // Only revive exhausted vector tasks tied to the broken native binding, once per CRT.
+  resumeWindowsOnnxFailures(crtDigest: string, at: string): void {
+    const key = "worker.windows_onnx_recovery";
+    this.db.transaction(() => {
+      if (this.getKv(key)?.value === crtDigest) return;
+      const now = Date.parse(at);
+      this.db.prepare(`UPDATE embedding_retry_queue
+        SET status = 'pending', attempts = 0, next_attempt_at = ?, updated_at = ?
+        WHERE status = 'failed' AND blocked_reason IS NULL
+          AND instr(last_error, 'onnxruntime_binding.node') > 0`).run(now, now);
+      this.db.prepare(`UPDATE evolution_jobs AS job
+        SET status = 'queued', attempts = 0, failure_count = 0, available_at = NULL, updated_at = ?
+        WHERE job_type = 'user_memory_embedding' AND status = 'dead_letter' AND blocked_reason IS NULL
+          AND instr(last_error, 'onnxruntime_binding.node') > 0
+          AND EXISTS (SELECT 1 FROM user_memories AS m WHERE m.id = job.target_memory_id
+            AND m.status = 'active' AND m.deleted_at IS NULL AND m.embedding_json IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM evolution_jobs AS other
+            WHERE other.target_memory_id = job.target_memory_id AND other.job_type = job.job_type
+              AND other.id != job.id AND (other.rowid > job.rowid OR other.status IN ('queued','leased','failed')))`).run(at);
+      this.setKv(key, crtDigest, at);
+    })();
+  }
+
   requeueEmbeddingRetriesAfterRestart(
     now = Date.now()
   ): Array<{ before: EmbeddingRetryRecord; after: EmbeddingRetryRecord }> {

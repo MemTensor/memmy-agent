@@ -1,6 +1,7 @@
 import { MODEL_BACKGROUND_RECOVERY_MS, ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
 import { creditCheckpoint, withCreditCheckpoints } from "../../model/credit-checkpoint.js";
 import { finishStartupSteps, type StartupSteps } from "./startup-reconciliation.js";
+import { WINDOWS_CRT_SHA256 } from "../../runtime-build.js";
 import { isImportedSkill } from "../../storage/imported-skill.js";
 import { ModelHttpError } from "../../model/http.js";
 /**
@@ -297,6 +298,9 @@ export class WorkerRunner {
 
     const at = this.deps.nowIso();
     this.refreshConfigurationBlockedJobs();
+    if (WINDOWS_CRT_SHA256 && this.deps.embedder.config.provider === "local") {
+      this.deps.repos.runtime.resumeWindowsOnnxFailures(WINDOWS_CRT_SHA256, at);
+    }
     this.deps.enqueueObservationBackfill?.(Math.min(limit, 100), at);
     yield;
     const interruptedJobs = this.deps.repos.runtime.requeueLeasedJobsAfterRestart(at);

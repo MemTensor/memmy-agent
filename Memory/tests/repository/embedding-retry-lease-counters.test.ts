@@ -24,6 +24,36 @@ function enqueue(repos: Repositories, id: string) {
 }
 
 describe("Embedding retry lease counters", () => {
+  it("revives only failed ONNX work once per bundled CRT and leaves active leases alone", () => {
+    usingDatabase((repos, db) => {
+      const at = new Date(now).toISOString();
+      const error = "A dynamic link library (DLL) initialization routine failed. onnxruntime_binding.node";
+      for (const id of ["failed", "unrelated", "active"]) {
+        enqueue(repos, id);
+        const claim = repos.runtime.claimEmbeddingRetryById(id, { now, workerId: "test", leaseUntil: now + 1000 })!;
+        if (id !== "active") repos.runtime.markEmbeddingRetryFailedClaimed(id, {
+          workerId: "test", leaseUntil: claim.leaseUntil!, leaseToken: claim.leaseToken!, now,
+          attempts: 6, error: id === "failed" ? error : "invalid input"
+        });
+      }
+      db.db.prepare(`INSERT INTO user_memories
+        (id, source_turn_id, user_id, content, normalized_user_text_hash, created_at, updated_at)
+        VALUES ('mem', 'turn', 'user', 'test', 'hash', ?, ?)`).run(at, at);
+      for (const id of ["obsolete", "latest"]) db.db.prepare(`INSERT INTO evolution_jobs
+        (id, job_type, user_id, target_memory_id, status, last_error, failure_count, created_at, updated_at)
+        VALUES (?, 'user_memory_embedding', 'user', 'mem', 'dead_letter', ?, 3, ?, ?)`).run(id, error, at, at);
+      repos.runtime.resumeWindowsOnnxFailures("crt", at);
+      expect(repos.runtime.getJob("obsolete")?.status).toBe("dead_letter");
+      expect(repos.runtime.getJob("latest")).toMatchObject({ status: "queued", failureCount: 0 });
+      expect(repos.runtime.getEmbeddingRetry("failed")).toMatchObject({ status: "pending", attempts: 0 });
+      expect(repos.runtime.getEmbeddingRetry("unrelated")?.status).toBe("failed");
+      expect(repos.runtime.getEmbeddingRetry("active")?.status).toBe("in_progress");
+      db.db.prepare("UPDATE embedding_retry_queue SET status='failed' WHERE id='failed'").run();
+      repos.runtime.resumeWindowsOnnxFailures("crt", at);
+      expect(repos.runtime.getEmbeddingRetry("failed")?.status).toBe("failed");
+    });
+  });
+
   it.each(["id", "batch"] as const)("counts %s claims and expired takeovers without spending business attempts or weakening fencing", api => {
     usingDatabase(repos => {
       enqueue(repos, "takeover");
