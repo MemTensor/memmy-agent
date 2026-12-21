@@ -107,6 +107,11 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
   const params = z.object({ id: contract.id });
   app.get(base + "topics/:id", auth, withErrorEnvelope(async req =>
     service.detail(service.account(), "topics", params.parse(req.params).id, contract.project.parse(req.query).project_id)));
+  app.delete(base + "topics/:id", auth, withErrorEnvelope(async req => {
+    const scope = contract.project.parse(req.query);
+    const id = params.parse(req.params).id;
+    return service.deleteTopic(service.account(), contract.topicDelete.parse({ project_id: scope.project_id, topic_id: id }));
+  }));
   app.post(base + "get/message", auth, withErrorEnvelope(async req =>
     service.conversation(service.account(), contract.conversationRead.parse(req.body))));
   app.get(base + "status/:id", auth, withErrorEnvelope(async req =>

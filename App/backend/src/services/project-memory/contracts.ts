@@ -4,6 +4,7 @@ import { isAbsolute } from "node:path";
 export const id = z.string().trim().min(1).max(1024);
 const folder = z.string().max(8192).refine(value => isAbsolute(value) && !value.includes("\0"), "Expected an absolute folder path");
 export const project = z.object({ project_id: id });
+export const topicDelete = project.extend({ topic_id: z.string().trim().min(1).max(128) }).strict();
 export const conversationRead = project.extend({ conversation_id: id }).strict();
 export const bindings = project.extend({ workspace_ids: z.array(id), folder_paths: z.array(folder) }).strict();
 export const session = z.object({

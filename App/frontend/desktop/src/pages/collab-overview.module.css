@@ -421,6 +421,22 @@
 
 .detail { display: grid; gap: 0; overflow-wrap: anywhere; }
 .hero { padding: 8px 0 22px; }
+.heroHead { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.heroHead h2 { flex: 1; min-width: 0; }
+.hero .deleteTopic {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  margin-top: 4px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: var(--ov-ink-3);
+  font-size: 13px;
+  line-height: 1;
+  transition: color 150ms, background 150ms;
+}
+.hero .deleteTopic:hover { color: var(--ov-ember); background: color-mix(in srgb, var(--ov-ember) 10%, transparent); }
 .hero h2 {
   font-size: 27px;
   font-weight: 800;

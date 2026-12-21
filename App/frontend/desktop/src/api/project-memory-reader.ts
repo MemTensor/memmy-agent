@@ -108,6 +108,10 @@ export function createProjectMemoryReader(config: RuntimeConfig, projectId: stri
       if (result.project_id !== projectId || result.id !== id) throw new Error("Topic mismatch");
       return result;
     },
+    async removeTopic(id: string) {
+      return requestJson({ config, schema: z.object({ ok: z.literal(true) }), init: { method: "DELETE" },
+        path: `/api/project-memory/topics/${encodeURIComponent(id)}?${params}` });
+    },
     async messages(conversationId: string, signal: AbortSignal) {
       const result = await requestJson({ config, schema: sourceMessages, init: { signal },
         path: "/api/project-memory/get/message", body: { project_id: projectId, conversation_id: conversationId } });

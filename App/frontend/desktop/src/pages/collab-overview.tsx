@@ -1,14 +1,15 @@
 import type { RuntimeConfig } from "@memmy/local-api-contracts";
-import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Repeat2 } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Repeat2, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createProjectMemoryReader, MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryExperience, type MemorySource, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
 import { boardCache, lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
 import { removeCollabProject } from "../app/collab-projects-store.js";
 import { Button } from "../components/button.js";
+import { ConfirmDialog } from "../components/confirm-dialog.js";
 import { useTranslation } from "../i18n/use-translation.js";
 import { memberColor } from "./collab-member-color.js";
 import { CollabSourceConversation, CollabSourceReader, firstQuestion, isToolOutput, type SourceReference } from "./collab-source-conversation.js";
-import { activityDay, activityDays, newestFirst, overviewActivity, readOverviewCache, readPreview, refreshOverview, type ActivityKind, type OverviewResult } from "./collab-overview-data.js";
+import { activityDay, activityDays, newestFirst, overviewActivity, readOverviewCache, readPreview, refreshOverview, removeOverviewTopic, type ActivityKind, type OverviewResult } from "./collab-overview-data.js";
 import { InlineText, parseSteps, proseParagraphs } from "./collab-overview-prose.js";
 import styles from "./collab-overview.module.css";
 import boardStyles from "./collab-page.module.css";
@@ -89,6 +90,11 @@ function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: 
   const loaded = current?.data ?? readOverviewCache(cache);
   const preview = useMemo(() => loaded ? undefined : readPreview(cache, windowDays), [cache, windowDays, loaded]);
   const result = { data: loaded ?? preview, failed: current?.failed, retry: () => retry((n) => n + 1) };
+  const forgetTopic = (topicId: string) => {
+    const data = removeOverviewTopic(cache, topicId);
+    setState((before) => before?.data ? { cache, data: data ?? { ...before.data,
+      total: Math.max(0, before.data.total - 1), topics: before.data.topics.filter((topic) => topic.id !== topicId) } } : before);
+  };
   useEffect(() => {
     if (!visible) return;
     let active = true;
@@ -152,20 +158,20 @@ function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: 
       window.removeEventListener("online", resume);
     };
   }, [cache, reader, projectId, windowDays, attempt, visible]);
-  return { calendar, loaded, preview, result };
+  return { calendar, loaded, preview, result, forgetTopic };
 }
 
 export function CollabOverview({ config, project, members, cache = boardCache("", project.id) }: {
   cache?: BoardCache;
   config: RuntimeConfig;
-  project: { id: string; createdAt: string | null };
+  project: { id: string; createdAt: string | null; role?: string };
   members: readonly Member[];
 }) {
   const { t } = useTranslation();
   const dates = useDates();
   const reader = useMemo(() => createProjectMemoryReader(config, project.id), [config, project.id]);
   const [view, setView] = useState<View>({ kind: "overview" });
-  const { calendar, loaded, preview, result } = useOverview(cache, reader, project.id, project.createdAt, view.kind === "overview");
+  const { calendar, loaded, preview, result, forgetTopic } = useOverview(cache, reader, project.id, project.createdAt, view.kind === "overview");
   const { createdDay, windowDays, days: defaultDays } = calendar;
   const activity = useMemo(() => preview?.activity ?? overviewActivity(loaded?.topics ?? [], windowDays), [loaded, preview, windowDays]);
   // Imported activity can predate the project; keep its original day without expanding an otherwise short calendar.
@@ -178,6 +184,11 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   const boardRef = useRef<HTMLDivElement>(null);
   const tipRef = useRef<HTMLDivElement>(null);
   const open = (id: string, from: "overview" | "all") => setView({ kind: "detail", id, from });
+  const canDelete = project.role === "owner";
+  const deleted = (id: string, from: "overview" | "all") => {
+    forgetTopic(id);
+    setView({ kind: from });
+  };
   const back = (kind: "overview" | "all") => <button className={styles.back} type="button" onClick={() => setView({ kind })}>
     <ArrowLeft size={14} />{t(kind === "all" ? "collab.overview.all" : "collab.tab.overview")}</button>;
 
@@ -201,8 +212,8 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
     <AllTopics reader={reader} page={allPage} setPage={setAllPage} roster={roster} onOpen={(id) => open(id, "all")} />
   </div>;
   if (view.kind === "detail") return <div className={styles.overview}>{back(view.from)}
-    <TopicDetail key={view.id} id={view.id} reader={reader} roster={roster}
-      initialTopic={loaded?.topics.find((topic) => topic.id === view.id)} />
+    <TopicDetail key={view.id} id={view.id} reader={reader} roster={roster} canDelete={canDelete}
+      initialTopic={loaded?.topics.find((topic) => topic.id === view.id)} onDeleted={() => deleted(view.id, view.from)} />
   </div>;
 
   if (result.data && !result.data.unbound && !result.data.partial && result.data.total === 0) {
@@ -408,11 +419,15 @@ type SourceSelection = { trigger: HTMLButtonElement } & (
   }
 );
 
-function TopicDetail({ id, reader, roster, initialTopic }: {
+function TopicDetail({ id, reader, roster, initialTopic, canDelete, onDeleted }: {
   id: string; reader: ProjectMemoryReader; roster: Members; initialTopic?: MemoryTopic;
+  canDelete: boolean; onDeleted: () => void;
 }) {
   const { t } = useTranslation();
   const dates = useDates();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [selectedSource, setSelectedSource] = useState<SourceSelection | null>(null);
   const [entriesPanel, setEntriesPanel] = useState<EntryKind | null>(null);
   const [descriptionOpen, setDescriptionOpen] = useState(false);
@@ -578,9 +593,48 @@ function TopicDetail({ id, reader, roster, initialTopic }: {
   const entriesOf = (kind: EntryKind) => kind === "decision" ? topic.decisions : kind === "experience" ? topic.experiences : topic.timeline;
   const renderEntry = (kind: EntryKind, entry: MemoryEntry) => kind === "decision" ? decision(entry as MemoryTopic["decisions"][number])
     : kind === "experience" ? experience(entry as MemoryExperience) : timeline(entry);
+  const remove = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    const codeOf = (value: unknown) => typeof value === "object" && value !== null && "code" in value
+      ? (value as { code?: unknown }).code : undefined;
+    try {
+      await reader.removeTopic(id);
+      setConfirmDelete(false);
+      onDeleted();
+    } catch (error) {
+      const code = codeOf(error);
+      if (code === "not_found") {
+        // A 404 can also mean the gateway does not expose the endpoint yet, so confirm the topic is really gone.
+        let gone = false;
+        try {
+          await reader.detail(id, new AbortController().signal);
+        } catch (verify) {
+          gone = codeOf(verify) === "not_found";
+        }
+        if (gone) {
+          setConfirmDelete(false);
+          onDeleted();
+          return;
+        }
+      }
+      setDeleteError(code === "forbidden" ? t("collab.overview.deleteForbidden")
+        : code === "conflict" ? t("collab.overview.deleteBusy")
+        : t("collab.overview.deleteFailed"));
+    } finally {
+      setDeleting(false);
+    }
+  };
   return <article className={styles.detail}>
     <header className={styles.hero}>
-      <h2>{topic.topic_name}</h2>
+      <div className={styles.heroHead}>
+        <h2>{topic.topic_name}</h2>
+        {canDelete ? <button type="button" className={styles.deleteTopic}
+          onClick={() => { setDeleteError(null); setConfirmDelete(true); }}>
+          <Trash2 size={14} aria-hidden="true" />{t("collab.overview.deleteTopic")}
+        </button> : null}
+      </div>
       {topic.topic_summary ? <p className={styles.lede}>{topic.topic_summary}</p> : null}
       {contributors.length ? <div className={styles.contributors}><Avatars members={contributors.slice(0, 8)} small />
         <span>{contributors.map((member) => member.name).join(" · ")}</span></div> : null}
@@ -639,6 +693,24 @@ function TopicDetail({ id, reader, roster, initialTopic }: {
         return quote ? <div className={styles.evidence} key={`${source.message_id ?? "excerpt"}:${index}`}><blockquote>{quote}</blockquote></div> : null;
       })}
     </CollabSourceReader> : null}
+    <ConfirmDialog
+      open={confirmDelete}
+      title={t("collab.overview.deleteTitle")}
+      message={t("collab.overview.deleteMessage", {
+        name: topic.topic_name,
+        decisions: String(topic.decisions.length),
+        experiences: String(topic.experiences.length),
+        timeline: String(topic.timeline.length)
+      })}
+      cancelLabel={t("collab.cancel")}
+      confirmLabel={deleting ? t("collab.overview.deleting") : t("collab.overview.deleteTopic")}
+      confirmVariant="danger"
+      confirmDisabled={deleting}
+      icon={null}
+      error={deleteError ?? undefined}
+      onCancel={() => { if (!deleting) { setConfirmDelete(false); setDeleteError(null); } }}
+      onConfirm={() => void remove()}
+    />
   </article>;
 }
 

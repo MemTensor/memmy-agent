@@ -383,6 +383,23 @@ it("reads a topic page and direct details forwarded by the authorized gateway", 
   await expect(svc.item(svc.account(), "A", topic.id)).rejects.toThrow();
 });
 
+it("deletes one topic through the owner-only gateway endpoint", async () => {
+  gateway.mockResolvedValueOnce({ success: true });
+  const remove = () => app.inject({ method: "DELETE", url: "/api/project-memory/topics/topic_1?project_id=A",
+    headers: { "x-memmy-local-token": "local" } });
+  const result = await remove();
+  expect(result.statusCode).toBe(200);
+  expect(result.json()).toEqual({ ok: true });
+  expect(gateway.mock.lastCall?.slice(1)).toEqual(["POST", "topics/delete", { project_id: "A", topic_id: "topic_1" }]);
+  gateway.mockRejectedValueOnce(Object.assign(new Error("只有项目创建者可以删除项目事项"), { code: "forbidden" }));
+  expect((await remove()).statusCode).toBe(403);
+  gateway.mockRejectedValueOnce(Object.assign(new Error("missing"), { code: "not_found" }));
+  expect((await remove()).statusCode).toBe(404);
+  expect((await app.inject({ method: "DELETE", url: "/api/project-memory/topics/topic_1",
+    headers: { "x-memmy-local-token": "local" } })).statusCode).toBe(400);
+  expect((await app.inject({ method: "DELETE", url: "/api/project-memory/topics/topic_1?project_id=A" })).statusCode).toBe(401);
+});
+
 it("reads exact IDs from the bound workspace without creating a session or widening the existing turn scope", async () => {
   bind("A");
   bind("B", ["/other"]);

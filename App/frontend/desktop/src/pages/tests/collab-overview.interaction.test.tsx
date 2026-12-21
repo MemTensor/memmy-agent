@@ -696,4 +696,110 @@ describe("the project overview", () => {
     expect(host.textContent).toBe(emptyOverview);
     expect(host.querySelector("h2, button, svg")).toBeNull();
   });
+
+  it("lets the project creator delete a topic after confirmation and clears it from the overview", async () => {
+    const topic = makeTopic();
+    let removed = false;
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === "DELETE") {
+        expect(url.pathname).toBe("/api/project-memory/topics/topic_1");
+        expect(url.searchParams.get("project_id")).toBe(project.id);
+        removed = true;
+        return Response.json({ ok: true });
+      }
+      if (removed) return Response.json({ topics: [], total: 0 });
+      return url.pathname.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render({ ...project, role: "owner" });
+    await click(topic.topic_name);
+    await click("删除事项");
+    const dialog = host.querySelector("[role='dialog']")!;
+    expect(dialog.textContent).toContain("删除这个事项？");
+    expect(dialog.textContent).toContain("删除「发布流程」后");
+    expect(dialog.textContent).toContain("1 条决策");
+    expect(dialog.textContent).toContain("0 条经验");
+    expect(dialog.textContent).toContain("2 条演变轨迹");
+    expect(dialog.textContent).toContain("原始会话不受影响");
+    const confirm = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "删除事项")!;
+    await act(async () => {
+      confirm.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(removed).toBe(true);
+    expect(host.querySelector("[role='dialog']")).toBeNull();
+    expect(host.textContent).toBe(emptyOverview);
+    expect(fetcher.mock.calls.some(([input, init]) => init?.method === "DELETE" && String(input).includes("/topics/topic_1"))).toBe(true);
+  });
+
+  it("hides topic deletion from members and admins and keeps the dialog open on failure", async () => {
+    const topic = makeTopic();
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (init?.method === "DELETE") {
+        return Response.json({ error: { code: "forbidden", message: "只有项目创建者可以删除项目事项" } }, { status: 403 });
+      }
+      return new URL(String(input)).pathname.endsWith("/topic_1")
+        ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    for (const role of ["member", "admin"]) {
+      await act(async () => root.render(<I18nProvider language="zh-CN"><CollabOverview
+        config={config} cache={boardCache("", project.id)} project={{ ...project, role }}
+        members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
+      await click(topic.topic_name);
+      expect(host.textContent).toContain(topic.topic_name);
+      expect([...host.querySelectorAll("button")].some((button) => button.textContent?.includes("删除事项"))).toBe(false);
+      await click("概览");
+    }
+    await act(async () => root.render(<I18nProvider language="zh-CN"><CollabOverview
+      config={config} cache={boardCache("", project.id)} project={{ ...project, role: "owner" }}
+      members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
+    await click(topic.topic_name);
+    await click("删除事项");
+    const dialog = host.querySelector("[role='dialog']")!;
+    const confirm = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "删除事项")!;
+    await act(async () => {
+      confirm.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(host.querySelector("[role='dialog']")?.textContent).toContain("只有项目创建者可以删除事项。");
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(1);
+  });
+
+  it("does not treat a missing delete endpoint as a deleted topic, and accepts a confirmed removal", async () => {
+    const topic = makeTopic();
+    let endpointMissing = true;
+    let removedByOther = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === "DELETE") {
+        return Response.json({ error: { code: "not_found", message: "Route not found" } }, { status: 404 });
+      }
+      if (url.pathname !== "/api/project-memory/topics" && url.pathname.endsWith("/topic_1")) {
+        if (removedByOther) return Response.json({ error: { code: "not_found", message: "项目记忆不存在或不可见" } }, { status: 404 });
+        return Response.json(topic);
+      }
+      return Response.json({ topics: endpointMissing ? [topic] : [], total: endpointMissing ? 1 : 0 });
+    });
+    await render({ ...project, role: "owner" });
+    await click(topic.topic_name);
+    await click("删除事项");
+    let dialog = host.querySelector("[role='dialog']")!;
+    let confirm = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "删除事项")!;
+    await act(async () => {
+      confirm.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(host.querySelector("[role='dialog']")?.textContent).toContain("删除失败，请稍后重试。");
+    expect(host.textContent).toContain(topic.topic_name);
+    endpointMissing = false;
+    removedByOther = true;
+    dialog = host.querySelector("[role='dialog']")!;
+    confirm = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "删除事项")!;
+    await act(async () => {
+      confirm.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(host.querySelector("[role='dialog']")).toBeNull();
+    expect(host.textContent).toBe(emptyOverview);
+  });
 });

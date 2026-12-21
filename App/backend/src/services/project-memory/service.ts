@@ -495,6 +495,11 @@ export class ProjectMemoryService {
     return data;
   }
 
+  async deleteTopic(a: Account, input: { project_id: string; topic_id: string }) {
+    await this.request(a, "topics/delete", input);
+    return { ok: true as const };
+  }
+
   async readWorkspaceItem(a: Account, s: WorkspaceRead) {
     const session = s.conversation_id ? { source: s.source, conversation_id: s.conversation_id } : undefined;
     if (session && s.turn_id) {

@@ -34,6 +34,15 @@ export function clearOverviewCache() {
   overviews = new WeakMap();
 }
 
+/** Drops one topic locally after it was deleted; the next refresh reads the server list again. */
+export function removeOverviewTopic(cache: BoardCache, topicId: string) {
+  const data = overviews.get(cache)?.data;
+  overviews.delete(cache);
+  cache.write("overview", undefined);
+  return data ? { ...data, total: Math.max(0, data.total - 1),
+    topics: data.topics.filter((topic) => topic.id !== topicId) } : undefined;
+}
+
 export function readOverviewCache(cache: BoardCache) {
   return overviews.get(cache)?.data;
 }
