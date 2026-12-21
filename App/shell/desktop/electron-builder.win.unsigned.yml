@@ -57,6 +57,12 @@ asarUnpack:
   - "dist/runtime/memmy-agent/node_modules/@memmy/migrations/**"
   - "dist/renderer/**"
 
+# Keep the host and the cached ONNX binding on the same release CRT.
+extraFiles:
+  - from: dist/runtime/memory/node_modules/onnxruntime-node/bin/napi-v3/win32/x64
+    to: .
+    filter: [msvcp140.dll, msvcp140_1.dll, vcruntime140.dll, vcruntime140_1.dll]
+
 extraResources:
   # Koffi searches resources/koffi/<platform>_<arch> outside app.asar.
   - from: dist/runtime/windows-power/node_modules/@koromix/koffi-win32-x64/win32_x64

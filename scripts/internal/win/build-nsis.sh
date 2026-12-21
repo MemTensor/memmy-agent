@@ -1005,6 +1005,7 @@ mkdir -p "$RUNTIME_AGENT_SOURCE_CORE_DIR"
 cp "$AGENT_SOURCE_CORE_DIR/package.json" "$RUNTIME_AGENT_SOURCE_CORE_DIR/package.json"
 cp -R "$AGENT_SOURCE_CORE_DIR/dist" "$RUNTIME_AGENT_SOURCE_CORE_DIR/dist"
 package_step_start "Verify Windows x64 Memory runtime artifacts"
+node "$ROOT_DIR/scripts/internal/win/windows-crt.mjs" stage "$(to_node_readable_path "$RUNTIME_DIR/memory")"
 verify_windows_memory_workspace_artifacts
 verify_windows_native_module
 verify_windows_better_sqlite3_runtime "$RUNTIME_DIR/memory"
@@ -1184,6 +1185,12 @@ fi
 run_electron_builder_with_signing_recovery "$@"
 package_step_start "Verify packaged Windows app artifacts"
 verify_packaged_windows_unpacked_artifacts
+node "$ROOT_DIR/scripts/internal/win/windows-crt.mjs" verify \
+  "$(to_node_readable_path "$RUNTIME_DIR/memory")" "$(to_node_readable_path "$UNPACKED_DIR")"
+if [ "$PACKAGE_HOST_PLATFORM" = "win32" ]; then
+  ELECTRON_RUN_AS_NODE=1 "$UNPACKED_DIR/Memmy.exe" \
+    "$(to_node_readable_path "$ROOT_DIR/scripts/internal/win/smoke-local-embedding.cjs")" "$EMBEDDING_MODEL_ID"
+fi
 node "$ROOT_DIR/scripts/internal/win/verify-desktop-sqlite-vec.mjs" packaged \
   "$(to_node_readable_path "$ROOT_DIR/App/backend/package.json")" \
   "$(to_node_readable_path "$UNPACKED_DIR/resources/app.asar")" \
