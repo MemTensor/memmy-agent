@@ -307,19 +307,37 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   </div>;
 }
 
+const byUpdateTime = (left: MemoryTopicPreview, right: MemoryTopicPreview) =>
+  (Date.parse(right.update_time) || 0) - (Date.parse(left.update_time) || 0);
+
 function AllTopics({ reader, page, setPage, roster, onOpen }: {
   reader: ProjectMemoryReader; page: number; setPage: (page: number) => void; roster: Members; onOpen: (id: string) => void;
 }) {
   const { t } = useTranslation();
   const dates = useDates();
-  const read = useMemo(() => (signal: AbortSignal) => reader.list(page, signal), [reader, page]);
+  // The cloud lists topics in storage order, so read every page before sorting by last update.
+  const read = useMemo(() => async (signal: AbortSignal) => {
+    const topics: MemoryTopicPreview[] = [];
+    let total = 0;
+    for (let current = 1; ; current++) {
+      const result = await reader.list(current, signal);
+      if (result.space_bound === false) return { spaceBound: false, topics: [], total: 0 };
+      topics.push(...result.topics);
+      total = result.total;
+      if (!result.topics.length || current * MEMORY_TOPIC_PAGE_SIZE >= total) break;
+    }
+    return { spaceBound: true, topics: [...topics].sort(byUpdateTime), total: Math.max(total, topics.length) };
+  }, [reader]);
   const result = useRead(read);
+  const topics = result.data?.topics ?? [];
+  const pages = Math.max(1, Math.ceil(topics.length / MEMORY_TOPIC_PAGE_SIZE));
+  const visible = topics.slice((page - 1) * MEMORY_TOPIC_PAGE_SIZE, page * MEMORY_TOPIC_PAGE_SIZE);
   return <section>
     <div className={styles.cardHead}><h3>{t("collab.overview.all")}</h3></div>
-    {!result.data ? <LoadState failed={result.failed} retry={result.retry} /> : result.data.space_bound === false
+    {!result.data ? <LoadState failed={result.failed} retry={result.retry} /> : !result.data.spaceBound
       ? <div className={styles.empty}><strong>{t("collab.overview.unboundTitle")}</strong>{t("collab.overview.unbound")}</div>
       : <>
-      <div className={styles.items}>{result.data.topics.map((topic, i) => {
+      <div className={styles.items}>{visible.map((topic, i) => {
         const latest = [...(topic.timeline ?? [])].sort(newestFirst)[0];
         const featured = page === 1 && i === 0;
         return <button type="button" key={topic.id} className={styles.topicCard} data-featured={featured || undefined} onClick={() => onOpen(topic.id)}>
@@ -331,10 +349,10 @@ function AllTopics({ reader, page, setPage, roster, onOpen }: {
             <time dateTime={topic.update_time}>{dateLabel(dates.day, topic.update_time)}</time></span>
         </button>;
       })}</div>
-      {!result.data.topics.length ? <p className={styles.quiet}>{t("collab.overview.emptyTitle")}</p> : null}
-      {page > 1 || result.data.total > MEMORY_TOPIC_PAGE_SIZE ? <div className={styles.pagination}>
+      {!topics.length ? <p className={styles.quiet}>{t("collab.overview.emptyTitle")}</p> : null}
+      {pages > 1 ? <div className={styles.pagination}>
         <Button size="sm" variant="ghost" disabled={page <= 1} onClick={() => setPage(page - 1)}>{t("collab.overview.previous")}</Button>
-        <Button size="sm" variant="ghost" disabled={page * MEMORY_TOPIC_PAGE_SIZE >= result.data.total} onClick={() => setPage(page + 1)}>{t("collab.overview.next")}</Button>
+        <Button size="sm" variant="ghost" disabled={page >= pages} onClick={() => setPage(page + 1)}>{t("collab.overview.next")}</Button>
       </div> : null}
     </>}
   </section>;
@@ -398,6 +416,14 @@ function TopicDetail({ id, reader, roster, initialTopic }: {
   const [selectedSource, setSelectedSource] = useState<SourceSelection | null>(null);
   const [entriesPanel, setEntriesPanel] = useState<EntryKind | null>(null);
   const [descriptionOpen, setDescriptionOpen] = useState(false);
+  // Experience cards keep the problem, approach and pitfall visible; the rest unfolds on demand.
+  const [openDetails, setOpenDetails] = useState<Set<string>>(() => new Set());
+  const [openSteps, setOpenSteps] = useState<Set<string>>(() => new Set());
+  const toggleKey = (setter: typeof setOpenDetails, key: string) => setter((before) => {
+    const next = new Set(before);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
   const entriesTrigger = useRef<HTMLButtonElement | null>(null);
   const read = useMemo(() => (signal: AbortSignal) => initialTopic ? Promise.resolve(initialTopic) : reader.detail(id, signal), [reader, id, initialTopic]);
   const result = useRead(read);
@@ -478,43 +504,62 @@ function TopicDetail({ id, reader, roster, initialTopic }: {
       </details> : null}
     </div>;
   };
+  const STEP_PREVIEW = 3;
   const experience = (entry: MemoryExperience) => {
+    const key = entry.id || entry.content;
     const card = entry.card;
     const task = card?.task || entry.task_intent.trim();
     // A card sometimes writes a whole summary into task; only a short one reads as a heading.
     const title = task && task.length <= 48 && !/[。！？\n]/u.test(task) ? task : "";
     const steps = card?.method ? parseSteps(card.method) : null;
-    const facts: ReactNode[] = [];
-    const fact = (key: string, label: string, content: ReactNode) => facts.push(
-      <div className={styles.fact} data-fact={key} key={key}><dt>{label}</dt><dd>{content}</dd></div>);
-    if (task && !title) fact("task", t("collab.overview.expTask"), <InlineText text={task} />);
+    const stepsOpen = openSteps.has(key);
+    const shownSteps = steps && !stepsOpen ? steps.slice(0, STEP_PREVIEW) : steps;
+    const primary: ReactNode[] = [];
+    const detail: ReactNode[] = [];
+    const fact = (list: ReactNode[], id: string, label: string, content: ReactNode) => list.push(
+      <div className={styles.fact} data-fact={id} key={id}><dt>{label}</dt><dd>{content}</dd></div>);
+    if (task && !title) fact(primary, "task", t("collab.overview.expTask"), <InlineText text={task} />);
     if (card) {
-      if (card.problem) fact("problem", t("collab.overview.expProblem"), <InlineText text={card.problem} />);
-      if (card.conditions) fact("conditions", t("collab.overview.expConditions"), <InlineText text={card.conditions} />);
-      if (card.method) fact("method", t("collab.overview.expMethod"), steps
-        ? <ol className={styles.steps}>{steps.map((step, i) => <li key={i}><span><InlineText text={step} /></span></li>)}</ol>
-        : <InlineText text={card.method} />);
-      if (card.failed) fact("failed", t("collab.overview.pitfall"),
+      if (card.problem) fact(primary, "problem", t("collab.overview.expProblem"), <InlineText text={card.problem} />);
+      if (card.method) fact(primary, "method", t("collab.overview.expMethod"), steps ? <>
+        <ol className={styles.steps}>{shownSteps!.map((step, i) => <li key={i}><span><InlineText text={step} /></span></li>)}</ol>
+        {steps.length > STEP_PREVIEW ? <button type="button" className={styles.expMore} aria-expanded={stepsOpen}
+          onClick={() => toggleKey(setOpenSteps, key)}>
+          {t(stepsOpen ? "collab.overview.lessSteps" : "collab.overview.moreSteps", { count: steps.length - STEP_PREVIEW })}
+          <ChevronDown size={12} aria-hidden="true" />
+        </button> : null}
+      </> : <InlineText text={card.method} />);
+      if (card.failed) fact(primary, "failed", t("collab.overview.pitfall"),
         <span className={styles.expFailed}><InlineText text={card.failed} /></span>);
-      if (card.why) fact("why", t("collab.overview.expWhy"), <InlineText text={card.why} />);
-      if (card.validation) fact("validation", t("collab.overview.expValidation"), <InlineText text={card.validation} />);
-      if (card.anchors.length) fact("anchors", t("collab.overview.expFiles"), <span className={styles.anchors}>
+      if (card.conditions) fact(detail, "conditions", t("collab.overview.expConditions"), <InlineText text={card.conditions} />);
+      if (card.why) fact(detail, "why", t("collab.overview.expWhy"), <InlineText text={card.why} />);
+      if (card.validation) fact(detail, "validation", t("collab.overview.expValidation"), <InlineText text={card.validation} />);
+      if (card.anchors.length) fact(detail, "anchors", t("collab.overview.expFiles"), <span className={styles.anchors}>
         {card.anchors.map((anchor, i) => <code key={`${anchor}:${i}`}>{anchor}</code>)}</span>);
     }
+    const detailsOpen = openDetails.has(key);
     // Older records have no card: the cloud writes the pitfall note behind this marker inside the text.
     const pitfall = entry.content.search(/踩坑：/u);
     const fallback = pitfall < 0 ? <p><InlineText text={entry.content} /></p> : <>
       <p><InlineText text={entry.content.slice(0, pitfall).trim()} /></p>
       <span className={styles.expFailed}><b>{t("collab.overview.pitfall")}</b><InlineText text={entry.content.slice(pitfall + 3).trim()} /></span>
     </>;
-    return <div className={styles.expCard} key={entry.id || entry.content}>
+    return <div className={styles.expCard} key={key} data-detail-open={detailsOpen || undefined}>
       {title ? <div className={styles.expHead}>
         <h4><InlineText text={title} /></h4>
         {entry.exp_status === "verified" ? <span className={styles.expBadge} data-status="verified">{t("collab.overview.verified")}</span>
           : entry.exp_status === "failed_attempt" ? <span className={styles.expBadge} data-status="failed">{t("collab.overview.failedAttempt")}</span> : null}
       </div> : null}
-      {facts.length ? <dl className={styles.facts}>{facts}</dl> : <div className={styles.expText}>{fallback}</div>}
-      <span className={styles.dMeta}><span>{meta(entry)}</span>{entrySourceButton(entry)}</span>
+      {primary.length ? <dl className={styles.facts}>{primary}</dl> : null}
+      {!primary.length && !detail.length ? <div className={styles.expText}>{fallback}</div> : null}
+      {detail.length && detailsOpen ? <dl className={`${styles.facts} ${styles.expDetail}`}>{detail}</dl> : null}
+      <span className={styles.dMeta}><span>{meta(entry)}</span>{entrySourceButton(entry)}
+        {detail.length ? <button type="button" className={styles.expMore} aria-expanded={detailsOpen}
+          onClick={() => toggleKey(setOpenDetails, key)}>
+          {t(detailsOpen ? "collab.overview.lessDetail" : "collab.overview.moreDetail")}
+          <ChevronDown size={12} aria-hidden="true" />
+        </button> : null}
+      </span>
     </div>;
   };
   const timeline = (entry: MemoryEntry) => {

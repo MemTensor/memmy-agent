@@ -258,7 +258,7 @@ describe("the project overview", () => {
     expect(boardCache("member", project.id).read("overview", (raw) => raw)).toBeUndefined();
   });
 
-  it("loads the overview, paginates topics, and reads messages for titled sources", async () => {
+  it("loads the overview and reads messages for titled sources", async () => {
     const first = makeTopic();
     const second = { ...first, id: "older", topic_name: "早期系统方案" };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -277,8 +277,7 @@ describe("the project overview", () => {
       expect(url.searchParams.get("project_id")).toBe(project.id);
       if (url.pathname.endsWith("/older")) return Response.json(second);
       if (url.pathname.endsWith("/topic_1")) return Response.json(first);
-      return Response.json({ topics: url.searchParams.get("page") === "2" ? [second] : [first,
-        { ...second, update_time: "2026-09-02T10:00:00Z" }], total: 21 });
+      return Response.json({ topics: [first, { ...second, update_time: "2026-09-02T10:00:00Z" }], total: 2 });
     });
     await render();
     expect(host.textContent).toContain("最近动态");
@@ -286,8 +285,7 @@ describe("the project overview", () => {
     const headings = [...host.querySelectorAll("h3")].map((heading) => heading.textContent);
     expect(headings).toContain("主要事项");
     expect(headings).toContain("最近动态");
-    await click("全部 21 个事项");
-    await click("下一页");
+    await click("全部 2 个事项");
     await click("早期系统方案");
     expect(host.querySelector("details summary")?.textContent).toContain("修改过 1 次");
     expect(host.textContent).toContain("验证流程已上线。");
@@ -486,6 +484,32 @@ describe("the project overview", () => {
     expect(host.textContent).not.toContain("不需要这两个配置啊");
   });
 
+  it("sorts all topics by last update across pages and pages the sorted list locally", async () => {
+    const base = makeTopic();
+    // The cloud returns storage order: the newest topic arrives last on the second page.
+    const scrambled = Array.from({ length: 25 }, (_, i) => ({
+      ...base, id: `topic_${i}`, topic_name: `事项 ${i}`,
+      update_time: new Date(Date.now() - (25 - i) * 3_600_000).toISOString()
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes("/topics/")) return Response.json(base);
+      const page = Number(url.searchParams.get("page"));
+      return Response.json({ topics: scrambled.slice((page - 1) * 20, page * 20), total: 25 });
+    });
+    await render();
+    await click("全部 25 个事项");
+
+    const names = (host: HTMLElement) => [...host.querySelectorAll("[class*=topicCard]")].map((card) => card.querySelector("strong")?.textContent);
+    expect(names(host)[0]).toBe("事项 24");
+    expect(names(host)[1]).toBe("事项 23");
+    expect(names(host)).toHaveLength(20);
+    expect(host.querySelector("[class*=topicCard] [class*=eyebrow]")?.parentElement?.textContent).toContain("事项 24");
+    await click("下一页");
+    expect(names(host)).toEqual(["事项 4", "事项 3", "事项 2", "事项 1", "事项 0"]);
+    expect(host.querySelector("[class*=eyebrow]")).toBeNull();
+  });
+
   it("renders structured experience cards, keeping steps and inline code together and falling back without a card", async () => {
     const topic = makeTopic();
     topic.experiences = [
@@ -507,18 +531,47 @@ describe("the project overview", () => {
 
     expect(host.textContent).toContain("修复 Nuxt UI 分页组件无响应");
     expect(host.textContent).toContain("已验证");
+    // Only the problem, approach and pitfall show by default; the rest waits behind "more details".
     expect([...host.querySelectorAll("[data-fact]")].map((node) => node.getAttribute("data-fact")))
-      .toEqual(["problem", "conditions", "method", "failed", "why", "validation", "anchors"]);
+      .toEqual(["problem", "method", "failed"]);
+    expect(host.textContent).not.toContain("使用 UPagination 时");
     expect(host.textContent).toContain("绑定 :model-value 时仅高亮不请求");
     expect(host.textContent).not.toContain("`");
     const steps = [...host.querySelectorAll("[class*=steps] li")];
     expect(steps.map((node) => node.textContent)).toEqual(["检查属性名。", "将 :page 传给组件。"]);
     expect(steps[1]!.querySelector("span code")?.textContent).toBe(":page");
-    expect(host.querySelector('[data-fact="anchors"] code')?.textContent).toBe("nuxt.config.ts");
     expect(host.querySelector('[data-fact="failed"]')?.textContent).toContain("监听错误事件");
+    await click("更多细节");
+    expect([...host.querySelectorAll("[data-fact]")].map((node) => node.getAttribute("data-fact")))
+      .toEqual(["problem", "method", "failed", "conditions", "why", "validation", "anchors"]);
+    expect(host.textContent).toContain("使用 UPagination 时");
+    expect(host.querySelector('[data-fact="anchors"] code')?.textContent).toBe("nuxt.config.ts");
+    await click("收起细节");
+    expect(host.textContent).not.toContain("使用 UPagination 时");
     // Entries written before cards existed keep their raw text, with the pitfall note split out.
     expect(host.textContent).toContain("旧记录经验");
     expect(host.textContent).toContain("忽略了转义");
+  });
+
+  it("folds long step lists behind a count and unfolds them in place", async () => {
+    const topic = makeTopic();
+    topic.experiences = [{ ...entry("e3", "长步骤经验", timestamp(new Date(), 12)), task_intent: "",
+      exp_status: "verified",
+      card: { task: "整理长步骤经验", problem: "步骤超过三条时卡片过长", method: "1. 第一步。\n2. 第二步。\n3. 第三步。\n4. 第四步。\n5. 第五步。" } }];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+
+    expect([...host.querySelectorAll("[class*=steps] li")].map((node) => node.textContent))
+      .toEqual(["第一步。", "第二步。", "第三步。"]);
+    const toggle = [...host.querySelectorAll("button")].find((button) => button.textContent === "展开其余 2 步")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => toggle.click());
+    expect([...host.querySelectorAll("[class*=steps] li")]).toHaveLength(5);
+    expect(host.textContent).toContain("收起步骤");
   });
 
   it("collapses a long description, then splits it into paragraphs with inline code", async () => {
