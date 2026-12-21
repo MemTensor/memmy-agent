@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
+import { createCodexSourceAdapter } from "@memmy/agent-source-readers/adapters/codex/adapter";
 import { createSourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
 import type { ConversationMessage, SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { cleanQuestion, createLocalSessionReader, isInternalUserMessage } from "../local-session-reader.js";
@@ -233,6 +234,35 @@ describe("local session reader", () => {
     expect(scanned).toEqual([100]);
   });
 
+  it("keeps Codex completion metadata for linked turns without displaying system messages", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "memmy-codex-turns-"));
+    try {
+      const conversationId = "c-linked";
+      const unfinished = [
+        { type: "turn_context", payload: { turn_id: "t-2" } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ text: "第二个问题" }] } },
+        { type: "response_item", payload: { type: "message", role: "assistant", content: [{ text: "正在处理" }] } }
+      ].map(row => JSON.stringify({ ...row, timestamp: "2026-10-01T08:01:00.000Z" })).join("\n");
+      await writeFile(join(directory, "rollout-c-linked.jsonl"), codexRollout(conversationId) + unfinished);
+      const reader = readerWith([createCodexSourceAdapter({ sessionsRoot: directory })]);
+      const input = { sourceId: "codex", conversationIds: [conversationId] };
+      const shared = await reader.readMany(input);
+      const linked = await reader.readMany({ ...input, projectMemory: true });
+      const turns = linked.sessions[0]!.turns;
+      expect(turns).toHaveLength(2);
+      expect(turns[0]!.projectMemory).toMatchObject({
+        id: "t-1",
+        messages: [{ role: "user", content: "存档里的问题" }, { role: "assistant", content: "存档里的回答" }]
+      });
+      expect(turns[1]!.projectMemory).toBeUndefined();
+      expect(turns.map(({ question, reply, steps, startedAt }) => ({ question, reply, steps, startedAt })))
+        .toEqual(shared.sessions[0]!.turns);
+      expect(turns[0]!.steps).toEqual([]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("decompresses an archived session and reads it like a plain one", async () => {
     const directory = await mkdtemp(join(tmpdir(), "memmy-archive-test-"));
     try {
@@ -268,6 +298,9 @@ describe("local session reader", () => {
       const batch = await reader.readMany({ sourceId: "codex", conversationIds: [conversationId] });
       expect(batch.unreadable).toEqual([]);
       expect(batch.sessions.map((item) => item.conversationId)).toEqual([conversationId]);
+      const linked = await reader.read({ sourceId: "codex", conversationId, projectMemory: true });
+      expect(linked.turns[0]?.projectMemory?.id).toBe("t-1");
+      expect(linked.turns[0]?.steps).toEqual([]);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -385,7 +418,7 @@ function message(
   };
 }
 
-/** A minimal Codex rollout: the archive tests need one question, one reply and a turn completion marker. */
+/** A minimal Codex rollout with one question, one reply and a turn completion marker. */
 function codexRollout(conversationId: string): string {
   const rows = [
     { type: "session_meta", timestamp: "2026-10-01T08:00:00.000Z", payload: { id: conversationId, cwd: "/repo" } },

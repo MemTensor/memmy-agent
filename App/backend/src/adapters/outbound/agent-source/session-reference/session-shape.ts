@@ -45,7 +45,9 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
   if (nativeTitle) {
     builder.nativeTitle = nativeTitle;
   }
-  if (message.role === "system") {
+  // Codex attaches the completed turn to a system event. Let it reach the
+  // existing turn reader only when a linked question is being captured.
+  if (message.role === "system" && (message.sourceId !== "codex" || !builder.memoryTarget)) {
     return;
   }
   if (message.role === "user") {
@@ -79,6 +81,8 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
       turn.projectMemory = nativeMemoryTurn(native);
     }
   }
+  // Completion events never appear in the shared reply or tool steps.
+  if (message.role === "system") return;
   if (message.role === "assistant") {
     const text = message.content.trim();
     if (text) {
