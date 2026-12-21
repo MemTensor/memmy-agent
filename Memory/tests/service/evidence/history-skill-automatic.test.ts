@@ -379,7 +379,11 @@ it("debounces human edits in a separate worker and advances the baseline only on
  const run=()=>service.runWorkerOnce(10);
  const base=()=>db.db.prepare("SELECT * FROM skill_display_baseline WHERE instance_id=?").get(id);
  const snapshot=base();
+ expect(start.memoryValue).not.toContain(draft.summary);
  save(start.memoryValue+"\nExtra note.");
+ expect(catalog.repos.memories.get(start.id)?.properties.internal_info.skill).toMatchObject({
+   procedure_json: {retrievalBlurb:draft.summary}
+ });
  expect(scheduled()).toHaveLength(1);
  expect(Date.parse(scheduled()[0]!)).toBeGreaterThan(Date.now()+55000);
  await run();expect(count).toBe(0);

@@ -1152,7 +1152,10 @@ async function routeRequest(
   const panelMemory=path.match(/^\/api\/v1\/panel\/memory\/([^/]+)$/u);
   if(method==="GET"&&panelMemory){
     requirePanelRead(principal);
-    return service.getPanelMemory(decodeURIComponent(panelMemory[1]!),ownerBoundRequest({namespace:principal.namespace,timeZone:principal.timeZone},principal),localPanel);
+    const id = decodeURIComponent(panelMemory[1]!);
+    const scope = localPanel && id.startsWith("skill-view:") ? panelEnvelope :
+      ownerBoundRequest({namespace:principal.namespace,timeZone:principal.timeZone},principal);
+    return service.getPanelMemory(id, scope, localPanel);
   }
 
   if (method === "GET" && path === "/api/v1/panel/analysis") {

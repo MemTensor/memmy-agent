@@ -1,5 +1,5 @@
 import { contentInstruction, displayInstruction, validPresentation, type Presentation } from "../../algorithm/skill-presentation.js";
-import { localizeGuide, savedSkillLanguage, generatedSkillTitle } from "../../algorithm/skill-display.js";
+import { guideHeading, localizeGuide, savedSkillLanguage, generatedSkillTitle } from "../../algorithm/skill-display.js";
 import { ModelExecutionInterruptedError } from "../../model/execution-continuity.js";
 import { isCreditModelError } from "../../model/http.js";
 import { revisionInputHash } from "./episode-revision.js";
@@ -2331,18 +2331,9 @@ function renderSkillInvocationGuide(input: {
   policy: PolicyMeta;
 }): string {
   const procedure = input.procedureJson;
-  const title = skillText(input.displayTitle || input.name);
-  const lines: string[] = [`# ${title}`, ""];
-  const retrievalBlurb = firstString(procedure.retrievalBlurb, procedure.retrieval_blurb);
-  if (retrievalBlurb) {
-    lines.push(retrievalBlurb, "");
-  }
-  const summary = firstString(procedure.summary);
-  if (summary) {
-    lines.push(summary, "");
-  }
-  const triggerContext = firstString(procedure.triggerContext, procedure.trigger_context);
-  lines.push("**When to use**", triggerContext || input.policy.trigger.trim() || "(derived from policy)", "");
+  const lines = guideHeading(input.displayTitle);
+  const triggerContext = firstString(procedure.triggerContext, procedure.trigger_context, input.policy.trigger);
+  if (triggerContext) lines.push("**When to use**", triggerContext, "");
 
   const preconditions = stringArray(procedure.preconditions);
   if (preconditions.length > 0) {

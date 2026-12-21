@@ -145,11 +145,17 @@ it("does not overwrite new display data when V1 finishes after V2, and reads onl
   finish({ ...bilingual, displayTitle: { ...bilingual.displayTitle, "zh-CN": "过期的旧标题" } });
   expect(await pending).toBe("stale");
   expect(displayFromRow(catalog.display(instance)!)).toEqual(bilingual);
-  expect(read(instance).body).toContain("Rewritten");
+  const detail = read(instance);
+  expect(detail.body).toBe(v2.content);
+  expect(detail.metadata.historyCount).toBe(1);
+  expect(detail.metadata).not.toHaveProperty("history");
+  expect(() => read(instance, "version:" + detail.id)).toThrow();
   const history = read(instance, "history");
   expect(history.body).toBe("");
   expect(history.metadata.history).toMatchObject([{ id: old }]);
-  expect(read(instance, "version:" + old).body).toContain("Original");
+  const original = read(instance, "version:" + old);
+  expect(original.metadata.versionId).toBe(old);
+  expect(original.body).toBe(v1.content);
   expect(service.panelItems({ layer: "Skill", q: "测试结果" }).total).toBe(1);
   expect(service.panelItems({ layer: "Skill", q: "rewritten version" }).total).toBe(0);
   scan([v2]);
@@ -483,4 +489,27 @@ it("lists verified recorded skills independently of the activation index; withdr
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it("keeps history scoped to the selected installation and removes unavailable versions from both projections", () => {
+  const { scan, list, db, read, completeJson } = setup();
+  const codex = skill("one", "report", "Original Codex report.");
+  const other = skill("two", "report", "Original Hermes report.");
+  const first = scan([codex]).skills[0]!.memoryId!;
+  const second = scan([other], "hermes").skills[0]!.memoryId!;
+  scan([skill("one", "report", "Updated Codex report.")]);
+  scan([skill("two", "report", "Updated Hermes report.")], "hermes");
+  const choices = list().items[0]!.metadata?.choices as { instance: string; source: string }[];
+  const id = choices.find((item) => item.source === "codex")!.instance;
+  const peer = choices.find((item) => item.source === "hermes")!.instance;
+  expect(read(id).metadata.historyCount).toBe(1);
+  expect(read(id, "version:" + first).body).toBe(codex.content);
+  expect(() => read(id, "version:" + second)).toThrow();
+  expect(() => read(peer, "version:" + first)).toThrow();
+  db.db.prepare("UPDATE memories SET deleted_at=updated_at WHERE id=?").run(first);
+  expect(read(id).metadata.historyCount).toBe(0);
+  expect(read(id, "history").metadata.history).toEqual([]);
+  expect(() => read(id, "version:" + first)).toThrow();
+  expect(read(peer, "version:" + second).body).toBe(other.content);
+  expect(completeJson).not.toHaveBeenCalled();
 });

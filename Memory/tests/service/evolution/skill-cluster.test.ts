@@ -176,7 +176,10 @@ describe("MemoryService / evolution / skill cluster", () => {
       expect(service.getSkill(card!.id)).toMatchObject({ name: "xlsx_python_transform" });
       const stored = repos.memories.get(card!.id)!;
       expect(stored.info.name).toBe("xlsx_python_transform");
-      expect(stored.memoryValue.split("\n")[0]).toBe("# 技能接入中");
+      expect(stored.memoryValue.split("\n")[0]).toBe("**适用场景**");
+      expect(stored.memoryValue).not.toContain(DIRECT_SKILL_JSON.retrieval_blurb);
+      expect(stored.memoryValue).not.toContain(summary);
+      expect(stored.properties.internal_info.skill).toMatchObject({ procedure_json: { retrievalBlurb: DIRECT_SKILL_JSON.retrieval_blurb } });
       expect(stored.memoryValue).toContain("**适用场景**");
     }
   );
@@ -231,7 +234,7 @@ describe("MemoryService / evolution / skill cluster", () => {
     };
     expect(properties.internal_info?.source).toBe(DIRECT_SKILL_SOURCE);
     expect(properties.internal_info?.evidence_anchor_ids).toEqual([complete.episodeId]);
-    expect(skill!.memory_value.split("\n")[0]).toBe("# Setting up skill");
+    expect(skill!.memory_value.split("\n")[0]).toBe("**When to use**");
     expect(skill!.memory_value).toContain("openpyxl");
     expect(calls.map((item) => item.operation)).toContain("skill.batch_evolve.crystallize");
     expect(calls.map((item) => item.operation)).toContain("skill.batch_evolve.meta");

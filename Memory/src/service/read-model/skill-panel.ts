@@ -11,7 +11,10 @@ import {
   type SkillCatalog
 } from "../../storage/skill-catalog.js";
 import { displayRuleVersion, externalDisplayRule, legacyLabel } from "../../algorithm/skill-presentation.js";
-import { importedSkillSourceState } from "../../storage/imported-skill.js";
+import type { PanelReadModel } from "./panel-read.js";
+import { readableGuide } from "../../algorithm/skill-display.js";
+import { RAW_SOURCE_SQL, EPISODE_SOURCE_SQL } from "../../storage/memory-relations.js";
+import { importedSkillSourceState, isImportedSkill } from "../../storage/imported-skill.js";
 import { skillCardOrder, skillSourceOrder } from "../../storage/skill-order.js";
 import { MemoryServiceError } from "../../utils/error.js";
 import { isRecord } from "../../utils/json.js";
@@ -152,6 +155,8 @@ function option(row: Row) {
   return {
     instance: row.id,
     record: row.current_id,
+    contentRevision: row.content_revision,
+    permissionRevision: row.permission_revision,
     source: row.source,
     name: row.name,
     status: row.status,
@@ -220,9 +225,55 @@ function unavailable(): never {
   throw new MemoryServiceError("not_found", "Skill unavailable");
 }
 
+// A direct skill points at episodes. A policy-derived skill can instead point
+// at L1 traces. Resolve their live task binding, never a policy title or a
+// same-named task. All four projections share the same owner and membership.
+const relatedTasks = `
+  WITH anchors AS (SELECT DISTINCT value AS id FROM json_each(@anchors)),
+  linked AS (
+    SELECT id FROM anchors
+    UNION
+    SELECT e.id FROM anchors a JOIN memories m ON m.id=a.id
+    LEFT JOIN raw_turns r ON r.id=${RAW_SOURCE_SQL}
+    JOIN episodes e ON e.id=coalesce(r.episode_id,${EPISODE_SOURCE_SQL})
+    WHERE m.memory_layer='L1' AND m.user_id=@owner AND m.deleted_at IS NULL AND m.status!='deleted'
+      AND (m.session_id IS NULL OR m.session_id=e.session_id)
+      AND (${RAW_SOURCE_SQL} IS NULL OR (r.episode_id=e.id AND r.user_id=@owner AND r.session_id=e.session_id
+        AND r.deleted_at IS NULL AND r.redacted_at IS NULL))
+  )`;
+const liveTasks = " FROM episodes WHERE user_id=@owner AND id IN (SELECT id FROM linked)";
+
+function offset(value = "0") {
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 0) return unavailable();
+  return n;
+}
+
+function resourceId(value: string) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return unavailable();
+  }
+}
+
+// The catalog maintains readability when a version changes. Exclude deleted
+// records and lost evidence as well, without loading historical documents.
+const history = ` FROM skill_versions v
+  LEFT JOIN skill_guide_upgrade g ON g.instance_id=v.instance_id AND g.original_id=v.record_id
+  LEFT JOIN memories m ON m.id=v.record_id
+  LEFT JOIN raw_turns r ON r.id=${RAW_SOURCE_SQL}
+  WHERE v.instance_id=@instance AND v.record_id!=@current AND v.readable=1
+    AND (g.original_body IS NOT NULL OR (m.user_id=@owner AND m.memory_layer='Skill'
+      AND m.deleted_at IS NULL AND m.status!='deleted'
+      AND (${RAW_SOURCE_SQL} IS NULL OR (r.id IS NOT NULL AND r.deleted_at IS NULL AND r.redacted_at IS NULL
+        AND (m.session_id IS NULL OR m.session_id=r.session_id)))))`;
+
 /** Panel-only resource keys. Navigation always resolves from the current instance, never a supplied path. */
-export function skillPanelResource(catalog: SkillCatalog, key: string): MemoryGetResponse {
-  const [, requested, part, version] = key.split(":");
+export function skillPanelResource(
+  catalog: SkillCatalog, key: string, request: RequestEnvelope = {}, panel?: Pick<PanelReadModel, "skillTaskConversation">
+): MemoryGetResponse {
+  const [, requested, part, argument, page] = key.split(":");
   const id =
     requested && part === "detail" && !catalog.get(requested)
       ? (catalog.repos.db
@@ -232,7 +283,7 @@ export function skillPanelResource(catalog: SkillCatalog, key: string): MemoryGe
       : requested;
   if (!id || !part) return unavailable();
   const db = catalog.repos.db;
-  const peerRows = choices(db, [id], {});
+  const peerRows = choices(db, [id], request);
   const row = peerRows.find((item) => item.id === id);
   if (!row && part === "access" && catalog.get(id)) {
     // Do not return even a title from the withdrawn instance.
@@ -249,17 +300,17 @@ export function skillPanelResource(catalog: SkillCatalog, key: string): MemoryGe
   if (!row) return unavailable();
   const metadata: Record<string, unknown> = { instance: id, source: row.source, choices: peerRows.map(option) };
   const result: MemoryDetailItem = { ...summary(row), body: "", metadata, sourceMemoryIds: [] };
-  const history = " FROM skill_versions WHERE instance_id=? AND record_id!=? AND readable=1";
+  const binding = { instance: id, current: row.current_id, owner: row.owner };
+  const content = part === "access" ? undefined : catalog.content(row);
+  if (part !== "access" && !content) return unavailable();
   if (part === "history") {
     metadata.history = db
-      .prepare(
-        "SELECT record_id AS id, source_version AS label, updated_at AS time" +
-          history +
-          " ORDER BY updated_at DESC,record_id"
-      )
-      .all(id, row.current_id);
-  } else if (part === "version" && version) {
-    if (!db.prepare("SELECT 1" + history + " AND record_id=?").get(id, row.current_id, version))
+      .prepare("SELECT v.record_id AS id, v.source_version AS label, v.updated_at AS time" +
+        history + " ORDER BY v.updated_at DESC,v.record_id")
+      .all(binding);
+  } else if (part === "version" && argument) {
+    const version = resourceId(argument);
+    if (!db.prepare("SELECT 1" + history + " AND v.record_id=@version").get({ ...binding, version }))
       return unavailable();
     const saved = db
       .prepare("SELECT original_body FROM skill_guide_upgrade WHERE instance_id=? AND original_id=?")
@@ -267,55 +318,47 @@ export function skillPanelResource(catalog: SkillCatalog, key: string): MemoryGe
       .get(id, version);
     if (typeof saved === "string" && saved.trim()) {
       result.body = saved;
-      return { ...result, item: result, refs: {}, etag: version };
+    } else {
+      const older = catalog.repos.memories.getWithoutVectors(version);
+      if (!older || older.userId !== row.owner || !older.memoryValue.trim() ||
+          importedSkillSourceState(older) !== "present" ||
+          isConnectionSkill(String(older.properties.internal_info.source_skill_path), older.memoryValue))
+        return unavailable();
+      result.body = isImportedSkill(older) ? older.memoryValue : readableGuide(older);
     }
-    const older = catalog.repos.memories.getWithoutVectors(version);
-    if (
-      !older ||
-      older.userId !== row.owner ||
-      !older.memoryValue.trim() ||
-      importedSkillSourceState(older) !== "present" ||
-      isConnectionSkill(String(older.properties.internal_info.source_skill_path), older.memoryValue) ||
-      !catalog.repos.memories.visibleEvidenceIds([version], true).has(version)
-    )
-      return unavailable();
-    result.body = older.memoryValue;
-  } else if (part === "detail") {
-    const content = catalog.content(row);
-    if (!content) return unavailable();
-    result.body = content.body;
-    result.version = content.row?.version ?? row.revision;
-    metadata.historyCount = db
-      .prepare("SELECT count(*)" + history)
-      .pluck()
-      .get(id, row.current_id);
-    metadata.trigger = content.data.triggerContext;
-    metadata.contentLanguage = row.content_language;
-    metadata.edited = content.data.edited;
+    metadata.versionId = version;
+  } else if (content && ["detail", "tasks", "task", "conversation"].includes(part)) {
     const internal = content.row?.properties.internal_info;
-    const evidence = internal?.external_evidence_candidate;
-    metadata.sourceChanged = isRecord(evidence) && evidence.source_status === "changed";
-    if (row.source === "memmy" && Array.isArray(internal?.evidence_anchor_ids)) {
-      const related = internal.evidence_anchor_ids.slice(0, 10).flatMap((id) => {
-        if (typeof id !== "string") return [];
-        const episode = catalog.repos.runtime.getEpisode(id);
-        if (!episode || episode.userId !== row.owner) return [];
-        return [{ title: episode.title, summary: episode.summary }];
-      });
-      if (related.length) metadata.related = related;
+    const skill = isRecord(internal?.skill) ? internal.skill : {};
+    const anchors = internal?.evidence_anchor_ids ?? skill.evidence_anchor_ids;
+    const refs = Array.isArray(anchors) ? anchors.filter((v): v is string => typeof v === "string" && !!v) : [];
+    const params = { anchors: JSON.stringify(refs), owner: row.owner };
+    if (part === "detail" || part === "tasks") {
+      metadata.relatedCount = refs.length
+        ? db.prepare(relatedTasks + " SELECT count(*)" + liveTasks).pluck().get(params)
+        : 0;
     }
-    const refs = internal?.source_policy_ids;
-    if (!metadata.related && row.source === "memmy" && Array.isArray(refs)) {
-      const related = catalog.repos.memories
-        .getManyForDisplay(refs.filter((ref): ref is string => typeof ref === "string"))
-        .filter(
-          (ref) =>
-            ref.memoryLayer === "L2" &&
-            ref.userId === row.owner &&
-            catalog.repos.memories.visibleEvidenceIds([ref.id], true).has(ref.id)
-        );
-      result.sourceMemoryIds = related.map((item) => item.id);
-      metadata.related = related.map((item) => ({ title: item.info.title, summary: item.info.summary }));
+    if (part === "detail") {
+      result.body = content.row && !content.data.imported ? readableGuide(content.row) : content.body;
+      result.version = content.row?.version ?? row.revision;
+      metadata.historyCount = db.prepare("SELECT count(*)" + history).pluck().get(binding);
+      metadata.contentLanguage = row.content_language;
+      metadata.edited = content.data.edited;
+      const evidence = internal?.external_evidence_candidate;
+      metadata.sourceChanged = isRecord(evidence) && evidence.source_status === "changed";
+    } else if (part === "tasks") {
+      metadata.tasks = db.prepare(relatedTasks +
+        " SELECT id,coalesce(title,'') AS title,opened_at AS time" + liveTasks +
+        " ORDER BY opened_at DESC,id DESC LIMIT 5 OFFSET @offset").all({ ...params, offset: offset(argument) });
+    } else {
+      const taskId = resourceId(argument ?? "");
+      const task = db.prepare(relatedTasks + " SELECT id,summary" + liveTasks + " AND id=@taskId")
+        .get({ ...params, taskId }) as {id: string; summary: string | null} | undefined;
+      if (!task) return unavailable();
+      metadata.taskId = task.id;
+      if (part === "task") metadata.taskSummary = task.summary ?? "";
+      else if (panel) metadata.conversation = panel.skillTaskConversation(task.id, row.owner, offset(page));
+      else return unavailable();
     }
   } else if (part !== "access") return unavailable();
   return { ...result, item: result, refs: {}, etag: id + "-" + row.revision };

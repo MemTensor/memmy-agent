@@ -18,7 +18,6 @@ import {
   ChevronUp,
   Copy,
   Ellipsis,
-  History,
   Info,
   Pencil,
   LoaderCircle
@@ -26,18 +25,26 @@ import {
 import { MemoryAgentFilter } from "./memory-agent-filter.js";
 import { useTranslation } from "../../i18n/use-translation.js";
 import { userTimeZone } from "../../lib/user-time-zone.js";
-import { agentSourceLogoUrl, agentSourceDisplayName, MEMORY_AGENT_SOURCE_VALUES } from "../agent-source-logos.js";
+import {
+  agentSourceLogoUrl,
+  agentSourceDisplayName,
+  MEMORY_AGENT_SOURCE_VALUES
+} from "../agent-source-logos.js";
 import "./skill-library.css";
 import { MemoryRefreshButton } from "./memory-refresh-button.js";
 import { MemoryPagination } from "./memory-pagination.js";
 import { MemoryStateBox } from "./memory-state-box.js";
 import { MemoryDrawerDeleteAction } from "./memory-delete-action.js";
-import { MemoryMarkdown } from "./memory-markdown.js";
+import { SkillBody, useBodyFit } from "./skill-original.js";
+import { SkillTimeline, type SkillReader } from "./skill-sections.js";
+import { SkillConversation } from "./skill-conversation.js";
 import { Wand2, Search, X, RefreshCw } from "./memory-prototype-icons.js";
 
 export interface Skill {
   instance: string;
   record: string;
+  contentRevision?: number;
+  permissionRevision?: number;
   source: string;
   name: string;
   state: "active" | "candidate" | "archived";
@@ -51,33 +58,34 @@ export interface Skill {
   version?: string | null;
 }
 export type SkillGroup = { item: Skill; choices: Skill[] };
-export type Previous = { id: string; label?: string | null; time: string; body?: string };
 export interface Detail extends Skill {
   body: string;
   revision: number;
-  when?: string;
   language?: string;
-  related: { title: string; summary: string }[];
-  history: Previous[];
+  relatedCount: number;
+  tasksEpoch?: number;
+  historyEpoch?: number;
   historyCount: number;
   edited?: boolean;
   changed?: boolean;
+  loadState?: "loading" | "failed";
 }
 type Selector = (item: Skill) => void;
 type Fold = { current: Detail; revoked: boolean; expanded: boolean; onExpand: (next: boolean) => void };
-type VersionsProps = Fold & { version: string; onVersion: (id: string) => void };
 type Scroll = { bodyRef: RefObject<HTMLDivElement | null> };
-type SourcesProps = { current: Detail; choices: Skill[]; select: Selector; revoked: boolean };
-type DrawerProps = SourcesProps &
-  VersionsProps & {
-    close: () => void;
-    toggle: () => void;
-    remove: () => Promise<void>;
-    update: (body: string) => Promise<boolean>;
-    more: boolean;
-    onMore: (open: boolean) => void;
-    busy: boolean;
-  };
+type SourcesProps = { current: Detail; choices: Skill[]; select: Selector };
+type DrawerProps = SourcesProps & {
+  close: () => void;
+  toggle: () => void;
+  remove: () => Promise<void>;
+  update: (body: string) => Promise<boolean>;
+  revoked: boolean;
+  busy: boolean;
+  reader: SkillReader;
+  readingTask: string;
+  setReadingTask: (id: string) => void;
+  updateCount: (field: "relatedCount" | "historyCount", count: number) => void;
+};
 interface ListProps {
   records: SkillGroup[];
   search: string;
@@ -148,20 +156,6 @@ function format(value: string, english: number, showYear = false) {
     time
   });
 }
-class SkillBody extends Component<{ text: string }> {
-  state = { failed: false };
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-  render() {
-    return this.state.failed ? (
-      <pre className="sk-plain">{this.props.text}</pre>
-    ) : (
-      <MemoryMarkdown text={this.props.text} />
-    );
-  }
-}
-
 function Logo({ s, filter = false }: { s: string; filter?: boolean }) {
   const memmyIcon = s === "memmy" || s === "teach-mode" || s === "computer_history";
   const url = agentSourceLogoUrl(memmyIcon ? "memmy" : s);
@@ -187,7 +181,9 @@ function SourceIcon({ item, multiple }: { item: Skill; multiple: boolean }) {
   );
 }
 function sourceLabel(item: Skill, l: number) {
-  return names(item.source, l) + (item.state === "archived" ? copyText(l, "memory.skills.library.disabled") : "");
+  return (
+    names(item.source, l) + (item.state === "archived" ? copyText(l, "memory.skills.library.disabled") : "")
+  );
 }
 function State({ item, choices = [] }: { item: Skill; choices?: Skill[] }) {
   const l = useLocale();
@@ -260,7 +256,10 @@ const Card = memo(function Card({
     return items.find((x) => x.state === "active") ?? items.find((x) => x.state === "candidate") ?? items[0]!;
   });
   return (
-    <article className={"memory-card sk-card" + (selected ? " memory-card--selected" : "")} data-card={item.name}>
+    <article
+      className={"memory-card sk-card" + (selected ? " memory-card--selected" : "")}
+      data-card={item.name}
+    >
       <div className="memory-card__body">
         <div className="sk-row">
           <h4 className="memory-card__title">
@@ -440,7 +439,9 @@ export function SkillList({
             value={filter}
             onValueChange={setFilter}
             getLabel={(s) => names(s, l)}
-            shortLabel={(s) => (s === "memmy" ? "Memmy" : s === "computer_history" && l ? "History" : names(s, l))}
+            shortLabel={(s) =>
+              s === "memmy" ? "Memmy" : s === "computer_history" && l ? "History" : names(s, l)
+            }
             renderIcon={(s) => <Logo s={s} filter />}
           />
         </div>
@@ -500,13 +501,8 @@ export function SkillList({
   );
 }
 
-function Sources({ current, choices, select, revoked }: SourcesProps) {
-  const l = useLocale(),
-    x = current;
-  const [refOpen, setRefOpen] = useState(false);
-  const local = x.source === "memmy",
-    taught = x.source === "teach-mode",
-    observed = x.source === "computer_history";
+function Sources({ current: x, choices, select }: SourcesProps) {
+  const l = useLocale();
   return (
     <section className="sk-source-area">
       <div className="sk-provenance">
@@ -523,172 +519,65 @@ function Sources({ current, choices, select, revoked }: SourcesProps) {
                 className="sk-source"
                 aria-label={sourceLabel(other, l) + number}
                 aria-pressed={on}
-                onClick={() => !on && select(other)}
+                onClick={(e) => {
+                  e.currentTarget.focus({ preventScroll: true });
+                  if (!on) select(other);
+                }}
               >
                 <SourceIcon item={other} multiple />
-                {names(other.source, l) + number}
-                {on && <Check size={13} strokeWidth={2.4} />}
+                <span>{names(other.source, l) + number}</span>
+                {on && <Check size={13} strokeWidth={2.4} aria-hidden />}
               </button>
             ) : (
-              <span key={other.instance} className="sk-source sk-single">
+              <span key={other.instance} className="sk-source sk-single" aria-current="true">
                 <Logo s={other.source} />
-                {names(other.source, l)}
+                <span>{names(other.source, l)}</span>
+                <Check size={13} strokeWidth={2.4} aria-hidden />
               </span>
             );
           })}
         </div>
       </div>
-      <div className="sk-context">
-        {local ? (
-          x.related.length ? (
-            <>
-              <span>{copyText(l, "memory.skills.library.related")}</span>
-              <button
-                className="sk-reference"
-                type="button"
-                disabled={revoked && !refOpen}
-                aria-expanded={refOpen}
-                onClick={() => setRefOpen(!refOpen)}
-              >
-                {x.related.map((r) => r.title).join(l ? ", " : "、")}
-                {refOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-              </button>
-            </>
-          ) : null
-        ) : taught ? (
-          copyText(l, "memory.skills.library.recorded")
-        ) : observed ? (
-          x.state === "candidate" ? (
-            copyText(l, "memory.skills.library.inferred")
-          ) : x.edited ? (
-            copyText(l, "memory.skills.library.edited")
-          ) : (
-            copyText(l, "memory.skills.library.unverified")
-          )
-        ) : (
-          <>
-            <span>{copyText(l, "memory.skills.library.installed", { source: names(x.source, l) })}</span>
-            {x.version && (
-              <>
-                <i className="sk-sep" />
-                <span>
-                  {copyText(l, "memory.skills.library.version")}
-                  {x.version}
-                </span>
-              </>
-            )}
-          </>
-        )}
-      </div>
-      {refOpen && <p className="sk-ref-body">{x.related.map((r) => r.summary).join(" ")}</p>}
     </section>
   );
 }
-function PreviousVersions({
-  current,
-  revoked,
-  expanded,
-  version,
-  onExpand,
-  onVersion,
-  bodyRef
-}: VersionsProps & Scroll) {
+function OriginDetails({ current: x }: { current: Detail }) {
+  const { t } = useTranslation();
   const l = useLocale();
-  const versions = current.history;
-  const group = useRef<HTMLElement>(null),
-    buttons = useRef<Record<string, HTMLButtonElement | null>>({}),
-    anchor = useRef<string | null>(null);
-  const [triggered, mark] = useState(false);
-  function ensureVisible(el: HTMLElement | null | undefined, offset = 0, always = false) {
-    const frame = bodyRef.current;
-    if (!el || !frame) return;
-    const a = el.getBoundingClientRect(),
-      b = frame.getBoundingClientRect();
-    if (always || a.top < b.top || a.bottom > b.bottom) frame.scrollTop += a.top - b.top - offset;
-  }
-  useLayoutEffect(() => {
-    if (!triggered) return;
-    if (version) ensureVisible(buttons.current[version], 0, true);
-    else if (anchor.current) ensureVisible(buttons.current[anchor.current], 12);
-    else if (expanded) {
-      const frame = bodyRef.current,
-        g = group.current;
-      if (frame && g) {
-        const r = g.getBoundingClientRect(),
-          b = frame.getBoundingClientRect();
-        if (r.bottom > b.bottom) frame.scrollTop += Math.min(r.top - b.top - 10, r.bottom - b.bottom + 10);
-      }
-    }
-    anchor.current = null;
-  }, [expanded, version, triggered]);
-  if (!current.historyCount) return null;
+  const recorded = x.source === "teach-mode";
+  const history = x.source === "computer_history";
   return (
-    <section ref={group} className="sk-fold sk-previous">
-      <button
-        type="button"
-        className="sk-summary"
-        disabled={revoked && !expanded}
-        aria-expanded={expanded}
-        onClick={() => {
-          mark(true);
-          if (expanded) onVersion("");
-          onExpand(!expanded);
-        }}
-      >
-        <History size={16} />
-        {copyText(l, "memory.skills.library.versions")}
-        <span className="sk-count">{current.historyCount}</span>
-        <ChevronDown size={16} className="sk-chevron" />
-      </button>
-      {expanded && (
-        <div className="memory-skill-timeline">
-          {versions.map((v) => {
-            const up = v.id === version;
-            return (
-              <section key={v.id} className="memory-skill-timeline__item">
-                <div className="memory-skill-timeline__rail">
-                  <span
-                    className={"memory-skill-timeline__dot" + (up ? " memory-skill-timeline__dot--succeeded" : "")}
-                  />
-                </div>
-                <div className="memory-skill-timeline__body">
-                  <button
-                    type="button"
-                    ref={(b) => {
-                      buttons.current[v.id] = b;
-                    }}
-                    className="memory-skill-timeline__head sk-ver"
-                    aria-expanded={up}
-                    disabled={revoked && !up}
-                    onClick={() => {
-                      mark(true);
-                      anchor.current = v.id;
-                      onVersion(up ? "" : v.id);
-                    }}
-                  >
-                    <ChevronRight className="sk-vchevron" size={15} />
-                    {v.label && (
-                      <span>
-                        {copyText(l, "memory.skills.library.version")}
-                        {v.label}
-                      </span>
-                    )}
-                    <span className="memory-skill-timeline__time">{format(v.time, l, true)}</span>
-                    {up && (
-                      <span className="sk-collapse">
-                        {copyText(l, "memory.skills.library.collapse")}
-                        <ChevronUp size={13} />
-                      </span>
-                    )}
-                  </button>
-                  {up && <div className="sk-version-body">{v.body && <SkillBody text={v.body} />}</div>}
-                </div>
-              </section>
-            );
-          })}
+    <>
+      {(recorded || history) && (
+        <div>
+          <dt>{t("memory.skills.library.origin")}</dt>
+          <dd>
+            {t(
+              recorded
+                ? "memory.skills.library.recorded"
+                : x.state === "candidate"
+                  ? "memory.skills.library.inferred"
+                  : x.edited
+                    ? "memory.skills.library.edited"
+                    : "memory.skills.library.unverified"
+            )}
+            {x.changed && <span className="sk-hint">{t("memory.skills.library.sourceChanged")}</span>}
+          </dd>
         </div>
       )}
-    </section>
+      {!recorded && !history && x.source !== "memmy" && (
+        <div>
+          <dt>{t("memory.skills.library.installedIn")}</dt>
+          <dd>{t("memory.skills.library.installed", { source: names(x.source, l) })}</dd>
+        </div>
+      )}
+      {x.version && (
+        <div>
+          <dt>{t("memory.skills.library.versionLabel")}</dt>
+          <dd>{x.version}</dd>
+        </div>
+      )}
+    </>
   );
 }
 function MoreInfo({ current, expanded, onExpand, revoked, bodyRef }: Fold & Scroll) {
@@ -754,6 +643,7 @@ function MoreInfo({ current, expanded, onExpand, revoked, bodyRef }: Fold & Scro
               </button>
             </dd>
           </div>
+          <OriginDetails current={current} />
           <div>
             <dt>{copyText(l, "memory.skills.library.created")}</dt>
             <dd>{format(current.created, l, true)}</dd>
@@ -776,13 +666,19 @@ type DrawerBodyProps = {
 };
 
 // The fixed header can gain a line when a missing purpose arrives. Preserve the
-// position of the text on screen, including when the trigger section disappears.
+// position of the text on screen during a learning update.
 class DrawerBody extends Component<DrawerBodyProps, object, ReadingPosition | null> {
   getSnapshotBeforeUpdate(previous: DrawerBodyProps): ReadingPosition | null {
     const { bodyRef, item } = this.props;
     const frame = bodyRef.current;
-    if (!frame?.scrollTop || previous.item === item || previous.item.instance !== item.instance ||
-        previous.item.record !== item.record || previous.item.body !== item.body) return null;
+    if (
+      !frame?.scrollTop ||
+      previous.item === item ||
+      previous.item.instance !== item.instance ||
+      previous.item.record !== item.record ||
+      previous.item.body !== item.body
+    )
+      return null;
     const node = frame.querySelector(".sk-text");
     return node && { node, top: node.getBoundingClientRect().top };
   }
@@ -793,7 +689,11 @@ class DrawerBody extends Component<DrawerBodyProps, object, ReadingPosition | nu
     }
   }
   render() {
-    return <div ref={this.props.bodyRef} className="memory-drawer__body">{this.props.children}</div>;
+    return (
+      <div ref={this.props.bodyRef} className="memory-drawer__body">
+        {this.props.children}
+      </div>
+    );
   }
 }
 
@@ -806,12 +706,10 @@ export function Drawer({
   toggle,
   remove,
   update,
-  expanded,
-  onExpand,
-  version,
-  onVersion,
-  more,
-  onMore,
+  reader,
+  readingTask,
+  setReadingTask,
+  updateCount,
   busy
 }: DrawerProps) {
   const l = useLocale(),
@@ -820,9 +718,42 @@ export function Drawer({
   const body = useRef<HTMLDivElement>(null),
     closeBtn = useRef<HTMLButtonElement>(null);
   const [editing, edit] = useState(false),
-    [draft, setDraft] = useState(x.body);
+    [draft, setDraft] = useState("");
+  const [more, setMore] = useState(false);
+  const [full, setFull] = useState(false);
   const history = x.source === "computer_history",
     pending = x.state === "candidate";
+  const blocked = revoked || !!x.loadState;
+  const selection = [x.instance, x.record, x.contentRevision, x.permissionRevision].join(":");
+  const returnTo = useRef<{ top: number; link: HTMLButtonElement } | null>(null);
+  const back = () => setReadingTask("");
+  const formatTime = (value: string) => format(value, l, true);
+  useLayoutEffect(() => {
+    returnTo.current = null;
+    edit(false);
+    setDraft("");
+    setFull(false);
+    setMore(false);
+    if (body.current) body.current.scrollTop = 0;
+    // A permission-only refresh must not discard an unsaved local draft.
+  }, [x.instance, x.record, x.contentRevision]);
+  useLayoutEffect(() => {
+    if (readingTask || !returnTo.current || !body.current) return;
+    const { top, link } = returnTo.current;
+    body.current.scrollTop = top;
+    (link.isConnected && !link.disabled ? link : closeBtn.current)?.focus({ preventScroll: true });
+    returnTo.current = null;
+  }, [readingTask]);
+  const limit = useBodyFit(body, selection, editing, l, x.body, x.relatedCount > 0, x.historyCount > 0);
+  useLayoutEffect(() => {
+    if (limit === null) setFull(false);
+  }, [limit]);
+  const preview = limit !== null && !full;
+  const resetEditor = () => {
+    edit(false);
+    setFull(false);
+    if (body.current) body.current.scrollTop = 0;
+  };
   useLayoutEffect(() => {
     closeBtn.current?.focus({ preventScroll: true });
   }, []);
@@ -837,18 +768,46 @@ export function Drawer({
   }, [editing]);
   return (
     <div className="memory-drawer-backdrop">
-      <div aria-hidden="true" className="memory-drawer-backdrop__close" onClick={close} />
-      <aside className="memory-drawer sk-detail" role="dialog" aria-modal="true" aria-labelledby="sk-title">
+      <div aria-hidden="true" className="memory-drawer-backdrop__close" onClick={readingTask ? back : close} />
+      <aside
+        className="memory-drawer sk-detail sk-main"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="sk-title"
+        inert={!!readingTask}
+        aria-hidden={!!readingTask}
+      >
         <header className="memory-drawer__header">
           <div className="sk-name">
-            <div className="sk-headerline">
-              <h4 className="memory-drawer__title" id="sk-title">
-                {x.title[l]}
-              </h4>
-              <State item={x} />
-              {(x.pending || x.setupIssue) && <Learning item={x} revoked={revoked} />}
-            </div>
-            <p>{x.description[l]}</p>
+            {choices.map((peer) => {
+              const active = peer.instance === x.instance;
+              const item = active ? x : peer;
+              return (
+                <div key={item.instance} className="sk-name-slot" aria-hidden={!active} inert={!active}>
+                  <div className="sk-headerline">
+                    <h4
+                      className="memory-drawer__title"
+                      id={active ? "sk-title" : undefined}
+                      data-reserve={active ? undefined : item.title[l]}
+                    >
+                      {active && item.title[l]}
+                    </h4>
+                    <State item={item} />
+                    {(item.pending || item.setupIssue) &&
+                      (active ? (
+                        <Learning item={item} revoked={blocked} />
+                      ) : (
+                        <span className="sk-pending sk-measure-phase">
+                          <span role="status" data-reserve={t("memory.skills.incomplete")}>
+                            {t("memory.skills.learning")}
+                          </span>
+                        </span>
+                      ))}
+                  </div>
+                  <p data-reserve={active ? undefined : item.description[l]}>{active && item.description[l]}</p>
+                </div>
+              );
+            })}
           </div>
           <button
             ref={closeBtn}
@@ -861,97 +820,158 @@ export function Drawer({
           </button>
         </header>
         <DrawerBody bodyRef={body} item={x}>
-          {x.when && x.when !== x.description[l] && (
-            <div className="sk-when">
-              <span className="sk-key">{copyText(l, "memory.skills.library.when")}</span>
-              <p>{x.when}</p>
-            </div>
-          )}
-          <Sources current={x} choices={choices} select={select} revoked={revoked} />
-          {x.changed && <p className="sk-hint">{copyText(l, "memory.skills.library.sourceChanged")}</p>}
-          <section className="memory-detail-card sk-text">
-            <div className="sk-text-heading">
-              <h5>{copyText(l, "memory.skills.library.body")}</h5>
-              {x.language && (
-                <span className="sk-language">
-                  {x.language === "zh"
-                    ? copyText(l, "memory.skills.library.chinese")
-                    : copyText(l, "memory.skills.library.english")}
-                </span>
-              )}
-              {history && !editing && (
-                <button className="sk-edit" type="button" disabled={revoked} onClick={() => edit(true)}>
-                  <Pencil size={12} />
-                  {t("common.edit")}
-                </button>
-              )}
-            </div>
-            {editing ? (
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!revoked && draft.trim()) {
-                    if (await update(draft)) edit(false);
-                  }
-                }}
-              >
-                <textarea
-                  aria-label={t("memory.skills.editBody")}
-                  className="memory-skill-editor__body"
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  maxLength={50000}
-                />
-                <div className="sk-hint">
-                  {revoked ? copyText(l, "memory.skills.library.draft") : t("memory.skills.editHint")}
-                </div>
-                <div className="memory-skill-editor__actions">
-                  <button
-                    className="memory-skill-editor__button"
-                    type="submit"
-                    disabled={revoked || busy || !draft.trim()}
-                  >
-                    {t("common.save")}
+          <Sources current={x} choices={choices} select={select} />
+          {x.loadState ? (
+            <div className="sk-read-status" role="status">
+              {x.loadState === "loading" ? (
+                t("common.loading")
+              ) : (
+                <>
+                  {t("memory.detailUnavailable")}
+                  <button type="button" onClick={() => select(x)}>
+                    {t("app.error.retry")}
                   </button>
-                  <button
-                    className="memory-skill-editor__button"
-                    type="button"
-                    onClick={() => {
-                      edit(false);
-                      setDraft(x.body);
+                </>
+              )}
+            </div>
+          ) : (
+            <>
+              <section
+                className="memory-detail-card sk-text"
+                data-body={limit === null ? "fits" : preview ? "preview" : "open"}
+              >
+                <div className="sk-text-heading">
+                  <h5>{copyText(l, "memory.skills.library.body")}</h5>
+                  {x.language && (
+                    <span className="sk-language">
+                      {x.language === "zh"
+                        ? copyText(l, "memory.skills.library.chinese")
+                        : copyText(l, "memory.skills.library.english")}
+                    </span>
+                  )}
+                  {history && !editing && (
+                    <button
+                      className="sk-edit"
+                      type="button"
+                      disabled={revoked || busy}
+                      onClick={() => {
+                        setDraft(x.body);
+                        edit(true);
+                      }}
+                    >
+                      <Pencil size={12} />
+                      {t("common.edit")}
+                    </button>
+                  )}
+                  {limit !== null && (
+                    <button
+                      className="sk-body-toggle"
+                      type="button"
+                      aria-expanded={!preview}
+                      aria-controls="sk-skill-content"
+                      onClick={() => {
+                        if (!preview && body.current) body.current.scrollTop = 0;
+                        setFull(preview);
+                      }}
+                    >
+                      {t(preview ? "memory.skills.library.expandBody" : "memory.skills.library.collapseBody")}
+                      {preview ? <ChevronDown size={14} aria-hidden /> : <ChevronUp size={14} aria-hidden />}
+                    </button>
+                  )}
+                </div>
+                {editing ? (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!revoked && draft.trim()) {
+                        if (await update(draft)) resetEditor();
+                      }
                     }}
                   >
-                    {t("common.cancel")}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <SkillBody text={x.body} />
-            )}
-          </section>
-          <div className="sk-extras">
-            <PreviousVersions
-              current={x}
-              revoked={revoked}
-              expanded={expanded}
-              onExpand={onExpand}
-              version={version}
-              onVersion={onVersion}
-              bodyRef={body}
-            />
-            <MoreInfo current={x} revoked={revoked} expanded={more} onExpand={onMore} bodyRef={body} />
-          </div>
+                    <textarea
+                      aria-label={t("memory.skills.editBody")}
+                      className="memory-skill-editor__body"
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      maxLength={50000}
+                    />
+                    <div className="sk-hint">
+                      {revoked ? copyText(l, "memory.skills.library.draft") : t("memory.skills.editHint")}
+                    </div>
+                    <div className="memory-skill-editor__actions">
+                      <button
+                        className="memory-skill-editor__button"
+                        type="submit"
+                        disabled={revoked || busy || !draft.trim()}
+                      >
+                        {t("common.save")}
+                      </button>
+                      <button
+                        className="memory-skill-editor__button"
+                        type="button"
+                        onClick={() => {
+                          resetEditor();
+                          setDraft("");
+                        }}
+                      >
+                        {t("common.cancel")}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div
+                    className="sk-reading"
+                    id="sk-skill-content"
+                    style={preview ? { maxHeight: limit } : undefined}
+                  >
+                    <SkillBody key={selection} language={x.language} text={x.body} />
+                  </div>
+                )}
+              </section>
+              <div key={selection} className="sk-extras">
+                {x.relatedCount > 0 && (
+                  <SkillTimeline
+                    key={"tasks-" + (x.tasksEpoch ?? 0)}
+                    reader={reader}
+                    total={x.relatedCount}
+                    bodyRef={body}
+                    onTotal={(n) => updateCount("relatedCount", n)}
+                    formatTime={formatTime}
+                    openTask={(id, link) => {
+                      returnTo.current = { top: body.current?.scrollTop ?? 0, link };
+                      setReadingTask(id);
+                    }}
+                  />
+                )}
+                {x.historyCount > 0 && (
+                  <SkillTimeline
+                    key={"versions-" + (x.historyEpoch ?? 0)}
+                    reader={reader}
+                    total={x.historyCount}
+                    bodyRef={body}
+                    onTotal={(n) => updateCount("historyCount", n)}
+                    formatTime={formatTime}
+                  />
+                )}
+                <MoreInfo current={x} revoked={revoked} expanded={more} onExpand={setMore} bodyRef={body} />
+              </div>
+            </>
+          )}
         </DrawerBody>
-        <div className="sk-actions" inert={revoked || editing || busy} aria-disabled={revoked || editing || busy}>
+        <div
+          className="sk-actions"
+          inert={blocked || editing || busy}
+          aria-disabled={blocked || editing || busy}
+        >
           <MemoryDrawerDeleteAction
-            key={x.instance + x.state}
+            key={selection + x.state}
             confirmHint={t("memory.skills.confirmSourceDelete")}
             onDelete={remove}
             secondaryAction={
               <button
                 type="button"
                 className={"memory-delete-cancel-button sk-status-action" + (pending ? " sk-confirm" : "")}
-                disabled={revoked || editing || busy}
+                disabled={blocked || editing || busy}
                 onClick={toggle}
               >
                 {pending
@@ -962,6 +982,15 @@ export function Drawer({
           />
         </div>
       </aside>
+      {readingTask && (
+        <SkillConversation
+          key={readingTask}
+          id={readingTask}
+          reader={reader}
+          back={back}
+          formatTime={formatTime}
+        />
+      )}
     </div>
   );
 }

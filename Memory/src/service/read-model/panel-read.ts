@@ -753,24 +753,41 @@ export class PanelReadModel {
       toolCallCount: previews.get(episode.id)?.toolCallCount ?? 0 }));
   }
 
-  private requireTask(id: string, input: RequestEnvelope) {
+  private requireTask(id: string, owner?: string) {
     const episode = this.deps.repos.runtime.getEpisode(id);
-    if (!episode || (input.namespace?.userId && episode.userId !== input.namespace.userId)) throw new MemoryServiceError("not_found", "Task is unavailable");
+    if (!episode || (owner && episode.userId !== owner)) throw new MemoryServiceError("not_found", "Task is unavailable");
     return episode;
   }
 
+  /** Skill drill-down needs the same conversation as the task drawer, one task at a time. */
+  skillTaskConversation(id: string, owner: string, offset: number) {
+    const episode = this.requireTask(id, owner);
+    const limit = 20;
+    const rows = this.deps.repos.runtime.visibleTaskTurns(episode, offset, limit + 1);
+    return {
+      task: {
+        id,
+        episode: this.deps.episodeRef(episode, false),
+        memoryIds: [],
+        updatedAt: episode.updatedAt,
+        turns: rows.slice(0, limit).map(this.deps.rawTurnSummary)
+      },
+      nextOffset: rows.length > limit ? offset + limit : undefined
+    };
+  }
+
   panelTaskCheck(id: string, input: RequestEnvelope) {
-    this.requireTask(id, input);
+    this.requireTask(id, input.namespace?.userId);
     return { latestTurnId: new PanelTaskReader(this.deps.repos.db,!input.namespace?.userId).latest(id)?.id, serverTime: this.now() };
   }
 
   panelTaskDetail(id: string, input: RequestEnvelope & { cursor?: string }) {
-    const episode = this.requireTask(id, input);
+    const episode = this.requireTask(id, input.namespace?.userId);
     return { task: this.taskSummaries([episode],input)[0]!, ...new PanelTaskReader(this.deps.repos.db,!input.namespace?.userId).turns(id, input.cursor), serverTime: this.now() };
   }
 
   panelTaskField(id: string, turnId: string, field: PanelTurnField, input: RequestEnvelope & { offset?: number; revision?: string; toolId?:string }) {
-    this.requireTask(id, input);
+    this.requireTask(id, input.namespace?.userId);
     return { ...new PanelTaskReader(this.deps.repos.db,!input.namespace?.userId).field(id, turnId, field, input.offset, input.revision, input.toolId), serverTime: this.now() };
   }
 

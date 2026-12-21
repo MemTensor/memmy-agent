@@ -4161,6 +4161,14 @@ export class RuntimeRepository {
     return (this.db.prepare("SELECT id FROM raw_turns WHERE episode_id = ?").all(episodeId) as Array<{ id: string }>).map(row => row.id);
   }
 
+  visibleTaskTurns(episode: EpisodeRecord, offset: number, limit: number): RawTurnRecord[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM raw_turns WHERE episode_id=? AND session_id=? AND user_id=?
+        AND deleted_at IS NULL AND redacted_at IS NULL ORDER BY created_at,id LIMIT ? OFFSET ?`
+    ).all(episode.id, episode.sessionId, episode.userId, limit, offset) as SqlRawTurnRow[];
+    return rows.map(rawTurnFromSql);
+  }
+
   listRawTurnsByEpisode(episodeId: string, limit = 100): RawTurnRecord[] {
     const rows = this.db
       .prepare(

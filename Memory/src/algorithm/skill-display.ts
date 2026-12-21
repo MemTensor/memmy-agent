@@ -89,7 +89,34 @@ export function generatedSkillTitle(language: string, identifiers: unknown[], ..
   const zh = language.startsWith("zh");
   for (const candidate of candidates) {
     const title = cleanTitle(candidate, zh ? "zh-CN" : "en-US");
-    if (title && !identifiers.includes(title)) return title;
+    if (title && !identifiers.includes(title) && !placeholder.test(title)) return title;
   }
-  return zh ? "技能接入中" : "Setting up skill";
+  return "";
+}
+
+const placeholder = /^(?:技能接入中|setting up skill|暂无描述|no description|技能学习中|learning in progress)$/iu;
+
+export function guideHeading(title?: string): string[] {
+  return title && !placeholder.test(title.trim()) ? ["# " + title, ""] : [];
+}
+
+/** Only omit a proven generated preamble in the reader. Never rewrite the stored guide. */
+export function readableGuide(row: MemoryRow): string {
+  const body = row.memoryValue;
+  const i = row.properties.internal_info;
+  if (!i.generated_by_memory_base || i.read_only || i.external_evidence_candidate || i.human_modified ||
+      !isRecord(i.skill) || i.skill.invocation_guide !== body || !isRecord(i.skill.procedure_json) ||
+      [i.verification, i.skill.verification].some(v => isRecord(v) && v.method === "human_revision")) return body;
+  const procedure = i.skill.procedure_json;
+  const title = /^# ([^\r\n]+)\n\n/u.exec(body)?.[1];
+  if (!title || (!placeholder.test(title) && title !== row.info.title)) return body;
+  const retrieval = text(procedure.retrievalBlurb, procedure.retrieval_blurb);
+  const summary = text(procedure.summary);
+  const trigger = text(procedure.triggerContext, procedure.trigger_context);
+  const prefix = [title, retrieval, summary].filter(Boolean).join("\n\n");
+  const start = "# " + prefix + "\n\n";
+  const rest = body.slice(start.length);
+  if (!body.startsWith(start) || !trigger ||
+      !["适用场景", "When to use"].some(label => rest.startsWith("**" + label + "**\n" + trigger + "\n\n"))) return body;
+  return placeholder.test(title) ? rest : "# " + title + "\n\n" + rest;
 }

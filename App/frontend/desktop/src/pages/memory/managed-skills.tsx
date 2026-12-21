@@ -38,6 +38,8 @@ const pair = z.object({ "zh-CN": z.string().optional(), "en-US": z.string().opti
 const choice = z.object({
   instance: z.string().min(1),
   record: z.string().min(1),
+  contentRevision: z.number().optional(),
+  permissionRevision: z.number().optional(),
   name: z.string(),
   source: z.string(),
   status: z.enum(["resolving", "archived", "activated"]),
@@ -59,12 +61,18 @@ const group = z.object({
 const detail = group.extend({
   historyCount: z.number().default(0),
   contentLanguage: z.string().nullish(),
-  trigger: z.string().optional(),
-  related: z.array(z.object({ title: z.string(), summary: z.string() })).catch([]),
+  relatedCount: z.number().int().nonnegative().default(0),
   edited: z.boolean().optional(),
   sourceChanged: z.boolean().optional()
 });
-const versions = z.array(z.object({ id: z.string(), time: z.string(), label: z.string().nullish() }));
+function matchesDetail(a: Skill, b: Skill) {
+  return (
+    a.instance === b.instance &&
+    a.record === b.record &&
+    a.contentRevision === b.contentRevision &&
+    a.permissionRevision === b.permissionRevision
+  );
+}
 function display(x: z.infer<typeof choice>): Skill {
   const readable = (value?: string) => (value && !/·\s*[0-9A-F]{4,64}\s*$/i.test(value) ? value : undefined);
   const fallback = (english: boolean) => readable(x.fallbackLabel) || sourceName(x.source, english);
@@ -103,15 +111,13 @@ function readDetail({ item }: GetMemoryOutput): Opened {
       ...current.item,
       body: item.body,
       revision: item.version,
-      history: [],
       historyCount: m.historyCount,
       language: m.contentLanguage?.startsWith("zh")
         ? "zh"
         : m.contentLanguage?.startsWith("en")
           ? "en"
           : undefined,
-      when: m.trigger,
-      related: m.related,
+      relatedCount: m.relatedCount,
       edited: m.edited,
       changed: m.sourceChanged
     }
@@ -153,13 +159,11 @@ export function ManagedSkills({
     [filter, setFilter] = useState("");
   const [opened, setOpened] = useState<Opened>(),
     [revoked, setRevoked] = useState(false);
-  const [expanded, setExpanded] = useState(false),
-    [version, setVersion] = useState(""),
-    [more, setMore] = useState(false);
+  const [readingTask, setReadingTask] = useState("");
+  const extraEpoch = useRef(0);
   const [busy, setBusy] = useState(false);
   const listing = useRef<AbortController | null>(null),
-    reading = useRef<AbortController | null>(null),
-    history = useRef<AbortController | null>(null);
+    reading = useRef<AbortController | null>(null);
   const checking = useRef<AbortController | null>(null);
   const mutating = useRef(false);
   const panel = useRef<HTMLDivElement>(null);
@@ -184,8 +188,19 @@ export function ManagedSkills({
       return;
     activeTiming.current?.end("superseded");
     listing.current?.abort();
-    const action = reason === "poll" ? "check" : reason ?? (!list ? "initial" :
-      query !== list.query ? "search" : filter !== list.filter ? "filter" : error ? "retry" : "update");
+    const action =
+      reason === "poll"
+        ? "check"
+        : (reason ??
+          (!list
+            ? "initial"
+            : query !== list.query
+              ? "search"
+              : filter !== list.filter
+                ? "filter"
+                : error
+                  ? "retry"
+                  : "update"));
     const timing = click ?? new SkillPageTiming(action, list?.page ?? 0, requestedPage.current);
     activeTiming.current = timing;
     const request = new AbortController();
@@ -306,7 +321,7 @@ export function ManagedSkills({
   function stopReading() {
     reading.current?.abort();
     checking.current?.abort();
-    history.current?.abort();
+    extraEpoch.current++;
   }
   function close() {
     stopReading();
@@ -315,9 +330,7 @@ export function ManagedSkills({
     if (restore?.isConnected) queueMicrotask(() => restore.focus({ preventScroll: true }));
     setOpened(undefined);
     setRevoked(false);
-    setExpanded(false);
-    setVersion("");
-    setMore(false);
+    setReadingTask("");
   }
   useLayoutEffect(() => {
     close();
@@ -339,11 +352,16 @@ export function ManagedSkills({
     if (!current || !visible) return;
     const escape = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
-      if (event.key === "Escape") close();
+      if (event.key === "Escape") {
+        if (readingTask) setReadingTask("");
+        else close();
+      }
       if (event.key === "Tab") {
         const elements = Array.from(
           document.querySelectorAll<HTMLElement>(
-            ".sk-detail button:enabled, .sk-detail textarea, .memmy-notification button"
+            readingTask
+              ? ".sk-full-task button:enabled"
+              : ".sk-detail button:enabled, .sk-detail textarea, .memmy-notification button"
           )
         ).filter((element) => !element.closest("[inert]"));
         const position = elements.findIndex((element) => element === document.activeElement);
@@ -358,44 +376,66 @@ export function ManagedSkills({
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [current?.instance, visible]);
+  }, [current?.instance, visible, readingTask]);
   function resource(id: string, part: string, signal?: AbortSignal) {
     return client.getPanelMemory!("skill-view:" + id + ":" + part, signal);
   }
   async function open(id: string, afterChange = false) {
     if (!canRead() || (!afterChange && mutating.current)) return;
+    const old = state.current;
+    const selected = old?.choices.find((x) => x.instance === id);
+    if (old && !afterChange && old.item.instance === id && !old.item.loadState) return;
     stopReading();
     const request = new AbortController();
     reading.current = request;
+    if (!afterChange && !old && document.activeElement instanceof HTMLElement)
+      previousFocus.current = document.activeElement;
+    if (old && selected && !afterChange) {
+      setReadingTask("");
+      setRevoked(false);
+      setOpened({
+        choices: revoked ? old.choices.filter((x) => x.instance !== old.item.instance) : old.choices,
+        item: { ...selected, body: "", revision: 0, relatedCount: 0, historyCount: 0, loadState: "loading" }
+      });
+    }
     try {
       const next = readDetail(await resource(id, "detail", request.signal));
       if (!canRead() || request.signal.aborted) return;
+      if (next.item.instance !== id && (selected || next.item.record !== id))
+        throw new Error("Mismatched skill");
       setRevoked(false);
-      if (!afterChange) {
-        if (!state.current && document.activeElement instanceof HTMLElement)
-          previousFocus.current = document.activeElement;
-        setExpanded(false);
-        setMore(false);
-        setVersion("");
-        track(buildMemoryUiDetailOpenedEvent(tracking));
-      } else if (state.current?.item.instance === next.item.instance)
-        next.item.history = state.current.item.history;
+      if (!afterChange) track(buildMemoryUiDetailOpenedEvent(tracking));
+      if (old && !matchesDetail(old.item, next.item)) setReadingTask("");
       setOpened(next);
     } catch (e) {
-      if (!request.signal.aborted && canRead()) report(e);
+      if (request.signal.aborted || !canRead()) return;
+      if (selected && !afterChange) {
+        setOpened((prev) =>
+          prev && prev.item.instance === id ? { ...prev, item: { ...prev.item, loadState: "failed" } } : prev
+        );
+      } else report(e);
     }
   }
   useEffect(() => {
     if (openRequest) void open(openRequest.id);
   }, [openRequest?.requestId, client]);
   // Only a confirmed loss of access freezes the existing reading session. It is never put in the list cache.
-  async function checkAccess(reloading = false) {
+  async function checkAccess(reloading = false, missing?: { part: string; signal: AbortSignal }) {
     const old = state.current;
     if (!old || !canRead() || mutating.current) return;
+    if (old.item.loadState) {
+      if (old.item.loadState === "loading" && reading.current?.signal.aborted) await open(old.item.instance);
+      return;
+    }
     checking.current?.abort();
     const request = new AbortController();
     checking.current = request;
-    const valid = () => !request.signal.aborted && canRead() && state.current?.item.instance === old.item.instance;
+    const valid = () =>
+      !request.signal.aborted &&
+      !missing?.signal.aborted &&
+      canRead() &&
+      !!state.current &&
+      matchesDetail(state.current.item, old.item);
     let peers: Skill[];
     try {
       const result = await resource(old.item.instance, "access", request.signal);
@@ -407,7 +447,7 @@ export function ManagedSkills({
     }
     const latest = peers.find((c) => c.instance === old.item.instance);
     if (!latest) {
-      history.current?.abort();
+      extraEpoch.current++;
       if (!revoked) {
         setRevoked(true);
         if (!reloading) {
@@ -418,21 +458,53 @@ export function ManagedSkills({
       }
       peers = [old.item, ...peers];
     } else if (revoked) {
-      setRevoked(false);
+      if (matchesDetail(latest, old.item)) setRevoked(false);
       if (!reloading) {
         client.resetPanelView?.("Skill");
         void refresh();
       }
+    }
+    if (latest && !matchesDetail(latest, old.item)) {
+      await open(old.item.instance, true);
+      return;
+    }
+    if (latest && missing) {
+      // A removed child does not revoke the parent. Drop only that section's
+      // snapshot, keeping the other section and any draft in this drawer.
+      try {
+        const fresh = readDetail(await resource(latest.instance, "detail", request.signal)).item;
+        if (!valid() || !matchesDetail(fresh, old.item)) return;
+        const history = /^(history|version:)/.test(missing.part);
+        if (!history) setReadingTask("");
+        setOpened((prev) =>
+          prev && matchesDetail(prev.item, fresh)
+            ? {
+                choices: peers,
+                item: history
+                  ? {
+                      ...prev.item,
+                      historyCount: fresh.historyCount,
+                      historyEpoch: (prev.item.historyEpoch ?? 0) + 1
+                    }
+                  : {
+                      ...prev.item,
+                      relatedCount: fresh.relatedCount,
+                      tasksEpoch: (prev.item.tasksEpoch ?? 0) + 1
+                    }
+              }
+            : prev
+        );
+      } catch {
+        // The failed read keeps its local retry control.
+      }
+      return;
     }
     if (JSON.stringify(peers) !== JSON.stringify(old.choices)) {
       setOpened((prev) =>
         prev && prev.item.instance === old.item.instance
           ? {
               choices: peers,
-              item:
-                latest && latest.record === prev.item.record && latest.time === prev.item.time
-                  ? { ...prev.item, ...latest }
-                  : prev.item
+              item: latest && matchesDetail(latest, prev.item) ? { ...prev.item, ...latest } : prev.item
             }
           : prev
       );
@@ -452,33 +524,39 @@ export function ManagedSkills({
     });
     return () => dismiss(id);
   }, [revoked, current?.instance, language, notify, dismiss]);
-  async function readHistory(id?: string) {
-    history.current?.abort();
-    if (!current || revoked || !canRead()) return;
-    const request = new AbortController();
-    history.current = request;
+  async function readSection(part: string, signal: AbortSignal) {
+    const epoch = extraEpoch.current;
+    const valid = () =>
+      !signal.aborted &&
+      epoch === extraEpoch.current &&
+      canRead() &&
+      !!current &&
+      !!state.current &&
+      matchesDetail(current, state.current.item);
+    if (!current || current.loadState || revoked || !valid()) throw new Error("Skill read cancelled");
     try {
-      const { item } = await resource(current.instance, id ? "version:" + id : "history", request.signal);
-      if (!canRead() || request.signal.aborted || item.id !== current.record) return;
-      const data = id
-        ? current.history.map((v) => (v.id === id ? { ...v, body: item.body } : v))
-        : versions.parse(item.metadata.history);
-      setOpened((prev) =>
-        prev?.item.instance === current.instance
-          ? { ...prev, item: { ...prev.item, history: data, historyCount: data.length } }
-          : prev
-      );
-      if (id) setVersion(id);
-      else setExpanded(true);
-    } catch (e) {
-      if (!request.signal.aborted && canRead()) {
-        report(e);
+      const { item } = await resource(current.instance, part, signal);
+      if (!valid()) throw new Error("Skill read cancelled");
+      if (item.id !== current.record || !matchesDetail(readGroup(item.metadata).item, current)) {
         void checkAccess();
+        throw new Error("Stale skill response");
       }
+      return item;
+    } catch (e) {
+      if (valid() && e instanceof ApiRequestError && [403, 404].includes(e.status))
+        void checkAccess(false, { part, signal });
+      throw e;
     }
   }
+  function updateCount(field: "historyCount" | "relatedCount", count: number) {
+    setOpened((prev) =>
+      prev && current && matchesDetail(prev.item, current) && prev.item[field] !== count
+        ? { ...prev, item: { ...prev.item, [field]: count } }
+        : prev
+    );
+  }
   async function change(action: "archive" | "reactivate" | "approve" | "delete" | "edit", body?: string) {
-    if (!canRead() || !current || revoked || mutating.current) return false;
+    if (!canRead() || !current || current.loadState || revoked || mutating.current) return false;
     const x = current;
     checking.current?.abort();
     mutating.current = true;
@@ -487,9 +565,12 @@ export function ManagedSkills({
       const access = await resource(x.instance, "access");
       const latest = readGroup(access.item.metadata).item;
       if (!canRead() || state.current?.item.instance !== x.instance) return false;
-      if (latest.record !== x.record || latest.state !== x.state || latest.time !== x.time)
+      if (!matchesDetail(latest, x) || latest.state !== x.state || latest.time !== x.time)
         throw new Error(t("memory.detailUnavailable"));
-      if (x.source === "teach-mode" && (action === "archive" || action === "reactivate" || action === "delete")) {
+      if (
+        x.source === "teach-mode" &&
+        (action === "archive" || action === "reactivate" || action === "delete")
+      ) {
         await client.manageRecordedSkill!(x.instance, action);
       } else if (action === "delete") await client.deleteMemory(x.record);
       else if (action === "archive") await client.archiveSkill!(x.record);
@@ -537,13 +618,13 @@ export function ManagedSkills({
       if (!valid() || result.status === "declined") return;
       const { item: response } = await resource(instance, "access");
       const next = readGroup(response.metadata).choices.find((x) => x.instance === instance);
-      if (!valid() || !next || next.record !== item.record || next.time !== item.time) return;
+      if (!valid() || !next || !matchesDetail(next, item) || next.time !== item.time) return;
       // Merge presentation only. A concurrent archive or a switch to another
       // installation must not be rolled back by an older access response.
       const merge = <T extends Skill>(x: T): T => {
         if (
           x.instance !== instance ||
-          x.record !== item.record ||
+          !matchesDetail(x, item) ||
           x.time !== item.time ||
           x.retryVersion !== version
         )
@@ -585,7 +666,6 @@ export function ManagedSkills({
   const dialog = opened && current && (
     <div className="sk-frame" lang={language} style={!visible ? { display: "none" } : undefined}>
       <Drawer
-        key={current.instance}
         current={current}
         choices={opened.choices}
         select={(s) => void open(s.instance)}
@@ -601,25 +681,10 @@ export function ManagedSkills({
           await change("delete");
         }}
         update={(body) => change("edit", body)}
-        expanded={expanded}
-        onExpand={(on) => {
-          if (on) void readHistory();
-          else {
-            history.current?.abort();
-            setExpanded(false);
-            setVersion("");
-          }
-        }}
-        version={version}
-        onVersion={(id) => {
-          if (id) void readHistory(id);
-          else {
-            history.current?.abort();
-            setVersion("");
-          }
-        }}
-        more={more}
-        onMore={setMore}
+        reader={{ load: readSection, blocked: revoked || !visible || !!current.loadState }}
+        readingTask={readingTask}
+        setReadingTask={setReadingTask}
+        updateCount={updateCount}
       />
     </div>
   );

@@ -54,6 +54,7 @@ async function render(duplicate = false, overrides: Partial<MemoryRuntimeClient>
       instance,
       choices,
       historyCount: 1,
+      versionId: part === "version" ? "old" : undefined,
       history: part === "history" ? [{ id: "old", time, label: "1" }] : undefined
     };
     return {
@@ -461,4 +462,257 @@ it("only retries the selected installation and leaves the reader on a different 
   expect(container.querySelector(".sk-card")?.textContent).toContain("录制验收流程");
   expect(scroll.scrollTop).toBe(115);
   expect(submit).toHaveBeenCalledTimes(1);
+});
+
+function detailResponse(key: string, count = 13, onlyOneSource = false) {
+  const [, instance, part, argument = ""] = key.split(":");
+  const id = decodeURIComponent(argument);
+  const choices = onlyOneSource ? [make("teach-mode")] : [make("teach-mode"), make("codex")];
+  const metadata: Record<string, unknown> = {
+    instance,
+    choices,
+    relatedCount: count,
+    historyCount: 1,
+    contentLanguage: "zh",
+    trigger: "This trigger must not be promoted",
+    related: [{ title: "Do not show this inline" }]
+  };
+  const body =
+    "---\nmetadata:\n  name: 'skill'\n---\n## " + (part === "version" ? "Old" : "Current") + " " + instance;
+  if (part === "tasks") {
+    metadata.tasks = Array.from({ length: count }, (_, i) => ({
+      id: "task:" + i,
+      title: "原始任务 " + i,
+      time
+    })).slice(+argument, +argument + 5);
+  } else if (part === "task") {
+    metadata.taskId = id;
+    metadata.taskSummary = "原始摘要 " + id;
+  } else if (part === "conversation") {
+    metadata.taskId = id;
+    metadata.conversation = {
+      task: {
+        id,
+        episode: {
+          id,
+          sessionId: "session",
+          title: "完整任务 " + id,
+          summary: "原始摘要 " + id,
+          status: "closed",
+          startedAt: time,
+          endedAt: time,
+          turnCount: 1,
+          skillMemoryIds: [],
+          pipelineStatus: "succeeded"
+        },
+        turns: [
+          {
+            rawTurnId: "raw",
+            turnId: "turn",
+            episodeId: id,
+            userText: "检查缺失项",
+            assistantText: "表单完整",
+            createdAt: time
+          }
+        ],
+        memoryIds: [],
+        updatedAt: time
+      }
+    };
+  } else if (part === "history") {
+    metadata.history = [{ id: "v:1", time, label: "1.0" }];
+  } else if (part === "version") metadata.versionId = id;
+  return {
+    ...skillPanelDetailFixture,
+    item: { ...skillPanelDetailFixture.item, id: "record-" + instance, metadata, body }
+  };
+}
+
+const taskRow = (n: number) => ".sk-related .memory-skill-timeline__item:nth-child(" + n + ") .sk-ver";
+it("keeps originals out of the localized header and loads tasks, summaries and dialogue only when opened", async () => {
+  const fetch = vi.fn(async (key: string) => detailResponse(key));
+  const { container, click, draw } = await render(false, { getPanelMemory: fetch });
+  await draw("en-US");
+  const trigger = container.querySelector<HTMLButtonElement>(".sk-open")!;
+  trigger.focus();
+  await click(".sk-open");
+  const frame = container.querySelector<HTMLDivElement>(".sk-main .memory-drawer__body")!;
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(frame.textContent).toContain("Related tasks (13)");
+  expect(frame.textContent).not.toMatch(/原始任务|Do not show|This trigger/);
+  expect(frame.querySelector(".sk-yaml")?.textContent).toBe("---\nmetadata:\n  name: 'skill'\n---\n");
+  for (const [offset, length] of [
+    [0, 5],
+    [5, 10],
+    [10, 13]
+  ] as const) {
+    await click(offset ? ".sk-related .sk-load-next" : ".sk-related .sk-summary");
+    expect(fetch.mock.calls.at(-1)?.[0]).toBe("skill-view:teach-mode:tasks:" + offset);
+    expect(frame.querySelectorAll(".sk-task-head")).toHaveLength(length);
+    if (offset) expect(document.activeElement).toBe(frame.querySelector(taskRow(offset + 1)));
+  }
+  expect(frame.querySelector(".sk-load-next")).toBeNull();
+  expect(frame.textContent).not.toContain("原始摘要");
+  await click(taskRow(1));
+  await click(taskRow(2));
+  expect(fetch.mock.calls.at(-1)?.[0]).toBe("skill-view:teach-mode:task:task%3A1");
+  expect(frame.querySelectorAll(".sk-task-description")).toHaveLength(1);
+  expect(frame.textContent).toContain("原始摘要 task:1");
+  expect(frame.textContent).not.toContain("原始摘要 task:0");
+  const link = frame.querySelector<HTMLButtonElement>(".sk-full-link")!;
+  frame.scrollTop = 123;
+  for (const back of ["escape", ".sk-return", ".sk-full-task .memory-drawer__close"]) {
+    await click(".sk-full-link");
+    expect(fetch.mock.calls.at(-1)?.[0]).toBe("skill-view:teach-mode:conversation:task%3A1:0");
+    expect(container.querySelector(".sk-full-task")?.textContent).toContain("表单完整");
+    expect(document.activeElement).toBe(container.querySelector(".sk-full-task .sk-return"));
+    expect(container.querySelector(".sk-main")?.hasAttribute("inert")).toBe(true);
+    if (back === "escape")
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      });
+    else await click(back);
+    expect(container.querySelector(".sk-full-task")).toBeNull();
+    expect(document.activeElement).toBe(link);
+    expect(frame.scrollTop).toBe(123);
+    expect(frame.querySelectorAll(".sk-task-head")).toHaveLength(13);
+  }
+  await click(".sk-related .sk-summary");
+  await click(".sk-related .sk-summary");
+  expect(frame.querySelectorAll(".sk-task-head")).toHaveLength(5);
+  expect(frame.querySelector(".sk-task-description")).toBeNull();
+  await click(".sk-previous .sk-summary");
+  await click(".sk-previous .sk-ver");
+  expect(fetch.mock.calls.at(-1)?.[0]).toBe("skill-view:teach-mode:version:v%3A1");
+  expect(frame.querySelectorAll(".sk-yaml")).toHaveLength(2);
+  await click(".sk-main .memory-drawer__close");
+  expect(document.activeElement).toBe(trigger);
+});
+
+it("retains the loaded page on a transient failure and invalidates only a deleted task's section", async () => {
+  let fail = true,
+    count = 6;
+  const { container, click } = await render(false, {
+    getPanelMemory: async (key) => {
+      if (key.endsWith("tasks:5") && fail) {
+        fail = false;
+        throw new Error("offline");
+      }
+      if (key.endsWith("task:task%3A0")) {
+        count--;
+        throw new ApiRequestError("gone", 404);
+      }
+      return detailResponse(key, count, true);
+    }
+  });
+  await click(".sk-open");
+  expect(container.querySelector(".sk-single")?.tagName).toBe("SPAN");
+  await click(".sk-previous .sk-summary");
+  await click(".sk-previous .sk-ver");
+  await click(".sk-related .sk-summary");
+  await click(".sk-related .sk-load-next");
+  expect(container.querySelectorAll(".sk-task-head")).toHaveLength(5);
+  await click(".sk-related .sk-read-status button");
+  expect(container.querySelectorAll(".sk-task-head")).toHaveLength(6);
+  await click(taskRow(1));
+  expect(container.querySelector(".sk-related .sk-summary")?.textContent).toContain("5");
+  expect(container.querySelector(".sk-task-head")).toBeNull();
+  expect(container.querySelector(".sk-version-body")?.textContent).toContain("Old teach-mode");
+});
+
+it("ignores late summaries and keeps the drawer and source controls mounted across delayed and failed switches", async () => {
+  let releaseSummary!: () => void, releaseSource!: () => void;
+  let switches = 0;
+  const { container, click } = await render(false, {
+    getPanelMemory: async (key) => {
+      if (key.endsWith("task:task%3A0"))
+        await new Promise<void>((resolve) => {
+          releaseSummary = resolve;
+        });
+      if (key === "skill-view:codex:detail") {
+        switches++;
+        if (switches === 1)
+          await new Promise<void>((resolve) => {
+            releaseSource = resolve;
+          });
+        if (switches === 2) throw new Error("unavailable");
+      }
+      return detailResponse(key);
+    }
+  });
+  await click(".sk-open");
+  const drawer = container.querySelector(".sk-main")!;
+  const codex = drawer.querySelector(".sk-source[aria-pressed=false]")!;
+  await click(".sk-related .sk-summary");
+  await click(taskRow(1));
+  await click(taskRow(2));
+  await act(async () => releaseSummary());
+  expect(drawer.textContent).toContain("原始摘要 task:1");
+  expect(drawer.textContent).not.toContain("原始摘要 task:0");
+  const switchToOther = ".sk-source[aria-pressed=false]";
+  await click(switchToOther);
+  expect(container.querySelector(".sk-main")).toBe(drawer);
+  expect(document.activeElement).toBe(codex);
+  expect(drawer.querySelector(".sk-original")).toBeNull();
+  expect(drawer.querySelector(".sk-task-description")).toBeNull();
+  await click(switchToOther);
+  await act(async () => releaseSource());
+  expect(drawer.textContent).toContain("Current teach-mode");
+  await click(switchToOther);
+  expect(drawer.querySelector(".sk-original")).toBeNull();
+  await click(".sk-main .sk-read-status button");
+  expect(drawer.textContent).toContain("Current codex");
+  await click(".sk-source[aria-pressed=true]");
+  expect(switches).toBe(3);
+});
+
+it("freezes the current draft on withdrawal, rejects a late page and rechecks permission on recovery", async () => {
+  let allowed = true,
+    permission = 1,
+    release!: () => void;
+  const { container, click, access } = await render(false, {
+    getPanelMemory: async (key) => {
+      if (!allowed) throw new ApiRequestError("withdrawn", 403);
+      const response = detailResponse(key);
+      response.item.metadata.choices = [
+        {
+          ...make("teach-mode"),
+          source: "computer_history",
+          contentRevision: 2,
+          permissionRevision: permission
+        },
+        make("codex")
+      ];
+      if (key.endsWith(":tasks:0"))
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      return response;
+    }
+  });
+  await click(".sk-open");
+  await click(".sk-edit");
+  const editor = container.querySelector<HTMLTextAreaElement>("textarea")!;
+  const frame = container.querySelector<HTMLDivElement>(".sk-main .memory-drawer__body")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor, "unsaved draft");
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click(".sk-related .sk-summary");
+  frame.scrollTop = 92;
+  allowed = false;
+  await access(false);
+  await act(async () => release());
+  expect(container.querySelector(".sk-task-head")).toBeNull();
+  expect(frame.scrollTop).toBe(92);
+  expect(container.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("unsaved draft");
+  expect(container.querySelector<HTMLButtonElement>("button[type=submit]")?.disabled).toBe(true);
+  allowed = true;
+  permission = 3;
+  await access(true);
+  expect(container.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("unsaved draft");
+  expect(container.querySelector<HTMLButtonElement>("button[type=submit]")?.disabled).toBe(false);
+  await click(".sk-source[aria-pressed=false]");
+  expect(container.querySelector("textarea")).toBeNull();
+  expect(frame.textContent).not.toContain("unsaved draft");
 });

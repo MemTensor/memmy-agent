@@ -1,4 +1,4 @@
-import { localizeGuide, sectionKey } from "./skill-display.js";
+import { guideHeading, localizeGuide, sectionKey } from "./skill-display.js";
 import {
   SKILL_CRYSTALLIZE_PROMPT,
   crossLanguageSkillGrounding,
@@ -819,11 +819,17 @@ function packSkillGuideSections(guide: string): string {
   return ordered.join("\n\n").trim();
 }
 
-export function renderDirectSkillGuide(displayTitle: string, procedure: DirectSkillProcedureJson, language?: string): string {
-  const lines: string[] = [`# ${displayTitle}`, ""];
-  if (procedure.retrievalBlurb) lines.push(procedure.retrievalBlurb, "");
-  if (procedure.summary) lines.push(procedure.summary, "");
-  lines.push("**When to use**", procedure.triggerContext || "(from successful RawTurns)", "");
+export function renderDirectSkillGuide(
+  displayTitle: string,
+  procedure: DirectSkillProcedureJson,
+  language?: string,
+  observationNotice?: string
+): string {
+  const lines = guideHeading(displayTitle);
+  // An observed workflow carries an explicit warning about unverified execution.
+  // The ordinary procedure summary and retrieval terms stay in structured data.
+  if (observationNotice) lines.push(observationNotice, "");
+  if (procedure.triggerContext) lines.push("**When to use**", procedure.triggerContext, "");
   if (procedure.steps.length > 0) {
     lines.push("**Procedure**");
     procedure.steps.forEach((step, index) => {

@@ -2608,7 +2608,7 @@ export class MemoryService {
     const at = nowIso();
     const presentation = validPresentation(draft);
     const heading = presentation.displayTitle[language === "zh-CN" ? "zh-CN" : "en-US"] || name;
-    const guide = renderDirectSkillGuide(heading, procedure,language);
+    const guide = renderDirectSkillGuide(heading, procedure, language, procedure.summary);
     const sourceSnapshots = sourceMemories.map((source) => ({ id: source.id, contentHash: source.contentHash,
       generation: observationMemoryState(source)?.generation }));
     const activation = automaticHistory ? { activation_mode: "automatic_history", activated_at: at,
@@ -2768,6 +2768,12 @@ export class MemoryService {
       const title = display.title || String(memory.info.title ?? memory.info.name ?? oldSkill.name ?? "History Skill");
       const name = String(oldSkill.name ?? memory.info.name ?? coerceDirectSkillName(display.title, "observed_computer_workflow"));
       const summary = display.summary ?? String(memory.info.summary ?? "");
+      // The first paragraph can be the unverified-execution notice. Editing a
+      // later step must not replace the separate retrieval hint with that notice.
+      const previous = isRecord(oldSkill.procedure_json) ? oldSkill.procedure_json : {};
+      const retrievalBlurb = display.summary && display.summary === previous.summary &&
+        typeof previous.retrievalBlurb === "string" && previous.retrievalBlurb.trim()
+        ? previous.retrievalBlurb : summary;
       const info = { ...memory.info, title, name, summary, status: "active", eta: Math.max(HISTORY_SKILL_INITIAL_ETA, Number(oldSkill.eta) || 0) };
       const updated = this.repos.memories.update({ ...memory, status: "activated", memoryValue: body, contentHash: stableHash(body), info,
         properties: { ...memory.properties, status: "activated", info, internal_info: { ...memory.properties.internal_info,
@@ -2775,7 +2781,7 @@ export class MemoryService {
           external_evidence_candidate: { ...editedOrigin, human_modified: true, edited_at: at, edited_content_hash: stableHash(body),
             source_status: "current", content_generation: stableHash([memory.id, body, memory.version, at]) },
           skill: { ...oldSkill, name, title, summary, status: "active", eta: info.eta, invocation_guide: body,
-            procedure_json: { retrievalBlurb: summary, triggerContext: display.trigger ?? "", summary, steps: [], tools: [] },
+            procedure_json: { retrievalBlurb, triggerContext: display.trigger ?? "", summary, steps: [], tools: [] },
             verification: { method: "human_revision", execution_verified: false } } } }, updatedAt: at });
       this.repos.runtime.appendChange({ memoryId: updated.id, namespaceId: namespaceIdFromMemory(updated), kind: "skill", op: "updated",
         entityId: updated.id, userId: updated.userId, changeType: "update", before: memory, after: updated,
@@ -3063,7 +3069,7 @@ export class MemoryService {
     this.assertMemorySearchEnabled();
     if (id.startsWith("skill-view:")) {
       this.skillCatalog.sync();
-      return skillPanelResource(this.skillCatalog,id);
+      return skillPanelResource(this.skillCatalog, id, request, this.panelReadModel);
     }
     const userMemory=this.repos.userMemories.getForDisplay(id);
     if(userMemory){
