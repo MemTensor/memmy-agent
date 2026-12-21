@@ -10,6 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { jobTypeBudgetRoles } from "@memmy/agent-source-core";
 import { createMemoryHttpServer, MemoryDb, type LlmClient } from "../../../src/index.js";
 import { postJsonWithRetry } from "../../../src/model/http.js";
+import { modelExecutionContinuity } from "../../../src/model/execution-continuity.js";
 import { creditCheckpoint } from "../../../src/model/credit-checkpoint.js";
 import { closeMemoryHttpServer } from "../../../src/server/http.js";
 import type { WorkerRunnerDeps } from "../../../src/service/worker/worker-runner.js";
@@ -617,37 +618,42 @@ it("keeps targeted manual limits and stops admitting skills during shutdown", as
   expect(h.infer).toHaveBeenCalledTimes(atStop);
 });
 
+function mixedGuide(h: LearningFixture) {
+  const procedure = {
+    summary: "核对软件发布之前的验证结果。",
+    triggerContext: "交付应用程序的新版本之前",
+    steps: [
+      { title: "Review", body: "Review all issues in this build" },
+      { title: "Export", body: "Export the results as a report" }
+    ]
+  };
+  const body =
+    "# Review\n\n" +
+    procedure.summary +
+    "\n\n**When to use**\n" +
+    procedure.triggerContext +
+    "\n\n**Procedure**\n" +
+    procedure.steps.map((s, i) => i + 1 + ". **" + s.title + "** - " + s.body).join("\n");
+  insertActiveSkillMemoryForTest(h.db, {
+    id: "old-report",
+    userId: "local-user",
+    sessionId: "report",
+    agentId: "memmy",
+    profileId: "default",
+    name: "report",
+    invocationGuide: body,
+    procedureJson: procedure
+  });
+  h.catalog.sync();
+  return body;
+}
+
 it.each([true, false])(
   "unblocks display after mixed guide repair (success=%s) without losing the original",
   async (success) => {
     const h = harness();
     h.seed(1);
-    const procedure = {
-      summary: "核对软件发布之前的验证结果。",
-      triggerContext: "交付应用程序的新版本之前",
-      steps: [
-        { title: "Review", body: "Review all issues in this build" },
-        { title: "Export", body: "Export the results as a report" }
-      ]
-    };
-    const body =
-      "# Review\n\n" +
-      procedure.summary +
-      "\n\n**When to use**\n" +
-      procedure.triggerContext +
-      "\n\n**Procedure**\n" +
-      procedure.steps.map((s, i) => i + 1 + ". **" + s.title + "** - " + s.body).join("\n");
-    insertActiveSkillMemoryForTest(h.db, {
-      id: "old-report",
-      userId: "local-user",
-      sessionId: "report",
-      agentId: "memmy",
-      profileId: "default",
-      name: "report",
-      invocationGuide: body,
-      procedureJson: procedure
-    });
-    h.catalog.sync();
+    const body = mixedGuide(h);
     const owned = () => h.jobs().filter((j) => j.targetMemoryId === "old-report");
     expect(owned()[0]?.blockedReason).toBe("dependency");
     let peak = 0,
@@ -1514,4 +1520,72 @@ it("checks permission again at transport admission when a manual task has waited
   expect(h.catalog.get(input.instance)?.visible).toBe(0);
   expect(h.ready()).toBe(0);
   expect(h.jobs()[0]?.blockedReason).toBe("credit_uncertain");
+});
+
+it.each(["delete", "revise", "permission", "lease", "after"])("rechecks the legacy guide at admission and commit (%s)", async change => {
+  const h = harness();
+  mixedGuide(h);
+  const invalidate = () => {
+    if (change === "lease") h.sql.exec("UPDATE evolution_jobs SET lease_token='another' WHERE job_type='skill_guide_upgrade'");
+    else if (change === "permission") h.sql.exec("UPDATE skill_instances SET visible=0,permission_revision=permission_revision+1");
+    else if (change === "delete") h.sql.exec("UPDATE memories SET status='deleted',deleted_at='2026-12-21' WHERE id='old-report'");
+    else h.sql.exec("UPDATE memories SET memory_value='Changed',content_hash='changed' WHERE id='old-report'");
+  };
+  const send = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    if (change === "after") invalidate();
+    return Response.json({ title: "Publish Release Report", fields: JSON.parse(String(init?.body)).fields });
+  });
+  vi.spyOn(modelExecutionContinuity, "waitForBackgroundAdmission").mockImplementationOnce(async () => {
+    if (change !== "after") invalidate();
+  });
+  h.infer.mockImplementation((op, data) => op === "skill.display" ? Promise.resolve(bilingual) : accountDisplayRequest(op, data));
+  await h.auto();
+  expect(send).toHaveBeenCalledTimes(change === "after" ? 1 : 0);
+  expect(h.sql.prepare("SELECT * FROM skill_guide_upgrade WHERE original_body IS NOT NULL").all()).toHaveLength(0);
+  expect(h.sql.prepare("SELECT payload_json FROM evolution_jobs WHERE job_type='skill_guide_upgrade'").pluck().all().join("")).not.toContain("modelSteps");
+});
+
+it.each(["before", "sent", "saved", "unrelated"])("recovers a paid guide snapshot without double sending (%s)", async stage => {
+  const h = harness();
+  const original = mixedGuide(h);
+  const file = fixture.createTestRoot("guide-checkpoint-") + "/restored.db";
+  const snapshot = () => h.sql.prepare("VACUUM INTO ?").run(file);
+  const send = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    if (stage === "sent" || stage === "unrelated") snapshot();
+    return Response.json({ title: "Publish Release Report", fields: JSON.parse(String(init?.body)).fields });
+  });
+  h.infer.mockImplementation(async (op, data) => {
+    if (op === "skill.display") return bilingual;
+    if (stage === "before") snapshot();
+    const result = await accountDisplayRequest(op, data);
+    if (stage === "saved") snapshot();
+    return result;
+  });
+  await h.auto();
+  expect(send).toHaveBeenCalledOnce();
+  const restored = harness(file);
+  restored.sql.exec("UPDATE evolution_jobs SET leased_until='2000-01-01' WHERE status='leased'");
+  if (stage === "unrelated") restored.sql.exec(`UPDATE evolution_jobs SET payload_json=json_set(payload_json,
+    '$.modelSteps.other',1) WHERE job_type='skill_guide_upgrade'`);
+  send.mockClear();
+  send.mockImplementation(async (_url, init) =>
+    Response.json({ title: "Publish Release Report", fields: JSON.parse(String(init?.body)).fields }));
+  restored.infer.mockImplementation((op, data) => op === "skill.display" ? Promise.resolve(bilingual) : accountDisplayRequest(op, data));
+  for (let i = 0; i < 2; i++) {
+    restored.service.reconcileWorkerStartup();
+    await restored.auto();
+  }
+  const held = stage === "sent" || stage === "unrelated";
+  expect(send).toHaveBeenCalledTimes(stage === "before" ? 1 : 0);
+  const guides = () => restored.sql.prepare("SELECT status,blocked_reason FROM evolution_jobs WHERE job_type='skill_guide_upgrade'").all();
+  expect(guides()).toEqual([{ status: held ? "dead_letter" : "succeeded", blocked_reason: held ? "credit_uncertain" : null }]);
+  expect(restored.sql.prepare("SELECT original_body FROM skill_guide_upgrade").pluck().all()).toEqual(held ? [] : [original]);
+  expect(restored.ready()).toBe(1);
+  if (held) {
+    restored.sql.exec("UPDATE skill_instances SET permission_revision=permission_revision+2");
+    restored.catalog.reconcileJobs(String(restored.jobs()[0]!.payload.instanceId));
+    await restored.auto();
+    expect(guides()).toHaveLength(1);
+    expect(send).not.toHaveBeenCalled();
+  }
 });

@@ -607,8 +607,9 @@ export class MemoryService {
       processors: {
         skillMaintenance: async job => {
           if (!skillMaintenanceEnabled()) throw new SummaryModelUnconfiguredError();
+          const config = this.config;
           await runSkillJob(this.skillCatalog, job, this.llm, {
-            language: this.config.language?.startsWith("zh") ? "zh" : "en",
+            get language() { return config.language?.startsWith("zh") ? "zh" as const : "en" as const; },
             save: (row, guide, language) => {
               const at = nowIso();
               const internal = row.properties.internal_info;
