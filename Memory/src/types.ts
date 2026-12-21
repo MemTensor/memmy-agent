@@ -237,6 +237,36 @@ export interface RecallHit {
   }>;
 }
 
+export interface ProjectRecallReference {
+  id: string;
+  projectId: string;
+  kind: "topics" | "decisions" | "experiences" | "timelines" | "episodes" | "messages";
+}
+
+export interface ProjectInjection {
+  reference: ProjectRecallReference;
+  position: number;
+  content: string;
+}
+
+export type JointRecallCandidate =
+  | { project: ProjectRecallReference; score?: number }
+  | { localIds: string[] };
+
+export interface JointRecallRanking {
+  kept: JointRecallCandidate[];
+  llmFiltered: JointRecallCandidate[];
+  llmApplied: boolean;
+  projectRecalled: number;
+}
+
+export interface ProjectRecallScope {
+  source: string;
+  sessionId: string;
+  turnId: string;
+  query?: string;
+}
+
 export interface InjectedContext {
   markdown: string;
   sections: Array<{

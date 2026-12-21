@@ -1,6 +1,7 @@
 import {PanelLogsOutputSchema,PanelLogDetailOutputSchema,type PanelLogsInput,type PanelLogsOutput,type PanelLogDetailOutput} from "@memmy/local-api-contracts";
 import {PanelStatsOutputSchema,PanelOverviewStatsOutputSchema,type PanelStatsOutput,type PanelOverviewStatsOutput} from "@memmy/local-api-contracts";
 import { PanelBrowseClient } from "./panel-browse-client.js";
+import { readProjectRecallItem, type ProjectRecallDetail } from "./project-memory-reader.js";
 import { PanelBrowseOutputSchema } from "@memmy/local-api-contracts";
 import { PanelTaskSummariesOutputSchema, type PanelTaskSummariesOutput } from "@memmy/local-api-contracts";
 import {
@@ -51,6 +52,8 @@ import {
   type MemoryReloadConfigInput,
   type MemoryReloadConfigOutput,
   type RecallEvidenceOutput,
+  type ProjectRecallReference,
+  type ProjectRecallScope,
   type OpenSessionInput,
   type OpenSessionOutput,
   type PanelAnalysisOutput,
@@ -137,6 +140,7 @@ export interface MemoryRuntimeClient {
   reactivateSkill?(id: string): Promise<SkillArchiveState>;
   updateObservedSkill?(id: string, input: { body: string; expectedVersion: number }): Promise<{ id: string; status: "activated"; version: number; serverTime: string }>;
   recallEvidence(queryId: string): Promise<RecallEvidenceOutput>;
+  readProjectRecallItem?(scope: ProjectRecallScope, memory: ProjectRecallReference, signal?: AbortSignal): Promise<ProjectRecallDetail>;
   getMemoryProcessingStatus(memoryIds: string[]): Promise<MemoryProcessingStatusOutput>;
   retryMemoryProcessing(id: string): Promise<RetryMemoryProcessingOutput>;
   listMemoryLogs(input: MemoryApiLogsInput, signal?: AbortSignal): Promise<MemoryApiLogsOutput>;
@@ -283,6 +287,10 @@ export function createHttpMemoryRuntimeClient(config: RuntimeConfig): MemoryRunt
         path: `/api/v1/memory/recalls/${encodeURIComponent(queryId)}`,
         schema: RecallEvidenceOutputSchema
       });
+    },
+
+    readProjectRecallItem(scope, memory, signal) {
+      return readProjectRecallItem(config, scope, memory, signal);
     },
 
     async getMemoryProcessingStatus(memoryIds) {

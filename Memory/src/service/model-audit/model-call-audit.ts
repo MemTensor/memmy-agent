@@ -1,7 +1,7 @@
-import type { ApiLogRecord, Repositories } from "../../storage/repositories.js";
+import type { ApiLogRecord, Repositories, TurnSearchLogKey } from "../../storage/repositories.js";
 import { nowIso } from "../../utils/time.js";
 
-type ApiLogRepository = Pick<Repositories["runtime"], "insertApiLog">;
+type ApiLogRepository = Pick<Repositories["runtime"], "insertApiLog" | "upsertTurnSearchLog">;
 
 export function elapsedApiLogMs(startedAt: number, endedAt = performance.now()): number {
   return Math.max(0, Math.ceil(endedAt - startedAt));
@@ -15,9 +15,10 @@ export function recordApiLog(
   durationMs: number,
   success: boolean,
   calledAt = nowIso(),
-  sourceAgent?: string
+  sourceAgent?: string,
+  turnSearch?: TurnSearchLogKey
 ): void {
-  runtime.insertApiLog({
+  const entry = {
     toolName,
     sourceAgent: sourceAgent?.trim() || undefined,
     inputJson: JSON.stringify(input ?? {}),
@@ -25,5 +26,7 @@ export function recordApiLog(
     durationMs: Math.max(0, Math.round(durationMs)),
     success,
     calledAt
-  });
+  };
+  if (turnSearch) runtime.upsertTurnSearchLog(entry, turnSearch);
+  else runtime.insertApiLog(entry);
 }

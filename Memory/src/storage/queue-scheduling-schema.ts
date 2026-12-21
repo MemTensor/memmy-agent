@@ -1,6 +1,6 @@
 import { installQueueDeadlineSchema } from "./queue-deadline-schema.js";
 import type Database from "better-sqlite3";
-import { JOB_POLICY_VERSION } from "../service/worker/job-policy-registry.js";
+import { FOREGROUND_TURN_PRIORITY, JOB_POLICY_VERSION } from "../service/worker/job-policy-registry.js";
 
 // A persisted, event-maintained worklist: valid rows occupy no entries. Literal
 // version predicates let SQLite use this partial index without scanning valid jobs.
@@ -8,6 +8,7 @@ export const pendingPolicyPredicate = `(policy_version IS NULL OR policy_version
 export const pendingPolicyIndex = (table: string, active = false): string => `${table}_policy_pending_v${JOB_POLICY_VERSION}${active ? "_active" : ""}`;
 export const activePolicyPredicate = (table: string, prefix = ""): string => table === "evolution_jobs"
   ? `${prefix}status IN ('queued', 'leased', 'failed')` : `${prefix}status IN ('pending', 'in_progress')`;
+export const foregroundTurnQueuePredicate = `base_priority = ${FOREGROUND_TURN_PRIORITY} AND ${activePolicyPredicate("evolution_jobs")}`;
 
 /** Metadata only: none of these triggers changes job state, claims or eligibility. */
 export function installQueueSchedulingSchema(db: Database.Database): void {
@@ -82,6 +83,8 @@ export function installQueueSchedulingSchema(db: Database.Database): void {
     db.exec(`CREATE INDEX IF NOT EXISTS ${table}_lane_fifo ON ${table}(queue_lane, enqueue_seq)`);
     db.exec(`CREATE INDEX IF NOT EXISTS ${table}_policy_dirty ON ${table}(policy_version)`);
   }
+  db.exec(`CREATE INDEX IF NOT EXISTS evolution_jobs_foreground_fifo ON evolution_jobs(enqueue_seq)
+    WHERE ${foregroundTurnQueuePredicate}`);
   // Target-only invalidations cannot use the existing (target_kind, target_id)
   // index's left prefix; avoid a retry-table scan for every imported memory.
   db.exec(`CREATE INDEX IF NOT EXISTS idx_embedding_retry_policy_target ON embedding_retry_queue(target_id)`);

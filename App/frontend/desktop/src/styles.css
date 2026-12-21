@@ -4820,6 +4820,11 @@ button.agent-activity-file-link.agent-activity-timeline-item__detail {
   transition: opacity 120ms ease;
 }
 
+.agent-memory-evidence-content {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .agent-memory-evidence-delete {
   transition:
     background 140ms ease,
@@ -6672,10 +6677,15 @@ code {
 }
 
 .memory-log-candidate-groups {
+  --memory-tag-width: 42px;
   display: flex;
   flex-direction: column;
   gap: 14px;
   padding-left: 16px;
+}
+
+.memory-log-candidate-groups:has(.memory-log-candidate--project) {
+  --memory-tag-width: 72px;
 }
 
 .memory-log-candidate-group {
@@ -6713,7 +6723,7 @@ code {
 
 .memory-log-candidate__summary {
   display: grid;
-  grid-template-columns: 54px 42px minmax(0, 1fr) 14px;
+  grid-template-columns: 54px var(--memory-tag-width) minmax(0, 1fr) 14px;
   align-items: start;
   gap: 10px;
   cursor: pointer;
@@ -6750,7 +6760,6 @@ code {
 
 .memory-log-candidate__tags {
   display: inline-flex;
-  width: 42px;
   align-items: center;
 }
 
@@ -6781,7 +6790,7 @@ code {
 }
 
 .memory-log-candidate__markdown {
-  margin: 8px 14px 0 116px;
+  margin: 8px 14px 0 calc(74px + var(--memory-tag-width));
   padding-top: 8px;
   border-top: 1px solid color-mix(in srgb, var(--color-border-stone) 16%, transparent);
 }

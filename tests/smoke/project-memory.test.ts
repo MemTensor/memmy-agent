@@ -178,7 +178,9 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
       requestId: "rank-top-five", query, limit: 5, layers: ["L2"], verbose: true };
     const result = await post(endpoint, request);
     const data = endpoint === "turns/start" ? result : result.debug;
-    expect(remote).toHaveBeenCalledWith("search", expect.objectContaining({ limit: 5 }));
+    expect(remote).toHaveBeenCalledWith("search", expect.objectContaining(
+      endpoint === "turns/start" ? { limit: 8, include_index: true } : { limit: 5 }
+    ));
     expect(rankingCalls).toHaveLength(1);
     expect(rankingCalls[0]).not.toContain("Project decision evidence");
     expect(rankingCalls[0]).toContain("Project topic evidence 4.");
@@ -190,7 +192,8 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
     ]);
     expect(data.projectMemory.blocks[1]).toContain("Pytest fixture");
     expect(data.projectMemory.blocks[2]).toContain("id: topic_4");
-    expect(data.projectMemory.blocks[2]).toContain("author-internal");
+    expect(data.projectMemory.blocks[2]).toContain("Project topic evidence 4.");
+    expect(data.projectMemory.blocks[2]).not.toMatch(/author-internal|conversation-internal/);
     const markdown = endpoint === "turns/start" ? result.injectedContext.markdown : result.injectedContext;
     expect(data.projectMemory.header).toMatch(/^# Recalled historical evidence\n\n/);
     expect(markdown).toBe([data.projectMemory.header, ...data.projectMemory.blocks, data.projectMemory.followUp].join("\n\n"));

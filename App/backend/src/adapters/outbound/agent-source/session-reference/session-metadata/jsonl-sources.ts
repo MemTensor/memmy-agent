@@ -15,7 +15,7 @@ import { claudeQuestionText } from "../claude-question.js";
 import { extractWorkbuddyMessage } from "@memmy/agent-source-readers/adapters/workbuddy/history-reader";
 import { discoverWorkbuddySessions } from "@memmy/agent-source-readers/adapters/workbuddy/session-discovery";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
-import { iso, redactSecrets, text } from "@memmy/agent-source-core";
+import { codexProjectQuestion, iso, redactSecrets, text } from "@memmy/agent-source-core";
 import { readLastLineWhere } from "./file-window.js";
 import type { FactSink, JsonlMetadataSource, JsonlSessionFile, ObserverContext, RowObserver } from "./jsonl-facts.js";
 
@@ -233,9 +233,6 @@ function turnTrigger(payload: Record<string, unknown>): string {
   return isRecord(attribution) ? text(attribution.turn_trigger) : "";
 }
 
-/** The one content kind that carries what the person actually typed. */
-const USER_CONTENT_ITEM_KIND = "user.text";
-
 const CODEX_TOOL_EVENTS = new Set([
   "function_call", "custom_tool_call", "web_search_call", "function_call_output", "custom_tool_call_output"
 ]);
@@ -314,11 +311,8 @@ function createCodexReader(titleOf: (conversationId: string) => string | undefin
     if (!Array.isArray(payload.content)) {
       return "";
     }
-    const kinds = role === "user" ? contentItemKinds(payload) : undefined;
-    return payload.content
-      .map((item, index) => (isRecord(item) && keepsUserContentItem(kinds, index) ? text(item.text) : ""))
-      .filter(Boolean)
-      .join("\n");
+    if (role === "user") return codexProjectQuestion(payload);
+    return payload.content.map(item => isRecord(item) ? text(item.text) : "").filter(Boolean).join("\n");
   }
 
   function reportTitle(sink: FactSink): void {
@@ -333,23 +327,6 @@ function createCodexReader(titleOf: (conversationId: string) => string | undefin
   // window has to inherit them, or review turns are taken for questions a person asked.
   observer.resume = () => ({ conversationId, turnModel, turnInternal });
   return observer;
-}
-
-/** Codex labels every content item it packs into a message, so the injected ones can be dropped. */
-function contentItemKinds(payload: Record<string, unknown>): string[] | undefined {
-  const meta = payload.internal_chat_message_metadata_passthrough;
-  if (!isRecord(meta) || !Array.isArray(meta.content_item_kinds)) {
-    return undefined;
-  }
-  return meta.content_item_kinds.map((kind) => text(kind));
-}
-
-function keepsUserContentItem(kinds: string[] | undefined, index: number): boolean {
-  if (!kinds) {
-    return true;
-  }
-  const kind = kinds[index];
-  return kind === undefined || kind === "" || kind === USER_CONTENT_ITEM_KIND;
 }
 
 /** Codex keeps the names it generated in one index next to the session files, by thread id. */

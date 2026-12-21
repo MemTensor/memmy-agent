@@ -66,6 +66,8 @@ import {
   type MemmyConfig
 } from "../config/index.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
+import { InjectedContextSectionSchema, ProjectRecallReferenceSchema } from "../contracts/memory-runtime.js";
+import { sanitizeMemmyProtocolText } from "../utils/memmy-context-tags.js";
 import { createEmbedder } from "../model/embedder.js";
 import { createLlmClient } from "../model/llm.js";
 import {
@@ -103,6 +105,7 @@ import {
   type EpisodeRecord,
   type EvolutionJobRecord,
   type RawTurnRecord,
+  type RecallEventRecord,
   type SessionRecord
 } from "../storage/repositories.js";
 import type { SerializedMemoryVector } from "../storage/sqlite-vec-store.js";
@@ -133,6 +136,10 @@ import type {
   MemoryRow,
   RawTurnRedactRequest,
   RecallHit,
+  ProjectInjection,
+  ProjectRecallReference,
+  JointRecallRanking,
+  ProjectRecallScope,
   RecallMemoryLayer,
   RepairSuggestionRequest,
   RequestEnvelope,
@@ -412,6 +419,8 @@ export class MemoryService {
   }
   private readonly retrieval: RetrievalService;
   private readonly projectRecallRanks = new Map<string, ReturnType<RetrievalService["rankProjectRecall"]>>();
+  // Shared excerpts live only in this process, separate from durable recall references.
+  private readonly projectInjections = new Map<string, { scope: string; items: ProjectInjection[] }>();
   private readonly sessionTurns: SessionTurnService;
   private readonly skillReadModel: SkillReadModel;
   private readonly workerHandlers: ReturnType<typeof createWorkerJobHandlers>;
@@ -1022,6 +1031,7 @@ export class MemoryService {
     const modelsStopped = this.modelTasks.stop();
     const requestsStopped = this.concurrency.close();
     this.panelBrowse?.clear();
+    this.projectInjections.clear();
     this.panelStats?.stop();
     this.panelOverviewStats?.stop();
     this.panelWrites.close();
@@ -1294,8 +1304,8 @@ export class MemoryService {
     }
   }
 
-  private withModelTaskContext<T>(operation: () => T, sessionId?: string): T {
-    return this.modelTasks.run(operation, sessionId);
+  private withModelTaskContext<T>(operation: () => T, sessionId?: string, foreground?: boolean): T {
+    return this.modelTasks.run(operation, sessionId, foreground);
   }
 
   memoryAddEnabled(): boolean {
@@ -1966,7 +1976,7 @@ export class MemoryService {
     return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
       { userText: request.summary ?? "" },
       () => this.sessionTurns.compactSession(sessionId, this.withTimeZone(request))
-    ), sessionId), sessionId);
+    ), sessionId, true), sessionId);
   }
 
   async startTurn(request: InternalTurnStartRequest): Promise<{
@@ -1988,14 +1998,14 @@ export class MemoryService {
     serverTime: string;
     projectRecallSnapshot?: ProjectRecallSnapshot;
   }> {
-    const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId);
+    const response = await this.withModelTaskContext(() => this.sessionTurns.startTurn(this.withTimeZone(request)), request.sessionId, true);
     return this.retrieval.refreshImportedSkillResponse(response, request, "turn_start");
   }
 
   /** Keep a session write and its idempotency response between maintenance transactions. */
   async withForegroundWrite<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const admission = signal ? AbortSignal.any([signal, this.budgetAbort.signal]) : this.budgetAbort.signal;
-    const release = await this.panelWrites.acquire(admission);
+    const release = await this.panelWrites.acquire(admission, true);
     try {
       admission.throwIfAborted();
       return await operation();
@@ -2006,7 +2016,7 @@ export class MemoryService {
 
   private writeCaptureTransaction<T>(operation: () => T, signal?: AbortSignal): Promise<T> {
     return this.panelWrites.run(async () => this.repos.transaction(operation),
-      signal ? AbortSignal.any([signal, this.budgetAbort.signal]) : this.budgetAbort.signal);
+      signal ? AbortSignal.any([signal, this.budgetAbort.signal]) : this.budgetAbort.signal, this.modelTasks.isForeground());
   }
 
   private async acceptCapture<T>(execute: () => Promise<T>, sessionId?: string, source?: SourceTurnCompleteRequest["sourceTurn"]): Promise<T> {
@@ -2042,7 +2052,8 @@ export class MemoryService {
         }
       }), () => { recoveredEvolutionScheduled = true; }), signal
     ), request.sessionId ?? (request.sourceTurn
-      ? `${request.sourceTurn.source}:${request.sourceTurn.profileId}:${request.sourceTurn.conversationId}` : undefined)), request.sessionId, request.sourceTurn);
+      ? `${request.sourceTurn.source}:${request.sourceTurn.profileId}:${request.sourceTurn.conversationId}` : undefined),
+    !isExplicitHistoryRecovery(request)), request.sessionId, request.sourceTurn);
     // Full scans are an explicit recovery action. Hooks and incremental scans
     // must not repeatedly restart a terminal failure without user intervention.
     if (isExplicitHistoryRecovery(request) && response.status === "existing") {
@@ -2073,7 +2084,7 @@ export class MemoryService {
     return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
       { userText: request.query, turnId },
       () => this.sessionTurns.completeTurn(turnId, this.withTimeZone(request)), signal
-    ), request.sessionId), request.sessionId);
+    ), request.sessionId, true), request.sessionId);
   }
 
   async observeTool(input: ToolObserveRequest): Promise<{
@@ -2085,7 +2096,7 @@ export class MemoryService {
     syncCursor?: string;
     serverTime: string;
   }> {
-    return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.observeTool(this.withTimeZone(input)), input.sessionId), input.sessionId);
+    return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.observeTool(this.withTimeZone(input)), input.sessionId, true), input.sessionId);
   }
 
 
@@ -2101,14 +2112,14 @@ export class MemoryService {
     return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
       { userText: input.task ?? "" },
       () => this.sessionTurns.subagentStart(this.withTimeZone(input))
-    ), input.sessionId), input.sessionId);
+    ), input.sessionId, true), input.sessionId);
   }
 
   async subagentComplete(input: SubagentCompleteRequest): Promise<CompleteTurnResponse> {
     return this.acceptCapture(() => this.withModelTaskContext(() => this.sessionTurns.withEpisodeSelection(
       { userText: input.summary ?? "Subagent completed" },
       () => this.sessionTurns.subagentComplete(this.withTimeZone(input))
-    ), input.sessionId), input.sessionId);
+    ), input.sessionId, true), input.sessionId);
   }
 
   async repairSuggestion(input: RepairSuggestionRequest): Promise<{
@@ -2124,7 +2135,7 @@ export class MemoryService {
     reason?: string;
     sourceMemoryIds: string[];
   }> {
-    return this.withModelTaskContext(() => this.sessionTurns.repairSuggestion(this.withTimeZone(input)), input.sessionId);
+    return this.withModelTaskContext(() => this.sessionTurns.repairSuggestion(this.withTimeZone(input)), input.sessionId, true);
   }
 
   async search(request: InternalMemorySearchRequest): Promise<{
@@ -2151,7 +2162,7 @@ export class MemoryService {
     serverTime: string;
     projectRecallSnapshot?: ProjectRecallSnapshot;
   }> {
-    return this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId);
+    return this.withModelTaskContext(() => this.retrieval.search(this.withTimeZone(request)), request.sessionId, true);
   }
 
   rankProjectRecall(scope: RequestEnvelope & { sessionId?: string }, query: string, descriptions: string[]) {
@@ -2182,7 +2193,7 @@ export class MemoryService {
         if (!result.status.some(status => status.startsWith("llm_filter:llm_") && !status.includes("fallback"))) discard();
       }, discard);
       return ranking;
-    });
+    }, scope.sessionId, true);
   }
 
   currentProjectRecallMemoryIds(snapshot: ProjectRecallSnapshot, request: RequestEnvelope & { sessionId?: string }): Set<string> {
@@ -2221,7 +2232,17 @@ export class MemoryService {
     return checks;
   }
 
-  async recordProjectRecallSelection(eventId: string, sections: InjectedContext["sections"], hits: RecallHit[]): Promise<void> {
+  async recordProjectRecallSelection(
+    eventId: string,
+    sections: InjectedContext["sections"],
+    hits: RecallHit[],
+    projectItems: ProjectInjection[],
+    jointRanking: JointRecallRanking | undefined,
+    request: RequestEnvelope & { query: string; sessionId?: string; turnId?: string },
+    mode: "turn_start" | "search",
+    startedAt: number,
+    projectScope?: string
+  ): Promise<void> {
     if (!this.memoryAddEnabled()) return;
     const injectedIds = new Set(sections.flatMap(section => section.memoryIds));
     const evidence = hits.flatMap(hit => {
@@ -2230,9 +2251,82 @@ export class MemoryService {
       return [{ ...hit, memberMemoryIds: ids,
         ...(hit.members ? { members: hit.members.filter(member => injectedIds.has(member.id)) } : {}) }];
     });
-    await this.panelWrites.run(async () => this.repos.runtime.updateRecallEventSelection(
-      eventId, [...injectedIds], evidence.flatMap(hit => hit.memberMemoryIds), { sections, hits: evidence }
-    ));
+    const remember = await this.panelWrites.run(async () => this.repos.transaction(() => {
+      const runtime = this.repos.runtime;
+      const turnSearch = mode === "turn_start" && request.sessionId && request.turnId
+        ? { sessionId: request.sessionId, turnId: request.turnId } : undefined;
+      const turn = turnSearch && runtime.getRawTurnBySessionTurn(turnSearch.sessionId, turnSearch.turnId);
+      const applied = !isRecord(turn?.messagePayload?.turn_complete) || turn.messagePayload.turn_complete.recall_applied !== false;
+      const selected = applied ? projectItems.map(item => item.reference) : [];
+      const selectedAt = nowIso();
+      const projectSource = request.source ?? request.namespace?.source;
+      let event = runtime.getRecallEvent(eventId);
+      if (!event) {
+        if (!selected.length && !jointRanking) return;
+        const { userId, namespace } = this.resolveContext(request);
+        event = runtime.insertRecallEvent({
+          id: eventId, namespaceId: namespaceIdFromContext(namespace), userId, sessionId: request.sessionId,
+          turnId: request.turnId, queryId: request.turnId ?? eventId, query: sanitizeMemmyProtocolText(request.query),
+          layers: [], hitMemoryIds: [], createdAt: selectedAt,
+          request: { namespace, retrievalMode: mode }
+        });
+      }
+      const localHits = applied ? evidence : [];
+      runtime.updateRecallEventSelection(eventId, applied ? [...injectedIds] : [], localHits.flatMap(hit => hit.memberMemoryIds),
+        { sections: applied ? sections : [], hits: localHits, projectMemories: selected, selectedAt, projectSource,
+          projectQuery: sanitizeMemmyProtocolText(request.query) });
+      const durationMs = Date.now() - startedAt;
+      const selection = { durationMs, calledAt: selectedAt, jointRanking };
+      if (!runtime.updateRecallSearchLog(eventId, event.createdAt, selected, localHits.length, turnSearch, selection) &&
+        (selected.length || jointRanking)) {
+        recordApiLog(runtime, "memory_search", {
+          searchEventId: eventId, query: event.query, sessionId: request.sessionId, turnId: request.turnId, retrievalMode: mode
+        }, { injectedProjectMemories: selected, jointRanking, stats: { injectedCount: localHits.length } },
+        durationMs, true, selectedAt, projectSource, turnSearch);
+      }
+      return turnSearch && selected.length > 0;
+    }), undefined, true);
+    this.projectInjections.delete(eventId);
+    if (remember && projectScope && !this.closing) {
+      this.projectInjections.set(eventId, { scope: projectScope, items: projectItems });
+      if (this.projectInjections.size > 256) {
+        this.projectInjections.delete(this.projectInjections.keys().next().value!);
+      }
+    }
+  }
+
+  projectRecallLogContext(eventId: string) {
+    const event = this.repos.runtime.getRecallEvent(eventId);
+    if (!event) return {};
+    const evidence = isRecord(event.request) ? event.request.recallEvidence : undefined;
+    const injectedLocalIds = isRecord(evidence) && Array.isArray(evidence.hits)
+      ? evidence.hits.flatMap(hit => isRecord(hit) && typeof hit.id === "string" ? [hit.id] : [])
+      : undefined;
+    return { projectRecallScope: this.projectRecallScopeForEvent(event), injectedLocalIds };
+  }
+
+  private projectRecallScopeForEvent(event: RecallEventRecord): ProjectRecallScope | undefined {
+    if (!event.sessionId || !event.turnId || !isRecord(event.request)) return undefined;
+    const request = event.request;
+    const evidence = isRecord(request.recallEvidence) ? request.recallEvidence : {};
+    const source = [
+      evidence.projectSource, request.source, this.repos.runtime.getSession(event.sessionId)?.source,
+      isRecord(request.namespace) ? request.namespace.source : undefined
+    ].find((value): value is string => typeof value === "string" && value.trim().length > 0);
+    const query = typeof evidence.projectQuery === "string" ? evidence.projectQuery : event.query;
+    return source ? { source: source.trim(), sessionId: event.sessionId, turnId: event.turnId, query } : undefined;
+  }
+
+  async clearUnappliedProjectRecall(sessionId: string, turnId: string): Promise<void> {
+    await this.panelWrites.run(async () => this.repos.transaction(() => {
+      const runtime = this.repos.runtime;
+      const event = runtime.getTurnStartRecallEvent(sessionId, turnId);
+      const evidence = isRecord(event?.request) ? event.request.recallEvidence : undefined;
+      if (!event || !isRecord(evidence) || !Array.isArray(evidence.projectMemories)) return;
+      runtime.updateRecallEventSelection(event.id, [], [], { ...evidence, sections: [], hits: [], projectMemories: [] });
+      runtime.updateRecallSearchLog(event.id, event.createdAt, [], 0, { sessionId, turnId });
+      this.projectInjections.delete(event.id);
+    }), undefined, true);
   }
 
   private isMemoryReadyForRetrieval(memory: MemoryRow): boolean {
@@ -3009,7 +3103,7 @@ export class MemoryService {
     status: string[];
     serverTime: string;
   }> {
-    return this.withModelTaskContext(() => this.retrieval.worldModelQuery(this.withTimeZone(input)), input.sessionId);
+    return this.withModelTaskContext(() => this.retrieval.worldModelQuery(this.withTimeZone(input)), input.sessionId, true);
   }
 
   listSkills(input: RequestEnvelope & {
@@ -3175,6 +3269,7 @@ export class MemoryService {
     this.assertMemoryAddEnabled();
     const clearedAt = nowIso();
     const cleared = this.repos.clearAllMemoryData();
+    this.projectInjections.clear();
     this.panelBrowse?.clear();
     this.panelStats?.stop(); this.panelStats=undefined;
     this.panelOverviewStats?.stop(); this.panelOverviewStats=undefined;
@@ -3530,11 +3625,35 @@ export class MemoryService {
     return importedSkill ? this.repos.transaction(remove) : remove();
   }
 
+  async localRecallEvidence(
+    queryId: string,
+    request: RequestEnvelope,
+    validate: (turn: ProjectRecallScope, scope: string) => Promise<boolean>
+  ) {
+    const evidence = this.recallEvidence(queryId, request, true);
+    const snapshot = this.projectInjections.get(evidence.recallEventId);
+    if (!snapshot || !evidence.projectRecallScope) return evidence;
+    const allowed = await validate(evidence.projectRecallScope, snapshot.scope);
+    // A delete, retry, or negative delivery acknowledgement can race validation.
+    const current = this.recallEvidence(queryId, request, true);
+    if (!allowed || this.projectInjections.get(current.recallEventId) !== snapshot || !current.projectMemories?.length) {
+      return current;
+    }
+    return {
+      ...current,
+      projectMemories: snapshot.items.map(({ reference, position, content }) => ({
+        ...reference, position, injectedContent: content
+      }))
+    };
+  }
+
   recallEvidence(queryId: string, request: RequestEnvelope = {}, local = this.mode !== "cloud"): {
     recallEventId: string;
     queryId: string;
     query: string;
-    hits: RecallHit[];
+    hits: Array<RecallHit & { injectedContent?: string }>;
+    projectMemories?: ProjectRecallReference[];
+    projectRecallScope?: ProjectRecallScope;
     diagnostics: {
       candidateMemoryIds: string[];
       injectedMemoryIds: string[];
@@ -3613,11 +3732,33 @@ export class MemoryService {
     const recordedCapture = turnComplete && isRecord(turnComplete.memory_capture)
       ? turnComplete.memory_capture
       : undefined;
+    const projectMemories = local && turnComplete?.recall_applied !== false
+      ? ProjectRecallReferenceSchema.array().safeParse(evidence.projectMemories).data : undefined;
+    const projectRecallScope = projectMemories?.length ? this.projectRecallScopeForEvent(event) : undefined;
+    const sections = local ? InjectedContextSectionSchema.array().safeParse(evidence.sections).data : undefined;
+    const injectedByHit = new Map<string, string[]>();
+    if (sections?.length) {
+      const owner = new Map(hits.flatMap(hit => (hit.memberMemoryIds ?? [hit.id]).map(id => [id, hit.id] as const)));
+      for (const section of sections) {
+        // A section can span several members. Do not expose a partially revoked group.
+        const first = section.memoryIds[0];
+        if (!first || !section.content || !section.memoryIds.every(id => owner.has(id))) continue;
+        const hitId = owner.get(first)!;
+        const blocks = injectedByHit.get(hitId) ?? [];
+        blocks.push(section.content);
+        injectedByHit.set(hitId, blocks);
+      }
+    }
     return {
       recallEventId: event.id,
       queryId: event.queryId ?? queryId,
       query: event.query,
-      hits,
+      hits: hits.map(hit => {
+        const blocks = injectedByHit.get(hit.id);
+        return blocks ? { ...hit, injectedContent: blocks.join("\n\n") } : hit;
+      }),
+      ...(projectMemories?.length ? { projectMemories } : {}),
+      ...(projectRecallScope ? { projectRecallScope } : {}),
       diagnostics: {
         candidateMemoryIds: (event.candidateMemoryIds ?? []).filter(id => isEligibleRecallId(id) && (local || canReadMemory(id))),
         injectedMemoryIds: (event.injectedMemoryIds ?? []).filter(id => isEligibleRecallId(id) && (local || canReadMemory(id))),

@@ -234,33 +234,80 @@ describe("local session reader", () => {
     expect(scanned).toEqual([100]);
   });
 
-  it("keeps Codex completion metadata for linked turns without displaying system messages", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "memmy-codex-turns-"));
+  it("captures complete Codex turns from task_complete without displaying the marker or syncing partial replies", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "memmy-codex-link-"));
     try {
       const conversationId = "c-linked";
-      const unfinished = [
-        { type: "turn_context", payload: { turn_id: "t-2" } },
-        { type: "response_item", payload: { type: "message", role: "user", content: [{ text: "第二个问题" }] } },
-        { type: "response_item", payload: { type: "message", role: "assistant", content: [{ text: "正在处理" }] } }
-      ].map(row => JSON.stringify({ ...row, timestamp: "2026-10-01T08:01:00.000Z" })).join("\n");
-      await writeFile(join(directory, "rollout-c-linked.jsonl"), codexRollout(conversationId) + unfinished);
+      const transcript = codexRollout(conversationId, ["succeeded", "failed", "incomplete"]);
+      await writeFile(join(directory, "rollout-c-linked.jsonl"), transcript);
       const reader = readerWith([createCodexSourceAdapter({ sessionsRoot: directory })]);
       const input = { sourceId: "codex", conversationIds: [conversationId] };
-      const shared = await reader.readMany(input);
-      const linked = await reader.readMany({ ...input, projectMemory: true });
-      const turns = linked.sessions[0]!.turns;
-      expect(turns).toHaveLength(2);
-      expect(turns[0]!.projectMemory).toMatchObject({
-        id: "t-1",
-        messages: [{ role: "user", content: "存档里的问题" }, { role: "assistant", content: "存档里的回答" }]
-      });
-      expect(turns[1]!.projectMemory).toBeUndefined();
-      expect(turns.map(({ question, reply, steps, startedAt }) => ({ question, reply, steps, startedAt })))
-        .toEqual(shared.sessions[0]!.turns);
-      expect(turns[0]!.steps).toEqual([]);
+      const plain = await reader.readMany(input);
+      expect(plain.sessions[0]?.turns.every(turn => !turn.projectMemory)).toBe(true);
+      const batch = await reader.readMany({ ...input, projectMemory: true });
+      const turns = batch.sessions[0]!.turns;
+      expect(turns).toHaveLength(3);
+      expect(turns.map(({ projectMemory: _linked, ...visible }) => visible)).toEqual(plain.sessions[0]!.turns);
+      expect(turns[0]?.steps).toEqual([]);
+      expect(turns[0]?.reply).toBe("存档里的回答");
+      expect(turns[0]?.projectMemory).toEqual({ id: "t-1", messages: [
+        { role: "user", content: "存档里的问题", chat_time: "2026-10-01T08:00:00.000Z" },
+        { role: "assistant", content: "存档里的回答", chat_time: "2026-10-01T08:00:04.000Z" }
+      ] });
+      expect(turns[1]?.projectMemory).toBeUndefined();
+      expect(turns[2]?.projectMemory).toBeUndefined();
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it("retains Codex user images only for a linked turn, before redaction, excluding host data and file bodies", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "memmy-image-link-"));
+    try {
+      const conversationId = "c-linked";
+      const url = "data:image/png;base64,iVBORw0KGgo" + "a".repeat(1025);
+      const rows = codexRollout(conversationId, ["succeeded", "succeeded"]).trim().split("\n").map(row => JSON.parse(row));
+      const user = rows[2].payload;
+      user.content.push({ type: "input_image", image_url: url },
+        { type: "input_image", image_url: "data:image/png;base64,QUJD" },
+        { type: "input_file", path: "/repo/spec.md", file_data: "file body" },
+        { type: "input_text", text: "data:image/jpeg;base64,/9j/AAAA" });
+      user.internal_chat_message_metadata_passthrough = {
+        content_item_kinds: ["user.text", "user.image", "plugins.recommendations", "user.file", "user.text"]
+      };
+      await writeFile(join(directory, "rollout-c-linked.jsonl"), rows.map(row => JSON.stringify(row)).join("\n"));
+      const reader = readerWith([createCodexSourceAdapter({ sessionsRoot: directory })]);
+      const input = { sourceId: "codex", conversationIds: [conversationId] };
+      const plain = await reader.readMany(input);
+      expect(JSON.stringify(plain)).not.toContain(url);
+      const linked = await reader.readMany({ ...input, projectMemory: true });
+      const turns = linked.sessions[0]!.turns;
+      expect(turns[0]!.projectMemory?.images).toEqual([url, "data:image/jpeg;base64,/9j/AAAA"]);
+      expect(turns[0]!.projectMemory?.messages[0]?.content).toContain("/repo/spec.md");
+      expect(turns[1]!.projectMemory?.images).toBeUndefined();
+      expect(JSON.stringify(linked)).not.toContain("file body");
+      expect(turns[0]!.question).not.toContain("base64");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("lists an image-only Codex task without exposing its bytes to the picker", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "memmy-codex-image-"));
+    try {
+      const id = "c-image";
+      const url = "data:image/png;base64,iVBORw0KGgo=";
+      const rows = codexRollout(id).trim().split("\n").map(row => JSON.parse(row));
+      rows[2].payload.content = [{ type: "input_image", image_url: url }];
+      rows[2].payload.internal_chat_message_metadata_passthrough = { content_item_kinds: ["user.image"] };
+      await writeFile(join(directory, "rollout-c-image.jsonl"), rows.map(row => JSON.stringify(row)).join("\n"));
+      const reader = readerWith([createCodexSourceAdapter({ sessionsRoot: directory })]);
+      const listed = await reader.available({});
+      expect(listed.sessions[0]?.conversationId).toBe(id);
+      expect(JSON.stringify(listed)).not.toContain(url);
+      const batch = await reader.readMany({ sourceId: "codex", conversationIds: [id], projectMemory: true });
+      expect(batch.sessions[0]?.turns[0]?.projectMemory?.images).toEqual([url]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
   it("decompresses an archived session and reads it like a plain one", async () => {
@@ -295,7 +342,8 @@ describe("local session reader", () => {
       }]);
 
       // A batch read picks it up too, so it is no longer listed as having no readable content.
-      const batch = await reader.readMany({ sourceId: "codex", conversationIds: [conversationId] });
+      const batch = await reader.readMany({ sourceId: "codex", conversationIds: [conversationId], projectMemory: true });
+      expect(batch.sessions[0]?.turns[0]?.projectMemory?.id).toBe("t-1");
       expect(batch.unreadable).toEqual([]);
       expect(batch.sessions.map((item) => item.conversationId)).toEqual([conversationId]);
       const linked = await reader.read({ sourceId: "codex", conversationId, projectMemory: true });
@@ -418,22 +466,24 @@ function message(
   };
 }
 
-/** A minimal Codex rollout with one question, one reply and a turn completion marker. */
-function codexRollout(conversationId: string): string {
-  const rows = [
-    { type: "session_meta", timestamp: "2026-10-01T08:00:00.000Z", payload: { id: conversationId, cwd: "/repo" } },
-    { type: "turn_context", timestamp: "2026-10-01T08:00:00.000Z", payload: { turn_id: "t-1", cwd: "/repo" } },
-    {
-      type: "response_item",
-      timestamp: "2026-10-01T08:00:01.000Z",
-      payload: { type: "message", role: "user", content: [{ type: "input_text", text: "存档里的问题" }] }
-    },
-    {
-      type: "response_item",
-      timestamp: "2026-10-01T08:00:03.000Z",
-      payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "存档里的回答" }] }
-    },
-    { type: "event_msg", timestamp: "2026-10-01T08:00:04.000Z", payload: { type: "task_complete", turn_id: "t-1" } }
+/** A final reply without task_complete is still an unfinished Codex turn. */
+function codexRollout(conversationId: string, states: ("succeeded" | "failed" | "incomplete")[] = ["succeeded"]): string {
+  const rows: object[] = [
+    { type: "session_meta", timestamp: "2026-10-01T08:00:00.000Z", payload: { id: conversationId, cwd: "/repo" } }
   ];
+  for (const [index, status] of states.entries()) {
+    const turn_id = `t-${index + 1}`;
+    const at = (seconds: number) => new Date(Date.UTC(2026, 9, 1, 8, index, seconds)).toISOString();
+    rows.push(
+      { type: "turn_context", timestamp: at(0), payload: { turn_id, cwd: "/repo" } },
+      { type: "response_item", timestamp: at(1),
+        payload: { type: "message", role: "user", content: [{ type: "input_text", text: "存档里的问题" }] } },
+      { type: "response_item", timestamp: at(3),
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "存档里的回答" }] } }
+    );
+    if (status !== "incomplete") {
+      rows.push({ type: "event_msg", timestamp: at(4), payload: { type: "task_complete", turn_id, status } });
+    }
+  }
   return `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
 }

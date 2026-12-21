@@ -1,12 +1,12 @@
 import type Database from "better-sqlite3";
 import { cachedStatement } from "./cached-statement.js";
 import {
-  jobPolicyRegistry, JOB_POLICY_VERSION, QUEUE_LANES,
+  FOREGROUND_TURN_PRIORITY, jobPolicyRegistry, JOB_POLICY_VERSION, QUEUE_LANES,
   type QueueLane, UnknownJobPolicyError
 } from "../service/worker/job-policy-registry.js";
 import { mainQueueEligibility, retryQueueEligibility, type QueueEligibilityOptions } from "./queue-eligibility.js";
 import { createMemoryLogger, memoryErrorFields } from "../logging/logger.js";
-import { activePolicyPredicate, pendingPolicyIndex, pendingPolicyPredicate } from "./queue-scheduling-schema.js";
+import { activePolicyPredicate, foregroundTurnQueuePredicate, pendingPolicyIndex, pendingPolicyPredicate } from "./queue-scheduling-schema.js";
 import { JobLeaseLostError } from "./job-lease-context.js";
 
 const logger = createMemoryLogger("worker");
@@ -269,7 +269,10 @@ export class QueueSchedulingStore {
     const result: SchedulingCandidate[] = [];
     if (input.limit <= 0) return result;
     for (const lane of QUEUE_LANES) {
-      result.push(...this.candidatePage({ ...input, lane, queue: "main" }));
+      if (lane === "interactive") {
+        result.push(...this.candidatePage({ ...input, lane, queue: "main", foreground: true }));
+      }
+      result.push(...this.candidatePage({ ...input, lane, queue: "main", foreground: lane === "interactive" ? false : undefined }));
       if (input.includeRetries !== false) result.push(...this.candidatePage({ ...input, lane, queue: "embedding_retry" }));
     }
     return result;
@@ -278,7 +281,7 @@ export class QueueSchedulingStore {
   /** Keyset pages let admission skip busy resources without hiding later FIFO rows. */
   candidatePage(input: QueueEligibilityOptions & {
     at: string; limit: number; queue: SchedulingCandidate["queue"]; lane: QueueLane;
-    afterEnqueueSeq?: number; includeUnregistered?: boolean;
+    afterEnqueueSeq?: number; includeUnregistered?: boolean; foreground?: boolean;
     /** Discovery only; ID eligibility and lease CAS still enforce dependencies. */
     includeDependencyBlocked?: boolean;
   }): SchedulingCandidate[] {
@@ -290,8 +293,10 @@ export class QueueSchedulingStore {
     const laneFilter = includeUnknown ? "queue_lane IN (?, 'unregistered')" : "queue_lane = ?";
     const after = input.afterEnqueueSeq ?? 0;
     if (input.queue === "main") {
+      const priorityFilter = input.foreground === undefined ? "" : input.foreground ?
+        `AND ${foregroundTurnQueuePredicate}` : `AND base_priority <> ${FOREGROUND_TURN_PRIORITY}`;
       const rows = cachedStatement(this.db, `SELECT id, job_type, queue_lane, enqueue_seq, base_priority, first_queued_at FROM evolution_jobs
-        WHERE ${main.sql} AND ${laneFilter} AND policy_version = ? AND enqueue_seq > ?
+        WHERE ${main.sql} AND ${laneFilter} AND policy_version = ? AND enqueue_seq > ? ${priorityFilter}
         ORDER BY enqueue_seq LIMIT ?`).all(...main.params, input.lane, JOB_POLICY_VERSION, after, limit) as Array<{
           id: string; job_type: string; queue_lane: QueueLane | "unregistered"; enqueue_seq: number; base_priority: number; first_queued_at: string | null
         }>;

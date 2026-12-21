@@ -1,11 +1,11 @@
 import { DesktopProjectMemory, EvaluationProjectMemoryWriter, awaitLocalRecall, hasProjectRecall, mixProjectRecall, prepareProjectRecall } from "./project-memory.js";
 import { isLocalMemoryId, isStructuredProjectMemoryId } from "@memmy/agent-source-core/project-memory-id";
 import type { ProjectRecallSnapshot } from "../service/retrieval/retrieval-service.js";
-import { isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
+import { isAgentSourceImportMemoryAdd, isImportedSkillObservation } from "../service/import/memory-import-pipeline.js";
 import type { AgentSkillReconcileRequest } from "../service/import/agent-skill-library.js";
 import {localPanelRequest} from "../service/panel/local-read.js";
 import { assertLocalAgentSourceRequest, isAgentSourceScanPath, routeAgentSourceScan } from "./agent-source-api.js";
-import {PanelLogsInputSchema} from "../contracts/memory-runtime.js";
+import { PanelLogsInputSchema, type PanelLogDetailOutput } from "../contracts/memory-runtime.js";
 import { PanelBrowseInputSchema } from "../contracts/memory-runtime.js";
 import { PanelTaskDetailInputSchema, PanelTaskFieldInputSchema } from "../contracts/memory-runtime.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -49,7 +49,8 @@ import { DEFAULT_NAMESPACE_SOURCE } from "../types.js";
 import { MemoryService } from "../service/memory-service.js";
 import { withoutWorkerSchedulerContext } from "../service/worker/worker-scheduler.js";
 import { MemoryServiceError, statusForCode } from "../utils/error.js";
-import { newId } from "../utils/id.js";
+import { newId, stableHash } from "../utils/id.js";
+import { parseJson } from "../utils/json.js";
 import { sanitizeMemmyProtocolText } from "../utils/memmy-context-tags.js";
 import { resolveTimeZone } from "../utils/time.js";
 import { readDesktopAnalyticsIdentity } from "./desktop-analytics-identity.js";
@@ -850,6 +851,7 @@ async function routeRequest(
       contextBudget: request.contextBudget
     };
     return trackExternalHookRecall(pluginRuntimeAnalytics, request, async () => {
+      const startedAt = Date.now();
       const limit = projectRecallLimit(publicRequest.limit ?? service.recallLimit("turn_start"));
       const recall = (turnId: string) => projects?.searchTurn(request, turnId, limit);
       const turnId = request.turnId ?? (projects ? newId("turn") : undefined);
@@ -858,22 +860,26 @@ async function routeRequest(
         // Fresh turns start both recalls here. Replays reuse the recorded turn ID below.
         if (turnId) parallel.cloud = recall(turnId);
         if (parallel.cloud) parallel.prepared = prepareProjectRecall(parallel.cloud);
-        return service.startTurn({ ...publicRequest, turnId, prepareProjectRecall: parallel.prepared?.preparation });
+        return service.startTurn({ ...publicRequest, turnId, prepareProjectRecall: parallel.prepared });
       });
-      const { local: result, found } = await awaitLocalRecall(local, parallel.cloud, parallel.prepared?.ready);
+      const { local: result, found } = await awaitLocalRecall(local, parallel.cloud);
       if (!result) {
+        const eventId = `project:${stableHash([request.sessionId, turnId])}`;
         const fallback = { injectedContext: { markdown: "", sections: [] }, sourceMemoryIds: [], hits: [],
           projectRecallSnapshot: [], turnId, sessionId: request.sessionId, status: ["local_unavailable"],
-          contextPacketId: "project:" + turnId, searchEventId: "project:" + turnId, serverTime: new Date().toISOString(),
+          contextPacketId: eventId, searchEventId: eventId, serverTime: new Date().toISOString(),
         };
-        return publicStartTurnResponse(await finishProjectRecall(service, fallback, found, request, limit, request.contextBudget));
+        return publicStartTurnResponse(await finishProjectRecall(service, fallback, found, { ...request, turnId },
+          { limit, budget: request.contextBudget, mode: "turn_start", startedAt }));
       }
       scheduleAutoWorkerForEvolution(result, autoWorker);
       const projectResult = found ?? await recall(result.turnId);
-      const ranked = await finishProjectRecall(service, result, projectResult, request, limit, request.contextBudget,
-        available => service.startTurn({
+      const ranked = await finishProjectRecall(service, result, projectResult, { ...request, turnId: result.turnId }, {
+        limit, budget: request.contextBudget, mode: "turn_start", startedAt,
+        refresh: available => service.startTurn({
           ...publicRequest, turnId: result.turnId, recordEvent: false, prepareProjectRecall: { available: Promise.resolve(available) }
-        }));
+        })
+      });
       return publicStartTurnResponse(ranked);
     });
   }
@@ -980,6 +986,7 @@ async function routeRequest(
           signal
         )
     );
+    if (projects && request.recallApplied === false) await service.clearUnappliedProjectRecall(request.sessionId, turnId);
     scheduleAutoWorkerForEvolution(result, autoWorker);
     const response = publicCompleteTurnResponse(result);
     if (evaluation) {
@@ -1025,22 +1032,25 @@ async function routeRequest(
       pluginRuntimeAnalytics,
       { ...request, toolName: "memmy_memory_search" },
       async () => {
+        const startedAt = Date.now();
         const limit = projectRecallLimit(publicRequest.limit ?? service.recallLimit("search"));
         const cloud = projects && request.sessionId && request.turnId ? projects.call("search", {
           ...projects.session(request, request.sessionId), query: request.query, turn_id: request.turnId, limit
         }) : undefined;
         const prepared = cloud && prepareProjectRecall(cloud);
         const search = service.idempotent("memory.search", publicRequest, { path, request: publicRequest }, () =>
-          service.search({ ...publicRequest, prepareProjectRecall: prepared?.preparation })
+          service.search({ ...publicRequest, prepareProjectRecall: prepared })
         );
-        const { local: retrieved, found } = await awaitLocalRecall(search, cloud, prepared?.ready);
-        const local = retrieved ?? { searchEventId: "project:" + request.turnId, serverTime: new Date().toISOString(),
+        const { local: retrieved, found } = await awaitLocalRecall(search, cloud);
+        const local = retrieved ?? { searchEventId: newId("recall"), serverTime: new Date().toISOString(),
           hits: [], sourceMemoryIds: [], injectedContext: { markdown: "", sections: [] }, projectRecallSnapshot: [],
           verbose: publicRequest.verbose, status: ["local_unavailable"] };
-        return finishProjectRecall(service, local, found, request, limit, publicRequest.contextBudget,
-          available => service.search({
+        return finishProjectRecall(service, local, found, request, {
+          limit, budget: publicRequest.contextBudget, mode: "search", startedAt, recordEvent: publicRequest.recordEvent,
+          refresh: available => service.search({
             ...publicRequest, recordEvent: false, prepareProjectRecall: { available: Promise.resolve(available) }
-          }));
+          })
+        });
       },
       (result) => ({ hit_count: hitCountFromSearchResponse(result) }),
     );
@@ -1102,6 +1112,14 @@ async function routeRequest(
     requireMemoryRead(principal);
     const queryId = decodeMatchSegment(recallEvidence, 1);
     const request = ownerBoundRequest(envelopeWithPrincipal({}, principal), principal) as RequestEnvelope;
+    if (projects) {
+      return service.localRecallEvidence(queryId, request, async (turn, scope) => {
+        const result = await projects.call("validate", {
+          source: turn.source, conversation_id: turn.sessionId, turn_ids: [turn.turnId]
+        });
+        return Array.isArray(result.scopes) && result.scopes.includes(scope);
+      });
+    }
     return service.recallEvidence(queryId, request, localPanel);
   }
 
@@ -1131,14 +1149,15 @@ async function routeRequest(
     };
     const evaluation = evaluationConfig && (publicRequest.layer ?? "L1") === "L1"
       ? new EvaluationProjectMemoryWriter(evaluationConfig) : undefined;
+    const persist = () => service.idempotent("memory.add", publicRequest, { path, request: publicRequest }, () =>
+      service.addMemory(publicRequest));
     const result = await trackStoredExternalMemoryAdd(
       pluginRuntimeAnalytics,
       { ...request, layer: publicRequest.layer },
       () => isImportedSkillObservation(publicRequest)
         ? service.addMemory(publicRequest)
-        : service.idempotent("memory.add", publicRequest, { path, request: publicRequest }, () =>
-            service.addMemory(publicRequest)
-          ),
+        : publicRequest.deferProcessing || isAgentSourceImportMemoryAdd(publicRequest) ? persist()
+          : service.withForegroundWrite(persist, signal),
     );
     if (!publicRequest.deferProcessing) {
       autoWorker.schedule();
@@ -1304,8 +1323,24 @@ async function routeRequest(
     if(!input.success) throw new MemoryServiceError("invalid_argument","Invalid log query");
     return (await readPanel("logs",[input.data,{namespace:panelEnvelope.namespace}])).data;
   }
-  const logDetail=path.match(/^\/api\/v1\/panel\/logs\/(\d+)$/u);
-  if(method==="GET"&&logDetail) {requirePanelRead(principal);return (await readPanel("logDetail",[Number(logDetail[1]),{namespace:panelEnvelope.namespace}])).data;}
+  const logDetail = path.match(/^\/api\/v1\/panel\/logs\/(\d+)$/u);
+  if (method === "GET" && logDetail) {
+    requirePanelRead(principal);
+    const { data } = await service.readPanel<PanelLogDetailOutput>("logDetail",
+      [Number(logDetail[1]), { namespace: panelEnvelope.namespace }], signal);
+    if (!localPanel || data.log.toolName !== "memory_search") return data;
+    const input = parseJson<unknown>(data.log.inputJson, undefined);
+    if (!isRecord(input) || typeof input.searchEventId !== "string") return data;
+    const { projectRecallScope, injectedLocalIds } = service.projectRecallLogContext(input.searchEventId);
+    // Older joint logs contain pre-ranking local candidates. Only the linked
+    // recall event can confirm which of those made it into the prompt.
+    const output = parseJson<unknown>(data.log.outputJson, undefined);
+    if (injectedLocalIds && isRecord(output) && !output.jointRanking && Array.isArray(output.injectedProjectMemories)) {
+      const outputJson = JSON.stringify({ ...output, injectedLocalIds });
+      return { ...data, projectRecallScope, log: { ...data.log, outputJson } };
+    }
+    return projectRecallScope ? { ...data, projectRecallScope } : data;
+  }
   if (method === "GET" && path === "/api/v1/panel/stats") {
     requirePanelRead(principal);
     return service.panelStatsSnapshot(panelEnvelope,localPanel);
@@ -1551,10 +1586,16 @@ async function finishProjectRecall<T extends LocalRecallResult>(
   local: T,
   found: Record<string, unknown> | undefined,
   request: RequestEnvelope & { query: string; sessionId?: string; turnId?: string },
-  limit: number,
-  budget: number | undefined,
-  refresh?: (available: boolean) => Promise<LocalRecallResult>
+  options: {
+    limit: number;
+    budget?: number;
+    mode: "turn_start" | "search";
+    startedAt: number;
+    recordEvent?: boolean;
+    refresh?: (available: boolean) => Promise<LocalRecallResult>;
+  }
 ) {
+  const { limit, budget, refresh } = options;
   const available = !!found && hasProjectRecall(found);
   let result = local;
   // An idempotent replay rechecks project scope. Its cached local packet may
@@ -1568,16 +1609,23 @@ async function finishProjectRecall<T extends LocalRecallResult>(
     };
   }
   if (!found || !available) {
-    if (refreshed) await service.recordProjectRecallSelection(result.searchEventId, result.injectedContext.sections, result.hits);
+    if (refreshed && options.recordEvent !== false) {
+      await service.recordProjectRecallSelection(result.searchEventId, result.injectedContext.sections, result.hits,
+        [], undefined, request, options.mode, options.startedAt);
+    }
     return { ...result, ...(found && Object.keys(found).length ? { degraded: found.degraded ?? [] } : {}) };
   }
   const snapshot = result.projectRecallSnapshot;
   const currentQuery = sanitizeMemmyProtocolText(request.query);
-  const { rankingStatus, ...mixed } = await mixProjectRecall(result, found, currentQuery, {
+  const { rankingStatus, projectInjections = [], jointRanking, ...mixed } = await mixProjectRecall(result, found, currentQuery, {
     budget, limit, rank: descriptions => service.rankProjectRecall(request, currentQuery, descriptions),
     currentLocalIds: snapshot && (() => service.currentProjectRecallMemoryIds(snapshot, request))
   });
-  await service.recordProjectRecallSelection(result.searchEventId, mixed.injectedContext.sections, mixed.hits);
+  if (options.recordEvent !== false) {
+    await service.recordProjectRecallSelection(result.searchEventId, mixed.injectedContext.sections, mixed.hits,
+      projectInjections, jointRanking, request, options.mode, options.startedAt,
+      typeof found.recall_scope === "string" ? found.recall_scope : undefined);
+  }
   const selected = new Set(mixed.sourceMemoryIds);
   const localAccess = service.projectReplayAccess([...selected], request);
   const replay = request.adapterId === "memmy-agent" && request.turnId &&

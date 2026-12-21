@@ -137,11 +137,45 @@ const MemoryCaptureDiagnosticsSchema = z.object({
   }).optional()
 });
 
+export const ProjectRecallReferenceSchema = z.object({
+  id: NonEmptyStringSchema,
+  projectId: NonEmptyStringSchema,
+  kind: z.enum(["topics", "decisions", "experiences", "timelines", "episodes", "messages"])
+});
+export type ProjectRecallReference = z.infer<typeof ProjectRecallReferenceSchema>;
+
+export const ProjectRecallCandidateSchema = ProjectRecallReferenceSchema.extend({
+  score: z.number().optional(),
+  ranking: z.enum(["kept", "llm_filtered", "not_ranked"])
+});
+export type ProjectRecallCandidate = z.infer<typeof ProjectRecallCandidateSchema>;
+const JointRecallCandidateSchema = z.union([
+  z.object({ project: ProjectRecallReferenceSchema, score: z.number().optional() }),
+  z.object({ localIds: z.array(NonEmptyStringSchema) })
+]);
+export const JointRecallRankingSchema = z.object({
+  kept: z.array(JointRecallCandidateSchema),
+  llmFiltered: z.array(JointRecallCandidateSchema),
+  llmApplied: z.boolean(),
+  projectRecalled: z.number().int().nonnegative()
+});
+export type JointRecallRanking = z.infer<typeof JointRecallRankingSchema>;
+export const ProjectRecallScopeSchema = z.object({
+  source: NonEmptyStringSchema, sessionId: NonEmptyStringSchema, turnId: NonEmptyStringSchema,
+  query: z.string().optional()
+});
+export type ProjectRecallScope = z.infer<typeof ProjectRecallScopeSchema>;
+
 export const RecallEvidenceOutputSchema = z.object({
   recallEventId: NonEmptyStringSchema,
   queryId: NonEmptyStringSchema,
   query: z.string(),
-  hits: z.array(RecallHitSchema),
+  hits: z.array(RecallHitSchema.extend({ injectedContent: z.string().optional() })),
+  projectMemories: z.array(ProjectRecallReferenceSchema.extend({
+    position: z.number().int().nonnegative().optional(),
+    injectedContent: z.string().optional()
+  })).optional(),
+  projectRecallScope: ProjectRecallScopeSchema.optional(),
   diagnostics: z.object({
     candidateMemoryIds: z.array(NonEmptyStringSchema),
     injectedMemoryIds: z.array(NonEmptyStringSchema),
@@ -1093,7 +1127,9 @@ export const PanelLogsInputSchema=MemoryApiLogsInputSchema.extend({skillId:z.str
 export type PanelLogsInput=z.infer<typeof PanelLogsInputSchema>;
 export const PanelLogsOutputSchema=MemoryApiLogsOutputSchema.extend({nextCursor:z.string().optional()});
 export type PanelLogsOutput=z.infer<typeof PanelLogsOutputSchema>;
-export const PanelLogDetailOutputSchema=z.object({log:MemoryApiLogSchema,serverTime:IsoTimeSchema});
+export const PanelLogDetailOutputSchema=z.object({
+  log:MemoryApiLogSchema,projectRecallScope:ProjectRecallScopeSchema.optional(),serverTime:IsoTimeSchema
+});
 export type PanelLogDetailOutput=z.infer<typeof PanelLogDetailOutputSchema>;
 
 

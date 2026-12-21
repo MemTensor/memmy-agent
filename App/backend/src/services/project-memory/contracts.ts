@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { isAbsolute } from "node:path";
+import { id, message } from "../../shared/project-memory-message.js";
 
-export const id = z.string().trim().min(1).max(1024);
+export { id };
 const folder = z.string().max(8192).refine(value => isAbsolute(value) && !value.includes("\0"), "Expected an absolute folder path");
 export const project = z.object({ project_id: id });
 export const topicDelete = project.extend({ topic_id: z.string().trim().min(1).max(128) }).strict();
@@ -18,12 +19,6 @@ export const search = session.extend({
   limit: z.number().int().min(1).max(30).default(10),
   include_index: z.boolean().optional()
 }).strict();
-const message = z.object({
-  role: z.enum(["user", "assistant", "tool", "system"]), content: z.string(), chat_time: z.iso.datetime({ offset: true }).optional(),
-  tool_call_id: id.optional(),
-  tool_calls: z.array(z.object({ id, type: z.literal("function"), function: z.object({ name: id, arguments: z.string() }) })).nonempty().optional(),
-  message_id: id.optional(), role_id: id.optional(), role_name: id.optional()
-}).strict();
 const validMessage = (m: z.infer<typeof message>) => m.role === "tool"
   ? !!m.tool_call_id && !m.tool_calls
   : !m.tool_call_id && (m.role === "assistant" && m.tool_calls ? true : !!m.content.trim() && !m.tool_calls);
@@ -33,7 +28,8 @@ export const sourceRead = z.object({
 }).strict();
 export type SourceRead = z.infer<typeof sourceRead>;
 export const turnRead = session.extend({
-  turn_id: id, memory_id: id, project_id: id.optional(), source_read: sourceRead.optional()
+  turn_id: id, memory_id: id, project_id: id.optional(), source_read: sourceRead.optional(),
+  recall_query: z.string().trim().min(1).max(8192).optional()
 });
 export type TurnRead = z.infer<typeof turnRead>;
 export const workspaceRead = z.object({
@@ -59,6 +55,6 @@ export type Session = z.infer<typeof session>;
 export type ProjectSearch = z.infer<typeof search>;
 export type ProjectAdd = z.infer<typeof add>;
 export type ManualProjectAdd = z.infer<typeof manualAdd>;
-export type LinkedMemoryTurn = { id: string; messages: ProjectAdd["messages"] };
+export type { LinkedMemoryTurn } from "../../shared/project-memory-message.js";
 export const record = z.record(z.string(), z.unknown());
 export const records = z.array(record);

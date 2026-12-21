@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isStructuredProjectMemoryId } from "@memmy/local-api-contracts";
 import type { CloudClient } from "../../adapters/outbound/cloud-client/types.js";
 import { ProjectMemoryScope } from "./scope.js";
+import { ADD_TOKEN_LIMIT, linkedBatches, linkedEncoder } from "./linked-batches.js";
 import { record, records, type HistoryImport, type LinkedMemoryTurn, type ManualProjectAdd, type ProjectAdd, type ProjectSearch, type Session, type TurnRead, type WorkspaceRead } from "./contracts.js";
 
 type Data = Record<string, unknown>;
@@ -64,6 +65,7 @@ function linkedMessages(turn: LinkedMemoryTurn, start: string | undefined): Proj
 export class ProjectMemoryService {
   readonly scope: ProjectMemoryScope;
   private readonly pending = new Map<string, Promise<Data>>();
+  private readonly recallLookups = new Map<string, Promise<Data[]>>();
   private linkedSessionAccess?: LinkedSessionAccess;
   private readonly ready = new Map<string, Due>();
   private readonly workers = new Set<Promise<void>>();
@@ -213,8 +215,8 @@ export class ProjectMemoryService {
         const message = { ...m, content: cleanMessage(m.content) };
         if (!message.content && message.role !== "tool" && !message.tool_calls?.length) continue;
         const n = encoder.encode(JSON.stringify(message), [], []).length + 2;
-        if (n > 40000) throw error("invalid_argument", "A history message exceeds 40000 tokens");
-        if (!batches.length || size + n > 40000) { batches.push([]); size = 0; }
+        if (n > ADD_TOKEN_LIMIT) throw error("invalid_argument", "A history message exceeds 40000 tokens");
+        if (!batches.length || size + n > ADD_TOKEN_LIMIT) { batches.push([]); size = 0; }
         batches[batches.length - 1]!.push(message);
         size += n;
       }
@@ -279,6 +281,7 @@ export class ProjectMemoryService {
     const account = this.account();
     if (account.credential !== credential || this.localOnly()) return false;
     const link = { groupId };
+    const tokenizer = await linkedEncoder();
     if (await this.linkAccess(account, project, session, link) !== "linked") return false;
     if (this.current()?.credential !== credential || this.localOnly()) return false;
     // MemOS appends the next message_seq for each Add. Order the whole snapshot before sending the first turn.
@@ -286,21 +289,42 @@ export class ProjectMemoryService {
     ordered.sort((left, right) => (left.start ? Date.parse(left.start) : Infinity)
       - (right.start ? Date.parse(right.start) : Infinity));
     const conversation = conversationId(session);
+    const existing = this.db.prepare(`SELECT request IS NOT NULL AS pending,result,digest FROM project_memory_submissions
+      WHERE account=? AND submission=? AND project=?`);
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const { turn, start } of ordered) {
         const final = turn.messages.at(-1);
         if (final?.role !== "assistant" || !final.content.trim() || final.tool_calls) continue;
         const s = { ...session, turn_id: `linked:${turn.id}` };
+        const envelope = {
+          project_ids: [project], submission_id: hash([s.source, s.conversation_id, s.turn_id, project]),
+          source: s.source, conversation_id: conversation
+        };
+        // A previous version may already have submitted the entire turn.
+        // Never append new fragments to an accepted or uncertain original.
+        const original = existing.get(account.id, envelope.submission_id, project);
+        const receipt = original && JSON.parse(String(original.result));
+        if (original?.pending || receipt?.task_id || receipt?.requires_review) continue;
         const messages = projectMessages(s, linkedMessages(turn, start));
         const reply = messages.at(-1);
         if (!messages.some(message => message.role === "user") || reply?.role !== "assistant"
           || !reply.content || reply.tool_calls?.length) continue;
-        this.queueSubmission(account, project, { session: s, link, body: {
-          project_ids: [project], submission_id: hash([s.source, s.conversation_id, s.turn_id, project]),
-          source: s.source, conversation_id: conversation,
-          messages: messages.filter(message => message.role !== "tool" || message.content)
-        } });
+        const batches = linkedBatches(envelope, messages.filter(message => message.role !== "tool" || message.content),
+          turn.images, tokenizer);
+        const partId = (index: number) => hash([envelope.submission_id, "part", index]);
+        // An edited transcript must not re-submit an already split turn as a new whole.
+        if (batches.length === 1 && existing.get(account.id, partId(0), project)) continue;
+        for (const [i, batch] of batches.entries()) {
+          const body = { ...envelope, messages: batch };
+          if (batches.length > 1) body.submission_id = partId(i);
+          else if (receipt?.error === "invalid_argument" && original?.digest !== hash(body)) {
+            // The old text-only payload was definitively rejected. A corrected
+            // file reference or multimodal payload needs a fresh idempotency key.
+            body.submission_id = hash([envelope.submission_id, "corrected", hash(body)]);
+          }
+          this.queueSubmission(account, project, { session: s, link, body });
+        }
       }
       this.db.exec("COMMIT");
     } catch (e) {
@@ -547,7 +571,10 @@ export class ProjectMemoryService {
     const kind = ref && ref.kind !== "item" ? String(ref.kind) : undefined;
     if (s.source_read && kind !== "window" && kind !== "message") throw error("not_found", "Source unavailable in this turn");
     if (!s.source_read) {
-      const item = await this.item(a, project, s.memory_id, origin, kind);
+      const item = await this.item(a, project, s.memory_id, origin, kind).catch(cause => {
+        if (codeOf(cause) !== "not_found" || kind !== "message" || !origin || !s.recall_query || !allowed().includes(project)) throw cause;
+        return this.recallMessage(a, s, project, origin, s.recall_query);
+      });
       if (allowed().includes(project)) return item;
       throw error("not_found", "Item outside this turn's projects");
     }
@@ -570,6 +597,25 @@ export class ProjectMemoryService {
       throw error("not_found", "Project source mismatch");
     }
     return { project_id: project, memory_id: s.memory_id, kind: "source", content };
+  }
+
+  private async recallMessage(a: Account, s: TurnRead, project: string, origin: string, query: string) {
+    // Some MemOS search hits use IDs that the original-message store cannot
+    // resolve. Reuse the original search, but return only the recorded match.
+    const key = hash([a.id, a.credential, s.source, s.conversation_id, s.turn_id, project, query]);
+    let lookup = this.recallLookups.get(key);
+    if (!lookup) {
+      lookup = this.request(a, "search", {
+        project_ids: [project], conversation_id: conversationId(s), query, limit: 30
+      }).then(data => rows(record.parse(data.project_mem).messages))
+        .finally(() => this.recallLookups.delete(key));
+      this.recallLookups.set(key, lookup);
+    }
+    const matches = (await lookup).filter(row => row.project_id === project && row.message_id === s.memory_id &&
+      (row.conversation_key ?? row.conversation_id) === origin && typeof row.content === "string" && row.content.trim());
+    if (matches.length !== 1) throw error("not_found", "Project recall message unavailable");
+    const match = matches[0]!;
+    return { project_id: project, memory_id: s.memory_id, kind: "message", content: match.content, chat_time: match.chat_time };
   }
 
   async item(a: Account, project: string, id: string, origin?: string, kind?: string) {

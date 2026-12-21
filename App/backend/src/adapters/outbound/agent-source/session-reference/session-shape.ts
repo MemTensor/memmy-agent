@@ -7,7 +7,7 @@
  * uploaded. The rules therefore live here, once, and both paths finish a session through {@link finishSession}.</p>
  */
 import type { ConversationMessage, SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
-import { hasStagedSourceTurn, redactSecrets, sourceTurnFromMessages } from "@memmy/agent-source-core";
+import { hasStagedSourceTurn, projectQuestionText, redactSecrets, sourceTurnFromMessages } from "@memmy/agent-source-core";
 import type { LocalSession, LocalSessionTurn } from "./local-session-reader.js";
 import { memoryChatTime, nativeMemoryTurn } from "./linked-memory-turn.js";
 import { directoryName } from "./session-group.js";
@@ -45,18 +45,13 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
   if (nativeTitle) {
     builder.nativeTitle = nativeTitle;
   }
-  // Codex attaches the completed turn to a system event. Let it reach the
-  // existing turn reader only when a linked question is being captured.
-  if (message.role === "system" && (message.sourceId !== "codex" || !builder.memoryTarget)) {
-    return;
-  }
   if (message.role === "user") {
     builder.memoryTarget = undefined;
     builder.memorySourceTurnId = undefined;
     // What the host and the agent itself write into a user message does not count as a question: interrupt markers,
     // workspace descriptions, skill bodies.
     if (isInternalUserMessage(message.content)) return;
-    const question = stripInjectedContext(message.content);
+    const question = stripInjectedContext(projectQuestionText(message.content));
     const turn: LocalSessionTurn = { question, reply: "", steps: [], startedAt: message.createdAt };
     if (builder.captureProjectMemory && question) {
       builder.memoryTarget = turn;
@@ -71,18 +66,20 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
     return;
   }
   let turn = builder.turns.at(-1);
-  if (!turn) {
-    turn = { question: "", reply: "", steps: [], startedAt: message.createdAt };
-    builder.turns.push(turn);
-  }
-  if (builder.memoryTarget === turn && hasStagedSourceTurn(message)) {
+  // Codex puts the completed turn on a synthetic system marker. Read its metadata
+  // before discarding the marker, without displaying it or creating an empty turn.
+  if (turn && builder.memoryTarget === turn && hasStagedSourceTurn(message)
+    && (message.role !== "system" || message.sourceId === "codex")) {
     const native = sourceTurnFromMessages([message]);
     if (native?.status === "succeeded" && native.turnId === builder.memorySourceTurnId) {
       turn.projectMemory = nativeMemoryTurn(native);
     }
   }
-  // Completion events never appear in the shared reply or tool steps.
   if (message.role === "system") return;
+  if (!turn) {
+    turn = { question: "", reply: "", steps: [], startedAt: message.createdAt };
+    builder.turns.push(turn);
+  }
   if (message.role === "assistant") {
     const text = message.content.trim();
     if (text) {
