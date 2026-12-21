@@ -1,7 +1,7 @@
 import type { RuntimeConfig } from "@memmy/local-api-contracts";
 import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Repeat2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { createProjectMemoryReader, MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemorySource, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
+import { createProjectMemoryReader, MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryExperience, type MemorySource, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
 import { boardCache, lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
 import { removeCollabProject } from "../app/collab-projects-store.js";
 import { Button } from "../components/button.js";
@@ -9,6 +9,7 @@ import { useTranslation } from "../i18n/use-translation.js";
 import { memberColor } from "./collab-member-color.js";
 import { CollabSourceConversation, CollabSourceReader, firstQuestion, isToolOutput, type SourceReference } from "./collab-source-conversation.js";
 import { activityDay, activityDays, newestFirst, overviewActivity, readOverviewCache, readPreview, refreshOverview, type ActivityKind, type OverviewResult } from "./collab-overview-data.js";
+import { InlineText, parseSteps, proseParagraphs } from "./collab-overview-prose.js";
 import styles from "./collab-overview.module.css";
 import boardStyles from "./collab-page.module.css";
 
@@ -23,6 +24,8 @@ const entryLabelKey = (kind: EntryKind) => kind === "progress" ? "collab.overvie
 // The detail page previews a few entries; the rest open in the side panel, 20 at a time like the prototype.
 const ENTRY_PREVIEW = { decision: 3, experience: 3, progress: 5 } as const;
 const ENTRY_PAGE_SIZE = 20;
+const OVERVIEW_REFRESH_MS = 3 * 60_000;
+const OVERVIEW_RESUME_MS = 60_000;
 
 function useRead<T>(read: (signal: AbortSignal) => Promise<T>) {
   const [attempt, retry] = useState(0);
@@ -76,6 +79,82 @@ function LoadState({ failed, retry, partial = false }: { failed?: boolean; retry
   </div>;
 }
 
+function useOverview(cache: BoardCache, reader: ProjectMemoryReader, projectId: string, createdAt: string | null, visible: boolean) {
+  const [now, setNow] = useState(() => new Date());
+  const calendar = useMemo(() => activityDays(now, createdAt), [now, createdAt]);
+  const { windowDays } = calendar;
+  const [attempt, retry] = useState(0);
+  const [state, setState] = useState<{ cache: BoardCache; data?: OverviewResult; failed?: boolean }>();
+  const current = state?.cache === cache ? state : undefined;
+  const loaded = current?.data ?? readOverviewCache(cache);
+  const preview = useMemo(() => loaded ? undefined : readPreview(cache, windowDays), [cache, windowDays, loaded]);
+  const result = { data: loaded ?? preview, failed: current?.failed, retry: () => retry((n) => n + 1) };
+  useEffect(() => {
+    if (!visible) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending = false;
+    let foreground = document.hasFocus();
+    let finishedAt = 0;
+    const { signal } = cache.controller;
+    const canRead = () => active && foreground && !document.hidden && !signal.aborted;
+    const refresh = async () => {
+      if (pending || !canRead()) return;
+      clearTimeout(timer);
+      const today = new Date();
+      if (activityDay(today) !== windowDays.at(-1)) {
+        setNow(today);
+        return;
+      }
+      pending = true;
+      try {
+        const data = await refreshOverview(cache, reader, projectId, windowDays);
+        if (!active || signal.aborted) return;
+        // With a snapshot, failed and unchanged reads should not even rerender the board.
+        if (data.partial && (readOverviewCache(cache) || readPreview(cache, windowDays))) return;
+        setState((before) => before?.cache === cache && before.data === data && !before.failed
+          ? before : { cache, data });
+      } catch (error) {
+        if (signal.aborted) return;
+        if (lostProjectAccess(error)) removeCollabProject(projectId);
+        else if (active && !readOverviewCache(cache) && !readPreview(cache, windowDays)) {
+          setState((before) => before?.cache === cache && before.data ? before : { cache, failed: true });
+        }
+      } finally {
+        pending = false;
+        finishedAt = Date.now();
+        if (canRead()) timer = setTimeout(refresh, OVERVIEW_REFRESH_MS);
+      }
+    };
+    const resume = () => {
+      clearTimeout(timer);
+      if (!canRead() || pending) return;
+      const age = Date.now() - finishedAt;
+      if (!finishedAt || age >= OVERVIEW_RESUME_MS || activityDay(new Date()) !== windowDays.at(-1)) {
+        void refresh();
+      } else {
+        timer = setTimeout(refresh, OVERVIEW_REFRESH_MS - age);
+      }
+    };
+    const onBlur = () => { foreground = false; clearTimeout(timer); };
+    const onFocus = () => { foreground = true; resume(); };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("online", resume);
+    void refresh();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", resume);
+    };
+  }, [cache, reader, projectId, windowDays, attempt, visible]);
+  return { calendar, loaded, preview, result };
+}
+
 export function CollabOverview({ config, project, members, cache = boardCache("", project.id) }: {
   cache?: BoardCache;
   config: RuntimeConfig;
@@ -85,38 +164,15 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   const { t } = useTranslation();
   const dates = useDates();
   const reader = useMemo(() => createProjectMemoryReader(config, project.id), [config, project.id]);
-  const [now] = useState(() => new Date());
-  const { createdDay, windowDays, days: defaultDays } = useMemo(() => activityDays(now, project.createdAt), [now, project.createdAt]);
-  const [attempt, retry] = useState(0);
-  const [state, setState] = useState<{ cache: BoardCache; data?: OverviewResult; failed?: boolean; partial?: boolean }>();
-  const current = state?.cache === cache ? state : undefined;
-  const loaded = current?.data ?? readOverviewCache(cache);
-  const preview = useMemo(() => loaded ? undefined : readPreview(cache, windowDays), [cache, windowDays, loaded]);
-  const result = { data: loaded ?? preview, failed: current?.failed, retry: () => retry((n) => n + 1) };
-  useEffect(() => {
-    let active = true;
-    void refreshOverview(cache, reader, project.id, windowDays).then((data) => {
-      if (!active || cache.controller.signal.aborted) return;
-      // A failed page must not replace the last complete board with a shorter list.
-      if (data.partial && (readOverviewCache(cache) || readPreview(cache, windowDays))) {
-        setState({ cache, partial: true });
-      } else {
-        setState({ cache, data });
-      }
-    }, (error) => {
-      if (cache.controller.signal.aborted) return;
-      if (lostProjectAccess(error)) removeCollabProject(project.id);
-      else if (active) setState((before) => ({ cache, data: before?.cache === cache ? before.data : undefined, failed: true }));
-    });
-    return () => { active = false; };
-  }, [cache, reader, project.id, windowDays, attempt]);
+  const [view, setView] = useState<View>({ kind: "overview" });
+  const { calendar, loaded, preview, result } = useOverview(cache, reader, project.id, project.createdAt, view.kind === "overview");
+  const { createdDay, windowDays, days: defaultDays } = calendar;
   const activity = useMemo(() => preview?.activity ?? overviewActivity(loaded?.topics ?? [], windowDays), [loaded, preview, windowDays]);
   // Imported activity can predate the project; keep its original day without expanding an otherwise short calendar.
   const { firstActiveDay } = activity;
   const days = firstActiveDay && firstActiveDay < defaultDays[0]!
     ? windowDays.filter((day) => day >= firstActiveDay) : defaultDays;
   const roster = useMemo(() => new Map(members.map((member) => [member.userId, member])), [members]);
-  const [view, setView] = useState<View>({ kind: "overview" });
   const [allPage, setAllPage] = useState(1);
   const [tip, setTip] = useState<{ lane: string; day: string } | null>(null);
   const boardRef = useRef<HTMLDivElement>(null);
@@ -149,7 +205,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
       initialTopic={loaded?.topics.find((topic) => topic.id === view.id)} />
   </div>;
 
-  if (result.data && !result.data.unbound && !result.data.partial && !current?.partial && result.data.total === 0) {
+  if (result.data && !result.data.unbound && !result.data.partial && result.data.total === 0) {
     return <div className={`${boardStyles.guide} ${boardStyles.guideBare}`}>
       <p className={boardStyles.guideEmptyLine}>{t("collab.overview.empty")}</p>
     </div>;
@@ -169,7 +225,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
         </button> : null}
       </div>
       {!result.data ? <LoadState failed={result.failed} retry={result.retry} /> : null}
-      {result.data?.partial || current?.partial ? <LoadState failed partial retry={result.retry} /> : null}
+      {result.data?.partial ? <LoadState failed partial retry={result.retry} /> : null}
       {result.data?.unbound ? <div className={styles.empty}>
         <strong>{t("collab.overview.unboundTitle")}</strong>{t("collab.overview.unbound")}
       </div> : null}
@@ -233,7 +289,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
       <div className={styles.cardHead}><h3>{t("collab.overview.activity")}</h3></div>
       {activity.feed.map(({ day, topic, activity: item, more }, i) => <div key={`${day}:${topic.id}:${item.kind}`}>
         {i === 0 || activity.feed[i - 1]?.day !== day ? <h3 className={styles.dayHeading}>
-          {day === activityDay(now) ? t("collab.overview.today") : calendarLabel(dates.day, day)}</h3> : null}
+          {day === windowDays.at(-1) ? t("collab.overview.today") : calendarLabel(dates.day, day)}</h3> : null}
         <button type="button" className={styles.feedRow} onClick={() => open(topic.id, "overview")}>
           <span className={styles.feedIcon} data-kind={item.kind} aria-hidden="true">{item.kind === "rewrite" ? <Repeat2 size={14} /> : <i />}</span>
           <span className={styles.feedMain}>
@@ -341,6 +397,7 @@ function TopicDetail({ id, reader, roster, initialTopic }: {
   const dates = useDates();
   const [selectedSource, setSelectedSource] = useState<SourceSelection | null>(null);
   const [entriesPanel, setEntriesPanel] = useState<EntryKind | null>(null);
+  const [descriptionOpen, setDescriptionOpen] = useState(false);
   const entriesTrigger = useRef<HTMLButtonElement | null>(null);
   const read = useMemo(() => (signal: AbortSignal) => initialTopic ? Promise.resolve(initialTopic) : reader.detail(id, signal), [reader, id, initialTopic]);
   const result = useRead(read);
@@ -401,7 +458,7 @@ function TopicDetail({ id, reader, roster, initialTopic }: {
   };
   const meta = (entry: MemoryEntry) => [dateLabel(dates.day, entry.time), ...people(entry.user_ids, roster).map((member) => member.name)].filter(Boolean).join(" · ");
   const decision = (entry: MemoryTopic["decisions"][number]) => {
-    const card = <><p>{entry.content}</p>
+    const card = <><p><InlineText text={entry.content} /></p>
       <span className={styles.dMeta}><span>{meta(entry)}</span>{entrySourceButton(entry)}
         {entry.history.length ? <span className={styles.dToggle}>{t("collab.overview.history", { count: entry.history.length })}<ChevronDown size={13} /></span> : null}
       </span></>;
@@ -409,36 +466,73 @@ function TopicDetail({ id, reader, roster, initialTopic }: {
       {entry.history.length ? <details className={styles.decision} data-history>
         <summary className={styles.dCard}>{card}</summary>
         <div className={styles.historyList}>{[...entry.history].sort(newestFirst).map((old, i) => <div className={styles.historyItem} key={old.id || i}>
-          {old.reason ? <span className={styles.why}><b>{t("collab.overview.reason")}</b>{old.reason}</span> : null}
-          <p>{old.content}</p><div className={styles.entryMeta}><small>{meta(old)}</small>{entrySourceButton(old)}</div>
+          {old.reason ? <span className={styles.why}><b>{t("collab.overview.reason")}</b><InlineText text={old.reason} /></span> : null}
+          <p><InlineText text={old.content} /></p><div className={styles.entryMeta}><small>{meta(old)}</small>{entrySourceButton(old)}</div>
         </div>)}</div>
       </details> : <div className={styles.decision}><div className={styles.dCard}>{card}</div></div>}
       {entry.conflicts.length ? <details className={styles.conflict}>
         <summary>{t("collab.overview.conflicts")}<ChevronDown size={13} /></summary>
         <div className={styles.historyList}>{[...entry.conflicts].sort(newestFirst).map((conflict, i) => <div className={styles.historyItem} key={conflict.id || i}>
-          <p>{conflict.content}</p><div className={styles.entryMeta}><small>{meta(conflict)}</small>{entrySourceButton(conflict)}</div>
+          <p><InlineText text={conflict.content} /></p><div className={styles.entryMeta}><small>{meta(conflict)}</small>{entrySourceButton(conflict)}</div>
         </div>)}</div>
       </details> : null}
     </div>;
   };
-  const experience = (entry: MemoryEntry) => {
-    // The cloud writes the pitfall note behind this marker inside the experience text; it is data, not UI copy.
+  const experience = (entry: MemoryExperience) => {
+    const card = entry.card;
+    const task = card?.task || entry.task_intent.trim();
+    // A card sometimes writes a whole summary into task; only a short one reads as a heading.
+    const title = task && task.length <= 48 && !/[。！？\n]/u.test(task) ? task : "";
+    const steps = card?.method ? parseSteps(card.method) : null;
+    const facts: ReactNode[] = [];
+    const fact = (key: string, label: string, content: ReactNode) => facts.push(
+      <div className={styles.fact} data-fact={key} key={key}><dt>{label}</dt><dd>{content}</dd></div>);
+    if (task && !title) fact("task", t("collab.overview.expTask"), <InlineText text={task} />);
+    if (card) {
+      if (card.problem) fact("problem", t("collab.overview.expProblem"), <InlineText text={card.problem} />);
+      if (card.conditions) fact("conditions", t("collab.overview.expConditions"), <InlineText text={card.conditions} />);
+      if (card.method) fact("method", t("collab.overview.expMethod"), steps
+        ? <ol className={styles.steps}>{steps.map((step, i) => <li key={i}><span><InlineText text={step} /></span></li>)}</ol>
+        : <InlineText text={card.method} />);
+      if (card.failed) fact("failed", t("collab.overview.pitfall"),
+        <span className={styles.expFailed}><InlineText text={card.failed} /></span>);
+      if (card.why) fact("why", t("collab.overview.expWhy"), <InlineText text={card.why} />);
+      if (card.validation) fact("validation", t("collab.overview.expValidation"), <InlineText text={card.validation} />);
+      if (card.anchors.length) fact("anchors", t("collab.overview.expFiles"), <span className={styles.anchors}>
+        {card.anchors.map((anchor, i) => <code key={`${anchor}:${i}`}>{anchor}</code>)}</span>);
+    }
+    // Older records have no card: the cloud writes the pitfall note behind this marker inside the text.
     const pitfall = entry.content.search(/踩坑：/u);
-    return <div className={styles.exp} key={entry.id || entry.content}>
-      {pitfall < 0 ? <p>{entry.content}</p> : <>
-        <p>{entry.content.slice(0, pitfall).trim()}</p>
-        <p className={styles.expPit}><b>{t("collab.overview.pitfall")}</b>{entry.content.slice(pitfall + 3).trim()}</p>
-      </>}
+    const fallback = pitfall < 0 ? <p><InlineText text={entry.content} /></p> : <>
+      <p><InlineText text={entry.content.slice(0, pitfall).trim()} /></p>
+      <span className={styles.expFailed}><b>{t("collab.overview.pitfall")}</b><InlineText text={entry.content.slice(pitfall + 3).trim()} /></span>
+    </>;
+    return <div className={styles.expCard} key={entry.id || entry.content}>
+      {title ? <div className={styles.expHead}>
+        <h4><InlineText text={title} /></h4>
+        {entry.exp_status === "verified" ? <span className={styles.expBadge} data-status="verified">{t("collab.overview.verified")}</span>
+          : entry.exp_status === "failed_attempt" ? <span className={styles.expBadge} data-status="failed">{t("collab.overview.failedAttempt")}</span> : null}
+      </div> : null}
+      {facts.length ? <dl className={styles.facts}>{facts}</dl> : <div className={styles.expText}>{fallback}</div>}
       <span className={styles.dMeta}><span>{meta(entry)}</span>{entrySourceButton(entry)}</span>
     </div>;
   };
-  const timeline = (entry: MemoryEntry) => <li key={entry.id || entry.content}>
-    <span className={styles.dot} /><time dateTime={entry.time}>{meta(entry)}</time><p>{entry.content}</p>
-    {entrySourceButton(entry)}
-  </li>;
+  const timeline = (entry: MemoryEntry) => {
+    const at = dateLabel(dates.time, entry.time);
+    const owners = people(entry.user_ids, roster).map((member) => member.name).join(" · ");
+    return <li key={entry.id || entry.content}>
+      <span className={styles.dot} />
+      <div className={styles.tlMeta}>
+        {at ? <time dateTime={entry.time}>{at}</time> : null}
+        {owners ? <span>{owners}</span> : null}
+        {entrySourceButton(entry)}
+      </div>
+      <p><InlineText text={entry.content} /></p>
+    </li>;
+  };
   const entriesOf = (kind: EntryKind) => kind === "decision" ? topic.decisions : kind === "experience" ? topic.experiences : topic.timeline;
   const renderEntry = (kind: EntryKind, entry: MemoryEntry) => kind === "decision" ? decision(entry as MemoryTopic["decisions"][number])
-    : kind === "experience" ? experience(entry) : timeline(entry);
+    : kind === "experience" ? experience(entry as MemoryExperience) : timeline(entry);
   return <article className={styles.detail}>
     <header className={styles.hero}>
       <h2>{topic.topic_name}</h2>
@@ -446,10 +540,19 @@ function TopicDetail({ id, reader, roster, initialTopic }: {
       {contributors.length ? <div className={styles.contributors}><Avatars members={contributors.slice(0, 8)} small />
         <span>{contributors.map((member) => member.name).join(" · ")}</span></div> : null}
     </header>
-    {topic.topic_description ? <section className={styles.now}>
-      <div className={styles.nowHead}>{t("collab.overview.current")}<time dateTime={topic.update_time}>{t("collab.overview.updatedAt", { date: dateLabel(dates.day, topic.update_time) })}</time></div>
-      <p>{topic.topic_description}</p>
-    </section> : null}
+    {topic.topic_description.trim() ? (() => {
+      const description = topic.topic_description.trim();
+      const long = description.length > 240;
+      return <section className={styles.now}>
+        <div className={styles.nowHead}>{t("collab.overview.current")}<time dateTime={topic.update_time}>{t("collab.overview.updatedAt", { date: dateLabel(dates.day, topic.update_time) })}</time></div>
+        {long && !descriptionOpen
+          ? <p className={styles.nowClamped}><InlineText text={description} /></p>
+          : <div className={styles.nowBody}>{proseParagraphs(description).map((paragraph, i) => <p key={i}><InlineText text={paragraph} /></p>)}</div>}
+        {long ? <button type="button" className={styles.nowMore} aria-expanded={descriptionOpen} onClick={() => setDescriptionOpen((open) => !open)}>
+          {t(descriptionOpen ? "collab.overview.collapse" : "collab.overview.expand")}<ChevronDown size={13} aria-hidden="true" />
+        </button> : null}
+      </section>;
+    })() : null}
     <div className={styles.cols}>
       <div>
         <EntrySection kind="decision" entries={topic.decisions} render={decision} onShowAll={(trigger) => openEntries("decision", trigger)} />
@@ -525,6 +628,27 @@ function SourceMessages({ reader, conversation, title, reference, position, onCl
     </>} />;
 }
 
+function TimelineList<T extends MemoryEntry>({ entries, render }: { entries: readonly T[]; render: (entry: T) => ReactNode }) {
+  const { t } = useTranslation();
+  const dates = useDates();
+  const groups: { day: string; entries: T[] }[] = [];
+  for (const entry of entries) {
+    const at = Date.parse(entry.time);
+    const day = Number.isFinite(at) ? activityDay(new Date(at)) : "";
+    const last = groups.at(-1);
+    if (last && last.day === day) last.entries.push(entry);
+    else groups.push({ day, entries: [entry] });
+  }
+  return <div className={styles.timeline}>
+    {groups.map((group, index) => <section className={styles.tlGroup} key={`${group.day}:${index}`}>
+      {group.day ? <h4 className={styles.tlDay}>
+        {group.day === activityDay(new Date()) ? t("collab.overview.today") : calendarLabel(dates.day, group.day)}
+      </h4> : null}
+      <ol>{group.entries.map(render)}</ol>
+    </section>)}
+  </div>;
+}
+
 function EntrySection<T extends MemoryEntry>({ kind, entries, render, onShowAll }: {
   kind: EntryKind; entries: T[]; render: (entry: T) => ReactNode; onShowAll: (trigger: HTMLButtonElement) => void;
 }) {
@@ -535,7 +659,7 @@ function EntrySection<T extends MemoryEntry>({ kind, entries, render, onShowAll 
   return <section>
     <h3 className={styles.secTitle}>{t(entryLabelKey(kind))} <small>{entries.length}</small></h3>
     {kind === "progress"
-      ? <ol className={styles.timeline}>{ordered.slice(0, limit).map(render)}</ol>
+      ? <TimelineList entries={ordered.slice(0, limit)} render={render} />
       : ordered.slice(0, limit).map(render)}
     {entries.length > limit ? <button type="button" className={styles.entryMore} onClick={(event) => onShowAll(event.currentTarget)}>
       {t("collab.overview.viewAllCount", { count: entries.length })}<ChevronRight size={12} />
@@ -561,7 +685,7 @@ function EntriesReader({ kind, topicName, entries, render, onClose, suspended }:
       </button> : null}
     </>}>
     <div className={styles.entryList}>
-      {kind === "progress" ? <ol className={styles.timeline}>{shown.map(render)}</ol> : shown.map(render)}
+      {kind === "progress" ? <TimelineList entries={shown} render={render} /> : shown.map(render)}
     </div>
   </CollabSourceReader>;
 }

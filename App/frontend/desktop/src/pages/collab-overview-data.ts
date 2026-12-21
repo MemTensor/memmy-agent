@@ -19,8 +19,8 @@ export function activityDays(now: Date, createdAt: string | null) {
   return { createdDay, windowDays, days: windowDays.slice((start - windowStart) / DAY_MS) };
 }
 
-// Browsers cap same-origin HTTP/1.1 connections at six, so this is as wide as the detail reads can go.
-const DETAIL_CONCURRENCY = 6;
+// Leave connections and CPU available for the active task during cold starts.
+const DETAIL_CONCURRENCY = 2;
 export interface OverviewResult { topics: MemoryTopic[]; total: number; partial: boolean; unbound: boolean }
 
 interface OverviewCache {
@@ -61,7 +61,7 @@ export function refreshOverview(cache: BoardCache, reader: ProjectMemoryReader, 
   return entry.pending;
 }
 
-export async function loadOverview(reader: ProjectMemoryReader, projectId: string, firstDay: string, signal: AbortSignal,
+export async function loadOverview(reader: Pick<ProjectMemoryReader, "versions" | "detail">, projectId: string, firstDay: string, signal: AbortSignal,
   previous?: OverviewResult) {
   const known = new Map(previous?.topics.map((topic) => [topic.id, topic]));
   const topics: MemoryTopic[] = [];
@@ -71,9 +71,9 @@ export async function loadOverview(reader: ProjectMemoryReader, projectId: strin
   let unbound = false;
   for (let page = 1; ; page++) {
     signal.throwIfAborted();
-    let result: Awaited<ReturnType<ProjectMemoryReader["list"]>>;
+    let result: Awaited<ReturnType<ProjectMemoryReader["versions"]>>;
     try {
-      result = await reader.list(page, signal);
+      result = await reader.versions(page, signal);
     } catch (error) {
       if (page === 1 || signal.aborted || lostProjectAccess(error)) throw error;
       partial = true;
@@ -84,7 +84,7 @@ export async function loadOverview(reader: ProjectMemoryReader, projectId: strin
       break;
     }
     total = result.total;
-    // The list is ordered by update time and contains only previews of each kind of entry.
+    // Only changed topics in the activity window need a full detail read.
     const recent = result.topics.filter((topic) => {
       const updated = time(topic.update_time);
       return !Number.isFinite(updated) || activityDay(new Date(updated)) >= firstDay;

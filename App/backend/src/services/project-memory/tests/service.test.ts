@@ -345,6 +345,20 @@ it("interleaves project ranks across batches of at most twenty bindings", async 
   expect(response.json().project_mem.topics.map(item => item.id)).toEqual(["p00-1", "p20-1", "p00-2"]);
 });
 
+it("sends only versions to the overview and leaves query parameters and project checks intact", async () => {
+  const version = { project_id: "A", id: "topic_1", update_time: "2026-12-17T06:00:00Z" };
+  const request = () => app.inject({ method: "GET", url: "/api/project-memory/topics?project_id=A&view=versions",
+    headers: { "x-memmy-local-token": "local" } });
+  gateway.mockResolvedValueOnce({ total: 1, topic_detail_list: [{ ...version, topic_name: "release",
+    sources: [{ quote: "private" }], timeline: [{ content: "private" }] }] });
+  expect((await request()).json()).toEqual({ total: 1, topics: [version] });
+  expect(gateway.mock.lastCall?.slice(1)).toEqual(["POST", "topics", { project_id: "A", page: 1, size: 20 }]);
+  gateway.mockResolvedValueOnce({ total: 0, space_bound: false, topic_detail_list: [] });
+  expect((await request()).json()).toEqual({ total: 0, space_bound: false, topics: [] });
+  gateway.mockResolvedValueOnce({ total: 1, topic_detail_list: [{ ...version, project_id: "B" }] });
+  expect((await request()).statusCode).toBe(404);
+});
+
 it("reads a topic page and direct details forwarded by the authorized gateway", async () => {
   const topic = { project_id: "A", id: "topic_1", space_id: "s", topic_name: "release",
     decisions: [], experiences: [], timeline: [], sources: [] };
