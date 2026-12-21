@@ -18,6 +18,7 @@ import {
   type SourceTurn
 } from "./source-turn.js";
 import { redactSecrets } from "./secret-redactor.js";
+import { projectUserBlocks } from "./project-attachments.js";
 
 export type RawCodexMessage = RawSourceMessage;
 
@@ -36,12 +37,14 @@ const USER_CONTENT_ITEM_KIND = "user.text";
 export async function* readCodexRollout(
   filePath: string,
   signal?: AbortSignal,
-  stopEvidence?: { conversationId?: string; turnId: string }
+  stopEvidence?: { conversationId?: string; turnId: string },
+  projectMemoryConversationIds?: ReadonlySet<string>
 ): AsyncIterable<RawCodexMessage> {
   const fileId = rolloutFileId(filePath);
   let conversationId = "";
   let workspacePath: string | undefined;
   let current: RawCodexMessage[] = [];
+  let projectImages: string[] = [];
   let turnId = "";
   let startedAt = "";
   let sequence = 0;
@@ -53,6 +56,7 @@ export async function* readCodexRollout(
   const toolNames = new Map<string, string>();
 
   function discard(): RawCodexMessage[] {
+    projectImages = [];
     current = []; toolCalls = []; toolResults = []; toolNames.clear(); invalidReason = "";
     return [];
   }
@@ -86,9 +90,11 @@ export async function* readCodexRollout(
     const turn: SourceTurn | undefined = reason ? undefined : {
       source: "codex", conversationId, turnId, startedAt, completedAt: canonicalCompletedAt, sequence,
       completionEvidence, query: redactSecrets(query), answer: redactSecrets(answer), status,
+      ...(projectImages.length ? { projectImages } : {}),
       toolCalls: pairSourceToolCalls(toolCalls, toolResults).map(redactCall), toolResults: toolResults.map(redactResult), workspacePath
     };
     const output = stageSourceTurnMessages(current, { turnId, reason, turn });
+    projectImages = [];
     current = []; toolCalls = []; toolResults = []; toolNames.clear(); invalidReason = "";
     return output;
   }
@@ -141,13 +147,15 @@ export async function* readCodexRollout(
       // A user message also carries injected context - AGENTS.md, environment,
       // plugin lists - which Codex labels per content item. Only the person's own
       // text belongs in the turn; an unlabelled item is kept for older rollouts.
-      const kinds = rawRole === "user" ? contentItemKinds(payload) : undefined;
-      content = Array.isArray(payload.content)
-        ? payload.content
-            .map((item, index) => isRecord(item) && keepsUserContentItem(kinds, index) ? text(item.text) : "")
-            .filter(Boolean)
-            .join("\n")
-        : "";
+      const parts = Array.isArray(payload.content) ? payload.content : [];
+      if (rawRole === "user" && projectMemoryConversationIds?.has(conversationId || fileId)) {
+        content = codexProjectQuestion(payload, projectImages);
+      } else {
+        const kinds = rawRole === "user" ? contentItemKinds(payload) : undefined;
+        content = parts.map((item, index) => isRecord(item) && keepsUserContentItem(kinds, index) ? text(item.text) : "")
+          .filter(Boolean).join("\n");
+        if (rawRole === "user" && !content) content = codexProjectQuestion(payload);
+      }
     } else {
       role = "tool";
       const id = text(payload.call_id) || text(payload.id) || undefined;
@@ -186,6 +194,18 @@ export async function readCodexSourceTurn(filePath: string, expected: { conversa
     ? { conversationId: expected.conversationId, turnId: expected.turnId }
     : undefined;
   return selectSourceTurn(readCodexRollout(filePath, undefined, stopEvidence), expected);
+}
+
+/** The metadata picker and linked reads must agree even for an image-only question. */
+export function codexProjectQuestion(payload: Record<string, unknown>, images?: string[]): string {
+  if (!Array.isArray(payload.content)) return "";
+  const kinds = contentItemKinds(payload);
+  const parts = payload.content.filter((part, index) => {
+    if (keepsUserContentItem(kinds, index)) return true;
+    return isRecord(part) && /^user\.(image|file)$/u.test(kinds?.[index] ?? "")
+      && ["input_image", "image_url", "input_file", "file"].includes(text(part.type));
+  });
+  return projectUserBlocks(parts, images);
 }
 
 /** Codex labels every content item it packs into a message; absent on older rollouts. */

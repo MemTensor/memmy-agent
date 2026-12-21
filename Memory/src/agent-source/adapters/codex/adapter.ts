@@ -71,7 +71,7 @@ export function createCodexSourceAdapter(deps: CreateCodexSourceAdapterDeps = {}
         });
 
         for await (const rawMessage of streamConversationWindow(
-          readCodexRollout(session.sessionFilePath, options.signal),
+          readCodexRollout(session.sessionFilePath, options.signal, undefined, options.projectMemoryConversationIds),
           options.since,
           options.signal,
           remainingMessageCapacity(options.maxMessages, emittedMessages),

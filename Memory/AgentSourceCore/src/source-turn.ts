@@ -28,6 +28,8 @@ export interface SourceTurn {
   sequence: number;
   completionEvidence: string;
   query: string;
+  /** Ephemeral, only present for explicitly requested project-memory transcripts. */
+  projectImages?: string[];
   answer: string;
   status: "succeeded" | "failed";
   toolCalls: SourceToolCall[];

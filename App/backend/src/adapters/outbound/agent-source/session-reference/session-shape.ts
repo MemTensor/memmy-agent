@@ -7,7 +7,7 @@
  * uploaded. The rules therefore live here, once, and both paths finish a session through {@link finishSession}.</p>
  */
 import type { ConversationMessage, SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
-import { hasStagedSourceTurn, redactSecrets, sourceTurnFromMessages } from "@memmy/agent-source-core";
+import { hasStagedSourceTurn, projectQuestionText, redactSecrets, sourceTurnFromMessages } from "@memmy/agent-source-core";
 import type { LocalSession, LocalSessionTurn } from "./local-session-reader.js";
 import { memoryChatTime, nativeMemoryTurn } from "./linked-memory-turn.js";
 import { directoryName } from "./session-group.js";
@@ -51,7 +51,7 @@ export function appendMessage(builder: SessionBuilder, message: ConversationMess
     // What the host and the agent itself write into a user message does not count as a question: interrupt markers,
     // workspace descriptions, skill bodies.
     if (isInternalUserMessage(message.content)) return;
-    const question = stripInjectedContext(message.content);
+    const question = stripInjectedContext(projectQuestionText(message.content));
     const turn: LocalSessionTurn = { question, reply: "", steps: [], startedAt: message.createdAt };
     if (builder.captureProjectMemory && question) {
       builder.memoryTarget = turn;

@@ -11,7 +11,7 @@
  * <p>This lives here rather than in the memory module because the collaboration list and the upload both go through
  * this reader; the memory module keeps its stricter rule.</p>
  */
-import { isRecord, text } from "@memmy/agent-source-core";
+import { isRecord, projectQuestionText, projectUserBlocks, text } from "@memmy/agent-source-core";
 import { isInternalUserMessage } from "./session-shape.js";
 
 /** The origins Claude Code sets itself for turns nobody typed. */
@@ -41,13 +41,13 @@ const HARNESS_TEXT = [
  * <p>A prompt typed while the agent was still working is written as a `queued_command` attachment rather than a user
  * row; it is a question all the same, so it is read from there.</p>
  */
-export function claudeQuestionText(record: Record<string, unknown>): string {
+export function claudeQuestionText(record: Record<string, unknown>, images?: string[]): string {
   const type = text(record.type);
   if (type === "attachment") {
     const attachment = isRecord(record.attachment) ? record.attachment : undefined;
     if (text(attachment?.type) !== "queued_command") return "";
     if (!allowsHuman(record.origin) || !allowsHuman(attachment?.origin)) return "";
-    return usableQuestion(text(attachment?.prompt));
+    return usableQuestion(projectQuestionText(text(attachment?.prompt), images));
   }
   if (type !== "user") return "";
   // Rows from a subagent branch never join the main conversation.
@@ -56,7 +56,7 @@ export function claudeQuestionText(record: Record<string, unknown>): string {
   if (!allowsHuman(record.origin)) return "";
   const promptSource = text(record.promptSource);
   if (promptSource && UNTYPED_PROMPT_SOURCES.has(promptSource)) return "";
-  return usableQuestion(userRowText(record));
+  return usableQuestion(userRowText(record, images));
 }
 
 /**
@@ -75,18 +75,11 @@ function allowsHuman(origin: unknown): boolean {
 }
 
 /** What the row's `message.content` says, flattened: a string, or the text blocks of an array. */
-function userRowText(record: Record<string, unknown>): string {
+function userRowText(record: Record<string, unknown>, images?: string[]): string {
   const message = isRecord(record.message) ? record.message : undefined;
-  if (typeof message?.content === "string") return message.content;
+  if (typeof message?.content === "string") return projectQuestionText(message.content, images);
   const blocks = Array.isArray(message?.content) ? message.content.filter(isRecord) : [];
-  const parts: string[] = [];
-  for (const block of blocks) {
-    // A tool result carries `tool_result` instead of `text`: it is the agent's own output, not a question.
-    if (text(block.type) !== "text") continue;
-    const value = text(block.text);
-    if (value) parts.push(value);
-  }
-  return parts.join("\n");
+  return projectUserBlocks(blocks.filter(block => ["text", "image", "image_url", "document", "file"].includes(text(block.type))), images);
 }
 
 /** Rejects the text the harness wrote itself; `isInternalUserMessage` covers the shared cases. */

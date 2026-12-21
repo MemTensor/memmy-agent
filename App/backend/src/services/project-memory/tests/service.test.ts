@@ -596,3 +596,116 @@ it("validates retained turns using one index read, their original bindings and c
   bind("A");
   expect(await validate()).toEqual([]);
 });
+
+it("splits only over-budget linked turns into ordered query, whole tool groups and answer, resuming once", async () => {
+  const { get_encoding } = await import("tiktoken");
+  const encoder = get_encoding("cl100k_base");
+  svc.setLinkedSessionAccess(async () => "linked");
+  const tools = Array.from({ length: 100 }, (_, i) => [
+    { role: "assistant" as const, content: "", tool_calls: [
+      { type: "function" as const, id: "t-" + i, function: { name: "read", arguments: JSON.stringify({ idx: i }) } }
+    ] },
+    { role: "tool" as const, tool_call_id: "t-" + i, content: " hello".repeat(600) }
+  ]).flat();
+  const turns = [{ id: "big", messages: [
+    { role: "user" as const, content: "question" }, ...tools, { role: "assistant" as const, content: "answer" }
+  ] }];
+  const stage = () => svc.queueLinkedTurns("A", "bearer-alice", origin, turns, null);
+  try {
+    await stage();
+    gateway.mockResolvedValueOnce({ task_id: "first" })
+      .mockRejectedValueOnce(Object.assign(new Error("slow"), { code: "rate_limited" }));
+    await svc.retryPending();
+    expect(gateway).toHaveBeenCalledTimes(2);
+    await stage();
+    await dueNow();
+    await stage();
+    await dueNow();
+    // A later scan with a shorter transcript cannot re-send the same turn whole.
+    await svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "big", messages: [
+      { role: "user", content: "question" }, { role: "assistant", content: "answer" }
+    ] }], null);
+    await dueNow();
+    const all = gateway.mock.calls.map(call => call[3]);
+    expect(all[1]).toEqual(all[2]);
+    const requests = all.filter((_, i) => i !== 1);
+    expect(requests.length).toBeGreaterThanOrEqual(4);
+    expect(new Set(requests.map(body => body.submission_id)).size).toBe(requests.length);
+    expect(requests[0].messages).toEqual([expect.objectContaining({ role: "user", content: "question" })]);
+    expect(requests.at(-1).messages).toEqual([expect.objectContaining({ role: "assistant", content: "answer" })]);
+    for (const body of requests) {
+      expect(body.conversation_id).toBe("codex:s");
+      expect(encoder.encode(JSON.stringify(body), [], []).length).toBeLessThanOrEqual(40_000);
+    }
+    const middle = requests.slice(1, -1);
+    for (const { messages } of middle) {
+      for (let i = 0; i < messages.length; i += 2) expect(messages[i].tool_calls[0].id).toBe(messages[i+1].tool_call_id);
+    }
+    expect(middle.flatMap(b => b.messages).map(m => m.tool_call_id).filter(Boolean))
+      .toEqual(tools.filter(t => t.role === "tool").map(t => t.tool_call_id));
+  } finally { encoder.free(); }
+});
+
+it("preserves a single oversized tool result and long Unicode answer without breaking message identity", async () => {
+  const { get_encoding } = await import("tiktoken");
+  const encoder = get_encoding("cl100k_base");
+  try {
+    const output = " line 123\n".repeat(12500);
+    const answer = "文字💡".repeat(15000);
+    svc.setLinkedSessionAccess(async () => "linked");
+    await svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "big", messages: [
+      { role: "user", content: "question" },
+      { role: "assistant", content: "", tool_calls: [{ id: "t", type: "function", function: { name: "read", arguments: "{}" } }] },
+      { role: "tool", content: output.trim(), tool_call_id: "t" },
+      { role: "assistant", content: answer }
+    ] }], null);
+    await svc.retryPending();
+    const bodies = gateway.mock.calls.map(call => call[3]);
+    for (const body of bodies) expect(encoder.encode(JSON.stringify(body), [], []).length).toBeLessThanOrEqual(40_000);
+    const messages = bodies.flatMap(b => b.messages);
+    expect(new Set(messages.map(m => m.id)).size).toBe(messages.length);
+    expect(messages.filter(m => m.role === "tool").map(m => m.content).join("")).toBe(output.trim());
+    expect(messages.filter(m => m.role === "assistant").map(m => m.content).join("")).toBe(answer);
+    expect(JSON.stringify(messages)).not.toContain("\ufffd");
+  } finally { encoder.free(); }
+});
+
+it("moves inline images into multimodal content and never copies a named file body into the queue", async () => {
+  const url = "data:image/png;base64,iVBORw0KGgo=";
+  const longFile = '<file name="guide.md" path="docs/guide.md">' + "private text ".repeat(30000) + "</file>";
+  svc.setLinkedSessionAccess(async () => "linked");
+  await svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "image", messages: [
+    { role: "user", content: "分析 " + url + "\n" + longFile },
+    { role: "assistant", content: "answer" }
+  ] }], null);
+  const queued = String(db.prepare("SELECT request FROM project_memory_submissions").get()?.request);
+  expect(queued.includes("private text")).toBe(false);
+  await svc.retryPending();
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(gateway.mock.calls[0]![3].messages[0].content).toEqual([
+    { type: "text", text: expect.stringContaining("docs/guide.md") },
+    { type: "image_url", image_url: { url } }
+  ]);
+});
+
+it("separates raw image data from a long user request and splits a large tool argument without duplicating the image", async () => {
+  svc.setLinkedSessionAccess(async () => "linked");
+  const query = " analyze".repeat(45_000);
+  const args = JSON.stringify({ patch: " change".repeat(45_000) });
+  const url = "data:image/jpeg;base64,/9j/AAAA";
+  await svc.queueLinkedTurns("A", "bearer-alice", origin, [{ id: "huge", messages: [
+    { role: "user", content: url + query },
+    { role: "assistant", content: "", tool_calls: [{ id: "write", type: "function", function: { name: "write", arguments: args } }] },
+    { role: "tool", tool_call_id: "write", content: "ok" },
+    { role: "assistant", content: "done" }
+  ] }], null);
+  await svc.retryPending();
+  const sent = gateway.mock.calls.map(call => call[3]);
+  const messages = sent.flatMap(body => body.messages);
+  expect(JSON.stringify(sent).split(url)).toHaveLength(2);
+  expect(messages.filter(m => m.role === "user").map(m => typeof m.content === "string" ? m.content : m.content[0].text)
+    .join("")).toBe("[图片]" + query);
+  expect(messages.flatMap(m => m.tool_calls ?? []).map(c => c.function.arguments).join("")).toBe(args);
+  expect(messages.at(-1)).toMatchObject({ content: "done" });
+  expect(sent.length).toBeGreaterThanOrEqual(5);
+});

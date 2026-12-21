@@ -1,5 +1,5 @@
 import { pairSourceToolCalls, redactSecrets, type SourceTurn } from "@memmy/agent-source-core";
-import type { LinkedMemoryTurn } from "../../../../services/project-memory/contracts.js";
+import type { LinkedMemoryTurn } from "../../../../shared/project-memory-message.js";
 
 type Message = LinkedMemoryTurn["messages"][number];
 
@@ -31,7 +31,7 @@ export function nativeMemoryTurn(turn: SourceTurn): LinkedMemoryTurn {
     return [memoryToolCall(id, call.name, call.input, turn.completedAt),
       ...(output === undefined ? [] : [memoryToolResult(id, output, turn.completedAt)])];
   });
-  return { id: turn.turnId, messages: [
+  return { id: turn.turnId, ...(turn.projectImages?.length ? { images: turn.projectImages } : {}), messages: [
     { role: "user", content: redactSecrets(turn.query), chat_time: memoryChatTime(turn.startedAt) },
     ...tools,
     { role: "assistant", content: redactSecrets(turn.answer), chat_time: memoryChatTime(turn.completedAt) }

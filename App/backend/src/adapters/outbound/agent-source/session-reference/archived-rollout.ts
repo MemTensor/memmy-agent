@@ -53,7 +53,8 @@ export async function readArchivedSession(
     const plainPath = join(workingDirectory, basename(filePath).replace(/\.(?:zst|zstd)$/iu, ""));
     await writeFile(plainPath, decompress(await readFile(filePath)));
     const builder: SessionBuilder = { workspacePath, updatedAt: "", turns: [], nativeTitle: "", captureProjectMemory };
-    for await (const message of readCodexRollout(plainPath)) {
+    const linked = captureProjectMemory ? new Set([conversationId]) : undefined;
+    for await (const message of readCodexRollout(plainPath, undefined, undefined, linked)) {
       appendMessage(builder, toConversationMessage(adapter, message));
     }
     const session = finishSession(adapter, grouper, conversationId, builder);

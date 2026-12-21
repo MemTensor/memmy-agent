@@ -52,7 +52,8 @@ export async function readClaudeSessionFile(
     for await (const record of readJsonlObjects(filePath)) {
       if (!isPlainRecord(record)) continue;
       const row: Record<string, unknown> = record;
-      const question = claudeQuestionText(row);
+      const images = captureProjectMemory ? [] as string[] : undefined;
+      const question = claudeQuestionText(row, images);
       const rowScope = scope.observe(row, Boolean(question));
       if (rowScope === "skip") continue;
       const builder = rowScope === "own" ? own : inherited;
@@ -66,6 +67,8 @@ export async function readClaudeSessionFile(
       currentDirectory = text(row.cwd) || currentDirectory;
       if (question) {
         emit(builder, { role: "user", content: question });
+        const turn = builder.memoryTarget?.projectMemory;
+        if (turn && images?.length) turn.images = images;
         continue;
       }
       const type = text(row.type);
