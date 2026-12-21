@@ -11,6 +11,7 @@ param(
   [Parameter(Mandatory = $true)][string]$ReadyPath,
   [Parameter(Mandatory = $true)][string]$WorkDir,
   [Parameter(Mandatory = $true)][string]$LogPath,
+  [switch]$RequireParentAck,
   [string]$TargetUserDataPathOverride = '',
   [string]$TargetRuntimeHomePathOverride = '',
   [string]$LegacyRuntimeHomePathOverride = '',
@@ -539,9 +540,17 @@ try {
   } catch {
     Write-MemmyUpgradeLog "shortcut reopen unavailable: $($_.Exception.Message)"
   }
-  [System.IO.File]::WriteAllText($ReadyPath, $resolvedReopenAfterInstall)
+  # Publish only a closed file so the installer can atomically rename it.
+  [System.IO.File]::WriteAllText("$ReadyPath.tmp", $resolvedReopenAfterInstall)
+  [System.IO.File]::Move("$ReadyPath.tmp", $ReadyPath)
   Write-MemmyUpgradeLog "relay ready reopen=$resolvedReopenAfterInstall"
   Wait-MemmyProcessExit -ProcessId $OriginalInstallerPid -TimeoutSeconds 120
+  if ($RequireParentAck) {
+    if (-not [System.IO.File]::Exists("$ReadyPath.accepted")) {
+      throw 'parent did not acknowledge relay readiness; installation cancelled before migration'
+    }
+    Write-MemmyUpgradeLog "parent accepted relay pid=$OriginalInstallerPid"
+  }
   Wait-MemmyInstallProcessesExit -TimeoutSeconds 20
   Assert-MemmyRelaySourceIsSafe
 
@@ -640,6 +649,9 @@ try {
   }
 } catch {
   $ownershipDenied = $_.Exception.Message -like '*MEMMY_WINDOWS_DATA_OWNERSHIP:*'
+  if ($RequireParentAck -and -not [System.IO.File]::Exists("$ReadyPath.accepted")) {
+    try { [System.IO.File]::WriteAllText("$ReadyPath.failed", '1') } catch { }
+  }
   if ($ownershipDenied) {
     Write-MemmyUpgradeLog 'data ownership denied; retaining lock and refusing recovery or app reopening'
     exit 5
