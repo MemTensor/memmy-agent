@@ -2359,20 +2359,26 @@ async function installPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
 /**
  * Hands off an already prepared managed update before boot on Windows.
  *
- * Silent updates show an "update in progress" prompt; forced/manual updates just exit silently,
- * which the user perceives as clicking the icon with no response.
+ * A shortcut can initiate a prepared install before the first window exists.
+ * Keep login launches silent and preserve the prior policy for other callers.
  *
  * @returns True when the background update install has been started and the current boot exits.
  */
 async function waitForWindowsPreparedRequiredUpdateBeforeBoot(): Promise<boolean> {
   const lockPath = resolvePreparedRequiredUpdateLockPath();
+  const fromShortcut = process.argv.includes("--memmy-shortcut");
+  const fromLogin = process.argv.includes("--memmy-login");
   let preparedUpdate: PreparedRequiredUpdate | null = null;
 
   try {
     if (existsSync(lockPath)) {
       await writePackagedStartupLog("boot:prepared-required-update waiting-for-lock win32");
-      if (existsSync(resolveWindowsUpdatePromptMarkerPath())) {
-        await showWindowsUpdateInProgressMessage();
+      if (!fromLogin && (fromShortcut || existsSync(resolveWindowsUpdatePromptMarkerPath()))) {
+        // The lock may have appeared after the launcher's fast path check.
+        if (fromShortcut) {
+          await rename(join(lockPath, "reopen-on-click"), join(lockPath, "reopen-requested")).catch(() => undefined);
+        }
+        await showWindowsUpdateInProgressMessage(existsSync(join(lockPath, "reopen-requested")));
       }
       app.exit(0);
       return true;
@@ -2397,15 +2403,15 @@ async function waitForWindowsPreparedRequiredUpdateBeforeBoot(): Promise<boolean
     await access(safeFilePath, fsConstants.R_OK);
     await writePackagedStartupLog(`boot:prepared-required-update win32 ${targetVersion}`);
     await writePreparedRequiredUpdateAttempt(targetVersion);
-    const showUpdatePrompt = preparedUpdate.showUpdatePrompt === true;
+    const showUpdatePrompt = !fromLogin && (fromShortcut || preparedUpdate.showUpdatePrompt === true);
     const installResult = await openBackgroundUpdateInstaller(safeFilePath, {
       quitCurrentApp: true,
-      openAfterInstall: true,
+      openAfterInstall: !fromLogin,
       expectedVersion: preparedUpdate.latestVersion,
       showUpdatePrompt
     });
     if (showUpdatePrompt && await waitForPreparedRequiredUpdateLockStart()) {
-      await showWindowsUpdateInProgressMessage();
+      await showWindowsUpdateInProgressMessage(true);
     }
     return Boolean(installResult.willQuit);
   } catch (error) {
@@ -2459,9 +2465,10 @@ async function showWindowsUpdateRetryMessage(): Promise<void> {
 /**
  * Native prompt shown while the Windows update lock exists.
  *
+ * @param reopening Whether this install will reopen Memmy on success.
  * @returns True when the auto-dismissable prompt has been started successfully.
  */
-async function showWindowsUpdateInProgressMessage(): Promise<boolean> {
+async function showWindowsUpdateInProgressMessage(reopening = false): Promise<boolean> {
   if (process.platform !== "win32") {
     return false;
   }
@@ -2474,7 +2481,7 @@ async function showWindowsUpdateInProgressMessage(): Promise<boolean> {
 
   try {
     const languagePath = await ensureWindowsUpdatePromptLanguageFile();
-    return await startWindowsUpdatePromptProcess(powerShellPath, promptScriptPath, languagePath);
+    return await startWindowsUpdatePromptProcess(powerShellPath, promptScriptPath, languagePath, reopening);
   } catch (error) {
     // The installer still owns the update if the progress prompt cannot be shown.
     await writePackagedStartupLog(`windows-update-prompt-failed:${String(error)}`);
@@ -2488,9 +2495,10 @@ async function showWindowsUpdateInProgressMessage(): Promise<boolean> {
  * @param powerShellPath The system PowerShell path.
  * @param promptScriptPath The prompt script path.
  * @param languagePath The language file path.
+ * @param reopening Whether the prompt should announce automatic reopening.
  * @returns True when the script starts successfully or exits quickly with a normal code.
  */
-async function startWindowsUpdatePromptProcess(powerShellPath: string, promptScriptPath: string, languagePath: string): Promise<boolean> {
+async function startWindowsUpdatePromptProcess(powerShellPath: string, promptScriptPath: string, languagePath: string, reopening: boolean): Promise<boolean> {
   return new Promise((resolvePromise) => {
     const promptProcess = spawn(powerShellPath, [
       "-STA",
@@ -2501,6 +2509,8 @@ async function startWindowsUpdatePromptProcess(powerShellPath: string, promptScr
       "Hidden",
       "-File",
       promptScriptPath,
+      "-Mode",
+      reopening ? "Reopening" : "Updating",
       "-LockPath",
       resolvePreparedRequiredUpdateLockPath(),
       "-AppExe",
@@ -2741,8 +2751,7 @@ async function installPreparedRequiredUpdateOnQuit(): Promise<void> {
     await writePackagedStartupLog(`quit:prepared-required-update ${preparedUpdate.latestVersion ?? "unknown"}`);
     const installOptions: BackgroundUpdateInstallOptions = {
       quitCurrentApp: false,
-      // Since the user has already quit, the silent update only replaces the install directory; the
-      // user opens the new version manually next time.
+      // Remain closed unless a Windows shortcut requests a reopen during this install.
       openAfterInstall: false,
       showUpdatePrompt: preparedUpdate.showUpdatePrompt === true
     };
@@ -3744,8 +3753,9 @@ async function installWindowsUpdateInBackground(
       "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", launcherPath
     ], { stdio: "ignore", windowsHide: true });
     await waitForWindowsUpdateLauncher(launcher, readyPath);
+    // Even a silent install can receive a subsequent user-initiated shortcut click.
+    await writeWindowsUpdatePromptLanguage(resolveWindowsUpdatePromptLanguageFromAppSettings()).catch(() => undefined);
     if (options.showUpdatePrompt) {
-      await writeWindowsUpdatePromptLanguage(resolveWindowsUpdatePromptLanguageFromAppSettings());
       await writeWindowsUpdatePromptMarker();
     } else {
       await clearWindowsUpdatePromptMarker().catch(() => undefined);
@@ -3824,6 +3834,17 @@ try {
     } catch {
       Write-MemmyUpdateLog 'another Memmy update installer is already running'
       exit 0
+    }
+  }
+
+  if ($lockAcquired) {
+    $reopenOffer = Join-Path $lockPath 'reopen-on-click'
+    $reopenRequest = Join-Path $lockPath 'reopen-requested'
+    try {
+      $owner = @{ pid = $PID; started = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o') }
+      [IO.File]::WriteAllText($reopenOffer, ($owner | ConvertTo-Json -Compress))
+    } catch {
+      Write-MemmyUpdateLog ('shortcut reopen unavailable: ' + $_.Exception.Message)
     }
   }
 
@@ -3949,6 +3970,13 @@ try {
     Remove-Item -LiteralPath $promptMarkerPath -Force -ErrorAction SilentlyContinue
   }
   if ($lockAcquired -and $lockPath) {
+    # Deleting the offer races atomically with the shortcut's rename. Never
+    # carry an old request into a retry, even when this install failed.
+    Remove-Item -LiteralPath $reopenOffer -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $reopenRequest -PathType Leaf) {
+      $OpenAfterInstall = '1'
+      Remove-Item -LiteralPath $reopenRequest -Force -ErrorAction SilentlyContinue
+    }
     Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
   }
   Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue

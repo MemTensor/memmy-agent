@@ -907,6 +907,19 @@ describeOnWindows("Windows upgrade relay", () => {
     await waitForPathAbsent(fixture.workDir);
   }, 10_000);
 
+  it("reopens after a shortcut click during a silent relay even when the child was told to stay closed", async () => {
+    const fixture = await createRelayFixture(0);
+    const installer = await readFile(fixture.installerPath, "utf8");
+    await writeFile(fixture.installerPath, installer.replace("@echo off", [
+      "@echo off",
+      'ren "%MEMMY_UPGRADE_WORK_DIR%\\..\\active.lock\\reopen-on-click" reopen-requested'
+    ].join("\r\n")), "utf8");
+    await runRelay(fixture, { reopenAfterInstall: "0" });
+    expect(await readFile(join(fixture.workDir, "child-reopen-intent.txt"), "utf8")).toBe("0\r\n");
+    expect((await readFile(fixture.logPath, "utf8")).match(/started app /g)).toHaveLength(1);
+    await waitForPathAbsent(fixture.workDir);
+  }, 15_000);
+
   it("waits for the installer itself without waiting for its long-lived descendant", async () => {
     const fixture = await createRelayFixture(0, { spawnLongLivedDescendant: true });
     const startedAt = Date.now();
