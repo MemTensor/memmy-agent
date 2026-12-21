@@ -156,17 +156,18 @@ describe("HomePage slash menu actions", () => {
     expect(app.state.agent.blankDraftActive).toBe(true);
   });
 
-  it("opens scheduled tasks without changing the conversation or draft", async () => {
+  it("omits scheduled tasks and opens tools after New task without losing the draft", async () => {
     const buttons = [...document.querySelectorAll<HTMLButtonElement>(".app-frame-nav-button")];
-    expect(buttons.slice(0, 2).map(button => button.textContent)).toEqual(["新任务", "定时任务"]);
-    const scheduled = buttons[1]!;
-    expect(scheduled.querySelector(".lucide-calendar-clock")).not.toBeNull();
+    const labels = buttons.map(button => button.textContent);
+    expect(labels).not.toContain("定时任务");
+    expect(labels.slice(0, 2)).toEqual(["新任务", "连接与工具"]);
+    const tools = buttons[1]!;
     setDraft("当前会话草稿");
-    await act(async () => scheduled.click());
-    expect(app.state.navigation.currentPath).toBe("/scheduled-tasks");
+    await act(async () => tools.click());
+    expect(app.state.navigation.currentPath).toBe("/tools");
     expect(app.state.agent.currentChatId).toBe(CHAT_ID);
     expect(app.state.agent.composerDraftsByScope[CHAT_ID]).toBe("当前会话草稿");
-    expect(scheduled.classList.contains("app-frame-nav-button--active")).toBe(true);
+    expect(tools.classList.contains("app-frame-nav-button--active")).toBe(true);
     expect(runtime.connection.submitMessage).not.toHaveBeenCalled();
   });
 
