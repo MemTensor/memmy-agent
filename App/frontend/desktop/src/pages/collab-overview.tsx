@@ -1,5 +1,5 @@
 import type { RuntimeConfig } from "@memmy/local-api-contracts";
-import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Repeat2, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Link2, Repeat2, Search, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createProjectMemoryReader, MEMORY_TOPIC_PAGE_SIZE, type MemoryEntry, type MemoryExperience, type MemorySource, type MemoryTopic, type MemoryTopicPreview, type ProjectMemoryReader } from "../api/project-memory-reader.js";
 import { boardCache, lostProjectAccess, type BoardCache } from "../app/collab-board-cache.js";
@@ -180,6 +180,11 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
     ? windowDays.filter((day) => day >= firstActiveDay) : defaultDays;
   const roster = useMemo(() => new Map(members.map((member) => [member.userId, member])), [members]);
   const [allPage, setAllPage] = useState(1);
+  const [allQuery, setAllQuery] = useState("");
+  const changeAllQuery = (query: string) => {
+    setAllQuery(query);
+    setAllPage(1);
+  };
   const [tip, setTip] = useState<{ lane: string; day: string } | null>(null);
   const boardRef = useRef<HTMLDivElement>(null);
   const tipRef = useRef<HTMLDivElement>(null);
@@ -209,7 +214,8 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
   }, [tip]);
 
   if (view.kind === "all") return <div className={styles.overview}>{back("overview")}
-    <AllTopics reader={reader} page={allPage} setPage={setAllPage} roster={roster} onOpen={(id) => open(id, "all")} />
+    <AllTopics reader={reader} page={allPage} setPage={setAllPage} query={allQuery}
+      onQueryChange={changeAllQuery} roster={roster} onOpen={(id) => open(id, "all")} />
   </div>;
   if (view.kind === "detail") return <div className={styles.overview}>{back(view.from)}
     <TopicDetail key={view.id} id={view.id} reader={reader} roster={roster} canDelete={canDelete}
@@ -231,7 +237,7 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
       <div className={styles.cardHead}>
         <h3>{t("collab.overview.main")}</h3>
         <span className={styles.cardNote}>{t("collab.overview.autoOrganized")}</span>
-        {result.data?.total ? <button type="button" className={styles.more} onClick={() => { setAllPage(1); setView({ kind: "all" }); }}>
+        {result.data?.total ? <button type="button" className={styles.more} onClick={() => { changeAllQuery(""); setView({ kind: "all" }); }}>
           {t("collab.overview.allCount", { count: result.data.total })}<ChevronRight size={12} />
         </button> : null}
       </div>
@@ -321,8 +327,9 @@ export function CollabOverview({ config, project, members, cache = boardCache(""
 const byUpdateTime = (left: MemoryTopicPreview, right: MemoryTopicPreview) =>
   (Date.parse(right.update_time) || 0) - (Date.parse(left.update_time) || 0);
 
-function AllTopics({ reader, page, setPage, roster, onOpen }: {
-  reader: ProjectMemoryReader; page: number; setPage: (page: number) => void; roster: Members; onOpen: (id: string) => void;
+function AllTopics({ reader, page, setPage, query, onQueryChange, roster, onOpen }: {
+  reader: ProjectMemoryReader; page: number; setPage: (page: number) => void;
+  query: string; onQueryChange: (query: string) => void; roster: Members; onOpen: (id: string) => void;
 }) {
   const { t } = useTranslation();
   const dates = useDates();
@@ -340,17 +347,33 @@ function AllTopics({ reader, page, setPage, roster, onOpen }: {
     return { spaceBound: true, topics: [...topics].sort(byUpdateTime), total: Math.max(total, topics.length) };
   }, [reader]);
   const result = useRead(read);
-  const topics = result.data?.topics ?? [];
+  const keyword = query.trim().toLowerCase();
+  const topics = useMemo(() => {
+    const all = result.data?.topics ?? [];
+    if (!keyword) return all;
+    return all.filter((topic) => topic.topic_name.toLowerCase().includes(keyword) ||
+      topicPeople(topic, roster).some(({ name }) => name.toLowerCase().includes(keyword)));
+  }, [result.data, keyword, roster]);
   const pages = Math.max(1, Math.ceil(topics.length / MEMORY_TOPIC_PAGE_SIZE));
-  const visible = topics.slice((page - 1) * MEMORY_TOPIC_PAGE_SIZE, page * MEMORY_TOPIC_PAGE_SIZE);
+  const currentPage = Math.min(page, pages);
+  const visible = topics.slice((currentPage - 1) * MEMORY_TOPIC_PAGE_SIZE, currentPage * MEMORY_TOPIC_PAGE_SIZE);
+  const searchLabel = t("collab.overview.searchPlaceholder");
   return <section>
-    <div className={styles.cardHead}><h3>{t("collab.overview.all")}</h3></div>
+    <div className={`${styles.cardHead} ${styles.allHead}`}>
+      <h3>{t("collab.overview.all")}</h3>
+      {result.data?.spaceBound !== false ? <label className={boardStyles.searchBox}>
+        <Search size={14} aria-hidden="true" className={boardStyles.searchIcon} />
+        <input type="search" value={query} placeholder={searchLabel} aria-label={searchLabel}
+          onChange={(event) => onQueryChange(event.target.value)}
+          onKeyDown={(event) => { if (event.key === "Escape") onQueryChange(""); }} />
+      </label> : null}
+    </div>
     {!result.data ? <LoadState failed={result.failed} retry={result.retry} /> : !result.data.spaceBound
       ? <div className={styles.empty}><strong>{t("collab.overview.unboundTitle")}</strong>{t("collab.overview.unbound")}</div>
       : <>
       <div className={styles.items}>{visible.map((topic, i) => {
         const latest = [...(topic.timeline ?? [])].sort(newestFirst)[0];
-        const featured = page === 1 && i === 0;
+        const featured = !keyword && currentPage === 1 && i === 0;
         return <button type="button" key={topic.id} className={styles.topicCard} data-featured={featured || undefined} onClick={() => onOpen(topic.id)}>
           {featured ? <span className={styles.eyebrow}>{t("collab.overview.recentlyUpdated")}</span> : null}
           <strong>{topic.topic_name}</strong>
@@ -360,10 +383,12 @@ function AllTopics({ reader, page, setPage, roster, onOpen }: {
             <time dateTime={topic.update_time}>{dateLabel(dates.day, topic.update_time)}</time></span>
         </button>;
       })}</div>
-      {!topics.length ? <p className={styles.quiet}>{t("collab.overview.emptyTitle")}</p> : null}
+      {!topics.length ? <p className={styles.quiet} role="status">
+        {t(keyword ? "collab.overview.searchEmpty" : "collab.overview.emptyTitle")}
+      </p> : null}
       {pages > 1 ? <div className={styles.pagination}>
-        <Button size="sm" variant="ghost" disabled={page <= 1} onClick={() => setPage(page - 1)}>{t("collab.overview.previous")}</Button>
-        <Button size="sm" variant="ghost" disabled={page >= pages} onClick={() => setPage(page + 1)}>{t("collab.overview.next")}</Button>
+        <Button size="sm" variant="ghost" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>{t("collab.overview.previous")}</Button>
+        <Button size="sm" variant="ghost" disabled={currentPage >= pages} onClick={() => setPage(currentPage + 1)}>{t("collab.overview.next")}</Button>
       </div> : null}
     </>}
   </section>;

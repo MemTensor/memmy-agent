@@ -510,6 +510,59 @@ describe("the project overview", () => {
     expect(host.querySelector("[class*=eyebrow]")).toBeNull();
   });
 
+  it("filters all topic pages by title or member name and keeps the query when returning from a topic", async () => {
+    const base = makeTopic();
+    const target = { ...base, topic_name: "API 发布", sources: [{ user_id: "u1", source_title: "来源任务" }] };
+    const topics = [
+      ...Array.from({ length: 20 }, (_, i) => ({
+        ...base, id: `other-${i}`, topic_name: `事项 ${i}`, sources: [],
+        update_time: new Date(Date.parse(base.update_time) + (i + 1) * 1000).toISOString()
+      })),
+      target
+    ];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith(`/topics/${target.id}`)) return Response.json(target);
+      if (url.pathname.includes("/topics/")) return Response.json(topics.find((topic) => url.pathname.endsWith(`/${topic.id}`)));
+      const page = Number(url.searchParams.get("page"));
+      return Response.json({ topics: topics.slice((page - 1) * 20, page * 20), total: topics.length });
+    });
+    const titles = () => [...host.querySelectorAll("[class*=topicCard] strong")].map((node) => node.textContent);
+    const searchInput = () => host.querySelector<HTMLInputElement>('input[aria-label="搜索事项标题或成员"]')!;
+    const search = (query: string) => act(async () => {
+      const input = searchInput();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await render();
+    await click("全部 21 个事项");
+    expect(titles()).not.toContain(target.topic_name);
+    const requests = fetcher.mock.calls.length;
+    await search(" api ");
+    expect(titles()).toEqual([target.topic_name]);
+    await search("成员一");
+    expect(titles()).toEqual([target.topic_name]);
+    for (const query of ["统一发布验证", "联调完成", "来源任务", "u1"]) {
+      await search(query);
+      expect(titles()).toEqual([]);
+      expect(host.querySelector('[role="status"]')?.textContent?.trim()).toBe("未找到匹配的事项");
+    }
+    expect(fetcher).toHaveBeenCalledTimes(requests);
+    await search("API");
+    await click(target.topic_name);
+    await click("全部事项");
+    expect(searchInput().value).toBe("API");
+    expect(titles()).toEqual([target.topic_name]);
+    await search("");
+    await click("下一页");
+    await search("事项");
+    expect(titles()).toHaveLength(20);
+    expect(host.textContent).not.toContain("下一页");
+    await act(async () => searchInput().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(searchInput().value).toBe("");
+    expect(titles()).toHaveLength(20);
+  });
+
   it("renders structured experience cards, keeping steps and inline code together and falling back without a card", async () => {
     const topic = makeTopic();
     topic.experiences = [
