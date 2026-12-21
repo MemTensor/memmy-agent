@@ -1,5 +1,5 @@
 import {
-  acknowledgeWithdrawal, hideSkill, journalWithdrawals, pendingWithdrawals, type Withdrawal
+  acknowledgeWithdrawal, hideSkill, withdrawalSnapshot, type Withdrawal
 } from "../../storage/skill-permissions.js";
 import { createMemoryLogger, memoryErrorFields } from "../../logging/logger.js";
 import { isBusy } from "../../storage/fts-maintenance.js";
@@ -165,10 +165,11 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
       registrations: 0,
       serverTime: at
     };
-    this.recoverWithdrawals(sourceAgentId);
     const { db } = this.deps.repos;
     const removals = this.withdrawals(request, sourceAgentId, userId);
-    const receipt = journalWithdrawals(db, removals);
+    // No main-store write may precede registration, including replay of older scans.
+    const { previous, receipt } = withdrawalSnapshot(db, userId, sourceAgentId, removals);
+    this.recoverWithdrawals(previous);
     if (!receipt) this.reconcileSource(request, result, userId);
     else {
       this.shortWrite(() => this.reconcileSource(request, result, userId));
@@ -307,37 +308,58 @@ export class AgentSkillLibrary<Deps extends SkillMaintenanceDeps = AgentSkillLib
       const skill = observed.get(installation) ?? (!explicit && path ? request.skills.find(s => s.sourceSkillPath === path) : undefined)
         ?? (path && moved?.sourceSkillPath !== path ? moved : undefined);
       const reason = disconnecting ? "disconnected" : skill ? blocked(skill) : request.complete ? "source_missing" : undefined;
-      if (reason) out.push({id,current_id,permission_revision,source,reason});
+      if (reason) out.push({owner,id,current_id,permission_revision,source,reason});
     }
     return out;
   }
 
   /** Replay a rolled-back withdrawal before any later grant. Idempotent across restarts. */
-  recoverWithdrawals(source?: string) {
+  recoverWithdrawals(previous = withdrawalSnapshot(this.deps.repos.db).previous, limit = Infinity) {
     const { repos } = this.deps;
     const { db } = repos;
-    for (const [key,rows] of pendingWithdrawals(db)) {
-      if (source && rows[0]?.source !== source) continue;
-      this.shortWrite(() => repos.transaction(() => {
-        const at = this.deps.nowIso();
-        for (const event of rows) {
-          const active = db.prepare("SELECT 1 FROM skill_instances WHERE id=? AND current_id=? AND source=? AND permission_revision=? AND visible=1")
-            .get(event.id, event.current_id, event.source, event.permission_revision);
-          if (!active) continue;
-          const row = repos.memories.getWithoutVectors(event.current_id);
-          if (!row || isDeleted(row)) {
-            hideSkill(repos, event.current_id);
-            continue;
-          }
-          if (event.reason === "disconnected") this.recordConnection({sourceAgentId:event.source, skills:[], complete:false, disconnected:true},at);
-          const versions = repos.memories.listImportedSkillsForSource(event.source, {sourceSkillId:importedSkillSourceIdentity(row)});
-          const desired = desiredFromSource(event.reason, importedSkillArchiveReason(row) === "user");
-          this.applyState(row, desired, at, "agent_skill_withdrawal_recovered");
-          this.supersedeOtherVersions(row.id, versions, desired, at);
+    if (!previous.length) return false;
+    const active = db.prepare(
+      "SELECT 1 FROM skill_instances WHERE id=? AND owner=? AND current_id=? AND source=? AND permission_revision=? AND visible=1"
+    );
+    const matches = (e: Withdrawal) => active.get(e.id, e.owner, e.current_id, e.source, e.permission_revision);
+    let failure: unknown;
+    for (const [key, rows] of previous) {
+      try {
+        // Committed chunks are skipped on retry, including after a crash before unlink.
+        const remaining = rows.filter(matches);
+        for (let start = 0; start < remaining.length;) {
+          if (limit <= 0) return true;
+          const batch = remaining.slice(start, start + Math.min(16, limit));
+          this.shortWrite(() => repos.transaction(() => {
+            const at = this.deps.nowIso();
+            for (const event of batch) {
+              if (!matches(event)) continue;
+              if (event.reason === "disconnected")
+                this.recordConnection({sourceAgentId:event.source, skills:[], complete:false, disconnected:true},at);
+              const row = repos.memories.getWithoutVectors(event.current_id);
+              if (!row || isDeleted(row)) {
+                hideSkill(repos, event.current_id);
+                continue;
+              }
+              const versions = repos.memories.listImportedSkillsForSource(event.source, {
+                sourceSkillId: importedSkillSourceIdentity(row)
+              }).filter(version => version.userId === event.owner);
+              const desired = desiredFromSource(event.reason, importedSkillArchiveReason(row) === "user");
+              this.applyState(row, desired, at, "agent_skill_withdrawal_recovered");
+              this.supersedeOtherVersions(row.id, versions, desired, at);
+            }
+          }, "immediate"));
+          start += batch.length;
+          limit -= batch.length;
         }
-      }, "immediate"));
-      acknowledgeWithdrawal(db, key);
+        acknowledgeWithdrawal(db, key);
+      } catch (error) {
+        if (isBusy(error)) throw error;
+        failure ??= error;
+      }
     }
+    if (failure) throw failure;
+    return false;
   }
 
   // Record the permission transition in the source savepoint. The full projection,

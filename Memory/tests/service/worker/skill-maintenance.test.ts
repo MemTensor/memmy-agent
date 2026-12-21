@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import Database from "better-sqlite3";
+import { pendingWithdrawals, withdrawnIds } from "../../../src/storage/skill-permissions.js";
 import { panelSafetyToken } from "../../../src/storage/panel-security.js";
 import { retryVersion } from "../../../src/storage/skill-jobs.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -1216,6 +1218,62 @@ it("creates an independent user task once per failure, never replaying uncertain
     status: before.status,
     content_revision: before.content_revision
   });
+});
+
+it.each(["timer", "restart", "disconnect"])("journals consecutive locked withdrawals before replay (%s)", async (mode) => {
+  const path = fixture.createTestRoot("skill-withdrawals-") + "/panel.sqlite";
+  let h = harness(path);
+  h.seed(2);
+  const ids = h.jobs().map(j => String(j.payload.instanceId));
+  const scan = (index: number) => {
+    const name = "synthetic-" + index;
+    const content = "---\nname: " + name + "\n---\n# Report\n\nCollect sample " + index;
+    h.service.reconcileAgentSkills({
+      namespace, sourceAgentId: "codex", complete: false,
+      skills: [{ sourceSkillId: name, title: name, sourceSkillPath: "/fixture/" + name + "/SKILL.md",
+        content, contentHash: createHash("sha256").update(content).digest("hex"),
+        modifiedAt: "2026-12-10T00:00:00.000Z", allowImplicitInvocation: false }]
+    });
+  };
+  const total = () => h.service.panelItems({ layer: "Skill" }).total;
+  expect(total()).toBe(2);
+  const writer = new Database(path);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    expect(() => scan(0)).toThrow(/locked|busy/i);
+    expect(total()).toBe(1);
+    const first = panelSafetyToken(h.sql);
+    expect(() => scan(1)).toThrow(/locked|busy/i);
+    expect(() => scan(1)).toThrow(/locked|busy/i);
+    expect(new Set(withdrawnIds(h.sql))).toEqual(new Set(ids));
+    expect(pendingWithdrawals(h.sql).flatMap(([, entries]) => entries)).toHaveLength(2);
+    expect(panelSafetyToken(h.sql)).not.toBe(first);
+    expect(total()).toBe(0);
+    for (const id of ids) expect(h.catalog.content(h.catalog.get(id)!)).toBeUndefined();
+    if (mode === "disconnect") {
+      expect(() => h.service.reconcileAgentSkills({ namespace, sourceAgentId: "codex",
+        complete: false, skills: [], disconnected: true })).toThrow(/locked|busy/i);
+    }
+    vi.advanceTimersByTime(5400);
+  } finally {
+    writer.close();
+  }
+  if (mode === "restart") {
+    vi.useRealTimers();
+    await h.service.stop();
+    if (h.sql.open) h.db.close();
+    h = harness(path);
+  } else {
+    vi.advanceTimersByTime(60_000);
+    vi.useRealTimers();
+  }
+  expect(pendingWithdrawals(h.sql)).toHaveLength(0);
+  for (const id of ids) expect(h.catalog.get(id)).toMatchObject({ visible: 0, permission_revision: 2 });
+  await h.auto();
+  expect(h.infer).not.toHaveBeenCalled();
+  h.seed(2);
+  for (const id of ids) expect(h.catalog.get(id)?.permission_revision).toBe(mode === "disconnect" ? 2 : 3);
 });
 
 it("replays a withdrawal before the next grant after a separate writer holds the database across rollback", async () => {
