@@ -674,6 +674,7 @@ export class WeixinChannel extends BaseChannel {
       content,
       media: mediaPaths,
       metadata: { message_id: msgId, messageId: msgId },
+      isDm: true,
     });
   }
 

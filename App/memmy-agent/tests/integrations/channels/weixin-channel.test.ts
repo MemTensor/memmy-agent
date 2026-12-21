@@ -4,6 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OutboundMessage } from "../../../src/core/runtime-messages/index.js";
 import { MessageBus } from "../../../src/core/runtime-messages/queue.js";
+import { SessionManager } from "../../../src/core/session/manager.js";
+import { ChannelManager } from "../../../src/integrations/channels/manager.js";
 import {
   BASE_INFO,
   ITEM_IMAGE,
@@ -1247,5 +1249,33 @@ describe("Weixin media transfer", () => {
     (channel as any).apiPost = vi.fn().mockResolvedValue({ ret: 2, errcode: 0, errmsg: "ret failed" });
 
     await expect(channel.sendText("wx-user", "bad", "ctx")).rejects.toThrow(/ret failed/);
+  });
+
+  it("marks normal inbound WeChat messages as direct so scheduled task results can push back", async () => {
+    const { channel, bus, root } = makeChannel();
+    channel.running = true;
+    channel.client = {};
+    channel.authToken = "token";
+    const sendText = vi.fn().mockResolvedValue(undefined);
+    (channel as any).sendText = sendText;
+    vi.stubEnv("MEMMY_AGENT_DATA_DIR", root);
+    const sessions = new SessionManager(path.join(root, "sessions"));
+    const manager = new ChannelManager({}, bus, { sessionManager: sessions, imAccountId: () => "account-a" });
+    manager.register(channel);
+
+    try {
+      await channel.processMessage({
+        message_type: 1,
+        message_id: "m-schedule-dm",
+        from_user_id: "wx-user",
+        context_token: "ctx-schedule-dm",
+        item_list: [{ type: ITEM_TEXT, text_item: { text: "hello" } }],
+      });
+
+      await expect(manager.pushScheduleResult("wechat", "scheduled result")).resolves.toBe("delivered");
+      expect(sendText).toHaveBeenCalledWith("wx-user", "scheduled result", "ctx-schedule-dm");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
