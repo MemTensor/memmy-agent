@@ -24,7 +24,7 @@ const directories: string[] = [];
 
 class WindowsUpdateHandoffError extends Error {}
 
-function setup(language = "zh-CN") {
+function setup(language = "zh-CN", argv: string[] = []) {
   const directory = mkdtempSync(join(tmpdir(), "memmy-update-boot-"));
   directories.push(directory);
   const marker = join(directory, "prepared-required-update.json");
@@ -35,10 +35,13 @@ function setup(language = "zh-CN") {
   const attempt = marker + ".attempt";
   const openInstaller = vi.fn(async () => ({ willQuit: true }));
   const prompt = vi.fn(async () => ({ response: 0 }));
+  const progress = vi.fn(async () => true);
   const persist = vi.fn(rename);
   const exit = vi.fn();
   const actions = runInNewContext(code + "\n({ boot: waitForWindowsPreparedRequiredUpdateBeforeBoot, quit: installPreparedRequiredUpdateOnQuit, manual: openUpdateInstaller, armQuitDeadline: armQuitCleanupForceExitTimer })", {
-    process: { platform: "win32" }, console: { warn: vi.fn() }, isBootReady: true, isManagedUpdateInstallerRunning: false,
+    process: { platform: "win32", argv }, console: { warn: vi.fn() }, isBootReady: true, isManagedUpdateInstallerRunning: false,
+    join, showWindowsUpdateInProgressMessage: progress, waitForPreparedRequiredUpdateLockStart: async () => true,
+    resolveWindowsUpdatePromptMarkerPath: () => marker + ".prompt",
     app: { exit }, runtimeServices: null, quitCleanupForceExitTimer: null, relaunchAfterQuitCleanupIfRequested: vi.fn(),
     setTimeout, clearTimeout, stageMacDmgUpdatePackageOrDiscard: vi.fn(),
     shouldManageRequiredUpdates: () => true, resolvePreparedRequiredUpdateLockPath: () => marker + ".lock",
@@ -51,7 +54,7 @@ function setup(language = "zh-CN") {
     isRecord: (value: unknown) => value !== null && typeof value === "object", fsConstants: constants,
     access, dirname, existsSync, mkdir, randomUUID, readFile, rename: persist, rm, unlink, writeFile
   }) as { boot: () => Promise<boolean>; quit: () => Promise<void>; armQuitDeadline: () => void; manual: (path: string) => Promise<{ willQuit?: boolean }> };
-  return { ...actions, marker, attempt, prepared, openInstaller, prompt, persist, exit };
+  return { ...actions, marker, attempt, prepared, openInstaller, prompt, progress, persist, exit };
 }
 
 afterEach(async () => {
@@ -60,6 +63,28 @@ afterEach(async () => {
 });
 
 describe("Windows update handoff recovery at startup", () => {
+  it.each(["--memmy-shortcut", "--memmy-login"])("honors %s when starting a prepared update", async (source) => {
+    const run = setup("zh-CN", [source]);
+    const interactive = source === "--memmy-shortcut";
+    await expect(run.boot()).resolves.toBe(true);
+    expect(run.openInstaller).toHaveBeenCalledWith(run.prepared.filePath,
+      expect.objectContaining({ openAfterInstall: interactive, showUpdatePrompt: interactive }));
+    expect(run.progress).toHaveBeenCalledTimes(interactive ? 1 : 0);
+  });
+
+  it.each(["--memmy-shortcut", "--memmy-login"])("handles a lock appearing during %s startup", async (source) => {
+    const run = setup("zh-CN", [source]);
+    const lock = run.marker + ".lock";
+    await mkdir(lock);
+    await writeFile(join(lock, "reopen-on-click"), "owner");
+    if (source === "--memmy-login") await writeFile(run.marker + ".prompt", "");
+    await expect(run.boot()).resolves.toBe(true);
+    expect(run.openInstaller).not.toHaveBeenCalled();
+    expect(run.exit).toHaveBeenCalledWith(0);
+    expect(existsSync(join(lock, "reopen-requested"))).toBe(source === "--memmy-shortcut");
+    expect(run.progress).toHaveBeenCalledTimes(source === "--memmy-shortcut" ? 1 : 0);
+  });
+
   it.each([["zh-CN", "重启安装"], ["en-US", "Restart to install"]])("keeps the verified package for manual retry in %s", async (language, actionLabel) => {
     const run = setup(language);
     run.openInstaller.mockRejectedValueOnce(new WindowsUpdateHandoffError("helper timed out"));

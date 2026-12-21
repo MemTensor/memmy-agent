@@ -62,6 +62,7 @@ $migrationFailure = ''
 $upgradeVerified = $false
 $relayPhase = 'relay-ready'
 $resolvedReopenAfterInstall = $ReopenAfterInstall
+$shortcutRequested = $false
 $relayStartedAtUtc = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().ToString('O')
 $verifiedInstalledVersion = ''
 
@@ -529,6 +530,15 @@ try {
   New-Item -ItemType Directory -Path $lockPath -ErrorAction Stop | Out-Null
   $lockAcquired = $true
   Write-MemmyRelayState
+  # The original silent installer exits with 1602 on handoff. Only the relay
+  # can reopen after this point, including clicks before the data move.
+  $reopenOffer = Join-Path $lockPath 'reopen-on-click'
+  try {
+    [IO.File]::WriteAllText($reopenOffer, '')
+    $shortcutRequested = Test-Path -LiteralPath "$markerPath.lock\reopen-requested" -PathType Leaf
+  } catch {
+    Write-MemmyUpgradeLog "shortcut reopen unavailable: $($_.Exception.Message)"
+  }
   [System.IO.File]::WriteAllText($ReadyPath, $resolvedReopenAfterInstall)
   Write-MemmyUpgradeLog "relay ready reopen=$resolvedReopenAfterInstall"
   Wait-MemmyProcessExit -ProcessId $OriginalInstallerPid -TimeoutSeconds 120
@@ -658,6 +668,10 @@ try {
   }
   $migrationSafe = (-not $migrationPrepared) -or $migrationCompleted -or $migrationRolledBack
   if (-not $ownershipDenied -and $lockAcquired -and (($upgradeVerified -and ($migrationCompleted -or $migrationSkipped)) -or ($dataRestored -and $migrationSafe))) {
+    if ($upgradeVerified -and ($migrationCompleted -or $migrationSkipped)) {
+      Remove-Item -LiteralPath $reopenOffer -Force -ErrorAction SilentlyContinue
+      $shortcutRequested = $shortcutRequested -or [IO.File]::Exists((Join-Path $lockPath 'reopen-requested'))
+    }
     Remove-Item -LiteralPath $lockPath -Recurse -Force -ErrorAction SilentlyContinue
   } elseif ($lockAcquired) {
     Write-MemmyUpgradeLog "active lock retained for automatic recovery $lockPath"
@@ -672,6 +686,8 @@ if ($upgradeVerified -and ($migrationCompleted -or $migrationSkipped)) {
   }
   if ($resolvedReopenAfterInstall -eq '1') {
     Ensure-MemmyInstalledAppStarted
+  } elseif ($shortcutRequested) {
+    Start-MemmyInstalledApp
   }
   Schedule-MemmyStagingCleanup
   exit 0
