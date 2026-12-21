@@ -701,6 +701,25 @@ describe("desktop packaged runtime boundaries", () => {
     expect(customCheckSource).toContain("Call MemmyPrepareDirectDataMigration");
   });
 
+  it("allows slow Windows relay startup and acknowledges readiness before handing off", () => {
+    const installer = readFileSync(winUnsignedInstallerIncludePath, "utf8");
+    const relay = readFileSync(winUpgradeRelayScriptPath, "utf8");
+    const start = installer.indexOf("memmy_relay_wait_ready:");
+    const accept = installer.indexOf('Rename "$R8" "$R8.accepted"', start);
+    expect(installer).toContain("!define MEMMY_RELAY_READY_TIMEOUT_MS 60000");
+    expect(installer).toContain("-RequireParentAck -OriginalInstallerPid");
+    expect(start).toBeGreaterThan(-1);
+    expect(accept).toBeGreaterThan(start);
+    expect(installer.slice(start, accept)).toContain('IfFileExists "$R8.failed" memmy_relay_failed');
+    expect(installer.slice(start, accept)).toContain("IntCmpU $5 ${MEMMY_RELAY_READY_TIMEOUT_MS}");
+    expect(installer.indexOf("SetErrorLevel 1602", accept)).toBeGreaterThan(accept);
+    const wait = relay.indexOf("Wait-MemmyProcessExit -ProcessId $OriginalInstallerPid");
+    const check = relay.indexOf('Exists("$ReadyPath.accepted")', wait);
+    expect(wait).toBeGreaterThan(-1);
+    expect(check).toBeGreaterThan(wait);
+    expect(check).toBeLessThan(relay.indexOf("Wait-MemmyInstallProcessesExit -TimeoutSeconds 20"));
+  });
+
   it("relays legacy in-app upgrades outside the installed data directory", () => {
     const signedBuilderConfig = readFileSync(winElectronBuilderPath, "utf8");
     const unsignedBuilderConfig = readFileSync(winUnsignedBuilderPath, "utf8");

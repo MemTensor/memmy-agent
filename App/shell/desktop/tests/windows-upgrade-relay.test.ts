@@ -870,6 +870,21 @@ describeOnWindows("Windows upgrade relay", () => {
     expect(log).not.toContain('"migrationCompleted":true');
   });
 
+  it("leaves the installation untouched if the parent timed out before accepting the relay", async () => {
+    const fixture = await createRelayFixture(0);
+    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    await expect(execFile(powershell, [...buildRelayArguments(fixture), "-RequireParentAck"], {
+      timeout: 30_000, windowsHide: true
+    })).rejects.toMatchObject({ code: 1 });
+    const log = await readFile(fixture.logPath, "utf8");
+    expect(log).toContain("parent did not acknowledge relay readiness");
+    expect(log).not.toContain("child installer context");
+    expect(await readFile(join(fixture.dataDir, "sentinel.txt"), "utf8")).toBe("keep-me");
+    expect(existsSync(join(fixture.root, "active.lock"))).toBe(false);
+    expect(existsSync(fixture.backupPath)).toBe(false);
+    expect(existsSync(fixture.migrationStatePath)).toBe(false);
+  }, 35_000);
+
   it("uses the legacy helper's explicit manual reopen intent without restoring install-local data", async () => {
     const fixture = await createRelayFixture(0);
     const helperPid = await startLegacyUpdateHelper(fixture, "1");
