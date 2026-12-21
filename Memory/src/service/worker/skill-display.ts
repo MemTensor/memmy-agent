@@ -15,6 +15,7 @@ import {
   matchesRetryReceipt,
   contentJobs,
   currentRule,
+  displayGeneration,
   matchesSkillJob,
   needsDisplayJob,
   uncertain
@@ -149,10 +150,10 @@ async function processSkillJob(
   if (uncertain(job)) throw new Error("CREDIT_CALL_UNCERTAIN");
   const task = readTask(catalog, job);
   if (!task) return "stale";
-  if (!llm.isConfigured()) throw new SummaryModelUnconfiguredError();
   const { db } = catalog.repos;
   const { item, data } = task;
   if (job.jobType === "skill_guide_upgrade") {
+    if (!llm.isConfigured()) throw new SummaryModelUnconfiguredError();
     const fields = task.row && legacyGuideFields(task.row);
     if (!fields) return "stale";
     const language = options.language;
@@ -226,16 +227,26 @@ async function processSkillJob(
     ) {
       return catalog.repos.transaction(() => {
         if (!readTask(catalog, job)) return "stale";
-        db.prepare("UPDATE skill_display SET display_status='ready' WHERE instance_id=?").run(item.id);
+        db.prepare("UPDATE skill_display SET display_status='ready',generation_json=NULL WHERE instance_id=?").run(item.id);
         return "reused";
       });
     }
-    if (!readTask(catalog, job)) return "stale";
+    const current = catalog.repos.transaction(() => {
+      const latest = readTask(catalog, job);
+      if (latest?.display.display_status !== "compare") return;
+      const generation = {
+        hash: data.hash, rule: latest.display.work_rule,
+        original: storedPresentation(latest.display), fields: extractedDisplay(latest.data)
+      };
+      db.prepare("UPDATE skill_display SET display_status='pending',generation_json=?,issues_json=NULL WHERE instance_id=?")
+        .run(JSON.stringify(generation), item.id);
+      return catalog.display(item.id);
+    }, "immediate");
+    if (!current) return "stale";
+    task.display = current;
   }
-  const valid =
-    task.display.display_status === "compare"
-      ? extractedDisplay(data)
-      : storedPresentation(task.display, data.retrieval);
+  if (!llm.isConfigured()) throw new SummaryModelUnconfiguredError();
+  const valid = displayGeneration(task.display)?.fields ?? storedPresentation(task.display, data.retrieval);
   const missing = inspectDisplay(valid).issues;
   const previous = corrections(task.display.issues_json, missing);
   const request = prompt(data, missing, previous);
@@ -266,10 +277,8 @@ async function processSkillJob(
     if (!latest) return "stale";
     // A substantial edit invalidates the old baseline's copy. Otherwise fill
     // only the missing fields, including when native data arrived mid-request.
-    const valid =
-      latest.display.display_status === "compare"
-        ? extractedDisplay(latest.data)
-        : storedPresentation(latest.display, latest.data.retrieval);
+    const generation = displayGeneration(latest.display);
+    const valid = generation?.fields ?? storedPresentation(latest.display, latest.data.retrieval);
     const fields = isRecord(result) ? result : {};
     const subset: Record<string, unknown> = {};
     for (const { field, locale } of missing) {
@@ -299,18 +308,20 @@ async function processSkillJob(
         issues: missing
       });
       // Commit valid fields without advancing either successful fingerprint or the edit baseline.
+      const preview = generation ? mergeDisplay(generation.original, copy) : copy;
       db.prepare(
-        "UPDATE skill_display SET title=?,description=?,issues_json=?,display_source='model',display_status='pending' WHERE instance_id=?"
+        "UPDATE skill_display SET title=?,description=?,issues_json=?,generation_json=?,display_source='model',display_status='pending' WHERE instance_id=?"
       ).run(
-        JSON.stringify(copy.displayTitle),
-        JSON.stringify(copy.displayDescription),
+        JSON.stringify(preview.displayTitle),
+        JSON.stringify(preview.displayDescription),
         JSON.stringify(missing),
+        generation ? JSON.stringify({ ...generation, fields: copy }) : null,
         item.id
       );
       return new InvalidSkillOutput("Invalid skill display " + JSON.stringify(missing));
     }
     db.prepare(
-      "UPDATE skill_display SET title=?,description=?,display_status='ready',display_source='model', " +
+      "UPDATE skill_display SET title=?,description=?,display_status='ready',display_source='model',generation_json=NULL, " +
         "generated_at=?,display_source_hash=current_content_hash,rule_version=work_rule,issues_json=NULL,failure_id=NULL,repair_pending=0,fallback_label=NULL WHERE instance_id=?"
     ).run(JSON.stringify(copy.displayTitle), JSON.stringify(copy.displayDescription), Date.now(), item.id);
     if (

@@ -6,6 +6,7 @@ import {
   correctionVersion,
   displayRuleVersion,
   storedPresentation,
+  type Presentation,
   type DisplayInput
 } from "../algorithm/skill-presentation.js";
 import type { MemoryRow } from "../types.js";
@@ -54,9 +55,19 @@ export function retireSkillJobs(repos: Repositories, instanceId: string, keepGui
     .run(new Date().toISOString(), scope(instanceId), keepGuide, keepDisplay);
 }
 
+// The public columns may still include the previous copy. Only this generation's
+// verified fields may count towards completion after a substantial edit.
+export function displayGeneration(display: Display) {
+  if (!display.generation_json) return;
+  const value = JSON.parse(display.generation_json) as {
+    hash: string; rule: number; original: Presentation; fields: Presentation;
+  };
+  if (value.hash === display.current_content_hash && value.rule === display.work_rule) return value;
+}
+
 export function needsDisplayJob(display: Display) {
   // An edited skill can still show its previous copy while comparison is pending.
-  return display.display_status === "compare" || !completeDisplay(storedPresentation(display));
+  return display.display_status === "compare" || !!displayGeneration(display) || !completeDisplay(storedPresentation(display));
 }
 
 // A charge belongs to the installation and effective content, not a particular
