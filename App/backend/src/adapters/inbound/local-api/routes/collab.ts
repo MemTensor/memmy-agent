@@ -155,11 +155,16 @@ const InstructionsSchema = z.object({
     .optional()
 }).strict();
 const ProjectTasksSchema = z.object({
-  /** Conversation ids of the project's Memmy sessions that members may read. */
-  included: z.array(ConversationIdSchema).max(500)
+  /** Selected Memmy tasks. The mode determines whether members may read the transcript. */
+  included: z.array(ConversationIdSchema).max(500),
+  /** New clients may choose whether selected tasks expose full transcripts or only project memory. */
+  shareMode: z.enum(["project_info", "full_task"]).optional()
 }).strict();
-/** The sharing switch of one task. */
-const TaskSharingSchema = z.object({ shared: z.boolean() }).strict();
+/** The switch uses the saved project preference when no mode was specified. */
+const TaskSharingSchema = z.object({
+  shared: z.boolean(),
+  shareMode: z.enum(["project_info", "full_task"]).optional()
+}).strict();
 /** Opens or closes this task's sharing with `memmy-project session share` inside a Memmy task. */
 const ShareCurrentTaskSchema = z.object({
   conversationId: ConversationIdSchema,
@@ -282,7 +287,7 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
   app.put<{ Params: { projectId: string } }>("/api/collab/projects/:projectId/tasks", guard, withErrorEnvelope(async (request, reply) => {
     const projectId = ProjectIdSchema.parse((request.params as { projectId: string }).projectId);
     const input = ProjectTasksSchema.parse(request.body ?? {});
-    return reply.send(await options.collab.saveProjectTasks(projectId, input.included));
+    return reply.send(await options.collab.saveProjectTasks(projectId, input.included, input.shareMode));
   }));
 
   // The sharing switch of one Memmy task: with no record it counts as unshared, only opening it uploads, and closing it
@@ -302,7 +307,8 @@ export function registerCollabRoutes(app: FastifyInstance, options: RegisterColl
     return reply.send(await options.collab.setTaskSharing(
       ProjectIdSchema.parse(params.projectId),
       ConversationIdSchema.parse(params.conversationId),
-      input.shared
+      input.shared,
+      input.shareMode
     ));
   }));
 

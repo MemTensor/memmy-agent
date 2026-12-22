@@ -4,7 +4,8 @@
  * <p>这里单独打包成 `memmy-project-runtime.mjs`，与记忆钩子的 `memmy-workspace-bridge.mjs` 分开：
  * 项目协作以后再改读取逻辑，都不会改变记忆钩子的脚本、运行时和版本指纹，记忆那一侧也不会被牵连。</p>
  */
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { createCodexGrouper } from "../../../../shared/codex-projects.js";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -77,17 +78,20 @@ export async function readCollabProjectInstructions(input: {
   const configPath = memmyConfigPath(snapshot);
   const raw = await readFile(join(dirname(configPath), COLLAB_INSTRUCTIONS_FILE_NAME), "utf8").catch(() => "");
   if (!raw.trim()) return null;
-  // Codex 按自己的项目组织会话，项目根可以嵌套。这里把项目名一起传进去，才能把嵌套的别人的项目挡在外面。
-  const codexProjectId = sourceId === "codex" && directory
-    ? await codexProjectIdFor(directory, text(snapshot.codex_home) || join(homedir(), ".codex"))
+  // A known ungrouped thread can still match a single-session link, but never a project by directory.
+  const resolveGroup = sourceId === "codex"
+    ? await loadNodeSqlite().then(({ DatabaseSync }) =>
+      createCodexGrouper(text(snapshot.codex_home) || join(homedir(), ".codex"), DatabaseSync)
+    ).catch(() => null)
     : null;
+  const group = resolveGroup?.({ conversationId, workspacePath: directory });
   try {
     const file = parseCollabInstructionsFile(JSON.parse(raw));
     const hit = collabInstructionsFor(file, {
       sourceId,
-      directory,
+      directory: resolveGroup ? "" : directory,
       conversationId,
-      ...(codexProjectId ? { groupId: codexProjectId, unitIsExact: true } : {}),
+      ...(group ? { groupId: group.id, unitIsExact: true } : {}),
     });
     if (!hit) return null;
     // 没写背景与规范的项目也要注入：这一段先告诉 Agent 当前目录属于哪个协作项目、成员有谁、该先查哪里。
@@ -203,54 +207,6 @@ function memmyConfigPath(snapshot: Record<string, unknown>): string {
   const home = text(process.env.MEMMY_HOME) || resolve(homedir(), ".memmy");
   return join(home, "config.yaml");
 }
-
-/**
- * The Codex project a directory belongs to, read from Codex's own state database.
- *
- * <p>Codex projects can have several roots and those roots can nest, so the longest matching root wins — the same
- * rule Codex uses when it shows a session under a project. Null when Codex has no state database or nothing matches,
- * in which case the caller falls back to comparing directories.</p>
- */
-async function codexProjectIdFor(directory: string, codexHome: string): Promise<string | null> {
-  // 目录来自本机存储，Windows 上是反斜杠：比较层级前统一成 `/`，否则 `C:\a\b` 与 `C:\a\b/` 永远对不上。
-  const normalize = (value: string): string => value.replace(/\\/gu, "/").replace(/\/+$/u, "");
-  const target = normalize(directory);
-  if (!target) return null;
-  let names: string[];
-  try {
-    names = await readdir(codexHome);
-  } catch {
-    return null;
-  }
-  const state = names
-    .map((name) => ({ name, version: Number(/^state_(\d+)\.sqlite$/u.exec(name)?.[1] ?? Number.NaN) }))
-    .filter((entry) => Number.isFinite(entry.version))
-    .sort((left, right) => right.version - left.version)[0];
-  if (!state) return null;
-  let db: NodeSqliteDatabase | null = null;
-  try {
-    const { DatabaseSync } = await loadNodeSqlite();
-    db = new DatabaseSync(join(codexHome, state.name), { readOnly: true }) as unknown as NodeSqliteDatabase;
-    const rows = db.prepare(
-      "SELECT p.id AS id, r.path AS path FROM projects p JOIN project_roots r ON r.project_id = p.id"
-    ).all() as Array<{ id: string; path: string }>;
-    let best: { id: string; length: number } | null = null;
-    for (const row of rows) {
-      const root = normalize(String(row.path ?? ""));
-      if (!root) continue;
-      if (target !== root && !target.startsWith(`${root}/`)) continue;
-      if (!best || root.length > best.length) best = { id: String(row.id), length: root.length };
-    }
-    return best?.id ?? null;
-  } catch {
-    // A missing or unreadable state database must never break the host agent's turn.
-    return null;
-  } finally {
-    db?.close();
-  }
-}
-
-type NodeSqliteDatabase = Pick<import("node:sqlite").DatabaseSync, "prepare" | "close">;
 
 let nodeSqlite: Promise<typeof import("node:sqlite")> | undefined;
 

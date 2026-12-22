@@ -332,7 +332,7 @@ it("reports unconfigured improvement rewards without fetching account info or re
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
 
-it("gives project Add enough time for the upstream call and keeps reads short", async () => {
+it("allows the normal cloud timeout for topic reads without delaying recall or status checks", async () => {
   const timeout = vi.spyOn(AbortSignal, "timeout");
   const client = createHttpCloudClient({
     baseUrl: "https://cloud.test",
@@ -342,7 +342,9 @@ it("gives project Add enough time for the upstream call and keeps reads short", 
     await client.projectMemory!("member", "POST", "add", {});
     await client.projectMemory!("member", "GET", "submissions/s?project_id=A");
     await client.projectMemory!("member", "POST", "search", {});
-    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([20_000, 2_000, 2_000]);
+    await client.projectMemory!("member", "POST", "topics", { project_id: "A" });
+    await client.projectMemory!("member", "GET", "topics/topic_1?project_id=A");
+    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([20_000, 2_000, 2_000, 15_000, 15_000]);
   } finally {
     timeout.mockRestore();
   }

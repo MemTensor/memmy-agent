@@ -196,7 +196,7 @@ describe("HomePage empty screen title", () => {
     expect(runtime.connection.submitMessage).toHaveBeenCalledWith(expect.objectContaining({ chatId: "chat-new", content: "首条消息" }), 1);
     expect(setTaskSharing).toHaveBeenNthCalledWith(1, "cloud-project", "chat-new", true);
     expect(taskSharing).toHaveBeenCalledWith("cloud-project", "chat-new");
-    expect(container.querySelector(".agent-operation-error-toast")?.textContent).toBe("共享会话失败，可打开共享开关重试");
+    expect(container.querySelector(".agent-operation-error-toast")?.textContent).toBe("任务共享失败，可打开共享开关重试");
     const share = container.querySelector<HTMLButtonElement>(".composer-share-chip")!;
     expect(share.getAttribute("aria-checked")).toBe("false");
     expect(share.disabled).toBe(false);
@@ -206,6 +206,16 @@ describe("HomePage empty screen title", () => {
     expect(runtime.connection.submitMessage).toHaveBeenCalledOnce();
     expect(share.getAttribute("aria-checked")).toBe("true");
     expect(container.querySelector(".agent-operation-error-toast")).toBeNull();
+  });
+
+  it("accepts project information sharing without scheduling a full transcript upload", async () => {
+    const setTaskSharing = vi.fn().mockResolvedValue({ shared: false, shareMode: "project_info", synced: false, started: 0 });
+    const syncSessions = vi.fn();
+    await renderSharedProject({ setTaskSharing, syncSessions });
+    await sendFirstMessage();
+    expect(container.querySelector(".composer-share-chip")?.getAttribute("aria-checked")).toBe("true");
+    expect(container.querySelector(".agent-operation-error-toast")).toBeNull();
+    expect(syncSessions).not.toHaveBeenCalled();
   });
 
   it.each([0, 1])("syncs after the first message is accepted when %i uploads were queued", async (started) => {

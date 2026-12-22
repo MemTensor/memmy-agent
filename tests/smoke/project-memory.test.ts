@@ -5,6 +5,8 @@ import Fastify from "fastify";
 import { afterEach, expect, it, vi } from "vitest";
 import { createMockProjectGateway } from "../../scripts/mock-project-memory-gateway.mjs";
 import { createHttpCloudClient } from "../../App/backend/src/adapters/outbound/cloud-client/http-cloud-client.js";
+import { createHttpMemoryClient } from "../../App/backend/src/adapters/outbound/memory-client/http-memory-client.js";
+import { createCollabService } from "../../App/backend/src/services/collab-service.js";
 import { registerProjectMemoryRoutes } from "../../App/backend/src/adapters/inbound/local-api/routes/project-memory.js";
 import { createAppStateStore } from "../../App/backend/src/infrastructure/app-state-store/index.js";
 import { ProjectMemoryService } from "../../App/backend/src/services/project-memory/service.js";
@@ -18,6 +20,56 @@ import { createMemoryServiceFixture, LEGACY_TEST_CONFIG } from "../../Memory/tes
 
 const fixture = createMemoryServiceFixture();
 afterEach(async () => { vi.unstubAllEnvs(); await fixture.cleanup(); });
+
+it("connects Memmy task choices to the real Memory session IDs over local HTTP", async () => {
+  const { service, root } = fixture.createTestService({ config: LEGACY_TEST_CONFIG });
+  const { url, server } = await listenMemoryHttpServer({ service, apiKey: "memory-test", port: 0, startAgentSourceAutomation: false });
+  const state = createAppStateStore({ databasePath: join(root, "desktop.db") });
+  try {
+    const local = createHttpMemoryClient({ baseUrl: url, token: "memory-test", timeoutMs: 3000, maxRetries: 0 });
+    const namespace = { source: "memmy-agent", profileId: "default", sessionKey: "websocket:chat-1" };
+    const first = service.openSession({ namespace });
+    service.closeSession(first.sessionId, { namespace });
+    const second = service.openSession({ namespace });
+    expect(first.sessionId).not.toBe(second.sessionId);
+    expect(await local.desktopTaskId!(first.sessionId)).toBe("chat-1");
+    expect(await local.desktopTaskId!(second.sessionId)).toBe("chat-1");
+    const board = vi.fn(async () => Response.json({ code: 0, data: {} }));
+    const collab = createCollabService({
+      getAccount: () => ({ accountId: "a", credential: "test-only" }),
+      cloudBaseUrl: "https://cloud.test.invalid", projectsDir: join(root, "projects"),
+      localSessions: null, agentSessionsDir: join(root, "tasks"), fetcher: board
+    });
+    await collab.bindLocalProject("A", "local");
+    await collab.setTaskSharing("A", "chat-1", true, "project_info");
+    const projectMemory = vi.fn(async () => ({ task_id: "accepted" }));
+    const account = { id: "a", credential: "test-only" };
+    const memory = new ProjectMemoryService(state.db, () => account, { projectMemory });
+    memory.setTaskAccess(async (project, _, session) => {
+      const id = await local.desktopTaskId!(session.conversation_id);
+      const choice = await collab.getTaskSharing(project, id!);
+      return choice.shared || choice.shareMode === "project_info";
+    });
+    memory.scope.replace("a", "A", [], [root]);
+    const session = { source: namespace.source, conversation_id: second.sessionId, cwd: root };
+    memory.scope.open("a", session);
+    const capture = (turn_id: string) => {
+      memory.scope.projects("a", session, turn_id, true);
+      return memory.add(account, { ...session, turn_id, submission_id: turn_id, messages: [{ role: "user", content: "one" }] });
+    };
+    await capture("1");
+    expect(projectMemory).toHaveBeenCalledWith("test-only", "POST", "add", expect.objectContaining({
+      conversation_id: `memmy-agent:${second.sessionId}`
+    }));
+    await collab.setTaskSharing("A", "chat-1", false);
+    expect(await capture("2")).toEqual({ submissions: [] });
+    expect(projectMemory).toHaveBeenCalledTimes(1);
+    expect(board).not.toHaveBeenCalled();
+  } finally {
+    state.close();
+    await closeMemoryHttpServer(server);
+  }
+});
 
 it.each(["turns/start", "memory/search"])("starts local and project recall in parallel for %s", async endpoint => {
   const { service } = fixture.createTestService({ config: LEGACY_TEST_CONFIG });
@@ -126,7 +178,9 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
       requestId: "rank-top-five", query, limit: 5, layers: ["L2"], verbose: true };
     const result = await post(endpoint, request);
     const data = endpoint === "turns/start" ? result : result.debug;
-    expect(remote).toHaveBeenCalledWith("search", expect.objectContaining({ limit: 5 }));
+    expect(remote).toHaveBeenCalledWith("search", expect.objectContaining(
+      endpoint === "turns/start" ? { limit: 8, include_index: true } : { limit: 5 }
+    ));
     expect(rankingCalls).toHaveLength(1);
     expect(rankingCalls[0]).not.toContain("Project decision evidence");
     expect(rankingCalls[0]).toContain("Project topic evidence 4.");
@@ -138,7 +192,8 @@ it.each(["turns/start", "memory/search"])("ranks eight local and five project ca
     ]);
     expect(data.projectMemory.blocks[1]).toContain("Pytest fixture");
     expect(data.projectMemory.blocks[2]).toContain("id: topic_4");
-    expect(data.projectMemory.blocks[2]).toContain("author-internal");
+    expect(data.projectMemory.blocks[2]).toContain("Project topic evidence 4.");
+    expect(data.projectMemory.blocks[2]).not.toMatch(/author-internal|conversation-internal/);
     const markdown = endpoint === "turns/start" ? result.injectedContext.markdown : result.injectedContext;
     expect(data.projectMemory.header).toMatch(/^# Recalled historical evidence\n\n/);
     expect(markdown).toBe([data.projectMemory.header, ...data.projectMemory.blocks, data.projectMemory.followUp].join("\n\n"));

@@ -92,10 +92,26 @@ export function registerProjectMemoryRoutes(app: FastifyInstance, deps: AgentRun
     if (result.submissions.some(s => s.status === "acceptance_unknown")) reply.code(202);
     return result;
   }));
-  app.get(base + "topics", auth, withErrorEnvelope(async req => service.topics(service.account(), contract.page.parse(req.query))));
+  const topicPage = contract.page.extend({ view: z.literal("versions").optional() });
+  const versions = z.object({
+    total: z.number().int().nonnegative(),
+    space_bound: z.boolean().optional(),
+    topics: z.array(z.object({ id: z.string(), project_id: z.string(), update_time: z.string().nullish() }))
+  });
+  app.get(base + "topics", auth, withErrorEnvelope(async req => {
+    const { view, ...query } = topicPage.parse(req.query);
+    const result = await service.topics(service.account(), query);
+    // The overview compares versions only. Keep entry previews and sources out of the renderer.
+    return view === "versions" ? versions.parse(result) : result;
+  }));
   const params = z.object({ id: contract.id });
   app.get(base + "topics/:id", auth, withErrorEnvelope(async req =>
     service.detail(service.account(), "topics", params.parse(req.params).id, contract.project.parse(req.query).project_id)));
+  app.delete(base + "topics/:id", auth, withErrorEnvelope(async req => {
+    const scope = contract.project.parse(req.query);
+    const id = params.parse(req.params).id;
+    return service.deleteTopic(service.account(), contract.topicDelete.parse({ project_id: scope.project_id, topic_id: id }));
+  }));
   app.post(base + "get/message", auth, withErrorEnvelope(async req =>
     service.conversation(service.account(), contract.conversationRead.parse(req.body))));
   app.get(base + "status/:id", auth, withErrorEnvelope(async req =>

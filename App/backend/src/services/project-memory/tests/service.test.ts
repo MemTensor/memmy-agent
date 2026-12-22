@@ -37,6 +37,30 @@ afterEach(async () => { await app.close(); db.close(); });
 const post = (path: string, body: object) => app.inject({ method: "POST", url: "/api/project-memory/" + path, headers: { "x-memmy-local-token": "local" }, payload: body });
 const bind = (id: string, paths = ["/work/repo"], workspaces: string[] = []) => svc.scope.replace(account!, id, workspaces, paths);
 
+it("checks native task sharing before writes and again before retrying a queued turn", async () => {
+  bind("A");
+  const session = { ...origin, source: "memmy-agent", conversation_id: "session_1" };
+  let included = false;
+  const access = vi.fn(async () => included);
+  svc.setTaskAccess(access);
+  await post("search", { ...query, ...session });
+  gateway.mockClear();
+  expect((await post("add", { ...add, ...session })).json()).toEqual({ submissions: [] });
+  expect(gateway).not.toHaveBeenCalled();
+  included = true;
+  gateway.mockRejectedValueOnce(new Error("offline"));
+  await post("add", { ...add, ...session });
+  expect(gateway).toHaveBeenCalledWith("bearer-alice", "POST", "add", expect.objectContaining({
+    source: "memmy-agent", conversation_id: "memmy-agent:session_1"
+  }));
+  expect(gateway.mock.calls[0]![3]).not.toHaveProperty("memmy_task_id");
+  included = false;
+  db.exec("UPDATE project_memory_submissions SET retry_at=0");
+  await svc.retryPending();
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(db.prepare("SELECT request FROM project_memory_submissions").get()?.request).toBeNull();
+});
+
 it("reads source messages through the authenticated project gateway", async () => {
   const scope = { project_id: "A", conversation_id: "canonical-source-key" };
   const data = { message_detail_list: [{ role: "assistant", content: "Source message" }] };
@@ -48,7 +72,7 @@ it("reads source messages through the authenticated project gateway", async () =
   const result = await post("get/message", scope);
   expect(result.statusCode).toBe(200);
   expect(result.json()).toEqual(data);
-  expect(gateway).toHaveBeenCalledWith("bearer-alice", "POST", "get/message", { ...scope, message_limit_number: 50 });
+  expect(gateway).toHaveBeenCalledWith("bearer-alice", "POST", "get/message", { ...scope, message_limit_number: 200 });
 
   gateway.mockRejectedValueOnce(Object.assign(new Error("Forbidden"), { code: "forbidden" }));
   expect((await post("get/message", scope)).statusCode).toBe(403);
@@ -347,6 +371,20 @@ it("interleaves project ranks across batches of at most twenty bindings", async 
   expect(response.json().project_mem.topics.map(item => item.id)).toEqual(["p00-1", "p20-1", "p00-2"]);
 });
 
+it("sends only versions to the overview and leaves query parameters and project checks intact", async () => {
+  const version = { project_id: "A", id: "topic_1", update_time: "2026-12-17T06:00:00Z" };
+  const request = () => app.inject({ method: "GET", url: "/api/project-memory/topics?project_id=A&view=versions",
+    headers: { "x-memmy-local-token": "local" } });
+  gateway.mockResolvedValueOnce({ total: 1, topic_detail_list: [{ ...version, topic_name: "release",
+    sources: [{ quote: "private" }], timeline: [{ content: "private" }] }] });
+  expect((await request()).json()).toEqual({ total: 1, topics: [version] });
+  expect(gateway.mock.lastCall?.slice(1)).toEqual(["POST", "topics", { project_id: "A", page: 1, size: 20 }]);
+  gateway.mockResolvedValueOnce({ total: 0, space_bound: false, topic_detail_list: [] });
+  expect((await request()).json()).toEqual({ total: 0, space_bound: false, topics: [] });
+  gateway.mockResolvedValueOnce({ total: 1, topic_detail_list: [{ ...version, project_id: "B" }] });
+  expect((await request()).statusCode).toBe(404);
+});
+
 it("reads a topic page and direct details forwarded by the authorized gateway", async () => {
   const topic = { project_id: "A", id: "topic_1", space_id: "s", topic_name: "release",
     decisions: [], experiences: [], timeline: [], sources: [] };
@@ -369,6 +407,23 @@ it("reads a topic page and direct details forwarded by the authorized gateway", 
   await expect(svc.item(svc.account(), "A", topic.id)).rejects.toThrow();
   gateway.mockResolvedValueOnce({ ...topic, id: "other" });
   await expect(svc.item(svc.account(), "A", topic.id)).rejects.toThrow();
+});
+
+it("deletes one topic through the owner-only gateway endpoint", async () => {
+  gateway.mockResolvedValueOnce({ success: true });
+  const remove = () => app.inject({ method: "DELETE", url: "/api/project-memory/topics/topic_1?project_id=A",
+    headers: { "x-memmy-local-token": "local" } });
+  const result = await remove();
+  expect(result.statusCode).toBe(200);
+  expect(result.json()).toEqual({ ok: true });
+  expect(gateway.mock.lastCall?.slice(1)).toEqual(["POST", "topics/delete", { project_id: "A", topic_id: "topic_1" }]);
+  gateway.mockRejectedValueOnce(Object.assign(new Error("只有项目创建者可以删除项目事项"), { code: "forbidden" }));
+  expect((await remove()).statusCode).toBe(403);
+  gateway.mockRejectedValueOnce(Object.assign(new Error("missing"), { code: "not_found" }));
+  expect((await remove()).statusCode).toBe(404);
+  expect((await app.inject({ method: "DELETE", url: "/api/project-memory/topics/topic_1",
+    headers: { "x-memmy-local-token": "local" } })).statusCode).toBe(400);
+  expect((await app.inject({ method: "DELETE", url: "/api/project-memory/topics/topic_1?project_id=A" })).statusCode).toBe(401);
 });
 
 it("reads exact IDs from the bound workspace without creating a session or widening the existing turn scope", async () => {

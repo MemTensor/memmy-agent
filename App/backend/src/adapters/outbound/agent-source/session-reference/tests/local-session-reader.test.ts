@@ -247,6 +247,7 @@ describe("local session reader", () => {
       const batch = await reader.readMany({ ...input, projectMemory: true });
       const turns = batch.sessions[0]!.turns;
       expect(turns).toHaveLength(3);
+      expect(turns.map(({ projectMemory: _linked, ...visible }) => visible)).toEqual(plain.sessions[0]!.turns);
       expect(turns[0]?.steps).toEqual([]);
       expect(turns[0]?.reply).toBe("存档里的回答");
       expect(turns[0]?.projectMemory).toEqual({ id: "t-1", messages: [
@@ -345,6 +346,9 @@ describe("local session reader", () => {
       expect(batch.sessions[0]?.turns[0]?.projectMemory?.id).toBe("t-1");
       expect(batch.unreadable).toEqual([]);
       expect(batch.sessions.map((item) => item.conversationId)).toEqual([conversationId]);
+      const linked = await reader.read({ sourceId: "codex", conversationId, projectMemory: true });
+      expect(linked.turns[0]?.projectMemory?.id).toBe("t-1");
+      expect(linked.turns[0]?.steps).toEqual([]);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
