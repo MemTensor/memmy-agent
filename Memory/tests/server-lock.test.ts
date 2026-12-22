@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { acquireSqliteServerLock, acquireUserServiceLock, assertLoopbackBindHost, markRuntimeStateStopping } from "../src/server/index.js";
-import { inspectServiceLockOwner } from "../src/server/service-lock-ownership.js";
+import {
+  SERVICE_LOCK_REPROBE_DELAY_MS,
+  inspectServiceLockOwner,
+  probeServiceLockOwner
+} from "../src/server/service-lock-ownership.js";
 import { MEMORY_PROTOCOL_VERSION } from "../src/version.js";
 
 const roots: string[] = [];
@@ -203,7 +207,8 @@ describe("Memory service.lock ownership", () => {
     expect(readFileSync(lockPath, "utf8")).toBe(replacement);
   });
 
-  it("reprobes a slow health endpoint instead of deleting its lock", async () => {
+  // Connection refused is retried; a probe timeout is not (see the timeout cases below).
+  it("reprobes a temporarily unreachable health endpoint instead of deleting its lock", async () => {
     const serviceHome = serviceHomeRoot();
     const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base });
     const before = readFileSync(lockPath, "utf8");
@@ -467,5 +472,161 @@ describe("markRuntimeStateStopping", () => {
     const serviceHome = serviceHomeRoot();
     expect(() => markRuntimeStateStopping(serviceHome)).not.toThrow();
     expect(existsSync(join(serviceHome, "runtime.json"))).toBe(false);
+  });
+});
+
+describe("service.lock hardening edge cases", () => {
+  const base = { host: "127.0.0.1", port: 18991 };
+  const acquire = (serviceHome: string) =>
+    acquireUserServiceLock({ serviceHome, host: "127.0.0.1", port: 18960 });
+
+  it("keeps a freshly created 0-byte lock instead of deleting it", async () => {
+    const serviceHome = serviceHomeRoot();
+    mkdirSync(serviceHome, { recursive: true });
+    const lockPath = join(serviceHome, "service.lock");
+    writeFileSync(lockPath, "", "utf8");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(unreachableFetch);
+
+    const error = await acquire(serviceHome).then(() => undefined, (reason: unknown) => reason as Error);
+    expect(error?.message).toMatch(/startup-window/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it("clears a half-written lock that is older than the minimum age", async () => {
+    const serviceHome = serviceHomeRoot();
+    mkdirSync(serviceHome, { recursive: true });
+    const lockPath = join(serviceHome, "service.lock");
+    writeFileSync(lockPath, '{"pid": ', "utf8");
+    const stale = new Date(Date.now() - 10_000);
+    utimesSync(lockPath, stale, stale);
+    vi.spyOn(globalThis, "fetch").mockImplementation(unreachableFetch);
+
+    const lock = await acquire(serviceHome);
+    expect(JSON.parse(readFileSync(lockPath, "utf8"))).toMatchObject({ pid: process.pid });
+    lock.release();
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["non-loopback host", { pid: process.pid, host: "192.168.1.10", port: 18991 }],
+    ["port above 65535", { pid: process.pid, host: "127.0.0.1", port: 70000 }],
+    ["crafted authority", { pid: process.pid, host: "127.0.0.1@evil.example", port: 18991 }]
+  ])("does not probe a lock with a %s", async (_label, record) => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, record, 3_600_000);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => health());
+
+    const error = await acquire(serviceHome).then(() => undefined, (reason: unknown) => reason as Error);
+    expect(error?.message).toMatch(/unprobeable/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it("removes the empty lock file when writing it fails", async () => {
+    const serviceHome = serviceHomeRoot();
+    mkdirSync(serviceHome, { recursive: true });
+    const lockPath = join(serviceHome, "service.lock");
+    vi.doMock("node:fs", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:fs")>();
+      return {
+        ...actual,
+        writeFileSync: (...args: Parameters<typeof actual.writeFileSync>) => {
+          if (typeof args[0] === "number") throw new Error("ENOSPC");
+          return actual.writeFileSync(...args);
+        }
+      };
+    });
+    try {
+      vi.resetModules();
+      const { acquireUserServiceLock: acquireWithFailingWrite } = await import("../src/server/index.js");
+      await expect(acquireWithFailingWrite({ serviceHome, host: "127.0.0.1", port: 18960 })).rejects.toThrow("ENOSPC");
+      expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      vi.doUnmock("node:fs");
+    }
+  });
+
+  it("includes the last verdict reason in the fallback error", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base });
+    let calls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      calls += 1;
+      writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, ...base, generation: calls })}\n`, "utf8");
+      return unreachableFetch();
+    });
+
+    const error = await acquire(serviceHome).then(() => undefined, (reason: unknown) => reason as Error);
+    expect(error?.message).toContain("failed to acquire Memory service lock");
+    expect(error?.message).toContain("(lock-replaced)");
+  });
+
+  it("classifies an aborted health request as a timeout instead of unreachable", async () => {
+    const result = await probeServiceLockOwner(
+      "http://127.0.0.1:18960",
+      MEMORY_PROTOCOL_VERSION,
+      async () => { throw Object.assign(new Error("timed out"), { name: "TimeoutError" }); },
+      10
+    );
+    expect(result).toEqual({ status: "timeout" });
+  });
+
+  it("does not delete a lock whose owner only times out", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base }, 3_600_000);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+    });
+
+    const error = await acquire(serviceHome).then(() => undefined, (reason: unknown) => reason as Error);
+    expect(error?.message).toMatch(/unresponsive-owner/);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it("keeps the lock without reprobing when a probe times out", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base }, 3_600_000);
+    let calls = 0;
+    const sleepSpy = vi.fn(async () => {});
+    const verdict = await inspectServiceLockOwner({
+      lockPath,
+      serviceHome,
+      expectedProtocolVersion: MEMORY_PROTOCOL_VERSION,
+      request: async () => {
+        calls += 1;
+        throw Object.assign(new Error("aborted"), { name: "AbortError" });
+      },
+      sleep: sleepSpy
+    });
+    expect(verdict).toMatchObject({ ownership: "ours", reason: "unresponsive-owner" });
+    expect(calls).toBe(1);
+    expect(sleepSpy).not.toHaveBeenCalled();
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it("stays inside the deadline budget and keeps the lock when it runs out", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base }, 3_600_000);
+    const budgetMs = 300;
+    const sleeps: number[] = [];
+    const started = Date.now();
+    const verdict = await inspectServiceLockOwner({
+      lockPath,
+      serviceHome,
+      expectedProtocolVersion: MEMORY_PROTOCOL_VERSION,
+      deadlineMs: started + budgetMs,
+      request: async () => unreachableFetch(),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+      }
+    });
+
+    expect(verdict).toMatchObject({ ownership: "ours", reason: "unresponsive-owner" });
+    expect(Date.now() - started).toBeLessThan(budgetMs + 300);
+    expect(sleeps.length).toBeGreaterThan(0);
+    expect(Math.max(...sleeps)).toBeLessThanOrEqual(SERVICE_LOCK_REPROBE_DELAY_MS);
+    expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBeLessThanOrEqual(budgetMs);
+    expect(existsSync(lockPath)).toBe(true);
   });
 });

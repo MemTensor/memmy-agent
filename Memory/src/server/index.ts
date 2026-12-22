@@ -19,7 +19,7 @@ import { defaultDatabasePath } from "../storage/db.js";
 import { MEMORY_RUNTIME_BUILD_ID } from "../runtime-build.js";
 import { listenMemoryStartupHttpServer, type MemoryStartupHttpServer, type MemoryStartupState } from "./startup-http.js";
 import { prepareSqliteStorage } from "./storage-startup.js";
-import { inspectServiceLockOwner, isProcessAlive, readServiceLock } from "./service-lock-ownership.js";
+import { inspectServiceLockOwner, isProcessAlive, readServiceLock, type ServiceLockVerdict } from "./service-lock-ownership.js";
 
 const logger = createMemoryLogger("server");
 
@@ -290,16 +290,18 @@ export async function acquireUserServiceLock(input: {
         protocolVersion: MEMORY_PROTOCOL_VERSION,
         startedAt: new Date().toISOString()
     };
+    let lastVerdict: ServiceLockVerdict | undefined;
     for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
             return createLockFile(lockPath, payload);
         } catch (error) {
             if (!isNodeError(error) || error.code !== "EEXIST") throw error;
-            const verdict = await inspectServiceLockOwner({
+            lastVerdict = await inspectServiceLockOwner({
                 lockPath,
                 serviceHome,
                 expectedProtocolVersion: MEMORY_PROTOCOL_VERSION
             });
+            const verdict = lastVerdict;
             if (verdict.reason === "incompatible-protocol") {
                 throw new Error(
                     `Memory service${verdict.endpoint ? ` at ${verdict.endpoint}` : ""} ` +
@@ -316,7 +318,10 @@ export async function acquireUserServiceLock(input: {
             }
             // The lock was replaced while the probe awaited: never unlink a new owner's lock.
             if (verdict.reason === "lock-replaced") continue;
-            // gone / pid-reused: only unlink when the file is byte-for-byte the one we inspected.
+            // Best-effort content recheck by path, not by inode: a replacement
+            // between this read and unlink is still a narrow race, but renaming
+            // the lock away would make service.lock vanish and let a third
+            // concurrent starter acquire it.
             if (readServiceLock(lockPath).raw !== verdict.lockRaw) continue;
             try {
                 unlinkSync(lockPath);
@@ -325,7 +330,10 @@ export async function acquireUserServiceLock(input: {
             }
         }
     }
-    throw new Error(`failed to acquire Memory service lock: ${lockPath}`);
+    throw new Error(
+        `failed to acquire Memory service lock: ${lockPath}` +
+        `${lastVerdict ? ` (${lastVerdict.reason})` : ""}`
+    );
 }
 
 export function acquireSqliteServerLock(input: {
@@ -350,9 +358,16 @@ function createLockFile(lockPath: string, payload: Record<string, unknown>): Sql
     const fd = openSync(lockPath, "wx");
     try {
         writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    } finally {
+    } catch (error) {
         closeSync(fd);
+        try {
+            unlinkSync(lockPath);
+        } catch {
+            // Best effort: a leftover 0-byte lock is handled on the next startup.
+        }
+        throw error;
     }
+    closeSync(fd);
     let released = false;
     const release = () => {
         if (released) return;

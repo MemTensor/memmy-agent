@@ -33,6 +33,7 @@ export type ServiceLockReason =
     | "startup-window"
     | "lock-replaced"
     | "pid-reused"
+    | "unresponsive-owner"
     | "unprobeable";
 
 export interface ServiceLockVerdict {
@@ -50,6 +51,8 @@ export interface ServiceLockInspection {
     expectedProtocolVersion: number;
     /** Directory containing runtime.json, used to detect the shutdown window. */
     serviceHome?: string;
+    /** Absolute epoch deadline; probe timeouts and reprobe sleeps are capped by the remaining budget. */
+    deadlineMs?: number;
     request?: typeof fetch;
     sleep?: (ms: number) => Promise<void>;
 }
@@ -58,6 +61,7 @@ export type ServiceLockProbeResult =
     | { status: "ours" }
     | { status: "incompatible"; protocolVersion: number }
     | { status: "foreign" }
+    | { status: "timeout" }
     | { status: "unreachable" };
 
 /** State of the lock file relative to the exact contents we started inspecting. */
@@ -75,9 +79,12 @@ export function isProcessAlive(pid: unknown): boolean {
     }
 }
 
-/** Bracket IPv6 literals so `::1` produces a valid authority instead of `http://::1:18960`. */
+/** Bracket IPv6 literals so `::1` produces a valid authority instead of `http://::1:18960`.
+ * The lock file is untrusted input: probe only loopback hosts on valid ports,
+ * matching loopbackEndpoint in the runtime installer. */
 export function serviceLockEndpoint(host?: string, port?: number): string | undefined {
-    if (!host || port === undefined || port <= 0) return undefined;
+    if (!host || port === undefined || !Number.isInteger(port) || port <= 0 || port > 65535) return undefined;
+    if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(host)) return undefined;
     const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
     return `http://${authority}:${port}`;
 }
@@ -142,10 +149,9 @@ export async function probeServiceLockOwner(
     request: typeof fetch = fetch,
     timeoutMs: number = SERVICE_LOCK_PROBE_TIMEOUT_MS
 ): Promise<ServiceLockProbeResult> {
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
-        const response = await request(`${endpoint}/api/v1/health`, {
-            signal: AbortSignal.timeout(timeoutMs)
-        });
+        const response = await request(`${endpoint}/api/v1/health`, { signal });
         if (!response.ok) return { status: "unreachable" };
         const health = await response.json() as unknown;
         if (typeof health !== "object" || health === null || Array.isArray(health)) return { status: "foreign" };
@@ -157,7 +163,12 @@ export async function probeServiceLockOwner(
         // A responding service with a different protocol version is another
         // Memory build, never a stale lock. Callers must fail, not delete.
         return { status: "incompatible", protocolVersion };
-    } catch {
+    } catch (error) {
+        // A blocked event loop is not evidence of a stale lock: timeouts are
+        // kept separate from ECONNREFUSED so callers never delete a live owner.
+        if (signal.aborted || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"))) {
+            return { status: "timeout" };
+        }
         return { status: "unreachable" };
     }
 }
@@ -194,7 +205,17 @@ export async function inspectServiceLockOwner(input: ServiceLockInspection): Pro
     const request = input.request ?? fetch;
     const sleep = input.sleep ?? ((ms: number) => new Promise<void>((resolveDelay) => setTimeout(resolveDelay, ms)));
     const { raw: lockRaw, record } = readServiceLock(lockPath);
-    if (!record) return { ownership: "gone", reason: "missing-lock", lockRaw };
+    if (!record) {
+        // A missing file is stale. A present but unparsable one may be a lock
+        // whose "wx" create completed before its JSON payload was written.
+        if (lockRaw !== undefined) {
+            const age = serviceLockAgeMs(lockPath);
+            if (age !== undefined && age < SERVICE_LOCK_MIN_AGE_MS) {
+                return { lockRaw, ownership: "ours", reason: "startup-window" };
+            }
+        }
+        return { ownership: "gone", reason: "missing-lock", lockRaw };
+    }
     const pid = record.pid !== undefined && record.pid > 0 ? record.pid : undefined;
     const base = { lockRaw, pid };
     if (!pid || !isProcessAlive(pid)) return { ...base, ownership: "gone", reason: "dead-pid" };
@@ -208,8 +229,20 @@ export async function inspectServiceLockOwner(input: ServiceLockInspection): Pro
         return { ...base, ownership: "other", reason: "incompatible-protocol", endpoint, observedProtocolVersion: record.protocolVersion };
     }
     if (!endpoint) return { ...base, ownership: "ours", reason: "unprobeable" };
-    const probe = (): Promise<ServiceLockProbeResult> =>
-        probeServiceLockOwner(endpoint, expectedProtocolVersion, request);
+    const remainingMs = (): number | undefined =>
+        input.deadlineMs === undefined ? undefined : Math.max(0, input.deadlineMs - Date.now());
+    const unresponsive = (): ServiceLockVerdict =>
+        ({ ...base, ownership: "ours", reason: "unresponsive-owner", endpoint });
+    // undefined means the budget ran out before the probe could start. Never
+    // turn an exhausted budget into "pid-reused".
+    const probe = async (): Promise<ServiceLockProbeResult | undefined> => {
+        const remaining = remainingMs();
+        if (remaining === 0) return undefined;
+        const timeoutMs = remaining === undefined
+            ? SERVICE_LOCK_PROBE_TIMEOUT_MS
+            : Math.min(SERVICE_LOCK_PROBE_TIMEOUT_MS, remaining);
+        return probeServiceLockOwner(endpoint, expectedProtocolVersion, request, timeoutMs);
+    };
     // The lock can be released or replaced while a probe (up to 1 s) is in flight.
     // Check its exact contents after every await before interpreting any result.
     const fileChanged = (): ServiceLockVerdict | undefined => {
@@ -222,28 +255,37 @@ export async function inspectServiceLockOwner(input: ServiceLockInspection): Pro
     const first = await probe();
     const changedAfterFirst = fileChanged();
     if (changedAfterFirst) return changedAfterFirst;
+    if (!first) return unresponsive();
     if (first.status === "ours") return { ...base, ownership: "ours", reason: "live-service", endpoint };
     if (first.status === "incompatible") {
         return { ...base, ownership: "other", reason: "incompatible-protocol", endpoint, observedProtocolVersion: first.protocolVersion };
     }
     if (first.status === "foreign") return { ...base, ownership: "ours", reason: "unprobeable", endpoint };
+    // A slow or blocked owner is still an owner; stop probing instead of risking deletion.
+    if (first.status === "timeout") return unresponsive();
     // Health is down. While the owner is shutting down its HTTP server but still
     // owns the storage, runtime.json still names the same pid: keep waiting.
     if (hasMatchingRuntimeState(input.serviceHome, pid)) {
         return { ...base, ownership: "ours", reason: "runtime-state", endpoint };
     }
     for (let attempt = 0; attempt < SERVICE_LOCK_REPROBE_ATTEMPTS; attempt += 1) {
-        await sleep(SERVICE_LOCK_REPROBE_DELAY_MS);
+        const remaining = remainingMs();
+        if (remaining === 0) return unresponsive();
+        await sleep(remaining === undefined
+            ? SERVICE_LOCK_REPROBE_DELAY_MS
+            : Math.min(SERVICE_LOCK_REPROBE_DELAY_MS, remaining));
         const changedAfterSleep = fileChanged();
         if (changedAfterSleep) return changedAfterSleep;
         const again = await probe();
         const changedAfterReprobe = fileChanged();
         if (changedAfterReprobe) return changedAfterReprobe;
+        if (!again) return unresponsive();
         if (again.status === "ours") return { ...base, ownership: "ours", reason: "live-service", endpoint };
         if (again.status === "incompatible") {
             return { ...base, ownership: "other", reason: "incompatible-protocol", endpoint, observedProtocolVersion: again.protocolVersion };
         }
         if (again.status === "foreign") return { ...base, ownership: "ours", reason: "unprobeable", endpoint };
+        if (again.status === "timeout") return unresponsive();
         const age = serviceLockAgeMs(lockPath);
         if (age === undefined) {
             const changedAfterStat = fileChanged();

@@ -174,9 +174,9 @@ export async function installMemoryRuntime(options: MemoryRuntimeInstallOptions 
     }
     if (switching || !options.skipServiceRegistration || repairLegacyTask) {
       const previousState = runtimeStateDirectory(home, previous);
-      await waitForServiceOwnerExit(previousState);
+      await waitForServiceOwnerExit(previousState, previous?.protocolVersion);
       const nextState = runtimeStateDirectory(home, pointer);
-      if (nextState !== previousState) await waitForServiceOwnerExit(nextState);
+      if (nextState !== previousState) await waitForServiceOwnerExit(nextState, pointer.protocolVersion);
     }
     await writeJsonAtomic(currentPath, pointer);
     await writeStableLauncher(home, serviceHome, pointer.runtimeExecutable!);
@@ -267,7 +267,7 @@ export async function startInstalledMemoryService(home = "~/.memmy"): Promise<Re
     await ensureLocalMemoryToken(pointer.configPath ?? join(resolvedHome, "config.yaml"), true);
     if (process.platform === "win32") await stopInstalledMemoryService(resolvedHome);
     else stopUserService();
-    await waitForServiceOwnerExit(runtimeStateDirectory(resolvedHome, pointer));
+    await waitForServiceOwnerExit(runtimeStateDirectory(resolvedHome, pointer), pointer.protocolVersion);
     await writeStableLauncher(resolvedHome, serviceHome, pointer.runtimeExecutable ?? process.execPath);
     registerAndStartUserService(resolvedHome, serviceHome);
     return { ok: true, action: "start", ...pointer };
@@ -445,7 +445,7 @@ function runtimeStateDirectory(home: string, pointer?: InstalledRuntimePointer):
   return join(pointer?.configPath ? dirname(pointer.configPath) : home, "memory-service");
 }
 
-async function waitForServiceOwnerExit(serviceHome: string): Promise<void> {
+async function waitForServiceOwnerExit(serviceHome: string, expectedProtocolVersion = MEMORY_PROTOCOL_VERSION): Promise<void> {
   const deadline = Date.now() + SERVICE_STOP_TIMEOUT_MS;
   const lockPath = join(serviceHome, "service.lock");
   let observedProtocolVersion: unknown;
@@ -454,7 +454,8 @@ async function waitForServiceOwnerExit(serviceHome: string): Promise<void> {
     const verdict = await inspectServiceLockOwner({
       lockPath,
       serviceHome,
-      expectedProtocolVersion: MEMORY_PROTOCOL_VERSION
+      expectedProtocolVersion,
+      deadlineMs: deadline
     });
     if (verdict.reason === "incompatible-protocol") {
       // The old service was asked to stop just before this wait. Give it the same
@@ -472,7 +473,7 @@ async function waitForServiceOwnerExit(serviceHome: string): Promise<void> {
     if (Date.now() >= deadline) {
       if (observedProtocolVersion !== undefined) {
         const location = incompatibleEndpoint ? ` at ${incompatibleEndpoint}` : "";
-        throw new Error(`Memory service${location} runs protocol ${String(observedProtocolVersion)}, expected ${MEMORY_PROTOCOL_VERSION}; stop it before activating another runtime`);
+        throw new Error(`Memory service${location} runs protocol ${String(observedProtocolVersion)}, expected ${expectedProtocolVersion}; stop it before activating another runtime`);
       }
       throw new Error("Memory service still owns its storage; stop it before activating another runtime");
     }
@@ -506,9 +507,9 @@ async function reuseInstalledRuntime(
   const repairLegacyTask = Boolean(options.skipServiceRegistration && isLegacyWindowsTask(home));
   if (process.platform === "win32" && (!options.skipServiceRegistration || repairLegacyTask)) await stopInstalledMemoryService(home);
   if (!options.skipServiceRegistration || repairLegacyTask) {
-    await waitForServiceOwnerExit(runtimeStateDirectory(home, pointer));
+    await waitForServiceOwnerExit(runtimeStateDirectory(home, pointer), pointer.protocolVersion);
     if (configPath !== (pointer.configPath ?? join(home, "config.yaml"))) {
-      await waitForServiceOwnerExit(join(dirname(configPath), "memory-service"));
+      await waitForServiceOwnerExit(join(dirname(configPath), "memory-service"), pointer.protocolVersion);
     }
   }
   if (pointer.configPath !== configPath) {
