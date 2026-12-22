@@ -718,6 +718,7 @@ function additionalDecisions(
 type LocalRecall = { injectedContext: InjectedContext; hits: RecallHit[]; sourceMemoryIds: string[] };
 type MixOptions = {
   limit: number;
+  agentTurn?: boolean;
   budget?: number;
   rank?: (descriptions: string[]) => Promise<{
     indices: number[]; status: string[];
@@ -780,6 +781,25 @@ async function rankEvidence(
   }
   return { indices: [...kept.keys()], status: result.status, excerpts };
 }
+
+// The agent decides whether more evidence is needed. Never send it a
+// follow-up instruction inside the results of its own search.
+const projectFollowUp = [
+  "## Follow-up memory tools",
+  "",
+  "If the user asks for current project rules, a rule may have changed, or a material project requirement is missing, unclear or disputed, " +
+    "you MUST call `memmy_memory_search` once before acting. If its schema is absent, load it first via `tool_search`. " +
+    "Write a fresh query naming the affected area and the specific uncertainty (limit 3). " +
+    "Otherwise skip the search. For details use `memmy_memory_get(id)` except for User Memory."
+].join("\n");
+
+// Fit the original footer allowance when the evidence fills the packet.
+const compactProjectFollowUp = [
+  "## Follow-up memory tools",
+  "",
+  "For latest, missing, unclear or conflicting project rules, you MUST call `memmy_memory_search` once with fresh topic-specific keywords (limit 3). " +
+    "Use `memmy_memory_get(id)` for non-User-Memory details."
+].join("\n");
 
 // This note describes the scope of the project records. Do not attribute
 // generated guidance to a recalled source or change its original wording.
@@ -939,7 +959,11 @@ export async function mixProjectRecall(local: LocalRecall, cloud: Row, query: st
   const scoped = orderProjectDecisions(selected, blocks, query, allowPreview && !candidates.some(row => row.direct));
   const header = scoped && countSummaryTokens(join([scoped, ...blocks, FOLLOW_UP_MEMORY_TOOLS])) <= Math.min(3000, options.budget ?? 3000)
     ? scoped : blocks.length ? RECALLED_HISTORICAL_EVIDENCE : undefined;
-  const followUp = blocks.length ? FOLLOW_UP_MEMORY_TOOLS : undefined;
+  let followUp = blocks.length ? FOLLOW_UP_MEMORY_TOOLS : undefined;
+  if (options.agentTurn && header && selected.some(candidate => candidate.projectReference)) {
+    followUp = countSummaryTokens(join([header, ...blocks, projectFollowUp])) <= Math.min(3000, options.budget ?? 3000)
+      ? projectFollowUp : compactProjectFollowUp;
+  }
   const markdown = join([header, ...blocks, followUp].filter((part): part is string => part !== undefined));
   const tokenEstimate = countSummaryTokens(markdown);
   return {

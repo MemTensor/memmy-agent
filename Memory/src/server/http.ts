@@ -1627,6 +1627,7 @@ async function finishProjectRecall<T extends LocalRecallResult>(
   const currentQuery = sanitizeMemmyProtocolText(request.query);
   const { rankingStatus, projectInjections = [], jointRanking, ...mixed } = await mixProjectRecall(result, found, currentQuery, {
     budget, limit, rank: descriptions => service.rankProjectRecall(request, currentQuery, descriptions),
+    agentTurn: options.mode === "turn_start" && request.adapterId === "memmy-agent",
     currentLocalIds: snapshot && (() => service.currentProjectRecallMemoryIds(snapshot, request))
   });
   if (options.recordEvent !== false) {
