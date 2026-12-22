@@ -174,7 +174,7 @@ export function ManagedSkills({
   const listing = useRef<AbortController | null>(null),
     reading = useRef<AbortController | null>(null);
   const checking = useRef<AbortController | null>(null);
-  const mutating = useRef(false);
+  const mutating = useRef<symbol | null>(null);
   const panel = useRef<HTMLDivElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const current = opened?.item;
@@ -294,7 +294,7 @@ export function ManagedSkills({
         result.total,
         !!changed ||
           reason === "refresh" ||
-          mutating.current ||
+          mutating.current !== null ||
           (!!sources && JSON.stringify([...sources].sort()) !== JSON.stringify([...available].sort()))
       );
       setList((old) => {
@@ -380,8 +380,9 @@ export function ManagedSkills({
     requestedPage.current = 1;
     clearList();
     setBusy(false);
-    mutating.current = false;
+    mutating.current = null;
     return () => {
+      mutating.current = null;
       stopReading();
       activeTiming.current?.end("cancelled");
       listing.current?.abort();
@@ -601,7 +602,8 @@ export function ManagedSkills({
     if (!canRead() || !current || current.loadState || revoked || mutating.current) return false;
     const x = current;
     checking.current?.abort();
-    mutating.current = true;
+    const operation = Symbol();
+    mutating.current = operation;
     setBusy(true);
     try {
       const access = await resource(x.instance, "access");
@@ -637,8 +639,11 @@ export function ManagedSkills({
       if (canRead()) report(e);
       return false;
     } finally {
-      mutating.current = false;
-      if (canRead()) setBusy(false);
+      // A retained page may be hidden, but only the operation that acquired the lock can release it.
+      if (mutating.current === operation) {
+        mutating.current = null;
+        setBusy(false);
+      }
     }
   }
   const requests = useRef(new Map<string, string>());

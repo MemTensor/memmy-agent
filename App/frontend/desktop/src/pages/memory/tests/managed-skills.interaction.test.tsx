@@ -6,6 +6,7 @@ import { ApiRequestError } from "../../../api/http.js";
 import type { MemoryRuntimeClient } from "../../../api/memory-runtime-client.js";
 import { I18nProvider } from "../../../i18n/i18n-provider.js";
 import { NotificationCenterProvider } from "../../../components/notification-center.js";
+import { PanelVisibilityContext } from "../panel-visibility.js";
 import { SkillsSubPage } from "../skills-sub-page.js";
 import { createMemoryRuntimeClientStub, panelItemsOutput, skillPanelDetailFixture } from "./fixtures.js";
 
@@ -90,12 +91,14 @@ async function render(duplicate = false, overrides: Partial<MemoryRuntimeClient>
       ),
     ...overrides
   });
-  const draw = (language: string, activeClient = client) =>
+  const draw = (language: string, activeClient = client, visible = true) =>
     act(async () =>
       root.render(
         <I18nProvider language={language}>
           <NotificationCenterProvider>
-            <SkillsSubPage client={activeClient} onOpenMemoryReference={() => {}} />
+            <PanelVisibilityContext.Provider value={visible}>
+              <SkillsSubPage client={activeClient} onOpenMemoryReference={() => {}} />
+            </PanelVisibilityContext.Provider>
           </NotificationCenterProvider>
         </I18nProvider>
       )
@@ -108,6 +111,7 @@ async function render(duplicate = false, overrides: Partial<MemoryRuntimeClient>
     getPanelMemory,
     manageRecordedSkill,
     draw,
+    setVisible: (visible: boolean) => draw("zh-CN", client, visible),
     click,
     access: (value: boolean) =>
       act(async () => {
@@ -808,6 +812,92 @@ function singleSourceItem(option: ReturnType<typeof make>, availableSources: str
     metadata: { instance: option.instance, availableSources, choices: [{ ...option }] }
   };
 }
+
+function delayedArchive(fail = false) {
+  const pdf = { ...make("codex"), name: "pdf" };
+  const word = { ...make("cursor"), name: "word" };
+  const item = (skill: typeof pdf) => singleSourceItem(skill, ["codex", "cursor"]);
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const client = {
+    manageRecordedSkill: vi.fn(),
+    listPanelItems: vi.fn(async () => panelItemsOutput([item(pdf), item(word)])),
+    getPanelMemory: vi.fn(async (key: string) => ({
+      ...skillPanelDetailFixture, item: item(key.split(":")[1] === pdf.instance ? pdf : word)
+    })),
+    archiveSkill: vi.fn(async (id: string) => {
+      if (id === pdf.record) {
+        await pending;
+        if (fail) throw new Error("Archive failed");
+        pdf.status = "archived";
+      } else word.status = "archived";
+      return { ok: true as const, id, status: "archived" as const, serverTime: time };
+    })
+  };
+  return { client, finish };
+}
+
+it.each(["panel", "document", "failure", "early return"])("releases archive controls across visibility changes: %s", async scenario => {
+  const { client, finish } = delayedArchive(scenario === "failure");
+  const { click, container, setVisible } = await render(false, client);
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  cleanup.push(() => hidden.mockRestore());
+  const show = (visible: boolean) => scenario === "document" ? act(async () => {
+    hidden.mockReturnValue(!visible);
+    document.dispatchEvent(new Event("visibilitychange"));
+  }) : setVisible(visible);
+  const button = () => container.querySelector<HTMLButtonElement>(".sk-status-action")!;
+  await click('[data-card="pdf"] .sk-open');
+  await click(".sk-status-action");
+  expect(client.archiveSkill).toHaveBeenCalledWith("record-codex");
+  expect(button().disabled).toBe(true);
+  await click(".memory-drawer__close");
+  await show(false);
+  if (scenario === "early return") {
+    await show(true);
+    await click('[data-card="word"] .sk-open');
+    expect(container.querySelector("aside")).toBeNull();
+    await act(async () => finish());
+  } else {
+    client.listPanelItems.mockClear();
+    client.getPanelMemory.mockClear();
+    await act(async () => finish());
+    expect(client.listPanelItems).not.toHaveBeenCalled();
+    expect(client.getPanelMemory).not.toHaveBeenCalled();
+    await show(true);
+  }
+  await click('[data-card="pdf"] .sk-open');
+  expect(button().textContent).toBe(scenario === "failure" ? "归档" : "重新启用");
+  expect(button().disabled).toBe(false);
+  await click(".memory-drawer__close");
+  await click('[data-card="word"] .sk-open');
+  expect(button().disabled).toBe(false);
+  await click(".sk-status-action");
+  expect(client.archiveSkill.mock.calls).toEqual([["record-codex"], ["record-cursor"]]);
+});
+
+it("keeps the new client's archive locked when the old client finishes", async () => {
+  const first = delayedArchive();
+  const second = delayedArchive();
+  const { click, container, draw } = await render(false, first.client);
+  const openPdf = () => click('[data-card="pdf"] .sk-open');
+  await openPdf();
+  await click(".sk-status-action");
+  expect(first.client.archiveSkill).toHaveBeenCalledTimes(1);
+  await draw("zh-CN", createMemoryRuntimeClientStub(second.client));
+  await openPdf();
+  await click(".sk-status-action");
+  expect(second.client.archiveSkill).toHaveBeenCalledTimes(1);
+  await act(async () => first.finish());
+  expect(container.querySelector<HTMLButtonElement>(".sk-status-action")?.disabled).toBe(true);
+  await click(".memory-drawer__close");
+  await openPdf();
+  expect(container.querySelector("aside")).toBeNull();
+  await act(async () => second.finish());
+  await openPdf();
+  expect(container.querySelector<HTMLButtonElement>(".sk-status-action")?.disabled).toBe(false);
+  expect(second.client.archiveSkill).toHaveBeenCalledTimes(1);
+});
 
 it.each(["before", "after"])("keeps the disabled tab current when archive completes %s switching tabs", async order => {
   vi.useFakeTimers();
