@@ -11,7 +11,8 @@ export const skillSources = [
   ...first,
   ...MEMORY_AGENT_SOURCE_VALUES.filter((s) => s !== "memmy-agent" && !first.includes(s))
 ];
-export type SkillStatus = "all" | "resolving" | "activated";
+const statuses = ["all", "resolving", "activated", "archived"] as const;
+export type SkillStatus = (typeof statuses)[number];
 export type SkillCounts = Partial<Record<SkillStatus, number>>;
 
 export function skillScope(query: string, filter: string, available: string[]): PanelItemsInput {
@@ -54,7 +55,7 @@ export function useSkillCounts(
     active.totals[status] = total;
     setCounts({ ...active.totals });
     if (!client.countSkills) return;
-    for (const target of ["all", "resolving", "activated"] as const) {
+    for (const target of statuses) {
       if (active.totals[target] !== undefined || active.pending.has(target)) continue;
       active.pending.add(target);
       const input = { ...scope, ...(target !== "all" ? { status: target } : {}), page: 1 };

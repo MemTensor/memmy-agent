@@ -780,12 +780,12 @@ it("uses grouped totals across pages and preserves the active tab on an empty re
     input.status === "resolving" ? panelItemsOutput([]) : cards(input.page!)
   );
   const countSkills = vi.fn<NonNullable<MemoryRuntimeClient["countSkills"]>>(async (input) =>
-    input.status === "resolving" ? 0 : 41
+    input.status === "resolving" ? 0 : input.status === "archived" ? 4 : 41
   );
   const { container, click } = await render(false, { listPanelItems, countSkills });
   const counts = () => Array.from(container.querySelectorAll(".sk-count"), (n) => n.textContent);
-  expect(counts()).toEqual(["45", "0", "41"]);
-  expect(countSkills).toHaveBeenCalledTimes(2);
+  expect(counts()).toEqual(["45", "0", "41", "4"]);
+  expect(countSkills).toHaveBeenCalledTimes(3);
   await click(next);
   await click('[data-tab="resolving"]');
   expect(listPanelItems.mock.calls.map(([input]) => [input.page, input.status])).toEqual([
@@ -793,12 +793,89 @@ it("uses grouped totals across pages and preserves the active tab on an empty re
     [2, undefined],
     [1, "resolving"]
   ]);
-  expect(countSkills).toHaveBeenCalledTimes(2);
+  expect(countSkills).toHaveBeenCalledTimes(3);
   expect(container.querySelector("[role=tab][aria-selected=true]")?.getAttribute("data-tab")).toBe(
     "resolving"
   );
   expect(container.querySelector(".sk-card")).toBeNull();
-  expect(counts()).toEqual(["45", "0", "41"]);
+  expect(counts()).toEqual(["45", "0", "41", "4"]);
+});
+
+it("keeps the PDF card in place, opens an enabled copy and only changes tabs on the last archive", async () => {
+  const copies = ["codex", "claude_code", "cursor"].map((source) => ({ ...make(source), name: "pdf" }));
+  const counts = (status?: string) => {
+    const active = copies.some((x) => x.status === "activated");
+    return !status ? 3 : status === "activated" ? (active ? 3 : 2) : Number(status === "archived" && !active);
+  };
+  const update = (record: string, status: "archived" | "activated") => {
+    copies.find((x) => x.record === record)!.status = status;
+    return { id: record, status, serverTime: time };
+  };
+  const { container, click, draw } = await render(false, {
+    countSkills: async (input) => counts(input.status),
+    listPanelItems: async ({ status }) => {
+      const pdf = {
+        ...skillPanelDetailFixture.item,
+        metadata: {
+          instance: "codex",
+          openInstance: copies.find((c) => c.status === "activated")?.instance ?? "codex",
+          choices: copies
+        }
+      };
+      const others = cards(1).items.slice(0, 2);
+      if (status === "archived") return panelItemsOutput(counts(status) ? [pdf] : []);
+      if (counts(status) === 3) others.splice(1, 0, pdf);
+      return panelItemsOutput(others);
+    },
+    getPanelMemory: async (key) => {
+      const instance = key.split(":")[1]!;
+      return {
+        ...skillPanelDetailFixture,
+        item: { ...skillPanelDetailFixture.item, id: "record-" + instance, metadata: { instance, choices: copies } }
+      };
+    },
+    archiveSkill: async (id) => update(id, "archived"),
+    reactivateSkill: async (id) => update(id, "activated")
+  });
+  const totals = () => Array.from(container.querySelectorAll(".sk-tabs-status .sk-count"), (n) => n.textContent);
+  const pdf = '.sk-card[data-card="pdf"]';
+  const node = () => container.querySelector(pdf);
+  await click('[data-tab="activated"]');
+  const original = node();
+  expect(original).not.toBeNull();
+  expect(totals()).toEqual(["3", "0", "3", "0"]);
+  for (const [index, source] of ["Codex", "Claude Code", "Cursor"].entries()) {
+    await click(pdf + " .sk-open");
+    expect(container.querySelector(".sk-source[aria-pressed=true]")?.textContent).toContain(source);
+    await click(".sk-status-action");
+    await click(".memory-drawer__close");
+    if (index < 2) {
+      expect(node()).toBe(original);
+      expect(container.querySelectorAll(".sk-card")[1]).toBe(original);
+      expect(node()?.querySelector(".memory-pill")?.textContent).toBe("已启用 " + (2 - index) + "/3");
+      expect(node()?.querySelectorAll(".sk-avatar")).toHaveLength(3);
+      expect(totals()).toEqual(["3", "0", "3", "0"]);
+    }
+  }
+  expect(node()).toBeNull();
+  expect(totals()).toEqual(["3", "0", "2", "1"]);
+  await click('[data-tab="archived"]');
+  expect(container.querySelectorAll(".sk-card")).toHaveLength(1);
+  expect(node()?.querySelector(".memory-pill")?.textContent).toBe("已停用");
+  await click(pdf + ' [data-source="cursor"]');
+  await click(".sk-status-action");
+  await click(".memory-drawer__close");
+  expect(node()).toBeNull();
+  expect(totals()).toEqual(["3", "0", "3", "0"]);
+  await draw("en-US");
+  const tab = container.querySelector('[data-tab="archived"]')!;
+  expect(tab.getAttribute("aria-label")).toBe("Disabled 0");
+  expect(tab.getAttribute("aria-selected")).toBe("true");
+  await act(async () => {
+    tab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+  });
+  expect(container.querySelector('[data-tab="all"]')?.getAttribute("aria-selected")).toBe("true");
+  expect(node()?.querySelector(".memory-pill")?.textContent).toBe("1 of 3 enabled");
 });
 
 it("separates the Memmy union from each method and ignores obsolete or failed counts", async () => {

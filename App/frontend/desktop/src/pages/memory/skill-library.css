@@ -1363,6 +1363,14 @@
     margin-left: auto;
   }
 }
+@container skillPage (max-width:470px) {
+  .sk-frame:lang(en) .sk-tabs-status .sk-short-caption {
+    display: inline;
+  }
+  .sk-frame:lang(en) .sk-tabs-status .sk-tab-caption:has(+ .sk-short-caption) {
+    display: none;
+  }
+}
 @container skillPage (max-width:415px) {
   .sk-frame .sk-tabs-status {
     gap: 0 14px;

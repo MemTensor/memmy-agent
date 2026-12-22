@@ -55,6 +55,7 @@ const choice = z.object({
 });
 const group = z.object({
   instance: z.string(),
+  openInstance: z.string().optional(),
   choices: z.array(choice),
   availableSources: z.array(z.string()).optional()
 });
@@ -102,7 +103,7 @@ function readGroup(metadata: unknown): SkillGroup {
   const choices = data.choices.map(display);
   const item = choices.find((c) => c.instance === data.instance);
   if (!item) throw new Error("Invalid skill instance");
-  return { item, choices };
+  return { item, choices, openInstance: data.openInstance };
 }
 type Opened = { item: Detail; choices: Skill[] };
 function readDetail({ item }: GetMemoryOutput): Opened {
@@ -300,7 +301,11 @@ export function ManagedSkills({
         const prior = new Map(old?.records.map((r) => [r.item.instance, r]));
         const stable = records.map((r) => {
           const prev = prior.get(r.item.instance);
-          return prev && JSON.stringify(prev.choices) === JSON.stringify(r.choices) ? prev : r;
+          return prev &&
+            prev.openInstance === r.openInstance &&
+            JSON.stringify(prev.choices) === JSON.stringify(r.choices)
+            ? prev
+            : r;
         });
         return { records: stable, page: result.page, total: result.total, query, filter, status, timing };
       });
@@ -681,7 +686,7 @@ export function ManagedSkills({
             ...old,
             records: old.records.map((r) =>
               r.choices.some((x) => x.instance === instance)
-                ? { item: merge(r.item), choices: r.choices.map(merge) }
+                ? { ...r, item: merge(r.item), choices: r.choices.map(merge) }
                 : r
             )
           }

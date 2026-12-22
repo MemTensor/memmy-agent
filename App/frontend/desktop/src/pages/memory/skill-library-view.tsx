@@ -45,7 +45,7 @@ export interface Skill {
   setupIssue?: "failed" | "credit_uncertain";
   version?: string | null;
 }
-export type SkillGroup = { item: Skill; choices: Skill[] };
+export type SkillGroup = { item: Skill; choices: Skill[]; openInstance?: string };
 export interface Detail extends Skill {
   body: string;
   revision: number;
@@ -178,9 +178,7 @@ function State({ item, choices = [] }: { item: Skill; choices?: Skill[] }) {
     );
   }
 
-  // Multiple installations from one app share a single icon. Its available
-  // installation determines the aggregate state, even if the default is archived.
-  const state = choices.length && enabled === choices.length ? "active" : item.state;
+  const state = enabled ? "active" : choices.some((x) => x.state === "candidate") ? "candidate" : item.state;
   return (
     <span className={"memory-pill memory-pill--skill-" + state}>
       {copyText(l, ("memory.skills.library." + state) as MessageKey)}
@@ -229,12 +227,17 @@ function Learning({ item, revoked = false }: { item: Skill; revoked?: boolean })
 const Card = memo(function Card({
   item,
   choices,
+  openInstance,
   open,
   selected
 }: SkillGroup & { open: Selector; selected: boolean }) {
   const l = useLocale();
-  const logos = Array.from(new Set(choices.map((x) => x.source)), (source) => {
-    const items = choices.filter((x) => x.source === source);
+  // The card stays bound to its representative. Opening the title can instead
+  // select a live installation, but only within this group's readable choices.
+  const target = choices.find((x) => x.instance === openInstance) ?? item;
+  const logoKey = (x: Skill) => (fromMemmy(x.source) ? "memmy" : x.source);
+  const logos = Array.from(new Set(choices.map(logoKey)), (source) => {
+    const items = choices.filter((x) => logoKey(x) === source);
     return items.find((x) => x.state === "active") ?? items.find((x) => x.state === "candidate") ?? items[0]!;
   });
   return (
@@ -245,11 +248,11 @@ const Card = memo(function Card({
       <div className="memory-card__body">
         <div className="sk-row">
           <h4 className="memory-card__title">
-            <button type="button" className="sk-open" onClick={() => open(item)}>
+            <button type="button" className="sk-open" onClick={() => open(target)}>
               {item.title[l]}
             </button>
           </h4>
-          <State item={item} choices={logos} />
+          <State item={item} choices={choices} />
         </div>
         <div className="memory-card__summary">{item.description[l]}</div>
         <div className="memory-card__meta">
@@ -336,11 +339,12 @@ class SkillCards extends Component<
     const { records, open, picked } = this.props;
     return (
       <div className="memory-list" ref={this.list}>
-        {records.map(({ item, choices }) => (
+        {records.map(({ item, choices, openInstance }) => (
           <Card
             key={item.instance}
             item={item}
             choices={choices}
+            openInstance={openInstance}
             open={open}
             selected={choices.some((c) => c.instance === picked?.instance)}
           />
@@ -427,8 +431,15 @@ export function SkillList({
         choose={chooseStatus}
         options={[
           ["all", t("memory.skills.library.any"), counts.all],
-          ["resolving", t("memory.skills.library.candidate"), counts.resolving],
-          ["activated", t("memory.skills.library.active"), counts.activated]
+          [
+            "resolving",
+            t("memory.skills.library.candidate"),
+            counts.resolving,
+            false,
+            t("memory.skills.library.shortCandidate")
+          ],
+          ["activated", t("memory.skills.library.active"), counts.activated],
+          ["archived", t("memory.skills.library.archived"), counts.archived]
         ]}
       />
       <div role="tabpanel" id={id + "-panel"} aria-labelledby={id + "-" + status}>
