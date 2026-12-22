@@ -104,6 +104,7 @@ export const API_ROUTES = [
   "POST /api/v1/memory/search",
   "POST /api/v1/project-memory/validate",
   "POST /api/v1/project-memory/item",
+  "POST /api/v1/project-memory/task-id",
   "POST /api/v1/project-memory/compacted",
   "POST /api/v1/models/embedding/infer",
   "GET /api/v1/memory/recalls/:queryId",
@@ -1056,6 +1057,14 @@ async function routeRequest(
     return publicSearchResponse(mixed);
   }
 
+  if (method === "POST" && path === "/api/v1/project-memory/task-id") {
+    requireMemoryRead(principal);
+    if (!projects) throw new MemoryServiceError("forbidden", "Local session required");
+    const input = asObject(body, "project-memory.task-id");
+    requireStringField(input, "sessionId", "project-memory.task-id");
+    return { taskId: service.desktopTaskId(input.sessionId as string) };
+  }
+
   if (method === "POST" && path === "/api/v1/project-memory/validate") {
     requireMemoryRead(principal);
     if (!projects) throw new MemoryServiceError("forbidden", "Local session required");
@@ -1073,6 +1082,7 @@ async function routeRequest(
       check.local.every(([id, key]) => access.get(id) === key)
     ).map(check => check.scope) };
   }
+
   if (method === "POST" && path === "/api/v1/project-memory/compacted") {
     requireMemoryWrite(principal);
     if (!projects) throw new MemoryServiceError("forbidden", "Local session required");

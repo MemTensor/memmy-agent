@@ -35,30 +35,38 @@ export class LinkedProjectMemory {
     options.memory.setLinkedSessionAccess(async (project, credential, identity) => {
       if (options.getCollabAccount()?.credential !== credential) return "paused";
       const access = await options.agentAccess();
-      if (!access.granted || access.disabledAgents.includes(identity.sourceId)) return "paused";
       const links = await options.collab.getLinks(project);
       const { id: account, credential: activeCredential } = options.memory.account();
       if (activeCredential !== credential) return "paused";
       const saved = this.readSelection(account, project);
-      const covered = (candidate: LinkCandidate) => selected(links, candidate) && (!saved || selected(saved, candidate));
-      // Individual links follow the conversation, including after a move. A queued group ID,
-      // however, can be obsolete by the time the gateway accepts a retry.
-      if (covered({ ...identity, groupId: null })) return "linked";
-      if (identity.sourceId === "codex" && options.reader.indexedCodexSessions) {
+      // Requests staged by older versions already have consent. Every send still checks the current association.
+      const allowed = (groupId: string | null) => {
+        const candidate = { ...identity, groupId };
+        return selected(links, candidate) && (!saved || selected(saved, candidate));
+      };
+      if (!allowed(identity.groupId)) return "unlinked";
+      if (!access.granted || access.disabledAgents.includes(identity.sourceId)) return "paused";
+      // Individual picks follow the thread. Group links must still cover it at delivery time.
+      if (identity.sourceId !== "codex" || allowed(null)) return "linked";
+      const current = options.reader.codexAssignment?.(identity.conversationId);
+      if (current === "unavailable") return "paused";
+      if (current && current !== "legacy") {
+        if (allowed(current.groupId)) return "linked";
+      } else if (options.reader.indexedCodexSessions) {
+        // Older Codex versions require the current working directory to resolve the group.
         const index = await options.reader.indexedCodexSessions();
-        const current = index ? index.get(identity.conversationId)
+        const session = index ? index.get(identity.conversationId)
           : (await options.reader.available({ sourceIds: ["codex"], limit: 500, fresh: true })).sessions
-            .find(session => session.conversationId === identity.conversationId);
-        if (!current) return "paused";
-        if (covered({ ...identity, groupId: current.group?.id ?? null })) return "linked";
-        // The queue is about to drop unsent turns. A move back without another
-        // message must allow a rescan. Accepted turns keep their receipts.
-        options.db.prepare(`UPDATE project_memory_linked_projects
-          SET checkpoints=json_remove(checkpoints, '$.' || json_quote(?)) WHERE account=? AND project=?`)
-          .run(sessionKey(identity), account, project);
-        return "unlinked";
-      }
-      return covered(identity) ? "linked" : "unlinked";
+            .find(candidate => candidate.conversationId === identity.conversationId);
+        if (!session) return "paused";
+        if (allowed(session.group?.id ?? null)) return "linked";
+      } else return "linked";
+      // Dropping queued turns must allow a later move back without another message.
+      // Already accepted turns keep their receipts.
+      options.db.prepare(`UPDATE project_memory_linked_projects
+        SET checkpoints=json_remove(checkpoints, '$.' || json_quote(?)) WHERE account=? AND project=?`)
+        .run(sessionKey(identity), account, project);
+      return "unlinked";
     });
   }
 

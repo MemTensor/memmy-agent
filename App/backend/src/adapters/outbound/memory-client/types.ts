@@ -88,6 +88,7 @@ export interface MemoryClient {
   exportBundle?(): Promise<Record<string, unknown>>;
   clearAllData?(): Promise<{ ok: true; clearedAt: string; cleared: Record<string, number> }>;
 
+  desktopTaskId?(sessionId: string): Promise<string | null>;
   openSession(input: OpenSessionInput, context?: MemoryRequestContext): Promise<OpenSessionOutput>;
   closeSession(input: CloseSessionInput & { sessionId: string }, context?: MemoryRequestContext): Promise<CloseSessionOutput>;
 

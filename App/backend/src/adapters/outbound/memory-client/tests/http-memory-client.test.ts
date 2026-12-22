@@ -105,6 +105,7 @@ describe("HttpMemoryClient", () => {
       "/api/v1/admin/memory-token-budget",
       "/api/v1/admin/export",
       "/api/v1/admin/data",
+      "/api/v1/project-memory/task-id",
       "/api/v1/sessions/open",
       "/api/v1/sessions/:sessionId/close",
       "/api/v1/turns/start",

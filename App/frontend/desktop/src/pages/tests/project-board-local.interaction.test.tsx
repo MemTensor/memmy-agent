@@ -26,7 +26,7 @@ const mocks = vi.hoisted(() => ({
   deleteProject: vi.fn(),
   listLocalSessions: vi.fn(),
   getLinks: vi.fn(),
-  listProjectTasks: vi.fn(),
+  projectTaskSettings: vi.fn(),
   saveProjectTasks: vi.fn()
 }));
 
@@ -111,10 +111,13 @@ describe("project board", () => {
     mocks.deleteProject.mockResolvedValue({ instructions: "none" });
     mocks.listLocalSessions.mockResolvedValue({ sessions: [], refreshing: false });
     mocks.getLinks.mockResolvedValue({ groups: [], sessions: [] });
-    mocks.listProjectTasks.mockResolvedValue([
-      { conversationId: "conv-1", title: TASK.title, lastQuestion: TASK.preview, updatedAt: TASK.updatedAt, turnCount: 3, included: true, synced: false },
-      { conversationId: "conv-2", title: "另一条会话", lastQuestion: "只留本机", updatedAt: "2026-10-22T03:00:00.000Z", turnCount: 1, included: true, synced: false }
-    ]);
+    mocks.projectTaskSettings.mockResolvedValue({
+      defaultTaskMode: "full_task",
+      tasks: [
+        { conversationId: "conv-1", title: TASK.title, lastQuestion: TASK.preview, updatedAt: TASK.updatedAt, turnCount: 3, included: true, synced: false },
+        { conversationId: "conv-2", title: "另一条会话", lastQuestion: "只留本机", updatedAt: "2026-10-22T03:00:00.000Z", turnCount: 1, included: true, synced: false }
+      ]
+    });
     mocks.saveProjectTasks.mockResolvedValue({ uploaded: 0, removed: 0, failed: 0, started: 1 });
 
     container = document.createElement("div");
@@ -232,8 +235,8 @@ describe("project board", () => {
     expect(mocks.createProject).toHaveBeenCalledWith(PROJECT.name, PROJECT.rootPath, { localProjectId: PROJECT.id });
     expect(mocks.bindLocalProject).toHaveBeenCalledWith(CLOUD_PROJECT.id, PROJECT.id);
     // The project already has sessions, so the person picks which of them members may read.
-    expect(document.body.textContent).toContain("选择要同步的任务");
-    expect(mocks.listProjectTasks).toHaveBeenCalledWith(CLOUD_PROJECT.id);
+    expect(document.body.textContent).toContain("共享的任务");
+    expect(mocks.projectTaskSettings).toHaveBeenCalledWith(CLOUD_PROJECT.id);
     // The request is one-shot: the board consumed it when it opened the picker.
     expect(getCollabProjectsSnapshot().taskPickerFor).toBeNull();
 
@@ -245,28 +248,31 @@ describe("project board", () => {
     await act(async () => button("确定").click());
     await flush();
 
-    expect(mocks.saveProjectTasks).toHaveBeenCalledWith(CLOUD_PROJECT.id, ["conv-1"]);
+    expect(mocks.saveProjectTasks).toHaveBeenCalledWith(CLOUD_PROJECT.id, ["conv-1"], "full_task");
   });
 
   it("lists only the sessions the sidebar still shows when picking what to sync", async () => {
     // Archived tasks are already folded in the sidebar, so the picker lists the same set.
-    mocks.listProjectTasks.mockResolvedValue([
-      { conversationId: "conv-1", title: TASK.title, lastQuestion: TASK.preview, updatedAt: TASK.updatedAt, turnCount: 3, included: true, synced: true, archived: false },
-      { conversationId: "conv-2", title: "已归档的那条任务", lastQuestion: "侧栏里看不到", updatedAt: "2026-10-22T03:00:00.000Z", turnCount: 1, included: true, synced: true, archived: true }
-    ]);
+    mocks.projectTaskSettings.mockResolvedValue({
+      defaultTaskMode: "project_info",
+      tasks: [
+        { conversationId: "conv-1", title: TASK.title, lastQuestion: TASK.preview, updatedAt: TASK.updatedAt, turnCount: 3, included: true, synced: true, archived: false },
+        { conversationId: "conv-2", title: "已归档的那条任务", lastQuestion: "侧栏里看不到", updatedAt: "2026-10-22T03:00:00.000Z", turnCount: 1, included: true, synced: true, archived: true }
+      ]
+    });
 
     await renderBoard();
     await act(async () => iconButton("项目设置").click());
     await act(async () => document.querySelector<HTMLElement>(".modal-body [role='switch']")!.click());
     await flush();
 
-    expect(document.body.textContent).toContain("选择要同步的任务");
+    expect(document.body.textContent).toContain("共享的任务");
     expect(document.body.textContent).toContain(TASK.title);
     expect(document.body.textContent).not.toContain("已归档的那条任务");
 
     // Archived tasks are not in the checked set: saving leaves their sharing untouched (the backend keeps it as is).
     await act(async () => button("确定").click());
     await flush();
-    expect(mocks.saveProjectTasks).toHaveBeenCalledWith(CLOUD_PROJECT.id, ["conv-1"]);
+    expect(mocks.saveProjectTasks).toHaveBeenCalledWith(CLOUD_PROJECT.id, ["conv-1"], "project_info");
   });
 });

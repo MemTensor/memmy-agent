@@ -22,13 +22,30 @@ import { statSync } from "node:fs";
 import { isAbsolute, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
-import { newestCodexIndex } from "../codex-projects.js";
+import { newestCodexIndex } from "../../../../../shared/codex-projects.js";
 import { createSessionGrouper } from "../session-group.js";
 import { finishSession, type SessionBuilder } from "../session-shape.js";
 import type { BlockedSession, LocatedSessionFile, LocalSession } from "../local-session-reader.js";
 
 /** Sessions a person started: outside these three sources plus realtime voice, every record is one Codex initiated itself. */
 const HUMAN_THREAD_SOURCES = ["user", "vscode", "automation", "realtime_voice"] as const;
+
+/** A sidebar move can change only the desktop settings, leaving every rollout untouched. */
+export function codexMetadataVersion(sessionsRoot: string): string | null {
+  const home = dirname(sessionsRoot);
+  try {
+    const index = newestCodexIndex(home);
+    const desktop = join(home, ".codex-global-state");
+    const files = [index, desktop + ".sqlite"].flatMap(path => path ? [path, path + "-wal"] : []);
+    files.push(desktop + ".json");
+    return files.map(path => {
+      const info = statSync(path, { throwIfNoEntry: false });
+      return info ? `${path}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}` : "";
+    }).join("|");
+  } catch {
+    return null;
+  }
+}
 
 interface ThreadRow {
   id: string;

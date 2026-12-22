@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createProjectMemoryReader, type MemoryTopic } from "../../api/project-memory-reader.js";
+import { boardCache, pruneBoardCaches } from "../../app/collab-board-cache.js";
 import { I18nProvider } from "../../i18n/i18n-provider.js";
 import { CollabOverview } from "../collab-overview.js";
 import { activityDay, activityDays, clearOverviewCache, loadOverview, overviewActivity } from "../collab-overview-data.js";
@@ -39,14 +40,14 @@ it("counts actual detail entries and groups feed rows by topic, local day, and a
 });
 
 it("does not count previews, stops reading old topics, and marks a detail failure as partial", async () => {
-  const reader = { list: vi.fn(), detail: vi.fn() };
+  const reader = { versions: vi.fn(), detail: vi.fn() };
   const current = makeTopic(new Date(2026, 11, 9));
-  reader.list.mockResolvedValue({ total: 47, topics: [current, { ...current, id: "failing" },
+  reader.versions.mockResolvedValue({ total: 47, topics: [current, { ...current, id: "failing" },
     { ...current, id: "old", update_time: "2026-10-10T04:00:00Z" }] });
   reader.detail.mockImplementation((id) => id === current.id ? Promise.resolve(current) : Promise.reject(new Error("down")));
   const result = await loadOverview(reader, project.id, "2026-11-12", new AbortController().signal);
   expect(result).toEqual({ topics: [current], total: 47, partial: true, unbound: false });
-  expect(reader.list).toHaveBeenCalledTimes(1);
+  expect(reader.versions).toHaveBeenCalledTimes(1);
   expect(reader.detail.mock.calls.map(([id]) => id)).toEqual([current.id, "failing"]);
 });
 
@@ -60,6 +61,7 @@ describe("the project overview", () => {
   let host: HTMLDivElement;
   beforeEach(() => {
     clearOverviewCache();
+    pruneBoardCaches(() => true);
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -67,12 +69,13 @@ describe("the project overview", () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.clearAllMocks();
   });
-  async function render(selectedProject = project) {
+  async function render(selectedProject = project, account = "") {
     await act(async () => root.render(<I18nProvider language="zh-CN"><CollabOverview
-      config={config} project={selectedProject} members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
+      config={config} cache={boardCache(account, selectedProject.id)} project={selectedProject} members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
   }
   async function click(label: string) {
     const button = [...host.querySelectorAll("button")].find((candidate) => candidate.textContent?.includes(label));
@@ -80,7 +83,182 @@ describe("the project overview", () => {
     await act(async () => { button!.click(); });
   }
 
-  it("loads the overview, paginates topics, and reads messages for titled sources", async () => {
+  async function advance(ms: number) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  }
+
+  it("refreshes an open board across midnight, reuses unchanged details and stops when unmounted", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 16, 23, 59, 45));
+    const topic = makeTopic();
+    const next = { ...makeTopic(new Date(2026, 11, 17)), id: "new", topic_name: "今天的进展" };
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
+      .mockResolvedValueOnce(Response.json(topic))
+      .mockResolvedValueOnce(Response.json({ topics: [next, topic], total: 2 }))
+      .mockResolvedValueOnce(Response.json(next));
+    await render();
+    expect(host.textContent).toContain("全部 1 个事项");
+    await advance(180_000);
+    expect(host.textContent).toContain("全部 2 个事项");
+    expect(host.textContent).toContain(next.topic_name);
+    expect(host.querySelector('[data-cell="new|2026-12-17"][data-today]')).toBeTruthy();
+    await act(async () => root.render(null));
+    window.dispatchEvent(new Event("focus"));
+    await advance(60_000);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it("leaves the cached DOM alone on timeout, without fast retries, and recovers on the next poll", async () => {
+    vi.useFakeTimers();
+    const topic = makeTopic();
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
+      .mockResolvedValueOnce(Response.json(topic))
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce(Response.json({ topics: [], total: 0 }));
+    await render();
+    const board = host.innerHTML;
+    expect(host.querySelector('button[aria-label="刷新"]')).toBeNull();
+    expect(String(fetcher.mock.calls[0]![0])).toContain("view=versions");
+    await advance(180_000);
+    expect(host.innerHTML).toBe(board);
+    await advance(179_999);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await advance(1);
+    expect(host.textContent).toBe(emptyOverview);
+    expect(host.querySelector("[role=alert]")).toBeNull();
+  });
+
+  it("ignores rapid focus changes, pauses in the background and coalesces events during slow reads", async () => {
+    vi.useFakeTimers();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    let resolve!: (response: Response) => void;
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ topics: [], total: 0 }))
+      .mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
+      .mockRejectedValueOnce(new Error("offline"));
+    await render();
+    await advance(20_000);
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("online"));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(new Event("blur"));
+    await advance(190_000);
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("focus"));
+    await advance(190_000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    hidden.mockReturnValue(false);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("online"));
+    });
+    await advance(190_000);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await act(async () => resolve(Response.json({ topics: [], total: 0 })));
+    await advance(60_000);
+    await act(async () => { window.dispatchEvent(new Event("online")); });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(host.textContent).toBe(emptyOverview);
+  });
+
+  it("renders stale content synchronously, rechecks the list and replaces only changed details", async () => {
+    const first = makeTopic();
+    const second = { ...first, id: "second", topic_name: "第二个事项" };
+    const updated = { ...second, topic_name: "变更后", update_time: timestamp(new Date(), 15) };
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ topics: [first, second], total: 2 }))
+      .mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(second));
+    await render();
+    await act(async () => root.render(null));
+    const later = Date.now() + 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    let resolve!: (response: Response) => void;
+    fetcher.mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
+      .mockResolvedValueOnce(Response.json(updated));
+    await render();
+    expect(host.textContent).toContain(second.topic_name);
+    expect(host.textContent).not.toContain("加载中");
+    await act(async () => resolve(Response.json({ topics: [first, updated], total: 2 })));
+    expect(host.textContent).toContain(updated.topic_name);
+    expect(host.textContent).not.toContain(second.topic_name);
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    await act(async () => root.render(null));
+    fetcher.mockResolvedValueOnce(Response.json({ topics: [], total: 0 }));
+    await render();
+    expect(host.textContent).toBe(emptyOverview);
+  });
+
+  it("joins a request that continued across a tab switch and bypasses partial results on retry", async () => {
+    const topic = makeTopic();
+    let resolve!: (response: Response) => void;
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
+      .mockResolvedValueOnce(Response.json(topic));
+    await render();
+    await act(async () => root.render(null));
+    await render();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await act(async () => resolve(Response.json({ topics: [topic], total: 1 })));
+    expect(host.textContent).toContain("部分事项未能读取");
+    await click("重试");
+    expect(host.textContent).toContain(topic.topic_name);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it("restores the visible summary after a restart without persisting sources or full details", async () => {
+    const topic = { ...makeTopic(), topic_description: "private-description",
+      sources: [{ quote: "private-quote", content: "private-turn" }] };
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
+      .mockResolvedValueOnce(Response.json(topic)).mockRejectedValue(new Error("offline"));
+    await render(project, "one");
+    await act(async () => root.render(null));
+    clearOverviewCache();
+    const cache = boardCache("one", project.id);
+    expect(JSON.stringify(cache.read("overview", (raw) => raw))).not.toContain("private-");
+    await render(project, "one");
+    expect(host.textContent).toContain(topic.topic_name);
+    expect(host.textContent).toContain("上线验证完成");
+    expect(host.querySelector("[role=alert]")).toBeNull();
+    expect(host.querySelector("[data-cell]")).toBeTruthy();
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await act(async () => root.render(null));
+    await render(project, "two");
+    expect(host.textContent).not.toContain(topic.topic_name);
+  });
+
+  it("keeps a complete board during partial refresh and never restores a revoked project", async () => {
+    const topic = makeTopic();
+    const changed = { ...topic, update_time: timestamp(new Date(), 16) };
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ topics: [topic], total: 1 }))
+      .mockResolvedValueOnce(Response.json(topic))
+      .mockResolvedValueOnce(Response.json({ topics: [changed], total: 1 }))
+      .mockRejectedValueOnce(new Error("offline"));
+    await render(project, "member");
+    await act(async () => root.render(null));
+    await render(project, "member");
+    expect(host.textContent).toContain(topic.topic_name);
+    expect(host.querySelector("[role=alert]")).toBeNull();
+    let resolve!: (value: Response) => void;
+    fetcher.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    await act(async () => root.render(null));
+    await render(project, "member");
+    await act(async () => root.render(null));
+    pruneBoardCaches((id) => id === project.id);
+    await act(async () => resolve(Response.json({ topics: [], total: 0 })));
+    expect(boardCache("member", project.id).read("overview", (raw) => raw)).toBeUndefined();
+  });
+
+  it("loads the overview and reads messages for titled sources", async () => {
     const first = makeTopic();
     const second = { ...first, id: "older", topic_name: "早期系统方案" };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -99,8 +277,7 @@ describe("the project overview", () => {
       expect(url.searchParams.get("project_id")).toBe(project.id);
       if (url.pathname.endsWith("/older")) return Response.json(second);
       if (url.pathname.endsWith("/topic_1")) return Response.json(first);
-      return Response.json({ topics: url.searchParams.get("page") === "2" ? [second] : [first,
-        { ...second, update_time: "2026-09-02T10:00:00Z" }], total: 21 });
+      return Response.json({ topics: [first, { ...second, update_time: "2026-09-02T10:00:00Z" }], total: 2 });
     });
     await render();
     expect(host.textContent).toContain("最近动态");
@@ -108,8 +285,7 @@ describe("the project overview", () => {
     const headings = [...host.querySelectorAll("h3")].map((heading) => heading.textContent);
     expect(headings).toContain("主要事项");
     expect(headings).toContain("最近动态");
-    await click("全部 21 个事项");
-    await click("下一页");
+    await click("全部 2 个事项");
     await click("早期系统方案");
     expect(host.querySelector("details summary")?.textContent).toContain("修改过 1 次");
     expect(host.textContent).toContain("验证流程已上线。");
@@ -172,6 +348,30 @@ describe("the project overview", () => {
     expect(document.body.querySelector("[role='dialog'] [role='status']")?.textContent).toBe("未找到来源消息");
     await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
     expect(document.activeElement).toBe(decisionButton);
+  });
+
+  it.each([50, 200])("opens %i source messages without a shared board task", async (count) => {
+    const topic = makeTopic();
+    const source = { conversation_key: "info-only", source_shared: false, message_id: "m1" };
+    topic.sources = [source];
+    topic.decisions[0]!.sources = [source];
+    const messages = Array.from({ length: count }, (_, i) => ({
+      role: "user", message_id: `m${i}`, content: `来源消息 ${i}`
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/get/message")) {
+        expect(JSON.parse(String(init?.body))).toEqual({ project_id: project.id, conversation_id: "info-only" });
+        return Response.json({ message_detail_list: messages });
+      }
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+    await click("查看来源");
+    const reader = document.body.querySelector("[data-collab-reader]")!;
+    expect(reader.textContent).toContain(`来源消息 ${count - 1}`);
+    expect(reader.textContent?.includes("来源会话最多可读 200 条消息")).toBe(count === 200);
   });
 
   it("shows the whole conversation with the cited turn marked, leaving tool output out", async () => {
@@ -284,6 +484,192 @@ describe("the project overview", () => {
     expect(host.textContent).not.toContain("不需要这两个配置啊");
   });
 
+  it("sorts all topics by last update across pages and pages the sorted list locally", async () => {
+    const base = makeTopic();
+    // The cloud returns storage order: the newest topic arrives last on the second page.
+    const scrambled = Array.from({ length: 25 }, (_, i) => ({
+      ...base, id: `topic_${i}`, topic_name: `事项 ${i}`,
+      update_time: new Date(Date.now() - (25 - i) * 3_600_000).toISOString()
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes("/topics/")) return Response.json(base);
+      const page = Number(url.searchParams.get("page"));
+      return Response.json({ topics: scrambled.slice((page - 1) * 20, page * 20), total: 25 });
+    });
+    await render();
+    await click("全部 25 个事项");
+
+    const names = (host: HTMLElement) => [...host.querySelectorAll("[class*=topicCard]")].map((card) => card.querySelector("strong")?.textContent);
+    expect(names(host)[0]).toBe("事项 24");
+    expect(names(host)[1]).toBe("事项 23");
+    expect(names(host)).toHaveLength(20);
+    expect(host.querySelector("[class*=topicCard] [class*=eyebrow]")?.parentElement?.textContent).toContain("事项 24");
+    await click("下一页");
+    expect(names(host)).toEqual(["事项 4", "事项 3", "事项 2", "事项 1", "事项 0"]);
+    expect(host.querySelector("[class*=eyebrow]")).toBeNull();
+  });
+
+  it("filters all topic pages by title or member name and keeps the query when returning from a topic", async () => {
+    const base = makeTopic();
+    const target = { ...base, topic_name: "API 发布", sources: [{ user_id: "u1", source_title: "来源任务" }] };
+    const topics = [
+      ...Array.from({ length: 20 }, (_, i) => ({
+        ...base, id: `other-${i}`, topic_name: `事项 ${i}`, sources: [],
+        update_time: new Date(Date.parse(base.update_time) + (i + 1) * 1000).toISOString()
+      })),
+      target
+    ];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith(`/topics/${target.id}`)) return Response.json(target);
+      if (url.pathname.includes("/topics/")) return Response.json(topics.find((topic) => url.pathname.endsWith(`/${topic.id}`)));
+      const page = Number(url.searchParams.get("page"));
+      return Response.json({ topics: topics.slice((page - 1) * 20, page * 20), total: topics.length });
+    });
+    const titles = () => [...host.querySelectorAll("[class*=topicCard] strong")].map((node) => node.textContent);
+    const searchInput = () => host.querySelector<HTMLInputElement>('input[aria-label="搜索事项标题或成员"]')!;
+    const search = (query: string) => act(async () => {
+      const input = searchInput();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await render();
+    await click("全部 21 个事项");
+    expect(titles()).not.toContain(target.topic_name);
+    const requests = fetcher.mock.calls.length;
+    await search(" api ");
+    expect(titles()).toEqual([target.topic_name]);
+    await search("成员一");
+    expect(titles()).toEqual([target.topic_name]);
+    for (const query of ["统一发布验证", "联调完成", "来源任务", "u1"]) {
+      await search(query);
+      expect(titles()).toEqual([]);
+      expect(host.querySelector('[role="status"]')?.textContent?.trim()).toBe("未找到匹配的事项");
+    }
+    expect(fetcher).toHaveBeenCalledTimes(requests);
+    await search("API");
+    await click(target.topic_name);
+    await click("全部事项");
+    expect(searchInput().value).toBe("API");
+    expect(titles()).toEqual([target.topic_name]);
+    await search("");
+    await click("下一页");
+    await search("事项");
+    expect(titles()).toHaveLength(20);
+    expect(host.textContent).not.toContain("下一页");
+    await act(async () => searchInput().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(searchInput().value).toBe("");
+    expect(titles()).toHaveLength(20);
+  });
+
+  it("renders structured experience cards, keeping steps and inline code together and falling back without a card", async () => {
+    const topic = makeTopic();
+    topic.experiences = [
+      { ...entry("e1", "修复分页｜绑定 model-value 不触发请求", timestamp(new Date(), 12)),
+        task_intent: "修复分页", exp_status: "verified",
+        card: { task: "修复 Nuxt UI 分页组件无响应", problem: "绑定 `:model-value` 时仅高亮不请求",
+          conditions: "使用 UPagination 时", failed: "监听错误事件",
+          method: "1. 检查属性名。\n2. 将 `:page` 传给组件。", why: "组件实际触发 update:page",
+          validation: "31 项测试通过", anchors: ["nuxt.config.ts"] } },
+      { ...entry("e2", "旧记录经验｜踩坑：忽略了转义", timestamp(new Date(), 10)),
+        task_intent: "", exp_status: "candidate", card: null }
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+
+    expect(host.textContent).toContain("修复 Nuxt UI 分页组件无响应");
+    expect(host.textContent).toContain("已验证");
+    // Only the problem, approach and pitfall show by default; the rest waits behind "more details".
+    expect([...host.querySelectorAll("[data-fact]")].map((node) => node.getAttribute("data-fact")))
+      .toEqual(["problem", "method", "failed"]);
+    expect(host.textContent).not.toContain("使用 UPagination 时");
+    expect(host.textContent).toContain("绑定 :model-value 时仅高亮不请求");
+    expect(host.textContent).not.toContain("`");
+    const steps = [...host.querySelectorAll("[class*=steps] li")];
+    expect(steps.map((node) => node.textContent)).toEqual(["检查属性名。", "将 :page 传给组件。"]);
+    expect(steps[1]!.querySelector("span code")?.textContent).toBe(":page");
+    expect(host.querySelector('[data-fact="failed"]')?.textContent).toContain("监听错误事件");
+    await click("更多细节");
+    expect([...host.querySelectorAll("[data-fact]")].map((node) => node.getAttribute("data-fact")))
+      .toEqual(["problem", "method", "failed", "conditions", "why", "validation", "anchors"]);
+    expect(host.textContent).toContain("使用 UPagination 时");
+    expect(host.querySelector('[data-fact="anchors"] code')?.textContent).toBe("nuxt.config.ts");
+    await click("收起细节");
+    expect(host.textContent).not.toContain("使用 UPagination 时");
+    // Entries written before cards existed keep their raw text, with the pitfall note split out.
+    expect(host.textContent).toContain("旧记录经验");
+    expect(host.textContent).toContain("忽略了转义");
+  });
+
+  it("folds long step lists behind a count and unfolds them in place", async () => {
+    const topic = makeTopic();
+    topic.experiences = [{ ...entry("e3", "长步骤经验", timestamp(new Date(), 12)), task_intent: "",
+      exp_status: "verified",
+      card: { task: "整理长步骤经验", problem: "步骤超过三条时卡片过长", method: "1. 第一步。\n2. 第二步。\n3. 第三步。\n4. 第四步。\n5. 第五步。" } }];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+
+    expect([...host.querySelectorAll("[class*=steps] li")].map((node) => node.textContent))
+      .toEqual(["第一步。", "第二步。", "第三步。"]);
+    const toggle = [...host.querySelectorAll("button")].find((button) => button.textContent === "展开其余 2 步")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => toggle.click());
+    expect([...host.querySelectorAll("[class*=steps] li")]).toHaveLength(5);
+    expect(host.textContent).toContain("收起步骤");
+  });
+
+  it("collapses a long description, then splits it into paragraphs with inline code", async () => {
+    const topic = makeTopic();
+    topic.topic_description = Array.from({ length: 9 }, (_, i) =>
+      `第 ${i + 1} 段说明，使用 \`topic_name\` 匹配标题并记录当前状态。`).join("");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+
+    const clamped = host.querySelector("[class*=nowClamped]");
+    expect(clamped).toBeTruthy();
+    expect(clamped!.querySelector("code")?.textContent).toBe("topic_name");
+    const toggle = [...host.querySelectorAll("button")].find((button) => button.textContent === "展开全文")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => toggle.click());
+    expect(host.querySelector("[class*=nowClamped]")).toBeNull();
+    expect(host.querySelectorAll("[class*=nowBody] p").length).toBeGreaterThan(1);
+    const collapse = [...host.querySelectorAll("button")].find((button) => button.textContent === "收起")!;
+    expect(collapse.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("groups timeline entries under one day heading and keeps the source link in their meta line", async () => {
+    const topic = makeTopic();
+    topic.timeline.push({ ...entry("t3", "昨天的进展。", timestamp(new Date(Date.now() - 86_400_000), 9)) });
+    topic.timeline[1] = { ...topic.timeline[1]!, sources: [{ conversation_key: "codex:timeline", message_id: "m1" }] };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      return path.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render();
+    await click(topic.topic_name);
+
+    const days = [...host.querySelectorAll("[class*=tlDay]")].map((node) => node.textContent);
+    expect(days).toHaveLength(2);
+    expect(days[0]).toBe("今天");
+    expect(days[1]).not.toBe("今天");
+    const meta = host.querySelector("[class*=tlMeta]")!;
+    expect(meta.querySelector("time")?.textContent).toMatch(/\d{2}:\d{2}/);
+    expect(meta.textContent).toContain("查看来源");
+  });
+
   it("opens all entries of one kind in the side panel, twenty at a time", async () => {
     const now = new Date();
     const topic = makeTopic(now);
@@ -357,10 +743,116 @@ describe("the project overview", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({}, { status: 503 }))
       .mockResolvedValueOnce(Response.json({ topics: [], total: 0 }));
     await render();
-    expect(host.querySelector("[role='alert']")?.textContent).toContain("暂时无法读取项目记忆");
+    expect(host.querySelector("[role='alert']")?.textContent).toContain("暂时无法读取项目事项");
     expect(host.textContent).not.toContain(emptyOverview);
     await click("重试");
     expect(host.textContent).toBe(emptyOverview);
     expect(host.querySelector("h2, button, svg")).toBeNull();
+  });
+
+  it("lets the project creator delete a topic after confirmation and clears it from the overview", async () => {
+    const topic = makeTopic();
+    let removed = false;
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === "DELETE") {
+        expect(url.pathname).toBe("/api/project-memory/topics/topic_1");
+        expect(url.searchParams.get("project_id")).toBe(project.id);
+        removed = true;
+        return Response.json({ ok: true });
+      }
+      if (removed) return Response.json({ topics: [], total: 0 });
+      return url.pathname.endsWith("/topic_1") ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    await render({ ...project, role: "owner" });
+    await click(topic.topic_name);
+    await click("删除事项");
+    const dialog = host.querySelector("[role='dialog']")!;
+    expect(dialog.textContent).toContain("删除这个事项？");
+    expect(dialog.textContent).toContain("删除「发布流程」后");
+    expect(dialog.textContent).toContain("1 条决策");
+    expect(dialog.textContent).toContain("0 条经验");
+    expect(dialog.textContent).toContain("2 条演变轨迹");
+    expect(dialog.textContent).toContain("原始会话不受影响");
+    const confirm = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "删除事项")!;
+    await act(async () => {
+      confirm.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(removed).toBe(true);
+    expect(host.querySelector("[role='dialog']")).toBeNull();
+    expect(host.textContent).toBe(emptyOverview);
+    expect(fetcher.mock.calls.some(([input, init]) => init?.method === "DELETE" && String(input).includes("/topics/topic_1"))).toBe(true);
+  });
+
+  it("hides topic deletion from members and admins and keeps the dialog open on failure", async () => {
+    const topic = makeTopic();
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (init?.method === "DELETE") {
+        return Response.json({ error: { code: "forbidden", message: "只有项目创建者可以删除项目事项" } }, { status: 403 });
+      }
+      return new URL(String(input)).pathname.endsWith("/topic_1")
+        ? Response.json(topic) : Response.json({ topics: [topic], total: 1 });
+    });
+    for (const role of ["member", "admin"]) {
+      await act(async () => root.render(<I18nProvider language="zh-CN"><CollabOverview
+        config={config} cache={boardCache("", project.id)} project={{ ...project, role }}
+        members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
+      await click(topic.topic_name);
+      expect(host.textContent).toContain(topic.topic_name);
+      expect([...host.querySelectorAll("button")].some((button) => button.textContent?.includes("删除事项"))).toBe(false);
+      await click("概览");
+    }
+    await act(async () => root.render(<I18nProvider language="zh-CN"><CollabOverview
+      config={config} cache={boardCache("", project.id)} project={{ ...project, role: "owner" }}
+      members={[{ userId: "u1", name: "成员一" }]} /></I18nProvider>));
+    await click(topic.topic_name);
+    await click("删除事项");
+    const dialog = host.querySelector("[role='dialog']")!;
+    const confirm = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "删除事项")!;
+    await act(async () => {
+      confirm.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(host.querySelector("[role='dialog']")?.textContent).toContain("只有项目创建者可以删除事项。");
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(1);
+  });
+
+  it("does not treat a missing delete endpoint as a deleted topic, and accepts a confirmed removal", async () => {
+    const topic = makeTopic();
+    let endpointMissing = true;
+    let removedByOther = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === "DELETE") {
+        return Response.json({ error: { code: "not_found", message: "Route not found" } }, { status: 404 });
+      }
+      if (url.pathname !== "/api/project-memory/topics" && url.pathname.endsWith("/topic_1")) {
+        if (removedByOther) return Response.json({ error: { code: "not_found", message: "项目记忆不存在或不可见" } }, { status: 404 });
+        return Response.json(topic);
+      }
+      return Response.json({ topics: endpointMissing ? [topic] : [], total: endpointMissing ? 1 : 0 });
+    });
+    await render({ ...project, role: "owner" });
+    await click(topic.topic_name);
+    await click("删除事项");
+    let dialog = host.querySelector("[role='dialog']")!;
+    let confirm = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "删除事项")!;
+    await act(async () => {
+      confirm.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(host.querySelector("[role='dialog']")?.textContent).toContain("删除失败，请稍后重试。");
+    expect(host.textContent).toContain(topic.topic_name);
+    endpointMissing = false;
+    removedByOther = true;
+    dialog = host.querySelector("[role='dialog']")!;
+    confirm = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "删除事项")!;
+    await act(async () => {
+      confirm.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(host.querySelector("[role='dialog']")).toBeNull();
+    expect(host.textContent).toBe(emptyOverview);
   });
 });

@@ -1299,7 +1299,7 @@ export function HomePage(props: { hiddenSurface?: boolean } = {}) {
     });
     if (!sharing || !projectId) return null;
     void sharing.then((state) => {
-      if (state?.shared) return;
+      if (state?.shared || state?.shareMode === "project_info") return;
       dispatch(agentActions.operationFailed("chat", createAgentOperationError({
         source: "send",
         message: "collab.share.autoFailed",

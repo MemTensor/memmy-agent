@@ -155,3 +155,37 @@ it("restores the previous memory selection without writing the collaboration lin
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("rechecks queued Codex group links on delivery and keeps explicit picks after a move", async () => {
+  const root = mkdtempSync(join(tmpdir(), "memmy-codex-queue-"));
+  const store = createAppStateStore({ databasePath: join(root, "app.sqlite") });
+  const deliver = vi.fn(async () => ({ task_id: "done" }));
+  const memory = new ProjectMemoryService(store.db, () => ({ id: "active", credential: "member" }), { projectMemory: deliver });
+  const selection = {
+    groups: [{ sourceId: "codex", groupId: "web", excluded: [] }],
+    sessions: [{ sourceId: "codex", conversationId: "picked" }]
+  };
+  const codexAssignment = vi.fn(() => ({ groupId: "web" }));
+  const linked = new LinkedProjectMemory({
+    db: store.db, memory,
+    collab: { getLinks: async () => selection, listLocalSessions: vi.fn() },
+    reader: { available: vi.fn(), read: vi.fn(), readMany: vi.fn(), codexAssignment },
+    getCollabAccount: () => ({ accountId: "active", credential: "member" }),
+    agentAccess: async () => ({ granted: true, disabledAgents: [] })
+  });
+  try {
+    await linked.save("p");
+    for (const conversation_id of ["moved", "picked"]) {
+      expect(await memory.queueLinkedTurns("p", "member", { source: "codex", conversation_id }, [{
+        id: "web-turn", messages: [{ role: "user" as const, content: "Question" }, { role: "assistant" as const, content: "Answer" }]
+      }], "web")).toBe(true);
+    }
+    codexAssignment.mockReturnValue({ groupId: "memory" });
+    await memory.retryPending();
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver).toHaveBeenCalledWith("member", "POST", "add", expect.objectContaining({ conversation_id: "codex:picked" }));
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,9 +1,11 @@
 /** Project sharing store tests: the sidebar and the board read one cloud list and one open project. */
 import { beforeEach, describe, expect, it } from "vitest";
+import { boardCache } from "../collab-board-cache.js";
 import type { CollabClient, CollabProject } from "../../api/collab-client.js";
 import {
   addCollabProject,
   addPendingApplication,
+  clearCollabProjects,
   closeCreateProject,
   consumeTaskPickerRequest,
   getCollabProjectsSnapshot,
@@ -54,6 +56,22 @@ beforeEach(() => {
 });
 
 describe("collab projects store", () => {
+  it("discards only the missing project and rejects late lists from a signed-out account", async () => {
+    const first = boardCache("member", "a");
+    const second = boardCache("member", "b");
+    await loadCollabProjects(clientWith(async () => [project("b")]));
+    expect(first.controller.signal.aborted).toBe(true);
+    expect(second.controller.signal.aborted).toBe(false);
+    let finish!: (value: CollabProject[]) => void;
+    const pending = loadCollabProjects(clientWith(() => new Promise((resolve) => { finish = resolve; })));
+    clearCollabProjects();
+    expect(second.controller.signal.aborted).toBe(true);
+    finish([project("b")]);
+    await pending;
+    expect(getCollabProjectsSnapshot().projects).toBeNull();
+    expect(boardCache("member", "b")).not.toBe(second);
+  });
+
   it("loads the shared projects without picking one", async () => {
     await loadCollabProjects(clientWith(async () => [project("a"), project("b")]));
 

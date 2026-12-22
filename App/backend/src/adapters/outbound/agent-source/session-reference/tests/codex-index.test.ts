@@ -10,10 +10,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { createSourceRegistry } from "@memmy/agent-source-readers/adapters/source-registry";
 import { createLocalSessionReader } from "../local-session-reader.js";
-import { createSessionGrouper } from "../session-group.js";
+import { createSessionGrouper, readCodexProjects } from "../session-group.js";
+import type { SourceAdapter } from "@memmy/agent-source-readers/adapters/types";
 import { codexSessionFileFor, listCodexIndexSessions } from "../session-metadata/codex-index.js";
 
 let tempDir: string | undefined;
@@ -90,6 +90,31 @@ describe("codex index listing", () => {
     expect(sessions?.find(s => s.conversationId === "ambiguous")?.group).toBeNull();
   });
 
+  it("keeps saved group IDs across desktop ID migration without reviving missing sidebar memberships", async () => {
+    const { adapter, root } = setup({
+      threads: ["picked", "outside"].map(id => thread({ id, name: id, cwd: "/repo" })),
+      projectRoots: [["server", "Old name", "/repo"]]
+    });
+    const db = new DatabaseSync(join(root, ".codex-global-state.sqlite"));
+    try {
+      db.exec("CREATE TABLE settings(scope TEXT, key TEXT, value TEXT)");
+      const save = db.prepare("INSERT INTO settings VALUES ('global', ?, ?)");
+      save.run("local-projects", JSON.stringify({ desktop: { name: "Renamed", rootPaths: ["/repo"] } }));
+      save.run("app-server-project-id-by-legacy-project-id-by-host", JSON.stringify({ [`local:${root}`]: { desktop: "server" } }));
+      save.run("thread-project-assignments", JSON.stringify({ picked: { projectKind: "local", projectId: "desktop" } }));
+      const reader = createLocalSessionReader({ registry: createSourceRegistry([adapter]) });
+      const index = await reader.indexedCodexSessions!();
+      expect(index?.get("picked")?.group).toEqual({ id: "server", label: "Renamed", path: null });
+      expect(reader.codexAssignment!("picked")).toEqual({ groupId: "server" });
+      expect(index?.get("outside")?.group).toBeNull();
+      expect(reader.codexAssignment!("outside")).toEqual({ groupId: null });
+      db.exec("UPDATE settings SET value='broken' WHERE key='thread-project-assignments'");
+      expect(reader.codexAssignment!("picked")).toBe("unavailable");
+    } finally {
+      db.close();
+    }
+  });
+
   it("lists people's own threads with the title Codex gave them and the project they ran in", async () => {
     const { adapter } = setup({
       threads: [
@@ -110,6 +135,66 @@ describe("codex index listing", () => {
     // scan.
     expect(sessions?.[0]?.group).toEqual({ id: "p-1", label: "Memmy", path: null });
     expect(sessions?.[0]?.updatedAt).toBe(new Date(1_795_514_529_000).toISOString());
+  });
+
+  it("respects desktop assignments even with shared roots and a stale legacy project", async () => {
+    const { root, adapter } = setup({
+      threads: ["web", "memory", "removed", "missing", "remote", "unknown"].map(id =>
+        thread({ id, name: id, cwd: "/repo" })),
+      projectRoots: [["old", "Old", "/repo"]]
+    });
+    const db = new DatabaseSync(join(root, ".codex-global-state.sqlite"));
+    try {
+      db.exec("CREATE TABLE settings (scope TEXT, key TEXT, value TEXT, PRIMARY KEY (scope,key))");
+      const save = db.prepare("INSERT OR REPLACE INTO settings VALUES ('global', ?, ?)");
+      const projects = {
+        a: { id: "a", name: "Website", rootPaths: ["/repo"] },
+        b: { id: "b", name: "Memory", rootPaths: ["/repo", "/docs"] }
+      };
+      const local = (projectId: string) => ({ projectKind: "local", projectId });
+      save.run("local-projects", JSON.stringify(projects));
+      save.run("thread-project-assignments", JSON.stringify({
+        web: local("a"), memory: local("b"), removed: local("a"), unknown: local("deleted"),
+        remote: { projectKind: "remote", projectId: "a" }
+      }));
+      save.run("projectless-thread-ids", JSON.stringify(["removed"]));
+      const indexed = await listCodexIndexSessions(adapter, 100);
+      expect(Object.fromEntries(indexed!.map(s => [s.conversationId, s.group?.id ?? null]))).toEqual({
+        web: "a", memory: "b", removed: null, missing: null, remote: null, unknown: null
+      });
+      expect(readCodexProjects(root)).toEqual([
+        { id: "a", name: "Website", roots: ["/repo"] }, { id: "b", name: "Memory", roots: ["/repo", "/docs"] }
+      ]);
+      expect(createSessionGrouper(adapter)({ workspacePath: null, conversationId: "web" })?.id).toBe("a");
+
+      const reader = createLocalSessionReader({
+        registry: createSourceRegistry([adapter]), snapshotTtlMs: 60_000,
+        offloadScan: async () => new Map([["codex", indexed!]])
+      });
+      const groups = async () => (await reader.available({})).sessions.filter(s => s.group)
+        .map(s => [s.conversationId, s.group?.id, s.group?.label]);
+      expect(await groups()).toHaveLength(2);
+      projects.b.name = "Renamed";
+      save.run("local-projects", JSON.stringify(projects));
+      save.run("thread-project-assignments", JSON.stringify({ web: local("b") }));
+      expect(await groups()).toEqual([["web", "b", "Renamed"]]);
+      save.run("thread-project-assignments", "{}");
+      expect(await groups()).toEqual([]);
+      save.run("thread-project-assignments", "broken");
+      expect(await groups()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not choose a legacy project by order when both have the same longest root", async () => {
+    const { adapter } = setup({
+      threads: [thread({ id: "same", name: "same", cwd: "/repo" }), thread({ id: "nested", name: "nested", cwd: "/repo/web" })],
+      projectRoots: [["a", "A", "/repo"], ["b", "B", "/repo/"], ["web", "Web", "/repo/web"]]
+    });
+    const sessions = await listCodexIndexSessions(adapter, 10);
+    expect(sessions?.find(s => s.conversationId === "same")?.group).toBeNull();
+    expect(sessions?.find(s => s.conversationId === "nested")?.group?.id).toBe("web");
   });
 
   it("leaves out archived threads and the ones Codex started itself", async () => {

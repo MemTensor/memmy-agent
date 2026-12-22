@@ -493,16 +493,17 @@ export function AppFrame(props: AppFrameProps) {
     // Online projects need a signed-in account; loading once per account keeps the sidebar and the board in step.
     if (!collabClient || !collabEnabled || !state.account.userId) return;
     if (collabLoadedForAccount.current === state.account.userId) return;
+    if (collabLoadedForAccount.current) clearCollabProjects();
     collabLoadedForAccount.current = state.account.userId;
     void loadCollabProjects(collabClient);
   }, [collabClient, collabEnabled, state.account.userId]);
   useEffect(() => {
-    if (collabEnabled) return;
+    if (collabEnabled && (state.account.userId || !collabLoadedForAccount.current)) return;
     // Switching to API Key mode: cloud projects, members and the "shared" flag are all withdrawn, while local
     // projects and tasks are untouched.
     collabLoadedForAccount.current = null;
     clearCollabProjects();
-  }, [collabEnabled]);
+  }, [collabEnabled, state.account.userId]);
   // An online project created before binding existed, whose local project went missing, or that the person just
   // joined (at once, or once their request was approved) gets one here so its row can hold tasks. A failed attempt
   // is not retried until the next launch.
@@ -1183,6 +1184,7 @@ export function AppFrame(props: AppFrameProps) {
     setLogoutBusy(true);
     try {
       await (clients?.account.logout() ?? Promise.resolve({ ok: true as const }));
+      clearCollabProjects();
       track({ name: "account_logout", params: { page_path: state.navigation.currentPath }, consentTier: "basic" });
       const { finalizeAccountLogout } = await import("./settings-page.js");
       const nextUserMode = await finalizeAccountLogout({

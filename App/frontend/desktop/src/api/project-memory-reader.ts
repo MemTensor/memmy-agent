@@ -20,10 +20,36 @@ const source = z.object({
   content: z.string().nullish()
 });
 const sources = z.array(source).nullish().transform((value) => value ?? []);
+const optionalText = z.string().nullish();
+// The algorithm has used a few names for the same experience fields; accept both current and older shapes.
+const card = z.object({
+  task: optionalText, problem: optionalText, apply_conditions: optionalText, failed_attempt: optionalText,
+  apply_steps: optionalText, why: optionalText, validation: optionalText, anchors: z.array(z.string()).nullish(),
+  task_intent: optionalText, technical_context: optionalText, failed_shape: optionalText, principle: optionalText,
+  intent: optionalText, conditions: optionalText, failed: optionalText, method: optionalText, reason: optionalText
+}).partial().nullish().transform((raw) => {
+  if (!raw) return null;
+  const value = (input?: string | null) => input?.trim() ?? "";
+  const result = {
+    task: value(raw.task) || value(raw.task_intent) || value(raw.intent),
+    problem: value(raw.problem),
+    conditions: value(raw.apply_conditions) || value(raw.conditions) || value(raw.technical_context),
+    failed: value(raw.failed_attempt) || value(raw.failed) || value(raw.failed_shape),
+    method: value(raw.apply_steps) || value(raw.method) || value(raw.principle),
+    why: value(raw.why) || value(raw.reason),
+    validation: value(raw.validation),
+    anchors: (raw.anchors ?? []).map((item) => item.trim()).filter(Boolean)
+  };
+  return Object.values(result).some((item) => Array.isArray(item) ? item.length : item) ? result : null;
+});
 const entry = z.object({
   id: text, content: z.string(), time: text, user_ids: users, reason: text,
   sources: z.array(source).nullish(), source: source.nullish(), change_source: source.nullish(),
   ...source.pick({ conversation_id: true, conversation_key: true, source_title: true }).shape
+});
+const experience = entry.extend({
+  card, task_intent: text, exp_status: text, lifecycle: text,
+  confidence: z.number().nullish(), version: z.number().nullish()
 });
 const decision = entry.extend({
   history: z.array(entry).nullish().transform((value) => value ?? []),
@@ -40,7 +66,7 @@ const sourceMessages = z.object({ message_detail_list: z.array(sourceMessage) })
 const topic = z.object({
   id: z.string(), project_id: z.string(), topic_name: z.string(),
   topic_summary: text, topic_description: text, update_time: text,
-  decisions: z.array(decision), experiences: z.array(entry), timeline: z.array(entry),
+  decisions: z.array(decision), experiences: z.array(experience), timeline: z.array(entry),
   sources
 });
 const preview = topic.extend({
@@ -51,20 +77,28 @@ const preview = topic.extend({
 const page = z.object({
   topics: z.array(preview), total: z.number().int().nonnegative(), space_bound: z.boolean().optional()
 });
+const versions = page.extend({ topics: z.array(topic.pick({ id: true, project_id: true, update_time: true })) });
 
 export type MemorySource = z.infer<typeof source>;
 export type SourceMessage = z.infer<typeof sourceMessage>;
 export type MemoryEntry = z.infer<typeof entry>;
+export type MemoryExperience = z.infer<typeof experience>;
 export type MemoryTopic = z.infer<typeof topic>;
 export type MemoryTopicPreview = z.infer<typeof preview>;
 export const MEMORY_TOPIC_PAGE_SIZE = 20;
 
 export function createProjectMemoryReader(config: RuntimeConfig, projectId: string) {
   const params = new URLSearchParams({ project_id: projectId });
+  const listPath = (pageNumber: number) => `/api/project-memory/topics?${params}&page=${pageNumber}&size=${MEMORY_TOPIC_PAGE_SIZE}`;
   return {
+    async versions(pageNumber: number, signal: AbortSignal) {
+      const result = await requestJson({ config, schema: versions, init: { signal }, path: listPath(pageNumber) + "&view=versions" });
+      if (result.topics.some((item) => item.project_id !== projectId)) throw new Error("Project mismatch");
+      return result;
+    },
     async list(pageNumber: number, signal: AbortSignal) {
       const result = await requestJson({ config, schema: page, init: { signal },
-        path: `/api/project-memory/topics?${params}&page=${pageNumber}&size=${MEMORY_TOPIC_PAGE_SIZE}` });
+        path: listPath(pageNumber) });
       if (result.topics.some((item) => item.project_id !== projectId)) throw new Error("Project mismatch");
       return result;
     },
@@ -73,6 +107,10 @@ export function createProjectMemoryReader(config: RuntimeConfig, projectId: stri
         path: `/api/project-memory/topics/${encodeURIComponent(id)}?${params}` });
       if (result.project_id !== projectId || result.id !== id) throw new Error("Topic mismatch");
       return result;
+    },
+    async removeTopic(id: string) {
+      return requestJson({ config, schema: z.object({ ok: z.literal(true) }), init: { method: "DELETE" },
+        path: `/api/project-memory/topics/${encodeURIComponent(id)}?${params}` });
     },
     async messages(conversationId: string, signal: AbortSignal) {
       const result = await requestJson({ config, schema: sourceMessages, init: { signal },
