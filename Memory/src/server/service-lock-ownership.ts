@@ -56,8 +56,12 @@ export interface ServiceLockInspection {
 
 export type ServiceLockProbeResult =
     | { status: "ours" }
-    | { status: "incompatible"; protocolVersion: unknown }
+    | { status: "incompatible"; protocolVersion: number }
+    | { status: "foreign" }
     | { status: "unreachable" };
+
+/** State of the lock file relative to the exact contents we started inspecting. */
+export type ServiceLockFileState = "same" | "missing" | "replaced";
 
 /** Type guard at the process boundary: EPERM means the process exists but belongs
  * to another user; ESRCH means it is gone. */
@@ -116,6 +120,14 @@ export function readServiceLock(lockPath: string): { raw?: string; record?: Serv
     }
 }
 
+/** Re-check after every await: the owner may have released or replaced the lock
+ * while a health probe was in flight. */
+export function classifyLockFile(lockPath: string, lockRaw: string | undefined): ServiceLockFileState {
+    const { raw } = readServiceLock(lockPath);
+    if (raw === undefined) return "missing";
+    return raw === lockRaw ? "same" : "replaced";
+}
+
 export function serviceLockAgeMs(lockPath: string): number | undefined {
     try {
         return Math.max(0, Date.now() - statSync(lockPath).mtimeMs);
@@ -135,11 +147,16 @@ export async function probeServiceLockOwner(
             signal: AbortSignal.timeout(timeoutMs)
         });
         if (!response.ok) return { status: "unreachable" };
-        const health = await response.json() as Record<string, unknown>;
-        if (health.protocolVersion === expectedProtocolVersion) return { status: "ours" };
+        const health = await response.json() as unknown;
+        if (typeof health !== "object" || health === null || Array.isArray(health)) return { status: "foreign" };
+        const protocolVersion = (health as Record<string, unknown>).protocolVersion;
+        // An unrelated (or older) web service can answer on the same port. Only a
+        // numeric protocolVersion proves the responder is a Memory build.
+        if (typeof protocolVersion !== "number") return { status: "foreign" };
+        if (protocolVersion === expectedProtocolVersion) return { status: "ours" };
         // A responding service with a different protocol version is another
         // Memory build, never a stale lock. Callers must fail, not delete.
-        return { status: "incompatible", protocolVersion: health.protocolVersion };
+        return { status: "incompatible", protocolVersion };
     } catch {
         return { status: "unreachable" };
     }
@@ -193,12 +210,23 @@ export async function inspectServiceLockOwner(input: ServiceLockInspection): Pro
     if (!endpoint) return { ...base, ownership: "ours", reason: "unprobeable" };
     const probe = (): Promise<ServiceLockProbeResult> =>
         probeServiceLockOwner(endpoint, expectedProtocolVersion, request);
+    // The lock can be released or replaced while a probe (up to 1 s) is in flight.
+    // Check its exact contents after every await before interpreting any result.
+    const fileChanged = (): ServiceLockVerdict | undefined => {
+        const state = classifyLockFile(lockPath, lockRaw);
+        if (state === "missing") return { ...base, ownership: "gone", reason: "missing-lock", endpoint };
+        if (state === "replaced") return { ...base, ownership: "other", reason: "lock-replaced", endpoint };
+        return undefined;
+    };
 
     const first = await probe();
+    const changedAfterFirst = fileChanged();
+    if (changedAfterFirst) return changedAfterFirst;
     if (first.status === "ours") return { ...base, ownership: "ours", reason: "live-service", endpoint };
     if (first.status === "incompatible") {
         return { ...base, ownership: "other", reason: "incompatible-protocol", endpoint, observedProtocolVersion: first.protocolVersion };
     }
+    if (first.status === "foreign") return { ...base, ownership: "ours", reason: "unprobeable", endpoint };
     // Health is down. While the owner is shutting down its HTTP server but still
     // owns the storage, runtime.json still names the same pid: keep waiting.
     if (hasMatchingRuntimeState(input.serviceHome, pid)) {
@@ -206,15 +234,21 @@ export async function inspectServiceLockOwner(input: ServiceLockInspection): Pro
     }
     for (let attempt = 0; attempt < SERVICE_LOCK_REPROBE_ATTEMPTS; attempt += 1) {
         await sleep(SERVICE_LOCK_REPROBE_DELAY_MS);
-        if (readServiceLock(lockPath).raw !== lockRaw) {
-            return { ...base, ownership: "other", reason: "lock-replaced", endpoint };
-        }
+        const changedAfterSleep = fileChanged();
+        if (changedAfterSleep) return changedAfterSleep;
         const again = await probe();
+        const changedAfterReprobe = fileChanged();
+        if (changedAfterReprobe) return changedAfterReprobe;
         if (again.status === "ours") return { ...base, ownership: "ours", reason: "live-service", endpoint };
         if (again.status === "incompatible") {
             return { ...base, ownership: "other", reason: "incompatible-protocol", endpoint, observedProtocolVersion: again.protocolVersion };
         }
+        if (again.status === "foreign") return { ...base, ownership: "ours", reason: "unprobeable", endpoint };
         const age = serviceLockAgeMs(lockPath);
+        if (age === undefined) {
+            const changedAfterStat = fileChanged();
+            if (changedAfterStat) return changedAfterStat;
+        }
         if (age === undefined || age < SERVICE_LOCK_MIN_AGE_MS) {
             return { ...base, ownership: "ours", reason: "startup-window", endpoint };
         }

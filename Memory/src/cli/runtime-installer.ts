@@ -448,6 +448,8 @@ function runtimeStateDirectory(home: string, pointer?: InstalledRuntimePointer):
 async function waitForServiceOwnerExit(serviceHome: string): Promise<void> {
   const deadline = Date.now() + SERVICE_STOP_TIMEOUT_MS;
   const lockPath = join(serviceHome, "service.lock");
+  let observedProtocolVersion: unknown;
+  let incompatibleEndpoint: string | undefined;
   while (true) {
     const verdict = await inspectServiceLockOwner({
       lockPath,
@@ -455,15 +457,25 @@ async function waitForServiceOwnerExit(serviceHome: string): Promise<void> {
       expectedProtocolVersion: MEMORY_PROTOCOL_VERSION
     });
     if (verdict.reason === "incompatible-protocol") {
-      throw new Error(`Memory service at ${verdict.endpoint} runs protocol ${String(verdict.observedProtocolVersion)}, expected ${MEMORY_PROTOCOL_VERSION}; stop it before activating another runtime`);
+      // The old service was asked to stop just before this wait. Give it the same
+      // bounded deadline as every other "ours" verdict instead of failing in 0 ms.
+      observedProtocolVersion = verdict.observedProtocolVersion;
+      incompatibleEndpoint = verdict.endpoint;
+    } else if (verdict.ownership === "gone" || verdict.reason === "pid-reused") {
+      // A pid reused by an unrelated process leaves a stale lock: the owner is gone.
+      return;
     }
-    // A pid reused by an unrelated process leaves a stale lock: the owner is gone.
-    if (verdict.ownership === "gone" || verdict.reason === "pid-reused") return;
     // "ours" covers a live service, the window before the HTTP listener binds, and
     // the shutdown window where HTTP is already closed but the lock is still held.
     // "lock-replaced" means another installer wrote a new lock while we probed.
     // None of these may be treated as an exit.
-    if (Date.now() >= deadline) throw new Error("Memory service still owns its storage; stop it before activating another runtime");
+    if (Date.now() >= deadline) {
+      if (observedProtocolVersion !== undefined) {
+        const location = incompatibleEndpoint ? ` at ${incompatibleEndpoint}` : "";
+        throw new Error(`Memory service${location} runs protocol ${String(observedProtocolVersion)}, expected ${MEMORY_PROTOCOL_VERSION}; stop it before activating another runtime`);
+      }
+      throw new Error("Memory service still owns its storage; stop it before activating another runtime");
+    }
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
   }
 }

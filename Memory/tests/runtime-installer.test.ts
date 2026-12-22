@@ -424,6 +424,85 @@ describe("standalone Memory runtime installer", () => {
     }
   });
 
+  it("keeps waiting for a cross-protocol owner until the deadline and names both versions", async () => {
+    const root = tempRoot();
+    const home = join(root, "home");
+    const flags = { home, skipServiceRegistration: true, skipHealthCheck: true, agents: [] };
+    await installMemoryRuntime({ ...flags, runtimeDirectory: createRuntimeDirectory(root, "2.1.3") });
+    const before = await currentInstalledRuntime(home);
+    const lockPath = join(home, "memory-service/service.lock");
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: 18960, protocolVersion: 999 }));
+    let settled = false;
+    type Outcome = { error?: Error; value?: Record<string, unknown> };
+    const outcome: Promise<Outcome> = installMemoryRuntime({ ...flags,
+      runtimeDirectory: createRuntimeDirectory(root, "2.1.3", { buildId: "a".repeat(64), schemaVersion: 9 })
+    }).then(
+      (value): Outcome => { settled = true; return { value }; },
+      (reason: unknown): Outcome => { settled = true; return { error: reason as Error }; }
+    );
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(settled).toBe(false);
+      expect(await currentInstalledRuntime(home)).toEqual(before);
+      const { error } = await outcome;
+      expect(error?.message).toContain("999");
+      expect(error?.message).toContain("expected 1");
+      expect(error?.message).toContain("http://127.0.0.1:18960");
+    } finally {
+      rmSync(lockPath, { force: true });
+    }
+  }, 15_000);
+
+  it("stops waiting when the old lock disappears during a shutdown probe", async () => {
+    const root = tempRoot();
+    const home = join(root, "home");
+    const flags = { home, skipServiceRegistration: true, skipHealthCheck: true, agents: [] };
+    await installMemoryRuntime({ ...flags, runtimeDirectory: createRuntimeDirectory(root, "2.1.3") });
+    const before = await currentInstalledRuntime(home);
+    const lockPath = join(home, "memory-service/service.lock");
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: 18960, protocolVersion: 1 }));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ECONNREFUSED"));
+    const install = installMemoryRuntime({ ...flags,
+      runtimeDirectory: createRuntimeDirectory(root, "2.1.3", { buildId: "a".repeat(64), schemaVersion: 9 })
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(await currentInstalledRuntime(home)).toEqual(before);
+      rmSync(lockPath);
+      await expect(install).resolves.toMatchObject({ buildId: "a".repeat(64) });
+    } finally {
+      rmSync(lockPath, { force: true });
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("keeps waiting through a long-running shutdown marked in runtime.json", async () => {
+    const root = tempRoot();
+    const home = join(root, "home");
+    const flags = { home, skipServiceRegistration: true, skipHealthCheck: true, agents: [] };
+    await installMemoryRuntime({ ...flags, runtimeDirectory: createRuntimeDirectory(root, "2.1.3") });
+    const before = await currentInstalledRuntime(home);
+    const state = join(home, "memory-service");
+    const lockPath = join(state, "service.lock");
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: 18960, protocolVersion: 1 }));
+    const stale = new Date(Date.now() - 3_600_000);
+    utimesSync(lockPath, stale, stale);
+    writeFileSync(join(state, "runtime.json"), JSON.stringify({ pid: process.pid, protocolVersion: 1, status: "stopping" }));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("ECONNREFUSED"));
+    const install = installMemoryRuntime({ ...flags,
+      runtimeDirectory: createRuntimeDirectory(root, "2.1.3", { buildId: "a".repeat(64), schemaVersion: 9 })
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(await currentInstalledRuntime(home)).toEqual(before);
+      expect(existsSync(lockPath)).toBe(true);
+    } finally {
+      rmSync(lockPath, { force: true });
+      fetchSpy.mockRestore();
+    }
+    await expect(install).resolves.toMatchObject({ buildId: "a".repeat(64) });
+  });
+
   it("includes restart-rate limits in the generated memory systemd unit", () => {
     const source = readFileSync(new URL("../src/cli/runtime-installer.ts", import.meta.url), "utf8");
     const unit = source.match(/writeFileSyncForLifecycle\(unitPath, `\[Unit\][\s\S]*?`\)/)?.[0] ?? "";

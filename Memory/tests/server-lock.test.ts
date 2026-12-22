@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { acquireSqliteServerLock, acquireUserServiceLock, assertLoopbackBindHost } from "../src/server/index.js";
+import { acquireSqliteServerLock, acquireUserServiceLock, assertLoopbackBindHost, markRuntimeStateStopping } from "../src/server/index.js";
+import { inspectServiceLockOwner } from "../src/server/service-lock-ownership.js";
 import { MEMORY_PROTOCOL_VERSION } from "../src/version.js";
 
 const roots: string[] = [];
@@ -291,5 +292,180 @@ describe("Memory service.lock ownership", () => {
       .rejects.toThrow(/already served by pid/);
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(readFileSync(lockPath, "utf8")).toBe(before);
+  });
+
+  // A long-running service writes runtime.json only at startup, so its shutdown
+  // window is signalled by a fresh "stopping" state written in the finally block.
+  it("protects a long-running shutdown after an hour-old lock when stopping is marked", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base, protocolVersion: MEMORY_PROTOCOL_VERSION }, 3_600_000);
+    writeFileSync(join(serviceHome, "runtime.json"), JSON.stringify({ pid: process.pid, protocolVersion: MEMORY_PROTOCOL_VERSION, status: "stopping" }));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(unreachableFetch);
+
+    await expect(acquireUserServiceLock({ serviceHome, host: "127.0.0.1", port: 18960 }))
+      .rejects.toThrow(/runtime-state/);
+    expect(fetchSpy.mock.calls.length).toBe(1);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it("lets a leftover stopping marker expire after 3 seconds", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base, protocolVersion: MEMORY_PROTOCOL_VERSION }, 3_600_000);
+    const statePath = join(serviceHome, "runtime.json");
+    writeFileSync(statePath, JSON.stringify({ pid: process.pid, protocolVersion: MEMORY_PROTOCOL_VERSION, status: "stopping" }));
+    const stale = new Date(Date.now() - 4_000);
+    utimesSync(statePath, stale, stale);
+    vi.spyOn(globalThis, "fetch").mockImplementation(unreachableFetch);
+
+    const lock = await acquireUserServiceLock({ serviceHome, host: "127.0.0.1", port: 18960 });
+    expect(JSON.parse(readFileSync(lockPath, "utf8"))).toMatchObject({ pid: process.pid, port: 18960 });
+    lock.release();
+  });
+
+  it.each([
+    ["non-object JSON", "[1, 2]"],
+    ["missing protocolVersion", '{"ok":true}'],
+    ["string protocolVersion", '{"ok":true,"protocolVersion":"1"}']
+  ])("keeps the lock for a foreign health response (%s)", async (_label, body) => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(body, { status: 200 }));
+
+    const error = await acquireUserServiceLock({ serviceHome, host: "127.0.0.1", port: 18960 })
+      .then(() => undefined, (reason: unknown) => reason as Error);
+    expect(error?.message).toMatch(/already served by pid/);
+    expect(error?.message).toMatch(/unprobeable/);
+    expect(error?.message).not.toContain("runs protocol undefined");
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it("names the incompatible protocol version without an undefined endpoint", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, protocolVersion: 999 });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => health());
+
+    const error = await acquireUserServiceLock({ serviceHome, host: "127.0.0.1", port: 18960 })
+      .then(() => undefined, (reason: unknown) => reason as Error);
+    expect(error?.message).toContain("runs protocol 999");
+    expect(error?.message).not.toContain("at undefined");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(existsSync(lockPath)).toBe(true);
+  });
+});
+
+describe("Memory service.lock changes during reprobes", () => {
+  const base = { host: "127.0.0.1", port: 18991 };
+  const noDelay = async () => {};
+
+  it("reports gone/missing-lock when the owner removes its lock during a reprobe", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base }, 3_600_000);
+    let calls = 0;
+    const verdict = await inspectServiceLockOwner({
+      lockPath,
+      serviceHome,
+      expectedProtocolVersion: MEMORY_PROTOCOL_VERSION,
+      request: async () => {
+        calls += 1;
+        if (calls === 2) rmSync(lockPath);
+        return unreachableFetch();
+      },
+      sleep: noDelay
+    });
+    expect(verdict).toMatchObject({ ownership: "gone", reason: "missing-lock" });
+  });
+
+  it("reclaims a lock that disappears while a reprobe is in flight", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base }, 3_600_000);
+    let calls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 2) rmSync(lockPath);
+      return unreachableFetch();
+    });
+
+    const lock = await acquireUserServiceLock({ serviceHome, host: "127.0.0.1", port: 18960 });
+    expect(JSON.parse(readFileSync(lockPath, "utf8"))).toMatchObject({ pid: process.pid, port: 18960 });
+    lock.release();
+  });
+
+  it("reports lock-replaced when another owner writes during a reprobe", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base }, 3_600_000);
+    const replacement = `${JSON.stringify({ pid: process.pid, ...base, generation: "new" })}\n`;
+    let calls = 0;
+    const verdict = await inspectServiceLockOwner({
+      lockPath,
+      serviceHome,
+      expectedProtocolVersion: MEMORY_PROTOCOL_VERSION,
+      request: async () => {
+        calls += 1;
+        if (calls === 2) writeFileSync(lockPath, replacement, "utf8");
+        return unreachableFetch();
+      },
+      sleep: noDelay
+    });
+    expect(verdict).toMatchObject({ ownership: "other", reason: "lock-replaced" });
+    expect(readFileSync(lockPath, "utf8")).toBe(replacement);
+  });
+
+  it("never unlinks a replacement written while a reprobe is in flight", async () => {
+    const serviceHome = serviceHomeRoot();
+    const lockPath = writeServiceLock(serviceHome, { pid: process.pid, ...base }, 3_600_000);
+    const replacement = `${JSON.stringify({ pid: process.pid, ...base, generation: "new" })}\n`;
+    let calls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 2) writeFileSync(lockPath, replacement, "utf8");
+      return unreachableFetch();
+    });
+
+    await expect(acquireUserServiceLock({ serviceHome, host: "127.0.0.1", port: 18960 }))
+      .rejects.toThrow(/already served by pid/);
+    expect(readFileSync(lockPath, "utf8")).toBe(replacement);
+  });
+});
+
+describe("markRuntimeStateStopping", () => {
+  it("keeps every identity field while marking a shutdown", () => {
+    const serviceHome = serviceHomeRoot();
+    mkdirSync(serviceHome, { recursive: true });
+    const statePath = join(serviceHome, "runtime.json");
+    const state = {
+      pid: process.pid,
+      endpoint: "http://127.0.0.1:18960",
+      configPath: "/tmp/config.yaml",
+      sqlitePath: "/tmp/memory.sqlite",
+      serviceVersion: "2.1.3",
+      protocolVersion: MEMORY_PROTOCOL_VERSION,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      status: "ready",
+      startupPhase: "ready"
+    };
+    writeFileSync(statePath, JSON.stringify(state));
+    const stale = new Date(Date.now() - 3_600_000);
+    utimesSync(statePath, stale, stale);
+
+    markRuntimeStateStopping(serviceHome);
+    expect(JSON.parse(readFileSync(statePath, "utf8"))).toEqual({ ...state, status: "stopping" });
+    expect(statSync(statePath).mtimeMs).toBeGreaterThan(Date.now() - 3_000);
+  });
+
+  it("leaves another process's runtime state untouched", () => {
+    const serviceHome = serviceHomeRoot();
+    mkdirSync(serviceHome, { recursive: true });
+    const statePath = join(serviceHome, "runtime.json");
+    const state = { pid: process.pid + 1, status: "ready" };
+    writeFileSync(statePath, JSON.stringify(state));
+
+    markRuntimeStateStopping(serviceHome);
+    expect(JSON.parse(readFileSync(statePath, "utf8"))).toEqual(state);
+  });
+
+  it("does not throw when runtime.json is missing", () => {
+    const serviceHome = serviceHomeRoot();
+    expect(() => markRuntimeStateStopping(serviceHome)).not.toThrow();
+    expect(existsSync(join(serviceHome, "runtime.json"))).toBe(false);
   });
 });

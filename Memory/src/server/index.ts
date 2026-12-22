@@ -237,6 +237,10 @@ async function runMemoryService(argv: string[], lifecycle: {
         });
         await shutdownRequested;
     } finally {
+        // The HTTP listener closes before the locks are released. Refresh runtime.json
+        // first so hasMatchingRuntimeState can protect this shutdown window even
+        // after the service has been running for hours.
+        markRuntimeStateStopping(serviceHome);
         await startupServer?.close();
         if (serviceServer) await closeMemoryHttpServer(serviceServer);
         if (service) {
@@ -298,7 +302,8 @@ export async function acquireUserServiceLock(input: {
             });
             if (verdict.reason === "incompatible-protocol") {
                 throw new Error(
-                    `Memory service at ${verdict.endpoint} runs protocol ${String(verdict.observedProtocolVersion)}, ` +
+                    `Memory service${verdict.endpoint ? ` at ${verdict.endpoint}` : ""} ` +
+                    `runs protocol ${String(verdict.observedProtocolVersion)}, ` +
                     `expected ${MEMORY_PROTOCOL_VERSION}. Stop that service before starting another Memory server. Lock: ${lockPath}`
                 );
             }
@@ -398,6 +403,23 @@ function writeRuntimeState(serviceHome: string, state: Record<string, unknown>):
     const temporaryPath = `${path}.${process.pid}.tmp`;
     writeFileSync(temporaryPath, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     renameSync(temporaryPath, path);
+}
+
+/**
+ * Mark the shutdown window in runtime.json without losing any identity field:
+ * Desktop validates pid / configPath / sqlitePath / endpoint / serviceVersion /
+ * protocolVersion from this file. A fresh mtime plus a matching pid is the signal
+ * hasMatchingRuntimeState uses to keep a shutting-down owner's lock.
+ */
+export function markRuntimeStateStopping(serviceHome: string): void {
+    const path = join(serviceHome, "runtime.json");
+    try {
+        const state = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+        if (state.pid !== process.pid) return;
+        writeRuntimeState(serviceHome, { ...state, status: "stopping" });
+    } catch (error) {
+        logger.warn("runtime_state.stopping_write_failed", { path, ...memoryErrorFields(error) });
+    }
 }
 
 function removeRuntimeState(serviceHome: string): void {
